@@ -66,21 +66,22 @@ compile-clean.
 | `overlap.txt` | The 2,180 class names common to both |
 | `chip-tuples.json` | The 470's own chip-tuple table (82 rows), with `provenance.json` |
 | `scripts/` | Ghidra scripts that produce every value in `KEPLER_FACTS.md` |
-| `tools/` | Host-side scripts: class-table scanning, evidence extraction, the HAL-body, HAL-layout and firmware-source recoverers |
+| `tools/` | Host-side scripts: class-table scanning, evidence extraction, the HAL-body, HAL-layout, commit-path and firmware-source recoverers |
 | `evidence/` | The raw output of each script, committed |
 
 `nvidia.ko` (42 MB) and `nvidia-uvm.ko` (2.6 MB) are **not committed** — they are
 proprietary NVIDIA artifacts. Fetch them with the command above and verify the digests.
 The derived text files are small and are committed as evidence.
 
-### The HAL surface is name-based, and the names resolve to the bodies
+### The HAL is a function-pointer table, and the names identify the bodies
 
-The 470 driver does not dispatch its per-chip HAL through a vtable.  Each HAL
-body carries its **name** as a string literal (`busCreateFbSegment_GK104`,
-`fifoChannelGroupEnable_GK110`, `flcnLoadUcode_GK104`, ...), and the
-resource manager selects a body by comparing the requested name against those
-literals.  So the name strings *are* the HAL surface, and the function that
-carries a name string *is* that operation's implementation for that chip.
+The 470 driver dispatches its per-chip HAL through function-pointer slots.
+Each named HAL body carries its **name** as a string literal
+(`busCreateFbSegment_GK104`, `fifoChannelGroupEnable_GK110`,
+`flcnLoadUcode_GK104`, ...), but those literals are diagnostic labels used by
+the body's logging and assertion path, not dispatch keys.  A named body is
+either installed into a function-pointer slot by a per-chip installer or
+called directly by the per-chip constructor.
 
 `tools/find_kepler_hal_bodies.py` turns that into a table by working from
 the module's **relocation table** (the module is a relocatable ELF, so every

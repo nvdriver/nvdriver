@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Recover the 470 kernel module's Kepler HAL surface and per-chip table.
 
-The 470 driver does not dispatch its per-chip HAL through a vtable.  Each HAL
-body carries its **name** as a string literal (`busCreateFbSegment_GK104`,
-`fifoChannelGroupEnable_GK110`, `flcnLoadUcode_GK104`, ...) and the resource
-manager selects a body by comparing the requested name against those
-literals.  So the name strings *are* the HAL surface, and the body that
-references a name string *is* its implementation.
+The 470 driver dispatches its per-chip HAL through function-pointer slots.
+Each named HAL body carries its **name** as a string literal
+(`busCreateFbSegment_GK104`, `fifoChannelGroupEnable_GK110`,
+`flcnLoadUcode_GK104`, ...); those literals are diagnostic labels used by the
+body's logging and assertion path, not dispatch keys.  A named body is
+either installed into a function-pointer slot by a per-chip installer or
+called directly by the per-chip constructor.
 
 The surface has three levels, and this script recovers all of them:
 
@@ -185,7 +186,7 @@ def main(argv=None):
 
     out.append("=== 1. per-chip HAL name strings, by chip suffix ===")
     out.append("    (the other families are the control: the 470 carries the same")
-    out.append("     name-based mechanism for them)")
+    out.append("     diagnostic-label and per-chip-body mechanism for them)")
     for chip in sorted(by_chip, key=lambda c: -len(by_chip[c])):
         out.append(f"  {chip:8s} {len(by_chip[chip]):5d} name strings")
     out.append("")

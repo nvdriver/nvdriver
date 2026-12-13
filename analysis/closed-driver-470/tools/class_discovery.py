@@ -24,9 +24,18 @@ the index starts as a placeholder.
 Kepler's own HAL bodies branch on that index: `fifoChannelSetInterleaveLevel_GK104`
 reads `device->0xd04` and compares it with `0x20`.
 
+The object identity is established by `_nv023587rm`, the helper the commit
+path calls with its device argument.  It reads `device->0xd04`, rejects an
+index above 0x1f, and uses that index to select the same global 32-entry
+class table at `+0x890` with an eight-byte stride.  The field the discovery
+loop writes and the field the commit path reads are therefore the same
+device object's selected-class-table index.  `0x20` is the not-found
+sentinel, not an architecture value.
+
 This script recovers the loop's shape from the module: the class table's
 offset and entry count, the capability mask's offset, the index field's
-offset, the sentinel, and the error code.
+offset, the sentinel, the error code, and the helper that ties the index
+back to the class table.
 
 Usage:
     class_discovery.py <nvidia.ko> [--out evidence/Kepler470ClassDiscovery.txt]
@@ -46,6 +55,8 @@ from find_kepler_hal_bodies import Elf  # noqa: E402
 LOOP = "_nv023521rm"
 # The function that initialises the per-chip data block.
 INITIALISER = "_nv035230rm"
+# The helper that reads the selected index and uses it in the class table.
+LOOKUP = "_nv023587rm"
 
 
 def body_range(elf, name):
@@ -114,19 +125,36 @@ def main(argv=None):
         out.append(f"  at +0x{target.group(1)}, the same field the loop writes")
     out.append("")
 
+    out.append("=== the helper that ties the index to the class table ===")
+    start, size = body_range(elf, LOOKUP)
+    lines = disassemble(args.module, start, size) if start is not None else []
+    lookup_text = "\n".join(lines)
+    lookup_index = re.search(r"mov\s+0x([0-9a-f]+)\(%r\w+\),%e\w+", lookup_text)
+    lookup_limit = re.search(r"cmp\s+\$0x([0-9a-f]+),%e\w+", lookup_text)
+    lookup_table = re.search(
+        r"mov\s+0x([0-9a-f]+)\(%r\w+,%r\w+,8\),", lookup_text)
+    out.append(f"  helper: {LOOKUP} @ 0x{start:x}, {size} bytes")
+    if lookup_index:
+        out.append(f"  reads the selected index from +0x{lookup_index.group(1)}")
+    if lookup_limit:
+        out.append(f"  accepts index <= 0x{lookup_limit.group(1)}")
+    if lookup_table:
+        out.append(f"  selects the class table at +0x{lookup_table.group(1)} "
+                   "with an eight-byte stride")
+    out.append("")
     out.append("=== the branch Kepler's scheduler bodies take ===")
     out.append("  fifoChannelSetInterleaveLevel_GK104 and")
     out.append("  fifoCommitEngineContext_GK104 read a field at +0xd04 of their")
     out.append("  first argument -- the device object -- and compare it with")
     out.append("  0x20 before acting.")
     out.append("")
-    out.append("  What is not established: whether that is the same field the")
-    out.append("  discovery loop writes.  The loop stores into +0xd04 of the")
-    out.append("  object its class lookup returned, and the loop can only store")
-    out.append("  an index of 0 to 0x1f, with 0x20 as the not-found sentinel.")
-    out.append("  The two bases are different objects, so the offsets may")
-    out.append("  coincide by accident.  Resolving that needs the object")
-    out.append("  identities, which is not done here.")
+    out.append("  The object identity is now established.  _nv023587rm is")
+    out.append("  called by the commit path with that device argument; it reads")
+    out.append("  the same +0xd04 field and uses it as the index into the same")
+    out.append("  global class table at +0x890.  The discovery loop writes that")
+    out.append("  field on the device object it selected.  The comparison with")
+    out.append("  0x20 is therefore the not-found sentinel test, not an")
+    out.append("  architecture comparison and not an accidental offset match.")
     out.append("")
 
     text = "\n".join(out) + "\n"

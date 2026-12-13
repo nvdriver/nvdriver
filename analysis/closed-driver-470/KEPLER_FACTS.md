@@ -419,14 +419,14 @@ the same value in the `PMC_BOOT_42` encoding (section 1.3). The two readings wer
 
 ## 3. The Kepler HAL surface
 
-42 **name strings** in the 470 kernel module name a Kepler generation: 39 for
-`GK104`, 3 for `GK110`. They are the concrete interface a Kepler target has to
-reproduce.
+**46 name strings** in the 470 kernel module name a Kepler generation: 41 for
+`GK104`, 5 for `GK110`. They identify the concrete operations a Kepler target
+has to reproduce.
 
 **Correction: these are not ELF symbols.** The 470 module has 40,085 text
 symbols and *none* of them is named `*_GK104`; `nm -a` and `readelf -s` both
 find zero. The names exist only as **string literals in `.rodata`**
-(`strings nvidia.ko | grep GK104` gives exactly 43, including two `secHdcpKeyDecrypt`
+(`strings nvidia.ko | grep GK104` also finds two `secHdcpKeyDecrypt`
 messages), and Ghidra labels each string
 `s_<name>_<string-address>` (`Kepler470HalNameSymbols.java`). The address in
 that label is the **address of the string, not of an implementation** — the
@@ -434,12 +434,16 @@ label's symbol type is `Label` and the data at the address is the string
 itself. An earlier pass here called those addresses "directly usable as
 decompilation targets"; that was wrong.
 
-The consequence is a real structural difference from the 580 driver: **the 470
-HAL is name-based.** The generic RM code compares a function pointer against the
-address of each name string (the references to `busDestroyPerfBuffer_GK104` at
-`0x1fd494`, `0x1fd57c`, `0x1fd5d5` and `0x1fd628` are all `CMP`-style
-immediates in code, not a data table), so the per-chip HAL slot table has to be
-recovered from that dispatch rather than from a symbol table.
+**Correction (2026-12-13): the HAL is a function-pointer table, not a
+name-based dispatch.** The earlier claim that the generic RM code compares a
+function pointer with each name string was wrong.  REA shows that the bodies
+carry the names as diagnostic labels: for example
+`fifoCommitEngineContext_GK104` (`_nv020303rm`) passes the literal
+`"fifoCommitEngineContext_GK104"` to the driver's logging/assertion helper
+`_nv023631rm`.  The supposed comparison site at `0x1fd494` is not a `CMP`;
+REA decodes it as `MOV R8,0x1ec0780`.  The actual dispatch mechanism is the
+plain function-pointer store shown below, and calls through that table
+compile to x86-64 indirect thunks.
 
 **Correction (2026-12-11): the implementation addresses are now found.** An
 earlier version of this section said finding them was still open.  It is not:
@@ -512,8 +516,8 @@ The other **14** Kepler bodies are not installed into the structure but
 callers are in the evidence file, so the route is known even though the slot
 is not.
 
-The name-based mechanism is the 470's own, and the same module carries it for
-six other chip families, which is the control:
+The same diagnostic-label and per-chip-body mechanism appears for six other
+chip families, which is the control:
 
 | Chip suffix | names | Chip suffix | names |
 |---|---:|---|---:|
@@ -523,7 +527,7 @@ six other chip families, which is the control:
 | `GA102` | 1 | `TU102` | 1 |
 
 The per-chip variants of one operation are numbered consecutively, which is
-what a name-based dispatcher would produce:
+how the compiler and linker grouped the related bodies:
 `fifoChannelGroupDisable_GK110` -> `_nv020231rm` and
 `fifoChannelGroupDisable_GV100` -> `_nv020232rm`.
 
@@ -532,7 +536,7 @@ By subsystem:
 | Subsystem | Names | What it covers |
 |---|---:|---|
 | `bus` | 12 | FB segment create/destroy, FB aperture map/unmap, BAR1 init, instblk init, RM aperture update, perf buffers, IFB init, flush |
-| `fifo` | 12 | channel alloc/free, HW state alloc, commit engine context, set channel in use, channel group enable/disable/timeslice, interleave level, unpark from engine, set engine context mem desc |
+| `fifo` | 14 | channel alloc/free, HW state alloc, commit engine context, set channel in use, channel group enable/disable/timeslice, both interleave-level setters, unpark from engine, set engine context mem desc |
 | `flcn` | 6 | falcon wait-for-reset, load ucode, bootstrap OS, bootstrap with no loader, enable, halt |
 | `sec` | 3 | DH key exchange setup / poke / can-start |
 | `rc` | 4 | watchdog init / teardown / pushbuffer init / watchdog |
@@ -568,11 +572,19 @@ if (index == 0x20)                          // none matched
     error(0xe3bb2f1, 0xc161000, 0x57);
 ```
 
-So the device block carries the **index of the class the driver selected**
+So the device block carries the **index of the selected class-table entry**
 at `+0xd04`, the device's **capability mask** at `+0xcf4`, and the global
 **class table** at `+0x890` with 32 eight-byte entries.  The per-chip data
 initialiser `_nv035230rm` writes eight bytes of `0x01` at `+0xd04` first, so
 the index starts as a placeholder.
+
+The object identity of that field is established by `_nv023587rm`, the helper
+the commit path calls with its device argument.  It reads `device->0xd04`,
+rejects an index above `0x1f`, and uses it to select the same global table at
+`+0x890` with an eight-byte stride.  The discovery loop's write and the
+scheduler's `+0xd04 == 0x20` test are therefore on the same device object;
+`0x20` is the not-found sentinel, not an architecture value
+(`evidence/Kepler470ClassDiscovery.txt`).
 
 That is the mechanism behind the class IDs recovered in section 2: the 470
 *probes* the class table and keeps the first class whose capability matches
@@ -614,18 +626,23 @@ shares an implementation for them and each installs its own.  That is the
 quantitative reason a Kepler scheduler is not Maxwell1's scheduler with
 different values.
 
-**The scheduler bodies manipulate software state; the hardware is
-programmed later.**  The 470 reaches the device's registers through a generic
-dispatcher that takes the register offset as an argument -- a function that
-reads `0x100c80` (`PRI_FIFO_SPACE`) passes it as `mov $0x100c80,%ecx` -- but
-Kepler's scheduler bodies do not use that path.  `fifoChannelSetInterleaveLevel_GK104`
-(`_nv020248rm`) reads a per-device field at `+0xd04` and compares it with
-`0x20`, then works on the channel's own state (`+0x120`, `+0x124`, `+0x138`,
-`+0x140`, `+0x148`, `+0x1a0`) and the per-GPU block (`+0xcf4`, `+0xd04`,
-`+0xf90`, `+0x21b0`).  The register sequence lives in the commit path,
-not in the setter, which is why the port's unit of work is the *sequence*
-and not the call
-(`evidence/Kepler470SchedulerBodies.txt`).
+**The exact MMIO sequence is not yet recovered.**  The setter bodies
+manipulate channel software state, but the commit body
+`fifoCommitEngineContext_GK104` (`_nv020303rm`) makes 22 calls through
+function pointers.  The 470 compiles those calls to x86-64 indirect thunks,
+so a relocation-only graph stops before the HAL target.  An earlier
+direct-only graph reported that the scheduler did not reach the register
+dispatcher; that was an unsound absence claim and is withdrawn.  The commit
+body calls through at least two different base objects, so an offset alone
+cannot be mapped to a body without the object's identity.  One candidate is
+now ruled out: the constructor branch that installs the named GK104 bus body
+also installs `_nv020876rm` at slot `0xd40`, and that body is a no-op stub.
+The non-stub `_nv020875rm`, which sets the newer RAMIN target bits and calls
+the write path, belongs to another branch.  Kepler therefore does not use
+that slot-`0xd40` RAMIN update in the commit path.  The exact sequence it
+does use, and whether Maxwell1's register path can be reused, remain open
+(`evidence/Kepler470SchedulerBodies.txt`,
+`evidence/Kepler470CommitPath.txt`).
 
 **The 580's HAL slot numbering does not carry over.**  The repository's
 580-derived legacy HAL names two slots: `0x160` is `_nv040639rm`, which

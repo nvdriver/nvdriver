@@ -300,26 +300,45 @@ def main(argv=None):
         print("ok  HAL layout        142 common slots, shared layout, "
               "slot numbering does not carry over")
 
-    # 9c. The scheduler bodies: software state, not registers.
+    # 9c. The scheduler bodies: the old direct-only absence claim is
+    #     withdrawn, and the commit path's indirect calls are recorded.
     bodies = read("Kepler470SchedulerBodies.txt")
-    if "scheduler bodies do not use that path" not in bodies:
-        failures.append("the scheduler-body finding is missing from the evidence")
-    if "0x20" not in bodies:
-        failures.append("the architecture comparison is missing from the evidence")
+    for expected in ("reachability correction: indirect calls make the old result invalid",
+                     "22 such calls",
+                     "The old direct-only graph is retained only as a statement about direct",
+                     "The exact MMIO sequence and the object that owns it are not yet recovered"):
+        if expected not in bodies:
+            failures.append(f"the scheduler-body evidence is missing: {expected}")
     if not failures:
-        print("ok  scheduler       the bodies work on software state, not registers")
+        print("ok  scheduler       direct-only reachability withdrawn; indirect calls recorded")
 
     # 9d. The class discovery loop: how the 470 picks a chip's class.
     discovery = read("Kepler470ClassDiscovery.txt")
     for expected in ("the global class table is at +0x890",
                      "the device's capability mask is at +0xcf4",
                      "the selected class index is stored at +0xd04",
-                     "the not-found error code is 0xe3bb2f1"):
+                     "the not-found error code is 0xe3bb2f1",
+                     "The object identity is now established",
+                     "not-found sentinel test"):
         if expected not in discovery:
             failures.append(f"the class discovery evidence is missing: {expected}")
     if not failures:
-        print("ok  class discovery 32 class slots, capability mask, index and "
-              "not-found error")
+        print("ok  class discovery 32 class slots, capability mask, index, "
+              "object identity and not-found error")
+
+    # 9e. The commit path: indirect-thunk calls and their displacements.
+    commit = read("Kepler470CommitPath.txt")
+    for expected in ("indirect-thunk relocation targets: 22",
+                     "0x040 0x108 0x110 0x120 0x2b8 0x2c0 0x2e8 0x338 0x3e8 0x410",
+                     "0x440 0x7f8 0x888 0x890 0xcb8 0xcc0 0xd40 0xd98 0xec0",
+                     "does not establish that the path performs no MMIO",
+                     "_nv020876rm is a stub",
+                     "does not issue the newer RAMIN target update",
+                     "sequence and its owning object remain unresolved"):
+        if expected not in commit:
+            failures.append(f"the commit-path evidence is missing: {expected}")
+    if not failures:
+        print("ok  commit path     22 indirect calls and 19 displacements recorded")
 
     # 10. The plan: the memory domain's decision is the first the evidence
     #     supports, and the upstream checker must accept the plan.

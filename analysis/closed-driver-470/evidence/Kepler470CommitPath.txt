@@ -1,0 +1,146 @@
+The 470's Kepler engine-context commit path
+
+module: /tmp/opencode/kepler-470/nvidia.ko
+  target: _nv020303rm @ 0x3ee070, 2714 bytes
+
+=== 1. direct calls ===
+  direct relocation targets: 21
+  indirect-thunk relocation targets: 22
+  direct calls:
+    _nv000299rm          x1
+    _nv002491rm          x1
+    _nv019017rm          x1
+    _nv023551rm          x2
+    _nv023556rm          x1
+    _nv023586rm          x1
+    _nv023587rm          x2
+    _nv023605rm          x1
+    _nv023631rm          x5
+    _nv023635rm          x3
+    _nv029563rm          x1
+    _nv029564rm          x1
+    _nv029576rm          x1
+    _nv029593rm          x2
+    _nv029622rm          x5
+    _nv031507rm          x6
+    _nv031509rm          x2
+    _nv032177rm          x11
+    _nv040116rm          x2
+    _nv040118rm          x1
+    _nv040119rm          x1
+
+=== 2. indirect calls through function pointers ===
+  The target register is loaded from the listed displacement
+  immediately before the indirect-thunk call.
+    3ee118: slot +0x120 base %di, thunk rax
+    3ee152: slot +0x338 base %di, thunk rax
+    3ee16e: slot +0x7f8 base %si, thunk rax
+    3ee21f: slot +0x2b8 base %si, thunk rax
+    3ee2a5: slot +0x2c0 base %di, thunk rax
+    3ee2d3: slot +0xec0 base %si, thunk rax
+    3ee3a6: slot +0x888 base %si, thunk rax
+    3ee3cd: slot +0x890 base %si, thunk rax
+    3ee412: slot +0x888 base %si, thunk rax
+    3ee43d: slot +0x890 base %si, thunk rax
+    3ee481: slot +0xd40 base %si, thunk rax
+    3ee52d: slot +0x110 base %di, thunk rax
+    3ee544: slot +0x108 base %di, thunk rax
+    3ee55b: slot +0x440 base %di, thunk rax
+    3ee5a5: slot +0x2e8 base %di, thunk rax
+    3ee5f7: slot +0xcb8 base %si, thunk rax
+    3ee663: slot +0x040 base %di, thunk rax
+    3ee696: slot +0xcc0 base %si, thunk rax
+    3ee6b8: slot +0xd98 base %si, thunk rax
+    3ee6e9: slot +0x410 base %si, thunk rcx
+    3ee7be: slot +0x3e8 base %si, thunk rax
+    3ee948: slot +0xcc0 base %si, thunk rax
+
+  distinct function-pointer displacements called by this body:
+    0x040 0x108 0x110 0x120 0x2b8 0x2c0 0x2e8 0x338 0x3e8 0x410 0x440 0x7f8 0x888 0x890 0xcb8 0xcc0 0xd40 0xd98 0xec0
+
+=== 3. relevant constructor stores at those displacements ===
+  constructor         slot    body
+  _nv036857rm          0x108  _nv036700rm
+  _nv036857rm          0x110  _nv036356rm
+  _nv036857rm          0x120  _nv036427rm
+  _nv036857rm          0x2b8  _nv036755rm
+  _nv036857rm          0x2c0  _nv036402rm
+  _nv036857rm          0x2e8  _nv036725rm
+  _nv036857rm          0x338  _nv036698rm
+  _nv036857rm          0x3e8  _nv036457rm
+  _nv036857rm          0x410  _nv036459rm
+  _nv036857rm          0x440  _nv036392rm
+  _nv003106rm          0x2b8  _nv020438rm
+  _nv003106rm          0x2c0  _nv020167rm
+  _nv003106rm          0x2e8  _nv020717rm
+  _nv003106rm          0x338  _nv020391rm
+  _nv003106rm          0x3e8  _nv020853rm
+  _nv003106rm          0x410  _nv020286rm
+  _nv003106rm          0x440  _nv020931rm
+  _nv003107rm          0x7f8  _nv020410rm
+  _nv003107rm          0x888  _nv020226rm
+  _nv003107rm          0x888  _nv020227rm
+  _nv003107rm          0x888  _nv020228rm
+  _nv003107rm          0x890  _nv020225rm
+  _nv003085rm          0x2b8  _nv013915rm
+  _nv003085rm          0x2b8  _nv013916rm
+  _nv003085rm          0x2c0  _nv013800rm
+  _nv003085rm          0x2e8  _nv013935rm
+  _nv003085rm          0x2e8  _nv013936rm
+  _nv003085rm          0x338  _nv014036rm
+  _nv003085rm          0x338  _nv014037rm
+  _nv003085rm          0x338  _nv014038rm
+  _nv003085rm          0x3e8  _nv014093rm
+  _nv003085rm          0x3e8  _nv014094rm
+  _nv003085rm          0x410  _nv013828rm
+  _nv003085rm          0x440  _nv013868rm
+  _nv003105rm          0x110  _nv006231rm
+  _nv003105rm          0x120  _nv006233rm
+  _nv003105rm          0xcb8  _nv020239rm
+  _nv003105rm          0xcb8  _nv020240rm
+  _nv003105rm          0xcc0  _nv020275rm
+  _nv003105rm          0xcc0  _nv020276rm
+  _nv003105rm          0xcc0  _nv020277rm
+  _nv003105rm          0xd40  _nv020875rm
+  _nv003105rm          0xd40  _nv020876rm
+  _nv003105rm          0xd98  _nv020213rm
+  _nv003105rm          0xd98  _nv020214rm
+  _nv003105rm          0xd98  _nv020215rm
+  _nv003105rm          0xec0  _nv020430rm
+
+=== 4. the Kepler branch at slot 0xd40 ===
+  REA resolves the constructor branches as follows:
+
+    group A: chip-info +0x10 has bit 5 clear and its low five
+            bits select 0x1ffb8000.  The bus constructor
+            _nv003085rm installs the named GK104 body
+            _nv013792rm (busCreateFbSegment_GK104) at slot
+            0x438 in this branch.
+    group A: the same branch in _nv003105rm installs
+            _nv020876rm at slot 0xd40.
+
+  _nv020876rm is a stub: it returns zero and performs no MMIO.
+  The non-stub variant _nv020875rm belongs to the other
+  constructor branch.  Therefore Kepler's slot-0xd40 call in
+  the commit path does not issue the newer RAMIN target update.
+  That rules out one candidate sequence, but does not identify
+  the path Kepler uses instead.
+
+=== 5. what this establishes ===
+  The relocation-only call graph cannot resolve the indirect
+  calls: their relocations name an x86-64 thunk, not the HAL
+  body.  Therefore the absence of _nv035988rm from the direct
+  graph does not establish that the path performs no MMIO.
+
+  The displacement list is not a global slot-to-body map.  The
+  commit path calls through more than one object, and the same
+  displacement denotes different bodies in different objects.
+  Resolving an indirect call requires the base object's identity
+  and the constructor that filled that object's table.
+
+  What is established so far: this body is a software/RM-control
+  orchestration path.  Its resolved HAL helpers select engine
+  state and map RM control identifiers to descriptor offsets;
+  Kepler's slot 0xd40 is the no-op variant; and the exact MMIO
+  sequence and its owning object remain unresolved.
+

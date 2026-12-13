@@ -16,17 +16,23 @@ module: /tmp/opencode/kepler-470/nvidia.ko
   writes the 8-byte constant 0x101010101010101 (eight bytes of 0x01)
   at +0xd04, the same field the loop writes
 
+=== the helper that ties the index to the class table ===
+  helper: _nv023587rm @ 0x48e60, 170 bytes
+  reads the selected index from +0xd04
+  accepts index <= 0x1f
+  selects the class table at +0x890 with an eight-byte stride
+
 === the branch Kepler's scheduler bodies take ===
   fifoChannelSetInterleaveLevel_GK104 and
   fifoCommitEngineContext_GK104 read a field at +0xd04 of their
   first argument -- the device object -- and compare it with
   0x20 before acting.
 
-  What is not established: whether that is the same field the
-  discovery loop writes.  The loop stores into +0xd04 of the
-  object its class lookup returned, and the loop can only store
-  an index of 0 to 0x1f, with 0x20 as the not-found sentinel.
-  The two bases are different objects, so the offsets may
-  coincide by accident.  Resolving that needs the object
-  identities, which is not done here.
+  The object identity is now established.  _nv023587rm is
+  called by the commit path with that device argument; it reads
+  the same +0xd04 field and uses it as the index into the same
+  global class table at +0x890.  The discovery loop writes that
+  field on the device object it selected.  The comparison with
+  0x20 is therefore the not-found sentinel test, not an
+  architecture comparison and not an accidental offset match.
 

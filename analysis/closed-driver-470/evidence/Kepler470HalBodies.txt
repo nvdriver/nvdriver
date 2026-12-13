@@ -6,7 +6,7 @@ module: /tmp/opencode/kepler-470/nvidia.ko
 
 === 1. per-chip HAL name strings, by chip suffix ===
     (the other families are the control: the 470 carries the same
-     name-based mechanism for them)
+     diagnostic-label and per-chip-body mechanism for them)
   GK104       41 name strings
   GK110        5 name strings
   GV100        5 name strings

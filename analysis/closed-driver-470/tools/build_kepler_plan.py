@@ -159,10 +159,10 @@ DOMAIN_EVIDENCE = {
         "(_nv025371rm, slot 0xde8), installed by _nv003060rm.  Neither slot "
         "is covered by the common map, so the graphics HAL is per-chip in the "
         "470 and a Kepler graphics implementation has to be written against "
-        "the 470's bodies rather than reused from Maxwell1.  The interface "
-        "shape -- the graphics operations the repository already declares -- "
-        "is unchanged, so the interface version stays [1, 0] and the "
-        "decision is changed: same interface, new implementations.",
+        "the 470's bodies rather than reused from Maxwell1.  The operation "
+        "shape remains recognizable, but the plan marks the Kepler "
+        "implementation as interface revision [2, 0] against the reference's "
+        "[1, 0]: the decision is changed, with new per-chip implementations.",
         [
             "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
             "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
@@ -227,35 +227,43 @@ DOMAIN_EVIDENCE = {
         ],
     ),
     "scheduler": (
-        "Kepler's channel scheduler surface is recovered: 12 fifo HAL "
+        "Kepler's channel scheduler surface is recovered: 14 fifo HAL "
         "operations (channel alloc/destroy mem, HW state alloc, commit engine "
         "context, release channel, set channel in use, set engine context mem "
         "desc, unpark from engine, channel group enable/disable/timeslice, "
-        "set interleave level), each with its per-chip body function and its "
-        "slot in the chip HAL structure. The 470's HAL is name-based rather "
-        "than a vtable, and the name strings resolve to the bodies through "
-        "the module's relocation table. The layout is recovered too: the "
-        "common map (_nv036857rm) fills the 142 slots whose implementation "
-        "is the same function for every chip, and the per-chip installers "
-        "fill the rest. The layout is shared across the 470's generations -- "
-        "the same operation lands on the same slot in every family that "
-        "installs it -- and all nine of Kepler's fifo slots are slots the "
-        "common map does not cover, so the scheduler is per-chip in the 470: "
-        "no generation shares an implementation for it. The decision is "
-        "changed: the interface shape -- the scheduler operations the "
-        "repository already declares -- is unchanged, so the interface "
-        "version stays [1, 0], but the implementations are per-chip and have "
-        "to be written against the 470's bodies. The 580's HAL slot "
-        "numbering cannot be carried over: the 470's slots 0x160 and 0x168 "
-        "are RM-control-message senders where the 580 has the PRI-FIFO wait "
-        "and trigger. The register sequences themselves are not recovered: "
-        "the 470 reaches the device's registers through a generic dispatcher "
-        "that takes the register offset as an argument, the dispatcher is "
-        "several calls away, and Kepler's scheduler bodies work on software "
-        "state with the hardware programmed later, at commit time.",
+        "and the two interleave-level setters). Nine are installed into "
+        "function-pointer slots of the 470's chip HAL; five are called "
+        "directly by the per-chip constructor. The names carried by the "
+        "bodies are diagnostic labels, not a name-based dispatch mechanism: "
+        "the bodies are stored as function pointers. The layout is recovered "
+        "too: the common map (_nv036857rm) fills the 142 slots whose "
+        "implementation is the same function for every chip, and the "
+        "per-chip installers fill the rest. The layout is shared across the "
+        "470's generations -- the same operation lands on the same slot in "
+        "every family that installs it -- and all nine installed Kepler fifo "
+        "slots are slots the common map does not cover, so the scheduler is "
+        "per-chip in the 470: no generation shares an implementation for it. "
+        "The decision is changed and the plan carries the scheduler interface "
+        "revision [2, 0] against the reference's [1, 0]: the policy is "
+        "per-chip and the implementation has to be written against the 470's "
+        "bodies. The 580's HAL slot numbering cannot be carried over: the "
+        "470's slots 0x160 and 0x168 are RM-control-message senders where the "
+        "580 has the PRI-FIFO wait and trigger. The exact register sequence "
+        "is not yet recovered. A direct-only relocation graph cannot answer "
+        "that question because the 470 compiles function-pointer calls "
+        "through x86-64 indirect thunks; the commit body alone has 22 such "
+        "calls at 19 displacements. The complete call-site extraction is in "
+        "the commit-path evidence. Kepler's slot-0xd40 body is the no-op "
+        "variant _nv020876rm, so the newer _nv020875rm RAMIN target update "
+        "is ruled out, but the path Kepler actually uses is not yet "
+        "identified. Until the indirect targets and their "
+        "owning objects are resolved, Maxwell1's register path cannot be "
+        "claimed reusable for Kepler and no partial admission path is "
+        "justified.",
         [
             "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
             "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
+            "analysis/closed-driver-470/evidence/Kepler470CommitPath.txt",
         ],
     ),
     "power_thermal": (

@@ -4,20 +4,20 @@ module: /tmp/opencode/kepler-470/nvidia.ko
   size:   42732736
 
   The 470 reaches the device's registers through a generic
-  dispatcher that takes the register offset as an argument, loaded
-  into an argument register immediately before the call.  Kepler's
-  scheduler bodies do not use that path: they read and write the
-  device's software state and compare a per-device field against
-  an architecture value before acting.  The hardware programming
-  happens later, when the context is committed.
+  dispatcher that takes the register offset as an argument.  Some
+  of Kepler's setter bodies manipulate software state only, but
+  the commit body makes 22 calls through function pointers.  Those
+  calls compile to x86-64 indirect thunks, so a relocation-only
+  call graph stops before the HAL body and cannot prove that the
+  path performs no MMIO.
 
   What this establishes, and what it does not:
 
-  * It establishes which state the body touches and which
-    architecture value it checks against.
-  * It does **not** establish the register sequence.  That needs
-    the callee decomposition, which is the next step and is not
-    done here.
+  * It establishes which state the setter bodies touch and which
+    selected-class-table index they check.
+  * It does **not** establish the register sequence.  The commit
+    body's indirect targets and their owning objects are not fully
+    resolved yet.
 
 === _nv020248rm @ 0x3f8c60, 1122 bytes ===
   state accessed, by base register and displacement:
@@ -172,4 +172,55 @@ module: /tmp/opencode/kepler-470/nvidia.ko
     0x20         x1
   functions called:
     _nv023631rm (5), _nv023605rm (5), _nv032177rm (5), _nv031507rm (4), _nv023635rm (3), _nv023587rm (2), _nv023586rm (1), _nv020411rm (1), _nv035325rm (1), _nv023556rm (1), _nv023551rm (1), _nv035313rm (1)
+
+
+=== reachability correction: indirect calls make the old result invalid ===
+
+An earlier pass built a call graph only from the module's relocation table
+and reported that none of the scheduler bodies reached the register
+dispatcher `_nv035988rm`.  That result was unsound as an absence claim.
+
+The 470 compiles a call through a function pointer as a relocation to an
+x86-64 indirect thunk (`__x86_indirect_thunk_rax`, `__x86_indirect_thunk_rcx`,
+or `__x86_indirect_thunk_r10`), not as a relocation to the function stored in
+the table.  The relocation graph therefore sees the thunk and loses the
+HAL target.  `fifoCommitEngineContext_GK104` alone has 22 such calls, at 19
+distinct function-pointer displacements:
+
+  0x040 0x108 0x110 0x120 0x2b8 0x2c0 0x2e8 0x338 0x3e8 0x410
+  0x440 0x7f8 0x888 0x890 0xcb8 0xcc0 0xd40 0xd98 0xec0
+
+The old direct-only graph is retained only as a statement about direct
+relocations.  It is not evidence that the scheduler performs no MMIO, and
+the earlier conclusion and plan text derived from it are withdrawn.
+
+The indirect calls are now split by base object.  In the commit body, the
+calls through `%rsi` use the FIFO HAL reached as `object->+0x170`; the calls
+through `%rdi` use a different object.  The same displacement can therefore
+denote different bodies in different objects.  The resolved FIFO-HAL
+helpers include:
+
+  slot 0x7f8  _nv020410rm  selects an engine-context pointer from state
+  slot 0x888  _nv020226rm  maps RM control identifiers to descriptor offsets
+  slot 0x890  _nv020225rm  extracts a page-aligned address
+
+The exact MMIO sequence and the object that owns it are not yet recovered.
+The complete call-site extraction is tools/commit_path.py and
+evidence/Kepler470CommitPath.txt.
+
+One candidate is now ruled out.  REA resolves the constructor branches: the
+branch that installs the named GK104 bus body
+`busCreateFbSegment_GK104` (`_nv013792rm`) is the same group-A branch in
+which `_nv003105rm` installs `_nv020876rm` at slot 0xd40.  That body is a
+stub -- it returns zero and performs no MMIO.  The non-stub variant
+`_nv020875rm`, which sets the newer RAMIN target bits and calls the write
+path, belongs to a different branch.  Therefore Kepler's slot-0xd40 call in
+the commit path does not issue that RAMIN update.  This narrows the search;
+it does not identify the path Kepler uses instead.
+
+The consequence for the port is narrower than the withdrawn claim: Kepler's
+scheduler policy is per-chip and the repository needs a Kepler-specific
+implementation, but the port cannot reuse Maxwell1's register path until the
+indirect targets are resolved and the exact sequence is recovered.  No
+partial admission path is justified by the present evidence.
 
