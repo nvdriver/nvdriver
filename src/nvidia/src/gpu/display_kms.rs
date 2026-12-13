@@ -197,31 +197,71 @@ pub fn set_evo_head_vblank_irq(
     io.write32(en_reg, next)
 }
 
+/// Error returned by [`service_evo_vblank_irqs`], preserving any heads whose `VBLANK`
+/// interrupt bit was already W1C-acknowledged before the hardware I/O error occurred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvoVblankError {
+    /// Bitmask of heads (`0..4`) already W1C-cleared prior to `status`.
+    pub acknowledged_heads: u8,
+    /// Underlying RM/hardware error (`GPU_IS_LOST`, bus fault, etc.).
+    pub status: NvStatus,
+}
+
 /// Services and W1C-clears pending Maxwell/Pascal EVO vblank interrupts across heads `0..4`,
 /// checking `NV_PDISP_DSI_RM_INTR_DISPATCH` (`0x610088`) bits `24..=27` before reading each
 /// pending head's `NV_PDISP_DSI_RM_INTR_HEAD(head)` (`0x6100bc + head * 0x800`) and clearing
-/// only bit 0 (`VBLANK`). Returns a bitmask of heads that fired vblank.
-pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus> {
-    let dispatch = io.read32(NV_PDISP_EVO_DSI_RM_INTR_DISPATCH)?;
+/// only bit 0 (`VBLANK`).
+///
+/// Reads all pending head status registers before issuing any W1C clears so a read/PRI fault on
+/// a later head cannot silently lose an earlier head's interrupt; if a W1C write fails mid-pass,
+/// [`EvoVblankError::acknowledged_heads`] reports every head already cleared.
+pub fn service_evo_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, EvoVblankError> {
+    let dispatch = io
+        .read32(NV_PDISP_EVO_DSI_RM_INTR_DISPATCH)
+        .map_err(|st| EvoVblankError {
+            acknowledged_heads: 0,
+            status: st,
+        })?;
     if is_pri_fault_word(dispatch) {
-        return Err(GPU_IS_LOST);
+        return Err(EvoVblankError {
+            acknowledged_heads: 0,
+            status: GPU_IS_LOST,
+        });
     }
-    let mut fired = 0u8;
+    let mut pending = 0u8;
     for head in 0u8..4 {
         if (dispatch & (1u32 << (EVO_INTR_DISPATCH_HEAD_SHIFT + u32::from(head)))) == 0 {
             continue;
         }
         let stat_reg = NV_PDISP_EVO_DSI_RM_INTR_HEAD_BASE + u32::from(head) * EVO_HEAD_REG_STRIDE;
-        let stat = io.read32(stat_reg)?;
+        let stat = io.read32(stat_reg).map_err(|st| EvoVblankError {
+            acknowledged_heads: 0,
+            status: st,
+        })?;
         if is_pri_fault_word(stat) {
-            return Err(GPU_IS_LOST);
+            return Err(EvoVblankError {
+                acknowledged_heads: 0,
+                status: GPU_IS_LOST,
+            });
         }
         if (stat & EVO_INTR_HEAD_VBLANK_BIT) != 0 {
-            io.write32(stat_reg, EVO_INTR_HEAD_VBLANK_BIT)?;
-            fired |= 1u8 << head;
+            pending |= 1u8 << head;
         }
     }
-    Ok(fired)
+    let mut acknowledged = 0u8;
+    for head in 0u8..4 {
+        if (pending & (1u8 << head)) == 0 {
+            continue;
+        }
+        let stat_reg = NV_PDISP_EVO_DSI_RM_INTR_HEAD_BASE + u32::from(head) * EVO_HEAD_REG_STRIDE;
+        io.write32(stat_reg, EVO_INTR_HEAD_VBLANK_BIT)
+            .map_err(|st| EvoVblankError {
+                acknowledged_heads: acknowledged,
+                status: st,
+            })?;
+        acknowledged |= 1u8 << head;
+    }
+    Ok(acknowledged)
 }
 
 /// Reads the 32-bit Maxwell/Pascal EVO hardware LOADV (vblank frame) counter
@@ -333,6 +373,7 @@ mod tests {
         head_stat: [u32; 4],
         head_en: [u32; 4],
         loadv: [u32; 4],
+        fail_write_reg: Option<u32>,
         writes: std::vec::Vec<(u32, u32)>,
     }
 
@@ -356,6 +397,9 @@ mod tests {
             Ok(0)
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if self.fail_write_reg == Some(offset) {
+                return Err(GPU_IS_LOST);
+            }
             self.writes.push((offset, value));
             for h in 0..4usize {
                 let s = (h as u32) * EVO_HEAD_REG_STRIDE;
@@ -381,12 +425,41 @@ mod tests {
             head_stat: [0, 0, 0, 0x0200_0003],
             head_en: [0x40; 4],
             loadv: [0, 0, 0, 42_000],
+            fail_write_reg: None,
             writes: std::vec::Vec::new(),
         };
         assert_eq!(service_evo_vblank_irqs(&mut evo), Ok(1 << 3));
         // Only VBLANK bit 0 was W1C-cleared; bit 1 & bit 25 stay intact.
         assert_eq!(evo.head_stat[3], 0x0200_0002);
         assert_eq!(evo.writes, std::vec![(0x61_18bc, EVO_INTR_HEAD_VBLANK_BIT)]);
+
+        // Multi-head read fault on Head 3 leaves Head 0 un-cleared (zero W1C writes).
+        evo.writes.clear();
+        evo.dispatch = (1 << 24) | (1 << 27);
+        evo.head_stat = [EVO_INTR_HEAD_VBLANK_BIT, 0, 0, 0xbadf_0000];
+        assert_eq!(
+            service_evo_vblank_irqs(&mut evo),
+            Err(EvoVblankError {
+                acknowledged_heads: 0,
+                status: GPU_IS_LOST,
+            })
+        );
+        assert_eq!(evo.head_stat[0], EVO_INTR_HEAD_VBLANK_BIT);
+        assert!(evo.writes.is_empty());
+
+        // Mid-pass W1C write fault on Head 3 preserves Head 0 in acknowledged_heads.
+        evo.head_stat = [EVO_INTR_HEAD_VBLANK_BIT, 0, 0, EVO_INTR_HEAD_VBLANK_BIT];
+        evo.fail_write_reg = Some(0x61_18bc);
+        assert_eq!(
+            service_evo_vblank_irqs(&mut evo),
+            Err(EvoVblankError {
+                acknowledged_heads: 1 << 0,
+                status: GPU_IS_LOST,
+            })
+        );
+        assert_eq!(evo.head_stat[0], 0);
+        assert_eq!(evo.head_stat[3], EVO_INTR_HEAD_VBLANK_BIT);
+        evo.fail_write_reg = None;
 
         // Arm & disarm preserves existing EN0 bit 6 (0x40) and clears stale VBLANK first.
         evo.writes.clear();
@@ -415,7 +488,13 @@ mod tests {
             Err(status::INVALID_ARGUMENT)
         );
         evo.dispatch = 0xbadf_0000;
-        assert_eq!(service_evo_vblank_irqs(&mut evo), Err(GPU_IS_LOST));
+        assert_eq!(
+            service_evo_vblank_irqs(&mut evo),
+            Err(EvoVblankError {
+                acknowledged_heads: 0,
+                status: GPU_IS_LOST,
+            })
+        );
         evo.head_en[0] = u32::MAX;
         assert_eq!(set_evo_head_vblank_irq(&mut evo, 0, true), Err(GPU_IS_LOST));
     }

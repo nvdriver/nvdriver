@@ -378,6 +378,27 @@ const fn encode_surface_offset_256b(offset_bytes: u64) -> Result<u32, EvoPlaneEr
     Ok(shifted as u32)
 }
 
+/// Ensures `pb` has room for `packet_dwords` plus one trailing dword for `PushBuf::wrap_to_start`
+/// (`JUMP(0)`) and that the post-packet `PUT` byte offset stays strictly below [`RING_BYTES`] so
+/// [`commit_evo_channel_put`] will accept it.
+const fn ensure_ring_room(pb: &PushBuf<'_>, packet_dwords: usize) -> Result<(), EvoPlaneError> {
+    let needed = match packet_dwords.checked_add(1) {
+        Some(n) => n,
+        None => return Err(EvoPlaneError::PushBuf(PushBufError::Full)),
+    };
+    if pb.remaining_dwords() < needed {
+        return Err(EvoPlaneError::PushBuf(PushBufError::Full));
+    }
+    let end_dwords = match pb.dword_offset().checked_add(packet_dwords) {
+        Some(n) => n,
+        None => return Err(EvoPlaneError::PushBuf(PushBufError::Full)),
+    };
+    if end_dwords >= (RING_BYTES as usize) / 4 {
+        return Err(EvoPlaneError::PushBuf(PushBufError::Full));
+    }
+    Ok(())
+}
+
 /// Optional `NV927C` flip-synchronization semaphore configuration (`cl927c.h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvoBaseSemaphore {
@@ -506,9 +527,7 @@ pub fn encode_evo_base_flip(
     // 7 base methods + 4 optional semaphore + 2 optional notifier = 13 max (26 dwords).
     let method_count =
         7 + if sem_ctrl.is_some() { 4 } else { 0 } + if not_ctrl.is_some() { 2 } else { 0 };
-    if pb.remaining_dwords() < method_count * 2 {
-        return Err(EvoPlaneError::PushBuf(PushBufError::Full));
-    }
+    ensure_ring_room(pb, method_count * 2)?;
 
     let present_ctrl = (u32::from(flip.begin_line) << 16)
         | ((flip.begin_mode as u32) << 8)
@@ -555,14 +574,13 @@ pub fn encode_evo_base_flip(
 }
 
 /// Atomically encodes an `NV927C_BASE_CHANNEL_DMA` plane-disable packet (`CTX_DMA_ISO(0) = 0`,
-/// `UPDATE`) and returns the new `PUT` byte offset.
+/// `UPDATE`) and returns the new `PUT` byte offset (`< RING_BYTES`), reserving one trailing
+/// dword for `PushBuf::wrap_to_start`.
 pub fn encode_evo_base_disable(
     pb: &mut PushBuf<'_>,
     interlock_with_core: bool,
 ) -> Result<u32, EvoPlaneError> {
-    if pb.remaining_dwords() < 4 {
-        return Err(EvoPlaneError::PushBuf(PushBufError::Full));
-    }
+    ensure_ring_room(pb, 4)?;
     pb.push_one(base_methods::SET_CONTEXT_DMAS_ISO_0, 0)?;
     pb.push_one(
         base_methods::UPDATE,
@@ -600,7 +618,8 @@ pub struct EvoOverlayFlip {
 }
 
 /// Atomically encodes an `NV917E_OVERLAY_CHANNEL_DMA` overlay-plane flip packet into `pb`
-/// and returns the new `PUT` byte offset.
+/// and returns the new `PUT` byte offset (`< RING_BYTES`), reserving one trailing dword for
+/// `PushBuf::wrap_to_start`.
 pub fn encode_evo_overlay_flip(
     pb: &mut PushBuf<'_>,
     flip: &EvoOverlayFlip,
@@ -633,9 +652,7 @@ pub fn encode_evo_overlay_flip(
     let offset_256b = encode_surface_offset_256b(flip.surface_offset_bytes)?;
 
     // 11 single-dword methods = 22 dwords.
-    if pb.remaining_dwords() < 22 {
-        return Err(EvoPlaneError::PushBuf(PushBufError::Full));
-    }
+    ensure_ring_room(pb, 22)?;
 
     let present_ctrl = (flip.min_present_interval as u32) << 4;
     let params = ((fmt as u32) << 8) | (flip.color_space as u32);
@@ -674,14 +691,13 @@ pub fn encode_evo_overlay_flip(
 }
 
 /// Atomically encodes an `NV917E_OVERLAY_CHANNEL_DMA` plane-disable packet (`CTX_DMA_ISO(0) = 0`,
-/// `UPDATE`) and returns the new `PUT` byte offset.
+/// `UPDATE`) and returns the new `PUT` byte offset (`< RING_BYTES`), reserving one trailing
+/// dword for `PushBuf::wrap_to_start`.
 pub fn encode_evo_overlay_disable(
     pb: &mut PushBuf<'_>,
     interlock_with_core: bool,
 ) -> Result<u32, EvoPlaneError> {
-    if pb.remaining_dwords() < 4 {
-        return Err(EvoPlaneError::PushBuf(PushBufError::Full));
-    }
+    ensure_ring_room(pb, 4)?;
     pb.push_one(overlay_methods::SET_CONTEXT_DMAS_ISO_0, 0)?;
     pb.push_one(
         overlay_methods::UPDATE,
@@ -812,8 +828,8 @@ mod tests {
         assert_eq!(w[22..24], [inc_method_hdr(0x0410, 1), 0x0000_cf00]);
         assert_eq!(w[24..26], [inc_method_hdr(0x0080, 1), 0x0000_0000]);
 
-        // Atomic failure on undersized buffer leaves slice untouched.
-        let mut tiny = [0xdead_beefu32; 25];
+        // Atomic failure when buffer cannot fit the 26-dword packet plus trailing JUMP(0).
+        let mut tiny = [0xdead_beefu32; 26];
         let mut pb_tiny = PushBuf::new(&mut tiny);
         assert_eq!(
             encode_evo_base_flip(&mut pb_tiny, &flip),
@@ -821,6 +837,37 @@ mod tests {
         );
         assert_eq!(pb_tiny.dword_offset(), 0);
         assert_eq!(tiny[0], 0xdead_beef);
+
+        // 4 KiB ring boundary (1024 dwords): cursor 998 leaves no room for JUMP(0) (PUT would
+        // be 4096 == RING_BYTES), whereas cursor 997 returns PUT = 4092 < RING_BYTES and wraps.
+        let mut ring = [0x5555_5555u32; 1024];
+        {
+            let mut pb_edge = PushBuf::new_at(&mut ring, 998);
+            assert_eq!(
+                encode_evo_base_flip(&mut pb_edge, &flip),
+                Err(EvoPlaneError::PushBuf(PushBufError::Full))
+            );
+            assert_eq!(pb_edge.dword_offset(), 998);
+        }
+        assert_eq!(ring[998], 0x5555_5555);
+        let mut pb_wrap = PushBuf::new_at(&mut ring, 998);
+        pb_wrap.wrap_to_start().unwrap();
+        assert_eq!(pb_wrap.dword_offset(), 0);
+
+        let mut pb_fit = PushBuf::new_at(&mut ring, 997);
+        let put_edge = encode_evo_base_flip(&mut pb_fit, &flip).unwrap();
+        assert_eq!(put_edge, 4092);
+        let mut bar0_edge = RecBar0::new();
+        commit_evo_channel_put(
+            &mut bar0_edge,
+            ArchFamily::Pascal,
+            DispChannelClass::Base,
+            0,
+            put_edge,
+        )
+        .unwrap();
+        pb_fit.wrap_to_start().unwrap();
+        assert_eq!(pb_fit.dword_offset(), 0);
 
         // Surface index 1 uses +0x20 stride (0x0420/0x0428/0x042c/0x0430) & OnLine mode.
         let mut flip1 = flip;
@@ -869,8 +916,13 @@ mod tests {
             Err(EvoPlaneError::UnsupportedFormat)
         );
 
-        // Disable packet.
-        let mut dis = [0u32; 4];
+        // Disable packet reserves trailing JUMP(0) dword (4 fails, 5 succeeds).
+        let mut dis_tiny = [0u32; 4];
+        assert_eq!(
+            encode_evo_base_disable(&mut PushBuf::new(&mut dis_tiny), true),
+            Err(EvoPlaneError::PushBuf(PushBufError::Full))
+        );
+        let mut dis = [0u32; 5];
         let mut pb_dis = PushBuf::new(&mut dis);
         assert_eq!(encode_evo_base_disable(&mut pb_dis, true), Ok(16));
         assert_eq!(
@@ -947,6 +999,20 @@ mod tests {
         assert_eq!(w[18..20], [inc_method_hdr(0x0410, 1), 0x0000_cf00]);
         assert_eq!(w[20..22], [inc_method_hdr(0x0080, 1), 0]);
 
+        // 4 KiB ring boundary for 22-dword Overlay packet: cursor 1002 fails atomically,
+        // cursor 1001 succeeds with PUT = 4092 < RING_BYTES and leaves 1 dword for JUMP(0).
+        let mut ring = [0xaaaa_aaaau32; 1024];
+        let mut pb_edge = PushBuf::new_at(&mut ring, 1002);
+        assert_eq!(
+            encode_evo_overlay_flip(&mut pb_edge, &ovl),
+            Err(EvoPlaneError::PushBuf(PushBufError::Full))
+        );
+        assert_eq!(ring[1002], 0xaaaa_aaaa);
+        let mut pb_fit = PushBuf::new_at(&mut ring, 1001);
+        assert_eq!(encode_evo_overlay_flip(&mut pb_fit, &ovl), Ok(4092));
+        pb_fit.wrap_to_start().unwrap();
+        assert_eq!(pb_fit.dword_offset(), 0);
+
         // Out-of-bounds crop rejected atomically.
         let mut bad_crop = ovl;
         bad_crop.point_in_x = 1000;
@@ -962,7 +1028,7 @@ mod tests {
             Err(EvoPlaneError::UnsupportedFormat)
         );
 
-        let mut dis = [0u32; 4];
+        let mut dis = [0u32; 5];
         assert_eq!(
             encode_evo_overlay_disable(&mut PushBuf::new(&mut dis), true),
             Ok(16)
