@@ -305,7 +305,7 @@ impl CeMapping {
 
     /// Returns the bitmask of physical copy engines (PCE `0..9`) backing logical copy engine
     /// `lce`, following GRCE sharing when `lce < GRCE_COUNT` and `GRCE_SHARED` is set.
-    pub fn pce_mask_for_lce(&self, lce: usize) -> u32 {
+    pub const fn pce_mask_for_lce(&self, lce: usize) -> u32 {
         if lce >= LCE_COUNT {
             return 0;
         }
@@ -329,7 +329,7 @@ impl CeMapping {
     }
 
     /// Returns `true` when `lce` shares its physical PCE(s) with another LCE via `GRCE_CONFIG`.
-    pub fn is_lce_shared(&self, lce: usize) -> bool {
+    pub const fn is_lce_shared(&self, lce: usize) -> bool {
         if lce >= LCE_COUNT {
             return false;
         }

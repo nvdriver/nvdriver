@@ -120,28 +120,26 @@ pub fn encode_caps(
     if out.len() < CAPS_PARAMS_BYTES {
         return NvStatus(0x3a);
     }
-    for b in out.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
+    zero(out);
     let ver = profile.version as u8;
-    let ver_word = u32::from_le_bytes([ver, ver, ver, ver]);
-    let put32 = |buf: &mut [u8], off: usize, v: u32| {
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let ver_word =
+        u32::from(ver) | (u32::from(ver) << 8) | (u32::from(ver) << 16) | (u32::from(ver) << 24);
+    let caps_tbl = if enabled_mask == 0 {
+        NvlinkProfile::caps_tbl_for_version(profile.version, false)
+    } else {
+        profile.caps_tbl
     };
-    let put64 = |buf: &mut [u8], off: usize, v: u64| {
-        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    };
-    put32(out, 0x00, profile.caps_tbl);
-    put32(out, 0x04, ver_word);
-    put32(out, 0x08, discovered_mask as u32);
-    put32(out, 0x0c, enabled_mask as u32);
-    if discovered_mask != 0 {
-        put32(out, 0x10, 1);
-        put64(out, 0x18, discovered_mask);
-    }
-    if enabled_mask != 0 {
-        put32(out, 0x20, 1);
-        put64(out, 0x28, enabled_mask);
+    crate::le::idx::put_u32(out, 0x00, caps_tbl);
+    crate::le::idx::put_u32(out, 0x04, ver_word);
+    crate::le::idx::put_u32(out, 0x08, discovered_mask as u32);
+    crate::le::idx::put_u32(out, 0x0c, enabled_mask as u32);
+    // Stock 580 `_nv047202rm` sets `lenMasks = 1` at `+0x10` and `+0x20` whenever
+    // `KernelNvlink` is present, even if both link masks are 0 (TITAN V / PCIe V100).
+    if profile.version != NvlinkVersion::None {
+        crate::le::idx::put_u32(out, 0x10, 1);
+        crate::le::idx::put_u64(out, 0x18, discovered_mask);
+        crate::le::idx::put_u32(out, 0x20, 1);
+        crate::le::idx::put_u64(out, 0x28, enabled_mask);
     }
     NvStatus::OK
 }
@@ -153,13 +151,11 @@ pub fn encode_status(enabled_mask: u64, out: &mut [u8]) -> NvStatus {
     if out.len() < 24 {
         return NvStatus(0x3a);
     }
-    for b in out.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-    out[0x00..0x04].copy_from_slice(&(enabled_mask as u32).to_le_bytes());
+    zero(out);
+    crate::le::idx::put_u32(out, 0x00, enabled_mask as u32);
     if enabled_mask != 0 {
-        out[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes());
-        out[0x10..0x18].copy_from_slice(&enabled_mask.to_le_bytes());
+        crate::le::idx::put_u32(out, 0x08, 1);
+        crate::le::idx::put_u64(out, 0x10, enabled_mask);
     }
     NvStatus::OK
 }
@@ -241,9 +237,7 @@ pub fn encode_status_gv100(
 }
 
 /// Encodes full `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`, 13344 bytes)
-/// for GV100 NVLink 2.0 with enumerated local/remote PCI identities, stock active link
-/// caps (`0x110a` with `VALID` set), `remoteDeviceInfo` at `+0x60`, and `localDeviceInfo`
-/// at `+0x98` (matching 580.178.04 ABI and fixing `#165` dual-NV6 LCE4 selection).
+/// for GV100 NVLink 2.0 across all 6 links (`enabled_mask = 0x3f`).
 pub fn encode_status_gv100_with_pci(
     local_gpu_id: u32,
     local_pci_dev_id: u32,
@@ -251,19 +245,39 @@ pub fn encode_status_gv100_with_pci(
     remote_pci_dev_ids: &[u32; 6],
     out: &mut [u8],
 ) -> NvStatus {
-    let st = encode_status(0x3f, out);
+    encode_status_gv100_with_mask_and_pci(
+        local_gpu_id,
+        local_pci_dev_id,
+        0x3f,
+        links,
+        remote_pci_dev_ids,
+        out,
+    )
+}
+
+/// Encodes `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`, 13344 bytes) for GV100
+/// NVLink 2.0 restricted to `enabled_mask` (`bits [5:0]`):
+/// - `enabled_mask == 0` (TITAN V / unbridged PCIe V100 with all links fused off): delegates
+///   to [`encode_status_no_enabled_links`].
+/// - `enabled_mask != 0` (e.g. 2-link Quadro GV100 HB bridge or 6-link Tesla V100-SXM2):
+///   sets header mask to `enabled_mask` and populates only link entries whose bit is set,
+///   leaving fused-off slots zeroed.
+pub fn encode_status_gv100_with_mask_and_pci(
+    local_gpu_id: u32,
+    local_pci_dev_id: u32,
+    enabled_mask: u8,
+    links: &[NvlinkLiveLinkInfo; 6],
+    remote_pci_dev_ids: &[u32; 6],
+    out: &mut [u8],
+) -> NvStatus {
+    let mask = enabled_mask & 0x3f;
+    if mask == 0 {
+        return encode_status_no_enabled_links(out);
+    }
+    let st = encode_status(u64::from(mask), out);
     if st != NvStatus::OK {
         return st;
     }
-    let put32 = |buf: &mut [u8], off: usize, v: u32| {
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    };
-    let put16 = |buf: &mut [u8], off: usize, v: u16| {
-        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-    };
-    let put64 = |buf: &mut [u8], off: usize, v: u64| {
-        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    };
     let local_domain = (local_gpu_id >> 16) & 0xffff;
     let local_bus = ((local_gpu_id >> 8) & 0xff) as u16;
     let local_dev = (local_gpu_id & 0xff) as u16;
@@ -274,12 +288,15 @@ pub fn encode_status_gv100_with_pci(
     };
 
     for (idx, info) in links.iter().enumerate() {
+        if (mask & (1u8 << idx)) == 0 {
+            continue;
+        }
         let base = 0x20 + idx * 0xd0;
         if base + 0xd0 > out.len() {
             break;
         }
         // +0x00 capsTbl: stock GV100 NVLink 2.0 active caps (`0x110a` with VALID set, #165).
-        put32(
+        crate::le::idx::put_u32(
             out,
             base,
             if info.active {
@@ -291,7 +308,7 @@ pub fn encode_status_gv100_with_pci(
         out[base + 0x04] = 1; // phyType = NVHS
         out[base + 0x05] = 8; // subLinkWidth = 8 lanes (NVLink 2.0)
                               // +0x08 linkState: 3 = ACTIVE, 0 = INIT
-        put32(out, base + 0x08, if info.active { 3 } else { 0 });
+        crate::le::idx::put_u32(out, base + 0x08, if info.active { 3 } else { 0 });
         // +0x0c rxSublinkStatus, +0x0d txSublinkStatus: 0 = HS, 3 = OFF
         out[base + 0x0c] = if info.active { 0 } else { 3 };
         out[base + 0x0d] = if info.active { 0 } else { 3 };
@@ -301,15 +318,15 @@ pub fn encode_status_gv100_with_pci(
         out[base + 0x11] = 2; // phyVersion = 2.0
         if info.active {
             // GV100 NVLink 2.0: 25.781 GB/s line rate, 25.000 GB/s data rate.
-            put32(out, base + 0x14, 25_781_000); // nvlinkLinkClockKHz
-            put32(out, base + 0x18, 156_250); // nvlinkCommonClockSpeedKHz
-            put32(out, base + 0x1c, 156_250); // nvlinkRefClkSpeedKHz
-            put32(out, base + 0x20, 156); // nvlinkCommonClockSpeedMhz
-            put32(out, base + 0x24, 25_781); // nvlinkLineRateMbps
-            put32(out, base + 0x28, 25_781); // nvlinkLinkClockMhz
+            crate::le::idx::put_u32(out, base + 0x14, 25_781_000); // nvlinkLinkClockKHz
+            crate::le::idx::put_u32(out, base + 0x18, 156_250); // nvlinkCommonClockSpeedKHz
+            crate::le::idx::put_u32(out, base + 0x1c, 156_250); // nvlinkRefClkSpeedKHz
+            crate::le::idx::put_u32(out, base + 0x20, 156); // nvlinkCommonClockSpeedMhz
+            crate::le::idx::put_u32(out, base + 0x24, 25_781); // nvlinkLineRateMbps
+            crate::le::idx::put_u32(out, base + 0x28, 25_781); // nvlinkLinkClockMhz
             out[base + 0x2c] = 1; // nvlinkRefClkType = NVHS
-            put32(out, base + 0x30, 25_000_000); // nvlinkLinkDataRateKiBps
-            put32(out, base + 0x34, 156); // nvlinkRefClkSpeedMhz
+            crate::le::idx::put_u32(out, base + 0x30, 25_000_000); // nvlinkLinkDataRateKiBps
+            crate::le::idx::put_u32(out, base + 0x34, 156); // nvlinkRefClkSpeedMhz
             out[base + 0x38] = 1; // connected
             out[base + 0x39] = 0; // loopProperty = NONE
             out[base + 0x3a] = info.remote_link;
@@ -327,27 +344,27 @@ pub fn encode_status_gv100_with_pci(
             } else {
                 loc_pci
             };
-            put32(out, rem_base, 1); // FLAGS_PCI
-            put32(out, rem_base + 0x04, rem_domain);
-            put16(out, rem_base + 0x08, rem_bus);
-            put16(out, rem_base + 0x0a, rem_dev);
-            put16(out, rem_base + 0x0c, 0);
-            put32(out, rem_base + 0x10, rem_pci);
-            put64(out, rem_base + 0x18, 2); // DEVICE_TYPE_GPU
+            crate::le::idx::put_u32(out, rem_base, 1); // FLAGS_PCI
+            crate::le::idx::put_u32(out, rem_base + 0x04, rem_domain);
+            crate::le::idx::put_u16(out, rem_base + 0x08, rem_bus);
+            crate::le::idx::put_u16(out, rem_base + 0x0a, rem_dev);
+            crate::le::idx::put_u16(out, rem_base + 0x0c, 0);
+            crate::le::idx::put_u32(out, rem_base + 0x10, rem_pci);
+            crate::le::idx::put_u64(out, rem_base + 0x18, 2); // DEVICE_TYPE_GPU
         } else {
             out[base + 0x38] = 0;
             out[base + 0x3b] = idx as u8;
-            put64(out, base + 0x60 + 0x18, 0xff); // DEVICE_TYPE_NONE
+            crate::le::idx::put_u64(out, base + 0x60 + 0x18, 0xff); // DEVICE_TYPE_NONE
         }
         // localDeviceInfo at +0x98 (0x60 + 0x38 = 0x98, matching 580.178.04 ABI):
         let loc_base = base + 0x98;
-        put32(out, loc_base, 1); // FLAGS_PCI
-        put32(out, loc_base + 0x04, local_domain);
-        put16(out, loc_base + 0x08, local_bus);
-        put16(out, loc_base + 0x0a, local_dev);
-        put16(out, loc_base + 0x0c, 0);
-        put32(out, loc_base + 0x10, loc_pci);
-        put64(out, loc_base + 0x18, 2); // DEVICE_TYPE_GPU
+        crate::le::idx::put_u32(out, loc_base, 1); // FLAGS_PCI
+        crate::le::idx::put_u32(out, loc_base + 0x04, local_domain);
+        crate::le::idx::put_u16(out, loc_base + 0x08, local_bus);
+        crate::le::idx::put_u16(out, loc_base + 0x0a, local_dev);
+        crate::le::idx::put_u16(out, loc_base + 0x0c, 0);
+        crate::le::idx::put_u32(out, loc_base + 0x10, loc_pci);
+        crate::le::idx::put_u64(out, loc_base + 0x18, 2); // DEVICE_TYPE_GPU
     }
     NvStatus::OK
 }
@@ -729,7 +746,12 @@ mod tests {
         assert!(NvlinkProfile::for_protocol(V::V5_0, 64, true).is_none());
         let mut out = [0; CAPS_PARAMS_BYTES];
         assert_eq!(encode_caps(profile, 0, 0, &mut out), NvStatus::OK);
-        assert_eq!(&out[8..], &[0; CAPS_PARAMS_BYTES - 8]);
+        // Stock `_nv047202rm` sets `lenMasks = 1` at `+0x10`/`+0x20` whenever `KernelNvlink`
+        // is present while keeping both legacy masks (`+0x08`/`+0x0c`) and bitmasks (`+0x18`/`+0x28`) zero.
+        let mut expected = [0u8; CAPS_PARAMS_BYTES - 8];
+        expected[0x10 - 8] = 1;
+        expected[0x20 - 8] = 1;
+        assert_eq!(&out[8..], &expected);
     }
 
     #[test]
@@ -859,5 +881,124 @@ mod tests {
             rt.alloc_sharp_group(u64::MAX - 0x100, 0x1000, 1, 1),
             Err(NvStatus(0x1f))
         );
+    }
+
+    #[test]
+    fn gv100_caps_and_status_honor_discovered_link_mask() {
+        let profile = NvlinkProfile::for_family(ArchFamily::Volta);
+
+        // 0-link TITAN V / PCIe V100: caps clears ENABLED bit (0x011f), zeroes masks,
+        // and keeps `lenMasks = 1` at `+0x10`/`+0x20` matching stock 580 `_nv047202rm`.
+        let mut caps0 = [0xa5u8; CAPS_PARAMS_BYTES];
+        assert_eq!(encode_caps(profile, 0, 0, &mut caps0), NvStatus::OK);
+        assert_eq!(
+            u32::from_le_bytes(caps0[0x00..0x04].try_into().unwrap()),
+            0x011f
+        );
+        assert_eq!(u32::from_le_bytes(caps0[0x08..0x0c].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(caps0[0x0c..0x10].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(caps0[0x10..0x14].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(caps0[0x18..0x20].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(caps0[0x20..0x24].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(caps0[0x28..0x30].try_into().unwrap()), 0);
+
+        // 2-link Quadro GV100 (`0x03`): caps keeps ENABLED bit (0x111f) and reports 0x03.
+        let mut caps2 = [0xa5u8; CAPS_PARAMS_BYTES];
+        assert_eq!(encode_caps(profile, 0x03, 0x03, &mut caps2), NvStatus::OK);
+        assert_eq!(
+            u32::from_le_bytes(caps2[0x00..0x04].try_into().unwrap()),
+            0x111f
+        );
+        assert_eq!(
+            u32::from_le_bytes(caps2[0x08..0x0c].try_into().unwrap()),
+            0x03
+        );
+        assert_eq!(
+            u32::from_le_bytes(caps2[0x0c..0x10].try_into().unwrap()),
+            0x03
+        );
+        assert_eq!(
+            u64::from_le_bytes(caps2[0x18..0x20].try_into().unwrap()),
+            0x03
+        );
+        assert_eq!(
+            u64::from_le_bytes(caps2[0x28..0x30].try_into().unwrap()),
+            0x03
+        );
+
+        // Status for 0-link matches `encode_status_no_enabled_links` byte-for-byte.
+        let mut links = [NvlinkLiveLinkInfo::default(); 6];
+        links[1] = NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: 0x0000_0600,
+            remote_link: 1,
+        };
+        links[3] = NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: 0x0000_0700,
+            remote_link: 3,
+        };
+        let remote_pcis = [0x1dba_10de; 6];
+
+        let mut st0 = [0xa5u8; STATUS_PARAMS_BYTES_580];
+        let mut ref0 = [0xa5u8; STATUS_PARAMS_BYTES_580];
+        assert_eq!(
+            encode_status_gv100_with_mask_and_pci(
+                0x0000_0400,
+                0x1d81_10de,
+                0x00,
+                &links,
+                &remote_pcis,
+                &mut st0,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(encode_status_no_enabled_links(&mut ref0), NvStatus::OK);
+        assert_eq!(st0, ref0);
+
+        // Status for 2-link (`0x03`): slots 0..1 populated, fused-off slots 2..5 stay zero
+        // even if caller supplied an active entry in slot 3.
+        let mut st2 = [0xa5u8; STATUS_PARAMS_BYTES_580];
+        assert_eq!(
+            encode_status_gv100_with_mask_and_pci(
+                0x0000_0400,
+                0x1dba_10de,
+                0x03,
+                &links,
+                &remote_pcis,
+                &mut st2,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(st2[0x00..0x04].try_into().unwrap()),
+            0x03
+        );
+        assert_eq!(
+            u64::from_le_bytes(st2[0x10..0x18].try_into().unwrap()),
+            0x03
+        );
+        // Slot 0 inactive (`capsTbl == 0`, `phyType == 1`, `subLinkWidth == 8`),
+        // slot 1 active (`capsTbl == 0x110a`, `connected == 1`, remote PCI `0x1dba_10de`).
+        assert_eq!(u32::from_le_bytes(st2[0x20..0x24].try_into().unwrap()), 0);
+        assert_eq!(st2[0x20 + 0x04], 1);
+        assert_eq!(st2[0x20 + 0x05], 8);
+        assert_eq!(
+            u32::from_le_bytes(st2[0x20 + 0xd0..0x20 + 0xd4].try_into().unwrap()),
+            0x110a
+        );
+        assert_eq!(st2[0x20 + 0xd0 + 0x38], 1); // link 1 connected
+        assert_eq!(
+            u32::from_le_bytes(
+                st2[0x20 + 0xd0 + 0x60 + 0x10..0x20 + 0xd0 + 0x60 + 0x14]
+                    .try_into()
+                    .unwrap()
+            ),
+            0x1dba_10de
+        );
+        // Slots 2..6 must be completely zeroed.
+        assert!(st2[0x20 + 2 * 0xd0..0x20 + 6 * 0xd0]
+            .iter()
+            .all(|&b| b == 0));
     }
 }

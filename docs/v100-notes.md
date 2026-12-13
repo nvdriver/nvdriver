@@ -85,3 +85,14 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 ## Accepted Fail-Closed Boundaries
 
 - **Dynamic BAR1 NVKMS/GEM lease retention across runtime teardown (PR [#1272](https://github.com/nvdriver/nvdriver/pull/1272)):** On 256 MiB BAR1 `GV100` SKUs (`10de:1dba` Quadro GV100, `10de:1d81` TITAN V), GPU-wide dynamic BAR1 revocation during runtime park/teardown (`kms_revoke_dyn_bar1` / `deactivate_runtime`) immediately disables CPU PTE faults and zaps all userspace VMAs and PRIME fence mappings, while any still-referenced GEM/NVKMS buffer retains its `bar1_cookie` lease until final buffer destruction. Rather than clearing BAR1 page tables or recycling VA space underneath an outstanding owner, `LiveEngine::restore_dynamic_bar1` fails closed (`NV_ERR_IN_USE`), keeping the engine slot, BAR1 VA spans, and underlying VRAM extents pinned in retained recovery (blocking GPU re-activation with `-EBUSY`) until every surviving GEM/NVKMS buffer frees its cookie and the subsequent `retry_retained_recovery` pass completes hardware PTE re-sparsification and BAR1 TLB invalidation. Globally unique monotonic 32-bit allocator generations encoded in cookie bits `[63:32]` prevent stale cookies from hot-removed devices from colliding with successor activations. Derivation evidence: [`reports/gv100-dynamic-bar1-rea/`](../reports/gv100-dynamic-bar1-rea/README.md).
+
+---
+
+## GV100 NVLink Discovery & Accepted Fail-Closed Limits
+
+Per-link `GV100` NVLink discovery (`NV_PTOP_DEVICE_INFO` -> `IOCTRL` discovery table `DLPL` records masked by `IOCTRL_DISABLE_RESET`), per-link PLL/reset gating, RM NVLink control filtering, and the `DAT_00f8f4a0` (`NV2`/`NV3`/`NV4`/`NV6`/mesh/cube) CE `PCE2LCE`/`GRCE` topology derivation are documented with static disassembly evidence in [reports/gv100-nvlink-rea/README.md](../reports/gv100-nvlink-rea/README.md).
+
+Two fail-closed edge cases on a **transient BAR0 PTOP fault during first open** are intentionally accepted to avoid adding speculative live-runtime or non-runtime MMIO re-probe state machines:
+
+1. **`nvlink=0` while the GV100 runtime is loaded:** If BAR0 PTOP discovery faults transiently on first open, the GPU conservatively retains `discovered=0, enabled=0` until the next cold runtime activation rather than adding a live-runtime MMIO re-probe path.
+2. **`runtime_engines=0` (non-runtime diagnostics mode):** If first-open BAR0 PTOP discovery faults transiently on a card whose NVLinks are already trained, `active_mask=0` is conservatively retained until module reload rather than adding a separate non-runtime DLPL re-sampling state machine.

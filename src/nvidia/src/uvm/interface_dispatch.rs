@@ -76,6 +76,10 @@ pub struct UvmGpuDescriptor {
     pub bar0_vaddr: usize,
     pub fault_ring_cpu: usize,
     pub fault_ring_size: u32,
+    /// Set for live GV100 registrations that own a hardware replayable fault ring: `init_fault_info`
+    /// fails closed with `NV_ERR_INVALID_STATE` when `fault_ring_cpu == 0 || fault_ring_size == 0`
+    /// instead of synthesizing a 64 KiB `NULL` buffer, while non-live fixtures keep default sizing.
+    pub fault_ring_required: bool,
     pub gpu_id: u32,
 }
 
@@ -145,6 +149,7 @@ impl UvmGpuDescriptor {
             bar0_vaddr: 0,
             fault_ring_cpu: 0,
             fault_ring_size: 0,
+            fault_ring_required: false,
             gpu_id: 0,
         }
     }
@@ -177,6 +182,7 @@ impl UvmGpuDescriptor {
             bar0_vaddr: 0,
             fault_ring_cpu: 0,
             fault_ring_size: 0,
+            fault_ring_required: false,
             gpu_id: 0,
         }
     }
@@ -2702,6 +2708,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if matches!(g.family, ArchFamily::Maxwell1 | ArchFamily::Maxwell2) {
             return Err(NV_ERR_NOT_SUPPORTED);
         }
+        if g.fault_ring_required && (g.fault_ring_cpu == 0 || g.fault_ring_size == 0) {
+            return Err(status::INVALID_STATE);
+        }
         if self
             .fault_infos
             .iter()
@@ -4191,6 +4200,41 @@ mod tests {
         // FaultInfo, ExternalAllocPtes/PhysAddrs, ChannelResourcePtes, PMA pages, CSL (non-CC).
         assert_eq!(reg.init_fault_info(d0), Ok((64 * 1024, 16 * 1024)));
         assert_eq!(reg.destroy_fault_info(d0), NvStatus::OK);
+
+        // Live GV100 descriptor refresh: session 1 with valid ring succeeds, then session 2 with
+        // unavailable/quarantined ring `(0, 0)` overwrites the prior freed ring pointer with `0`
+        // AND fails `init_fault_info` closed (`INVALID_STATE`) without synthesizing 64 KiB NULL.
+        let mut live_reg = UvmInterfaceRegistry::new(false, false);
+        let live_uuid = [0x42u8; 16];
+        let mut s1 = UvmGpuDescriptor::tesla_v100_32gb(live_uuid);
+        s1.gpu_id = 1;
+        s1.bar0_vaddr = 0xffff_8800_0000;
+        s1.fault_ring_cpu = 0xdead_beef;
+        s1.fault_ring_size = 512 * 32;
+        s1.fault_ring_required = true;
+        live_reg.add_probed_gpu(s1).unwrap();
+        live_reg.register_gpu(&live_uuid).unwrap();
+        let (lsess, _) = live_reg.session_create().unwrap();
+        let ldev = live_reg.device_create(lsess, &live_uuid).unwrap();
+        assert_eq!(live_reg.init_fault_info(ldev), Ok((512 * 32, 16 * 1024)));
+        assert_eq!(
+            live_reg.device_live_fault_backing(ldev),
+            Ok((0xffff_8800_0000, 0xdead_beef, (ldev as u32) | 0x4600_0000))
+        );
+        assert_eq!(live_reg.destroy_fault_info(ldev), NvStatus::OK);
+
+        let mut s2 = UvmGpuDescriptor::tesla_v100_32gb(live_uuid);
+        s2.gpu_id = 1;
+        s2.bar0_vaddr = 0xffff_8800_0000;
+        s2.fault_ring_cpu = 0;
+        s2.fault_ring_size = 0;
+        s2.fault_ring_required = true;
+        live_reg.add_probed_gpu(s2).unwrap();
+        assert_eq!(
+            live_reg.device_live_fault_backing(ldev),
+            Ok((0xffff_8800_0000, 0, (ldev as u32) | 0x4600_0000))
+        );
+        assert_eq!(live_reg.init_fault_info(ldev), Err(status::INVALID_STATE));
         let dm2 = reg.dup_memory(d0, 0xc1d0_0001, 0xfeed_0002).unwrap();
         assert_eq!(reg.get_external_alloc_ptes(vas, dm2, 0, 8192), Ok(2));
         assert_eq!(

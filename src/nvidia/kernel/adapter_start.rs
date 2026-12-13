@@ -782,6 +782,8 @@ struct Upper<'a> {
     acr: Option<Result<(), i32>>,
     pmu: Option<Result<(), i32>>,
     runtime_retirement: Option<bar1_bringup::RuntimeRetirement>,
+    ce_prebonded: bool,
+    ce_map_unconfirmed: bool,
 }
 
 /// Levels 5 and 6 inside the BAR2 step, with level 7, level 8 or level 9.
@@ -864,10 +866,13 @@ fn upper_levels(
             runtime_retirement: None,
             skip_reset: None,
             falcons_started: false,
+            ce_prebonded: upper.ce_prebonded,
+            ce_map_unconfirmed: false,
         };
         let fifo = fifo_bringup::run(lease, guard, heap, Some(&mut level));
         upper.fifo = Some(fifo.map(|_| ()));
         level.post_unload(guard);
+        upper.ce_map_unconfirmed = level.ce_map_unconfirmed;
         // Without a completed host load neither level was called.
         upper.acr = Some(level.acr.unwrap_or_else(|| {
             acr_bringup::not_run(pci);
@@ -985,6 +990,37 @@ pub(super) fn bar1_diagnostic_status(
     runtime_retirement: Result<(), i32>,
 ) -> Result<(), i32> {
     bar2_setup.map_err(|_| -95).and(runtime_retirement)
+}
+
+#[inline]
+const fn pmc_word_valid(word: u32) -> bool {
+    word != u32::MAX && (word >> 20) != 0xbad
+}
+
+/// Returns `true` when `readback` is a valid `NV_PMC_ENABLE` word whose non-CE bits match `saved`,
+/// confirming that deferred teardown restored the non-CE bits while leaving live CE bits untouched.
+#[inline]
+const fn pmc_deferred_readback_ok(saved: u32, readback: u32) -> bool {
+    use nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE;
+    pmc_word_valid(readback)
+        && (readback & !PMC_ENABLE_ALL_CE) == (saved & !PMC_ENABLE_ALL_CE)
+}
+
+fn pmc_restore_word(
+    saved: u32,
+    ce_map_unconfirmed: bool,
+    deferred_live_pmc: Option<u32>,
+) -> u32 {
+    use nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE;
+    if let Some(live_pmc) = deferred_live_pmc {
+        // Unconfirmed runtime retirement: restore non-CE bits without clearing live CE enable
+        // bits before the deferred engine drain finishes.
+        (saved & !PMC_ENABLE_ALL_CE) | (live_pmc & PMC_ENABLE_ALL_CE)
+    } else if ce_map_unconfirmed {
+        saved & !PMC_ENABLE_ALL_CE
+    } else {
+        saved
+    }
 }
 
 fn finish_stage_teardown(
@@ -1164,6 +1200,8 @@ struct StageOwner<'a> {
     gpu_4de7_and_52f9: bool,
     system_encryption: bool,
     saved_regs: Option<(u32, u32)>,
+    ce_prebonded: bool,
+    ce_map_unconfirmed: bool,
     mc_reset_status: Option<Result<NvStatus, NvStatus>>,
     mc_load_status: Option<Result<NvStatus, NvStatus>>,
     timer_status: Option<Result<NvStatus, i32>>,
@@ -1210,6 +1248,8 @@ impl<'a> StageOwner<'a> {
             gpu_4de7_and_52f9: false,
             system_encryption: false,
             saved_regs: None,
+            ce_prebonded: false,
+            ce_map_unconfirmed: false,
             mc_reset_status: None,
             mc_load_status: None,
             timer_status: None,
@@ -1316,7 +1356,11 @@ impl<'a> StageOwner<'a> {
             self.gpu_1f70_190a = verified_display.mc_gpu_1f70_190a();
         }
         let saved = match guard.read(mc_load::PMC_ENABLE) {
-            Ok(v) => v,
+            Ok(v) if pmc_word_valid(v) => v,
+            Ok(_) => {
+                self.stage_errno = Some(-5);
+                return Err(NvStatus(0x40));
+            }
             Err(errno) => {
                 self.stage_errno = Some(errno);
                 return Err(NvStatus(0x40));
@@ -1330,12 +1374,51 @@ impl<'a> StageOwner<'a> {
             }
         };
         self.saved_regs = Some((saved, saved_bus_mask));
-        if self.level >= 3
-            && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() }
-            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard)
-        {
-            // CEs were left disabled with another PCE2LCE map (warm handoff from stock, #134).
-            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
+        let mut ce_map_verified = !self.lease.gv100_ce_map_unconfirmed();
+        if self.level >= 3 && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() } {
+            match nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard) {
+                nv_rs_core::gpu::nvlink_gv100::Gv100CePrebondOutcome::Unchanged => {}
+                nv_rs_core::gpu::nvlink_gv100::Gv100CePrebondOutcome::Prebonded => {
+                    self.ce_prebonded = true;
+                    ce_map_verified = true;
+                    self.lease.set_gv100_ce_map_unconfirmed(false);
+                    // CEs were left disabled with another PCE2LCE map (warm handoff from stock, #134).
+                    unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
+                }
+                nv_rs_core::gpu::nvlink_gv100::Gv100CePrebondOutcome::RepairedDefault => {
+                    ce_map_verified = true;
+                    self.lease.set_gv100_ce_map_unconfirmed(false);
+                    // Target prebond failed, but checked 1:1 default repair verified in reset.
+                    unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 2) };
+                }
+                nv_rs_core::gpu::nvlink_gv100::Gv100CePrebondOutcome::Failed => {
+                    // Neither target prebond nor 1:1 default repair verified in reset: persist
+                    // unconfirmed state at device level and abort before mc_reset/mc_load can
+                    // enable CEs with an unconfirmed map.
+                    self.ce_map_unconfirmed = true;
+                    self.lease.set_gv100_ce_map_unconfirmed(true);
+                    self.stage_errno = Some(-5);
+                    unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 0) };
+                    return Err(NvStatus(0x40));
+                }
+            }
+        }
+        if !ce_map_verified {
+            // A prior open left the GV100 CE PCE2LCE map unconfirmed and prebond did not
+            // verify/repair it above (e.g. NVLink disabled, discovery returned 0, or level < 3):
+            // verify or repair to 1:1 defaults while CEs remain in reset before mc_reset/mc_load
+            // can enable copy engines.
+            if nv_rs_core::gpu::nvlink_gv100::repair_unconfirmed_gv100_ce_map(guard, |us| unsafe {
+                nv_rs_os_busy_us(us);
+            }) {
+                self.lease.set_gv100_ce_map_unconfirmed(false);
+            } else {
+                self.ce_map_unconfirmed = true;
+                self.lease.set_gv100_ce_map_unconfirmed(true);
+                self.stage_errno = Some(-5);
+                unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 0) };
+                return Err(NvStatus(0x40));
+            }
         }
         if self.level >= 3 {
             let mut state = mc_reset::State {
@@ -1411,6 +1494,8 @@ impl<'a> StageOwner<'a> {
             acr: None,
             pmu: None,
             runtime_retirement: None,
+            ce_prebonded: self.ce_prebonded,
+            ce_map_unconfirmed: false,
         };
         let mut bar1: Option<Result<(), i32>> = None;
         let bar2 = if self.level >= 4 && outcome == Ok(NvStatus::OK) {
@@ -1487,12 +1572,19 @@ impl<'a> StageOwner<'a> {
         self.acr_result = acr;
         self.pmu_result = pmu;
         self.runtime_retirement = upper.runtime_retirement;
+        self.ce_map_unconfirmed |= upper.ce_map_unconfirmed;
+        if self.ce_map_unconfirmed {
+            self.lease.set_gv100_ce_map_unconfirmed(true);
+        }
         self.bar1_result = bar1;
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
 
     #[inline(never)]
     fn teardown(&mut self) -> Result<(), i32> {
+        if self.ce_map_unconfirmed {
+            self.lease.set_gv100_ce_map_unconfirmed(true);
+        }
         let Some((saved, saved_bus_mask)) = self.saved_regs.take() else {
             return Ok(());
         };
@@ -1506,11 +1598,40 @@ impl<'a> StageOwner<'a> {
             Ok(())
         };
         let mut regions_clear = true;
+        let mut failed_pmc_word = saved;
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut pmc_restored = false;
         let restored = match unsafe { self.lease.lock_register_io() }
             .or_else(|_| unsafe { self.lease.lock_register_io() })
         {
             Ok(mut guard) => {
-                let pmc = guard.write(mc_load::PMC_ENABLE, saved);
+                let pmc = if self.runtime_retirement.is_some() {
+                    match guard.read(mc_load::PMC_ENABLE) {
+                        Ok(live) if pmc_word_valid(live) => {
+                            let pmc_word =
+                                pmc_restore_word(saved, self.ce_map_unconfirmed, Some(live));
+                            failed_pmc_word = pmc_word;
+                            guard.write(mc_load::PMC_ENABLE, pmc_word).and_then(|()| {
+                                let after = guard.read(mc_load::PMC_ENABLE)?;
+                                if pmc_deferred_readback_ok(saved, after) {
+                                    Ok(())
+                                } else {
+                                    Err(-5)
+                                }
+                            })
+                        }
+                        Ok(_) => Err(-5),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    let pmc_word = pmc_restore_word(saved, self.ce_map_unconfirmed, None);
+                    failed_pmc_word = pmc_word;
+                    guard.write(mc_load::PMC_ENABLE, pmc_word)
+                };
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    pmc_restored = pmc.is_ok();
+                }
                 unsafe { nv_rs_os_busy_us(2) };
                 let bus = if self.mc_reset_status.is_some() {
                     guard.write(bus_stage::BUS_INTR_EN_0, saved_bus_mask)
@@ -1527,8 +1648,22 @@ impl<'a> StageOwner<'a> {
             }
             Err(error) => Err(error),
         };
+        // Retain saved CE enable bits for deferred retirement; when the live PMC restore above
+        // failed (e.g. transient PRI error on `guard.read(PMC_ENABLE)` or lock/write failure),
+        // also retain the full saved `PMC_ENABLE` word so post-retirement recovery restores and
+        // verifies the saved non-CE bits before clearing recovery state.
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(retirement) = self.runtime_retirement {
+            unsafe {
+                crate::rmapi_node::record_runtime_saved_pmc(
+                    retirement.slot,
+                    saved,
+                    !pmc_restored,
+                );
+            }
+        }
         if restored.is_err() && !self.pci_token.is_null() {
-            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_RESTORE_FAILED, saved) };
+            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_RESTORE_FAILED, failed_pmc_word) };
         }
         inventory_result?;
         restored?;
@@ -3349,5 +3484,40 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+
+    #[test]
+    fn pmc_restore_preserves_ce_reset_when_ce_map_unconfirmed() {
+        use nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE;
+
+        // Clean stop restores exact saved word immediately.
+        let saved = 0x1fec_dff1;
+        assert_eq!(super::pmc_restore_word(saved, false, None), saved);
+
+        // Failed non-deferred map restore keeps CE bits cleared while restoring non-CE bits.
+        let masked = super::pmc_restore_word(saved, true, None);
+        assert_eq!(masked & PMC_ENABLE_ALL_CE, 0);
+        assert_eq!(masked & !PMC_ENABLE_ALL_CE, saved & !PMC_ENABLE_ALL_CE);
+
+        // Deferred retirement on a board whose saved PMC_ENABLE (`0x4200_1120`) had no CE bits
+        // must preserve the live CE enable bits while still restoring all non-CE saved bits.
+        let saved_no_ce = 0x4200_1120;
+        let live_with_ce = 0x4200_1120 | PMC_ENABLE_ALL_CE;
+        let deferred = super::pmc_restore_word(saved_no_ce, false, Some(live_with_ce));
+        assert_eq!(deferred & PMC_ENABLE_ALL_CE, PMC_ENABLE_ALL_CE);
+        assert_eq!(deferred & !PMC_ENABLE_ALL_CE, saved_no_ce & !PMC_ENABLE_ALL_CE);
+
+        // Pre-open/readback fault words (`u32::MAX`, `0xbad*`) must be rejected, and deferred
+        // PMC readback requires matching non-CE bits (e.g. Graphics bit 12) while allowing live CE bits.
+        assert!(super::pmc_word_valid(saved_no_ce));
+        assert!(!super::pmc_word_valid(u32::MAX));
+        assert!(!super::pmc_word_valid(0xbadf_5000));
+        assert!(super::pmc_deferred_readback_ok(saved_no_ce, live_with_ce));
+        assert!(!super::pmc_deferred_readback_ok(
+            saved_no_ce,
+            (saved_no_ce & !0x1000) | PMC_ENABLE_ALL_CE
+        ));
+        assert!(!super::pmc_deferred_readback_ok(saved_no_ce, u32::MAX));
+        assert!(!super::pmc_deferred_readback_ok(saved_no_ce, 0xbadf_5000));
     }
 }
