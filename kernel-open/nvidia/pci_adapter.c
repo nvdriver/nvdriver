@@ -27,6 +27,7 @@
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 #include <asm/video.h>
 #endif
+#include "gpu_owner.h"
 #endif
 #include "pci_adapter.h"
 
@@ -176,9 +177,11 @@ struct nv_rs_pci {
     raw_spinlock_t fifo_context_irq;
     raw_spinlock_t pmu_mutex_irq;
     raw_spinlock_t pmu_dmem_irq;
+    raw_spinlock_t bus_master_lock;
     struct kref refs;
     bool removed;
     bool suspend_dma_revoked;
+    bool shutdown_bm_revoked;
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
     bool retained_dma;
@@ -229,7 +232,10 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
-    pci_disable_device(p->pdev);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    if (pci_is_enabled(p->pdev))
+#endif
+        pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
     if (p->retained_dma) {
         struct nv_rs_pci **link;
@@ -419,6 +425,24 @@ void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *p)
     mutex_unlock(&p->pm_runtime_err_lock);
     cancel_work_sync(&p->pm_runtime_err_work);
 }
+
+bool nv_rs_pci_pm_runtime_err_stop_bounded(struct nv_rs_pci *p, unsigned long deadline)
+{
+    if (!p)
+        return true;
+    atomic_set(&p->pm_runtime_err_stopping, 1);
+    smp_mb__after_atomic();
+    cancel_work(&p->pm_runtime_err_work);
+    while (work_busy(&p->pm_runtime_err_work)) {
+        if (time_after_eq(jiffies, deadline))
+            return false;
+        msleep(10);
+    }
+    if (!nv_rs_mutex_lock_deadline(&p->pm_runtime_err_lock, deadline))
+        return false;
+    mutex_unlock(&p->pm_runtime_err_lock);
+    return !work_busy(&p->pm_runtime_err_work);
+}
 #else
 void nv_rs_pci_pm_runtime_err_schedule(struct nv_rs_pci *p,
                                        bool (*can_retry)(struct pci_dev *pdev))
@@ -435,6 +459,13 @@ void nv_rs_pci_pm_runtime_err_flush(struct nv_rs_pci *p)
 void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *p)
 {
     (void)p;
+}
+
+bool nv_rs_pci_pm_runtime_err_stop_bounded(struct nv_rs_pci *p, unsigned long deadline)
+{
+    (void)p;
+    (void)deadline;
+    return true;
 }
 #endif
 
@@ -1002,6 +1033,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     raw_spin_lock_init(&p->fifo_context_irq);
     raw_spin_lock_init(&p->pmu_mutex_irq);
     raw_spin_lock_init(&p->pmu_dmem_irq);
+    raw_spin_lock_init(&p->bus_master_lock);
     kref_init(&p->refs);
     *out = p;
     return 0;
@@ -1092,24 +1124,48 @@ void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *p)
 
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
 {
+    unsigned long flags;
+
     if (!p)
         return;
     mutex_lock(&p->access);
     p->suspend_dma_gen++;
+    raw_spin_lock_irqsave(&p->bus_master_lock, flags);
     WRITE_ONCE(p->suspend_dma_revoked, true);
     if (!READ_ONCE(p->removed))
         pci_clear_master(p->pdev);
+    raw_spin_unlock_irqrestore(&p->bus_master_lock, flags);
     mutex_unlock(&p->access);
 }
+
+void nv_rs_pci_revoke_bus_master_for_shutdown(struct nv_rs_pci *p)
+{
+    unsigned long flags;
+
+    if (!p)
+        return;
+    raw_spin_lock_irqsave(&p->bus_master_lock, flags);
+    WRITE_ONCE(p->shutdown_bm_revoked, true);
+    WRITE_ONCE(p->suspend_dma_revoked, true);
+    if (!READ_ONCE(p->removed))
+        pci_clear_master(p->pdev);
+    raw_spin_unlock_irqrestore(&p->bus_master_lock, flags);
+}
+
 bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
 {
+    unsigned long flags;
     bool was_revoked;
     if (!p)
         return false;
     mutex_lock(&p->access);
+    raw_spin_lock_irqsave(&p->bus_master_lock, flags);
     was_revoked = p->suspend_dma_revoked;
-    p->suspend_dma_gen++;
-    WRITE_ONCE(p->suspend_dma_revoked, false);
+    if (!READ_ONCE(p->shutdown_bm_revoked)) {
+        p->suspend_dma_gen++;
+        WRITE_ONCE(p->suspend_dma_revoked, false);
+    }
+    raw_spin_unlock_irqrestore(&p->bus_master_lock, flags);
     mutex_unlock(&p->access);
     return was_revoked;
 }
@@ -1133,9 +1189,10 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
 
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
-    } else if (enable && READ_ONCE(p->suspend_dma_revoked)) {
+    } else if (enable && (READ_ONCE(p->suspend_dma_revoked) || READ_ONCE(p->shutdown_bm_revoked))) {
         error = -EACCES;
     } else if (enable) {
+        unsigned long flags;
         u16 cmd;
 
         /* Acquire the pin before enabling DMA. A failed readback can still
@@ -1146,7 +1203,13 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
             p->dma_module_pin = true;
             dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this GPU before unloading\n");
         }
+        raw_spin_lock_irqsave(&p->bus_master_lock, flags);
+        if (READ_ONCE(p->shutdown_bm_revoked) || READ_ONCE(p->suspend_dma_revoked)) {
+            raw_spin_unlock_irqrestore(&p->bus_master_lock, flags);
+            return -EACCES;
+        }
         pci_set_master(p->pdev);
+        raw_spin_unlock_irqrestore(&p->bus_master_lock, flags);
         if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) ||
             cmd == U16_MAX || !(cmd & PCI_COMMAND_MASTER))
             error = -EIO;
@@ -1260,6 +1323,26 @@ int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
 {
     return nv_rs_pci_quiesce_dma_context(p, false);
 }
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+int nv_rs_pci_quiesce_dma_bounded(struct nv_rs_pci *p, unsigned long deadline)
+{
+    int error;
+
+    if (!p)
+        return -EINVAL;
+    if (!nv_rs_mutex_lock_deadline(&p->access, deadline))
+        return -ETIMEDOUT;
+    if (pci_dev_is_disconnected(p->pdev))
+        error = 0;
+    else if (p->removed)
+        error = -ENODEV;
+    else
+        error = nv_rs_pci_quiesce_dma_locked(p);
+    mutex_unlock(&p->access);
+    return error;
+}
+#endif
 
 int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *p)
 {

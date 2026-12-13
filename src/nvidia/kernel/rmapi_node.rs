@@ -2106,12 +2106,13 @@ pub(crate) unsafe fn stop_channel_context(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
+pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap_locked(
+    pci: *mut core::ffi::c_void,
+) -> bool {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
         fn nv_rs_pci_retain_removed_dma(pci: *mut core::ffi::c_void);
     }
-    let _guard = unsafe { RmapiNodeLockGuard::acquire() };
     let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
         return false;
     };
@@ -2122,6 +2123,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
     }
     unsafe { nv_rs_pci_retain_removed_dma(pci) };
     true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
+    let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    unsafe { nv_rs_rmapi_defer_pci_dma_unmap_locked(pci) }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

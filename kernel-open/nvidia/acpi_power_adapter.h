@@ -11,6 +11,7 @@ int nv_rs_acpi_power_init(void);
 void nv_rs_acpi_power_exit(void);
 int nv_rs_acpi_power_register(struct pci_dev *pdev);
 void nv_rs_acpi_power_unregister(struct pci_dev *pdev);
+bool nv_rs_acpi_power_shutdown(struct pci_dev *pdev, unsigned long deadline);
 
 void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci);
 void nv_rs_acpi_invalidate_gpu(u32 gpu_id);

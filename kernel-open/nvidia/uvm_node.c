@@ -408,20 +408,32 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     }
 }
 
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+static bool nv_rs_uvm_unmap_gpu_dev_impl(struct device *dev,
+                                         bool bounded,
+                                         unsigned long deadline)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
     u32 dead_head;
 
     if (!dev)
-        return;
-    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+        return true;
+    if (bounded) {
+        if (!nv_rs_mutex_lock_deadline(&nv_rs_uvm_cpu_dma_lock, deadline))
+            return false;
+    } else {
+        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    }
     dead_head = nv_rs_uvm_dma_detach_dev(dev);
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     while (dead_head) {
         bool found;
 
-        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+        if (bounded) {
+            if (!nv_rs_mutex_lock_deadline(&nv_rs_uvm_cpu_dma_lock, deadline))
+                return false;
+        } else {
+            mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+        }
         found = nv_rs_uvm_dma_pop_detached(&dead_head, &rec);
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
         if (!found)
@@ -430,6 +442,17 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
         put_page(rec.page);
         put_device(rec.dev);
     }
+    return true;
+}
+
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    (void)nv_rs_uvm_unmap_gpu_dev_impl(dev, false, 0);
+}
+
+bool nv_rs_uvm_unmap_gpu_dev_bounded(struct device *dev, unsigned long deadline)
+{
+    return nv_rs_uvm_unmap_gpu_dev_impl(dev, true, deadline);
 }
 
 void nv_rs_uvm_retire_pci_dma(struct device *dev)

@@ -35,6 +35,7 @@ void nv_rs_pci_pm_runtime_err_schedule(struct nv_rs_pci *pci,
                                        bool (*can_retry)(struct pci_dev *pdev));
 void nv_rs_pci_pm_runtime_err_flush(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *pci);
+bool nv_rs_pci_pm_runtime_err_stop_bounded(struct nv_rs_pci *pci, unsigned long deadline);
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
@@ -45,6 +46,10 @@ int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *pci, u64 expected_gen
 /* Revoke Bus Master enable authority and clear PCI_COMMAND_MASTER under p->access
  * on lost-device PM suspend so no concurrent boot worker can re-enable Bus Master. */
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *pci);
+/* Host-shutdown Bus Master revocation that never blocks on p->access; serialized
+ * with pci_set_master() via p->bus_master_lock so an in-flight enable cannot undo
+ * the clear after shutdown returns. */
+void nv_rs_pci_revoke_bus_master_for_shutdown(struct nv_rs_pci *pci);
 bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci);
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *pci);
@@ -53,6 +58,7 @@ void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
  * Inputs stay wide until validated, before PCI_DEVFN can truncate them. */
 /* Disable bus mastering, verify it in PCI config, and drain pending transactions. */
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
+int nv_rs_pci_quiesce_dma_bounded(struct nv_rs_pci *pci, unsigned long deadline);
 int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);

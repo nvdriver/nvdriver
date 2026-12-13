@@ -10,12 +10,14 @@
  * NVMe dma-buf I/O path of io_uring.
  */
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -28,6 +30,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "dmabuf_p2p.h"
+#include "gpu_owner.h"
 #include "pci_adapter.h"
 
 #if defined(NV_RS_HAVE_MODULE_IMPORT_NS_STR) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
@@ -406,6 +409,16 @@ void nv_rs_dmabuf_flush_unpins(void)
     flush_work(&nv_rs_dmabuf_unpin_work);
 }
 
+bool nv_rs_dmabuf_flush_unpins_bounded(unsigned long deadline)
+{
+    while (work_busy(&nv_rs_dmabuf_unpin_work)) {
+        if (time_after_eq(jiffies, deadline))
+            return false;
+        msleep(10);
+    }
+    return true;
+}
+
 static void nv_rs_dmabuf_release(struct dma_buf *dmabuf)
 {
     struct nv_rs_dmabuf_priv *priv = dmabuf->priv;
@@ -752,16 +765,39 @@ out_unlock:
  * time after the invalidation; the NVMe dma-buf I/O path has already drained its I/O and
  * unmapped when the invalidation returns. Map refuses a revoked buffer, so the count only
  * falls. */
-static void nv_rs_dmabuf_wait_idle(struct dma_buf *dmabuf, struct nv_rs_dmabuf_priv *priv)
+static bool nv_rs_dmabuf_wait_idle_impl(struct dma_buf *dmabuf,
+                                        struct nv_rs_dmabuf_priv *priv,
+                                        bool bounded,
+                                        unsigned long deadline)
 {
+    if (!bounded) {
 #ifdef NV_RS_HAVE_DMA_RESV_USAGE
-    dma_resv_wait_timeout(dmabuf->resv, DMA_RESV_USAGE_BOOKKEEP, false, MAX_SCHEDULE_TIMEOUT);
+        dma_resv_wait_timeout(dmabuf->resv, DMA_RESV_USAGE_BOOKKEEP, false, MAX_SCHEDULE_TIMEOUT);
 #else
-    dma_resv_wait_timeout(dmabuf->resv, true, false, MAX_SCHEDULE_TIMEOUT);
+        dma_resv_wait_timeout(dmabuf->resv, true, false, MAX_SCHEDULE_TIMEOUT);
 #endif
-    while (!wait_event_timeout(priv->unmap_wq, READ_ONCE(priv->mapped) == 0, 10 * HZ))
-        pr_warn("nvidia_rs: dma-buf revoke: still waiting for %u importer mapping(s) to be unmapped\n",
-                READ_ONCE(priv->mapped));
+        while (!wait_event_timeout(priv->unmap_wq, READ_ONCE(priv->mapped) == 0, 10 * HZ))
+            pr_warn("nvidia_rs: dma-buf revoke: still waiting for %u importer mapping(s) to be unmapped\n",
+                    READ_ONCE(priv->mapped));
+        return true;
+    }
+
+    {
+        unsigned long rem = time_before(jiffies, deadline) ? (deadline - jiffies) : 0;
+        long ret;
+#ifdef NV_RS_HAVE_DMA_RESV_USAGE
+        ret = dma_resv_wait_timeout(dmabuf->resv, DMA_RESV_USAGE_BOOKKEEP, false, rem);
+#else
+        ret = dma_resv_wait_timeout(dmabuf->resv, true, false, rem);
+#endif
+        if (ret <= 0)
+            return false;
+        rem = time_before(jiffies, deadline) ? (deadline - jiffies) : 0;
+        if (READ_ONCE(priv->mapped) != 0 &&
+            !wait_event_timeout(priv->unmap_wq, READ_ONCE(priv->mapped) == 0, rem))
+            return false;
+        return READ_ONCE(priv->mapped) == 0;
+    }
 }
 
 /* Dma-bufs revoked by nv_rs_dmabuf_revoke_pdev() that still hold pins, each with a reference,
@@ -769,13 +805,26 @@ static void nv_rs_dmabuf_wait_idle(struct dma_buf *dmabuf, struct nv_rs_dmabuf_p
 static LIST_HEAD(nv_rs_dmabuf_revoked_list);
 
 /* Whether a dma-buf over `pdev` is still on the live list. After the revoke's scan only those
- * whose last reference was already going remain: their release has not reached the list yet. */
-static bool nv_rs_dmabuf_pdev_listed(struct pci_dev *pdev, int *seq)
+ * whose last reference was already going remain: their release has not reached the list yet.
+ * On bounded shutdown, `*timed_out` is set if `nv_rs_dmabuf_list_lock` cannot be acquired. */
+static bool nv_rs_dmabuf_pdev_listed_impl(struct pci_dev *pdev,
+                                          int *seq,
+                                          bool bounded,
+                                          unsigned long deadline,
+                                          bool *timed_out)
 {
     struct nv_rs_dmabuf_priv *priv;
     bool listed = false;
 
-    mutex_lock(&nv_rs_dmabuf_list_lock);
+    if (bounded) {
+        if (!nv_rs_mutex_lock_deadline(&nv_rs_dmabuf_list_lock, deadline)) {
+            if (timed_out)
+                *timed_out = true;
+            return false;
+        }
+    } else {
+        mutex_lock(&nv_rs_dmabuf_list_lock);
+    }
     *seq = atomic_read(&nv_rs_dmabuf_release_seq);
     list_for_each_entry(priv, &nv_rs_dmabuf_list, list) {
         if (priv->pdev == pdev) {
@@ -794,17 +843,34 @@ static bool nv_rs_dmabuf_pdev_listed(struct pci_dev *pdev, int *seq)
  * revoked list with its reference. Exports over `pdev` are refused once its removal is
  * registered, so a single scan finds them all; one already being released is waited for until
  * its release has queued its pins, which the caller flushes. */
-static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev)
+static bool nv_rs_dmabuf_revoke_all_impl(struct pci_dev *pdev,
+                                         bool bounded,
+                                         unsigned long deadline)
 {
     struct nv_rs_dmabuf_priv *priv, *tmp;
     LIST_HEAD(revoking);
+    LIST_HEAD(pin_pending);
+    bool all_idle = true;
+    bool list_locked = true;
     int seq;
 
-    mutex_lock(&nv_rs_dmabuf_list_lock);
+    if (bounded) {
+        if (!nv_rs_mutex_lock_deadline(&nv_rs_dmabuf_list_lock, deadline))
+            return false;
+    } else {
+        mutex_lock(&nv_rs_dmabuf_list_lock);
+    }
     list_for_each_entry_safe(priv, tmp, &nv_rs_dmabuf_list, list) {
         if (priv->pdev != pdev)
             continue;
-        mutex_lock(&priv->lock);
+        if (bounded) {
+            if (!nv_rs_mutex_lock_deadline(&priv->lock, deadline)) {
+                all_idle = false;
+                continue;
+            }
+        } else {
+            mutex_lock(&priv->lock);
+        }
         priv->revoked = true;
         mutex_unlock(&priv->lock);
         /* A dma-buf with no reference left stays listed until its release takes it off. */
@@ -837,7 +903,21 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev)
 
         if (priv->revoke_invalidated)
             continue;
-        dma_resv_lock(dmabuf->resv, NULL);
+        if (bounded) {
+            bool locked = false;
+
+            while (!(locked = dma_resv_trylock(dmabuf->resv))) {
+                if (time_after_eq(jiffies, deadline))
+                    break;
+                msleep(10);
+            }
+            if (!locked) {
+                all_idle = false;
+                continue;
+            }
+        } else {
+            dma_resv_lock(dmabuf->resv, NULL);
+        }
         nv_rs_dmabuf_invalidate(dmabuf);
         dma_resv_unlock(dmabuf->resv);
         priv->revoke_invalidated = true;
@@ -846,22 +926,87 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev)
     /* The references held keep release away from priv->list until the dma_buf_put below. */
     list_for_each_entry_safe(priv, tmp, &revoking, list) {
         struct dma_buf *dmabuf = priv->dmabuf;
+        bool idle = priv->revoke_invalidated &&
+                    nv_rs_dmabuf_wait_idle_impl(dmabuf, priv, bounded, deadline);
 
-        nv_rs_dmabuf_wait_idle(dmabuf, priv);
-        /* Nothing reaches the memory any more: its frames may go with the GPU. */
-        mutex_lock(&nv_rs_dmabuf_list_lock);
+        if (!idle)
+            all_idle = false;
+        /* Nothing reaches the memory any more: its frames may go with the GPU.
+         * On bounded shutdown, stage pin-bearing entries on pin_pending so a
+         * partial timeout never strands refs on nv_rs_dmabuf_revoked_list. */
+        if (bounded) {
+            if (!nv_rs_mutex_lock_deadline(&nv_rs_dmabuf_list_lock, deadline)) {
+                /* Retain our temporary dmabuf ref and leave the remaining entries
+                 * unlinked across host shutdown rather than blocking past deadline. */
+                all_idle = false;
+                list_locked = false;
+                break;
+            }
+        } else {
+            mutex_lock(&nv_rs_dmabuf_list_lock);
+        }
         list_del_init(&priv->list);
-        if (priv->pins && !priv->pins_dropped) {
-            list_add_tail(&priv->list, &nv_rs_dmabuf_revoked_list);
+        if (idle && priv->pins && !priv->pins_dropped) {
+            list_add_tail(&priv->list,
+                          bounded ? &pin_pending : &nv_rs_dmabuf_revoked_list);
             mutex_unlock(&nv_rs_dmabuf_list_lock);
             continue;
         }
+        if (!idle)
+            list_add_tail(&priv->list, &nv_rs_dmabuf_list);
         mutex_unlock(&nv_rs_dmabuf_list_lock);
         dma_buf_put(dmabuf);
     }
 
-    while (nv_rs_dmabuf_pdev_listed(pdev, &seq))
-        wait_event(nv_rs_dmabuf_release_wq, atomic_read(&nv_rs_dmabuf_release_seq) != seq);
+    if (all_idle) {
+        bool timed_out = false;
+
+        while (nv_rs_dmabuf_pdev_listed_impl(pdev, &seq, bounded, deadline, &timed_out)) {
+            if (bounded) {
+                unsigned long rem = time_before(jiffies, deadline) ? (deadline - jiffies) : 0;
+
+                if (!rem || !wait_event_timeout(nv_rs_dmabuf_release_wq,
+                                                atomic_read(&nv_rs_dmabuf_release_seq) != seq, rem)) {
+                    all_idle = false;
+                    break;
+                }
+            } else {
+                wait_event(nv_rs_dmabuf_release_wq, atomic_read(&nv_rs_dmabuf_release_seq) != seq);
+            }
+        }
+        if (timed_out)
+            all_idle = false;
+    }
+
+    if (!list_empty(&pin_pending)) {
+        if (all_idle) {
+            if (bounded && !nv_rs_mutex_lock_deadline(&nv_rs_dmabuf_list_lock, deadline)) {
+                all_idle = false;
+                list_locked = false;
+            } else {
+                if (!bounded)
+                    mutex_lock(&nv_rs_dmabuf_list_lock);
+                list_splice_tail_init(&pin_pending, &nv_rs_dmabuf_revoked_list);
+                mutex_unlock(&nv_rs_dmabuf_list_lock);
+            }
+        }
+        if (!all_idle && list_locked) {
+            list_for_each_entry_safe(priv, tmp, &pin_pending, list) {
+                struct dma_buf *dmabuf = priv->dmabuf;
+
+                if (bounded) {
+                    if (!nv_rs_mutex_lock_deadline(&nv_rs_dmabuf_list_lock, deadline))
+                        break;
+                } else {
+                    mutex_lock(&nv_rs_dmabuf_list_lock);
+                }
+                list_move_tail(&priv->list, &nv_rs_dmabuf_list);
+                mutex_unlock(&nv_rs_dmabuf_list_lock);
+                dma_buf_put(dmabuf);
+            }
+        }
+    }
+    return all_idle;
 }
 
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal)
@@ -873,15 +1018,47 @@ void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal 
 
     if (!atomic_read(&nv_rs_dmabuf_live_count))
         return;
-    nv_rs_dmabuf_revoke_all(pdev);
+    (void)nv_rs_dmabuf_revoke_all_impl(pdev, false, 0);
 }
 
-void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev)
+bool nv_rs_dmabuf_revoke_pdev_bounded(struct pci_dev *pdev,
+                                      struct nv_rs_dmabuf_removal **removal_out,
+                                      unsigned long deadline)
+{
+    struct nv_rs_dmabuf_removal *removal;
+
+    *removal_out = NULL;
+    removal = kzalloc(sizeof(*removal), GFP_KERNEL);
+    if (!removal)
+        return false;
+    removal->pdev = pdev;
+    INIT_LIST_HEAD(&removal->list);
+    if (!nv_rs_mutex_lock_deadline(&nv_rs_dmabuf_list_lock, deadline)) {
+        kfree(removal);
+        return false;
+    }
+    list_add_tail(&removal->list, &nv_rs_dmabuf_removals);
+    mutex_unlock(&nv_rs_dmabuf_list_lock);
+    *removal_out = removal;
+
+    if (!atomic_read(&nv_rs_dmabuf_live_count))
+        return true;
+    return nv_rs_dmabuf_revoke_all_impl(pdev, true, deadline);
+}
+
+static bool nv_rs_dmabuf_drop_pdev_pins_impl(struct pci_dev *pdev,
+                                             bool bounded,
+                                             unsigned long deadline)
 {
     struct nv_rs_dmabuf_priv *priv, *tmp;
     LIST_HEAD(drop);
 
-    mutex_lock(&nv_rs_dmabuf_list_lock);
+    if (bounded) {
+        if (!nv_rs_mutex_lock_deadline(&nv_rs_dmabuf_list_lock, deadline))
+            return false;
+    } else {
+        mutex_lock(&nv_rs_dmabuf_list_lock);
+    }
     list_for_each_entry_safe(priv, tmp, &nv_rs_dmabuf_revoked_list, list) {
         if (priv->pdev == pdev)
             list_move_tail(&priv->list, &drop);
@@ -894,6 +1071,17 @@ void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev)
         priv->pins_dropped = true;
         dma_buf_put(priv->dmabuf);
     }
+    return true;
+}
+
+void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev)
+{
+    (void)nv_rs_dmabuf_drop_pdev_pins_impl(pdev, false, 0);
+}
+
+bool nv_rs_dmabuf_drop_pdev_pins_bounded(struct pci_dev *pdev, unsigned long deadline)
+{
+    return nv_rs_dmabuf_drop_pdev_pins_impl(pdev, true, deadline);
 }
 
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal)
@@ -901,6 +1089,21 @@ void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal)
     mutex_lock(&nv_rs_dmabuf_list_lock);
     list_del(&removal->list);
     mutex_unlock(&nv_rs_dmabuf_list_lock);
+}
+
+void nv_rs_dmabuf_removal_done_bounded(struct nv_rs_dmabuf_removal *removal,
+                                       unsigned long deadline)
+{
+    if (!removal)
+        return;
+    if (!nv_rs_mutex_lock_deadline(&nv_rs_dmabuf_list_lock, deadline)) {
+        /* Heap-allocated marker safely outlives this call and keeps new exports
+         * over this GPU refused across host shutdown rather than blocking. */
+        return;
+    }
+    list_del(&removal->list);
+    mutex_unlock(&nv_rs_dmabuf_list_lock);
+    kfree(removal);
 }
 
 struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,

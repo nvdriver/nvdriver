@@ -190,4 +190,41 @@ static void nv_rs_rmapi_revoke_gpu_plat_io(int minor, unsigned int generation)
     }
 }
 
+#ifdef __KERNEL__
+static bool nv_rs_rmapi_revoke_gpu_plat_io_bounded(int minor, unsigned int generation,
+                                                   unsigned long deadline)
+{
+    for (;;) {
+        struct nv_rs_plat_io_vma *map, *target = NULL;
+        struct file *file = NULL;
+        loff_t start = 0, len = 0;
+
+        if (!nv_rs_mutex_lock_deadline(&nv_rs_rmapi_plat_io_lock, deadline))
+            return false;
+        list_for_each_entry(map, &nv_rs_rmapi_plat_io_vmas, link) {
+            if (!map->revoked && map->gpu == minor && map->generation == generation) {
+                if (time_after_eq(jiffies, deadline)) {
+                    mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+                    return false;
+                }
+                map->revoked = true;
+                file = nv_rs_plat_io_try_get_file(map->file);
+                if (!file)
+                    continue;
+                start = (loff_t)map->pgoff << PAGE_SHIFT;
+                len = (loff_t)map->io_bytes;
+                target = map;
+                break;
+            }
+        }
+        mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+        if (!target)
+            break;
+        unmap_mapping_range(file->f_mapping, start, len, 1);
+        fput(file);
+    }
+    return true;
+}
+#endif
+
 #endif

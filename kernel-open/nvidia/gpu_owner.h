@@ -2,7 +2,11 @@
 #ifndef NV_RS_GPU_OWNER_H
 #define NV_RS_GPU_OWNER_H
 #include "gpu_bridge.h"
+struct mutex;
 struct nv_rs_gpu_owner;
+/* Shared bounded-mutex helper and deadline budget helper for shutdown paths. */
+bool nv_rs_mutex_lock_deadline(struct mutex *lock, unsigned long deadline);
+unsigned int nv_rs_deadline_remaining_ms(unsigned long deadline);
 /* Open/remove path tracing (bring-up diagnostics, issue #24). */
 int nv_rs_open_trace_enabled(void);
 void nv_rs_open_trace(const char *where);
@@ -22,6 +26,12 @@ void nv_rs_gpu_owner_queue_destroy(void);
 int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);
 /* Exclusive probe owns a newly published owner through registration. */
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
+/* Block new diagnostic /dev/nvidia-rs-<bdf> opens without taking misc_mtx. */
+void nv_rs_gpu_owner_begin_remove_open(struct nv_rs_gpu_owner *);
+/* Publish host-shutdown admission barrier before any timed drain so neither
+ * diagnostic opens nor RMAPI runtime_start can restart engines after shutdown starts. */
+void nv_rs_gpu_owner_begin_shutdown(struct nv_rs_gpu_owner *);
+bool nv_rs_gpu_owner_is_shutting_down(const struct nv_rs_gpu_owner *);
 /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight open callback. */
 void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *);
 bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *owner);
@@ -31,6 +41,11 @@ bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigne
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
+/* Bounded shutdown counterpart of nv_rs_gpu_owner_remove(): returns false if
+ * retiring the registry, acquiring the operation mutex before deadline, or
+ * draining DMA leases fails, leaving BAR0/DMA intact for the caller to revoke
+ * Bus Master safely. Suppresses cleanup_queue retry timers across shutdown. */
+bool nv_rs_gpu_owner_shutdown(struct nv_rs_gpu_owner *, unsigned long deadline);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);

@@ -46,6 +46,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
 void nv_rs_hwmon_unregister_dev(struct device *dev);
 int nv_rs_hwmon_register(struct pci_dev *pdev);
 void nv_rs_hwmon_unregister(struct pci_dev *pdev);
+bool nv_rs_hwmon_shutdown(struct pci_dev *pdev, unsigned long deadline);
 
 /* Called from Rust 1 Hz live telemetry tick (GV100) to publish fresh readings to hwmon. */
 void nv_rs_hwmon_update(u32 gpu_id,

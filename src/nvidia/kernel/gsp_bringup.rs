@@ -2458,6 +2458,11 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases_locked(gpu_id: u32) -> bool {
+    retry_dma_leases(gpu_id)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
     #[cfg(not(test))]
     let _node_guard = NodeLockGuard::acquire();
@@ -3130,15 +3135,10 @@ pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
     }
 }
 
-/// Tears down any remaining GA10x or native GSP-RM session for `gpu_id` under
-/// `nv_rs_rmapi_node_lock` during PM suspend / runtime suspend / PCI remove.
-/// Returns `0` when all sessions stopped cleanly, or `-5` (`-EIO`) when either GA10x or native
-/// GSP teardown failed to confirm stop (leaving `gpu_id` quarantined for PM/AER resume).
+/// Caller already holds `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i32 {
-    #[cfg(not(test))]
-    let _node_guard = NodeLockGuard::acquire();
+pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup_locked(gpu_id: u32, removing: bool) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     let ga10x_err = {
         let r = crate::ga10x::end(gpu_id, removing);
@@ -3158,6 +3158,18 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     } else {
         0
     }
+}
+
+/// Tears down any remaining GA10x or native GSP-RM session for `gpu_id` under
+/// `nv_rs_rmapi_node_lock` during PM suspend / runtime suspend / PCI remove.
+/// Returns `0` when all sessions stopped cleanly, or `-5` (`-EIO`) when either GA10x or native
+/// GSP teardown failed to confirm stop (leaving `gpu_id` quarantined for PM/AER resume).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i32 {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    nv_rs_gpu_pm_suspend_cleanup_locked(gpu_id, removing)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

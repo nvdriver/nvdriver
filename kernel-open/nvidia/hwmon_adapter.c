@@ -27,6 +27,7 @@
 #include <linux/pci.h>
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
+#include "gpu_owner.h"
 #include "hwmon_adapter.h"
 
 #define NV_RS_HWMON_MAX_GPUS 32
@@ -760,6 +761,34 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev)
         nv_rs_hwmon_unregister_dev(&pdev->dev);
 }
 
+bool nv_rs_hwmon_shutdown(struct pci_dev *pdev, unsigned long deadline)
+{
+    struct nv_rs_hwmon_slot *slot = NULL;
+    int i;
+
+    if (!pdev)
+        return true;
+    if (!nv_rs_mutex_lock_deadline(&nv_rs_hwmon_lock, deadline))
+        return false;
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].dev == &pdev->dev) {
+            slot = &nv_rs_hwmon_slots[i];
+            /* Stop new sysfs refreshes without calling blocking hwmon_device_unregister(). */
+            WRITE_ONCE(slot->removing, true);
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_hwmon_lock);
+    if (!slot)
+        return true;
+    if (!nv_rs_mutex_lock_deadline(&slot->poll_lock, deadline))
+        return false;
+    slot->poll_fn = NULL;
+    slot->poll_cookie = NULL;
+    mutex_unlock(&slot->poll_lock);
+    return true;
+}
+
 void nv_rs_hwmon_update(u32 gpu_id,
                         u32 temp_c,
                         u32 power_mw,
@@ -910,6 +939,13 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
 void nv_rs_hwmon_unregister(struct pci_dev *pdev)
 {
     (void)pdev;
+}
+
+bool nv_rs_hwmon_shutdown(struct pci_dev *pdev, unsigned long deadline)
+{
+    (void)pdev;
+    (void)deadline;
+    return true;
 }
 
 void nv_rs_hwmon_update(u32 gpu_id, u32 temp_c, u32 power_mw, u32 volt_uv,

@@ -34,6 +34,7 @@
 #include <asm/unaligned.h>
 #endif
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+bool nv_rs_uvm_unmap_gpu_dev_bounded(struct device *dev, unsigned long deadline) { (void)dev; (void)deadline; return true; }
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
