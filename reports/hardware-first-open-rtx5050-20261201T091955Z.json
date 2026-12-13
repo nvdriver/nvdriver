@@ -1,0 +1,75 @@
+{
+  "label": "rtx5050-20261201T091955Z",
+  "pci": "0000:7a:00.0",
+  "kernel": "7.3.0-11-generic",
+  "evidence_category": "replacement hardware execution",
+  "scope": "First open of nvidia_rs on one physical GPU with the read-only inventory and the selected direct bring-up level. No CUDA work runs.",
+  "module_sha256": "3f180497d903e5cc94aac1480928c5c5f2c9574dafe59ac337bba9c9c87d3773",
+  "original_version": "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.73.04  Release Build  (dvs-builder@U22-I3-C08-04-1)  Sat Nov 14 00:32:02 UTC 2026\nGCC version:  gcc version 15.3.0 (Ubuntu 15.3.0-4ubuntu1) \n",
+  "steps": [
+    {
+      "command": [
+        "/usr/bin/python3",
+        "/home/chazz/experimental/nvdriver/tools/gpu_binding.py",
+        "release",
+        "0000:7a:00.0"
+      ],
+      "exit_code": 1,
+      "stderr": "",
+      "report": {
+        "action": "release",
+        "kernel": "7.3.0-11-generic",
+        "replacement_loaded_before": false,
+        "bdf": "0000:7a:00.0",
+        "error": "0000:7a:00.0 is in use: {'memory_used_mib': 2, 'name': 'NVIDIA GeForce RTX 5050'}",
+        "passed": false,
+        "bindings_final": {
+          "0000:7a:00.0": "nvidia"
+        }
+      }
+    },
+    {
+      "command": [
+        "/usr/bin/python3",
+        "/home/chazz/experimental/nvdriver/tools/gpu_binding.py",
+        "restore",
+        "0000:7a:00.0"
+      ],
+      "exit_code": 0,
+      "stderr": "",
+      "report": {
+        "action": "restore",
+        "kernel": "7.3.0-11-generic",
+        "replacement_loaded_before": false,
+        "bdf": "0000:7a:00.0",
+        "restored": {
+          "steps": [],
+          "bindings": {
+            "0000:7a:00.0": "nvidia"
+          },
+          "device": {
+            "memory_used_mib": 2,
+            "name": "NVIDIA GeForce RTX 5050"
+          },
+          "all_original": true
+        },
+        "error": null,
+        "passed": true,
+        "bindings_final": {
+          "0000:7a:00.0": "nvidia"
+        }
+      }
+    }
+  ],
+  "passed": false,
+  "kernel_log": [],
+  "bringup_level": 0,
+  "inventory": {},
+  "inventory_after_bringup": null,
+  "bringup_notes": [],
+  "regions_cleared_after_unload": null,
+  "driver_final": "nvidia",
+  "module_loaded_final": false,
+  "error": "release failed",
+  "requested_level_outcome": null
+}
