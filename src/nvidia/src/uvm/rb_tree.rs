@@ -139,6 +139,24 @@ impl<const N: usize> RbTree<N> {
         self.opt(self.nodes[index as usize].prev)
     }
 
+    /// Greatest node whose key is `<= key`, or `None` when every key is greater. The range tree
+    /// uses this as its predecessor query: with disjoint ranges sorted by start, the node that
+    /// could contain an address is the greatest start at or below it.
+    pub fn find_le(&self, key: u64) -> Option<u32> {
+        let mut cur = self.root;
+        let mut best = NIL;
+        while cur != NIL {
+            let node = &self.nodes[cur as usize];
+            if node.key <= key {
+                best = cur;
+                cur = node.right;
+            } else {
+                cur = node.left;
+            }
+        }
+        self.opt(best)
+    }
+
     /// Node whose key is exactly `key` (`uvm_rb_tree_find`).
     pub fn find(&self, key: u64) -> Option<u32> {
         let mut cur = self.root;
@@ -743,6 +761,26 @@ mod tests {
         let model_keys: Vec<u64> = model.iter().map(|(k, _)| *k).collect();
         let tree_keys: Vec<u64> = tree.iter().map(|i| tree.key(i)).collect();
         assert_eq!(tree_keys, model_keys);
+    }
+
+    #[test]
+    fn find_le_is_the_greatest_key_at_or_below() {
+        let mut tree = RbTree::<8>::new();
+        let mut handles = Vec::new();
+        for key in [10u64, 20, 30] {
+            handles.push(tree.insert(key).unwrap());
+        }
+        assert_eq!(tree.find_le(9), None);
+        assert_eq!(tree.find_le(10), Some(handles[0]));
+        assert_eq!(tree.find_le(19), Some(handles[0]));
+        assert_eq!(tree.find_le(20), Some(handles[1]));
+        assert_eq!(tree.find_le(29), Some(handles[1]));
+        assert_eq!(tree.find_le(30), Some(handles[2]));
+        assert_eq!(tree.find_le(u64::MAX), Some(handles[2]));
+        tree.remove(handles[1]);
+        assert_eq!(tree.find_le(25), Some(handles[0]));
+        assert_eq!(tree.find_le(30), Some(handles[2]));
+        check(&tree);
     }
 
     #[test]
