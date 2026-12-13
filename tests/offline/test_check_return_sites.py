@@ -173,6 +173,82 @@ class ObjtoolDiscoveryTest(_ClearOverrides, unittest.TestCase):
                     os.environ["NV_RS_OBJTOOL"] = old
 
 
+class ObjtoolFormTest(unittest.TestCase):
+    """objtool changed its command line twice; each form has to be recognised."""
+
+    USAGE = (
+        "objtool <actions> [<options>] file.o\n"
+        "  --rethunk    validate and annotate rethunk usage\n"
+        "  --retpoline  validate and annotate retpoline usage\n"
+        "  --orc        generate ORC metadata\n"
+        "  --module     object is part of a kernel module\n"
+        "  --link       object is a linked object\n"
+    )
+
+    def _annotate_with(self, script: str):
+        root = pathlib.Path(self._tmp.name)
+        # The fake objtool drops a table-carrying object where the untouched blob had none.
+        repaired = root / "repaired.o"
+        repaired.write_bytes(_synthetic_elf(extended=False, repaired=True))
+        obj = root / "blob.o"
+        obj.write_bytes(_synthetic_elf(extended=False, repaired=False))
+        tool = root / "objtool"
+        tool.write_text(script.replace("@USAGE@", self.USAGE))
+        tool.chmod(0o755)
+        old = os.environ.get("FAKE_REPAIRED")
+        os.environ["FAKE_REPAIRED"] = str(repaired)
+        try:
+            return MOD.annotate(obj, tool), MOD.coverage(obj)
+        finally:
+            if old is None:
+                os.environ.pop("FAKE_REPAIRED", None)
+            else:
+                os.environ["FAKE_REPAIRED"] = old
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_kernel_6_8_in_place_action_form(self):
+        # 5.19-6.9 (Ubuntu's 6.8 included) take the actions first, have no `-o`, and have
+        # no `check` action at all: answering the action form by rewriting the input in
+        # place is the only form they accept. `check` exits with the usage status 129.
+        script = (
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  check) echo "objtool: unknown action" >&2; exit 129 ;;\n'
+            '  --help|"") printf "%s" "@USAGE@"; exit 0 ;;\n'
+            "esac\n"
+            "for last; do :; done\n"
+            'cp "$FAKE_REPAIRED" "$last"\n'
+        )
+        report, after = self._annotate_with(script)
+        self.assertNotIn("check", report["command"])
+        self.assertNotIn("-o", report["command"])
+        self.assertGreater(after["return_sites"], 0)
+        self.assertEqual(after["missing_return_sites"], 0)
+
+    def test_pre_5_19_check_form_still_runs(self):
+        # RHEL 9's 5.14 takes `check [options] file.o` and rejects the action form.
+        script = (
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  --help|"") printf "%s" "@USAGE@"; exit 0 ;;\n'
+            "  check)\n"
+            "    shift\n"
+            "    for last; do :; done\n"
+            '    cp "$FAKE_REPAIRED" "$last"\n'
+            "    exit 0 ;;\n"
+            "esac\n"
+            'echo "objtool: unknown action" >&2; exit 129\n'
+        )
+        report, after = self._annotate_with(script)
+        self.assertEqual(report["command"][1], "check")
+        self.assertEqual(after["missing_return_sites"], 0)
+
+
 def _synthetic_elf(
     *, extended: bool, thunk_rela: bool = False, repaired: bool = True
 ) -> bytes:

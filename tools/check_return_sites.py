@@ -312,10 +312,12 @@ def locate_objtool(kernel_output: pathlib.Path | None) -> pathlib.Path | None:
 def annotate(object_path: pathlib.Path, objtool: pathlib.Path) -> dict:
     """Run objtool over a prebuilt object so it carries its own site tables.
 
-    objtool has two command lines. 5.19 and later take the mitigation actions and `-o`
-    directly; older builds, including RHEL 9's 5.14 (the kernel #678 was reported on), take
-    a `check` command that lists its options in `check --help` and rewrites the object in
-    place. The direct form is tried first, then the `check` form on a copy.
+    objtool has three command lines. 5.19 and later take the mitigation actions first;
+    from 6.10 they can also write somewhere other than the input with `-o`. 5.19 through
+    6.9 (Ubuntu's 6.8 included) drop `-o` and rewrite the input in place, and they have no
+    `check` action at all. Pre-5.19 builds, including RHEL 9's 5.14 (the kernel #678 was
+    reported on), require the `check` command. Every form runs on a private copy, and the
+    first one that succeeds replaces the object.
     """
     # objtool prints its usage on stderr.
     help_text = "".join(
@@ -338,39 +340,41 @@ def annotate(object_path: pathlib.Path, objtool: pathlib.Path) -> dict:
     tmp.unlink()
     failures: list[str] = []
     command: list[str] | None = None
+    # `check` belongs last: on 5.19+ it is either gone or a leftover spelling, and on a
+    # 6.8 objtool it is rejected as an unknown action with the usage exit status.
+    placeholder = "<tmp>"
+    attempts: list[tuple[str, list[str], bool]] = []
     if "--output" in help_text:
-        proc = subprocess.run(
-            [str(objtool), *actions, *options, "-o", str(tmp), str(object_path)],
-            capture_output=True,
-            text=True,
+        attempts.append(
+            (
+                "`-o` action form",
+                [str(objtool), *actions, *options, "-o", placeholder, str(object_path)],
+                False,
+            )
         )
+    attempts.append(
+        ("in-place action form", [str(objtool), *actions, *options, placeholder], True)
+    )
+    attempts.append(
+        ("`check` form", [str(objtool), "check", *actions, *options, placeholder], True)
+    )
+    for label, template, rewrites_the_copy in attempts:
+        tmp.unlink(missing_ok=True)
+        if rewrites_the_copy:
+            shutil.copyfile(object_path, tmp)
+        argv = [str(tmp) if arg == placeholder else arg for arg in template]
+        proc = subprocess.run(argv, capture_output=True, text=True)
         if proc.returncode == 0 and tmp.exists():
-            command = [str(objtool), *actions, *options, "-o", "<tmp>", str(object_path)]
-        else:
-            failures.append(
-                f"objtool {' '.join(actions + options)} -o ... exited {proc.returncode}: "
-                f"{proc.stderr.strip()[-800:]}"
-            )
-            tmp.unlink(missing_ok=True)
-    if not tmp.exists():
-        shutil.copyfile(object_path, tmp)
-        proc = subprocess.run(
-            [str(objtool), "check", *actions, *options, str(tmp)],
-            capture_output=True,
-            text=True,
+            command = template
+            break
+        failures.append(
+            f"objtool {label} exited {proc.returncode}: {proc.stderr.strip()[-800:]}"
         )
-        if proc.returncode != 0:
-            failures.append(
-                f"objtool check {' '.join(actions + options)} exited {proc.returncode}: "
-                f"{proc.stderr.strip()[-800:]}"
-            )
-            tmp.unlink(missing_ok=True)
-        else:
-            command = [str(objtool), "check", *actions, *options, "<tmp>"]
-    if not tmp.exists():
+        tmp.unlink(missing_ok=True)
+    if command is None:
         raise SystemExit(
             f"check_return_sites: objtool at {objtool} could not annotate {object_path}; "
-            "it answered neither the 5.19+ action form nor the older `check` form.\n"
+            "it answered none of the `-o` action, in-place action, or `check` forms.\n"
             + "\n".join(failures)
         )
     before, after = coverage(object_path), coverage(tmp)
