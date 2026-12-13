@@ -109,7 +109,12 @@ impl<const N: usize> RbTree<N> {
         self.len == 0
     }
 
-    /// Key of `index`. Panics if `index` is not a node of this tree.
+    /// Key of `index`. Panics only if `index` is out of range.
+    ///
+    /// A released slot still answers with its last stored key, which is zero because releasing
+    /// clears the node. Stock frees the node instead, so reading it there is a use-after-free;
+    /// this bracket does not claim to detect that, because the links alone cannot tell a released
+    /// slot from a live single-node tree. Callers pass indices they hold live.
     pub fn key(&self, index: u32) -> u64 {
         self.nodes[index as usize].key
     }
@@ -643,6 +648,11 @@ mod tests {
         let a = tree.insert(1).unwrap();
         assert!(tree.insert(2).is_ok());
         assert_eq!(tree.insert(3), Err(InsertError::Full));
+        assert_eq!(
+            tree.insert(1),
+            Err(InsertError::InUse),
+            "a duplicate at capacity stays InUse, not Full"
+        );
         tree.remove(a);
         assert_eq!(tree.len(), 1);
         assert!(tree.insert(3).is_ok(), "a released slot must be reusable");
@@ -712,7 +722,13 @@ mod tests {
                     Err(InsertError::InUse) => {
                         assert!(model.iter().any(|(k, _)| *k == key))
                     }
-                    Err(InsertError::Full) => assert_eq!(model.len(), N),
+                    Err(InsertError::Full) => {
+                        // `Full` is only correct for a key the model does not hold: a duplicate
+                        // must stay `InUse` at capacity, or this arm would accept a regression
+                        // that checked capacity before checking for duplicates.
+                        assert_eq!(model.len(), N);
+                        assert!(!model.iter().any(|(k, _)| *k == key), "step {step}");
+                    }
                 }
             }
 
