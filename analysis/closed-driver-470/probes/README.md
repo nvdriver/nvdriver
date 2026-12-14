@@ -31,8 +31,8 @@ run the smallest test that answers the question, and prefer a bounded wait.
 
 | File | What it establishes |
 |---|---|
-| `coherency.c` + `marker.comp` | Classifies a Vulkan compute iteration as correct, host→device broken, device→host broken, or ambiguous. A successful submit and wait with neither GPU-written value visible is ambiguous: the dispatch may not have run, or device-to-host visibility may have failed. |
-| `execprobe.c` | Simpler correctness check: N dispatch+readback cycles, each compared against expected values. A failed submit, failed fence wait, or wrong output makes the iteration fail. |
+| `coherency.c` + `marker.comp` | Classifies a Vulkan compute iteration as correct, host→device broken, device→host broken, or ambiguous. It resets the reused command buffer before recording and stops without reusing resources after a failed submit or wait. A successful submit and wait with neither GPU-written value visible is ambiguous: the dispatch may not have run, or device-to-host visibility may have failed. |
+| `execprobe.c` | Simpler correctness check: N dispatch+readback cycles, each compared against expected values. It resets the reused command buffer before recording and stops without reusing resources after a failed submit or wait. A failed submit, failed fence wait, or wrong output makes the iteration fail. |
 | `vkprobe.c` | Compute pipeline: create device, allocate, bind, dispatch, read back, verify bit-exact. Proves the pipeline *construction* is healthy. Also times repeated submit+wait cycles to detect per-submission state accumulation. |
 | `semtest.c` | Semaphore path matrix: plain submit, binary-semaphore signal, binary-semaphore wait, timeline-signal submit, timeline wait. Isolates which path the driver mishandles. |
 | `tlsprobe.c` | Timeline-semaphore stages timed separately: host signal, counter read, submit-with-signal, queue idle, counter read, wait. Shows exactly which stage fails and how long the failure takes. |
@@ -75,8 +75,8 @@ pointer is an immediate segfault that looks like a driver crash).
 
 | Probe | NVIDIA 470 / GTX 770 | RADV / Kaveri |
 |---|---|---|
-| `coherency` 10 cycles | **10/10 correct** | 10/10 correct |
-| `execprobe` 10 cycles | **10/10 correct**, 0.03-0.30 ms/dispatch | 10/10 correct |
+| `coherency` 10 cycles | prior 10/10 run withdrawn; corrected probe not rerun | 10/10 correct |
+| `execprobe` 10 cycles | prior 10/10 run withdrawn; corrected probe not rerun | 10/10 correct |
 | `vkprobe` compute | PASS (single cycle) | PASS |
 | `vkprobe` 8x submit+wait | flat, ~0.05 ms | flat |
 | `perfprobe` dispatch/copy | flat | flat |
@@ -99,13 +99,20 @@ also ignored the submit and wait results and never incremented its
 `dev_to_host` counter, so an early readback looked exactly like a dropped
 dispatch.
 
-Both probes now reset the fence before every submit
-(`vkResetFences`) and check the submit and wait results. `execprobe` counts a
-failed submit or wait as a failed iteration. `coherency` reports the
-successful-but-invisible case as ambiguous rather than claiming a missing
-dispatch. Re-measured on the same host, card and driver, the 470 driver's
-simple Vulkan compute path is **correct**: `coherency` 10/10, `execprobe`
-10/10 at 0.03-0.30 ms per dispatch.
+**Correction (2026-12-14).** The 2026-12-11 fence fix was incomplete. Both
+probes also reused one primary command buffer without resetting it to the
+initial state before beginning it again. The command pool lacked
+`VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, and the probes made no
+`vkResetCommandBuffer` call. The later 10/10 NVIDIA runs therefore used
+invalid Vulkan usage and do not establish that the proprietary driver's
+simple compute path is correct.
+
+The probes now create a resettable command pool, reset the command buffer
+before every recording, reset the fence only after a successful wait proves
+it is no longer pending, and stop without reusing the fence, command buffer,
+or host buffer after a failed submit or wait. They have been compiled but
+have **not** been re-run on the proprietary NVIDIA host, so that host's
+simple-compute correctness and timing remain unestablished.
 
 **Correction (2026-12-13).** The original `probe.comp` used `v[1]` as its
 loop bound while invocation 1 also wrote `v[1]`, so a concurrent invocation
@@ -115,9 +122,10 @@ could turn a correct dispatch into a false failure; it could not manufacture
 a false success. The corrected probe has been compiled and shader-validated,
 but has not been re-run on the proprietary NVIDIA host in this session.
 
-**Conclusion: the 470 driver's simple Vulkan compute path is correct on
-Kepler**, as are its OpenCL and CUDA paths. What remains wrong on it is the
-**ZAC decode path** (which still segfaults; its mechanism is unexplained) and
-the **timeline-semaphore path** (which fails with `VK_ERROR_DEVICE_LOST` and
-can deadlock the host on close). See
+**Conclusion:** the 470 driver's simple Vulkan compute path is **not
+established** by the prior NVIDIA measurements; the corrected probe still
+needs a rerun. Its OpenCL and CUDA paths remain correct. What is still wrong
+on the proprietary driver is the **ZAC decode path** (which segfaults; its
+mechanism is unexplained) and the **timeline-semaphore path** (which fails
+with `VK_ERROR_DEVICE_LOST` and can deadlock the host on close). See
 `../../../docs/KEPLER_VULKAN_ROOTCAUSE.md`.

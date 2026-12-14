@@ -104,6 +104,7 @@ int main(int argc, char **argv) {
   PFN_vkUpdateDescriptorSets uds = (PFN_vkUpdateDescriptorSets)gdpa(dev, "vkUpdateDescriptorSets");
   PFN_vkCreateCommandPool ccp = (PFN_vkCreateCommandPool)gdpa(dev, "vkCreateCommandPool");
   PFN_vkAllocateCommandBuffers acb = (PFN_vkAllocateCommandBuffers)gdpa(dev, "vkAllocateCommandBuffers");
+  PFN_vkResetCommandBuffer rcb = (PFN_vkResetCommandBuffer)gdpa(dev, "vkResetCommandBuffer");
   PFN_vkBeginCommandBuffer bcb = (PFN_vkBeginCommandBuffer)gdpa(dev, "vkBeginCommandBuffer");
   PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
   PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
@@ -169,6 +170,7 @@ int main(int argc, char **argv) {
   uds(dev, 1, &w, 0, (VkCopyDescriptorSet *)0);
   VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
   cpi.queueFamilyIndex = 0;
+  cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   VkCommandPool pool; ccp(dev, &cpi, (const VkAllocationCallbacks *)0, &pool);
   VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
   cbai.commandPool = pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
@@ -197,11 +199,19 @@ int main(int argc, char **argv) {
       fmmr(dev, 1, &range);
     }
 
-    /* The fence is reused across iterations, so it must be reset to the
-     * unsignaled state before every submit: Vulkan requires the fence passed
-     * to vkQueueSubmit to be unsignaled, and a wait on an already-signaled
-     * fence returns immediately, which would let the readback race the
-     * dispatch. */
+    /* The same command buffer is reused, so it must be returned to the
+     * initial state before every begin.  The pool was created with
+     * VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT for this reset. */
+    VkResult res_reset = rcb(cb, 0);
+    if (res_reset != VK_SUCCESS) {
+      printf("  iter %2d: reset=0x%x -> RESET FAILED\n", it, res_reset);
+      fflush(stdout);
+      break;
+    }
+
+    /* A successful wait from the preceding iteration proves that the fence
+     * is no longer pending, so it is safe to return it to the unsignaled
+     * state before the next submit. */
     crf(dev, 1, &fence);
     bcb(cb, &cbbi);
     cbp(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -211,7 +221,30 @@ int main(int argc, char **argv) {
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
     VkResult res_qs = qs(queue, 1, &si, fence);
-    VkResult res_wait = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    VkResult res_wait = VK_SUCCESS;
+    if (res_qs == VK_SUCCESS) {
+      res_wait = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    }
+
+    if (res_qs != VK_SUCCESS) {
+      /* Do not reuse the host buffer, fence, or command buffer after a failed
+       * submit.  The submission state is not known to be quiescent. */
+      printf("  iter %2d: submit=0x%x wait=not-called -> SUBMIT FAILED (stopping)\n",
+             it, res_qs);
+      submit_failed++;
+      fflush(stdout);
+      break;
+    }
+    if (res_wait != VK_SUCCESS) {
+      /* The timed wait failed, so the submission may still be pending.  Do
+       * not reset the fence, reset the command buffer, rewrite the host
+       * buffer, or submit again. */
+      printf("  iter %2d: submit=0x%x wait=0x%x -> WAIT FAILED (stopping; "
+             "outstanding work not reused)\n", it, res_qs, res_wait);
+      wait_failed++;
+      fflush(stdout);
+      break;
+    }
 
     if (immr) {
       VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
@@ -220,15 +253,7 @@ int main(int argc, char **argv) {
     }
 
     const char *verdict;
-    if (res_qs != VK_SUCCESS) {
-      /* The submission itself failed: nothing was dispatched, and this is a
-       * different fault from the GPU silently ignoring the work. */
-      verdict = "SUBMIT FAILED";
-      submit_failed++;
-    } else if (res_wait != VK_SUCCESS) {
-      verdict = "WAIT FAILED";
-      wait_failed++;
-    } else if (host[1] == INPUT + 1 && host[2] == MARKER) {
+    if (host[1] == INPUT + 1 && host[2] == MARKER) {
       verdict = "correct";
       ok++;
     } else if (host[1] == 0 && host[2] == 0) {

@@ -11,8 +11,8 @@ the GTX 770 deadlocked the **NVIDIA 470 kernel driver** in a way that cannot be
 recovered from userspace: the driver's own `nv_queue` kthread was blocked on a
 mutex, with a spinlock acquisition immediately above it in the stack. The trace
 does **not** establish that `nv_queue` still owned that spinlock while it
-blocked, and every other task that touched the driver piled up behind it in D
-state.
+blocked, or that the other blocked tasks waited on the same mutex; several
+other driver tasks nevertheless remained blocked in D state.
 
 This is a **driver bug, not a ggml bug**: the patch is what was being tested, and
 the deadlock is inside `nvidia.ko`, in `os_acquire_mutex` under `rm_execute_work_item`.
@@ -35,7 +35,7 @@ INFO: task nv_queue:2466 blocked for more than 245 seconds.
   _nv035359rm+0xc/0x30 [nvidia]
   ? _nv035351rm+0x15/0x20 [nvidia]
   ? _nv036195rm+0x18d/0x1c0 [nvidia]
-  ? _raw_spin_lock_irqsave+0xe/0x20      <-- spinlock held here
+  ? _raw_spin_lock_irqsave+0xe/0x20      <-- uncertain spinlock frame
   ? _nv041010rm+0x60/0x280 [nvidia]
   ? rm_execute_work_item+0x56/0x120 [nvidia]
   ? os_execute_work_item+0x4a/0x70 [nvidia]
@@ -45,8 +45,8 @@ INFO: task nv_queue:2466 blocked for more than 245 seconds.
 
 **Hypothesis: a lock-order inversion.** The `nv_queue` stack shows a raw
 spinlock acquisition (`_raw_spin_lock_irqsave`) immediately above a
-semaphore/mutex wait (`os_acquire_mutex` -> `down`), while every other caller of
-the same mutex blocks behind it:
+semaphore/mutex wait (`os_acquire_mutex` -> `down`), while other driver tasks
+are also blocked in mutex acquisition:
 
 ```
 INFO: task zonos3-server:488212 blocked for more than 122 seconds.
@@ -60,13 +60,14 @@ triggers the deadlock. The 470 driver cannot complete a close once the work
 queue is stuck.
 
 **What the stack does and does not establish.** It shows `nv_queue` blocked in
-`down` and shows other threads blocked behind the same mutex, and it shows a
-spinlock acquisition immediately above the block. It does **not** show that
-the blocked thread still *holds* that spinlock -- the spinlock frame is
-marked uncertain -- and it does not establish a reverse lock order from
-another thread. So the inversion is the most plausible reading of the trace,
-not a proven one: a definitive diagnosis needs evidence of lock ownership and
-of the acquisition order on both sides.
+`down` and shows other driver threads blocked in mutex acquisition, and it
+shows a spinlock acquisition immediately above the block. It does **not**
+identify the mutexes or establish that the tasks wait on the same mutex. It
+also does **not** show that the blocked thread still *holds* that spinlock --
+the spinlock frame is marked uncertain -- and it does not establish a reverse
+lock order from another thread. So the inversion is the most plausible reading
+of the trace, not a proven one: a definitive diagnosis needs evidence of mutex
+identity, lock ownership, and the acquisition order on both sides.
 
 State after the deadlock:
 
@@ -80,9 +81,9 @@ $ ps -eo pid,stat,comm | awk '$2 ~ /D/'
 
 All four are in **D state** (uninterruptible sleep). They cannot be killed by a
 signal. `nvidia-smi` itself hangs, and `vulkaninfo` hangs too, because the NVIDIA
-ICD's device open blocks on the same mutex. The host becomes unreachable for any
-work that touches the NVIDIA GPU, and `nvidia-smi`/NVML calls hang rather than
-fail.
+ICD's device open enters the driver's blocked mutex path. The host becomes
+unreachable for any work that touches the NVIDIA GPU, and `nvidia-smi`/NVML
+calls hang rather than fail.
 
 This is the same failure class the repository's `AGENTS.md` describes for
 `geodd03` on 2026-11-18/19: "the original `nvidia` driver then failed its next
@@ -176,9 +177,10 @@ OpenCL 3.0 and runs ZONOS3 faster than realtime.
 
 ## Recovery
 
-The driver deadlock is not recoverable from userspace: the lock owner is in D
-state and cannot be signalled. The host needs a reboot to clear it. The AMD side
-(`amdgpu`) is unaffected, because the deadlock is confined to `nvidia.ko`.
+The driver deadlock was not recoverable from userspace: `nv_queue` remained in
+D state and could not be signalled. The host needed a reboot to clear it. The
+AMD side (`amdgpu`) was unaffected, because the deadlock was confined to
+`nvidia.ko`.
 
 ## Prevention
 

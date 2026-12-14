@@ -109,7 +109,12 @@ else
 fi
 step result_gate python3 tests/vm/test_result_gate.py
 # A fresh tree needs the compat32 probe before the live control test can run.
-if [ "$SKIP_LIVE" = "1" ]; then
+# Never load the module after an earlier validation step failed: the repeated
+# checks in this invocation are authoritative even when a prior offline run
+# passed.
+if [ "$rc" -ne 0 ]; then
+    skip_step live "an earlier validation step failed"
+elif [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
 elif [ ! -x target/compat32-rust-driver ] && ! step compat32_build python3 tools/build_compat32_probe.py \
         --node /dev/nvidia-rsctl --out target/compat32-rust-driver; then

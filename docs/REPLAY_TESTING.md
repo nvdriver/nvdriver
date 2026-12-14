@@ -70,6 +70,30 @@ and the differing byte offset. An accepted mismatch at offset 0 can therefore
 suppress a new mismatch at offset 4 for the same command and size. The loader
 also strips the offset suffix from legacy baseline labels before matching, so
 legacy entries are not matched exactly as stored.
+
+The committed `captures/golden/stock-620.73.04.json` contains **no `pout`
+payload fields**.  Consequently, `--diff-payload` against that file compares
+zero payload bytes; it does not add a byte-level check to the committed
+sequence/status comparison.  To exercise payload comparison, use the
+uncommitted raw stock capture directly:
+
+```sh
+python3 tools/ioctl_capture/replay_diff.py diff \
+  captures/stock/cuda-basic.jsonl cuda-basic \
+  captures/ours/cuda-basic.jsonl --gold-raw --diff-payload
+```
+
+Alternatively, create a local payload-bearing golden from the raw capture:
+
+```sh
+python3 tools/ioctl_capture/replay_diff.py golden \
+  captures/stock/*.jsonl -o /tmp/stock-620-with-payload.json --keep-payload
+```
+
+Raw captures embed machine-specific identifiers and are intentionally not
+committed.  Do not replace the shared golden with a payload-bearing copy
+without the same privacy and review treatment used for the original capture.
+
 Generic ioctl steps compare their normalized node kind, request number, and status.
 For aligned UVM calls that succeeded, the comparator also checks the embedded
 RM status when the stock trace recorded it.
