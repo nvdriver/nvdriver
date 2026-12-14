@@ -110,10 +110,16 @@ pub(super) fn verify_clock_state(
     state: &ClockState,
 ) -> Result<(), NvStatus> {
     let observed = read_clock_state(guard, state.gp102)?;
+    let pci = guard.pci_token();
     for (index, (actual, expected)) in observed.words.iter().zip(&state.words).enumerate() {
         // Compare individual words so LLVM does not emit a kernel GOT memcmp.
         let actual = unsafe { core::ptr::read_volatile(actual) };
         if !gp107_clock_fll::clock_snapshot_word_matches(index, actual, *expected) {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_01c0, index as u32);
+                nv_rs_bringup_note(pci, 0x4c47_01c1, *expected);
+                nv_rs_bringup_note(pci, 0x4c47_01c2, actual);
+            }
             return Err(INVALID_STATE);
         }
     }

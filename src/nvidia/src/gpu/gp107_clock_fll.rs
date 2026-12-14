@@ -47,17 +47,34 @@ impl FllScale {
 /// `_nv020637rm`, `_nv060155rm`), so stock never restores it.
 pub const REQUEST_FIRMWARE_BIT: u32 = 1;
 
+/// Cold-boot DevInit leaves GP102 NAFLL request words in Fixed-Frequency Regime
+/// (`mode = 3` at bits `[3:2]`, `bit 29 = 1`, e.g. `0x3020_030c` for `ndiv = 48`).
+/// Once the PMU executes a `VF_SWITCH` and restores the exact same baseline `ndiv`,
+/// it leaves the controller in Voltage Regime (`mode = 1`, `bit 29 = 0`,
+/// `bit 0 = 1`, e.g. `0x1020_0305` — the same state stock leaves on unload).
+/// Both bits must clear together at the same `ndiv`; flipping either bit alone or
+/// changing any other field is still rejected.
+const COLD_FFR_TO_VR_BITS: u32 = (1 << 29) | (1 << 3);
+
 /// Whether word `index` of the pre-PMU clock snapshot reads back unchanged at
 /// teardown. Layout: 0-1 VID period and duty, then one `(control & lock-enable,
 /// request)` pair per FLL controller. Every bit is compared except
-/// [`REQUEST_FIRMWARE_BIT`] of the request words.
+/// [`REQUEST_FIRMWARE_BIT`] of the request words and the one-way cold-DevInit
+/// FFR (`mode = 3`, `bit 29 = 1`) to PMU VR (`mode = 1`, `bit 29 = 0`) regime
+/// transition at the identical `ndiv`.
 pub fn clock_snapshot_word_matches(index: usize, observed: u32, baseline: u32) -> bool {
-    let ignored = if index >= 2 && index % 2 == 1 {
-        REQUEST_FIRMWARE_BIT
-    } else {
-        0
-    };
-    (observed ^ baseline) & !ignored == 0
+    if index >= 2 && index % 2 == 1 {
+        let diff = (observed ^ baseline) & !REQUEST_FIRMWARE_BIT;
+        if diff == 0 {
+            return true;
+        }
+        return diff == COLD_FFR_TO_VR_BITS
+            && (baseline & COLD_FFR_TO_VR_BITS) == COLD_FFR_TO_VR_BITS
+            && ((baseline >> 2) & 3) == 3
+            && ((observed >> 2) & 3) == 1
+            && (observed & COLD_FFR_TO_VR_BITS) == 0;
+    }
+    observed == baseline
 }
 
 const GP10X_LOWEST_NDIV: u32 = 8;
@@ -340,6 +357,26 @@ mod tests {
         assert!(snapshot_matches(&observed, &baseline));
         // The bit is not restored by stock, so a later session's baseline may carry it.
         assert!(snapshot_matches(&baseline, &observed));
+    }
+
+    #[test]
+    fn clock_snapshot_accepts_cold_devinit_ffr_to_vr_regime_transition_at_same_ndiv() {
+        let baseline = ftw3_baseline(); // 0x3020_030c (mode=3, bit29=1, ndiv=48)
+        let mut observed = baseline;
+        for request in observed[2..].iter_mut().skip(1).step_by(2) {
+            *request = 0x1020_0305; // mode=1, bit29=0, bit0=1, same ndiv=48
+        }
+        assert!(snapshot_matches(&observed, &baseline));
+        // Reverse transition (warm VR -> FFR) is rejected.
+        assert!(!snapshot_matches(&baseline, &observed));
+        // Changing ndiv during FFR -> VR transition is rejected.
+        let mut wrong_ndiv = observed;
+        wrong_ndiv[3] = 0x1020_0315;
+        assert!(!snapshot_matches(&wrong_ndiv, &baseline));
+        // VID duty change is still rejected even when FLL request words match.
+        let mut wrong_vid = observed;
+        wrong_vid[1] ^= 1;
+        assert!(!snapshot_matches(&wrong_vid, &baseline));
     }
 
     #[test]
