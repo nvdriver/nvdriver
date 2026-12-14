@@ -25,10 +25,18 @@ sudo() {
                 shift 2
                 printf '%s\n' "$@" > /work/modprobe-args
             fi ;;
-        tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
-        tee:/etc/modules-load.d/nvdriver.conf) cat > /work/modules-load.conf ;;
+        tee:/etc/modprobe.d/nvdriver.conf)
+            mkdir -p /etc/modprobe.d
+            printf '%s\n' "write-modprobe" >> /work/order.log
+            tee /work/modprobe.conf /etc/modprobe.d/nvdriver.conf > /dev/null ;;
+        tee:/etc/modules-load.d/nvdriver.conf)
+            mkdir -p /etc/modules-load.d
+            printf '%s\n' "write-autoload" >> /work/order.log
+            tee /work/modules-load.conf /etc/modules-load.d/nvdriver.conf > /dev/null ;;
         tee:/etc/systemd/system/nvdriver-devnodes.service) mkdir -p /etc/systemd/system && cat > /etc/systemd/system/nvdriver-devnodes.service ;;
-        mkdir:*|rm:*) "$@" ;;
+        mkdir:*|rm:*)
+            printf '%s\n' "$1 ${!#}" >> /work/order.log
+            "$@" ;;
         systemctl:*) printf '%s\n' "$*" >>/work/systemctl.log; return 0 ;;
         install:*|depmod:*|bash:--bind) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
@@ -52,7 +60,7 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1", unit_present=False, **settings):
+    def exercise(self, staged, extract="1", unit_present=False, stale_autoload=False, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             (work / "etc").mkdir()
@@ -61,6 +69,11 @@ class InstallPreGspFirmware(unittest.TestCase):
                 unit = work / "etc/systemd/system/nvdriver-devnodes.service"
                 unit.parent.mkdir(parents=True)
                 unit.write_text("[Unit]\nDescription=earlier run\n")
+            if stale_autoload:
+                # The autoload entry an earlier AUTOLOAD=1 install left behind.
+                entry = work / "etc/modules-load.d/nvdriver.conf"
+                entry.parent.mkdir(parents=True)
+                entry.write_text("nvidia_rs\n")
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
             (work / "hooks.sh").write_text(HOOKS)
             (work / "sys/module/nvidia_rs").mkdir(parents=True)
@@ -107,6 +120,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             log = work / "systemctl.log"
             self.last_systemctl = log.read_text().splitlines() if log.exists() else []
             self.last_policy_lock_left = (work / "policy.lock").exists()
+            order = work / "order.log"
+            self.last_order = order.read_text().splitlines() if order.exists() else []
+            etc = work / "etc"
+            self.last_etc = {str(path.relative_to(etc)): path.read_text()
+                             for path in etc.rglob("*") if path.is_file()}
             args = work / "extract-args"
             installed = {pack.name: pack.read_bytes()
                          for pack in (work / "firmware" / FIRMWARE).glob("*.fw")}
@@ -206,6 +224,25 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         # /dev/nvidia* nodes its workloads open.
         self.exercise(PACKS, CONFIGURE_MODPROBE="0", BIND_DEV_NODES="1")
         self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
+
+        # Converting a takeover to trial removes the autoload entry before it drops the
+        # blacklist: an interrupted conversion then boots with stock still blocked and
+        # nothing loading nvidia_rs, which keeps the console. The reverse order would
+        # leave nvidia_rs_drm (fbdev=0) able to claim the display ahead of the stock
+        # driver that trial mode is supposed to bring back.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="0", stale_autoload=True)
+        self.assertNotIn("modules-load.d/nvdriver.conf", self.last_etc)
+        self.assertNotIn("blacklist", self.last_etc["modprobe.d/nvdriver.conf"])
+        self.assertLess(self.last_order.index("rm /etc/modules-load.d/nvdriver.conf"),
+                        self.last_order.index("write-modprobe"))
+
+        # An all-off rerun writes no configuration file, but the binder reconcile still
+        # touches systemd state, so it has to take the same lock an opt-in install does:
+        # otherwise its disable can land right after that install enabled the unit.
+        self.exercise(PACKS, unit_present=True)
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertIn("mkdir /work/policy.lock", self.last_order)
         self.assertFalse(self.last_policy_lock_left)
 
 

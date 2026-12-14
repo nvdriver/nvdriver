@@ -294,7 +294,14 @@ If stock `nvidia.ko` previously initialized your GPU during the current boot, **
 
 ### Trial mode (`AUTOLOAD=0`, the default)
 
-The installer loaded `nvidia_rs` for the current boot and wrote no boot-time policy, so a reboot **ends the trial**: stock `nvidia` initializes the GPU again and the module is not loaded. That is the intended recovery path and needs no step of its own.
+With `CONFIGURE_MODPROBE=1` (the default), the installer loaded `nvidia_rs` for the current boot only and removed the boot-time policy it manages, so a reboot **ends the trial**: stock `nvidia` initializes the GPU again and the module is not loaded. That is the intended recovery path and needs no step of its own. The installer verifies both files after the conversion and aborts if one of them still says otherwise; if a run was interrupted, rerun `./install.sh`, or check by hand:
+
+```sh
+ls /etc/modules-load.d/nvdriver.conf 2>/dev/null             # must print nothing
+grep -E '^(blacklist|install) nvidia' /etc/modprobe.d/nvdriver.conf   # must match nothing
+```
+
+With `CONFIGURE_MODPROBE=0` the installer writes no boot-time policy at all, so it cannot end a takeover: a blacklist or an autoload entry you manage yourself (a drop-in under `/etc/modprobe.d` or `/etc/modules-load.d`, a systemd unit, or the initramfs) still decides the next boot. Remove it, or run `./uninstall.sh`, before relying on the stock fallback.
 
 The only thing to rebuild is a stale initramfs: if an earlier `AUTOLOAD=1` install embedded a blacklist for stock `nvidia` in the boot image, rebuild it with the command for your distribution above, so the blacklist is gone and the stock driver can take the card back. The live `/etc/modprobe.d/nvdriver.conf` was already rewritten by the installer; the initramfs is the copy that survives a reboot.
 

@@ -227,6 +227,9 @@ release_policy_lock() {
 }
 acquire_policy_lock() {
   local tries=${NVDRIVER_POLICY_LOCK_TRIES:-60}
+  # /run/lock is not guaranteed to exist (minimal images, hosts without systemd), and a
+  # missing parent would turn every acquire into a full wait that ends in the ERROR path.
+  sudo install -d -m 0755 "$(dirname -- "$POLICY_LOCK")" 2>/dev/null || true
   while ! sudo mkdir -- "$POLICY_LOCK" 2>/dev/null; do
     tries=$((tries - 1))
     if [ "$tries" -le 0 ]; then
@@ -238,7 +241,12 @@ acquire_policy_lock() {
   POLICY_LOCK_HELD=1
   trap release_policy_lock EXIT
 }
-if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ]; then
+if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
+   [ -e /etc/systemd/system/nvdriver-devnodes.service ]; then
+  # The binder reconcile below writes systemd state even when every configuration
+  # switch is off, so an existing unit puts that run in the same lock domain as an
+  # install that enables it: without the lock an all-off rerun could disable the
+  # unit right after a concurrent opt-in install enabled it.
   acquire_policy_lock
 fi
 
@@ -466,21 +474,37 @@ EOF
     echo "note: stock nvidia is blacklisted and nvidia_rs loads at boot via /etc/modules-load.d/nvdriver.conf"
   else
     # Options only: no blacklist, no install override, no char-major-195 alias, so the
-    # stock driver still loads at boot and takes the card back on a reboot. An earlier
-    # run's file is overwritten here, which is how a blacklist left behind gets removed.
+    # stock driver still loads at boot and takes the card back on a reboot. The autoload
+    # entry goes first and the blacklist is dropped after it: an interrupted conversion
+    # then boots with stock still blacklisted and nothing loading nvidia_rs, which leaves
+    # the console to the firmware driver. The other order would drop the blacklist while
+    # nvidia_rs still autoloads, so a reboot could put nvidia_rs_drm (fbdev=0) in front of
+    # the stock driver trial mode is meant to bring back. Both files are read back below.
+    if [ -e /etc/modules-load.d/nvdriver.conf ]; then
+      sudo rm -f /etc/modules-load.d/nvdriver.conf
+      echo "note: removed /etc/modules-load.d/nvdriver.conf so the next boot does not autoload nvidia_rs"
+    fi
     {
       cat <<'EOF'
 # Managed by nvdriver ./install.sh (AUTOLOAD=0: stock nvidia stays loadable on purpose)
 EOF
       nvdriver_modprobe_options
     } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
-    if [ -e /etc/modules-load.d/nvdriver.conf ]; then
-      sudo rm -f /etc/modules-load.d/nvdriver.conf
-      echo "note: removed /etc/modules-load.d/nvdriver.conf so the next boot does not autoload nvidia_rs"
+    # A leftover autoload entry or a blacklist means the conversion stopped half-way, so
+    # the next boot would not end the trial. Fail now and name the fix instead of leaving
+    # a machine that silently ignores the fallback it was promised.
+    if [ -e /etc/modules-load.d/nvdriver.conf ] ||
+       grep -qE '^[[:space:]]*(blacklist[[:space:]]+nvidia|install[[:space:]]+nvidia[[:space:]])' /etc/modprobe.d/nvdriver.conf; then
+      echo "ABORT: the trial configuration is only half applied (an nvdriver autoload entry or a stock nvidia blacklist is still in place). Rerun ./install.sh before rebooting." >&2
+      exit 1
     fi
     echo "note: nvidia_rs loads in this run only, and stock nvidia comes back on the next boot; pass AUTOLOAD=1 to blacklist stock and autoload nvidia_rs at boot"
     echo "      this rewrites the live configuration only: if the initramfs still carries an earlier nvdriver blacklist, rebuild it before rebooting (Step 5 in docs/INSTALL.md)"
   fi
+fi
+
+if [ "$CONFIGURE_MODPROBE" != "1" ]; then
+  echo "note: CONFIGURE_MODPROBE=0 leaves boot-time policy alone: nothing was written to or removed from /etc/modprobe.d or /etc/modules-load.d, so what loads or blacklists NVIDIA modules at boot is still yours to change"
 fi
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
