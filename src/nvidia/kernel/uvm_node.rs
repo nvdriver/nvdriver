@@ -169,6 +169,10 @@ struct SysmemPageTree {
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
+    /// Zeroed level-4 (4 KiB) tables detached from PDE0 by `unmap_2m`: indices `0..reclaim_ready`
+    /// have completed a GPU TLB flush and are ready for reuse; `reclaim_ready..len` await flush.
+    reclaim_4k: KernelVec<u32>,
+    reclaim_ready: u32,
     semaphore_pools: KernelVec<Option<SemaphoreMapping>>,
     /// The windows held by a valid 2 MiB PTE that have unmapped pages ([`Pde0Entry::set_unmapped`]).
     unmapped: KernelVec<UnmappedPages>,
@@ -277,9 +281,9 @@ impl SysmemPageTree {
             .drain_all(|tok| unsafe { nv_rs_rmapi_os_quarantine_retained(tok) });
     }
 
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            active: false,
+            active: core::hint::black_box(false),
             v3: false,
             gsp_backed: false,
             globals_mapped: false,
@@ -291,8 +295,10 @@ impl SysmemPageTree {
             owner: 0,
             gpu_id: 0,
             dev: ptr::null_mut(),
-            root_phys: 0,
+            root_phys: core::hint::black_box(0),
             pages: KernelVec::new(),
+            reclaim_4k: KernelVec::new(),
+            reclaim_ready: core::hint::black_box(0),
             semaphore_pools: KernelVec::new(),
             unmapped: KernelVec::new(),
             unmapped_lost: false,
@@ -452,6 +458,8 @@ impl SysmemPageTree {
             Self::release_page(dev, page);
         }
         self.pages.clear_and_free();
+        self.reclaim_4k.clear_and_free();
+        self.reclaim_ready = 0;
         for mapping in self.semaphore_pools.iter().flatten() {
             let pool = &mut pools.pools.as_mut_slice()[mapping.pool];
             pool.tree_refs -= 1;
@@ -976,11 +984,50 @@ impl SysmemPageTree {
         self.tlb_rollback_pending || self.pdb_detached || self.quarantine_unset_pending
     }
 
+    /// Marks all detached, zeroed 4 KiB page tables reusable after a confirmed GPU TLB flush.
+    fn promote_pending_reclaim_4k(&mut self) {
+        self.reclaim_ready = self.reclaim_4k.len() as u32;
+    }
+
+    /// Pops one post-TLB-flush zeroed 4 KiB table from `reclaim_4k[0..reclaim_ready]`, O(1).
+    fn pop_free_pt_4k(&mut self) -> Option<usize> {
+        let ready = self.reclaim_ready as usize;
+        if ready == 0 {
+            return None;
+        }
+        let take = ready - 1;
+        let last = self.reclaim_4k.len() - 1;
+        let slice = self.reclaim_4k.as_mut_slice();
+        let idx = slice[take];
+        if take != last {
+            slice[take] = slice[last];
+        }
+        let _ = self.reclaim_4k.pop();
+        self.reclaim_ready = take as u32;
+        Some(idx as usize)
+    }
+
+    /// Returns a clean, unlinked 4 KiB table directly into the reusable prefix of `reclaim_4k`.
+    fn push_free_pt_4k(&mut self, idx: u32) {
+        if self.reclaim_4k.push(idx).is_none() {
+            return;
+        }
+        let ready = self.reclaim_ready as usize;
+        let last = self.reclaim_4k.len() - 1;
+        if ready != last {
+            let slice = self.reclaim_4k.as_mut_slice();
+            slice[last] = slice[ready];
+            slice[ready] = idx;
+        }
+        self.reclaim_ready = (ready + 1) as u32;
+    }
+
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
         let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
         if res.is_ok() {
             self.clear_all_pending_splits();
             self.tlb_rollback_pending = false;
+            self.promote_pending_reclaim_4k();
         }
         res
     }
@@ -1107,13 +1154,26 @@ impl Pde0Entry for Pde0Slot<'_> {
     }
 
     fn alloc_table(&mut self) -> Option<usize> {
-        // outside the tree until `write_pde` records it in the PDE0 directory's child array
+        // Reuse a zeroed, post-TLB-flush 4 KiB table if one is available; otherwise allocate fresh.
+        // Either way it stays outside the tree until `write_pde` links it into the PDE0 child array.
+        if let Some(idx) = self.tree.pop_free_pt_4k() {
+            return Some(idx);
+        }
         self.tree.alloc_page(4)
     }
 
     fn free_table(&mut self, table: usize) {
-        // `write_4k` frees the table it allocated before anything else was allocated, and before `write_pde`
-        self.tree.release_last_page(table);
+        // `write_4k` frees an unlinked split table on first-invalidate failure. If it was freshly
+        // allocated at the tail of `pages`, pop and release it; if recycled from `reclaim_4k`,
+        // scrub the split PTEs and return it to the reusable prefix.
+        if table.checked_add(1) == Some(self.tree.pages.len()) {
+            self.tree.release_last_page(table);
+        } else if let Ok(idx) = u32::try_from(table) {
+            for i in 0..512u32 {
+                self.tree.write64(table, i * 8, 0);
+            }
+            self.tree.push_free_pt_4k(idx);
+        }
     }
 
     fn write_pte(&mut self, table: usize, index: u16, pte: u64) {
@@ -1124,6 +1184,12 @@ impl Pde0Entry for Pde0Slot<'_> {
         let off = self.offset();
         self.tree.write64(self.p0, off, 0);
         self.tree.write64(self.p0, off + 8, 0);
+        if let Some(table) = self.tree.find_child(self.p0, self.slot) {
+            self.tree.children_mut(self.p0)[usize::from(self.slot)] = 0;
+            if let Ok(idx) = u32::try_from(table) {
+                let _ = self.tree.reclaim_4k.push(idx);
+            }
+        }
     }
 
     fn write_pde(&mut self, table: usize) {
@@ -1158,6 +1224,7 @@ impl Pde0Entry for Pde0Slot<'_> {
         if ok {
             self.tree.clear_all_pending_splits();
             self.tree.tlb_rollback_pending = false;
+            self.tree.promote_pending_reclaim_4k();
         }
         ok
     }
@@ -2926,10 +2993,19 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool, rollb
     }
     // 2. Flush GPU TLBs before returning backing host pages to Linux.
     let mut all_flushed = true;
-    for tree in trees.iter().filter(participates) {
+    for tree in trees.iter_mut() {
+        if !participates(&&*tree) {
+            continue;
+        }
         if rmapi_lock_held {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-        } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+            if tree.flush_tlb_checked().is_err() {
+                tree.tlb_rollback_pending = true;
+                all_flushed = false;
+            }
+        } else if unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+            tree.promote_pending_reclaim_4k();
+        } else {
+            tree.tlb_rollback_pending = true;
             all_flushed = false;
         }
     }
@@ -4395,6 +4471,72 @@ mod tests {
         tree.clear_all_pending_splits();
         assert!(!tree.pending_split_slot(p0, slot_a));
         assert!(!tree.has_pending_splits);
+        tree.destroy(&mut pools);
+        pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn unmap_2m_detaches_4k_table_and_reclaims_it_for_huge_page_reuse() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        // Simulate `cuMemAllocHost_v2` mapping a 2 MiB window with 4 KiB sysmem PTEs.
+        let va = 4 * PAGE_2M;
+        for i in 0..512u64 {
+            assert!(tree.map_page_4k_kind(
+                va + i * PAGE_4K,
+                0x1_0000_0000 + i * PAGE_4K,
+                false,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_PITCH,
+            ));
+        }
+        let pages_after_4k = tree.pages.len();
+        let p0 = tree.find_dir0(va).unwrap();
+        let slot = tree.indices(va).3;
+        assert!(tree.find_child(p0, slot).is_some());
+
+        // Simulate `cuMemFreeHost` unmapping the full 2 MiB window.
+        tree.unmap_range(va, PAGE_2M);
+        assert!(tree.find_child(p0, slot).is_none());
+        assert_eq!(tree.read64(p0, u32::from(slot) * 16), 0);
+        assert_eq!(tree.read64(p0, u32::from(slot) * 16 + 8), 0);
+        assert_eq!(tree.reclaim_4k.len(), 1);
+        assert_eq!(tree.reclaim_ready, 0);
+
+        // After a confirmed TLB flush, the detached 4 KiB table becomes reusable.
+        tree.promote_pending_reclaim_4k();
+        assert_eq!(tree.reclaim_4k.len(), 1);
+        assert_eq!(tree.reclaim_ready, 1);
+
+        // Subsequent 2 MiB VRAM mapping at the exact same VA gets a 2 MiB huge-page PTE.
+        let vram_pte = mmu_v2::make_pte_4k_kind(
+            0x2000_0000,
+            true,
+            Protection::ReadWriteAtomic,
+            true,
+            mmu_v2::PTE_KIND_PITCH,
+        );
+        assert_eq!(tree.write_pte_2m(va, vram_pte), HugeMapResult::Mapped);
+
+        // A later 4 KiB mapping at another window reuses the recycled table instead of growing `pages`.
+        let va2 = 5 * PAGE_2M;
+        assert!(tree.map_page_4k_kind(
+            va2,
+            0x1_0020_0000,
+            false,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_PITCH,
+        ));
+        assert!(tree.reclaim_4k.is_empty());
+        assert_eq!(tree.reclaim_ready, 0);
+        assert_eq!(tree.pages.len(), pages_after_4k);
+
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
     }

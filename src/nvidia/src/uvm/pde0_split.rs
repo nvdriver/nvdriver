@@ -131,18 +131,18 @@ pub fn unmap_4k<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
     }
 }
 
-/// Unmaps the whole window of `entry`: every PTE of its 4 KiB table is written to 0, or, without a table, both halves
-/// of the entry are written to 0 and the record of unmapped pages is dropped.
+/// Unmaps the whole window of `entry`: if a 4 KiB table is attached, every PTE of that table is written to 0 first,
+/// and in all cases both halves of the PDE0 entry are cleared (detaching any 4 KiB table so the window can be mapped
+/// with a 2 MiB huge-page PTE again once the caller invalidates the TLB) and the unmapped-page record is dropped.
 pub fn unmap_2m<E: Pde0Entry>(entry: &mut E) {
     if let Some(table) = entry.table() {
         for i in 0..512u16 {
             entry.write_pte(table, i, 0);
         }
-    } else {
-        entry.clear();
-        entry.forget_unmapped();
-        entry.set_pending_invalidate(false);
     }
+    entry.clear();
+    entry.forget_unmapped();
+    entry.set_pending_invalidate(false);
 }
 
 /// The result of [`write_4k`].

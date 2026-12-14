@@ -747,18 +747,20 @@ fn a_whole_window_unmap_drops_the_unmapped_pages() {
     assert_eq!(s.m.ops, [Op::Alloc(0), Op::Pde(0), Op::Pte(0, 7)]);
 }
 
-/// A whole-window unmap of a split window writes 0 to every PTE of its table and keeps the table, as master's
-/// `unmap_range` did; a 2 MiB PTE is then refused.
+/// A whole-window unmap of a split window writes 0 to every PTE of its table, then clears and detaches the PDE0
+/// entry so a subsequent 2 MiB huge-page mapping at the same VA succeeds after the caller flushes the TLB.
 #[test]
 fn a_whole_window_unmap_of_a_table_clears_every_pte() {
     let mut s = Seq::new(sys(0x4000_0000));
     assert_eq!(s.write(7, sys(0x9000)), Write4k::Split);
     s.m.ops.clear();
     s.unmap_2m();
-    let want: Vec<Op> = (0..512).map(|i| Op::Pte(0, i)).collect();
+    let mut want: Vec<Op> = (0..512).map(|i| Op::Pte(0, i)).collect();
+    want.push(Op::Clear);
+    want.push(Op::Forget);
     assert_eq!(s.m.ops, want);
-    assert_eq!(s.m.pde, Some(0));
-    assert_eq!(s.write_2m(sys(0x8000_0000)), Write2m::HasTable);
+    assert_eq!(s.m.pde, None);
+    assert_eq!(s.write_2m(sys(0x8000_0000)), Write2m::Written);
 }
 
 /// Without memory to record an unmapped page, a 2 MiB PTE is not split afterwards: the 4 KiB write fails and the
