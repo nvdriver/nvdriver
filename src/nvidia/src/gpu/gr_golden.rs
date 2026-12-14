@@ -145,7 +145,7 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
     }
 }
 
-pub(crate) use super::bar0_poll::is_pri_fault_word as is_pri_error;
+pub use super::bar0_poll::is_pri_fault_word as is_pri_error;
 
 pub const fn checked_pri_status(value: u32) -> Option<u32> {
     if is_pri_error(value) {

@@ -75,19 +75,11 @@ static NVOS61_VBLANK_INFLIGHT: [AtomicU32; MAX_NVOS61_VBLANK_CBS] =
 #[inline(always)]
 fn arch_family_from_boot0(boot0: u32) -> nv_rs_core::gpu::chip_arch::ArchFamily {
     use nv_rs_core::gpu::chip_arch::ArchFamily;
-    match (boot0 >> 20) & 0x1ff {
-        0x110..=0x11f => ArchFamily::Maxwell1,
-        0x120..=0x12f => ArchFamily::Maxwell2,
-        0x130..=0x13f => ArchFamily::Pascal,
-        0x140..=0x14f => ArchFamily::Volta,
-        0x160..=0x16f => ArchFamily::Turing,
-        0x170..=0x17f => ArchFamily::Ampere,
-        0x180..=0x18f => ArchFamily::Hopper,
-        0x190..=0x19f => ArchFamily::Ada,
-        0x1a0..=0x1af => ArchFamily::Blackwell1,
-        0x1b0..=0x1bf => ArchFamily::Blackwell2,
-        0x1c0..=0x1cf => ArchFamily::Rubin,
-        _ => ArchFamily::Volta,
+    // The arch ladder lives in one place: `ArchFamily::from_boot0_arch`.
+    // An unrecognised architecture keeps the historical Volta fallback.
+    match ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1ff) {
+        Some(family) => family,
+        None => ArchFamily::Volta,
     }
 }
 
@@ -762,9 +754,10 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
         };
         use nv_rs_core::gpu::chip_arch::ArchFamily;
         let arch_id = (boot0 >> 20) & 0x1ff;
-        let boot42_impl = (boot0 >> 20) & 0xf;
+        let boot42_arch = (arch_id & 0x1f0) >> 4;
+        let boot42_impl = arch_id & 0xf;
         let family = arch_family_from_boot0(boot0);
-        let prof = DisplayProfile::for_chip(family, boot42_impl);
+        let prof = DisplayProfile::for_chip(family, boot42_arch, boot42_impl);
         let is_turing_plus = matches!(
             family,
             ArchFamily::Turing
@@ -1311,6 +1304,34 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = (gpu_id, h_client, h_channel, h_ctxdma);
+        0x56
+    }
+}
+
+/// Detaches display channel `class`/`inst` from its push buffer through
+/// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`) with nothing bound, so the FE
+/// push-buffer client stops reading instance memory the next driver will reuse. The equivalent of nouveau
+/// `r535_chan_fini()` -> `r535_disp_chan_set_pushbuf(..., NULL)`.
+/// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
+    gpu_id: u32,
+    h_client: u32,
+    h_class: u32,
+    h_instance: u32,
+) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::gsp_route::modeset_gsp_detach_pushbuf(gpu_id, h_client, h_class, h_instance)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, h_client, h_class, h_instance);
         0x56
     }
 }

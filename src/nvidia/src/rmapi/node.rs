@@ -52,6 +52,8 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
 /// (`0x20400`), and the 11 pre-GSP FB/L2/bus-width geometry registers
 /// (`FbGeometry::REGISTERS`).
+/// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
+/// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
 pub const ATTACH_REGISTERS: [u32; 41] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
@@ -95,6 +97,17 @@ pub const ATTACH_REGISTERS: [u32; 41] = [
     super::gpu::FbGeometry::REGISTERS[9],
     super::gpu::FbGeometry::REGISTERS[10],
 ];
+
+/// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
+/// there, the sensor stock reads for it (`thermal_power::temperature_register`).
+pub const ATTACH_TEMPERATURE: usize = 29;
+
+/// Whether a failed read of attach register `index` leaves the snapshot publishable, the
+/// word being passed on as all ones (no reading): only the temperature, which no other attach
+/// fact uses. A failed read of any other register publishes nothing.
+pub const fn attach_register_optional(index: usize) -> bool {
+    index == ATTACH_TEMPERATURE
+}
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,16 +745,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// The cache key of a request the cache may answer or keep: the command is cacheable
     /// in the current mode and the request passed what `_nv015942rm` checks before the
     /// lookup (not a NULL command, `flags & 3` clear, an existing client, the table's size
-    /// and a pointer). `None` in the key means the object has no GPU attribute.
-    fn cache_request(
-        &self,
-        caller: &Caller,
-        request: &Control,
-    ) -> Option<(&'static ControlMethod, Option<u8>)> {
+    /// and a pointer). The client need not belong to the calling file: the original answers from the
+    /// cache before any ownership check (oracle case `gpu-control-cache`). `None` in the key means the
+    /// object has no GPU attribute.
+    fn cache_request(&self, request: &Control) -> Option<(&'static ControlMethod, Option<u8>)> {
         if request.cmd & 0x3fff == 0
             || request.flags & 3 != 0
             || request.cmd == client::CMD_BUILD_VERSION
-            || self.server.client_owner(request.client) != Some(caller.owner)
+            || self.server.client_owner(request.client).is_none()
         {
             return None;
         }
@@ -856,7 +867,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_CONTROL
                 if self
-                    .cache_request(&caller, &control_request(top))
+                    .cache_request(&control_request(top))
                     .is_some_and(|(method, key)| {
                         method.param_size as usize <= MAX_PARAMS
                             && key.is_some_and(|key| self.cache.may_hit(key, method, caller.admin))
@@ -933,20 +944,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_FB_INFO_V1 && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 128 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::FB_INFO_MAX_LIST_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == crate::rmapi::gpu::CMD_BUS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x33 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::BUS_INFO_MAX_LIST_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == 0x80_1104 && params.len() == 16 {
             // NV0080_CTRL_CMD_GR_GET_INFO: { u32 grInfoListSize; u32 pad; NvP64 grInfoList; }, up to the interface's
@@ -1007,11 +1024,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_BIOS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 32 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::BIOS_INFO_MAX_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == memory::CMD_MEM_SURFACE_INFO && params.len() == 16 {
             let count = word(params, 0);
@@ -2815,8 +2835,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Err(st) => {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
                 let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
-                let pending_client = if plan.dma_sparse { plan.client } else { 0 };
-                let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
                 if let Some(old) = existing_live {
                     if mapped_bytes == 0 && !failed_unconfirmed && !failed_touched {
                         return Ok(st);
@@ -2873,24 +2891,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         );
                         return Err(st);
                     }
-                    let pending_rec = crate::rmapi::gpu::DmaMapRecord {
-                        client: pending_client,
-                        dma: pending_dma,
-                        memory: 0,
-                        resolved_mem: 0,
-                        gpu: plan.gpu,
-                        space_pdb: plan.space_pdb,
-                        space_id: plan.space_id,
-                        va: plan.va_aligned,
-                        size: full_span,
-                        phys_gpu: plan.phys_gpu,
-                        phys_size: plan.size,
-                        phys_backing: Some(plan.mem.backing),
-                        pending_cleanup: true,
-                        hw_mapped: engine.has_engine(),
-                        mem_mapper_cleanup: false,
-                        dma_sparse: plan.dma_sparse,
-                    };
+                    let pending_rec =
+                        Self::pending_dma_record(plan, engine, plan.va_aligned, full_span);
                     match self.classes.record_dma_map(pending_rec) {
                         Ok(Some(superseded)) => {
                             self.rollback_dma_va_table_after_pending(
@@ -2944,26 +2946,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         });
                         self.classes
                             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                        let _ = self
-                            .classes
-                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                client: pending_client,
-                                dma: pending_dma,
-                                memory: 0,
-                                resolved_mem: 0,
-                                gpu: plan.gpu,
-                                space_pdb: plan.space_pdb,
-                                space_id: plan.space_id,
-                                va: plan.va_aligned,
-                                size: pending_len,
-                                phys_gpu: plan.phys_gpu,
-                                phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
-                                pending_cleanup: true,
-                                hw_mapped: engine.has_engine(),
-                                mem_mapper_cleanup: false,
-                                dma_sparse: plan.dma_sparse,
-                            });
+                        let _ = self.classes.record_dma_map(Self::pending_dma_record(
+                            plan,
+                            engine,
+                            plan.va_aligned,
+                            pending_len,
+                        ));
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
@@ -2980,26 +2968,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if unconfirmed_len != 0 {
                         self.classes
                             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                        let _ = self
-                            .classes
-                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                client: pending_client,
-                                dma: pending_dma,
-                                memory: 0,
-                                resolved_mem: 0,
-                                gpu: plan.gpu,
-                                space_pdb: plan.space_pdb,
-                                space_id: plan.space_id,
-                                va: unconfirmed_va,
-                                size: unconfirmed_len,
-                                phys_gpu: plan.phys_gpu,
-                                phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
-                                pending_cleanup: true,
-                                hw_mapped: engine.has_engine(),
-                                mem_mapper_cleanup: false,
-                                dma_sparse: plan.dma_sparse,
-                            });
+                        let _ = self.classes.record_dma_map(Self::pending_dma_record(
+                            plan,
+                            engine,
+                            unconfirmed_va,
+                            unconfirmed_len,
+                        ));
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
@@ -3011,6 +2985,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// The pending-cleanup record left when a DMA map must stay visible to a
+    /// deferred scrub after the engine mapping was rolled back. `va`/`size`
+    /// describe the range that still needs cleaning; sparse maps retain their
+    /// client/dma so the scrub can find the object.
+    fn pending_dma_record(
+        plan: &DmaMapExecPlan,
+        engine: &dyn Engine,
+        va: u64,
+        size: u64,
+    ) -> crate::rmapi::gpu::DmaMapRecord {
+        crate::rmapi::gpu::DmaMapRecord {
+            client: if plan.dma_sparse { plan.client } else { 0 },
+            dma: if plan.dma_sparse { plan.dma } else { 0 },
+            memory: 0,
+            resolved_mem: 0,
+            gpu: plan.gpu,
+            space_pdb: plan.space_pdb,
+            space_id: plan.space_id,
+            va,
+            size,
+            phys_gpu: plan.phys_gpu,
+            phys_size: plan.size,
+            phys_backing: Some(plan.mem.backing),
+            pending_cleanup: true,
+            hw_mapped: engine.has_engine(),
+            mem_mapper_cleanup: false,
+            dma_sparse: plan.dma_sparse,
+        }
+    }
+
     #[inline(never)]
     fn record_pending_dma_cleanup(
         &mut self,
@@ -3018,33 +3022,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         plan: &DmaMapExecPlan,
     ) {
-        let pending_client = if plan.dma_sparse { plan.client } else { 0 };
-        let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
         let existing_live =
             self.classes
                 .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
         self.classes
             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-        match self
-            .classes
-            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                client: pending_client,
-                dma: pending_dma,
-                memory: 0,
-                resolved_mem: 0,
-                gpu: plan.gpu,
-                space_pdb: plan.space_pdb,
-                space_id: plan.space_id,
-                va: plan.va_aligned,
-                size: plan.map_len_aligned,
-                phys_gpu: plan.phys_gpu,
-                phys_size: plan.size,
-                phys_backing: Some(plan.mem.backing),
-                pending_cleanup: true,
-                hw_mapped: engine.has_engine(),
-                mem_mapper_cleanup: false,
-                dma_sparse: plan.dma_sparse,
-            }) {
+        match self.classes.record_dma_map(Self::pending_dma_record(
+            plan,
+            engine,
+            plan.va_aligned,
+            plan.map_len_aligned,
+        )) {
             Ok(Some(old)) => {
                 self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
                 if let Some(old_backing) = old.phys_backing {
@@ -4591,7 +4579,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_CONTROL
                 if self
-                    .cache_request(caller, &control_request(top))
+                    .cache_request(&control_request(top))
                     .is_some_and(|(method, key)| {
                         params.len() == method.param_size as usize
                             && key.is_some_and(|key| {
@@ -4609,7 +4597,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if result == status::OK {
                     // The key is taken after the handler, as the original stores at
                     // copy-out; an object without a GPU attribute stores nothing.
-                    if let Some((method, Some(key))) = self.cache_request(caller, &request) {
+                    if let Some((method, Some(key))) = self.cache_request(&request) {
                         self.cache.set(key, method, params);
                     }
                 }
@@ -6533,13 +6521,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             None => CeState::Unknown,
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
-        let tsense = values[29];
-        if (tsense >> 20) != 0xbad && tsense != u32::MAX {
-            let c = (tsense & 0x1ff) as i32;
-            if (1..=125).contains(&c) {
-                facts.temp_celsius = c;
-            }
-        }
+        // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
+        // (`DieSensor`). No reading is unknown (0), never a stale or low value.
+        let sensor = crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0);
+        facts.temp_celsius = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
+            values[ATTACH_TEMPERATURE]
+        })
+        .unwrap_or(0);
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
         let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
         fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
@@ -6549,6 +6537,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         facts.gpu_initialized = true;
         Ok(())
+    }
+
+    /// The BAR0 offset the adapter reads for attach register `index` of the GPU behind
+    /// `minor`: [`ATTACH_REGISTERS`]`[index]`, except at [`ATTACH_TEMPERATURE`], where it is
+    /// the temperature sensor of the chip. `None` for an unknown GPU or index.
+    pub fn gpu_attach_register(&self, minor: u32, index: usize) -> Option<u32> {
+        let facts = self
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
+        let register = *ATTACH_REGISTERS.get(index)?;
+        Some(if index == ATTACH_TEMPERATURE {
+            crate::gpu::thermal_power::temperature_register(
+                crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0),
+            )
+        } else {
+            register
+        })
     }
 
     /// A file of the device node was released. With the last one the GPU is detached and

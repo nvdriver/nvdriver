@@ -1042,9 +1042,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_query_copy_engines_caps(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        iface_mut()
-            .query_copy_engines_caps_into(device, &mut *out_caps)
-            .0
+        // Stock builds this reply from the RM's CE controls; a GV100 answers from the CE map
+        // the RM read, so UVM is offered only the engines that map backs (#500).
+        let iface = iface_mut();
+        let gpu_id = iface.device_hw_ids(device).map(|(gpu_id, _)| gpu_id);
+        crate::rmapi_node::with_gpu_facts(gpu_id, |facts| {
+            iface.query_copy_engines_caps_with_rm_into(device, facts, &mut *out_caps)
+        })
+        .0
     }
 }
 
@@ -4024,22 +4029,31 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        let (peer_a, peer_b, nvlink_links) =
+        let (peer_a, peer_b, nvlink_links, pcie_ok) =
             match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
                 (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
-                    let nvl = crate::rmapi_node::nvlink_link_count(g_a, g_b);
+                    let nvl_ab = crate::rmapi_node::nvlink_link_count(g_a, g_b);
+                    let nvl_ba = crate::rmapi_node::nvlink_link_count(g_b, g_a);
+                    let nvl = if nvl_ab > 0 && nvl_ba > 0 {
+                        nvl_ab.min(nvl_ba)
+                    } else {
+                        0
+                    };
+                    let ok = crate::rmapi_node::pcie_p2p_allowed(g_a, g_b);
                     match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
-                        Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl),
-                        None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl),
+                        Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl, ok),
+                        None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl, ok),
                     }
                 }
-                _ => (INVALID_PEER_ID, INVALID_PEER_ID, 0),
+                _ => (INVALID_PEER_ID, INVALID_PEER_ID, 0, false),
             };
         let link = PeerLink {
             link_type: if nvlink_links > 0 {
                 UvmLinkType::NvLink2
-            } else {
+            } else if pcie_ok {
                 UvmLinkType::Pcie
+            } else {
+                UvmLinkType::None
             },
             peer_id_a_to_b: peer_a,
             peer_id_b_to_a: peer_b,
