@@ -26,8 +26,8 @@ sudo() {
                 printf '%s\n' "$@" > /work/modprobe-args
             fi ;;
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
-        tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
-            cat >/dev/null ;;
+        tee:/etc/modules-load.d/nvdriver.conf) cat > /work/modules-load.conf ;;
+        tee:/etc/systemd/system/nvdriver-devnodes.service) cat >/dev/null ;;
         install:*|systemctl:*|depmod:*|bash:--bind) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
@@ -98,12 +98,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             installed = {pack.name: pack.read_bytes()
                          for pack in (work / "firmware" / FIRMWARE).glob("*.fw")}
             config = work / "modprobe.conf"
+            autoload = work / "modules-load.conf"
             return (args.read_text().splitlines() if args.exists() else [], installed,
                     (work / "modprobe-args").read_text().splitlines(),
-                    config.read_text() if config.exists() else None)
+                    config.read_text() if config.exists() else None,
+                    autoload.read_text() if autoload.exists() else None)
 
     def assert_extracts_missing_packs(self, staged, families):
-        args, installed, _, _ = self.exercise(staged)
+        args, installed, _, _, _ = self.exercise(staged)
         self.assertEqual(args, [
             f"--rm-object /usr/src/{RM_OBJECT} --family {family}" for family in families
         ])
@@ -125,12 +127,12 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assert_extracts_missing_packs([], ["all"])
 
     def test_skips_extraction_when_all_packs_are_staged(self):
-        args, installed, _, _ = self.exercise(PACKS)
+        args, installed, _, _, _ = self.exercise(PACKS)
         self.assertEqual(args, [])
         self.assertEqual(installed, dict.fromkeys(PACKS, b"staged"))
 
     def test_extraction_opt_out_still_installs_staged_packs(self):
-        args, installed, _, _ = self.exercise(["gv100.fw"], extract="0")
+        args, installed, _, _, _ = self.exercise(["gv100.fw"], extract="0")
         self.assertEqual(args, [])
         self.assertEqual(installed, {"gv100.fw": b"staged"})
 
@@ -146,7 +148,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         )
         for name, bind_nodes, configure_modprobe, settings, expected in cases:
             with self.subTest(name=name):
-                _, _, loaded, config = self.exercise(
+                _, _, loaded, config, _ = self.exercise(
                     PACKS, BIND_DEV_NODES=bind_nodes, CONFIGURE_MODPROBE=configure_modprobe, **settings,
                 )
                 self.assertEqual([arg for arg in loaded if arg.startswith("uvm_sysfs_compat=")], expected)
@@ -157,6 +159,21 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     directives = [line.split() for line in config.splitlines()]
                     saved = [words[2:] for words in directives if words[:2] == ["options", "nvidia_rs"]]
                     self.assertEqual(saved, [loaded])
+
+    def test_autoload_is_opt_in(self):
+        # Boot autoload and the stock blacklist go together: leaving them on by default
+        # boots a driver that has no framebuffer yet with nothing behind it.
+        _, _, _, config, autoload = self.exercise(PACKS, CONFIGURE_MODPROBE="1")
+        self.assertIsNotNone(config)
+        self.assertNotIn("blacklist", config)
+        self.assertNotIn("install nvidia", config)
+        self.assertIsNone(autoload)
+
+        _, _, _, config, autoload = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", AUTOLOAD="1")
+        self.assertIn("blacklist nvidia\n", config)
+        self.assertIn("install nvidia /bin/false\n", config)
+        self.assertEqual(autoload.splitlines()[0], "nvidia_rs")
 
 
 if __name__ == "__main__":

@@ -49,6 +49,14 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+# Autoloading at boot and the stock blacklist come as one package, and it is opt-in.
+# AUTOLOAD=0 (default) writes module options only: the stock driver keeps loading at
+# boot, so a reboot after a failed bring-up comes back with a working desktop instead
+# of nvidia_rs_drm with fbdev=0 (no console, no framebuffer) while the blacklist keeps
+# stock out and there is no way to see why. AUTOLOAD=1 is for a machine that runs
+# nvidia_rs as its only display driver: blacklist stock, point char-major-195-* at
+# nvidia_rs, and autoload the modules from modules-load.d.
+AUTOLOAD=${AUTOLOAD:-0}
 # Keep stock NVIDIA modules loaded by default when the user opted into side-by-side mode
 # (BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0) so another GPU retains its stock driver.
 if [ -z "${UNLOAD_STOCK+x}" ]; then
@@ -222,8 +230,10 @@ if [ "$UNLOAD_STOCK" = "1" ]; then
     # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
     module_list=$(lsmod)
     if grep -q "^$m " <<<"$module_list"; then
-      if [ "$CONFIGURE_MODPROBE" = "1" ]; then
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; modprobe blacklist will keep it out after reboot." >&2
+      if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$AUTOLOAD" = "1" ]; then
+        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; the modprobe blacklist will keep it out after reboot." >&2
+      elif [ "$CONFIGURE_MODPROBE" = "1" ]; then
+        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; AUTOLOAD=0 writes no blacklist, so stock takes the card back on the next boot." >&2
       else
         sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
       fi
@@ -378,10 +388,19 @@ for ko in "${KO_FILES[@]}"; do
 done
 sudo depmod -a "$KREL"
 
+# Module options are the same in both modes; only the file that carries them differs.
+nvdriver_modprobe_options() {
+  printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS"
+  if [ "$LOAD_DESKTOP_KMS" = "1" ] && [ "$HAS_DRM_KO" = "1" ]; then
+    echo "options nvidia_rs_drm modeset=1"
+  fi
+}
+
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
-  echo "== configure modprobe & autoload =="
-  {
-    cat <<'EOF'
+  echo "== configure modprobe & autoload (AUTOLOAD=$AUTOLOAD) =="
+  if [ "$AUTOLOAD" = "1" ]; then
+    {
+      cat <<'EOF'
 # Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)
 blacklist nouveau
 blacklist nvidia
@@ -394,26 +413,40 @@ install nvidia_modeset /bin/false
 install nvidia_uvm /bin/false
 alias char-major-195-* nvidia_rs
 EOF
-    printf 'options nvidia_rs %s\n' "$MODPROBE_ARGS"
-    if [ "$LOAD_DESKTOP_KMS" = "1" ] && [ "$HAS_DRM_KO" = "1" ]; then
-      echo "options nvidia_rs_drm modeset=1"
-    fi
-  } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
-  {
-    echo "nvidia_rs"
-    if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
-      if [ "$HAS_MODESET_KO" = "1" ]; then
-        echo "nvidia_rs_modeset"
+      nvdriver_modprobe_options
+    } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
+    {
+      echo "nvidia_rs"
+      if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
+        if [ "$HAS_MODESET_KO" = "1" ]; then
+          echo "nvidia_rs_modeset"
+        fi
+        if [ "$HAS_DRM_KO" = "1" ]; then
+          echo "nvidia_rs_drm"
+        fi
       fi
-      if [ "$HAS_DRM_KO" = "1" ]; then
-        echo "nvidia_rs_drm"
+      if [ "$BUILD_BRIDGES" = "1" ]; then
+        echo "nvidia_rs_uvm_bridge"
+        echo "nvidia_rs_modeset_bridge"
       fi
+    } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
+    echo "note: stock nvidia is blacklisted and nvidia_rs loads at boot via /etc/modules-load.d/nvdriver.conf"
+  else
+    # Options only: no blacklist, no install override, no char-major-195 alias, so the
+    # stock driver still loads at boot and takes the card back on a reboot. An earlier
+    # run's file is overwritten here, which is how a blacklist left behind gets removed.
+    {
+      cat <<'EOF'
+# Managed by nvdriver ./install.sh (AUTOLOAD=0: stock nvidia stays loadable on purpose)
+EOF
+      nvdriver_modprobe_options
+    } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
+    if [ -e /etc/modules-load.d/nvdriver.conf ]; then
+      sudo rm -f /etc/modules-load.d/nvdriver.conf
+      echo "note: removed /etc/modules-load.d/nvdriver.conf so the next boot does not autoload nvidia_rs"
     fi
-    if [ "$BUILD_BRIDGES" = "1" ]; then
-      echo "nvidia_rs_uvm_bridge"
-      echo "nvidia_rs_modeset_bridge"
-    fi
-  } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
+    echo "note: nvidia_rs loads in this run only, and stock nvidia comes back on reboot; pass AUTOLOAD=1 to blacklist stock and autoload nvidia_rs at boot"
+  fi
 fi
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
