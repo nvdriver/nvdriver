@@ -3078,7 +3078,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	 * page-backed sysmem.
 	 */
 	if (dev->rm_disp_ready && dev->h_client != 0 && dev->caps.bar1_phys != 0 &&
-	    !(flags & 1U)) {
+	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
 		u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
 		u32 slot = (u32)(hid & 0xffffU);
 		u32 h_mem = NV_KMS_H_FB_MEM_BASE + slot;
@@ -3215,7 +3215,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		}
 	}
 
-	if (dev->rm_open && dev->caps.bar1_phys != 0 && !(flags & 1U)) {
+	if (dev->rm_open && dev->caps.bar1_phys != 0 &&
+	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
 		struct nv_rs_modeset_vram_alloc va;
 
 		memset(&va, 0, sizeof(va));

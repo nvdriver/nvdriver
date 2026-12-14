@@ -2698,7 +2698,12 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	pitch = ALIGN((u64)args->width * DIV_ROUND_UP(args->bpp, 8), 256);
 	size = PAGE_ALIGN(pitch * args->height);
 
-	nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, 0);
+	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
+	 * file_priv->filp == NULL) require kernel vmap(); back them with scannable
+	 * page-backed sysmem since direct BAR1 kernel vmaps return -EOPNOTSUPP (#1525). */
+	nv_gem = nv_rs_gem_create_nvkms(
+		nv_dev, size, 0, 0,
+		(!file_priv || !file_priv->filp) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
 	if (IS_ERR(nv_gem))
 		return PTR_ERR(nv_gem);
 
