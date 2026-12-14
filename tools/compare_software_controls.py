@@ -178,6 +178,8 @@ def main(argv=None):
         ],
     }
     a.out.parent.mkdir(parents=True, exist_ok=True)
+    if a.out.exists() and any(a.out.samefile(path) for path in (a.original, a.rust)):
+        p.error("--out must not overwrite an input capture")
     a.out.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({
         "passed": report["passed"],
