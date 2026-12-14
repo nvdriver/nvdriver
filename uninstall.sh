@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Undo ./install.sh: unload nvdriver, remove its modules and the host configuration it
 # wrote (modprobe.d, modules-load.d, udev rule, /dev/nvidia* bind-mount service, CDI patch).
 #
@@ -17,9 +17,9 @@ stock_rm_live() {
   # lsmod also lists modules that have not completed initialization.
   local name state dev
   while read -r name _ _ _ state _; do
-    [ "$name" = nvidia ] && [ "$state" = Live ] || continue
+    [[ "$name" == nvidia && "$state" == Live ]] || continue
     for dev in /sys/bus/pci/drivers/nvidia/*:*:*.*; do
-      [ ! -e "$dev" ] || return 0
+      [[ ! -e "$dev" ]] || return 0
     done
     return 1
   done < /proc/modules
@@ -32,9 +32,9 @@ possibly_private_gpu() {
   local alias_rdev candidate candidate_rdev device_key devname
   alias_rdev=$(stat -L --format='%t:%T' -- "$1") || return 0
   for candidate in /dev/nvidia-rs-rmapi-gpu[0-9]*; do
-    [ ! -L "$candidate" ] && [ -c "$candidate" ] || continue
+    [[ ! -L "$candidate" && -c "$candidate" ]] || continue
     candidate_rdev=$(stat --format='%t:%T' -- "$candidate") || return 0
-    [ "$candidate_rdev" != "$alias_rdev" ] || return 0
+    [[ "$candidate_rdev" != "$alias_rdev" ]] || return 0
   done
   # The original pathname can disappear while a custom device inode survives.
   # Consult the kernel's current registration, not just the /dev inventory.
@@ -52,27 +52,25 @@ possibly_private_gpu() {
 # util-linux before 2.37 returned 1 for both errors and non-mounts.
 alias_mount_state() {
   local rc message target
-  if message=$(LC_ALL=C mountpoint --nofollow -- "$1" 2>/dev/null); then
-    echo mounted
-  else
-    rc=$?
-    if [ "$rc" -eq 32 ]; then
-      echo unmounted
+  rc=0
+  message=$(LC_ALL=C mountpoint --nofollow -- "$1" 2>/dev/null) || rc=$?
+  if (( rc == 0 )); then
+    echo unmounted
+  elif (( rc == 32 )); then
+    echo unmounted
     # Require the legacy non-mount result and a successful independent lookup.
     # These aliases are direct children of /dev, so only /dev or / can contain them.
-    elif [ "$rc" -eq 1 ] && [ "$message" = "$1 is not a mountpoint" ] &&
-        [ -e "$1" ] && [ ! -L "$1" ] &&
+  elif (( rc == 1 )) && [[ "$message" == "$1 is not a mountpoint" && -e "$1" && ! -L "$1" ]] &&
         target=$(findmnt -nrf -o TARGET --target "$1" 2>/dev/null) &&
-        { [ "$target" = /dev ] || [ "$target" = / ]; }; then
-      echo unmounted
-    else
-      echo "ERROR: cannot inspect mount state at $1 (status $rc)." >&2
-      return 1
-    fi
+        [[ "$target" == /dev || "$target" == / ]]; then
+        echo unmounted
+  else
+    echo "ERROR: cannot inspect mount state at $1 (status $rc)." >&2
+    return 1
   fi
 }
 
-if [ "$UNLOAD" = "1" ]; then
+if [[ "$UNLOAD" == "1" ]]; then
   echo "== unload =="
   if have_systemd; then
     # Keep the daemon if it can serve stock GPUs or the module state is unknown.
@@ -86,7 +84,7 @@ if [ "$UNLOAD" = "1" ]; then
   # bind mounts the service did not own (e.g. from install.sh's own --bind)
   cleanup_failed=0
   for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-    [ ! -L "$f" ] && [ -e "$f" ] || continue
+    [[ ! -L "$f" && -e "$f" ]] || continue
     # This fallback also runs without an installed helper, so resolve its source here.
     case "${f##*/}" in
       nvidiactl) source=/dev/nvidia-rs-rmapi-ctl ;;
@@ -97,10 +95,10 @@ if [ "$UNLOAD" = "1" ]; then
         if ! [[ "$index" =~ ^(0|[1-9][0-9]*)$ ]]; then
           # A custom numeric alias may be a real GPU bind mount. Never
           # unmount a user-defined path automatically; refuse possible nvdriver mounts.
-          if [ -c "$f" ]; then
+          if [[ -c "$f" ]]; then
             if ! mounted=$(alias_mount_state "$f"); then
               cleanup_failed=1
-            elif [ "$mounted" = mounted ] && possibly_private_gpu "$f"; then
+            elif [[ "$mounted" == mounted ]] && possibly_private_gpu "$f"; then
               echo "ERROR: custom nvdriver mount or unverified device at $f; detach it before retrying." >&2
               cleanup_failed=1
             fi
@@ -113,9 +111,8 @@ if [ "$UNLOAD" = "1" ]; then
       cleanup_failed=1
       continue
     fi
-    if [ "$mounted" = mounted ]; then
-      if [ -L "$source" ] || [ ! -c "$source" ] || [ ! -c "$f" ] ||
-          [ ! "$source" -ef "$f" ]; then
+    if [[ "$mounted" == mounted ]]; then
+      if [[ -L "$source" || ! -c "$source" || ! -c "$f" || ! "$source" -ef "$f" ]]; then
         echo "WARN: preserving unrelated or unverified mount at $f." >&2
         cleanup_failed=1
         continue
@@ -126,14 +123,14 @@ if [ "$UNLOAD" = "1" ]; then
         continue
       fi
       # A successful unmount can expose another (unverified) mount layer.
-      if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+      if [[ ! -e "$f" && ! -L "$f" ]]; then
         continue
       fi
       if ! mounted=$(alias_mount_state "$f"); then
         cleanup_failed=1
         continue
       fi
-      if [ "$mounted" = mounted ]; then
+      if [[ "$mounted" == mounted ]]; then
         echo "ERROR: $f is still mounted after verified unmount." >&2
         cleanup_failed=1
         continue
@@ -142,10 +139,10 @@ if [ "$UNLOAD" = "1" ]; then
     # Remove regular-file placeholders created by bind_dev_nodes.sh (including
     # those already unmounted by nvdriver-devnodes.service); preserve real char
     # devices, non-empty files, symlinks, and anything still mounted.
-    if [ -f "$f" ] && [ ! -c "$f" ] && [ ! -L "$f" ] && [ ! -s "$f" ]; then
+    if [[ -f "$f" && ! -c "$f" && ! -L "$f" && ! -s "$f" ]]; then
       if ! mounted=$(alias_mount_state "$f"); then
         cleanup_failed=1
-      elif [ "$mounted" = unmounted ]; then
+      elif [[ "$mounted" == unmounted ]]; then
         sudo rm -f -- "$f"
       else
         echo "ERROR: $f became mounted before placeholder cleanup." >&2
@@ -153,7 +150,7 @@ if [ "$UNLOAD" = "1" ]; then
       fi
     fi
   done
-  if [ "$cleanup_failed" -ne 0 ]; then
+  if (( cleanup_failed != 0 )); then
     echo "ERROR: manual alias cleanup incomplete; resolve the preserved mounts before retrying uninstall. Driver modules and configuration have not been removed." >&2
     exit 1
   fi
@@ -161,7 +158,7 @@ if [ "$UNLOAD" = "1" ]; then
     # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
     module_list=$(lsmod)
     if grep -q "^$m " <<<"$module_list"; then
-      if [ "$m" = nvidia_rs ]; then
+      if [[ "$m" == nvidia_rs ]]; then
         # fuser exits 1 both for "no clients" and for a scanner that cannot run, so prove it
         # works first: this shell holds /dev/null open, and a working fuser must see that.
         exec 9</dev/null
@@ -177,7 +174,8 @@ if [ "$UNLOAD" = "1" ]; then
           case "${node##*/}" in
             nvidia[0-9]*)
               if ! [[ "${node#/dev/nvidia}" =~ ^(0|[1-9][0-9]*)$ ]]; then
-                [ -c "$node" ] && possibly_private_gpu "$node" || continue
+                #shellcheck disable=SC2015
+                [[ -c "$node" ]] && possibly_private_gpu "$node" || continue
                 custom_gpu_nodes+=("$node")
               fi ;;
           esac
@@ -188,11 +186,11 @@ if [ "$UNLOAD" = "1" ]; then
         # Keep checking conventional UVM and modeset names in either case.
         if stock_rm_live &&
             read -r compat_major 2>/dev/null < /sys/module/nvidia_rs/parameters/compat_chardev_major &&
-            [ "$compat_major" = N ]; then
+            [[ "$compat_major" == N ]]; then
           client_nodes=(/dev/nvidia-rs* /dev/nvidia-uvm* /dev/nvidia-modeset "${custom_gpu_nodes[@]}")
         fi
         # A process with a device node open is a real client: leave its GPUs bound.
-        if [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
+        if (( "${#client_nodes[@]}" > 0 )) && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: $m has open clients and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2
           continue
         fi
@@ -200,14 +198,14 @@ if [ "$UNLOAD" = "1" ]; then
         # is removed; unbinding runs that teardown (docs/GPU_BRINGUP_GUIDE.md).
         unbound=()
         for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-          [ -e "$d" ] || continue
+          [[ -e "$d" ]] || continue
           if echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
             unbound+=("${d##*/}")
           fi
         done
         # The check above and the unbind are separate steps, so a program can open a GPU node
         # between them; the unbind then removes that GPU under it. Name that loss.
-        if [ ${#unbound[@]} -gt 0 ] && [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
+        if (( ${#unbound[@]} > 0 && "${#client_nodes[@]}" > 0 )) && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: a program opened a GPU node during uninstall and has lost its GPU (sudo fuser -v /dev/nvidia*); restart it after the module is reloaded." >&2
         fi
         if ! sudo rmmod "$m" 2>/dev/null; then
@@ -226,12 +224,12 @@ if [ "$UNLOAD" = "1" ]; then
 fi
 
 echo "== remove modules =="
-if command -v dkms >/dev/null 2>&1 && [ -n "$(dkms status -m nvdriver 2>/dev/null || true)" ]; then
+if command -v dkms >/dev/null 2>&1 && [[ -n "$(dkms status -m nvdriver 2>/dev/null || true)" ]]; then
   echo "WARN: nvdriver is registered with DKMS; leaving its modules to DKMS." >&2
   echo "      Remove them with: sudo dkms remove nvdriver/<version> --all" >&2
 else
   for dir in /lib/modules/*/updates/nvdriver; do
-    [ -d "$dir" ] || continue
+    [[ -d "$dir" ]] || continue
     krel=${dir#/lib/modules/}
     krel=${krel%%/*}
     sudo rm -rf -- "$dir"
@@ -248,13 +246,13 @@ for f in \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
   /usr/local/sbin/nvdriver-cdi-patch \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf; do
-  if [ -e "$f" ]; then
+  if [[ -e "$f" ]]; then
     sudo rm -f -- "$f"
     echo "removed $f"
   fi
 done
 sudo rmdir /etc/systemd/system/nvidia-cdi-refresh.service.d 2>/dev/null || true
-if [ -e /etc/systemd/system/nvdriver-devnodes.service ]; then
+if [[ -e /etc/systemd/system/nvdriver-devnodes.service ]]; then
   if have_systemd; then
     sudo systemctl disable nvdriver-devnodes.service 2>/dev/null || true
   fi
@@ -268,7 +266,7 @@ if command -v udevadm >/dev/null 2>&1; then
   sudo udevadm control --reload-rules 2>/dev/null || true
 fi
 
-if [ "$REMOVE_FIRMWARE" = "1" ] && [ -d /lib/firmware/nvidia-rs ]; then
+if [[ "$REMOVE_FIRMWARE" == "1" && -d /lib/firmware/nvidia-rs ]]; then
   sudo rm -rf /lib/firmware/nvidia-rs
   echo "removed /lib/firmware/nvidia-rs"
 fi
