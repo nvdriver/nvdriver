@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Module-scoped offline checks; never load/unload a module or open a GPU node.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 AREAS="memory legacy layout regions heap-inputs acr wpr sec2 hs-wpr upload launch run unmap control inputs tlb pf-cpu pte-policy bar2"
 
@@ -10,7 +10,7 @@ case "${1:-}" in
         # Every area in turn, for tools/validate_all.sh. Exit 2 (SKIP there) when the
         # oracle prerequisites are absent; any area that fails is exit 1.
         # The interpreter default is the top-level Makefile's.
-        if [ -z "${REA_PYTHON:-}" ] && [ -x "$HOME/.local/opt/rea-python/bin/python" ]; then
+        if [[ -z "${REA_PYTHON:-}" && -x "$HOME/.local/opt/rea-python/bin/python" ]]; then
             REA_PYTHON="$HOME/.local/opt/rea-python/bin/python"
         fi
         export REA_PYTHON="${REA_PYTHON:-python3}"
@@ -79,7 +79,7 @@ case "${1:-}" in
         cargo test -p nv-rs-core --lib gpu::gp106_wpr:: -- --include-ignored
         ;;
     sec2)
-        if [ ! -f target/gp106-acr/layout.bin ]; then
+        if [[ ! -f target/gp106-acr/layout.bin ]]; then
             "${REA_PYTHON:-python3}" tools/gp106/acr_firmware.py
         fi
         "${REA_PYTHON:-python3}" tools/gp106/sec2.py
@@ -87,9 +87,9 @@ case "${1:-}" in
         cargo test -p nv-rs-core --lib mmu::gp106_sec2:: -- --include-ignored
         ;;
     hs-wpr)
-        if [ ! -f target/gp106-acr/layout.bin ] ||
-           [ ! -f target/gp106-acr/image-0.bin ] ||
-           [ ! -f target/gp106-acr/image-1.bin ]; then
+        if [[ ! -f target/gp106-acr/layout.bin ||
+              ! -f target/gp106-acr/image-0.bin ||
+              ! -f target/gp106-acr/image-1.bin ]]; then
             "${REA_PYTHON:-python3}" tools/gp106/acr_firmware.py
         fi
         "${REA_PYTHON:-python3}" tools/gp106/hs_wpr.py
@@ -129,7 +129,7 @@ case "${1:-}" in
         cargo test -p nv-rs-core --lib gpu::gp106_sec2_control:: -- --include-ignored
         ;;
     launch)
-        if [ ! -f target/gp106-acr/loader-code.bin ]; then
+        if [[ ! -f target/gp106-acr/loader-code.bin ]]; then
             "${REA_PYTHON:-python3}" tools/gp106/acr_firmware.py
         fi
         "${REA_PYTHON:-python3}" tools/gp106/sec2_launch.py
