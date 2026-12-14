@@ -22,8 +22,8 @@ maintainer privately instead of posting details in a public issue or PR.
 
 ## Scope
 
-`nvdriver` is an early-stage, pre-1.0 project under active development on `master` without stable tagged releases yet.
+`nvdriver` is a fast-moving, pre-1.0 project under active development on `master` with tagged preview releases.
 
-- **Critical / exploitable vulnerabilities:** Report via GitHub Private Vulnerability Reporting above. Full embargoed advisory-fork -> release -> publish coordination will become the standard once tagged releases are cut.
-- **Routine bugs & hardening:** While pre-1.0, ordinary bug fixes, bounds checks, and code hardening can be submitted as normal issues or pull requests against `master`.
-- Reports against current `master` are what we can act on; older snapshots may already be fixed. Forks and downstream packages (for example the AUR package) are maintained separately, so please report issues affecting them to their own maintainers as well.
+- **Critical / exploitable vulnerabilities:** Report via GitHub Private Vulnerability Reporting above so fixes can be prepared in private advisory forks and coordinated with the next tagged release before publication.
+- **Routine bugs & hardening:** Ordinary bug fixes, bounds checks, and code hardening can be submitted as normal issues or pull requests against `master`.
+- Reports against current `master` and the latest tagged release are what we can act on; older snapshots may already be fixed. Forks and downstream packages (for example the AUR package) are maintained separately, so please report issues affecting them to their own maintainers as well.
