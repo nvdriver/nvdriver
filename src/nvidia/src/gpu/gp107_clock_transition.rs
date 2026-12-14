@@ -244,6 +244,168 @@ pub fn boost_operating_point(
     Ok(OperatingPoint { clocks, rail })
 }
 
+/// Pure VF point filter and comparator used by `highest_point_within`: accepts points in
+/// `[min_mhz, max_mhz]` whose clamped voltage fits `max_voltage_uv` and passes `voltage_allowed`,
+/// preferring highest frequency and breaking ties by lowest voltage.
+fn consider_peak_vf_point<F>(
+    chosen: Option<(u8, VfPair)>,
+    program_index: u8,
+    point: VfPair,
+    min_mhz: u16,
+    max_mhz: u16,
+    minimum_uv: u32,
+    max_voltage_uv: u32,
+    voltage_allowed: &F,
+) -> Option<(u8, VfPair)>
+where
+    F: Fn(u32) -> bool,
+{
+    if point.frequency_mhz < min_mhz || point.frequency_mhz > max_mhz {
+        return chosen;
+    }
+    let target_uv = point.voltage_uv.max(minimum_uv);
+    if target_uv > max_voltage_uv || !voltage_allowed(target_uv) {
+        return chosen;
+    }
+    let better = match chosen {
+        None => true,
+        Some((_, old)) => {
+            point.frequency_mhz > old.frequency_mhz
+                || (point.frequency_mhz == old.frequency_mhz && point.voltage_uv < old.voltage_uv)
+        }
+    };
+    if better {
+        Some((program_index, point))
+    } else {
+        chosen
+    }
+}
+
+/// Highest VFE-evaluated GPC VF point within `[min_mhz, max_mhz]` and voltage limits.
+fn highest_point_within<F>(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
+    status: &[u8],
+    domain_index: u8,
+    min_mhz: u16,
+    max_mhz: u16,
+    minimum_uv: u32,
+    max_voltage_uv: u32,
+    voltage_allowed: F,
+) -> Result<(u8, VfPair), NvStatus>
+where
+    F: Fn(u32) -> bool,
+{
+    let (first, last) = domains
+        .domains()
+        .find(|domain| domain.index == domain_index)
+        .and_then(|domain| domain.program_range)
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let mut chosen: Option<(u8, VfPair)> = None;
+    programs.visit_vf_programs(domains, LUT_POINTS, |program| {
+        if !(first..=last).contains(&program.program_index) {
+            return Ok(());
+        }
+        for index in program.first..=program.last {
+            let point = evaluated_point(status, usize::from(index))?;
+            chosen = consider_peak_vf_point(
+                chosen,
+                program.program_index,
+                point,
+                min_mhz,
+                max_mhz,
+                minimum_uv,
+                max_voltage_uv,
+                &voltage_allowed,
+            );
+        }
+        Ok(())
+    })?;
+    chosen.ok_or(NvStatus::NOT_SUPPORTED)
+}
+
+/// Derive the highest factory VFE-evaluated P0 boost operating point strictly within the board's
+/// VBIOS clock bounds, optional `max_gpc2_mhz` cap, optional `max_voltage_uv` cap, and regulator
+/// VID step predicate. XBAR2CLK and SYS2CLK scale via the board's VBIOS slave ratios.
+pub fn peak_boost_operating_point<F>(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    max_gpc2_mhz: Option<u16>,
+    max_voltage_uv: Option<u32>,
+    voltage_allowed: F,
+) -> Result<OperatingPoint, NvStatus>
+where
+    F: Fn(u32) -> bool,
+{
+    let pstates = ClockPstates::from_rom(rom)?;
+    let boost = pstates
+        .turbo_boost_clock(0)
+        .or_else(|| pstates.boost_clock(0))
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let active = pstates
+        .state_by_id(boost.pstate_id)
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let domains = ClockDomains::from_rom(rom)?;
+    let programs = ClockPrograms::from_rom(rom)?;
+    let gpc = active.clocks[usize::from(GPC_DOMAIN)];
+    let base_mhz = u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
+    let freq_cap = max_gpc2_mhz.map_or(gpc.max_mhz, |cap| cap.min(gpc.max_mhz));
+    if freq_cap < gpc.min_mhz {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let memory = active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz;
+    let video = active.clocks[usize::from(VIDEO_DOMAIN)].max_mhz;
+    let memory_point = point_at_or_above(&domains, &programs, status, MEMORY_DOMAIN, memory)?;
+    let video_point = point_at_or_above(&domains, &programs, status, VIDEO_DOMAIN, video)?;
+    let minimum_uv = memory_point.1.voltage_uv.max(video_point.1.voltage_uv);
+    let max_uv = max_voltage_uv.unwrap_or(u32::MAX);
+    let gpc_point = highest_point_within(
+        &domains,
+        &programs,
+        status,
+        GPC_DOMAIN,
+        gpc.min_mhz.max(base_mhz.min(freq_cap)),
+        freq_cap,
+        minimum_uv,
+        max_uv,
+        voltage_allowed,
+    )?;
+    let slave = |domain, mask| {
+        let master_index = domains
+            .domains()
+            .find(|entry| entry.index == domain)
+            .and_then(|entry| entry.master_index)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let (master, point) = match master_index {
+            GPC_DOMAIN => gpc_point,
+            MEMORY_DOMAIN => memory_point,
+            VIDEO_DOMAIN => video_point,
+            _ => return Err(NvStatus::NOT_SUPPORTED),
+        };
+        let ratio = programs
+            .slave_ratio(master, domain)
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        slave_frequency(
+            fll,
+            mask,
+            point.frequency_mhz,
+            ratio,
+            active.clocks[usize::from(domain)],
+        )
+    };
+    let clocks = FllClocks {
+        gpc_khz: u32::from(gpc_point.1.frequency_mhz) * 1000,
+        xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK)?,
+        sys_khz: slave(SYS_DOMAIN, SYS2CLK)?,
+    };
+    let rail = LogicRail {
+        target_uv: gpc_point.1.voltage_uv.max(minimum_uv),
+        minimum_uv,
+    };
+    Ok(OperatingPoint { clocks, rail })
+}
+
 /// Restore the FLL clocks, then the logic-rail voltage. Clocks come first and gate the
 /// rail: when the clock restore fails the clocks may still be above what the baseline
 /// voltage supports, so the voltage restore is not attempted and both flags stay set for
@@ -546,5 +708,61 @@ mod tests {
             Ok(())
         );
         assert!(log.is_empty());
+    }
+
+    #[test]
+    fn highest_point_within_respects_caps_vid_filter_and_tie_breaks_by_lowest_voltage() {
+        let candidates = [
+            VfPair {
+                frequency_mhz: 3164,
+                voltage_uv: 881_250,
+            },
+            VfPair {
+                frequency_mhz: 3746,
+                voltage_uv: 1_062_500,
+            },
+            VfPair {
+                frequency_mhz: 3746,
+                voltage_uv: 1_050_000,
+            },
+            VfPair {
+                frequency_mhz: 3796,
+                voltage_uv: 1_093_750,
+            },
+            VfPair {
+                frequency_mhz: 3822,
+                voltage_uv: 1_062_501,
+            }, // non-VID step
+        ];
+        let run = |max_mhz: u16, max_uv: u32| -> Option<VfPair> {
+            let vid_step = |uv: u32| uv.is_multiple_of(6_250);
+            candidates
+                .into_iter()
+                .fold(None, |acc, point| {
+                    consider_peak_vf_point(acc, 0, point, 3164, max_mhz, 831_250, max_uv, &vid_step)
+                })
+                .map(|(_, pair)| pair)
+        };
+        assert_eq!(
+            run(3822, 1_062_500),
+            Some(VfPair {
+                frequency_mhz: 3746,
+                voltage_uv: 1_050_000
+            })
+        );
+        assert_eq!(
+            run(3822, 1_093_750),
+            Some(VfPair {
+                frequency_mhz: 3796,
+                voltage_uv: 1_093_750
+            })
+        );
+        assert_eq!(
+            run(3500, 1_062_500),
+            Some(VfPair {
+                frequency_mhz: 3164,
+                voltage_uv: 881_250
+            })
+        );
     }
 }

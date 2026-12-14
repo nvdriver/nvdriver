@@ -259,6 +259,10 @@ static const struct kernel_param_ops gp10x_mclk_p0_ops = {
 };
 module_param_cb(gp10x_mclk_p0, &gp10x_mclk_p0_ops, &gp10x_mclk_p0, 0644);
 MODULE_PARM_DESC(gp10x_mclk_p0, "GP102 GDDR5X P8(405MHz)<->P0(5508MHz) MCLK switch (0=off/restore, 1=state dump (arms and restores the 0x132128 clock counter) + no-op/FB_STOP SEQ probe, 2=FBIO init+SEQ1 at 405MHz, 3=enable P0 5508MHz during CUDA boost). A change is not applied live: modes 0-2 are serviced when the GPU is next idle (no boost owner, clocks and rail at baseline), mode 3 takes effect at the next boost acquisition, and writing 0 during a boost leaves memory at P0 until that boost is released. A non-zero mode set before a runtime starts is serviced at that runtime's first idle tick");
+static unsigned int gp10x_boost_max_mhz = 0;
+module_param(gp10x_boost_max_mhz, uint, 0644);
+MODULE_PARM_DESC(gp10x_boost_max_mhz, "Optional GP102 peak GPC boost ceiling in 1x MHz (0=auto: P102-100 uses VBIOS P0 VF peak up to 1.0625V guarded by 1Hz TSENSE thermal guard, other GP102/GP107 use standard VBIOS boost; non-zero clamps peak VF selection to min(val*2, VBIOS max))");
+u32 nv_rs_gp10x_boost_max_mhz(void) { return READ_ONCE(gp10x_boost_max_mhz); }
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)
 {

@@ -99,6 +99,7 @@ pub(super) fn verify_clock_state(
 }
 
 unsafe extern "C" {
+    fn nv_rs_gp10x_boost_max_mhz() -> u32;
     fn nv_rs_gp10x_mclk_p0() -> u32;
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
     fn nv_rs_gp10x_mclk_latch_log(pci: *mut core::ffi::c_void);
@@ -272,6 +273,7 @@ struct ClockHardware {
     mclk_touched: bool,
     mclk_scope_checked: bool,
     mclk_supported: bool,
+    thermal: gp107_boost::ThermalGuard,
 }
 
 struct ClockGroup {
@@ -632,14 +634,49 @@ impl BoardGroups {
         })
     }
 
+    /// Maximum factory Pascal logic-rail boost ceiling (1.0625 V) used when selecting the peak
+    /// VFE-evaluated P0 operating point on P102-100 (or when `gp10x_boost_max_mhz` is set).
+    const PASCAL_PEAK_BOOST_MAX_UV: u32 = 1_062_500;
+    const PCI_ID_P102_100: u32 = 0x1b07_10de;
+
     #[inline(never)]
     fn note_operating_point(
-        io: &PmuIo<'_, '_>,
+        io: &mut PmuIo<'_, '_>,
         rom: &[u8],
         fll: &[u8],
         status: &[u8],
+        vid: &gp107_voltage::ThermalVid,
+        gp102: bool,
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        let user_cap_mhz = if gp102 {
+            unsafe { nv_rs_gp10x_boost_max_mhz() }
+        } else {
+            0
+        };
+        let is_p102 = gp102
+            && io
+                .register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)
+                .ok()
+                .is_some_and(|id| id == Self::PCI_ID_P102_100);
+        let point = if user_cap_mhz > 0 || is_p102 {
+            let cap_gpc2 = if user_cap_mhz > 0 {
+                Some(user_cap_mhz.saturating_mul(2).min(u32::from(u16::MAX)) as u16)
+            } else {
+                None
+            };
+            let max_uv = vid.max_uv().min(Self::PASCAL_PEAK_BOOST_MAX_UV);
+            gp107_clock_transition::peak_boost_operating_point(
+                rom,
+                fll,
+                status,
+                cap_gpc2,
+                Some(max_uv),
+                |uv| vid.expected_duty(uv).is_ok(),
+            )
+            .or_else(|_| gp107_clock_transition::boost_operating_point(rom, fll, status))?
+        } else {
+            gp107_clock_transition::boost_operating_point(rom, fll, status)?
+        };
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
@@ -1180,8 +1217,15 @@ impl Session {
         status: &mut [u8],
     ) -> Result<RuntimeClock, NvStatus> {
         BoardGroups::read_clock_curve(io, transport, status)?;
-        let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status)?;
         let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
+        let point = BoardGroups::note_operating_point(
+            io,
+            tables.rom,
+            tables.fll,
+            status,
+            &vid,
+            board.gp102,
+        )?;
         vid.expected_duty(point.rail.target_uv)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
         let initial = BoardGroups::read_fll_requests(io, tables.fll, board.gp102)?;
@@ -1389,7 +1433,9 @@ impl Session {
             }
             result
         } else {
+            let thermal_res = policy.hardware.service_thermal_tick(policy.io, policy.transport);
             let tick_res = clock.boost.tick(&mut policy).map(|_| ());
+            let tick_res = thermal_res.and(tick_res);
             let all_idle = clock.owners.iter().all(|slot| slot.is_none())
                 && !clock.hardware.raised
                 && !clock.hardware.clock_changed
@@ -1531,8 +1577,8 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_gen).write(if gp102 {
                 // Generation before mode: the setter stores mode, smp_wmb, then bumps gen.
                 gp10x_mclk_p0::sample_initial_mclk_gen(
-                    || unsafe { nv_rs_gp10x_mclk_p0_gen() },
-                    || unsafe { nv_rs_gp10x_mclk_p0() },
+                    || nv_rs_gp10x_mclk_p0_gen(),
+                    || nv_rs_gp10x_mclk_p0(),
                 )
             } else {
                 gp10x_mclk_p0::MclkGenState::new(0, 0)
@@ -1544,6 +1590,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_scope_checked).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_supported).write(false);
+            core::ptr::addr_of_mut!((*hardware).thermal).write(gp107_boost::ThermalGuard::new());
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -1581,6 +1628,9 @@ impl ClockHardware {
             return Err(INVALID_STATE);
         }
         if self.raised {
+            return Ok(());
+        }
+        if self.thermal.blocks_raise() {
             return Ok(());
         }
         if self.has_pending_rollback() && !self.can_retry_rollback(transport) {
@@ -1650,6 +1700,37 @@ impl ClockHardware {
         self.raised = true;
         io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
         Ok(())
+    }
+
+    /// 1 Hz on-die thermal safety guard (`0x20460` TSENSE with `0x20400` fallback).
+    #[inline(never)]
+    fn service_thermal_tick(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        let tsense = io
+            .register(nv_rs_core::gpu::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE)
+            .unwrap_or(u32::MAX);
+        let i2cs = io.register(0x0002_0400).unwrap_or(u32::MAX);
+        let temp_c = nv_rs_core::gpu::thermal_power::NvTemp::from_control_sensors(tsense, i2cs)
+            .map(|t| t.whole_celsius());
+        let note_temp = temp_c.map_or(0xffff, |t| t.max(0) as u32);
+        match self.thermal.observe(temp_c, self.raised) {
+            gp107_boost::ThermalAction::None => Ok(()),
+            gp107_boost::ThermalAction::StepDown => {
+                io.note(0x4c47_0210, note_temp);
+                self.restore_with_retries(io, transport)
+            }
+            gp107_boost::ThermalAction::AllowRaise => {
+                io.note(0x4c47_0211, note_temp);
+                Ok(())
+            }
+            gp107_boost::ThermalAction::HardLatch => {
+                io.note(0x4c47_0212, note_temp);
+                self.restore_with_retries(io, transport)
+            }
+        }
     }
 
     fn has_pending_rollback(&self) -> bool {

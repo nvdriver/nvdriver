@@ -41,6 +41,109 @@ pub fn settle_retry_budget(result: Result<(), NvStatus>, retries: &mut u8) -> Re
     result
 }
 
+/// Thermal thresholds for the 1 Hz runtime boost safety guard (degrees Celsius).
+pub const THERMAL_SOFT_TRIP_C: i32 = 82;
+pub const THERMAL_SOFT_RECOVER_C: i32 = 76;
+pub const THERMAL_HARD_TRIP_C: i32 = 90;
+pub const THERMAL_HYSTERESIS_TICKS: u8 = 3;
+
+/// Action returned by [`ThermalGuard::observe`] on each 1 Hz runtime tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThermalAction {
+    /// No transition required.
+    None,
+    /// Temporarily step clocks/rail/MCLK down to baseline until cooled below `THERMAL_SOFT_RECOVER_C`.
+    StepDown,
+    /// Cooled below `THERMAL_SOFT_RECOVER_C` for `THERMAL_HYSTERESIS_TICKS`; boost may resume.
+    AllowRaise,
+    /// Immediate restore and permanent latch disabling boost until module reload.
+    HardLatch,
+}
+
+/// 1 Hz on-die thermal safety guard for runtime boost operation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ThermalGuard {
+    soft_tripped: bool,
+    hard_latched: bool,
+    hot_ticks: u8,
+    cool_ticks: u8,
+    invalid_ticks: u8,
+}
+
+impl ThermalGuard {
+    pub const fn new() -> Self {
+        Self {
+            soft_tripped: false,
+            hard_latched: false,
+            hot_ticks: 0,
+            cool_ticks: 0,
+            invalid_ticks: 0,
+        }
+    }
+
+    pub const fn blocks_raise(&self) -> bool {
+        self.soft_tripped || self.hard_latched
+    }
+
+    pub const fn hard_latched(&self) -> bool {
+        self.hard_latched
+    }
+
+    /// Evaluates one 1 Hz temperature sample (`None` when both TSENSE and I2CS are unreadable).
+    pub fn observe(&mut self, temp_c: Option<i32>, raised: bool) -> ThermalAction {
+        if self.hard_latched {
+            return ThermalAction::None;
+        }
+        let Some(temp) = temp_c else {
+            self.hot_ticks = 0;
+            self.cool_ticks = 0;
+            if raised {
+                self.invalid_ticks = self.invalid_ticks.saturating_add(1);
+                if self.invalid_ticks >= THERMAL_HYSTERESIS_TICKS {
+                    self.hard_latched = true;
+                    return ThermalAction::HardLatch;
+                }
+            } else {
+                self.invalid_ticks = 0;
+            }
+            return ThermalAction::None;
+        };
+        self.invalid_ticks = 0;
+        if temp >= THERMAL_HARD_TRIP_C {
+            self.hard_latched = true;
+            self.soft_tripped = true;
+            return ThermalAction::HardLatch;
+        }
+        if !self.soft_tripped {
+            if temp >= THERMAL_SOFT_TRIP_C {
+                self.hot_ticks = self.hot_ticks.saturating_add(1);
+                if self.hot_ticks >= THERMAL_HYSTERESIS_TICKS {
+                    self.soft_tripped = true;
+                    self.hot_ticks = 0;
+                    self.cool_ticks = 0;
+                    return ThermalAction::StepDown;
+                }
+            } else {
+                self.hot_ticks = 0;
+            }
+            ThermalAction::None
+        } else {
+            if temp <= THERMAL_SOFT_RECOVER_C {
+                self.cool_ticks = self.cool_ticks.saturating_add(1);
+                if self.cool_ticks >= THERMAL_HYSTERESIS_TICKS {
+                    self.soft_tripped = false;
+                    self.cool_ticks = 0;
+                    self.hot_ticks = 0;
+                    return ThermalAction::AllowRaise;
+                }
+            } else {
+                self.cool_ticks = 0;
+            }
+            ThermalAction::None
+        }
+    }
+}
+
 const CUDA_LIMIT: u32 = 0x13;
 const MAX_FINITE_SECONDS: u32 = 3600;
 const REFERENCE_ERROR: NvStatus = NvStatus(0xffff);
@@ -469,5 +572,44 @@ mod tests {
         assert_eq!(clock_service_status(Ok(())), 0);
         assert_eq!(clock_service_status(Ok(())), 0);
         assert_eq!(clock_service_status(Err(RESET_REQUIRED)), RESET_REQUIRED.0);
+    }
+
+    #[test]
+    fn thermal_guard_soft_trip_hysteresis_and_hard_latch() {
+        let mut g = ThermalGuard::new();
+        assert!(!g.blocks_raise());
+        // Transient hot ticks below hysteresis threshold do not trip.
+        assert_eq!(g.observe(Some(83), true), ThermalAction::None);
+        assert_eq!(g.observe(Some(84), true), ThermalAction::None);
+        assert_eq!(g.observe(Some(79), true), ThermalAction::None);
+        assert!(!g.blocks_raise());
+
+        // Three consecutive ticks >= 82 C trigger soft step-down.
+        assert_eq!(g.observe(Some(82), true), ThermalAction::None);
+        assert_eq!(g.observe(Some(83), true), ThermalAction::None);
+        assert_eq!(g.observe(Some(85), true), ThermalAction::StepDown);
+        assert!(g.blocks_raise());
+        assert!(!g.hard_latched());
+
+        // Must cool <= 76 C for 3 consecutive ticks before resuming.
+        assert_eq!(g.observe(Some(77), false), ThermalAction::None);
+        assert_eq!(g.observe(Some(76), false), ThermalAction::None);
+        assert_eq!(g.observe(Some(75), false), ThermalAction::None);
+        assert_eq!(g.observe(Some(74), false), ThermalAction::AllowRaise);
+        assert!(!g.blocks_raise());
+
+        // Single reading >= 90 C permanently latches.
+        assert_eq!(g.observe(Some(90), true), ThermalAction::HardLatch);
+        assert!(g.blocks_raise());
+        assert!(g.hard_latched());
+        assert_eq!(g.observe(Some(40), false), ThermalAction::None);
+        assert!(g.blocks_raise());
+
+        // Three consecutive unreadable readings while raised permanently latch.
+        let mut g2 = ThermalGuard::new();
+        assert_eq!(g2.observe(None, true), ThermalAction::None);
+        assert_eq!(g2.observe(None, true), ThermalAction::None);
+        assert_eq!(g2.observe(None, true), ThermalAction::HardLatch);
+        assert!(g2.hard_latched());
     }
 }

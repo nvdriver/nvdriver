@@ -89,6 +89,11 @@ impl ThermalVid {
         u32::from(self.settle_us)
     }
 
+    /// Maximum legal voltage (in microvolts) configured in the VBIOS voltage device record.
+    pub fn max_uv(&self) -> u32 {
+        self.max_uv
+    }
+
     pub fn expected_duty(&self, uv: u32) -> Result<u32, NvStatus> {
         let offset = uv.checked_sub(self.base_uv).ok_or_else(invalid)?;
         if !(self.min_uv..=self.max_uv).contains(&uv) || offset > self.scale_uv {
