@@ -28,7 +28,9 @@ sudo() {
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf) cat > /work/modules-load.conf ;;
         tee:/etc/systemd/system/nvdriver-devnodes.service) cat >/dev/null ;;
-        install:*|systemctl:*|depmod:*|bash:--bind) return 0 ;;
+        mkdir:*|rm:*) "$@" ;;
+        systemctl:*) printf '%s\n' "$*" >>/work/systemctl.log; return 0 ;;
+        install:*|depmod:*|bash:--bind) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
 }
@@ -90,10 +92,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
                 "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
+                "--setenv", "NVDRIVER_POLICY_LOCK", "/work/policy.lock",
                 *options,
                 "/bin/bash", "/work/install.sh",
             ], capture_output=True, text=True, timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            log = work / "systemctl.log"
+            self.last_systemctl = log.read_text().splitlines() if log.exists() else []
+            self.last_policy_lock_left = (work / "policy.lock").exists()
             args = work / "extract-args"
             installed = {pack.name: pack.read_bytes()
                          for pack in (work / "firmware" / FIRMWARE).glob("*.fw")}
@@ -163,17 +169,23 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_autoload_is_opt_in(self):
         # Boot autoload and the stock blacklist go together: leaving them on by default
         # boots a driver that has no framebuffer yet with nothing behind it.
-        _, _, _, config, autoload = self.exercise(PACKS, CONFIGURE_MODPROBE="1")
+        _, _, _, config, autoload = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
         self.assertIsNotNone(config)
         self.assertNotIn("blacklist", config)
         self.assertNotIn("install nvidia", config)
         self.assertIsNone(autoload)
+        # Trial mode does not autoload nvidia_rs, so the boot-time binder would wait
+        # for a control node nobody creates and fail; it must stay disabled.
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
 
         _, _, _, config, autoload = self.exercise(
-            PACKS, CONFIGURE_MODPROBE="1", AUTOLOAD="1")
+            PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1", AUTOLOAD="1")
         self.assertIn("blacklist nvidia\n", config)
         self.assertIn("install nvidia /bin/false\n", config)
         self.assertEqual(autoload.splitlines()[0], "nvidia_rs")
+        self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
 
 
 if __name__ == "__main__":
