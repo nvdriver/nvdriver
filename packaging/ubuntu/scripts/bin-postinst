@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+
+KVER="@TARGET_KVER@"
+
+if [ "$1" = "configure" ]; then
+  depmod -a "${KVER}" 2>/dev/null || true
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules 2>/dev/null || true
+  fi
+  FW_DIR="/lib/firmware/nvidia-rs/580.178.04"
+  for f in gp107-acr.fw gp107-pmu.fw gp10x.fw; do
+    if [ ! -r "${FW_DIR}/${f}" ]; then
+      echo "NOTE: ${FW_DIR}/${f} not found. Ensure pre-GSP firmware packs are installed before loading nvidia_rs." >&2
+      break
+    fi
+  done
+  echo "nvdriver-p102 prebuilt modules installed for kernel ${KVER}."
+fi
+exit 0

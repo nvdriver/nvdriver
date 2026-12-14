@@ -1,0 +1,22 @@
+PACKAGE_NAME="nvdriver-p102"
+PACKAGE_VERSION="@PACKAGE_VERSION@"
+
+BUILT_MODULE_NAME[0]="nvidia_rs"
+BUILT_MODULE_LOCATION[0]="kernel-open"
+DEST_MODULE_LOCATION[0]="/updates/dkms"
+
+BUILT_MODULE_NAME[1]="nvidia_rs_modeset"
+BUILT_MODULE_LOCATION[1]="kernel-open"
+DEST_MODULE_LOCATION[1]="/updates/dkms"
+
+BUILT_MODULE_NAME[2]="nvidia_rs_drm"
+BUILT_MODULE_LOCATION[2]="kernel-open"
+DEST_MODULE_LOCATION[2]="/updates/dkms"
+
+BUILT_MODULE_NAME[3]="nvidia_rs_peermem"
+BUILT_MODULE_LOCATION[3]="kernel-open"
+DEST_MODULE_LOCATION[3]="/updates/dkms"
+
+MAKE[0]="./dkms-build.sh '${kernelver}' '${kernel_source_dir}'"
+CLEAN="./dkms-build.sh --clean '${kernelver}' '${kernel_source_dir}'"
+AUTOINSTALL="yes"

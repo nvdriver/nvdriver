@@ -1,0 +1,57 @@
+#!/bin/sh
+set -e
+
+PKG_NAME="nvdriver-p102"
+PKG_VER="@PACKAGE_VERSION@"
+
+if [ "$1" = "configure" ]; then
+  if command -v dkms >/dev/null 2>&1; then
+    dkms add -m "${PKG_NAME}" -v "${PKG_VER}" >/dev/null 2>&1 || true
+    # Build and install for every installed kernel that has headers present.
+    # Always prioritize the currently running kernel first.
+    KVER_RUN="$(uname -r)"
+    BUILT_RUN=0
+    INSTALLED_COUNT=0
+    for KDIR in "/lib/modules/${KVER_RUN}/build" /lib/modules/*/build; do
+      [ -d "${KDIR}" ] || continue
+      KVER="$(basename "$(dirname "${KDIR}")")"
+      # Skip duplicate of running kernel in the wildcard pass.
+      if [ "${BUILT_RUN}" = "1" ] && [ "${KVER}" = "${KVER_RUN}" ]; then
+        continue
+      fi
+      echo "nvdriver-p102: building DKMS module for kernel ${KVER}..."
+      if dkms build -m "${PKG_NAME}" -v "${PKG_VER}" -k "${KVER}" && \
+         dkms install -m "${PKG_NAME}" -v "${PKG_VER}" -k "${KVER}" --force; then
+        depmod -a "${KVER}" 2>/dev/null || true
+        INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
+      else
+        echo "WARNING: nvdriver-p102 DKMS build failed for kernel ${KVER}; see /var/lib/dkms/${PKG_NAME}/${PKG_VER}/build/make.log" >&2
+        if [ "${KVER}" = "${KVER_RUN}" ]; then
+          exit 1
+        fi
+      fi
+      [ "${KVER}" = "${KVER_RUN}" ] && BUILT_RUN=1
+    done
+    if [ "${INSTALLED_COUNT}" -eq 0 ]; then
+      echo "ERROR: nvdriver-p102 failed to build/install for any installed kernel (check linux-headers and trusted Rust toolchain)." >&2
+      exit 1
+    fi
+  fi
+
+  if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules 2>/dev/null || true
+  fi
+
+  # Non-fatal firmware presence reminder for P102-100.
+  FW_DIR="/lib/firmware/nvidia-rs/580.178.04"
+  for f in gp107-acr.fw gp107-pmu.fw gp10x.fw; do
+    if [ ! -r "${FW_DIR}/${f}" ]; then
+      echo "NOTE: ${FW_DIR}/${f} not found. Ensure pre-GSP firmware packs are installed before loading nvidia_rs." >&2
+      break
+    fi
+  done
+
+  echo "nvdriver-p102 ${PKG_VER} installed via DKMS. Future kernel updates will rebuild automatically."
+  echo "Run 'nvdriver-p102-ctl status' to inspect state, and reboot to switch cleanly if stock nvidia is currently loaded."
+fi
+exit 0

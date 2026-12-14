@@ -4,7 +4,92 @@
 //! `_nv030823rm` (`nv-kernel.o_binary` 580.178.04). Class IDs follow `_nv041172rm`
 //! (`gr_golden::method_class_kind`), and GSP-RM firmware defaults follow `_nv031458rm`
 //! (`hardware::firmware_capability`).
+use crate::gpu::legacy_hal::chip::ChipId;
 use crate::hardware;
+
+/// Active hardware architecture HAL mode for one `LiveEngine` instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineArchMode {
+    Maxwell(ChipId),
+    Pascal(ChipId),
+    VoltaGv100,
+    #[allow(dead_code)]
+    GspRm(ArchFamily),
+}
+
+impl EngineArchMode {
+    pub const fn is_legacy_8b_runlist(self) -> bool {
+        matches!(self, Self::Maxwell(_) | Self::Pascal(_))
+    }
+
+    pub const fn is_maxwell(self) -> bool {
+        matches!(self, Self::Maxwell(_))
+    }
+
+    pub const fn is_pascal(self) -> bool {
+        matches!(self, Self::Pascal(_))
+    }
+
+    /// Pascal chips served by the signed (GP107-derived) CUDA runtime: GP107, plus GP102,
+    /// GP104 and GP106 since their runtime was generalised onto it. GP100 keeps its own path.
+    pub const fn uses_signed_pascal_runtime(self) -> bool {
+        matches!(
+            self,
+            Self::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)
+        )
+    }
+
+    pub const fn uses_gp107_ramfc(self, has_gp107_graphics: bool) -> bool {
+        self.uses_signed_pascal_runtime() && has_gp107_graphics
+    }
+
+    /// Chips whose CUDA boost (PERF_BOOST) is served by the signed PMU clock runtime: GP107 and
+    /// GP102. The other signed-runtime chips have no provider and answer PERF_BOOST with the
+    /// generic `OK`.
+    pub const fn has_cuda_boost_provider(self) -> bool {
+        matches!(self, Self::Pascal(ChipId::Gp102 | ChipId::Gp107))
+    }
+
+    /// NVENC (engines `0x1b..=0x1d`) on a signed-runtime Pascal chip other than GP107 must be
+    /// rejected before DMA is submitted: only GP107 loads the encoder firmware and binds its
+    /// runlist (`encoder_ready`). Without this, GP102/GP104/GP106 fell through to the GV100
+    /// runlist map (`0x1b` -> runlist 2), the channel never scheduled (`0xa06c0101` ->
+    /// `0x65`), and the runtime retired.
+    pub const fn rejects_encoder(self, engine: u32) -> bool {
+        matches!(engine, 0x1b..=0x1d)
+            && self.uses_signed_pascal_runtime()
+            && !matches!(self, Self::Pascal(chip) if chip.starts_gp107_encoder())
+    }
+}
+
+/// PCI config words (`device << 16 | vendor`, the BAR0 `0x88000` mirror) of the GP102
+/// boards the signed-runtime Layer 1 path admits:
+///
+/// - `10de:1b06` — GTX 1080 Ti, the device #476's boost path was silicon-traced on.
+/// - `10de:1b07` — P102-100 mining card: the same GP102 silicon (`PMC_BOOT_0` arch
+///   `0x132`), display fused off, already admitted by name in `hardware::PRODUCTS`.
+///
+/// Callers: `gp107_firmware::prepare_runtime_clock` (VBIOS core-boost admission,
+/// `Err(-95)` otherwise), the GP102 MCLK sample gate in `rmapi_node`, and the two
+/// legacy-telemetry gates via [`is_gp102_legacy_telemetry`].
+///
+/// The Layer 2 MCLK scope guard (`gp10x_mclk_p0::gp102_strap0_scope`) deliberately stays
+/// `PCI_ID_GTX_1080_TI`-only: SEQ1..SEQ4 were observed for the `10de:1b06` subpartition
+/// layout (`active_subp0 = 0x3e`) alone, and the P102-100 layout (`0x1f`, FBP5
+/// subpartition 0 fused) is re-traced before the guard widens (Phase 2C).
+pub const fn is_gp102_runtime_board(pci_device_id: u32) -> bool {
+    pci_device_id == 0x1b06_10de || pci_device_id == 0x1b07_10de
+}
+
+/// The shared GP102 legacy-telemetry gate of `rmapi_node`: GP102 silicon (arch field
+/// `0x132` in `boot0` bits 29:20) and a [`is_gp102_runtime_board`] PCI config word.
+///
+/// Gates `poll_legacy_hwmon_locked` (early return) and the NAFLL `boot0` scale input of
+/// `update_live_telemetry`: a refused board decodes NAFLL with `boot0 = 0`, which falls
+/// off the GP10x `405 MHz / 32` scale onto the coarse `7.5 MHz` per-step scale.
+pub const fn is_gp102_legacy_telemetry(boot0: u32, pci_device_id: u32) -> bool {
+    (boot0 >> 20) & 0x1ff == 0x132 && is_gp102_runtime_board(pci_device_id)
+}
 
 /// Decoded `PMC_BOOT_0` + `PMC_BOOT_42` fields matching `_nv030823rm` (`GPU+0xd00..0xd34`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -587,10 +672,14 @@ pub fn execute_ga10x_top<B: Ga10xTopBus>(bus: &mut B, cfg: &Ga10xTopConfig<'_>) 
     if rm_slots != 0 {
         bus.queue_pending(rm_slots);
     }
-    bus.wr32(GA10X_INTR_TOP_EN_CLEAR, cfg.top_mask);
-    bus.wr32(GA10X_INTR_TOP_EN_SET, cfg.top_mask);
+    // Match stock `kbifCheckAndRearmMSI_IMPL` (`kernel_bif.c:890-903`): single-MSI GPUs with
+    // `PDB_PROP_KBIF_USE_CONFIG_SPACE_TO_REARM_MSI` (Maxwell..Ada) rearm via `kbifRearmMSI`
+    // (`NV_XVE_CYA_2 = 0`) ONLY; Hopper/Blackwell and MSI-X/INTx retrigger via `TOP_EN_CLEAR/SET`.
     if cfg.msi_policy.should_rearm_msi_on_isr_exit(got) {
         bus.wr32(GA10X_MSI_REARM, 0);
+    } else {
+        bus.wr32(GA10X_INTR_TOP_EN_CLEAR, cfg.top_mask);
+        bus.wr32(GA10X_INTR_TOP_EN_SET, cfg.top_mask);
     }
     if rem0 != 0 || rm_slots != 0 || vblank_wake || fault_rc == GA10X_IRQ_WAKE_THREAD {
         GA10X_IRQ_WAKE_THREAD
@@ -995,6 +1084,76 @@ pub fn tegra_soc_profile_for_boot0(boot0: u32) -> Option<&'static TegraSocProfil
 mod tests {
     use super::*;
     use crate::gpu::gr_golden::method_class_kind;
+
+    #[test]
+    fn gp107_ramfc_requires_signed_pascal_graphics() {
+        for chip in [ChipId::Gp104, ChipId::Gp102, ChipId::Gp106, ChipId::Gp107] {
+            let mode = EngineArchMode::Pascal(chip);
+            assert!(!mode.uses_gp107_ramfc(false), "{chip:?} without graphics");
+            assert!(mode.uses_gp107_ramfc(true), "{chip:?} with graphics");
+        }
+        for mode in [
+            EngineArchMode::Pascal(ChipId::Gp100),
+            EngineArchMode::Pascal(ChipId::Gp108),
+            EngineArchMode::Maxwell(ChipId::Gm107),
+            EngineArchMode::VoltaGv100,
+            EngineArchMode::GspRm(ArchFamily::Ampere),
+        ] {
+            assert!(!mode.uses_gp107_ramfc(false));
+            assert!(!mode.uses_gp107_ramfc(true));
+        }
+    }
+
+    #[test]
+    fn gp102_runtime_board_admits_the_1080_ti_and_the_p102_100_only() {
+        // The silicon-traced GTX 1080 Ti and the P102-100 mining card (Phase 2A widening).
+        assert!(is_gp102_runtime_board(0x1b06_10de));
+        assert!(is_gp102_runtime_board(0x1b07_10de));
+        // Other GP102 boards and other Pascal families stay out: Titan X Pascal (GP102),
+        // Tesla P40 (GP102 GDDR5), GTX 1080 (GP104), GTX 1070 (GP104), P106-100 (GP106),
+        // GV100, a foreign vendor, and a failed BAR0 configuration-mirror read.
+        for refused in [
+            0x1b00_10de, // Titan X Pascal (GP102)
+            0x1b38_10de, // Tesla P40 (GP102 GDDR5)
+            0x1b80_10de, // GTX 1080 (GP104)
+            0x1b81_10de, // GTX 1070 (GP104)
+            0x1c07_10de, // P106-100 (GP106)
+            0x1db5_10de, // GV100
+            0x1b06_13de, // the 1080 Ti device ID under a foreign vendor
+            0x0000_0000,
+            0xbadf_1100, // PRI error word from a failed mirror read
+        ] {
+            assert!(!is_gp102_runtime_board(refused), "{refused:#010x}");
+        }
+    }
+
+    #[test]
+    fn gp102_legacy_telemetry_gate_covers_both_runtime_boards_on_gp102_silicon() {
+        // hwmon poll / NAFLL scale gates: GP102 arch AND a runtime-board PCI ID.
+        assert!(is_gp102_legacy_telemetry(0x1320_00a1, 0x1b06_10de));
+        assert!(is_gp102_legacy_telemetry(0x1320_00a1, 0x1b07_10de));
+        // GP102 silicon, non-runtime board (Tesla P40): refused.
+        assert!(!is_gp102_legacy_telemetry(0x1320_00a1, 0x1b38_10de));
+        // Runtime-board PCI ID on non-GP102 silicon (GP104 arch field 0x134): refused.
+        assert!(!is_gp102_legacy_telemetry(0x1340_00a1, 0x1b06_10de));
+        assert!(!is_gp102_legacy_telemetry(0x1340_00a1, 0x1b07_10de));
+        // Runtime-board PCI ID on GP107 silicon (arch field 0x137): refused.
+        assert!(!is_gp102_legacy_telemetry(0x1370_00a1, 0x1b06_10de));
+        assert!(!is_gp102_legacy_telemetry(0x1370_00a1, 0x1b07_10de));
+    }
+
+    #[test]
+    fn nafll_decode_needs_the_real_boot0_for_the_gp10x_clock_scale() {
+        // Characterization for the NAFLL boot0 gate: the P102-100's captured `0x132a58`
+        // P0 word `0x10200965` (ndiv 150). With the real boot0 the decode takes the GP10x
+        // 405 MHz/32 scale (1,898,437 kHz); the gated `boot0 = 0` falls onto 7.5 MHz per
+        // step (1,125,000 kHz) — the wrong scale, which is why the gate must admit
+        // `10de:1b07` alongside `10de:1b06`.
+        use crate::gpu::gp107_clock_fll::decode_nafll_khz;
+        let raw = 0x1020_0965;
+        assert_eq!(decode_nafll_khz(0x1320_00a1, raw), Some(1_898_437));
+        assert_eq!(decode_nafll_khz(0, raw), Some(1_125_000));
+    }
 
     #[test]
     fn gv100_boot_decode_matches_nv030823rm() {
@@ -1627,7 +1786,8 @@ mod tests {
             };
 
             // 1. Pure leaf-0 non-stall compute IRQ: fast_post_nonstall fires BEFORE reading INTR_TOP(0),
-            //    and INTR_TOP(0)==0 skips re-reading leaf 0, while TOP_EN_CLEAR/SET + MSI_REARM still run.
+            //    and INTR_TOP(0)==0 skips re-reading leaf 0; AD102 single-MSI rearms via MSI_REARM
+            //    only (no redundant TOP_EN_CLEAR/SET, matching stock `kernel_bif.c:890-898`).
             let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 1 << 0), (GA10X_INTR_TOP0, 0)]);
             assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_HANDLED);
             assert!(bus.reads.is_empty());
@@ -1639,8 +1799,6 @@ mod tests {
                     BusEvent::Seen(0),
                     BusEvent::FastPost(1 << 0),
                     BusEvent::Rd(GA10X_INTR_TOP0),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     BusEvent::Wr(GA10X_MSI_REARM, 0),
                 ]
             );
@@ -1678,8 +1836,6 @@ mod tests {
                     BusEvent::AckGsp,
                     BusEvent::AckDisp,
                     BusEvent::Pending((1 << 11) | (1 << 12)),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     BusEvent::Wr(GA10X_MSI_REARM, 0),
                 ]
             );
@@ -1734,8 +1890,6 @@ mod tests {
                     BusEvent::FastPost(1 << 0),
                     BusEvent::Pending(1 << 0),
                     BusEvent::Rd(GA10X_INTR_TOP0),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
-                    BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     BusEvent::Wr(GA10X_MSI_REARM, 0),
                 ]
             );
@@ -1754,6 +1908,77 @@ mod tests {
                         BusEvent::Rd(GA10X_INTR_TOP0),
                         BusEvent::ServiceFault,
                         BusEvent::Wr(GA10X_MSI_REARM, 0),
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn single_msi_rearm_skips_top_en_retrigger_while_non_rearm_emits_it() {
+            let vecs = ad102_vecs();
+            let leaf0 = Leaf0Masks::from_vecs(&vecs, 11, 12);
+            let leaves = [0u32, 4u32];
+
+            // Turing (TU106), Ampere (GA102), and Ada (AD102) in single-MSI mode:
+            // rearm_msi == true -> write ONLY GA10X_MSI_REARM, never TOP_EN_CLEAR/SET.
+            for boot42 in [0x1660_00a1u32, 0x1720_00a1, 0x1920_00a1] {
+                let pol = GspSingleMsiPolicy::for_boot_id(&BootId::decode(boot42, boot42))
+                    .with_single_msi(true);
+                assert!(pol.rearm_msi);
+                let cfg = Ga10xTopConfig {
+                    vecs: &vecs,
+                    leaves: &leaves,
+                    top_mask: 0x5,
+                    leaf0,
+                    msi_policy: pol,
+                    fault_attached: false,
+                    fault_top_bit: 0,
+                    slot_gsp: 11,
+                    slot_disp: 12,
+                };
+                let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 1 << 0), (GA10X_INTR_TOP0, 0)]);
+                assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_HANDLED);
+                assert!(bus.events.contains(&BusEvent::Wr(GA10X_MSI_REARM, 0)));
+                assert!(!bus.events.iter().any(|e| matches!(
+                    e,
+                    BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR | GA10X_INTR_TOP_EN_SET, _)
+                )));
+            }
+
+            // Hopper (GH100), Blackwell (GB202), and AD102 MSI-X / INTx:
+            // rearm_msi == false -> write TOP_EN_CLEAR + TOP_EN_SET, never GA10X_MSI_REARM.
+            let non_rearm_policies = [
+                GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1800_00a1, 0x1800_00a1)),
+                GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1b20_00a1, 0x1b20_00a1)),
+                GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1920_00a1, 0x1920_00a1))
+                    .with_single_msi(false),
+                GspSingleMsiPolicy::default(),
+            ];
+            for pol in non_rearm_policies {
+                assert!(!pol.rearm_msi);
+                let cfg = Ga10xTopConfig {
+                    vecs: &vecs,
+                    leaves: &leaves,
+                    top_mask: 0x5,
+                    leaf0,
+                    msi_policy: pol,
+                    fault_attached: false,
+                    fault_top_bit: 0,
+                    slot_gsp: 11,
+                    slot_disp: 12,
+                };
+                let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 1 << 0), (GA10X_INTR_TOP0, 0)]);
+                assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_HANDLED);
+                assert_eq!(
+                    bus.events,
+                    std::vec![
+                        BusEvent::Rd(GA10X_INTR_LEAF0),
+                        BusEvent::Wr(GA10X_INTR_LEAF0, 1 << 0),
+                        BusEvent::Seen(0),
+                        BusEvent::FastPost(1 << 0),
+                        BusEvent::Rd(GA10X_INTR_TOP0),
+                        BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
+                        BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     ]
                 );
             }

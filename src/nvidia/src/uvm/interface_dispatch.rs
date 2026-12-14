@@ -30,6 +30,7 @@ pub const NV_ERR_INSUFFICIENT_RESOURCES: NvStatus = NvStatus(0x1a);
 pub const NV_ERR_NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 
 pub const MAX_UVM_GPUS: usize = 16;
+const _: () = assert!(MAX_UVM_GPUS <= u16::BITS as usize);
 pub const MAX_UVM_SESSIONS: usize = 32;
 pub const MAX_UVM_SESSION_COMPLETIONS: usize = 32;
 pub const MAX_UVM_DEVICES: usize = 64;
@@ -652,6 +653,8 @@ struct AddressSpaceSlot {
     hw_engine_lifetime: u64,
     user_client: u32,
     user_va_space: u32,
+    has_cached_sysmem: bool,
+    cached_sysmem_gen: u64,
 }
 
 impl AddressSpaceSlot {
@@ -845,6 +848,12 @@ struct DupedHandleSlot {
     device_handle: u64,
     user_client: u32,
     user_object: u32,
+    /// Bitmask of `self.gpus` slot indices (`0..MAX_UVM_GPUS`) that have mapped GPU-cacheable
+    /// system memory through this duplicated handle.
+    cached_sysmem_gpu_mask: u16,
+    /// Retained OS allocation token held until all cached GPU mappings on this handle are
+    /// evicted on `free_duped_handle` / `device_destroy`.
+    retained_token: u64,
 }
 
 #[allow(dead_code)]
@@ -855,6 +864,9 @@ struct RetainedChannelSlot {
     user_client: u32,
     user_channel: u32,
     stopped: bool,
+    gpu_id: Option<u32>,
+    engine_lifetime: u64,
+    device_retired: bool,
     bound_resources: u32,
 }
 
@@ -1415,6 +1427,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     hw_engine_lifetime: 0,
                     user_client: 0,
                     user_va_space: 0,
+                    has_cached_sysmem: false,
+                    cached_sysmem_gen: 0,
                 });
                 let (time0_offset, time1_offset) = if g.bar0_vaddr != 0 {
                     // Exact per-family NV_USERMODE_TIME_0 / TIME_1 offsets:
@@ -2502,6 +2516,16 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         }
     }
 
+    /// Physical address and system-memory aperture registered for this UVM VA space.
+    pub fn vas_page_directory(&self, va_space: u64) -> Option<(u64, bool)> {
+        let slot = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|slot| slot.handle == va_space)?;
+        slot.page_dir.map(|root| (root.phys, !root.vidmem))
+    }
+
     /// Returns `(user_client, user_va_space)` for a duped user VA space, or `None` for
     /// UVM-internal VA spaces.
     pub fn vas_user_handles(&self, va_space: u64) -> Option<(u32, u32)> {
@@ -2522,6 +2546,148 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .map(|h| (h.device_handle, h.user_client, h.user_object))
     }
 
+    /// Records that `va_space` / `duped_handle` mapped GPU-cacheable system memory on `gpu_id`
+    /// so unmap (`free_duped_handle`) and teardown (`unset_page_directory` /
+    /// `address_space_destroy`) evict every mapped GPU's L2 before the backing pages are released.
+    pub fn mark_cached_sysmem_mapping(&mut self, va_space: u64, duped_handle: u32, gpu_id: u32) {
+        let mut vas_device = None;
+        for slot in self.address_spaces.iter_mut().flatten() {
+            if slot.handle == va_space {
+                slot.has_cached_sysmem = true;
+                slot.cached_sysmem_gen = slot.cached_sysmem_gen.wrapping_add(1);
+                vas_device = Some(slot.device_handle);
+                break;
+            }
+        }
+        let gpu_idx = if gpu_id != 0 {
+            self.gpus
+                .iter()
+                .position(|g| g.is_some_and(|g| g.desc.gpu_id == gpu_id))
+        } else {
+            None
+        }
+        .or_else(|| {
+            let dev_h = vas_device?;
+            self.devices
+                .iter()
+                .flatten()
+                .find(|d| d.handle == dev_h)
+                .map(|d| d.gpu_index)
+        });
+        if let Some(idx) = gpu_idx {
+            for slot in self.duped_handles.iter_mut().flatten() {
+                if slot.handle == duped_handle {
+                    slot.cached_sysmem_gpu_mask |= 1u16 << idx;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn duped_handle_retained_token(&self, duped_handle: u32) -> u64 {
+        self.duped_handles
+            .iter()
+            .flatten()
+            .find(|h| h.handle == duped_handle)
+            .map_or(0, |h| h.retained_token)
+    }
+
+    pub fn set_duped_handle_retained_token(&mut self, duped_handle: u32, token: u64) -> bool {
+        for slot in self.duped_handles.iter_mut().flatten() {
+            if slot.handle == duped_handle {
+                slot.retained_token = token;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_gpu_mask(&self, mask: u16, out: &mut [u32; MAX_UVM_GPUS]) -> usize {
+        let mut count = 0usize;
+        let mut idx = 0usize;
+        while idx < MAX_UVM_GPUS {
+            if (mask & (1u16 << idx)) != 0 {
+                if let Some(gpu) = self.gpus[idx].as_ref() {
+                    out[count] = gpu.desc.gpu_id;
+                    count += 1;
+                }
+            }
+            idx += 1;
+        }
+        count
+    }
+
+    /// Collects every GPU ID whose L2 must be evicted when `duped_handle` is freed into `out`,
+    /// returning the number of entries written (at most `MAX_UVM_GPUS`).
+    pub fn duped_handle_cached_sysmem_gpus(
+        &self,
+        device: u64,
+        duped_handle: u32,
+        out: &mut [u32; MAX_UVM_GPUS],
+    ) -> usize {
+        let Some(mask) = self
+            .duped_handles
+            .iter()
+            .flatten()
+            .find(|h| h.device_handle == device && h.handle == duped_handle)
+            .map(|h| h.cached_sysmem_gpu_mask)
+        else {
+            return 0;
+        };
+        self.collect_gpu_mask(mask, out)
+    }
+
+    /// Removes and returns the next duped handle belonging to `device` that still holds a
+    /// retained cached-sysmem backing token, filling `out` with its eviction GPU IDs.
+    pub fn take_retained_duped_handle_for_device(
+        &mut self,
+        device: u64,
+        out: &mut [u32; MAX_UVM_GPUS],
+    ) -> Option<(u64, usize)> {
+        let pos = self.duped_handles.iter().position(|slot| {
+            slot.is_some_and(|h| h.device_handle == device && h.retained_token != 0)
+        })?;
+        let slot = self.duped_handles[pos].take()?;
+        let count = self.collect_gpu_mask(slot.cached_sysmem_gpu_mask, out);
+        Some((slot.retained_token, count))
+    }
+
+    /// Returns `(gpu_id, generation)` for `va_space` when it has mapped cached system memory.
+    /// Pass `generation` back to [`Self::clear_vas_cached_sysmem`] after an unlocked L2 flush so a
+    /// concurrent mapping that arrived during the flush is not erased.
+    pub fn vas_cached_sysmem_snapshot(&self, va_space: u64) -> Option<(u32, u64)> {
+        let vas = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space && s.has_cached_sysmem)?;
+        Some((
+            self.device_hw_ids(vas.device_handle)
+                .map_or(0, |(gid, _)| gid),
+            vas.cached_sysmem_gen,
+        ))
+    }
+
+    /// Returns the GPU ID whose L2 must be evicted when `va_space` is torn down, if it ever
+    /// built cached system-memory PTEs.
+    pub fn vas_cached_sysmem_gpu(&self, va_space: u64) -> Option<u32> {
+        self.vas_cached_sysmem_snapshot(va_space)
+            .map(|(gpu_id, _)| gpu_id)
+    }
+
+    /// Clears `has_cached_sysmem` on `va_space` once its GPU L2 eviction has completed, unless a
+    /// newer mapping advanced `cached_sysmem_gen` since the snapshot.
+    pub fn clear_vas_cached_sysmem(&mut self, va_space: u64, expected_gen: u64) {
+        for slot in self.address_spaces.iter_mut().flatten() {
+            if slot.handle == va_space {
+                if slot.cached_sysmem_gen == expected_gen {
+                    slot.has_cached_sysmem = false;
+                }
+                return;
+            }
+        }
+    }
+
     /// Returns `(va_space_handle, user_client, user_channel)` for a retained user channel.
     pub fn retained_channel_info(&self, retained_channel: u64) -> Option<(u64, u32, u32)> {
         self.retained_channels
@@ -2529,6 +2695,65 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .flatten()
             .find(|c| c.handle == retained_channel)
             .map(|c| (c.va_space_handle, c.user_client, c.user_channel))
+    }
+
+    /// Record device-wide DMA retirement before recycling the GPU or its engine slot.
+    pub fn retire_gpu_channels(&mut self, gpu_id: u32) {
+        for channel in self.channels.iter_mut().flatten() {
+            if channel.hw_gpu_id == gpu_id && channel.has_hw_resources() {
+                channel.hw_retiring = true;
+                channel.hw_inst_phys = 0;
+                channel.hw_userd_phys = 0;
+                channel.hw_gpfifo_bytes = 0;
+            }
+        }
+        for channel in self.retained_channels.iter_mut().flatten() {
+            if channel.gpu_id == Some(gpu_id) {
+                channel.device_retired = true;
+            }
+        }
+    }
+
+    /// Record the native engine bound to a channel at the checked retain lookup.
+    pub fn set_retained_channel_engine_lifetime(&mut self, handle: u64, lifetime: u64) {
+        if let Some(channel) = self
+            .retained_channels
+            .iter_mut()
+            .flatten()
+            .find(|channel| channel.handle == handle)
+        {
+            channel.engine_lifetime = lifetime;
+        }
+    }
+
+    /// Confirm retirement against the native engine that owned this reference.
+    pub fn confirm_retained_channel_engine_retired(
+        &mut self,
+        handle: u64,
+        engine_retired: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let Some(channel) = self
+            .retained_channels
+            .iter_mut()
+            .flatten()
+            .find(|channel| channel.handle == handle)
+        else {
+            return false;
+        };
+        if !channel.device_retired
+            && channel.engine_lifetime != 0
+            && engine_retired(channel.engine_lifetime)
+        {
+            channel.device_retired = true;
+        }
+        channel.device_retired
+    }
+
+    pub fn retained_channel_device_retired(&self, handle: u64) -> bool {
+        self.retained_channels
+            .iter()
+            .flatten()
+            .any(|channel| channel.handle == handle && channel.device_retired)
     }
 
     /// Returns the 16-byte GPU UUID for a UVM device handle.
@@ -2595,6 +2820,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     device_handle: device,
                     user_client,
                     user_object: user_memory,
+                    cached_sysmem_gpu_mask: 0,
+                    retained_token: 0,
                 });
                 return Ok(handle);
             }
@@ -2653,6 +2880,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.active_address_space_slot(va_space)?;
+        let gpu_id = self.vas_hw_info(va_space).map(|(gpu, _, _, _)| gpu);
+        let engine_lifetime = self.vas_hw_lifetime(va_space);
         let handle = self.alloc_handle();
         for slot in self.retained_channels.iter_mut() {
             if slot.is_none() {
@@ -2662,6 +2891,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     user_client,
                     user_channel,
                     stopped: false,
+                    gpu_id,
+                    engine_lifetime,
+                    device_retired: false,
                     bound_resources: 0,
                 });
                 return Ok(handle);
@@ -2674,6 +2906,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub fn bind_channel_resources(&mut self, retained_channel: u64, count: u32) -> NvStatus {
         for slot in self.retained_channels.iter_mut().flatten() {
             if slot.handle == retained_channel {
+                if slot.device_retired {
+                    return crate::uvm::status::INVALID_STATE;
+                }
                 slot.bound_resources = count;
                 return NvStatus::OK;
             }
@@ -3047,17 +3282,11 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         Ok((index, slot))
     }
 
-    /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, hw_runlist, hw_tsg_id)`
+    /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, ce_index, hw_tsg_id)`
     /// for an allocating TSG.
     pub fn tsg_hw_info(&self, tsg: u64) -> Option<(u64, u32, usize, u64, u64, u32, u16)> {
         let (idx, t) = self.active_tsg_slot(tsg).ok()?;
         let (gpu_id, bar0, pde3, pde0) = self.vas_hw_info(t.va_space_handle)?;
-        // GV100: CE2..CE8 -> runlists 6..=12; CE0/1 -> runlist 0.
-        let runlist = if t.engine_index >= 2 && t.engine_index <= 8 {
-            t.engine_index + 4
-        } else {
-            0
-        };
         let hw_tsg_id = (32 + idx) as u16;
         Some((
             t.va_space_handle,
@@ -3065,7 +3294,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             bar0,
             pde3,
             pde0,
-            runlist,
+            t.engine_index,
             hw_tsg_id,
         ))
     }
@@ -4915,6 +5144,71 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_gpu_retirement_releases_only_its_uvm_channels() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let gpu_a = [0x87; 16];
+        let gpu_b = [0x88; 16];
+        let mut make = |uuid, gpu| {
+            let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            desc.gpu_id = gpu;
+            reg.add_probed_gpu(desc).unwrap();
+            let (session, _) = reg.session_create().unwrap();
+            let device = reg.device_create(session, &uuid).unwrap();
+            let (vas, _) = reg.address_space_create(device, 0, 1 << 49, false).unwrap();
+            let retained = reg.retain_channel(vas, 1, 2).unwrap();
+            let tsg = reg
+                .tsg_allocate(
+                    vas,
+                    UvmGpuTsgAllocParams {
+                        engine_type: 1,
+                        engine_index: 0,
+                    },
+                )
+                .unwrap();
+            let ch = reg
+                .channel_allocate(
+                    tsg,
+                    UvmGpuChannelAllocParams {
+                        num_gp_fifo_entries: 16,
+                        gp_fifo_loc: 1,
+                        gp_put_loc: 1,
+                    },
+                )
+                .unwrap();
+            reg.channel_set_hw(ch, gpu, 2, 3, 0x1000, 0x2000).unwrap();
+            reg.channel_set_gpfifo_mapping(
+                ch,
+                gpu,
+                u64::from(gpu),
+                0x1000,
+                0x2000,
+                0x10000,
+                0x1000,
+            );
+            (retained, ch, tsg)
+        };
+        let (retained_a, ch_a, _) = make(gpu_a, 1);
+        let (retained_b, ch_b, tsg_b) = make(gpu_b, 2);
+        reg.channel_clear_hw_bind(ch_b);
+        assert_eq!(reg.tsg_destroy(tsg_b), NvStatus::OK);
+        assert!(reg.channel_gpfifo_mapping(ch_b).is_some());
+
+        assert!(!reg.retained_channel_device_retired(retained_a));
+        reg.retire_gpu_channels(1);
+        assert!(reg.retained_channel_device_retired(retained_a));
+        assert!(!reg.retained_channel_device_retired(retained_b));
+        assert!(reg.channel_hw_info(ch_a).is_none());
+        assert!(reg.channel_gpfifo_mapping(ch_a).is_none());
+        assert!(reg.channel_gpfifo_mapping(ch_b).is_some());
+        assert_eq!(
+            reg.bind_channel_resources(retained_a, 1),
+            crate::uvm::status::INVALID_STATE
+        );
+        assert_eq!(reg.stop_channel(retained_a, false), NvStatus::OK);
+        assert_eq!(reg.channel_destroy(ch_a), NvStatus::OK);
+    }
+
+    #[test]
     fn runlist_excluding_and_p2p_cascade_drain_preserve_surviving_entries() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let uuid_a = [0x11u8; 16];
@@ -4967,7 +5261,6 @@ mod tests {
         assert_eq!(n_excl, 1);
         assert_eq!(scratch[0].1, chid2);
         assert_eq!(reg.channel_hw_info(ch1), Some((1, 2, 3, chid1)));
-
         reg.mark_channel_retiring(ch1);
         assert_eq!(reg.collect_runlist_channels(1, 0, 2, &mut scratch), 1);
         assert_eq!(scratch[0].1, chid2);
@@ -5686,5 +5979,122 @@ mod tests {
         assert_eq!(lower, [8 * GIB]);
         assert_eq!(reg.pma_free_pages(device, &lower, GIB), NvStatus::OK);
         assert_eq!(reg.pma_free_pages(device, &upper, PAGE_2M), NvStatus::OK);
+    }
+
+    #[test]
+    fn bridge_tracks_cached_sysmem_mapping_gpu_for_unmap_and_teardown() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut gpu_a = UvmGpuDescriptor::tesla_v100_32gb([0xa1; 16]);
+        gpu_a.gpu_id = 0x1100;
+        let mut gpu_b = UvmGpuDescriptor::tesla_v100_32gb([0xb2; 16]);
+        gpu_b.gpu_id = 0x2200;
+        reg.add_probed_gpu(gpu_a).unwrap();
+        reg.add_probed_gpu(gpu_b).unwrap();
+
+        let (sess, _) = reg.session_create().unwrap();
+        let dev_a = reg.device_create(sess, &[0xa1; 16]).unwrap();
+        let dev_b = reg.device_create(sess, &[0xb2; 16]).unwrap();
+        let (vas_a, _) = reg
+            .address_space_create(dev_a, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let (vas_b, _) = reg
+            .address_space_create(dev_b, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let dup_b = reg.dup_memory(dev_b, 0xc1d0_0001, 0x4001).unwrap();
+
+        let mut gpus = [0u32; MAX_UVM_GPUS];
+        assert_eq!(
+            reg.duped_handle_cached_sysmem_gpus(dev_b, dup_b, &mut gpus),
+            0
+        );
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), None);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), None);
+
+        reg.mark_cached_sysmem_mapping(vas_b, dup_b, 0x2200);
+        let n = reg.duped_handle_cached_sysmem_gpus(dev_b, dup_b, &mut gpus);
+        assert_eq!(&gpus[..n], &[0x2200]);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), Some(0x2200));
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), None);
+
+        // Mapping the same duped handle cached on a second GPU keeps both eviction targets
+        // and deduplicates repeated marks.
+        reg.mark_cached_sysmem_mapping(vas_a, dup_b, 0x1100);
+        reg.mark_cached_sysmem_mapping(vas_b, dup_b, 0x2200);
+        let n = reg.duped_handle_cached_sysmem_gpus(dev_b, dup_b, &mut gpus);
+        assert_eq!(&gpus[..n], &[0x1100, 0x2200]);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), Some(0x1100));
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), Some(0x2200));
+
+        assert_eq!(reg.free_duped_handle(dev_b, dup_b), NvStatus::OK);
+        assert_eq!(
+            reg.duped_handle_cached_sysmem_gpus(dev_b, dup_b, &mut gpus),
+            0
+        );
+
+        let (gpu_id, mark_gen) = reg.vas_cached_sysmem_snapshot(vas_b).unwrap();
+        assert_eq!(gpu_id, 0x2200);
+        reg.clear_vas_cached_sysmem(vas_b, mark_gen);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), None);
+    }
+
+    #[test]
+    fn clear_vas_cached_sysmem_preserves_mark_added_after_snapshot() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut gpu = UvmGpuDescriptor::tesla_v100_32gb([0xc3; 16]);
+        gpu.gpu_id = 0x3300;
+        reg.add_probed_gpu(gpu).unwrap();
+
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &[0xc3; 16]).unwrap();
+        let (vas, _) = reg
+            .address_space_create(dev, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let dup = reg.dup_memory(dev, 0xc1d0_0001, 0x4001).unwrap();
+
+        reg.mark_cached_sysmem_mapping(vas, dup, 0x3300);
+        let (gpu_id, gen1) = reg.vas_cached_sysmem_snapshot(vas).unwrap();
+        assert_eq!(gpu_id, 0x3300);
+
+        // A concurrent mapping marks the VAS while the unlocked L2 flush is in flight.
+        reg.mark_cached_sysmem_mapping(vas, dup, 0x3300);
+        let (_, gen2) = reg.vas_cached_sysmem_snapshot(vas).unwrap();
+        assert_ne!(gen1, gen2);
+
+        // Stale clear from the earlier flush must not erase the newer mark.
+        reg.clear_vas_cached_sysmem(vas, gen1);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas), Some(0x3300));
+
+        // Clearing with the current generation succeeds.
+        reg.clear_vas_cached_sysmem(vas, gen2);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas), None);
+    }
+
+    #[test]
+    fn duped_handle_retains_token_until_free_or_device_teardown() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb([0xd4; 16]);
+        desc.gpu_id = 0x4400;
+        reg.add_probed_gpu(desc).unwrap();
+
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &[0xd4; 16]).unwrap();
+        let (vas, _) = reg
+            .address_space_create(dev, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let dup = reg.dup_memory(dev, 0xc1d0_0001, 0x4002).unwrap();
+        assert_eq!(reg.duped_handle_retained_token(dup), 0);
+        assert!(reg.set_duped_handle_retained_token(dup, 0x99));
+        assert_eq!(reg.duped_handle_retained_token(dup), 0x99);
+        reg.mark_cached_sysmem_mapping(vas, dup, 0x4400);
+
+        let mut gpus = [0u32; MAX_UVM_GPUS];
+        let taken = reg.take_retained_duped_handle_for_device(dev, &mut gpus);
+        assert_eq!(taken, Some((0x99, 1)));
+        assert_eq!(&gpus[..1], &[0x4400]);
+        assert_eq!(reg.duped_handle_retained_token(dup), 0);
+        assert_eq!(
+            reg.take_retained_duped_handle_for_device(dev, &mut gpus),
+            None
+        );
     }
 }

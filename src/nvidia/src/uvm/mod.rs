@@ -16,6 +16,7 @@
 //! No user pointer is dereferenced here; the OS adapter copies parameter blocks in and out.
 pub mod access_counter_packet;
 pub mod address_space;
+pub mod cached_backing;
 pub mod channel;
 pub mod channel_stop;
 pub mod device;
@@ -41,6 +42,7 @@ pub mod r620_service;
 pub mod range_cursor;
 pub mod replayable_faults;
 pub mod status;
+pub mod sysmem_pins;
 pub mod va_space;
 
 #[cfg(test)]

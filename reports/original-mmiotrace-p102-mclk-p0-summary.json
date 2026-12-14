@@ -1,0 +1,148 @@
+{
+  "evidence_class": "original-driver mmiotrace observation",
+  "owner_approved": true,
+  "capture_tool": "mmiotrace (cold insmod 580.196.07 + nvidia-smi -lmc / P8 <-> P0 cycles)",
+  "gpu": {
+    "pci": "0000:82:00.0",
+    "pci_id": "10de:1b07",
+    "subsystem_id": "19da:3474",
+    "vbios": "86.02.46.00.0A",
+    "chip": "GP102 (NVIDIA P102-100, GDDR5X, strap 0, 5 active FBPs 0..5 / 10 active subpartitions / fbp_count=6, fuse_subp0=0x20, active_subp0=0x1f)",
+    "original_driver": "NVIDIA UNIX x86_64 Kernel Module 580.196.07",
+    "kernel": "7.0.0-44-generic"
+  },
+  "raw_traces_not_committed": [
+    {
+      "label": "original-mmiotrace-p102-mclk-p0",
+      "path": "reports/p102-mmiotrace/mmiotrace.txt",
+      "lost_marks": 0,
+      "notes": "Cold insmod of stock 580.196.07 on P102-100 across two full P8 (405 MHz) -> P0 (5508 MHz) -> P8 (405 MHz) cycles; P102-100 transitions P0 -> P8 in a single direct SEQ3 script (no intermediate P5 810 MHz step)."
+    }
+  ],
+  "host_tables": {
+    "fbpa_cg_init": {
+      "status": "identical_to_gtx1080ti",
+      "verified_live_p8_and_p0": {
+        "0x000206b8": "0x00000000",
+        "0x009a0000": "0x00000043",
+        "0x009a0280": "0x00000000",
+        "0x0017e3a0": "0x00000e8c"
+      },
+      "entries": 4
+    },
+    "fbio_shadow_bank_init": {
+      "status": "identical_to_gtx1080ti",
+      "entries": 72,
+      "diffs_vs_gtx1080ti": 0
+    },
+    "training_pattern_ram": {
+      "status": "identical_to_gtx1080ti",
+      "start_line": 714034,
+      "total_writes": 960,
+      "entries": 96
+    },
+    "training_status_reads": {
+      "registers": [
+        "0x00900974",
+        "0x00904974",
+        "0x00908974",
+        "0x0090c974",
+        "0x00910974"
+      ],
+      "active_fbp_count": 5,
+      "fused_off_fbp": 5,
+      "cycle1_seq1_lines": "715549-715553",
+      "cycle1_seq2_lines": "722398-722402"
+    },
+    "cold_boot_pre_existing_reads": {
+      "drampll_coeff_0x132004": "0x00011401",
+      "pad_cal_cfg_0x9a0b00": "0x22222206",
+      "mrs14_0x9a035c": "0x00e00000"
+    },
+    "pad_cal_live_drift_observed": {
+      "note": "All four pad-cal registers (0x9a0b04, 0x9a0b14, 0x9a0b08, 0x9a0b18) exhibit live lower-16 calibration values and drift across cycles/temperature; builders must apply pad_cal_rmw() to all four.",
+      "cycle1_before_seq1": {
+        "0x9a0b14": "0x5555e3e3",
+        "0x9a0b08": "0x555548da",
+        "0x9a0b18": "0x5555e3e3"
+      },
+      "cycle1_before_seq2": {
+        "0x9a0b04": "0x55553e60",
+        "0x9a0b14": "0x5555e3e3",
+        "0x9a0b08": "0x555548da",
+        "0x9a0b18": "0x5555e3e3"
+      },
+      "cycle1_before_seq3": {
+        "0x9a0b04": "0x33333e61",
+        "0x9a0b14": "0x3333e2e2",
+        "0x9a0b08": "0x333348da",
+        "0x9a0b18": "0x3333e2e2"
+      },
+      "cycle2_before_seq2": {
+        "0x9a0b04": "0x55553e61",
+        "0x9a0b14": "0x5555e2e2",
+        "0x9a0b08": "0x555548da",
+        "0x9a0b18": "0x5555e2e2"
+      },
+      "cycle2_before_seq3": {
+        "0x9a0b04": "0x33333f61",
+        "0x9a0b14": "0x3333e1e1",
+        "0x9a0b08": "0x333348da",
+        "0x9a0b18": "0x3333e1e1"
+      }
+    }
+  },
+  "decoded_seq_scripts_headless": {
+    "note": "P102-100 is headless (display fused off, 0x21c04=1), so the trace has no PDISP vblank preamble. Stripping the 2 stock profiler marker instructions (OP_0x0034 0xa and 0xb = 4 words) yields the exact headless SEQ scripts; all 5 bursts (1469/1469 headless words) match 100.000% word-for-word via verify_p102_mclk_seq.py.",
+    "p102_seq1_init_p8": {
+      "burst_index": 0,
+      "lines": "715132-715227",
+      "base_off": "0x20ef60",
+      "trace_words": 189,
+      "headless_words": 185,
+      "headless_bytes": 740,
+      "fnv1a_32": "0xd1c86967",
+      "sha256": "89942211d36b9f2a3afc1043a81d3300259675e9357dd238099d3a7b52edf3f1"
+    },
+    "p102_seq2_p8_to_p0_cycle1": {
+      "burst_index": 1,
+      "lines": "721907-722076",
+      "base_off": "0x20ef60",
+      "trace_words": 338,
+      "headless_words": 334,
+      "headless_bytes": 1336,
+      "fnv1a_32": "0xb499383e",
+      "sha256": "103a07e2d270509c17df48b1f596e7d5a58d42d9b91ac07c4152ccf0d947e0fe"
+    },
+    "p102_seq3_p0_to_p8_cycle1": {
+      "burst_index": 2,
+      "lines": "904198-904353",
+      "base_off": "0x20ef60",
+      "trace_words": 312,
+      "headless_words": 308,
+      "headless_bytes": 1232,
+      "fnv1a_32": "0x8ab302b4",
+      "sha256": "5887055d489c6d787bff7c13548699d2042e6f092aae991cec4344d9deaf294e"
+    },
+    "p102_seq2_p8_to_p0_cycle2": {
+      "burst_index": 3,
+      "lines": "952174-952343",
+      "base_off": "0x20ef60",
+      "trace_words": 338,
+      "headless_words": 334,
+      "headless_bytes": 1336,
+      "fnv1a_32": "0x25863f0f",
+      "sha256": "f3360c34640af7fbfe3265a7a974733e81daabfecb626e7c2698c8fa2601b4f6"
+    },
+    "p102_seq3_p0_to_p8_cycle2": {
+      "burst_index": 4,
+      "lines": "1403336-1403491",
+      "base_off": "0x20ef60",
+      "trace_words": 312,
+      "headless_words": 308,
+      "headless_bytes": 1232,
+      "fnv1a_32": "0x1154449f",
+      "sha256": "50fb8bb87bcc2aba47a4e897ad11afd9e19fc6ef9c52372afe8361469da7fbac"
+    }
+  }
+}

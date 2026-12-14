@@ -1,0 +1,10 @@
+# Managed by nvdriver-p102 (conffile).
+# Expose standard CUDA / NVML permissions and UVM compatibility symlinks.
+KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
+KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm nvidia-uvm-tools"
+KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
+KERNEL=="nvidiactl", MODE="0666"
+KERNEL=="nvidia[0-9]*", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"

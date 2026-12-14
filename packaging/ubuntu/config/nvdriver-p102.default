@@ -1,0 +1,11 @@
+# Optional overrides for nvdriver-p102 DKMS rebuilds (sourced by dkms-build.sh as root).
+# This file and any configured toolchain path must be root-owned and not group/world-writable.
+#
+# NVDRIVER_RUSTC="/usr/local/rustup/toolchains/1.100.0-x86_64-unknown-linux-gnu/bin/rustc"
+# RUSTUP_HOME="/usr/local/rustup"
+# CARGO_HOME="/usr/local/cargo"
+# NVDRIVER_BUILD_JOBS="8"
+#
+# Secure Boot MOK signing is handled by Ubuntu's DKMS framework itself via
+# /etc/dkms/framework.conf (`mok_signing_key` and `mok_certificate`, typically
+# /var/lib/shim-signed/mok/MOK.priv and /var/lib/shim-signed/mok/MOK.der).

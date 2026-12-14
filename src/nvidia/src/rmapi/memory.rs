@@ -2086,7 +2086,51 @@ pub trait OsMemory {
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
-    fn flush_gpu_cache(&mut self, gpu: u32);
+    /// Returns [`status::OK`] only when eviction completed.
+    fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus;
+    fn cached_page_gpu(&self, _pages: OsToken, _index: u32) -> u32 {
+        0
+    }
+    fn flush_pages_cache(&mut self, gpu: u32, pages: OsToken) -> NvStatus {
+        let mut first_error = self.flush_gpu_cache(gpu);
+        let mut index = 0;
+        loop {
+            let target = self.cached_page_gpu(pages, index);
+            if target == 0 {
+                break;
+            }
+            if target != gpu {
+                let st = self.flush_gpu_cache(target);
+                if first_error == status::OK {
+                    first_error = st;
+                }
+            }
+            index += 1;
+        }
+        first_error
+    }
+    fn prepare_page_release(&mut self, gpu: u32, pages: OsToken, count: u64, cached: bool) -> bool {
+        if (cached || self.cached_page_gpu(pages, 0) != 0)
+            && self.flush_pages_cache(gpu, pages) != status::OK
+        {
+            self.retain_unevicted_pages(gpu, pages, count);
+            return false;
+        }
+        true
+    }
+    /// Retains (leaks) backing pages when GPU L2 eviction fails during teardown so pages
+    /// that may still have dirty GPU cache lines are never pooled or returned to the allocator.
+    fn retain_unevicted_pages(&mut self, _gpu: u32, _pages: OsToken, _count: u64) {}
+    /// Hardware: explicit GPU L2 cache flush/invalidate (`NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE`,
+    /// `op_mask` from [`crate::mmu::l2_flush`]). Propagates timeout or lost-GPU errors.
+    /// Providers without an op-aware hardware flush cannot perform nonzero masks.
+    fn flush_gpu_cache_op(&mut self, _gpu: u32, op_mask: u32) -> NvStatus {
+        if op_mask == 0 {
+            status::OK
+        } else {
+            status::NOT_SUPPORTED
+        }
+    }
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
@@ -2447,7 +2491,9 @@ impl OsMemory for NoOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+        status::OK
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -4038,6 +4084,16 @@ impl<A: RmAlloc> Table<A> {
         self.objects.has_room()
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
+        self.remove_with_video_userd(client, handle, false)
+    }
+
+    /// Remove a named object while optionally keeping its contiguous USERD extent.
+    pub fn remove_with_video_userd(
+        &mut self,
+        client: u32,
+        handle: u32,
+        retain_video_userd: bool,
+    ) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
         let need_dma_scan = self.dma_refs_disabled
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
@@ -4051,11 +4107,27 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let slot = obj_slot?;
-        let removed = self.objects.clear_slot(slot)?;
+        let removed = self.objects[slot]?;
         self.obj_index.remove(client, handle, slot);
         if !self.dma_refs_disabled && slot < self.dma_refs.len() {
             self.dma_refs[slot] = 0;
         }
+        if retain_video_userd
+            && !self.objects.iter().enumerate().any(|(index, object)| {
+                index != slot
+                    && object.is_some_and(|obj| {
+                        backing_shares_resource(obj.gpu, obj.backing, removed.gpu, removed.backing)
+                    })
+            })
+        {
+            // Reuse the existing slot so allocation failure cannot expose live USERD.
+            let retained = self.objects[slot].as_mut()?;
+            retained.client = 0;
+            retained.handle = 0;
+            self.obj_index.insert(0, 0, slot);
+            return Some(removed);
+        }
+        self.objects.clear_slot(slot)?;
         self.video_cache_on_remove(removed.gpu, removed.backing);
         if let Backing::Virtual {
             space,
@@ -4512,8 +4584,8 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
             }
-            if gpu_cacheable {
-                os.flush_gpu_cache(object.gpu);
+            if !os.prepare_page_release(object.gpu, pages, object.size / PAGE_4K, gpu_cacheable) {
+                return;
             }
             if shared {
                 os.release_shared_pages(pages);
@@ -4526,6 +4598,9 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             pages,
             writable,
         } => {
+            if !os.prepare_page_release(object.gpu, pages, object.size / PAGE_4K, false) {
+                return;
+            }
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
         }
@@ -5920,13 +5995,21 @@ mod tests {
                 (2, 0x0100_0000, VideoShare::Duped),
             ]
         );
-        // the owner frees its handle: the duplicate is then the only holder
-        table.remove(1, 2).unwrap();
+        // The owner frees its handle while a channel still uses the backing for USERD.
+        table.remove_with_video_userd(1, 2, true).unwrap();
         let mut seen = std::vec::Vec::new();
         table
             .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
             .unwrap();
         assert!(seen.contains(&(2, 0x0100_0000, VideoShare::Private)));
+        assert!(table.find(0, 0).is_none());
+
+        // The channel can outlive the last handle. Retain the allocation until it stops.
+        table.remove_with_video_userd(2, 3, true).unwrap();
+        assert!(table.has_backing_ref(7, shared));
+        assert_eq!(table.find(0, 0).unwrap().backing, shared);
+        table.drop_video_orphan(7, 0x2000_0000);
+        assert!(!table.has_backing_ref(7, shared));
     }
 
     #[test]

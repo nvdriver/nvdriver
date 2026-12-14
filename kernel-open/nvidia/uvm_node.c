@@ -119,6 +119,12 @@ void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                bool coherent, u32 offset, u64 val);
+u64 nv_rs_uvm_read64(void *cpu_ptr, u32 offset);
+void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                     bool coherent, u32 first_offset,
+                                     const u64 *vals, u32 count);
+void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                    bool coherent, u32 first_offset, u32 count);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
@@ -202,6 +208,17 @@ extern void nv_rs_uvm_dma_release_storage(void);
 
 /* Leaf mutex serializing Rust's `UvmCpuDmaLedger` (never acquires uvm or rmapi locks). */
 static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
+static LIST_HEAD(nv_rs_uvm_dma_retirements);
+
+static bool nv_rs_uvm_dma_retiring(struct device *dev)
+{
+    struct nv_rs_uvm_dma_retirement *retirement;
+
+    list_for_each_entry(retirement, &nv_rs_uvm_dma_retirements, pending)
+        if (retirement->dev == dev)
+            return true;
+    return false;
+}
 
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
@@ -366,27 +383,35 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     page = virt_to_page(cpu_ptr);
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (!dev)
-        return (u64)PFN_PHYS(page_to_pfn(page));
-    /* Hold a page reference across the lifetime of the DMA mapping so concurrent
-     * page release cannot reuse the page before dma_unmap_page() completes. */
+        return nv_rs_rmapi_gpu_requires_dma_device(gpu_id) ? 0 : (u64)PFN_PHYS(page_to_pfn(page));
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    if (nv_rs_uvm_dma_retiring(dev) || !nv_rs_rmapi_gpu_device_live(gpu_id, dev))
+        goto put_dev;
+    /* Hold a page reference until DMA is unmapped or the backing is retained. */
     get_page(page);
     dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
-    if (dma_mapping_error(dev, dma)) {
-        put_page(page);
-        put_device(dev);
-        return 0;
+    if (!dma_mapping_error(dev, dma)) {
+        rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
+        if (rc == 0) {
+            mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+            return (u64)dma;
+        }
+        if (rc != 1)
+            existing = 0;
+        dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
     }
-
-    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
-    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-    if (rc == 0)
-        return (u64)dma;
-
-    dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
     put_page(page);
+put_dev:
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     put_device(dev);
-    return rc == 1 ? existing : 0;
+    return existing;
+}
+
+static void nv_rs_uvm_unmap_dma_record(const struct nv_rs_uvm_cpu_dma_record *rec)
+{
+    dma_unmap_page(rec->dev, (dma_addr_t)rec->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+    put_page(rec->page);
+    put_device(rec->dev);
 }
 
 static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
@@ -395,42 +420,45 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
 
     if (!cpu_ptr)
         return;
-    for (;;) {
-        bool found;
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    while (nv_rs_uvm_dma_pop_cpu(cpu_ptr, &rec))
+        nv_rs_uvm_unmap_dma_record(&rec);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+}
 
-        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_cpu(cpu_ptr, &rec);
-        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-        if (!found)
-            break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
+void nv_rs_uvm_begin_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                    struct device *dev)
+{
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    retirement->dev = dev;
+    retirement->detached = nv_rs_uvm_dma_detach_dev(dev);
+    list_add(&retirement->pending, &nv_rs_uvm_dma_retirements);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+}
+
+void nv_rs_uvm_finish_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                     bool dma_quiesced)
+{
+    struct nv_rs_uvm_cpu_dma_record rec;
+
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    while (nv_rs_uvm_dma_pop_detached(&retirement->detached, &rec)) {
+        /* An unfenced GPU may still use this page. Keep its reference. */
+        if (dma_quiesced)
+            nv_rs_uvm_unmap_dma_record(&rec);
     }
+    list_del(&retirement->pending);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
 }
 
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 {
-    struct nv_rs_uvm_cpu_dma_record rec;
-    u32 dead_head;
+    struct nv_rs_uvm_dma_retirement retirement;
 
     if (!dev)
         return;
-    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    dead_head = nv_rs_uvm_dma_detach_dev(dev);
-    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-    while (dead_head) {
-        bool found;
-
-        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_detached(&dead_head, &rec);
-        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-        if (!found)
-            break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
-    }
+    nv_rs_uvm_begin_dma_retirement(&retirement, dev);
+    nv_rs_uvm_finish_dma_retirement(&retirement, true);
 }
 
 void nv_rs_uvm_retire_pci_dma(struct device *dev)
@@ -502,12 +530,81 @@ void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                    sizeof(u64), DMA_TO_DEVICE);
 }
 
+u64 nv_rs_uvm_read64(void *cpu_ptr, u32 offset)
+{
+    if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64))
+        return READ_ONCE(*(u64 *)((u8 *)cpu_ptr + offset));
+    return 0;
+}
+
+static void nv_rs_uvm_store64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                            bool coherent, u32 first_offset,
+                                            const u64 *vals, u32 count)
+{
+    struct device *dev = dev_ptr;
+    size_t bytes;
+    u64 *dst;
+    u32 i;
+
+    if (!cpu_ptr || count == 0 || count > PAGE_SIZE / sizeof(u64))
+        return;
+    bytes = (size_t)count * sizeof(u64);
+    if (first_offset > PAGE_SIZE - bytes || (first_offset & (sizeof(u64) - 1)) != 0)
+        return;
+    if (dev && !coherent)
+        dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + first_offset),
+                                bytes, DMA_TO_DEVICE);
+    smp_wmb();
+    dst = (u64 *)((u8 *)cpu_ptr + first_offset);
+    if (vals) {
+        for (i = 0; i < count; i++)
+            WRITE_ONCE(dst[i], vals[i]);
+    } else {
+        for (i = 0; i < count; i++)
+            WRITE_ONCE(dst[i], 0);
+    }
+    smp_wmb();
+    if (dev && !coherent)
+        dma_sync_single_for_device(dev, (dma_addr_t)(dma_addr + first_offset),
+                                   bytes, DMA_TO_DEVICE);
+}
+
+void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                     bool coherent, u32 first_offset,
+                                     const u64 *vals, u32 count)
+{
+    if (!vals)
+        return;
+    nv_rs_uvm_store64_batch_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
+                                    first_offset, vals, count);
+}
+
+void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                    bool coherent, u32 first_offset, u32 count)
+{
+    nv_rs_uvm_store64_batch_for_dev(dev_ptr, cpu_ptr, dma_addr, coherent,
+                                    first_offset, NULL, count);
+}
+
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 {
     struct vm_area_struct *vma = vma_ptr;
     struct page *page;
     if (!vma || !cpu_ptr)
         return -EINVAL;
+#ifdef CONFIG_X86
+    /* Pre-set hardware _PAGE_DIRTY on writable anonymous UVM CPU PTEs (safe: _PAGE_RW is set
+     * so x86 pfn_pte shadow-stack checks pass, and alloc_page() has mapping == NULL) to avoid
+     * hardware dirty-bit RMW PTE walks on first CPU write to each 4 KiB page. */
+    {
+        pgprot_t cur_prot = READ_ONCE(vma->vm_page_prot);
+        if ((vma->vm_flags & VM_WRITE) &&
+            (pgprot_val(cur_prot) & _PAGE_RW) &&
+            !(pgprot_val(cur_prot) & _PAGE_DIRTY))
+            WRITE_ONCE(vma->vm_page_prot,
+                       __pgprot(pgprot_val(cur_prot) | _PAGE_DIRTY));
+    }
+#endif
     page = virt_to_page(cpu_ptr);
     return vm_insert_page(vma, (unsigned long)addr, page);
 }
