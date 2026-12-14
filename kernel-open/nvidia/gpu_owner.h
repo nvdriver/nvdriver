@@ -63,6 +63,59 @@ u32 nv_rs_gp10x_mclk_p0(void);
 u32 nv_rs_gp10x_mclk_p0_gen(void);
 u32 nv_rs_gp10x_boost_max_mhz(void);
 void nv_rs_gp10x_mclk_latch_log(struct nv_rs_pci *pci);
+u32 nv_rs_gp10x_fan_pmu(void);
+size_t nv_rs_gp10x_fan_curve_copy(u8 *out, size_t cap);
+size_t nv_rs_gp10x_fan_curve_map_copy(u8 *out, size_t cap);
+#ifndef NV_RS_FAN_CURVE_INFO_DEFINED
+#define NV_RS_FAN_CURVE_INFO_DEFINED
+#define NV_RS_FAN_CURVE_SAMPLES 10
+/* Layout-identical to Rust `nv_rs_core::gpu::gp10x_fan::FanCurveInfo` (44 bytes). */
+struct nv_rs_fan_curve_info {
+    u8 is_custom;
+    u8 pwm_min_pct;
+    u8 pwm_max_pct;
+    u8 pwm_mid_pct;
+    u16 rpm_min;
+    u16 rpm_max;
+    u16 rpm_mid;
+    u8 sample_count;
+    u8 _pad;
+    s32 tj_mid_c10;
+    u32 pwm_slope0_c100;
+    u32 pwm_slope1_c100;
+    u8 sample_temps[NV_RS_FAN_CURVE_SAMPLES];
+    u8 sample_pwms[NV_RS_FAN_CURVE_SAMPLES];
+};
+#endif
+void nv_rs_fan_curve_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 reason,
+                                 const u8 *raw, size_t len);
+void nv_rs_fan_curve_map_warn_log(struct nv_rs_pci *pci, const u8 *raw, size_t len);
+void nv_rs_fan_curve_effective_log(struct nv_rs_pci *pci, bool dry_run,
+                                   const struct nv_rs_fan_curve_info *info);
+void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
+                           u8 class_id, u32 surface_offset, const u8 *data, size_t len);
+u32 nv_rs_gp10x_thermal_trip_c(void);
+u32 nv_rs_gp10x_thermal_target_c(void);
+size_t nv_rs_gp10x_thermal_target_c_map_copy(u8 *out, size_t cap, u32 *gen_out);
+u32 nv_rs_gp10x_boost3(void);
+u32 nv_rs_gp10x_boost3_max_mv(void);
+size_t nv_rs_gp10x_boost3_max_mv_map_copy(u8 *out, size_t cap, u32 *gen_out);
+u32 nv_rs_gp10x_boost3_inject_fault(void);
+bool nv_rs_gp10x_boost3_consume_inject_fault(u32 observed);
+void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw);
+void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32 min_mw,
+                                          u32 max_mw, u32 fallback_mw);
+void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32 draw_mw,
+                                        u32 gpc_mhz, u32 volt_mv);
+void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_name,
+                                    const u8 *raw, size_t len, bool falls_back);
+void nv_rs_gp10x_thermal_target_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_c,
+                                            u32 min_c, u32 vbios_c);
+void nv_rs_gp10x_thermal_target_applied_log(struct nv_rs_pci *pci, u32 eff_c, u32 vbios_c);
+void nv_rs_gp10x_boost3_max_mv_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_mv,
+                                           u32 min_mv, u32 max_mv);
+void nv_rs_gp10x_boost3_max_mv_applied_log(struct nv_rs_pci *pci, u32 cap_mv, u32 top_gpc_mhz,
+                                           u32 top_volt_mv);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
@@ -119,6 +172,7 @@ u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
                                 u32 flags, u32 duration, bool destroy);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);
