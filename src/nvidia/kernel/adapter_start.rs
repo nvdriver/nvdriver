@@ -2423,7 +2423,7 @@ fn poll_legacy_ina3221(
     if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
         return LegacyIna3221Poll::Unavailable;
     }
-    let mw = (5_000..=450_000)
+    let mw = (100..=450_000)
         .contains(&reading.total_mw)
         .then_some(reading.total_mw);
     LegacyIna3221Poll::Identified(mw)

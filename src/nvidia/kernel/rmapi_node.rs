@@ -3053,7 +3053,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = u;
             u
         };
-        if let Some(mw) = hw_power_mw.filter(|mw| (5_000..=450_000).contains(mw)) {
+        if let Some(mw) = hw_power_mw.filter(|mw| (100..=450_000).contains(mw)) {
             f.live_power_mw = mw;
         } else {
             f.live_power_mw = 0;
