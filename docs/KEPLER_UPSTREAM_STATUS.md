@@ -124,11 +124,13 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
    `gmcapi` symbols), so it is the old pre-GSP Resource Manager. The existing
    `v615_71_09`/`v620_85_02`/`v621_73_03` profiles are all GSP-RM and cannot be
    reused. Kepler needs an `Abi::R470`-style legacy-RM variant.
-3. **The pre-Maxwell MMU/FIFO/PMU register set.** Maxwell's MMU v1 work (#643)
-   is `arch 0x110`/`0x120`. Kepler (`GK10x`) is a different, older generation:
-   its own page-table encoding, FIFO runlist format, channel/CCSR layout and
-   PMU/ACR plan. #643 already carries the `KEPLER_CHANNEL_GPFIFO_B` class ID
-   (`0xa16f`), so some of this is known, but the register-level work is new.
+3. **The pre-Maxwell FIFO/PMU and older-generation register work.** Kepler
+   shares Maxwell1's V1 page-table encoding and geometry, including matching
+   PDE/PTE construction, so the MMU V1 work in #643 is reusable rather than a
+   separate format. The register-level work still differs: Kepler has its own
+   FIFO runlist format, channel/CCSR layout and PMU/ACR plan. #643 already
+   carries the `KEPLER_CHANNEL_GPFIFO_B` class ID (`0xa16f`), so some of this
+   is known, but the remaining pre-Maxwell work is new.
 4. **Native POST.** The GTX 750 Ti result shows consumer cards complete POST
    natively but **stall in CUDA context creation** without stock preparation.
    Kepler will have the same or a worse version of this problem, and solving it

@@ -6,18 +6,21 @@ Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare m
 
 ## Summary
 
-The ggml timeline-semaphore patch was applied and built cleanly. Testing it on the
-GTX 770 deadlocked the **NVIDIA 470 kernel driver** in a way that cannot be
-recovered from userspace: the driver's own `nv_queue` kthread takes a raw spinlock
-and then blocks on a mutex, and every other task that touches the driver piles up
-behind it in D state.
+The ggml timeline-semaphore patch was applied and built cleanly. Testing it on
+the GTX 770 deadlocked the **NVIDIA 470 kernel driver** in a way that cannot be
+recovered from userspace: the driver's own `nv_queue` kthread was blocked on a
+mutex, with a spinlock acquisition immediately above it in the stack. The trace
+does **not** establish that `nv_queue` still owned that spinlock while it
+blocked, and every other task that touched the driver piled up behind it in D
+state.
 
 This is a **driver bug, not a ggml bug**: the patch is what was being tested, and
 the deadlock is inside `nvidia.ko`, in `os_acquire_mutex` under `rm_execute_work_item`.
 
 ## Evidence
 
-`dmesg` shows the driver's own kthread as the lock owner:
+`dmesg` shows the driver's own kthread blocked in mutex acquisition; its
+ownership of the mutex and of the uncertain spinlock is not established:
 
 ```
 INFO: task nv_queue:2466 blocked for more than 245 seconds.
@@ -40,10 +43,10 @@ INFO: task nv_queue:2466 blocked for more than 245 seconds.
   ? kthread+0xef/0x120
 ```
 
-**Hypothesis: a lock-order inversion.** `nv_queue` is shown acquiring a raw
-spinlock (`_raw_spin_lock_irqsave`) and then blocking on a semaphore/mutex
-(`os_acquire_mutex` -> `down`), while every other caller of the same mutex
-blocks behind it:
+**Hypothesis: a lock-order inversion.** The `nv_queue` stack shows a raw
+spinlock acquisition (`_raw_spin_lock_irqsave`) immediately above a
+semaphore/mutex wait (`os_acquire_mutex` -> `down`), while every other caller of
+the same mutex blocks behind it:
 
 ```
 INFO: task zonos3-server:488212 blocked for more than 122 seconds.

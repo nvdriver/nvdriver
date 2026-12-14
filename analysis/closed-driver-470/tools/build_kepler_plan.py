@@ -211,15 +211,17 @@ DOMAIN_EVIDENCE = {
         "request_firmware call site (GSP only) and no userspace library "
         "names gk20a or any of the eight file names. The proprietary driver "
         "keeps its own per-chip data in encrypted netlists inside "
-        "nv-kernel.o_binary. For a clean-room target the images are "
-        "therefore available from the same place the 580 line already loads "
-        "per-chip images from, through the same Linux firmware loader, so "
-        "the loading mechanism is reuse. The image set matches what the open "
-        "stack uses: nouveau's in-kernel NVKM lists exactly these eight "
-        "names, and linux-firmware provides exactly these eight files. The "
-        "decision stays unknown because the Kepler falcon HAL that consumes "
-        "them has not been recovered, and because the distribution's copies "
-        "are not the bytes inside the 470's encrypted netlists.",
+        "nv-kernel.o_binary. For a clean-room target the linux-firmware "
+        "images are candidate inputs reachable through the Linux firmware "
+        "loader, but the route is not confirmed: the inventory does not "
+        "establish which images the Kepler HAL consumes, in what order, or "
+        "whether these exact images are compatible with the recovered 470 "
+        "HAL. The image set matches what the open stack uses: nouveau's "
+        "in-kernel NVKM lists exactly these eight names, and linux-firmware "
+        "provides exactly these eight files. The decision therefore stays "
+        "unknown until the Kepler falcon consumer and compatibility are "
+        "established; the distribution's copies are not the bytes inside "
+        "the 470's encrypted netlists.",
         [
             "analysis/closed-driver-470/evidence/Kepler470FirmwareSource.txt",
             "analysis/closed-driver-470/evidence/Kepler470Firmware.txt",

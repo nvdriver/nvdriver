@@ -393,6 +393,10 @@ impl DisplayProfile {
             rm_class,
             0x0073
                 | 0xc372
+                | 0x9170
+                | 0x9171
+                | 0x9270
+                | 0x9271
                 | 0x9470
                 | 0x9471
                 | 0x9570
@@ -880,6 +884,11 @@ mod tests {
         assert_eq!(gk208.disp_class, 0x9270);
         assert_eq!(gk208.core_channel_class, 0x927d);
         assert_eq!(gk208.window_channel_class, 0x927c);
+
+        assert!(DisplayProfile::is_display_rm_class(0x9170));
+        assert!(DisplayProfile::is_display_rm_class(0x9171));
+        assert!(DisplayProfile::is_display_rm_class(0x9270));
+        assert!(DisplayProfile::is_display_rm_class(0x9271));
     }
 
     #[test]

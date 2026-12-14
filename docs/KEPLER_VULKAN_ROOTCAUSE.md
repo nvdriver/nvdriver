@@ -110,12 +110,14 @@ The earlier argument — "the proprietary driver's Vulkan compute is wrong" —
 - the **function-pointer 470 HAL**, whose per-chip bodies are REA-able from the
   470 oracle but are not published as source (the 470 `.run` ships the kernel
   interface and the UVM, not `resman`);
-- the per-chip **falcon/PMU firmware**, whose images are supplied by the
-  `linux-firmware` distribution in the standard `/lib/firmware/nvidia/gk20a`
-  directory. A clean-room kernel driver can request those images through the
-  Linux firmware loader; no proprietary-userspace delivery path or separate
-  firmware route is required. The proprietary 470 stack does not consume these
-  files and instead carries its own encrypted netlists.
+- the per-chip **falcon/PMU firmware**. The `linux-firmware` distribution
+  supplies candidate images in the standard `/lib/firmware/nvidia/gk20a`
+  directory, and the Linux firmware loader is therefore a candidate route for a
+  clean-room driver. **Compatibility remains unresolved**: the inventory does
+  not establish which images the Kepler HAL consumes, in what order, or whether
+  these exact images are compatible with the recovered 470 HAL. The
+  proprietary 470 stack does not consume these files and instead carries its
+  own encrypted netlists.
 
 Those are concrete, bounded targets. "The proprietary driver drops work" is
 not one of them.
@@ -125,22 +127,24 @@ not one of them.
 Probes in `analysis/closed-driver-470/probes/`:
 
 ```sh
-# The probes read the shaders from /tmp, at these exact paths.
+# Run from the repository root. The probes read the shaders from /tmp,
+# at these exact paths.
+cd analysis/closed-driver-470
 glslangValidator -V probes/marker.comp -o /tmp/marker.spv
 glslangValidator -V probes/probe.comp  -o /tmp/probe.spv
 
-gcc -O2 -o coherency  probes/coherency.c -lvulkan -ldl
-gcc -O2 -o execprobe probes/execprobe.c -lvulkan -ldl
+gcc -O2 -o /tmp/coherency  probes/coherency.c -lvulkan -ldl
+gcc -O2 -o /tmp/execprobe probes/execprobe.c -lvulkan -ldl
 
 # NVIDIA 470 / GTX 770
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
-  ./coherency 0x10de 0x1184 10      # expect 10/10 correct
+  /tmp/coherency 0x10de 0x1184 10      # expect 10/10 correct
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json \
-  ./execprobe 0x10de 0x1184 10       # expect "GPU compute correct on this device"
+  /tmp/execprobe 0x10de 0x1184 10       # expect "GPU compute correct on this device"
 
 # Control: AMD Kaveri / RADV
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
-  ./coherency 0x1002 0x1313 10
+  /tmp/coherency 0x1002 0x1313 10
 ```
 
 `coherency.c` and `marker.comp` are the pair that classifies a failure;

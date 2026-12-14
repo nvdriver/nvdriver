@@ -196,13 +196,18 @@ Suggested first slice, in the project's own style:
 2. Generate the 470 RM control table + per-chip class DB, alongside the existing
    `tools/build_parity_ledger.py` flow.
 3. Add a `v470_256_02` driver profile with an `Abi::R470` legacy-RM variant.
-4. Run `tools/validate_all.sh --offline` first on a quiet tree. Do not run the
+4. Port the complete Kepler HAL required by that profile from the recovered 470
+   per-chip bodies; do not substitute the Maxwell HAL or a partial subset.
+5. Add the exact 470 Kepler admission path using the recovered supported-chip
+   tuples. It must remain closed until the complete HAL from step 4 is present:
+   there is no partial-admission bring-up path.
+6. Run `tools/validate_all.sh --offline` first on a quiet tree. Do not run the
    full/live gate or touch the GPU if any offline check fails.
-5. Only after the offline checks pass, run the full `tools/validate_all.sh`
+7. Only after the offline checks pass, run the full `tools/validate_all.sh`
    gate required by the bring-up guide, including the kernel-module gate
    (36/36).
-6. Only after that full gate passes, bring up GK104 to `nvidia-smi` parity
-   against stock 470 on the target host.
+8. Only after steps 4 and 5 are complete and that full gate passes, bring up
+   GK104 to `nvidia-smi` parity against stock 470 on the target host.
 
 Value delivered: a maintained, open driver for the last Kepler generation, with CUDA
 support that outlives NVIDIA's EOL branch — and, with the companion CUDA-userspace

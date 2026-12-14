@@ -11,9 +11,10 @@ running. This is an incident record, not current recovery guidance.
 
 ## What I did
 
-I was confirming the root cause of the NVIDIA 470 Kepler Vulkan failure (see
-`KEPLER_VULKAN_ROOTCAUSE.md`). The root cause was already proven by then; the
-confirmation run was an extra measurement.
+I was running an extra confirmation of the separately observed NVIDIA 470
+Kepler timeline-semaphore failure. The mechanism of the ZAC-decode segfault
+remained unknown (see `KEPLER_VULKAN_ROOTCAUSE.md`); this incident concerns
+the unbounded-wait probe below.
 
 `/tmp/opencode/kepler-470/semtest.c` walks the Vulkan semaphore paths in order:
 plain submit, binary-semaphore signal, **binary-semaphore wait**, timeline
@@ -59,9 +60,9 @@ reboot may hang because systemd cannot stop a session holding the driver.
   entirely. The information it was meant to give (does a binary-semaphore wait
   work) was already implied by the successful RADV runs.
 - **Kept the final confirmation run off the box that was already known to be
-  fragile.** The root cause was already proven by `tlsprobe`/`tlscheck` and the
-  ZONOS3 reproductions. The extra `semtest` matrix added little and carried the
-  whole risk.
+  fragile.** The timeline-semaphore failure had already been reproduced by
+  `tlsprobe`/`tlscheck` and the ZONOS3 reproductions. The extra `semtest`
+  matrix added little and carried the whole risk.
 - **Never submitted work that waited on a semaphore which was never
   signalled.** A fenced, timed wait bounds only the observer's wait. It does
   not cancel the submission or prevent the queue from remaining blocked.
