@@ -301,7 +301,7 @@ ls /etc/modules-load.d/nvdriver.conf 2>/dev/null             # must print nothin
 grep -E '^(blacklist|install) nvidia' /etc/modprobe.d/nvdriver.conf   # must match nothing
 ```
 
-With `CONFIGURE_MODPROBE=0` the installer writes no boot-time policy at all, so it cannot end a takeover: a blacklist or an autoload entry you manage yourself (a drop-in under `/etc/modprobe.d` or `/etc/modules-load.d`, a systemd unit, or the initramfs) still decides the next boot. Remove it, or run `./uninstall.sh`, before relying on the stock fallback.
+With `CONFIGURE_MODPROBE=0` the installer writes no boot-time policy at all, so it cannot end a takeover: a blacklist or an autoload entry you manage yourself (a drop-in under `/etc/modprobe.d` or `/etc/modules-load.d`, a systemd unit, or the initramfs) still decides the next boot. Remove any externally managed blacklists or autoload configuration yourself before relying on the stock fallback (`./uninstall.sh` only removes installer-managed files), and rebuild the initramfs if it still embeds a stock blacklist.
 
 The only thing to rebuild is a stale initramfs: if an earlier `AUTOLOAD=1` install embedded a blacklist for stock `nvidia` in the boot image, rebuild it with the command for your distribution above, so the blacklist is gone and the stock driver can take the card back. The live `/etc/modprobe.d/nvdriver.conf` was already rewritten by the installer; the initramfs is the copy that survives a reboot.
 

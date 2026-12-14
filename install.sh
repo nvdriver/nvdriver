@@ -229,7 +229,8 @@ acquire_policy_lock() {
   local tries=${NVDRIVER_POLICY_LOCK_TRIES:-60}
   # /run/lock is not guaranteed to exist (minimal images, hosts without systemd), and a
   # missing parent would turn every acquire into a full wait that ends in the ERROR path.
-  sudo install -d -m 0755 "$(dirname -- "$POLICY_LOCK")" 2>/dev/null || true
+  # Use mkdir -p so existing parent directory permissions (e.g. /run/lock) are preserved.
+  sudo mkdir -p -- "$(dirname -- "$POLICY_LOCK")" 2>/dev/null || true
   while ! sudo mkdir -- "$POLICY_LOCK" 2>/dev/null; do
     tries=$((tries - 1))
     if [ "$tries" -le 0 ]; then
