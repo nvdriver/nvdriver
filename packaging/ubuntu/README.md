@@ -32,25 +32,40 @@ Useful flags:
 
 ## 2. Install for Automatic Kernel Updates (Recommended: DKMS)
 
-Ensure the bare-metal Rust target is installed once (either system-wide or under your user's `~/.rustup` — `dkms-build.sh` automatically discovers it when DKMS runs as `root` during `apt upgrade`):
+### Step A — Provision Pre-GSP Firmware (Required Before First Boot)
+
+Extract the signed pre-GSP firmware packs (`gp107-acr.fw`, `gp107-pmu.fw`, `gp10x.fw`) from the NVIDIA `580.178.04` installer into `/lib/firmware/nvidia-rs/580.178.04/` before loading `nvidia_rs` or rebooting:
 
 ```bash
-rustup toolchain install 1.100.0 --profile minimal --target x86_64-unknown-none
+sudo python3 tools/extract_gv100_firmware.py --installer NVIDIA-Linux-x86_64-580.178.04.run --output /lib/firmware/nvidia-rs/580.178.04
 ```
 
-Install the DKMS `.deb`:
+### Step B — Install a Root-Owned Rust Toolchain
+
+Because DKMS runs as `root` during `apt upgrade`, `dkms-build.sh` refuses user-writable toolchains under `/home/*` and only uses **root-owned, non-group/world-writable** paths (`/usr/local/rustup`, `/opt/nvdriver-rust/rustup`, `/root/.rustup`, `/usr/local/bin/rustc`, `/usr/bin/rustc`, or a root-owned `NVDRIVER_RUSTC` configured in `/etc/default/nvdriver-p102`):
+
+```bash
+sudo RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
+  rustup toolchain install 1.100.0 --profile minimal --target x86_64-unknown-none
+```
+
+### Step C — Install the DKMS `.deb`
 
 ```bash
 sudo apt install ./target/ubuntu-debs/nvdriver-p102-dkms_*.deb
 ```
 
+> **Host-wide blacklist note:** `/etc/modprobe.d/nvdriver-p102.conf` blacklists stock `nvidia`, `nvidia_drm`, `nvidia_modeset`, `nvidia_uvm`, and `nouveau` **across the entire host**, not only on `10de:1b07`. Do not install this package unmodified on a mixed-GPU host that needs stock `nvidia.ko` for another GPU.
+>
+> **Cold-boot first-open note:** When `nvidia_rs` runs cold DevInit-on-PMU POST itself on an un-posted P102-100 (`adapter_start.rs` `cold_posted` safety gate, bringup note `0x4c47_01f6`), that first open stays at boot clocks; once POST has settled, the next runtime open activates Boost 3.0, 5508 MHz MCLK, and PMU fan control.
+
 What happens automatically:
 1. Registers `/usr/src/nvdriver-p102-<ver>` with DKMS, compiles `nvidia_rs.ko` (plus companion modules), verifies the built ELF with `tools/check_kernel_module.py`, and installs into `/lib/modules/<kver>/updates/dkms/`.
 2. Installs P102-100 defaults as preserved Debian `conffiles`:
-   - `/etc/modprobe.d/nvdriver-p102.conf` (blacklists stock `nvidia`/`nouveau`; enables `compat_chardev_major=1`, `uvm_sysfs_compat=1`, `gp107_pmu_runtime_clock_control=1`, `gp10x_mclk_p0=3`, `gp10x_boost3=1`, `gp10x_fan_pmu=1`, `gp10x_idle_p8=1`, `gp10x_power_hold_avg=1`)
+   - `/etc/modprobe.d/nvdriver-p102.conf` (host-wide blacklist of stock `nvidia`/`nouveau`; enables `compat_chardev_major=1`, `uvm_sysfs_compat=1`, `gp107_pmu_runtime_clock_control=1`, `gp10x_mclk_p0=3`, `gp10x_boost3=1`, `gp10x_fan_pmu=1`, `gp10x_idle_p8=1`, `gp10x_power_hold_avg=1`)
    - `/etc/modules-load.d/nvdriver-p102.conf` (autoloads `nvidia_rs` at boot)
    - `/etc/udev/rules.d/70-nvdriver-p102.rules` (`0666` permissions + `/dev/nvidia-uvm` and `/dev/nvidia-uvm-tools` symlinks)
-   - `/etc/default/nvdriver-p102` (optional override for `NVDRIVER_RUSTC` / `NVDRIVER_BUILD_JOBS`)
+   - `/etc/default/nvdriver-p102` (optional root-owned override for `NVDRIVER_RUSTC` / `NVDRIVER_BUILD_JOBS`)
 3. Whenever `apt upgrade` installs a new Ubuntu kernel + headers, `/etc/kernel/postinst.d/dkms` automatically invokes `dkms-build.sh` to compile, verify, and install `nvidia_rs.ko` for the new kernel before you reboot.
 
 ---
@@ -82,7 +97,8 @@ nvdriver-p102-ctl firmware-check
 ```bash
 sudo apt purge nvdriver-p102-dkms
 # (or: sudo apt purge nvdriver-p102-modules-$(uname -r))
+sudo update-initramfs -u
 sudo reboot
 ```
 
-Purging removes the DKMS modules, `/etc/modprobe.d/nvdriver-p102.conf`, `/etc/modules-load.d/nvdriver-p102.conf`, and udev rules cleanly so the stock NVIDIA driver loads normally on the next boot.
+Purging removes the DKMS modules, `/etc/modprobe.d/nvdriver-p102.conf`, `/etc/modules-load.d/nvdriver-p102.conf`, and udev rules cleanly. Running `sudo update-initramfs -u` ensures the early-boot image no longer carries the stock NVIDIA blacklist before you reboot.

@@ -83,7 +83,11 @@ cmd_status() {
   for dev in /sys/bus/pci/devices/*; do
     [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
     if [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x10de" ] && [ "$(cat "$dev/device" 2>/dev/null)" = "0x1b07" ]; then
-      printf "PCI device     : %s (driver: %s)\n" "$(basename "$dev")" "$(basename "$(readlink -f "$dev/driver" 2>/dev/null || echo none)")"
+      local drv="none"
+      if [ -L "$dev/driver" ]; then
+        drv="$(basename "$(readlink -f "$dev/driver" 2>/dev/null)" 2>/dev/null || echo none)"
+      fi
+      printf "PCI device     : %s (driver: %s)\n" "$(basename "$dev")" "${drv:-none}"
       for hw in "$dev"/hwmon/hwmon*; do
         [ -d "$hw" ] || continue
         for f in gpc_clock_mhz mem_clock_mhz in0_input power1_average power1_cap temp1_input gpu_util_pct fan_curve; do
@@ -145,8 +149,9 @@ cmd_rebuild() {
     exit 1
   fi
   echo "Rebuilding ${PKG_NAME}/${pkg_ver} for kernel ${kver}..."
-  dkms remove "${PKG_NAME}/${pkg_ver}" -k "${kver}" >/dev/null 2>&1 || true
-  dkms build "${PKG_NAME}/${pkg_ver}" -k "${kver}"
+  # Build the replacement before touching the installed module so a failed build
+  # never leaves the system without a working driver.
+  dkms build "${PKG_NAME}/${pkg_ver}" -k "${kver}" --force
   dkms install "${PKG_NAME}/${pkg_ver}" -k "${kver}" --force
   depmod -a "${kver}"
   echo "Done. Installed for kernel ${kver}."

@@ -1339,12 +1339,17 @@ impl Pde0Entry for Pde0Slot<'_> {
 
     fn clear(&mut self) {
         let off = self.offset();
-        self.tree.zero64_batch(self.p0, off, 2);
         if let Some(table) = self.tree.find_child(self.p0, self.slot) {
-            self.tree.children_mut(self.p0)[usize::from(self.slot)] = 0;
+            // Reserve/queue reclaim ownership BEFORE detaching the PDE0 child link so an OOM
+            // push leaves the already-zeroed 4 KiB table attached and reachable (never leaked).
             if let Ok(idx) = u32::try_from(table) {
-                let _ = self.tree.reclaim_4k.push(idx);
+                if self.tree.reclaim_4k.push(idx).is_some() {
+                    self.tree.zero64_batch(self.p0, off, 2);
+                    self.tree.children_mut(self.p0)[usize::from(self.slot)] = 0;
+                }
             }
+        } else {
+            self.tree.zero64_batch(self.p0, off, 2);
         }
     }
 
@@ -3228,13 +3233,19 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     if !need_flush {
         return;
     }
-    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     let mut all_flushed = true;
-    for tree in trees.iter() {
+    for tree in trees.iter_mut() {
         if tree.active {
             if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                if tree.flush_tlb_checked().is_err() {
+                    all_flushed = false;
+                }
+            } else if unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                tree.clear_all_pending_splits();
+                tree.tlb_rollback_pending = false;
+                tree.promote_pending_reclaim_4k();
+            } else {
                 all_flushed = false;
             }
         }

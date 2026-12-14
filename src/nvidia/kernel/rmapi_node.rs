@@ -2903,10 +2903,6 @@ pub(crate) unsafe fn update_live_telemetry(
             let (published_gpc_mhz, cached_gpc_khz) =
                 nv_rs_core::gpu::gp107_clock_fll::nafll_gpc_publication(gpc_sample, f.live_gpc_khz);
             f.live_gpc_khz = cached_gpc_khz;
-            if boost3_scope && gpc_sample.is_none() {
-                // Clear stale clock when live NAFLL register is unreadable on Pascal/Volta.
-                f.live_gpc_khz = 0;
-            }
             if let Some(khz) = read_nafll_khz(0x13_6458) {
                 f.live_xbar_khz = khz;
             }
@@ -2948,9 +2944,10 @@ pub(crate) unsafe fn update_live_telemetry(
                     };
                     if sample.is_none() {
                         // No sample (switch turned off again, failed or undecodable read): drop
-                        // the previous value so hwmon stops stamping it as current.
+                        // the previous value and invalidate hwmon so it stops stamping it as current.
                         f.live_mclk_khz = 0;
                         f.live_mclk_observed = false;
+                        invalidate_hwmon_mem_clk = true;
                     }
                     sample
                 }
@@ -3748,7 +3745,7 @@ pub(crate) unsafe fn uvm_unpin_sysmem(_object: &nv_rs_core::rmapi::memory::Objec
 
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
-/// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
+/// Returns `true` only when `nv_rs_rmapi_lock` was acquired AND hardware TLB invalidation completed.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe extern "C" {
@@ -3759,9 +3756,14 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
         if nv_rs_rmapi_node_trylock() == 0 {
             return false;
         }
-        flush_gpu_tlb(gpu_id, pdb_phys);
+        let ok = if gpu_id == 0 {
+            flush_gpu_tlb(0, pdb_phys);
+            true
+        } else {
+            flush_gpu_tlb_checked(gpu_id, pdb_phys).is_ok()
+        };
         nv_rs_rmapi_node_unlock();
-        true
+        ok
     }
 }
 

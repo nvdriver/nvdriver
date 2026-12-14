@@ -360,12 +360,13 @@ where
     let video_point = point_at_or_above(&domains, &programs, status, VIDEO_DOMAIN, video)?;
     let minimum_uv = memory_point.1.voltage_uv.max(video_point.1.voltage_uv);
     let max_uv = max_voltage_uv.unwrap_or(u32::MAX);
+    let floor_mhz = peak_gpc2_floor_mhz(gpc.min_mhz, base_mhz, freq_cap);
     let gpc_point = highest_point_within(
         &domains,
         &programs,
         status,
         GPC_DOMAIN,
-        gpc.min_mhz.max(base_mhz.min(freq_cap)),
+        floor_mhz,
         freq_cap,
         minimum_uv,
         max_uv,
@@ -404,6 +405,18 @@ where
         minimum_uv,
     };
     Ok(OperatingPoint { clocks, rail })
+}
+
+/// Lower GPC2 frequency bound for peak VF selection. When an explicit ceiling
+/// sits below the factory boost request, descend all the way to `min_mhz` so
+/// usable VF points strictly below the ceiling remain selectable instead of
+/// collapsing `[floor, cap]` to a single point `[cap, cap]`.
+const fn peak_gpc2_floor_mhz(min_mhz: u16, base_mhz: u16, freq_cap: u16) -> u16 {
+    if freq_cap < base_mhz || min_mhz > base_mhz {
+        min_mhz
+    } else {
+        base_mhz
+    }
 }
 
 /// Restore the FLL clocks, then the logic-rail voltage. Clocks come first and gate the
@@ -764,5 +777,25 @@ mod tests {
                 voltage_uv: 881_250
             })
         );
+    }
+
+    #[test]
+    fn peak_gpc2_floor_allows_vf_point_below_explicit_ceiling() {
+        // Explicit 1500 MHz SM cap (3000 MHz GPC2) below 3164 MHz factory boost:
+        // floor descends to domain min (278 MHz) so a 2990 MHz VF point is accepted.
+        let floor = peak_gpc2_floor_mhz(278, 3164, 3000);
+        assert_eq!(floor, 278);
+        let below_cap = VfPair {
+            frequency_mhz: 2990,
+            voltage_uv: 862_500,
+        };
+        let vid_step = |uv: u32| uv.is_multiple_of(6_250);
+        assert_eq!(
+            consider_peak_vf_point(None, 0, below_cap, floor, 3000, 831_250, 1_062_500, &vid_step),
+            Some((0, below_cap))
+        );
+        // Uncapped or cap >= base keeps factory boost as the floor.
+        assert_eq!(peak_gpc2_floor_mhz(278, 3164, 3822), 3164);
+        assert_eq!(peak_gpc2_floor_mhz(3300, 3164, 3822), 3300);
     }
 }

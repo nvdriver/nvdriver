@@ -39,24 +39,27 @@ Use this map to locate the exact owner module before grepping or editing:
 
 ## 3. Known Failure Traps (Mandatory Reading)
 
-1. **Cold-DevInit FLL FFR→VR Teardown Failure (`4c4701b7 = 0x40`):**
+1. **Cold-Boot First-Open Clock Gate (`0x4c47_01f6` in `src/nvidia/kernel/adapter_start.rs:2849`):**
+   - On the first open after a cold BIOS POST (when `nvidia_rs` runs DevInit-on-PMU itself), `adapter_start.rs` keeps the `cold_posted` safety gate (`0x4c47_01f6`) and stays at boot clocks for that session.
+   - Once DevInit has settled, the next runtime open enters `try_gp107_runtime_clock` with Boost 3.0, 5508 MHz MCLK, and PMU fan control enabled.
+2. **Cold-DevInit FLL FFR→VR Teardown Failure (`4c4701b7 = 0x40`):**
    - After cold DevInit-on-PMU POST, GPCPLL starts in FFR regime (`0x3020_030c`, `ndiv=48`).
    - PMU runtime clock control switches the FLL to VR regime (`0x1020_0305`).
    - During teardown, restoring `ndiv=48` can read back the VR word instead of the pre-runtime FFR word.
    - `clock_snapshot_word_matches` in `src/nvidia/src/gpu/gp107_clock_fll.rs` must accept this FFR→VR regime transition at identical `ndiv`; rejecting it causes `4c4701b7 = 0x40`, retains DMA backing, and blocks clean `rmmod`.
-2. **Live Pad-Cal Register Drift (`0x9a0b04`, `0x9a0b08`, `0x9a0b14`, `0x9a0b18`):**
+3. **Live Pad-Cal Register Drift (`0x9a0b04`, `0x9a0b08`, `0x9a0b14`, `0x9a0b18`):**
    - All four pad-calibration registers exhibit live lower-16-bit drift across MCLK cycles and temperature.
    - Always apply `pad_cal_rmw()` to all four registers; never hardcode full 32-bit constants.
-3. **5-FBP vs 6-FBP Scope Guard (`0x1f` vs `0x3e`):**
+4. **5-FBP vs 6-FBP Scope Guard (`0x1f` vs `0x3e`):**
    - GTX 1080 Ti (`10de:1b06`) uses `0x3e` (5.5 FBP / 11 GiB); P102-100 (`10de:1b07`) uses `0x1f` (5 FBP / 10 GiB, FBP5 fused off).
    - Keep SEQ tables and training status reads (`0x900974..0x910974`) keyed strictly by board/FBP mask.
-4. **Upstream PR Stack Dependencies:**
+5. **Upstream PR Stack Dependencies:**
    - This branch builds on upstream open PRs `#476` (GP102 MCLK), `#483` (GP102 PMU fan), `#530` (GP102 Boost 3.0), `#568` (UVM `GPU_CACHEABLE` L2 eviction), selected commits from `#1496` (real VRAM, idle P8, power hold avg, job idle, bugfixes), and `#1554`/`#1555`/`#1559` (sysmem/IRQ/UVM perf).
    - When rebasing after any of those PRs merge to `master`, drop the superseded commits and re-run the full validation gate below.
-5. **PyTorch / CUDA Testing on `sm_61`:**
+6. **PyTorch / CUDA Testing on `sm_61`:**
    - Newer PyTorch wheels dropped Pascal (`sm_61`) kernels. Use `torch 2.5.1+cu124` (or another `sm_61`-enabled build) when running PyTorch/YOLOv5 verification.
    - Pascal lacks Tensor Cores: pure GPU compute is faster in FP32 than FP16. For host-fed vision pipelines over PCIe Gen1 x4, upload `uint8` frames and cast to FP32 on the GPU.
-6. **Hardware Safety:**
+7. **Hardware Safety:**
    - Never run sysfs PCI `reset` on a GPU bound to stock `nvidia.ko`.
    - Never run `mmiotrace` on stock `nvidia.ko` without explicit owner approval.
    - Never issue `reboot` or `poweroff` autonomously; report the state and ask the operator.
@@ -106,8 +109,8 @@ python3 -m unittest discover -s tests/offline -v
 
 ### B. Physical Silicon Acceptance Gate (`10de:1b07`)
 
-1. **Cold boot POST:** Load `nvidia_rs.ko` on an un-posted cold-booted P102-100; confirm DevInit-on-PMU succeeds and `nvidia-smi` reports `10240 MiB`, live temp, fan, power, and clocks.
-2. **Clean teardown:** Unbind/unload `nvidia_rs.ko` and verify `dmesg` shows `4c4701b7 = 0` (no retained DMA) and clean rebind to stock `nvidia.ko` without rebooting.
+1. **Cold boot POST:** Load `nvidia_rs.ko` on an un-posted cold-booted P102-100; confirm DevInit-on-PMU succeeds (`44490001 -> 44490004`, `10240 MiB` VRAM). Note that the first open running cold POST stays at boot clocks under the `cold_posted` safety gate (`0x4c47_01f6`); after POST settles, confirm the runtime open exposes Boost 3.0 / Peak VF clocks, `5508 MHz` MCLK, live temp, fan, and power in `nvidia-smi`.
+2. **Clean P102-100 teardown (`prepare_remove` required):** Before unbinding `nvidia_rs.ko`, close all GPU clients and write `1` to `/sys/bus/pci/devices/<bdf>/prepare_remove` (must return success; do not unbind if `prepare_remove` refuses). Then unbind and `rmmod nvidia_rs`, and verify `dmesg` shows `4c4701b7 = 0` (no retained DMA) and clean rebind to stock `nvidia.ko` without rebooting.
 3. **Correctness & performance parity:** Compare deterministic CUDA / PyTorch output checksums against stock `580.196.07`.
 
 ---

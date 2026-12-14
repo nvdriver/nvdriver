@@ -1109,13 +1109,14 @@ mod tests {
         // The silicon-traced GTX 1080 Ti and the P102-100 mining card (Phase 2A widening).
         assert!(is_gp102_runtime_board(0x1b06_10de));
         assert!(is_gp102_runtime_board(0x1b07_10de));
-        // Other GP102 boards and other Pascal families stay out: GTX 1080, Tesla P40
-        // (GDDR5), GTX 1070 (GP107), P106-100 (GP106), GV100, a foreign vendor, and a
-        // failed BAR0 configuration-mirror read.
+        // Other GP102 boards and other Pascal families stay out: Titan X Pascal (GP102),
+        // Tesla P40 (GP102 GDDR5), GTX 1080 (GP104), GTX 1070 (GP104), P106-100 (GP106),
+        // GV100, a foreign vendor, and a failed BAR0 configuration-mirror read.
         for refused in [
-            0x1b00_10de, // GTX 1080
-            0x1b38_10de, // Tesla P40
-            0x1b81_10de, // GTX 1070 (GP107)
+            0x1b00_10de, // Titan X Pascal (GP102)
+            0x1b38_10de, // Tesla P40 (GP102 GDDR5)
+            0x1b80_10de, // GTX 1080 (GP104)
+            0x1b81_10de, // GTX 1070 (GP104)
             0x1c07_10de, // P106-100 (GP106)
             0x1db5_10de, // GV100
             0x1b06_13de, // the 1080 Ti device ID under a foreign vendor
@@ -1133,9 +1134,12 @@ mod tests {
         assert!(is_gp102_legacy_telemetry(0x1320_00a1, 0x1b07_10de));
         // GP102 silicon, non-runtime board (Tesla P40): refused.
         assert!(!is_gp102_legacy_telemetry(0x1320_00a1, 0x1b38_10de));
-        // Runtime-board PCI ID on non-GP102 silicon (GP107 arch field 0x134): refused.
+        // Runtime-board PCI ID on non-GP102 silicon (GP104 arch field 0x134): refused.
         assert!(!is_gp102_legacy_telemetry(0x1340_00a1, 0x1b06_10de));
         assert!(!is_gp102_legacy_telemetry(0x1340_00a1, 0x1b07_10de));
+        // Runtime-board PCI ID on GP107 silicon (arch field 0x137): refused.
+        assert!(!is_gp102_legacy_telemetry(0x1370_00a1, 0x1b06_10de));
+        assert!(!is_gp102_legacy_telemetry(0x1370_00a1, 0x1b07_10de));
     }
 
     #[test]

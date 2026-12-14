@@ -219,22 +219,21 @@ if [ "${BUILD_BIN}" = "1" ]; then
     exit 1
   fi
 
-  # Verify vermagic matches requested KVER so mismatched .ko files are never packaged.
-  MOD_VERMAGIC="$(/sbin/modinfo -F vermagic "${REPO_ROOT}/kernel-open/nvidia_rs.ko" 2>/dev/null || modinfo -F vermagic "${REPO_ROOT}/kernel-open/nvidia_rs.ko")"
-  case "${MOD_VERMAGIC}" in
-    "${KVER} "*) ;;
-    *)
-      echo "ERROR: nvidia_rs.ko vermagic ('${MOD_VERMAGIC}') does not match --kver '${KVER}'." >&2
-      exit 1
-      ;;
-  esac
-
+  # Verify vermagic matches requested KVER for every packaged .ko so mismatched modules are never shipped.
   BIN_ROOT="${WORK}/nvdriver-p102-modules"
   install_common_files "${BIN_ROOT}"
   MOD_DIR="${BIN_ROOT}/lib/modules/${KVER}/updates/nvdriver-p102"
   install -d -m 0755 "${MOD_DIR}"
   for ko in nvidia_rs.ko nvidia_rs_modeset.ko nvidia_rs_drm.ko nvidia_rs_peermem.ko; do
     if [ -f "${REPO_ROOT}/kernel-open/${ko}" ]; then
+      MOD_VERMAGIC="$(/sbin/modinfo -F vermagic "${REPO_ROOT}/kernel-open/${ko}" 2>/dev/null || modinfo -F vermagic "${REPO_ROOT}/kernel-open/${ko}")"
+      case "${MOD_VERMAGIC}" in
+        "${KVER} "*) ;;
+        *)
+          echo "ERROR: ${ko} vermagic ('${MOD_VERMAGIC}') does not match --kver '${KVER}'." >&2
+          exit 1
+          ;;
+      esac
       install -m 0644 "${REPO_ROOT}/kernel-open/${ko}" "${MOD_DIR}/${ko}"
     fi
   done

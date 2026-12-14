@@ -12744,6 +12744,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let p106_100 = gpu.swept
                     && gpu.pci_device_id == 0x1c07_10de
                     && matches!(gpu.arch(), [0x130, 6, _]);
+                // P102-100 (10de:1b07) has NVDEC and NVENC physically fused off in silicon
+                // (BAR0 0x084108/0x1c8108/0x1cc108 = 0xbadf1301; NV_PTOP_DEVICE_INFO lists
+                // only GR0, SEC2, CE0..CE3), matching the recorded P106-100 engine list.
+                let p102_100 = gpu.swept
+                    && gpu.pci_device_id == 0x1b07_10de
+                    && matches!(gpu.arch(), [0x130, 2, _]);
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
@@ -12761,7 +12767,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if (gtx_1080_ti || gtx_1070) && stage.is_some() {
                     return kernel_ce::gtx_1080_ti_engines(params);
                 }
-                if p106_100 && stage.is_some() {
+                if (p106_100 || p102_100) && stage.is_some() {
                     return kernel_ce::p106_100_engines(params);
                 }
                 match stage {

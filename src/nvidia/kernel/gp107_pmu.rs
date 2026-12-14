@@ -2780,10 +2780,11 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), gp107_boost::DemandError> {
-        if self.mclk_restore_failed || self.thermal_guard.is_latched() {
+        let thermally_latched = self.thermal_guard.is_latched() || self.thermal.hard_latched();
+        if self.mclk_restore_failed || thermally_latched {
             return Err(gp107_boost::latched_demand_error(
                 INVALID_STATE,
-                self.thermal_guard.is_latched(),
+                thermally_latched,
                 self.at_baseline(),
             ));
         }
@@ -2798,6 +2799,9 @@ impl ClockHardware {
     ) -> Result<(), NvStatus> {
         if self.raised {
             return Ok(());
+        }
+        if self.thermal.hard_latched() {
+            return Err(INVALID_STATE);
         }
         if self.thermal.blocks_raise() {
             return Ok(());
