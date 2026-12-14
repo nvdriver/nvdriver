@@ -22,9 +22,10 @@ class RestoreTargetTests(unittest.TestCase):
     peer = "0000:02:00.0"
 
     def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
-                    dma_pinned=False):
+                    dma_pinned=False, pin_survives_unbind=False):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
-        has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading")."""
+        has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
+        pin_survives_unbind: rmmod fails even after the unbind (retained DMA keeps the pin)."""
         self.unbinds = 0
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -66,7 +67,7 @@ class RestoreTargetTests(unittest.TestCase):
 
             def unload(cmd, **_kwargs):
                 self.assertEqual(cmd, ["rmmod", "nvidia_rs"])
-                if dma_pinned and any(replacement.iterdir()):
+                if pin_survives_unbind or (dma_pinned and any(replacement.iterdir())):
                     return subprocess.CompletedProcess(
                         cmd, 1, "", "rmmod: ERROR: Module nvidia_rs is in use")
                 for entry in replacement.iterdir():
@@ -134,6 +135,15 @@ class RestoreTargetTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual((self.unbinds, unloads, binds), (1, 1, 1))
         self.assertEqual(report["bindings_final"][self.target], "nvidia")
+
+    def test_failed_unload_after_unbind_reports_the_gpu_as_unbound(self):
+        # The unbind worked but the module is still pinned: the GPU is no longer with nvidia_rs.
+        result, report, unloads, binds = self.run_restore("nvidia_rs", None, pin_survives_unbind=True)
+        self.assertEqual(result, 1)
+        self.assertEqual((self.unbinds, unloads, binds), (1, 1, 0))
+        self.assertIsNone(report["bindings_final"][self.target])
+        self.assertNotIn("stays with it", report["error"])
+        self.assertIn("unbound", report["error"])
 
 
 if __name__ == "__main__":

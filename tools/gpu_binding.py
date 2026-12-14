@@ -180,7 +180,10 @@ def restore(bdf, report):
             steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
             if result.returncode != 0:
                 report["restore_steps"] = steps
-                raise SystemExit("could not unload nvidia_rs; the GPU stays with it")
+                # After the unbind above the GPU is no longer with nvidia_rs: say where it is now.
+                now = functions().get(bdf)
+                where = f"bound to {now}" if now else "unbound"
+                raise SystemExit(f"could not unload nvidia_rs; {bdf} is {where}")
     current_bindings = functions()
     if bdf not in current_bindings or current_bindings[bdf] not in (None, "nvidia"):
         report["restore_steps"] = steps
