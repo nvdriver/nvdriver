@@ -33,7 +33,7 @@ use super::{
         slave_frequency, FllClocks, LogicRail, OperatingPoint, GPC2CLK, SYS2CLK, XBAR2CLK,
     },
     gp107_voltage,
-    gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
+    gp10x_mclk_p0::{PCI_ID_GTX_1080_TI, PCI_ID_P102_100},
     rom_bit,
 };
 use crate::le;
@@ -921,9 +921,10 @@ pub struct Boost3VbiosConfig {
     pub ina3221: Ina3221Config,
 }
 
-/// Scope check for GP102 GTX 1080 Ti (`10de:1b06`, `arch == 0x130 && impl == 0x2`).
+/// Scope check for GP102 GTX 1080 Ti (`10de:1b06`) and P102-100 (`10de:1b07`),
+/// `arch == 0x130 && impl == 0x2`.
 pub const fn gp102_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
-    if pci_id != PCI_ID_GTX_1080_TI {
+    if !matches!(pci_id, PCI_ID_GTX_1080_TI | PCI_ID_P102_100) {
         return false;
     }
     let id = BootId::decode(boot0, 0);

@@ -8,7 +8,11 @@
 //!   L177261-L177264 register preconditions; L779229-L779518 class 0x16; L780056-L780353 class 0x17;
 //!   L780420-L780690 load; L1110730-L1110995 unload)
 
-use super::{gp10x_mclk_p0::PCI_ID_GTX_1080_TI, pmu_pmgr::write_boardobjgrp_e32_header, rom_bit};
+use super::{
+    gp10x_mclk_p0::{PCI_ID_GTX_1080_TI, PCI_ID_P102_100},
+    pmu_pmgr::write_boardobjgrp_e32_header,
+    rom_bit,
+};
 use crate::le;
 use nv_rs_abi::NvStatus;
 
@@ -235,7 +239,7 @@ pub enum FanCurveResolution<'a> {
 }
 
 pub fn is_supported_device(pci_id: u32) -> bool {
-    pci_id == PCI_ID_GTX_1080_TI
+    matches!(pci_id, PCI_ID_GTX_1080_TI | PCI_ID_P102_100)
 }
 
 pub fn is_sane_pwm_period(pwm_period: u32) -> bool {

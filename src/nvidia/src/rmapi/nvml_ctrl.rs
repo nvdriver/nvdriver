@@ -2270,7 +2270,7 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
     let dev = pci_device_id >> 16;
     if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
-    } else if arch[0] == 0x130 && arch[1] == 2 && dev == 0x1b06 {
+    } else if arch[0] == 0x130 && arch[1] == 2 && matches!(dev, 0x1b06 | 0x1b07) {
         GP102_GTX_1080_TI_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
         GV100_PCIE_PWR_LIMITS

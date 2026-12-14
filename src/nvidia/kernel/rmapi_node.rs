@@ -3334,7 +3334,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.ecc_enabled = (ecc_ctl & 1) != 0;
                 }
                 let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
-                if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
+                if boot_id.boot0_arch == 0x130
+                    && boot_id.boot0_impl == 0x2
+                    && is_gp102_runtime_board(facts.pci_device_id)
+                {
                     let stored = gpu_power_limit_mw(gpu_id);
                     if let Some(lim) =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_power_limits(&rd)
@@ -7429,9 +7432,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
                     {
                         if let Some(f) = (&*node).gpus.facts(gid) {
-                            if (f.boot0 >> 20) & 0x1ff == 0x132
-                                && f.pci_device_id == 0x1b06_10de
-                            {
+                            if is_gp102_legacy_telemetry(f.boot0, f.pci_device_id) {
                                 let p = block(params, params_length);
                                 let req_mw = if p.len() >= 8 {
                                     nv_rs_core::le::idx::u32(p, 4)
