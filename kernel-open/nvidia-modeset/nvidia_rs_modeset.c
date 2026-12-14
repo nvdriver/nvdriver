@@ -7602,6 +7602,9 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	if (!firmware_head)
 		kms_hw_detach_window(dev, head);
 
+	head_stride = nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U;
+	hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
+
 	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U))
 		return false;
 	/* Tear down head audio only after confirming Core ring space for detach. */
