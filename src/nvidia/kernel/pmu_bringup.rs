@@ -3424,12 +3424,19 @@ fn run_runtime_engines(
                                                 false
                                             };
                                             let drained = if paused && active_quiesce {
-                                                // Under sustained load (#1538), wait up to 50 ms
-                                                // with PFIFO runlists paused for in-flight GR work
-                                                // to drain, then reset PMU idle counters so
-                                                // `is_gv100_pre_write_quiescent` verifies silence.
+                                                // Under sustained load (#1538), wait with PFIFO
+                                                // runlists paused for in-flight GR work to drain
+                                                // (up to 250 ms on urgent DBE, 50 ms on SBE), then
+                                                // reset PMU idle counters so `is_gv100_pre_write_quiescent`
+                                                // verifies silence before touching the HBM PLL.
+                                                let max_polls: u32 =
+                                                    if tick_aux.hbm_deferred.dbe_urgent {
+                                                        2500
+                                                    } else {
+                                                        500
+                                                    };
                                                 let mut ok = false;
-                                                for _ in 0..500u32 {
+                                                for _ in 0..max_polls {
                                                     if regs
                                                         .read32(nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS)
                                                         == Ok(0)

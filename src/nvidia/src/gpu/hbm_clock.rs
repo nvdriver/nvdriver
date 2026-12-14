@@ -1774,6 +1774,8 @@ impl HbmDeferredStep {
         {
             self.pending_backoff = false;
             self.pending_backoff_reasons = 0;
+            self.pending_backoff_ticks = 0;
+            self.dbe_urgent = false;
         }
         if !engines_idle {
             return None;
@@ -1814,6 +1816,8 @@ impl HbmDeferredStep {
                     {
                         self.pending_backoff = false;
                         self.pending_backoff_reasons = 0;
+                        self.pending_backoff_ticks = 0;
+                        self.dbe_urgent = false;
                     }
                     return Some(HbmDeferredOutcome {
                         status,

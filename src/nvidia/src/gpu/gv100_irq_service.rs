@@ -728,51 +728,68 @@ impl StormGuardedServicer {
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
     ) -> Result<(), NvStatus> {
+        let mut pfifo_deferred_for_batch = false;
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
-            let fifo = io.read32(PFIFO_INTR_0)?;
-            if (fifo & 0x4000_0000) != 0 {
-                let rl_evt = io.read32(PFIFO_INTR_RUNLIST)?;
-                if rl_evt != 0 {
-                    io.write32(PFIFO_INTR_RUNLIST, rl_evt)?;
+            // Bounded 2-pass drain so a late PFIFO arrival right after the first
+            // snapshot is serviced before the PMC storm recheck runs.
+            for _ in 0..2u8 {
+                let fifo = io.read32(PFIFO_INTR_0)?;
+                if fifo == 0 {
+                    break;
                 }
-            }
-            // Match stock `_nv028230rm` (`0x54a8a0`) + `_nv028072rm` (`0x554310`):
-            // read detail status registers before W1C on `PFIFO_INTR_0`.
-            if (fifo & 0x0000_0001) != 0 {
-                let _ = io.read32(PFIFO_INTR_BIND_ERROR);
-            }
-            if (fifo & 0x0000_0100) != 0 {
-                let sched_err = io.read32(PFIFO_INTR_SCHED_ERROR).unwrap_or(0);
-                outcome.pfifo_sched_error = sched_err;
-                if (sched_err & 0x1f) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT && sink.can_accept() {
-                    let cur_ctx = io
-                        .read32(FECS_CURRENT_CTX)
-                        .ok()
-                        .filter(|&v| v != u32::MAX)
-                        .unwrap_or(0);
-                    let summary = PgraphExceptionSummary {
-                        current_ctx: cur_ctx,
-                        ..PgraphExceptionSummary::default()
-                    };
-                    if outcome.fatal_xid == 0 {
-                        outcome.fatal_xid = XID_FIFO_CTXSW_TIMEOUT;
-                        outcome.fatal_inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
+                if (fifo & 0x4000_0000) != 0 {
+                    let rl_evt = io.read32(PFIFO_INTR_RUNLIST)?;
+                    if rl_evt != 0 {
+                        io.write32(PFIFO_INTR_RUNLIST, rl_evt)?;
                     }
-                    sink.record(summary, XID_FIFO_CTXSW_TIMEOUT);
+                }
+                // Match stock `_nv028230rm` (`0x54a8a0`) + `_nv028072rm` (`0x554310`):
+                // read detail status registers before W1C on `PFIFO_INTR_0`.
+                if (fifo & 0x0000_0001) != 0 {
+                    let _ = io.read32(PFIFO_INTR_BIND_ERROR)?;
+                }
+                let mut defer_sched_bit = false;
+                if (fifo & 0x0000_0100) != 0 {
+                    let sched_err = io.read32(PFIFO_INTR_SCHED_ERROR)?;
+                    outcome.pfifo_sched_error = sched_err;
+                    if (sched_err & 0x1f) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT {
+                        if !sink.can_accept() {
+                            // Preserve bit 8 in hardware until the recovery ring has space.
+                            defer_sched_bit = true;
+                            pfifo_deferred_for_batch = true;
+                        } else {
+                            let cur_ctx = io.read32(FECS_CURRENT_CTX)?;
+                            let summary = PgraphExceptionSummary {
+                                current_ctx: if cur_ctx == u32::MAX { 0 } else { cur_ctx },
+                                ..PgraphExceptionSummary::default()
+                            };
+                            if outcome.fatal_xid == 0 {
+                                outcome.fatal_xid = XID_FIFO_CTXSW_TIMEOUT;
+                                outcome.fatal_inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
+                            }
+                            sink.record(summary, XID_FIFO_CTXSW_TIMEOUT);
+                        }
+                    }
+                }
+                if (fifo & 0x0001_0000) != 0 {
+                    let _ = io.read32(PFIFO_INTR_CHSW_ERROR)?;
+                }
+                if (fifo & 0x0100_0000) != 0 {
+                    let _ = io.read32(PFIFO_INTR_FB_FLUSH_TIMEOUT)?;
+                }
+                // Acknowledge any other write-1-to-clear PFIFO interrupt bits so PMC bit 8 clears.
+                let mut other_fifo = fifo & !0x4000_0000;
+                if defer_sched_bit {
+                    other_fifo &= !0x0000_0100;
+                }
+                if other_fifo != 0 {
+                    io.write32(PFIFO_INTR_0, other_fifo)?;
+                }
+                outcome.pfifo_serviced |= fifo;
+                if defer_sched_bit {
+                    break;
                 }
             }
-            if (fifo & 0x0001_0000) != 0 {
-                let _ = io.read32(PFIFO_INTR_CHSW_ERROR);
-            }
-            if (fifo & 0x0100_0000) != 0 {
-                let _ = io.read32(PFIFO_INTR_FB_FLUSH_TIMEOUT);
-            }
-            // Acknowledge any other write-1-to-clear PFIFO interrupt bits so PMC bit 8 clears.
-            let other_fifo = fifo & !0x4000_0000;
-            if other_fifo != 0 {
-                io.write32(PFIFO_INTR_0, other_fifo)?;
-            }
-            outcome.pfifo_serviced |= fifo;
         }
 
         let (pgraph_drained, mut pgraph_deferred_for_batch) =
@@ -809,6 +826,9 @@ impl StormGuardedServicer {
         // capacity (to be drained on the immediate next IRQ pass), or a racing PGRAPH
         // interrupt arriving after `PGRAPH_INTR` already drained to 0.
         let mut remaining = io.read32(PMC_INTR_0)? & self.active_mask;
+        if (remaining & PMC_BIT_PFIFO) != 0 && pfifo_deferred_for_batch {
+            remaining &= !PMC_BIT_PFIFO;
+        }
         if (remaining & PMC_BIT_PGRAPH) != 0 {
             if pgraph_deferred_for_batch {
                 remaining &= !PMC_BIT_PGRAPH;
@@ -820,6 +840,9 @@ impl StormGuardedServicer {
                     let (_, deferred2) = self.drain_pgraph_intr(io, outcome, sink)?;
                     pgraph_deferred_for_batch = deferred2;
                     remaining = io.read32(PMC_INTR_0)? & self.active_mask;
+                    if (remaining & PMC_BIT_PFIFO) != 0 && pfifo_deferred_for_batch {
+                        remaining &= !PMC_BIT_PFIFO;
+                    }
                     if (remaining & PMC_BIT_PGRAPH) != 0 {
                         if pgraph_deferred_for_batch {
                             remaining &= !PMC_BIT_PGRAPH;
