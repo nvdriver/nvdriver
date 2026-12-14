@@ -145,6 +145,26 @@ pub(crate) fn take_pre_unmapped_dma(
     }
 }
 
+/// Who issued a request: the file it acts for (`owner`, the registered target after `NV_ESC_REGISTER_FD`),
+/// the file the ioctl arrived on, and the process (0: an in-kernel client).
+struct Issuer {
+    owner: u64,
+    file_owner: u64,
+    pid: u32,
+}
+
+impl Issuer {
+    /// The release this process told the driver it speaks, for decisions that follow the client's own RM.
+    fn release_major(&self, node: &Node) -> Option<u32> {
+        node.release_major_for_caller(
+            self.file_owner,
+            self.owner,
+            self.pid,
+            crate::rmapi_node::current_build_major(),
+        )
+    }
+}
+
 const RMCTRL_PRIVILEGED: u32 = 0x4;
 const RMCTRL_NON_PRIVILEGED: u32 = 0x8;
 const RMCTRL_INTERNAL: u32 = 0x80;
@@ -1322,12 +1342,12 @@ fn gr_info_v2_layout() -> (usize, usize, usize) {
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
-/// `node` and `owner` name the issuing file, whose negotiated release decides the commands of
-/// `rmapi::server::r615_unprivileged_control`.
+/// `who` names the issuing process, whose own release (`Node::release_major_for_caller`) decides the commands
+/// of `rmapi::server::r615_unprivileged_control`.
 #[inline(never)]
 fn validate(
     node: &Node,
-    owner: u64,
+    who: &Issuer,
     cmd: u32,
     params_len: usize,
     kernel_caller: bool,
@@ -1350,7 +1370,7 @@ fn validate(
     let admin = unsafe { nv_rs_os_capable_admin() };
     if m.flags & RMCTRL_PRIVILEGED != 0
         && !admin
-        && !nv_rs_core::rmapi::server::unprivileged_for_client(cmd, node.negotiated_major(owner))
+        && !nv_rs_core::rmapi::server::unprivileged_for_client(cmd, who.release_major(node))
     {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
@@ -1377,12 +1397,19 @@ pub(crate) fn pre(
     node: &mut Node,
     engine: &mut dyn Engine,
     owner: u64,
+    file_owner: u64,
+    pid: u32,
     control_node: bool,
     escape: u32,
     top: &mut [u8],
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    let who = Issuer {
+        owner,
+        file_owner,
+        pid,
+    };
     clear_pre_unmapped_dma();
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
@@ -1511,7 +1538,7 @@ pub(crate) fn pre(
         cmd,
         rusd::CMD_REQUEST_DATA_POLL | rusd::CMD_REQUEST_POLL_INTERVAL
     ) {
-        if let Some(st) = rusd_control(node, owner, client, object, cmd, params) {
+        if let Some(st) = rusd_control(node, &who, client, object, cmd, params) {
             wr(top, 28, st);
             return Some(0);
         }
@@ -1642,7 +1669,7 @@ pub(crate) fn pre(
                 && params.len() >= 4
                 && rd(params, 0) == 2
                 && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
-    if let Err(st) = validate(node, owner, cmd, params.len(), kernel_caller, allow_nice_boost) {
+    if let Err(st) = validate(node, &who, cmd, params.len(), kernel_caller, allow_nice_boost) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
                 b"control unknown to the tables: nvdriver's (object, command)\0",
@@ -9046,22 +9073,22 @@ pub(crate) fn rusd_reconcile(node: &mut Node) {
 /// control (`validate`); `None` for any other object (nvdriver's server answers).
 fn rusd_control(
     node: &mut Node,
-    owner: u64,
+    who: &Issuer,
     client: u32,
     object: u32,
     cmd: u32,
     params: &mut [u8],
 ) -> Option<u32> {
     let gpu = node.classes.rusd.object_gpu(client, object)?;
-    if find_root(gpu, client).is_none_or(|r| r.owner != owner) {
+    if find_root(gpu, client).is_none_or(|r| r.owner != who.owner) {
         return None;
     }
     if let Err(st) = validate(
         node,
-        owner,
+        who,
         cmd,
         params.len(),
-        owner == KERNEL_MODESET_OWNER,
+        who.owner == KERNEL_MODESET_OWNER,
         false,
     ) {
         return Some(st);
