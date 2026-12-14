@@ -1981,7 +1981,7 @@ impl ClockHardware {
     }
 
     /// Scope guard of the MCLK switch: reads only. A failed read of any of the
-    /// five probe words is `IO_ERROR` and is not cached; a readable layout
+    /// seven probe words is `IO_ERROR` and is not cached; a readable layout
     /// outside the traced scope is `NOT_SUPPORTED`. Host tests cover
     /// `gp10x_mclk_p0::mclk_probe_scope`.
     #[inline(never)]
@@ -1992,6 +1992,8 @@ impl ClockHardware {
             strap: io.register(0x0010_1000)?,
             fbp_count: io.register(0x0002_2438)?,
             fuse_subp0: io.register(0x0002_1c00)?,
+            fuse_fbpa: io.register(0x0002_1c14)?,
+            fuse_fbp: io.register(0x0002_1d38)?,
         };
         match gp10x_mclk_p0::mclk_probe_scope(&probe) {
             Err(_) => {
@@ -2005,7 +2007,10 @@ impl ClockHardware {
                 // The refused identity, so a log shows which term of the guard said no.
                 io.note(0x4c47_01eb, probe.pci_id);
                 io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x3c) << 14));
+                // The full fuse words: any set bit of 0x21c14 / 0x21d38 refuses the board.
                 io.note(0x4c47_01ed, probe.fuse_subp0);
+                io.note(0x4c47_02a1, probe.fuse_fbpa);
+                io.note(0x4c47_02a2, probe.fuse_fbp);
                 Err(NvStatus::NOT_SUPPORTED)
             }
             Ok(Some(active_subp0)) => {

@@ -1046,6 +1046,12 @@ pub struct ScopeProbe {
     pub fbp_count: u32,
     /// `0x021c00`; a set bit in 5:0 is an FBP whose subpartition 0 is fused off.
     pub fuse_subp0: u32,
+    /// `0x021c14`, FBPA fuse word (set bit = FBPA fused off). Our label, decoded on
+    /// GM20x/GV100, not on GP102.
+    pub fuse_fbpa: u32,
+    /// `0x021d38`, FBP fuse word (set bit = FBP fused off). Our label, decoded on
+    /// GM20x/GV100, not on GP102.
+    pub fuse_fbp: u32,
 }
 
 impl ScopeProbe {
@@ -1056,8 +1062,9 @@ impl ScopeProbe {
         super::gr_golden::is_pri_error(self.strap)
     }
 
-    /// The first of the five probe words that is a failed BAR0 access, in read order
-    /// (`boot0`, `pci_id`, `strap`, `fbp_count`, `fuse_subp0`). `None` when every word
+    /// The first of the seven probe words that is a failed BAR0 access, in read order
+    /// (`boot0`, `pci_id`, `strap`, `fbp_count`, `fuse_subp0`, `fuse_fbpa`, `fuse_fbp`).
+    /// `None` when every word
     /// is a real value, including a readable layout this scope does not support.
     pub const fn failed_word(&self) -> Option<u32> {
         if super::gr_golden::is_pri_error(self.boot0) {
@@ -1070,6 +1077,10 @@ impl ScopeProbe {
             Some(self.fbp_count)
         } else if super::gr_golden::is_pri_error(self.fuse_subp0) {
             Some(self.fuse_subp0)
+        } else if super::gr_golden::is_pri_error(self.fuse_fbpa) {
+            Some(self.fuse_fbpa)
+        } else if super::gr_golden::is_pri_error(self.fuse_fbp) {
+            Some(self.fuse_fbp)
         } else {
             None
         }
@@ -1091,11 +1102,18 @@ impl ScopeProbe {
 /// (`nvkm_fb_bios_memtype()`), so no positive GDDR5X register check is made here.
 ///
 /// A failed BAR0 read of any probe word (`boot0`, `pci_id`, `strap`, `fbp_count`,
-/// `fuse_subp0`: `0xbad0xxxx` or all ones) is not a layout (`read_failed`).
-/// [`mclk_probe_scope`] reports that as a register-access error so it is not cached.
-/// A readable fuse word is still refused when it gives any layout other than
-/// `TRACED_ACTIVE_SUBP0`: the scripts for another set of fused-off subpartitions were
-/// never observed. Its bits above 5 are not interpreted.
+/// `fuse_subp0`, `fuse_fbpa`, `fuse_fbp`: `0xbad0xxxx` or all ones) is not a layout
+/// (`read_failed`). [`mclk_probe_scope`] reports that as a register-access error so it
+/// is not cached. A readable fuse word is still refused when it gives any layout other
+/// than `TRACED_ACTIVE_SUBP0`: the scripts for another set of fused-off subpartitions
+/// were never observed. Its bits above 5 are not interpreted.
+///
+/// The FBPA (`0x21c14`) and FBP (`0x21d38`) fuse words must both read 0: the scripts
+/// assume all six FBPs and FBPAs are present. `0x21c00` alone cannot tell the traced
+/// layout from a board with all of FBP0 fused off, since both read `1` there.
+/// Observed reads (stock driver, read-only BAR0, posted on PR #476 and issue #1186):
+/// GTX 1080 Ti `0`/`0`; P102-100 (`10de:1b07`, 320-bit) `1`/`1`, FBP0 fused off;
+/// Tesla P40 `0`/`0`, refused by its device ID. Any set bit in either word refuses.
 pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
     if probe.read_failed() {
         return None;
@@ -1106,6 +1124,8 @@ pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
         || probe.pci_id != PCI_ID_GTX_1080_TI
         || strap != 0
         || probe.fbp_count != FBP_COUNT as u32
+        || probe.fuse_fbpa != 0
+        || probe.fuse_fbp != 0
     {
         return None;
     }
@@ -1273,7 +1293,7 @@ impl MclkGenState {
 ///
 /// `Ok(Some(active_subp0))` is the traced GTX 1080 Ti layout. `Ok(None)` is a
 /// readable layout outside that scope (the caller caches it as unsupported).
-/// `Err(NvStatus(0xffff))` is a failed BAR0 read of any of the five probe words
+/// `Err(NvStatus(0xffff))` is a failed BAR0 read of any of the seven probe words
 /// (the PMU path's `IO_ERROR`): not a layout, and not cached, so the next
 /// request reads the registers again.
 pub fn mclk_probe_scope(probe: &ScopeProbe) -> Result<Option<u8>, NvStatus> {
@@ -1922,6 +1942,8 @@ mod tests {
         strap: 0x0000_0000,
         fbp_count: 6,
         fuse_subp0: 0x0000_0001,
+        fuse_fbpa: 0,
+        fuse_fbp: 0,
     };
 
     #[test]
@@ -2235,6 +2257,14 @@ mod tests {
                     strap: bad,
                     ..IN_SCOPE
                 },
+                ScopeProbe {
+                    fuse_fbpa: bad,
+                    ..IN_SCOPE
+                },
+                ScopeProbe {
+                    fuse_fbp: bad,
+                    ..IN_SCOPE
+                },
             ] {
                 let decision = mclk_probe_scope(&probe);
                 assert_eq!(decision, Err(NvStatus(0xffff)), "{probe:x?}");
@@ -2267,6 +2297,75 @@ mod tests {
             assert_eq!(mclk_probe_scope(&probe), Ok(None), "{probe:x?}");
         }
         assert_eq!(mclk_probe_scope(&IN_SCOPE), Ok(Some(TRACED_ACTIVE_SUBP0)));
+    }
+
+    #[test]
+    fn scope_guard_checks_the_fbp_and_fbpa_fuse_words() {
+        // GTX 1080 Ti as read on PR #476: 0x21c00 = 1, 0x21c14 = 0, 0x21d38 = 0.
+        assert_eq!(IN_SCOPE.fuse_subp0, 1);
+        assert_eq!(mclk_probe_scope(&IN_SCOPE), Ok(Some(TRACED_ACTIVE_SUBP0)));
+        // A set FBPA or FBP fuse bit is a readable, refused layout.
+        for (fuse_fbpa, fuse_fbp) in [(1, 0), (0, 1), (1, 1), (0x20, 0), (0, 0x8000)] {
+            let probe = ScopeProbe {
+                fuse_fbpa,
+                fuse_fbp,
+                ..IN_SCOPE
+            };
+            assert!(!probe.read_failed(), "{probe:x?}");
+            assert_eq!(gp102_strap0_scope(&probe), None, "{probe:x?}");
+            assert_eq!(mclk_probe_scope(&probe), Ok(None), "{probe:x?}");
+        }
+        // P102-100 (10de:1b07) as read on PR #476: FBP0 fused off; 0x21c00 still reads 1.
+        let p102_100 = ScopeProbe {
+            pci_id: 0x1b07_10de,
+            fuse_fbpa: 1,
+            fuse_fbp: 1,
+            ..IN_SCOPE
+        };
+        assert_eq!(mclk_probe_scope(&p102_100), Ok(None));
+        // Refused by its device ID alone, as before the fuse check.
+        let p102_100_id_only = ScopeProbe {
+            pci_id: 0x1b07_10de,
+            ..IN_SCOPE
+        };
+        assert_eq!(mclk_probe_scope(&p102_100_id_only), Ok(None));
+        // Tesla P40 reads 0 / 0 in the FBP and FBPA fuse words and is refused by its device
+        // ID alone: every other word here is in scope (its real 0x21c00 reads 0).
+        let p40 = ScopeProbe {
+            pci_id: 0x1b38_10de,
+            ..IN_SCOPE
+        };
+        assert_eq!((p40.fuse_fbpa, p40.fuse_fbp), (0, 0));
+        assert_eq!(mclk_probe_scope(&p40), Ok(None));
+        assert_eq!(
+            mclk_probe_scope(&ScopeProbe {
+                pci_id: PCI_ID_GTX_1080_TI,
+                ..p40
+            }),
+            Ok(Some(TRACED_ACTIVE_SUBP0))
+        );
+        // A failed read of either word is a register-access error, reported as that word.
+        for bad in [0xbad0_0000u32, 0xbadf_1100, 0xffff_ffff] {
+            for probe in [
+                ScopeProbe {
+                    fuse_fbpa: bad,
+                    ..IN_SCOPE
+                },
+                ScopeProbe {
+                    fuse_fbp: bad,
+                    ..IN_SCOPE
+                },
+            ] {
+                assert!(probe.read_failed(), "{probe:x?}");
+                assert_eq!(probe.failed_word(), Some(bad), "{probe:x?}");
+                assert_eq!(gp102_strap0_scope(&probe), None, "{probe:x?}");
+                assert_eq!(
+                    mclk_probe_scope(&probe),
+                    Err(NvStatus(0xffff)),
+                    "{probe:x?}"
+                );
+            }
+        }
     }
 
     #[test]
