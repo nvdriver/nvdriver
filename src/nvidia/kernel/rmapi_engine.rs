@@ -14,7 +14,7 @@ use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
-    PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
+    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -381,7 +381,7 @@ impl LiveIrqContext {
             gpu_id: AtomicU32::new(0),
             runtime_gen: AtomicU64::new(0),
             armed: AtomicBool::new(false),
-            active_mask: AtomicU32::new(PMC_BIT_PGRAPH),
+            active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
         }
@@ -1699,7 +1699,7 @@ impl LiveEngine {
             used_runlists: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
-            irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
+            irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             irq_armed: false,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
@@ -1993,7 +1993,7 @@ impl LiveEngine {
             return;
         }
         self.disarm_pgraph_irq();
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         let _ = StormGuardedServicer::mask_all(self);
         if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
@@ -2116,7 +2116,7 @@ impl LiveEngine {
         {
             return;
         }
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         let _ = StormGuardedServicer::mask_all(self);
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
