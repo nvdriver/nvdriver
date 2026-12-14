@@ -2167,10 +2167,20 @@ pub(crate) fn prepare_runtime_clock(
     }
     let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
     let debug = read_pri_status(&mut guard, PMU + 0xc08)? & (1 << 20) != 0;
+    // Displayless GP102 SKUs (e.g. P102-100, NV_FUSE_STATUS_OPT_DISPLAY bit 0 = 1)
+    // return a PRI error word on NV_PDISP_FALCON_HWCFG (0x627108); the DPU WPR client
+    // is lazy and never booted on displayless boards, so use the standard Pascal DPU
+    // HWCFG DMEM geometry (0xc000 = 24 KiB) when display is fused off.
+    let display_fused_off = (read_pri_status(&mut guard, 0x2_1c04)? & 1) != 0;
+    let dpu_hwcfg = if display_fused_off {
+        0xc000
+    } else {
+        read_pri_status(&mut guard, 0x62_7108)?
+    };
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: read_pri_status(&mut guard, PMU + 0x108)?,
         sec2_hwcfg: read_pri_status(&mut guard, SEC2 + 0x108)?,
-        dpu_hwcfg: read_pri_status(&mut guard, 0x62_7108)?,
+        dpu_hwcfg,
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
