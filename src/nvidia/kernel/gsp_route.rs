@@ -10216,9 +10216,6 @@ mod tests {
 
     #[test]
     fn post_free_retries_owned_retained_root_on_invalid_client_after_handle_reuse() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        reset_test_mirrors();
-
         let gpu = 0x0000_0100u32;
         let client = 0xc1d0_0042u32;
         let orig_owner = 0x1111u64;
@@ -10226,56 +10223,72 @@ mod tests {
         let unrelated_owner = 0x3333u64;
 
         let mut node = Node::new();
-        let mut os = NoOs;
 
-        // 1. Original owner has a retained root mirror (firmware free failed earlier);
-        //    another file (`reuse_owner`) now holds the same client handle on the GPU.
-        assert!(add(Mirror {
-            gpu,
-            owner: orig_owner,
-            client,
-            object: client,
-            class: CLASS_ROOT,
-            ..EMPTY
-        }));
-        assert!(add(Mirror {
-            gpu,
-            owner: reuse_owner,
-            client,
-            object: client,
-            class: CLASS_ROOT,
-            ..EMPTY
-        }));
-
-        // 2. Unrelated caller (`unrelated_owner`) getting `INVALID_CLIENT` must NOT trigger retry.
-        let mut top_unrel = [0u8; 16];
-        wr(&mut top_unrel, 0, client);
-        wr(&mut top_unrel, 4, client);
-        wr(&mut top_unrel, 8, client);
-        wr(&mut top_unrel, 12, ST_INVALID_CLIENT);
-        post(&mut node, &mut os, unrelated_owner, 0x29, &mut top_unrel, &[]);
-        assert_eq!(rd(&top_unrel, 12), ST_INVALID_CLIENT);
-        assert!(find_owned_root_any(client, orig_owner).is_some());
-        assert!(find_owned_root_any(client, reuse_owner).is_some());
-
-        // 3. Original owner retries `0x29` and native server returns `INVALID_CLIENT` due to
-        //    handle reuse; with GSP transport unavailable, free fails and retains BOTH mirrors.
-        let mut top_fail = [0u8; 16];
-        wr(&mut top_fail, 0, client);
-        wr(&mut top_fail, 4, client);
-        wr(&mut top_fail, 8, client);
-        wr(&mut top_fail, 12, ST_INVALID_CLIENT);
         crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
-                post(&mut node, &mut os, orig_owner, 0x29, &mut top_fail, &[]);
+                // 1. Original owner has a retained root mirror (firmware free failed earlier);
+                //    another file (`reuse_owner`) now holds the same client handle on the GPU.
+                assert!(add(Mirror {
+                    gpu,
+                    owner: orig_owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner: reuse_owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+
+                // 2. Unrelated caller (`unrelated_owner`) getting `INVALID_CLIENT` must NOT retry.
+                let mut top_unrel = [0u8; 16];
+                wr(&mut top_unrel, 0, client);
+                wr(&mut top_unrel, 4, client);
+                wr(&mut top_unrel, 8, client);
+                wr(&mut top_unrel, 12, ST_INVALID_CLIENT);
+                post(
+                    &mut node,
+                    &mut NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut top_unrel,
+                    &mut [],
+                    unrelated_owner,
+                    0,
+                );
+                assert_eq!(rd(&top_unrel, 12), ST_INVALID_CLIENT);
+                assert!(find_owned_root_any(client, orig_owner).is_some());
+                assert!(find_owned_root_any(client, reuse_owner).is_some());
+
+                // 3. Original owner retries `0x29` and native server returns `INVALID_CLIENT` due
+                //    to handle reuse; with no-send transport, free fails and retains BOTH mirrors.
+                let mut top_fail = [0u8; 16];
+                wr(&mut top_fail, 0, client);
+                wr(&mut top_fail, 4, client);
+                wr(&mut top_fail, 8, client);
+                wr(&mut top_fail, 12, ST_INVALID_CLIENT);
+                post(
+                    &mut node,
+                    &mut NoOs,
+                    &mut NoEngine,
+                    0x29,
+                    &mut top_fail,
+                    &mut [],
+                    orig_owner,
+                    0,
+                );
+                assert_ne!(rd(&top_fail, 12), 0);
+                assert!(find_owned_root_any(client, orig_owner).is_some());
+                assert!(find_owned_root_any(client, reuse_owner).is_some());
+
+                // 4. Clean up test mirrors.
+                drop_client(gpu, client);
             })
         });
-        assert_ne!(rd(&top_fail, 12), 0);
-        assert!(find_owned_root_any(client, orig_owner).is_some());
-        assert!(find_owned_root_any(client, reuse_owner).is_some());
-
-        // 4. Clean up test mirrors.
-        drop_client_for_owner(gpu, client, orig_owner);
-        drop_client_for_owner(gpu, client, reuse_owner);
     }
 }
