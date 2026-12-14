@@ -1751,6 +1751,12 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
     global
 }
 
+/// Bring-up note for opt-in `force_pcie_gen` link-speed transitions:
+/// value = `(path << 24) | (before_gen << 16) | (target_gen << 8) | after_gen`,
+/// where `path` is `0` (`LNKCTL2` / upstream TLS raise alone), `1` (`change_bus_speed_xp`
+/// succeeded), or `2` (`change_bus_speed_xp` attempted and returned an error).
+const NOTE_PCIE_GEN_OVERRIDE: u32 = 0x5043_0001;
+
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
 /// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
 /// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
@@ -1759,6 +1765,7 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     pci: *mut core::ffi::c_void,
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    allow_xp_fallback: bool,
     mut delay_us: impl FnMut(u32),
 ) -> Option<(
     nv_rs_core::gpu::pcie_bif::PcieSpeed,
@@ -1776,12 +1783,50 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
         io,
         &mut delay_us,
     );
+    let note_val = |path: u32,
+                    before: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+                    effective: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+                    after: u32| {
+        (path << 24) | ((before as u32) << 16) | ((effective as u32) << 8) | (after & 0xff)
+    };
     if let Some((before, effective, after)) = res {
-        if after < effective && effective <= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3 {
+        if allow_xp_fallback
+            && after < effective
+            && effective <= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3
+        {
             let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(device_max);
             if let Ok((_, xp_after)) = bif.change_bus_speed_xp(io, effective, &mut delay_us) {
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        NOTE_PCIE_GEN_OVERRIDE,
+                        note_val(1, before, effective, xp_after as u32),
+                    );
+                }
                 return Some((before, effective, xp_after));
             }
+            let xp_final = io
+                .read32(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS)
+                .ok()
+                .filter(|&reg| reg != u32::MAX && (reg >> 20) != 0xbad)
+                .and_then(|reg| {
+                    nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(((reg >> 16) & 0xf) as u8)
+                });
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_PCIE_GEN_OVERRIDE,
+                    note_val(2, before, effective, xp_final.map_or(0, |s| s as u32)),
+                );
+            }
+            return xp_final.map(|cur| (before, effective, cur));
+        }
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_PCIE_GEN_OVERRIDE,
+                note_val(0, before, effective, after as u32),
+            );
         }
     }
     res
@@ -1811,6 +1856,7 @@ fn run_first_open_stages(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                true,
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
         }
@@ -2522,6 +2568,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         pci,
         &mut guard,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        true,
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
