@@ -1005,15 +1005,17 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 };
 #endif /* CONFIG_PM */
 
-/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): keep Bus
- * Master enabled while the bounded runtime-worker stop cleanly unloads any
- * active GSP session (which requires DMA for the unload RPC), then clear Bus
- * Master Enable once the stop completes or its deadline expires. */
+/* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): detach
+ * modeset/RMAPI consumers first (as nv_rs_remove does, avoiding multi-GPU
+ * reboot hangs #1485), keep Bus Master enabled while the bounded runtime-worker
+ * stop cleanly unloads any active GSP session, then clear Bus Master Enable. */
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    if (owner)
-        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+    if (owner) {
+        nv_rs_rmapi_node_gpu_remove(pdev);
+        (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000);
+    }
     pci_clear_master(pdev);
     udelay(1);
 }

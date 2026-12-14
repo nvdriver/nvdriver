@@ -309,6 +309,43 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
     echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
 fi
+# Detect NVIDIA userspace library version mismatch early to prevent black screens on reboot (#1473).
+check_userspace_version_mismatch() {
+  local detected_ver="" lib cand ver configured_ver="" major=""
+  for lib in \
+    /usr/lib/x86_64-linux-gnu/libcuda.so.*.*.* \
+    /usr/lib64/libcuda.so.*.*.* \
+    /usr/lib/libcuda.so.*.*.* \
+    /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.*.*.* \
+    /usr/lib64/libGLX_nvidia.so.*.*.* \
+    /usr/lib/libGLX_nvidia.so.*.*.*; do
+    [ -e "$lib" ] || continue
+    cand=$(basename "$lib")
+    ver=${cand#*.so.}
+    if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+      detected_ver="$ver"
+      break
+    fi
+  done
+  if [ -z "$detected_ver" ]; then
+    return 0
+  fi
+  if [[ "$MODPROBE_ARGS" =~ driver_version=([^[:space:]]+) ]]; then
+    configured_ver="${BASH_REMATCH[1]}"
+  fi
+  major="${detected_ver%%.*}"
+  if [ -n "$configured_ver" ] && [ "$configured_ver" != "auto" ] && [ "$configured_ver" != "$detected_ver" ]; then
+    echo "WARN: installed NVIDIA userspace ($detected_ver) does not match configured driver_version=$configured_ver (#1473)." >&2
+    echo "      A version mismatch can cause a black screen on reboot. Either pass" >&2
+    echo "      MODPROBE_ARGS=\"driver_version=$detected_ver ...\" or align/pin your NVIDIA userspace package." >&2
+  elif [ "$major" != "580" ] && [ "$major" != "615" ] && [ "$major" != "620" ]; then
+    echo "WARN: installed NVIDIA userspace ($detected_ver) is outside supported nvdriver profiles (580/615/620, #1473)." >&2
+    echo "      Install matching 580.178.04 / 580.196.07 / 620.x userspace and pin it (e.g. apt-mark hold / pacman IgnorePkg)." >&2
+  else
+    echo "Detected NVIDIA userspace libraries: $detected_ver"
+  fi
+}
+check_userspace_version_mismatch
 sudo install -d -m 0755 "$INSTALL_DIR"
 for ko in "${KO_FILES[@]}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
