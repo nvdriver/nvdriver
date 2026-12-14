@@ -203,11 +203,19 @@ Suggested first slice, in the project's own style:
    there is no partial-admission bring-up path.
 6. Run `tools/validate_all.sh --offline` first on a quiet tree. Do not run the
    full/live gate or touch the GPU if any offline check fails.
-7. Only after the offline checks pass, run the full `tools/validate_all.sh`
-   gate required by the bring-up guide, including the kernel-module gate
-   (36/36).
-8. Only after steps 4 and 5 are complete and that full gate passes, bring up
-   GK104 to `nvidia-smi` parity against stock 470 on the target host.
+7. Only after the offline checks pass, run
+   `NV_RS_SKIP_LIVE=0 tools/validate_all.sh`. The explicit value prevents an
+   inherited skip setting from bypassing the live check. The full gate,
+   including the kernel-module gate (36/36) and a live `PASS`, must succeed.
+8. Only after steps 4 and 5 are complete and that full gate passes, perform
+   initial GK104 bring-up with the diagnostic checks in
+   `docs/GPU_BRINGUP_GUIDE.md` (GPU information page, device minor, session
+   node, and control/UVM node opens). Do **not** use `nvidia-smi` or `cuInit(0)`
+   as the initial bring-up verdict: this driver does not yet publish the stock
+   device ABI, so those tools can fail even on healthy bring-up.
+9. Implement and publish the stock device-ABI compatibility required by stock
+   `nvidia-smi`/`libcuda` as separate prerequisite work. Only after that ABI is
+   compatible may the final step compare `nvidia-smi` against stock 470.
 
 Value delivered: a maintained, open driver for the last Kepler generation, with CUDA
 support that outlives NVIDIA's EOL branch — and, with the companion CUDA-userspace
