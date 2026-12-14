@@ -12,7 +12,7 @@
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
-STOCK_SRC=${STOCK_SRC:-$(pwd)/../nvidia-open-620.73.04/kernel-open}
+STOCK_SRC=${STOCK_SRC:-${PWD}/../nvidia-open-620.73.04/kernel-open}
 SHIM_DIR=captures/.build
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
