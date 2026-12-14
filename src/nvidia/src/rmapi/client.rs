@@ -436,7 +436,11 @@ impl VersionStore {
                     return -12; // ENOMEM
                 }
                 if self.is_auto_mode() {
-                    self.set_override(neg_slice);
+                    // Per-file only (#1581): the negotiation above is recorded for
+                    // this file; it must not change the version every later
+                    // process sees. The global override stays the boot-time
+                    // default (sync_auto_booted / pre-GSP preference), as stock
+                    // keeps its compiled-in version string stateless here.
                     self.auto_negotiated.store(true, Ordering::Release);
                 }
                 if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
@@ -2189,6 +2193,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn auto_negotiation_stays_per_file() {
+        use nv_rs_abi::{RmApiVersion, Wire};
+        // #1581: one client's 0xd2 negotiation must not change the version
+        // later, unnegotiated processes see (libcuda never sends 0xd2).
+        let store = VersionStore::new();
+        store.set_auto_mode(true);
+        store.set_override(b"580.196.07");
+        let mut buf = make_version_ioctl(0, b"620.73.04");
+        let mut recorded = [0u8; 64];
+        let mut recorded_len = 0usize;
+        assert_eq!(
+            store.perform_version_check(&mut buf, None, |neg| {
+                recorded[..neg.len()].copy_from_slice(neg);
+                recorded_len = neg.len();
+                true
+            }),
+            0
+        );
+        assert_eq!(&recorded[..recorded_len], b"620.73.04");
+        // Global reported version unchanged for the next process.
+        let mut out = [0u8; 64];
+        let len = store.copy_version(&mut out);
+        assert_eq!(&out[..len], b"580.196.07");
+        // The negotiating file still reads its own negotiated version...
+        let mut qbuf = make_version_ioctl(u32::from(b'2'), b"");
+        assert_eq!(
+            store.perform_version_check(&mut qbuf, Some(b"620.73.04"), |_| true),
+            0
+        );
+        let qdec = RmApiVersion::decode(&qbuf).unwrap();
+        assert_eq!(read_cstr(&qdec.version_string), b"620.73.04");
+        // ...while an unnegotiated file reads the boot-time default.
+        let mut qbuf = make_version_ioctl(u32::from(b'2'), b"");
+        assert_eq!(store.perform_version_check(&mut qbuf, None, |_| true), 0);
+        let qdec = RmApiVersion::decode(&qbuf).unwrap();
+        assert_eq!(read_cstr(&qdec.version_string), b"580.196.07");
+    }
+
+    #[test]
     fn pre_gsp_auto_default_reports_580_until_negotiated() {
         let read = |store: &VersionStore| {
             let mut out = [0u8; 64];
@@ -2291,7 +2334,7 @@ pub(crate) mod tests {
             assert_eq!(rc, -22);
             let dec = RmApiVersion::decode(&buf).unwrap();
             assert_eq!(dec.reply, 1);
-            assert_eq!(read_cstr(&dec.version_string), b"550.54.14");
+            assert_eq!(read_cstr(&dec.version_string), b"620.73.04");
         }
 
         let strict_store = VersionStore::new();
@@ -2410,8 +2453,10 @@ pub(crate) mod tests {
 
         let mut req = make_version_ioctl(0, b"580.196.07");
         assert_eq!(store.perform_version_check(&mut req, None, |_| true), 0);
+        // #1581: the negotiation is per-file; the global reported version
+        // stays the preset override for later, unnegotiated processes.
         let n = store.copy_version(&mut buf);
-        assert_eq!(&buf[..n], b"580.196.07");
+        assert_eq!(&buf[..n], b"620.73.04");
         let n = store.copy_configured(&mut buf);
         assert_eq!(&buf[..n], b"620.73.04");
 
@@ -2531,12 +2576,14 @@ pub(crate) mod tests {
         assert_eq!(&buf[..cn], b"580.178.04");
 
         // Once a client negotiates a version via 0xd2, syncing the booted release preserves
-        // both the negotiated reported version and the configured firmware preference.
+        // the reported default and the configured firmware preference. The negotiated
+        // 580.180.01 lives in that file's per-file record (#1581); the global reported
+        // version stays the booted-default sync above.
         let mut req = make_version_ioctl(0, b"580.180.01");
         assert_eq!(store.perform_version_check(&mut req, None, |_| true), 0);
         store.sync_auto_booted(b"580.178.04");
         let n2 = store.copy_version(&mut buf);
-        assert_eq!(&buf[..n2], b"580.180.01");
+        assert_eq!(&buf[..n2], b"580.196.07");
         let cn2 = store.copy_configured(&mut buf);
         assert_eq!(&buf[..cn2], b"580.178.04");
     }
