@@ -963,6 +963,7 @@ mod tests {
 
         tree.nodes[leaf].as_mut().unwrap().handle = original;
         tree.drain().unwrap();
+        other.drain().unwrap();
     }
 
     #[test]
