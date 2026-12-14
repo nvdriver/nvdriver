@@ -310,38 +310,46 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
   fi
 fi
 # Detect NVIDIA userspace library version mismatch early to prevent black screens on reboot (#1473).
+detect_nv_lib_version() {
+  local base="$1" soname="$2" lib target cand ver
+  # Prefer the active SONAME symlink target (e.g. libcuda.so.1 -> libcuda.so.580.178.04)
+  # so coexisting versions resolve to whichever library is actually active.
+  for lib in \
+    "/usr/lib/x86_64-linux-gnu/$soname" \
+    "/usr/lib64/$soname" \
+    "/usr/lib/$soname"; do
+    [ -e "$lib" ] || continue
+    target=$(readlink -f "$lib" 2>/dev/null || true)
+    cand=$(basename "${target:-$lib}")
+    ver=${cand#*.so.}
+    if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+      printf '%s\n' "$ver"
+      return 0
+    fi
+  done
+  for lib in \
+    /usr/lib/x86_64-linux-gnu/"${base}".so.*.* \
+    /usr/lib64/"${base}".so.*.* \
+    /usr/lib/"${base}".so.*.*; do
+    [ -e "$lib" ] || continue
+    cand=$(basename "$lib")
+    ver=${cand#*.so.}
+    if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+      printf '%s\n' "$ver"
+      return 0
+    fi
+  done
+}
 check_userspace_version_mismatch() {
-  local cuda_ver="" glx_ver="" lib cand ver configured_ver="" major="" any_unsupported=0
-  for lib in \
-    /usr/lib/x86_64-linux-gnu/libcuda.so.*.* \
-    /usr/lib64/libcuda.so.*.* \
-    /usr/lib/libcuda.so.*.*; do
-    [ -e "$lib" ] || continue
-    cand=$(basename "$lib")
-    ver=${cand#*.so.}
-    if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-      cuda_ver="$ver"
-      break
-    fi
-  done
-  for lib in \
-    /usr/lib/x86_64-linux-gnu/libGLX_nvidia.so.*.* \
-    /usr/lib64/libGLX_nvidia.so.*.* \
-    /usr/lib/libGLX_nvidia.so.*.*; do
-    [ -e "$lib" ] || continue
-    cand=$(basename "$lib")
-    ver=${cand#*.so.}
-    if [[ "$ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-      glx_ver="$ver"
-      break
-    fi
-  done
+  local cuda_ver="" glx_ver="" ver configured_ver="" major="" any_unsupported=0
+  cuda_ver=$(detect_nv_lib_version libcuda libcuda.so.1 || true)
+  glx_ver=$(detect_nv_lib_version libGLX_nvidia libGLX_nvidia.so.0 || true)
   if [ -z "$cuda_ver" ] && [ -z "$glx_ver" ]; then
     return 0
   fi
   if [ -n "$cuda_ver" ] && [ -n "$glx_ver" ] && [ "$cuda_ver" != "$glx_ver" ]; then
     echo "WARN: installed NVIDIA userspace libraries disagree: libcuda=$cuda_ver vs libGLX_nvidia=$glx_ver (#1473)." >&2
-    echo "      Align both packages to the same supported version (580/615/620) before rebooting." >&2
+    echo "      Align both packages to the same supported version (580/615/620/621) before rebooting." >&2
   fi
   if [[ "$MODPROBE_ARGS" =~ driver_version=([^[:space:]]+) ]]; then
     configured_ver="${BASH_REMATCH[1]}"
@@ -349,9 +357,9 @@ check_userspace_version_mismatch() {
   for ver in "$cuda_ver" "$glx_ver"; do
     [ -n "$ver" ] || continue
     major="${ver%%.*}"
-    if [ "$major" != "580" ] && [ "$major" != "615" ] && [ "$major" != "620" ]; then
+    if [ "$major" != "580" ] && [ "$major" != "615" ] && [ "$major" != "620" ] && [ "$major" != "621" ]; then
       any_unsupported=1
-      echo "WARN: installed NVIDIA userspace ($ver) is outside supported nvdriver profiles (580/615/620, #1473)." >&2
+      echo "WARN: installed NVIDIA userspace ($ver) is outside supported nvdriver profiles (580/615/620/621, #1473)." >&2
       echo "      Install matching 580.178.04 / 580.196.07 / 620.x userspace and pin it (e.g. apt-mark hold / pacman IgnorePkg)." >&2
     elif [ -n "$configured_ver" ] && [ "$configured_ver" != "auto" ] && [ "$configured_ver" != "$ver" ]; then
       echo "WARN: installed NVIDIA userspace ($ver) does not match configured driver_version=$configured_ver (#1473)." >&2

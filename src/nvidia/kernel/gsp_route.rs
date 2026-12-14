@@ -10283,6 +10283,7 @@ mod tests {
                     0,
                 );
                 assert_ne!(rd(&top_fail, 12), 0);
+                assert_ne!(rd(&top_fail, 12), ST_INVALID_CLIENT);
                 assert!(find_owned_root_any(client, orig_owner).is_some());
                 assert!(find_owned_root_any(client, reuse_owner).is_some());
 
