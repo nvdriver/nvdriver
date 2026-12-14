@@ -47,7 +47,7 @@ pub fn serialize_group(
             || record.iter().enumerate().any(|(offset, value)| {
                 *value != 0
                     && !matches!(offset, 0 | 1 | 2 | 3 | 5 | 0x1a | 0x1b | 0x22 | 0x26)
-                    && !(matches!(offset, 0x23 | 0x24 | 0x25) && *value == 0xff)
+                    && !(matches!(offset, 0x23..=0x25) && *value == 0xff)
             })
         {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -198,7 +198,10 @@ mod tests {
         rom_p102[rec + 0x25] = 0xff;
         let domains_p102 = ClockDomains::from_rom(&rom_p102).unwrap();
         let mut out_p102 = [0u8; GROUP_BYTES];
-        assert_eq!(serialize_group(&rom_p102, &domains_p102, &mut out_p102), Ok(()));
+        assert_eq!(
+            serialize_group(&rom_p102, &domains_p102, &mut out_p102),
+            Ok(())
+        );
         assert_eq!(out_p102[HEADER_BYTES + 0x3a], 0xff);
         assert_eq!(out_p102[HEADER_BYTES + 0x3e], 0xff);
         assert_eq!(out_p102[HEADER_BYTES + 0x40], 0xff);

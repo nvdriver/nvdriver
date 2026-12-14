@@ -25,6 +25,8 @@ pub const SEQ_MAX_WORDS: usize = SEQ_MAX_BYTES / 4;
 
 pub const PMU_UNIT_SEQ: u8 = 0x02;
 pub const FBP_COUNT: usize = 6;
+/// Active FBP count on P102-100 (FBPs 0..5 active; FBP5 fused off).
+pub const P102_ACTIVE_FBP_COUNT: usize = 5;
 /// One bit per FBP.
 pub const FBP_MASK: u8 = (1 << FBP_COUNT) - 1;
 pub const FBP_STRIDE: u32 = 0x4000;
@@ -408,8 +410,9 @@ impl<'a> SeqBuilder<'a> {
         }
     }
 
-    fn write_list_with_subp(
+    fn write_list_with_subp_n(
         &mut self,
+        fbp_count: usize,
         prefix: &[(u32, u32)],
         active_subp0: u8,
         subp_val: u32,
@@ -417,7 +420,7 @@ impl<'a> SeqBuilder<'a> {
     ) {
         let mut subp_pairs = [(0u32, 0u32); 12];
         let mut n = 0usize;
-        for fbp in 0..FBP_COUNT {
+        for fbp in 0..fbp_count.min(FBP_COUNT) {
             let base = 0x0090_0000 + (fbp as u32) * FBP_STRIDE;
             if (active_subp0 & (1 << fbp)) != 0 {
                 subp_pairs[n] = (base + 0x910, subp_val);
@@ -443,8 +446,18 @@ impl<'a> SeqBuilder<'a> {
         }
     }
 
-    fn poll_training_status(&mut self, active_subp0: u8, timeout_ns: u32) {
-        for fbp in 0..FBP_COUNT {
+    fn write_list_with_subp(
+        &mut self,
+        prefix: &[(u32, u32)],
+        active_subp0: u8,
+        subp_val: u32,
+        suffix: &[(u32, u32)],
+    ) {
+        self.write_list_with_subp_n(FBP_COUNT, prefix, active_subp0, subp_val, suffix);
+    }
+
+    fn poll_training_status_n(&mut self, fbp_count: usize, active_subp0: u8, timeout_ns: u32) {
+        for fbp in 0..fbp_count.min(FBP_COUNT) {
             let status_reg = 0x0090_0974 + (fbp as u32) * FBP_STRIDE;
             let mask = training_status_mask(active_subp0, fbp);
             if fbp == 0 {
@@ -453,6 +466,10 @@ impl<'a> SeqBuilder<'a> {
                 self.poll_next_reg(status_reg, mask, timeout_ns);
             }
         }
+    }
+
+    fn poll_training_status(&mut self, active_subp0: u8, timeout_ns: u32) {
+        self.poll_training_status_n(FBP_COUNT, active_subp0, timeout_ns);
     }
 
     fn exit(&mut self) {
@@ -1015,6 +1032,445 @@ pub fn build_seq4_p5_to_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
     b.finish()
 }
 
+/// Live pad calibration register readings (`0x9a0b04`, `0x9a0b14`, `0x9a0b08`, `0x9a0b18`)
+/// for P102-100 SEQ2/SEQ3 RMW updates.
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-p102-mclk-p0-summary.json`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P102PadCal {
+    pub b04: u32,
+    pub b14: u32,
+    pub b08: u32,
+    pub b18: u32,
+}
+
+/// Headless P102-100 `SEQ1_init` (initial P8 405 MHz GDDR5X calibration/training, 5 active FBPs).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-p102-mclk-p0-summary.json`, burst 0, lines 715132-715227).
+pub fn build_p102_seq1_init_p8(active_subp0: u8, pad_b14: u32, out: &mut [u32]) -> Option<usize> {
+    let b14_p8 = pad_cal_rmw(pad_b14, 0x5555);
+    let mut b = SeqBuilder::new(out);
+    b.fb_stop(true);
+    b.write_list_with_subp_n(
+        P102_ACTIVE_FBP_COUNT,
+        &[(0x009a_0200, 0x028f_9002)],
+        active_subp0,
+        0x080c_0000,
+        &[(0x009a_0210, 0x0000_0000)],
+    );
+    b.wait_ns(1_000);
+    b.write_list(&[(0x009a_0310, 0x0000_0001)]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+        (0x009a_0090, 0x0000_0061),
+        (0x009a_0090, 0xc000_007f),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0698, 0x0000_0000),
+        (0x009a_069c, 0x0000_0000),
+        (0x009a_0824, 0x4087_8fe7),
+        (0x009a_1f38, 0x0001_3f3f),
+        (0x009a_1f34, 0x0001_0000),
+        (0x009a_0d34, 0x0000_0000),
+        (0x009a_0824, 0xc08f_8fe7),
+        (0x009a_0824, 0x4087_8fe7),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73f4, 0x0001_1100),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73ec, 0x0001_0000),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0000_1111),
+        (0x009a_065c, 0x0000_0000),
+        (0x009a_0698, 0x0606_0606),
+        (0x009a_069c, 0x0606_0606),
+        (0x009a_0694, 0x060c_060c),
+        (0x009a_0824, 0x4084_8fe7),
+    ]);
+    b.wait_ns_13(300);
+    b.write_list(&[
+        (0x009a_08e0, 0x0000_0000),
+        (0x009a_0b14, b14_p8),
+        (0x009a_0090, 0x4000_007e),
+    ]);
+    b.wait_ns(2_000);
+    b.write_list(&[
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0310, 0x0000_0001),
+        (0x009a_0210, 0x8000_0000),
+        (0x009a_0300, 0x0000_0025),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0318, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list_with_subp_n(
+        P102_ACTIVE_FBP_COUNT,
+        &[(0x009a_0978, 0x887a_3e4f), (0x009a_0830, 0x0027_1091)],
+        active_subp0,
+        0x880a_0000,
+        &[],
+    );
+    b.poll_training_status_n(P102_ACTIVE_FBP_COUNT, active_subp0, 500_000);
+    b.write_list(&[(0x009a_0830, 0x0127_1091), (0x009a_0830, 0x0027_1091)]);
+    b.fb_stop(false);
+    b.write_list(&[(0x009a_0200, 0x028f_9802)]);
+    b.exit();
+    b.finish()
+}
+
+/// Headless P102-100 `SEQ2_P8_to_P0` (P8 405 MHz -> P0 5508 MHz GDDR5X switch, 5 active FBPs).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-p102-mclk-p0-summary.json`, burst 1 lines 721907-722076,
+/// cross-checked against Cycle 2 burst 3 lines 952174-952343).
+pub fn build_p102_seq2_p8_to_p0(
+    active_subp0: u8,
+    pad_b00: u32,
+    pad: P102PadCal,
+    dram_coeff: u32,
+    mrs14: u32,
+    out: &mut [u32],
+) -> Option<usize> {
+    let b04_p0 = pad_cal_rmw(pad.b04, 0x3333);
+    let b14_p0 = pad_cal_rmw(pad.b14, 0x3333);
+    let b08_p0 = pad_cal_rmw(pad.b08, 0x3333);
+    let b18_p0 = pad_cal_rmw(pad.b18, 0x3333);
+    let mut b = SeqBuilder::new(out);
+    b.fb_stop(true);
+    b.write_list(&[
+        (0x009a_0330, 0x0010_0014),
+        (0x0000_d638, 0x0000_6000),
+        (0x0000_d604, 0x0000_0001),
+    ]);
+    b.wait_ns(20_000);
+    b.write_list_with_subp_n(
+        P102_ACTIVE_FBP_COUNT,
+        &[(0x009a_0200, 0x028f_9002)],
+        active_subp0,
+        0x080c_0000,
+        &[(0x009a_0210, 0x0000_0000)],
+    );
+    b.wait_ns(1_000);
+    b.write_list(&[(0x009a_0310, 0x0000_0001)]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+        (0x009a_0090, 0x0000_0061),
+        (0x009a_0090, 0xc000_007f),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0698, 0x0000_0000),
+        (0x009a_069c, 0x0000_0000),
+        (0x009a_0824, 0xf78c_8fe7),
+        (0x009a_0d40, 0x0001_e020),
+        (0x009a_0800, 0x0000_0000),
+        (0x0013_73f0, 0x0000_0003),
+        (0x009a_0830, 0x0067_9090),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73f4, 0x0001_1100),
+        (0x0013_2020, 0x2003_0000),
+        (0x0013_7320, 0x0000_0000),
+        (0x0013_2030, 0x1000_0001),
+        (0x0013_2034, 0x0e5f_1000),
+        (0x0013_2024, 0x0005_3201),
+        (0x0013_202c, 0x0000_0100),
+        (0x0013_2028, 0x1008_0010),
+        (0x0013_2020, 0x2003_0001),
+    ]);
+    b.poll_bitmask(0x0013_7390, 0x0002_0000, 0x0002_0000, 64_000);
+    if dram_coeff == DRAMPLL_COEFF_P0 {
+        b.write_list(&[
+            (0x0013_202c, 0x0000_0300),
+            (0x0013_2028, 0x1004_0010),
+            (0x0013_73f4, 0x0000_1100),
+            (0x0013_2000, 0x9801_0000),
+            (0x0013_2000, 0x9801_0001),
+        ]);
+    } else {
+        b.write_list(&[
+            (0x0013_202c, 0x0000_0300),
+            (0x0013_2028, 0x1004_0010),
+            (0x0013_73f4, 0x0000_1100),
+            (0x0013_2000, 0x9801_0000),
+            (0x0013_2004, DRAMPLL_COEFF_P0),
+            (0x0013_2000, 0x9801_0001),
+        ]);
+    }
+    b.poll_bitmask(0x0013_7390, 0x0000_0002, 0x0000_0002, 64_000);
+    b.write_list(&[
+        (0x0013_73f4, 0x0000_1110),
+        (0x0013_73ec, 0x0003_0000),
+        (0x0013_73f0, 0x0000_0002),
+        (0x0013_73f4, 0x0000_1112),
+        (0x0013_73f4, 0x0000_0012),
+        (0x009a_0808, 0x4808_0070),
+        (0x009a_0200, 0x028f_1002),
+        (0x009a_0824, 0xf78c_8fe5),
+        (0x009a_0808, 0x4aa8_0070),
+        (0x009a_0824, 0xf78c_8f85),
+        (0x009a_1f38, 0x0001_3f3f),
+        (0x009a_1f34, 0x0001_0000),
+        (0x009a_0d34, 0x0000_0000),
+    ]);
+    b.wait_ns_13(300);
+    b.write_list(&[(0x009a_065c, 0x0000_0022)]);
+    b.wait_ns_13(300);
+    if pad_b00 != PAD_CAL_CFG_STOCK {
+        b.write_list(&[(0x009a_0b00, PAD_CAL_CFG_STOCK)]);
+    }
+    b.write_list(&[
+        (0x009a_082c, 0x0005_0000),
+        (0x009a_0830, 0x0067_a090),
+        (0x009a_0248, 0x1c14_4444),
+        (0x009a_0290, 0x1546_9838),
+        (0x009a_0294, 0x3115_c393),
+        (0x009a_0298, 0x5516_0800),
+        (0x009a_029c, 0x2200_214a),
+        (0x009a_02a0, 0x6d82_0032),
+        (0x009a_02a4, 0x7472_70b2),
+        (0x009a_02a8, 0x5100_0608),
+        (0x009a_02cc, 0x0a06_3400),
+        (0x009a_02e8, 0x0000_0007),
+        (0x009a_0200, 0x0287_1003),
+        (0x009a_0614, 0x6006_6e77),
+        (0x009a_0610, 0x6006_6e77),
+        (0x0010_0778, 0x8200_0666),
+        (0x009a_024c, 0x1c04_062b),
+        (0x009a_1f30, 0x002c_1c03),
+        (0x009a_0590, 0x0b02_0f08),
+        (0x009a_08e0, 0x0000_0011),
+        (0x009a_0390, 0x2a80_052a),
+        (0x009a_0394, 0x0000_3848),
+        (0x009a_0508, 0x8000_0001),
+        (0x009a_082c, 0x0005_8000),
+        (0x009a_0b04, b04_p0),
+        (0x009a_0b14, b14_p0),
+        (0x009a_0b08, b08_p0),
+        (0x009a_0b18, b18_p0),
+        (0x009a_08d0, 0x000f_000f),
+        (0x009a_0090, 0x4000_007e),
+    ]);
+    b.wait_ns(2_000);
+    b.write_list(&[
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0310, 0x0000_0001),
+        (0x009a_0210, 0x8000_0000),
+        (0x009a_0390, 0x2a80_052b),
+        (0x009a_0338, 0x0030_0103),
+        (0x009a_0300, 0x0000_0177),
+        (0x009a_0354, 0x0080_0622),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[(0x009a_0330, 0x0010_0094)]);
+    b.wait_ns_13(2_000);
+    if mrs14 == MRS14_STOCK {
+        b.write_list(&[
+            (0x009a_0340, 0x0050_08c0),
+            (0x009a_0348, 0x0070_0000),
+            (0x009a_0200, 0x8287_1003),
+            (0x009a_0318, 0x0000_0001),
+            (0x009a_0200, 0x0287_1003),
+        ]);
+    } else {
+        b.write_list(&[
+            (0x009a_0340, 0x0050_08c0),
+            (0x009a_0348, 0x0070_0000),
+            (0x009a_035c, MRS14_STOCK),
+            (0x009a_0200, 0x8287_1003),
+            (0x009a_0318, 0x0000_0001),
+            (0x009a_0200, 0x0287_1003),
+        ]);
+    }
+    b.wait_ns(1_000);
+    b.write_list_with_subp_n(
+        P102_ACTIVE_FBP_COUNT,
+        &[(0x009a_0978, 0x887e_1e4f)],
+        active_subp0,
+        0xa40e_0000,
+        &[],
+    );
+    b.poll_training_status_n(P102_ACTIVE_FBP_COUNT, active_subp0, 500_000);
+    b.wait_ns(1_000);
+    b.write_list_with_subp_n(
+        P102_ACTIVE_FBP_COUNT,
+        &[(0x009a_0800, 0x0000_0004)],
+        active_subp0,
+        0x250c_0000,
+        &[],
+    );
+    b.fb_stop(false);
+    b.write_list(&[(0x0017_e298, 0x1551_1554)]);
+    b.exit();
+    b.finish()
+}
+
+/// Headless P102-100 `SEQ3_P0_to_P8` (direct single-step P0 5508 MHz -> P8 405 MHz restore, 5 active FBPs).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-p102-mclk-p0-summary.json`, burst 2 lines 904198-904353,
+/// cross-checked against Cycle 2 burst 4 lines 1403336-1403491).
+pub fn build_p102_seq3_p0_to_p8(
+    active_subp0: u8,
+    pad: P102PadCal,
+    out: &mut [u32],
+) -> Option<usize> {
+    let b04_p8 = pad_cal_rmw(pad.b04, 0x5555);
+    let b14_p8 = pad_cal_rmw(pad.b14, 0x5555);
+    let b08_p8 = pad_cal_rmw(pad.b08, 0x5555);
+    let b18_p8 = pad_cal_rmw(pad.b18, 0x5555);
+    let mut b = SeqBuilder::new(out);
+    b.fb_stop(true);
+    b.write_list_with_subp_n(
+        P102_ACTIVE_FBP_COUNT,
+        &[],
+        active_subp0,
+        0x240c_0000,
+        &[(0x009a_0210, 0x0000_0000)],
+    );
+    b.wait_ns(1_000);
+    b.write_list(&[(0x009a_0310, 0x0000_0001)]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0200, 0x8287_1003),
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0200, 0x0287_1003),
+        (0x009a_0090, 0x0000_0061),
+        (0x009a_0090, 0xc000_007f),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0698, 0x0000_0000),
+        (0x009a_069c, 0x0000_0000),
+        (0x009a_0824, 0xf78f_8f85),
+        (0x009a_1f38, 0x0001_3f3f),
+        (0x009a_1f34, 0x0001_0000),
+        (0x009a_0d34, 0x0000_0000),
+        (0x009a_0824, 0xf78f_8fe7),
+        (0x009a_0d40, 0x0001_e000),
+        (0x009a_0824, 0x4087_8fe7),
+        (0x009a_0808, 0x4aa0_0070),
+        (0x009a_0200, 0x0287_9003),
+        (0x009a_0830, 0x0167_2090),
+        (0x009a_0830, 0x0067_2090),
+        (0x0013_73f4, 0x0000_1112),
+        (0x0013_73f4, 0x0000_1110),
+        (0x0013_73f4, 0x0000_1100),
+        (0x0013_2000, 0x9803_0000),
+        (0x0013_2000, 0x9803_0002),
+        (0x0013_2020, 0x2003_0000),
+        (0x0013_7320, 0x0000_0000),
+        (0x0013_2030, 0x1000_0006),
+        (0x0013_2034, 0x0667_1000),
+        (0x0013_2024, 0x0004_3b01),
+        (0x0013_202c, 0x0000_0100),
+        (0x0013_2028, 0x1008_0010),
+        (0x0013_2020, 0x2003_0001),
+    ]);
+    b.poll_bitmask(0x0013_7390, 0x0002_0000, 0x0002_0000, 64_000);
+    b.write_list(&[
+        (0x0013_202c, 0x0000_0300),
+        (0x0013_2028, 0x1004_0010),
+        (0x0013_73f4, 0x0001_1100),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73f0, 0x0000_0001),
+        (0x0013_73ec, 0x0001_0000),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0000_1111),
+        (0x009a_0830, 0x0027_2091),
+        (0x009a_065c, 0x0000_0000),
+        (0x009a_0698, 0x0606_0606),
+        (0x009a_069c, 0x0606_0606),
+        (0x009a_0694, 0x060c_060c),
+        (0x009a_0824, 0x4084_8fe7),
+    ]);
+    b.wait_ns_13(300);
+    b.write_list(&[
+        (0x009a_0590, 0x0b00_0f08),
+        (0x009a_082c, 0x0015_8000),
+        (0x009a_0830, 0x0027_1091),
+        (0x009a_0248, 0x0514_4444),
+        (0x009a_0290, 0x040c_170a),
+        (0x009a_0294, 0x2411_0289),
+        (0x009a_0298, 0xaa04_0311),
+        (0x009a_029c, 0x2200_194a),
+        (0x009a_02a0, 0xd361_8032),
+        (0x009a_02a4, 0xa6b2_70a2),
+        (0x009a_02a8, 0x0100_860b),
+        (0x009a_02cc, 0x0a01_3900),
+        (0x009a_02e8, 0x0000_0006),
+        (0x009a_0200, 0x028f_9002),
+        (0x009a_0614, 0x4004_4e77),
+        (0x009a_0610, 0x4004_4e77),
+        (0x009a_0808, 0x4800_0070),
+        (0x0010_0778, 0x8200_0444),
+        (0x009a_024c, 0x0504_062b),
+        (0x009a_1f30, 0x002c_1803),
+        (0x009a_08e0, 0x0000_0000),
+        (0x009a_0390, 0x0000_092a),
+        (0x009a_0394, 0x0000_3041),
+        (0x009a_0508, 0x8000_000a),
+        (0x009a_082c, 0x0015_0000),
+        (0x009a_0b04, b04_p8),
+        (0x009a_0b14, b14_p8),
+        (0x009a_0b08, b08_p8),
+        (0x009a_0b18, b18_p8),
+        (0x009a_08d0, 0x0033_0033),
+        (0x009a_0090, 0x4000_007e),
+    ]);
+    b.wait_ns(2_000);
+    b.write_list(&[
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0310, 0x0000_0001),
+        (0x009a_0210, 0x8000_0000),
+        (0x009a_0390, 0x0000_092a),
+        (0x009a_0338, 0x0030_0023),
+        (0x009a_0300, 0x0000_0025),
+        (0x009a_0354, 0x0080_0400),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0330, 0x0010_0030),
+        (0x009a_0340, 0x0050_0180),
+        (0x009a_0348, 0x0070_0080),
+        (0x0000_d638, 0x0000_3000),
+        (0x0000_d604, 0x0000_0001),
+    ]);
+    b.wait_ns(20_000);
+    b.write_list(&[
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0318, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list_with_subp_n(
+        P102_ACTIVE_FBP_COUNT,
+        &[(0x009a_0978, 0x887a_3e4f), (0x009a_0830, 0x0027_1091)],
+        active_subp0,
+        0x880a_0000,
+        &[],
+    );
+    b.poll_training_status_n(P102_ACTIVE_FBP_COUNT, active_subp0, 500_000);
+    b.write_list(&[(0x009a_0830, 0x0127_1091), (0x009a_0830, 0x0027_1091)]);
+    b.fb_stop(false);
+    b.write_list(&[(0x009a_0200, 0x028f_9802), (0x0017_e298, 0x0000_0000)]);
+    b.exit();
+    b.finish()
+}
+
 /// BAR0 mirror of the PCI configuration space (word 0 = device ID << 16 | vendor ID).
 ///
 /// Evidence class: open sources (Linux `v6.8` Nouveau `nvkm/subdev/pci/nv40.c`
@@ -1032,6 +1488,41 @@ pub const PCI_ID_GTX_1080_TI: u32 = 0x1b06_10de;
 /// Evidence class: original-driver mmiotrace observation
 /// (`reports/original-mmiotrace-gp102-mclk-p0-summary.json`).
 pub const TRACED_ACTIVE_SUBP0: u8 = 0x3e;
+
+/// PCI ID word of the NVIDIA P102-100 (`10de:1b07`).
+pub const PCI_ID_P102_100: u32 = 0x1b07_10de;
+
+/// `active_subp0` of the traced P102-100 board: FBP5 fused off (`0x021c00 = 0x20`),
+/// FBPs 0..5 all have both subpartitions active (10 of 12).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-p102-mclk-p0-summary.json`).
+pub const P102_TRACED_ACTIVE_SUBP0: u8 = 0x1f;
+
+/// Traced GP102 board profile for MCLK switching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MclkBoardProfile {
+    /// GTX 1080 Ti (`10de:1b06`, 6 active FBPs, `active_subp0 = 0x3e`, 2-step P0 -> P5 -> P8 restore).
+    Gtx1080Ti,
+    /// P102-100 (`10de:1b07`, 5 active FBPs 0..5, `active_subp0 = 0x1f`, 1-step P0 -> P8 restore).
+    P102,
+}
+
+impl MclkBoardProfile {
+    pub const fn active_fbp_count(self) -> usize {
+        match self {
+            Self::Gtx1080Ti => FBP_COUNT,
+            Self::P102 => P102_ACTIVE_FBP_COUNT,
+        }
+    }
+}
+
+/// Verified board identity and subpartition layout returned by the multi-board scope guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MclkBoardScope {
+    pub profile: MclkBoardProfile,
+    pub active_subp0: u8,
+}
 
 /// Raw register values the scope guard decides on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1291,6 +1782,51 @@ pub fn mclk_probe_scope(probe: &ScopeProbe) -> Result<Option<u8>, NvStatus> {
 pub fn mclk_scope_decision(scope: Result<u8, NvStatus>) -> Result<Option<u8>, NvStatus> {
     match scope {
         Ok(active_subp0) => Ok(Some(active_subp0)),
+        Err(status) if status == NvStatus::NOT_SUPPORTED => Ok(None),
+        Err(status) => Err(status),
+    }
+}
+
+/// Multi-board GP102 strap-0 scope guard: accepts only the traced GTX 1080 Ti
+/// (`10de:1b06`, `active_subp0 = 0x3e`) and traced P102-100 (`10de:1b07`,
+/// `active_subp0 = 0x1f`) layouts.
+pub fn gp102_board_scope(probe: &ScopeProbe) -> Option<MclkBoardScope> {
+    if probe.read_failed() {
+        return None;
+    }
+    let chip = (probe.boot0 >> 20) & 0x1ff;
+    let strap = (probe.strap & 0x3c) >> 2;
+    if chip != 0x132 || strap != 0 || probe.fbp_count != FBP_COUNT as u32 {
+        return None;
+    }
+    let active_subp0 = !(probe.fuse_subp0 as u8) & FBP_MASK;
+    match (probe.pci_id, active_subp0) {
+        (PCI_ID_GTX_1080_TI, TRACED_ACTIVE_SUBP0) => Some(MclkBoardScope {
+            profile: MclkBoardProfile::Gtx1080Ti,
+            active_subp0,
+        }),
+        (PCI_ID_P102_100, P102_TRACED_ACTIVE_SUBP0) => Some(MclkBoardScope {
+            profile: MclkBoardProfile::P102,
+            active_subp0,
+        }),
+        _ => None,
+    }
+}
+
+/// Multi-board scope probe, preserving the retryable `IO_ERROR` vs terminal `Ok(None)` split.
+pub fn mclk_probe_board(probe: &ScopeProbe) -> Result<Option<MclkBoardScope>, NvStatus> {
+    if probe.read_failed() {
+        return Err(NvStatus(0xffff));
+    }
+    Ok(gp102_board_scope(probe))
+}
+
+/// Turns a multi-board scope check into `Some(board)` or "leave MCLK alone".
+pub fn mclk_board_decision(
+    scope: Result<MclkBoardScope, NvStatus>,
+) -> Result<Option<MclkBoardScope>, NvStatus> {
+    match scope {
+        Ok(board) => Ok(Some(board)),
         Err(status) if status == NvStatus::NOT_SUPPORTED => Ok(None),
         Err(status) => Err(status),
     }
@@ -3181,5 +3717,199 @@ mod tests {
         );
         assert_eq!(stop, Ok(TeardownStop::Detach));
         assert_eq!(&events[..n], &["vfe"]);
+    }
+
+    #[test]
+    fn p102_seq_scripts_are_bit_identical_to_trace_cycles_1_and_2() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        let active_subp0 = P102_TRACED_ACTIVE_SUBP0;
+        let assert_no_fbp5 = |words: &[u32]| {
+            for &reg in &[0x0091_4910u32, 0x0091_4914, 0x0091_4974] {
+                assert!(
+                    !words.contains(&reg),
+                    "P102 SEQ stream unexpectedly referenced fused-off FBP5 reg {reg:#x}"
+                );
+            }
+        };
+
+        let n1 = build_p102_seq1_init_p8(active_subp0, 0x5555_e3e3, &mut buf).unwrap();
+        validate_seq_stream(&buf[..n1]);
+        assert_eq!(n1, 185);
+        assert_eq!(fnv1a_words(&buf[..n1]), 0xd1c8_6967);
+        assert_no_fbp5(&buf[..n1]);
+
+        let n2_c1 = build_p102_seq2_p8_to_p0(
+            active_subp0,
+            PAD_CAL_CFG_STOCK,
+            P102PadCal {
+                b04: 0x5555_3e60,
+                b14: 0x5555_e3e3,
+                b08: 0x5555_48da,
+                b18: 0x5555_e3e3,
+            },
+            DRAMPLL_COEFF_P0,
+            MRS14_STOCK,
+            &mut buf,
+        )
+        .unwrap();
+        validate_seq_stream(&buf[..n2_c1]);
+        assert_eq!(n2_c1, 334);
+        assert_eq!(fnv1a_words(&buf[..n2_c1]), 0xb499_383e);
+        assert_no_fbp5(&buf[..n2_c1]);
+
+        let n3_c1 = build_p102_seq3_p0_to_p8(
+            active_subp0,
+            P102PadCal {
+                b04: 0x3333_3e61,
+                b14: 0x3333_e2e2,
+                b08: 0x3333_48da,
+                b18: 0x3333_e2e2,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        validate_seq_stream(&buf[..n3_c1]);
+        assert_eq!(n3_c1, 308);
+        assert_eq!(fnv1a_words(&buf[..n3_c1]), 0x8ab3_02b4);
+        assert_no_fbp5(&buf[..n3_c1]);
+
+        let n2_c2 = build_p102_seq2_p8_to_p0(
+            active_subp0,
+            PAD_CAL_CFG_STOCK,
+            P102PadCal {
+                b04: 0x5555_3e61,
+                b14: 0x5555_e2e2,
+                b08: 0x5555_48da,
+                b18: 0x5555_e2e2,
+            },
+            DRAMPLL_COEFF_P0,
+            MRS14_STOCK,
+            &mut buf,
+        )
+        .unwrap();
+        validate_seq_stream(&buf[..n2_c2]);
+        assert_eq!(n2_c2, 334);
+        assert_eq!(fnv1a_words(&buf[..n2_c2]), 0x2586_3f0f);
+        assert_no_fbp5(&buf[..n2_c2]);
+
+        let n3_c2 = build_p102_seq3_p0_to_p8(
+            active_subp0,
+            P102PadCal {
+                b04: 0x3333_3f61,
+                b14: 0x3333_e1e1,
+                b08: 0x3333_48da,
+                b18: 0x3333_e1e1,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        validate_seq_stream(&buf[..n3_c2]);
+        assert_eq!(n3_c2, 308);
+        assert_eq!(fnv1a_words(&buf[..n3_c2]), 0x1154_449f);
+        assert_no_fbp5(&buf[..n3_c2]);
+    }
+
+    #[test]
+    fn p102_seq2_cold_boot_and_small_buffers() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        let pad = P102PadCal {
+            b04: 0x5555_3e60,
+            b14: 0x5555_e3e3,
+            b08: 0x5555_48da,
+            b18: 0x5555_e3e3,
+        };
+        let n_cold = build_p102_seq2_p8_to_p0(
+            P102_TRACED_ACTIVE_SUBP0,
+            0x0122_2206,
+            pad,
+            0x0001_0801,
+            0x00e0_0802,
+            &mut buf,
+        )
+        .unwrap();
+        validate_seq_stream(&buf[..n_cold]);
+        assert_eq!(n_cold, 334 + 2 + 3 + 2);
+        assert!(buf[..n_cold]
+            .windows(2)
+            .any(|w| w == [0x0013_2004, DRAMPLL_COEFF_P0]));
+        assert!(buf[..n_cold]
+            .windows(2)
+            .any(|w| w == [0x009a_0b00, PAD_CAL_CFG_STOCK]));
+        assert!(buf[..n_cold]
+            .windows(2)
+            .any(|w| w == [0x009a_035c, MRS14_STOCK]));
+
+        let mut tiny = [0u32; 8];
+        assert!(build_p102_seq1_init_p8(P102_TRACED_ACTIVE_SUBP0, 0, &mut tiny).is_none());
+        assert!(build_p102_seq2_p8_to_p0(
+            P102_TRACED_ACTIVE_SUBP0,
+            PAD_CAL_CFG_STOCK,
+            pad,
+            DRAMPLL_COEFF_P0,
+            MRS14_STOCK,
+            &mut tiny
+        )
+        .is_none());
+        assert!(build_p102_seq3_p0_to_p8(P102_TRACED_ACTIVE_SUBP0, pad, &mut tiny).is_none());
+    }
+
+    #[test]
+    fn board_scope_guard_accepts_gtx1080ti_and_p102_only() {
+        assert_eq!(
+            gp102_board_scope(&IN_SCOPE),
+            Some(MclkBoardScope {
+                profile: MclkBoardProfile::Gtx1080Ti,
+                active_subp0: TRACED_ACTIVE_SUBP0,
+            })
+        );
+        let p102 = ScopeProbe {
+            boot0: 0x1320_00a1,
+            pci_id: PCI_ID_P102_100,
+            strap: 0x0040_0080,
+            fbp_count: 6,
+            fuse_subp0: 0x0000_0020,
+        };
+        assert_eq!(
+            gp102_board_scope(&p102),
+            Some(MclkBoardScope {
+                profile: MclkBoardProfile::P102,
+                active_subp0: P102_TRACED_ACTIVE_SUBP0,
+            })
+        );
+        assert_eq!(MclkBoardProfile::Gtx1080Ti.active_fbp_count(), 6);
+        assert_eq!(MclkBoardProfile::P102.active_fbp_count(), 5);
+
+        // Cross-fused or unsupported boards are refused.
+        for refused in [
+            ScopeProbe {
+                fuse_subp0: 0x0000_0001,
+                ..p102
+            },
+            ScopeProbe {
+                fuse_subp0: 0x0000_0020,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                strap: 0x0040_0084,
+                ..p102
+            },
+            ScopeProbe {
+                pci_id: 0x1b38_10de,
+                ..p102
+            },
+        ] {
+            assert_eq!(gp102_board_scope(&refused), None);
+            assert_eq!(mclk_probe_board(&refused), Ok(None));
+        }
+        let io_err = ScopeProbe {
+            strap: 0xbadf_1100,
+            ..p102
+        };
+        assert_eq!(mclk_probe_board(&io_err), Err(NvStatus(0xffff)));
+        assert_eq!(mclk_board_decision(Err(NvStatus::NOT_SUPPORTED)), Ok(None));
+        assert_eq!(
+            mclk_board_decision(Err(NvStatus(0xffff))),
+            Err(NvStatus(0xffff))
+        );
     }
 }
