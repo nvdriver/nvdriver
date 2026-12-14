@@ -319,8 +319,8 @@ pub trait Backend {
     /// `uvm_gpu_va_space_set_page_dir`: `SetPageDirectory`.
     fn set_page_directory(&mut self, gpu_va_space: u64) -> Result<NvStatus, Unavailable>;
     /// `destroy_gpu_va_space`: `UnsetPageDirectory` if set, tree teardown,
-    /// `AddressSpaceDestroy`.
-    fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// `AddressSpaceDestroy`. Returns an executed RM status (for example an L2 eviction failure).
+    fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<NvStatus, Unavailable>;
     /// A channel in the GPU VA space was not confirmed stopped ([`ChannelStop::Unconfirmed`])
     /// and the GPU VA space stays registered: it is used as before, but from now on memory a
     /// mapping in it may reach is not freed (`semaphore_pool_free` leaves the pool allocated)
@@ -366,6 +366,10 @@ pub trait Backend {
         base: u64,
         length: u64,
     ) -> Result<NvStatus, Unavailable>;
+    /// Completes eviction after the external mapping table reflects committed PTE removals.
+    fn finish_external_unmaps(&mut self, _gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
     /// `nvUvmInterfaceRetainChannel`.
     fn retain_channel(
         &mut self,
@@ -441,7 +445,7 @@ pub trait Backend {
         &mut self,
         base: u64,
         gpu_va_space: u64,
-    ) -> Result<(), Unavailable>;
+    ) -> Result<NvStatus, Unavailable>;
     /// `uvm_mem_map_cpu_user` from the `mmap` handler.
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable>;
     /// `uvm_mem_free`. While a GPU VA space of the file is held or kept
@@ -903,7 +907,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         self.remove_maps(first, last);
-        Ok(unconfirmed)
+        let evict = if let Some(token) = token {
+            backend.finish_external_unmaps(token)?
+        } else {
+            status::OK
+        };
+        Ok((unconfirmed, evict))
     }
 
     pub const fn new(flags: u64) -> Self {
@@ -1348,8 +1357,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(status::INVALID_DEVICE);
         };
         let id = gpu.properties.id;
+        let mut status = status::OK;
         if gpu.va_space.is_some() {
-            self.remove_gpu_va_space(backend, id)?;
+            status = self.remove_gpu_va_space(backend, id)?;
         }
         self.gpus[usize::from(id)] = None;
         // uvm_va_space_unregister_gpu (`uvm_va_space.c:1072`): disable peer access for all peers.
@@ -1386,7 +1396,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         backend.release_gpu(id)?;
-        Ok(status::OK)
+        Ok(status)
     }
 
     /// `uvm_api_register_gpu_va_space` -> `uvm_va_space_register_gpu_va_space`.
@@ -1425,12 +1435,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         // check_gpu_va_space, once before and once after the page directory is set.
         if gpu.va_space.is_some() {
-            backend.destroy_gpu_va_space(token)?;
+            let _ = backend.destroy_gpu_va_space(token)?;
             return Ok(status::INVALID_DEVICE);
         }
         let result = backend.set_page_directory(token)?;
         if result != status::OK {
-            backend.destroy_gpu_va_space(token)?;
+            let _ = backend.destroy_gpu_va_space(token)?;
             return Ok(result);
         }
         self.gpus[usize::from(id)] = Some(Gpu {
@@ -1448,7 +1458,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let result =
                 self.map_pool_user(environment, backend, &range, &gpu.properties, token)?;
             if result != status::OK {
-                self.remove_gpu_va_space(backend, id)?;
+                let _ = self.remove_gpu_va_space(backend, id)?;
                 return Ok(result);
             }
         }
@@ -1538,9 +1548,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         &mut self,
         backend: &mut impl Backend,
         gpu: u8,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<NvStatus, Unavailable> {
         let Some(token) = self.gpu_va_space(gpu) else {
-            return Ok(());
+            return Ok(status::OK);
         };
         let keep = self.stop_gpu_channels(backend, gpu)?;
         for index in 0..C {
@@ -1551,7 +1561,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index, keep)?;
             }
         }
-        let _ = self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
+        let (tlb_st, evict_st) =
+            self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
+        let mut first_status = if evict_st != status::OK {
+            evict_st
+        } else {
+            tlb_st
+        };
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
             match &mut range.kind {
@@ -1564,7 +1580,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. }
                     if !keep =>
                 {
-                    backend.semaphore_pool_unmap_user(range.start, token)?;
+                    let st = backend.semaphore_pool_unmap_user(range.start, token)?;
+                    if first_status == status::OK {
+                        first_status = st;
+                    }
                 }
                 _ => {}
             }
@@ -1573,12 +1592,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             self.unstopped_gpus &= !(1 << gpu);
             backend.keep_gpu_va_space(token)?;
         } else {
-            backend.destroy_gpu_va_space(token)?;
+            let st = backend.destroy_gpu_va_space(token)?;
+            if first_status == status::OK {
+                first_status = st;
+            }
         }
         if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
             entry.va_space = None;
         }
-        Ok(())
+        Ok(first_status)
     }
 
     /// `uvm_api_unregister_gpu_va_space`.
@@ -1590,8 +1612,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some((gpu, _)) = self.gpu_with_va_space(&uuid(block, 0)) else {
             return Ok(status::INVALID_DEVICE);
         };
-        self.remove_gpu_va_space(backend, gpu.id)?;
-        Ok(status::OK)
+        self.remove_gpu_va_space(backend, gpu.id)
     }
 
     /// `uvm_api_create_external_range` -> `uvm_create_external_range`.
@@ -1713,11 +1734,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             mapped |= 1 << gpu.id;
         }
         if result != status::OK {
-            // Tear down only the mappings this call created.
+            // Tear down every mapping this call created even if an earlier GPU's eviction fails;
+            // each failed target retains its pending eviction on its page tree.
             for gpu in 0..MAX_GPUS as u8 {
                 if mapped >> gpu & 1 != 0 {
                     let token = self.gpu_va_space(gpu);
-                    if self.unmap_maps_within(backend, gpu, token, base, end)? != status::OK {
+                    let (tlb_st, _) = self.unmap_maps_within(backend, gpu, token, base, end)?;
+                    if tlb_st != status::OK {
                         self.quarantine_gpu_va_space(backend, gpu, token)?;
                     }
                 }
@@ -1765,13 +1788,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         match range.kind {
             RangeKind::External => {
+                let mut first_status = status::OK;
                 for gpu in 0..MAX_GPUS as u8 {
                     let token = self.gpu_va_space(gpu);
-                    if self.unmap_maps_within(backend, gpu, token, range.start, range.end)?
-                        != status::OK
-                    {
+                    let (tlb_st, evict_st) =
+                        self.unmap_maps_within(backend, gpu, token, range.start, range.end)?;
+                    if tlb_st != status::OK {
                         self.quarantine_gpu_va_space(backend, gpu, token)?;
                     }
+                    if first_status == status::OK {
+                        first_status = evict_st;
+                    }
+                }
+                if first_status != status::OK {
+                    return Ok(first_status);
                 }
             }
             // The user mapping must be gone before the pool can be freed.
@@ -1834,7 +1864,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             last += 1;
         }
         if first == last {
-            return Ok(status::OK);
+            return backend.finish_external_unmaps(token);
         }
         let head = self.maps[first];
         if head.start < base && head.end > end {
@@ -1855,8 +1885,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             );
             if st != status::OK {
                 self.quarantine_gpu_va_space(backend, gpu_id, Some(token))?;
+                return Ok(st);
             }
-            return Ok(st);
+            return backend.finish_external_unmaps(token);
         }
         let mut whole = first;
         let mut unconfirmed = status::OK;
@@ -1872,9 +1903,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // Mappings fully covered by [base, end], then a tail that runs past `end`.
         let tail = self.maps[last - 1];
         let trim_tail = tail.end > end && last > whole;
-        let st = self.unmap_maps_within(backend, gpu_id, Some(token), base, end)?;
-        if st != status::OK && unconfirmed == status::OK {
-            unconfirmed = st;
+        let (tlb_mid, mut first_status) =
+            self.unmap_maps_within(backend, gpu_id, Some(token), base, end)?;
+        if tlb_mid != status::OK && unconfirmed == status::OK {
+            unconfirmed = tlb_mid;
         }
         if trim_tail {
             // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
@@ -1888,11 +1920,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 offset: tail.offset.saturating_add(end + 1 - tail.start),
                 ..tail
             };
+            let st = backend.finish_external_unmaps(token)?;
+            if first_status == status::OK {
+                first_status = st;
+            }
         }
         if unconfirmed != status::OK {
             self.quarantine_gpu_va_space(backend, gpu_id, Some(token))?;
+            return Ok(unconfirmed);
         }
-        Ok(unconfirmed)
+        Ok(first_status)
     }
 
     /// `uvm_api_unmap_external` -> `uvm_unmap_external`.
@@ -2863,34 +2900,51 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_va_space_destroy`.
-    fn destroy(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
+    /// Continues tearing down every remaining GPU, range, and GPU reference even if an earlier
+    /// step (such as GPU L2 sysmem eviction) fails, returning the first error encountered.
+    fn destroy(&mut self, backend: &mut impl Backend) -> Result<NvStatus, Unavailable> {
+        let mut first_err: Option<Unavailable> = None;
+        let mut first_status = status::OK;
         for gpu in 0..MAX_GPUS as u8 {
-            self.remove_gpu_va_space(backend, gpu)?;
+            match self.remove_gpu_va_space(backend, gpu) {
+                Ok(st) if first_status == status::OK => first_status = st,
+                Ok(_) => {}
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
         for entry in self.ranges[..self.range_count].iter_mut() {
-            match *entry {
+            let res = match *entry {
                 Some(Range {
                     start,
                     kind: RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. },
                     ..
-                }) => {
-                    backend.semaphore_pool_free(start)?;
-                }
+                }) => backend.semaphore_pool_free(start),
                 Some(Range {
                     start,
                     kind: RangeKind::Managed { vma_base, .. },
                     ..
-                }) if start == vma_base => {
-                    backend.managed_unmap(vma_base)?;
+                }) if start == vma_base => backend.managed_unmap(vma_base),
+                _ => Ok(()),
+            };
+            if let Err(err) = res {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
-                _ => {}
             }
             *entry = None;
         }
         self.range_count = 0;
         for (gpu, entry) in self.gpus.iter_mut().enumerate() {
             if entry.take().is_some() {
-                backend.release_gpu(gpu as u8)?;
+                if let Err(err) = backend.release_gpu(gpu as u8) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
         for map in self.maps.iter_mut() {
@@ -2919,7 +2973,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.tools_counter_mask = 0;
         self.tools_notification_threshold = 1;
         self.tools_tracker_initialized = false;
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(first_status),
+        }
     }
 }
 
@@ -3273,12 +3330,14 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_release`.
-    pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
-        if let Self::VaSpace(va_space) = self {
-            va_space.destroy(backend)?;
-        }
-        *self = Self::open();
-        Ok(())
+    pub fn release(&mut self, backend: &mut impl Backend) -> Result<NvStatus, Unavailable> {
+        let res = if let Self::VaSpace(va_space) = self {
+            va_space.destroy(backend)
+        } else {
+            Ok(status::OK)
+        };
+        *self = Self::Uninitialized;
+        res
     }
 }
 
@@ -3449,12 +3508,14 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         }
     }
 
-    pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
-        if self.kind == 1 {
-            self.va_space.destroy(backend)?;
-        }
+    pub fn release(&mut self, backend: &mut impl Backend) -> Result<NvStatus, Unavailable> {
+        let res = if self.kind == 1 {
+            self.va_space.destroy(backend)
+        } else {
+            Ok(status::OK)
+        };
         self.kind = 0;
-        Ok(())
+        res
     }
 }
 

@@ -60,7 +60,22 @@ impl TreeHold {
         !rollback || self.takes_new_mappings()
     }
 
-    /// Only registered trees participate in eager managed mappings and their rollback.
+    /// True when memory the tree mapped must stay allocated: either a channel stop was not
+    /// confirmed or a cached-sysmem L2 eviction is still pending.
+    pub fn retains_memory(self, pending_l2_eviction: bool) -> bool {
+        self.keeps_memory() || pending_l2_eviction
+    }
+
+    /// The sysmem pins of the tree may be dropped at module unload after one L2 eviction: only
+    /// when every channel stop was confirmed. A held or kept tree may still have live PTEs that
+    /// the GPU walks, so its pins stay (the pages leak) rather than go with a single flush.
+    pub fn may_drop_pins_at_unload(self) -> bool {
+        self == Self::Normal
+    }
+
+    /// The tree gets the mappings made for every GPU VA space of the file at once (an eager
+    /// managed mapping), and loses them again when that fails. A kept tree does neither:
+    /// what the GPU may still walk there stays as it was kept.
     pub fn takes_new_mappings(self) -> bool {
         matches!(self, Self::Normal | Self::Unstopped)
     }

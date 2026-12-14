@@ -9,12 +9,17 @@ use core::ffi::{c_char, c_void};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::channel::PageDir;
+use nv_rs_core::rmapi::memory::Object as MemoryObject;
+use nv_rs_core::uvm::cached_backing::{
+    BackingStorage, CachedBackings, MappedRange, RetainedBacking,
+};
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Write2m, Write4k};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
+use nv_rs_core::uvm::sysmem_pins::{self, PinnedRange};
 use nv_rs_core::uvm::va_space::{
     map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelStop, Environment,
     GpuProperties, KernelFile, Protection, QuarantineOutcome, RmUserObject, TreeHold, Vma,
@@ -50,10 +55,15 @@ unsafe extern "C" {
         offset: u32,
         val: u64,
     );
+    fn nv_rs_uvm_read64(cpu_ptr: *mut c_void, offset: u32) -> u64;
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
+    fn nv_rs_rmapi_os_mark_cached_gpu(token: u64, gpu: u32) -> bool;
+    fn nv_rs_rmapi_os_retain_pages(token: u64) -> u32;
+    fn nv_rs_rmapi_os_release_retained(token: u64);
+    fn nv_rs_rmapi_os_quarantine_retained(token: u64);
     fn nv_rs_rmapi_os_page_dma_batch(
         gpu_id: u32,
         token: u64,
@@ -119,6 +129,24 @@ struct UnmappedPages {
     pages: [u64; 8],
 }
 
+impl<T: Copy> BackingStorage<T> for KernelVec<T> {
+    fn as_slice(&self) -> &[T] {
+        KernelVec::as_slice(self)
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        KernelVec::as_mut_slice(self)
+    }
+    fn reserve_one(&mut self) -> bool {
+        KernelVec::reserve_one(self)
+    }
+    fn push(&mut self, value: T) -> bool {
+        KernelVec::push(self, value).is_some()
+    }
+    fn pop(&mut self) -> Option<T> {
+        KernelVec::pop(self)
+    }
+}
+
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
 /// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
@@ -126,6 +154,11 @@ struct SysmemPageTree {
     v3: bool,
     gsp_backed: bool,
     globals_mapped: bool,
+    has_cached_sysmem: bool,
+    pending_l2_eviction: bool,
+    /// What unconfirmed channel stops made of it: from `hold_gpu_va_space` on, the file's semaphore pools stay
+    /// allocated; once kept (`keep_gpu_va_space`) it has token 0, is never destroyed before module unload, and gets or
+    /// loses no file-wide mapping (`TreeHold`).
     hold: TreeHold,
     token: u64,
     rm_space_id: u64,
@@ -150,15 +183,108 @@ struct SysmemPageTree {
     pdb_detached: bool,
     /// Quarantine attempted `UNSET` after channel stop, but RM/GSP-RM has not yet confirmed it.
     quarantine_unset_pending: bool,
+    /// Cached external sysmem mappings and retained OS backing tokens held until PTE removal,
+    /// TLB invalidation, and GPU L2 eviction complete.
+    cached_backings: CachedBackings<KernelVec<MappedRange>, KernelVec<RetainedBacking>>,
+    /// The pin bookkeeping of its cached system-memory mappings ([`PinState`]), allocated with the
+    /// first pin and null until then; out of line so the tree stays small enough for
+    /// [`Self::new`] to be written with plain stores (a bigger zero-filled temporary makes the
+    /// compiler call `memset`, which the kernel-module gate forbids). [`Self::destroy`] frees it;
+    /// a pin still in it then is never dropped (its pages leak).
+    pin_state: *mut PinState,
+}
+
+/// The pins of one page tree's cached system-memory mappings ([`pin_cached_sysmem`]).
+struct PinState {
+    /// Each pin (an index into `objects`) with the VA range it still covers. The table holds the
+    /// small index, not the memory object, so that moving a range around never copies an object
+    /// (a copy that size is a `memmove` call, which the kernel-module gate forbids).
+    pins: KernelVec<Option<PinnedRange<u32>>>,
+    /// The pinned memory objects; a slot is empty once its pin was dropped.
+    objects: KernelVec<Option<MemoryObject>>,
+    /// Pins (indexes into `objects`) whose range left `pins` after its PTEs were cleared and the
+    /// TLB invalidated, waiting on GPU L2 eviction ([`SysmemPageTree::finish_l2_eviction`]).
+    pending_unpins: KernelVec<u32>,
+    /// Where [`sysmem_pins::fresh_group`] starts looking for the group of the next pin.
+    next_group: u32,
 }
 
 impl SysmemPageTree {
+    fn finish_l2_eviction(&mut self) -> NvStatus {
+        if self.pending_l2_eviction {
+            let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(self.gpu_id) };
+            if st != status::OK {
+                return st;
+            }
+            self.pending_l2_eviction = false;
+        }
+        self.cached_backings
+            .release_unmapped(|tok| unsafe { nv_rs_rmapi_os_release_retained(tok) });
+        if let Some(state) = self.pin_state_mut() {
+            while let Some(id) = state.pending_unpins.pop() {
+                unpin_object(&mut state.objects, id);
+            }
+        }
+        status::OK
+    }
+
+    fn pin_state_mut(&mut self) -> Option<&mut PinState> {
+        // SAFETY: `pin_state` is null or the allocation of `pin_state_alloc`, owned by this tree.
+        unsafe { self.pin_state.as_mut() }
+    }
+
+    /// The pin state, allocated on first use; `None` when the allocation fails.
+    fn pin_state_alloc(&mut self) -> Option<&mut PinState> {
+        if self.pin_state.is_null() {
+            let raw = unsafe { nv_rs_uvm_kvzalloc(mem::size_of::<PinState>()) }.cast::<PinState>();
+            if raw.is_null() {
+                return None;
+            }
+            // SAFETY: `raw` is a fresh, suitably aligned (kvzalloc) allocation of a `PinState`.
+            unsafe {
+                raw.write(PinState {
+                    pins: KernelVec::new(),
+                    objects: KernelVec::new(),
+                    pending_unpins: KernelVec::new(),
+                    next_group: 0,
+                })
+            };
+            self.pin_state = raw;
+        }
+        self.pin_state_mut()
+    }
+
+    /// True when the tree holds a pin, or one waiting on an eviction.
+    fn has_pins(&mut self) -> bool {
+        self.pin_state_mut()
+            .is_some_and(|state| state.objects.iter().any(Option::is_some))
+    }
+
+    /// Drops every pin of the tree, the queued ones and any left behind by a full queue; after a
+    /// completed L2 eviction, with the GPU no longer walking the tree.
+    fn drop_all_pins(&mut self) {
+        if let Some(state) = self.pin_state_mut() {
+            sysmem_pins::drain(state.pins.as_mut_slice(), |_| {});
+            state.pending_unpins.clear_len();
+            for id in 0..state.objects.len() {
+                unpin_object(&mut state.objects, id as u32);
+            }
+        }
+    }
+
+    fn quarantine_cached_backings(&mut self) {
+        self.cached_backings
+            .drain_all(|tok| unsafe { nv_rs_rmapi_os_quarantine_retained(tok) });
+    }
+
     const fn new() -> Self {
         Self {
             active: false,
             v3: false,
             gsp_backed: false,
             globals_mapped: false,
+            has_cached_sysmem: false,
+            pending_l2_eviction: false,
             hold: TreeHold::Normal,
             token: 0,
             rm_space_id: 0,
@@ -174,6 +300,8 @@ impl SysmemPageTree {
             tlb_rollback_pending: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
+            cached_backings: CachedBackings::new(KernelVec::new(), KernelVec::new()),
+            pin_state: ptr::null_mut(),
         }
     }
 
@@ -315,6 +443,10 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
+        self.cached_backings
+            .drain_all(|tok| unsafe { nv_rs_rmapi_os_release_retained(tok) });
+        self.cached_backings.ranges.clear_and_free();
+        self.cached_backings.backings.clear_and_free();
         let dev = self.dev;
         for page in self.pages.iter() {
             Self::release_page(dev, page);
@@ -332,6 +464,13 @@ impl SysmemPageTree {
         self.tlb_rollback_pending = false;
         self.pdb_detached = false;
         self.quarantine_unset_pending = false;
+        if let Some(state) = self.pin_state_mut() {
+            state.pins.clear_and_free();
+            state.objects.clear_and_free();
+            state.pending_unpins.clear_and_free();
+            unsafe { nv_rs_uvm_kvfree(ptr::from_mut(state).cast()) };
+            self.pin_state = ptr::null_mut();
+        }
         if !dev.is_null() {
             unsafe { nv_rs_uvm_dev_put(dev) };
             self.dev = ptr::null_mut();
@@ -343,6 +482,8 @@ impl SysmemPageTree {
         self.root_phys = 0;
         self.active = false;
         self.globals_mapped = false;
+        self.has_cached_sysmem = false;
+        self.pending_l2_eviction = false;
         self.hold = TreeHold::Normal;
     }
 
@@ -385,15 +526,21 @@ impl SysmemPageTree {
             return Ok(());
         };
         if self.semaphore_pools.as_slice()[slot].is_some_and(|mapping| !mapping.ptes_cleared) {
+            let mut had_cached_sysmem = false;
             for offset in 0..pool.pages.len() as u64 {
-                self.unmap_page_4k(pool.base + offset * PAGE_4K);
+                had_cached_sysmem |= self.unmap_page_4k(pool.base + offset * PAGE_4K);
             }
+            self.pending_l2_eviction |= had_cached_sysmem;
             self.semaphore_pools.as_mut_slice()[slot] = Some(SemaphoreMapping {
                 pool: pool_idx,
                 ptes_cleared: true,
             });
         }
         invalidate(self.gpu_id, self.root_phys)?;
+        let evict_st = self.finish_l2_eviction();
+        if evict_st != status::OK {
+            return Err(evict_st);
+        }
         self.semaphore_pools.as_mut_slice()[slot] = None;
         pool.tree_refs -= 1;
         Ok(())
@@ -405,11 +552,11 @@ impl SysmemPageTree {
         pools: &mut SemaphorePoolTable,
         root_in_use: impl FnOnce(u64, u32, u64) -> bool,
         invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
-    ) {
+    ) -> NvStatus {
         self.quarantine_unset_pending = false;
         if st != status::OK {
             self.hold = TreeHold::PendingUnset;
-            return;
+            return status::OK;
         }
         self.token = 0;
         if gpu_dma_retained(self.gpu_id) {
@@ -419,8 +566,22 @@ impl SysmemPageTree {
         } else if invalidate(self.gpu_id, self.root_phys).is_err() {
             self.hold = TreeHold::PendingInvalidation;
         } else {
+            let had_cached_sysmem =
+                self.has_cached_sysmem || self.pending_l2_eviction || self.has_pins();
+            if had_cached_sysmem {
+                self.pending_l2_eviction = true;
+                let evict_st = self.finish_l2_eviction();
+                if evict_st != status::OK {
+                    if self.hold == TreeHold::Normal {
+                        self.hold = TreeHold::Unstopped;
+                    }
+                    return evict_st;
+                }
+                self.drop_all_pins();
+            }
             self.destroy(pools);
         }
+        status::OK
     }
 
     fn retry_failed_removal(
@@ -488,6 +649,7 @@ impl SysmemPageTree {
             self.hold = TreeHold::Kept;
             self.quarantine_unset_pending = false;
         }
+        self.quarantine_cached_backings();
         self.owner = KEPT_OWNER;
         self.removal_pending()
     }
@@ -598,6 +760,9 @@ impl SysmemPageTree {
         };
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
+        if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(pte) {
+            self.has_cached_sysmem = true;
+        }
         let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
         match pde0_split::write_2m(&mut entry, pte) {
             Write2m::Written => HugeMapResult::Mapped,
@@ -649,6 +814,9 @@ impl SysmemPageTree {
         };
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
+        if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(pte) {
+            self.has_cached_sysmem = true;
+        }
         let mut entry = Pde0Slot::new(self, p0, i0, tlb);
         matches!(
             pde0_split::write_4k(&mut entry, ip, pte),
@@ -700,37 +868,64 @@ impl SysmemPageTree {
     }
 
     /// Unmaps the 4 KiB page of `va` ([`pde0_split::unmap_4k`]): its PTE is written to 0, or, under a valid 2 MiB PTE,
-    /// the page is recorded for a later split.
-    fn unmap_page_4k(&mut self, va: u64) {
+    /// the page is recorded for a later split. Returns true if the removed translation was cached sysmem.
+    fn unmap_page_4k(&mut self, va: u64) -> bool {
         if !self.active {
-            return;
+            return false;
         }
         let (_, _, _, i0, ip) = self.indices(va);
         if let Some(p0) = self.find_dir0(va) {
+            let had_cached = if let Some(pt) = self.find_child(p0, i0) {
+                nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(
+                    self.read64(pt, u32::from(ip) * 8),
+                )
+            } else {
+                nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(
+                    self.read64(p0, u32::from(i0) * 16),
+                )
+            };
             let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
             pde0_split::unmap_4k(&mut entry, ip);
+            return had_cached;
         }
+        false
     }
 
-    fn unmap_range(&mut self, base: u64, length: u64) {
+    fn unmap_range(&mut self, base: u64, length: u64) -> bool {
         if !self.active {
-            return;
+            return false;
         }
+        let mut had_cached_sysmem = false;
         let mut cur = 0u64;
         while cur < length {
             let va = base + cur;
             if (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
                 let (_, _, _, i0, _) = self.indices(va);
                 if let Some(p0) = self.find_dir0(va) {
+                    if let Some(pt) = self.find_child(p0, i0) {
+                        for ip in 0..512u32 {
+                            if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(
+                                self.read64(pt, ip * 8),
+                            ) {
+                                had_cached_sysmem = true;
+                                break;
+                            }
+                        }
+                    } else if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(
+                        self.read64(p0, u32::from(i0) * 16),
+                    ) {
+                        had_cached_sysmem = true;
+                    }
                     let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
                     pde0_split::unmap_2m(&mut entry);
                 }
                 cur += PAGE_2M;
             } else {
-                self.unmap_page_4k(va);
+                had_cached_sysmem |= self.unmap_page_4k(va);
                 cur += PAGE_4K;
             }
         }
+        had_cached_sysmem
     }
 
     fn pending_split_slot(&self, p0: usize, slot: u16) -> bool {
@@ -1179,6 +1374,133 @@ fn retry_tree_removal(
     )
 }
 
+/// Pins the backing of `memory` in the RM API node for a cached mapping of
+/// `[base, base + length)` in `tree`, and records the pin, before the first PTE is written. A
+/// cached PTE lets the GPU write L2 lines back into the pages later, also after the client
+/// freed the object, so the pages stay until the range is unmapped ([`queue_pin_unmap`]) and the
+/// L2 evicted ([`SysmemPageTree::finish_l2_eviction`]). The queue of
+/// [`PinState::pending_unpins`] gets room for every pin here, so that [`queue_pin_unmap`] cannot
+/// fail later under memory pressure. Returns the pin's id (its slot in [`PinState::objects`]);
+/// `None` when the pin cannot be taken or recorded: the caller maps uncached.
+#[inline(never)]
+fn pin_cached_sysmem(
+    tree: &mut SysmemPageTree,
+    memory: &RmUserObject,
+    base: u64,
+    length: u64,
+) -> Option<u32> {
+    let object = unsafe { rmapi_node::uvm_pin_sysmem(memory.client, memory.object) };
+    let Some(object) = object else {
+        return None;
+    };
+    let recorded = match tree.pin_state_alloc() {
+        Some(state) => {
+            let group = sysmem_pins::fresh_group(state.pins.as_slice(), state.next_group);
+            state.next_group = group.wrapping_add(1);
+            let id = match state.objects.iter().position(Option::is_none) {
+                Some(free) => {
+                    state.objects.as_mut_slice()[free] = Some(object);
+                    Some(free)
+                }
+                None => state.objects.push(Some(object)),
+            };
+            id.filter(|&id| {
+                let recorded = state.pending_unpins.reserve_total(state.objects.len())
+                    && {
+                        let range = PinnedRange {
+                            base,
+                            end: base.saturating_add(length),
+                            group,
+                            pin: id as u32,
+                        };
+                        sysmem_pins::insert(state.pins.as_mut_slice(), range)
+                            || state.pins.push(Some(range)).is_some()
+                    };
+                if !recorded {
+                    state.objects.as_mut_slice()[id] = None;
+                }
+                recorded
+            })
+        }
+        None => None,
+    };
+    if recorded.is_none() {
+        // nothing maps the pages yet, and the object is still there: the pin just goes again
+        unsafe { rmapi_node::uvm_unpin_sysmem(&object) };
+    }
+    recorded.map(|id| id as u32)
+}
+
+/// Drops the pin `id` just taken by [`pin_cached_sysmem`] when nothing was mapped under it (no
+/// PTE was written, so no L2 line can exist): its range record goes and the pin is released.
+fn drop_fresh_pin(tree: &mut SysmemPageTree, id: u32) {
+    if let Some(state) = tree.pin_state_mut() {
+        for slot in state.pins.as_mut_slice() {
+            if slot.is_some_and(|range| range.pin == id) {
+                *slot = None;
+            }
+        }
+        unpin_object(&mut state.objects, id);
+    }
+}
+
+/// Drops a pin of [`pin_cached_sysmem`]; releases the pages if the object was freed meanwhile.
+fn unpin_object(objects: &mut KernelVec<Option<MemoryObject>>, id: u32) {
+    if let Some(slot) = objects.as_mut_slice().get_mut(id as usize) {
+        if let Some(object) = slot.take() {
+            unsafe { rmapi_node::uvm_unpin_sysmem(&object) };
+        }
+    }
+}
+
+/// Updates the tree's [`PinState::pins`] after the PTEs of `[base, base + length)` are cleared
+/// and the TLB invalidated: any pin whose last covered range leaves the table is queued in
+/// [`PinState::pending_unpins`] to be dropped once [`SysmemPageTree::finish_l2_eviction`]
+/// completes
+/// (a range cut in the middle stays pinned until the rest goes too). Marks
+/// `tree.pending_l2_eviction` when any pin overlapped, so an eviction is due even if no cached
+/// PTE was found in the range. Does not evict or release anything itself; the queue has room for
+/// every pin ([`pin_cached_sysmem`] reserved it), and a push that still failed would leave the pin
+/// held (a leak), never released early. Returns true if any pin overlapped.
+#[inline(never)]
+fn queue_pin_unmap(tree: &mut SysmemPageTree, base: u64, length: u64) -> bool {
+    let end = base.saturating_add(length);
+    let Some(state) = tree.pin_state_mut() else {
+        return false;
+    };
+    if !sysmem_pins::overlaps(state.pins.as_slice(), base, end) {
+        return false;
+    }
+    if sysmem_pins::needs_slot(state.pins.as_slice(), base, end) {
+        // room for the part right of a middle cut; without it the range stays pinned whole
+        let _ = state.pins.push(None);
+    }
+    let pending_unpins = &mut state.pending_unpins;
+    sysmem_pins::unmap(state.pins.as_mut_slice(), base, end, |id| {
+        // room was reserved with the pin; if the push failed anyway the pin stays held (leaks)
+        let _ = pending_unpins.push(id);
+    });
+    tree.pending_l2_eviction = true;
+    true
+}
+
+/// During module unload ([`nv_rs_uvm_node_cleanup`]), before [`SysmemPageTree::destroy`]: evicts
+/// the L2 if the tree ever had a cached system-memory PTE, has a pending eviction, or still holds
+/// active or queued pins, then drops the pins of a tree that is `TreeHold::Normal`: a held or kept
+/// tree may still have live PTEs (the GPU may walk it), so its pins stay and die with the RM
+/// node. Returns the eviction's status; a failed eviction keeps the pins.
+fn evict_before_destroy(tree: &mut SysmemPageTree) -> NvStatus {
+    let pinned = tree.has_pins();
+    if !tree.has_cached_sysmem && !tree.pending_l2_eviction && !pinned {
+        return status::OK;
+    }
+    let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+    if st == status::OK && pinned && tree.hold.may_drop_pins_at_unload() {
+        tree.drop_all_pins();
+    }
+    st
+}
+
 #[derive(Clone, Copy)]
 struct SemaphoreMapping {
     pool: usize,
@@ -1372,14 +1694,14 @@ fn external_object_bounds(
     memory: &RmUserObject,
     length: u64,
     offset: u64,
-) -> Result<(bool, u32, u64, u64, u8), NvStatus> {
+) -> Result<(bool, u32, u64, u64, u8, bool), NvStatus> {
     let st = unsafe {
         rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
     };
     if st != status::OK {
         return Err(st);
     }
-    let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
+    let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind, gpu_cacheable)) =
         (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
     else {
         return Err(status::INVALID_ARGUMENT);
@@ -1387,7 +1709,14 @@ fn external_object_bounds(
     if offset.checked_add(length).is_none_or(|end| end > size) {
         return Err(status::INVALID_ARGUMENT);
     }
-    Ok((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind))
+    Ok((
+        is_video,
+        mem_gpu_id,
+        token_or_vram,
+        size,
+        obj_pte_kind,
+        gpu_cacheable,
+    ))
 }
 
 /// Kernel UVM backend bridging `va_space::KernelFile` to the 5-level GV100 sysmem page tree
@@ -1464,7 +1793,7 @@ impl Backend for KernelUvmBackend {
         Ok(st)
     }
 
-    fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+    fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
         let tree = find_tree_mut(gpu_va_space);
@@ -1473,7 +1802,7 @@ impl Backend for KernelUvmBackend {
             unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed) };
         if let Some(tree) = tree {
             let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
-            tree.finish_va_space_removal(
+            let evict_st = tree.finish_va_space_removal(
                 st,
                 pools,
                 rm_system_root_in_use,
@@ -1483,8 +1812,11 @@ impl Backend for KernelUvmBackend {
             if tree.removal_pending() {
                 crate::uvm_interface_ffi::queue_backing_reclaim();
             }
+            if evict_st != status::OK {
+                return Ok(evict_st);
+            }
         }
-        Ok(())
+        Ok(status::OK)
     }
 
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
@@ -1539,7 +1871,7 @@ impl Backend for KernelUvmBackend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
-        let (is_video, mem_gpu_id, token_or_vram, _size, obj_pte_kind) =
+        let (is_video, mem_gpu_id, token_or_vram, _size, obj_pte_kind, gpu_cacheable) =
             match external_object_bounds(memory, length, offset) {
                 Ok(info) => info,
                 Err(st) => return Ok(st),
@@ -1551,11 +1883,11 @@ impl Backend for KernelUvmBackend {
             return Ok(st);
         }
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
-        let pte_is_video = is_video && !is_peer_vram;
+        let default_cached = gpu_cacheable && !is_peer_vram;
         let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
             attributes.mapping_type,
             attributes.caching_type,
-            pte_is_video,
+            default_cached,
         );
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
@@ -1715,6 +2047,48 @@ impl Backend for KernelUvmBackend {
         {
             return Ok(status::INVALID_ARGUMENT);
         }
+        // A cached mapping of system memory pins the object's backing for as long as any of its
+        // PTEs may be live (NVIDIA's UVM holds a duplicate of the handle); without a pin it is
+        // mapped uncached.
+        let pin_id = if cached {
+            pin_cached_sysmem(tree, memory, base, length)
+        } else {
+            None
+        };
+        if cached {
+            cached = pin_id.is_some();
+        }
+        let mut newly_retained = false;
+        if cached {
+            let prepared = tree
+                .cached_backings
+                .prepare_map(token_or_vram, |tok| unsafe {
+                    nv_rs_rmapi_os_retain_pages(tok) == 0
+                });
+            let retained_ok = if let Some(retained_now) = prepared {
+                newly_retained = retained_now;
+                if unsafe { nv_rs_rmapi_os_mark_cached_gpu(token_or_vram, tree.gpu_id) } {
+                    true
+                } else {
+                    if newly_retained {
+                        tree.cached_backings
+                            .cancel_prepared_map(token_or_vram, |tok| unsafe {
+                                nv_rs_rmapi_os_release_retained(tok)
+                            });
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            if !retained_ok {
+                // Nothing was mapped yet, so no L2 line can exist: drop the pin at once.
+                if let Some(id) = pin_id {
+                    drop_fresh_pin(tree, id);
+                }
+                return Ok(status::NO_MEMORY);
+            }
+        }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
         let result = map_external_host_pages(
@@ -1730,35 +2104,83 @@ impl Backend for KernelUvmBackend {
             },
             |bytes, dma| tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind),
         );
-        match result {
-            Ok(()) => {
-                let st = finish_or_rollback_external_map(tree, base, length, None);
-                if st != status::OK {
-                    self.diagnostic = ExternalMapDiagnostic {
-                        stage: c"tlb-flush".as_ptr(),
-                        gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
-                            .map_or(-1, |(minor, _)| i32::from(minor)),
-                        mapped_bytes: length,
-                    };
+        if let Err(failure) = result {
+            self.diagnostic = ExternalMapDiagnostic {
+                stage: failure.stage.as_ptr(),
+                gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
+                    .map_or(-1, |(minor, _)| i32::from(minor)),
+                mapped_bytes: failure.mapped_bytes,
+            };
+            let mut had_cached_sysmem = false;
+            let mut had_pin = false;
+            if failure.mapped_bytes > 0 {
+                had_cached_sysmem = tree.unmap_range(base, failure.mapped_bytes);
+                if tree.flush_tlb_checked().is_err() {
+                    tree.tlb_rollback_pending = true;
                 }
-                Ok(st)
+                // the VA space records no mapping it could unmap later: the pin goes here too
+                had_pin = queue_pin_unmap(tree, base, length);
+            } else if let Some(id) = pin_id {
+                // no PTE was written: nothing to evict, the pin goes at once
+                drop_fresh_pin(tree, id);
             }
-            Err(failure) => {
-                let _ = finish_or_rollback_external_map(
-                    tree,
-                    base,
-                    failure.mapped_bytes,
-                    Some(failure.status),
-                );
-                self.diagnostic = ExternalMapDiagnostic {
-                    stage: failure.stage.as_ptr(),
-                    gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
-                        .map_or(-1, |(minor, _)| i32::from(minor)),
-                    mapped_bytes: failure.mapped_bytes,
-                };
-                Ok(failure.status)
+            if had_cached_sysmem || had_pin {
+                tree.pending_l2_eviction = true;
+                let st = tree.finish_l2_eviction();
+                if st != status::OK {
+                    return Ok(st);
+                }
             }
+            if newly_retained && !tree.pending_l2_eviction {
+                tree.cached_backings
+                    .cancel_prepared_map(token_or_vram, |tok| unsafe {
+                        nv_rs_rmapi_os_release_retained(tok)
+                    });
+            }
+            return Ok(failure.status);
         }
+        if let Err(tlb_st) = tree.flush_tlb_checked() {
+            self.diagnostic = ExternalMapDiagnostic {
+                stage: c"tlb-flush".as_ptr(),
+                gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
+                    .map_or(-1, |(minor, _)| i32::from(minor)),
+                mapped_bytes: length,
+            };
+            let had_cached_sysmem = tree.unmap_range(base, length);
+            if tree.flush_tlb_checked().is_err() {
+                tree.tlb_rollback_pending = true;
+            }
+            let had_pin = queue_pin_unmap(tree, base, length);
+            if had_cached_sysmem || had_pin {
+                tree.pending_l2_eviction = true;
+                let _ = tree.finish_l2_eviction();
+            }
+            if newly_retained && !tree.pending_l2_eviction {
+                tree.cached_backings
+                    .cancel_prepared_map(token_or_vram, |tok| unsafe {
+                        nv_rs_rmapi_os_release_retained(tok)
+                    });
+            }
+            return Ok(tlb_st);
+        }
+        if cached {
+            let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            if st != status::OK {
+                tree.unmap_range(base, length);
+                if tree.flush_tlb_checked().is_err() {
+                    tree.tlb_rollback_pending = true;
+                }
+                tree.pending_l2_eviction = true;
+                // the pin and retained backing go only if a second eviction, now without the PTEs,
+                // completes
+                queue_pin_unmap(tree, base, length);
+                let _ = tree.finish_l2_eviction();
+                return Ok(st);
+            }
+            tree.cached_backings
+                .commit_map(base, base.saturating_add(length), token_or_vram);
+        }
+        Ok(status::OK)
     }
 
     fn unmap_external(
@@ -1768,11 +2190,21 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            tree.unmap_range(base, length);
-            if let Err(st) = tree.flush_tlb_checked() {
+            tree.pending_l2_eviction |= tree.unmap_range(base, length);
+            tree.cached_backings.unmap_range(base, length);
+            let tlb_res = tree.flush_tlb_checked();
+            queue_pin_unmap(tree, base, length);
+            if let Err(st) = tlb_res {
                 tree.tlb_rollback_pending = true;
                 return Ok(st);
             }
+        }
+        Ok(status::OK)
+    }
+
+    fn finish_external_unmaps(&mut self, gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            return Ok(tree.finish_l2_eviction());
         }
         Ok(status::OK)
     }
@@ -2014,6 +2446,22 @@ impl Backend for KernelUvmBackend {
             tree.reference_semaphore_pool(mapping_slot, pool_idx, pool);
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if cached {
+            let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+            if st != status::OK {
+                for slot in table.pages.iter() {
+                    if slot.pool == pool_idx as u32 {
+                        let va = base + u64::from(slot.index) * PAGE_4K;
+                        tree.unmap_page_4k(va);
+                    }
+                }
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+                return Ok(st);
+            }
+        }
         Ok(status::OK)
     }
 
@@ -2021,16 +2469,18 @@ impl Backend for KernelUvmBackend {
         &mut self,
         base: u64,
         gpu_va_space: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<NvStatus, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         if let Some(pool_idx) = table.find_pool(owner, base)
             && let Some(tree) = find_tree_mut(gpu_va_space)
         {
             let pool = &mut table.pools.as_mut_slice()[pool_idx];
-            let _ = tree.unmap_semaphore_pool(pool_idx, pool, invalidate_semaphore_tlb);
+            if let Err(st) = tree.unmap_semaphore_pool(pool_idx, pool, invalidate_semaphore_tlb) {
+                return Ok(st);
+            }
         }
-        Ok(())
+        Ok(status::OK)
     }
 
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
@@ -3131,9 +3581,32 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-        retire_page_trees(trees.as_mut_slice(), pools, |_| true);
-        for pool in pools.pools.iter_mut() {
-            pool.free_pages();
+        let mut l2_evict_ok = true;
+        for tree in trees.iter_mut() {
+            if tree.active && evict_before_destroy(tree) != status::OK {
+                l2_evict_ok = false;
+            }
+        }
+        for tree in trees.iter_mut() {
+            if tree.active {
+                if !l2_evict_ok || tree.hold != TreeHold::Normal || tree.pending_l2_eviction {
+                    tree.quarantine_cached_backings();
+                }
+                tree.destroy(pools);
+            } else {
+                tree.quarantine_cached_backings();
+                tree.cached_backings.ranges.clear_and_free();
+                tree.cached_backings.backings.clear_and_free();
+                for page in tree.pages.iter() {
+                    free_children(page.children);
+                }
+                tree.pages.clear_and_free();
+            }
+        }
+        if l2_evict_ok {
+            for pool in pools.pools.iter_mut() {
+                pool.free_pages();
+            }
         }
         pools.pools.clear_and_free();
         trees.clear_and_free();

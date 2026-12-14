@@ -487,7 +487,9 @@ impl OsMemory for TestOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+        status::OK
+    }
     fn map_video(&mut self, _: u32, offset: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Ok(0xd000_0000 + offset)
     }
@@ -6799,4 +6801,43 @@ fn gp102_device_parent_copy_channel_preempts_its_implicit_tsg_before_removal() {
             assert!(first("runlist-submit rl=5").is_none());
         }
     }
+}
+
+/// The last release of a pinned backing (`uvm_unpin_sysmem`: `unpin_export`, then
+/// `GpuClasses::release_unreferenced`) frees its pages, except a GPU's RUSD buffer, which GSP-RM
+/// may still write and only `rusd_release` frees.
+#[test]
+fn unpin_release_spares_the_rusd_buffer() {
+    fn system(pages: OsToken) -> memory::Object {
+        memory::Object {
+            client: 1,
+            handle: 2,
+            gpu: 0x100,
+            size: 0x1000,
+            backing: Backing::System {
+                pages,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            },
+            p2p: 0,
+            duped: false,
+        }
+    }
+    let mut classes: gpu::GpuClasses<0> = gpu::GpuClasses::new();
+    classes
+        .rusd
+        .add_buffer(0x100, 0x1000, false, false)
+        .unwrap();
+    let rusd = system(0x1000);
+    let plain = system(0x2000);
+    let mut os = TestOs::default();
+    for object in [&rusd, &plain] {
+        assert!(classes.memory.pin_export(object.gpu, object.backing));
+        classes.memory.unpin_export(object.gpu, object.backing);
+        classes.release_unreferenced(object, &mut os);
+    }
+    assert_eq!(os.freed, vec![0x2000]);
 }
