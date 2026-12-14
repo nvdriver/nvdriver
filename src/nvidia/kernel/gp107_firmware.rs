@@ -1186,6 +1186,9 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
         guard.write(0x409c20, pending)?;
         guard.write(FECS + 0x858, u32::MAX)?;
         guard.write(0x400100, 0x0008_0000)?;
+        // Hardware stalls GRFIFO/SEMAPHORE (0x400500) on a 0x400100 interrupt; re-enable
+        // ACCESS | SEMAPHORE_ACCESS just as Nouveau gf100_gr_intr() does after clearing 0x400100.
+        guard.write(0x400500, 0x0001_0001)?;
     }
     guard.write(FECS_MAILBOX0, 0)?;
     guard.write(FECS_METHOD_DATA, 0x7fff_ffff)?;

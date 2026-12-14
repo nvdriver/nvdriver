@@ -45,7 +45,9 @@ pub fn serialize_group(
             || record[3] != 1
             || record[5] != 1
             || record.iter().enumerate().any(|(offset, value)| {
-                *value != 0 && !matches!(offset, 0 | 1 | 2 | 3 | 5 | 0x1a | 0x1b | 0x22 | 0x26)
+                *value != 0
+                    && !matches!(offset, 0 | 1 | 2 | 3 | 5 | 0x1a | 0x1b | 0x22 | 0x26)
+                    && !(matches!(offset, 0x23 | 0x24 | 0x25) && *value == 0xff)
             })
         {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -75,6 +77,8 @@ pub fn serialize_group(
         row[0x39] = record[5];
         row[0x3a] = record.get(0x22).copied().unwrap_or(0);
         row[0x3e] = record.get(0x26).copied().unwrap_or(0);
+        row[0x40] = record.get(0x24).copied().unwrap_or(0);
+        row[0x41] = record.get(0x25).copied().unwrap_or(0);
         mask |= 1 << index;
     }
     if mask == 0 {
@@ -182,6 +186,30 @@ mod tests {
         let mut out36 = [0u8; GROUP_BYTES];
         assert_eq!(
             serialize_group(&rom36, &domains36, &mut out36),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // P102-100 VBIOS FCT entries set 0xff sentinels across offsets 0x22..=0x26
+        // and stock BAR2 upload writes record[0x24..=0x25] into row[0x40..0x42].
+        let mut rom_p102 = make_rom(42, 0xff, 0xff);
+        let rec = 0x406usize;
+        rom_p102[rec + 0x23] = 0xff;
+        rom_p102[rec + 0x24] = 0xff;
+        rom_p102[rec + 0x25] = 0xff;
+        let domains_p102 = ClockDomains::from_rom(&rom_p102).unwrap();
+        let mut out_p102 = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group(&rom_p102, &domains_p102, &mut out_p102), Ok(()));
+        assert_eq!(out_p102[HEADER_BYTES + 0x3a], 0xff);
+        assert_eq!(out_p102[HEADER_BYTES + 0x3e], 0xff);
+        assert_eq!(out_p102[HEADER_BYTES + 0x40], 0xff);
+        assert_eq!(out_p102[HEADER_BYTES + 0x41], 0xff);
+
+        // Non-0xff bytes in 0x23..=0x25 remain rejected.
+        rom_p102[rec + 0x23] = 0x01;
+        let domains_bad = ClockDomains::from_rom(&rom_p102).unwrap();
+        let mut out_bad = [0u8; GROUP_BYTES];
+        assert_eq!(
+            serialize_group(&rom_p102, &domains_bad, &mut out_bad),
             Err(NvStatus::NOT_SUPPORTED)
         );
     }
