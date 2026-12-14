@@ -336,6 +336,29 @@ pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
 }
 
+/// The first release major whose RM exports the commands of [`r615_unprivileged_control`] NON_PRIVILEGED.
+pub const R615_MAJOR: u32 = 615;
+
+/// Controls that 580.178.04 exports PRIVILEGED (`RMCTRL_FLAGS_PRIVILEGED`, 0x4) and 615.71.09 and later export
+/// NON_PRIVILEGED (0x8) with the same parameter block. `0x2080_2a0c` is `NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO`
+/// (`subdeviceCtrlCmdCeGetLceShimInfo`, 12 bytes): `g_subdevice_nvoc.c` gives it flags 0x145 through 610.57.04
+/// and 0x149 from 615.71.09 on. `libcuda.so` sends it from `cuInit` as any user from those releases on (620.85.02
+/// does, 580.178.04's never does) and reports `CUDA_ERROR_NO_DEVICE` when it is refused.
+pub const fn r615_unprivileged_control(cmd: u32) -> bool {
+    matches!(cmd, 0x2080_2a0c)
+}
+
+/// Whether a client that speaks release major `client_major` may send `cmd` without being an administrator
+/// although the active table lists it PRIVILEGED. Under the 580.178.04 interface a client of 615 or later is
+/// answered as its own release's RM answers (`rmControlValidateClientPrivilegeAccess` over that release's flags)
+/// for the commands of [`r615_unprivileged_control`]. A GMCAPI-generation interface has its own exact table, so
+/// nothing is added there.
+pub fn unprivileged_for_client(cmd: u32, client_major: Option<u32>) -> bool {
+    abi::current() == abi::Abi::R580
+        && r615_unprivileged_control(cmd)
+        && client_major.is_some_and(|major| major >= R615_MAJOR)
+}
+
 /// Whether `size` is a 620.73.04 or 595.112.07 extra size of `cmd`, accepted next to the
 /// 580.178.04 table size. The 615.71.09 interface has its own exact table, so nothing extra is
 /// accepted there.

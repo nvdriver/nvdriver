@@ -1322,8 +1322,12 @@ fn gr_info_v2_layout() -> (usize, usize, usize) {
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
+/// `node` and `owner` name the issuing file, whose negotiated release decides the commands of
+/// `rmapi::server::r615_unprivileged_control`.
 #[inline(never)]
 fn validate(
+    node: &Node,
+    owner: u64,
     cmd: u32,
     params_len: usize,
     kernel_caller: bool,
@@ -1344,7 +1348,10 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
-    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin {
+    if m.flags & RMCTRL_PRIVILEGED != 0
+        && !admin
+        && !nv_rs_core::rmapi::server::unprivileged_for_client(cmd, node.negotiated_major(owner))
+    {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     // Stock RM runs with the resource server's access rights on (`serverConstruct`: bRsAccessEnabled), so the
@@ -1635,7 +1642,7 @@ pub(crate) fn pre(
                 && params.len() >= 4
                 && rd(params, 0) == 2
                 && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
-    if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost) {
+    if let Err(st) = validate(node, owner, cmd, params.len(), kernel_caller, allow_nice_boost) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
                 b"control unknown to the tables: nvdriver's (object, command)\0",
@@ -9049,7 +9056,14 @@ fn rusd_control(
     if find_root(gpu, client).is_none_or(|r| r.owner != owner) {
         return None;
     }
-    if let Err(st) = validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false) {
+    if let Err(st) = validate(
+        node,
+        owner,
+        cmd,
+        params.len(),
+        owner == KERNEL_MODESET_OWNER,
+        false,
+    ) {
         return Some(st);
     }
     let st = if cmd == rusd::CMD_REQUEST_DATA_POLL {

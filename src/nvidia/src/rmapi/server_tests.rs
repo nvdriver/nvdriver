@@ -965,3 +965,72 @@ fn global_control_index_preserves_first_match_and_misses() {
         );
     }
 }
+
+const FLAG_PRIVILEGED: u32 = 0x4;
+const FLAG_NON_PRIVILEGED: u32 = 0x8;
+
+/// The 580.178.04 commands a 615-or-later client may send without being an administrator, read from the
+/// tables: PRIVILEGED in 580.178.04, and NON_PRIVILEGED with the same parameter block in every compiled-in
+/// GMCAPI-generation profile.
+fn privileged_in_580_only() -> Vec<u32> {
+    use crate::rmapi::control_table::METHODS;
+    let mut found: Vec<u32> = METHODS
+        .iter()
+        .filter(|old| old.flags & FLAG_PRIVILEGED != 0)
+        .filter(|old| {
+            crate::profile::PROFILES.iter().all(|profile| {
+                profile.tables.methods.iter().any(|new| {
+                    new.id == old.id
+                        && new.class == old.class
+                        && new.param_size == old.param_size
+                        && new.flags & FLAG_NON_PRIVILEGED != 0
+                        && new.flags & FLAG_PRIVILEGED == 0
+                })
+            })
+        })
+        .map(|old| old.id)
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+#[test]
+fn r615_unprivileged_controls_are_the_ones_the_release_tables_relax() {
+    // NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO: 0x145 in 580.178.04, 0x149 from 615.71.09 on, 12 bytes in both.
+    let relaxed = privileged_in_580_only();
+    assert_eq!(relaxed, [0x2080_2a0c]);
+    for &cmd in &relaxed {
+        assert!(r615_unprivileged_control(cmd));
+    }
+    // A command the 615 generation relaxed with a different parameter block is not one of them
+    // (0x2080_1361: 16 bytes PRIVILEGED in 580.178.04, 8,208 bytes NON_PRIVILEGED from 615.71.09 on).
+    assert!(!r615_unprivileged_control(0x2080_1361));
+    assert!(!r615_unprivileged_control(0x2080_1362));
+}
+
+#[test]
+fn a_615_or_later_client_may_send_lce_shim_info_under_the_580_interface_only() {
+    use crate::rmapi::abi::{set_thread_override, Abi};
+    const LCE_SHIM_INFO: u32 = 0x2080_2a0c;
+    // Still PRIVILEGED in 580.178.04's table: NV2080_CTRL_CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2 (the next entry).
+    const STILL_PRIVILEGED: u32 = 0x2080_2a0d;
+
+    set_thread_override(Some(Abi::R580));
+    let method = control_info(LCE_SHIM_INFO).unwrap();
+    assert_ne!(method.flags & FLAG_PRIVILEGED, 0);
+    for major in [615, 620, 621, 630] {
+        assert!(unprivileged_for_client(LCE_SHIM_INFO, Some(major)));
+    }
+    for major in [0, 470, 580, 590, 595, 610, 614] {
+        assert!(!unprivileged_for_client(LCE_SHIM_INFO, Some(major)));
+    }
+    // A file whose release is unknown keeps the table's answer.
+    assert!(!unprivileged_for_client(LCE_SHIM_INFO, None));
+    assert!(!unprivileged_for_client(STILL_PRIVILEGED, Some(620)));
+
+    // Under a GMCAPI-generation interface the active table is the release's own: nothing is added.
+    set_thread_override(Some(Abi::Gmc));
+    assert!(!unprivileged_for_client(LCE_SHIM_INFO, Some(620)));
+    set_thread_override(None);
+}
