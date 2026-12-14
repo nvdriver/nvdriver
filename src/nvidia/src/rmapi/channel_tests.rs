@@ -6821,6 +6821,7 @@ fn unpin_release_spares_the_rusd_buffer() {
                 gpu_cacheable: false,
                 kernel_mapped: false,
                 shared: false,
+                pte_kind: 0,
             },
             p2p: 0,
             duped: false,
@@ -6834,10 +6835,17 @@ fn unpin_release_spares_the_rusd_buffer() {
     let rusd = system(0x1000);
     let plain = system(0x2000);
     let mut os = TestOs::default();
+    let mut engine = RecordingEngine::default();
     for object in [&rusd, &plain] {
         assert!(classes.memory.pin_export(object.gpu, object.backing));
         classes.memory.unpin_export(object.gpu, object.backing);
-        classes.release_unreferenced(object, &mut os);
+        classes.release_backing_if_unreferenced(
+            &mut os,
+            &mut engine,
+            object.gpu,
+            object.size,
+            object.backing,
+        );
     }
     assert_eq!(os.freed, vec![0x2000]);
 }

@@ -888,7 +888,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         token: Option<u64>,
         base: u64,
         end: u64,
-    ) -> Result<NvStatus, Unavailable> {
+    ) -> Result<(NvStatus, NvStatus), Unavailable> {
         let (first, last) = self.maps_within(gpu, base, end);
         let mut unconfirmed = status::OK;
         if let Some(token) = token {
@@ -2922,7 +2922,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     start,
                     kind: RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. },
                     ..
-                }) => backend.semaphore_pool_free(start),
+                }) => backend.semaphore_pool_free(start).map(|_| ()),
                 Some(Range {
                     start,
                     kind: RangeKind::Managed { vma_base, .. },
@@ -3336,7 +3336,7 @@ impl<const R: usize, const C: usize> File<R, C> {
         } else {
             Ok(status::OK)
         };
-        *self = Self::Uninitialized;
+        *self = Self::open();
         res
     }
 }

@@ -18,7 +18,6 @@ use memory_os::KernelOs;
 use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::gpu::chip_arch::{is_gp102_legacy_telemetry, is_gp102_runtime_board};
-use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
@@ -3436,7 +3435,13 @@ pub(crate) unsafe fn uvm_unpin_sysmem(object: &nv_rs_core::rmapi::memory::Object
         let classes = &mut (&mut *ptr).classes;
         classes.memory.unpin_export(object.gpu, object.backing);
         // as every other last-reference release: a GPU's RUSD buffer is never freed here
-        classes.release_unreferenced(object, &mut KernelOs);
+        classes.release_backing_if_unreferenced(
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            object.gpu,
+            object.size,
+            object.backing,
+        );
     }
 }
 

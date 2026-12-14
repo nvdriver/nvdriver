@@ -2516,11 +2516,9 @@ impl Backend for KernelUvmBackend {
         if cached {
             let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
             if st != status::OK {
-                for slot in table.pages.iter() {
-                    if slot.pool == pool_idx as u32 {
-                        let va = base + u64::from(slot.index) * PAGE_4K;
-                        tree.unmap_page_4k(va);
-                    }
+                for index in 0..pool.pages.len() {
+                    let va = base + index as u64 * PAGE_4K;
+                    tree.unmap_page_4k(va);
                 }
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
                 if tree.hold == TreeHold::Normal {

@@ -6287,11 +6287,25 @@ fn release_completes_remaining_gpu_teardown_after_eviction_failure() {
     let buffers = vec![resource(0, 0x1000, 0x2000, 0x1000)];
     mock.channels = vec![(0x60, Some(5), buffers.clone()), (0x72, Some(6), buffers)];
     assert_eq!(
-        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x2_0560_0000, 0x10_0000),
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
         0
     );
     assert_eq!(
-        register_channel(&mut file, &mut mock, &UUID_B, 0x72, 0x2_0560_0000, 0x10_0000),
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_B,
+            0x72,
+            0x2_0560_0000,
+            0x10_0000
+        ),
         0
     );
     assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);

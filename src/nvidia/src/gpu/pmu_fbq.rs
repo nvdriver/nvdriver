@@ -919,7 +919,11 @@ impl Transport {
             // same way: the PMU may still own the command, so its sequence and
             // memory stay reserved until the late reply retires them.
             if let Some(pending) = self.pending.take().filter(|pending| !pending.done) {
-                self.cancel_published(pending);
+                if pending.reply_short.is_some() {
+                    self.failed = true;
+                } else {
+                    self.cancel_published(pending);
+                }
             }
         }
         let status = waited?;

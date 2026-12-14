@@ -4568,7 +4568,8 @@ impl<A: RmAlloc> Table<A> {
             }
 
             // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
-            let mut preempt_confirmed = engine.preempt_group(gpu, group_id, true, None) == status::OK;
+            let mut preempt_confirmed =
+                engine.preempt_group(gpu, group_id, true, None) == status::OK;
             if !preempt_confirmed {
                 preempt_confirmed =
                     engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
@@ -9160,7 +9161,6 @@ mod unit_tests {
                     uvm_stop_pending: false,
                     uvm_stopped: false,
                     restore_enable_pending: false,
-                    runlist_removal_state: 0,
                     retire_group: None,
                     retire_owner: None,
                 });

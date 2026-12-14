@@ -21030,7 +21030,9 @@ mod pr10_tests {
                 Ok(0x1000)
             }
             fn unmap_register(&mut self, _: u32, _: u64) {}
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+                status::OK
+            }
         }
 
         let gpu_id = 0x0000_0400;
@@ -24687,6 +24689,7 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
             cache: 0,
             gpu_cacheable: true,
             kernel_mapped: false,
+            pte_kind: 0,
         },
     };
     memory::release(&obj, &mut os);
@@ -24733,6 +24736,7 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
             cache: 0,
             gpu_cacheable: false,
             kernel_mapped: false,
+            pte_kind: 0,
         },
         ..obj
     };
