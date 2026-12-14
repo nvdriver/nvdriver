@@ -452,8 +452,8 @@ impl PcieBifState {
                 let mut settled = false;
                 for _ in 0..200 {
                     let v = io.read32(NV_XP_PL_LINK_CONFIG_0)?;
-                    // Transient 0xffff_ffff during link recovery is tolerated (`0x107073`).
-                    if v != u32::MAX && (v & XP_LINK_CFG0_BUSY_MASK) == 0 {
+                    // Transient 0xffff_ffff / 0xbad* during link recovery is tolerated (`0x107073`).
+                    if v != u32::MAX && (v >> 20) != 0xbad && (v & XP_LINK_CFG0_BUSY_MASK) == 0 {
                         settled = true;
                         break;
                     }
@@ -463,7 +463,7 @@ impl PcieBifState {
                     continue;
                 }
                 let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-                if lcs != u32::MAX {
+                if lcs != u32::MAX && (lcs >> 20) != 0xbad {
                     if let Some(cur) = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8) {
                         last_speed = cur;
                         if cur == target {
