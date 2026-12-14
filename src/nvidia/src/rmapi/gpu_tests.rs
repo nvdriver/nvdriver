@@ -4540,11 +4540,16 @@ fn pcie_power_control_mask_is_the_no_key_reply() {
     );
     assert_eq!(short, [0xaau8; 11]);
 
-    // The Device control path gives the same reply on every chip nvdriver runs natively.
+    // The Device control path gives the same reply on every chip nvdriver runs natively. The command is
+    // kernel-only (flags 0x40: none of PRIVILEGED, NON_PRIVILEGED, INTERNAL), so an in-kernel client reaches
+    // the handler past the control prologue (`control_privilege_prologue_through_the_node` covers the user side).
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
-    let who = caller(0, false, 1);
+    let who = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        ..caller(0, false, 1)
+    };
     let client = root(&mut node, &who);
     let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
     assert_eq!(rc, 0);
