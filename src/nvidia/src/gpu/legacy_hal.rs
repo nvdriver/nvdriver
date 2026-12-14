@@ -217,7 +217,7 @@ pub mod chip {
 
         /// Boards that take the Pascal Devinit-on-PMU cold POST (kernel
         /// `devinit_bringup::gp104_runtime_vram`): the Tesla P4, the GTX 1070 and the
-        /// GTX 1080 on GP104, and the GTX 1080 Ti on GP102.
+        /// GTX 1080 on GP104, and the GTX 1080 Ti and P102-100 on GP102.
         ///
         /// 580.178.04 installs the same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f): GPU+0x608 _nv031120rm, ClockManager+0x378/0x380 _nv020721rm/_nv020717rm, PMU installer _nv006035rm identical [A]/[E]; see reports/qwen/gp102-post.md
         ///
@@ -231,7 +231,8 @@ pub mod chip {
                     pci_device,
                     TESLA_P4_PCI_DEVICE | GTX_1070_PCI_DEVICE | GTX_1080_PCI_DEVICE
                 ))
-                || (matches!(self, Self::Gp102) && pci_device == GTX_1080_TI_PCI_DEVICE)
+                || (matches!(self, Self::Gp102)
+                    && matches!(pci_device, GTX_1080_TI_PCI_DEVICE | P102_100_PCI_DEVICE))
         }
 
         /// Cold POST boards that run the Devinit-on-PMU cold POST inside the
@@ -265,6 +266,9 @@ pub mod chip {
     /// PCI device ID of the GTX 1080 Ti (GP102), one of the
     /// [`ChipId::takes_pascal_devinit_cold_post`] boards.
     pub const GTX_1080_TI_PCI_DEVICE: u16 = 0x1b06;
+    /// PCI device ID of the P102-100 (GP102 displayless), one of the
+    /// [`ChipId::takes_pascal_devinit_cold_post`] boards.
+    pub const P102_100_PCI_DEVICE: u16 = 0x1b07;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum MmuVersion {
@@ -3028,6 +3032,7 @@ mod tests {
         assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1070_PCI_DEVICE));
         assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1080_PCI_DEVICE));
         assert!(chip::ChipId::Gp102.takes_pascal_devinit_cold_post(chip::GTX_1080_TI_PCI_DEVICE));
+        assert!(chip::ChipId::Gp102.takes_pascal_devinit_cold_post(chip::P102_100_PCI_DEVICE));
         // Every other Pascal device keeps its existing path: the Tesla P40 on GP102,
         // GP106 devices, and the cross-pair refusals.
         assert!(!chip::ChipId::Gp102.takes_pascal_devinit_cold_post(0x1b38));
@@ -3035,14 +3040,16 @@ mod tests {
         assert!(!chip::ChipId::Gp106.takes_pascal_devinit_cold_post(0x1c02));
         assert!(!chip::ChipId::Gp102.takes_pascal_devinit_cold_post(chip::TESLA_P4_PCI_DEVICE));
         assert!(!chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1080_TI_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::P102_100_PCI_DEVICE));
     }
 
     #[test]
     fn only_gp102_and_gtx_1080_cold_post_run_inside_the_signed_runtime_gate() {
-        // GTX 1080 Ti posts inside the signed-runtime gate and continues on the
+        // GTX 1080 Ti and P102-100 post inside the signed-runtime gate and continue on the
         // signed path (Runs 015/016), and so does the GTX 1080 (VFIO field report on
         // #545); the Tesla P4 and GTX 1070 keep deferring to the legacy path.
         assert!(chip::ChipId::Gp102.posts_in_signed_runtime_gate(chip::GTX_1080_TI_PCI_DEVICE));
+        assert!(chip::ChipId::Gp102.posts_in_signed_runtime_gate(chip::P102_100_PCI_DEVICE));
         assert!(chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::GTX_1080_PCI_DEVICE));
         assert!(!chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::TESLA_P4_PCI_DEVICE));
         assert!(!chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::GTX_1070_PCI_DEVICE));
