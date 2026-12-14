@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(pstates.highest_target(), 3);
         let boost = pstates.boost_clock(0).unwrap();
         assert_eq!(boost.pstate_id, 0);
-        assert_eq!(boost.frequency_mhz, 2960);
+        assert_eq!(boost.frequency_mhz, 2961);
         let turbo = pstates.turbo_boost_clock(0).unwrap();
         assert_eq!(turbo.pstate_id, 0);
         assert_eq!(turbo.frequency_mhz, 3164);

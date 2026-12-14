@@ -3109,7 +3109,8 @@ mod tests {
             0x20, 0x10, 1, 1, 4, 10, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         ]);
         rom[0x490] = 15;
-        rom[0x493..0x495].copy_from_slice(&(2960u16 / 4).to_le_bytes());
+        // Clock 0: bits 13:0 (and the equal field in 27:14) = 2960 MHz GPC2CLK.
+        rom[0x491..0x495].copy_from_slice(&(2960u32 | (2960u32 << 14)).to_le_bytes());
 
         // C+0x08 -> ClockDomains @ 0x600, C+0x0c -> ClockPrograms @ 0x680, C+0x10 -> FLL @ 0x700
         rom[0x268..0x26c].copy_from_slice(&0x0600u32.to_le_bytes());
