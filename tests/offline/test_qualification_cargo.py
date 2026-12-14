@@ -20,9 +20,9 @@ def setUpModule():
     # rust-toolchain.toml does not apply. On a rustup host without a default toolchain cargo
     # then refuses to run, so pin the repository's channel unless the caller already chose one.
     global _saved_toolchain
-    import tomllib
     _saved_toolchain = os.environ.get("RUSTUP_TOOLCHAIN")
     if _saved_toolchain is None:
+        import tomllib  # Python 3.11+; only needed when the caller has not pinned a toolchain
         channel = tomllib.loads((REPO / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
         os.environ["RUSTUP_TOOLCHAIN"] = channel
 
