@@ -2250,7 +2250,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 if !ctx_size_out.is_null() {
                     *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
                 }
-                if !bar0_out.is_null() || !work_token_out.is_null() {
+                // Publish the submission fields only on a successful lookup: a
+                // failed one leaves the outputs untouched (the token pointer
+                // stays NULL), so the bridge keeps the 620 fields zeroed for a
+                // channel that was not found. The EDU guest cfg skips the lookup
+                // by design and still publishes.
+                let publish_submission = cfg!(nv_rs_edu_guest) || ch_lookup.is_some();
+                if publish_submission && (!bar0_out.is_null() || !work_token_out.is_null()) {
                     let (bar0, token) = iface
                         .retained_channel_submission(h, chid)
                         .unwrap_or((0, core::ptr::null_mut()));
