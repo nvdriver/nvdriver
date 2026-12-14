@@ -295,8 +295,15 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+	/* 0 when import_memory_fd/export_memory_fd may run on `dev`; -EOPNOTSUPP
+	 * on a render-only SoC slot that has no RM client to bind the FD. */
+	int (*check_fd_memory)(struct nv_rs_kms_device *dev);
 };
 
+/* Legacy un-checked entry point: populates only the pre-check_fd_memory prefix
+ * up to `release_issuer_permissions`. New callers should use
+ * `nv_rs_kms_get_ops_checked(&ops, sizeof(ops))`. */
 int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+int nv_rs_kms_get_ops_checked(struct nv_rs_kms_ops *out_ops, size_t out_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

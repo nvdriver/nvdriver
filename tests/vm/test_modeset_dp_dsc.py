@@ -2331,7 +2331,8 @@ int main(void) {{
         )
         retain_masks_fn = extract_function(source, "static void kms_dp_retain_masks_locked(")
         retain_fn = extract_function(source, "static void kms_dp_retain_pending_cleanups(")
-        close_fn = extract_function(source, "static void kms_close_device(")
+        quiesce_fn = extract_function(source, "static void kms_quiesce_hw_locked(struct nv_rs_kms_device *dev)\n{")
+        close_fn = extract_function(source, "static void kms_close_device(struct nv_rs_kms_device *dev)\n{")
         harness = f"""
 #include <assert.h>
 #include <stdbool.h>
@@ -2423,6 +2424,9 @@ struct nv_rs_kms_device {{
     u32 gpu_id;
     u32 h_client;
     bool rm_open;
+    bool retired;
+    bool hw_quiesced;
+    bool rm_client_ready;
     bool hw_channels_ready;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class; }} caps;
 {CLOSE_CHANNEL_FIELDS}
@@ -2548,6 +2552,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {retain_masks_fn}
 {retain_fn}
 {close_dependencies(source)}
+{quiesce_fn}
 {close_fn}
 
 static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
@@ -3008,7 +3013,8 @@ int main(void) {{
         cancel_pwr_fn = extract_function(source, "static void kms_dp_cancel_pending_power_off_locked(")
         has_closing_fn = extract_function(source, "static bool kms_has_closing_device(")
         open_fn = extract_function(source, "static int kms_open_device(")
-        close_fn = extract_function(source, "static void kms_close_device(")
+        quiesce_fn = extract_function(source, "static void kms_quiesce_hw_locked(struct nv_rs_kms_device *dev)\n{")
+        close_fn = extract_function(source, "static void kms_close_device(struct nv_rs_kms_device *dev)\n{")
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         harness = f"""
 #include <assert.h>
@@ -3106,7 +3112,7 @@ struct nv_rs_kms_retained_session {{
 }};
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
-    u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class;
+    u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class, arch_family;
     u8 display_present;
     u64 bar0_phys, bar0_size;
 }};
@@ -3127,7 +3133,7 @@ struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
-    bool rm_open, hw_channels_ready;
+    bool rm_open, retired, hw_quiesced, rm_client_ready, hw_channels_ready;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
@@ -3165,10 +3171,17 @@ static void iounmap(void *p) {{ (void)p; }}
 static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; return 0; }}
 static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return 0; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; }}
+static bool kms_is_render_only_soc(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
+static int kms_try_attach_rm_locked(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
+static void kms_close_device(struct nv_rs_kms_device *dev);
 static bool mock_init_rm_ok = true;
-static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
-    if (mock_init_rm_ok)
+static int kms_init_rm_session(struct nv_rs_kms_device *d) {{
+    if (mock_init_rm_ok) {{
         d->h_client = 0xc1d00001U;
+        d->rm_client_ready = true;
+        return 0;
+    }}
+    return -EIO;
 }}
 static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{ (void)t;(void)g;(void)h;(void)z;(void)f;(void)a; return -1; }}
 static void nv_rs_modeset_unregister_irq_callback(u32 s) {{ (void)s; }}
@@ -3261,6 +3274,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {extract_function(source, "static bool kms_release_stopped_retained_sessions(")}
 {extract_function(source, "static void kms_map_disp_bar0(")}
 {open_fn}
+{quiesce_fn}
 {close_fn}
 {set_dpy_attr_fn}
 
@@ -3348,9 +3362,7 @@ int main(void) {{
     kms_close_device(new_dev);
     mock_init_rm_ok = false;
     struct nv_rs_kms_device *no_rm_dev = NULL;
-    assert(kms_open_device(0x10U, &no_rm_dev) == 0 && no_rm_dev != NULL && no_rm_dev->h_client == 0U);
-    assert(no_rm_dev->dsc_teardown_sink_mask == 0U);
-    kms_close_device(no_rm_dev);
+    assert(kms_open_device(0x10U, &no_rm_dev) == -EIO && no_rm_dev == NULL);
     mock_init_rm_ok = true;
     struct nv_rs_kms_device *healthy_dev = NULL;
     assert(kms_open_device(0x10U, &healthy_dev) == 0 && healthy_dev != NULL && healthy_dev->h_client != 0U);
@@ -4401,6 +4413,9 @@ int main(void) {{
         self.assertNotIn("mutex_lock", has_retiring)
         self.assertIn("nv_rs_kms_closing_lock", has_retiring)
 
+        query_fn = extract_function(src, "static int kms_query_rm_device_instance_for_client(")
+        find_fn = extract_function(src, "static int kms_find_attached_gpu_by_rm_instance(")
+        strict_fn = extract_function(src, "static int kms_find_device_instance_strict(")
         open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
 
@@ -4446,7 +4461,7 @@ struct nv_rs_kms_alloc_device_reply_head {{
 struct nv_rs_kms_connector_info {{ u32 dpy_id; }};
 struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
 struct nv_rs_kms_device {{
-    u32 gpu_id; u32 num_heads; struct nv_rs_kms_gpu_caps caps;
+    u32 gpu_id; u32 h_client; u32 num_heads; struct nv_rs_kms_gpu_caps caps;
 }};
 struct nv_rs_kms_device_slot {{
     bool in_use; bool has_ownership; bool conns_valid;
@@ -4484,6 +4499,17 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
     return 0;
 }}
 static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; }}
+static bool kms_is_render_only_soc(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
+static u32 kms_rm_alloc_root(u32 *out_client) {{ *out_client = 0xc0000001U; return 0; }}
+static void kms_rm_free(u32 r, u32 p, u32 o) {{ (void)r; (void)p; (void)o; }}
+static u32 kms_rm_control(u32 h, u32 o, u32 cmd, void *params, u32 sz) {{
+    (void)h; (void)o; (void)sz;
+    if (cmd == 0x00000201U) {{
+        memset(params, 0xff, sz);
+        return 0;
+    }}
+    return 1;
+}}
 static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *c, u32 max, u32 *out_n) {{
     (void)d; (void)c; (void)max; *out_n = 1U; return 0;
 }}
@@ -4497,6 +4523,9 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_m
     (void)d; (void)f; (void)h; (void)a;
 }}
 
+{query_fn}
+{find_fn}
+{strict_fn}
 {open_for_rm}
 {alloc_dev}
 

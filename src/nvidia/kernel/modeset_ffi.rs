@@ -774,16 +774,22 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
         } else {
             (0xfeu8, 0u8)
         };
-        let display_present = u8::from((opt_display_fuse & 1) == 0);
+        let is_gv11b_soc = matches!(arch_id, 0x150..=0x15f);
+        let display_present = u8::from(!is_gv11b_soc && (opt_display_fuse & 1) == 0);
+        let (max_heads, max_sors, max_windows) = if display_present != 0 {
+            (prof.max_heads, prof.max_sors, prof.max_windows)
+        } else {
+            (0, 0, 0)
+        };
         *out = NvRsKmsGpuCaps {
             gpu_id,
             boot0,
             arch_family: arch_id,
             display_present,
             is_gsp_rm: u8::from(uses_gsp || is_turing_plus),
-            max_heads: prof.max_heads,
-            max_sors: prof.max_sors,
-            max_windows: prof.max_windows,
+            max_heads,
+            max_sors,
+            max_windows,
             generic_page_kind,
             page_kind_generation,
             sector_layout: 1,
@@ -2705,6 +2711,26 @@ pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
         Ok(()) => 0,
         Err(err) => err,
     }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: resolves whether atomic KMS is active.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_effective_modeset(
+    modeset_enabled: u8,
+    tegra_gv11b: u8,
+    render_only: u8,
+) -> u8 {
+    u8::from(nv_rs_core::drm::effective_modeset(
+        modeset_enabled != 0,
+        tegra_gv11b != 0,
+        render_only != 0,
+    ))
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: errno gate for NVKMS FD memory import/export.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_fd_memory_errno(has_rm_client: u8, render_only_soc: u8) -> i32 {
+    nv_rs_core::drm::fd_memory_errno(has_rm_client != 0, render_only_soc != 0)
 }
 
 // =========================================================================
