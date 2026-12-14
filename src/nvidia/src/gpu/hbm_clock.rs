@@ -1471,12 +1471,45 @@ const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) ->
 }
 
 #[inline]
-const fn satisfies_pending_backoff(session: &HbmSession, effective_ndiv: u8) -> bool {
+const fn dbe_floor_ndiv(session: &HbmSession) -> u8 {
+    match session.baseline {
+        Some(base) => {
+            let b = base.ndiv();
+            if b != 0 && b < STOCK_V100_NDIV {
+                b
+            } else {
+                STOCK_V100_NDIV
+            }
+        }
+        None => STOCK_V100_NDIV,
+    }
+}
+
+#[inline]
+const fn required_backoff_target(session: &HbmSession, dbe_urgent: bool) -> Option<u8> {
+    if dbe_urgent {
+        let floor = dbe_floor_ndiv(session);
+        if session.backoff.active_ndiv > floor {
+            Some(floor)
+        } else {
+            None
+        }
+    } else {
+        next_lower_hbm_ndiv(session.backoff.active_ndiv)
+    }
+}
+
+#[inline]
+const fn satisfies_pending_backoff(
+    session: &HbmSession,
+    dbe_urgent: bool,
+    effective_ndiv: u8,
+) -> bool {
     if effective_ndiv >= session.backoff.active_ndiv {
         return false;
     }
-    match next_lower_hbm_ndiv(session.backoff.active_ndiv) {
-        Some(rung) => effective_ndiv <= rung,
+    match required_backoff_target(session, dbe_urgent) {
+        Some(target) => effective_ndiv <= target,
         None => true,
     }
 }
@@ -1504,7 +1537,7 @@ impl HbmDeferredStep {
             || (!session.write_inhibited()
                 && (self.pending_user_ndiv.is_some()
                     || (self.pending_backoff
-                        && next_lower_hbm_ndiv(session.backoff.active_ndiv).is_some())))
+                        && required_backoff_target(session, self.dbe_urgent).is_some())))
     }
 
     /// Queues an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map`.
@@ -1568,7 +1601,7 @@ impl HbmDeferredStep {
         if self.suppressed_effective_ndiv == Some(effective) {
             return;
         }
-        let satisfies_safety = satisfies_pending_backoff(session, effective);
+        let satisfies_safety = satisfies_pending_backoff(session, self.dbe_urgent, effective);
         if let Some(pending) = self.pending_user_ndiv {
             if requested_ndiv == pending {
                 return;
@@ -1639,17 +1672,10 @@ impl HbmDeferredStep {
         let is_dbe = (reason_mask
             & (HbmBackoffReason::EccDbe.bit() | HbmBackoffReason::EccPoisonXid.bit()))
             != 0;
+        let next_dbe_urgent = self.dbe_urgent || is_dbe;
         if let Some(pending) = self.pending_user_ndiv {
             let eff = effective_user_target_ndiv(pending, session);
-            let satisfied = if is_dbe {
-                let floor = session
-                    .baseline
-                    .map_or(STOCK_V100_NDIV, |b| b.ndiv().min(STOCK_V100_NDIV));
-                eff <= floor
-            } else {
-                satisfies_pending_backoff(session, eff)
-            };
-            if !satisfied {
+            if !satisfies_pending_backoff(session, next_dbe_urgent, eff) {
                 if eff < session.backoff.active_ndiv {
                     // Weaker decrease (e.g. 82 -> 80 while safety rung is 78): record the
                     // user's choice so passive polling won't re-raise after the 82 -> 78 step.
@@ -1770,7 +1796,7 @@ impl HbmDeferredStep {
         }
         if self.pending_backoff
             && self.pending_user_ndiv.is_none()
-            && next_lower_hbm_ndiv(session.backoff.active_ndiv).is_none()
+            && required_backoff_target(session, self.dbe_urgent).is_none()
         {
             self.pending_backoff = false;
             self.pending_backoff_reasons = 0;
@@ -1793,7 +1819,7 @@ impl HbmDeferredStep {
                 return None;
             }
             let saved_backoff = session.backoff;
-            let required_rung = next_lower_hbm_ndiv(saved_backoff.active_ndiv);
+            let required_rung = required_backoff_target(session, self.dbe_urgent);
             session.backoff.user_ndiv = ndiv;
             session.backoff.ceiling_ndiv = target;
             session.backoff.active_ndiv = target;
