@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Resize BAR1 to its maximum supported size on every NVIDIA GPU, then reload
 # nvidia_rs. Note: nvidia_rs.ko already enables Resizable BAR1 in-driver by
 # default (`enable_resizable_bar=1`); this script is for server boards whose
@@ -92,7 +92,7 @@ for dev in gpus:
             ok = False
 sys.exit(0 if ok else 1)
 PY
-[ $? -ne 0 ] && { echo "ABORT: ReBAR programming failed, nothing removed"; exit 1; }
+(( $? != 0 )) && { echo "ABORT: ReBAR programming failed, nothing removed"; exit 1; }
 
 echo "== removing GPU root-port subtrees =="
 ports=""
@@ -100,10 +100,10 @@ gpus=$(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}')
 for dev in $gpus; do
   p=$(readlink -f "/sys/bus/pci/devices/$dev")
   port=$(echo "$p" | grep -o '[0-9a-f]\{4\}:[0-9a-f]\{2\}:[0-9a-f]\{2\}\.[0-9a-f]' | head -1)
-  case " $ports " in *" $port "*) ;; *) ports="$ports $port";; esac
+  case " $ports " in *" $port "*) ;; *) ports+="$port";; esac
 done
 echo "root ports:$ports"
-if [ -z "$ports" ]; then
+if [[ -z "$ports" ]]; then
   echo "ABORT: no GPU root ports resolved; refusing to rescan."
   modprobe "$DRIVER_MOD" 2>/dev/null || true
   systemctl start nvidia-persistenced 2>/dev/null || true
@@ -114,13 +114,14 @@ fi
 # (the GPU itself plus its audio/USB-C/UCSI companions on consumer boards).
 foreign=""
 for port in $ports; do
-  for d in $(find "/sys/bus/pci/devices/$port/" -mindepth 2 -maxdepth 8 -name 'vendor' 2>/dev/null); do
+  mapfile -d '' files < <(find "/sys/bus/pci/devices/$port/" -mindepth 2 -maxdepth 8 -name 'vendor' -print0)
+  for d in "${files[@]}"; do
     dev=$(basename "$(dirname "$d")"); vendor=$(cat "$d")
-    [ "$vendor" = "0x10de" ] && continue
+    [[ "$vendor" == "0x10de" ]] && continue
     foreign="$foreign $dev($vendor under $port)"
   done
 done
-if [ -n "$foreign" ] && [ "${RESIZE_BAR1_FORCE:-0}" != "1" ]; then
+if [[ -n "$foreign" && "${RESIZE_BAR1_FORCE:-0}" != "1" ]]; then
   echo "ABORT: non-NVIDIA devices share a GPU root port and would be removed too:$foreign"
   echo "       (set RESIZE_BAR1_FORCE=1 to proceed anyway). Reloading ${DRIVER_MOD} at the old BAR size."
   modprobe "$DRIVER_MOD" 2>/dev/null || true
@@ -142,9 +143,9 @@ echo "== verifying BAR1 assignment =="
 bad=0
 for dev in $(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}'); do
   res="/sys/bus/pci/devices/$dev/resource"
-  [ -r "$res" ] || { echo "  $dev: gone after rescan"; bad=1; continue; }
+  [[ -r "$res" ]] || { echo "  $dev: gone after rescan"; bad=1; continue; }
   read -r start end flags < <(sed -n 2p "$res")
-  if [ "$start" = "0x0000000000000000" ] && [ "$end" = "0x0000000000000000" ]; then
+  if [[ "$start" == "0x0000000000000000" && "$end" == "0x0000000000000000" ]]; then
     echo "  $dev: BAR1 NOT ASSIGNED (kernel could not fit it; enlarge the MMIO aperture in firmware)"; bad=1
   else
     echo "  $dev: BAR1 $(( ( end - start + 1 ) >> 20 )) MiB"
@@ -153,11 +154,11 @@ done
 if dmesg | tail -200 | grep -q "BAR 1 .*can't assign; no space"; then
   echo "  dmesg: 'BAR 1 ... can't assign; no space' seen"; bad=1
 fi
-if [ $bad -ne 0 ]; then
+if (( bad != 0 )); then
   echo "FAIL: BAR1 resize did not take effect; loading ${DRIVER_MOD} anyway so the box stays usable, but P2P will be limited."
 fi
 
 echo "== reloading driver =="
 modprobe "$DRIVER_MOD" || true
 systemctl start nvidia-persistenced 2>/dev/null || true
-exit $bad
+exit "$bad"
