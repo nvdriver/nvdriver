@@ -21,7 +21,11 @@ class RestoreTargetTests(unittest.TestCase):
     target = "0000:01:00.0"
     peer = "0000:02:00.0"
 
-    def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True):
+    def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
+                    dma_pinned=False):
+        """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
+        has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading")."""
+        self.unbinds = 0
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             devices = root / "devices"
@@ -51,12 +55,20 @@ class RestoreTargetTests(unittest.TestCase):
                 add_gpu(self.peer, peer_driver, peer_class)
 
             def bind(path, bdf):
-                self.assertEqual(path, stock / "bind")
                 self.assertEqual(bdf, self.target)
+                if path == replacement / "unbind":
+                    self.unbinds += 1
+                    (devices / bdf / "driver").unlink()
+                    (replacement / bdf).unlink()
+                    return
+                self.assertEqual(path, stock / "bind")
                 (devices / bdf / "driver").symlink_to(stock)
 
             def unload(cmd, **_kwargs):
                 self.assertEqual(cmd, ["rmmod", "nvidia_rs"])
+                if dma_pinned and any(replacement.iterdir()):
+                    return subprocess.CompletedProcess(
+                        cmd, 1, "", "rmmod: ERROR: Module nvidia_rs is in use")
                 for entry in replacement.iterdir():
                     (devices / entry.name / "driver").unlink()
                     entry.unlink()
@@ -71,7 +83,8 @@ class RestoreTargetTests(unittest.TestCase):
                   mock.patch.object(gpu_binding, "write", side_effect=bind) as write,
                   contextlib.redirect_stdout(io.StringIO()) as out):
                 code = gpu_binding.main(["restore", self.target])
-            return code, json.loads(out.getvalue()), rmmod.call_count, write.call_count
+            binds = sum(1 for call in write.call_args_list if call.args[0] == stock / "bind")
+            return code, json.loads(out.getvalue()), rmmod.call_count, binds
 
     def test_restoring_stock_or_unbound_target_keeps_other_gpu_bound(self):
         for driver, writes in (("nvidia", 0), (None, 1)):
@@ -112,6 +125,14 @@ class RestoreTargetTests(unittest.TestCase):
         result, report, unloads, binds = self.run_restore("nvidia_rs", "nvidia")
         self.assertEqual(result, 0)
         self.assertEqual((unloads, binds), (1, 1))
+        self.assertEqual(report["bindings_final"][self.target], "nvidia")
+
+    def test_unbinds_a_dma_pinned_target_before_unloading(self):
+        # [O] RTX 5060 (GB206) after CUDA work: `rmmod nvidia_rs` alone failed with "in use";
+        # unbinding the GPU from nvidia_rs first let rmmod and the stock rebind succeed.
+        result, report, unloads, binds = self.run_restore("nvidia_rs", None, dma_pinned=True)
+        self.assertEqual(result, 0)
+        self.assertEqual((self.unbinds, unloads, binds), (1, 1, 1))
         self.assertEqual(report["bindings_final"][self.target], "nvidia")
 
 
