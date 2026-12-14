@@ -4031,6 +4031,37 @@ mod tests {
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
 
     #[test]
+    fn retained_channel_submission_exposes_seeded_token_cell() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x43; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 49, false).unwrap();
+        let rch = reg.retain_channel(vas, 0xc1d0_0001, 0xaaaa_0001).unwrap();
+        let expect_bar0 = reg
+            .vas_hw_info(vas)
+            .map(|(_, bar0, _, _)| bar0 as u64)
+            .unwrap_or(0);
+        let cell = |reg: &UvmInterfaceRegistry| {
+            reg.retained_channels
+                .iter()
+                .flatten()
+                .find(|c| c.handle == rch)
+                .map(|c| c.work_submit_token)
+        };
+        let (bar0, token) = reg.retained_channel_submission(rch, 7).unwrap();
+        assert_eq!(bar0, expect_bar0);
+        assert_eq!(cell(&reg), Some(7));
+        // A later submission re-seeds the same cell.
+        let (_, token2) = reg.retained_channel_submission(rch, 9).unwrap();
+        assert_eq!(token2, token);
+        assert_eq!(cell(&reg), Some(9));
+        assert!(reg.retained_channel_submission(0x9999, 1).is_none());
+    }
+
+    #[test]
     fn unread_session_completions_are_bounded_and_leave_room_for_all_live_sessions() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let retire = |reg: &mut UvmInterfaceRegistry| {

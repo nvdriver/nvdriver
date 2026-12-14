@@ -20,6 +20,7 @@
 
 /* Imported from nvidia_rs.ko (all 76 Rust UVM interface handlers). */
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
+extern u32 nv_rs_uvm_iface_abi_word(void);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
@@ -1895,6 +1896,18 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 
 static int __init nv_rs_uvm_bridge_init(void)
 {
+#ifdef NV_RS_UVM_ABI_620
+	const u32 bridge_abi = 1;
+#else
+	const u32 bridge_abi = 0;
+#endif
+	const u32 core_abi = nv_rs_uvm_iface_abi_word();
+
+	if (bridge_abi != core_abi) {
+		pr_err("nv_rs_uvm_bridge: ABI mismatch (bridge %u, nvidia_rs core %u); rebuild both with the same TARGET_STOCK_ABI\n",
+		       bridge_abi, core_abi);
+		return -EINVAL;
+	}
 	return 0;
 }
 
