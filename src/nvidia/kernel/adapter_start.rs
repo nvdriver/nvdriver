@@ -1247,10 +1247,11 @@ impl<'a> StageOwner<'a> {
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
             let verified_cold_reset =
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
-            if pre_devinit.unwrap_or(0)
-                & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
-                == 0
-            {
+            let already_posted = pre_devinit
+                .ok()
+                .and_then(nv_rs_core::gpu::vbios_devinit::decode_devinit_posted_word)
+                .unwrap_or(false);
+            if !already_posted {
                 let _ = timer_init_locked(self.lease, guard);
                 crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
             }
@@ -1803,9 +1804,10 @@ fn run_first_open_stages(
             );
         }
     }
-    // Level 5+ needs the firmware container. Request it while the register lock
-    // is not held (`request_firmware` may sleep).
-    let firmware = if level >= 5 {
+    // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
+    // on an un-posted GV100 before BAR2 placement; level 5+ loads ACR/PMU).
+    // Request it while the register lock is not held (`request_firmware` may sleep).
+    let firmware = if level >= 4 {
         let pci = unsafe { lease.lock_register_io() }?.pci_token();
         Some(unsafe { LoadedPack::request_gv100(pci) })
     } else {
