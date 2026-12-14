@@ -1,0 +1,9 @@
+# Optional overrides for nvdriver-p102 DKMS rebuilds (sourced by dkms-build.sh as root).
+# Uncomment and set if your Rust toolchain or Secure Boot MOK key is in a custom location.
+#
+# NVDRIVER_RUSTC="/opt/nvdriver-rust/bin/rustc"
+# RUSTUP_HOME="/opt/nvdriver-rust/rustup"
+# CARGO_HOME="/opt/nvdriver-rust/cargo"
+# NVDRIVER_BUILD_JOBS="8"
+# MOK_PRIV="/var/lib/shim-signed/mok/MOK.priv"
+# MOK_DER="/var/lib/shim-signed/mok/MOK.der"

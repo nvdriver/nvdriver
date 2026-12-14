@@ -1,0 +1,3 @@
+# Managed by nvdriver-p102 (conffile).
+# Autoload the open-source P102-100 Rust kernel driver at boot.
+nvidia_rs

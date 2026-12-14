@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+PKG_NAME="nvdriver-p102"
+PKG_VER="@PACKAGE_VERSION@"
+
+if [ "$1" = "remove" ] || [ "$1" = "upgrade" ] || [ "$1" = "deconfigure" ]; then
+  if command -v dkms >/dev/null 2>&1; then
+    dkms remove -m "${PKG_NAME}" -v "${PKG_VER}" --all >/dev/null 2>&1 || true
+  fi
+fi
+exit 0

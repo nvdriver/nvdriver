@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# nvdriver-p102-ctl — Day-2 administration helper for nvdriver-p102 on Ubuntu.
+set -euo pipefail
+
+MODPROBE_CONF="/etc/modprobe.d/nvdriver-p102.conf"
+MODULES_LOAD_CONF="/etc/modules-load.d/nvdriver-p102.conf"
+FW_DIR="/lib/firmware/nvidia-rs/580.178.04"
+PKG_NAME="nvdriver-p102"
+
+usage() {
+  cat <<'EOF'
+Usage: nvdriver-p102-ctl <command> [args]
+
+Commands:
+  status                 Show loaded driver, DKMS status, firmware state, and live hwmon telemetry
+  mode <boost3|peak>     Switch /etc/modprobe.d/nvdriver-p102.conf between Boost 3.0 and Peak VF (1873 MHz)
+  rebuild [kver]         Rebuild & install the DKMS module for [kver] (default: running kernel)
+  firmware-check         Verify required P102-100 firmware blobs in /lib/firmware/nvidia-rs/580.178.04
+  help                   Show this message
+EOF
+}
+
+require_root() {
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "ERROR: this command must be run as root (use sudo)." >&2
+    exit 1
+  fi
+}
+
+cmd_firmware_check() {
+  local missing=0
+  local f
+  echo "Firmware directory: ${FW_DIR}"
+  for f in gp107-acr.fw gp107-pmu.fw gp10x.fw; do
+    if [ -r "${FW_DIR}/${f}" ]; then
+      printf "  [OK]      %s (%s bytes)\n" "$f" "$(stat -c '%s' "${FW_DIR}/${f}")"
+    else
+      printf "  [MISSING] %s\n" "$f"
+      missing=$((missing + 1))
+    fi
+  done
+  if [ "$missing" -ne 0 ]; then
+    echo "NOTE: Extract missing pre-GSP firmware packs from the NVIDIA 580.x driver package via tools/extract_gv100_firmware.py." >&2
+    return 1
+  fi
+  return 0
+}
+
+cmd_status() {
+  echo "=== Kernel & Loaded Driver ==="
+  printf "Running kernel : %s\n" "$(uname -r)"
+  if lsmod | grep -q '^nvidia_rs '; then
+    echo "Active module  : nvidia_rs (open-source Rust P102-100 driver)"
+  elif lsmod | grep -q '^nvidia '; then
+    echo "Active module  : nvidia (stock proprietary driver)"
+  else
+    echo "Active module  : none"
+  fi
+
+  echo ""
+  echo "=== DKMS Status ==="
+  if command -v dkms >/dev/null 2>&1; then
+    dkms status "${PKG_NAME}" 2>/dev/null || echo "(not registered in DKMS)"
+  else
+    echo "(dkms not installed)"
+  fi
+
+  echo ""
+  echo "=== Modprobe Configuration (${MODPROBE_CONF}) ==="
+  if [ -r "${MODPROBE_CONF}" ]; then
+    grep -E '^options nvidia_rs ' "${MODPROBE_CONF}" || echo "(no options line)"
+  else
+    echo "(not present)"
+  fi
+
+  echo ""
+  echo "=== Firmware Packs ==="
+  cmd_firmware_check || true
+
+  echo ""
+  echo "=== P102-100 PCI & Live hwmon Telemetry ==="
+  local dev hw f
+  for dev in /sys/bus/pci/devices/*; do
+    [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+    if [ "$(cat "$dev/vendor" 2>/dev/null)" = "0x10de" ] && [ "$(cat "$dev/device" 2>/dev/null)" = "0x1b07" ]; then
+      printf "PCI device     : %s (driver: %s)\n" "$(basename "$dev")" "$(basename "$(readlink -f "$dev/driver" 2>/dev/null || echo none)")"
+      for hw in "$dev"/hwmon/hwmon*; do
+        [ -d "$hw" ] || continue
+        for f in gpc_clock_mhz mem_clock_mhz in0_input power1_average power1_cap temp1_input gpu_util_pct fan_curve; do
+          [ -r "$hw/$f" ] && printf "  %-16s: %s\n" "$f" "$(cat "$hw/$f" 2>/dev/null || echo N/A)"
+        done
+      done
+    fi
+  done
+}
+
+cmd_mode() {
+  require_root
+  local mode="${1:-}"
+  local opts=""
+  case "$mode" in
+    boost3)
+      opts="compat_chardev_major=1 uvm_sysfs_compat=1 gp107_pmu_runtime_clock_control=1 gp10x_mclk_p0=3 gp10x_boost3=1 gp10x_fan_pmu=1 gp10x_idle_p8=1 gp10x_power_hold_avg=1"
+      ;;
+    peak)
+      opts="compat_chardev_major=1 uvm_sysfs_compat=1 gp107_pmu_runtime_clock_control=1 gp10x_mclk_p0=3 gp10x_boost3=0 gp10x_fan_pmu=1 gp10x_idle_p8=1"
+      ;;
+    *)
+      echo "ERROR: unknown mode '${mode}' (expected 'boost3' or 'peak')." >&2
+      exit 2
+      ;;
+  esac
+
+  cat > "${MODPROBE_CONF}" <<EOF
+# Managed by nvdriver-p102-ctl (mode: ${mode}).
+blacklist nouveau
+blacklist nvidia
+blacklist nvidia_drm
+blacklist nvidia_modeset
+blacklist nvidia_uvm
+install nvidia /bin/false
+install nvidia_drm /bin/false
+install nvidia_modeset /bin/false
+install nvidia_uvm /bin/false
+
+alias char-major-195-* nvidia_rs
+options nvidia_rs ${opts}
+EOF
+  printf 'nvidia_rs\n' > "${MODULES_LOAD_CONF}"
+  echo "Updated ${MODPROBE_CONF} to mode '${mode}'."
+  echo "Reboot (or cleanly unbind and reload nvidia_rs) to apply."
+}
+
+cmd_rebuild() {
+  require_root
+  local kver="${1:-$(uname -r)}"
+  if ! command -v dkms >/dev/null 2>&1; then
+    echo "ERROR: dkms is not installed." >&2
+    exit 1
+  fi
+  local pkg_ver
+  pkg_ver="$(dkms status "${PKG_NAME}" 2>/dev/null | head -n1 | sed -n 's|^nvdriver-p102/\([^,:]*\).*|\1|p')"
+  if [ -z "${pkg_ver}" ]; then
+    echo "ERROR: ${PKG_NAME} is not registered in DKMS." >&2
+    exit 1
+  fi
+  echo "Rebuilding ${PKG_NAME}/${pkg_ver} for kernel ${kver}..."
+  dkms remove "${PKG_NAME}/${pkg_ver}" -k "${kver}" >/dev/null 2>&1 || true
+  dkms build "${PKG_NAME}/${pkg_ver}" -k "${kver}"
+  dkms install "${PKG_NAME}/${pkg_ver}" -k "${kver}" --force
+  depmod -a "${kver}"
+  echo "Done. Installed for kernel ${kver}."
+}
+
+case "${1:-help}" in
+  status)         cmd_status ;;
+  mode)           cmd_mode "${2:-}" ;;
+  rebuild)        cmd_rebuild "${2:-}" ;;
+  firmware-check) cmd_firmware_check ;;
+  help|-h|--help) usage ;;
+  *)              usage >&2; exit 2 ;;
+esac
