@@ -1010,7 +1010,7 @@ fn r615_unprivileged_controls_are_the_ones_the_release_tables_relax() {
 }
 
 #[test]
-fn a_615_or_later_client_may_send_lce_shim_info_under_the_580_interface_only() {
+fn lce_shim_info_needs_no_administrator_under_the_580_interface_only() {
     use crate::rmapi::abi::{set_thread_override, Abi};
     const LCE_SHIM_INFO: u32 = 0x2080_2a0c;
     // Still PRIVILEGED in 580.178.04's table: NV2080_CTRL_CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2 (the next entry).
@@ -1019,18 +1019,15 @@ fn a_615_or_later_client_may_send_lce_shim_info_under_the_580_interface_only() {
     set_thread_override(Some(Abi::R580));
     let method = control_info(LCE_SHIM_INFO).unwrap();
     assert_ne!(method.flags & FLAG_PRIVILEGED, 0);
-    for major in [615, 620, 621, 630] {
-        assert!(unprivileged_for_client(LCE_SHIM_INFO, Some(major)));
-    }
-    for major in [0, 470, 580, 590, 595, 610, 614] {
-        assert!(!unprivileged_for_client(LCE_SHIM_INFO, Some(major)));
-    }
-    // A file whose release is unknown keeps the table's answer.
-    assert!(!unprivileged_for_client(LCE_SHIM_INFO, None));
-    assert!(!unprivileged_for_client(STILL_PRIVILEGED, Some(620)));
+    assert!(unprivileged_since_r615(LCE_SHIM_INFO));
+    assert_ne!(
+        control_info(STILL_PRIVILEGED).unwrap().flags & FLAG_PRIVILEGED,
+        0
+    );
+    assert!(!unprivileged_since_r615(STILL_PRIVILEGED));
 
     // Under a GMCAPI-generation interface the active table is the release's own: nothing is added.
     set_thread_override(Some(Abi::Gmc));
-    assert!(!unprivileged_for_client(LCE_SHIM_INFO, Some(620)));
+    assert!(!unprivileged_since_r615(LCE_SHIM_INFO));
     set_thread_override(None);
 }

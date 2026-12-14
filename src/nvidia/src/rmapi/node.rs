@@ -671,31 +671,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         parse_version_major(&buf[..len])
     }
 
-    /// The release major the userspace behind the issuing file speaks, from what that process told the
-    /// driver itself: `file_owner`'s explicit negotiation (`NV_ESC_CHECK_VERSION_STR`), else `caller_owner`'s
-    /// when the file is registered to another one (`NV_ESC_REGISTER_FD`), else the process's unambiguous
-    /// release ([`Self::negotiated_major_for_pid`]: its other files' negotiations, or the build version
-    /// delivered to it). `libcuda.so` never runs `0xd2`: it reads the build version and stops when that is
-    /// not its own, so the reply it accepted names its release. The version the driver advertises to files
-    /// that said nothing is never used.
-    pub fn release_major_for_caller(
-        &self,
-        file_owner: u64,
-        caller_owner: u64,
-        pid: u32,
-        build_major: Option<u32>,
-    ) -> Option<u32> {
-        let mut buf = [0u8; 64];
-        let mut len = self.copy_negotiated_version(file_owner, &mut buf);
-        if len == 0 && file_owner != caller_owner {
-            len = self.copy_negotiated_version(caller_owner, &mut buf);
-        }
-        if len > 0 {
-            return parse_version_major(&buf[..len]);
-        }
-        self.negotiated_major_for_pid(pid, build_major)
-    }
-
     /// `true` when the issuing file explicitly negotiated R620 or later (`620.x`, `630.x`, ...),
     /// the first release line whose `NV_CHANNEL_ALLOC_PARAMS` carries `hHandleVASpace`.
     ///
@@ -712,8 +687,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         pid: u32,
         build_major: Option<u32>,
     ) -> bool {
-        self.release_major_for_caller(file_owner, caller_owner, pid, build_major)
-            .is_some_and(|major| major >= 620)
+        let mut buf = [0u8; 64];
+        let mut len = self.copy_negotiated_version(file_owner, &mut buf);
+        if len == 0 && file_owner != caller_owner {
+            len = self.copy_negotiated_version(caller_owner, &mut buf);
+        }
+        if len > 0 {
+            return parse_version_major(&buf[..len]).is_some_and(|major| major >= 620);
+        }
+        pid != 0
+            && self
+                .negotiated_major_for_pid(pid, build_major)
+                .is_some_and(|major| major >= 620)
     }
 
     pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
@@ -6975,70 +6960,6 @@ mod version_negotiation_tests {
         // Unnegotiated standalone file keeps 368 B even when the host advertises 620.73.04.
         assert_eq!(prepare_channel(plain_fd, plain_fd, true), 368);
         assert!(!node.userspace_from_r620(plain_fd));
-    }
-
-    #[test]
-    fn release_major_comes_from_the_process_itself_never_from_the_advertised_version() {
-        let mut node: ControlNode<0, 0> = ControlNode::new();
-        // The driver advertises a release of its own: a file that said nothing must still give no major.
-        node.configure_version_for_test(false, true, b"620.73.04");
-        let (r620_fd, r580_fd, plain_fd, sibling_fd) = (0x9101u64, 0x9102u64, 0x9103u64, 0x9104u64);
-        let mut req620 = [0u8; 72];
-        req620[8..17].copy_from_slice(b"620.85.02");
-        assert_eq!(
-            node.check_version_str_for_pid(r620_fd, 4242, &mut req620),
-            0
-        );
-        let mut req580 = [0u8; 72];
-        req580[8..18].copy_from_slice(b"580.178.04");
-        assert_eq!(
-            node.check_version_str_for_pid(r580_fd, 5151, &mut req580),
-            0
-        );
-
-        // The advertised fallback gives an unnegotiated file a release (in auto mode, the one the driver
-        // adopted last from another file); this lookup does not.
-        assert!(node.negotiated_major(plain_fd).is_some());
-        assert_eq!(
-            node.release_major_for_caller(plain_fd, plain_fd, 0, None),
-            None
-        );
-        assert_eq!(
-            node.release_major_for_caller(plain_fd, plain_fd, 7777, None),
-            None
-        );
-        // The issuing file's own negotiation wins over the file it is registered to, both ways.
-        assert_eq!(
-            node.release_major_for_caller(r620_fd, r580_fd, 0, None),
-            Some(620)
-        );
-        assert_eq!(
-            node.release_major_for_caller(r580_fd, r620_fd, 0, None),
-            Some(580)
-        );
-        // An unnegotiated file registered to a negotiated one takes that one's release.
-        assert_eq!(
-            node.release_major_for_caller(plain_fd, r620_fd, 0, None),
-            Some(620)
-        );
-        // Another file of a process that negotiated on a different fd takes that process's release.
-        assert_eq!(
-            node.release_major_for_caller(sibling_fd, sibling_fd, 4242, None),
-            Some(620)
-        );
-        assert_eq!(
-            node.release_major_for_caller(sibling_fd, sibling_fd, 5151, None),
-            Some(580)
-        );
-        // A process that never ran 0xd2 (libcuda) is known by the build version it was delivered.
-        assert_eq!(
-            node.release_major_for_caller(plain_fd, plain_fd, 7777, Some(620)),
-            Some(620)
-        );
-        assert_eq!(
-            node.release_major_for_caller(plain_fd, plain_fd, 0, Some(620)),
-            None
-        );
     }
 
     #[test]

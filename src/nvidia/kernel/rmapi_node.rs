@@ -6211,8 +6211,6 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     MODESET_OWNER,
-                    MODESET_OWNER,
-                    0,
                     control_node,
                     escape,
                     top,
@@ -6449,8 +6447,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     owner,
-                    file_owner,
-                    caller_pid,
                     control_node,
                     escape,
                     top,
@@ -7409,7 +7405,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_finish_build_version(reservation: usize, ma
     let _ = (reservation, major);
 }
 
-pub(crate) fn current_build_major() -> Option<u32> {
+fn current_build_major() -> Option<u32> {
     #[cfg(not(nv_rs_edu_guest))]
     return unsafe { build_versions::lookup() };
     #[cfg(nv_rs_edu_guest)]
