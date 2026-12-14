@@ -11672,8 +11672,12 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 	mutex_lock(&nv_rs_kms_lock);
 	removing = kms_dev_removing_locked(kms_dev);
 	mutex_unlock(&nv_rs_kms_lock);
-	if (removing || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
-	    !kms_dev->cursor_ready[req[2]]) {
+	if (removing) {
+		rc = -ENODEV;
+	} else if (kms_is_evo(kms_dev)) {
+		rc = -EOPNOTSUPP;
+	} else if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
+		   !kms_dev->cursor_ready[req[2]]) {
 		rc = -ENODEV;
 	} else if (req[3] == 0) {
 		struct nv_rs_kms_head_commit c;
@@ -11851,6 +11855,8 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 		    (out_surf != 0 &&
 		     !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], out_surf))) {
 			rc = -EINVAL;
+		} else if (kms_is_evo(kms_dev)) {
+			rc = -EOPNOTSUPP;
 		} else if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
 			   !kms_dev->core_pb.cpu_va) {
 			rc = -ENODEV;
