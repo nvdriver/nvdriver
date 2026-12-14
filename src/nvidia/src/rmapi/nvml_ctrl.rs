@@ -2075,10 +2075,9 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
     if power_mw == 0 {
         return status::NOT_SUPPORTED;
     }
-    let mw = power_mw.clamp(25_000, 300_000);
-    put(params, 0x008, mw);
-    put(params, 0x010, mw);
-    put(params, 0x024, mw);
+    put(params, 0x008, power_mw);
+    put(params, 0x010, power_mw);
+    put(params, 0x024, power_mw);
     status::OK
 }
 
@@ -5243,5 +5242,24 @@ mod tests {
         // Corrupt DCB signature -> None.
         prom[0x206] = 0x00;
         assert_eq!(read_prom_vbios_ina3221(prom_reader(&prom)), None);
+    }
+
+    #[test]
+    fn pmgr_pwr_monitor_status_with_mw_preserves_low_and_high_power() {
+        let mut buf = [0u8; 16916];
+        assert_eq!(
+            pmgr_pwr_monitor_status_with_mw(0, &mut buf),
+            status::NOT_SUPPORTED
+        );
+        for &mw in &[620u32, 19_270, 350_000] {
+            buf.fill(0);
+            assert_eq!(pmgr_pwr_monitor_status_with_mw(mw, &mut buf), status::OK);
+            for &off in &[0x008usize, 0x010, 0x024] {
+                assert_eq!(
+                    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+                    mw
+                );
+            }
+        }
     }
 }
