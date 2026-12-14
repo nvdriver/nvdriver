@@ -1,3 +1,4 @@
+#!/bin/sh
 # SPDX-License-Identifier: MIT
 # Appended to the guest /init. SysRq can return before the kernel shuts down.
 guest_poweroff() {
