@@ -10216,6 +10216,9 @@ mod tests {
 
     #[test]
     fn post_free_retries_owned_retained_root_on_invalid_client_after_handle_reuse() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::memory::NoOs;
+
         let gpu = 0x0000_0100u32;
         let client = 0xc1d0_0042u32;
         let orig_owner = 0x1111u64;
@@ -10224,7 +10227,7 @@ mod tests {
 
         let mut node = Node::new();
 
-        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 // 1. Original owner has a retained root mirror (firmware free failed earlier);
                 //    another file (`reuse_owner`) now holds the same client handle on the GPU.
@@ -10266,7 +10269,8 @@ mod tests {
                 assert!(find_owned_root_any(client, reuse_owner).is_some());
 
                 // 3. Original owner retries `0x29` and native server returns `INVALID_CLIENT` due
-                //    to handle reuse; with no-send transport, free fails and retains BOTH mirrors.
+                //    to handle reuse; with ENODEV transport, the retry fails before sending and
+                //    retains BOTH mirrors while changing status from `ST_INVALID_CLIENT`.
                 let mut top_fail = [0u8; 16];
                 wr(&mut top_fail, 0, client);
                 wr(&mut top_fail, 4, client);
