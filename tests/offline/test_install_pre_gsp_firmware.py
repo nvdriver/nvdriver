@@ -27,7 +27,7 @@ sudo() {
             fi ;;
         tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
         tee:/etc/modules-load.d/nvdriver.conf) cat > /work/modules-load.conf ;;
-        tee:/etc/systemd/system/nvdriver-devnodes.service) cat >/dev/null ;;
+        tee:/etc/systemd/system/nvdriver-devnodes.service) mkdir -p /etc/systemd/system && cat > /etc/systemd/system/nvdriver-devnodes.service ;;
         mkdir:*|rm:*) "$@" ;;
         systemctl:*) printf '%s\n' "$*" >>/work/systemctl.log; return 0 ;;
         install:*|depmod:*|bash:--bind) return 0 ;;
@@ -52,9 +52,15 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1", **settings):
+    def exercise(self, staged, extract="1", unit_present=False, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
+            (work / "etc").mkdir()
+            if unit_present:
+                # A unit left behind by an earlier AUTOLOAD=1 install.
+                unit = work / "etc/systemd/system/nvdriver-devnodes.service"
+                unit.parent.mkdir(parents=True)
+                unit.write_text("[Unit]\nDescription=earlier run\n")
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
             (work / "hooks.sh").write_text(HOOKS)
             (work / "sys/module/nvidia_rs").mkdir(parents=True)
@@ -87,6 +93,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             proc = subprocess.run([
                 *self.sandbox, "--dev", "/dev", "--ro-bind", str(work / "sys"), "/sys",
                 "--ro-bind", str(work / "src"), "/usr/src",
+                "--bind", str(work / "etc"), "/etc",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
                 "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
                 "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
@@ -186,6 +193,20 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertIn("install nvidia /bin/false\n", config)
         self.assertEqual(autoload.splitlines()[0], "nvidia_rs")
         self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+
+        # A rerun with BIND_DEV_NODES=0 installs nothing, but must still disable the unit
+        # an earlier opt-in run enabled: at boot it would wait 60 s for a control node
+        # that nothing creates and then delay the services ordered after it.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="0", unit_present=True)
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
+
+        # A host that manages module loading itself (CONFIGURE_MODPROBE=0) keeps the
+        # binder: nvidia_rs still loads at boot, and only the unit creates the
+        # /dev/nvidia* nodes its workloads open.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="0", BIND_DEV_NODES="1")
+        self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
 
 
 if __name__ == "__main__":
