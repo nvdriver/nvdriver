@@ -9439,7 +9439,9 @@ mod tests {
                     ga10x::with_test_control_gpu(gpu, gsp, || {
                         assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
                         assert!(add(Mirror { gpu, owner, client, parent: client, object, class, ..EMPTY }));
-                        let result = pre(&mut node, &mut NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []);
+                        let result = pre(
+                            &mut node, &mut NoEngine, owner, owner, 0, true, 0x2a, &mut top, &mut params, &mut [],
+                        );
                         drop_client(gpu, client);
                         result
                     })
@@ -9781,6 +9783,8 @@ mod tests {
                         &mut node,
                         &mut NoEngine,
                         owner,
+                        caller.owner,
+                        caller.pid,
                         true,
                         0x2a,
                         &mut fail_top,
@@ -9815,6 +9819,8 @@ mod tests {
                         &mut node,
                         &mut NoEngine,
                         owner,
+                        caller.owner,
+                        caller.pid,
                         true,
                         0x2a,
                         &mut en_top,
@@ -9865,6 +9871,8 @@ mod tests {
                         &mut node,
                         &mut NoEngine,
                         owner,
+                        caller.owner,
+                        caller.pid,
                         true,
                         0x2a,
                         &mut dis_top,
@@ -9914,6 +9922,8 @@ mod tests {
                         &mut node,
                         &mut NoEngine,
                         owner,
+                        caller.owner,
+                        caller.pid,
                         true,
                         0x2a,
                         &mut extra_top,
@@ -10160,6 +10170,8 @@ mod tests {
                         &mut node,
                         &mut NoEngine,
                         owner,
+                        owner,
+                        0,
                         true,
                         0x2a,
                         &mut top_bytes,
@@ -10195,6 +10207,8 @@ mod tests {
                         &mut node,
                         &mut NoEngine,
                         owner,
+                        owner,
+                        0,
                         true,
                         0x2a,
                         &mut top_bytes,
@@ -10240,6 +10254,8 @@ mod tests {
                         &mut node,
                         &mut NoEngine,
                         owner,
+                        owner,
+                        0,
                         true,
                         0x2a,
                         &mut top_bytes,
