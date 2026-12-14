@@ -3464,3 +3464,13 @@ mod pm_tests {
         assert!(!has_any_waiting_gv100_recovery());
     }
 }
+
+// Implement Registers trait for LockedGpuRegisters to allow PRAMIN window usage
+impl nv_rs_core::mmu::pramin::Registers for LockedGpuRegisters {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        self.read(offset).map_err(|e| nv_rs_abi::NvStatus(e as u32))
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        self.write(offset, value).map_err(|e| nv_rs_abi::NvStatus(e as u32))
+    }
+}

@@ -2463,10 +2463,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
-    // Opt-in GM200 cold POST (nouveau-derived, not REA parity): run the VBIOS DEVINIT
+    // Opt-in Maxwell Gen2 cold POST (nouveau-derived, not REA parity): run the VBIOS DEVINIT
     // app on the PMU before VRAM sizing when 0x2240c bit 1 is clear (maxwell_devinit).
-    // GM204/GM206 are not run here until they have been tested.
-    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+    if profile.id.is_maxwell_gen2() {
         crate::maxwell_devinit::run(&mut guard, unsafe { nv_rs_maxwell_devinit() })?;
     }
 
@@ -2504,7 +2503,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let probed = probed_vram_bytes.is_some();
     // Tesla M60 / P40 are gated like GP100 (no synthetic 16 GiB admission without a physical probe).
     let pci_device = lease.device()?;
-    let vram_bytes = match nv_rs_core::mmu::vram::legacy_runtime_capacity(
+    let mut vram_bytes = match nv_rs_core::mmu::vram::legacy_runtime_capacity(
         profile.id,
         pci_device,
         probed,
@@ -2527,6 +2526,27 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             return Err(-5);
         }
     };
+    // PRAMIN canary: the GTX 970 (GM204) upper 512 MiB segment does not decode
+    // through the legacy PRAMIN/falcon paths. Probe the top of the would-be
+    // runtime heap and cap to the lower segment when it does not read back.
+    // Full-speed parts (GM200, GTX 980) pass the probe unchanged.
+    if profile.id.is_maxwell_gen2() && vram_bytes >= 0x0400_0000 {
+        let probe = (vram_bytes - 0x1000) & !0xfff;
+        let canary = 0x5a5a_1234u32;
+        let mut pramin_win = nv_rs_core::mmu::pramin::Window::new();
+        let _ = pramin_win.write(&mut guard, probe, &canary.to_le_bytes());
+        let mut back = [0u8; 4];
+        let read = pramin_win.read(&mut guard, probe, &mut back);
+        let back_word = u32::from_le_bytes(back);
+        let _ = pramin_win.write(&mut guard, probe, &0u32.to_le_bytes());
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0175, back_word) };
+        if read.is_err() || back_word != canary {
+            vram_bytes = vram_bytes.min(0x2000_0000);
+        }
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_0176, (vram_bytes >> 20) as u32)
+        };
+    }
     // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
     // (physically probed and clamped to at least 256 MiB); it is deliberately
     // independent of the GP100 admission gate above.
@@ -2622,7 +2642,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 // maxwell_wpr needs a valid firmware pack; without it the WPR stage would
                 // be skipped and the bring-up would continue without WPR. The pack stays
                 // optional when WPR is off.
-                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+                if profile.id.is_maxwell_gen2()
                     && unsafe { nv_rs_maxwell_wpr() } != 0
                     && !legacy_fw.as_ref().is_ok_and(|l| l.pack().is_ok())
                 {
@@ -2633,7 +2653,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     if let Ok(pack) = loaded.pack() {
                         unsafe { nv_rs_stage_mark(pci, 32, 0); }
                         let mut acr_already_done = false;
-                        let wpr = if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+                        let wpr = if profile.id.is_maxwell_gen2()
                             && unsafe { nv_rs_maxwell_wpr() } != 0
                         {
                             // GR must be out of reset for the ACR to load FECS/GPCCS.
@@ -2666,9 +2686,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     let resumed = crate::maxwell_pmu::resume(&mut guard);
                                     // GM200: the netlist's non-context list, so recovery
                                     // loads GR before FECS/GPCCS start (mark 0x5e = 0xb...).
-                                    let netlist = if profile.id
-                                        == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
-                                    {
+                                    let netlist = if profile.id.is_maxwell_gen2() {
                                         gm200_netlist(&pack)
                                     } else {
                                         None
@@ -2698,8 +2716,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 // before the ACR starts FECS (declared deviation, as
                                 // `recover_falcons` on later opens).
                                 if unsafe { nv_rs_maxwell_wpr() } == 2
-                                    && profile.id
-                                        == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+                                    && profile.id.is_maxwell_gen2()
                                 {
                                     let netlist = gm200_netlist(&pack);
                                     if let Some(list) = netlist.as_ref().and_then(|n| {
@@ -2733,7 +2750,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             None
                         };
                         if unsafe { nv_rs_maxwell_wpr() } != 0
-                            && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+                            && profile.id.is_maxwell_gen2()
                             && wpr.is_none()
                             && !acr_already_done
                         {
@@ -2820,7 +2837,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // maxwell_wpr=2 on GM20x: FECS was started by the PMU RTOS; ask it through the
         // 0x409800 mailbox route with the wait (`maxwell_pmu::fecs_image_size`, 0x6c/0x6d).
         // No golden save here: 580 sends none at this point and no context is bound.
-        let main_ctx_size = if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 && unsafe { nv_rs_maxwell_wpr() } == 2 {
+        let main_ctx_size = if profile.id.is_maxwell_gen2() && unsafe { nv_rs_maxwell_wpr() } == 2 {
             let sizes = crate::maxwell_pmu::fecs_context_sizes(&mut guard);
             unsafe { nv_rs_stage_mark(pci, 51, sizes.main.unwrap_or(0)); }
             match sizes.main {
@@ -2891,7 +2908,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let _api = ApiGuard::acquire();
             nv_rs_stage_mark(pci, 70, 0);
             // GM200 with the PMU RTOS: golden context creation (fail closed).
-            let gm200_golden = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+            let gm200_golden = profile.id.is_maxwell_gen2()
                 && nv_rs_maxwell_wpr() == 2;
             let mut netlist = if gm200_golden {
                 crate::devinit_bringup::HeapBuf::alloc(
