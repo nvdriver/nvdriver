@@ -66,6 +66,7 @@ class InstallPreGspFirmware(unittest.TestCase):
             for name in staged:
                 (work / STAGED / name).write_bytes(b"staged")
             (work / "tools").mkdir()
+            shutil.copyfile(ROOT / "tools/install_host_helpers.sh", work / "tools/install_host_helpers.sh")
             (work / "tools/extract_gv100_firmware.py").write_text(f"""
 from pathlib import Path
 import sys
