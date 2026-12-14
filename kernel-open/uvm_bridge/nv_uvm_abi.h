@@ -649,6 +649,9 @@ typedef enum UvmCslOperation {
 } UvmCslOperation;
 
 #ifdef NV_RS_UVM_ABI_620
+/* Load-bearing for the 620 CRC gate, not incidental: without this include
+ * UvmGpuPlatformInfo expands differently and nvUvmInterfaceRegisterGpu
+ * misses its stock CRC (0xefd57386 against stock 0x75043c30 on 7.3.0-15). */
 #include <linux/irq.h>
 #endif
 typedef struct {
