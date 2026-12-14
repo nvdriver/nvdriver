@@ -1247,11 +1247,13 @@ impl<'a> StageOwner<'a> {
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
             let verified_cold_reset =
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
-            let already_posted = pre_devinit
-                .ok()
-                .and_then(nv_rs_core::gpu::vbios_devinit::decode_devinit_posted_word)
-                .unwrap_or(false);
-            if !already_posted {
+            let needs_cold_post = matches!(
+                pre_devinit
+                    .ok()
+                    .and_then(nv_rs_core::gpu::vbios_devinit::decode_devinit_posted_word),
+                Some(false)
+            );
+            if needs_cold_post {
                 let _ = timer_init_locked(self.lease, guard);
                 crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
             }
@@ -1458,7 +1460,7 @@ impl<'a> StageOwner<'a> {
         );
         let nvdec = match &self.firmware {
             _ if ran => upper_nvdec,
-            Some(firmware) if outcome == Ok(NvStatus::OK) => {
+            Some(firmware) if self.level >= 5 && outcome == Ok(NvStatus::OK) => {
                 Some(nvdec_bringup::run(self.lease, guard, firmware).map(|_| ()))
             }
             _ => None,
