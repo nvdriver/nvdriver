@@ -33,7 +33,7 @@ UP=$(cut -d. -f1 /proc/uptime)
 TAINT=$(cat /proc/sys/kernel/tainted)
 say "uptime ${UP}s, taint $TAINT"
 [ $((TAINT & 128)) -eq 0 ] || fail "kernel taint $TAINT has oops bit (128) set"
-STUCK=$(ps -eo stat,comm | grep -E '^D.*(nv_open_q|nvidia)' || true)
+STUCK=$(pgrep -r D -l 'nv_open_q|nvidia' || true)
 [ -z "$STUCK" ] || fail "stuck driver tasks in D state: $STUCK"
 pgrep -x native-hello >/dev/null && fail "a native-hello process exists"
 [ -e /sys/module/nvidia_rs ] && fail "nvidia_rs is loaded"
@@ -79,8 +79,8 @@ fi
 say "module $(sha256sum "$ROOT/kernel-open/nvidia_rs.ko")"
 FIRST_OPEN_OUT=$(mktemp)
 trap 'rm -f "$FIRST_OPEN_OUT"' EXIT
-sudo python3 "$ROOT/tools/run_hardware_first_open.py" --pci "$PCI" --confirm "$PCI" \
-    --label "b3-$STAMP" --bringup "${BRINGUP:-2}" ${BRINGUP_BAR1:+--bringup-bar1} >"$FIRST_OPEN_OUT" 2>&1
+python3 "$ROOT/tools/run_hardware_first_open.py" --pci "$PCI" --confirm "$PCI" \
+    --label "b3-$STAMP" --bringup "${BRINGUP:-2}" ${BRINGUP_BAR1:+--bringup-bar1} 2>&1 | sudo tee "$FIRST_OPEN_OUT" > /dev/null
 FIRST_OPEN_RC=$?
 tee -a "$LOG" <"$FIRST_OPEN_OUT"
 rm -f "$FIRST_OPEN_OUT"
