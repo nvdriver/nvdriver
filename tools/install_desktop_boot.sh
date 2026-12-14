@@ -5,7 +5,7 @@
 # - Adds one-shot selectable GRUB entries for Stage 1 and Stage 2 via `sudo grub-reboot`
 set -euo pipefail
 
-if [ "$(id -u)" -ne 0 ]; then
+if (( "$(id -u)" != 0 )); then
     echo "error: run with sudo: sudo bash $0" >&2
     exit 1
 fi
@@ -84,7 +84,7 @@ PCI_BDF="${PCI_BDF}"
 stock_module() {
     local base="\${STOCK_DIR}/\$1.ko" path
     for path in "\$base"{,.zst,.xz,.gz}; do
-        if [ -f "\$path" ]; then
+        if [[ -f "\$path" ]]; then
             printf '%s\n' "\$path"
             return
         fi
@@ -97,7 +97,7 @@ DRIVER_VER="\$(modinfo -F version "\$STOCK_MODESET" 2>/dev/null || echo 580.178.
 
 # Prevent nvidia-modprobe / udev from triggering stock nvidia*.ko during desktop startup.
 mkdir -p /run/modprobe.d
-if [ "\$STAGE" = "stage2" ]; then
+if [[ "\$STAGE" == "stage2" ]]; then
     cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
@@ -114,7 +114,7 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-if [ ! -d /sys/module/nvidia_rs ]; then
+if [[ ! -d /sys/module/nvidia_rs ]]; then
     insmod "\${MOD_DIR}/nvidia_rs.ko" \\
         compat_chardev_major=1 \\
         pci_target="\${PCI_BDF}" \\
@@ -124,18 +124,18 @@ if [ ! -d /sys/module/nvidia_rs ]; then
 else
     check_nvidia_rs_param() {
         local param="\$1" expected="\$2" pfile="/sys/module/nvidia_rs/parameters/\$1" actual
-        if [ ! -r "\${pfile}" ]; then
+        if [[ ! -r "\${pfile}" ]]; then
             echo "nvidia-rs-boot: cannot read loaded nvidia_rs parameter '\${param}' (\${pfile})" >&2
             exit 1
         fi
         actual="\$(cat "\${pfile}")"
-        if [ "\${expected}" = "__BOOL_TRUE__" ]; then
+        if [[ "\${expected}" == "__BOOL_TRUE__" ]]; then
             case "\${actual}" in
                 Y|1) return 0 ;;
             esac
             echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected enabled (Y/1)" >&2
             exit 1
-        elif [ "\${actual}" != "\${expected}" ]; then
+        elif [[ "\${actual}" != "\${expected}" ]]; then
             echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected '\${expected}'" >&2
             exit 1
         fi
@@ -147,32 +147,32 @@ else
     check_nvidia_rs_param driver_version "\${DRIVER_VER}"
 fi
 
-if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ]; then
+if [[ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ][]; then
     echo "\${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
 fi
-if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ]; then
+if [[ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ]]; then
     echo "nvidia-rs-boot: failed to bind \${PCI_BDF} to nvidia_rs" >&2
     exit 1
 fi
 
 # Ensure standard device node permissions and UVM symlink.
 chmod 0666 /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
-if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
+if [[ -e /dev/nvidia-rs-uvm && ! -e /dev/nvidia-uvm ]]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
 fi
 
-if [ "\$STAGE" = "stage1" ]; then
+if [[ "\$STAGE" == "stage1" ]]; then
     insmod "\${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
     insmod "\$STOCK_MODESET"
-    if [ ! -e /dev/nvidia-modeset ]; then
+    if [[ ! -e /dev/nvidia-modeset ]]; then
         mknod -m 0666 /dev/nvidia-modeset c 195 254
     else
         chmod 0666 /dev/nvidia-modeset
     fi
     insmod "\$(stock_module nvidia-drm)" modeset=1
-elif [ "\$STAGE" = "stage2" ]; then
+elif [[ "\$STAGE" == "stage2" ]]; then
     insmod "\${MOD_DIR}/nvidia_rs_modeset.ko"
-    if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
+    if [[ -e /dev/nvidia-rs-modeset && ! -e /dev/nvidia-modeset ]]; then
         ln -sf nvidia-rs-modeset /dev/nvidia-modeset
     fi
     insmod "\${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1
@@ -220,7 +220,7 @@ chmod 0644 /etc/default/grub.d/42-nvidia-rs-saved.cfg
 ROOT_UUID="$(findmnt -no UUID /)"
 BOOT_UUID="$(findmnt -no UUID --target /boot)"
 BOOT_MNT="$(findmnt -no TARGET --target /boot)"
-if [ "${BOOT_MNT}" = "/boot" ]; then
+if [[ "${BOOT_MNT}" == "/boot" ]]; then
     BOOT_PREFIX=""
 else
     BOOT_PREFIX="/boot"
@@ -231,7 +231,7 @@ KERNEL_CMDLINE="$(
     set +u
     . /etc/default/grub >&2
     for config in /etc/default/grub.d/*.cfg; do
-        if [ -f "$config" ]; then . "$config" >&2; fi
+        if [[ -f "$config" ]]; then . "$config" >&2; fi
     done
     printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
 )"
@@ -245,7 +245,7 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 1)' --class ubuntu --class gnu-li
 	load_video
 	set gfxpayload=\$linux_gfx_mode
 	insmod gzio
-	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
+	if [[ \$grub_platform == xen ]]; then insmod xzio; insmod lzopio; fi
 	insmod part_gpt
 	insmod ext2
 	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
@@ -258,7 +258,7 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 2)' --class ubuntu --class gnu-li
 	load_video
 	set gfxpayload=\$linux_gfx_mode
 	insmod gzio
-	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
+	if [[ \$grub_platform == xen ]]; then insmod xzio; insmod lzopio; fi
 	insmod part_gpt
 	insmod ext2
 	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
@@ -277,7 +277,7 @@ fw_file_exists() {
     local rel="$1"
     local dir
     for dir in "/lib/firmware/updates/${KVER}" "/lib/firmware/updates" "/lib/firmware/${KVER}" "/lib/firmware"; do
-        if [ -r "${dir}/${rel}" ] || [ -r "${dir}/${rel}.zst" ] || [ -r "${dir}/${rel}.xz" ]; then
+        if [[ -r "${dir}/${rel}" || -r "${dir}/${rel}.zst" || -r "${dir}/${rel}.xz" ]]; then
             return 0
         fi
     done
@@ -286,42 +286,42 @@ fw_file_exists() {
 if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
     PCI_DEV_HEX="$(cat "/sys/bus/pci/devices/${PCI_BDF}/device" 2>/dev/null || echo 0)"
     PCI_DEV_NUM=$((PCI_DEV_HEX))
-    if [ "${PCI_DEV_NUM}" -ge $((0x2680)) ] && [ "${PCI_DEV_NUM}" -le $((0x28ff)) ]; then
-        MISSING_ADA_FW=""
+    if (( PCI_DEV_NUM >= 0x2680 && PCI_DEV_NUM <= 0x28ff )); then
+        MISSING_ADA_FW=()
         for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin; do
             if ! fw_file_exists "nvidia/ad102/gsp/${fw}"; then
-                MISSING_ADA_FW="${MISSING_ADA_FW} ${fw}"
+                MISSING_ADA_FW+=( "${fw}" )
             fi
         done
         if ! fw_file_exists "nvidia/ad102/gsp/scrubber-580.bin" && \
            ! fw_file_exists "nvidia/ad102/sec2/scrubber-580.bin"; then
-            MISSING_ADA_FW="${MISSING_ADA_FW} scrubber-580.bin"
+            MISSING_ADA_FW+=( 'scrubber-580.bin' )
         fi
-        if [ -n "${MISSING_ADA_FW}" ]; then
+        if (( ${#MISSING_ADA_FW[@]} != 0 )); then
             RM_OBJ_HINT="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
-            [ -n "${RM_OBJ_HINT}" ] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
+            [[ -n "${RM_OBJ_HINT}" ]] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
             echo ""
             echo "WARNING: Ada Lovelace (RTX 40 series, PCI ${PCI_BDF} dev=${PCI_DEV_HEX}) detected, but"
-            echo "         /lib/firmware/nvidia/ad102/gsp/ is missing:${MISSING_ADA_FW}"
+            echo "         /lib/firmware/nvidia/ad102/gsp/ is missing:${MISSING_ADA_FW[*]}"
             echo "         Extract 580 Ada GSP boot/scrubber ucode before booting:"
             echo "           sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py \\"
             echo "               --rm-object \"${RM_OBJ_HINT}\" \\"
             echo "               --chip ad102 --out-dir /lib/firmware/nvidia"
         fi
-    elif { [ "${PCI_DEV_NUM}" -ge $((0x2b80)) ] && [ "${PCI_DEV_NUM}" -le $((0x2dff)) ]; } || \
-         { [ "${PCI_DEV_NUM}" -ge $((0x2f00)) ] && [ "${PCI_DEV_NUM}" -le $((0x2fff)) ]; }; then
-        MISSING_BW_FW=""
+    elif (( PCI_DEV_NUM >= 0x2b80 && PCI_DEV_NUM <= 0x2dff )) || \
+         (( PCI_DEV_NUM >= 0x2f00 && PCI_DEV_NUM <= 0x2fff )); then
+        MISSING_BW_FW=()
         for fw in bootloader-580.bin fmc-580.bin; do
             if ! fw_file_exists "nvidia/gb202/gsp/${fw}"; then
-                MISSING_BW_FW="${MISSING_BW_FW} ${fw}"
+                MISSING_BW_FW+=( "${fw}" )
             fi
         done
-        if [ -n "${MISSING_BW_FW}" ]; then
+        if (( ${#MISSING_BW_FW[@]} != 0 )); then
             RM_OBJ_HINT="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
-            [ -n "${RM_OBJ_HINT}" ] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
+            [[ -n "${RM_OBJ_HINT}" ]] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
             echo ""
             echo "WARNING: Blackwell (RTX 50 series, PCI ${PCI_BDF} dev=${PCI_DEV_HEX}) detected, but"
-            echo "         /lib/firmware/nvidia/gb202/gsp/ is missing:${MISSING_BW_FW}"
+            echo "         /lib/firmware/nvidia/gb202/gsp/ is missing:${MISSING_BW_FW[*]}"
             echo "         Extract 580 Blackwell GSP-FMC ucode before booting:"
             echo "           sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py \\"
             echo "               --rm-object \"${RM_OBJ_HINT}\" \\"
