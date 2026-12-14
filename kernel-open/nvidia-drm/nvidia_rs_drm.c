@@ -701,34 +701,11 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
 
 		if (mem->is_vidmem && mem->bar1_phys) {
-			int idx;
-
-			if (mem->bar1_cookie)
-				return -EOPNOTSUPP;
-			if (!obj->dev || !drm_dev_enter(obj->dev, &idx))
-				return -ENODEV;
-			mutex_lock(&mem->bar1_lock);
-			if (mem->bar1_revoked || !mem->bar1_phys) {
-				mutex_unlock(&mem->bar1_lock);
-				drm_dev_exit(idx);
-				return -ENODEV;
-			}
-			if (!mem->kmap_addr) {
-				void __iomem *io = ioremap_wc(mem->bar1_phys,
-							      mem->size);
-				if (!io) {
-					mutex_unlock(&mem->bar1_lock);
-					drm_dev_exit(idx);
-					return -ENOMEM;
-				}
-				mem->kmap_addr = (void __force *)io;
-			}
-			mem->bar1_vmap_count++;
-			iosys_map_set_vaddr_iomem(
-				map, (void __iomem __force *)mem->kmap_addr);
-			mutex_unlock(&mem->bar1_lock);
-			drm_dev_exit(idx);
-			return 0;
+			/* Linux dma_buf_vmap() has no kernel-level revocation callback, so
+			 * disallow direct BAR1 kernel vmaps for both static and dynamic BAR1
+			 * to prevent unrevocable ioremap pointers from outliving GPU removal
+			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops. */
+			return -EOPNOTSUPP;
 		}
 		if (mem->pages) {
 			if (!mem->kmap_addr) {
@@ -748,33 +725,8 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 
 static void nv_rs_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
-	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
-
+	(void)obj;
 	iosys_map_clear(map);
-	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem &&
-	    nv_gem->kms_mem->is_vidmem && !nv_gem->kms_mem->bar1_cookie) {
-		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
-		void __iomem *deferred_io = NULL;
-		bool wake = false;
-
-		mutex_lock(&mem->bar1_lock);
-		if (mem->bar1_vmap_count > 0) {
-			mem->bar1_vmap_count--;
-			if (mem->bar1_vmap_count == 0) {
-				wake = true;
-				if (mem->bar1_revoked && mem->kmap_addr) {
-					deferred_io =
-						(void __iomem __force *)mem->kmap_addr;
-					mem->kmap_addr = NULL;
-				}
-			}
-		}
-		mutex_unlock(&mem->bar1_lock);
-		if (deferred_io)
-			iounmap(deferred_io);
-		if (wake)
-			wake_up_all(&mem->bar1_vmap_wq);
-	}
 }
 #endif
 

@@ -2245,8 +2245,6 @@ static void kms_init_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
 	mutex_init(&entry->mem.bar1_lock);
 	mutex_init(&entry->mem.bar1_revoke_lock);
 	INIT_LIST_HEAD(&entry->mem.bar1_revokers);
-	entry->mem.bar1_vmap_count = 0;
-	init_waitqueue_head(&entry->mem.bar1_vmap_wq);
 }
 
 static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
@@ -2255,26 +2253,20 @@ static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
 	mutex_destroy(&entry->mem.bar1_revoke_lock);
 }
 
-static bool kms_bar1_vmap_idle(struct nv_rs_kms_memory *mem)
-{
-	bool idle;
-
-	mutex_lock(&mem->bar1_lock);
-	idle = (mem->bar1_vmap_count == 0);
-	mutex_unlock(&mem->bar1_lock);
-	return idle;
-}
-
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *mem)
 {
 	struct nv_rs_kms_bar1_revoker *rev;
 	void __iomem *unmap_io = NULL;
 
-	/* Mark revoked under bar1_lock so any in-flight fault or kernel vmap finishes
+	/* Mark revoked under bar1_lock so any in-flight fault finishes vmf_insert_pfn()
 	 * before we zap all VMAs via unmap_mapping_range(), and any subsequent fault
-	 * or nv_rs_gem_vmap() observes bar1_revoked == true and fails safely. */
+	 * observes bar1_revoked == true and returns VM_FAULT_SIGBUS. */
 	mutex_lock(&mem->bar1_lock);
 	mem->bar1_revoked = true;
+	if (mem->is_vidmem && mem->kmap_addr) {
+		unmap_io = (void __iomem __force *)mem->kmap_addr;
+		mem->kmap_addr = NULL;
+	}
 	mutex_unlock(&mem->bar1_lock);
 
 	mutex_lock(&mem->bar1_revoke_lock);
@@ -2284,21 +2276,8 @@ static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *mem)
 	}
 	mutex_unlock(&mem->bar1_revoke_lock);
 
-	/* Synchronously wait for active static BAR1 kernel vmap holders (e.g. PRIME
-	 * importers) to drop their mappings via nv_rs_gem_vunmap() before iounmap and
-	 * device/VRAM teardown proceed. nv_rs_gem_vunmap() only takes mem->bar1_lock,
-	 * which is not held here, so waiting is deadlock-free (#1525). */
-	if (mem->is_vidmem && !mem->bar1_cookie) {
-		wait_event(mem->bar1_vmap_wq, kms_bar1_vmap_idle(mem));
-		mutex_lock(&mem->bar1_lock);
-		if (mem->bar1_vmap_count == 0 && mem->kmap_addr) {
-			unmap_io = (void __iomem __force *)mem->kmap_addr;
-			mem->kmap_addr = NULL;
-		}
-		mutex_unlock(&mem->bar1_lock);
-		if (unmap_io)
-			iounmap(unmap_io);
-	}
+	if (unmap_io)
+		iounmap(unmap_io);
 }
 
 static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
