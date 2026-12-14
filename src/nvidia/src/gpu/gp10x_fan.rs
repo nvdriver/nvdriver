@@ -1847,6 +1847,8 @@ mod tests {
         )
         .unwrap();
         assert_matches_traced(&tables);
+        assert!(is_supported_device(PCI_ID_P102_100));
+        assert!(!is_supported_device(0x1b00_10de));
     }
 
     #[test]

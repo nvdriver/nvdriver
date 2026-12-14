@@ -368,7 +368,7 @@ size_t nv_rs_gp10x_thermal_target_c_map_copy(u8 *out, size_t cap, u32 *gen_out)
 }
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
-MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled)");
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06/10de:1b07) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled)");
 u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
 static unsigned int gp10x_boost3_max_mv = 0;
 module_param(gp10x_boost3_max_mv, uint, 0644);
@@ -800,11 +800,11 @@ void nv_rs_gp10x_power_hold_log(struct nv_rs_pci *pci, u32 event, u32 limit_mw, 
 }
 static unsigned int gp10x_job_idle = 0;
 module_param(gp10x_job_idle, uint, 0644);
-MODULE_PARM_DESC(gp10x_job_idle, "GP102 (10de:1b06) Boost 3.0 while a client is open and the GPU is idle (0=hold the raised point, 1=rated point after 1 s, VBIOS P8 core clocks after 20 s, back on the first busy reading)");
+MODULE_PARM_DESC(gp10x_job_idle, "GP102 (10de:1b06/10de:1b07) Boost 3.0 while a client is open and the GPU is idle (0=hold the raised point, 1=rated point after 1 s, VBIOS P8 core clocks after 20 s, back on the first busy reading)");
 u32 nv_rs_gp10x_job_idle(void) { return READ_ONCE(gp10x_job_idle); }
 static unsigned int gp10x_job_idle_mem = 0;
 module_param(gp10x_job_idle_mem, uint, 0644);
-MODULE_PARM_DESC(gp10x_job_idle_mem, "GP102 (10de:1b06) with gp10x_job_idle=1 and gp10x_mclk_p0=3 (0=memory clock unchanged, 1=memory clock to P8 in the 20 s idle state and back to P0 on the first busy reading)");
+MODULE_PARM_DESC(gp10x_job_idle_mem, "GP102 (10de:1b06/10de:1b07) with gp10x_job_idle=1 and gp10x_mclk_p0=3 (0=memory clock unchanged, 1=memory clock to P8 in the 20 s idle state and back to P0 on the first busy reading)");
 u32 nv_rs_gp10x_job_idle_mem(void) { return READ_ONCE(gp10x_job_idle_mem); }
 void nv_rs_gp10x_job_idle_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b)
 {
@@ -2116,7 +2116,7 @@ void nv_rs_gp10x_boost3_off_log(struct nv_rs_pci *pci, u32 reason, const u32 *de
 {
     static const char *const why[] = {
         "unknown reason",
-        "not a GTX 1080 Ti",
+        "not a GTX 1080 Ti or P102-100",
         "VBIOS BIT or performance token not found",
         "VBIOS voltage rail table not accepted",
         "VBIOS power policy table not accepted",

@@ -590,7 +590,7 @@ fn legacy_runtime_never_admits_unprobed_tesla_m60_or_p40_on_the_16_gib_fallback(
 #[test]
 fn legacy_runtime_never_publishes_16_gib_on_any_gp102_board() {
     use crate::gpu::legacy_hal::chip::ChipId::Gp102;
-    for dev in [0x1b06u16, 0x1b00, 0x1b02] {
+    for dev in [0x1b06u16, 0x1b07, 0x1b00, 0x1b02] {
         assert!(legacy_requires_physical_probe(Gp102, dev), "{dev:#x}");
         assert_eq!(
             legacy_runtime_capacity(Gp102, dev, false, 0, 0),
@@ -615,6 +615,10 @@ fn legacy_runtime_never_publishes_16_gib_on_any_gp102_board() {
     assert_eq!(
         legacy_runtime_capacity(Gp102, 0x1b06, true, 11264 << 20, 4096),
         Some(4096 << 20)
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, 0x1b07, true, 10240 << 20, 0),
+        Some(10240 << 20)
     );
 }
 

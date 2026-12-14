@@ -3409,7 +3409,9 @@ mod tests {
     #[test]
     fn scope_guard_accepts_only_gp102_1080ti() {
         assert!(gp102_boost3_in_scope(0x1320_00a1, PCI_ID_GTX_1080_TI));
+        assert!(gp102_boost3_in_scope(0x1320_00a1, PCI_ID_P102_100));
         assert!(!gp102_boost3_in_scope(0x1370_00a1, PCI_ID_GTX_1080_TI));
+        assert!(!gp102_boost3_in_scope(0x1370_00a1, PCI_ID_P102_100));
         assert!(!gp102_boost3_in_scope(0x1320_00a1, 0x1b00_10de));
         assert!(!gp102_boost3_in_scope(0x1340_00a1, 0x1b80_10de));
     }
