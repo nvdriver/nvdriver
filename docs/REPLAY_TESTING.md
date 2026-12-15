@@ -327,15 +327,29 @@ the environment variable to that **file path**:
 export NV_CAPTURE_ALLOC_CLASS_SIZES="$raw_dir/alloc-class-sizes.json"
 ```
 
-Do not infer class sizes from `paramsSize` or from a captured prefix.  A
-missing class entry or a `paramsSize` different from the class size fails the
-check.
+Do not infer class sizes from `paramsSize` or from a captured prefix.  For a
+non-null allocation parameter pointer, a missing class entry or a `paramsSize`
+different from the class size fails the check.  A null pointer is accepted only
+when the candidate's repository-owned resource policy marks the class optional
+and the request declares `paramsSize=0`; a required class with a null pointer
+is rejected.
+
+The default candidate policy is the generated R580 table in
+`src/nvidia/src/resources.rs`; run the check below from the repository root so
+this relative path resolves.  For a GMCAPI-generation candidate, set
+`NV_CAPTURE_ALLOC_CLASS_POLICY` to that profile's
+`src/nvidia/src/profile/<release>/tables.rs` file instead.  This policy source
+is deliberately separate from the release-specific stock class sizes: it
+records whether the candidate permits a null optional parameter pointer rather
+than inferring that policy from a capture.
 
 The following check mirrors the capture shim's control/allocation decoding and
 `replay_diff.py`'s RM-status decoding.  It filters for RM (`type == 'F'`)
 requests on control/GPU nodes before decoding the RM offsets, rejects an empty
-or truncated payload, reports a non-null zero-`paramsSize` parameter buffer as
-unverified, and reports an expected length above the shim's 64 KiB limit:
+or truncated payload, applies `CMD_BUILD_VERSION`'s 40-byte effective size,
+distinguishes optional null allocation parameters from required ones, reports a
+non-null zero-`paramsSize` parameter buffer as unverified, and reports an
+expected length above the shim's 64 KiB limit:
 
 ```sh
 if [ -z "${NV_CAPTURE_ALLOC_CLASS_SIZES:-}" ] || \
@@ -343,16 +357,23 @@ if [ -z "${NV_CAPTURE_ALLOC_CLASS_SIZES:-}" ] || \
   echo "NV_CAPTURE_ALLOC_CLASS_SIZES must name a readable JSON file" >&2
   exit 1
 fi
+alloc_class_policy=${NV_CAPTURE_ALLOC_CLASS_POLICY:-src/nvidia/src/resources.rs}
+if [ ! -r "$alloc_class_policy" ]; then
+  echo "NV_CAPTURE_ALLOC_CLASS_POLICY must name a readable resource table" >&2
+  exit 1
+fi
 coverage_status=0
 for capture in "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl"; do
-  python3 - "$capture" <<'PY' || coverage_status=$?
+  python3 - "$capture" "$alloc_class_policy" <<'PY' || coverage_status=$?
 import json
 import os
 import re
 import sys
+from pathlib import Path
 
 capture_limit = 1 << 16
 path = sys.argv[1]
+policy_path = Path(sys.argv[2])
 issues = 0
 checked = 0
 class_sizes = {}
@@ -363,6 +384,22 @@ if class_size_path:
             int(class_id, 0): int(class_size)
             for class_id, class_size in json.load(fh).items()
         }
+
+policy_source = policy_path.read_text()
+policy_records = re.findall(
+    r"ResourceDescriptor\s*\{\s*class:\s*0x([0-9a-fA-F]+),"
+    r"\s*internal_class:\s*0x[0-9a-fA-F]+,"
+    r"\s*parameter_size:\s*\d+,"
+    r"\s*required:\s*(true|false),",
+    policy_source,
+)
+if not policy_records:
+    print(f"{policy_path}: no resource descriptors found", file=sys.stderr)
+    sys.exit(1)
+required_classes = {
+    int(class_id, 16): required == "true"
+    for class_id, required in policy_records
+}
 
 for line_no, line in enumerate(open(path), 1):
     rec = json.loads(line)
@@ -398,26 +435,62 @@ for line_no, line in enumerate(open(path), 1):
     rm_status = int.from_bytes(top_out[status_offset:status_offset + 4], "little")
     if rm_status != 0:
         continue
+    captured = len(bytes.fromhex(rec.get("pout", "")))
+    parameter_pointer = int.from_bytes(top_in[16:24], "little")
+
+    if nr == 0x2A:
+        command = int.from_bytes(top_in[8:12], "little")
+        if command == 0x101:  # CMD_BUILD_VERSION has a fixed 40-byte structure.
+            if expected != 40 or captured != 40:
+                print(f"{path}:{line_no}: CMD_BUILD_VERSION declares "
+                      f"paramsSize={expected} and retained {captured} payload "
+                      "bytes; the effective size is 40, so payload coverage is "
+                      "unverified", file=sys.stderr)
+                issues += 1
+                continue
+            expected = 40
 
     if nr == 0x2B:
         class_id = int.from_bytes(top_in[12:16], "little")
         class_size = class_sizes.get(class_id)
+        class_required = required_classes.get(class_id)
         if class_size is None:
             print(f"{path}:{line_no}: no class parameter size for allocation "
                   f"class 0x{class_id:x}; payload coverage is unverified",
                   file=sys.stderr)
             issues += 1
             continue
-        if expected != class_size:
-            print(f"{path}:{line_no}: allocation class 0x{class_id:x} declares "
-                  f"paramsSize={expected}, expected class size={class_size}; "
-                  "payload coverage is unverified", file=sys.stderr)
+        if class_required is None:
+            print(f"{path}:{line_no}: no required/optional policy for allocation "
+                  f"class 0x{class_id:x}; payload coverage is unverified",
+                  file=sys.stderr)
             issues += 1
             continue
-        expected = class_size
+        if parameter_pointer == 0:
+            if class_required:
+                print(f"{path}:{line_no}: required allocation class "
+                      f"0x{class_id:x} has a null parameter pointer",
+                      file=sys.stderr)
+                issues += 1
+                continue
+            if expected != 0:
+                print(f"{path}:{line_no}: optional allocation class "
+                      f"0x{class_id:x} has a null parameter pointer but declares "
+                      f"paramsSize={expected}; the effective size is 0",
+                      file=sys.stderr)
+                issues += 1
+                continue
+            expected = 0
+        else:
+            if expected != class_size:
+                print(f"{path}:{line_no}: allocation class 0x{class_id:x} declares "
+                      f"paramsSize={expected}, expected class size={class_size}; "
+                      "payload coverage is unverified", file=sys.stderr)
+                issues += 1
+                continue
+            expected = class_size
 
     if expected == 0:
-        parameter_pointer = int.from_bytes(top_in[16:24], "little")
         if parameter_pointer != 0:
             print(f"{path}:{line_no}: non-null RM parameter pointer with zero "
                   "paramsSize; no pout was captured, so this step is unverified",
@@ -425,7 +498,6 @@ for line_no, line in enumerate(open(path), 1):
             issues += 1
         continue
     checked += 1
-    captured = len(bytes.fromhex(rec.get("pout", "")))
     if expected > capture_limit:
         print(f"{path}:{line_no}: expected {expected} payload bytes exceeds "
               f"the {capture_limit}-byte capture limit", file=sys.stderr)
@@ -453,8 +525,10 @@ steps are excluded from its payload percentage.  The percentage also covers
 only the payload bytes that remain after the ignore and volatile ranges in
 `tools/ioctl_capture/field_masks.json` are applied.  The resulting claim is
 complete coverage of the retained, **unmasked** bytes for aligned successful
-RM control payloads and allocation payloads whose release-specific class size
-matched the supplied map—not full payload parity.  The shim also records nested
+RM control payloads whose command-specific effective size matched and
+allocation payloads whose release-specific class size and null-pointer policy
+matched the supplied metadata—not full payload parity.  The shim also records
+nested
 NVKMS and DRM data, but `replay_diff.py` does not normalize or compare those
 payloads, so this coverage check makes no claim about them.
 
