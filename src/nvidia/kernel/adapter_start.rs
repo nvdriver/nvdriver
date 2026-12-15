@@ -3120,6 +3120,16 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
                     open_trace_note(lease.pci_token(), 0x05);
+                    // The legacy pre-GSP path never reaches `run_first_open_stages`,
+                    // so this is its only cold-open caller of the inventory. Without it
+                    // `hardware_inventory=1` logs nothing on Maxwell or Pascal and
+                    // `tools/run_hardware_first_open.py` can never satisfy its
+                    // `inventory > 0` pass criterion. No write is made and no chip
+                    // state is touched; the GV100 firmware container probe stays in
+                    // `log_inventory`, where that container is the one consumed.
+                    if nv_rs_hardware_inventory() {
+                        log_register_inventory(&lease)?;
+                    }
                     let (runtime, level) = resolve_bringup_mode();
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
