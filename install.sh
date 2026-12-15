@@ -34,8 +34,10 @@ if [[ -z "${LOAD_DESKTOP_KMS+x}" ]]; then
       if [[ "$(cat "$d/vendor" 2>/dev/null)" == "0x10de" ]]; then
         cls="$(cat "$d/class" 2>/dev/null)"
         case "$cls" in
-          0x0300*) (( nv_gpu_count++ )); (( nv_vga_count++ )) ;;
-          0x0302*) (( nv_gpu_count++ )) ;;
+          0x0300*)
+            (( nv_gpu_count++ )) || true
+            (( nv_vga_count++ )) || true ;;
+          0x0302*) (( nv_gpu_count++ )) || true ;;
         esac
       fi
     done
