@@ -3562,9 +3562,15 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					commit.primary_mem = nv_fb->nv_gem->kms_mem;
 					if (!nv_fb->nv_gem->kms_mem->is_vidmem &&
 					    nv_fb->nv_gem->fbdev_sgt &&
-					    nv_fb->nv_gem->fbdev_sgt->sgl)
+					    nv_fb->nv_gem->fbdev_sgt->sgl) {
+						if (nv_dev->pdev)
+							dma_sync_sgtable_for_device(
+								&nv_dev->pdev->dev,
+								nv_fb->nv_gem->fbdev_sgt,
+								DMA_TO_DEVICE);
 						commit.primary_dma_addr =
 							sg_dma_address(nv_fb->nv_gem->fbdev_sgt->sgl);
+					}
 				}
 			}
 		}
