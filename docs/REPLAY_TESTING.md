@@ -83,15 +83,25 @@ python3 tools/ioctl_capture/replay_diff.py diff \
   captures/ours/cuda-basic.jsonl --gold-raw --diff-payload
 ```
 
-Alternatively, create a local payload-bearing golden from the raw capture:
+Alternatively, create a local payload-bearing golden from the raw capture.
+Keep it in a uniquely created private directory: the exporter writes the
+unmasked payload with ordinary file creation, so a fixed path in shared `/tmp`
+is not private enough.
 
 ```sh
+umask 077
+payload_dir=$(mktemp -d)
+chmod 700 "$payload_dir"
+
 python3 tools/ioctl_capture/replay_diff.py golden \
-  captures/stock/*.jsonl -o /tmp/stock-620-with-payload.json --keep-payload
+  captures/stock/*.jsonl -o "$payload_dir/stock-620-with-payload.json" \
+  --keep-payload
 
 python3 tools/ioctl_capture/replay_diff.py diff \
-  /tmp/stock-620-with-payload.json cuda-basic \
+  "$payload_dir/stock-620-with-payload.json" cuda-basic \
   captures/ours/cuda-basic.jsonl --diff-payload
+
+rm -rf -- "$payload_dir"
 ```
 
 Raw captures embed machine-specific identifiers and are intentionally not
