@@ -89,19 +89,26 @@ unmasked payload with ordinary file creation, so a fixed path in shared `/tmp`
 is not private enough.
 
 ```sh
-umask 077
-payload_dir=$(mktemp -d)
-chmod 700 "$payload_dir"
+(
+  set -e
+  umask 077
+  payload_dir=$(mktemp -d)
+  chmod 700 "$payload_dir"
+  trap 'rm -rf -- "$payload_dir"' EXIT
 
-python3 tools/ioctl_capture/replay_diff.py golden \
-  captures/stock/*.jsonl -o "$payload_dir/stock-620-with-payload.json" \
-  --keep-payload
+  python3 tools/ioctl_capture/replay_diff.py golden \
+    captures/stock/*.jsonl -o "$payload_dir/stock-620-with-payload.json" \
+    --keep-payload
 
-python3 tools/ioctl_capture/replay_diff.py diff \
-  "$payload_dir/stock-620-with-payload.json" cuda-basic \
-  captures/ours/cuda-basic.jsonl --diff-payload
+  comparison_status=0
+  python3 tools/ioctl_capture/replay_diff.py diff \
+    "$payload_dir/stock-620-with-payload.json" cuda-basic \
+    captures/ours/cuda-basic.jsonl --diff-payload || comparison_status=$?
 
-rm -rf -- "$payload_dir"
+  rm -rf -- "$payload_dir"
+  trap - EXIT
+  exit "$comparison_status"
+)
 ```
 
 Raw captures embed machine-specific identifiers and are intentionally not
