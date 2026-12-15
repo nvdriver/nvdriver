@@ -143,11 +143,11 @@ Options, in order of preference:
 1. **Exclude proprietary NVIDIA 470 by driver identity before any capability
    or entry-point check.** This is a conservative safety exclusion: the driver
    exposes `vkWaitSemaphores`, so an entry-point-only gate selects the timeline
-   path and a later submit in the same semaphore-probe sequence can reproduce
-   the observed device loss and blocked close path.  The retained evidence does
-   not isolate timeline signalling as the cause.  The identity check must
-   therefore happen first and must stop the NVIDIA 470 path before any
-   timeline submit or wait.
+   path.  The retained evidence records one submit followed by device loss and
+   a later blocked close path; it does not establish that either effect is
+   reproducible or that the submit caused the close-path wait.  The identity
+   check must therefore happen first and must stop the NVIDIA 470 path before
+   any timeline submit or wait.
    - PCI vendor and device ID select the physical card, but do not identify
      the driver: the same GTX 770 also runs NVK. Use the driver's self-reported
      identity and version instead -- for example

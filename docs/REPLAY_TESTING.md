@@ -79,9 +79,10 @@ creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
 `0600`; this also tightens the mode of existing files.  `replay_live.sh` uses
 that helper for candidate captures.
 
-For a manual capture, a preexisting copy, or a direct `NV_CAPTURE_OUT` use,
-put both stock and candidate raw recordings in a uniquely created private
-directory and restrict their modes before comparing them:
+For a direct `NV_CAPTURE_OUT` capture, create the private directory and set
+`umask 077` **before** the workload starts, then direct both recordings into
+that directory.  The shim creates the output file under the active umask, so
+the raw payload is protected from creation onward:
 
 ```sh
 umask 077
@@ -92,6 +93,26 @@ if [ -z "$raw_dir" ] || [ ! -d "$raw_dir" ]; then
 fi
 chmod 700 "$raw_dir" || exit 1
 printf 'private raw-capture directory: %s\n' "$raw_dir"
+gcc -shared -fPIC -O1 -pthread \
+  -o "$raw_dir/nv_ioctl_capture.so" \
+  tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 1
+
+# Run once against the stock driver.
+NV_CAPTURE_OUT="$raw_dir/cuda-basic.jsonl" \
+  LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
+  python3 tools/ioctl_capture/cuda_basic.py
+# Run once against nvidia_rs.
+NV_CAPTURE_OUT="$raw_dir/ours.jsonl" \
+  LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
+  python3 tools/ioctl_capture/cuda_basic.py
+chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl" || exit 1
+```
+
+If `capture_stock.sh` or `replay_live.sh` created the conventional
+`captures/stock` and `captures/ours` files instead, the helper has already
+protected their creation.  Stage those files in the same private directory:
+
+```sh
 mv captures/stock/cuda-basic.jsonl "$raw_dir/cuda-basic.jsonl" || exit 1
 mv captures/ours/cuda-basic.jsonl "$raw_dir/ours.jsonl" || exit 1
 chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl" || exit 1
@@ -128,8 +149,9 @@ has been verified independently for every successful RM control or allocation
 step on both sides.  The following check mirrors the capture shim's
 control/allocation parameter-size decoding and `replay_diff.py`'s RM-status
 decoding.  It filters for RM (`type == 'F'`) requests on control/GPU nodes
-before decoding the RM offsets, rejects an empty or truncated payload, and
-reports an expected length above the shim's 64 KiB limit:
+before decoding the RM offsets, rejects an empty or truncated payload, reports
+a non-null zero-`paramsSize` parameter buffer as unverified, and reports an
+expected length above the shim's 64 KiB limit:
 
 ```sh
 coverage_status=0
@@ -180,6 +202,12 @@ for line_no, line in enumerate(open(path), 1):
         continue
 
     if expected == 0:
+        parameter_pointer = int.from_bytes(top_in[16:24], "little")
+        if parameter_pointer != 0:
+            print(f"{path}:{line_no}: non-null RM parameter pointer with zero "
+                  "paramsSize; no pout was captured, so this step is unverified",
+                  file=sys.stderr)
+            issues += 1
         continue
     checked += 1
     captured = len(bytes.fromhex(rec.get("pout", "")))
@@ -236,7 +264,7 @@ fi
 chmod 700 "$payload_dir" || exit 1
 printf 'private payload-golden directory: %s\n' "$payload_dir"
 
-overall_status=0
+overall_status=${coverage_status:-1}
 (
   export_status=0
   python3 tools/ioctl_capture/replay_diff.py golden \
@@ -270,10 +298,10 @@ approval should the operator remove the private directories (omit
 
 ```sh
 [ -n "${raw_dir:-}" ] && [ -d "$raw_dir" ] || exit 1
-rm -rf -- "$raw_dir"
+rm -rf -- "$raw_dir" || exit 1
 if [ -n "${payload_dir:-}" ]; then
   [ -d "$payload_dir" ] || exit 1
-  rm -rf -- "$payload_dir"
+  rm -rf -- "$payload_dir" || exit 1
 fi
 ```
 
