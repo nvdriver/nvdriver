@@ -40,20 +40,23 @@ qwi(queue);                         /* vkQueueWaitIdle: NO timeout parameter */
 `vkQueueWaitIdle` takes no timeout (`typedef VkResult (VKAPI_PTR *PFN_vkQueueWaitIdle)(VkQueue queue);`),
 so the wait is unbounded by construction. The submitted work can never retire.
 
-## Why this wedged the machine
+## Observed failure and causal hypothesis
 
-1. The queue holds a submission that waits forever on a semaphore that is never
-   signalled. The NVIDIA driver keeps the channel/semaphore wait outstanding.
-2. The GPU therefore never reaches an idle state: it stays in **P0** at full
-   clocks with a channel permanently blocked. A 170 W card in that state is
-   immediately audible — **this is the high fan the user observed.** It is not a
-   separate fault; it is the direct symptom of the blocked channel.
-3. The 470 driver then holds internal locks (the RM/UVM channel state) while the
-   submission is outstanding. Other processes that touch the driver — including
-   `nvidia-smi`, `dockerd`'s NVIDIA runtime hook and anything opening
-   `/dev/nvidia*` — block behind it. The box stopped answering on the network
-   while the machine stayed powered (fan still running), which is why it vanished
-   from ARP rather than disappearing from the network.
+1. The submitted work was specified to wait forever on a semaphore that was
+   never signalled, followed by an unbounded `vkQueueWaitIdle`.  Such work can
+   remain outstanding, but the first incident retained no queue or task stack
+   showing its runtime state.
+2. The host stopped answering on the network while it remained powered, and the
+   user observed a high fan that continued running.  No retained clock or power
+   telemetry proves that the GPU stayed in P0 at full clocks, so the fan is an
+   observation consistent with the blocked-work hypothesis rather than proof of
+   its cause.
+3. **Hypothesis, not an established first-incident observation:** the 470 driver
+   may have retained internal RM/UVM channel locks while the submission was
+   outstanding, and other driver clients such as `nvidia-smi`,
+   `dockerd`'s NVIDIA runtime hook, or anything opening `/dev/nvidia*` may then
+   have blocked behind them.  The retained first-incident records contain no
+   stacks or lock identities that confirm this chain.
 
 This is the same failure class the repository's `AGENTS.md` describes for
 `geodd03`: a wedged NVIDIA driver taking down the whole host, where a normal
@@ -63,8 +66,10 @@ reboot may hang because systemd cannot stop a session holding the driver.
 
 - **Never used an unbounded wait in a probe.** `vkQueueWaitIdle` has no timeout;
   I should have used a fence with a finite timeout, or omitted section C
-  entirely. The information it was meant to give (does a binary-semaphore wait
-  work) was already implied by the successful RADV runs.
+  entirely.  The information it was meant to give—whether the NVIDIA driver's
+  binary-semaphore wait works—was not established by any retained valid NVIDIA
+  result.  RADV runs describe a different driver and cannot answer that
+  question; the earlier RADV multi-cycle results were also withdrawn.
 - **Kept the final confirmation run off the box that was already known to be
   fragile.** The investigation had an unresolved report of device loss around
   the timeline-API probes, but no retained run record identifies that run or
