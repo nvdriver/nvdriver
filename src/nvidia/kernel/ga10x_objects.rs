@@ -26,7 +26,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_os_capable_admin() -> bool;
-    fn nv_rs_os_tgid() -> u32;
+    pub(crate) fn nv_rs_os_tgid() -> u32;
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
 
@@ -101,6 +101,9 @@ struct Chan {
     engine: u32,
     /// Bound `FERMI_VASPACE_A` handle (from `hContextShare`, `hVASpace`, parent TSG, or `DEV_DEFAULT_VAS`).
     vas: u32,
+    /// Capture the immutable identity before a VA handle can be recycled.
+    /// Unknown bindings conservatively prevent retirement.
+    peer_space_id: u64,
     chid: u32,
     inst: u64,
     /// Kernel-owned method buffer for standalone Device-parented channels (`0` when TSG-owned).
@@ -203,6 +206,15 @@ impl Objects {
         self.chan.iter().all(|c| c.handle == 0)
     }
 
+    pub(crate) fn space_idle(&self, id: u64) -> bool {
+        id != 0 && self.chan.iter().all(|c|
+            c.handle == 0 || (c.peer_space_id != 0 && c.peer_space_id != id))
+    }
+
+    pub(crate) fn tracks_channel(&self, client: u32, handle: u32) -> bool {
+        self.chan.iter().any(|c| c.handle == handle && c.client == client && handle != 0)
+    }
+
     pub(crate) fn client_has_channels(&self, client: u32) -> bool {
         self.chan.iter().any(|c| c.handle != 0 && c.client == client)
     }
@@ -295,6 +307,19 @@ impl Objects {
 
     fn free_chid(&self, from: usize) -> Option<usize> {
         (from..CHIDS).find(|&i| !self.chid_used(i))
+    }
+
+    pub(crate) fn alloc_internal_chid(&mut self) -> Option<u32> {
+        let chid = self.free_chid(CHID_MIN)?;
+        self.chid_set(chid, true);
+        Some(chid as u32)
+    }
+
+    pub(crate) fn free_internal_chid(&mut self, chid: u32) {
+        let idx = chid as usize;
+        if idx < CHIDS {
+            self.chid_set(idx, false);
+        }
     }
 
     #[cfg(test)]
@@ -454,6 +479,39 @@ impl SysPool {
             0,
             0,
         );
+    }
+
+    #[inline(never)]
+    pub fn alloc_dma_buf(&mut self, buf: &mut DmaBuf, bytes: u64) -> Result<(), i32> {
+        if !self.open || bytes == 0 {
+            return Err(EINVAL);
+        }
+        let aligned = fw::align_up(bytes, 0x1000);
+        buf.alloc_into(&mut self.dma, aligned)?;
+        let mut off = 0u64;
+        while off < aligned {
+            if let Err(e) = buf.write(&mut self.dma, off, &ZERO_PAGE) {
+                buf.free(&mut self.dma);
+                return Err(e);
+            }
+            off += 0x1000;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn free_dma_buf(&mut self, buf: &mut DmaBuf) {
+        if self.open && buf.live {
+            buf.free(&mut self.dma);
+        }
+    }
+
+    pub fn dma(&self) -> &LinuxDma {
+        &self.dma
+    }
+
+    pub fn dma_mut(&mut self) -> &mut LinuxDma {
+        &mut self.dma
     }
 
     pub fn abandon_pci(&mut self) -> bool {
@@ -1084,6 +1142,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.internal_tsg_slot = 0;
     c.engine = 0;
     c.vas = 0;
+    c.peer_space_id = 0;
     c.own_mthd = 0;
     c.own_mthd_size = 0;
     c.flcn_ctx_pa = 0;
@@ -1179,7 +1238,7 @@ fn share_release(g: &mut Ga10xGpu, i: usize) {
     };
 }
 
-fn put_memdesc(
+pub(crate) fn put_memdesc(
     p: &mut [u8],
     off: usize,
     base: u64,
@@ -1401,6 +1460,7 @@ pub(crate) fn channel_alloc(
     err_vram: bool,
     err_mem: u32,
     dev_space_id: u64,
+    space_id: impl FnOnce(u32) -> u64,
 ) -> Result<u32, i32> {
     if object == 0 {
         return Ok(ST_INVALID_ARGUMENT);
@@ -1501,11 +1561,14 @@ pub(crate) fn channel_alloc(
     )
     .map_err(e)?;
     fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
-    let st = match g.rm_alloc(client, parent, object, class, p) {
+    let st = match g.rm_alloc_staged(client, parent, object, class, p) {
         Ok(st) => st,
-        Err(err) => {
-            // A timed-out ALLOC may have published a channel with no slot.
-            crate::gsp_route::channel_uncertain(g.gpu_id);
+        Err((err, published)) => {
+            if published {
+                // A channel might be live. Retain the backing until GPU stop.
+                crate::gsp_route::channel_uncertain(g.gpu_id);
+                return Err(err);
+            }
             g.mem.free(inst, 0x1000);
             if own_mthd != 0 {
                 g.sys.free(own_mthd, u64::from(mthd_size));
@@ -1548,6 +1611,13 @@ pub(crate) fn channel_alloc(
         c.internal_tsg_slot = 0;
         c.engine = chan_engine;
         c.vas = chan_vas;
+        // Capture the monotonic identity while the handle is still live.
+        // Device-parented channels may use the default device address space.
+        c.peer_space_id = if tsg_idx.is_none() && chan_vas == parent {
+            dev_space_id
+        } else {
+            space_id(chan_vas)
+        };
         c.chid = chid;
         c.inst = inst;
         c.own_mthd = own_mthd;
@@ -1602,7 +1672,7 @@ const GOLD_GR: u32 = 0xbaba_0046;
 /// VA space (with our tables) and these buffers.
 #[derive(Clone, Copy)]
 pub(crate) struct GoldenTemps {
-    held: bool,
+    pub(crate) held: bool,
     vid: [u64; 4],
     vid_size: [u64; 4],
     mthd: u64,
@@ -1623,7 +1693,6 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     // the golden context, only this cleanup is left, and each GR allocation tries it again
     if g.golden_held.held {
         if g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) != Ok(0) {
-            crate::gsp_route::channel_uncertain(g.gpu_id);
             return if g.golden_done {
                 Ok(())
             } else {
@@ -1719,7 +1788,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
                 0,
                 0,
             );
-            crate::gsp_route::channel_uncertain(g.gpu_id);
+            // The retained client itself blocks peer drain until FREE is confirmed.
             g.golden_held = GoldenTemps { held: true, ..t };
         }
     }
@@ -2431,6 +2500,14 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     }
 }
 
+
+/// Builds the `NV_VIRTUAL_FUNCTION_DOORBELL` work-submit token for `(runlist, chid)` across
+/// Turing through Blackwell (`kfifoGenerateWorkSubmitTokenHal_{TU102,GA100,GB100,GB202}`).
+pub(crate) fn work_submit_token_for(g: &Ga10xGpu, runlist: u8, chid: u32) -> u32 {
+    // Same encoder as `work_submit_token`; the scrubber already knows its runlist id.
+    nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id())
+        .encode(runlist, chid)
+}
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the

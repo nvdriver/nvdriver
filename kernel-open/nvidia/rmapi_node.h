@@ -37,6 +37,7 @@ struct nv_rs_rmapi_gpu_desc {
 };
 
 bool nv_rs_pcie_peers_forced_off(void);
+bool nv_rs_native_policy_enabled(void);
 
 /* RM API nodes of the Rust driver: the control node /dev/nvidia-rs-rmapi-ctl and one device
  * node /dev/nvidia-rs-rmapi-gpu<minor> per listed GPU. They speak the escape protocol of the

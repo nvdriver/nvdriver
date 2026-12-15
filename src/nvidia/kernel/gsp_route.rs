@@ -243,6 +243,11 @@ pub(crate) fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
     }
 }
 
+/// Same printer as [`trace`], without the route-trace switch, so a hardware run
+/// that already has `runtime_engines` shows the media lines.
+pub(crate) fn hw_note64(what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
+    unsafe { nv_rs_ga10x_note(core::ptr::null_mut(), what.as_ptr(), a, b, c, d) }
+}
 fn err(r: Result<u32, i32>) -> u32 {
     match r {
         Ok(st) => st,
@@ -938,6 +943,9 @@ fn drop_mirror_slot(
         } else if e.class == 0x9096 && g.zbc_mutated {
             g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
         }
+        // An event GSP-RM posted before its free must not wake a later event of the client with the same handle
+        // (posts match by `(client, hEvent)`; a handle names one object of a client, so only an event's can match).
+        g.purge_gsp_posted_events(client, Some(e.object));
         if release_fw {
             objs::obj_free(g, client, e.object);
         } else {
@@ -4293,6 +4301,25 @@ fn post_map_memory_dma(
     let (root, space_id, _) = map.binding;
     match map_dma_ga10x(node, g, &map, h_mem, flags, kind_override) {
         Ok(true) => {
+            if map.binding.2.is_some() {
+                let last = map.va + map.map_len - 0x1000;
+                let (lv, e, _) = g.mem.probe4k(root, map.va);
+                let (lv_last, e_last, _) = g.mem.probe4k(root, last);
+                hw_note64(
+                    b"map-dma walk (root, va|levels, pte, mapped len)\0",
+                    root,
+                    map.va | u64::from(lv),
+                    e,
+                    map.map_len,
+                );
+                hw_note64(
+                    b"map-dma walk last (object size, last va|levels, pte, asked len)\0",
+                    map.mem.size,
+                    last | u64::from(lv_last),
+                    e_last,
+                    req_len,
+                );
+            }
             sync_dev_dir(node, client, map.binding);
             if let Some(st) = node.commit_pending_post_dma_map(os, engine, root, space_id) {
                 Some(st.0)
@@ -4303,6 +4330,13 @@ fn post_map_memory_dma(
             }
         }
         Ok(false) => {
+            hw_note64(
+                b"map-dma backing has no frames, no PTEs (client:dev, hDma:hMem, va, len)\0",
+                u64::from(client) << 32 | u64::from(raw_dev),
+                u64::from(h_dma) << 32 | u64::from(h_mem),
+                map.va,
+                map.map_len,
+            );
             node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
             Some(if has_pending { ST_INVALID_STATE } else { 0 })
         }
@@ -5737,7 +5771,10 @@ fn post_alloc(
                 && par.class == 0x2080
                 && params.len() >= 16
                 && (rd(params, 12) & 0x0800_0000) != 0;
-            if is_subdev_nonstall || (is_event && is_gsp_display_class(par.class)) {
+            // Every event arms the GPU's event IRQ, not only non-stall and display ones: GSP-RM
+            // posts forwarded events back as `EVENT_POST_EVENT`, read from the MSGQ by the IRQ's
+            // GSP slot or the deferred retry, which skips GPUs whose events are off.
+            if is_event {
                 crate::ga10x_events::arm(g);
             }
             if is_subdev_nonstall {
@@ -5755,6 +5792,13 @@ fn post_alloc(
                 }
                 wr(p, 0x10, 0);
                 wr(p, 0x14, 0);
+                // As NVIDIA's GSP client does (`NV_RM_RPC_ALLOC_EVENT` on FW clients, 580.196.07
+                // through 621.73.04): with `NV01_EVENT_CLIENT_RM` GSP-RM posts the event back to the
+                // client RM as `EVENT_POST_EVENT` (hClient, hEvent; `_kgspRpcPostEvent`), which the
+                // posted-event path delivers. Without it the compute object's SM-exception notifiers
+                // never reach libcuda, and a CUDA trap, breakpoint or misaligned-address fault leaves
+                // it waiting forever.
+                wr(p, 0x0c, rd(p, 0x0c) | nv_rs_core::rmapi::event::FLAG_CLIENT_RM);
             }
             let r = g.rm_alloc(client, parent, object, eff_class, p);
             trace(
@@ -5964,9 +6008,12 @@ fn rm_free_object(
             }
             let reply = rm_free_one(gpu_nice, root, object, ch.object, false, explicit_group);
             if reply != Some(Ok(0)) {
-                // A failed child FREE must not turn into a successful parent
-                // FREE. Propagate transport errors to the per-GPU stop list.
-                channel_uncertain(group.gpu);
+                // A refusal or pre-publication failure leaves the live mirror
+                // available for retry. A lost reply is tracked on that exact
+                // mirror. Losing the mirror without proof remains terminal.
+                if reply.is_none() {
+                    channel_uncertain(group.gpu);
+                }
                 return reply;
             }
             freed = true;
@@ -5987,6 +6034,9 @@ fn group_retry_result(
 ) -> Result<u32, i32> {
     let result = staged.map_err(|(e, _)| e);
     if !explicit {
+        if matches!(staged, Err((_, true))) && is_gsp_channel_class(m.class) {
+            channel_uncertain(m.gpu);
+        }
         return result;
     }
     // The host server returns OK for an already deleted handle. Track a lost
@@ -6313,6 +6363,7 @@ fn channel(
         err_vram,
         err_mem,
         dev_space_id,
+        |handle| node.classes.space_id_of(client, handle),
     )
 }
 
@@ -7541,6 +7592,8 @@ fn free_client(
             );
             if rm_free_confirmed(r) {
                 objs::client_free(g, client);
+                // the client's events posted before the free must not wake a later client with the same handle
+                g.purge_gsp_posted_events(client, None);
                 // GSP-RM confirmed the free: the root mirror is dead state now. Confirmation
                 // includes OBJECT_NOT_FOUND, because a retried free whose earlier reply was lost
                 // finds the object already gone -- the same status the reclaimer and the KMS
@@ -8149,9 +8202,13 @@ unsafe fn gpu_events(
                 }
                 let _ = (pe.data, pe.info16, pe.notify_list);
                 for e in events.events.iter().flatten() {
-                    let exact = pe.event != 0 && e.client == pe.client && e.handle == pe.event;
-                    let by_idx =
-                        pe.event == 0 && e.client == pe.client && (e.notify_index & 0xffff) == idx;
+                    // `gpu`'s GSP-RM posted the record, so only an event on `gpu` is its target. The same
+                    // (hClient, hEvent) can name another owner's event on another GPU: a client whose free
+                    // this GSP-RM refused keeps its firmware events (and their posts) after `close` forgets
+                    // it, and its handles are free for reuse.
+                    let on_gpu = e.gpu_id == gpu && e.client == pe.client;
+                    let exact = on_gpu && pe.event != 0 && e.handle == pe.event;
+                    let by_idx = on_gpu && pe.event == 0 && (e.notify_index & 0xffff) == idx;
                     if exact || by_idx {
                         if e.callback_fn != 0 {
                             let ev_words = if pe.plug_mask != 0 || pe.unplug_mask != 0 {
@@ -8421,9 +8478,31 @@ pub(crate) fn channel_uncertain(gpu: u32) {
 
 pub(crate) fn channel_evidence_intact(gpu: u32) -> bool {
     !OVERFLOW.load(Ordering::SeqCst)
+        && !table()[..mirror_hi()].iter().any(|m| m.used && m.gpu == gpu
+            && m.free_reply_lost && is_gsp_channel_class(m.class))
         && UNCERTAIN.iter().all(|s| s.load(Ordering::SeqCst) != u64::from(gpu) + 1)
 }
 // END peer channel evidence
+
+/// A retained golden client is recoverable. An acknowledged retry clears
+/// its hold without clearing any independent terminal channel error.
+pub(crate) fn peer_evidence_ready(gpu: u32) -> bool {
+    if !channel_evidence_intact(gpu) { return false; }
+    let g = ga10x::get(gpu);
+    !g.as_ref().is_some_and(|g| g.golden_held.held)
+        && table()[..mirror_hi()].iter().all(|m| {
+            !m.used || m.gpu != gpu || !is_gsp_channel_class(m.class)
+                || g.as_ref().is_some_and(|g| g.objs.tracks_channel(m.client, m.object))
+        })
+}
+
+/// Only the requester's channels can issue through this tree. Other VA
+/// spaces are independent. Mirrored aliases without an identity still block.
+pub(crate) fn peer_space_idle(gpu: u32, id: u64) -> bool {
+    if !peer_evidence_ready(gpu) { return false; }
+    let Some(g) = ga10x::get(gpu) else { return false };
+    g.objs.space_idle(id)
+}
 
 /// Caller holds the RM lock through both endpoint checks and detach.
 pub(crate) fn peer_channels_gone(gpu: u32) -> bool {
@@ -8590,7 +8669,61 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
 
 /// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
 pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
-    ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero(g, phys, bytes).is_ok())
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok())
+}
+
+/// CE scrubber is up and may own scrub-on-free. `false` for a non-GA10x gpu.
+pub(crate) fn scrub_active(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::is_active(g))
+}
+
+pub(crate) fn scrub_submit(gpu: u32, base: u64, bytes: u64) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::submit_range(g, base, bytes).is_ok())
+}
+
+/// CPU-zero of a range the CE did not finish. `None`: not a GSP-RM gpu.
+pub(crate) fn scrub_sync_zero(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::sync_zero_vram(g, phys, bytes).is_ok())
+}
+
+/// New scrub channel after a clean stop. False when the old client is still live.
+pub(crate) fn scrub_rearm(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::rearm(g))
+}
+
+/// Semaphore value after draining the GSP queue. `None` when the channel is not active,
+/// the read failed, or an RC is pending. `None` is not seq 0.
+pub(crate) fn scrub_sample(gpu: u32) -> Option<u32> {
+    ga10x::get(gpu).and_then(|g| crate::ga10x_scrub::sample(g))
+}
+
+/// `Some(clean)` when a scrub-channel fault or an earlier retire still needs the RM node.
+pub(crate) fn scrub_take_fault(gpu: u32) -> Option<bool> {
+    ga10x::get(gpu).and_then(|g| crate::ga10x_scrub::take_fault(g))
+}
+
+pub(crate) fn scrub_retired_clean(gpu: u32) -> bool {
+    ga10x::get(gpu)
+        .map(|g| crate::ga10x_scrub::retired_clean(g))
+        .unwrap_or(true)
+}
+
+pub(crate) fn scrub_wait(gpu: u32, seq: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::wait(g, seq).is_ok())
+}
+
+pub(crate) fn scrub_chunks() -> usize {
+    crate::ga10x_scrub::noted_len()
+}
+
+pub(crate) fn scrub_chunk(index: usize) -> (u64, u64, u32) {
+    crate::ga10x_scrub::noted_chunk(index)
+}
+
+pub(crate) fn scrub_retire(gpu: u32) {
+    if let Some(g) = ga10x::get(gpu) {
+        crate::ga10x_scrub::fail(g);
+    }
 }
 
 /// Called only after nv_rs_peer_valid has checked both actual PCI endpoints.
@@ -8754,230 +8887,9 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     Some(st)
 }
 
-/// Q156: `bNeedWarBug999673` for the mailbox setup/destroy controls. Stock computes it
-/// (`kbusNeedWarForBug999673_GM200`, `kern_bus_gm200.c:582`) from the CL property
-/// `PDB_PROP_CL_BUG_999673_P2P_ARBITRARY_SPLIT_WAR` plus a common-downstream-PCIe-bridge
-/// search (`clFindCommonDownstreamBR`) over the two GPUs' PCIe topology. Neither input
-/// exists in nvdriver's kernel side (no CL property store, no PCIe topology walk), so
-/// the candidate starts from `false` — stock's value whenever the property is clear —
-/// and the guest battery judges it. Recorded decision, Q156 build record.
-const GA10X_P2P_NEED_WAR_BUG999673: bool = false;
-
-/// Q156: issues one GSP-RM control on GPU `gpu` through its internal client/subdevice
-/// (the `(hInternalClient, hInternalSubdevice)` pair stock uses for the INTERNAL bus
-/// controls), returning the RM status, or `None` when the GPU is not GA10x-live or the
-/// RPC itself failed. Statuses are NOT swallowed: callers fail the setup on any
-/// non-`NV_OK`, so a GSP-RM refusal leaves no peer_id programmed for an unprogrammed
-/// pair (the control-acceptance residual unknown stays testable from the trace).
-fn ga10x_p2p_ctrl(gpu: u32, cmd: u32, params: &mut [u8]) -> Option<u32> {
-    let g = ga10x::get(gpu)?;
-    let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
-    if c == 0 || s == 0 {
-        return None;
-    }
-    match g.rm_control(c, s, cmd, params) {
-        Ok(st) => Some(st),
-        Err(_) => None,
-    }
-}
-
-/// Q156: one direction of stock's mailbox setup (`kbusSetupMailboxes_GM200`,
-/// `kern_bus_gm200.c:53-165`): the LOCAL control on the local GPU (with copyback —
-/// `p2pWmbTag` is an OUT field), the REMOTE control on the remote GPU, then the tag
-/// written host-side into the remote GPU's `NV_P2P_WREQMB_L/H` registers through its
-/// BAR0 mapping (`kbusWriteP2PWmbTag_GM200`, `kern_bus_gm200.c:167-180`). Address
-/// computation exactly as stock: the P2P domain addresses are each GPU's BAR0 phys +
-/// `NV_P2P` base (0x139000); `remoteWMBoxLocalAddr` (LOCAL control) is the remote
-/// GPU's BAR1 phys + mailbox offset + 64 KiB x `remote2local`; `remoteWMBoxAddrU64`
-/// (REMOTE control) is the mailbox offset + 64 KiB x `remote2local` — a BAR1 OFFSET,
-/// not a physical address. The mailbox offset is the fixed slice from
-/// [`fw::p2p_mailbox_offset`] (top 512 KiB of the OWNER's window; the owner here is
-/// the remote GPU, whose BAR1 hosts the mailbox). Any non-`NV_OK` control status
-/// fails the direction (returns `false`); the tag registers are read back through the
-/// same BAR0 path and the comparison is traced, so host-writability of `NV_P2P`
-/// under GSP-RM stays testable in the guest window.
-#[inline(never)]
-fn ga10x_setup_p2p_mailbox_one_way(
-    local: u32,
-    bar0_local: u64,
-    remote: u32,
-    bar0_remote: u64,
-    local2remote: u8,
-    remote2local: u8,
-) -> bool {
-    let (r_bar1_phys, r_mapped) = match ga10x::get(remote) {
-        Some(g) => (g.mem.bar1_phys, g.mem.bar1_mapped),
-        None => return false,
-    };
-    let Some(mbox_off) = fw::p2p_mailbox_offset(r_mapped) else {
-        return false;
-    };
-    let slot = fw::P2P_WMB_SIZE * u64::from(remote2local);
-    let Some(remote_wmbox_local_addr) = r_bar1_phys
-        .checked_add(mbox_off)
-        .and_then(|a| a.checked_add(slot))
-    else {
-        return false;
-    };
-    let local_dom = bar0_local.wrapping_add(fw::NV_P2P_BASE);
-    let remote_dom = bar0_remote.wrapping_add(fw::NV_P2P_BASE);
-
-    let mut p = [0u8; fw::LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL];
-    if fw::encode_p2p_mailbox_local(
-        &mut p,
-        u32::from(local2remote),
-        u32::from(remote2local),
-        local_dom,
-        remote_dom,
-        remote_wmbox_local_addr,
-        0,
-        GA10X_P2P_NEED_WAR_BUG999673,
-    )
-    .is_err()
-    {
-        return false;
-    }
-    match ga10x_p2p_ctrl(local, fw::CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL, &mut p) {
-        Some(0) => {}
-        other => {
-            trace(
-                b"Q156 P2P mailbox LOCAL control failed (local gpu, remote gpu, status, issued)\0",
-                local,
-                remote,
-                other.unwrap_or(0xffff_ffff),
-                u32::from(other.is_some()),
-            );
-            return false;
-        }
-    }
-    let tag = fw::p2p_wmb_tag_of(&p).unwrap_or(0);
-
-    let mut q = [0u8; fw::LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE];
-    if fw::encode_p2p_mailbox_remote(
-        &mut q,
-        u32::from(local2remote),
-        u32::from(remote2local),
-        local_dom,
-        remote_dom,
-        mbox_off + slot,
-        tag,
-    )
-    .is_err()
-    {
-        return false;
-    }
-    match ga10x_p2p_ctrl(remote, fw::CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE, &mut q) {
-        Some(0) => {}
-        other => {
-            trace(
-                b"Q156 P2P mailbox REMOTE control failed (local gpu, remote gpu, status, issued)\0",
-                local,
-                remote,
-                other.unwrap_or(0xffff_ffff),
-                u32::from(other.is_some()),
-            );
-            return false;
-        }
-    }
-
-    // `kbusWriteP2PWmbTag_GM200`: a dummy read of WREQMB_L first (bug 3558208), then
-    // the tag's low and high halves, through the remote GPU's host BAR0 mapping.
-    let Some(g) = ga10x::get(remote) else {
-        return false;
-    };
-    let off = fw::NV_P2P_WREQMB_STRIDE * u32::from(remote2local);
-    let _ = g.mem.regs.rd(fw::NV_P2P_WREQMB_L + off);
-    g.mem.regs.wr(fw::NV_P2P_WREQMB_L + off, tag as u32);
-    g.mem.regs.wr(fw::NV_P2P_WREQMB_H + off, (tag >> 32) as u32);
-    let back = (u64::from(g.mem.regs.rd(fw::NV_P2P_WREQMB_H + off)) << 32)
-        | u64::from(g.mem.regs.rd(fw::NV_P2P_WREQMB_L + off));
-    trace(
-        b"Q156 P2P WMB tag write (remote gpu, peer, tag lo, readback matches)\0",
-        remote,
-        u32::from(remote2local),
-        tag as u32,
-        u32::from(back == tag),
-    );
-    true
-}
-
-/// Q156: programs the PCIe P2P mailbox between two GA10x GPUs run by GSP-RM, mirroring
-/// stock's `kbusCreateP2PMappingForMailbox_GM200` (`kern_bus_gm200.c:345` ff.):
-/// `HSHUB_PEER_CONN_CONFIG` with `programPciePeerMask = 1 << peer_id` (all other
-/// fields 0) on BOTH GPUs, then [`ga10x_setup_p2p_mailbox_one_way`] in both
-/// directions. Returns `true` only when every control returned `NV_OK`; on any
-/// failure the pair is torn back down (best effort) and `false` is returned, so the
-/// caller never hands out a peer_id for an unprogrammed pair.
-#[inline(never)]
-pub(crate) fn ga10x_setup_p2p_mailbox(
-    local: u32,
-    bar0_local: u64,
-    remote: u32,
-    bar0_remote: u64,
-    peer_local: u8,
-    peer_remote: u8,
-) -> bool {
-    for (gpu, peer) in [(local, peer_local), (remote, peer_remote)] {
-        let mut p = [0u8; fw::LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG];
-        if fw::encode_hshub_peer_conn_config(&mut p, 0, 0, 1u32 << peer).is_err() {
-            return false;
-        }
-        match ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, &mut p) {
-            Some(0) => {}
-            other => {
-                trace(
-                    b"Q156 P2P HSHUB_PEER_CONN_CONFIG failed (gpu, peer, status, issued)\0",
-                    gpu,
-                    u32::from(peer),
-                    other.unwrap_or(0xffff_ffff),
-                    u32::from(other.is_some()),
-                );
-                return false;
-            }
-        }
-    }
-    if ga10x_setup_p2p_mailbox_one_way(local, bar0_local, remote, bar0_remote, peer_local, peer_remote)
-        && ga10x_setup_p2p_mailbox_one_way(remote, bar0_remote, local, bar0_local, peer_remote, peer_local)
-    {
-        return true;
-    }
-    ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
-    false
-}
-
-/// Q156: tears one GA10x P2P pair down, mirroring stock's `kbusDestroyMailbox`
-/// (`kern_bus.c:613` ff.) per GPU: the DESTROY control (`peerIdx` = that GPU's peer
-/// id for the pair), then `HSHUB_PEER_CONN_CONFIG` with
-/// `invalidatePeerMask = 1 << peer`. Best effort, like the LiveEngine teardown it
-/// parallels: statuses are traced, not propagated (the pair state is freed by the
-/// caller regardless).
-#[inline(never)]
-pub(crate) fn ga10x_teardown_p2p_mailbox(local: u32, peer_local: u8, remote: u32, peer_remote: u8) {
-    for (gpu, peer) in [(local, peer_local), (remote, peer_remote)] {
-        let mut p = [0u8; fw::LEN_INTERNAL_BUS_DESTROY_P2P_MAILBOX];
-        if fw::encode_p2p_mailbox_destroy(&mut p, u32::from(peer), GA10X_P2P_NEED_WAR_BUG999673)
-            .is_ok()
-        {
-            let st = ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_BUS_DESTROY_P2P_MAILBOX, &mut p);
-            trace(
-                b"Q156 P2P mailbox DESTROY control (gpu, peer, status, issued)\0",
-                gpu,
-                u32::from(peer),
-                st.unwrap_or(0xffff_ffff),
-                u32::from(st.is_some()),
-            );
-        }
-        let mut h = [0u8; fw::LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG];
-        if fw::encode_hshub_peer_conn_config(&mut h, 0, 1u32 << peer, 0).is_ok() {
-            let _ = ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, &mut h);
-        }
-    }
-}
-
-/// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)
-/// through its BAR1 identity window (the GA10x one maps all of VRAM; a V100's nvdriver window as far as
-/// `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with the system-memory aperture: a PCIe write
-/// to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not such a pair, or outside the window.
+/// Resolves an extent in the owner's BAR1 identity window. TU116 excludes
+/// the reserved mailbox tail and passes this resource to the DMA provider.
+/// Other supported GPUs use a direct BAR mapping under the IOMMU policy.
 #[inline(never)]
 pub(crate) fn ga10x_peer_bar1_resource(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
     if crate::rmapi_node::pcie_peers_forced_off() || (!ga10x_gpu(local) && !ga10x_gpu(owner)) {
@@ -8991,6 +8903,9 @@ pub(crate) fn ga10x_peer_bar1_resource(local: u32, owner: u32, vram_off: u64, le
     }
     let end = vram_off.checked_add(len)?;
     if let Some(g) = ga10x::get(owner) {
+        if !crate::rmapi_node::tu116_pair(local, owner) {
+            return (end <= g.mem.bar1_mapped).then(|| g.mem.bar1_phys.checked_add(vram_off)).flatten();
+        }
         return nv_rs_core::gpu::multi_gpu::peer_identity_resource(
             g.mem.bar1_phys, g.mem.bar1_mapped, vram_off, len);
     }
@@ -10654,7 +10569,7 @@ mod tests {
                     let mut user = [0u8; 0x170];
                     let retry_st = objs::channel_alloc(
                         g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false,
-                        0, 0,
+                        0, 0, |_| 0,
                     );
                     let chan_records = g.objs.test_count_chan(client, handle);
                     (rec_res, retry_st, chan_records)
@@ -10665,6 +10580,184 @@ mod tests {
         assert_eq!(rec_res, Err(ST_NO_MEMORY));
         assert_eq!(retry_st, Ok(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0));
         assert_eq!(chan_records, 1);
+    }
+
+    #[test]
+    fn post_alloc_forwards_events_to_gsp_rm_as_client_rm() {
+        use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::event::FLAG_CLIENT_RM;
+        let gpu = 0x0007_0007u32;
+        let client = 0xc1e0_0007u32;
+        let compute = 0xc5c0_0007u32;
+        let event = 0x0079_0007u32;
+        assert!(add(Mirror {
+            gpu,
+            owner: 1,
+            client,
+            parent: client,
+            object: compute,
+            class: 0xc5c0,
+            ..EMPTY
+        }));
+        // NV0005_ALLOC_PARAMETERS: hParentClient, hSrcResource, hClass, notifyIndex, data (OS event pointer).
+        // TURING_COMPUTE_A notifier 1 is one of the SM-exception events libcuda waits on after a trap.
+        let mut params = [0u8; 0x18];
+        wr(&mut params, 0x08, 0x79);
+        wr(&mut params, 0x0c, 1);
+        wr(&mut params, 0x10, 0xdead_beef);
+        let reply = [0u8; H];
+        let mut node = Node::new();
+        let (st, sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_ALLOC, &reply)],
+            |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    post_alloc(&mut node, client, compute, event, 0x79, &mut params, 1)
+                });
+                (st, gsp.test_cmdq_payload(0, H + 0x18))
+            },
+        );
+        drop_client(gpu, client);
+        assert_eq!(st, Some(0));
+        // GSP_RM_ALLOC (client, parent, object, class), then the event's parameters
+        assert_eq!(
+            [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8), rd(&sent, 12)],
+            [client, compute, event, 0x79]
+        );
+        // hSrcResource filled in, the OS-event pointer stays kernel-side, and GSP-RM is asked to post the event
+        // back to the client RM (`EVENT_POST_EVENT`) as NVIDIA's GSP client does
+        assert_eq!(rd(&sent, H + 4), compute);
+        assert_eq!(rd(&sent, H + 0x10), 0);
+        assert_eq!(rd(&sent, H + 0x0c), FLAG_CLIENT_RM | 1);
+    }
+
+    #[test]
+    fn freed_event_and_client_drop_their_queued_gsp_posts() {
+        use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
+        let gpu = 0x0007_0008u32;
+        let owner = 0x7778u64;
+        let client = 0xc1e0_0008u32;
+        let other = 0xc1e0_0009u32;
+        let compute = 0xc5c0_0008u32;
+        let event = 0x0079_0008u32;
+        let event2 = 0x0079_0009u32;
+        drop_client(gpu, client);
+        for (parent, object, class) in [
+            (0, client, CLASS_ROOT),
+            (client, compute, 0xc5c0),
+            (compute, event, 0x79),
+        ] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client,
+                parent,
+                object,
+                class,
+                ..EMPTY
+            }));
+        }
+        let free_reply = [0u8; FREE_PAYLOAD_BYTES];
+        let mut node = Node::new();
+        // `queued`: what the IRQ drain or an earlier RPC `wait()` read and gpu_events has not delivered yet
+        let mut free_with_queued = |queued: &[(u32, u32)], free: &mut dyn FnMut(&mut Node)| {
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &free_reply)], |gsp| {
+                for &(c, e) in queued {
+                    gsp.test_post_event(c, e);
+                }
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    free(&mut node);
+                    let g = ga10x::get(gpu).unwrap();
+                    let mut left = std::vec::Vec::new();
+                    while let Some(pe) = g.take_gsp_posted_event() {
+                        left.push((pe.client, pe.event));
+                    }
+                    left
+                })
+            })
+        };
+        let after_event_free = free_with_queued(
+            &[
+                (client, event),
+                (other, event),
+                (client, event2),
+                (client, event),
+            ],
+            &mut |node| {
+                assert_eq!(
+                    rm_free_object(&mut node.gpu_nice, &node.gpus, client, compute, event, true, false),
+                    Some(Ok(0))
+                );
+            },
+        );
+        let after_client_free = free_with_queued(&after_event_free, &mut |node| {
+            assert_eq!(free_client(&mut node.gpu_nice, &node.gpus, client, owner), 0);
+        });
+        drop_client(gpu, client);
+        // the freed event's posts go; another client's post for the same handle and the client's other event stay
+        assert_eq!(after_event_free, [(other, event), (client, event2)]);
+        // the freed client's posts go
+        assert_eq!(after_client_free, [(other, event)]);
+    }
+
+    #[test]
+    fn gsp_posts_wake_only_events_on_the_posting_gpu() {
+        use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
+        unsafe extern "C" {
+            fn nv_rs_test_fast_nonstall_clear_posts();
+            fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
+        }
+        let gpu = 0x0007_000au32;
+        let other_gpu = 0x0007_000bu32;
+        let client = 0xc1e0_000au32;
+        let stale = 0x0079_000au32;
+        let live = 0x0079_000bu32;
+        let (file_other, file_ours) = (0x7779u64, 0x777au64);
+        let mut node = Node::new();
+        // `(client, stale)` is another owner's event on `other_gpu` (the handles of a client whose free
+        // `gpu`'s GSP-RM refused, reused there); `(client, live)` is an event on `gpu`
+        let registered = [(1, file_other, stale, other_gpu), (2, file_ours, live, gpu)];
+        for (serial, file, handle, gpu_id) in registered {
+            let fd = serial as u32;
+            *node.classes.events.os.ensure_slot().unwrap() = Some(OsEvent {
+                client,
+                fd,
+                file,
+                serial,
+            });
+            *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
+                client,
+                handle,
+                class: CLASS_OS_EVENT,
+                source: 0x2080_000a,
+                notify_index: 0,
+                record: serial,
+                callback_fn: 0,
+                callback_arg: 0,
+                nonstall: false,
+                gpu_id,
+            });
+        }
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            // by handle, then by notifier index (hEvent 0)
+            for e in [stale, live, 0] {
+                gsp.test_post_event(client, e);
+            }
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut remaining = MAX_MM_OPS_PER_DRAIN;
+                unsafe { gpu_events((&raw mut node).cast(), gpu, 0, &mut remaining) };
+                assert!(!ga10x::get(gpu).unwrap().has_posted_events());
+            });
+        });
+        let posted = unsafe {
+            [
+                nv_rs_test_fast_nonstall_posted_count(file_other),
+                nv_rs_test_fast_nonstall_posted_count(file_ours),
+            ]
+        };
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        // `gpu`'s records never reach the event on `other_gpu`; the one on `gpu` gets its own and the by-index one
+        assert_eq!(posted, [0, 2]);
     }
 
     #[test]

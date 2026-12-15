@@ -1058,14 +1058,14 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             {
                 params[0x90 + i] = core::hint::black_box(b);
             }
-        } else if denied || system.force_p2p() == 0 {
+        } else if system.force_p2p() == 0 {
             put(params, 0x84, 0);
             // R615/R620 reports reads and writes disabled by registry, with no supported transport.
             const DISABLED_STATUS: [u8; 12] = [4, 4, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0];
             for (i, &b) in DISABLED_STATUS.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
-        } else if all_p2p_allowed {
+        } else if all_p2p_allowed && !denied {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
             // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
@@ -1929,6 +1929,7 @@ pub(crate) mod tests {
         put(&mut buf, 0x80, 2);
         assert_eq!(p2p_get_caps_v2(&TwoGpus(false), &mut buf), status::OK);
         assert_eq!(get(&buf, 0x84), 0);
+        assert_eq!(&buf[0x90..0x92], &[5, 5]);
         assert_eq!(p2p_get_caps_v2(&TwoGpus(true), &mut buf), status::OK);
         assert_eq!(get(&buf, 0x84), 0x45);
         assert_eq!(&buf[0x90..0x92], &[0, 4]);

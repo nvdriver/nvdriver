@@ -27,6 +27,11 @@ The default is zero. A value of 31 selects all five pairs. Values above
 bind and unbind attributes. Plan for a reboot to replace a driver that
 holds PCI ownership references.
 
+The process that queries capabilities, enables access and maps memory
+must have `CAP_SYS_ADMIN`. Each operation checks the current caller.
+A GPU omitted from the mask does not participate in the native provider,
+suspend gate or PCI error handling for peer leases.
+
 The tested kernel was 7.0.14-14-pve with the PCI P2PDMA provider and
 DMA-BUF mapping APIs. Each mapped extent must fit within the owner's
 identity-mapped BAR1 region, excluding the mailbox reservation. The
@@ -42,15 +47,25 @@ addresses in uncached, non-atomic PCIe mappings. A successful capability
 query alone cannot guarantee that a given range fits or that its DMA
 mapping will succeed.
 
-Channel retirement precedes group release. The driver retains resources
-when it cannot confirm that a GPU has stopped using them. Suspend gates
-new peer work on the affected endpoints until resume. Device removal
-permanently invalidates the route for the current module instance.
+Channel retirement precedes group release. A failed operation that never
+reached firmware can be retried. A missing reply after submission keeps
+the affected resources pinned until the driver can confirm retirement.
 
-In native mode the TU116 R580 path can clear eligible client allocations
-of at least 64 KiB with a synchronous copy engine. The first clear checks
-both ends of the allocation. An unconfirmed submission cannot safely
-fall back to a CPU clear, so further grants on that GPU are blocked.
+After a full unmap the driver can reuse a lease slot once the requester
+has no channels using that address space, the GPU flush and global
+memory barrier complete, and PCI reports no pending transactions.
+Unknown channel identities and unconfirmed invalidations delay reuse.
+An unrelated channel with a known, distinct address space can stay open.
+
+Suspend gates new peer work on the affected endpoints until resume. A
+PCI error or removal closes admission on that endpoint for the rest
+of the module lifetime. Removal stops the runtime before attempting
+requester retirement. If PCI cannot confirm DMA quiescence the driver
+retains the pins. Hot unplug remains unsupported.
+
+VRAM clearing uses the upstream copy engine and its fallback path.
+Allocation remains blocked while the GPU is quarantined or a failed
+scrubber still has a live firmware client.
 
 ## Offline checks
 

@@ -19,7 +19,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
-use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
+use nv_rs_core::rmapi::gpu::{self, GpuFacts, PciBars};
 use nv_rs_core::rmapi::memory::{os_desc_prepin, OsDescPin};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
@@ -231,6 +231,166 @@ pub(crate) unsafe fn ga10x_facts(
             }
         }
         (*node_ptr).gpus.set_mobile(gpu_id, mobile);
+    }
+}
+
+/// True when the RM API node exists. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_memory_ready() -> bool {
+    unsafe { !RMAPI_NODE_PTR.is_null() }
+}
+
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_scrub_armed(gpu_id: u32) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
+        }
+        (*node_ptr).classes.memory.scrub_armed(gpu_id)
+    }
+}
+
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_arm_scrub(gpu_id: u32) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
+        }
+        (*node_ptr).classes.memory.arm_scrub(gpu_id)
+    }
+}
+
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_scrub_closed(gpu_id: u32) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
+        }
+        (*node_ptr).classes.memory.scrub_closed(gpu_id)
+    }
+}
+
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_disarm_scrub(gpu_id: u32) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        (*node_ptr).classes.memory.disarm_scrub(gpu_id);
+    }
+}
+
+/// The caller holds the RM API node's lock. The next arm queues the heap zero again.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_forget_heap_zeroed(gpu_id: u32) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        (*node_ptr).classes.memory.forget_heap_zeroed(gpu_id);
+    }
+}
+
+/// The caller holds the RM API node's lock. Applies the destruct decision to the
+/// span table. A null node has nothing to release.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_apply_scrub_release(
+    gpu_id: u32,
+    waited: bool,
+    client_stopped: bool,
+    reached: Option<u32>,
+    zero: &mut dyn FnMut(u64, u64) -> bool,
+) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        nv_rs_core::rmapi::channel::apply_scrub_release_table(
+            &mut (*node_ptr).classes.memory,
+            gpu_id,
+            waited,
+            client_stopped,
+            reached,
+            zero,
+        );
+    }
+}
+
+/// The caller holds the RM API node's lock. Zeros spans parked after a drop.
+/// A null node has nothing parked. False: the zero failed and the gpu is closed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_prepare_dropped_boot(
+    gpu_id: u32,
+    zero: &mut dyn FnMut(u64, u64) -> bool,
+) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return true;
+        }
+        nv_rs_core::rmapi::channel::prepare_dropped_boot(
+            &mut (*node_ptr).classes.memory,
+            gpu_id,
+            zero,
+        )
+    }
+}
+
+/// The caller holds the RM API node's lock. Queues this load's zero of the free
+/// client heap `[base, last]` (`channel::zero_client_heap`). False: no node, or
+/// the zero was not queued and the gpu is closed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_zero_client_heap(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    submit: &mut dyn FnMut(u64, u64, &mut dyn FnMut(u64, u64, u32) -> bool) -> bool,
+) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
+        }
+        nv_rs_core::rmapi::channel::zero_client_heap(
+            &mut (*node_ptr).classes.memory,
+            gpu_id,
+            nv_rs_core::rmapi::memory::VideoRegion { base, last },
+            submit,
+        )
+    }
+}
+
+/// The caller holds the RM API node's lock. False when the node is missing or the hold list is full.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_hold_video(gpu_id: u32) -> bool {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return false;
+        }
+        (*node_ptr).classes.memory.hold_video(gpu_id)
+    }
+}
+
+/// The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_clear_video_hold(gpu_id: u32) {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return;
+        }
+        (*node_ptr).classes.memory.clear_video_hold(gpu_id);
     }
 }
 
@@ -692,208 +852,9 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         let bar1_a = gpus.bar1_phys(local_gpu)?;
         let bar0_b = gpus.bar0_phys(remote_gpu)?;
         let bar1_b = gpus.bar1_phys(remote_gpu)?;
-        if let Some((peer_a, _)) =
-            engines.setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, remote_gpu, bar0_b, bar1_b)
-        {
-            return Some(peer_a);
-        }
-        // Q156: the GA10x/GSP-RM arm. When the LiveEngine path has no engines for
-        // this pair (the TU104 route never activates one) and both GPUs are
-        // ga10x-live, the pair state lives in the GA10x peer table below and the
-        // mailbox is programmed through GSP-RM controls
-        // (`gsp_route::ga10x_setup_p2p_mailbox`). A failed setup returns `None`:
-        // no peer_id is handed out for an unprogrammed pair.
-        if crate::gsp_route::ga10x_gpu(local_gpu) && crate::gsp_route::ga10x_gpu(remote_gpu) {
-            if let Some(peer_a) = ga10x_p2p_peer_id_for(local_gpu, remote_gpu) {
-                return Some(peer_a);
-            }
-            return ga10x_p2p_setup(local_gpu, remote_gpu).map(|(peer_a, _)| peer_a);
-        }
-        None
-    }
-}
-
-/// Q156: one slot of the GA10x per-pair P2P peer table — the slot's index IS the
-/// GPU's peer_id for the pair (8 slots per GPU, mirroring `LiveEnginePool`'s
-/// `p2p_peers` slot semantics in `rmapi_engine.rs`).
-#[cfg(not(nv_rs_edu_guest))]
-#[derive(Clone, Copy)]
-struct Ga10xP2pSlot {
-    remote_gpu_id: u32,
-    remote_peer_id: u8,
-    refcount: u32,
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-impl Ga10xP2pSlot {
-    const EMPTY: Self = Self {
-        remote_gpu_id: 0,
-        remote_peer_id: 0,
-        refcount: 0,
-    };
-}
-
-/// Q156: the 8 peer slots of one GA10x GPU.
-#[cfg(not(nv_rs_edu_guest))]
-#[derive(Clone, Copy)]
-struct Ga10xP2pGpu {
-    gpu_id: u32,
-    slots: [Ga10xP2pSlot; 8],
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-impl Ga10xP2pGpu {
-    const EMPTY: Self = Self {
-        gpu_id: 0,
-        slots: [Ga10xP2pSlot::EMPTY; 8],
-    };
-}
-
-/// Q156: the GA10x per-pair peer table — the ONE owner of GA10x P2P pair state
-/// (Q156 site 1). Construct-time setup (`Node::p2p_object` through the `Engine`
-/// trait's kernel implementation) and the lazy `ensure_p2p_peer_id` path share this
-/// table and its refcounts, mirroring stock's ownership (the P2P-object construct
-/// calls `kbusCreateP2PMapping_HAL` once per pair). Serialized by the RM API node
-/// lock, like `LIVE_ENGINES`.
-#[cfg(not(nv_rs_edu_guest))]
-static mut GA10X_P2P_PEERS: [Ga10xP2pGpu; crate::rmapi_engine::MAX_LIVE_GPUS] =
-    [Ga10xP2pGpu::EMPTY; crate::rmapi_engine::MAX_LIVE_GPUS];
-
-#[cfg(not(nv_rs_edu_guest))]
-fn ga10x_p2p_table() -> &'static mut [Ga10xP2pGpu; crate::rmapi_engine::MAX_LIVE_GPUS] {
-    unsafe { &mut *ptr::addr_of_mut!(GA10X_P2P_PEERS) }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-fn ga10x_p2p_entry(gpu: u32) -> Option<&'static mut Ga10xP2pGpu> {
-    ga10x_p2p_table().iter_mut().find(|e| e.gpu_id == gpu)
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-fn ga10x_p2p_entry_or_new(gpu: u32) -> Option<&'static mut Ga10xP2pGpu> {
-    let t = ga10x_p2p_table();
-    let idx = match t.iter().position(|e| e.gpu_id == gpu) {
-        Some(i) => i,
-        None => {
-            let i = t.iter().position(|e| e.gpu_id == 0)?;
-            t[i].gpu_id = gpu;
-            i
-        }
-    };
-    Some(&mut t[idx])
-}
-
-/// Q156: `local`'s peer_id for the GA10x pair (`local`, `remote`), if the pair is
-/// programmed and held (refcount > 0). Does not allocate or refcount — the read
-/// side of the table, mirroring `LiveEnginePool::peer_id_for`.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_p2p_peer_id_for(local: u32, remote: u32) -> Option<u8> {
-    let e = ga10x_p2p_entry(local)?;
-    e.slots
-        .iter()
-        .position(|s| s.remote_gpu_id == remote && s.refcount > 0)
-        .map(|idx| idx as u8)
-}
-
-/// Q156: allocates (or refcounts) the GA10x pair (`local`, `remote`) and programs
-/// its mailbox through GSP-RM (`gsp_route::ga10x_setup_p2p_mailbox`), returning
-/// `(peer_local, peer_remote)`. Mirrors `LiveEnginePool::setup_p2p_mailbox`'s
-/// contract: an already-programmed pair is refcounted and returned as-is; a fresh
-/// pair takes the first free slot on each GPU with refcount 1. The slots are
-/// committed to the table only AFTER the hardware setup succeeds — a failed
-/// control leaves no pair state behind, and `None` is returned.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)> {
-    if tu116_pair(local,remote) { return None; }
-    unsafe {
-        if local == 0 || remote == 0 || local == remote {
-            return None;
-        }
-        if !crate::gsp_route::ga10x_gpu(local) || !crate::gsp_route::ga10x_gpu(remote) {
-            return None;
-        }
-        if let Some(pa) = ga10x_p2p_peer_id_for(local, remote) {
-            let pb = ga10x_p2p_peer_id_for(remote, local)?;
-            let ea = ga10x_p2p_entry(local)?;
-            ea.slots[pa as usize].refcount = ea.slots[pa as usize].refcount.saturating_add(1);
-            let eb = ga10x_p2p_entry(remote)?;
-            eb.slots[pb as usize].refcount = eb.slots[pb as usize].refcount.saturating_add(1);
-            return Some((pa, pb));
-        }
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() {
-            return None;
-        }
-        let gpus = &(&*ptr).gpus;
-        let bar0_l = gpus.bar0_phys(local)?;
-        let bar0_r = gpus.bar0_phys(remote)?;
-        let pa = {
-            let e = ga10x_p2p_entry_or_new(local)?;
-            e.slots.iter().position(|s| s.remote_gpu_id == 0)? as u8
-        };
-        let pb = {
-            let e = ga10x_p2p_entry_or_new(remote)?;
-            e.slots.iter().position(|s| s.remote_gpu_id == 0)? as u8
-        };
-        if !crate::gsp_route::ga10x_setup_p2p_mailbox(local, bar0_l, remote, bar0_r, pa, pb) {
-            return None;
-        }
-        let ea = ga10x_p2p_entry(local)?;
-        ea.slots[pa as usize] = Ga10xP2pSlot {
-            remote_gpu_id: remote,
-            remote_peer_id: pb,
-            refcount: 1,
-        };
-        let eb = ga10x_p2p_entry(remote)?;
-        eb.slots[pb as usize] = Ga10xP2pSlot {
-            remote_gpu_id: local,
-            remote_peer_id: pa,
-            refcount: 1,
-        };
-        Some((pa, pb))
-    }
-}
-
-/// Q156: releases one reference on the GA10x pair (`local`, `remote`); when the
-/// refcount reaches 0 the mailbox is destroyed through GSP-RM
-/// (`gsp_route::ga10x_teardown_p2p_mailbox`, issuing the DESTROY control per GPU)
-/// and both slots are freed. A pair that is not in the table is a no-op (the
-/// LiveEngine path owns it, or it was never set up).
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_p2p_release(local: u32, remote: u32) {
-    let (pa, pb, last) = {
-        let Some(ea) = ga10x_p2p_entry(local) else {
-            return;
-        };
-        let Some(pa) = ea
-            .slots
-            .iter()
-            .position(|s| s.remote_gpu_id == remote && s.refcount > 0)
-        else {
-            return;
-        };
-        let pb = ea.slots[pa].remote_peer_id as usize;
-        let new_rc = ea.slots[pa].refcount.saturating_sub(1);
-        ea.slots[pa].refcount = new_rc;
-        if pb < 8 {
-            if let Some(eb) = ga10x_p2p_entry(remote) {
-                if eb.slots[pb].remote_gpu_id == local {
-                    eb.slots[pb].refcount = new_rc;
-                }
-            }
-        }
-        (pa as u8, pb as u8, new_rc == 0)
-    };
-    if last {
-        crate::gsp_route::ga10x_teardown_p2p_mailbox(local, pa, remote, pb);
-        if let Some(ea) = ga10x_p2p_entry(local) {
-            ea.slots[pa as usize] = Ga10xP2pSlot::EMPTY;
-        }
-        if let Some(eb) = ga10x_p2p_entry(remote) {
-            if eb.slots[pb as usize].remote_gpu_id == local {
-                eb.slots[pb as usize] = Ga10xP2pSlot::EMPTY;
-            }
-        }
+        engines
+            .setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, remote_gpu, bar0_b, bar1_b)
+            .map(|(peer_a, _)| peer_a)
     }
 }
 
@@ -906,21 +867,9 @@ pub(crate) unsafe fn p2p_peer_ids(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
             return None;
         }
         let engines = &*ptr::addr_of!(LIVE_ENGINES);
-        if let (Some(pa), Some(pb)) = (
-            engines.peer_id_for(gpu_a, gpu_b),
-            engines.peer_id_for(gpu_b, gpu_a),
-        ) {
-            return Some((pa, pb));
-        }
-        // Q156: GA10x pairs programmed through GSP-RM live in the peer table below
-        // (site 1 owns all GA10x pair state; every reader consults the same table).
-        match (
-            ga10x_p2p_peer_id_for(gpu_a, gpu_b),
-            ga10x_p2p_peer_id_for(gpu_b, gpu_a),
-        ) {
-            (Some(pa), Some(pb)) => Some((pa, pb)),
-            _ => None,
-        }
+        let pa = engines.peer_id_for(gpu_a, gpu_b)?;
+        let pb = engines.peer_id_for(gpu_b, gpu_a)?;
+        Some((pa, pb))
     }
 }
 
@@ -952,7 +901,7 @@ pub(crate) fn tu116_pair(a: u32, b: u32) -> bool {
 
 pub(crate) fn native_pair(local:u32, remote:u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
-    unsafe { RMAPI_NODE_PTR.as_ref().is_some_and(|n| n.gpus.native_pair(local,remote)) }
+    unsafe { RMAPI_NODE_PTR.as_ref().is_some_and(|n| n.gpus.native_access(local,remote)) }
     #[cfg(nv_rs_edu_guest)]
     { let _ = (local,remote); false }
 }
@@ -989,11 +938,11 @@ pub(crate) unsafe fn nvlink_link_count(_gpu_a: u32, _gpu_b: u32) -> u32 {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
     unsafe {
-        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b || pcie_peer_denied(gpu_a, gpu_b) {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return None;
         }
         let _node_guard = RmapiNodeLockGuard::acquire();
-        if !p2p_transport_allowed(gpu_a, gpu_b) {
+        if pcie_peer_denied(gpu_a, gpu_b) || !p2p_transport_allowed(gpu_a, gpu_b) {
             return None;
         }
         let ptr = RMAPI_NODE_PTR;
@@ -2100,6 +2049,9 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
     unsafe {
+        if ga10x_scrub_armed(gpu_id) {
+            ga10x_disarm_scrub(gpu_id);
+        }
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_gpu(gpu_id);
@@ -3627,7 +3579,7 @@ pub(crate) unsafe fn flush_one_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
 
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
-/// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
+/// Returns `true` only after a completed invalidate. Lock contention and failed flushes defer release.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe extern "C" {
@@ -5719,6 +5671,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         {
             set_live_pstate_low_power(gpu_id, false);
             let _ = crate::ga10x::end(gpu_id, true);
+            // A waited teardown already dropped the channel without closing. Closing
+            // again would leave scrub-on-free off for the rest of this load.
+            if ga10x_scrub_armed(gpu_id) {
+                ga10x_disarm_scrub(gpu_id);
+            }
+            (*node).classes.memory.forget_heap_zeroed(gpu_id);
+            // A later GPU at this BDF must not inherit a hold. While DMA is
+            // quarantined the CE may still write, so the hold stays.
+            if !crate::ga10x::dma_quarantined(gpu_id) {
+                ga10x_clear_video_hold(gpu_id);
+            }
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
         // Devices bound to the GPU go first, whoever owns them.
@@ -6239,16 +6202,49 @@ pub(crate) unsafe fn modeset_vram_alloc(
         wr64(block, 64, size);
         wr64(block, 72, eff_align);
 
-        // zeroed like class 0x40: user space maps this through a DRM GEM object
-        let granted = match node.classes.alloc_scrubbed_video(
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            gpu_id,
-            block,
-            (&region, false),
-        ) {
-            Ok(v) => v,
-            Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
-            Err(_) => return -12, // -ENOMEM
+        // Same fault latch and scrub wait as a client 0x40 alloc. `video_alloc` alone
+        // neither skips a live SCRUBBING span nor sees an unclean CE retire.
+        // `Fallback` is not a finished scrub: zero it before scanout can map it,
+        // the way a client 0x40 alloc does.
+        let pte_kind = if (flags & 2) != 0 {
+            if is_turing_plus {
+                0x06
+            } else {
+                0xfe
+            }
+        } else {
+            0x00
+        };
+        let granted = {
+            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            match gpu::grant_client_video(
+                &mut node.classes.memory,
+                engine,
+                gpu_id,
+                block,
+                &region,
+                is_turing_plus,
+            ) {
+                Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video)) => video,
+                Ok(nv_rs_core::rmapi::memory::ScrubGrant::Fallback(video)) => {
+                    if nv_rs_core::rmapi::channel::zero_granted_video(
+                        &node.classes.memory,
+                        engine,
+                        &node.classes.channels,
+                        gpu_id,
+                        &video,
+                        pte_kind,
+                    )
+                    .is_err()
+                    {
+                        node.classes.memory.free_scatter_id(video.scatter_id);
+                        return -12; // -ENOMEM
+                    }
+                    video
+                }
+                Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
+                Err(_) => return -12, // -ENOMEM
+            }
         };
 
         let mut handle = 0u32;
@@ -6266,17 +6262,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
             }
         }
         if handle == 0 {
+            node.classes.memory.free_scatter_id(granted.scatter_id);
             return -12; // -ENOMEM
         }
-        let pte_kind = if (flags & 2) != 0 {
-            if is_turing_plus {
-                0x06
-            } else {
-                0xfe
-            }
-        } else {
-            0x00
-        };
         if node
             .classes
             .memory
@@ -6290,7 +6278,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
                     bytes: granted.size,
                     page: granted.page,
                     pte_kind,
-                    scatter_id: 0,
+                    scatter_id: granted.scatter_id,
                 },
                 p2p: 0,
                 device_read_only: false,
@@ -6298,6 +6286,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
             })
             .is_err()
         {
+            node.classes.memory.free_scatter_id(granted.scatter_id);
             return -12; // -ENOMEM
         }
 
@@ -6341,18 +6330,40 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
         }
         let node = &mut *node_ptr;
         if let Some(obj) = node.classes.memory.find(MODESET_VRAM_CLIENT, handle) {
-            let obj_gpu = obj.gpu;
-            if gpu_id == 0 || obj_gpu == gpu_id {
+            if gpu_id == 0 || obj.gpu == gpu_id {
+                let gpu = obj.gpu;
+                let backing = obj.backing;
+                // BAR1 first: a kernel `ioremap` and a dynamic BAR1 cookie go before the
+                // frames are scrubbed or handed back (#1272).
                 node.classes
                     .memory
                     .drop_mappings(MODESET_VRAM_CLIENT, handle, |mapping| {
                         nv_rs_core::rmapi::memory::release_video_mapping(
                             &mut KernelOs,
-                            obj_gpu,
+                            gpu,
                             mapping,
                         );
                     });
-                let _ = node.classes.memory.remove(MODESET_VRAM_CLIENT, handle);
+                if node
+                    .classes
+                    .memory
+                    .remove(MODESET_VRAM_CLIENT, handle)
+                    .is_some()
+                {
+                    // A Wayland client may still hold the scanout through an
+                    // imported duplicate or an export pin.
+                    #[cfg(not(nv_rs_edu_guest))]
+                    nv_rs_core::rmapi::channel::release_video_if_unreferenced(
+                        &mut node.classes.memory,
+                        &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                        gpu,
+                        backing,
+                    );
+                    #[cfg(nv_rs_edu_guest)]
+                    {
+                        let _ = (gpu, backing);
+                    }
+                }
             }
         }
     }
@@ -7820,6 +7831,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
             (&mut *node).gpus.lab_vmm = nv_rs_lab_read_enabled();
             unsafe extern "C" { fn nv_rs_native_mask() -> u32; }
             (&mut *node).gpus.native_mask = nv_rs_native_mask();
+            (&mut *node).gpus.native_caller = Some(|| nv_rs_os_capable_admin());
         }
         0
     }
@@ -8953,10 +8965,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
             pte_kind: 0,
             scatter_id: p.scatter_id,
         };
-        let memory = &mut (&mut *node).classes.memory;
-        memory.unpin_export(p.gpu, backing);
-        if !memory.has_backing_ref(p.gpu, backing) {
-            memory.release_video_scatter(backing);
+        let gpu = p.gpu;
+        let node = &mut *node;
+        node.classes.memory.unpin_export(gpu, backing);
+        #[cfg(not(nv_rs_edu_guest))]
+        nv_rs_core::rmapi::channel::release_video_if_unreferenced(
+            &mut node.classes.memory,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            gpu,
+            backing,
+        );
+        #[cfg(nv_rs_edu_guest)]
+        if !node.classes.memory.has_backing_ref(gpu, backing) {
+            node.classes.memory.release_video_scatter(backing);
         }
     }
 }

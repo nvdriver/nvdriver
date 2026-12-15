@@ -1410,7 +1410,7 @@ fn external_mappings_follow_uvm_map_external_allocation() {
         mock.taken(),
         ["map_external 101 5c000052 200100000 1000 0 1"]
     );
-    // Two entries: when the second fails, the first mapping of this call is torn down.
+    // A known preflight failure must never publish even the first mapping.
     let unknown = attributes(&UUID_C, [0; 5]);
     assert_eq!(
         map(
@@ -1423,10 +1423,30 @@ fn external_mappings_follow_uvm_map_external_allocation() {
         ),
         DEVICE
     );
+    assert!(mock.taken().is_empty());
+    assert!(file.external_object(0x2_0020_0000, 0x1000).is_none());
+
+    // A failure discovered during installation still rolls the first GPU back.
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    let _ = mock.taken();
+    mock.fail_map_token = Some((0x102, status::NO_MEMORY));
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            0x2_0020_0000,
+            0x1000,
+            &[default.clone(), attributes(&UUID_B, [1, 0, 0, 0, 0])],
+            2
+        ),
+        status::NO_MEMORY.0
+    );
+    mock.fail_map_token = None;
     assert_eq!(
         mock.taken(),
         [
             "map_external 101 5c000052 200200000 1000 0 1",
+            "map_external 102 5c000052 200200000 1000 0 1",
             "unmap_external 101 200200000 1000"
         ]
     );

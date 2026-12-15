@@ -16,23 +16,44 @@ def body(text, name):
 model = r"""
 #include <stdbool.h>
 #include <stdio.h>
+#include <errno.h>
 #include <assert.h>
 struct bus { unsigned number; };
-struct pci_dev { bool member; struct bus *bus; };
+struct pci_dev { unsigned vendor; struct bus *bus; unsigned device, devfn, dev; };
+struct nv_rs_pci { int error; };
+static int nv_rs_uvm_lock, rm_lock, retired;
+#define nv_rs_rmapi_node_lock() mutex_lock(&rm_lock)
+#define nv_rs_rmapi_node_unlock() mutex_unlock(&rm_lock)
+#define nv_rs_pci_quiesce_dma(p) ((p)->error)
+#define nv_rs_uvm_retire_gpu_page_trees(d) do { assert(rm_lock && nv_rs_uvm_lock); retired++; } while(0)
+#define dev_warn(...) ((void)0)
+typedef unsigned u32;
+static unsigned tu116_native_mask = 1, force_p2p = 0x11;
+static bool peer_route_probe, peer_vmm_read, peer_vmm_relay;
+struct nv_peer_buf { struct pci_dev *owner, *requester; bool invalid; };
+#define nv_peer_registered(p) ((p) != NULL)
+#define to_pci_dev(p) (p)
+#define pci_channel_offline(d) false
+#define pci_dev_is_disconnected(d) false
+#define PCI_VENDOR_ID_NVIDIA 1
+#define pci_domain_nr(b) 0
+#define READ_ONCE(v) (v)
 static unsigned long nv_peer_pm_holds;
 static int provider_calls;
 #define BIT(n) (1UL << (n))
 #define pcim_p2pdma_init(d) (++provider_calls, 0)
-static int nv_peer_active, nv_peer_gate;
-static bool nv_peer_blocked;
-#define nv_peer_member(d) ((d)->member)
+static int nv_peer_refs[9], nv_peer_gate;
+static unsigned long nv_peer_blocked;
 #define mutex_lock(p) assert(!(*(p))++)
 #define mutex_unlock(p) assert((*(p))-- == 1)
 #define atomic_read(p) (*(p))
 #define WRITE_ONCE(a,b) ((a)=(b))
 """
-model += body(uvm, "bool nv_rs_peer_block_endpoint(")
-for name in ("static bool nv_peer_pair_suspended(", "bool nv_rs_peer_pm_busy(", "void nv_rs_peer_pm_done(", "int nv_rs_peer_provider_init("):
+model += body((root / "kernel-open/nvidia/rmapi_node.c").read_text(), "bool nv_rs_native_policy_enabled(")
+for name in ("u32 nv_rs_native_mask(", "static int nv_peer_slot(", "static bool nv_peer_member(", "bool nv_rs_peer_block_endpoint(", "void nv_rs_peer_retire_requester("):
+    model += "\n" + body(uvm, name)
+for name in ("static bool nv_peer_endpoint(", "bool nv_rs_peer_drainable(", "bool nv_rs_peer_valid(",
+             "static bool nv_peer_pair_suspended(", "bool nv_rs_peer_pm_busy(", "void nv_rs_peer_pm_done(", "int nv_rs_peer_provider_init("):
     model += "\n" + body(uvm, name)
 model += """
 static int asleep, runtime;
@@ -42,10 +63,21 @@ static int asleep, runtime;
 model += r"""
 int main(void) {
     struct bus a = {0x21}, b = {0x29};
-    struct pci_dev gpu = {true, &a}, second = {true, &b}, other = {false, &b};
+    struct pci_dev gpu = {true, &a, 0x21c4}, second = {true, &b, 0x21c4}, other = {false, &b};
+    struct bus c = {0x28};
+    struct pci_dev third = {true, &c, 0x21c4};
+    assert(nv_peer_member(&gpu) && nv_peer_member(&second));
+    assert(!nv_peer_member(&third) && !nv_rs_peer_block_endpoint(&third));
+    assert(!nv_rs_peer_provider_init(&third) && provider_calls == 0);
+    force_p2p = 0;
+    assert(!nv_peer_member(&gpu) && !nv_peer_member(&second));
+    force_p2p = 0x200;
+    assert(!nv_peer_member(&gpu));
+    force_p2p = 0x11;
+    tu116_native_mask = 31;
     assert(!nv_rs_peer_provider_init(&other) && provider_calls == 0);
     assert(!nv_rs_peer_provider_init(&gpu) && provider_calls == 1);
-    nv_peer_active = 1;
+    nv_peer_refs[0] = 1;
     assert(!nv_rs_peer_pm_busy(&other));
     assert(nv_rs_peer_pm_busy(&gpu));
     if (nv_peer_blocked) {
@@ -53,7 +85,7 @@ int main(void) {
         return 1;
     }
     assert(!nv_peer_gate && !nv_peer_pm_holds);
-    nv_peer_active = 0;
+    nv_peer_refs[0] = 0;
     assert(!nv_rs_peer_pm_busy(&gpu) && !nv_rs_peer_pm_busy(&second));
     assert(nv_peer_pm_holds == (BIT(0) | BIT(8)));
     asleep = runtime = 1;
@@ -64,8 +96,7 @@ int main(void) {
     runtime = 0;
     nv_rs_pm_reopen_peer_if_active(&gpu, 0);
     assert(nv_peer_pm_holds == BIT(8));
-    struct bus c = {0x28};
-    struct pci_dev third = {true, &c};
+
     assert(nv_peer_pair_suspended(&gpu, &second));
     assert(nv_peer_pair_suspended(&second, &gpu));
     assert(!nv_peer_pair_suspended(&third, &gpu));
@@ -75,10 +106,22 @@ int main(void) {
     assert(nv_peer_pair_suspended(&third, &second));
     assert(!nv_peer_pair_suspended(&gpu, &second));
     nv_rs_peer_pm_done(&third);
-    nv_peer_active = 1;
+    nv_peer_refs[0] = 1;
+    struct nv_peer_buf inbound = { &gpu, &second }, outbound = { &second, &gpu };
+    assert(nv_rs_peer_valid(&inbound) && nv_rs_peer_valid(&outbound));
     assert(nv_rs_peer_block_endpoint(&gpu));
+    assert(!nv_rs_peer_valid(&inbound) && !nv_rs_peer_valid(&outbound));
+    assert(nv_rs_peer_drainable(&inbound) && !nv_rs_peer_drainable(&outbound));
     nv_rs_peer_pm_done(&gpu);
-    assert(nv_peer_blocked);
+    assert(nv_peer_blocked == BIT(0));
+    assert(!nv_rs_peer_pm_busy(&third));
+    struct nv_rs_pci pci = { -1 };
+    nv_rs_peer_retire_requester(&gpu, &pci);
+    assert(!retired && !nv_peer_gate && !rm_lock && !nv_rs_uvm_lock);
+    pci.error = 0;
+    nv_rs_peer_retire_requester(&gpu, &pci);
+    assert(retired == 1 && !nv_peer_gate && !rm_lock && !nv_rs_uvm_lock);
+    assert(nv_rs_peer_provider_init(&gpu) == -EBUSY);
     assert(nv_rs_peer_pm_busy(&gpu) && nv_peer_blocked);
     return 0;
 }
@@ -113,6 +156,7 @@ with tempfile.TemporaryDirectory() as t:
 typedef unsigned int u32;
 typedef unsigned long long u64;
 struct pci_dev;
+struct nv_rs_pci;
 """ + gate + "\n#if !NV_RS_HAS_PEER_DMA\n" + stubs + """
 #endif
 int main(void) {

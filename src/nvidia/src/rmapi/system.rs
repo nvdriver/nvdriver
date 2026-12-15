@@ -67,6 +67,8 @@ pub struct GpuTable {
     pub force_p2p: u32,
     pub lab_vmm: bool,
     pub native_mask: u32,
+    /// Kernel policy is evaluated on the calling thread, never cached at probe.
+    pub native_caller: Option<fn() -> bool>,
     pub props: SystemProps,
 }
 
@@ -78,6 +80,11 @@ impl Gpu {
 }
 
 impl GpuTable {
+    /// Pair membership is also needed by teardown workers without user credentials.
+    pub fn native_access(&self, a: u32, b: u32) -> bool {
+        self.native_pair(a, b) && self.native_caller.is_some_and(|check| check())
+    }
+
     pub fn native_pair(&self, a: u32, b: u32) -> bool {
         let other = match (a, b) {
             (0x2900, x) | (x, 0x2900) => x,
@@ -116,6 +123,7 @@ impl GpuTable {
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             lab_vmm: false,
             native_mask: 0,
+            native_caller: None,
             props: SystemProps::new(),
         }
     }
@@ -635,13 +643,13 @@ impl SystemView for GpuTable {
     }
     fn pcie_peer_denied(&self, local: u32, remote: u32) -> bool {
         local != remote
-            && ((self.tu116_pair(local, remote) && !self.native_pair(local, remote))
+            && ((self.tu116_pair(local, remote) && !self.native_access(local, remote))
                 || (self.force_p2p == 0
                     && (self.nvlink_link_mask(local, remote) == 0
                         || self.nvlink_link_mask(remote, local) == 0)))
     }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        self.native_pair(gpu_a, gpu_b) || self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+        self.native_access(gpu_a, gpu_b) || self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
@@ -1003,6 +1011,19 @@ mod tu116_admission {
         // The native mask permits translated peer mappings only. It must
         // never enable generic physical BAR DMA through a translating IOMMU.
         table.set_translating_iommu(0x2900, true);
+        fn admin() -> bool {
+            true
+        }
+        fn user() -> bool {
+            false
+        }
+        table.native_mask = 16;
+        table.native_caller = Some(user);
+        assert!(table.native_pair(0x2800, 0x2900));
+        assert!(table.pcie_peer_denied(0x2800, 0x2900));
+        assert!(!table.pcie_p2p_allowed(0x2800, 0x2900));
+        table.native_caller = Some(admin);
+        table.native_mask = 0;
         for opt in [0x11, 0x211, 0] {
             table.force_p2p = opt;
             assert!(table.pcie_peer_denied(0x2800, 0x2900));

@@ -13,7 +13,7 @@ src=r'''
 #include <stdbool.h>
 typedef unsigned long long u64;
 typedef unsigned u32;
-static bool peer_route_probe,nv_peer_blocked,nv_peer_removing;
+static bool peer_route_probe,nv_peer_blocked;
 static int nv_peer_active,nv_peer_gate,nv_peer_probed,calls,unmaps,fail;
 #define mutex_lock(p) assert(!(*(p))++)
 #define mutex_unlock(p) assert((*(p))-- == 1)
@@ -41,7 +41,6 @@ int main(void){
  #define probe(g) nv_rs_peer_probe_once(&d,g,0x1000)
  assert(probe(0x2500)<0);peer_route_probe=true;
  nv_peer_blocked=true;assert(probe(0x2500)<0);nv_peer_blocked=false;
- nv_peer_removing=true;assert(probe(0x2500)<0);nv_peer_removing=false;
  nv_peer_active=1;assert(probe(0x2500)<0);nv_peer_active=0;
  assert(probe(0x2100)<0 && !calls);
  fail=1;assert(probe(0x2500)==-EIO && !unmaps && !nv_peer_active);

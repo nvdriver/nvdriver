@@ -10,7 +10,7 @@ use nv_rs_abi::NvStatus;
 
 /// Return a CPU resource only, never a requester DMA address.
 pub fn peer_identity_resource(base: u64, mapped: u64, off: u64, len: u64) -> Option<u64> {
-    let usable = mapped.checked_sub(crate::gpu::ga10x_gsp::P2P_MAILBOX_BYTES)?;
+    let usable = mapped.checked_sub(512 * 1024)?;
     if base == 0 || len == 0 || (base | off | len) & 4095 != 0 || off.checked_add(len)? > usable {
         return None;
     }

@@ -52,16 +52,16 @@ use std::sync::atomic::{AtomicU32,Ordering};
 static FAIL:AtomicU32=AtomicU32::new(0);
 static VALID:AtomicU32=AtomicU32::new(0);
 fn bad(n:u32)->bool{FAIL.load(Ordering::SeqCst)==n}
-unsafe fn nv_rs_peer_valid(_:usize)->bool{!bad(if VALID.fetch_add(1,Ordering::SeqCst)==0 {1}else{6})}
+unsafe fn nv_rs_peer_drainable(_:usize)->bool{!bad(if VALID.fetch_add(1,Ordering::SeqCst)==0 {1}else{6})}
 unsafe fn nv_rs_peer_reads_complete(_:usize)->bool{!bad(5)}
 mod rmapi_node {pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{panic!("plain invalidate on peer path")}}
-mod gsp_route {pub fn tu116_peer_revoke(g:u32)->bool{assert_eq!(g,2);!super::bad(4)} pub fn channel_evidence_intact(_:u32)->bool{true} pub fn peer_channels_gone(g:u32)->bool{!super::bad(g)}}
+mod gsp_route {pub fn tu116_peer_revoke(g:u32)->bool{assert_eq!(g,2);!super::bad(4)} pub fn peer_evidence_ready(g:u32)->bool{g==2 || !super::bad(g)} pub fn peer_space_idle(g:u32,_:u64)->bool{!super::bad(g)}}
 struct Pin {gpu:u32}
 struct Lease {owner:usize,pin:Option<Pin>}
-struct Tree {gpu_id:u32,root_phys:u64,peer_mappings:Vec<Option<Lease>>}
+struct Tree {gpu_id:u32,rm_space_id:u64,root_phys:u64,peer_mappings:Vec<Option<Lease>>}
 """+f+"impl Tree {"+drain+"""}
 fn main(){
- let mut t=Tree{gpu_id:2,root_phys:4096,peer_mappings:vec![Some(Lease{owner:1,pin:Some(Pin{gpu:3})})]};
+ let mut t=Tree{gpu_id:2,rm_space_id:1,root_phys:4096,peer_mappings:vec![Some(Lease{owner:1,pin:Some(Pin{gpu:3})})]};
  for fault in 0..=6 {FAIL.store(fault,Ordering::SeqCst);VALID.store(0,Ordering::SeqCst);assert_eq!(t.detached_drain(),fault==0);}
  FAIL.store(0,Ordering::SeqCst);t.peer_mappings[0].as_mut().unwrap().pin=None;assert!(!t.detached_drain());
 }
@@ -74,7 +74,7 @@ static NATIVE:AtomicBool=AtomicBool::new(false);
 fn native_bar1_enabled()->bool {NATIVE.load(Ordering::SeqCst)}
 static LOCKED:AtomicBool=AtomicBool::new(false);
 unsafe fn nv_rs_peer_retire_begin(owner:usize)->bool{if owner==0{return false} assert!(!LOCKED.swap(true,Ordering::SeqCst));true}
-unsafe fn nv_rs_peer_valid(owner:usize)->bool{assert!(LOCKED.load(Ordering::SeqCst)); owner!=0}
+unsafe fn nv_rs_peer_drainable(owner:usize)->bool{assert!(LOCKED.load(Ordering::SeqCst)); owner!=0}
 unsafe fn nv_rs_peer_retire_end(){assert!(LOCKED.swap(false,Ordering::SeqCst))}
 struct Lease{owner:usize}
 struct SemaphorePoolTable;
@@ -100,3 +100,61 @@ fn main(){
 }
 """)
 print('endpoint removal race, duplicate lease and locked teardown PASS')
+
+lifecycle = "\n".join(function('uvm_node.rs', 'fn ' + name + '(') for name in (
+    'publish_peer_leases', 'finish_installing_peer_leases', 'reclaim_retired'))
+check("""
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering::SeqCst};
+static LOCKED:AtomicBool=AtomicBool::new(false);
+static BLOCK:AtomicUsize=AtomicUsize::new(0);
+static RELEASES:AtomicUsize=AtomicUsize::new(0);
+unsafe fn nv_rs_peer_retire_begin(owner:usize)->bool{
+ if BLOCK.load(SeqCst)==owner{return false}
+ assert!(!LOCKED.swap(true,SeqCst)); true
+}
+unsafe fn nv_rs_peer_valid(owner:usize)->bool{
+ assert!(LOCKED.load(SeqCst)); BLOCK.load(SeqCst)!=owner
+}
+unsafe fn nv_rs_peer_retire_end(){assert!(LOCKED.swap(false,SeqCst))}
+#[derive(PartialEq,Eq,Clone,Copy)]
+enum PeerLeaseState {Installing,Mapped,Retired}
+struct Lease{state:PeerLeaseState,owner:usize}
+impl Lease{
+ fn release(&mut self,_:usize){
+  assert!(LOCKED.load(SeqCst) && self.state==PeerLeaseState::Retired);
+  RELEASES.fetch_add(1,SeqCst);
+ }
+}
+struct Tree{peer_mappings:Vec<Option<Lease>>,dev:usize,tlb_rollback_pending:bool,drained:bool}
+impl Tree{
+ fn detached_drain(&self)->bool{self.drained}
+"""+lifecycle+"""}
+fn main(){
+ use PeerLeaseState::*;
+ let new=|owner|Some(Lease{state:Installing,owner});
+ let mut t=Tree{peer_mappings:vec![new(1),new(2)],dev:1,tlb_rollback_pending:false,drained:false};
+ for blocked in [1,2] {
+  BLOCK.store(blocked,SeqCst);
+  assert!(!t.publish_peer_leases());
+  assert!(t.peer_mappings.iter().flatten().all(|l|l.state==Installing));
+  assert!(!LOCKED.load(SeqCst));
+ }
+ BLOCK.store(0,SeqCst);
+ assert!(t.publish_peer_leases());
+ for cycle in 0..1025 {
+  assert!(t.peer_mappings.iter().flatten().all(|l|l.state==Mapped));
+  t.peer_mappings[0].as_mut().unwrap().state=Retired;
+  for (drained,pending,blocked) in [(false,false,0),(true,true,0),(true,false,1)] {
+   t.drained=drained;t.tlb_rollback_pending=pending;BLOCK.store(blocked,SeqCst);
+   t.reclaim_retired();
+   assert_eq!(RELEASES.load(SeqCst),cycle);
+  }
+  BLOCK.store(0,SeqCst);t.reclaim_retired();
+  assert!(t.peer_mappings[0].is_none() && t.peer_mappings[1].is_some());
+  assert_eq!(RELEASES.load(SeqCst),cycle+1);
+  t.peer_mappings[0]=new(1);
+  assert!(t.publish_peer_leases() && !LOCKED.load(SeqCst));
+ }
+}
+""")
+print('publication under endpoint gate and 1025 drained slot reuses PASS')

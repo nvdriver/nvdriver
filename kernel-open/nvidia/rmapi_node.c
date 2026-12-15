@@ -1042,9 +1042,14 @@ module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb,
 static unsigned int force_p2p = 0x11;
 module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
-                 "0 disables PCIe peer access between GPUs. Nonzero retains legacy read/write behavior "
+                 "Bits 0x01/0x10 enable PCIe peer read/write policy "
                  "(default 0x11), with bit 0x200 advertising atomics.");
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
+
+bool nv_rs_native_policy_enabled(void)
+{
+    return force_p2p == 0x11;
+}
 
 bool nv_rs_pcie_peers_forced_off(void)
 {

@@ -17,6 +17,41 @@ mod ioctl { pub fn put32(p:&mut [u8],i:usize,v:u32){p[i..i+4].copy_from_slice(&v
 mod channel_stop {
 """ + stop + r"""}
 use channel_stop::ChannelStop;
+mod alloc {
+ const EINVAL:i32=-22;
+ const EIO:i32=-5;
+ const RM_ALLOC_HEADER_BYTES:usize=24;
+ const SCRATCH_BYTES:usize=32;
+ mod function {pub const GSP_RM_ALLOC:u32=1;}
+ mod fw {
+  pub use crate::fw::{rd32,wr32};
+  pub fn copy(b:&mut [u8],p:&[u8]){b.copy_from_slice(p)}
+ }
+ pub struct Gpu{scratch:*mut u8, reply:Result<(u32,usize),(i32,bool)>}
+ impl Gpu{
+  fn scratch(&mut self,n:usize)->Result<&mut [u8],i32>{
+   if n>SCRATCH_BYTES{return Err(EINVAL)}
+   Ok(unsafe{core::slice::from_raw_parts_mut(self.scratch,n)})
+  }
+  fn rpc_scratch_staged(&mut self,_:u32,_:usize)->Result<(u32,usize),(i32,bool)>{self.reply}
+ """ + function('ga10x.rs','pub(crate) fn rm_alloc_staged(') + r"""}
+ #[test] fn alloc_publication(){
+  let mut scratch=[0u8;SCRATCH_BYTES];
+  for (reply,want) in [
+    (Err((-110,false)),Err((-110,false))),
+    (Err((-110,true)),Err((-110,true))),
+    (Ok((0,16)),Err((EIO,true))),
+    (Ok((7,0)),Ok(7)),(Ok((0,24)),Ok(0))
+  ]{
+   let mut g=Gpu{scratch:scratch.as_mut_ptr(),reply};
+   assert_eq!(g.rm_alloc_staged(1,2,3,4,&mut []),want);
+   assert_eq!(g.rm_alloc_staged(1,2,3,4,&mut [0;16]),Err((EINVAL,false)));
+  }
+ }
+}
+mod ga10x_objects {
+ pub fn reconcile_retained_vas(_:&mut crate::alloc::Gpu,_:u32,_:u32)->Result<(),i32>{Ok(())}
+}
 type Reply=Result<u32,i32>;
 const FREE_PAYLOAD_BYTES:usize=16;
 const SCRATCH_BYTES:usize=16;
@@ -25,15 +60,16 @@ const EIO:i32=-5;
 mod function {pub const FREE:u32=1;}
 mod fw {
  pub fn wr32(b:&mut [u8],i:usize,v:u32)->Result<(),()>{crate::ioctl::put32(b,i,v);Ok(())}
- pub fn rd32(b:&[u8],i:usize)->Result<u32,()>{Ok(u32::from_le_bytes(b[i..i+4].try_into().unwrap()))}
+ pub fn rd32(b:&[u8],i:usize)->Result<u32,()>{Ok(u32::from_le_bytes(b.get(i..i+4).ok_or(())?.try_into().unwrap()))}
 }
-#[derive(Copy,Clone)] struct Chan{handle:u32,tsg:u32,engine:u32}
+#[derive(Copy,Clone)] struct Chan{client:u32,peer_space_id:u64,handle:u32,tsg:u32,engine:u32}
 struct Objects{chan:[Chan;1],tsg:[Chan;1]}
 impl Objects {
  fn chan(&self,_:u32,h:u32)->Option<usize>{(self.chan[0].handle==h).then_some(0)}
  fn chan_tsg(&self,_:usize)->Option<usize>{None}
-""" + function(objs,'fn no_live_channels(') + r"""}
-struct Ga10xGpu{gpu_id:u32,objs:Objects,scratch:*mut u8,rpc:Result<(u32,usize),i32>,status:u32,published:bool,pci:u32,stop:Reply,evict:Reply}
+""" + function(objs,'fn no_live_channels(') + function(objs,'fn tracks_channel(') + function(objs,'fn space_idle(') + r"""}
+struct Golden{held:bool}
+struct Ga10xGpu{golden_held:Golden,gpu_id:u32,objs:Objects,scratch:*mut u8,rpc:Result<(u32,usize),i32>,status:u32,published:bool,pci:u32,stop:Reply,evict:Reply}
 impl Ga10xGpu {
  fn scratch(&mut self,_:usize)->Result<&mut [u8],i32>{let s=unsafe{std::slice::from_raw_parts_mut(self.scratch,16)};s.fill(0);Ok(s)}
  fn rpc_scratch_staged(&mut self,_:u32,_:usize)->Result<(u32,usize),(i32,bool)>{
@@ -45,13 +81,16 @@ impl Ga10xGpu {
 mod ga10x_gsp {pub fn error(_:u32,_:&[u8],_:u64,_:u64,_:u64,_:u64){}}
 mod ga10x {
  use super::*;
+ pub static HELD:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
  pub fn get(gpu_id:u32)->Option<Box<Ga10xGpu>>{
- let c=Chan{handle:0,tsg:0,engine:1};
- Some(Box::new(Ga10xGpu{gpu_id,objs:Objects{chan:[c],tsg:[c]},scratch:std::ptr::null_mut(),rpc:Ok((0,16)),status:0,published:true,pci:0,stop:Ok(0),evict:Ok(0)}))}
+ let c=Chan{client:0,peer_space_id:0,handle:0,tsg:0,engine:1};
+ Some(Box::new(Ga10xGpu{golden_held:Golden{held:HELD.load(std::sync::atomic::Ordering::SeqCst)},gpu_id,objs:Objects{chan:[c],tsg:[c]},scratch:std::ptr::null_mut(),rpc:Ok((0,16)),status:0,published:true,pci:0,stop:Ok(0),evict:Ok(0)}))}
 }
 mod objs {use super::*;pub const ST_OBJECT_NOT_FOUND:u32=0x57;pub fn obj_free(g:&mut Ga10xGpu,_:u32,_:u32){g.objs.chan[0].handle=0;}}
 mod gsp_route {
  pub fn tu116_peer_revoke(_:u32)->bool{true}
+
+
  use super::*;
  const ST_NO_MEMORY:u32=7;
  const ST_INVALID_OBJECT_HANDLE:u32=0x22;
@@ -90,8 +129,9 @@ mod gsp_route {
  // sweeps its children through the real drop_subtree orphan check.
  type Staged=Result<u32,(i32,bool)>;
  static CHILD_REPLY:std::sync::Mutex<(u32,Staged)>=std::sync::Mutex::new((42,Ok(0)));
- fn rm_free_one(nice:&mut nv_rs_core::gpu_nice::GpuNiceTable,root:u32,_parent:u32,object:u32,drop_on_failure:bool,retry:bool)->Option<Reply>{
+ fn rm_free_one(nice:&mut nv_rs_core::gpu_nice::GpuNiceTable,root:u32,parent:u32,object:u32,drop_on_failure:bool,retry:bool)->Option<Reply>{
     let m=find(root,object)?;
+    assert_eq!(parent, m.parent);
     record_rpc(object);
     let (target,reply)=*CHILD_REPLY.lock().unwrap();
     let r=group_retry_result(m,retry,if object==target{reply}else{Ok(0)});
@@ -185,14 +225,14 @@ mod gsp_route {
  pub fn endpoint(on:bool,gpu:u32)->bool {
    native_endpoint(&nv_rs_core::rmapi::system::GpuTable(on),gpu)
  }
-""" + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_channels_gone(') + 'pub ' + function(route,'fn record(') + function(route,'fn rm_free_confirmed(') + r"""}
-unsafe fn nv_rs_peer_valid(_:usize)->bool{true}
+""" + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + function(route,'fn rm_free_confirmed(') + r"""}
+unsafe fn nv_rs_peer_drainable(_:usize)->bool{true}
 unsafe fn nv_rs_peer_reads_complete(_:usize)->bool{true}
 mod rmapi_node {pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}}
 struct Pin{gpu:u32} struct Lease{owner:usize,pin:Option<Pin>}
-struct Tree{gpu_id:u32,root_phys:u64,peer_mappings:Vec<Option<Lease>>}
+struct Tree{gpu_id:u32,rm_space_id:u64,root_phys:u64,peer_mappings:Vec<Option<Lease>>}
 """ + function(objs,'fn stop_channel(') + function('uvm_node.rs','fn peer_read_drain(') + 'impl Tree {' + function('uvm_node.rs','fn detached_drain(') + r"""}
-fn drain(a:u32,b:Option<u32>)->bool{Tree{gpu_id:a,root_phys:1,peer_mappings:b.map(|gpu|Some(Lease{owner:1,pin:Some(Pin{gpu})})).into_iter().collect()}.detached_drain()}
+fn drain(a:u32,b:Option<u32>)->bool{Tree{gpu_id:a,rm_space_id:1,root_phys:1,peer_mappings:b.map(|gpu|Some(Lease{owner:1,pin:Some(Pin{gpu})})).into_iter().collect()}.detached_drain()}
 fn check(g:u32,good:bool){
  assert!(drain(101,Some(102)));
  assert_eq!(drain(g,Some(101)),good,"requester {g}");
@@ -212,12 +252,13 @@ fn check(g:u32,good:bool){
  check(0x2900,false);
  let (reply,calls)=gsp_route::group_close(0x2800,true,Ok(5),true);
  assert_eq!((reply,calls),(Some(Ok(5)),vec![42,43]));
- check(0x2800,false);
+ check(0x2800,true);
  let (reply,calls)=gsp_route::group_close(0x2700,true,Ok(0),false);
  assert_eq!((reply,calls),(Some(Ok(0)),vec![8]));
  check(0x2700,false);
  gsp_route::check_retry(42,Err((-110,true)),0x40,Ok(0));
  gsp_route::check_retry(42,Ok(5),5,Ok(0));
+ check(0x2800,true);
  for target in [42,8] {
     for published in [false,true] {
         gsp_route::check_retry(target,Err((-110,published)),0x40,Ok(objs::ST_OBJECT_NOT_FOUND));
@@ -266,6 +307,25 @@ fn check(g:u32,good:bool){
  let (reply,calls)=gsp_route::group_close(0x2900,false,Ok(0),false);
  assert_eq!((reply,calls),(Some(Ok(0)),vec![8]));
  check(0x2900,false);
+}
+#[test] fn golden_retry(){
+ use std::sync::atomic::Ordering::SeqCst;
+ ga10x::HELD.store(true,SeqCst);
+ assert!(!gsp_route::peer_evidence_ready(88));
+ ga10x::HELD.store(false,SeqCst);
+ assert!(gsp_route::peer_evidence_ready(88));
+ gsp_route::channel_uncertain(89);
+ assert!(!gsp_route::peer_evidence_ready(89));
+}
+#[test] fn unrelated_space(){
+ let mut g=ga10x::get(97).unwrap();
+ let c=&mut g.objs.chan[0];c.handle=42;c.client=3;c.peer_space_id=7;
+ assert!(!g.objs.space_idle(7));
+ assert!(g.objs.space_idle(8));
+ assert!(g.objs.tracks_channel(3,42));
+ assert!(!g.objs.tracks_channel(4,42));
+ g.objs.chan[0].peer_space_id=0;
+ assert!(!g.objs.space_idle(8));
 }
 #[test] fn disappear(){
  for id in 21..=25 {

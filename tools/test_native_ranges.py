@@ -34,7 +34,6 @@ unsafe extern "C" { fn calloc(count:usize,bytes:usize)->*mut c_void; fn free(p:*
 #[no_mangle] unsafe extern "C" fn nv_rs_uvm_kvfree(p:*mut c_void) {
     if !p.is_null(){cfg(|x| x.blocks-=1);free(p);}
 }
-mod gpu { pub mod ga10x_gsp {pub const P2P_MAILBOX_BYTES:u64=512*1024;} }
 mod va_space {#[derive(Copy,Clone)]pub enum Protection {ReadOnly,ReadWrite,ReadWriteAtomic}}
 #[path = "MMUPATH"] mod mmu_v2;
 use mmu_v2::{PAGE_4K,PAGE_2M};

@@ -1693,22 +1693,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         let mut mapped = 0u32;
         let result = (|| {
-            let mut replaces_mapping = false;
             for index in 0..count as usize {
                 let attributes =
                     MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-                let (gpu, token) =
+                let (_, token) =
                     match self.external_mapping_gpu(environment, &attributes, base, length) {
                         Ok(eligible) => eligible,
-                        Err(st) if replaces_mapping => return Ok(st),
-                        Err(_) => break,
+                        Err(st) => return Ok(st),
                     };
-                if count > 1 && !replaces_mapping {
-                    let slot = self.map_lower(gpu.id, base);
-                    replaces_mapping = slot < self.map_count
-                        && self.maps[slot].gpu == gpu.id
-                        && self.maps[slot].start <= end;
-                }
                 let bounds = backend.external_alloc_bounds(token, &memory, length, offset)?;
                 if bounds != status::OK {
                     return Ok(bounds);

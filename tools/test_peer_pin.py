@@ -5,7 +5,10 @@ pin=function('rmapi_node.rs','unsafe fn pin_peer_extent<')
 release=function('rmapi_node.rs','unsafe fn release_peer_pin(')
 unpin=function('rmapi_node.rs','pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(')
 src=r"""
+use core::ptr;
+use nv_rs_core::rmapi::channel::NoEngine;
 use nv_rs_core::rmapi::memory::{Table,Object,Backing};
+static mut LIVE_ENGINES:NoEngine=NoEngine;
 use nv_rs_core::rmapi::slab::{RmAlloc,SlotStorage,VecStorage};
 struct H;
 struct V<T>(Vec<T>);
