@@ -8,7 +8,7 @@ Build & verify:
   make test                     # Rust workspace unit/oracle tests
   make check                    # Portable host fmt + clippy + unit + kernel-module-gate checks
   make modules                  # Build nvidia_rs.ko + kernel ABI/hardening gate
-  sh tools/validate_all.sh      # Full validation suite
+  bash tools/validate_all.sh      # Full validation suite
   ./install.sh                  # Build, sign (optional MOK), install, and configure udev/systemd
 
 For maintainer binary/header oracles (requires 580.178.04 analysis tree):
