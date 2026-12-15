@@ -8615,8 +8615,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (nv_rs_runtime_engines()) {
         static atomic_t nv_rs_rm_esc_seq = ATOMIC_INIT(0);
         u32 st = (request.size >= 0x20) ? *(u32 *)(top + 28) : 0;
-        pr_info("nvidia_rs: rt RM_ESC seq=%d cmd=0x%x size=0x%x rc=%d st=0x%x\n",
-                atomic_inc_return(&nv_rs_rm_esc_seq), request.command, request.size, result, st);
+        pr_info("nvidia_rs: rt RM_ESC seq=%d pid=%d comm=%s cmd=0x%x size=0x%x rc=%d st=0x%x\n",
+                atomic_inc_return(&nv_rs_rm_esc_seq), current->pid, current->comm,
+                request.command, request.size, result, st);
     }
     if (build_major && result)
         goto out;
@@ -8628,7 +8629,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
             if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
+                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC pid=%d comm=%s class=0x%x status=0x%x\n",
+                                    current->pid, current->comm, hclass, st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
