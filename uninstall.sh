@@ -55,7 +55,7 @@ alias_mount_state() {
   rc=0
   message=$(LC_ALL=C mountpoint --nofollow -- "$1" 2>/dev/null) || rc=$?
   if (( rc == 0 )); then
-    echo unmounted
+    echo mounted
   elif (( rc == 32 )); then
     echo unmounted
     # Require the legacy non-mount result and a successful independent lookup.
