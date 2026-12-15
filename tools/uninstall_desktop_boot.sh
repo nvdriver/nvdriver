@@ -2,7 +2,7 @@
 # Cleanly removes all nvidia_rs normal-boot desktop integration installed by install_desktop_boot.sh.
 set -euo pipefail
 
-if [ "$(id -u)" -ne 0 ]; then
+if (( $(id -u) != 0 )); then
     echo "error: run with sudo: sudo bash $0" >&2
     exit 1
 fi
@@ -11,11 +11,11 @@ KVER="$(uname -r)"
 DEST_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 
 systemctl disable nvidia-rs-boot.service 2>/dev/null || true
-rm -f /etc/systemd/system/nvidia-rs-boot.service
-rm -f /usr/local/sbin/nvidia-rs-boot.sh
-rm -f /etc/udev/rules.d/72-nvidia-rs.rules
-rm -f /etc/grub.d/42_nvidia_rs
-rm -f /etc/default/grub.d/42-nvidia-rs-saved.cfg
+rm -f /etc/systemd/system/nvidia-rs-boot.service \
+      /usr/local/sbin/nvidia-rs-boot.sh \
+      /etc/udev/rules.d/72-nvidia-rs.rules \
+      /etc/grub.d/42_nvidia_rs \
+      /etc/default/grub.d/42-nvidia-rs-saved.cfg
 if [[ -d "$DEST_DIR" && ! -L "$DEST_DIR" ]]; then
     for module in nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge; do
         rm -f -- "$DEST_DIR/$module.ko"
