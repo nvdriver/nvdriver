@@ -2463,10 +2463,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    // Maxwell-stage state diagnostics: capture NV_PMC_ENABLE (0x200) before any driver
+    // write and the immutable PMC_BOOT_0/PMC_BOOT_42 identity words. The WPR path's
+    // stage 0x3c read is good (`dc2df1e1`) on some activations and reset-default-like
+    // (`c0013020`) on others; these snapshots show whether the divergence predates the
+    // driver's bring-up or appears during it.
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0190, guard.read(0x0000_0200).unwrap_or(0xdead_beef));
+        nv_rs_bringup_note(pci, 0x4c47_0195, guard.read(0x0000_0000).unwrap_or(0xdead_beef));
+        nv_rs_bringup_note(pci, 0x4c47_0196, guard.read(0x0000_0a00).unwrap_or(0xdead_beef));
+    }
+
     // Opt-in Maxwell Gen2 cold POST (nouveau-derived, not REA parity): run the VBIOS DEVINIT
     // app on the PMU before VRAM sizing when 0x2240c bit 1 is clear (maxwell_devinit).
     if profile.id.is_maxwell_gen2() {
         crate::maxwell_devinit::run(&mut guard, unsafe { nv_rs_maxwell_devinit() })?;
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0191, guard.read(0x0000_0200).unwrap_or(0xdead_beef));
     }
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
@@ -2550,6 +2564,35 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         unsafe {
             nv_rs_bringup_note(pci, 0x4c47_0176, (vram_bytes >> 20) as u32)
         };
+        // Where does VRAM stop decoding? The WPR image is placed 128 MiB below the top of
+        // the usable window, and its read-back fails on this board, so sample the window
+        // instead of assuming the top segment is whole. A value of 0xdeadbeef is a faulted
+        // read; 0x5a5a1234 confirms the address decodes.
+        for (index, at) in [
+            0x0fff_f000u64,
+            0x4000_0000,
+            0x8000_0000,
+            0xa000_0000,
+            0xb000_0000,
+            0xc000_0000,
+            0xd000_0000,
+            0xd800_0000,
+            0xdfef_f000,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = pramin_win.write(&mut guard, at, &canary.to_le_bytes());
+            let mut back = [0u8; 4];
+            let read = pramin_win.read(&mut guard, at, &mut back);
+            let word = if read.is_ok() {
+                u32::from_le_bytes(back)
+            } else {
+                0xdead_beef
+            };
+            let _ = pramin_win.write(&mut guard, at, &0u32.to_le_bytes());
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0180 + index as u32, word) };
+        }
     }
     // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
     // (physically probed and clamped to at least 256 MiB); it is deliberately
@@ -2629,8 +2672,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0192, guard.read(0x0000_0200).unwrap_or(0xdead_beef));
+    }
     let init_res: Result<u64, i32> = (|| {
-        let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
+        let pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0193, pmc_enable) };
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         if level < 2 { unsafe { nv_rs_stage_mark(pci, 29, level); } return Ok(0x0018_0000); }
         unsafe { nv_rs_stage_mark(pci, 30, level); }
@@ -2661,11 +2708,32 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             && unsafe { nv_rs_maxwell_wpr() } != 0
                         {
                             // GR must be out of reset for the ACR to load FECS/GPCCS.
+                            unsafe {
+                                nv_rs_bringup_note(
+                                    pci,
+                                    0x4c47_0197,
+                                    guard.read(0x0000_0000).unwrap_or(0xdead_beef),
+                                );
+                                nv_rs_bringup_note(
+                                    pci,
+                                    0x4c47_0198,
+                                    guard.read(0x0000_0a00).unwrap_or(0xdead_beef),
+                                );
+                            }
                             let pmc = guard.read(0x0000_0200)?;
                             unsafe { nv_rs_stage_mark(pci, 0x3c, pmc); }
-                            if pmc & (1 << 12) == 0 {
+                            let wrote_gr = pmc & (1 << 12) == 0;
+                            if wrote_gr {
                                 guard.write(0x0000_0200, pmc | (1 << 12))?;
                                 let _ = guard.read(0x0000_0200)?;
+                            }
+                            unsafe {
+                                nv_rs_bringup_note(pci, 0x4c47_0194, u32::from(wrote_gr));
+                                nv_rs_bringup_note(
+                                    pci,
+                                    0x4c47_0199,
+                                    guard.read(0x0000_0200).unwrap_or(0xdead_beef),
+                                );
                             }
                             let debug = falcon_debug_fused(&mut guard, plan.falcon_base);
                             let target = crate::maxwell_wpr::region_for(vram_bytes);

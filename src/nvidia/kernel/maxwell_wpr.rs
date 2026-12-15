@@ -216,12 +216,29 @@ pub(crate) fn prepare(
             return None;
         }
     }
-    // Read back the header table and the start of each image in both copies.
+    // Read back the header table and the start of each image in both copies. A silent failure
+    // here (`ST_ERROR` 6) has to be told apart from a lost PRAMIN write and from a stale window,
+    // so the detail word now carries which copy and where the first byte differs, or which bytes
+    // came back on a second read.
     let mut check = [0u8; 64];
-    for base in [region.shadow, region.primary] {
-        if window.read(&mut io, base, &mut check).is_err() || !same(&check, &image[..64]) {
+    for (copy, base) in [region.shadow, region.primary].into_iter().enumerate() {
+        if window.read(&mut io, base, &mut check).is_err() {
             let _ = window.recover(&mut io);
             mark(pci, ST_ERROR, 6);
+            return None;
+        }
+        if !same(&check, &image[..64]) {
+            let mut first = 64u32;
+            let mut diffs = 0u32;
+            for (index, (got, want)) in check.iter().zip(image[..64].iter()).enumerate() {
+                if got != want {
+                    first = first.min(index as u32);
+                    diffs += 1;
+                }
+            }
+            mark(pci, ST_ERROR, 0x6000 | (copy as u32) << 10 | first);
+            mark(pci, ST_ERROR, 0x6100 | diffs);
+            let _ = window.recover(&mut io);
             return None;
         }
     }
