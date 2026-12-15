@@ -311,6 +311,41 @@ fn requested_alignment(params: &Params) -> u64 {
     }
 }
 
+/// Exact `580.196.07` `_nv043847rm` -> `_nv043846rm` (`memmgrChooseKindZ_GM200`/`GM107`,
+/// shared by Maxwell, Pascal, and Volta): selects the uncompressed depth/stencil PTE kind
+/// from `NVOS32_ATTR_{DEPTH,AA_SAMPLES,Z_TYPE,ZS_PACKING}`, returning `None` when invalid.
+fn choose_legacy_z_kind(attr: u32) -> Option<u32> {
+    const AA_ZF32_X24S8: [u32; 4] = [0xa8, 0xa7, 0xa9, 0xaa]; // .rodata+0x4c4fd10
+    const AA_Z24S8_PACK6: [u32; 4] = [0x8c, 0x8b, 0x8d, 0x8e]; // .rodata+0x4c4fd20
+    const AA_S8Z24_PACK4: [u32; 4] = [0x27, 0x26, 0x28, 0x29]; // .rodata+0x4c4fd30
+
+    let depth = attr & 0x7;
+    let zspacking = (attr >> 19) & 0x7;
+    if zspacking == 0 && depth == 1 {
+        return Some(0x2a); // NV_MMU_PTE_KIND_S8
+    }
+    let aa = (attr >> 4) & 0xf;
+    let aa_idx = aa.checked_sub(7).filter(|&i| i <= 3).map(|i| i as usize);
+    let zformat = (attr >> 18) & 1;
+    let kind = if zformat == 0 {
+        match zspacking {
+            0 | 3 => 0x46, // NV_MMU_PTE_KIND_Z24S8
+            1 => 0x11,     // NV_MMU_PTE_KIND_S8Z24
+            4 => aa_idx.map_or(0x11, |i| AA_S8Z24_PACK4[i]),
+            6 => aa_idx.map_or(0, |i| AA_Z24S8_PACK6[i]),
+            7 => 0x01, // NV_MMU_PTE_KIND_Z16
+            _ => 0,
+        }
+    } else {
+        match zspacking {
+            2 => 0x7b, // NV_MMU_PTE_KIND_ZF32
+            5 => aa_idx.map_or(0xc3, |i| AA_ZF32_X24S8[i]),
+            _ => 0,
+        }
+    };
+    (kind != 0).then_some(kind)
+}
+
 /// The attribute work of `memmgrAllocResources` and `memmgrAllocHal_GM107` for a request
 /// without compression: type range, LOCATION and page-size write-back, alignment, the
 /// GPU-cacheable default and the ZBC preference. Returns (page size, alignment).
@@ -387,7 +422,11 @@ fn resources_for_arch(
         } else {
             0
         };
-    // GV100 uses PITCH (0) or GENERIC_16BX2 (0xfe) with BLOCK_LINEAR (attr bit 17).
+    // Pre-Turing (`580.196.07` `_nv043849rm` -> `_nv043847rm` -> `_nv043846rm`):
+    // BLOCK_LINEAR (`(attr >> 16) & 3 == 2`) DEPTH (1) / STENCIL (16) selects a Fermi–Volta
+    // Z/S PTE kind (`S8` 0x2a, `Z16` 0x01, `S8Z24` 0x11, `Z24S8` 0x46, `ZF32` 0x7b,
+    // `ZF32_X24S8` 0xc3, plus AA-specific kinds); other BLOCK_LINEAR surfaces use
+    // `GENERIC_16BX2` (0xfe) and pitch surfaces use `PITCH` (0).
     // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
     // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
     // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
@@ -431,6 +470,8 @@ fn resources_for_arch(
                 _ => return Err(status::INVALID_ARGUMENT),
             }
         }
+    } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
+        choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
     } else if turing_plus && space != Space::System && !backing_is_system {
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
@@ -6992,5 +7033,59 @@ mod tests {
         assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
         table.unpin_object(pin, &mut NoOs);
         assert_eq!(table.video_allocated_bytes(5), Ok(0));
+    }
+
+    #[test]
+    fn legacy_z_kind_matches_580_nv043847_nv043846() {
+        // S8 (zspacking=0, depth=1 -> 0x2a)
+        assert_eq!(choose_legacy_z_kind(0x0002_0001), Some(0x2a));
+        // Z24S8 (zspacking=0 or 3 -> 0x46)
+        assert_eq!(choose_legacy_z_kind(0x0002_0004), Some(0x46));
+        assert_eq!(choose_legacy_z_kind(0x001a_0004), Some(0x46));
+        // S8Z24 (zspacking=1 or EGL/GLES depth attr=0x0022_2004 zspacking=4 -> 0x11)
+        assert_eq!(choose_legacy_z_kind(0x000a_0004), Some(0x11));
+        assert_eq!(choose_legacy_z_kind(0x0022_2004), Some(0x11));
+        assert_eq!(choose_legacy_z_kind(0x0022_0074), Some(0x27));
+        // Z16 (zspacking=7 -> 0x01)
+        assert_eq!(choose_legacy_z_kind(0x003a_0002), Some(0x01));
+        // Float ZF32 (0x7b) and ZF32_X24S8 (0xc3 + AA=8 -> 0xa7)
+        assert_eq!(choose_legacy_z_kind(0x0016_0004), Some(0x7b));
+        assert_eq!(choose_legacy_z_kind(0x002e_0004), Some(0xc3));
+        assert_eq!(choose_legacy_z_kind(0x002e_0084), Some(0xa7));
+        // Invalid zspacking -> None
+        assert_eq!(choose_legacy_z_kind(0x0012_0004), None);
+
+        // End-to-end resources_for_arch on pre-Turing: BLOCK_LINEAR DEPTH resolves to S8Z24 (0x11),
+        // PITCH DEPTH stays PITCH (0), BLOCK_LINEAR color stays GENERIC_16BX2 (0xfe), and invalid
+        // zspacking returns INVALID_ARGUMENT.
+        let mut depth_bl = Params::read(&[0u8; 0x90]);
+        depth_bl.size = 0x0040_0000;
+        depth_bl.kind = 1;
+        depth_bl.attr = 0x0022_2004;
+        assert!(resources_for_arch(&mut depth_bl, Space::Framebuffer, false, false).is_ok());
+        assert_eq!(depth_bl.format, 0x11);
+
+        let mut depth_pitch = Params::read(&[0u8; 0x90]);
+        depth_pitch.size = 0x0040_0000;
+        depth_pitch.kind = 1;
+        depth_pitch.attr = 0x0020_2004;
+        assert!(resources_for_arch(&mut depth_pitch, Space::Framebuffer, false, false).is_ok());
+        assert_eq!(depth_pitch.format, 0);
+
+        let mut color_bl = Params::read(&[0u8; 0x90]);
+        color_bl.size = 0x0040_0000;
+        color_bl.kind = 0;
+        color_bl.attr = 0x0002_0004;
+        assert!(resources_for_arch(&mut color_bl, Space::Framebuffer, false, false).is_ok());
+        assert_eq!(color_bl.format, 0xfe);
+
+        let mut depth_bad = Params::read(&[0u8; 0x90]);
+        depth_bad.size = 0x0040_0000;
+        depth_bad.kind = 1;
+        depth_bad.attr = 0x0012_0004;
+        assert_eq!(
+            resources_for_arch(&mut depth_bad, Space::Framebuffer, false, false),
+            Err(status::INVALID_ARGUMENT)
+        );
     }
 }
