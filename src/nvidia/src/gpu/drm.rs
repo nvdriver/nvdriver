@@ -1211,7 +1211,7 @@ fn kapi_video_params(request: &KapiVideoRequest, block: &mut [u8]) {
     // Every KAPI allocation is uncached and not GPU-cacheable.
     attr |= OS32_COHERENCY_UNCACHED << OS32_ATTR_COHERENCY_SHIFT;
     attr2 |= OS32_ATTR2_GPU_CACHEABLE_NO << OS32_ATTR2_GPU_CACHEABLE_SHIFT;
-    block[..memory::PARAMS].fill(0);
+    crate::le::idx::zero(&mut block[..memory::PARAMS]);
     memory::put(block, 0, NVKMS_RM_HEAP_ID);
     memory::put(block, 4, request.alloc_type);
     memory::put(block, 8, flags);
