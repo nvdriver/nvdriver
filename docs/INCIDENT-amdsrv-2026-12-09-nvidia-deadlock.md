@@ -131,9 +131,9 @@ timeline signalling was the trigger.
 
 ## Correction to the approach
 
-A runtime probe that *uses* the broken feature cannot work safely: the probe
-itself reaches the operation that failed. The capability has to be established
-**without** performing that operation.
+A runtime probe that *uses* the operation associated with the observed device
+loss cannot work safely: the probe itself reaches the operation that failed.
+The capability has to be established **without** performing that operation.
 
 Options, in order of preference:
 

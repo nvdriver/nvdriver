@@ -79,7 +79,9 @@ as the probes and must happen only on an isolated, disposable host, because a
 task in **the 470 driver's close path was observed blocked** and the host
 became unusable (see `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`). A time
 bound does not cancel the outstanding work or prevent a later close-path
-block, and every run must avoid the observed failing semaphore-probe sequence.
+block.  Every run must conservatively exclude NVIDIA 470 before any timeline
+submit or wait; this is a safety exclusion, not a claim that the retained
+evidence identifies the exact failing signal mapping.
 
 ## Recommendation
 
