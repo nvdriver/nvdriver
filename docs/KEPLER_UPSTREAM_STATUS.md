@@ -1,7 +1,7 @@
 # Kepler in nvdriver: upstream status, and what a Kepler target would actually require
 
 Date: 2026-12-10
-Checked against `origin/master` at `7f9cbe7d` and the live GitHub issue/PR list.
+Checked against upstream `master` at `ac1dd0bb` and the live GitHub issue/PR list.
 
 ## The short version
 
@@ -157,10 +157,12 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
 3. **Volunteer the hardware and the oracle.** This investigation already has:
    - a GTX 770 (`GK104`, `10de:1184`) on `192.168.4.5` as a live test card,
    - the 470.256.02 module extracted and REA-parsed,
-   - a measured characterisation of the proprietary driver's observed failures
-     (ZAC decode segfault, timeline-API probe device loss, 2 s per-iteration
-     degradation, observed blocked close path) that a clean-room implementation
-     must not inherit,
+   - a measured characterisation of the proprietary driver's confirmed observed
+     failures (ZAC decode segfault, 2 s per-iteration degradation, observed
+     blocked close path) that a clean-room implementation must not inherit,
+     plus a separate standalone timeline-submit device-loss observation with an
+     unresolved cause (the retained submit omitted the base semaphore-signal
+     list),
    - an AMD fallback (RADV Kaveri, Vulkan 1.3) that completes the workload
      with stable timings, so the card can stay in production use while the
      Kepler work proceeds.
