@@ -8157,6 +8157,11 @@ pub fn grant_client_video<A: RmAlloc>(
     ) {
         return Err(status::INSUFFICIENT_RESOURCES);
     }
+    // Give a retained scrubber its recovery attempt before the gate. A
+    // cleared scrub hold alone says nothing about PCI DMA quarantine.
+    if engine.video_heap_blocked(gpu_id) {
+        return Err(status::TIMEOUT);
+    }
     if memory.video_held(gpu_id) {
         return Err(status::INSUFFICIENT_RESOURCES);
     }

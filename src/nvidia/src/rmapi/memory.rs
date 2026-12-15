@@ -3589,8 +3589,7 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
-        // This is also the modeset allocation path, which never calls the
-        // user allocation scrubber. Check before either grant can be issued.
+        // Direct engine-backed grants also need the heap gate.
         if engine.video_heap_blocked(gpu) {
             return Err(status::TIMEOUT);
         }
