@@ -12954,6 +12954,7 @@ fn dynamic_dma_va_skips_another_clients_virtual_object_on_the_shared_gpu() {
                 sparse: false,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         })
         .unwrap();
@@ -20998,6 +20999,7 @@ mod pr10_tests {
                     },
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .is_ok());

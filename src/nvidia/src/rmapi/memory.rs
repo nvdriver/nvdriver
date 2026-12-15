@@ -2605,6 +2605,8 @@ pub fn hw_space_matches(
     }
 }
 
+pub const ATTR2_PROTECTION_DEVICE_READ_ONLY: u32 = 1 << 23;
+
 /// One memory object (the resource server holds its handle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Object {
@@ -2616,6 +2618,8 @@ pub struct Object {
     pub backing: Backing,
     /// The ThirdPartyP2P object the video memory is registered with (0x503c0104).
     pub p2p: u32,
+    /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
+    pub device_read_only: bool,
     /// True when created via `NV_ESC_RM_DUP_OBJECT`; freeing does not release backing storage.
     pub duped: bool,
 }
@@ -5173,6 +5177,7 @@ mod tests {
             size: PAGE_4K,
             backing: shared,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         let mut table: Table = Table::new();
@@ -5228,6 +5233,7 @@ mod tests {
                 size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5240,6 +5246,7 @@ mod tests {
                 size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5252,6 +5259,7 @@ mod tests {
                 size: 0x0100_0000,
                 backing: backing_b,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5263,6 +5271,7 @@ mod tests {
                 size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5285,6 +5294,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5302,6 +5312,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5349,6 +5360,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5360,6 +5372,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5383,6 +5396,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5406,6 +5420,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5560,6 +5575,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5571,6 +5587,7 @@ mod tests {
                 size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -5593,6 +5610,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5636,6 +5654,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5683,6 +5702,7 @@ mod tests {
                 scatter_id: granted.scatter_id,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         table.insert(scatter_obj).unwrap();
@@ -5800,6 +5820,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5831,6 +5852,7 @@ mod tests {
                 scatter_id: g2.scatter_id,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         assert_eq!(
@@ -5905,6 +5927,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -5927,6 +5950,7 @@ mod tests {
             size: granted.size,
             backing,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         table.insert(obj).unwrap();
@@ -5935,6 +5959,7 @@ mod tests {
             .insert(Object {
                 client: 2,
                 handle: 3,
+                device_read_only: false,
                 duped: true,
                 ..obj
             })
@@ -6004,6 +6029,7 @@ mod tests {
                 size: 0x0040_0000,
                 backing: blocker,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6025,6 +6051,7 @@ mod tests {
                 size: granted.size,
                 backing,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6075,6 +6102,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6096,6 +6124,7 @@ mod tests {
                 size: granted.size,
                 backing,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6171,6 +6200,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6188,6 +6218,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: true,
             })
             .unwrap();
@@ -6226,6 +6257,7 @@ mod tests {
             },
             backing,
             p2p: 0,
+            device_read_only: false,
             duped,
         };
         let mut table: Table = Table::new();
@@ -6427,6 +6459,7 @@ mod tests {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -6448,6 +6481,7 @@ mod tests {
             handle,
             gpu,
             size: bytes,
+            device_read_only: false,
             duped: false,
             p2p: 0,
             backing: Backing::Video {
@@ -6566,6 +6600,7 @@ mod tests {
             handle,
             gpu: 0,
             size,
+            device_read_only: false,
             duped: false,
             p2p: 0,
             backing: Backing::Virtual {
@@ -6670,6 +6705,7 @@ mod tests {
             size: PAGE_4K,
             backing,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         let video = Backing::Video {
@@ -6809,6 +6845,7 @@ mod tests {
                 pte_kind: 0,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         table.insert(system).unwrap();
@@ -6859,6 +6896,7 @@ mod tests {
                 writable: true,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         }
     }
@@ -6897,6 +6935,7 @@ mod tests {
                 writable: true,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         let mut table: Table = Table::new();
@@ -6944,6 +6983,7 @@ mod tests {
                     scatter_id: granted.scatter_id,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();

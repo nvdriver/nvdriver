@@ -5870,6 +5870,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             size,
             backing,
             p2p: 0,
+            device_read_only: false,
             duped: false,
         };
         memory::release(&tmp, os);
@@ -8469,6 +8470,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     compat_window,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             },
         )
@@ -8534,6 +8536,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     scatter_id: granted.scatter_id,
                 },
                 p2p: 0,
+                device_read_only: get(params, 28) & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
                 duped: false,
             },
         );
@@ -8630,6 +8633,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pte_kind: get(&reply, 32) as u8,
                 },
                 p2p: 0,
+                device_read_only: get(params, 28) & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
                 duped: false,
             },
         );
@@ -8686,6 +8690,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pte_kind: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             },
         );
@@ -8900,6 +8905,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         sparse: false,
                     },
                     p2p: 0,
+                    device_read_only: false,
                     duped: false,
                 });
                 return status::INSUFFICIENT_RESOURCES;
@@ -8936,6 +8942,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     sparse,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             },
         )
@@ -8989,6 +8996,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     writable: attr2 & 0x40_0000 == 0,
                 },
                 p2p: 0,
+                device_read_only: attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
                 duped: false,
             },
         );
@@ -10244,6 +10252,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 sparse: false,
                             },
                             p2p: 0,
+                            device_read_only: false,
                             duped: false,
                         },
                     )
@@ -10444,6 +10453,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     size: 0x4000,
                                     backing: shared_backing,
                                     p2p: 0,
+                                    device_read_only: false,
                                     duped: false,
                                 },
                             );
@@ -10922,6 +10932,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             range: ext,
                         },
                         p2p: 0,
+                        device_read_only: false,
                         duped: false,
                     });
                 }
