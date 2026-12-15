@@ -126,7 +126,7 @@ run)
         # workload executable containing "=" as another assignment.
         set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "$stdout" 2> "$stderr"
     rc=$?
     records=$(wc -l < "$out")

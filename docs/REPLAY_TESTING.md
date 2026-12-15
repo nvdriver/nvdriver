@@ -123,7 +123,11 @@ if [ -n "${CAPTURE_SUDO:-}" ]; then
 fi
 : > "$raw_dir/cuda-basic.jsonl" || exit 1
 : > "$raw_dir/ours.jsonl" || exit 1
-chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl" || exit 1
+: > "$raw_dir/stock.stdout" || exit 1
+: > "$raw_dir/stock.stderr" || exit 1
+: > "$raw_dir/candidate.stdout" || exit 1
+: > "$raw_dir/candidate.stderr" || exit 1
+chmod 600 "$raw_dir"/* || exit 1
 ```
 
 The direct workflow requires the user's explicit approval and the approved
@@ -138,6 +142,15 @@ recordings on failure.  `CAPTURE_SUDO` is applied to both runs so development
 mode's root-only nodes remain accessible; because the output files already
 exist and are owned by the invoking user, an elevated capture does not make
 them root-owned.
+
+Both runs set `NV_CAPTURE_PCI_BUS_ID=$NV_RS_CAPTURE_BDF`.  In that mode
+`cuda_basic.py` selects the device with `cuDeviceGetByPCIBusId`, verifies the
+selected PCI bus ID, and writes `selected_pci_bus_id=...` to its private stdout
+log.  The direct workflow verifies that line before accepting either capture.
+This pinned mode changes the CUDA API call sequence relative to the committed
+golden's historical `cuDeviceGet(0)` path, so compare the two direct captures
+with each other (or regenerate the golden from this stock capture), not with
+the committed golden.
 
 If `capture_stock.sh swap` fails or times out, stop before any capture.  Its
 bounded helper can leave a timed-out command running and reports that command's
@@ -178,17 +191,22 @@ fi
 stock_status=0
 ${CAPTURE_SUDO:-} env \
   NV_CAPTURE_OUT="$raw_dir/cuda-basic.jsonl" \
+  NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF" \
   LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
   timeout -k 5 -- "$capture_timeout_s" \
-  python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
+  python3 tools/ioctl_capture/cuda_basic.py \
+  > "$raw_dir/stock.stdout" 2> "$raw_dir/stock.stderr" || stock_status=$?
 stock_mode_status=0
 chmod 600 "$raw_dir/cuda-basic.jsonl" || stock_mode_status=$?
+stock_bdf_status=0
+grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
+  "$raw_dir/stock.stdout" || stock_bdf_status=$?
 
 # Always attempt the restore, including after a workload timeout.
 restore_status=0
 sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
 if [ "$stock_status" -ne 0 ] || [ "$stock_mode_status" -ne 0 ] || \
-   [ "$restore_status" -ne 0 ]; then
+   [ "$stock_bdf_status" -ne 0 ] || [ "$restore_status" -ne 0 ]; then
   echo "stock capture or restore failed; retaining $raw_dir" >&2
   exit 1
 fi
@@ -202,12 +220,18 @@ fi
 candidate_status=0
 ${CAPTURE_SUDO:-} env \
   NV_CAPTURE_OUT="$raw_dir/ours.jsonl" \
+  NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF" \
   LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
   timeout -k 5 -- "$capture_timeout_s" \
-  python3 tools/ioctl_capture/cuda_basic.py || candidate_status=$?
+  python3 tools/ioctl_capture/cuda_basic.py \
+  > "$raw_dir/candidate.stdout" 2> "$raw_dir/candidate.stderr" || candidate_status=$?
 candidate_mode_status=0
 chmod 600 "$raw_dir/ours.jsonl" || candidate_mode_status=$?
-if [ "$candidate_status" -ne 0 ] || [ "$candidate_mode_status" -ne 0 ]; then
+candidate_bdf_status=0
+grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
+  "$raw_dir/candidate.stdout" || candidate_bdf_status=$?
+if [ "$candidate_status" -ne 0 ] || [ "$candidate_mode_status" -ne 0 ] || \
+   [ "$candidate_bdf_status" -ne 0 ]; then
   echo "candidate capture failed; retaining $raw_dir" >&2
   exit 1
 fi
@@ -217,13 +241,26 @@ If `capture_stock.sh` or `replay_live.sh` created the conventional
 `captures/stock` and `captures/ours` files instead, the helper has already
 protected their creation.  Those recordings must still have been made on
 different drivers using the approved swap/restore procedure, with the active
-driver verified before each run.  After running the private-directory
-preparation above, stage the helper-created files in that directory:
+driver verified before each run, and with
+`NV_CAPTURE_PCI_BUS_ID=$NV_RS_CAPTURE_BDF` set for both helper runs.  The
+helper now preserves that selection through `CAPTURE_SUDO`.  Because this mode
+also changes the API call sequence, use a golden regenerated from the pinned
+stock capture rather than the committed golden.  After running the
+private-directory preparation above, stage the helper-created JSONL and
+diagnostic files in that directory and verify the recorded bus IDs:
 
 ```sh
 mv captures/stock/cuda-basic.jsonl "$raw_dir/cuda-basic.jsonl" || exit 1
+mv captures/stock/cuda-basic.stdout "$raw_dir/stock.stdout" || exit 1
+mv captures/stock/cuda-basic.stderr "$raw_dir/stock.stderr" || exit 1
 mv captures/ours/cuda-basic.jsonl "$raw_dir/ours.jsonl" || exit 1
-chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl" || exit 1
+mv captures/ours/cuda-basic.stdout "$raw_dir/candidate.stdout" || exit 1
+mv captures/ours/cuda-basic.stderr "$raw_dir/candidate.stderr" || exit 1
+chmod 600 "$raw_dir"/* || exit 1
+grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
+  "$raw_dir/stock.stdout" || exit 1
+grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
+  "$raw_dir/candidate.stdout" || exit 1
 ```
 
 Run the coverage check and diff commands below in the same shell so they use
@@ -453,9 +490,12 @@ The comparison does not validate GPU execution or memory contents.
 The swap unloads `nvidia_rs` and loads the stock modules built for the running kernel
 (`STOCK_SRC`, default `../nvidia-open-620.73.04/kernel-open`, from the NVIDIA tag
 `620.73.04`, `make modules SYSSRC=/usr/lib/modules/$(uname -r)/build`). It is opt-in: export
-`NV_RS_CAPTURE_BDF=<bdf>` for the one GPU it may unbind and keep it exported through `restore`; it
-refuses if `nvidia_rs` is bound to any other device, so it cannot touch a multi-GPU host by accident.
-Never reset the GPU or reboot from the script. After `swap`, run `sudo nvidia-modprobe -c0 -u -m` if
+`NV_RS_CAPTURE_BDF=<bdf>` for the one GPU it may unbind and keep it exported through `restore`.  The
+guard checks only devices currently bound to `nvidia_rs`; an additional unbound GPU does not trigger
+refusal.  The swap stops `nvidia-persistenced` and unloads or reloads modules host-wide, so it is not
+safe to run on an ordinary multi-GPU production host.  Use it only on a dedicated, disposable host
+with the user's explicit approval.  Never reset the GPU or reboot from the script. After `swap`, run
+`sudo nvidia-modprobe -c0 -u -m` if
 the nodes are missing. `restore` drops caches and compacts memory first: after the stock driver ran,
 DMA32 order-7 allocations fail with `runtime initialization failed: -12` otherwise.
 
