@@ -739,30 +739,39 @@ impl Ga10xGpu {
         class: u32,
         params: &mut [u8],
     ) -> Result<u32, i32> {
+        self.rm_alloc_staged(client, parent, object, class, params)
+            .map_err(|(e, _)| e)
+    }
+
+    /// A received but incomplete or inconsistent reply cannot prove that the
+    /// firmware object was not created. Preserve publication for its owner.
+    #[inline(never)]
+    pub fn rm_alloc_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
         if object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, client, object)?;
+            crate::ga10x_objects::reconcile_retained_vas(self, client, object)
+                .map_err(|e| (e, false))?;
         }
         let h = RM_ALLOC_HEADER_BYTES;
         let len = params.len();
-        let b = self.scratch(h + len)?;
-        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| EINVAL);
+        let bytes = h.checked_add(len).ok_or((EINVAL, false))?;
+        let b = self.scratch(bytes).map_err(|e| (e, false))?;
+        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
         w(b, 0, client)?;
         w(b, 4, parent)?;
         w(b, 8, object)?;
         w(b, 12, class)?;
         w(b, 20, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch(function::GSP_RM_ALLOC, h + len)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_ALLOC, bytes)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let st = if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 16).unwrap_or(0x40)
-        };
-        if len > 0 && n >= h + len {
-            fw::copy(params, &b[h..h + len]);
-        }
-        Ok(st)
+        rm_alloc_reply(res, b.get(..n).ok_or((EIO, true))?, params)
     }
 
     #[inline(never)]
@@ -914,19 +923,26 @@ impl Ga10xGpu {
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
-        let b = self.scratch(FREE_PAYLOAD_BYTES)?;
+        self.rm_free_staged(client, parent, object).map_err(|(e, _)| e)
+    }
+
+    /// Checked status from the received FREE payload, retaining publication on
+    /// transport or reply failure for the session's idempotent retirement.
+    #[inline(never)]
+    pub fn rm_free_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<u32, (i32, bool)> {
+        let b = self.scratch(FREE_PAYLOAD_BYTES).map_err(|e| (e, false))?;
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
-            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+            fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
         }
-        let (res, n) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
-        if res != 0 {
-            return Ok(res);
-        }
-        if n < FREE_PAYLOAD_BYTES {
-            return Err(EIO);
-        }
+        let (res, n) = self.rpc_scratch_staged(function::FREE, FREE_PAYLOAD_BYTES)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(fw::rd32(b, 12).unwrap_or(0x40))
+        rm_reply_status(res, b.get(..n).ok_or((EIO, true))?, FREE_PAYLOAD_BYTES, 12)
+            .ok_or((EIO, true))
     }
 
     /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
@@ -942,10 +958,27 @@ impl Ga10xGpu {
         src_object: u32,
         flags: u32,
     ) -> Result<u32, i32> {
+        self.rm_dup_object_staged(dst_client, dst_parent, dst_object, src_client, src_object, flags)
+            .map_err(|(e, _)| e)
+    }
+
+    /// The retained destination cannot be discarded when the duplicate's
+    /// publication or response is uncertain, including an absent status word.
+    #[inline(never)]
+    pub fn rm_dup_object_staged(
+        &mut self,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_object: u32,
+        src_client: u32,
+        src_object: u32,
+        flags: u32,
+    ) -> Result<u32, (i32, bool)> {
         if dst_object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, dst_client, dst_object)?;
+            crate::ga10x_objects::reconcile_retained_vas(self, dst_client, dst_object)
+                .map_err(|e| (e, false))?;
         }
-        let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
+        let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES).map_err(|e| (e, false))?;
         for (o, v) in [
             (0usize, dst_client),
             (4, dst_parent),
@@ -955,15 +988,12 @@ impl Ga10xGpu {
             (20, flags),
             (24, 0),
         ] {
-            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+            fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
         }
-        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch_staged(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 24).unwrap_or(0x40)
-        })
+        rm_reply_status(res, b.get(..n).ok_or((EIO, true))?, DUP_OBJECT_PAYLOAD_BYTES, 24)
+            .ok_or((EIO, true))
     }
 
     /// A control on GSP-RM's internal subdevice that keeps the RM status: a teardown log built from this
@@ -3175,11 +3205,33 @@ pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
     matches!(r, Ok(TIMEOUT) | Err((_, true)))
 }
 
-fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
+fn rm_reply_status(res: u32, reply: &[u8], bytes: usize, offset: usize) -> Option<u32> {
     if res != 0 {
         return Some(res);
     }
-    reply.get(..RM_CONTROL_HEADER_BYTES).and_then(|header| fw::rd32(header, 12).ok())
+    reply.get(..bytes).and_then(|header| fw::rd32(header, offset).ok())
+}
+
+fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
+    rm_reply_status(res, reply, RM_CONTROL_HEADER_BYTES, 12)
+}
+
+/// Flat allocations use exactly the requested parameter shape. A successful
+/// header alone is insufficient: serialized output or missing bytes cannot be
+/// substituted with the original request left in the scratch buffer.
+fn rm_alloc_reply(res: u32, reply: &[u8], params: &mut [u8]) -> Result<u32, (i32, bool)> {
+    let status = rm_reply_status(res, reply, RM_ALLOC_HEADER_BYTES, 16).ok_or((EIO, true))?;
+    if status != 0 {
+        return Ok(status);
+    }
+    if fw::rd32(reply, 20).ok().map(|n| n as usize) != Some(params.len())
+        || fw::rd32(reply, 24) != Ok(0)
+    {
+        return Err((EIO, true));
+    }
+    let output = reply[RM_ALLOC_HEADER_BYTES..].get(..params.len()).ok_or((EIO, true))?;
+    fw::copy(params, output);
+    Ok(0)
 }
 
 fn rm_control_reply(
@@ -3256,6 +3308,154 @@ mod tests {
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
 
+    #[test]
+    fn ownership_reply_allocation_rejects_an_empty_reply_instead_of_request_status() {
+        let result = crate::ga10x_gsp::with_test_rm_replies(
+            &[(function::GSP_RM_ALLOC, &[])],
+            |gsp| with_test_control_gpu(0x711, gsp, || {
+                let mut params = [0xa5; 4];
+                let status = get(0x711).unwrap().rm_alloc(1, 2, 3, 0xc574, &mut params);
+                assert_eq!(params, [0xa5; 4]);
+                status
+            }),
+        );
+        assert_eq!(result, Err(EIO));
+    }
+
+    #[test]
+    fn ownership_reply_duplication_rejects_an_empty_reply_instead_of_request_status() {
+        let result = crate::ga10x_gsp::with_test_rm_replies(
+            &[(function::DUP_OBJECT, &[])],
+            |gsp| with_test_control_gpu(0x711, gsp, || {
+                get(0x711).unwrap().rm_dup_object(1, 2, 3, 4, 5, 0)
+            }),
+        );
+        assert_eq!(result, Err(EIO));
+    }
+
+    fn ownership_reply_staged(function: u32, payload: &[u8], params: &mut [u8]) -> Result<u32, (i32, bool)> {
+        crate::ga10x_gsp::with_test_rm_replies(&[(function, payload)], |gsp| {
+            with_test_control_gpu(0x711, gsp, || {
+                ownership_operation(get(0x711).unwrap(), function, params)
+            })
+        })
+    }
+
+    fn ownership_operation(g: &mut Ga10xGpu, function: u32, params: &mut [u8]) -> Result<u32, (i32, bool)> {
+        match function {
+            function::GSP_RM_ALLOC => g.rm_alloc_staged(1, 2, 3, 0xc574, params),
+            function::FREE => g.rm_free_staged(1, 2, 3),
+            function::DUP_OBJECT => g.rm_dup_object_staged(1, 2, 3, 4, 5, 0),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn ownership_reply_allocation_checks_each_header_body_boundary_before_copyback() {
+        let mut packet = [0; RM_ALLOC_HEADER_BYTES + 4];
+        fw::wr32(&mut packet, 20, 4).unwrap();
+        packet[RM_ALLOC_HEADER_BYTES..].copy_from_slice(&[1, 2, 3, 4]);
+        for n in 0..packet.len() {
+            let mut out = [0xa5; 4];
+            assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &packet[..n], &mut out), Err((EIO, true)), "{n}");
+            assert_eq!(out, [0xa5; 4]);
+        }
+        let mut out = [0xa5; 4];
+        assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &packet, &mut out), Ok(0));
+        assert_eq!(out, [1, 2, 3, 4]);
+        let mut padded = [0; RM_ALLOC_HEADER_BYTES + 8];
+        padded[..packet.len()].copy_from_slice(&packet);
+        out = [0xa5; 4];
+        assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &padded, &mut out), Ok(0));
+        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &[0; RM_ALLOC_HEADER_BYTES], &mut []), Ok(0));
+    }
+
+    #[test]
+    fn ownership_reply_allocation_rejects_inconsistent_size_or_serialized_success() {
+        for (offset, value) in [(20, 0), (20, 3), (20, 5), (20, u32::MAX), (24, 1), (24, 2)] {
+            let mut packet = [0; RM_ALLOC_HEADER_BYTES + 4];
+            fw::wr32(&mut packet, 20, 4).unwrap();
+            fw::wr32(&mut packet, offset, value).unwrap();
+            packet[RM_ALLOC_HEADER_BYTES..].copy_from_slice(&[1, 2, 3, 4]);
+            let mut out = [0xa5; 4];
+            assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &packet, &mut out), Err((EIO, true)));
+            assert_eq!(out, [0xa5; 4]);
+        }
+    }
+
+    #[test]
+    fn ownership_reply_allocation_preserves_params_on_explicit_rejection() {
+        for status in [0x1f, 0x40, 0x56, 0x65] {
+            let mut packet = [0; RM_ALLOC_HEADER_BYTES + 4];
+            fw::wr32(&mut packet, 16, status).unwrap();
+            // Rejection does not require success-sized or deserializable output.
+            fw::wr32(&mut packet, 20, 0xffff).unwrap();
+            fw::wr32(&mut packet, 24, 1).unwrap();
+            for bytes in [RM_ALLOC_HEADER_BYTES, packet.len()] {
+                let mut out = [0xa5; 4];
+                assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &packet[..bytes], &mut out), Ok(status));
+                assert_eq!(out, [0xa5; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_reply_fixed_retirement_replies_require_complete_status() {
+        for (function, len) in [(function::FREE, FREE_PAYLOAD_BYTES), (function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)] {
+            let mut packet = [0; DUP_OBJECT_PAYLOAD_BYTES];
+            for bytes in 0..len {
+                assert_eq!(ownership_reply_staged(function, &packet[..bytes], &mut []), Err((EIO, true)), "{function}:{bytes}");
+            }
+            for status in [0, 0x1f, 0x40, 0x65] {
+                fw::wr32(&mut packet, len - 4, status).unwrap();
+                let result = ownership_reply_staged(function, &packet[..len], &mut []);
+                assert_eq!(result, Ok(status));
+                assert_eq!(is_ga10x_ambiguous_staged(result), status == 0x65);
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_reply_outer_status_takes_precedence_without_copyback() {
+        for status in [0x1f, 0x40, 0x56, 0x65] {
+            for payload in [&[][..], &[0; RM_ALLOC_HEADER_BYTES + 4][..]] {
+                let mut out = [0xa5; 4];
+                assert_eq!(rm_alloc_reply(status, payload, &mut out), Ok(status));
+                assert_eq!(out, [0xa5; 4]);
+                for len in [FREE_PAYLOAD_BYTES, DUP_OBJECT_PAYLOAD_BYTES] {
+                    assert_eq!(rm_reply_status(status, payload, len, len - 4), Some(status));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_reply_staged_operations_preserve_actual_transport_publication() {
+        for published in [false, true] {
+            for function in [function::GSP_RM_ALLOC, function::FREE, function::DUP_OBJECT] {
+                let mut out = [0xa5; 4];
+                let result = crate::ga10x_gsp::with_test_enodev_transport(published, |gsp| {
+                    with_test_control_gpu(0x711, gsp, || ownership_operation(get(0x711).unwrap(), function, &mut out))
+                });
+                assert_eq!(result, Err((ENODEV, published)));
+                assert_eq!(out, [0xa5; 4]);
+                assert_eq!(is_ga10x_ambiguous_staged(result), published);
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_reply_oversized_alloc_is_unpublished_without_transport() {
+        let mut params = std::vec![0xa5; SCRATCH_BYTES];
+        let result = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(0x711, gsp, || {
+                ownership_operation(get(0x711).unwrap(), function::GSP_RM_ALLOC, &mut params)
+            })
+        });
+        assert_eq!(result, Err((EINVAL, false)));
+        assert!(params.iter().all(|&b| b == 0xa5));
+    }
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {
         let mut reply = [0; RM_CONTROL_HEADER_BYTES - 1];
