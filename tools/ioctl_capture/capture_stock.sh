@@ -84,9 +84,6 @@ run)
     stdout=captures/$name.stdout
     stderr=captures/$name.stderr
     mkdir -p "$(dirname "$out")"
-    private_capture_file "$out"
-    private_capture_file "$stdout"
-    private_capture_file "$stderr"
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
     if [ -n "${CAPTURE_SUDO:-}" ]; then
         if ! ${CAPTURE_SUDO} true; then
@@ -100,6 +97,10 @@ run)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2 ;;
     esac
+    # Do not destroy any previous diagnostics until all preflight checks pass.
+    private_capture_file "$out"
+    private_capture_file "$stdout"
+    private_capture_file "$stderr"
     # Apply the explicit library path to the workload, not the timeout supervisor.
     if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
         # Pass the path as data and exec the exact argv; env would parse a

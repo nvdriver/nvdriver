@@ -119,6 +119,22 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
                 self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
 
+            # A refused rerun must preserve the previous capture diagnostics.
+            for suffix in ("jsonl", "stdout", "stderr"):
+                artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
+                artifact.write_text("previous diagnostics\n")
+                artifact.chmod(0o644)
+            refused = subprocess.run(
+                ["sh", tmp_script, "run", "sub/preflight_case", "--", "true"],
+                env={**os.environ, "CAPTURE_TIMEOUT": "0"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            for suffix in ("jsonl", "stdout", "stderr"):
+                artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
+                self.assertEqual(artifact.read_text(), "previous diagnostics\n")
+
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
                 capture_output=True,

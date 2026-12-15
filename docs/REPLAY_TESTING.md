@@ -87,13 +87,15 @@ directory and restrict their modes before comparing them:
 umask 077
 raw_dir=$(mktemp -d)
 chmod 700 "$raw_dir"
+mv captures/stock/cuda-basic.jsonl "$raw_dir/stock.jsonl"
+mv captures/ours/cuda-basic.jsonl "$raw_dir/ours.jsonl"
 chmod 600 "$raw_dir/stock.jsonl" "$raw_dir/ours.jsonl"
 ```
 
-Use those private paths for the coverage check and diff below.  Keep the raw
-inputs private after any generated golden is removed, and delete them when
-they are no longer needed; a private generated golden does not protect raw
-inputs that remain elsewhere.
+Run the coverage check and diff commands below in the same shell so they use
+these private paths.  Keep the raw inputs private after any generated golden
+is removed, and delete them when they are no longer needed; a private
+generated golden does not protect raw inputs that remain elsewhere.
 
 The committed `captures/golden/stock-620.73.04.json` contains **no `pout`
 payload fields**.  Consequently, `--diff-payload` against that file compares
@@ -125,7 +127,7 @@ reports an expected length above the shim's 64 KiB limit:
 
 ```sh
 coverage_status=0
-for capture in captures/stock/cuda-basic.jsonl captures/ours/cuda-basic.jsonl; do
+for capture in "$raw_dir/stock.jsonl" "$raw_dir/ours.jsonl"; do
   python3 - "$capture" <<'PY' || coverage_status=$?
 import json
 import re
@@ -206,8 +208,8 @@ compare those payloads, so this coverage check makes no claim about them.
 
 ```sh
 python3 tools/ioctl_capture/replay_diff.py diff \
-  captures/stock/cuda-basic.jsonl cuda-basic \
-  captures/ours/cuda-basic.jsonl --gold-raw --diff-payload
+  "$raw_dir/stock.jsonl" cuda-basic \
+  "$raw_dir/ours.jsonl" --gold-raw --diff-payload
 ```
 
 Alternatively, create a local payload-bearing golden from the raw capture.
@@ -216,6 +218,7 @@ unmasked payload with ordinary file creation, so a fixed path in shared `/tmp`
 is not private enough.
 
 ```sh
+overall_status=0
 (
   set -e
   umask 077
@@ -224,18 +227,20 @@ is not private enough.
   trap 'rm -rf -- "$payload_dir"' EXIT
 
   python3 tools/ioctl_capture/replay_diff.py golden \
-    captures/stock/*.jsonl -o "$payload_dir/stock-620-with-payload.json" \
+    "$raw_dir/stock.jsonl" -o "$payload_dir/stock-620-with-payload.json" \
     --keep-payload
 
   comparison_status=0
   python3 tools/ioctl_capture/replay_diff.py diff \
     "$payload_dir/stock-620-with-payload.json" cuda-basic \
-    captures/ours/cuda-basic.jsonl --diff-payload || comparison_status=$?
+    "$raw_dir/ours.jsonl" --diff-payload || comparison_status=$?
 
   rm -rf -- "$payload_dir"
   trap - EXIT
   exit "$comparison_status"
-)
+) || overall_status=$?
+rm -rf -- "$raw_dir" || overall_status=$?
+test "$overall_status" -eq 0
 ```
 
 Raw captures embed machine-specific identifiers and are intentionally not
