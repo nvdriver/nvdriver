@@ -197,6 +197,15 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
+    /// A reply to STOP_CHANNEL (including an error) is not proof of retirement.
+    /// Require the entire laboratory device to have no live channel entries.
+    pub(crate) fn no_live_channels(&self) -> bool {
+        self.chan.iter().all(|c| c.handle == 0)
+    }
+
+    pub(crate) fn client_has_channels(&self, client: u32) -> bool {
+        self.chan.iter().any(|c| c.handle != 0 && c.client == client)
+    }
     /// Returns `true` if any live or retained `Vas` entry for `client` occupies `handle` either
     /// as its logical tracking handle or as its underlying GSP-RM firmware handle (`gsp_handle`).
     fn has_vas_entry(&self, client: u32, handle: u32) -> bool {
@@ -1495,6 +1504,8 @@ pub(crate) fn channel_alloc(
     let st = match g.rm_alloc(client, parent, object, class, p) {
         Ok(st) => st,
         Err(err) => {
+            // A timed-out ALLOC may have published a channel with no slot.
+            crate::gsp_route::channel_uncertain(g.gpu_id);
             g.mem.free(inst, 0x1000);
             if own_mthd != 0 {
                 g.sys.free(own_mthd, u64::from(mthd_size));
@@ -1612,6 +1623,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     // the golden context, only this cleanup is left, and each GR allocation tries it again
     if g.golden_held.held {
         if g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) != Ok(0) {
+            crate::gsp_route::channel_uncertain(g.gpu_id);
             return if g.golden_done {
                 Ok(())
             } else {
@@ -1707,6 +1719,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
                 0,
                 0,
             );
+            crate::gsp_route::channel_uncertain(g.gpu_id);
             g.golden_held = GoldenTemps { held: true, ..t };
         }
     }
@@ -2495,6 +2508,7 @@ pub(crate) fn stop_channel(
     immediate: bool,
 ) -> ChannelStop {
     let Some(c) = g.objs.chan(client, handle) else {
+        crate::gsp_route::channel_uncertain(g.gpu_id);
         return ChannelStop::Stopped;
     };
     let ch = g.objs.chan[c];
@@ -2533,6 +2547,11 @@ pub(crate) fn stop_channel(
             u64::from(handle),
             0,
         );
+    }
+    // Keep UVM's answer-based outcome; peer retirement needs successful
+    // controls, not merely an ordered reply after a STOP timeout.
+    if r.stop != Ok(0) || (engine == 1 && r.evict != Some(Ok(0))) {
+        crate::gsp_route::channel_uncertain(g.gpu_id);
     }
     let outcome = r.outcome();
     if outcome == ChannelStop::Unconfirmed {
@@ -2765,6 +2784,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
 pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
+            crate::gsp_route::channel_uncertain(g.gpu_id);
             chan_release(g, i);
         }
     }
@@ -2790,6 +2810,7 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
 pub(crate) fn release_all(g: &mut Ga10xGpu) {
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 {
+            crate::gsp_route::channel_uncertain(g.gpu_id);
             chan_release(g, i);
         }
     }

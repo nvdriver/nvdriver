@@ -263,46 +263,98 @@ pub fn encode_virtual_memset_zero_push(
     disable_plc: bool,
     out: &mut [u32],
 ) -> Option<(usize, u64)> {
+    encode_zero_push(
+        dst_va,
+        bytes,
+        sem_va,
+        seq,
+        ZeroMode::Virtual(disable_plc),
+        out,
+    )
+}
+
+enum ZeroMode {
+    Virtual(bool),
+    VoltaPhysical,
+    TuringPhysical,
+}
+
+/// Turing physical LOCAL_FB clear, as in nvdriver #932. DISABLE_PLC and
+/// 16-byte remap apply to the data launches only, never the semaphore.
+pub fn encode_turing_zero_push(
+    dst: u64,
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    encode_zero_push(dst, bytes, sem_va, seq, ZeroMode::TuringPhysical, out)
+}
+
+fn encode_zero_push(
+    dst: u64,
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    mode: ZeroMode,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
     if bytes == 0 {
         return Some((0, 0));
     }
     let total = bytes.min(MAX_PUSH_BYTES);
-    let end = dst_va.checked_add(total)?;
-    if end > (1u64 << 49) {
+    let extent = if matches!(mode, ZeroMode::TuringPhysical) {
+        bytes
+    } else {
+        total
+    };
+    if !matches!(mode, ZeroMode::VoltaPhysical) && dst.checked_add(extent)? > (1u64 << 49) {
         return None;
     }
-    let aligned_bytes = if (dst_va & 15) == 0 { total & !15 } else { 0 };
-    let tail_bytes = total - aligned_bytes;
-    let plc_bit = if disable_plc {
-        LAUNCH_DMA_DISABLE_PLC
+    let mut len = 0;
+    let (base, flush) = match mode {
+        ZeroMode::Virtual(_) => (LAUNCH_DMA_VIRT_MEMSET, LAUNCH_DMA_VIRT_MEMSET_FLUSH),
+        _ => {
+            if !push_word(
+                out,
+                &mut len,
+                method_inc(SUBCH_CE, METHOD_SET_DST_PHYS_MODE, 1),
+            ) || !push_word(out, &mut len, PHYS_MODE_LOCAL_FB)
+            {
+                return None;
+            }
+            (LAUNCH_DMA_PHYS_MEMSET, LAUNCH_DMA_PHYS_MEMSET_FLUSH)
+        }
+    };
+    let plc = match mode {
+        ZeroMode::Virtual(true) | ZeroMode::TuringPhysical => LAUNCH_DMA_DISABLE_PLC,
+        _ => 0,
+    };
+    let (elem, components, chunk) = match mode {
+        ZeroMode::VoltaPhysical => (8, REMAP_COMPONENTS_8B, MAX_CHUNK_BYTES),
+        _ => (16, REMAP_COMPONENTS_16B, 2 * MAX_CHUNK_BYTES),
+    };
+    let aligned = if dst & (elem - 1) == 0 {
+        total & !(elem - 1)
     } else {
         0
     };
-    let launch_mid = LAUNCH_DMA_VIRT_MEMSET | plc_bit;
-    let launch_last = LAUNCH_DMA_VIRT_MEMSET_FLUSH | plc_bit;
-
-    let mut len = 0usize;
-    let mut cur = dst_va;
-    // With 16-byte remap elements, a single `LAUNCH_DMA` covers up to 512 MiB
-    // (`0x0200_0000 * 16`), matching full 128-bit memory sector beats.
-    const MAX_CHUNK_16B: u64 = 0x2000_0000;
-    let launch = (launch_mid, launch_last);
+    let tail = total - aligned;
+    let mut cur = dst;
+    let launch = (base | plc, flush | plc);
     if !push_memset_aligned(
         out,
         &mut len,
         &mut cur,
-        aligned_bytes,
-        REMAP_COMPONENTS_16B,
-        16,
-        MAX_CHUNK_16B,
+        aligned,
+        components,
+        elem,
+        chunk,
         launch,
-        tail_bytes == 0,
-    ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
+        tail == 0,
+    ) || !push_memset_tail(out, &mut len, &mut cur, tail, launch)
+        || !push_semaphore_release(out, &mut len, sem_va, seq)
     {
-        return None;
-    }
-
-    if !push_semaphore_release(out, &mut len, sem_va, seq) {
         return None;
     }
     Some((len, total))
@@ -319,44 +371,7 @@ pub fn encode_memset_zero_push(
     seq: u32,
     out: &mut [u32],
 ) -> Option<(usize, u64)> {
-    if bytes == 0 {
-        return Some((0, 0));
-    }
-    let total = bytes.min(MAX_PUSH_BYTES);
-    let aligned_bytes = if (dst_phys & 7) == 0 { total & !7 } else { 0 };
-    let tail_bytes = total - aligned_bytes;
-
-    let mut len = 0usize;
-    if !push_word(
-        out,
-        &mut len,
-        method_inc(SUBCH_CE, METHOD_SET_DST_PHYS_MODE, 1),
-    ) || !push_word(out, &mut len, PHYS_MODE_LOCAL_FB)
-    {
-        return None;
-    }
-
-    let mut cur = dst_phys;
-    let launch = (LAUNCH_DMA_PHYS_MEMSET, LAUNCH_DMA_PHYS_MEMSET_FLUSH);
-    if !push_memset_aligned(
-        out,
-        &mut len,
-        &mut cur,
-        aligned_bytes,
-        REMAP_COMPONENTS_8B,
-        8,
-        MAX_CHUNK_BYTES,
-        launch,
-        tail_bytes == 0,
-    ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
-    {
-        return None;
-    }
-
-    if !push_semaphore_release(out, &mut len, sem_va, seq) {
-        return None;
-    }
-    Some((len, total))
+    encode_zero_push(dst_phys, bytes, sem_va, seq, ZeroMode::VoltaPhysical, out)
 }
 
 /// Encodes a physical `LOCAL_FB -> LOCAL_FB` copy (`uvm_hal_volta_ce_memcopy`)
@@ -1207,6 +1222,77 @@ pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
 mod tests {
     extern crate std;
     use super::*;
+
+    #[test]
+    fn tu116_scrub_spans_4g_and_caps_each_push() {
+        let mut buf = [0; MAX_PUSH_DWORDS];
+        let (n, done) = encode_turing_zero_push(
+            0xf000_0000,
+            MAX_PUSH_BYTES + 4096,
+            0x10_0006_c000,
+            13,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(done, MAX_PUSH_BYTES);
+        assert_eq!(&buf[..6], &[0x2001_8099, 0, 0x2003_81c0, 0, 0, 0x0303_5454]);
+        // Two 512 MiB spans, physical destination and PLC disabled. Only
+        // the second data launch flushes, then the semaphore releases.
+        assert_eq!(
+            &buf[6..13],
+            &[
+                0x2002_8102,
+                0,
+                0xf000_0000,
+                0x2001_8106,
+                0x0200_0000,
+                0x2001_80c0,
+                0x0400_2582
+            ]
+        );
+        assert_eq!(
+            &buf[13..20],
+            &[
+                0x2002_8102,
+                1,
+                0x1000_0000,
+                0x2001_8106,
+                0x0200_0000,
+                0x2001_80c0,
+                0x0400_2586
+            ]
+        );
+        assert_eq!(
+            &buf[20..n],
+            &[0x2003_8090, 0x10, 0x6c000, 13, 0x2001_80c0, 0xc]
+        );
+        let (n, done) =
+            encode_turing_zero_push(0xf000_0000 + done, 4096, 0x10_0006_c000, 14, &mut buf)
+                .unwrap();
+        assert_eq!(
+            (n, done, buf[7], buf[8], buf[10], buf[16]),
+            (19, 4096, 1, 0x3000_0000, 256, 14)
+        );
+    }
+
+    #[test]
+    fn tu116_scrub_limits_and_tail() {
+        let mut buf = [0; MAX_PUSH_DWORDS];
+        assert_eq!(
+            encode_turing_zero_push(0, 0, 4096, 1, &mut buf),
+            Some((0, 0))
+        );
+        for dst in [(1 << 49) - 4096, u64::MAX - 4095] {
+            assert!(encode_turing_zero_push(dst, 8192, 4096, 1, &mut buf).is_none());
+        }
+        let (n, done) = encode_turing_zero_push(0x1000, 4100, 4096, 1, &mut buf).unwrap();
+        assert_eq!((done, buf[10], buf[12]), (4100, 256, 0x0400_2582));
+        assert_eq!(
+            (buf[n - 11], buf[n - 9], buf[n - 7]),
+            (0x2000, 4, 0x0400_2586)
+        );
+        assert!(encode_turing_zero_push(0x1000, 4100, 4096, 1, &mut buf[..n - 1]).is_none());
+    }
 
     #[test]
     fn exact_clc3b5_constants_and_headers() {

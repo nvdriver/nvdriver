@@ -272,6 +272,7 @@ pub(crate) struct Ga10xGpu {
     pub mem: Ga10xMem,
     pub sys: SysPool,
     pub objs: Objects,
+    pub scrub: crate::ga10x_scrub::Scrubber,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
@@ -864,16 +865,28 @@ impl Ga10xGpu {
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
-        let b = self.scratch(FREE_PAYLOAD_BYTES)?;
+        self.rm_free_staged(client, parent, object).map_err(|(e, _)| e)
+    }
+
+    /// Keep publication evidence for native group retries. A queue timeout
+    /// before submission cannot be treated as a lost firmware reply.
+    #[inline(never)]
+    pub(crate) fn rm_free_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<u32, (i32, bool)> {
+        let b = self.scratch(FREE_PAYLOAD_BYTES).map_err(|e| (e, false))?;
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
-            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+            fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
         }
-        let (res, n) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch_staged(function::FREE, FREE_PAYLOAD_BYTES)?;
         if res != 0 {
             return Ok(res);
         }
         if n < FREE_PAYLOAD_BYTES {
-            return Err(EIO);
+            return Err((EIO, true));
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         Ok(fw::rd32(b, 12).unwrap_or(0x40))
@@ -2284,6 +2297,7 @@ impl Ga10xGpu {
             self.rusd_linked = false;
         }
         crate::ga10x_events::stop(self, true);
+        crate::ga10x_scrub::teardown(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
@@ -2301,6 +2315,7 @@ impl Ga10xGpu {
             let fini = gsp.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
+                crate::ga10x_scrub::after_dma_stop(self);
                 dma_leaked = !self.sys.close();
                 drop(unsafe { Heap::from_raw(self.gsp) });
                 self.gsp = ptr::null_mut();
@@ -3151,6 +3166,11 @@ mod tests {
         SLOTS[0].state.store(QUARANTINED, Ordering::Release);
 
         assert!(dma_quarantined(gpu_a));
+        use nv_rs_core::rmapi::channel::Engine;
+        let engines = crate::rmapi_engine::LiveEnginePool::new();
+        assert!(get(gpu_a).is_none());
+        assert!(engines.video_heap_blocked(gpu_a));
+        assert!(!engines.video_heap_blocked(gpu_b));
         assert_eq!(quarantine_state(gpu_a), PM_QUARANTINE_PERMANENT);
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(gpu_a),

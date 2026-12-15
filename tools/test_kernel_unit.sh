@@ -25,3 +25,7 @@ rustc=${RUSTC:-rustc}
     -C link-arg="$out/dma.o" -C link-arg="$out/kernel-unit.o" -C link-arg=-lpthread -o "$out/kernel-tests"
 
 "$out/kernel-tests" "$@" --test-threads=1
+
+"$rustc" --edition=2024 --test tests/kernel-unit/tu116_scrub.rs \
+    --extern nv_rs_core="$out/libnv_rs_core.rlib" -L dependency="$out" -o "$out/scrub-tests"
+"$out/scrub-tests" "$@" --test-threads=1

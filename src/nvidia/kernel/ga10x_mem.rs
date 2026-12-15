@@ -627,6 +627,21 @@ impl Ga10xMem {
         }
     }
 
+    /// Turing only. NVIDIA 580.178.04: published/turing/tu102/dev_vm.h,
+    /// kgmmuSetTlbInvalidateMembarWarParameters_TU102 and
+    /// kgmmuCommitTlbInvalidate_TU102. Use all PDBs like ga10x_flush.
+    /// This orders a downgrade; it does not stop submissions or pin a BAR.
+    #[inline(never)]
+    pub(crate) fn tu116_peer_revoke(&self) -> Result<(), i32> {
+        const ALL_VA_PDB: u32 = 3;
+        const SYS_MEMBAR: u32 = 1 << 6;
+        const ACK_GLOBALLY: u32 = 1 << 7;
+        const TRIGGER: u32 = 1 << 31;
+        self.invalidate_wait()?;
+        self.regs.wr(fw::VF_MMU_INVALIDATE, TRIGGER | ACK_GLOBALLY | SYS_MEMBAR | ALL_VA_PDB);
+        self.invalidate_wait()
+    }
+
     /// TLB invalidate of `pdb` (0 = every PDB).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {

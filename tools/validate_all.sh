@@ -72,6 +72,7 @@ step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_unit sh tools/test_kernel_unit.sh
+step test_peer_pm python3 tools/test_peer_pm.py
 step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
@@ -104,8 +105,10 @@ elif ! step initramfs sh tools/vm/build_initramfs.sh; then
     skip_step guest "initramfs build failed"
     skip_step guest_iommu "initramfs build failed"
 else
-    step guest python3 tools/vm/run_guest.py
-    step guest_iommu python3 tools/vm/run_guest.py --iommu
+    guest_args=()
+    if [ "${NV_RS_VM_TCG:-0}" = 1 ]; then guest_args+=(--tcg); fi
+    step guest python3 tools/vm/run_guest.py "${guest_args[@]}"
+    step guest_iommu python3 tools/vm/run_guest.py --iommu "${guest_args[@]}"
 fi
 step result_gate python3 tests/vm/test_result_gate.py
 # A fresh tree needs the compat32 probe before the live control test can run.

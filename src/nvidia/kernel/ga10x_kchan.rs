@@ -10,9 +10,7 @@
 //! under the channel (e.g. `GP100_UVM_SW`), copy object (`_memUtilsAllocCe_GM107`, `:924-961`),
 //! `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE`, and work-submit token publication.
 //!
-//! All entry points run under `nv_rs_rmapi_node_lock`. Opt-in infrastructure: nothing invokes
-//! this module by default until a kernel CE consumer (e.g. UVM kernel channel or CE scrubber)
-//! binds a [`KchanConfig`].
+//! All entry points run under `nv_rs_rmapi_node_lock`. The TU116 scrubber binds a [`KchanConfig`].
 
 use core::ptr;
 use core::sync::atomic::{fence, Ordering};
@@ -125,6 +123,15 @@ impl KernelCeChannel {
             return 0;
         }
         unsafe { ptr::read_volatile(self.pb_cpu.add((off / 4) as usize)) }
+    }
+
+    /// After client release and TLB invalidation, or after GSP confirms
+    /// that DMA stopped if either of those operations failed.
+    pub(crate) fn free_after_dma_stop(&mut self) {
+        if self.pb_token != 0 {
+            unsafe { nv_rs_rmapi_os_free_pages(self.pb_token) };
+            self.pb_forget();
+        }
     }
 
     /// Clears the channel buffer token and mapping after the pages are freed or retained by the
@@ -747,18 +754,14 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
     objs::release_kernel_vas(g, h.client, h.vaspace);
     let s = ch(g, cfg);
     s.vas_root = 0;
-    let (pb_token, notifier, mthd, mthd_size, userd, userd_sysmem) = (
-        s.pb_token,
+    let (notifier, mthd, mthd_size, userd, userd_sysmem) = (
         s.notifier,
         s.mthd,
         s.mthd_size,
         s.userd,
         s.userd_sysmem,
     );
-    if pb_token != 0 {
-        unsafe { nv_rs_rmapi_os_free_pages(pb_token) };
-        ch(g, cfg).pb_forget();
-    }
+    s.free_after_dma_stop();
     g.sys.free(notifier, 0x1000);
     g.sys.free(mthd, mthd_size);
     let s = ch(g, cfg);

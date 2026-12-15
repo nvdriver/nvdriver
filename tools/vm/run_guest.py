@@ -35,6 +35,7 @@ def _parse_ram_mb(raw):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--iommu", action="store_true")
+    parser.add_argument("--tcg", action="store_true", help="Use software emulation without /dev/kvm")
     options = parser.parse_args(argv)
     R = Path(__file__).resolve().parents[2]
     O = R / "target/vm"
@@ -62,6 +63,8 @@ def run_guest(R, O, options, build_busy=False):
     if dedicated:
         kernel = edu_kernel
     ram_mb = _parse_ram_mb(os.environ.get("NV_RS_VM_RAM_MB", "1024"))
+    if options.tcg:
+        os.environ["NV_RS_VM_ACCEL"] = "tcg"
     args = qemu_command() + [
         "-m", ram_mb,
         "-smp", "2",
@@ -98,7 +101,7 @@ def run_guest(R, O, options, build_busy=False):
             validation_errors.append(f"missing EDU guest artifact: {rel}")
     else:
         try:
-            p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+            p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=240 if os.environ.get("NV_RS_VM_ACCEL") == "tcg" else 90)
             out = p.stdout + p.stderr
             code = p.returncode
         except subprocess.TimeoutExpired as e:

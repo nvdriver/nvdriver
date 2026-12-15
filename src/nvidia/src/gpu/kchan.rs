@@ -399,6 +399,37 @@ pub struct Spec {
     pub geometry: Geometry,
 }
 
+/// Scrubber 8-RPC spec (`CeUtils`, `ce_utils.c:248-404`): uncached channel buffer,
+/// VRAM USERD, `SKIP_SCRUBBER`, no `UVM_OWNED`, no `Extra` object.
+pub const SCRUB_SPEC: Spec = Spec {
+    handles: Handles {
+        client: kernel_client::SCRUB,
+        device: 0xcaf0_0010,
+        subdevice: 0xcaf0_0011,
+        vaspace: 0xbaba_0052,
+        channel: 0xbaba_0055,
+        copy: 0xbaba_0056,
+        group: 0xcaf0_0012,
+        error_notifier: 0xbaba_0053,
+        userd: 0xbaba_0054,
+    },
+    request_flags: OS04_FLAGS_CHANNEL_SKIP_SCRUBBER,
+    uvm_owned: false,
+    extra: None,
+    geometry: Geometry {
+        channel_pages: 109,
+        channel_size: 4096 * 0x64 + 4096 * 8 + 8,
+        gpfifo_offset: 4096 * 0x64,
+        gpfifo_entries: 4096,
+        pb_va: 0x0000_0010_0000_0000,
+        notifier_va: 0x0000_0010_0010_0000,
+        notifier_size: 0x30,
+        zero_word: Some(4096 * 0x64 + 4096 * 8),
+        channel_cache: MEMORY_UNCACHED,
+        userd_page: None,
+    },
+};
+
 /// A step of the build, for diagnostics and error reporting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]

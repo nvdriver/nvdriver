@@ -670,6 +670,12 @@ pub trait Engine {
     /// allocated VRAM extent before reuse.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
+    /// A physical scrub may outlive its unpublished allocation. Refuse all
+    /// grants from this client heap until the engine session is retired.
+    fn video_heap_blocked(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// Retries any deferred dynamic BAR1 hardware unmaps on `gpu` so recovered hardware
     /// can retire both BAR1 aperture reservations and their retained VRAM backing extents.
     fn retry_bar1_pending_unmaps(&mut self, _gpu: u32) {}

@@ -5365,6 +5365,7 @@ struct SpaceEntry {
     handle: u32,
     /// Shared identity across original and `NV_ESC_RM_DUP_OBJECT` handles to the same VA space.
     space_id: u64,
+    original_gpu: u32,
     space: Constructed,
     /// The page directory the owner of an externally owned space registered.
     directory: Option<PageDir>,
@@ -6877,6 +6878,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             client: dst_client,
             handle: dst_handle,
             space_id: src.space_id,
+            original_gpu: src.original_gpu,
             space: src.space,
             directory: src.directory,
         });
@@ -6888,6 +6890,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             if slot.is_some_and(|entry| entry.client == client && entry.handle == handle) {
                 *slot = None;
             }
+        }
+    }
+    pub fn external_identity(&self, client: u32, handle: u32) -> Option<(u64, u32)> {
+        let e = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.handle == handle)?;
+        let gpu = self.ancestor_device(client, handle)?.gpu_id;
+        match e.space {
+            Constructed::New(s) if s.externally_owned && gpu != 0 && gpu == e.original_gpu => {
+                Some((e.space_id, gpu))
+            }
+            _ => None,
         }
     }
     /// Returns the page directory recorded for `(client, handle)`, if any.
@@ -8243,6 +8259,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             client: object.client,
             handle: object.handle,
             space_id,
+            original_gpu: device.gpu_id,
             space,
             directory: None,
         });
@@ -8293,6 +8310,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let (gpu_a, gpu_b) = (entry_a.gpu_id, entry_b.gpu_id);
         if gpu_a != gpu_b
             && !crate::rmapi::client::SystemView::has_reciprocal_nvlink(&*self.gpus, gpu_a, gpu_b)
+            && !self.gpus.native_pair(gpu_a, gpu_b)
             && !self.gpus.pcie_p2p_allowed_pair(gpu_a, gpu_b)
         {
             return status::NOT_SUPPORTED;
@@ -8326,6 +8344,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let result = self.child(object, Kind::P2p);
         if result != status::OK {
             self.classes.remove(object.client, object.handle);
+            return result;
+        }
+        // BAR1 mappings are resolved on the authorized UVM allocation.
+        // There is no hardware mailbox and no peer aperture ID to reserve.
+        if self.gpus.native_pair(gpu_a, gpu_b) {
             return result;
         }
         if gpu_a != gpu_b {

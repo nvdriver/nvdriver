@@ -54,6 +54,8 @@ mod ga10x_gsp;
 #[allow(dead_code)]
 mod ga10x_kchan;
 #[cfg(not(nv_rs_edu_guest))]
+mod ga10x_scrub;
+#[cfg(not(nv_rs_edu_guest))]
 mod ga10x_mem;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_objects;

@@ -3468,6 +3468,11 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        // This is also the modeset allocation path, which never calls the
+        // user allocation scrubber. Check before either grant can be issued.
+        if engine.video_heap_blocked(gpu) {
+            return Err(status::TIMEOUT);
+        }
         engine.retry_bar1_pending_unmaps(gpu);
         if !engine.has_bar1_pinned_vram(gpu) {
             return self.video_alloc_for_arch(gpu, block, region, turing_plus);
