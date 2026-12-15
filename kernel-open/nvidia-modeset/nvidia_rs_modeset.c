@@ -3313,8 +3313,13 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		return NULL;
 	}
 
+#ifdef MAX_PAGE_ORDER
+	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) &&
+	    get_order(aligned_size) <= MAX_PAGE_ORDER) {
+#else
 	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) &&
 	    get_order(aligned_size) < MAX_ORDER) {
+#endif
 		unsigned int order = get_order(aligned_size);
 		struct page *base_page = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN, order);
 

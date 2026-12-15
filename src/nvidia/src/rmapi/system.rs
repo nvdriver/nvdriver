@@ -1027,6 +1027,7 @@ mod tests {
                 scatter_id: 0,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         })
         .expect("insert gen1 modeset vram");
@@ -1061,6 +1062,7 @@ mod tests {
                 scatter_id: 0,
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         })
         .expect("insert gen2 modeset vram");
