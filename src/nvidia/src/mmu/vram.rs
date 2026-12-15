@@ -254,7 +254,24 @@ pub fn read_vram_bytes(
             // Kepler has no `PMC_BOOT_42`, so the 580-era `0x1183a4` /
             // `0x10ce0` paths are not the ones the original uses.  The 470
             // driver's Kepler VRAM sizing is not modelled yet, so no size is
-            // claimed here.
+            // claimed here. Callers already degrade gracefully (see
+            // `ga10x_gsp.rs`'s `unwrap_or(GSP_DEFAULT_FB_SIZE)` and the
+            // pre-GSP `legacy_vram_window` path).
+            //
+            // 470.256.02 REA (this branch, 2026-12-05): the Pascal/Volta/
+            // Turing decode is `_nv030509rm` (`nv-kernel.o_binary`
+            // 470.256.02, .text 0x3605f0) — it reads `0x100ce0` through the
+            // RM reg-read helper and applies exactly the
+            // `(raw>>4)&0x3f << ((raw&15)+20)` decode with the bit-30 ECC
+            // 15/16 adjustment, byte-for-byte the `usable_bytes` decode.
+            // The 470 text references neither `0x100f20c` (the 580 Maxwell
+            // tier) nor `0x10020c`, and `_nv030509rm` is referenced by
+            // address from a per-chip HAL pointer table (`_nv003073rm`,
+            // .text 0x88438b, holds the address at .text 0x889b18), so the
+            // per-arch register selection is the remaining REA step for
+            // the Kepler row. The live 470 first-open on the GK208M host
+            // stalled at the VBIOS stage, so its register dump does not
+            // settle the sizing register either.
             return None;
         }
         VramSizing::MaxwellFbpa { gm20x } => {
@@ -281,24 +298,6 @@ pub fn read_vram_bytes(
                 None => return None,
             }
         }
-        // REA-pending (Kepler/GK208 port): the GK208 framebuffer-sizing register is
-        // not derived yet. Report "unknown" instead of guessing one of the three
-        // 580 tiers; the live 470 first-open on this host stalled at the VBIOS
-        // stage, so its register dump does not settle it either. Callers already
-        // degrade gracefully (see `ga10x_gsp.rs`'s `unwrap_or(GSP_DEFAULT_FB_SIZE)`
-        // and the pre-GSP `legacy_vram_window` path).
-        //
-        // 470.256.02 REA this round: the Pascal/Volta/Turing decode is
-        // `_nv030509rm` (`nv-kernel.o_binary` 470.256.02, .text 0x3605f0) — it reads
-        // `0x100ce0` through the RM reg-read helper and applies exactly the
-        // `(raw>>4)&0x3f << ((raw&15)+20)` decode with the bit-30 ECC 15/16
-        // adjustment, byte-for-byte the same decode as this function's
-        // `usable_bytes`. The 470 text references neither `0x100f20c` (the 580
-        // Maxwell tier) nor `0x10020c`, and `_nv030509rm` is referenced by address
-        // from a per-chip HAL pointer table (`_nv003073rm`, .text 0x88438b, holds
-        // the address at .text 0x889b18), so the per-arch register selection is the
-        // remaining REA step for the Kepler row.
-        ArchFamily::Kepler => return None,
     };
     if VRAM_BYTES_PLAUSIBLE.contains(&bytes) {
         Some(bytes)
