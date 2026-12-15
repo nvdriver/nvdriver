@@ -85,16 +85,21 @@ directory and restrict their modes before comparing them:
 
 ```sh
 umask 077
-raw_dir=$(mktemp -d)
-chmod 700 "$raw_dir"
-mv captures/stock/cuda-basic.jsonl "$raw_dir/cuda-basic.jsonl"
-mv captures/ours/cuda-basic.jsonl "$raw_dir/ours.jsonl"
-chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl"
+raw_dir=$(mktemp -d) || exit 1
+if [ -z "$raw_dir" ] || [ ! -d "$raw_dir" ]; then
+  echo "could not create a private raw-capture directory" >&2
+  exit 1
+fi
+chmod 700 "$raw_dir" || exit 1
+mv captures/stock/cuda-basic.jsonl "$raw_dir/cuda-basic.jsonl" || exit 1
+mv captures/ours/cuda-basic.jsonl "$raw_dir/ours.jsonl" || exit 1
+chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl" || exit 1
 ```
 
 Run the coverage check and diff commands below in the same shell so they use
-these private paths.  Keep the raw inputs private after any generated golden
-is removed, and delete them when they are no longer needed; a private
+these private paths.  Neither the raw inputs nor a generated payload-bearing
+golden is deleted automatically.  Keep them private until the operator has
+verified payload coverage and explicitly approved disposal; a private
 generated golden does not protect raw inputs that remain elsewhere.
 
 The committed `captures/golden/stock-620.73.04.json` contains **no `pout`
@@ -173,6 +178,8 @@ for line_no, line in enumerate(open(path), 1):
     if rm_status != 0:
         continue
 
+    if expected == 0:
+        continue
     checked += 1
     captured = len(bytes.fromhex(rec.get("pout", "")))
     if expected > capture_limit:
@@ -213,19 +220,23 @@ python3 tools/ioctl_capture/replay_diff.py diff \
 ```
 
 Alternatively, create a local payload-bearing golden from the raw capture.
-Keep it in a uniquely created private directory: the exporter writes the
+Run this block in the same shell as the `$raw_dir` setup above.  Keep the
+golden in a uniquely created private directory: the exporter writes the
 unmasked payload with ordinary file creation, so a fixed path in shared `/tmp`
 is not private enough.
 
 ```sh
+umask 077
+payload_dir=$(mktemp -d) || exit 1
+if [ -z "$payload_dir" ] || [ ! -d "$payload_dir" ]; then
+  echo "could not create a private payload-golden directory" >&2
+  exit 1
+fi
+chmod 700 "$payload_dir" || exit 1
+
 overall_status=0
 (
   set -e
-  umask 077
-  payload_dir=$(mktemp -d)
-  chmod 700 "$payload_dir"
-  trap 'rm -rf -- "$payload_dir"' EXIT
-
   python3 tools/ioctl_capture/replay_diff.py golden \
     "$raw_dir/cuda-basic.jsonl" -o "$payload_dir/stock-620-with-payload.json" \
     --keep-payload
@@ -235,17 +246,26 @@ overall_status=0
     "$payload_dir/stock-620-with-payload.json" cuda-basic \
     "$raw_dir/ours.jsonl" --diff-payload || comparison_status=$?
 
-  rm -rf -- "$payload_dir"
-  trap - EXIT
   exit "$comparison_status"
 ) || overall_status=$?
-if [ "$overall_status" -eq 0 ]; then
-  rm -rf -- "$raw_dir" || overall_status=$?
-fi
 if [ "$overall_status" -ne 0 ]; then
-  echo "replay failed; raw captures retained in $raw_dir" >&2
+  echo "replay failed; raw captures retained in $raw_dir and payload golden retained in $payload_dir" >&2
+else
+  echo "replay finished; verify payload coverage before disposing of $raw_dir and $payload_dir" >&2
 fi
 test "$overall_status" -eq 0
+```
+
+Before disposing of either private directory, verify that both coverage checks
+passed, the diff status line contains the required numeric payload summary,
+and no unmatched-step or status divergence remains unresolved.  Preserve any
+evidence needed for investigation.  Only after that verification and explicit
+approval should the operator remove the private directories (omit
+`$payload_dir` when the direct raw-stock workflow was used):
+
+```sh
+rm -rf -- "$raw_dir"
+rm -rf -- "$payload_dir"  # private-golden workflow only
 ```
 
 Raw captures embed machine-specific identifiers and are intentionally not

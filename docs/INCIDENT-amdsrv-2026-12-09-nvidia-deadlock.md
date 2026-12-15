@@ -46,11 +46,11 @@ INFO: task nv_queue:2466 blocked for more than 245 seconds.
   ? kthread+0xef/0x120
 ```
 
-**Hypothesis: a lock-order inversion.** The `nv_queue` stack contains an
-uncertain, potentially stale `_raw_spin_lock_irqsave` frame immediately above a
-semaphore/mutex wait (`os_acquire_mutex` -> `down`), while other driver tasks
-are also blocked in mutex acquisition.  The uncertain frame does not establish
-that `nv_queue` acquired the spinlock:
+**Possible hypothesis: a lock-order inversion.** The `nv_queue` stack contains
+an uncertain, potentially stale `_raw_spin_lock_irqsave` frame immediately
+above a semaphore/mutex wait (`os_acquire_mutex` -> `down`), while other driver
+tasks are also blocked in mutex acquisition.  The uncertain frame does not
+establish that `nv_queue` acquired the spinlock:
 
 ```
 INFO: task zonos3-server:488212 blocked for more than 122 seconds.
@@ -70,9 +70,10 @@ block; the `?` marker means this entry does not establish that `nv_queue`
 acquired the spinlock. It does **not** identify the mutexes or establish that
 the tasks wait on the same mutex. It also does **not** show that the blocked
 thread still *holds* that spinlock, and it does not establish a reverse lock
-order from another thread. So the inversion is the most plausible reading of
-the trace, not a proven one: a definitive diagnosis needs evidence of mutex
-identity, lock ownership, and the acquisition order on both sides.
+order from another thread. Lock inversion is therefore one possible
+explanation, but the trace does not rank it above alternative explanations. A
+definitive diagnosis needs evidence of mutex identity, lock ownership, and the
+acquisition order on both sides.
 
 State after the deadlock:
 
