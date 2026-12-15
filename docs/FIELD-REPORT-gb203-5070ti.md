@@ -177,7 +177,7 @@ Rust setup is `docs/INSTALL.md` Step 2: the pinned `1.100.0` toolchain with
 # deps: gcc make clang llvm kernel-devel elfutils-libelf-devel openssl-devel bc
 # offline gate also needs busybox, cpio and qemu-system-x86_64 for the guest
 # images; sanitizer runtimes: libasan libubsan
-NV_RS_SKIP_LIVE=0 make modules && NV_RS_SKIP_LIVE=0 sh tools/validate_all.sh
+NV_RS_SKIP_LIVE=0 make modules && NV_RS_SKIP_LIVE=0 bash tools/validate_all.sh
 # require the "PASS live" step before the takeover below, not just a zero exit.
 # That step runs `sudo -n python3 tools/run_live_control.py`: it succeeds with a
 # passwordless sudo rule for the command (for example /etc/sudoers.d/nvdriver-rs)
