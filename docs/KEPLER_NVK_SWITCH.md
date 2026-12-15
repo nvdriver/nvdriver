@@ -125,7 +125,8 @@ rerun.** For ZONOS3 the Kaveri remains the right device.
 - **Vulkan workload: use the AMD Kaveri (RADV).** It completed the workload
   with stable timings, faster than realtime, and it leaves the 770 free.
 - **NVIDIA Vulkan on the 770: only via NVK**, if it is needed at all, accepting
-  the performance cost.
+  the performance cost.  This avoids the proprietary driver's observed crash
+  and close-path deadlock; NVK's generated output was not separately checked.
 - **Keep the proprietary driver for CUDA only.** sm_30 CUDA is correct on the
   470 driver (bit-exact, measured, both the cubin and the PTX JIT paths), and
   CUDA 10.2 is the ceiling anyway.
