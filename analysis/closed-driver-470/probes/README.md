@@ -104,8 +104,9 @@ probes also reused one primary command buffer without resetting it to the
 initial state before beginning it again. The command pool lacked
 `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, and the probes made no
 `vkResetCommandBuffer` call. This applies to the recorded NVIDIA 10/10, NVK
-12/12, and RADV 8/8 runs. Those runs therefore used invalid Vulkan usage and
-do not establish simple-compute correctness for any of the three stacks.
+12/12, and RADV 8/8 and 10/10 runs. Those runs therefore used invalid Vulkan
+usage and do not establish simple-compute correctness for any of the three
+stacks.
 
 The probes now create a resettable command pool, reset the command buffer
 before every recording, reset the fence only after a successful wait proves
