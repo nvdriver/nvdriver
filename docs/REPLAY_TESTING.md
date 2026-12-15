@@ -318,12 +318,18 @@ Treat every payload result as **partial** until the expected captured length
 has been verified independently for every successful RM control or allocation
 step on both sides.  Allocation payloads need the class parameter size from
 the same stock release's NVOC definitions: the client-declared `paramsSize` may
-be smaller than the class size that the backend copies.  Set
-`NV_CAPTURE_ALLOC_CLASS_SIZES` to a JSON object mapping allocation class IDs
-to those class parameter sizes (for example, hexadecimal class keys to integer
-byte counts).  Do not infer class sizes from `paramsSize` or from a captured
-prefix.  A missing class entry or a `paramsSize` different from the class size
-fails the check.
+be smaller than the class size that the backend copies.  Save the
+release-specific JSON object mapping allocation class IDs to integer class
+parameter sizes in `$raw_dir/alloc-class-sizes.json` with mode `0600`, then set
+the environment variable to that **file path**:
+
+```sh
+export NV_CAPTURE_ALLOC_CLASS_SIZES="$raw_dir/alloc-class-sizes.json"
+```
+
+Do not infer class sizes from `paramsSize` or from a captured prefix.  A
+missing class entry or a `paramsSize` different from the class size fails the
+check.
 
 The following check mirrors the capture shim's control/allocation decoding and
 `replay_diff.py`'s RM-status decoding.  It filters for RM (`type == 'F'`)
