@@ -75,7 +75,12 @@ The committed `captures/golden/stock-620.73.04.json` contains **no `pout`
 payload fields**.  Consequently, `--diff-payload` against that file compares
 zero payload bytes; it does not add a byte-level check to the committed
 sequence/status comparison.  To exercise payload comparison, use the
-uncommitted raw stock capture directly:
+uncommitted raw stock capture directly.  Both payload-diff forms below can
+complete without comparing any payload bytes when a successful step does not
+have nonempty `pout` fields in both recordings.  After each run, verify that
+the status line contains a `payload N/M (P% bytes)` summary with a numeric
+`P`.  If the summary is absent, or its percentage is `None`, investigate the
+missing payload fields before treating the result as a payload comparison.
 
 ```sh
 python3 tools/ioctl_capture/replay_diff.py diff \

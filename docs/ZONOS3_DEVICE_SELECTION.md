@@ -15,20 +15,25 @@ runs the workload correctly and quickly:
 | GTX 770 / NVIDIA 470 | 5.11 s, 7.11 s, 9.11 s, 11.12 s | +2.00 s/iteration | no, segfaults (unexplained) |
 | GTX 770 / Mesa NVK | 31.7 s | flat | yes, but 15x slower than the Kaveri |
 
-**Correction (2026-12-11).** An earlier version of this document said the
+**Correction (2026-12-14).** An earlier version of this document said the
 GTX 770's proprietary Vulkan path is "**wrong**, not merely slow: it drops
-compute dispatches while reporting success". That was an artifact of the
-probes, which reused a signalled fence without resetting it, so the host
-readback raced the dispatch. With the fence reset and the submit and wait
-results checked, the proprietary driver's simple Vulkan compute path is
-**correct** — 10/10 in both probes (`KEPLER_VULKAN_ROOTCAUSE.md`).
+compute dispatches while reporting success".  That result was an artifact of
+the probes, which reused a signalled fence without resetting it, so the host
+readback raced the dispatch.  A subsequent correction claimed that the simple
+path was correct based on 10/10 runs, but those runs also reused a command
+buffer without returning it to the initial state; the command pool lacked
+`VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, and no
+`vkResetCommandBuffer` call was made.  Both result sets are invalid Vulkan
+usage.  The corrected probes reset the command buffer and fence but have not
+been rerun on the proprietary host, so its simple-compute correctness remains
+**unestablished** (`KEPLER_VULKAN_ROOTCAUSE.md`).
 
 What is still observed is that the proprietary path **segfaults** the ZONOS3
 server during the ZAC decode, with a `dmesg` segfault in
 `libc`/`libGLX_nvidia`, and that the timeline-semaphore path can deadlock the
-host. The crash is in a different code path from the storage-buffer dispatch
-the probes exercise, so the corrected probes neither confirm nor refute it,
-and the mechanism is still open.
+host.  The crash is in a different code path from the storage-buffer dispatch
+the probes exercise; the corrected probes have not been rerun and would not
+exercise this crash path anyway, so its mechanism is still open.
 
 NVK on the same card is correct but slow, because Kepler has 32-wide subgroups
 and 48 KiB of shared memory against the Kaveri's 64 and 64 KiB, which is what

@@ -1,4 +1,4 @@
-# NVIDIA Vulkan on Kepler: NVK works, the proprietary driver does not
+# NVIDIA Vulkan on Kepler: use NVK, not the proprietary driver
 
 Date: 2026-12-10
 Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare metal.
@@ -8,18 +8,20 @@ Card: GeForce GTX 770, GK104, compute capability 3.0 (sm_30).
 
 | Stack on the GTX 770 | Vulkan device | Compute correctness | ZONOS3 ZAC decode | Growth |
 |---|---|---|---|---|
-| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **10/10 correct** (corrected probe) | segfaults (mechanism unknown) | **+2.00 s/iteration** on the separate ZONOS3 path |
+| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **not established** (prior 10/10 runs were invalid) | segfaults (mechanism unknown) | **+2.00 s/iteration** on the separate ZONOS3 path |
 | **Mesa NVK 25.2.8 + nouveau** | `GeForce GTX 770 (NVK GK104)` | **12/12 correct** | 31.73 s, 31.74 s, 31.80 s, 31.81 s | **flat** |
 | AMD Kaveri / RADV (control) | `AMD Radeon R7 Graphics (RADV KAVERI)` | 8/8 correct | 2.11 s, 2.11 s, 2.13 s, 2.18 s | flat |
 
-The proprietary driver's simple Vulkan compute path is **correct** (the earlier
-"4/10, 6 dispatches silently dropped" result was a probe artifact -- it
-reused a signalled fence without resetting it, so the readback raced the
-dispatch; see `KEPLER_VULKAN_ROOTCAUSE.md`). What is still wrong on it is the
-**ZAC decode path**, which segfaults with its mechanism still unexplained,
-and the timeline-semaphore path, which can deadlock the host. NVK on the same
-card, same host, same workload, is **correct and stable**, but 15x slower than
-the Kaveri.
+The proprietary driver's simple Vulkan compute path is **not established** by
+the prior measurements.  The original "4/10, 6 dispatches silently dropped"
+result reused a signalled fence, and the later 10/10 result reused a command
+buffer without returning it to the initial state; both are invalid Vulkan
+usage.  The corrected probes reset those resources but have not been rerun on
+the proprietary host (see `KEPLER_VULKAN_ROOTCAUSE.md`).  What is still
+observed is the **ZAC decode path**, which segfaults with its mechanism still
+unexplained, and the timeline-semaphore path, which can deadlock the host. NVK
+on the same card, same host, same workload, is **correct and stable**, but 15x
+slower than the Kaveri.
 
 ## How to switch the GTX 770 to NVK
 
@@ -126,19 +128,26 @@ the right device.
 
 ## What this says about the project
 
-**Correction (2026-12-11).** An earlier version of this document said the
-proprietary 470 driver's Vulkan compute path "drops work on Kepler". That was
-wrong: it was an artifact of the probes, which reused a signalled fence
-without resetting it, so the host readback raced the dispatch. With the fence
-reset and the submit and wait results checked, the 470 driver's simple Vulkan
-compute path is **correct** — 10/10 in both probes, 0.03-0.30 ms per dispatch.
-See `KEPLER_VULKAN_ROOTCAUSE.md` for the corrected measurement.
+**Correction (2026-12-14).** An earlier version of this document said the
+proprietary 470 driver's Vulkan compute path "drops work on Kepler".  That
+result was an artifact of the probes, which reused a signalled fence without
+resetting it, so the host readback raced the dispatch.  A subsequent correction
+claimed that the simple path was correct based on 10/10 runs, but those runs
+also reused a command buffer without returning it to the initial state; the
+command pool lacked `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, and no
+`vkResetCommandBuffer` call was made.  Neither result set establishes the
+proprietary driver's simple-compute correctness or timing under valid Vulkan
+usage.  The corrected probes reset the command buffer and fence but have not
+been rerun on the proprietary host.  See `KEPLER_VULKAN_ROOTCAUSE.md` for the
+full correction.
 
 What is still observed is different and narrower: the ZONOS3 ZAC decode
 **segfaults** on the proprietary driver (with a `dmesg` segfault in
 `libc`/`libGLX_nvidia`), and the timeline-semaphore path can deadlock the
-host. The simple storage-buffer dispatch path the probes exercise is not
-affected.
+host.  The crash is in a different code path from the storage-buffer dispatch
+path the probes exercise.  Because the corrected simple probes have not been
+rerun, that path's correctness remains unestablished; they also do not explain
+the crash.
 
 That still makes the 470 line worth REA, for a different reason. The 470
 module is unstripped with 38,640 `_nv*rm` symbols and analyses cleanly, and

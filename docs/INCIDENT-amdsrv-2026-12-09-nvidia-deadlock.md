@@ -16,7 +16,9 @@ blocked, or that the other blocked tasks waited on the same mutex; several
 other driver tasks nevertheless remained blocked in D state.
 
 This is a **driver bug, not a ggml bug**: the patch is what was being tested, and
-the deadlock is inside `nvidia.ko`, in `os_acquire_mutex` under `rm_execute_work_item`.
+the NVIDIA driver's own `nv_queue` kthread is blocked in `os_acquire_mutex`
+inside `nvidia.ko`.  The `rm_execute_work_item` frame above it is `?`-marked, so
+the exact work-item call chain is unconfirmed.
 
 ## Evidence
 
