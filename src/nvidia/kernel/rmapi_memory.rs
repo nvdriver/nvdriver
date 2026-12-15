@@ -36,8 +36,12 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_retain_pages(token: u64) -> u32;
     fn nv_rs_rmapi_os_release_retained(token: u64);
     fn nv_rs_rmapi_os_abandon_pages(token: u64);
-    fn nv_rs_rmapi_os_alloc_rusd(gpu_id: u32, count: u64, token_out: *mut u64, dma_out: *mut u64)
-    -> u32;
+    fn nv_rs_rmapi_os_alloc_rusd(
+        gpu_id: u32,
+        count: u64,
+        token_out: *mut u64,
+        dma_out: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_lock_user_pages(
         address: u64,
         count: u64,
@@ -392,6 +396,13 @@ impl OsMemory for KernelOs {
         length: u64,
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
+        // Which `OsMemory` entry point the failing map reaches: `NV_ESC_RM_MAP_MEMORY` can
+        // dispatch to map_video, kernel_map_video, kernel_video_phys, map_video_scatter or
+        // map_pascal_userd, so each entry names itself before any argument is validated.
+        unsafe {
+            super::legacy_note(gpu, 0x4d58_0045, (offset >> 12) as u32);
+            super::legacy_note(gpu, 0x4d58_0046, (length >> 12) as u32);
+        }
         let mut address = 0u64;
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
@@ -409,8 +420,18 @@ impl OsMemory for KernelOs {
     fn kernel_map_video(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut address = 0u64;
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
+        // Does the requested VRAM window even fit the PCI BAR1 aperture? The C helper rejects
+        // `offset > bar1_len || length > bar1_len - offset` with INVALID_ARGUMENT, which is the
+        // `status=0x1f` seen for the UVM flush page when the legacy path has no BAR1 window.
+        unsafe {
+            super::legacy_note(gpu, 0x4d58_0031, (offset >> 12) as u32);
+            super::legacy_note(gpu, 0x4d58_0032, (length >> 12) as u32);
+            super::legacy_note(gpu, 0x4d58_0033, (bar1_offset >> 12) as u32);
+        }
         // SAFETY: out pointer is a live local; node mutex is held.
-        match unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) } {
+        let rc = unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) };
+        unsafe { super::legacy_note(gpu, 0x4d58_0034, rc) };
+        match rc {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
@@ -422,6 +443,7 @@ impl OsMemory for KernelOs {
         extents: &[Extent],
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
+        unsafe { super::legacy_note(gpu, 0x4d58_004a, extents.len() as u32) };
         let mut address = 0u64;
         #[cfg(not(nv_rs_edu_guest))]
         if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
@@ -485,6 +507,16 @@ impl OsMemory for KernelOs {
         owner: u64,
         block: u32,
     ) -> Result<(u64, u64), NvStatus> {
+        unsafe {
+            super::legacy_note(gpu, 0x4d58_0047, (address >> 12) as u32);
+            super::legacy_note(gpu, 0x4d58_0048, block);
+            super::legacy_note(gpu, 0x4d58_0049, (length >> 12) as u32);
+        }
+        unsafe {
+            super::legacy_note(gpu, 0x4d58_0047, (address >> 12) as u32);
+            super::legacy_note(gpu, 0x4d58_0048, block);
+            super::legacy_note(gpu, 0x4d58_0049, (length >> 12) as u32);
+        }
         let offset = super::pascal_userd_offset(gpu, address, length, block)
             .ok_or(status::INVALID_ADDRESS)?;
         let mut address = 0;
@@ -667,6 +699,15 @@ impl OsMemory for KernelOs {
         let mut phys = 0u64;
         // Same identity-window rule as kernel_map_video.
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
+        // `phys_only` branch of `map_memory`: the UVM flush page lives at the top of VRAM, far
+        // outside the 256 MiB BAR1 aperture, so these values name the rejector directly.
+        unsafe {
+            super::legacy_note(gpu, 0x4d58_0035, (offset >> 12) as u32);
+            super::legacy_note(gpu, 0x4d58_0036, (length >> 12) as u32);
+            super::legacy_note(gpu, 0x4d58_0037, (bar1_offset >> 12) as u32);
+        }
+        let rc = unsafe { nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys) };
+        unsafe { super::legacy_note(gpu, 0x4d58_0038, rc) };
         match unsafe { nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys) } {
             0 => Ok(phys),
             error => Err(NvStatus(error)),
@@ -761,7 +802,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_can_admit(
     mem_max: u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    ledger.can_admit(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+    ledger.can_admit(
+        count,
+        user_pinned,
+        pool_reuse,
+        pool_pages,
+        total_max,
+        mem_max,
+    )
 }
 
 /// Admits `count` pages and keeps them reserved until `nv_rs_alloc_reg_insert` takes the reservation over or
@@ -776,7 +824,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_reserve(
     mem_max: u64,
 ) -> bool {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
-    ledger.reserve(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+    ledger.reserve(
+        count,
+        user_pinned,
+        pool_reuse,
+        pool_pages,
+        total_max,
+        mem_max,
+    )
 }
 
 /// Admits the encoded addresses of a record's first per-device DMA map beside the record whose admission is being
@@ -836,7 +891,8 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target(
     out_target: *mut u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    let Some(target) = ledger.pool_trim_target(count, map_pages, pool_pages, total_max, mem_max) else {
+    let Some(target) = ledger.pool_trim_target(count, map_pages, pool_pages, total_max, mem_max)
+    else {
         return false;
     };
     if !out_target.is_null() {
@@ -1354,13 +1410,19 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    retire_dma_record(DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize))
+    retire_dma_record(DmaMapLedger::pop_for_alloc_record(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+    ))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    retire_dma_record(DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize))
+    retire_dma_record(DmaMapLedger::pop_for_dev_record(
+        slots.as_mut_slice(),
+        dev_ptr as usize,
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -1644,10 +1706,7 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_push(page: *mut c_void) -> bool {
 /// Transfers up to 32 hottest pages into caller-owned output storage.
 /// The C caller holds the pool mutex and clears every returned page outside it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_batch(
-    out: *mut *mut c_void,
-    limit: u32,
-) -> u32 {
+pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_batch(out: *mut *mut c_void, limit: u32) -> u32 {
     if out.is_null() || limit == 0 || limit > 32 {
         return 0;
     }
@@ -1932,10 +1991,7 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached(
 /// Drain a bounded batch of initialized output records under the existing
 /// UVM DMA mutex. No allocation or DMA unmapping occurs in this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
-    out: *mut UvmCpuDmaRecord,
-    capacity: u32,
-) -> u32 {
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(out: *mut UvmCpuDmaRecord, capacity: u32) -> u32 {
     if out.is_null() || capacity == 0 || capacity > 16 {
         return 0;
     }

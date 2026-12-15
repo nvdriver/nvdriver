@@ -2541,7 +2541,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let _ = pramin_win.write(&mut guard, probe, &0u32.to_le_bytes());
         unsafe { nv_rs_bringup_note(pci, 0x4c47_0175, back_word) };
         if read.is_err() || back_word != canary {
-            vram_bytes = vram_bytes.min(0x2000_0000);
+            // Drop the undecodable top segment instead of the whole heap: a flat 512 MiB
+            // ceiling leaves too little for the golden context plus UVM page tables and
+            // `cuInit` fails 101. On the GTX 970 this yields 3584 MiB, which the PRAMIN
+            // readback notes (`0x474f_0062..0069`) verified as fully decodable.
+            vram_bytes = vram_bytes.saturating_sub(0x2000_0000);
         }
         unsafe {
             nv_rs_bringup_note(pci, 0x4c47_0176, (vram_bytes >> 20) as u32)
