@@ -380,11 +380,11 @@ fn clear_pgraph_exceptions_impl(
                 rem &= !(1u32 << gpc);
                 for tpc in 0..7u32 {
                     let base = 0x0050_4000 + gpc * 0x8000 + tpc * 0x800;
-                    // Once a faulting warp_esr has already been captured on an earlier TPC,
-                    // scanning later TPCs is purely optional refinement (for uncorrectable
-                    // SM ECC classification) and must never turn a usable snapshot into
-                    // CaptureFailed.
-                    let strict_tpc = strict_capture && out.warp_esr == 0;
+                    // Once any fatal fault (non-GPC HWW, SM ECC DBE, warp ESR, or fatal
+                    // SM global ESR) has already been captured, scanning later TPCs is
+                    // purely optional refinement and must never turn a usable fatal
+                    // snapshot into CaptureFailed.
+                    let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
                     let tpc_ex = read_required_snapshot_reg(io, base + 0x508, strict_tpc)?;
                     if tpc_ex != 0 {
                         let lrf_st = read_optional_snapshot_reg(io, base + 0x358);
@@ -425,8 +425,11 @@ fn clear_pgraph_exceptions_impl(
                             }
                             out.sm_ecc_uncorrected |= uncorr;
                         }
-                        let sm0_warp = read_required_snapshot_reg(io, base + 0x730, strict_tpc)?;
-                        let sm1_warp = read_required_snapshot_reg(io, base + 0x7b0, strict_tpc)?;
+                        // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
+                        // reads also stay tolerant once fatal Xid 48 evidence is present.
+                        let strict_warp = strict_capture && out.fatal_xid_code().is_none();
+                        let sm0_warp = read_required_snapshot_reg(io, base + 0x730, strict_warp)?;
+                        let sm1_warp = read_required_snapshot_reg(io, base + 0x7b0, strict_warp)?;
                         let w0 = sm0_warp & 0x0000_ffff;
                         let w1 = sm1_warp & 0x0000_ffff;
                         let w = if w0 != 0 { w0 } else { w1 };
@@ -1779,27 +1782,58 @@ mod tests {
             assert_eq!(summary.sm_global_esr_fatal, 0);
         }
 
-        // Once warp_esr is captured on an earlier TPC, an all-ones read on a later TPC must
-        // NOT convert the usable strict snapshot into CaptureFailed.
-        let mut gpu = FakeGpu::new();
+        // Once warp_esr, uncorrectable SM ECC, or fatal SM global ESR is captured on TPC0,
+        // an all-ones read on remaining same-TPC warp regs (after ECC) or on a later TPC
+        // must NOT convert the usable strict snapshot into CaptureFailed.
         let gpc1_tpc1 = gpc1_tpc0 + 0x800;
-        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
-        gpu.set(PGRAPH_EXCEPTION1, 1 << 1);
-        gpu.set(FECS_CURRENT_CTX, 0x8000_0300);
-        gpu.set(gpc1_tpc0 + 0x508, 0x2);
-        gpu.set(gpc1_tpc0 + 0x730, 0x0000_0010);
-        gpu.set(gpc1_tpc1 + 0x508, u32::MAX);
-        let mut summary = PgraphExceptionSummary::default();
-        assert_eq!(
-            clear_pgraph_exceptions_capturing(&mut gpu, true, &mut summary),
-            Ok(())
-        );
-        assert_eq!(
-            summary.fatal_xid_code(),
-            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
-        );
-        assert_eq!(summary.warp_esr, 0x10);
-        assert_eq!(summary.faulting_inst_ptr(), Some(0x0030_0000));
+        for (label, tpc0_regs, bad_reg, expected_xid) in [
+            (
+                "warp_esr + later tpc_ex",
+                &[(0x730u32, 0x0000_0010u32)][..],
+                gpc1_tpc1 + 0x508,
+                crate::gpu::rc_recovery::xid::GR_EXCEPTION,
+            ),
+            (
+                "lrf_ecc + same-tpc warp_esr",
+                &[(0x358u32, 0x2020u32), (0x614u32, 0x30u32)][..],
+                gpc1_tpc0 + 0x730,
+                crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC,
+            ),
+            (
+                "lrf_ecc + later tpc_ex",
+                &[(0x358u32, 0x2020u32), (0x614u32, 0x30u32)][..],
+                gpc1_tpc1 + 0x508,
+                crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC,
+            ),
+            (
+                "sm_global_esr_fatal + later tpc_ex",
+                &[(0x734u32, 0x0004u32)][..],
+                gpc1_tpc1 + 0x508,
+                crate::gpu::rc_recovery::xid::GR_EXCEPTION,
+            ),
+        ] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            gpu.set(PGRAPH_EXCEPTION1, 1 << 1);
+            gpu.set(FECS_CURRENT_CTX, 0x8000_0300);
+            gpu.set(gpc1_tpc0 + 0x508, 0x2);
+            for &(off, val) in tpc0_regs {
+                gpu.set(gpc1_tpc0 + off, val);
+            }
+            gpu.set(bad_reg, u32::MAX);
+            let mut summary = PgraphExceptionSummary::default();
+            assert_eq!(
+                clear_pgraph_exceptions_capturing(&mut gpu, true, &mut summary),
+                Ok(()),
+                "case {label}"
+            );
+            assert_eq!(summary.fatal_xid_code(), Some(expected_xid), "case {label}");
+            assert_eq!(
+                summary.faulting_inst_ptr(),
+                Some(0x0030_0000),
+                "case {label}"
+            );
+        }
     }
 
     #[test]
