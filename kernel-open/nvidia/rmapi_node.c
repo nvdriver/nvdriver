@@ -2113,6 +2113,9 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
+bool nv_rs_rmapi_memory_object_probe(u32 client, u32 handle, u64 *size_out,
+                                      u64 *backing_off_out, u64 *backing_len_out,
+                                      u32 *gpu_out);
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out);
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
@@ -8609,6 +8612,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
 #endif
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
     }
+    if (nv_rs_runtime_engines()) {
+        static atomic_t nv_rs_rm_esc_seq = ATOMIC_INIT(0);
+        u32 st = (request.size >= 0x20) ? *(u32 *)(top + 28) : 0;
+        pr_info("nvidia_rs: rt RM_ESC seq=%d cmd=0x%x size=0x%x rc=%d st=0x%x\n",
+                atomic_inc_return(&nv_rs_rm_esc_seq), request.command, request.size, result, st);
+    }
     if (build_major && result)
         goto out;
     if (nv_rs_runtime_engines() && result != 0)
@@ -8627,13 +8636,26 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size. */
             if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165)
-                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u\n",
-                                    cmd, st, size);
+                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u p0=0x%x\n",
+                                    cmd, st, size,
+                                    (length >= 4) ? *(u32 *)params : 0);
         } else if (request.command == 0x4e && request.size >= 0x38) {
             u32 st = *(u32 *)(top + 40);
-            if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x\n",
-                                    *(u32 *)(top + 8), st);
+            if (st != 0) {
+                u32 h_client = *(u32 *)(top + 0);
+                u32 h_mem = *(u32 *)(top + 8);
+                u64 off = *(u64 *)(top + 16);
+                u64 len = *(u64 *)(top + 24);
+                u32 fl = *(u32 *)(top + 44);
+                u64 obj_size = 0, backing_off = 0, backing_len = 0;
+                u32 obj_gpu = 0xffffffffu;
+                bool found = nv_rs_rmapi_memory_object_probe(h_client, h_mem, &obj_size,
+                                                             &backing_off, &backing_len,
+                                                             &obj_gpu);
+                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x off=0x%llx len=0x%llx fl=0x%x found=%d gpu=%u size=0x%llx backing=0x%llx+0x%llx\n",
+                                    h_mem, st, off, len, fl, (int)found, obj_gpu, obj_size,
+                                    backing_off, backing_len);
+            }
         } else if (request.command == 0x57 && request.size >= 0x40) {
             u32 st = *(u32 *)(top + 56);
             if (st != 0) {

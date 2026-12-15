@@ -654,6 +654,11 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         u32 rm_st = 0;
         if (nv_rs_uvm_file_route_status_offset(handle->state, cmd, &status_off) == 0 && status_off + 4 <= size)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
+        {
+            static atomic_t nv_rs_uvm_seq = ATOMIC_INIT(0);
+            pr_info("nvidia_rs: rt UVM_ESC seq=%d cmd=0x%x size=%zu rc=%d st=0x%x\n",
+                    atomic_inc_return(&nv_rs_uvm_seq), cmd, size, rc, rm_st);
+        }
         if (rc != 0 || rm_st != 0) {
             u64 a0 = 0, a1 = 0;
             if (size >= 8)
