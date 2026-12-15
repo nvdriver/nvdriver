@@ -101,6 +101,12 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
             tmp_script = str(tmp_root / "tools/ioctl_capture/capture_stock.sh")
+            # Existing permissive capture artifacts must be tightened before use.
+            (tmp_root / "captures/sub").mkdir(parents=True)
+            for suffix in ("jsonl", "stdout", "stderr"):
+                artifact = tmp_root / f"captures/sub/ok_case.{suffix}"
+                artifact.write_text("old private data\n")
+                artifact.chmod(0o644)
             ok = subprocess.run(
                 ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
                 capture_output=True,
@@ -109,6 +115,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
+            for suffix in ("jsonl", "stdout", "stderr"):
+                mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],

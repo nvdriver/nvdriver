@@ -71,6 +71,30 @@ suppress a new mismatch at offset 4 for the same command and size. The loader
 also strips the offset suffix from legacy baseline labels before matching, so
 legacy entries are not matched exactly as stored.
 
+## Protect raw captures
+
+Raw JSONL files contain unmasked RM payloads and machine-specific identifiers,
+including the GPU UUID.  `capture_stock.sh run` now applies `umask 077` and
+creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
+`0600`; this also tightens the mode of existing files.  `replay_live.sh` uses
+that helper for candidate captures.
+
+For a manual capture, a preexisting copy, or a direct `NV_CAPTURE_OUT` use,
+put both stock and candidate raw recordings in a uniquely created private
+directory and restrict their modes before comparing them:
+
+```sh
+umask 077
+raw_dir=$(mktemp -d)
+chmod 700 "$raw_dir"
+chmod 600 "$raw_dir/stock.jsonl" "$raw_dir/ours.jsonl"
+```
+
+Use those private paths for the coverage check and diff below.  Keep the raw
+inputs private after any generated golden is removed, and delete them when
+they are no longer needed; a private generated golden does not protect raw
+inputs that remain elsewhere.
+
 The committed `captures/golden/stock-620.73.04.json` contains **no `pout`
 payload fields**.  Consequently, `--diff-payload` against that file compares
 zero payload bytes; it does not add a byte-level check to the committed
@@ -134,9 +158,11 @@ for line_no, line in enumerate(open(path), 1):
     status_offset = 28 if nr == 0x2A or ioctl_size < 48 else 40
     top_in = bytes.fromhex(rec.get("in", ""))
     top_out = bytes.fromhex(rec.get("out", ""))
-    if (len(top_in) < param_offset + 4 or
-            len(top_out) < status_offset + 4):
-        print(f"{path}:{line_no}: incomplete top-level capture", file=sys.stderr)
+    required_top = min(ioctl_size, 1024)  # the shim's top-level capture cap
+    if len(top_in) < required_top or len(top_out) < required_top:
+        print(f"{path}:{line_no}: incomplete top-level capture "
+              f"(need {required_top} bytes, got in={len(top_in)} out={len(top_out)})",
+              file=sys.stderr)
         issues += 1
         continue
 
@@ -174,7 +200,9 @@ steps are excluded from its payload percentage.  The percentage also covers
 only the payload bytes that remain after the ignore and volatile ranges in
 `tools/ioctl_capture/field_masks.json` are applied.  The resulting claim is
 complete coverage of the retained, **unmasked** bytes for aligned successful
-steps—not full payload parity.
+**RM control and allocation** payloads—not full payload parity.  The shim also
+records nested NVKMS and DRM data, but `replay_diff.py` does not normalize or
+compare those payloads, so this coverage check makes no claim about them.
 
 ```sh
 python3 tools/ioctl_capture/replay_diff.py diff \

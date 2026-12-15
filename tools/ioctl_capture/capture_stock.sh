@@ -11,9 +11,18 @@
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
 set -u
+# Raw captures contain unmasked RM payloads and machine identifiers.  Keep all
+# newly created capture artifacts private even when the caller's umask is
+# permissive.
+umask 077
 cd "$(dirname "$0")/../.." || exit 2
 STOCK_SRC=${STOCK_SRC:-$(pwd)/../nvidia-open-620.73.04/kernel-open}
 SHIM_DIR=captures/.build
+
+private_capture_file() { # create/truncate one capture artifact and restrict its mode
+    : > "$1" || { echo "cannot create capture file '$1'" >&2; exit 2; }
+    chmod 600 "$1" || { echo "cannot secure capture file '$1'" >&2; exit 2; }
+}
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
     t=$1; shift
@@ -72,8 +81,12 @@ run)
     mkdir -p captures "$SHIM_DIR"
     gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
     out=captures/$name.jsonl
+    stdout=captures/$name.stdout
+    stderr=captures/$name.stderr
     mkdir -p "$(dirname "$out")"
-    : > "$out"
+    private_capture_file "$out"
+    private_capture_file "$stdout"
+    private_capture_file "$stderr"
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
     if [ -n "${CAPTURE_SUDO:-}" ]; then
         if ! ${CAPTURE_SUDO} true; then
@@ -94,7 +107,7 @@ run)
         set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
     ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
-        > "captures/$name.stdout" 2> "captures/$name.stderr"
+        > "$stdout" 2> "$stderr"
     rc=$?
     records=$(wc -l < "$out")
     echo "exit=$rc records=$records"
