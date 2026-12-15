@@ -364,6 +364,12 @@ impl bus_stage::LoadServices for McReset<'_> {
         Err(NvStatus::NOT_SUPPORTED)
     }
 }
+impl mc_reset::Gm107Services for McReset<'_> {
+    fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        unsafe { nv_rs_os_busy_us(microseconds) };
+        Ok(())
+    }
+}
 impl mc_reset::Services for McReset<'_> {
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
         unsafe { nv_rs_os_busy_us(microseconds) };
@@ -2481,6 +2487,47 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
     unsafe {
         nv_rs_bringup_note(pci, 0x4c47_0191, guard.read(0x0000_0200).unwrap_or(0xdead_beef));
+    }
+    // Stock 580.178.04 first-owner POST on every Maxwell chip (GM107/GM108 and
+    // GM200/GM204/GM206 all dispatch OBJMC+0x130 to _nv043608rm) resets all engines
+    // and then runs OBJBUS+0x220 before any VRAM sizing or PRAMIN/WPR access. Without
+    // this step PMC_ENABLE stays at its reset value (e.g. c0012020) and PRAMIN decode
+    // fails; the stock reset writes 0xffffffff (keeping engine 2 for a display part)
+    // and reads back the fused engine mask (good state dc2df1e1).
+    if level >= 2 && profile.id.is_maxwell() {
+        let inputs = mc_reset::Gm107Inputs {
+            // GTX 970 has display outputs: the GPU+1f70 display object is present
+            // and its 190a byte is clear, so engine 2 (display) stays enabled.
+            keep_engine_2: true,
+            // Stock first-owner POST performs the full graphics reset.
+            skip_gr_reset: false,
+            // VBIOS image fields 0x52fc/0x6d29 are clear on this board (as GM107).
+            alternate: false,
+            // GPU+69e4 is not 3, so the interrupt snapshot reads PMC_INTR_EN_0.
+            skip_interrupt_snapshot: false,
+        };
+        let reset = mc_reset::gm107_reset_all_engines(&mut McReset(&mut guard), inputs);
+        match reset {
+            Ok(state) => unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_01a0, 0);
+                nv_rs_bringup_note(pci, 0x4c47_01a1, state.gpu_de8);
+                nv_rs_bringup_note(pci, 0x4c47_01a2, state.mc_1c0);
+                nv_rs_bringup_note(pci, 0x4c47_01a3, state.intr_16d0);
+            },
+            Err(status) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01a0, status.0) };
+                return Err(-5);
+            }
+        }
+        let mut bus_mask = bus_stage::INTERRUPT_MASK_AT_CONSTRUCT;
+        let bus = bus_stage::gm107_reset_devinit_bus(&mut McReset(&mut guard), &mut bus_mask);
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_01a4, bus.map_or_else(|e| e.0, |_| 0));
+            nv_rs_bringup_note(pci, 0x4c47_01a5, bus_mask);
+        }
+        if bus.is_err() {
+            return Err(-5);
+        }
     }
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
