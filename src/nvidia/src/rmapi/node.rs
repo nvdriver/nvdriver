@@ -2245,9 +2245,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// The stand-in memory object that lets `NV_ESC_RM_MAP_MEMORY_DMA` map a compute object
-    /// (`*_COMPUTE_A/B`, class `0xb0c0`/`0xb1c0`/`0xc0c0`/`0xc1c0` and `0xc3c0..=0xcfc0`), as
-    /// stock 580.196.07 `_nv041217rm` (`kgrobjSetComputeMmio`) -> `_nv041180rm` and
-    /// `_nv041209rm` (`kgrobjGetMemInterMapParams`) allow: one 4 KiB page of kind
+    /// (`*_COMPUTE_A/B`, class `0xc0c0`/`0xc1c0` and `0xc3c0..=0xcfc0`), as stock 580.196.07
+    /// `_nv041217rm` (`kgrobjSetComputeMmio`) -> `_nv041180rm` and `_nv041209rm`
+    /// (`kgrobjGetMemInterMapParams`) allow on MMU-v2 GPUs: one 4 KiB page of kind
     /// SMSKED_MESSAGE whose address the GPU ignores. The object owns no video memory, so its
     /// backing has zero bytes and nothing is pinned, scrubbed or released for it. `None` for
     /// every other handle, which keeps `INVALID_OBJECT_HANDLE`.
