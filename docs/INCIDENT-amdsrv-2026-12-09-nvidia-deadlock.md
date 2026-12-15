@@ -15,10 +15,13 @@ does **not** establish that `nv_queue` still owned that spinlock while it
 blocked, or that the other blocked tasks waited on the same mutex; several
 other driver tasks nevertheless remained blocked in D state.
 
-This is a **driver bug, not a ggml bug**: the patch is what was being tested, and
-the NVIDIA driver's own `nv_queue` kthread is blocked in `os_acquire_mutex`
-inside `nvidia.ko`.  The `rm_execute_work_item` frame above it is `?`-marked, so
-the exact work-item call chain is unconfirmed.
+The retained evidence locates the hang inside the NVIDIA driver, but it does
+not classify the application probe as valid or invalid Vulkan usage: that
+probe's source is not retained here.  What it does establish is that the
+driver's own `nv_queue` kthread became blocked in `os_acquire_mutex` inside
+`nvidia.ko` and could not be recovered from userspace.  The
+`rm_execute_work_item` frame above it is `?`-marked, so the exact work-item
+call chain is unconfirmed.
 
 ## Evidence
 
