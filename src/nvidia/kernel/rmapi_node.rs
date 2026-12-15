@@ -4829,6 +4829,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_probed: bool,
     userd_eligible: bool,
     golden: Option<&nv_rs_core::gpu::gr_golden::GoldenRegions<'_>>,
+    gm200_video_ready_mask: Option<u8>,
 ) -> Result<(), i32> {
     if profile.id.is_kepler() {
         // The pre-GSP boot path refuses Kepler; keep this entry fail-closed too.
@@ -4934,22 +4935,33 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 v
             };
             if matches!(facts.arch()[0], 0x110 | 0x120 | 0x130) {
-                if let Some(vid) = nv_rs_core::gpu::legacy_hal::fifo::ptop_video_runlists(
+                let mut mask = if let Some(vid) = nv_rs_core::gpu::legacy_hal::fifo::ptop_video_runlists(
                     (0u64..64).map(|i| rd(0x2_2700 + i * 4)),
                 ) {
-                    let mut mask = 0u32;
+                    let mut m = 0u32;
                     if vid.nvdec0.is_none() {
-                        mask |= nv_rs_core::rmapi::providers::class_db::STUBBED_NVDEC_BIT;
+                        m |= nv_rs_core::rmapi::providers::class_db::STUBBED_NVDEC_BIT;
                     }
                     for (i, slot) in vid.nvenc.iter().enumerate() {
                         if slot.is_none() {
-                            mask |= 1u32
+                            m |= 1u32
                                 << (nv_rs_core::rmapi::providers::class_db::STUBBED_NVENC_SHIFT
                                     + i as u32);
                         }
                     }
-                    facts.absent_video_mask = mask;
+                    m
+                } else {
+                    0u32
+                };
+                if let Some(ready) = gm200_video_ready_mask {
+                    if (ready & 1) == 0 {
+                        mask |= nv_rs_core::rmapi::providers::class_db::STUBBED_NVDEC_BIT;
+                    }
+                    if (ready & 2) == 0 {
+                        mask |= 1u32 << nv_rs_core::rmapi::providers::class_db::STUBBED_NVENC_SHIFT;
+                    }
                 }
+                facts.absent_video_mask = mask;
             }
             let try_rd = |off: u64| -> Option<u32> {
                 let mut v = 0u32;

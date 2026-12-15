@@ -2515,6 +2515,7 @@ struct Gm200GrScratch {
     zcull_ctx_size: u64,
     pm_ctx_size: u64,
     preempt_ctx_size: u64,
+    video_ready_mask: u8,
 }
 
 struct Gm200GrScratchGuard(*mut Gm200GrScratch);
@@ -4318,7 +4319,7 @@ fn gm200_boot_acr_and_fecs(
             scratch.preempt_ctx_size = 0;
         }
     }
-    gm200_boot_video_engines(
+    scratch.video_ready_mask = gm200_boot_video_engines(
         pci,
         guard,
         nvdec_wpr_addr.filter(|_| nvdec_ls_rc == 0),
@@ -4371,7 +4372,7 @@ fn gm200_start_ls_video_falcon(
     guard: &mut LockedGpuRegisters,
     base: u32,
     wpr_addr: u64,
-) -> u32 {
+) -> (bool, u32) {
     // `_nv028467rm` (`flcnEnable` 0x577892): write `NV_PMC_BOOT_0` to `FALCON_RM` (+0x84)
     // before starting the Falcon so LS ucode knows the chip identity (`0x1200_00a1` on GM200).
     if let Ok(boot0) = guard.read(0x0) {
@@ -4379,9 +4380,14 @@ fn gm200_start_ls_video_falcon(
     }
     let _ = guard.write(base + 0x010, 0xffd2); // IRQMSET
     let _ = guard.write(base + 0x01c, 0xfff2); // IRQDEST
+    let mut dma_ready = false;
     for _ in 0..10_000 {
         let v = guard.read(base + 0x118).unwrap_or(u32::MAX);
-        if v == u32::MAX || (v & 1) == 0 {
+        if v == u32::MAX || (v >> 20) == 0xbad {
+            break;
+        }
+        if (v & 1) == 0 {
+            dma_ready = true;
             break;
         }
         unsafe { nv_rs_os_busy_us(1) };
@@ -4391,7 +4397,7 @@ fn gm200_start_ls_video_falcon(
     let _ = guard.write(base + 0x11c, 0);
     let cpuctl = guard.read(base + 0x100).unwrap_or(0);
     let start_reg = if cpuctl & 0x40 != 0 { 0x130 } else { 0x100 };
-    let _ = guard.write(base + start_reg, 0x2); // STARTCPU
+    let started = dma_ready && guard.write(base + start_reg, 0x2).is_ok(); // STARTCPU
     if let Ok(pre_itfen) = guard.read(base + 0x048) {
         let _ = guard.write(base + 0x048, pre_itfen | 3);
     }
@@ -4400,38 +4406,59 @@ fn gm200_start_ls_video_falcon(
     let after_cpu = guard.read(base + 0x100).unwrap_or(0);
     let itfen = guard.read(base + 0x048).unwrap_or(0);
     let idle = guard.read(base + 0x04c).unwrap_or(0);
-    ((irqmask & 0xff) << 24)
+    let status = ((irqmask & 0xff) << 24)
         | ((idle & 0xff) << 16)
         | ((after_cpu & 0xff) << 8)
-        | (itfen & 0xff)
+        | (itfen & 0xff);
+    // Live GM200 LS Falcons report `0xd200_5207`: `IRQMSET` active (`irqmask & 0xff != 0`),
+    // `CPUCTL.ALIAS_EN` (`0x40`) set with valid PRI readback, and `ITFEN` (`CTXEN | MTHDEN`).
+    let ready = started
+        && after_cpu != 0
+        && after_cpu != u32::MAX
+        && (after_cpu >> 20) != 0xbad
+        && (after_cpu & 0x40) != 0
+        && itfen != u32::MAX
+        && (itfen & 3) == 3
+        && irqmask != u32::MAX
+        && (irqmask & 0xff) != 0;
+    (ready, status)
 }
 
 /// Best-effort GM200 LS NVDEC0 (`0x84000`) and LS NVENC0 (`0x1c8000`) Falcon start after
 /// PMU `UNIT_ACR` has bootstrapped their authenticated WPR1 images into LS mode.
+/// Returns a readiness bitmask: bit 0 = NVDEC0 booted, bit 1 = NVENC0 booted.
 #[inline(never)]
 fn gm200_boot_video_engines(
     pci: *mut core::ffi::c_void,
     guard: &mut LockedGpuRegisters,
     nvdec_wpr_addr: Option<u64>,
     nvenc_wpr_addr: Option<u64>,
-) {
+) -> u8 {
     let Some(ptop) = nv_rs_core::gpu::legacy_hal::fifo::ptop_video_runlists(
         (0..64).map(|i| guard.read(0x2_2700 + i * 4).unwrap_or(u32::MAX)),
     ) else {
-        return;
+        return 0;
     };
+    let mut ready_mask = 0u8;
     if let (Some(_), Some(wpr_addr)) = (ptop.nvdec0, nvdec_wpr_addr) {
-        let status = gm200_start_ls_video_falcon(guard, 0x08_4000, wpr_addr);
+        let (ready, status) = gm200_start_ls_video_falcon(guard, 0x08_4000, wpr_addr);
+        if ready {
+            ready_mask |= 1;
+        }
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_NVDEC0, status);
         }
     }
     if let (Some(_), Some(wpr_addr)) = (ptop.nvenc[0], nvenc_wpr_addr) {
-        let status = gm200_start_ls_video_falcon(guard, 0x1c_8000, wpr_addr);
+        let (ready, status) = gm200_start_ls_video_falcon(guard, 0x1c_8000, wpr_addr);
+        if ready {
+            ready_mask |= 2;
+        }
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_NVENC0, status);
         }
     }
+    ready_mask
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -5399,6 +5426,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 [0; 3]
             };
+            let gm200_video_ready_mask = if matches!(
+                profile.id,
+                nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+                    | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm204
+                    | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm206
+            ) {
+                Some(if gm200_fecs_ready && !gm200_scratch.0.is_null() {
+                    (*gm200_scratch.0).video_ready_mask
+                } else {
+                    0
+                })
+            } else {
+                None
+            };
             let activate_res = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
@@ -5408,6 +5449,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 probed,
                 userd_eligible,
                 gm200_golden.as_ref(),
+                gm200_video_ready_mask,
             );
             drop(gm200_scratch);
             if let Err(act_err) = activate_res {
