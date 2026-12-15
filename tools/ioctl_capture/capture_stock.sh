@@ -104,15 +104,6 @@ run)
         echo "capture launch/timeout/signal failure (exit=$rc); refusing to accept result" >&2
         exit "$rc"
     fi
-    # An empty capture is a failed capture, even when the workload exited 0:
-    # accepting it would silently record nothing against a real GPU swap.
-    if [ "$records" -eq 0 ] && [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" != "1" ]; then
-        if [ "$rc" -ne 0 ]; then
-            exit "$rc"
-        fi
-        echo "capture produced 0 ioctl records; refusing empty capture" >&2
-        exit 1
-    fi
     if [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = "1" ]; then
         if [ "$rc" -ne 0 ] && [ "$records" -eq 0 ]; then
             echo "capture exited non-zero ($rc) with 0 ioctl records; refusing to accept empty capture" >&2

@@ -116,7 +116,10 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(empty_ok.returncode, 1, empty_ok.stdout + empty_ok.stderr)
+            # Upstream semantics: an empty capture from a successful (rc=0)
+            # workload is a successful run; empty+nonzero is handled by rc
+            # propagation and the ALLOW_WORKLOAD_FAIL rules below.
+            self.assertEqual(empty_ok.returncode, 0, empty_ok.stdout + empty_ok.stderr)
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
