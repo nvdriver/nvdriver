@@ -86,7 +86,7 @@ its timeline-semaphore path can wedge the host.
 
 | | Kaveri / RADV | GTX 770 / NVIDIA 470 |
 |---|---|---|
-| Vulkan | 1.3, conformant, results correct | simple compute not established by the corrected probe; the ZAC decode path segfaults |
+| Vulkan | 1.3, conformant; simple-compute probe correctness not established | simple compute not established by the corrected probe; the ZAC decode path segfaults |
 | ZONOS3 decode | 2.06 s, flat, stable | segfaults (unexplained) |
 | OpenCL | 3.0 via Rusticl, bit-exact | 3.0 via NVIDIA, bit-exact |
 | CUDA | n/a | sm_30 works, bit-exact |
