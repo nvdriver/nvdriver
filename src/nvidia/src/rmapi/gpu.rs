@@ -5420,6 +5420,8 @@ struct P2pLinkEntry {
 struct SpaceEntry {
     client: u32,
     handle: u32,
+    /// Immutable allocation GPU, preserved independently of the alias entry.
+    gpu_id: u32,
     /// Shared identity across original and `NV_ESC_RM_DUP_OBJECT` handles to the same VA space.
     space_id: u64,
     space: Constructed,
@@ -5855,10 +5857,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             alloc_dma_va_calls: 0,
         }
     }
-    pub fn alloc_space_id(&mut self) -> u64 {
+    pub fn alloc_space_id(&mut self) -> Result<u64, NvStatus> {
         let id = self.next_space_id;
-        self.next_space_id = self.next_space_id.wrapping_add(1).max(1);
-        id
+        self.next_space_id = id.checked_add(1).ok_or(status::INSUFFICIENT_RESOURCES)?;
+        Ok(id)
     }
     pub fn find_semsurf(&self, id: u32) -> Option<SemSurfEntry> {
         if id == 0 {
@@ -6780,6 +6782,44 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             })
     }
+    /// UVM DupAddressSpace identity checks from R620 nvGpuOpsDupAddressSpace.
+    /// The identity is shared by aliases and never reused by this node.
+    pub fn external_space_identity(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> Result<u64, NvStatus> {
+        let entry = self
+            .find(client, handle)
+            .ok_or(status::INVALID_OBJECT_HANDLE)?;
+        if entry.kind != Kind::VaSpace {
+            return Err(status::INVALID_OBJECT);
+        }
+        let parent = self
+            .find(client, entry.parent)
+            .ok_or(status::INVALID_OBJECT)?;
+        if parent.kind != Kind::Device {
+            return Err(status::INVALID_OBJECT);
+        }
+        let space = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|space| space.client == client && space.handle == handle)
+            .ok_or(status::INVALID_OBJECT)?;
+        if gpu_id == 0
+            || parent.gpu_id != gpu_id
+            || entry.gpu_id != gpu_id
+            || space.gpu_id != gpu_id
+        {
+            return Err(status::OTHER_DEVICE_FOUND);
+        }
+        if !matches!(space.space, Constructed::New(vas) if vas.externally_owned) {
+            return Err(status::INVALID_FLAGS);
+        }
+        Ok(space.space_id)
+    }
     /// Whether the entries slab can accept another object entry.
     pub fn has_entry_room(&self) -> bool {
         self.entries.has_room()
@@ -6915,6 +6955,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         *slot = Some(SpaceEntry {
             client: dst_client,
             handle: dst_handle,
+            gpu_id: src.gpu_id,
             space_id: src.space_id,
             space: src.space,
             directory: src.directory,
@@ -8216,23 +8257,31 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let no_bounds = va_size == 0 && va_start == 0 && va_limit == 0;
         let va_plain = flags == 0 && no_bounds;
         let default_geometry = no_bounds && flags & !DEVICE_FLAG_RETRY_PTE_ALLOC_IN_SYS == 0;
-        let (default_space_id, default_pdb, default_va_geometry) =
-            if share != 0 && share != object.client {
-                self.classes
-                    .shared_device_with_default_space(share, gpu_id)
-                    .map(|owner| {
-                        (
-                            owner.default_space_id,
-                            owner.default_pdb,
-                            default_geometry && owner.default_va_geometry,
-                        )
-                    })
-                    .unwrap_or_else(|| (self.classes.alloc_space_id(), None, va_plain))
-            } else {
-                // hClientShare == 0 names the GPU's global space, not this device's own space.
-                let known_geometry = va_plain || (share == object.client && default_geometry);
-                (self.classes.alloc_space_id(), None, known_geometry)
-            };
+        let shared_device = if share != 0 && share != object.client {
+            self.classes.shared_device_with_default_space(share, gpu_id)
+        } else {
+            None
+        };
+        let (default_space_id, default_pdb, default_va_geometry) = match shared_device {
+            Some(owner) => (
+                owner.default_space_id,
+                owner.default_pdb,
+                default_geometry && owner.default_va_geometry,
+            ),
+            None => {
+                let id = match self.classes.alloc_space_id() {
+                    Ok(id) => id,
+                    Err(st) => return st,
+                };
+                // hClientShare == 0 names the global space; an unresolved foreign
+                // share retains the previous va_plain geometry policy.
+                (
+                    id,
+                    None,
+                    va_plain || (share == object.client && default_geometry),
+                )
+            }
+        };
         self.classes.insert(Entry {
             client: object.client,
             handle: object.handle,
@@ -8333,7 +8382,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let space_id = if matches!(space, Constructed::DeviceDefault(_)) {
             device.default_space_id
         } else {
-            self.classes.alloc_space_id()
+            match self.classes.alloc_space_id() {
+                Ok(id) => id,
+                Err(st) => return st,
+            }
         };
         let Some(slot) = self.classes.spaces.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
@@ -8341,6 +8393,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         *slot = Some(SpaceEntry {
             client: object.client,
             handle: object.handle,
+            gpu_id: device.gpu_id,
             space_id,
             space,
             directory: None,
@@ -10140,6 +10193,31 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         params: &mut [u8],
         scope: &Scope,
     ) -> NvStatus {
+        // The constructor also checks direct server allocations; the Node entry
+        // additionally checks the real application's source-sharing authority.
+        if object.class == 0xc574 {
+            if *scope.caller != super::server::PRIVATE_CALLER {
+                return status::INSUFFICIENT_PERMISSIONS;
+            }
+            if params.len() != 8 {
+                return status::INVALID_ARGUMENT;
+            }
+            let Some(src) = self.classes.find(get(params, 0), get(params, 4)) else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            let Some(parent) = self.classes.find(object.client, object.parent) else {
+                return status::INVALID_OBJECT_PARENT;
+            };
+            if src.kind != Kind::BinaryApi
+                || !self.classes.is_channel(get(params, 0), get(params, 4))
+            {
+                return status::INVALID_CLASS;
+            }
+            if src.gpu_id != parent.gpu_id {
+                return status::OTHER_DEVICE_FOUND;
+            }
+            return self.child(object, Kind::BinaryApi);
+        }
         // On a Turing–Rubin GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs / gsp_bringup.rs
         // makes them there, or fails the allocation); nvdriver keeps a plain child for the handle: channel groups,
         // context shares, channels, compute/3D/2D/I2M/copy/media objects, display objects, sync/export objects,
@@ -13413,6 +13491,26 @@ fn resource_lock_control(
         }
     }
     status::OK
+}
+
+#[cfg(test)]
+mod private_identity_tests {
+    use super::*;
+
+    #[test]
+    fn retained_space_identity_exhaustion_never_reuses_an_old_identity() {
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        assert_eq!(classes.alloc_space_id(), Ok(1));
+        classes.next_space_id = u64::MAX - 1;
+        assert_eq!(classes.alloc_space_id(), Ok(u64::MAX - 1));
+        for _ in 0..3 {
+            assert_eq!(
+                classes.alloc_space_id(),
+                Err(status::INSUFFICIENT_RESOURCES)
+            );
+            assert_eq!(classes.next_space_id, u64::MAX);
+        }
+    }
 }
 
 #[cfg(test)]

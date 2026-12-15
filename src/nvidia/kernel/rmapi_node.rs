@@ -1868,9 +1868,10 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             if h_client_share != 0 && h_client_share != client {
                 classes
                     .shared_device_default_space(h_client_share, gpu_id)
-                    .unwrap_or_else(|| (classes.alloc_space_id(), None))
+                    .map(Ok)
+                    .unwrap_or_else(|| classes.alloc_space_id().map(|id| (id, None)))?
             } else {
-                (classes.alloc_space_id(), None)
+                (classes.alloc_space_id()?, None)
             }
         } else {
             (0, None)

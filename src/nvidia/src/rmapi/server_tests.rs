@@ -1354,3 +1354,71 @@ fn lce_shim_info_needs_no_administrator_under_the_580_interface_only() {
     assert!(!unprivileged_since_r615(LCE_SHIM_INFO));
     set_thread_override(None);
 }
+
+#[test]
+fn private_session_capacity_and_destination_authority() {
+    let mut server = std::boxed::Box::new(Server::<2, 2>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let source = client(&mut server, &mut objects);
+    let private = server.create_private_client().unwrap();
+    assert_eq!(
+        server.create_private_client(),
+        Err(status::INSUFFICIENT_RESOURCES)
+    );
+    assert_eq!(
+        child(&mut server, &mut objects, source, source, 0x200, 0xcb33),
+        status::OK
+    );
+    let mut request = Alloc {
+        root: private,
+        parent: private,
+        new: 0x300,
+        class: 0x80,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(
+            &PRIVATE_CALLER,
+            &mut request,
+            true,
+            &mut [0; 56],
+            &mut objects
+        ),
+        status::OK
+    );
+    let mut destination = 0;
+    assert_eq!(
+        server.dup_into_private(&CALLER, source, source, &mut destination, source, 0x200),
+        Err(status::INVALID_CLIENT)
+    );
+    assert_eq!(destination, 0);
+    assert_eq!(
+        server.dup_resource(&CALLER, private, 0x300, &mut destination, source, 0x200),
+        Err(status::INVALID_CLIENT)
+    );
+    assert_eq!(
+        server.dup_into_private(&CALLER, private, 0x300, &mut destination, source, 0x200),
+        Err(status::INSUFFICIENT_RESOURCES)
+    );
+    assert_eq!(server.resource_count(), 2);
+    assert!(server.object(private, destination).is_none());
+    assert!(server.object(source, 0x200).is_some());
+    assert_eq!(server.release_private_client(private), status::IN_USE);
+    assert_eq!(
+        server
+            .free(&PRIVATE_CALLER, private, 0x300, &mut objects)
+            .status,
+        status::OK
+    );
+    assert_eq!(server.release_private_client(private), status::OK);
+    assert_eq!(
+        server.release_private_client(source),
+        status::INVALID_CLIENT
+    );
+    assert_eq!(server.resource_count(), 1);
+    let replacement = server.create_private_client().unwrap();
+    assert_ne!(replacement, private);
+    assert_eq!(server.release_private_client(replacement), status::OK);
+}
