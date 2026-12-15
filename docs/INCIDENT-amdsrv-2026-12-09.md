@@ -58,9 +58,12 @@ so the wait is unbounded by construction. The submitted work can never retire.
    have blocked behind them.  The retained first-incident records contain no
    stacks or lock identities that confirm this chain.
 
-This is the same failure class the repository's `AGENTS.md` describes for
-`geodd03`: a wedged NVIDIA driver taking down the whole host, where a normal
-reboot may hang because systemd cannot stop a session holding the driver.
+The repository's `AGENTS.md` separately records a wedged-driver host outage
+on `geodd03`, where a normal reboot may hang because systemd cannot stop a
+session holding the driver.  For this `amdsrv` incident, the retained evidence
+establishes the host outage but not that a wedged NVIDIA driver caused it;
+that remains the hypothesis above.  Both records motivate avoiding unbounded
+waits on a closed driver.
 
 ## What I should have done differently
 
