@@ -18,10 +18,13 @@ one fence without resetting it, so the wait could return before the dispatch.
 That defect invalidated the original "dropped dispatch" result.  It did not
 make the later measurement valid, however.  Both probes also allocated one
 primary command buffer, recorded it, submitted it, and then began the same
-buffer again on the next iteration without resetting it.  Vulkan requires a
-command buffer to be in the initial state before it is begun again.  The
-command pool did not have `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`,
-and no `vkResetCommandBuffer` call was made.  Consequently, the reported
+buffer again on the next iteration without resetting it.  Except when the
+command pool was created with
+`VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT` — in which case
+`vkBeginCommandBuffer` implicitly resets an executable command buffer —
+Vulkan requires a command buffer to be in the initial state before it is begun
+again.  The command pool did not have that flag, and no
+`vkResetCommandBuffer` call was made.  Consequently, the reported
 10/10 runs do not establish correctness under valid Vulkan usage and are not
 retained as evidence that the proprietary driver's compute path works.
 
