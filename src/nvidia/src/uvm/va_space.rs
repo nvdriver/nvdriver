@@ -297,7 +297,8 @@ pub trait Backend {
         uuid: &[u8; 16],
         rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
-    /// `uvm_gpu_release`.
+    /// `uvm_gpu_release`. On failure, preserve ownership and any completed retirement
+    /// progress so the same retained reference can be retried without a second release.
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable>;
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
     /// and the page tree with its directory.
@@ -1377,6 +1378,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if gpu.va_space.is_some() {
             self.remove_gpu_va_space(backend, id)?;
         }
+        // Keep the registration and peer/policy bookkeeping until the fallible
+        // backend confirms release. Stock's void release has no retry boundary.
+        backend.release_gpu(id)?;
         self.gpus[usize::from(id)] = None;
         // uvm_va_space_unregister_gpu (`uvm_va_space.c:1072`): disable peer access for all peers.
         for other in 0..MAX_GPUS as u8 {
@@ -1411,7 +1415,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 _ => {}
             }
         }
-        backend.release_gpu(id)?;
         Ok(status::OK)
     }
 
@@ -2943,8 +2946,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         self.range_count = 0;
         for (gpu, entry) in self.gpus.iter_mut().enumerate() {
-            if entry.take().is_some() {
+            if entry.is_some() {
                 backend.release_gpu(gpu as u8)?;
+                *entry = None;
             }
         }
         for map in self.maps.iter_mut() {
