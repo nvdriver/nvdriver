@@ -42,6 +42,30 @@ file is the current entry point; go to the history file for detail on any item.
   in `/tmp/nvdriver-laptop-build/headers` (the same env Codex used for upstream)
   before any hardware run; see the session record in `reports/` for the result.
 
+### Addendum 2026-12-15 — merged validation clean, PXE image verified, env persisted
+
+- **Merged validation clean:** `tools/validate_all.sh --offline` exit 0,
+  3006 tests passed / 0 failed, on branch HEAD `20a3e449` merged with
+  upstream `ac1dd0bb`; log `/var/tmp/nv-laptop-build/logs/merged-validate3.log`.
+- **PXE image built + boot-verified:** customized SystemRescue image
+  (live sha512 `6e1ccd61…0b017`, pristine stock backup `005bfbe8…59d46`)
+  boots the Toshiba laptop via PXE; the read-only inventory service
+  works and the GK208M shows `driver=null` under the `nvws` blacklist.
+- **470 autoload + VBIOS wall reproduced on 6.18.60:** staged stock-470
+  modules carry PCI modaliases and udev-autoloaded at first `nvws` boot
+  (before the cmdline blacklist was added); they bind cleanly but
+  first-open stalls at the VBIOS stage (`Model: Unknown`, no
+  `/dev/nvidia0`) — same ACPI-`_ROM` wall as Dec-05. `nvws` now carries
+  `modprobe.blacklist=nvidia,nvidia_modeset,nvidia_drm,nvidia_uvm,nvidia_peermem`;
+  470 modules remain staged for explicit tests only.
+- **Environment persisted:** after the 2026-12-15 host reboot wiped
+  `/tmp` (`/tmp` is tmpfs), durable state lives in
+  `/home/kali/pxe-rescue/` + `/var/tmp/nv-laptop-build/`; PXE dnsmasq/http
+  are systemd-enabled (`pxe-dnsmasq`, `pxe-http`, cutover from the detached
+  copies documented, not yet performed while the target is under test).
+  Full operator handbook: `/home/kali/pxe-rescue/ENVIRONMENT.md`
+  (see also `README-NV-LAPTOP.md` addendum 2026-12-15).
+
 ## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
 
 - **Forensic evidence (`/var/lib/systemd/pstore/7717404619948687363/dmesg.txt`, `/var/lib/systemd/pstore/7717418011656716291/dmesg.txt`, live-fsynced `reports/vfio-guest-0000_08_00_0-rust.log`, GV100 PMU ucode `gv100.fw` rec 66, stock `580.196.07` `0x2080b205`/`0x2080b202`):**
