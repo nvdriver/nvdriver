@@ -2,7 +2,7 @@
 # Swaps the laptop GPU to the stock NVIDIA open modules, records userspace ioctls, swaps back.
 #
 #   sh tools/ioctl_capture/capture_stock.sh swap      # unload nvidia_rs, load stock nvidia + nvidia-uvm
-#   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into captures/NAME.jsonl
+#   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into captures/NAME.jsonl (+ .stdout/.stderr/.verdict)
 #   sh tools/ioctl_capture/capture_stock.sh restore   # unload stock, reload nvidia_rs via dev_reload.sh
 #
 # NV_CAPTURE_LIBRARY_PATH overrides the workload library path after CAPTURE_SUDO.
@@ -93,12 +93,14 @@ run)
     out=captures/$name.jsonl
     stdout=captures/$name.stdout
     stderr=captures/$name.stderr
+    verdict=captures/$name.verdict
     mkdir -p "$(dirname "$out")"
     # Tighten any existing artifacts without truncating them.  A preflight
     # refusal below must preserve the previous diagnostics.
     secure_capture_file "$out"
     secure_capture_file "$stdout"
     secure_capture_file "$stderr"
+    secure_capture_file "$verdict"
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
     if [ -n "${CAPTURE_SUDO:-}" ]; then
         if ! ${CAPTURE_SUDO} true; then
@@ -120,6 +122,7 @@ run)
     private_capture_file "$out"
     private_capture_file "$stdout"
     private_capture_file "$stderr"
+    private_capture_file "$verdict"
     # Apply the explicit library path to the workload, not the timeout supervisor.
     if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
         # Pass the path as data and exec the exact argv; env would parse a
@@ -129,7 +132,9 @@ run)
     ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "$stdout" 2> "$stderr"
     rc=$?
-    records=$(wc -l < "$out")
+    records=$(wc -l < "$out" | tr -d '[:space:]')
+    printf 'exit=%s records=%s\n' "$rc" "$records" > "$verdict" || exit 2
+    chmod 600 "$verdict" || exit 2
     echo "exit=$rc records=$records"
     # Keep launch failures (125/126/127), timeouts (124), and signal kills (>=128) fatal
     # even when NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits expected non-zero driver exits.

@@ -31,8 +31,8 @@ run the smallest test that answers the question, and prefer a bounded wait.
 
 | File | What it establishes |
 |---|---|
-| `coherency.c` + `marker.comp` | Classifies a Vulkan compute iteration as correct, host→device broken, device→host broken, or ambiguous. It resets the reused command buffer before recording and stops without reusing resources after a failed submit or wait. A successful submit and wait with neither GPU-written value visible is ambiguous: the dispatch may not have run, or device-to-host visibility may have failed. Any non-correct iteration makes the probe exit nonzero. |
-| `execprobe.c` | Simpler correctness check: N dispatch+readback cycles, each compared against expected values. It resets the reused command buffer before recording and stops without reusing resources after a failed submit or wait. A failed submit, failed fence wait, or wrong output makes the iteration fail. |
+| `coherency.c` + `marker.comp` | Classifies a Vulkan compute iteration as correct, host→device broken, device→host broken, or ambiguous. It resets the reused command buffer before recording, records a compute-shader-write to host-read memory barrier before readback, and stops without reusing resources after a failed submit or wait. A successful submit and wait with neither GPU-written value visible is ambiguous: the dispatch may not have run, or device-to-host visibility may have failed. Any non-correct iteration makes the probe exit nonzero. |
+| `execprobe.c` | Simpler correctness check: N dispatch+readback cycles, each compared against expected values. It resets the reused command buffer before recording, records a compute-shader-write to host-read memory barrier before readback, and stops without reusing resources after a failed submit or wait. A failed submit, failed fence wait, or wrong output makes the iteration fail. |
 | `vkprobe.c` | Compute pipeline: create device, allocate, bind, dispatch, read back, verify bit-exact. The single-cycle result establishes the pipeline construction. The source now resets its reused command buffer before the repeated submit+wait timing loop; the historical timing was invalid and has not been rerun. |
 | `semtest.c` | Semaphore path matrix: plain submit, binary-semaphore signal, binary-semaphore wait, timeline-signal submit, timeline wait. The historical timeline submit omitted the base semaphore-signal list and reused its command buffer; the corrected source supplies both signal lists and resets the command buffer, but no corrected run is recorded. |
 | `tlsprobe.c` | Timeline-semaphore stages timed separately: host signal, counter read, submit-with-signal, queue idle, counter read, wait. The historical submit was malformed; the corrected source names the timeline semaphore in both Vulkan signal lists, but no corrected run is recorded. |
@@ -117,7 +117,13 @@ historical `semtest.c` run also reused its command buffer without resetting
 it.  Their historical `VK_ERROR_DEVICE_LOST` results do not establish a
 failure of timeline-signal handling.  Both sources now supply the complete
 Vulkan signal mapping; `semtest.c` also resets its command buffer and both
-probes stop on operation failure.  Neither corrected probe has been rerun.
+probes stop on checked semaphore-creation, command-record, reset, submit, and
+wait failures.  Neither corrected probe has been rerun.
+
+The compute probes also now record a compute-shader-write to host-read memory
+barrier before readback.  The historical compute runs did not contain that
+dependency, so they establish neither correctness nor failure; neither
+corrected compute probe has been rerun.
 
 The same review found that the historical `vkprobe` timing loop reused its
 command buffer and the historical `perfprobe` runs reused both their command
@@ -126,9 +132,10 @@ sources now reset those resources before every iteration and stop on a
 submit/wait failure; neither corrected timing probe has been rerun.
 
 The probes now create a resettable command pool, reset the command buffer
-before every recording, reset the fence only after a successful wait proves
-it is no longer pending, and stop without reusing the fence, command buffer,
-or host buffer after a failed submit or wait. They have been compiled but
+before every recording, reset the newly created never-submitted fence before
+the first submit, and reset it again only after a successful wait proves it
+is no longer pending. They stop without reusing the fence, command buffer, or
+host buffer after a failed submit or wait. They have been compiled but
 have **not** been re-run with the corrected source on the proprietary NVIDIA,
 NVK, or RADV stacks, so their simple-compute correctness and timing remain
 unestablished.

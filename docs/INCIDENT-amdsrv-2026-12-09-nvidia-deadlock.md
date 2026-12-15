@@ -119,7 +119,8 @@ The sequence that produced it:
    Their `VK_ERROR_DEVICE_LOST` results therefore do **not** establish a
    failure of timeline-signal handling.  The current probe sources in this
    follow-up set the signal count and list, reset reused resources, and stop on
-   operation failure; they are not the sources of the reported historical
+   checked semaphore-creation, command-record, reset, submit, and wait
+   failures; they are not the sources of the reported historical
    result.  The application probe's source is also absent,
    so its timeline-specific role remains unresolved.
 4. The application probe then called `vkWaitSemaphores`, which blocked for

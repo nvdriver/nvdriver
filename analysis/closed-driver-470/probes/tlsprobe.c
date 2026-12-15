@@ -109,7 +109,14 @@ int main(int argc, char **argv) {
   stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE; stci.initialValue = 0;
   VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
   sci.pNext = &stci;
-  VkSemaphore sem; cs(dev, &sci, (const VkAllocationCallbacks *)0, &sem);
+  VkSemaphore sem;
+  VkResult r;
+  r = cs(dev, &sci, (const VkAllocationCallbacks *)0, &sem);
+  if (r != VK_SUCCESS) {
+    printf("vkCreateSemaphore -> %d\n", r);
+    fflush(stdout);
+    return 1;
+  }
   printf("timeline semaphore created\n"); fflush(stdout);
 
   /* Stage 1: host-side signal (no submit). */
@@ -117,7 +124,7 @@ int main(int argc, char **argv) {
   double t0 = now_ms();
   VkSemaphoreSignalInfo ssi = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
   ssi.semaphore = sem; ssi.value = want;
-  VkResult r = ss(dev, &ssi);
+  r = ss(dev, &ssi);
   double t1 = now_ms();
   printf("1) vkSignalSemaphore(host) -> %d in %.2f ms\n", r, t1 - t0); fflush(stdout);
   if (r != VK_SUCCESS) return 1;

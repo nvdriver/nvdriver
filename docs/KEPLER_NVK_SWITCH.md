@@ -16,7 +16,8 @@ The separate ZONOS3 workload completed on NVK with stable decode timings and
 on RADV with faster stable timings.  Those are workload observations, not
 correctness evidence from the simple-compute probe.  The recorded NVIDIA
 10/10, NVK 12/12, and RADV probe results all predate the command-buffer reset
-and are invalid Vulkan usage, so simple-compute correctness is **not
+and the compute-to-host readback dependency and are invalid Vulkan usage, so
+simple-compute correctness is **not
 established for any stack**.  The corrected probes reset the command buffer
 and fence, but no corrected run is recorded in this repository (see
 `KEPLER_VULKAN_ROOTCAUSE.md`).  What is still observed for the proprietary
@@ -79,7 +80,8 @@ reboot. Plan the switch accordingly.
 
 Build the correctness probe and the exact shader path it reads before running
 it.  The corrected probe resets the reused command buffer before each
-recording and resets the fence only after a successful wait.  No corrected
+recording, resets the newly created unsignaled fence before its first submit,
+and resets the fence again only after a successful wait.  No corrected
 target-host run is recorded.  From this `nvdriver` repository checkout:
 
 ```sh

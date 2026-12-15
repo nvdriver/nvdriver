@@ -141,7 +141,9 @@ both workloads, checks their exit statuses, and retains the private
 recordings on failure.  `CAPTURE_SUDO` is applied to both runs so development
 mode's root-only nodes remain accessible; because the output files already
 exist and are owned by the invoking user, an elevated capture does not make
-them root-owned.
+them root-owned.  If `NV_CAPTURE_LIBRARY_PATH` is set, it must name a trusted
+directory; the capture function applies it inside the elevated workload just
+as `capture_stock.sh` does.
 
 Both runs set `NV_CAPTURE_PCI_BUS_ID=$NV_RS_CAPTURE_BDF`.  In that mode
 `cuda_basic.py` selects the device with `cuDeviceGetByPCIBusId`, verifies the
@@ -152,11 +154,16 @@ golden's historical `cuDeviceGet(0)` path, so compare the two direct captures
 with each other (or regenerate the golden from this stock capture), not with
 the committed golden.
 
-If `capture_stock.sh swap` fails or times out, stop before any capture.  Its
-bounded helper can leave a timed-out command running and reports that command's
-PID.  First check that reported PID (and any other swap process) has exited;
-do not run `restore` concurrently with it.  Then recover the clean-room
-driver with the exported `NV_RS_CAPTURE_BDF` still set:
+If `capture_stock.sh swap` fails, distinguish a preflight refusal from a
+partial or timed-out swap.  Invalid-BDF, missing-stock-module, and
+`dev_health pre` refusals occur before the driver state changes; do **not**
+run `restore` after those.  A failure or timeout after persistenced is
+stopped, a device is unbound, or modules are unloaded/reloaded can leave a
+partial state.  Stop before any capture in that case.  The bounded helper can
+leave a timed-out command running and reports that command's PID.  First check
+that reported PID (and any other swap process) has exited; do not run
+`restore` concurrently with it.  Then recover the clean-room driver with the
+exported `NV_RS_CAPTURE_BDF` still set:
 
 ```sh
 sh tools/ioctl_capture/capture_stock.sh restore
@@ -179,6 +186,26 @@ check_driver() { # expected-module unexpected-module
   return 0
 }
 
+run_cuda_capture() { # output stdout stderr workload...
+  output=$1
+  stdout=$2
+  stderr=$3
+  shift 3
+  if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
+    # Apply the trusted library path inside the elevated workload, as
+    # capture_stock.sh does.
+    set -- bash -p -c \
+      'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' \
+      _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
+  fi
+  ${CAPTURE_SUDO:-} env \
+    NV_CAPTURE_OUT="$output" \
+    NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF" \
+    LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
+    timeout -k 5 -- "$capture_timeout_s" \
+    "$@" > "$stdout" 2> "$stderr"
+}
+
 # The approved swap must already have put the stock driver in place.
 stock_driver_status=0
 check_driver nvidia nvidia_rs || stock_driver_status=$?
@@ -189,13 +216,9 @@ if [ "$stock_driver_status" -ne 0 ]; then
   exit 1
 fi
 stock_status=0
-${CAPTURE_SUDO:-} env \
-  NV_CAPTURE_OUT="$raw_dir/cuda-basic.jsonl" \
-  NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF" \
-  LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
-  timeout -k 5 -- "$capture_timeout_s" \
-  python3 tools/ioctl_capture/cuda_basic.py \
-  > "$raw_dir/stock.stdout" 2> "$raw_dir/stock.stderr" || stock_status=$?
+run_cuda_capture \
+  "$raw_dir/cuda-basic.jsonl" "$raw_dir/stock.stdout" "$raw_dir/stock.stderr" \
+  python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
 stock_mode_status=0
 chmod 600 "$raw_dir/cuda-basic.jsonl" || stock_mode_status=$?
 stock_bdf_status=0
@@ -218,13 +241,9 @@ if [ "$candidate_driver_status" -ne 0 ]; then
   exit 1
 fi
 candidate_status=0
-${CAPTURE_SUDO:-} env \
-  NV_CAPTURE_OUT="$raw_dir/ours.jsonl" \
-  NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF" \
-  LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
-  timeout -k 5 -- "$capture_timeout_s" \
-  python3 tools/ioctl_capture/cuda_basic.py \
-  > "$raw_dir/candidate.stdout" 2> "$raw_dir/candidate.stderr" || candidate_status=$?
+run_cuda_capture \
+  "$raw_dir/ours.jsonl" "$raw_dir/candidate.stdout" "$raw_dir/candidate.stderr" \
+  python3 tools/ioctl_capture/cuda_basic.py || candidate_status=$?
 candidate_mode_status=0
 chmod 600 "$raw_dir/ours.jsonl" || candidate_mode_status=$?
 candidate_bdf_status=0
@@ -243,9 +262,11 @@ protected their creation.  Those recordings must still have been made on
 different drivers using the approved swap/restore procedure, with the active
 driver verified before each run, and with
 `NV_CAPTURE_PCI_BUS_ID=$NV_RS_CAPTURE_BDF` set for both helper runs.  The
-helper now preserves that selection through `CAPTURE_SUDO`.  Because this mode
-also changes the API call sequence, use a golden regenerated from the pinned
-stock capture rather than the committed golden.  After running the
+helper now preserves that selection through `CAPTURE_SUDO`.  The helper also
+writes a private workload-verdict file, and `replay_live.sh` now rejects a
+nonzero workload verdict before diffing while retaining stdout and stderr.
+Because this mode also changes the API call sequence, use a golden regenerated
+from the pinned stock capture rather than the committed golden.  After running the
 private-directory preparation above, stage the helper-created JSONL and
 diagnostic files in that directory and verify the recorded bus IDs:
 
@@ -253,10 +274,14 @@ diagnostic files in that directory and verify the recorded bus IDs:
 mv captures/stock/cuda-basic.jsonl "$raw_dir/cuda-basic.jsonl" || exit 1
 mv captures/stock/cuda-basic.stdout "$raw_dir/stock.stdout" || exit 1
 mv captures/stock/cuda-basic.stderr "$raw_dir/stock.stderr" || exit 1
+mv captures/stock/cuda-basic.verdict "$raw_dir/stock.verdict" || exit 1
 mv captures/ours/cuda-basic.jsonl "$raw_dir/ours.jsonl" || exit 1
 mv captures/ours/cuda-basic.stdout "$raw_dir/candidate.stdout" || exit 1
 mv captures/ours/cuda-basic.stderr "$raw_dir/candidate.stderr" || exit 1
+mv captures/ours/cuda-basic.verdict "$raw_dir/candidate.verdict" || exit 1
 chmod 600 "$raw_dir"/* || exit 1
+grep -q '^exit=0 ' "$raw_dir/stock.verdict" || exit 1
+grep -q '^exit=0 ' "$raw_dir/candidate.verdict" || exit 1
 grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
   "$raw_dir/stock.stdout" || exit 1
 grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
@@ -499,10 +524,15 @@ with the user's explicit approval.  Never reset the GPU or reboot from the scrip
 the nodes are missing. `restore` drops caches and compacts memory first: after the stock driver ran,
 DMA32 order-7 allocations fail with `runtime initialization failed: -12` otherwise.
 
-If `swap` fails or times out, its bounded helper may leave the timed-out
-command running and reports that command's PID.  Check that PID (and any other
-swap process) has exited before running `restore` concurrently with it.  Then
-recover the clean-room driver with the exported BDF still set:
+If `swap` fails, distinguish a preflight refusal from a partial or
+timed-out swap.  Invalid-BDF, missing-stock-module, and `dev_health pre`
+refusals occur before the driver state changes; do **not** run `restore` after
+those.  After persistenced is stopped, a device is unbound, or modules are
+unloaded/reloaded, a failure can leave a partial state.  Its bounded helper may
+leave the timed-out command running and reports that command's PID.  Check
+that PID (and any other swap process) has exited before running `restore`
+concurrently with it.  Then recover the clean-room driver with the exported
+BDF still set:
 
 ```sh
 sh tools/ioctl_capture/capture_stock.sh restore

@@ -73,6 +73,18 @@ static int end_probe_record(PFN_vkEndCommandBuffer ecb, VkCommandBuffer cb) {
   return 1;
 }
 
+static int create_probe_semaphore(VkDevice dev, PFN_vkCreateSemaphore cs,
+                                  const VkSemaphoreCreateInfo *ci,
+                                  VkSemaphore *semaphore) {
+  VkResult r = cs(dev, ci, (const VkAllocationCallbacks *)0, semaphore);
+  if (r != VK_SUCCESS) {
+    printf("  vkCreateSemaphore -> %d\n", r);
+    fflush(stdout);
+    return 0;
+  }
+  return 1;
+}
+
 int main(int argc, char **argv) {
   unsigned want_vendor = 0x10de, want_device = 0x1184;
   if (argc > 2) { want_vendor = strtoul(argv[1], NULL, 0); want_device = strtoul(argv[2], NULL, 0); }
@@ -161,7 +173,8 @@ int main(int argc, char **argv) {
   /* --- B: submit signalling a plain BINARY semaphore --- */
   printf("=== B: submit signalling a BINARY semaphore ===\n");
   VkSemaphoreCreateInfo bsci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-  VkSemaphore bsem; cs(dev, &bsci, (const VkAllocationCallbacks *)0, &bsem);
+  VkSemaphore bsem;
+  if (!create_probe_semaphore(dev, cs, &bsci, &bsem)) return 1;
   if (!begin_probe_record(rcb, cb, &cbbi)) return 1;
   if (!end_probe_record(ecb, cb)) return 1;
   VkSubmitInfo si2 = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -188,7 +201,8 @@ int main(int argc, char **argv) {
    */
   printf("=== C: submit WAITING on an unsignalled binary semaphore (fenced, 2s timeout) ===\n");
   VkSemaphoreCreateInfo bsci2 = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-  VkSemaphore bsem2; cs(dev, &bsci2, (const VkAllocationCallbacks *)0, &bsem2);
+  VkSemaphore bsem2;
+  if (!create_probe_semaphore(dev, cs, &bsci2, &bsem2)) return 1;
   if (!begin_probe_record(rcb, cb, &cbbi)) return 1;
   if (!end_probe_record(ecb, cb)) return 1;
   VkSubmitInfo si3 = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -218,7 +232,8 @@ int main(int argc, char **argv) {
   stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE; stci.initialValue = 0;
   VkSemaphoreCreateInfo tsci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
   tsci.pNext = &stci;
-  VkSemaphore tsem; cs(dev, &tsci, (const VkAllocationCallbacks *)0, &tsem);
+  VkSemaphore tsem;
+  if (!create_probe_semaphore(dev, cs, &tsci, &tsem)) return 1;
   if (!begin_probe_record(rcb, cb, &cbbi)) return 1;
   if (!end_probe_record(ecb, cb)) return 1;
   uint64_t sig = 1;

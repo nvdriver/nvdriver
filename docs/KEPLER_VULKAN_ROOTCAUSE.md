@@ -26,8 +26,10 @@ command pool was created with
 `vkBeginCommandBuffer` implicitly resets an executable command buffer —
 Vulkan requires a command buffer to be in the initial state before it is begun
 again.  The command pool did not have that flag, and no
-`vkResetCommandBuffer` call was made.  Consequently, the reported
-10/10 runs do not establish correctness under valid Vulkan usage and are not
+`vkResetCommandBuffer` call was made.  Those runs also lacked an explicit
+compute-shader-write to host-read memory barrier before readback.  Consequently,
+the reported 10/10 runs do not establish correctness under valid Vulkan usage
+and are not
 retained as evidence that the proprietary driver's compute path works.
 
 The probes now:
@@ -35,8 +37,10 @@ The probes now:
 * create the command pool with
   `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`;
 * call `vkResetCommandBuffer` before every `vkBeginCommandBuffer`;
-* reset the fence only after a preceding successful wait has established that
+* reset the newly created, never-submitted fence before the first submit, and
+  reset it again only after a preceding successful wait has established that
   it is no longer pending;
+* record a compute-shader-write to host-read memory barrier before readback;
 * stop immediately after a failed submit or fence wait, without resetting or
   reusing the fence, command buffer, or host buffer; and
 * read back the host buffer only after a successful fence wait.
@@ -53,7 +57,7 @@ investigation. These stand, and they are separate from the probe:
 
 | Observation | Status |
 |---|---|
-| Simple storage-buffer compute path | **Not established by the prior 10/10 runs.** Those runs reused a command buffer without resetting it and are invalid Vulkan usage. No corrected proprietary-driver rerun is recorded. |
+| Simple storage-buffer compute path | **Not established by the prior 10/10 runs.** Those runs reused a command buffer without resetting it and lacked the compute-to-host readback dependency, so they are invalid Vulkan usage. No corrected proprietary-driver rerun is recorded. |
 | ZONOS3's ZAC decode **segfaults** on the 470 driver, with `dmesg` showing a segfault in `libc` / `libGLX_nvidia` during the decode | **Still observed** (app-level, with kernel log evidence). It is a crash in a different code path from the simple storage-buffer dispatch the probes exercise, so the corrected probes neither confirm nor refute it. |
 | Semaphore-probe submit returned `VK_ERROR_DEVICE_LOST`; a later cleanup/close-path task was observed blocked | **Still observed**, with the host wedge recorded in `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`. The retained standalone submit omitted the base semaphore-signal list, `semtest.c` also reused its command buffer, and the application probe source is absent, so the timeline-specific cause remains unresolved. |
 | PTX JIT ceiling: ISA <= 7.4 accepted, >= 7.5 rejected | **Still observed.** `ptxas` can target sm_30 only up to the CUDA 10.2 toolkit, so sm_30 SASS generation is capped at 10.2 regardless of driver. |
@@ -159,8 +163,10 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
 
 `coherency.c` and `marker.comp` are the pair that classifies a failure;
 `execprobe.c` is the simpler correctness check. Both reset the command buffer
-before every recording, reset the fence only after a successful wait, and
-stop without reusing resources after a failed submit or wait. In `coherency`, a
+before every recording, reset the newly created unsignaled fence before the
+first submit, reset it again only after a successful wait, record a
+compute-shader-write to host-read memory barrier before readback, and stop
+without reusing resources after a failed submit or wait. In `coherency`, a
 successful submit and wait with no GPU-written value visible is reported as
 **ambiguous**, not as proof that the dispatch was dropped. `execprobe` has no
 independent dispatch marker: it reports mismatching output as `WRONG` and the

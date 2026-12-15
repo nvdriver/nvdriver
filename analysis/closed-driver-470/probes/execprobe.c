@@ -93,6 +93,7 @@ int main(int argc, char **argv) {
   PFN_vkCmdBindPipeline cbp = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
   PFN_vkCmdBindDescriptorSets cbds = (PFN_vkCmdBindDescriptorSets)gdpa(dev, "vkCmdBindDescriptorSets");
   PFN_vkCmdDispatch cdisp = (PFN_vkCmdDispatch)gdpa(dev, "vkCmdDispatch");
+  PFN_vkCmdPipelineBarrier cpb = (PFN_vkCmdPipelineBarrier)gdpa(dev, "vkCmdPipelineBarrier");
 
   VkPhysicalDeviceMemoryProperties mp; gmpm(target, &mp);
   uint32_t mt = UINT32_MAX;
@@ -193,6 +194,11 @@ int main(int argc, char **argv) {
     cbp(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     cbds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, (uint32_t *)0);
     cdisp(cb, (N + 63) / 64, 1, 1);
+    VkMemoryBarrier host_read_barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    host_read_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    host_read_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    cpb(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &host_read_barrier, 0, NULL, 0, NULL);
     ecb(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
