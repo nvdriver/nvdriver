@@ -2393,7 +2393,11 @@ enum LegacyIna3221Poll {
     Identified(Option<u32>),
     /// Bus error, NACK, or unexpected Mfg/Die IDs, with a compact diagnostic reason and
     /// `NV_PMGR_I2C_OVERRIDE` readback byte after attempting bit-bang enable (`0x07`).
-    Unavailable { code: u8, override_rb: u8 },
+    Unavailable {
+        code: u8,
+        override_rb: u8,
+        retryable: bool,
+    },
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2414,6 +2418,7 @@ fn poll_legacy_ina3221(
         return LegacyIna3221Poll::Unavailable {
             code: 1,
             override_rb: 0,
+            retryable: true,
         };
     };
     match ina3221_read_board_power_fxp8_8(
@@ -2432,6 +2437,7 @@ fn poll_legacy_ina3221(
                 return LegacyIna3221Poll::Unavailable {
                     code: 7,
                     override_rb: 0,
+                    retryable: false,
                 };
             }
             let mw = (100..=450_000)
@@ -2440,32 +2446,37 @@ fn poll_legacy_ina3221(
             LegacyIna3221Poll::Identified(mw)
         }
         Err(err) => {
-            let code = match err {
-                I2cError::InvalidPort => 2,
-                I2cError::BusError => 3,
-                I2cError::NoAck => 4,
-                I2cError::Timeout => 5,
-                I2cError::BusBusy => 6,
+            let (code, retryable) = match err {
+                I2cError::InvalidPort => (2, false),
+                I2cError::BusError => (3, false),
+                I2cError::NoAck => (4, true),
+                I2cError::Timeout => (5, true),
+                I2cError::BusBusy => (6, true),
             };
             let override_rb = if probe_override {
                 if let Some(ov_reg) = port_reg(u32::from(cfg.port), OFF_OVERRIDE) {
-                    let saved = regs.read32(ov_reg).ok();
-                    let _ = regs.write32(
-                        ov_reg,
-                        OVERRIDE_SIGNALS_ENABLE | OVERRIDE_SCL_OUT | OVERRIDE_SDA_OUT,
-                    );
-                    let rb = regs.read32(ov_reg).unwrap_or(0) as u8;
-                    if let Some(prev) = saved {
+                    if let Ok(prev) = regs.read32(ov_reg) {
+                        let _ = regs.write32(
+                            ov_reg,
+                            OVERRIDE_SIGNALS_ENABLE | OVERRIDE_SCL_OUT | OVERRIDE_SDA_OUT,
+                        );
+                        let rb = regs.read32(ov_reg).unwrap_or(0) as u8;
                         let _ = regs.write32(ov_reg, prev & !OVERRIDE_SIGNALS_ENABLE);
+                        rb
+                    } else {
+                        0
                     }
-                    rb
                 } else {
                     0
                 }
             } else {
                 0
             };
-            LegacyIna3221Poll::Unavailable { code, override_rb }
+            LegacyIna3221Poll::Unavailable {
+                code,
+                override_rb,
+                retryable,
+            }
         }
     }
 }
@@ -2787,13 +2798,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, hdr);
                             mw
                         }
-                        LegacyIna3221Poll::Unavailable { code, override_rb } => {
+                        LegacyIna3221Poll::Unavailable {
+                            code,
+                            override_rb,
+                            retryable,
+                        } => {
                             nv_rs_bringup_note(
                                 pci,
                                 NOTE_LEGACY_INA3221,
                                 hdr | (u32::from(code) << 8) | u32::from(override_rb),
                             );
-                            legacy_ina3221 = None;
+                            if !retryable {
+                                legacy_ina3221 = None;
+                            }
                             None
                         }
                     }
