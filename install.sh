@@ -239,9 +239,10 @@ POLICY_LOCK=${NVDRIVER_POLICY_LOCK:-/run/lock/nvdriver-policy.lock}
 POLICY_LOCK_HELD=0
 release_policy_lock() {
   if [[ "$POLICY_LOCK_HELD" == "1" ]]; then
-    POLICY_LOCK_HELD=0
     if ! sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null; then
       echo "WARNING: could not remove $POLICY_LOCK directory and/or its contents" >&2
+    else
+      POLICY_LOCK_HELD=0
     fi
   fi
 }
