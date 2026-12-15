@@ -181,6 +181,22 @@ impl GpuTable {
     /// `PDB_PROP_GPU_PRIMARY_DEVICE` (osinit.c: boot VGA or firmware console; [`GpuFacts::primary_device`]).
     /// With more than one GPU attached the SLI search runs on; its result is not derived here and 0x40 stays.
     pub fn open(&mut self, minor: u32) -> Result<(), i32> {
+        let next_opens = {
+            let gpu = self.by_minor(minor).ok_or(ENOENT)?;
+            gpu.opens.checked_add(1).ok_or(EBUSY)?
+        };
+        self.attach_gpu(minor)?;
+        let gpu = self.by_minor(minor).ok_or(ENOENT)?;
+        gpu.opens = next_opens;
+        Ok(())
+    }
+    /// The attach half of [`Self::open`] without the open count: a path that publishes the GPU only
+    /// after the device node has been opened makes the attach here, so the attached-GPU controls
+    /// (`NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2`, `GPU_DETACH_IDS`) find the GPU the file is on.
+    pub fn attach(&mut self, minor: u32) -> Result<(), i32> {
+        self.attach_gpu(minor)
+    }
+    fn attach_gpu(&mut self, minor: u32) -> Result<(), i32> {
         let free_instance = self.lowest_free(|attached| attached.gpu_instance);
         let free_device = self.lowest_free(|attached| attached.device_instance);
         let others = self
@@ -190,7 +206,6 @@ impl GpuTable {
             .filter(|gpu| gpu.attached.is_some() && gpu.card.minor_number != minor)
             .count();
         let gpu = self.by_minor(minor).ok_or(ENOENT)?;
-        let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         if gpu.attached.is_none() {
             let gp100 = gpu
                 .facts
@@ -224,7 +239,6 @@ impl GpuTable {
                 flags,
             });
         }
-        gpu.opens = next_opens;
         Ok(())
     }
     /// `gpuIsInUse` (gpu_rmapi.c) for the IN_USE bit of the GPU id info of `gpu_id`: whether a user client holds

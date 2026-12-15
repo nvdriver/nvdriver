@@ -1749,13 +1749,85 @@ pub(crate) unsafe fn legacy_needs_flush_page(gpu_id: u32) -> bool {
 
 /// Maxwell: programs the sysmem flush page bus address.
 #[cfg(not(nv_rs_edu_guest))]
+/// Diagnostic probe for a failed `NV_ESC_RM_MAP_MEMORY`: reports the memory object's length and its
+/// video backing window, so a bring-up log names the object and where it was placed. Read-only; the
+/// caller (the C escape completion log) holds no node lock, so this is bring-up instrumentation.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_memory_object_probe(
+    client: u32,
+    handle: u32,
+    size_out: *mut u64,
+    backing_off_out: *mut u64,
+    backing_len_out: *mut u64,
+    gpu_out: *mut u32,
+) -> bool {
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if !valid(node) {
+            return false;
+        }
+        let Some(object) = (&*node).classes.memory.find(client, handle) else {
+            return false;
+        };
+        if !size_out.is_null() {
+            *size_out = object.size;
+        }
+        if !gpu_out.is_null() {
+            *gpu_out = object.gpu;
+        }
+        if let nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. } = object.backing {
+            if !backing_off_out.is_null() {
+                *backing_off_out = offset;
+            }
+            if !backing_len_out.is_null() {
+                *backing_len_out = bytes;
+            }
+        }
+        true
+    }
+}
+
 /// One bring-up note on the live engine of `gpu_id`, for callers in sibling modules that do not
 /// hold the engine pointer themselves.
+/// One bring-up note on every live engine, for diagnostics raised where only the client is known.
+pub(crate) unsafe fn legacy_note_live(code: u32, value: u32) {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).note_live(code, value);
+    }
+}
+
 pub(crate) unsafe fn legacy_note(gpu_id: u32, code: u32, value: u32) {
     unsafe {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             eng.note(code, value);
         }
+    }
+}
+
+/// Legacy MMU-v1 BAR1 window: the aperture the bound page table can address, `0` when the
+/// window was never created (the historical identity pass-through then stays in force).
+pub(crate) unsafe fn legacy_bar1_aperture(gpu_id: u32) -> u64 {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .map_or(0, |eng| {
+                if eng.bar1_v1_inst == 0 {
+                    0
+                } else {
+                    eng.bar1_v1_end + 0x1000
+                }
+            })
+    }
+}
+
+/// Legacy MMU-v1 BAR1 window: maps a VRAM window the PCI aperture does not cover and returns
+/// its BAR1 offset, or `None` when the window is absent, full, or cannot build its table.
+pub(crate) unsafe fn legacy_bar1_map_window(gpu_id: u32, phys: u64, bytes: u64) -> Option<u64> {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .and_then(|eng| eng.legacy_bar1_map_vram(phys, bytes, false))
     }
 }
 
@@ -2252,6 +2324,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_client_vram_mb() -> u32;
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -2281,8 +2354,74 @@ pub(crate) unsafe fn activate_legacy_runtime(
             vram_probed,
             golden,
         )?;
+        // Does the legacy runtime publish leave the GPU attached? `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2`
+        // (0x205) and `GPU_DETACH_IDS` (0x216) answer INVALID_ARGUMENT unless the id CUDA asks for
+        // is in `GpuTable.attached`, so log both tables and the id used here.
+        {
+            let gpus = &(&*node).gpus;
+            unsafe {
+                legacy_note(
+                    gpu_id,
+                    0x4d58_0080,
+                    gpus.instance_of(gpu_id).unwrap_or(u32::MAX),
+                );
+                legacy_note(
+                    gpu_id,
+                    0x4d58_0081,
+                    gpus.attached_device(0).unwrap_or(u32::MAX),
+                );
+                legacy_note(
+                    gpu_id,
+                    0x4d58_0082,
+                    gpus.minor_of(gpu_id).unwrap_or(u32::MAX),
+                );
+                legacy_note(gpu_id, 0x4d58_0083, gpu_id);
+            }
+            // The device node was opened before this bring-up published the card, so `GpuTable::open`
+            // had nothing to attach and `GPU_GET_ID_INFO_V2`/`GPU_DETACH_IDS` answered INVALID_ARGUMENT.
+            // Attach now, with the same identity an open would have given a single untouched GPU.
+            if gpus.instance_of(gpu_id).is_none() {
+                let rc = gpus.minor_of(gpu_id).map_or(-19, |minor| {
+                    (&mut *node).gpus.attach(minor).map_or(-1, |()| 0)
+                });
+                unsafe { legacy_note(gpu_id, 0x4d58_0084, rc as u32) };
+            }
+        }
+        // Stock `kbusInitBar1_GM107` (`_nv039462rm`) binds a BAR1 page table in every
+        // PostLoad, so the aperture can reach any VRAM page. Without it the legacy path
+        // only identity-maps the PCI window and `FileMappingLedger::validate_bar1_map`
+        // rejects every user map above it (`status=0x1f`).
+        unsafe extern "C" {
+            fn nv_rs_pci_bar1_bytes(pci: *mut core::ffi::c_void, bytes: *mut u64) -> i32;
+        }
+        let mut bar1_aperture = 0u64;
+        if unsafe { nv_rs_pci_bar1_bytes(pci, &mut bar1_aperture) } == 0
+            && bar1_aperture >= 0x10_0000
+        {
+            let bound = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .by_gpu_mut(gpu_id)
+                .is_some_and(|eng| eng.legacy_bar1_init(bar1_aperture));
+            if !bound {
+                legacy_note(gpu_id, 0x4d58_0075, bar1_aperture as u32);
+            }
+        }
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+        // `client_vram_mb` (diagnostic): the legacy path maps user VRAM only through the
+        // PCI BAR1 identity aperture (`FileMappingLedger::validate_bar1_map`), so a client
+        // heap that reaches the top of VRAM cannot be mapped at all. Ceiling the heap keeps
+        // every user-visible page inside the aperture without a BAR1 page table.
+        let client_cap_mb = nv_rs_client_vram_mb();
+        let legacy_client_last = if client_cap_mb == 0 {
+            legacy_video_last
+        } else {
+            (u64::from(client_cap_mb) << 20)
+                .saturating_sub(1)
+                .min(legacy_video_last)
+        };
+        if client_cap_mb != 0 {
+            legacy_note(gpu_id, 0x4d58_0055, (legacy_client_last >> 12) as u32);
+        }
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -2303,7 +2442,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
-                last: legacy_video_last,
+                last: legacy_client_last,
                 // Maxwell gen2 runs without 2 MiB pages (GMMU v1); other chips keep them
                 // until run on this path.
                 huge_pages: !profile.id.is_maxwell_gen2(),
@@ -4523,6 +4662,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             block(nested, nested_length),
             &mut pending,
         );
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            // Every status the RM hands back to userspace: a failing CUDA call otherwise surfaces
+            // only as its CUresult. `top+8` is the command/class word of most escapes and `top+28`
+            // is the status word of the NVOS-style replies; the ALLOC/CONTROL ones are skipped
+            // because the C side already prints those.
+            let st = if top.len() >= 32 {
+                u32::from_le_bytes([top[28], top[29], top[30], top[31]])
+            } else {
+                0
+            };
+            let key = if top.len() >= 12 {
+                u32::from_le_bytes([top[8], top[9], top[10], top[11]])
+            } else {
+                0
+            };
+            if value != 0 || (st != 0 && escape != 0x2a && escape != 0x2b) {
+                unsafe {
+                    legacy_note_live(0x4d58_0090, escape);
+                    legacy_note_live(0x4d58_0091, value as u32);
+                    legacy_note_live(0x4d58_0092, st);
+                    legacy_note_live(0x4d58_0093, key);
+                }
+            }
+        }
         #[cfg(not(nv_rs_edu_guest))]
         let local_interleave_eff = if let Some((eff_level, orig)) = local_interleave_req {
             let p = block(params, params_length);

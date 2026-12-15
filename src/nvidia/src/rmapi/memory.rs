@@ -2052,6 +2052,9 @@ pub struct MappingContext {
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Bring-up journal: a provider with a kernel log records `code = value`; a test or
+    /// guest provider ignores it. Used only to name a failing operation during bring-up.
+    fn note(&mut self, _gpu: u32, _code: u32, _value: u32) {}
     /// Current P4 CE shim configuration, via the retained device-node BAR0 reader.
     fn gp104_ce_config(&mut self, _gpu: u32) -> Option<u32> {
         None

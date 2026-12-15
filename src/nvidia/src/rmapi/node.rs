@@ -1326,6 +1326,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // A class without a CPU mapping.
             _ => return status::NOT_SUPPORTED,
         };
+        // Bring-up: name the object an `NV_ESC_RM_MAP_MEMORY` request resolved, so a failure
+        // downstream (for example the BAR1 aperture check) is attributable without guessing.
+        os.note(object.gpu, 0x4d58_0060, object.size as u32);
+        os.note(object.gpu, 0x4d58_0061, handle);
+        os.note(object.gpu, 0x4d58_0062, client);
+        os.note(object.gpu, 0x4d58_0063, object.gpu);
+        os.note(object.gpu, 0x4d58_0064, sent);
+        let (backing_off, backing_bytes) = match object.backing {
+            Backing::Video { offset, bytes, .. } => (offset, bytes),
+            _ => (u64::MAX, 0),
+        };
+        os.note(object.gpu, 0x4d58_0065, (backing_off >> 12) as u32);
+        os.note(object.gpu, 0x4d58_0066, (backing_bytes >> 12) as u32);
         if matches!(
             object.backing,
             Backing::Virtual { .. }

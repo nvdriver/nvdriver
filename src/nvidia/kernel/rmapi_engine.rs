@@ -461,6 +461,15 @@ pub struct LiveEngine {
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
     pub bar1_identity_bytes: u64,
+    /// Legacy MMU-v1 BAR1 window (`kbusInitBar1_GM107`, `_nv039462rm`): the instance block
+    /// bound at `0x1704`, the 14-bit PDB it points at, the next free BAR1 offset, the end of
+    /// the usable aperture, and one 4 KiB small-page table per 64 MiB PDE slot
+    /// (nouveau `gf100_vmm_desc_16_12`). Zero when the window was never created.
+    pub bar1_v1_inst: u64,
+    pub bar1_v1_pdb: u64,
+    pub bar1_v1_cursor: u64,
+    pub bar1_v1_end: u64,
+    pub bar1_v1_pt: [u64; 8],
     pascal_userd_bar1: Option<PascalUserdBar1>,
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
@@ -563,6 +572,11 @@ impl LiveEngine {
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
             bar1_identity_bytes: 0,
+            bar1_v1_inst: 0,
+            bar1_v1_pdb: 0,
+            bar1_v1_cursor: 0,
+            bar1_v1_end: 0,
+            bar1_v1_pt: [0; 8],
             pascal_userd_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
@@ -1182,6 +1196,140 @@ impl LiveEngine {
             mapped += chunk;
         }
         Some(())
+    }
+
+    /// Legacy MMU-v1 page-tree constants: nouveau `gf100_vmm_desc_16_12` gives a 14-bit PGD
+    /// (16384 8-byte entries = 128 KiB, 64 MiB per slot) and a 14-bit SPT (16384 4 KiB
+    /// entries = 128 KiB).
+    pub const BAR1_V1_PDB_BYTES: u64 = 0x2_0000;
+    pub const BAR1_V1_PT_BYTES: u64 = 0x2_0000;
+
+    /// Builds the legacy BAR1 page table and binds it: stock `kbusInitBar1_GM107`
+    /// (`_nv039462rm`), nouveau `gf100_bar_bar1_init` + `gm107_bar_bar1_wait`. Allocates the
+    /// instance block and the PDB from the internal arena, writes the instance PDB words
+    /// (`_nv040835rm` / `_nv040836rm` / `_nv040839rm`), binds `0x1704` and polls `0x1710`
+    /// until bits 1:0 clear. Returns false when the bind does not complete.
+    #[inline(never)]
+    pub fn legacy_bar1_init(&mut self, aperture: u64) -> bool {
+        if self.bar1_v1_inst != 0 {
+            return true;
+        }
+        let EngineArchMode::Maxwell(chip) = self.arch_mode else {
+            return false;
+        };
+        if !self.active || self.pci.is_null() || aperture < 0x10_0000 {
+            return false;
+        }
+        let Some(pdb) = self.alloc_vram(Self::BAR1_V1_PDB_BYTES, 0x1000) else {
+            return false;
+        };
+        self.pramin_zero(pdb, Self::BAR1_V1_PDB_BYTES);
+        let Some(inst) = self.alloc_vram(0x1000, 0x1000) else {
+            return false;
+        };
+        self.pramin_zero(inst, 0x1000);
+        let words = mmu_v1::encode_inst_pdb(
+            chip,
+            pdb,
+            mmu_v1::PdeAperture::VideoMemory,
+            false,
+            true,
+            0,
+            aperture - 1,
+        );
+        self.pramin_write64(
+            inst + 0x200,
+            u64::from(words.word_200) | (u64::from(words.word_204) << 32),
+        );
+        self.pramin_write64(inst + 0x208, words.va_limit_208);
+        self.flush_bus();
+        self.wr32(0x1704, 0x8000_0000 | ((inst >> 12) as u32));
+        let mut bound = false;
+        for _ in 0..10_000 {
+            if self.rd32(0x1710) & 0x3 == 0 {
+                bound = true;
+                break;
+            }
+        }
+        if !bound {
+            self.note(0x4d58_0075, self.rd32(0x1710));
+            return false;
+        }
+        self.bar1_v1_inst = inst;
+        self.bar1_v1_pdb = pdb;
+        self.bar1_v1_cursor = 0x8_0000;
+        self.bar1_v1_end = (aperture - 0x1000) & !0xfff;
+        self.note(0x4d58_0070, (inst >> 12) as u32);
+        self.note(0x4d58_0071, (pdb >> 12) as u32);
+        self.note(0x4d58_0072, ((aperture - 0x1000) >> 12) as u32);
+        true
+    }
+
+    /// Maps `bytes` of VRAM at `phys` into the legacy BAR1 window and returns its BAR1
+    /// offset. 4 KiB pages through `_nv040765rm` dual PDEs and `_nv040752rm` PTEs, the same
+    /// walk (`mmu_v1::walk_va` with 64 KiB big pages) the golden context's VA space uses.
+    #[inline(never)]
+    pub fn legacy_bar1_map_vram(&mut self, phys: u64, bytes: u64, read_only: bool) -> Option<u64> {
+        if self.bar1_v1_inst == 0 || bytes == 0 || !self.active {
+            return None;
+        }
+        let pages = bytes.div_ceil(0x1000);
+        let span = pages.checked_mul(0x1000)?;
+        let va = self.bar1_v1_cursor.checked_add(0xfff)? & !0xfff;
+        if va.checked_add(span)? > self.bar1_v1_end {
+            self.note(0x4d58_0076, (va >> 12) as u32);
+            return None;
+        }
+        for page in 0..pages {
+            let page_va = va + page * 0x1000;
+            let walk = mmu_v1::walk_va(page_va, 16).ok()?;
+            let pde = walk.pde_index as usize;
+            if pde >= self.bar1_v1_pt.len() {
+                return None;
+            }
+            let pt = if self.bar1_v1_pt[pde] != 0 {
+                self.bar1_v1_pt[pde]
+            } else {
+                let pt = self.alloc_vram(Self::BAR1_V1_PT_BYTES, 0x1000)?;
+                self.pramin_zero(pt, Self::BAR1_V1_PT_BYTES);
+                self.pramin_write64(
+                    self.bar1_v1_pdb + pde as u64 * 8,
+                    mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
+                        aperture_big: mmu_v1::PdeAperture::VideoMemory,
+                        size: mmu_v1::PdeSize::Full,
+                        addr_big: 0,
+                        vol_big: false,
+                        aperture_small: mmu_v1::PdeAperture::VideoMemory,
+                        vol_small: false,
+                        addr_small: pt,
+                    }),
+                );
+                self.bar1_v1_pt[pde] = pt;
+                pt
+            };
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only,
+                encrypted: false,
+                phys_addr: phys + page * 0x1000,
+                peer_id: 0,
+                volatile: false,
+                aperture: mmu_v1::PteAperture::VideoMemory,
+                lock: false,
+                kind: mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            });
+            self.pramin_write64(pt + u64::from(walk.small_pte_index) * 8, pte);
+        }
+        self.flush_bus();
+        if !self.flush_tlb(self.bar1_v1_pdb) {
+            return None;
+        }
+        self.bar1_v1_cursor = va + span;
+        Some(va)
     }
 
     /// Allocates a live page directory in VRAM:
@@ -3272,6 +3420,15 @@ impl LiveEngine {
         self.ptop_runlists = None;
         self.bar1_identity_base = 0;
         self.bar1_identity_bytes = 0;
+        // Stock `kbusDestroyBar1`/`_nv039466rm`: unbind the page table it created.
+        if self.bar1_v1_inst != 0 {
+            self.wr32(0x1704, 0);
+        }
+        self.bar1_v1_inst = 0;
+        self.bar1_v1_pdb = 0;
+        self.bar1_v1_cursor = 0;
+        self.bar1_v1_end = 0;
+        self.bar1_v1_pt = [0; 8];
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
@@ -5696,6 +5853,16 @@ impl LiveEnginePool {
         self.engines
             .iter_mut()
             .find(|e| e.active && e.gpu_id == gpu_id)
+    }
+
+    /// Notes one word on every live engine, for diagnostics raised where only the client (not the
+    /// GPU) is known: the bring-up harness runs one legacy GPU, so duplicate lines are harmless.
+    pub fn note_live(&mut self, code: u32, value: u32) {
+        for eng in self.engines.iter_mut() {
+            if eng.active && !eng.pci.is_null() {
+                eng.note(code, value);
+            }
+        }
     }
 
     pub fn any_fault_buffer_enabled(&self) -> bool {

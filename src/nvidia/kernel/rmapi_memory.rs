@@ -204,11 +204,23 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
         // top 2 MiB of the PCI BAR is sparse). Check `[offset, offset + length)` against
         // `identity_bytes` when a runtime-managed identity window is active; guest/legacy/
         // GSP paths have `identity_bytes == 0` and keep their existing checks unchanged.
+        let identity_bytes = super::bar1_identity_bytes(gpu);
+        if identity_bytes == 0 {
+            // A legacy engine has no runtime identity window: the PCI aperture itself is
+            // the 1:1 window, and the bound MMU-v1 page table (when the bring-up created
+            // one) serves everything above it.
+            let aperture = unsafe { super::legacy_bar1_aperture(gpu) };
+            if aperture == 0 || offset.checked_add(length).is_none_or(|end| end <= aperture) {
+                return Ok(offset);
+            }
+            return unsafe { super::legacy_bar1_map_window(gpu, offset, length) }
+                .ok_or(status::INVALID_ADDRESS);
+        }
         let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
             offset,
             length,
             super::bar1_identity_base(gpu),
-            super::bar1_identity_bytes(gpu),
+            identity_bytes,
         )
         .ok_or(status::INVALID_ADDRESS)?;
         if crate::gsp_route::bar1_doorbell(gpu)
@@ -227,6 +239,10 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
 }
 
 impl OsMemory for KernelOs {
+    fn note(&mut self, gpu: u32, code: u32, value: u32) {
+        unsafe { super::legacy_note(gpu, code, value) };
+    }
+
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)

@@ -503,6 +503,10 @@ static unsigned int maxwell_wpr = 0;
 module_param(maxwell_wpr, uint, 0444);
 MODULE_PARM_DESC(maxwell_wpr, "Opt-in GM200 WPR for the PMU ACR: compose FECS/GPCCS LS images from gm20x.fw, write them near the top of VRAM and patch the ACR descriptor (0=off default, 1=on: ACR bootstraps FECS/GPCCS, 2=580 image with the PMU LS RTOS, which then bootstraps FECS/GPCCS)");
 u32 nv_rs_maxwell_wpr(void) { return maxwell_wpr; }
+static unsigned int client_vram_mb = 0;
+module_param(client_vram_mb, uint, 0444);
+MODULE_PARM_DESC(client_vram_mb, "Opt-in ceiling in MiB for the client (vidmem) VRAM heap on the legacy Maxwell/Pascal path: the heap starts at 0 and ends below the ceiling, which keeps every user-visible page inside the PCI BAR1 identity aperture a board without a BAR1 page table can map (0=no ceiling, the stock top-of-VRAM window)");
+u32 nv_rs_client_vram_mb(void) { return client_vram_mb; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");
