@@ -79,18 +79,17 @@ creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
 `0600`; this also tightens the mode of existing files.  `replay_live.sh` uses
 that helper for candidate captures.
 
-For a direct two-capture `NV_CAPTURE_OUT` workflow, create the private
-directory and set `umask 077` **before** either workload starts, then direct
-both recordings into that directory.  The shim creates the output file under
-the active umask, so the raw payload is protected from creation onward.
+For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
+set `umask 077` **before** either workload starts, then direct both
+recordings into that directory.  The shim creates or appends to the output
+file under the active umask, so the raw payload is protected from creation
+onward.
 
-The workflow below requires the user's explicit approval and the approved
-driver swap/restore procedure described under **Re-recording** below.  Before
-this block, use `capture_stock.sh swap` with the approved
-`NV_RS_CAPTURE_BDF` to put the stock driver in place, and keep that
-variable set through the restore step.  The block verifies the active driver
-before each capture, restores `nvidia_rs` between them, checks both workload
-exit statuses, and retains the private recordings on failure:
+Run this preparation block before any driver swap, whichever capture workflow
+you choose.  It validates the private directory, compiles the shim, validates
+the bounded timeout and optional elevation command, and pre-creates both
+output files as invoking-user-owned mode-`0600` files.  A preparation failure
+therefore cannot leave the stock driver loaded:
 
 ```sh
 umask 077
@@ -105,6 +104,37 @@ gcc -shared -fPIC -O1 -pthread \
   -o "$raw_dir/nv_ioctl_capture.so" \
   tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 1
 
+capture_timeout_s=${CAPTURE_TIMEOUT:-120}
+case "$capture_timeout_s" in
+  ""|*[!0-9]*|0)
+    echo "invalid CAPTURE_TIMEOUT=$capture_timeout_s (expected positive integer seconds)" >&2
+    exit 2
+    ;;
+esac
+if [ -n "${CAPTURE_SUDO:-}" ]; then
+  ${CAPTURE_SUDO} true || {
+    echo "CAPTURE_SUDO (${CAPTURE_SUDO}) failed; refusing the capture" >&2
+    exit 1
+  }
+fi
+: > "$raw_dir/cuda-basic.jsonl" || exit 1
+: > "$raw_dir/ours.jsonl" || exit 1
+chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl" || exit 1
+```
+
+The direct workflow requires the user's explicit approval and the approved
+driver swap/restore procedure described under **Re-recording** below.  After
+preparation, use `capture_stock.sh swap` with the approved
+`NV_RS_CAPTURE_BDF` to put the stock driver in place, and keep that variable
+set through the restore step.  Then run this capture block.  It verifies the
+active driver before each capture, restores `nvidia_rs` between them, bounds
+both workloads, checks their exit statuses, and retains the private
+recordings on failure.  `CAPTURE_SUDO` is applied to both runs so development
+mode's root-only nodes remain accessible; because the output files already
+exist and are owned by the invoking user, an elevated capture does not make
+them root-owned:
+
+```sh
 assert_driver() { # expected-module unexpected-module
   grep -q "^$1 " /proc/modules || {
     echo "expected driver module '$1' is not active" >&2
@@ -119,12 +149,15 @@ assert_driver() { # expected-module unexpected-module
 # The approved swap must already have put the stock driver in place.
 assert_driver nvidia nvidia_rs
 stock_status=0
-NV_CAPTURE_OUT="$raw_dir/cuda-basic.jsonl" \
+${CAPTURE_SUDO:-} env \
+  NV_CAPTURE_OUT="$raw_dir/cuda-basic.jsonl" \
   LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
+  timeout -k 5 -- "$capture_timeout_s" \
   python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
 stock_mode_status=0
 chmod 600 "$raw_dir/cuda-basic.jsonl" || stock_mode_status=$?
 
+# Always attempt the restore, including after a workload timeout.
 restore_status=0
 sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
 if [ "$stock_status" -ne 0 ] || [ "$stock_mode_status" -ne 0 ] || \
@@ -135,8 +168,10 @@ fi
 
 assert_driver nvidia_rs nvidia
 candidate_status=0
-NV_CAPTURE_OUT="$raw_dir/ours.jsonl" \
+${CAPTURE_SUDO:-} env \
+  NV_CAPTURE_OUT="$raw_dir/ours.jsonl" \
   LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
+  timeout -k 5 -- "$capture_timeout_s" \
   python3 tools/ioctl_capture/cuda_basic.py || candidate_status=$?
 candidate_mode_status=0
 chmod 600 "$raw_dir/ours.jsonl" || candidate_mode_status=$?
@@ -150,7 +185,8 @@ If `capture_stock.sh` or `replay_live.sh` created the conventional
 `captures/stock` and `captures/ours` files instead, the helper has already
 protected their creation.  Those recordings must still have been made on
 different drivers using the approved swap/restore procedure, with the active
-driver verified before each run.  Stage them in the same private directory:
+driver verified before each run.  After running the private-directory
+preparation above, stage the helper-created files in that directory:
 
 ```sh
 mv captures/stock/cuda-basic.jsonl "$raw_dir/cuda-basic.jsonl" || exit 1
