@@ -39,7 +39,7 @@ python3 tests/kernel-module-gate/test_kernel_archive.py
 On a dedicated/disposable test machine where loading experimental kernel modules is acceptable, you can run the full validation suite including live `sudo insmod`/`rmmod` of `nvidia_rs.ko` and `/dev/nvidia-rsctl` smoke tests:
 
 ```sh
-sh tools/validate_all.sh
+bash tools/validate_all.sh
 ```
 
 When modifying kernel C adapters (`kernel-open/`), DMA/IOMMU paths, or PCI/owner lifecycle code, also run the software QEMU EDU guest tests (no physical GPU required):
