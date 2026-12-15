@@ -103,9 +103,11 @@ the ZONOS3 workload at stable but much slower timings** (31.7 s per decode
 against the Kaveri's 1.71-2.09 s).  The 470 proprietary driver had lower
 pre-crash decode timings, but its simple Vulkan compute correctness remains
 unestablished, its ZAC decode path segfaults with its mechanism still
-unexplained, and a device loss in its timeline-API probe sequence was followed
-by an observed blocked close-path task. The timeline-specific cause remains
-unresolved — see `KEPLER_VULKAN_ROOTCAUSE.md`.
+unexplained, and the retained evidence contains a standalone historical
+timeline-API submit/device-loss result and, separately, an observed blocked
+close-path task. No retained record orders or causally links those
+observations; the timeline-specific cause remains unresolved — see
+`KEPLER_VULKAN_ROOTCAUSE.md`.
 
 ## What a Kepler target would actually require
 

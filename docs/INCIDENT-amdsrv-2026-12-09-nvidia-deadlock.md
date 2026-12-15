@@ -150,11 +150,12 @@ Options, in order of preference:
 1. **Exclude proprietary NVIDIA 470 by driver identity before any capability
    or entry-point check.** This is a conservative safety exclusion: the driver
    exposes `vkWaitSemaphores`, so an entry-point-only gate selects the timeline
-   path.  The retained evidence records one submit followed by device loss and
-   a later blocked close path; it does not establish that either effect is
-   reproducible or that the submit caused the close-path wait.  The identity
-   check must therefore happen first and must stop the NVIDIA 470 path before
-   any timeline submit or wait.
+   path.  The retained evidence contains a standalone historical submit/device-
+   loss result and, separately, a blocked close task.  No retained record
+   orders those observations or links them causally; the application account
+   reports a similar submit but has no retained run log.  The identity check
+   must therefore happen first and must stop the NVIDIA 470 path before any
+   timeline submit or wait.
    - PCI vendor and device ID select the physical card, but do not identify
      the driver: the same GTX 770 also runs NVK. Use the driver's self-reported
      identity and version instead -- for example
@@ -174,12 +175,12 @@ Options, in order of preference:
      optional for NVIDIA 470; it must precede the capability and entry-point
      checks.
 3. **Do not issue a behavioural probe on the production host.** A scratch
-   queue does not make the observed failing submit safe, and a fenced timeout
+   queue does not make an observed failing submit safe, and a fenced timeout
    only bounds the observer's wait; it neither cancels the submission nor
-   unblocks the queue. The submit is the observed precursor to the failed
-   device state; the later task remains blocked in the close path, but the
-   trace does not establish whether that wait, the submit, or their interaction
-   caused it.
+   unblocks the queue.  The retained evidence contains a standalone historical
+   submit/device-loss result and, separately, a task blocked in the close path.
+   No retained record orders those observations or establishes that the submit,
+   the close wait, or their interaction caused one another.
 
 **Conclusion: options 1 and 2, in that order, are the right fix.** The NVIDIA
 470 Kepler driver must be conservatively treated as "timeline semaphores
