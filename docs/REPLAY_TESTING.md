@@ -88,6 +88,10 @@ Alternatively, create a local payload-bearing golden from the raw capture:
 ```sh
 python3 tools/ioctl_capture/replay_diff.py golden \
   captures/stock/*.jsonl -o /tmp/stock-620-with-payload.json --keep-payload
+
+python3 tools/ioctl_capture/replay_diff.py diff \
+  /tmp/stock-620-with-payload.json cuda-basic \
+  captures/ours/cuda-basic.jsonl --diff-payload
 ```
 
 Raw captures embed machine-specific identifiers and are intentionally not

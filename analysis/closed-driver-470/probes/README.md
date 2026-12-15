@@ -31,7 +31,7 @@ run the smallest test that answers the question, and prefer a bounded wait.
 
 | File | What it establishes |
 |---|---|
-| `coherency.c` + `marker.comp` | Classifies a Vulkan compute iteration as correct, host→device broken, device→host broken, or ambiguous. It resets the reused command buffer before recording and stops without reusing resources after a failed submit or wait. A successful submit and wait with neither GPU-written value visible is ambiguous: the dispatch may not have run, or device-to-host visibility may have failed. |
+| `coherency.c` + `marker.comp` | Classifies a Vulkan compute iteration as correct, host→device broken, device→host broken, or ambiguous. It resets the reused command buffer before recording and stops without reusing resources after a failed submit or wait. A successful submit and wait with neither GPU-written value visible is ambiguous: the dispatch may not have run, or device-to-host visibility may have failed. Any non-correct iteration makes the probe exit nonzero. |
 | `execprobe.c` | Simpler correctness check: N dispatch+readback cycles, each compared against expected values. It resets the reused command buffer before recording and stops without reusing resources after a failed submit or wait. A failed submit, failed fence wait, or wrong output makes the iteration fail. |
 | `vkprobe.c` | Compute pipeline: create device, allocate, bind, dispatch, read back, verify bit-exact. Proves the pipeline *construction* is healthy. Also times repeated submit+wait cycles to detect per-submission state accumulation. |
 | `semtest.c` | Semaphore path matrix: plain submit, binary-semaphore signal, binary-semaphore wait, timeline-signal submit, timeline wait. Isolates which path the driver mishandles. |

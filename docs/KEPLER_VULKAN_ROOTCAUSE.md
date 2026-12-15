@@ -145,7 +145,11 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
 `coherency.c` and `marker.comp` are the pair that classifies a failure;
 `execprobe.c` is the simpler correctness check. Both reset the command buffer
 before every recording, reset the fence only after a successful wait, and
-stop without reusing resources after a failed submit or wait. A successful
-submit and wait with no GPU-written value visible is reported as
-**ambiguous**, not as proof that the dispatch was dropped. The proprietary
-host has not been rerun with these corrected probes.
+stop without reusing resources after a failed submit or wait. In `coherency`, a
+successful submit and wait with no GPU-written value visible is reported as
+**ambiguous**, not as proof that the dispatch was dropped. `execprobe` has no
+independent dispatch marker: it reports mismatching output as `WRONG` and the
+run as `GPU COMPUTE IS BROKEN`, without distinguishing a dropped dispatch from
+a visibility failure. `coherency` exits nonzero unless every requested
+iteration was correct. The proprietary host has not been rerun with these
+corrected probes.

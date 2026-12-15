@@ -9,7 +9,8 @@ Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare m
 The ggml timeline-semaphore patch was applied and built cleanly. Testing it on
 the GTX 770 deadlocked the **NVIDIA 470 kernel driver** in a way that cannot be
 recovered from userspace: the driver's own `nv_queue` kthread was blocked on a
-mutex, with a spinlock acquisition immediately above it in the stack. The trace
+mutex, with an uncertain, potentially stale spinlock frame immediately above it
+in the stack. The trace
 does **not** establish that `nv_queue` still owned that spinlock while it
 blocked, or that the other blocked tasks waited on the same mutex; several
 other driver tasks nevertheless remained blocked in D state.
@@ -43,10 +44,11 @@ INFO: task nv_queue:2466 blocked for more than 245 seconds.
   ? kthread+0xef/0x120
 ```
 
-**Hypothesis: a lock-order inversion.** The `nv_queue` stack shows a raw
-spinlock acquisition (`_raw_spin_lock_irqsave`) immediately above a
+**Hypothesis: a lock-order inversion.** The `nv_queue` stack contains an
+uncertain, potentially stale `_raw_spin_lock_irqsave` frame immediately above a
 semaphore/mutex wait (`os_acquire_mutex` -> `down`), while other driver tasks
-are also blocked in mutex acquisition:
+are also blocked in mutex acquisition.  The uncertain frame does not establish
+that `nv_queue` acquired the spinlock:
 
 ```
 INFO: task zonos3-server:488212 blocked for more than 122 seconds.
@@ -60,13 +62,14 @@ triggers the deadlock. The 470 driver cannot complete a close once the work
 queue is stuck.
 
 **What the stack does and does not establish.** It shows `nv_queue` blocked in
-`down` and shows other driver threads blocked in mutex acquisition, and it
-shows a spinlock acquisition immediately above the block. It does **not**
-identify the mutexes or establish that the tasks wait on the same mutex. It
-also does **not** show that the blocked thread still *holds* that spinlock --
-the spinlock frame is marked uncertain -- and it does not establish a reverse
-lock order from another thread. So the inversion is the most plausible reading
-of the trace, not a proven one: a definitive diagnosis needs evidence of mutex
+`down` and shows other driver threads blocked in mutex acquisition.  It also
+contains an uncertain, potentially stale spinlock frame immediately above the
+block; the `?` marker means this entry does not establish that `nv_queue`
+acquired the spinlock. It does **not** identify the mutexes or establish that
+the tasks wait on the same mutex. It also does **not** show that the blocked
+thread still *holds* that spinlock, and it does not establish a reverse lock
+order from another thread. So the inversion is the most plausible reading of
+the trace, not a proven one: a definitive diagnosis needs evidence of mutex
 identity, lock ownership, and the acquisition order on both sides.
 
 State after the deadlock:

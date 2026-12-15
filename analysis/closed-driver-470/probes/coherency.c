@@ -185,7 +185,7 @@ int main(int argc, char **argv) {
 
   printf("\n=== %d cycles: classify each failure ===\n", iters);
   int ok = 0, ambiguous = 0, host_to_dev = 0, dev_to_host = 0;
-  int submit_failed = 0, wait_failed = 0;
+  int submit_failed = 0, wait_failed = 0, reset_failed = 0;
   for (int it = 0; it < iters; it++) {
     host[0] = INPUT;
     host[1] = 0;
@@ -205,6 +205,7 @@ int main(int argc, char **argv) {
     VkResult res_reset = rcb(cb, 0);
     if (res_reset != VK_SUCCESS) {
       printf("  iter %2d: reset=0x%x -> RESET FAILED\n", it, res_reset);
+      reset_failed++;
       fflush(stdout);
       break;
     }
@@ -282,8 +283,13 @@ int main(int argc, char **argv) {
     fflush(stdout);
   }
   printf("\ncorrect=%d ambiguous=%d host_to_dev_broken=%d dev_to_host_broken=%d"
-         " submit_failed=%d wait_failed=%d\n",
-         ok, ambiguous, host_to_dev, dev_to_host, submit_failed, wait_failed);
+         " submit_failed=%d wait_failed=%d reset_failed=%d\n",
+         ok, ambiguous, host_to_dev, dev_to_host, submit_failed, wait_failed,
+         reset_failed);
+  if (ok != iters || submit_failed || wait_failed || reset_failed) {
+    printf("PROBE FAILED\n");
+    return 1;
+  }
   printf("DONE\n");
   return 0;
 }
