@@ -1,0 +1,2 @@
+kernel addk: 1024 elements, all sums = 1000.0 OK
+CUDA_KERNEL_PASS

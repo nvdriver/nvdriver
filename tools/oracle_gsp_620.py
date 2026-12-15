@@ -12,10 +12,17 @@ import tempfile
 # Prefer the in-repo reference tree when it is checked out, so the parity check actually runs on a
 # machine that has it instead of silently skipping; OPEN_GPU_ROOT still overrides.
 _REPO_REFERENCE_ROOT = Path(__file__).resolve().parent.parent / "target" / "ref" / "ogkm"
-# Both 620 patch releases the driver is defined for: 620.70.06 (the original 620 workstation drop)
-# and 620.73.04 (later installs, and the only one some cards have on disk). The R620 framing this
-# oracle checks is the same in both, matching `gsp_image::releases_for_abi(GspAbiVersion::R620)`.
-EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04")
+# All three 620 patch releases the driver is defined for: 620.70.06 (the original 620 workstation
+# drop), 620.73.04 (later installs, and the only one some cards have on disk), and 620.85.02
+# (the newest open-kernel-module release, 2026-12-02). The R620 framing this oracle checks is the
+# same in all three: between 620.73.04 and 620.85.02 the files this probe compiles
+# (mctp_format.h, nvdm_format.h, gsp_fw_wpr_meta.h, rpc_global_enums.h, gmcapi_*.h) and the whole
+# nvidia-drm / NVKMS UAPI surface are byte-identical, and 620.70.06 == 620.73.04 was already
+# verified by this oracle. The release this driver reports to userspace is the newest one
+# (`auto_default_version_for_abi`), and each run records the tag it validated in
+# `reports/gsp-620-release-conformance.json`, so the newest verified tag stays auditable.
+# Matching `gsp_image::releases_for_abi(GspAbiVersion::R620)`.
+EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04", "620.85.02")
 
 
 def _read_source_version(tree: str) -> str | None:
@@ -393,6 +400,24 @@ def main() -> int:
         "diffs": diffs,
     }
     print(json.dumps(result, indent=2))
+    # Record which NVIDIA release the 620 constants were last verified against.
+    if not diffs:
+        try:
+            (Path(__file__).resolve().parent.parent / "reports" / "gsp-620-release-conformance.json").write_text(
+                json.dumps(
+                    {
+                        "verified_against": result["source_version"],
+                        "source_tree": result["source_tree"],
+                        "checked_fields": result["checked_fields"],
+                        "status": "passed",
+                    },
+                    indent=1,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
     return 0 if not diffs else 1
 
 

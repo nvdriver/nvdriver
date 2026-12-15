@@ -1,0 +1,23 @@
+Model: 		 Unknown
+IRQ:   		 39
+GPU UUID: 	 GPU-b48646b0-3c00-39d8-9877-7b621ce719bb
+Video BIOS: 	 ??.??.??.??.??
+Bus Type: 	 PCIe
+DMA Size: 	 40 bits
+DMA Mask: 	 0xffffffffff
+Bus Location: 	 0000:01:00.0
+Device Minor: 	 0
+GPU Excluded:	 No
+===DMESG===
+[   40.327778] nvidia: loading out-of-tree module taints kernel.
+[   40.327787] nvidia: module license 'NVIDIA' taints kernel.
+[   40.327791] nvidia: module verification failed: signature and/or required key missing - tainting kernel
+[   40.327792] nvidia: module license taints kernel.
+[   40.723889] nvidia-nvlink: Nvlink Core is being initialized, major device number 234
+[   40.723900] NVRM: loading NVIDIA UNIX x86_64 Kernel Module  470.256.02  Thu May  2 14:37:44 UTC 2024
+[   40.999263] nvidia-modeset: Loading NVIDIA Kernel Mode Setting Driver for UNIX platforms  470.256.02  Thu May  2 14:50:40 UTC 2024
+[   41.124207] [drm] [nvidia-drm] [GPU ID 0x00000100] Loading driver
+[   41.124211] [drm] Initialized nvidia-drm 0.0.0 for 0000:01:00.0 on minor 1
+[   41.124214] Failed to initialize the nv-hotplug-helper DRM client (ensure DRM kernel mode setting is enabled via nvidia-drm.modeset=1).
+[   41.124215] [drm] [nvidia-drm] [GPU ID 0x00000100] Unloading driver
+[  101.877891] caller _nv033253rm+0x2a/0x60 [nvidia] mapping multiple BARs

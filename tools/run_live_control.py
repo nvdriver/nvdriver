@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Load only the isolated empty-target control module and record actual exits."""
+import pathlib
 from pathlib import Path
 import subprocess, json, hashlib, os, sys
 
@@ -54,6 +55,21 @@ def main():
         report['pci_target'] = pci_target
         if pci_target != '':
             raise RuntimeError(f'expected empty pci_target parameter, got {pci_target!r}')
+        # /dev/nvidia-rsctl is a MISC_DYNAMIC_MINOR node: on hosts whose udev does not
+        # create it, open() fails with ENOENT and every check below misses through no
+        # fault of the driver. Stage the node from sysfs exactly like udev would.
+        node = pathlib.Path('/dev/nvidia-rsctl')
+        if not node.exists():
+            dev = (module_sys.parent / 'class' / 'misc' / 'nvidia-rsctl' / 'dev').read_text(
+                encoding='utf-8').strip()
+            major, _, minor = dev.partition(':')
+            try:
+                subprocess.run(['mknod', str(node), 'c', major, minor], check=True,
+                               capture_output=True, text=True, timeout=30)
+                os.chmod(node, 0o666)
+                report['staged_node'] = True
+            except (OSError, subprocess.SubprocessError) as exc:
+                failure = f'could not stage {node}: {exc}'
         py = sys.executable
         for command in [
             [str(compat_bin)],

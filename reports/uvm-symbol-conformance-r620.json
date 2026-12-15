@@ -1,0 +1,119 @@
+{
+  "passed": true,
+  "stock_uvm_ko": "/var/tmp/nv620/tree/kernel-open/nvidia-uvm.ko",
+  "stock_nvidia_ko": "/var/tmp/nv620/tree/kernel-open/nvidia.ko",
+  "expected_symbol_count": 79,
+  "allowed_crc_differences": [
+    "nvUvmInterfaceDeviceCreate",
+    "nvUvmInterfaceDupMemory",
+    "nvUvmInterfaceGetGpuInfo",
+    "nvUvmInterfaceGetP2PCaps",
+    "nvUvmInterfaceGetPmaObject",
+    "nvUvmInterfaceQueryCopyEnginesCaps",
+    "nvUvmInterfaceRetainChannel",
+    "nvUvmInterfaceSessionCreate"
+  ],
+  "required_symbol_count": 79,
+  "bridge_exported_count": 79,
+  "exact_crc_match_count": 71,
+  "rust_ffi_backing_count": 79,
+  "checks": {
+    "stock_uvm_required_symbol_count_matches_expectation": true,
+    "all_stock_uvm_symbols_exported_by_bridge": true,
+    "all_stock_uvm_modversions_crcs_match": true,
+    "all_79_rust_ffi_handlers_linked_and_exported": true,
+    "r620_access_bits_handlers_wired": true,
+    "bridge_to_nvidia_rs_modversions_crcs_match": true,
+    "no_direct_nvUvmInterface_collision_in_nvidia_rs": true
+  },
+  "missing_bridge_exports": [],
+  "crc_mismatches": [
+    {
+      "symbol": "nvUvmInterfaceDeviceCreate",
+      "stock_crc": "0x27ba9ee1",
+      "bridge_crc": "0xd120732d"
+    },
+    {
+      "symbol": "nvUvmInterfaceDupMemory",
+      "stock_crc": "0x1a64d5cc",
+      "bridge_crc": "0xd18cb4c2"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetGpuInfo",
+      "stock_crc": "0x61f5248c",
+      "bridge_crc": "0x5d1b6957"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetP2PCaps",
+      "stock_crc": "0xa5d1ae0d",
+      "bridge_crc": "0x0ced9871"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetPmaObject",
+      "stock_crc": "0x3abb7f21",
+      "bridge_crc": "0x525172f0"
+    },
+    {
+      "symbol": "nvUvmInterfaceQueryCopyEnginesCaps",
+      "stock_crc": "0xe0410542",
+      "bridge_crc": "0x5c0f576c"
+    },
+    {
+      "symbol": "nvUvmInterfaceRetainChannel",
+      "stock_crc": "0x50c6299e",
+      "bridge_crc": "0x9ad73756"
+    },
+    {
+      "symbol": "nvUvmInterfaceSessionCreate",
+      "stock_crc": "0xd65a3ca7",
+      "bridge_crc": "0xbd9bc90d"
+    }
+  ],
+  "allowed_crc_mismatches": [
+    {
+      "symbol": "nvUvmInterfaceDeviceCreate",
+      "stock_crc": "0x27ba9ee1",
+      "bridge_crc": "0xd120732d"
+    },
+    {
+      "symbol": "nvUvmInterfaceDupMemory",
+      "stock_crc": "0x1a64d5cc",
+      "bridge_crc": "0xd18cb4c2"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetGpuInfo",
+      "stock_crc": "0x61f5248c",
+      "bridge_crc": "0x5d1b6957"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetP2PCaps",
+      "stock_crc": "0xa5d1ae0d",
+      "bridge_crc": "0x0ced9871"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetPmaObject",
+      "stock_crc": "0x3abb7f21",
+      "bridge_crc": "0x525172f0"
+    },
+    {
+      "symbol": "nvUvmInterfaceQueryCopyEnginesCaps",
+      "stock_crc": "0xe0410542",
+      "bridge_crc": "0x5c0f576c"
+    },
+    {
+      "symbol": "nvUvmInterfaceRetainChannel",
+      "stock_crc": "0x50c6299e",
+      "bridge_crc": "0x9ad73756"
+    },
+    {
+      "symbol": "nvUvmInterfaceSessionCreate",
+      "stock_crc": "0xd65a3ca7",
+      "bridge_crc": "0xbd9bc90d"
+    }
+  ],
+  "unexpected_crc_mismatches": [],
+  "missing_rust_defs": [],
+  "missing_nv_rs_exports": [],
+  "bridge_to_nv_rs_crc_mismatches": [],
+  "nv_rs_direct_uvm_collisions": []
+}

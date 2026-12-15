@@ -1,0 +1,64 @@
+{
+  "passed": true,
+  "stock_modeset_ko": "/var/tmp/nv620/tree/kernel-open/nvidia-modeset.ko",
+  "stock_drm_ko": "/var/tmp/nv620/tree/kernel-open/nvidia-drm.ko",
+  "stock_nvidia_ko": "/var/tmp/nv620/tree/kernel-open/nvidia.ko",
+  "allowed_crc_differences": [
+    "nvidia_get_rm_ops"
+  ],
+  "required_from_nvidia": [
+    "nvidia_get_rm_ops"
+  ],
+  "drm_from_modeset": [
+    "nvKmsKapiF16ToF32",
+    "nvKmsKapiF32Add",
+    "nvKmsKapiF32Div",
+    "nvKmsKapiF32Mul",
+    "nvKmsKapiF32ToF16",
+    "nvKmsKapiF32ToUI32RMinMag",
+    "nvKmsKapiGetFunctionsTable",
+    "nvKmsKapiUI32ToF32"
+  ],
+  "stock_symvers": "/var/tmp/nv620/tree/kernel-open/Module.symvers",
+  "stock_drm_modeset_nvkmskapi_checked": true,
+  "stock_drm_modeset_nvkmskapi_crc_mismatches": [],
+  "required_symbol_count": 1,
+  "bridge_exported_count": 1,
+  "exact_crc_match_count": 0,
+  "rust_ffi_backing_count": 8,
+  "symbol_crcs": {
+    "nvidia_get_rm_ops": {
+      "stock": "0x09d5ceca",
+      "bridge": "0xfb08ecf0"
+    }
+  },
+  "checks": {
+    "stock_required_nvidia_symbol_count_nonzero": true,
+    "all_stock_modeset_drm_nvidia_symbols_exported_by_bridge": true,
+    "all_stock_modeset_drm_modversions_crcs_match": true,
+    "stock_drm_modeset_nvkmskapi_crcs_match": true,
+    "all_bridge_rust_ffi_handlers_linked_and_exported": true,
+    "bridge_to_nvidia_rs_modversions_crcs_match": true,
+    "no_direct_nvidia_get_rm_ops_collision_in_nvidia_rs": true
+  },
+  "missing_bridge_exports": [],
+  "crc_mismatches": [
+    {
+      "symbol": "nvidia_get_rm_ops",
+      "stock_crc": "0x09d5ceca",
+      "bridge_crc": "0xfb08ecf0"
+    }
+  ],
+  "allowed_crc_mismatches": [
+    {
+      "symbol": "nvidia_get_rm_ops",
+      "stock_crc": "0x09d5ceca",
+      "bridge_crc": "0xfb08ecf0"
+    }
+  ],
+  "unexpected_crc_mismatches": [],
+  "missing_rust_defs": [],
+  "missing_nv_rs_exports": [],
+  "bridge_to_nv_rs_crc_mismatches": [],
+  "nv_rs_direct_collisions": []
+}

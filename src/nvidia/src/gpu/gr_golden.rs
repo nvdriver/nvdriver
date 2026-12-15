@@ -143,14 +143,20 @@ pub const fn inst_block_word_vidmem(phys_addr: u64) -> u32 {
 
 /// `_nv041172rm(class_id)`: maps a method-init class ID to its GR class kind:
 /// `0` = 3D, `1` = 2D (`0x902d`), `2` = I2M (`0xa140`/`0xcd40`), `3` = Compute, `4` = unknown.
+///
+/// The 580.178.04 rows come from `_nv041172rm`; the two Kepler rows (`0xa097` = 3D,
+/// `0xa0c0` = Compute) come from the same routine in NVIDIA 470.256.02, `_nv025566rm`
+/// (`.text 0x4fbe40`): `cmp $0xa097,%edx` at `0x4fbe5c` -> `movl $0x0,(%rcx)` (kind 0) and
+/// `cmp $0xa0c0,%edx` at `0x4fbfe0` -> `movl $0x3,(%rcx)` (kind 3). No 580.178.04 chip
+/// allocates those classes, so the 580 rows are unchanged.
 pub const fn method_class_kind(class_id: u16) -> u32 {
     match class_id {
-        0xb097 | 0xb197 | 0xc097 | 0xc197 | 0xc397 | 0xc597 | 0xc697 | 0xc797 | 0xc997 | 0xcb97
-        | 0xcd97 | 0xce97 => 0,
+        0xa097 | 0xb097 | 0xb197 | 0xc097 | 0xc197 | 0xc397 | 0xc597 | 0xc697 | 0xc797 | 0xc997
+        | 0xcb97 | 0xcd97 | 0xce97 => 0,
         0x902d => 1,
         0xa140 | 0xcd40 => 2,
-        0xb0c0 | 0xb1c0 | 0xc0c0 | 0xc1c0 | 0xc3c0 | 0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0 | 0xcbc0
-        | 0xcdc0 | 0xcec0 => 3,
+        0xa0c0 | 0xb0c0 | 0xb1c0 | 0xc0c0 | 0xc1c0 | 0xc3c0 | 0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0
+        | 0xcbc0 | 0xcdc0 | 0xcec0 => 3,
         _ => 4,
     }
 }

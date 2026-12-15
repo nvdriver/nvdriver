@@ -208,6 +208,19 @@ pub(crate) unsafe fn with_live_engines_locked<T>(run: impl FnOnce(&mut LiveEngin
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
+/// The attached RMAPI node, or null before `nv_rs_rmapi_init` — for sibling
+/// kernel modules (the DRM FFI surface) that must share the node's memory
+/// table instead of a private one. Null in the EDU guest backing build,
+/// which runs without an attached node.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn node_ptr() -> *mut Node {
+    unsafe { *ptr::addr_of!(RMAPI_NODE_PTR) }
+}
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn node_ptr() -> *mut Node {
+    ptr::null_mut()
+}
+
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
 /// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]

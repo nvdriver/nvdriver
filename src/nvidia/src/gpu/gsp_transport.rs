@@ -2261,4 +2261,44 @@ mod tests {
             Err(NvStatus(0x0f))
         );
     }
+
+    #[test]
+    fn gk208_kepler_profile_refuses_every_gsp_boot_path() {
+        // Pre-GSP Kepler: no GSP firmware, no WPR2 meta, and no GSP transport plan.
+        let id = BootId::from_pmc_boot(0x1080_00a1, 0x1080_0000);
+        let profile = id
+            .profile()
+            .expect("GK208 must resolve to a Kepler profile");
+        assert!(!profile.family.uses_gsp_rm());
+        assert!(!profile.gsp_supported);
+        assert_eq!(profile.gsp_firmware, None);
+        // `wpr_params_for_profile` keeps Kepler on the all-zero pre-GSP row.
+        let wpr = crate::gpu::gsp_boot::wpr_params_for_profile(&profile, false);
+        assert_eq!(wpr.frts_size, 0);
+        assert_eq!(wpr.non_wpr_heap_size, 0);
+        assert_eq!(wpr.pmu_reserved_size, 0);
+        assert_eq!(wpr.wpr2_size_cap, None);
+        assert!(!wpr.needs_ad102_scrubber);
+        assert!(!wpr.uses_legacy_hs_falcon);
+        assert!(!wpr.has_tu102_debug_fuse);
+        let mut meta = crate::gpu::gsp_boot::GspFwWprMeta::zeroed();
+        let cfg = GspBootConfig {
+            boot_id: id,
+            fb_size: 0,
+            wpr_meta_dma: 0,
+            radix3_elf_dma: 0,
+            bootloader_dma: 0,
+            bootloader_size: 0,
+            signature_dma: 0,
+            crash_report_dma: 0,
+            crash_report_size: 0,
+            ring_pages: 1,
+            max_poll_iters: 1,
+            confidential_compute: false,
+        };
+        assert_eq!(
+            prepare_gsp_boot(&[0u8; 8], &cfg, &mut meta, GspAbiVersion::R580),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+    }
 }

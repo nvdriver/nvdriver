@@ -576,6 +576,23 @@ typedef struct UvmGpuAccessBitsBufferAlloc_tag {
 	NvU64 currentBits[64] __attribute__((aligned(8)));
 } UvmGpuAccessBitsBufferAlloc;
 
+/* The Rust mirror of this struct (nv_rs_core::uvm::interface_abi::
+ * UvmGpuAccessBitsBufferAlloc) asserts the same layout at compile time, so
+ * both sides of the FFI agree on the 620.73.04 wire layout
+ * (common/inc/nv_uvm_types.h:1109-1116). */
+_Static_assert(sizeof(UvmGpuAccessBitsBufferAlloc) == 1040,
+	       "UvmGpuAccessBitsBufferAlloc size must match the Rust mirror");
+_Static_assert(__builtin_offsetof(UvmGpuAccessBitsBufferAlloc, accessBitsBufferHandle) == 0,
+	       "UvmGpuAccessBitsBufferAlloc.accessBitsBufferHandle offset");
+_Static_assert(__builtin_offsetof(UvmGpuAccessBitsBufferAlloc, bDirtyBits) == 4,
+	       "UvmGpuAccessBitsBufferAlloc.bDirtyBits offset");
+_Static_assert(__builtin_offsetof(UvmGpuAccessBitsBufferAlloc, granularity) == 8,
+	       "UvmGpuAccessBitsBufferAlloc.granularity offset");
+_Static_assert(__builtin_offsetof(UvmGpuAccessBitsBufferAlloc, enabledMask) == 16,
+	       "UvmGpuAccessBitsBufferAlloc.enabledMask offset");
+_Static_assert(__builtin_offsetof(UvmGpuAccessBitsBufferAlloc, currentBits) == 528,
+	       "UvmGpuAccessBitsBufferAlloc.currentBits offset");
+
 /* 620 struct UvmEventsLinux: field order differs from the 580 UvmOpsUvmEvents. */
 struct UvmEventsLinux {
 	uvmEventIsrTopHalf_t isrTopHalf;
