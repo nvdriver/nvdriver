@@ -4,6 +4,44 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-Y. Branch `feat/open-drm-latest-release-rm-index` synced to upstream `ac1dd0bb` (2026-12-15 UTC)
+
+- Codex's uncommitted 2026-12-05 round-2 work was committed verbatim first (`08bff08f`:
+  VRAM-backed NVKMS GEM surfaces in `gpu::drm`, dumb buffers, `test_drm_bridge` gate,
+  live-control sudo staging, Kepler GK208M stock-470 capture evidence under
+  `reports/kepler-470/`). Codex's turn was then interrupted mid-validation of pure
+  upstream (`codex/upstream-sync` at `ac1dd0bb` = `nvdriver/nvdriver` HEAD verified by
+  `ls-remote`): offline validate 2,996 tests passed / 0 failed, modules for the PXE
+  SystemRescue kernel `6.18.60-1-lts` built and passed `check_kernel_module.py`; the two
+  sandbox-only FAILs (`gsp_firmware_store`, `test_file_cleanup`) pass unsandboxed.
+- Merge of `upstream/master` (+944 commits since `afd40e82`) into this branch: 53
+  conflicts resolved in favour of upstream, which had independently landed equivalents
+  of this branch's headline work (full C DRM/NVKMS stack in
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` + `nvidia_rs_modeset.c`, O(1) RM handle index
+  in `rmapi/server.rs`, Kepler arch/VRAM decode in `chip_arch.rs`/`mmu/vram.rs`).
+  Restored `nv_rs_alloc_reg_for_each` (`rmapi_memory.rs`) and the
+  `nv_rs_rmapi_handle_rc_fault` declaration (`rmapi_node.h`), which upstream C
+  callers and the Makefile `-u` export list require.
+- Still unique to this branch after the merge: Rust `gpu/drm.rs` + `kernel/drm_ffi.rs`
+  NVKMS surface/VRAM-GEM engine with `kernel-open/nvidia/drm_iface_exports.c`
+  (pending -u/Kbuild wiring against the upstream C stack — do not claim it live),
+  Kepler GK208M docs/evidence, `tools/check_unwired_ffi.py` and kcore tools,
+  `tools/test_drm_bridge.sh` + `tests/drm-bridge/kv_shim.c`, live-control `/dev` node
+  staging in `tools/run_live_control.py`.
+- PXE workspace: a SystemRescue 13.03 PXE image on the direct eth0 link
+  (`/home/kali/pxe-rescue/`, target Toshiba laptop with GK208M GT 740M) is being
+  customized with the merged modules built for `6.18.60-1-lts`, gpu-unlock
+  (`zagitta/gpu-unlock` `7eb51bc`, RTX 20/30/40 only — **no GK208 recipe, stage-only**),
+  stock 580.178.04 userspace under `/opt/nvidia-580.178.04`, and a read-only inventory
+  service. Honest limits unchanged: `nvidia_rs` still cannot drive the GT 740M to
+  CUDA (Kepler mem/fw/engine init incomplete; stock-470 first-open stalls at the
+  ACPI-`_ROM` VBIOS stage on this laptop — see `reports/kepler-470/.../RESULT.md`).
+  Nothing loads a GPU driver on the laptop from the PXE boot entry.
+- Validation on this host: merged tree must pass `tools/validate_all.sh --offline`
+  with `KERNEL_OUTPUT`/`KERNEL_SOURCES` pointed at the `6.18.60-1-lts` headers staged
+  in `/tmp/nvdriver-laptop-build/headers` (the same env Codex used for upstream)
+  before any hardware run; see the session record in `reports/` for the result.
+
 ## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
 
 - **Forensic evidence (`/var/lib/systemd/pstore/7717404619948687363/dmesg.txt`, `/var/lib/systemd/pstore/7717418011656716291/dmesg.txt`, live-fsynced `reports/vfio-guest-0000_08_00_0-rust.log`, GV100 PMU ucode `gv100.fw` rec 66, stock `580.196.07` `0x2080b205`/`0x2080b202`):**
