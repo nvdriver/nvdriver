@@ -1,4 +1,4 @@
-# Incident 2: amdsrv NVIDIA 470 driver deadlock during the ggml patch test
+# Incident 2: amdsrv NVIDIA 470 driver deadlock; ggml patch test reported
 
 Date: 2026-12-09 (second incident on this host; see `INCIDENT-amdsrv-2026-12-09.md`
 for the first).
@@ -6,14 +6,16 @@ Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare m
 
 ## Summary
 
-The ggml timeline-semaphore patch was applied and built cleanly. Testing it on
-the GTX 770 deadlocked the **NVIDIA 470 kernel driver** in a way that cannot be
-recovered from userspace: the driver's own `nv_queue` kthread was blocked on a
-mutex, with an uncertain, potentially stale spinlock frame immediately above it
-in the stack. The trace
-does **not** establish that `nv_queue` still owned that spinlock while it
-blocked, or that the other blocked tasks waited on the same mutex; several
-other driver tasks nevertheless remained blocked in D state.
+The incident account reports that the ggml timeline-semaphore patch was
+applied and built cleanly, and that testing it on the GTX 770 was followed by
+an unrecoverable **NVIDIA 470 kernel-driver** deadlock.  No application-run
+log was retained, so that association is reported rather than independently
+established.  The retained `dmesg` separately shows the driver's own
+`nv_queue` kthread blocked on a mutex, with an uncertain, potentially stale
+spinlock frame immediately above it.  The trace does **not** establish that
+`nv_queue` still owned that spinlock while it blocked, or that the other
+blocked tasks waited on the same mutex; several other driver tasks
+nevertheless remained blocked in D state.
 
 The retained evidence locates the hang inside the NVIDIA driver, but it does
 not classify the application probe as valid or invalid Vulkan usage: that
@@ -21,7 +23,8 @@ probe's source is not retained here.  What it does establish is that the
 driver's own `nv_queue` kthread became blocked in `os_acquire_mutex` inside
 `nvidia.ko` and could not be recovered from userspace.  The
 `rm_execute_work_item` frame above it is `?`-marked, so the exact work-item
-call chain is unconfirmed.
+call chain is unconfirmed.  No retained record links that blocked close task
+to the reported application probe.
 
 ## Evidence
 
