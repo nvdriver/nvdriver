@@ -41,6 +41,7 @@ unsafe extern "C" {
         bytes: u64,
         dma: *mut u64,
         owner: *mut *mut c_void,
+        incumbent: *mut c_void,
     ) -> i32;
     fn nv_rs_uvm_peer_unmap(dev: *mut c_void, owner: *mut c_void, dma: u64, bytes: u64);
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
@@ -159,6 +160,10 @@ enum PeerLeaseState {
 }
 
 struct PeerMapping {
+    #[cfg(not(nv_rs_edu_guest))]
+    requester_session: u64,
+    #[cfg(not(nv_rs_edu_guest))]
+    owner_session: u64,
     pin: Option<rmapi_node::DmabufPin>,
     va: u64,
     window: PeerDmaWindow,
@@ -218,6 +223,9 @@ struct SysmemPageTree {
     has_pending_splits: bool,
     /// An external-map rollback TLB invalidate failed: block further GPU use until an invalidate succeeds.
     tlb_rollback_pending: bool,
+    // Preserve the original file identity even if close_owner moves this
+    // tree to KEPT_OWNER before a managed-range flush can complete.
+    managed_flush_owner: Option<usize>,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
     pdb_detached: bool,
@@ -242,7 +250,7 @@ impl SysmemPageTree {
             // The gate is held for the complete batch. Never partially free a
             // detached root if a second lease or endpoint became invalid.
             let valid = leases.enumerate().all(|(i, m)| {
-                i < (if native_bar1_enabled() {1023} else {4}) && !self.peer_mappings.iter().flatten().take(i + 1).any(|p| p.owner == m.owner)
+                i < (if native_bar1_enabled() {1023} else {9}) && !self.peer_mappings.iter().flatten().take(i + 1).any(|p| p.owner == m.owner)
                     && unsafe { nv_rs_peer_drainable(m.owner) }
             });
             if !valid {
@@ -270,11 +278,24 @@ impl SysmemPageTree {
         #[cfg(not(nv_rs_edu_guest))]
         {
             let leases = || self.peer_mappings.iter().flatten();
+            let requester_session = crate::gsp_route::peer_session(self.gpu_id);
+            let mut owners = [None; 5];
             peer_read_drain(|step| match step {
                 0 | 5 => leases().all(|m| unsafe { nv_rs_peer_drainable(m.owner) }),
                 1 => crate::gsp_route::peer_space_idle(self.gpu_id, self.rm_space_id),
-                2 => leases().all(|m| m.pin.as_ref().is_some_and(|p|
-                    crate::gsp_route::peer_evidence_ready(p.gpu))),
+                2 => leases().all(|m| {
+                    let Some(pin) = &m.pin else { return false };
+                    if requester_session != m.requester_session
+                        || crate::gsp_route::peer_session(pin.gpu) != m.owner_session {
+                        return false;
+                    }
+                    // RM is locked through the whole pass. Multiple chunks
+                    // from one owner share a single channel evidence check.
+                    if owners.contains(&Some(pin.gpu)) { return true; }
+                    let Some(slot) = owners.iter_mut().find(|s| s.is_none()) else { return false };
+                    *slot = Some(pin.gpu);
+                    crate::gsp_route::peer_evidence_ready(pin.gpu)
+                }),
                 3 => crate::gsp_route::tu116_peer_revoke(self.gpu_id),
                 4 => leases().all(|m| unsafe { nv_rs_peer_reads_complete(m.owner) }),
                 _ => false,
@@ -304,6 +325,7 @@ impl SysmemPageTree {
             unmapped_lost: false,
             has_pending_splits: false,
             tlb_rollback_pending: false,
+            managed_flush_owner: None,
             pdb_detached: false,
             quarantine_unset_pending: false,
         }
@@ -452,6 +474,7 @@ impl SysmemPageTree {
             Self::release_page(dev, page);
         }
         self.pages.clear_and_free();
+        self.managed_flush_owner = None;
         for mapping in self.peer_mappings.iter_mut().flatten() {
             mapping.release(dev);
         }
@@ -494,15 +517,24 @@ impl SysmemPageTree {
         if pages == 0 || va.checked_add(bytes).is_none() {
             return Err(status::INVALID_ADDRESS);
         }
-        // Only GPU 29 can receive from more than one owner. Retired and
-        // prepared windows also count. C reserves one slot per directed edge.
-        let limit = if self.gpu_id == 0x2900 { 5 } else { 1 };
-        let native=rmapi_node::native_pair(self.gpu_id,owner_gpu);
-        if (native && (bytes > 256 << 20 || self.peer_mappings.iter().flatten().count()>=1024))
-            || (!native && (bytes > 2 * 1024 * 1024 || self.peer_mappings.iter().flatten().count() >= limit
-            || self.peer_mappings.iter().flatten().any(|m| m.pin.as_ref().is_none_or(|p| p.gpu == owner_gpu))))
-        {
-            return Err(status::NOT_SUPPORTED);
+        let mut incumbent: *mut c_void = ptr::null_mut();
+        if rmapi_node::native_pair(self.gpu_id, owner_gpu) {
+            if bytes > 256 << 20 || self.peer_mappings.iter().flatten().count() >= 1024 {
+                return Err(status::NOT_SUPPORTED);
+            }
+        } else {
+            // Permit one exact replacement per direction, even when the
+            // original lease must stay pinned until a later drain.
+            if bytes > 2 << 20 { return Err(status::NOT_SUPPORTED); }
+            for m in self.peer_mappings.iter().flatten() {
+                let Some(pin) = &m.pin else { return Err(status::INVALID_STATE) };
+                if pin.gpu != owner_gpu { continue; }
+                if m.state != PeerLeaseState::Mapped || m.va != va || m.window.bytes != bytes
+                    || !incumbent.is_null() || !unsafe { nv_rs_peer_valid(m.owner) } {
+                    return Err(status::NOT_SUPPORTED);
+                }
+                incumbent = m.owner;
+            }
         }
         let slot = match self.peer_mappings.iter().position(Option::is_none) {
             Some(i) => i,
@@ -511,11 +543,16 @@ impl SysmemPageTree {
         let mut retired =
             KernelVec::new_zeroed(pages.div_ceil(usize::BITS as usize)).ok_or(status::NO_MEMORY)?;
         let (mut dma, mut owner) = (0, ptr::null_mut());
-        if unsafe { nv_rs_uvm_peer_map(self.dev, owner_gpu, resource, bytes, &mut dma, &mut owner) }
-            != 0
-        {
+        let rc = unsafe {
+            nv_rs_uvm_peer_map(self.dev, owner_gpu, resource, bytes, &mut dma, &mut owner, incumbent)
+        };
+        if rc != 0 {
             retired.clear_and_free();
-            return Err(status::NOT_SUPPORTED);
+            return Err(match rc {
+                -12 => status::NO_MEMORY, // ENOMEM
+                -16 => status::BUSY_RETRY, // EBUSY, including a temporary PM hold
+                _ => status::NOT_SUPPORTED,
+            });
         }
         let window = PeerDmaWindow {
             bar_phys: resource,
@@ -531,6 +568,10 @@ impl SysmemPageTree {
             return Err(status::INVALID_ADDRESS);
         }
         self.peer_mappings.as_mut_slice()[slot] = Some(PeerMapping {
+            #[cfg(not(nv_rs_edu_guest))]
+            requester_session: crate::gsp_route::peer_session(self.gpu_id),
+            #[cfg(not(nv_rs_edu_guest))]
+            owner_session: crate::gsp_route::peer_session(owner_gpu),
             pin: pin.take(),
             va,
             window,
@@ -575,6 +616,29 @@ impl SysmemPageTree {
         Ok(mapping.window.dma)
     }
 
+    /// Publish only after invalidate and endpoint validation. An installation
+    /// failure may have exposed a prefix, so retain every installing lease
+    /// until the normal DMA drain even when the prefix rollback succeeds.
+    fn finish_peer_map(&mut self, base: u64, bytes: u64, result: Result<(), NvStatus>) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        if result.is_ok() && unsafe { rmapi_node::flush_one_gpu_tlb(self.gpu_id, self.root_phys) }
+            && self.publish_peer_leases() {
+            return status::OK;
+        }
+        self.unmap_range(base, bytes);
+        #[cfg(not(nv_rs_edu_guest))]
+        let revoked = crate::gsp_route::tu116_peer_revoke(self.gpu_id);
+        #[cfg(nv_rs_edu_guest)]
+        let revoked = false;
+        self.finish_installing_peer_leases(PeerLeaseState::Retired);
+        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+        if !revoked || result.is_ok() {
+            self.tlb_rollback_pending = true;
+            return status::INVALID_STATE;
+        }
+        result.err().unwrap_or(status::INVALID_STATE)
+    }
+
     fn release_prepared(&mut self) {
         for slot in self.peer_mappings.iter_mut() {
             if let Some(mapping) = slot.as_mut().filter(|m| m.state == PeerLeaseState::Prepared) {
@@ -600,12 +664,19 @@ impl SysmemPageTree {
         valid
     }
 
+    fn pci_retirement_safe(&self, native: bool) -> bool {
+        !native || !self.peer_mappings.iter().any(Option::is_some)
+    }
+
+    fn has_retired_leases(&self) -> bool {
+        self.peer_mappings.iter().flatten().any(|m| m.state == PeerLeaseState::Retired)
+    }
+
     /// The unmap alone does not fence DMA. Reuse a slot only after the
     /// same channel, global membar, PCI completion and gate checks as detach.
     #[cfg(not(nv_rs_edu_guest))]
     fn reclaim_retired(&mut self) {
-        if self.tlb_rollback_pending || !self.peer_mappings.iter().flatten()
-            .any(|m| m.state == PeerLeaseState::Retired) || !self.detached_drain() {
+        if self.tlb_rollback_pending || !self.has_retired_leases() || !self.detached_drain() {
             return;
         }
         for slot in self.peer_mappings.iter_mut() {
@@ -2403,6 +2474,19 @@ impl Backend for KernelUvmBackend {
         status::OK
     }
 
+    fn validate_prepared_maps(&self) -> NvStatus {
+        if !self.prepared_peer_dma { return status::OK; }
+        let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+        let mut prepared = trees.iter().flat_map(|t| t.peer_mappings.iter().flatten())
+            .filter(|m| m.state == PeerLeaseState::Prepared);
+        let Some(first) = prepared.next() else { return status::OK };
+        if !unsafe { nv_rs_peer_retire_begin(first.owner) } { return status::INVALID_STATE; }
+        let valid = unsafe { nv_rs_peer_valid(first.owner) }
+            && prepared.all(|m| unsafe { nv_rs_peer_valid(m.owner) });
+        unsafe { nv_rs_peer_retire_end() };
+        if valid { status::OK } else { status::INVALID_STATE }
+    }
+
     fn finish_external_maps(&mut self) {
         if self.prepared_peer_dma {
             let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
@@ -2641,37 +2725,12 @@ impl Backend for KernelUvmBackend {
                 )
             };
             if used_peer_dma {
-                if map_res.is_err() {
-                    tree.unmap_range(base, mapped_bytes);
-                }
-                #[cfg(nv_rs_edu_guest)]
-                let flushed = false;
+                let st = tree.finish_peer_map(base, mapped_bytes, map_res);
                 #[cfg(not(nv_rs_edu_guest))]
-                let flushed = if map_res.is_err() {
-                    crate::gsp_route::tu116_peer_revoke(tree.gpu_id)
-                } else {
-                    unsafe { rmapi_node::flush_one_gpu_tlb(tree.gpu_id, tree.root_phys) }
-                };
-                if !flushed || (map_res.is_ok() && !tree.publish_peer_leases()) {
-                    if map_res.is_ok() {
-                        tree.unmap_range(base, mapped_bytes);
-                        // Failed publication: attempt ordered cleanup but never
-                        // use a second attempt to clear the quarantine below.
-                        #[cfg(not(nv_rs_edu_guest))]
-                        let _ = crate::gsp_route::tu116_peer_revoke(tree.gpu_id);
-                    }
-                    // A partially visible PTE may already have launched a read.
-                    tree.finish_installing_peer_leases(PeerLeaseState::Retired);
-                    tree.tlb_rollback_pending = true;
-                    return Ok(status::INVALID_STATE);
-                }
-                if map_res.is_err() {
-                    tree.finish_installing_peer_leases(PeerLeaseState::Retired);
-                } else {
-                    #[cfg(not(nv_rs_edu_guest))]
+                if st == status::OK {
                     unsafe { nv_rs_probe_stage(tree.gpu_id, if rmapi_node::native_pair(tree.gpu_id,mem_gpu_id) {20} else {12}, mapped_bytes) };
                 }
-                return Ok(map_res.err().unwrap_or(status::OK));
+                return Ok(st);
             }
             return Ok(finish_or_rollback_external_map(
                 tree,
@@ -2769,7 +2828,12 @@ impl Backend for KernelUvmBackend {
                 }
                 tree.retire_peer_range(base, end);
                 #[cfg(not(nv_rs_edu_guest))]
-                tree.reclaim_retired();
+                {
+                    tree.reclaim_retired();
+                    if tree.has_retired_leases() {
+                        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+                    }
+                }
                 #[cfg(not(nv_rs_edu_guest))]
                 unsafe { nv_rs_probe_stage(tree.gpu_id, 13, length) };
             } else if let Err(st) = tree.flush_tlb_checked() {
@@ -3174,42 +3238,31 @@ impl Backend for KernelUvmBackend {
                 break;
             }
         }
-        if failed {
+        if failed && !on_demand {
             for i in 0..allocated {
-                if !on_demand {
-                    for tree in trees.iter_mut() {
-                        if takes_owner_mappings(tree, owner) {
-                            tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
-                        }
-                    }
-                }
-                let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-                if !cpu.is_null() {
-                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
+                for tree in trees.iter_mut().filter(|t| takes_owner_mappings(t, owner)) {
+                    tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                 }
             }
-            unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-            if !on_demand {
-                for tree in trees.iter() {
-                    if takes_owner_mappings(tree, owner) {
-                        if !unsafe {
-                            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
-                        } {
-                            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                        }
-                    }
-                }
+        }
+        let mut flushed = true;
+        if !on_demand {
+            for tree in trees.iter_mut().filter(|t| takes_owner_mappings(t, owner)) {
+                flushed &= flush_managed_tree(tree, owner, false);
+            }
+        }
+        if failed {
+            // A partially installed CPU mapping has the same GPU lifetime
+            // as an ordinary unmap. Keep its pages until the retry succeeds.
+            if flushed {
+                free_managed_backing_pages(allocated, ptr_array);
+            } else {
+                table.as_mut_slice()[slot_idx] = ManagedRange {
+                    active: false, pending_free: true, owner, base: 0,
+                    pages: allocated as u32, cpu_pages: ptr_array,
+                };
             }
             return Ok(status::NO_MEMORY);
-        }
-        if !on_demand {
-            for tree in trees.iter() {
-                if takes_owner_mappings(tree, owner) {
-                    if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                    }
-                }
-            }
         }
         table.as_mut_slice()[slot_idx] = ManagedRange {
             active: true,
@@ -3446,9 +3499,6 @@ fn eager_pages_admit_now(request: u64) -> bool {
     let budget = unsafe { nv_rs_uvm_eager_budget_bytes() };
     nv_rs_core::uvm::va_space::eager_pages_admit(in_use, request, budget)
 }
-static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
 fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     if !ptr_array.is_null() {
         for i in 0..pages {
@@ -3461,36 +3511,38 @@ fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     }
 }
 
-fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
+fn flush_managed_tree(tree: &mut SysmemPageTree, owner: usize, locked: bool) -> bool {
+    let complete = if locked {
+        unsafe { rmapi_node::flush_gpu_tlb_completed(tree.gpu_id, tree.root_phys) }
+    } else {
+        unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
+    };
+    tree.managed_flush_owner = (!complete).then_some(owner);
+    if !complete && !locked {
+        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+    }
+    complete
+}
+
+/// Retry each affected tree once. A retired tree has already completed its
+/// own drain. Failures on another file must not retain this file's pages.
+fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) -> bool {
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    let mut pending = false;
+    for tree in trees.iter_mut().filter(|t| t.active) {
+        if let Some(owner) = tree.managed_flush_owner {
+            pending |= !flush_managed_tree(tree, owner, rmapi_lock_held);
+        }
+    }
     let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-    let has_pending_free = ranges.iter().any(|s| s.pending_free);
-    let need_flush =
-        TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire) || has_pending_free;
-    if !need_flush {
-        return;
-    }
-    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-    let mut all_flushed = true;
-    for tree in trees.iter() {
-        if tree.active {
-            all_flushed &= if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb_completed(tree.gpu_id, tree.root_phys) }
-            } else {
-                unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
-            };
+    for slot in ranges.iter_mut().filter(|s| s.pending_free) {
+        if pending && trees.iter().any(|t| t.active && t.managed_flush_owner == Some(slot.owner)) {
+            continue;
         }
+        free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
+        *slot = ManagedRange::empty();
     }
-    if !all_flushed {
-        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-        return;
-    }
-    TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
-    for slot in ranges.iter_mut() {
-        if slot.pending_free {
-            free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
-            *slot = ManagedRange::empty();
-        }
-    }
+    pending
 }
 
 fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
@@ -3511,14 +3563,8 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     }
     // 2. Flush GPU TLBs before returning backing host pages to Linux.
     let mut all_flushed = true;
-    for tree in trees.iter() {
-        if tree.active && tree.owner == owner {
-            all_flushed &= if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb_completed(tree.gpu_id, tree.root_phys) }
-            } else {
-                unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
-            };
-        }
+    for tree in trees.iter_mut().filter(|t| t.active && t.owner == owner) {
+        all_flushed &= flush_managed_tree(tree, owner, rmapi_lock_held);
     }
     // 3. Free backing host pages only after GPU TLB invalidation has completed.
     //    If trylock contended under mmap_lock, keep ownership in-place in this
@@ -3527,12 +3573,12 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         free_managed_backing_pages(pages, ptr_array);
         *slot = ManagedRange::empty();
     } else {
-        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
         slot.active = false;
         slot.pending_free = true;
-        slot.owner = 0;
         slot.base = 0;
-        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+        if rmapi_lock_held {
+            unsafe { nv_rs_uvm_schedule_deferred_drain() };
+        }
     }
 }
 
@@ -4061,32 +4107,32 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
     }
 }
 
-/// Drains deferred GPU TLB flushes and page frees. Returns whether page tree
-/// removal still needs to be retried.
+/// Retry deferred flushes, frees and page tree removal. Return true while
+/// any managed pages, retired peer leases or tree operations need a retry.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
-    drain_deferred_tlb_and_frees(true);
+    let mut pending = drain_deferred_tlb_and_frees(true);
     unsafe {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-        let mut pending_unset = false;
         for tree in trees.iter_mut() {
             #[cfg(not(nv_rs_edu_guest))]
             if tree.active && tree.hold == TreeHold::Normal {
                 tree.reclaim_retired();
+                pending |= tree.has_retired_leases();
             }
             if !retry_live_quarantine_unset(tree, |client, handle, gsp_backed| {
                 rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed)
             }) {
-                pending_unset = true;
+                pending = true;
             }
         }
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let cursor = &mut *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR);
         retry_pending_tree_removals(trees.as_mut_slice(), pools, cursor, retry_tree_removal)
-            || pending_unset
+            || pending
     }
 }
 
@@ -4174,7 +4220,13 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {
     unsafe {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        retire_page_trees(trees.as_mut_slice(), pools, |tree| tree.dev == dev);
+        // PCI quiescence alone cannot prove completion of posted writes.
+        // Never bypass the GPU system barrier on either immediate removal
+        // or a later removed-engine retry. If the requester has gone away,
+        // quarantine its writable leases and their backing for this load.
+        retire_page_trees(trees.as_mut_slice(), pools, |tree| {
+            tree.dev == dev && tree.pci_retirement_safe(native_bar1_enabled())
+        });
     }
 }
 

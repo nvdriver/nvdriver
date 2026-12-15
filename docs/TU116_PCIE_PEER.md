@@ -5,6 +5,18 @@ topology. It supports five bidirectional pairs. Applications that transfer
 between two outer cards must still route through the common GPU or fall
 back to host memory. This driver does not route those copies automatically.
 
+## Upgrading from the raw PCIe policy
+
+This patch changes the default for **every distinct GPU pair involving a
+GTX 1660 SUPER** (`10de:21c4`). Earlier builds could advertise raw PCIe
+access if the force and IOMMU checks passed. With the default mask of
+zero, RM no longer advertises that access and UVM rejects the peer video
+mapping. Increasing the mask enables only the selected routes below.
+It cannot restore raw PCIe access to mixed-model pairs, outer-to-outer
+pairs or cards at other PCI addresses. Check each direction again after
+upgrading. Use host staging for excluded pairs, or an application-managed
+relay if both legs are supported.
+
 ## Hardware and configuration
 
 Both endpoints must be NVIDIA device `10de:21c4` at slot 00, function 0,
@@ -47,6 +59,12 @@ addresses in uncached, non-atomic PCIe mappings. A successful capability
 query alone cannot guarantee that a given range fits or that its DMA
 mapping will succeed.
 
+In the separate read-only lab mode, a replacement from the same owner
+can stage one new mapping at the exact address and size of the live
+window. Failed preparation leaves the original intact. Allocation failure
+returns `NO_MEMORY`. A temporary power-management hold returns
+`BUSY_RETRY`. Unsupported routes return `NOT_SUPPORTED`.
+
 Channel retirement precedes group release. A failed operation that never
 reached firmware can be retried. A missing reply after submission keeps
 the affected resources pinned until the driver can confirm retirement.
@@ -56,12 +74,17 @@ has no channels using that address space, the GPU flush and global
 memory barrier complete, and PCI reports no pending transactions.
 Unknown channel identities and unconfirmed invalidations delay reuse.
 An unrelated channel with a known, distinct address space can stay open.
+A verified new firmware session may admit new work, but its channel
+state cannot prove that the previous session finished using its leases.
 
 Suspend gates new peer work on the affected endpoints until resume. A
 PCI error or removal closes admission on that endpoint for the rest
 of the module lifetime. Removal stops the runtime before attempting
-requester retirement. If PCI cannot confirm DMA quiescence the driver
-retains the pins. Hot unplug remains unsupported.
+requester retirement. PCI transaction status alone cannot confirm
+completion of posted writes. If the requester disappears with native
+leases still attached, the driver retains the page trees and backing
+pins. Plan to reboot to recover those resources. Hot unplug remains
+unsupported.
 
 VRAM clearing uses the upstream copy engine and its fallback path.
 Allocation remains blocked while the GPU is quarantined or a failed

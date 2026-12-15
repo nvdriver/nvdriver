@@ -23,7 +23,8 @@ static int nv_peer_active,nv_peer_gate,nv_peer_probed,calls,unmaps,fail;
 #define PAGE_SIZE 4096
 #define capable(x) true
 #define pr_info(...) ((void)0)
-static int nv_peer_map_locked(void *d,u32 g,u64 r,u64 n,u64 *a,void **p,bool *pm_refused){
+static int nv_peer_map_locked(void *d,u32 g,u64 r,u64 n,u64 *a,void **p,bool *pm_refused,void *incumbent){
+ assert(!incumbent);
  assert(nv_peer_gate && !nv_peer_active && d && g && r && n==4096);
  if(fail==2){*pm_refused=true;return -EBUSY;}
  calls++;

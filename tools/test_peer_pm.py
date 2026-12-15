@@ -38,6 +38,7 @@ struct nv_peer_buf { struct pci_dev *owner, *requester; bool invalid; };
 #define PCI_VENDOR_ID_NVIDIA 1
 #define pci_domain_nr(b) 0
 #define READ_ONCE(v) (v)
+static struct nv_peer_buf *nv_peer_slots[20];
 static unsigned long nv_peer_pm_holds;
 static int provider_calls;
 #define BIT(n) (1UL << (n))
@@ -50,7 +51,7 @@ static unsigned long nv_peer_blocked;
 #define WRITE_ONCE(a,b) ((a)=(b))
 """
 model += body((root / "kernel-open/nvidia/rmapi_node.c").read_text(), "bool nv_rs_native_policy_enabled(")
-for name in ("u32 nv_rs_native_mask(", "static int nv_peer_slot(", "static bool nv_peer_member(", "bool nv_rs_peer_block_endpoint(", "void nv_rs_peer_retire_requester("):
+for name in ("u32 nv_rs_native_mask(", "static int nv_peer_slot(", "static int nv_peer_lab_slot(", "static bool nv_peer_member(", "bool nv_rs_peer_block_endpoint(", "void nv_rs_peer_retire_requester("):
     model += "\n" + body(uvm, name)
 for name in ("static bool nv_peer_endpoint(", "bool nv_rs_peer_drainable(", "bool nv_rs_peer_valid(",
              "static bool nv_peer_pair_suspended(", "bool nv_rs_peer_pm_busy(", "void nv_rs_peer_pm_done(", "int nv_rs_peer_provider_init("):
@@ -108,6 +109,14 @@ int main(void) {
     nv_rs_peer_pm_done(&third);
     nv_peer_refs[0] = 1;
     struct nv_peer_buf inbound = { &gpu, &second }, outbound = { &second, &gpu };
+    assert(nv_peer_lab_slot(9, NULL) == 9);
+    nv_peer_slots[9] = &inbound;
+    assert(nv_peer_lab_slot(9, NULL) < 0 && nv_peer_lab_slot(9, &outbound) < 0);
+    assert(nv_peer_lab_slot(9, &inbound) == 19);
+    nv_peer_slots[19] = &outbound;
+    assert(nv_peer_lab_slot(9, &inbound) < 0);
+    nv_peer_slots[9] = NULL;
+    assert(nv_peer_lab_slot(9, &outbound) == 9);
     assert(nv_rs_peer_valid(&inbound) && nv_rs_peer_valid(&outbound));
     assert(nv_rs_peer_block_endpoint(&gpu));
     assert(!nv_rs_peer_valid(&inbound) && !nv_rs_peer_valid(&outbound));

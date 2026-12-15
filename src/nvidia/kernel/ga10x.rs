@@ -2764,6 +2764,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 return Err(EIO);
             }
             let _ = h.into_raw();
+            if crate::rmapi_node::tu116_pair(gpu_id, gpu_id) {
+                crate::gsp_route::peer_session_published(gpu_id);
+            }
             {
                 let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
                 nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);

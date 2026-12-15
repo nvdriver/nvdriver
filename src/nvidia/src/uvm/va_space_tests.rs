@@ -42,6 +42,9 @@ struct Mock {
     deny_pcie_peers: bool,
     denied_external_gpu: Option<u64>,
     fail_external_prepare: Option<u64>,
+    track_preparation: bool,
+    prepared: Vec<u64>,
+    blocked_after_prepare: bool,
     fail_external_map: Option<u64>,
     fail_external_unmap: Option<u64>,
     /// Resources `retain_channel` reports, by channel object handle.
@@ -209,10 +212,24 @@ impl Backend for Mock {
         _: &MappingAttributes,
     ) -> NvStatus {
         if self.fail_external_prepare == Some(token) {
-            status::NOT_SUPPORTED
+            return status::NOT_SUPPORTED;
+        }
+        if self.track_preparation {
+            assert!(!self.prepared.contains(&token));
+            self.prepared.push(token);
+        }
+        status::OK
+    }
+    fn validate_prepared_maps(&self) -> NvStatus {
+        if self.blocked_after_prepare {
+            assert!(!self.prepared.is_empty());
+            status::INVALID_STATE
         } else {
             status::OK
         }
+    }
+    fn finish_external_maps(&mut self) {
+        self.prepared.clear();
     }
     fn external_alloc_bounds(
         &mut self,
@@ -4799,6 +4816,44 @@ fn denied_external_replacement_keeps_existing_mapping() {
         status::INVALID_DEVICE.0
     );
     assert_eq!(mock.mapped(0x101), [(base, base + length)]);
+}
+
+#[test]
+fn replacement_rechecks_leases_and_releases_all_preparation() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    let base = 0x2_0000_0000;
+    let length = 0x4000;
+    let attrs = [&UUID_A, &UUID_B].map(|id| attributes(id, [1, 0, 0, 0, 0]));
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            length
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, length, &attrs[..1], 1), 0);
+    let _ = mock.taken();
+    mock.track_preparation = true;
+    mock.fail_external_prepare = Some(0x102);
+    for expected in [status::NOT_SUPPORTED, status::INVALID_STATE] {
+        assert_eq!(
+            map(&mut file, &mut mock, base, length, &attrs, 2),
+            expected.0
+        );
+        assert!(mock.prepared.is_empty());
+        assert!(mock.taken().is_empty());
+        assert_eq!(mock.mapped(0x101), [(base, base + length)]);
+        mock.fail_external_prepare = None;
+        mock.blocked_after_prepare = true;
+    }
+    mock.blocked_after_prepare = false;
+    assert_eq!(map(&mut file, &mut mock, base, length, &attrs, 2), 0);
+    assert!(mock.prepared.is_empty());
 }
 
 #[test]

@@ -55,13 +55,13 @@ fn bad(n:u32)->bool{FAIL.load(Ordering::SeqCst)==n}
 unsafe fn nv_rs_peer_drainable(_:usize)->bool{!bad(if VALID.fetch_add(1,Ordering::SeqCst)==0 {1}else{6})}
 unsafe fn nv_rs_peer_reads_complete(_:usize)->bool{!bad(5)}
 mod rmapi_node {pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{panic!("plain invalidate on peer path")}}
-mod gsp_route {pub fn tu116_peer_revoke(g:u32)->bool{assert_eq!(g,2);!super::bad(4)} pub fn peer_evidence_ready(g:u32)->bool{g==2 || !super::bad(g)} pub fn peer_space_idle(g:u32,_:u64)->bool{!super::bad(g)}}
+mod gsp_route {pub fn peer_session(_:u32)->u64{1} pub fn tu116_peer_revoke(g:u32)->bool{assert_eq!(g,2);!super::bad(4)} pub fn peer_evidence_ready(g:u32)->bool{g==2 || !super::bad(g)} pub fn peer_space_idle(g:u32,_:u64)->bool{!super::bad(g)}}
 struct Pin {gpu:u32}
-struct Lease {owner:usize,pin:Option<Pin>}
+struct Lease {requester_session:u64,owner_session:u64,owner:usize,pin:Option<Pin>}
 struct Tree {gpu_id:u32,rm_space_id:u64,root_phys:u64,peer_mappings:Vec<Option<Lease>>}
 """+f+"impl Tree {"+drain+"""}
 fn main(){
- let mut t=Tree{gpu_id:2,rm_space_id:1,root_phys:4096,peer_mappings:vec![Some(Lease{owner:1,pin:Some(Pin{gpu:3})})]};
+ let mut t=Tree{gpu_id:2,rm_space_id:1,root_phys:4096,peer_mappings:vec![Some(Lease{requester_session:1,owner_session:1,owner:1,pin:Some(Pin{gpu:3})})]};
  for fault in 0..=6 {FAIL.store(fault,Ordering::SeqCst);VALID.store(0,Ordering::SeqCst);assert_eq!(t.detached_drain(),fault==0);}
  FAIL.store(0,Ordering::SeqCst);t.peer_mappings[0].as_mut().unwrap().pin=None;assert!(!t.detached_drain());
 }
@@ -84,7 +84,7 @@ impl Tree{
  fn destroy(&mut self,_:&mut SemaphorePoolTable){assert!(LOCKED.load(Ordering::SeqCst));assert!(!self.destroyed);self.destroyed=true;}
 """+destroy+"""}
 fn main(){
- for (owners,ok) in [(vec![1,2,3,4,5],true),(vec![1,2,0],false),(vec![1,2,2],false),(vec![1,2,3,4,5,6],false)] {
+ for (owners,ok) in [(vec![1,2,3,4,5],true),(vec![1,2,0],false),(vec![1,2,2],false),(vec![1,2,3,4,5,6,7,8,9,10],true),((1..=11).collect(),false)] {
  let mut t=Tree{peer_mappings:owners.into_iter().map(|owner|Some(Lease{owner})).collect(),drain:true,destroyed:false};
  assert_eq!(t.destroy_detached(&mut SemaphorePoolTable),ok);assert_eq!(t.destroyed,ok);assert!(!LOCKED.load(Ordering::SeqCst));
  }
@@ -102,7 +102,7 @@ fn main(){
 print('endpoint removal race, duplicate lease and locked teardown PASS')
 
 lifecycle = "\n".join(function('uvm_node.rs', 'fn ' + name + '(') for name in (
-    'publish_peer_leases', 'finish_installing_peer_leases', 'reclaim_retired'))
+    'publish_peer_leases', 'finish_installing_peer_leases', 'pci_retirement_safe', 'has_retired_leases', 'reclaim_retired'))
 check("""
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering::SeqCst};
 static LOCKED:AtomicBool=AtomicBool::new(false);
@@ -133,6 +133,7 @@ fn main(){
  use PeerLeaseState::*;
  let new=|owner|Some(Lease{state:Installing,owner});
  let mut t=Tree{peer_mappings:vec![new(1),new(2)],dev:1,tlb_rollback_pending:false,drained:false};
+ assert!(!t.pci_retirement_safe(true) && t.pci_retirement_safe(false));
  for blocked in [1,2] {
   BLOCK.store(blocked,SeqCst);
   assert!(!t.publish_peer_leases());
@@ -158,3 +159,50 @@ fn main(){
 }
 """)
 print('publication under endpoint gate and 1025 drained slot reuses PASS')
+
+check(r"""
+use std::{ptr, sync::atomic::{AtomicBool,AtomicUsize,Ordering::SeqCst}};
+static FAIL_FIRST: AtomicBool = AtomicBool::new(true);
+static FREED: AtomicUsize = AtomicUsize::new(0);
+static SCHEDULED: AtomicBool = AtomicBool::new(false);
+struct SysmemPageTree {
+    active: bool, gpu_id: u32, root_phys: u64, managed_flush_owner: Option<usize>
+}
+static mut PAGE_TREES: [SysmemPageTree;2] = [
+    SysmemPageTree{active:true,gpu_id:1,root_phys:101,managed_flush_owner:None},
+    SysmemPageTree{active:true,gpu_id:2,root_phys:102,managed_flush_owner:Some(22)}
+];
+struct ManagedRange {pending_free:bool, owner:usize, pages:u32, cpu_pages:usize}
+impl ManagedRange {
+    fn empty()->Self{Self{pending_free:false,owner:0,pages:0,cpu_pages:0}}
+}
+static mut MANAGED_RANGES: [ManagedRange;2] = [
+    ManagedRange{pending_free:true,owner:11,pages:1,cpu_pages:1},
+    ManagedRange{pending_free:true,owner:22,pages:1,cpu_pages:2}
+];
+mod rmapi_node {
+    pub unsafe fn flush_gpu_tlb_trylock(_:u32,_:u64)->bool{false}
+    pub unsafe fn flush_gpu_tlb_completed(gpu:u32,phys:u64)->bool{
+        assert_eq!(phys,100+gpu as u64);
+        gpu!=1 || !super::FAIL_FIRST.load(super::SeqCst)
+    }
+}
+unsafe fn nv_rs_uvm_schedule_deferred_drain(){SCHEDULED.store(true,SeqCst)}
+fn free_managed_backing_pages(n:usize,p:usize){
+    assert_eq!(n,1);
+    assert_eq!(FREED.fetch_or(p,SeqCst)&p,0);
+}
+""" + function('uvm_node.rs','fn flush_managed_tree(') +
+      function('uvm_node.rs','fn drain_deferred_tlb_and_frees(') + r"""
+fn main(){
+    assert!(!flush_managed_tree(unsafe{&mut PAGE_TREES[0]},11,false));
+    assert!(SCHEDULED.load(SeqCst));
+    assert!(drain_deferred_tlb_and_frees(true));
+    assert_eq!(FREED.load(SeqCst),2);
+    FAIL_FIRST.store(false,SeqCst);
+    assert!(!drain_deferred_tlb_and_frees(true));
+    assert_eq!(FREED.load(SeqCst),3);
+    assert!(!drain_deferred_tlb_and_frees(true));
+}
+""")
+print('managed retries retain only the affected owner and free exactly once PASS')

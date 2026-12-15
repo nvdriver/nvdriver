@@ -346,6 +346,10 @@ pub trait Backend {
     ) -> NvStatus {
         status::OK
     }
+    /// Recheck prepared DMA leases after preflight, before removing an incumbent.
+    fn validate_prepared_maps(&self) -> NvStatus {
+        status::OK
+    }
     /// Release preparation that did not become visible to a requester.
     fn finish_external_maps(&mut self) {}
     /// Object ownership and backing bounds, before an overlapping external mapping
@@ -1726,6 +1730,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         Ok(eligible) => eligible,
                         Err(st) => return Ok(st),
                     };
+                let ready = backend.validate_prepared_maps();
+                if ready != status::OK {
+                    return Ok(ready);
+                }
                 // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
                 // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
                 let split_status =

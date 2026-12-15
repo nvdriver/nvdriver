@@ -229,10 +229,10 @@ mod gsp_route {
 unsafe fn nv_rs_peer_drainable(_:usize)->bool{true}
 unsafe fn nv_rs_peer_reads_complete(_:usize)->bool{true}
 mod rmapi_node {pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}}
-struct Pin{gpu:u32} struct Lease{owner:usize,pin:Option<Pin>}
+struct Pin{gpu:u32} struct Lease{owner:usize,pin:Option<Pin>,requester_session:u64,owner_session:u64}
 struct Tree{gpu_id:u32,rm_space_id:u64,root_phys:u64,peer_mappings:Vec<Option<Lease>>}
 """ + function(objs,'fn stop_channel(') + function('uvm_node.rs','fn peer_read_drain(') + 'impl Tree {' + function('uvm_node.rs','fn detached_drain(') + r"""}
-fn drain(a:u32,b:Option<u32>)->bool{Tree{gpu_id:a,rm_space_id:1,root_phys:1,peer_mappings:b.map(|gpu|Some(Lease{owner:1,pin:Some(Pin{gpu})})).into_iter().collect()}.detached_drain()}
+fn drain(a:u32,b:Option<u32>)->bool{Tree{gpu_id:a,rm_space_id:1,root_phys:1,peer_mappings:b.map(|gpu|Some(Lease{owner:1,pin:Some(Pin{gpu}),requester_session:gsp_route::peer_session(a),owner_session:gsp_route::peer_session(gpu)})).into_iter().collect()}.detached_drain()}
 fn check(g:u32,good:bool){
  assert!(drain(101,Some(102)));
  assert_eq!(drain(g,Some(101)),good,"requester {g}");
@@ -244,14 +244,14 @@ fn check(g:u32,good:bool){
  for explicit in [false,true] {
     let (reply,calls)=gsp_route::group_close(0x2900,true,Ok(0),explicit);
     assert_eq!(reply,Some(Ok(0)));
-    assert_eq!(calls,vec![42,43,0,8]);
+    assert_eq!(calls,vec![42,0,43,8]);
     check(0x2900,true);
  }
  let (reply,calls)=gsp_route::group_close(0x2900,true,Err(-110),false);
  assert_eq!((reply,calls),(Some(Err(-110)),vec![42]));
  check(0x2900,false);
  let (reply,calls)=gsp_route::group_close(0x2800,true,Ok(5),true);
- assert_eq!((reply,calls),(Some(Ok(5)),vec![42,43]));
+ assert_eq!((reply,calls),(Some(Ok(5)),vec![42,0,43]));
  check(0x2800,true);
  let (reply,calls)=gsp_route::group_close(0x2700,true,Ok(0),false);
  assert_eq!((reply,calls),(Some(Ok(0)),vec![8]));
@@ -307,6 +307,16 @@ fn check(g:u32,good:bool){
  let (reply,calls)=gsp_route::group_close(0x2900,false,Ok(0),false);
  assert_eq!((reply,calls),(Some(Ok(0)),vec![8]));
  check(0x2900,false);
+}
+#[test] fn successor_does_not_authorize_old_dma(){
+ let gpu=0x2500;
+ let old=Tree{gpu_id:gpu,rm_space_id:1,root_phys:1,peer_mappings:vec![Some(Lease{
+  owner:1,pin:Some(Pin{gpu:102}),requester_session:gsp_route::peer_session(gpu),owner_session:0})]};
+ gsp_route::channel_uncertain(gpu);
+ assert!(!old.detached_drain());
+ gsp_route::peer_session_published(gpu);
+ assert!(drain(gpu,Some(102)));
+ assert!(!old.detached_drain());
 }
 #[test] fn golden_retry(){
  use std::sync::atomic::Ordering::SeqCst;

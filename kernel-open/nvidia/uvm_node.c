@@ -115,7 +115,7 @@ static const struct file_operations nv_rs_uvm_fops;
  * (streaming-mapped under the widened DMA mask) and UVM semaphore pools,
  * plus 16 KiB coherent contiguous ring for GV100 replayable faults. */
 int nv_rs_uvm_peer_map(void *local_dev, u32 owner_gpu, u64 cpu_resource, u64 bytes,
-                       u64 *dma_out, void **owner_out);
+                       u64 *dma_out, void **owner_out, void *incumbent);
 void nv_rs_uvm_peer_unmap(void *local_dev, void *owner_dev, u64 dma, u64 bytes);
 void *nv_rs_uvm_dev_get(u32 gpu_id);
 void nv_rs_uvm_dev_put(void *dev_ptr);
@@ -262,7 +262,7 @@ bool nv_rs_peer_retire_begin(void *cookie) { return false; }
 void nv_rs_peer_retire_end(void) {}
 bool nv_rs_peer_reads_complete(void *cookie) { return false; }
 int nv_rs_uvm_peer_map(void *local_dev, u32 owner_gpu, u64 resource,
-                       u64 bytes, u64 *dma_out, void **owner_out)
+                       u64 bytes, u64 *dma_out, void **owner_out, void *incumbent)
 {
     return -EOPNOTSUPP;
 }
@@ -450,8 +450,8 @@ static bool nv_peer_endpoint(struct pci_dev *d)
 
 /* Called after stopping runtime and RM, before retiring PCI access. Do
  * not wait for a client close under the PCI device lock. Only the stopped
- * requester can retire its trees here. Other requesters keep their pins
- * until their own normal drain or verified PCI retirement. */
+ * requester can retire its trees here. Rust retains trees with native
+ * leases because PCI quiescence alone cannot fence posted writes. */
 void nv_rs_peer_retire_requester(struct pci_dev *d, struct nv_rs_pci *pci)
 {
     if (!nv_peer_member(d) || !atomic_read(&nv_peer_refs[d->bus->number - 0x21]))
@@ -590,8 +590,27 @@ static bool nv_peer_pair_suspended(struct pci_dev *a, struct pci_dev *b)
                                BIT(b->bus->number - 0x21));
 }
 
+/* A read-only directed window has a second slot only for staging a
+ * replacement of that same tree's live lease. Never evict on preflight. */
+static int nv_peer_lab_slot(int route, struct nv_peer_buf *incumbent)
+{
+    struct nv_peer_buf *a, *b;
+
+    if (route < 0 || route >= 10)
+        return -1;
+    a = READ_ONCE(nv_peer_slots[route]);
+    b = READ_ONCE(nv_peer_slots[route + 10]);
+    if (!incumbent)
+        return !a && !b ? route : -1;
+    if (a == incumbent && !b)
+        return route + 10;
+    if (b == incumbent && !a)
+        return route;
+    return -1;
+}
+
 static int nv_peer_map_locked(void *local_dev, u32 owner_gpu, u64 cpu_resource, u64 bytes,
-                              u64 *dma_out, void **owner_out, bool *pm_refused)
+                              u64 *dma_out, void **owner_out, bool *pm_refused, void *incumbent)
 {
     DEFINE_DMA_BUF_EXPORT_INFO(info);
     struct device *dev = local_dev, *owner;
@@ -617,8 +636,10 @@ static int nv_peer_map_locked(void *local_dev, u32 owner_gpu, u64 cpu_resource, 
         ret = -EBUSY;
         goto put;
     }
-    if (peer_vmm_read)
-        slot = nv_peer_slot(peer_vmm_relay, to_pci_dev(dev)->bus->number, pdev->bus->number);
+    if (peer_vmm_read) {
+        int route = nv_peer_slot(peer_vmm_relay, to_pci_dev(dev)->bus->number, pdev->bus->number);
+        slot = nv_peer_lab_slot(route, incumbent);
+    }
     if (nv_rs_native_mask()) {
         int route = nv_peer_slot(true, to_pci_dev(dev)->bus->number, pdev->bus->number);
         if (route < 0 || !(nv_rs_native_mask() & BIT(route % 5)))
@@ -723,13 +744,13 @@ put:
 }
 
 int nv_rs_uvm_peer_map(void *local_dev, u32 owner_gpu, u64 cpu_resource, u64 bytes,
-                       u64 *dma_out, void **owner_out)
+                       u64 *dma_out, void **owner_out, void *incumbent)
 {
-    int ret = -EBUSY;
+    int ret = -EOPNOTSUPP;
     mutex_lock(&nv_peer_gate);
     if ((nv_rs_lab_read_enabled() && bytes <= SZ_2M) ||
          (nv_rs_native_mask() && capable(CAP_SYS_ADMIN) && bytes <= SZ_256M)) {
-        ret = nv_peer_map_locked(local_dev, owner_gpu, cpu_resource, bytes, dma_out, owner_out, NULL);
+        ret = nv_peer_map_locked(local_dev, owner_gpu, cpu_resource, bytes, dma_out, owner_out, NULL, incumbent);
         if (!ret)
             atomic_inc(&nv_peer_active);
     }
@@ -774,7 +795,7 @@ int nv_rs_peer_probe_once(void *dev, u32 owner, u64 resource)
     if (!nv_peer_blocked && !atomic_read(&nv_peer_active) && !(nv_peer_probed & bit)) {
         /* A PM refusal precedes the DMA attempt. Keep the one-shot probe
          * available when this pair becomes active again. */
-        ret = nv_peer_map_locked(dev, owner, resource, PAGE_SIZE, &dma, &cookie, &pm_refused);
+        ret = nv_peer_map_locked(dev, owner, resource, PAGE_SIZE, &dma, &cookie, &pm_refused, NULL);
         if (!pm_refused)
             nv_peer_probed |= bit;
         if (!ret) {

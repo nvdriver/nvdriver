@@ -6016,10 +6016,12 @@ fn rm_free_object(
                 }
                 return reply;
             }
-            freed = true;
-        }
-        if freed {
-            retry_native_drain();
+            // The work is queued under the RM lock and runs after this
+            // transaction. A later refusal must not lose partial progress.
+            if !freed {
+                retry_native_drain();
+                freed = true;
+            }
         }
     }
     rm_free_one(gpu_nice, root, parent, object, drop_on_failure, explicit_group)
@@ -8457,12 +8459,37 @@ pub(crate) fn ga10x_stop_channel(
 }
 
 // BEGIN peer channel evidence
-// GPU IDs are opaque, not slot indices. Keep negative evidence beyond mirror
-// deletion, client/handle reuse and even GSP re-publication. No reset here:
-// there is no verified reset fence. Exhaustion must never forget an ID.
+// Retain negative evidence across mirror deletion and handle reuse. A
+// verified successor session must never authorize draining an older lease.
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static UNCERTAIN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 static OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+static PEER_SESSIONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn peer_session_slot(gpu: u32) -> Option<&'static AtomicU64> {
+    let index = [0x2100, 0x2500, 0x2600, 0x2700, 0x2800, 0x2900]
+        .iter().position(|&id| id == gpu)?;
+    Some(&PEER_SESSIONS[index])
+}
+
+pub(crate) fn peer_session(gpu: u32) -> u64 {
+    peer_session_slot(gpu).map_or(0, |s| s.load(Ordering::SeqCst))
+}
+
+/// Only called under the RM node lock after successful firmware publication.
+/// The boot path refuses a predecessor with unconfirmed DMA shutdown.
+pub(crate) fn peer_session_published(gpu: u32) {
+    let Some(session) = peer_session_slot(gpu) else { return };
+    let Some(next) = session.load(Ordering::SeqCst).checked_add(1) else {
+        OVERFLOW.store(true, Ordering::SeqCst);
+        return;
+    };
+    session.store(next, Ordering::SeqCst);
+    for slot in &UNCERTAIN {
+        let _ = slot.compare_exchange(u64::from(gpu) + 1, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
 
 pub(crate) fn channel_uncertain(gpu: u32) {
     let key = u64::from(gpu) + 1;
@@ -8726,10 +8753,10 @@ pub(crate) fn scrub_retire(gpu: u32) {
     }
 }
 
-/// Called only after nv_rs_peer_valid has checked both actual PCI endpoints.
+/// Fence the requester before any normal release of peer backing.
 /// No generic invalidate fallback: that would drop the system barrier.
 pub(crate) fn tu116_peer_revoke(gpu: u32) -> bool {
-    if !matches!(gpu, 0x2100 | 0x2500 | 0x2600 | 0x2700 | 0x2800 | 0x2900) || !crate::rmapi_node::tu116_pair(gpu, gpu) {
+    if peer_session_slot(gpu).is_none() || !crate::rmapi_node::tu116_pair(gpu, gpu) {
         return false;
     }
     let Some(g) = ga10x::get(gpu) else { return false };
