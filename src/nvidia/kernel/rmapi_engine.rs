@@ -4,7 +4,7 @@
 //! to real GV100 hardware registers (BAR0 FIFO/CCSR/runlist/preempt/timer/bus flush)
 //! and VRAM (instance blocks, USERD clear, runlist buffers, context buffers via the
 //! BAR0 PRAMIN window `0x1700` / `0x700000`, saving and restoring `0x1700`).
-use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
+use crate::irq::{IrqCallbacks, HANDLED, NONE, WAKE_THREAD};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -114,6 +114,10 @@ unsafe extern "C" {
     );
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu_id: u32, inst_ptr: u64);
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
     fn nv_rs_runtime_request_hshub_update(
@@ -552,6 +556,28 @@ enum PfifoDrainResult {
 /// `LiveEngine` so `irq_adapter.c` callbacks (`mask`, `unmask`, `top`, `thread`)
 /// NEVER borrow `&mut LiveEngine` or `&LiveEngine`, eliminating aliasing UB with
 /// concurrent IRQ threads, `nv_rs_irq_quiesce`, and RMAPI ioctls.
+/// Maxwell PMC tree 1 (non-stall) interrupt status/enable/mask registers and engine bits
+/// (`_nv037778rm`, `_nv037624rm`, PTOP `intr_enum` in `_nv027760rm`).
+const PMC_INTR_1: u32 = 0x104;
+const PMC_INTR_EN_1: u32 = 0x144;
+const PMC_BIT_MAXWELL_CE0: u32 = 1 << 5;
+const PMC_BIT_MAXWELL_CE1: u32 = 1 << 6;
+const PMC_BIT_MAXWELL_CE2: u32 = 1 << 7;
+const PMC_BIT_MAXWELL_NVENC0: u32 = 1 << 16;
+const PMC_BIT_MAXWELL_NVDEC0: u32 = 1 << 17;
+const MAXWELL_NONSTALL_MASK: u32 = PMC_BIT_MAXWELL_CE0
+    | PMC_BIT_MAXWELL_CE1
+    | PMC_BIT_MAXWELL_CE2
+    | PMC_BIT_PGRAPH
+    | PMC_BIT_MAXWELL_NVENC0
+    | PMC_BIT_MAXWELL_NVDEC0;
+const NONSTALL_SLOT_GR0: u32 = 0;
+const NONSTALL_SLOT_CE0: u32 = 1;
+const NONSTALL_SLOT_CE1: u32 = 2;
+const NONSTALL_SLOT_CE2: u32 = 3;
+const NONSTALL_SLOT_NVDEC0: u32 = 13;
+const NONSTALL_SLOT_NVENC0: u32 = 21;
+
 struct LiveIrqContext {
     pci: AtomicPtr<c_void>,
     gpu_id: AtomicU32,
@@ -570,6 +596,8 @@ struct LiveIrqContext {
     pending_pbdma_w1c_i0: [AtomicU32; 3],
     pending_pbdma_w1c_i1: [AtomicU32; 3],
     pending_ctxsw_timeout_ack: AtomicBool,
+    nonstall_mask: AtomicU32,
+    nonstall_pending: AtomicU32,
 }
 
 struct MmuFaultLockGuard<'a>(&'a AtomicBool);
@@ -600,6 +628,8 @@ impl LiveIrqContext {
             pending_pbdma_w1c_i0: [const { AtomicU32::new(0) }; 3],
             pending_pbdma_w1c_i1: [const { AtomicU32::new(0) }; 3],
             pending_ctxsw_timeout_ack: AtomicBool::new(false),
+            nonstall_mask: AtomicU32::new(MAXWELL_NONSTALL_MASK),
+            nonstall_pending: AtomicU32::new(0),
         }
     }
 
@@ -702,34 +732,129 @@ impl LiveIrqContext {
         }
     }
 
-    fn top_half(&self) -> bool {
+    fn top_half(&self) -> u32 {
         if !self.armed.load(Ordering::Acquire) {
-            return false;
+            return NONE;
         }
         let pci = self.pci.load(Ordering::Acquire);
         if pci.is_null() {
-            return false;
+            return NONE;
         }
         let mut irq_io = IrqTopIo(pci);
         if self.is_maxwell.load(Ordering::Acquire) {
-            let intr = irq_io.read32(PMC_INTR_0).unwrap_or(u32::MAX);
-            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(intr)
-                || (intr & (PMC_BIT_PFIFO | PMC_BIT_PGRAPH)) == 0
-            {
-                return false;
+            use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+            let intr0 = irq_io.read32(PMC_INTR_0).unwrap_or(u32::MAX);
+            let intr1 = irq_io.read32(PMC_INTR_1).unwrap_or(u32::MAX);
+            let ns_mask = self.nonstall_mask.load(Ordering::Acquire);
+            let p0 = if is_pri_fault_word(intr0) {
+                0
+            } else {
+                intr0 & (PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
+            };
+            let p1 = if is_pri_fault_word(intr1) {
+                0
+            } else {
+                intr1 & ns_mask
+            };
+            if p0 == 0 && p1 == 0 {
+                return NONE;
+            }
+            if p1 != 0 {
+                let (mut got, mut stuck) = (0u32, 0u32);
+                for (bit, base, slot) in [
+                    (PMC_BIT_MAXWELL_CE0, 0x10_4000u32, NONSTALL_SLOT_CE0),
+                    (PMC_BIT_MAXWELL_CE1, 0x10_5000u32, NONSTALL_SLOT_CE1),
+                    (PMC_BIT_MAXWELL_CE2, 0x10_6000u32, NONSTALL_SLOT_CE2),
+                ] {
+                    if (p1 & bit) != 0 {
+                        let st = irq_io.read32(base + 0x908).unwrap_or(u32::MAX);
+                        let en = irq_io.read32(base + 0x904).unwrap_or(u32::MAX);
+                        if !is_pri_fault_word(st) && !is_pri_fault_word(en) && (st & en & 0x2) != 0 {
+                            let _ = irq_io.write32(base + 0x908, 0x2);
+                            got |= 1u32 << slot;
+                        } else {
+                            stuck |= bit;
+                        }
+                    }
+                }
+                if (p1 & PMC_BIT_PGRAPH) != 0 {
+                    let s = irq_io.read32(0x40_0120).unwrap_or(u32::MAX);
+                    if s != 0 && !is_pri_fault_word(s) {
+                        let _ = irq_io.write32(0x40_0120, s);
+                        got |= 1u32 << NONSTALL_SLOT_GR0;
+                    } else {
+                        stuck |= PMC_BIT_PGRAPH;
+                    }
+                }
+                if (p1 & PMC_BIT_MAXWELL_NVDEC0) != 0 {
+                    let s = irq_io.read32(0x08_4008).unwrap_or(u32::MAX);
+                    if !is_pri_fault_word(s) && (s & 0x80) != 0 {
+                        let _ = irq_io.write32(0x08_4004, 0x80);
+                        got |= 1u32 << NONSTALL_SLOT_NVDEC0;
+                    } else {
+                        stuck |= PMC_BIT_MAXWELL_NVDEC0;
+                    }
+                }
+                if (p1 & PMC_BIT_MAXWELL_NVENC0) != 0 {
+                    let s = irq_io.read32(0x1c_8008).unwrap_or(u32::MAX);
+                    if !is_pri_fault_word(s) && (s & 0x80) != 0 {
+                        let _ = irq_io.write32(0x1c_8004, 0x80);
+                        got |= 1u32 << NONSTALL_SLOT_NVENC0;
+                    } else {
+                        stuck |= PMC_BIT_MAXWELL_NVENC0;
+                    }
+                }
+                if stuck != 0 {
+                    let next = self.nonstall_mask.fetch_and(!stuck, Ordering::AcqRel) & !stuck;
+                    let _ = irq_io.write32(0x644, next);
+                }
+                if got != 0 {
+                    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+                    {
+                        let rem = crate::ga10x_events::fast_post_nonstall(
+                            self.gpu_id.load(Ordering::Acquire),
+                            got,
+                        );
+                        if rem != 0 {
+                            self.nonstall_pending.fetch_or(rem, Ordering::AcqRel);
+                        }
+                    }
+                    #[cfg(any(test, nv_rs_edu_guest))]
+                    let _ = got;
+                }
+            }
+            if p0 == 0 && self.nonstall_pending.load(Ordering::Acquire) == 0 {
+                let _ = irq_io.write32(XVE_EOI, 0);
+                return HANDLED;
             }
             let _ = irq_io.write32(PMC_INTR_EN_0, 0);
+            let _ = irq_io.write32(PMC_INTR_EN_1, 0);
             let _ = irq_io.read32(PMC_INTR_EN_0);
-            return true;
+            return WAKE_THREAD;
         }
         let servicer = self.load_servicer();
-        matches!(servicer.top_half(&mut irq_io), Ok(true))
+        if matches!(servicer.top_half(&mut irq_io), Ok(true)) {
+            WAKE_THREAD
+        } else {
+            NONE
+        }
     }
 
     #[inline(never)]
     fn service_maxwell_thread(&self, pci: *mut c_void, batch: &mut FatalFaultBatch) {
         use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
         const MAXWELL_STORM_PASSES: u32 = 4;
+        #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+        {
+            let p = self.nonstall_pending.swap(0, Ordering::AcqRel);
+            if p != 0 {
+                let gpu_id = self.gpu_id.load(Ordering::Acquire);
+                if unsafe { nv_rs_rmapi_engine_events(gpu_id, p) } < 0 {
+                    self.nonstall_pending.fetch_or(p, Ordering::AcqRel);
+                    unsafe { nv_rs_rmapi_engine_events_later() };
+                }
+            }
+        }
         let mut io = IrqCheckedIo(pci);
         let rd = |io: &mut IrqCheckedIo, reg: u32| io.read32(reg).unwrap_or(u32::MAX);
         let wr = |io: &mut IrqCheckedIo, reg: u32, val: u32| {
@@ -1075,12 +1200,14 @@ impl LiveIrqContext {
                         closed_intentionally = true;
                         break;
                     }
+                    let want_ns = self.nonstall_mask.load(Ordering::Acquire);
                     let wrote = (0..2).any(|_| {
                         io.write32(0x640, mask).is_ok()
-                            && io.write32(0x644, 0).is_ok()
+                            && io.write32(0x644, want_ns).is_ok()
                             && io.write32(0x648, 0).is_ok()
                             && io.write32(XVE_EOI, 0).is_ok()
                             && io.write32(PMC_INTR_EN_0, 1).is_ok()
+                            && io.write32(PMC_INTR_EN_1, 1).is_ok()
                     });
                     self.unlock_pmc();
                     rearmed = wrote;
@@ -1534,6 +1661,10 @@ impl RegisterIo for IrqTopIo {
         if self.0.is_null() {
             return Err(status::INVALID_STATE);
         }
+        #[cfg(test)]
+        if let Some(res) = tests::mock_pci_read32(self.0, u64::from(offset)) {
+            return res.and_then(|v| if v == u32::MAX { Err(status::INVALID_STATE) } else { Ok(v) });
+        }
         let mut val = 0u32;
         let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val) };
         if rc != 0 || val == u32::MAX {
@@ -1545,6 +1676,10 @@ impl RegisterIo for IrqTopIo {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         if self.0.is_null() {
             return Err(status::INVALID_STATE);
+        }
+        #[cfg(test)]
+        if let Some(res) = tests::mock_pci_write32(self.0, u64::from(offset), value) {
+            return res;
         }
         let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) };
         if rc != 0 {
@@ -1560,12 +1695,17 @@ fn mask_maxwell_and_disarm(irq: &LiveIrqContext, irq_io: &mut impl RegisterIo) -
     // - A failed mask leaves `armed` intact so the C owner's still-armed handler
     //   can continue servicing live interrupt sources without false intentional-close.
     irq.lock_pmc();
-    let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
-    let tree_ok = irq_io.write32(0x640, 0).is_ok();
-    let rb_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
+    let en0_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
+    let en1_ok = irq_io.write32(PMC_INTR_EN_1, 0).is_ok();
+    let tree0_ok = irq_io.write32(0x640, 0).is_ok();
+    let tree1_ok = irq_io.write32(0x644, 0).is_ok();
+    let rb0_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
         !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
     });
-    let masked = en_ok && tree_ok && rb_ok;
+    let rb1_ok = irq_io.read32(PMC_INTR_EN_1).is_ok_and(|v| {
+        !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
+    });
+    let masked = en0_ok && en1_ok && tree0_ok && tree1_ok && rb0_ok && rb1_ok;
     if masked {
         irq.armed.store(false, Ordering::SeqCst);
     }
@@ -1618,8 +1758,23 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         let mut irq_io = IrqTopIo(pci);
         if irq.is_maxwell.load(Ordering::Acquire) {
             let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+            let ns_mask = irq.nonstall_mask.load(Ordering::Acquire);
+            if let Ok(gr_ns) = irq_io.read32(0x40_0120) {
+                if gr_ns != 0 && gr_ns != u32::MAX {
+                    let _ = irq_io.write32(0x40_0120, gr_ns);
+                }
+            }
+            for base in [0x10_4000u32, 0x10_5000, 0x10_6000] {
+                if let Ok(st) = irq_io.read32(base + 0x908) {
+                    if st != u32::MAX && (st >> 20) != 0xbad && (st & 0x2) != 0 {
+                        let _ = irq_io.write32(base + 0x908, 0x2);
+                    }
+                }
+            }
+            let _ = irq_io.write32(0x08_4004, 0x80);
+            let _ = irq_io.write32(0x1c_8004, 0x80);
             if irq_io.write32(0x640, mask).is_err()
-                || irq_io.write32(0x644, 0).is_err()
+                || irq_io.write32(0x644, ns_mask).is_err()
                 || irq_io.write32(0x648, 0).is_err()
             {
                 return -5;
@@ -1647,14 +1802,17 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
                 }
                 irq.pgraph_fifo_enable_pending.store(false, Ordering::Release);
             }
-            // Clear prior failure state and publish `armed` BEFORE enabling PMC_INTR_EN_0 so
+            // Clear prior failure state and publish `armed` BEFORE enabling PMC trees so
             // a concurrent servicer disarm cannot have `rearm_failed` erased or its mask writes
             // raced out of order; recheck `armed`/`rearm_failed` after enabling with a SeqCst fence,
             // and replenish `rearm_retry_budget` only once arming is confirmed.
             irq.stuck_mask.fetch_and(!mask, Ordering::SeqCst);
             irq.rearm_failed.store(false, Ordering::SeqCst);
             irq.armed.store(true, Ordering::SeqCst);
-            if irq_io.write32(XVE_EOI, 0).is_err() || irq_io.write32(PMC_INTR_EN_0, 1).is_err() {
+            if irq_io.write32(XVE_EOI, 0).is_err()
+                || irq_io.write32(PMC_INTR_EN_0, 1).is_err()
+                || irq_io.write32(PMC_INTR_EN_1, 1).is_err()
+            {
                 irq.rearm_failed.store(true, Ordering::SeqCst);
                 let _ = mask_maxwell_and_disarm(irq, &mut irq_io);
                 return -5;
@@ -1698,10 +1856,21 @@ unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
             return NONE;
         }
         let irq = &*ctx.cast::<LiveIrqContext>();
-        if irq.top_half() {
-            WAKE_THREAD
-        } else {
-            NONE
+        irq.top_half()
+    }
+}
+
+/// Drains deferred Maxwell PMC tree-1 non-stall slots under `nv_rs_rmapi_lock` when the
+/// IRQ thread hit lock contention and queued `nv_rs_rmapi_engine_events_later()`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn retry_maxwell_nonstall(mut post_now: impl FnMut(u32, u32)) {
+    for ctx in LIVE_IRQ_CONTEXTS.iter() {
+        if !ctx.is_maxwell.load(Ordering::Acquire) || !ctx.armed.load(Ordering::Acquire) {
+            continue;
+        }
+        let p = ctx.nonstall_pending.swap(0, Ordering::AcqRel);
+        if p != 0 {
+            post_now(ctx.gpu_id.load(Ordering::Acquire), p);
         }
     }
 }
@@ -1784,6 +1953,7 @@ const MAXWELL_GOLDEN_CTX_VA: u64 = 0x0000_00f0_0040_0000;
 const MAXWELL_ATTRIB_CB_VA: u64 = 0x0000_00f0_0100_0000;
 const MAXWELL_TSG_CTX_VA_BASE: u64 = 0x0000_00f0_0400_0000;
 const MAXWELL_TSG_CTX_VA_STRIDE: u64 = 0x0040_0000;
+const MAXWELL_VIDEO_CTX_VA_BASE: u64 = 0x0000_00ff_f000_0000;
 const GOLDEN_ATTRIB_CB_SIZE: u32 = global_buffer_size(gr_global_buffers::attribute_cb(
     &gr_global_buffers::GV100_FAMILY,
     GV100_TPCS_BEFORE_INIT,
@@ -2431,6 +2601,8 @@ pub struct LiveEngine {
     pub arch_mode: EngineArchMode,
     /// PTOP copy-engine runlists, cached after the first fully readable table.
     ptop_copy: Option<[Option<u8>; 9]>,
+    /// PTOP video/security engine runlists (`NVDEC0`, `NVENC0..2`, `SEC2`), cached once.
+    ptop_video: Option<legacy_fifo::PtopVideoRunlists>,
     pub bar1_identity_base: u64,
     pub bar1_identity_bytes: u64,
     /// Bound GV100 BAR2 layout (`bar2_setup::Plan`) used to map per-TSG/CE fault method buffers
@@ -2489,6 +2661,10 @@ pub struct LiveEngine {
     pub attrib_cb_phys: u64,
     /// Tracking state for clean preemption/unbind on `deactivate()` (unbounded TSG/ChIDs).
     pub used_runlists: u32,
+    /// Bitmask of Maxwell video runlists (e.g. `1<<1` NVDEC0, `1<<2` NVENC0) with a live
+    /// Falcon context bound via `video_object_alloc`, requiring `RUNLIST_PREEMPT` (`0x2638`)
+    /// during `preempt_group` before channel teardown unbinds and frees context VRAM.
+    maxwell_video_live_runlists: u8,
     pub tracked_tsgs: KernelVec<TsgTrack>,
     pub tracked_channels: KernelVec<u32>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
@@ -2794,6 +2970,7 @@ impl LiveEngine {
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
             ptop_copy: None,
+            ptop_video: None,
             bar1_identity_base: 0,
             bar1_identity_bytes: 0,
             bar2_plan: None,
@@ -2832,6 +3009,7 @@ impl LiveEngine {
             pagepool_phys: 0,
             attrib_cb_phys: 0,
             used_runlists: 0,
+            maxwell_video_live_runlists: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
@@ -2963,14 +3141,26 @@ impl LiveEngine {
     fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
         let words = (0..64).map(|index| {
             let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
-            let mut word = 0;
-            if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
-                word
-            } else {
-                u32::MAX
-            }
+            self.pci_read32_checked(u64::from(offset))
+                .unwrap_or(u32::MAX)
         });
         legacy_fifo::pascal_copy_runlists(words)
+    }
+
+    fn ptop_video_runlists(&mut self) -> Option<legacy_fifo::PtopVideoRunlists> {
+        if self.ptop_video.is_none() {
+            self.ptop_video = self.read_ptop_video_runlists();
+        }
+        self.ptop_video
+    }
+
+    fn read_ptop_video_runlists(&mut self) -> Option<legacy_fifo::PtopVideoRunlists> {
+        let words = (0..64).map(|index| {
+            let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
+            self.pci_read32_checked(u64::from(offset))
+                .unwrap_or(u32::MAX)
+        });
+        legacy_fifo::ptop_video_runlists(words)
     }
 
     fn maxwell_copy_runlist_mask(&mut self) -> u32 {
@@ -3317,9 +3507,14 @@ impl LiveEngine {
         irq_ctx.rearm_failed.store(false, Ordering::Release);
         irq_ctx.pgraph_fifo_enable_pending.store(false, Ordering::Release);
         irq_ctx.rearm_retry_budget.store(4, Ordering::Release);
+        irq_ctx
+            .nonstall_mask
+            .store(MAXWELL_NONSTALL_MASK, Ordering::Release);
+        irq_ctx.nonstall_pending.store(0, Ordering::Release);
         irq_ctx.sync_from_engine(self.pci, self.gpu_id, self.runtime_gen, self.irq_servicer);
         let setup_ok = (|| -> Result<(), NvStatus> {
             self.pci_write32_checked(u64::from(PMC_INTR_EN_0), 0)?;
+            self.pci_write32_checked(u64::from(PMC_INTR_EN_1), 0)?;
             let _ = self.pci_read32_checked(u64::from(PMC_INTR_EN_0))?;
             // Clear pending PFIFO/PBDMA/PGRAPH state and enable only PBDMA SW_METHOD + PGRAPH.
             self.pci_write32_checked(0x2100, u32::MAX)?;
@@ -3349,11 +3544,34 @@ impl LiveEngine {
             self.pci_write32_checked(0x40_0138, 0xffff_ffff)?; // NV_PGRAPH_EXCEPTION_EN
             self.pci_write32_checked(0x40_0130, 0xffff_ffff)?; // NV_PGRAPH_EXCEPTION1_EN
             self.pci_write32_checked(0x40_0134, 0xffff_ffff)?; // NV_PGRAPH_EXCEPTION2_EN
-            // Maxwell `NV_PMC_INTR_MSK_0` (`0x640`, `_nv037759rm`): enable ONLY PFIFO + PGRAPH
-            // in PMC tree 0 (and silence trees 1/2 at `0x644`/`0x648`).
+            self.pci_write32_checked(0x40_0124, 0x2)?; // NV_PGRAPH_INTR_NONSTALL_EN (`_nv033298rm`)
+            // Maxwell `NV_PMC_INTR_MSK_0/1` (`0x640`/`0x644`, `_nv037759rm`/`_nv037778rm`):
+            // enable PFIFO + PGRAPH in PMC tree 0 and CE0..2/PGRAPH/NVDEC0/NVENC0 non-stall
+            // events in PMC tree 1 (silencing tree 2 at `0x648`).
+            let gr_ns = self.pci_read32_checked(0x40_0120)?;
+            if is_pri_fault_word(gr_ns) {
+                return Err(status::INVALID_STATE);
+            }
+            if gr_ns != 0 {
+                self.pci_write32_checked(0x40_0120, gr_ns)?;
+            }
+            for base in [0x10_4000u64, 0x10_5000, 0x10_6000] {
+                if let Ok(en) = self.pci_read32_checked(base + 0x904) {
+                    if !is_pri_fault_word(en) {
+                        let _ = self.pci_write32_checked(base + 0x908, 0x2);
+                        let _ = self.pci_write32_checked(base + 0x904, en | 0x2);
+                    }
+                }
+            }
+            let _ = self.pci_write32_checked(0x08_4004, 0x80);
+            let _ = self.pci_write32_checked(0x1c_8004, 0x80);
+            irq_ctx
+                .nonstall_mask
+                .store(MAXWELL_NONSTALL_MASK, Ordering::Release);
+            irq_ctx.nonstall_pending.store(0, Ordering::Release);
             let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
             self.pci_write32_checked(0x640, mask)?;
-            self.pci_write32_checked(0x644, 0)?;
+            self.pci_write32_checked(0x644, MAXWELL_NONSTALL_MASK)?;
             self.pci_write32_checked(0x648, 0)?;
             let raw_pmc = self.pci_read32_checked(u64::from(PMC_INTR_0))?;
             if is_pri_fault_word(raw_pmc) {
@@ -3430,12 +3648,17 @@ impl LiveEngine {
         if self.irq_handle.is_null() && self.irq_armed && !self.pci.is_null() {
             let mut irq_io = IrqTopIo(self.pci);
             let masked = if self.arch_mode.is_maxwell() {
-                let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
-                let tree_ok = irq_io.write32(0x640, 0).is_ok();
-                let rb_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
+                let en0_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
+                let en1_ok = irq_io.write32(PMC_INTR_EN_1, 0).is_ok();
+                let tree0_ok = irq_io.write32(0x640, 0).is_ok();
+                let tree1_ok = irq_io.write32(0x644, 0).is_ok();
+                let rb0_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
                     !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
                 });
-                en_ok && tree_ok && rb_ok
+                let rb1_ok = irq_io.read32(PMC_INTR_EN_1).is_ok_and(|v| {
+                    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
+                });
+                en0_ok && en1_ok && tree0_ok && tree1_ok && rb0_ok && rb1_ok
             } else {
                 StormGuardedServicer::mask_all(&mut irq_io).is_ok()
             };
@@ -10796,6 +11019,7 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.ptop_copy = None;
+        self.ptop_video = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
             self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
@@ -10848,6 +11072,7 @@ impl LiveEngine {
         self.non_irq_retry_budget = 4;
         self.reset_pending_mmu_fault_w1c();
         self.used_runlists = 0;
+        self.maxwell_video_live_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
@@ -13204,6 +13429,7 @@ impl LiveEngine {
         }
         if runlist_clean {
             self.used_runlists = 0;
+            self.maxwell_video_live_runlists = 0;
         }
         if pt_clean && hw_clean {
             self.clear_and_free();
@@ -13923,6 +14149,7 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.ptop_copy = None;
+        self.ptop_video = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
             self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
@@ -13963,6 +14190,7 @@ impl LiveEngine {
         self.non_irq_retry_budget = 4;
         self.reset_pending_mmu_fault_w1c();
         self.used_runlists = 0;
+        self.maxwell_video_live_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         self.free_pt_4k.clear_and_free();
@@ -15621,11 +15849,36 @@ impl Engine for LiveEngine {
             }
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
-            0x13 => Some(1),
-            0x1b => Some(2),
-            0x26 => Some(3),
-            0x1c => Some(4),
-            0x1d => Some(5),
+            0x13 => {
+                if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
+                    self.ptop_video_runlists()?
+                        .nvdec0
+                        .map(|info| u32::from(info.runlist))
+                } else {
+                    Some(1)
+                }
+            }
+            0x1b..=0x1d => {
+                let idx = (engine - 0x1b) as usize;
+                if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
+                    self.ptop_video_runlists()?.nvenc[idx].map(|info| u32::from(info.runlist))
+                } else {
+                    Some(match idx {
+                        0 => 2,
+                        1 => 4,
+                        _ => 5,
+                    })
+                }
+            }
+            0x26 => {
+                if matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
+                    self.ptop_video_runlists()?
+                        .sec2
+                        .map(|info| u32::from(info.runlist))
+                } else {
+                    Some(3)
+                }
+            }
             _ => None,
         }
     }
@@ -16695,6 +16948,10 @@ impl Engine for LiveEngine {
 
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
         let tsg_id = header[2] & 0xfff;
+        if self.arch_mode.is_maxwell() && matches!(self.runlist_active, 1 | 2) {
+            self.record_tsg(tsg_id, self.runlist_active as u8);
+            return status::OK;
+        }
         let st = if self.arch_mode.is_legacy_8b_runlist() {
             let tsg_len = (header[1] & 0xff) as u8;
             let (ts_scale, ts_timeout) = (
@@ -16820,11 +17077,39 @@ impl Engine for LiveEngine {
             let rl_bit = 1u32 << (rl & 31);
             let sched = self.rd32(SCHED_DISABLE_REG);
             self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+            let mut st = status::OK;
+            if self.arch_mode.is_maxwell()
+                && rl < 8
+                && (self.maxwell_video_live_runlists & (1u8 << rl)) != 0
+            {
+                // Non-TSG Maxwell video runlists (NVDEC0/NVENC0) with a bound LS Falcon
+                // context must execute hardware RUNLIST_PREEMPT (`0x2638`) so the Falcon
+                // saves and unloads its context before channel unbind frees context VRAM.
+                self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+                if wait {
+                    let limit = timeout_us.unwrap_or(50_000).clamp(1, 500_000);
+                    let mut preempted = false;
+                    for _ in 0..limit {
+                        let v = self.rd32(RUNLIST_PREEMPT_REG);
+                        if v == u32::MAX {
+                            break;
+                        }
+                        if (v & rl_bit) == 0 {
+                            preempted = true;
+                            break;
+                        }
+                        unsafe { nv_rs_os_busy_us(1) };
+                    }
+                    if !preempted {
+                        st = status::TIMEOUT;
+                    }
+                }
+            }
             self.clear_pfifo_pbdma_intrs();
             let clear = rl_bit & !self.hbm_sched_held();
             self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
             self.flush_bus();
-            return status::OK;
+            return st;
         }
         if let Err(st) = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff)) {
             return st;
@@ -16948,7 +17233,7 @@ impl Engine for LiveEngine {
         channel: u32,
         runlist: u32,
         instance: Instance,
-        _class: u32,
+        class: u32,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
@@ -17004,7 +17289,29 @@ impl Engine for LiveEngine {
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
-        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
+        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 && self.arch_mode.is_maxwell() {
+            let va = MAXWELL_VIDEO_CTX_VA_BASE + u64::from(channel & 0xfff) * 0x1000;
+            let st = self.map_v1_pages_in_pdb(
+                pde3,
+                va,
+                1,
+                true,
+                mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                false,
+                false,
+                |_| Ok(ctx_phys),
+            );
+            if st == status::OK {
+                self.flush_bus();
+                if self.flush_tlb(pde3) {
+                    (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+                } else {
+                    ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                }
+            } else {
+                ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+            }
+        } else if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
             if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
@@ -17025,14 +17332,55 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
+        // `_nv019334rm` + `_nv027695rm` + `_nv005820rm`: on Maxwell/Pascal (`GM107..GP108`),
+        // each video engine has its own instance-block context pointer slot (`0x270`/`0x274`
+        // for NVDEC, `0x290`/`0x294` for NVENC0) in addition to `NV_RAMIN_ENGINE_WFI_PTR`
+        // (`0x210`/`0x214`, mirrored when `FIFO+0x7c0` is set). Volta+ uses unified `0x210`/`0x214`.
+        if self.arch_mode.is_legacy_8b_runlist() {
+            let eng_ctx_off = match class {
+                nv_rs_core::rmapi::channel::CLASS_NVDEC_GM107
+                | nv_rs_core::rmapi::channel::CLASS_NVDEC_GM200
+                | nv_rs_core::rmapi::channel::CLASS_NVDEC_GM206
+                | nv_rs_core::rmapi::channel::CLASS_NVDEC_GP104 => Some(0x270u64),
+                nv_rs_core::rmapi::channel::CLASS_NVENC_GM107
+                | nv_rs_core::rmapi::channel::CLASS_NVENC_GM200
+                | nv_rs_core::rmapi::channel::CLASS_NVENC_GP104 => Some(0x290u64),
+                _ => None,
+            };
+            if let Some(off) = eng_ctx_off {
+                self.pramin_write32(instance.address + off, wfi_lo);
+                self.pramin_write32(instance.address + off + 4, wfi_hi);
+            }
+            if self.arch_mode.is_maxwell() {
+                let fbase = match class {
+                    nv_rs_core::rmapi::channel::CLASS_NVDEC_GM107
+                    | nv_rs_core::rmapi::channel::CLASS_NVDEC_GM200
+                    | nv_rs_core::rmapi::channel::CLASS_NVDEC_GM206 => Some(0x08_4000u64),
+                    nv_rs_core::rmapi::channel::CLASS_NVENC_GM107
+                    | nv_rs_core::rmapi::channel::CLASS_NVENC_GM200 => Some(0x1c_8000u64),
+                    _ => None,
+                };
+                if let Some(base) = fbase {
+                    let pre_itfen = self.rd32(base + 0x048);
+                    if pre_itfen != u32::MAX && (pre_itfen & 3) != 3 {
+                        self.wr32(base + 0x048, pre_itfen | 3);
+                    }
+                }
+            }
+        }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
-        let ramfc_ac = self.pramin_read32(instance.address + 0xac);
-        self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+        if !self.arch_mode.is_maxwell() {
+            let ramfc_ac = self.pramin_read32(instance.address + 0xac);
+            self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+        }
         self.flush_bus();
         let clear = rl_bit & !self.hbm_sched_held();
         self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
         self.flush_bus();
+        if self.arch_mode.is_maxwell() && matches!(runlist, 1 | 2) {
+            self.maxwell_video_live_runlists |= 1u8 << runlist;
+        }
         status::OK
     }
 
@@ -21214,6 +21562,8 @@ mod tests {
         fail_gr_cur_ctx_read: bool,
         forward_pci_command: bool,
         fail_sysmem_flush_write_val: Option<u32>,
+        extra_reg_reads: BTreeMap<u64, u32>,
+        extra_reg_writes: Vec<(u64, u32)>,
     }
 
     impl MockPramin {
@@ -21292,6 +21642,8 @@ mod tests {
                 fail_gr_cur_ctx_read: false,
                 forward_pci_command: false,
                 fail_sysmem_flush_write_val: None,
+                extra_reg_reads: BTreeMap::new(),
+                extra_reg_writes: Vec::new(),
             }
         }
 
@@ -21442,10 +21794,14 @@ mod tests {
                     _ => {}
                 }
             }
+            if let Some(&v) = self.extra_reg_reads.get(&offset) {
+                return Ok(v);
+            }
             Ok(0)
         }
 
         fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
+            self.extra_reg_writes.push((offset, val));
             use nv_rs_core::gpu::gr_golden as gg;
             self.reg_writes.push((offset, val));
             if self.fail_reg_writes.contains(&offset)
@@ -34457,5 +34813,122 @@ mod tests {
             assert_eq!(m.read64(child_leaf_addr), sentinel_leaf_val);
             assert_eq!(m.tlb_commands.len(), tlb_before);
         });
+    }
+
+    #[test]
+    fn maxwell_video_runlists_emit_bare_channels_and_preempt_when_live() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+        eng.runlist_bufs[0][0] = 0x10_0000;
+        eng.runlist_bufs[1][0] = 0x11_0000;
+        eng.runlist_bufs[2][0] = 0x12_0000;
+
+        // Runlist 0 (GR0): Maxwell emits TSG header + channel entry.
+        eng.runlist_active = 0;
+        eng.runlist_entries = 0;
+        assert_eq!(eng.runlist_group(0, [0x0001_0000, 1, 7, 0]), status::OK);
+        assert_eq!(eng.runlist_entries, 1);
+        assert_eq!(eng.runlist_channel(0, [0, 0, 12, 0]), status::OK);
+        assert_eq!(eng.runlist_entries, 2);
+
+        // Runlists 1 (NVDEC0) and 2 (NVENC0): Maxwell skips TSG header and records TSG -> runlist.
+        for (rl, tsg, chid) in [(1u32, 21u32, 30u32), (2u32, 22u32, 31u32)] {
+            eng.runlist_active = rl;
+            eng.runlist_entries = 0;
+            assert_eq!(eng.runlist_group(0, [0x0001_0000, 1, tsg, 0]), status::OK);
+            assert_eq!(eng.runlist_entries, 0);
+            assert_eq!(eng.tsg_runlist_of(tsg), Some(rl as u8));
+            assert_eq!(eng.runlist_channel(0, [0, 0, chid, 0]), status::OK);
+            assert_eq!(eng.runlist_entries, 1);
+        }
+
+        // Before `maxwell_video_live_runlists` is set, `preempt_group` does not write `0x2638`.
+        mock.with(|m| m.extra_reg_writes.clear());
+        assert_eq!(eng.preempt_group(0, 22, true, Some(4)), status::OK);
+        assert!(
+            !mock.with(|m| {
+                m.extra_reg_writes
+                    .iter()
+                    .any(|&(reg, _)| reg == RUNLIST_PREEMPT_REG)
+            }),
+            "unbooted Maxwell video runlist must not poke RUNLIST_PREEMPT"
+        );
+
+        // Once a live NVENC0 context is bound (`1 << 2`), `preempt_group` writes `0x2638 = 1<<2`.
+        eng.maxwell_video_live_runlists |= 1 << 2;
+        mock.with(|m| {
+            m.extra_reg_writes.clear();
+            m.runlist_preempt_val = 0;
+        });
+        assert_eq!(eng.preempt_group(0, 22, true, Some(4)), status::OK);
+        assert!(
+            mock.with(|m| {
+                m.extra_reg_writes
+                    .iter()
+                    .any(|&(reg, val)| reg == RUNLIST_PREEMPT_REG && val == (1 << 2))
+            }),
+            "live Maxwell NVENC0 runlist must issue RUNLIST_PREEMPT (0x2638)"
+        );
+
+        // If `0x2638` stays latched, bounded wait fails closed with TIMEOUT.
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 2;
+        });
+        assert_eq!(eng.preempt_group(0, 22, true, Some(3)), status::TIMEOUT);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_nonstall_top_half_clears_ce_gr_nvdec_nvenc_and_quarantines_stuck() {
+        let mock = MockPraminGuard::install();
+        assert_eq!(
+            MAXWELL_NONSTALL_MASK,
+            (1 << 5) | (1 << 6) | (1 << 7) | (1 << 12) | (1 << 16) | (1 << 17)
+        );
+        let irq = LiveIrqContext::new();
+        irq.pci.store(mock.pci(), Ordering::Release);
+        irq.is_maxwell.store(true, Ordering::Release);
+        irq.armed.store(true, Ordering::Release);
+
+        // Fire all 6 Maxwell PMC tree-1 non-stall sources with valid status bits and no stall IRQ.
+        mock.with(|m| {
+            m.extra_reg_reads.insert(u64::from(PMC_INTR_0), 0);
+            m.extra_reg_reads
+                .insert(u64::from(PMC_INTR_1), MAXWELL_NONSTALL_MASK);
+            for base in [0x10_4000u64, 0x10_5000, 0x10_6000] {
+                m.extra_reg_reads.insert(base + 0x904, 0x2);
+                m.extra_reg_reads.insert(base + 0x908, 0x2);
+            }
+            m.extra_reg_reads.insert(0x40_0120, 0x2);
+            m.extra_reg_reads.insert(0x08_4008, 0x80);
+            m.extra_reg_reads.insert(0x1c_8008, 0x80);
+            m.extra_reg_writes.clear();
+        });
+        assert_eq!(irq.top_half(), HANDLED);
+        mock.with(|m| {
+            assert!(m.extra_reg_writes.contains(&(0x10_4908, 0x2)));
+            assert!(m.extra_reg_writes.contains(&(0x10_5908, 0x2)));
+            assert!(m.extra_reg_writes.contains(&(0x10_6908, 0x2)));
+            assert!(m.extra_reg_writes.contains(&(0x40_0120, 0x2)));
+            assert!(m.extra_reg_writes.contains(&(0x08_4004, 0x80)));
+            assert!(m.extra_reg_writes.contains(&(0x1c_8004, 0x80)));
+            assert!(m.extra_reg_writes.contains(&(u64::from(XVE_EOI), 0)));
+        });
+        assert_eq!(irq.nonstall_mask.load(Ordering::Acquire), MAXWELL_NONSTALL_MASK);
+
+        // Stuck NVDEC0 bit (PMC_INTR_1 bit 17 set without FALCON_IRQSTAT bit 7) is quarantined in 0x644.
+        mock.with(|m| {
+            m.extra_reg_reads
+                .insert(u64::from(PMC_INTR_1), PMC_BIT_MAXWELL_NVDEC0);
+            m.extra_reg_reads.insert(0x08_4008, 0);
+            m.extra_reg_writes.clear();
+        });
+        assert_eq!(irq.top_half(), HANDLED);
+        let expected_mask = MAXWELL_NONSTALL_MASK & !PMC_BIT_MAXWELL_NVDEC0;
+        assert_eq!(irq.nonstall_mask.load(Ordering::Acquire), expected_mask);
+        assert!(mock.with(|m| m.extra_reg_writes.contains(&(0x644, expected_mask))));
     }
 }
