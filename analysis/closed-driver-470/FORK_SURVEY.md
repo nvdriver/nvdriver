@@ -29,10 +29,10 @@ already cross-checked above.  Two later upstream PRs are adjacent rather
 than competing: #643 carries the Maxwell V1 page-table/FIFO work reused by
 Kepler, and #1441 carries Kepler-vGPU interoperability for class
 `0xa080`.  PR #1238 was merged as `0c00a7f9`; upstream `master` is now
-`a73af522d1fd38a7be5b7a45a7a509eb27d69dc2`.  Only one code commit followed
-the merge (`99350a9b`, Blackwell NVDisplay vblank handling), but the merge
-itself landed on top of 60 upstream commits covering display, RM, UVM, and
-validation.
+`e3ad3048e4e3494bddd9164e9192fb3f0dbf42af` (`v0.3.0`).  Twenty-four
+commits followed the merge, including the display-profile tuple fix and the
+`TickAux` heap move in #1560; the merge itself landed on top of 60 earlier
+upstream commits covering display, RM, UVM, and validation.
 
 | Fork / branch | What it is | Relevance to Kepler |
 |---|---|---|
