@@ -3092,6 +3092,9 @@ pub(crate) unsafe fn update_live_telemetry(
     }
 }
 
+/// Returns the VBIOS-discovered INA3221 configuration for `pci`, acquiring
+/// `nv_rs_rmapi_node_lock` (after the caller's `nv_rs_rm_api_lock`) so concurrent
+/// GPU removal cannot race with reading `node.gpus`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn legacy_ina3221_config(
@@ -3101,14 +3104,21 @@ pub(crate) unsafe fn legacy_ina3221_config(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
         }
-        if pci.is_null() || RMAPI_NODE_PTR.is_null() {
+        if pci.is_null() {
             return None;
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
             return None;
         }
-        (*RMAPI_NODE_PTR).gpus.facts(gpu_id)?.vbios_ina3221
+        nv_rs_rmapi_node_lock();
+        let cfg = if RMAPI_NODE_PTR.is_null() {
+            None
+        } else {
+            (*RMAPI_NODE_PTR).gpus.facts(gpu_id).and_then(|f| f.vbios_ina3221)
+        };
+        nv_rs_rmapi_node_unlock();
+        cfg
     }
 }
 
