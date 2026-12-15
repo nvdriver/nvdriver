@@ -350,6 +350,54 @@ class KernelModuleGate(unittest.TestCase):
                                                 not_entry_pad=0, endbr_rule=True, exports=True, duplicate=1))
             CASES_RUN.append("reserved-st_shndx")
 
+    def test_make_modules_passes_kbuild_config_to_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            repo = work / "repo"
+            (repo / "tools").mkdir(parents=True)
+            (repo / "kernel-open").mkdir()
+            (repo / "src/nvidia").mkdir(parents=True)
+            for path in ("Makefile", "utils.mk", "version.mk", "tools/timer-timeout-build-product.py"):
+                shutil.copyfile(ROOT / path, repo / path)
+
+            # Exercise the real modules recipe without compiling or loading a module.
+            (repo / "src/nvidia/Makefile").write_text("all:\n\t@:\n", encoding="utf-8")
+            (repo / "tools/check_kernel_module.py").write_text(
+                "import os\n"
+                "from pathlib import Path\n"
+                "config = Path(os.environ['KERNEL_OUTPUT']) / '.config'\n"
+                "Path('kernel-open/audited.config').write_bytes(config.read_bytes())\n",
+                encoding="utf-8",
+            )
+
+            source_config = b"CONFIG_X86_KERNEL_IBT=y\n"
+            output_config = b"# CONFIG_X86_KERNEL_IBT is not set\n"
+            for directory, config in (("kernel-source", source_config), ("kernel-output", output_config)):
+                kernel = work / directory
+                kernel.mkdir()
+                (kernel / ".config").write_bytes(config)
+                (kernel / "Makefile").write_text(
+                    'modules:\n\t@cp .config "$(M)/built-with.config"\n', encoding="utf-8"
+                )
+
+            env = {"PATH": os.environ["PATH"], "HOME": tmp}
+            cases = (
+                (("KERNEL_SOURCES=kernel-source",), source_config),
+                (("KDIR=kernel-source", "SYSOUT=kernel-output"), output_config),
+            )
+            for options, config in cases:
+                with self.subTest(options=options):
+                    result = subprocess.run(
+                        ["make", "-f", str(repo / "Makefile"), "modules", *options],
+                        cwd=work,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((repo / "kernel-open/built-with.config").read_bytes(), config)
+                    self.assertEqual((repo / "kernel-open/audited.config").read_bytes(), config)
+
     def test_default_validation_requires_the_module(self):
         # A run that is not object-only must fail on a missing module rather than report green with
         # the GOT-relocation, runtime-symbol, module-name and PCI-alias checks skipped.
@@ -379,6 +427,35 @@ class KernelModuleGate(unittest.TestCase):
                     report = json.loads(result.stdout)
                     self.assertEqual(report["checks"]["no_naked_ret_under_rethunk"], hardened)
                     CASES_RUN.append(f"rethunk-{name}-{hardened}")
+
+    def test_rust_object_calls_to_memcpy_memset_memmove_are_refused(self):
+        # CLAUDE.md and AGENTS.md say the module check fails on these calls; it did not
+        # look for them. prepare_kernel_archive.py drops the compiler_builtins copies, so a lowered copy or
+        # fill in Rust would bind to the kernel's symbol and pass unnoticed. "defined" keeps a local
+        # definition beside the call: a builtin that survived the archive step is still a call. strlen is
+        # allowed on purpose (456fafd2 binds Rust's CStr calls to Linux's strlen), so it must stay green.
+        OUT.mkdir(parents=True, exist_ok=True)
+        for name, refused in (("memcpy", True), ("memset", True), ("memmove", True), ("strlen", False)):
+            for defined in (False, True):
+                with self.subTest(name=name, defined=defined):
+                    path = OUT / f"call-{name}-{'defined' if defined else 'undefined'}.o"
+                    source = ".text\n.globl caller\n.type caller, @function\ncaller:\n endbr64\n call " + name + "\n int3\n"
+                    if defined:
+                        source += f".globl {name}\n.type {name}, @function\n{name}:\n endbr64\n int3\n"
+                    subprocess.run(["as", "-o", str(path)], input=source, text=True, check=True)
+                    result = subprocess.run(
+                        [sys.executable, str(CHECKER), str(path), "--object-only"],
+                        capture_output=True, text=True, env=dict(os.environ, NV_RS_KERNEL_IBT="1"),
+                    )
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["checks"]["no_Rust_object_calls_to_memcpy_memset_memmove"], not refused)
+                    self.assertEqual(report["rust_object_calls_to_memcpy_memset_memmove"], [name] if refused else [])
+                    self.assertEqual(f"calls {name};" in result.stderr, refused)
+                    CASES_RUN.append(f"rust-call-{name}-{'defined' if defined else 'undefined'}")
+        with self.subTest(case="no-call-control"):
+            report = check(case_object("entry"))
+            self.assertTrue(report["checks"]["no_Rust_object_calls_to_memcpy_memset_memmove"])
+            CASES_RUN.append("rust-call-none")
 
     def test_rethunk_and_sls_static_mitigation_gates(self):
         # Synthetic case_object("entry") contains a naked `ret` without `int3`:

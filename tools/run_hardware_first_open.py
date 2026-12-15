@@ -39,6 +39,8 @@ parser.add_argument("--expect-arch", type=integer, metavar="N",
 parser.add_argument("--forbid-impl", type=integer, metavar="N",
                     help="fail the run if 000a00 decodes to this implementation "
                          "(0xb is the GB20y/Tegra variant)")
+parser.add_argument("--expect-impl", type=integer, metavar="N", choices=range(16),
+                    help="require this 4-bit implementation within the architecture")
 parser.add_argument("--bringup-bar1", action="store_true",
                     help="module parameter bringup_bar1=1: with --bringup 4 or more, the BAR1 "
                          "bring-up, a one-page mapping compared through BAR1, BAR2 and PRAMIN, "
@@ -116,7 +118,7 @@ def run(*command, timeout=300):
 
 
 def binding(action):
-    step = run("/usr/bin/python3", str(BINDING), action, bdf)
+    step = run(sys.executable, str(BINDING), action, bdf)
     try:
         step["report"] = json.loads(step.pop("stdout"))
     except ValueError:
@@ -134,13 +136,26 @@ def kernel_log():
     return result.returncode, result.stderr.strip(), result.stdout.splitlines()
 
 
+def proc_text(path):
+    """Read a /proc file, returning None where the stock driver is not installed.
+
+    A clean testbench (and any VM built for this gate) has no
+    /proc/driver/nvidia/version, so an unguarded read here aborts the script at
+    import time, before it can even say what is missing.
+    """
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return None
+
+
 report = {
     "label": arguments.label, "pci": bdf, "kernel": os.uname().release,
     "evidence_category": "replacement hardware execution",
     "scope": "First open of nvidia_rs on one physical GPU with the read-only inventory and "
              "the selected direct bring-up level. No CUDA work runs.",
     "module_sha256": hashlib.sha256(MODULE.read_bytes()).hexdigest(),
-    "original_version": Path("/proc/driver/nvidia/version").read_text(),
+    "original_version": proc_text("/proc/driver/nvidia/version"),
     "steps": [], "passed": False,
 }
 report["module_parameters"] = extra
@@ -260,7 +275,7 @@ report["inventory_after_bringup"] = passes[1] if len(passes) > 1 else None
 arch_failure = None
 if inventory:
     report["architecture"] = arch_gate.from_inventory(
-        inventory, arguments.expect_arch, arguments.forbid_impl)
+        inventory, arguments.expect_arch, arguments.forbid_impl, expect_impl=arguments.expect_impl)
     if not report["architecture"]["passed"]:
         arch_failure = "ARCHITECTURE GATE FAILED: " + report["architecture"].get(
             "reason", "unknown")

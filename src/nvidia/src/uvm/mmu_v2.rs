@@ -24,6 +24,7 @@ pub const PTE_VALID_TRUE: u64 = 1 << 0;
 pub const PTE_APERTURE_VIDEO_MEMORY: u64 = 0 << 1;
 pub const PTE_APERTURE_PEER_MEMORY: u64 = 1 << 1;
 pub const PTE_APERTURE_SYSTEM_COHERENT_MEMORY: u64 = 2 << 1;
+pub const PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY: u64 = 3 << 1;
 pub const PTE_VOL_TRUE: u64 = 1 << 3;
 pub const PTE_PRIVILEGE_TRUE: u64 = 1 << 5;
 pub const PTE_READ_ONLY_TRUE: u64 = 1 << 6;
@@ -44,6 +45,50 @@ pub const fn va_indices_4k(va: u64) -> (u16, u16, u16, u16, u16) {
         ((va >> 21) & 0xff) as u16,
         ((va >> 12) & 0x1ff) as u16,
     )
+}
+
+/// Child slots of a page directory at `depth` (0 = PDE3 ... 3 = PDE0) of the 4K walk:
+/// `1 << index_bits_pascal(depth)` with `bit_widths[] = {2, 9, 9, 8}` (580.178.04
+/// `uvm_pascal_mmu.c:181-200`; 620.73.04 `index_bits_turing`, `uvm_turing_mmu.c:180-199`,
+/// has the same widths). These are the index ranges [`va_indices_4k`] produces.
+///
+/// Depth 4, the 4K page table, has no children: stock's `allocate_directory` gives the PTE
+/// depth no `entries[]` (580.178.04 `uvm_mmu.c:528-529`). At PDE0 stock keeps
+/// `entries_per_index_pascal(3) == 2` children per slot, a 64K and a 4K table
+/// (`uvm_pascal_mmu.c:49-55`); this counts slots, so it is 256 there.
+pub const fn dir_child_slots(depth: u8) -> usize {
+    match depth {
+        0 => 1 << 2,
+        1 | 2 => 1 << 9,
+        3 => 1 << 8,
+        _ => 0,
+    }
+}
+
+/// The table recorded under `slot` of a directory's child-index array `children`, as stock's
+/// walk reads `dir->entries[index]` (580.178.04 `try_get_ptes`, `uvm_mmu.c:1444` and
+/// `:1472`). An entry of 0 is no child (table 0 is the root, never a child). A slot past the
+/// array, or an index at or past `tables` (the tree's table count), is no child either.
+pub fn dir_child(children: &[u32], slot: u16, tables: usize) -> Option<usize> {
+    let child = *children.get(usize::from(slot))? as usize;
+    (child != 0 && child < tables).then_some(child)
+}
+
+/// Records table `child` under `slot` of `children`, as stock's walk stores the new directory
+/// in `*entry` (580.178.04 `try_get_ptes`, `uvm_mmu.c:1465`). Nothing is written, and the
+/// result is false, for a slot past the array, for the root (0), or for an index that does not
+/// fit a `u32` entry.
+pub fn set_dir_child(children: &mut [u32], slot: u16, child: usize) -> bool {
+    let Ok(index) = u32::try_from(child) else {
+        return false;
+    };
+    match children.get_mut(usize::from(slot)) {
+        Some(entry) if index != 0 => {
+            *entry = index;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Exact `single_pde_pascal` for PDE3, PDE2, PDE1.
@@ -102,10 +147,56 @@ pub const fn make_pte_4k_kind(
     PTE_VALID_TRUE | aperture | vol | ro | atomic_disable | addr_bits | ((kind & 0xff) << 56)
 }
 
+/// PTE for one 4K page of a UVM_REGISTER_CHANNEL context buffer (resource `id` is the
+/// PROMOTE_CTX buffer id). Stock RM allocates every GR context buffer with
+/// `MEMDESC_FLAGS_GPU_PRIVILEGED` and `nvGpuOpsGetChannelResourcePtes` copies that into the PTE
+/// privilege bit, so user shaders cannot reach the buffers; only FECS and the kernel can.
+/// PRIV_ACCESS_MAP (10) and UNRESTRICTED_PRIV_ACCESS_MAP (11) are the per-GPU priv-register
+/// whitelists shared by every channel; FECS only reads them, so they are also read-only.
+#[inline]
+pub const fn channel_resource_pte(id: u32, phys: u64, is_video: bool) -> u64 {
+    let prot = if matches!(id, 10 | 11) {
+        Protection::ReadOnly
+    } else {
+        Protection::ReadWriteAtomic
+    };
+    make_pte_4k_kind(phys, is_video, prot, true, PTE_KIND_PITCH) | PTE_PRIVILEGE_TRUE
+}
+
 /// Exact `make_pte_pascal` (`uvm_pascal_mmu.c:244`) with `NV_MMU_PTE_KIND_PITCH`.
 #[inline]
 pub const fn make_pte_4k(phys: u64, is_video: bool, prot: Protection, cached: bool) -> u64 {
     make_pte_4k_kind(phys, is_video, prot, cached, PTE_KIND_PITCH)
+}
+
+/// Exact `make_pte_pascal` (`dev_mmu.h:609`) for `NV_MMU_VER2_PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY`
+/// (`aperture = 3`), used when mapping peer PCIe BAR1 MMIO windows where coherent snooping never
+/// receives a completion on Ampere/Ada/Blackwell (#522).
+#[inline]
+pub const fn make_pte_sys_non_coherent_4k_kind(
+    phys: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> u64 {
+    let vol = if cached { 0 } else { PTE_VOL_TRUE };
+    let ro = match prot {
+        Protection::ReadOnly => PTE_READ_ONLY_TRUE,
+        Protection::ReadWrite | Protection::ReadWriteAtomic => 0,
+    };
+    let atomic_disable = match prot {
+        Protection::ReadWriteAtomic => 0,
+        Protection::ReadOnly | Protection::ReadWrite => PTE_ATOMIC_DISABLE_TRUE,
+    };
+    // NV_MMU_VER2_PTE_ADDRESS_SYS 53:8 (46 bits, dev_mmu.h:628)
+    let addr_bits = ((phys >> 12) & 0x0000_3fff_ffff_ffff) << 8;
+    PTE_VALID_TRUE
+        | PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY
+        | vol
+        | ro
+        | atomic_disable
+        | addr_bits
+        | ((kind & 0xff) << 56)
 }
 
 /// Exact `make_pte_pascal` (`uvm_pascal_mmu.c:244-311`, `gv100/dev_mmu.h:604-642`) for
@@ -147,6 +238,19 @@ pub const fn make_sked_reflected_pte() -> u64 {
     PTE_VALID_TRUE | (PTE_KIND_SMSKED_MESSAGE << 56)
 }
 
+/// The 4 KiB PTE of page `page` (0..512) of the 2 MiB window that the 2 MiB PTE `pte_2m` maps: the same
+/// aperture, volatile, read-only, atomic, privilege, peer and kind bits, the address advanced by `page` pages.
+/// Stock builds 2 MiB and 4 KiB PTEs with the same `tree->hal->make_pte` (580.178.04 uvm_va_block.c:6576 in
+/// `block_gpu_pte_write_2m`, :6208 in `block_gpu_pte_write_4k`), `make_pte_pascal` (uvm_pascal_mmu.c:244-311),
+/// whose address field holds `phys >> 12` from bit 8 for every aperture (`ADDRESS_SYS` 53:8, `ADDRESS_VID` 32:8).
+/// A 2 MiB-aligned address leaves bits 16:8 zero, so OR-ing the page index in equals `make_pte` of
+/// `phys + page * 4 KiB`: the PTE a split writes for a page it leaves unchanged
+/// (`block_gpu_pte_big_split_write_4k`, uvm_va_block.c:6238).
+#[inline]
+pub const fn split_2m_pte(pte_2m: u64, page: usize) -> u64 {
+    pte_2m | ((page as u64 & 0x1ff) << 8)
+}
+
 /// Exact `make_sparse_pte_pascal`: `VALID_FALSE | VOL_TRUE`.
 #[inline]
 pub const fn make_sparse_pte() -> u64 {
@@ -170,32 +274,122 @@ pub const fn peer_protection(prot: Protection, has_nvlink: bool) -> Protection {
     }
 }
 
-/// Maps `UvmGpuMappingAttributes` (`mapping_type`, `caching_type`) to `(Protection, cached)`
-/// matching `uvm_mem_translate_gpu_attributes` / `uvm_map_external_allocation_on_gpu`.
+/// Resolve external mapping `(Protection, cached)` from user attributes and backing
+/// permissions/cacheability (`F1`/`F28`): read-only backings refuse writable requests
+/// with `INVALID_ACCESS_TYPE` and default to `ReadOnly`; default caching follows the
+/// backing's `gpu_cacheable` property rather than assuming all video/sysmem defaults.
 #[inline]
-pub const fn decode_external_attrs(
+pub const fn external_mapping_attributes(
     mapping_type: u32,
     caching_type: u32,
-    is_video: bool,
-) -> (Protection, bool) {
-    let prot = match mapping_type {
-        3 => Protection::ReadOnly,
-        2 => Protection::ReadWrite,
-        // 0 = Default, 1 = ReadWriteAtomic
-        _ => Protection::ReadWriteAtomic,
+    device_read_only: bool,
+    gpu_cacheable: bool,
+) -> Result<(Protection, bool), nv_rs_abi::NvStatus> {
+    let prot = match (device_read_only, mapping_type) {
+        (_, 3) | (true, 0) => Protection::ReadOnly,
+        (true, _) => return Err(super::status::INVALID_ACCESS_TYPE),
+        (false, 0 | 1) => Protection::ReadWriteAtomic,
+        (false, _) => Protection::ReadWrite,
     };
     let cached = match caching_type {
         1 => false, // ForceUncached
         2 => true,  // ForceCached
-        // 0 = Default: vidmem is cached in L2, sysmem is uncached (volatile)
-        _ => is_video,
+        _ => gpu_cacheable,
     };
-    (prot, cached)
+    Ok((prot, cached))
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
+    use std::{vec, vec::Vec};
+
+    #[test]
+    fn live_external_readers_use_backing_mapping_permissions() {
+        let node = include_str!("../../kernel/uvm_node.rs");
+        let bridge = include_str!("../../kernel/uvm_interface_ffi.rs");
+        let map = node
+            .split_once("fn map_external(")
+            .unwrap()
+            .1
+            .split_once("fn unmap_external(")
+            .unwrap()
+            .0;
+        for body in [
+            map,
+            bridge
+                .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes(")
+                .unwrap()
+                .1
+                .split_once("#[unsafe(no_mangle)]")
+                .unwrap()
+                .0,
+            bridge
+                .split_once("fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(")
+                .unwrap()
+                .1
+                .split_once("#[unsafe(no_mangle)]")
+                .unwrap()
+                .0,
+        ] {
+            assert!(body.contains("external_mapping_attributes("));
+            assert!(body.contains("backing.device_read_only"));
+        }
+    }
+
+    #[test]
+    fn live_external_pte_paths_pass_backing_cacheability() {
+        let node = include_str!("../../kernel/uvm_node.rs");
+        let bridge = include_str!("../../kernel/uvm_interface_ffi.rs");
+        let map = node
+            .split_once("fn map_external(")
+            .unwrap()
+            .1
+            .split_once("fn unmap_external(")
+            .unwrap()
+            .0;
+        let ptes = bridge
+            .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes(")
+            .unwrap()
+            .1
+            .split_once("#[unsafe(no_mangle)]")
+            .unwrap()
+            .0;
+        assert!(map.contains("backing.gpu_cacheable"));
+        assert!(ptes.contains("backing.gpu_cacheable"));
+    }
+
+    #[test]
+    fn channel_resource_ptes_are_privileged_and_priv_maps_read_only() {
+        // every id UVM_REGISTER_CHANNEL can map: per-TSG 0/1/2, per-GPU 3..6, 9 (sysmem), 10, 11
+        for id in [0u32, 1, 2, 3, 4, 5, 6, 9, 10, 11] {
+            for video in [true, false] {
+                let pte = channel_resource_pte(id, 0x1234_5000, video);
+                assert_ne!(pte & PTE_VALID_TRUE, 0, "id {id}: not valid");
+                assert_ne!(
+                    pte & PTE_PRIVILEGE_TRUE,
+                    0,
+                    "id {id}: user shaders can reach it"
+                );
+                let ro = pte & PTE_READ_ONLY_TRUE != 0;
+                assert_eq!(ro, matches!(id, 10 | 11), "id {id}: read-only {ro}");
+                // address and aperture are unchanged from the plain 4K encoder
+                let plain = make_pte_4k_kind(
+                    0x1234_5000,
+                    video,
+                    Protection::ReadWriteAtomic,
+                    true,
+                    PTE_KIND_PITCH,
+                );
+                assert_eq!(
+                    pte & 0x00ff_ffff_ffff_ff06,
+                    plain & 0x00ff_ffff_ffff_ff06,
+                    "id {id}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn exact_pascal_volta_pte_encodings() {
@@ -278,6 +472,137 @@ mod tests {
         assert_eq!(i1, 0x6f);
         assert_eq!(i0, 0xd6);
         assert_eq!(ip, 0);
+    }
+
+    #[test]
+    fn dir_child_slots_cover_every_va_index() {
+        // `index_bits_pascal` widths {2, 9, 9, 8}; the 4K page table has no children.
+        assert_eq!(
+            [0u8, 1, 2, 3, 4].map(dir_child_slots),
+            [4, 512, 512, 256, 0]
+        );
+        // The top 4K page of the 49-bit VA space indexes the last slot of every directory.
+        let (i3, i2, i1, i0, _) = va_indices_4k((1 << 49) - PAGE_4K);
+        assert_eq!(
+            [i3, i2, i1, i0].map(usize::from),
+            [0u8, 1, 2, 3].map(|depth| dir_child_slots(depth) - 1)
+        );
+    }
+
+    #[test]
+    fn dir_child_reads_and_records_one_slot() {
+        let mut children = [0u32; 512];
+        assert_eq!(dir_child(&children, 7, 6), None);
+        assert!(set_dir_child(&mut children, 7, 5));
+        assert_eq!(dir_child(&children, 7, 6), Some(5));
+        // only that slot
+        assert_eq!(dir_child(&children, 6, 6), None);
+        assert_eq!(dir_child(&children, 8, 6), None);
+        // an index the tree does not hold is no child
+        assert_eq!(dir_child(&children, 7, 5), None);
+        // a slot past the array is no child and is never written
+        assert_eq!(dir_child(&children, 512, 6), None);
+        assert!(!set_dir_child(&mut children, 512, 5));
+        // the root and an index past u32 are refused and leave the entry as it was
+        assert!(!set_dir_child(&mut children, 7, 0));
+        if let Ok(past_u32) = usize::try_from(1u64 << 32) {
+            assert!(!set_dir_child(&mut children, 7, past_u32));
+        }
+        assert_eq!(dir_child(&children, 7, 6), Some(5));
+        assert_eq!(children.iter().filter(|&&c| c != 0).count(), 1);
+    }
+
+    /// Host model of `SysmemPageTree`'s walk (kernel/uvm_node.rs `find_or_alloc_child`,
+    /// `find_child`): one child-index array per directory, the root at index 0, tables kept
+    /// until the whole tree goes.
+    struct TreeIndex {
+        children: Vec<Vec<u32>>,
+    }
+
+    impl TreeIndex {
+        fn new() -> Self {
+            Self {
+                children: vec![vec![0; dir_child_slots(0)]],
+            }
+        }
+
+        fn find_or_alloc(&mut self, parent: usize, slot: u16, depth: u8) -> usize {
+            if let Some(child) = dir_child(&self.children[parent], slot, self.children.len()) {
+                return child;
+            }
+            let child = self.children.len();
+            self.children.push(vec![0; dir_child_slots(depth)]);
+            assert!(set_dir_child(&mut self.children[parent], slot, child));
+            child
+        }
+
+        /// The PDE0 table and the 4K table for `va`, allocating as `write_pte_4k` does.
+        fn map_4k(&mut self, va: u64) -> (usize, usize) {
+            let (i3, i2, i1, i0, _) = va_indices_4k(va);
+            let p2 = self.find_or_alloc(0, i3, 1);
+            let p1 = self.find_or_alloc(p2, i2, 2);
+            let p0 = self.find_or_alloc(p1, i1, 3);
+            (p0, self.find_or_alloc(p0, i0, 4))
+        }
+
+        /// The PDE0 table for `va` and the 4K table under its slot, looking up only, as
+        /// `unmap_range` does.
+        fn find(&self, va: u64) -> Option<(usize, Option<usize>)> {
+            let (i3, i2, i1, i0, _) = va_indices_4k(va);
+            let tables = self.children.len();
+            let p2 = dir_child(&self.children[0], i3, tables)?;
+            let p1 = dir_child(&self.children[p2], i2, tables)?;
+            let p0 = dir_child(&self.children[p1], i1, tables)?;
+            Some((p0, dir_child(&self.children[p0], i0, tables)))
+        }
+    }
+
+    #[test]
+    fn tree_index_walk_finds_each_table_by_slot() {
+        // One 4K page in each of 600 consecutive 2 MiB slots from PDE0 slot 0xd6 of PDE1 slot
+        // 0x6f: the run spans four PDE0 tables (256 slots of 2 MiB each).
+        let base = 0x0000_7f8d_fac0_0000;
+        let count = 600;
+        // root, one PDE2 table, one PDE1 table, four PDE0 tables, one 4K table per 2 MiB slot
+        let tables = 1 + 1 + 1 + 4 + count;
+        let mut tree = TreeIndex::new();
+        let mut mapped = Vec::new();
+        for k in 0..count {
+            mapped.push(tree.map_4k(base + k as u64 * PAGE_2M));
+        }
+        assert_eq!(tree.children.len(), tables);
+        let mut page_tables: Vec<usize> = mapped.iter().map(|&(_, pt)| pt).collect();
+        page_tables.sort_unstable();
+        page_tables.dedup();
+        assert_eq!(page_tables.len(), count);
+        let mut pde0_tables: Vec<usize> = mapped.iter().map(|&(p0, _)| p0).collect();
+        pde0_tables.dedup();
+        assert_eq!(pde0_tables.len(), 4);
+
+        for (k, &(p0, pt)) in mapped.iter().enumerate() {
+            let va = base + k as u64 * PAGE_2M;
+            // a lookup finds the same tables
+            assert_eq!(tree.find(va), Some((p0, Some(pt))));
+            // every 4K page of that 2 MiB slot shares its table, and nothing is allocated
+            assert_eq!(tree.map_4k(va + PAGE_2M - PAGE_4K), (p0, pt));
+        }
+        assert_eq!(tree.children.len(), tables);
+
+        // The next 2 MiB slot has a PDE0 table but no 4K table under it: where
+        // `write_pte_2m` writes a 2 MiB PTE and `unmap_range` clears one.
+        assert_eq!(
+            tree.find(base + count as u64 * PAGE_2M),
+            Some((mapped[count - 1].0, None))
+        );
+        // a PDE1 slot never mapped has no PDE0 table
+        assert_eq!(tree.find(base + 8 * (1 << 29)), None);
+
+        // The same PDE1, PDE0 and PTE slot numbers under the next PDE2 slot get tables of their
+        // own: a new PDE1, PDE0 and 4K table, none shared with the first run.
+        let other = tree.map_4k(base + (1 << 38));
+        assert_eq!(tree.children.len(), tables + 3);
+        assert!(other.0 >= tables && other.1 >= tables);
+        assert_eq!(tree.find(base), Some((mapped[0].0, Some(mapped[0].1))));
     }
 
     #[test]

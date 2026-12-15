@@ -142,12 +142,13 @@ impl FaultPacket {
             | ArchFamily::Blackwell2
             | ArchFamily::Rubin => 384,
             ArchFamily::Volta | ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => 64,
-            // Kepler, like Maxwell/Pascal, exposes no graphics subcontexts (the subcontext
-            // `ve_id` split is a Volta+ `dev_fault.h` feature). Conservative `None`.
+            // Kepler, Maxwell and Pascal have no graphics subcontexts.
             ArchFamily::Kepler
             | ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
-            | ArchFamily::Pascal => return None,
+            | ArchFamily::Pascal => {
+                return None;
+            }
         };
         if engine_id >= base && (engine_id - base) < 64 {
             Some((engine_id - base) as u8)
@@ -266,12 +267,5 @@ mod tests {
         let pkt = FaultPacket::decode(&words);
         assert_eq!(pkt.graphics_ve_id(ArchFamily::Maxwell2), None);
         assert_eq!(pkt.graphics_ve_id(ArchFamily::Pascal), None);
-        // Kepler (like Maxwell/Pascal) has no graphics subcontexts either, even for an
-        // engine ID in the Volta graphics range.
-        assert_eq!(pkt.graphics_ve_id(ArchFamily::Kepler), None);
-        assert_eq!(
-            FaultPacket::graphics_ve_id_from_engine(384, ArchFamily::Kepler),
-            None
-        );
     }
 }

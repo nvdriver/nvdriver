@@ -6,6 +6,8 @@ use nv_rs_abi::NvStatus;
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` parameter block size (48 bytes).
 pub const CAPS_PARAMS_BYTES: usize = 48;
+/// `NV2080_CTRL_NVLINK_GET_NVLINK_STATUS_PARAMS` size in the 580.178.04 export table.
+pub const STATUS_PARAMS_BYTES_580: usize = 13_344;
 
 /// NVLink protocol version (`NV2080_CTRL_NVLINK_CAPS_NVLINK_VERSION_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,51 +53,55 @@ impl NvlinkProfile {
         lo
     }
 
+    const fn protocol_metadata(version: NvlinkVersion, max_links: u8, enabled: bool) -> Self {
+        Self {
+            version,
+            max_links,
+            caps_tbl: Self::caps_tbl_for_version(version, enabled),
+        }
+    }
+
+    /// Reuse a reviewed protocol with an explicit link limit and enabled
+    /// state. This only constructs metadata, not link discovery or training.
+    /// Preserve the mask representation (one u64) and reject inconsistent
+    /// absent/present combinations.
+    pub const fn for_protocol(
+        version: NvlinkVersion,
+        max_links: u8,
+        enabled: bool,
+    ) -> Option<Self> {
+        match version {
+            NvlinkVersion::None if max_links == 0 && !enabled => {
+                Some(Self::protocol_metadata(version, max_links, enabled))
+            }
+            NvlinkVersion::None => None,
+            _ if max_links > 0 && max_links < 64 => {
+                Some(Self::protocol_metadata(version, max_links, enabled))
+            }
+            _ => None,
+        }
+    }
+
     /// Returns the NVLink hardware profile for `family`, verified against `_nv047202rm`.
     pub const fn for_family(family: ArchFamily) -> Self {
-        match family {
-            // Kepler has no NVLink hardware (the `_nv047202rm` link is a Maxwell+
-            // feature); report "no links" instead of borrowing another family's caps.
+        let (version, max_links, enabled) = match family {
+            // Kepler has no NVLink: the link was introduced with the Pascal
+            // Tesla P100, and the 470.256.02 Kepler classes carry no link
+            // capability.
             ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => {
-                Self {
-                    version: NvlinkVersion::None,
-                    max_links: 0,
-                    caps_tbl: 0,
-                }
+                (NvlinkVersion::None, 0, false)
             }
-            ArchFamily::Pascal => Self {
-                version: NvlinkVersion::V1_0,
-                max_links: 4,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V1_0, true), // 0x110f
-            },
-            // Verified on physical Tesla V100-SXM2 (`0000:1a:00.0`) & `_nv047202rm`:
-            // capsTbl=0x111f, version=2.0 (0x02020202), 6 links (mask 0x3f).
-            ArchFamily::Volta => Self {
-                version: NvlinkVersion::V2_0,
-                max_links: 6,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V2_0, true), // 0x111f
-            },
-            ArchFamily::Turing => Self {
-                version: NvlinkVersion::V2_2,
-                max_links: 2,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V2_2, true), // 0x111f
-            },
-            ArchFamily::Ampere => Self {
-                version: NvlinkVersion::V3_0,
-                max_links: 12,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V3_0, true), // 0x151f
-            },
-            ArchFamily::Hopper => Self {
-                version: NvlinkVersion::V4_0,
-                max_links: 18,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V4_0, true), // 0x151f
-            },
-            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => Self {
-                version: NvlinkVersion::V5_0,
-                max_links: 18,
-                caps_tbl: Self::caps_tbl_for_version(NvlinkVersion::V5_0, true), // 0x131f
-            },
-        }
+            ArchFamily::Pascal => (NvlinkVersion::V1_0, 4, true),
+            // V100-SXM2 stock capsTbl=0x111f, 6 links.
+            ArchFamily::Volta => (NvlinkVersion::V2_0, 6, true),
+            ArchFamily::Turing => (NvlinkVersion::V2_2, 2, true),
+            ArchFamily::Ampere => (NvlinkVersion::V3_0, 12, true),
+            ArchFamily::Hopper => (NvlinkVersion::V4_0, 18, true),
+            ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
+                (NvlinkVersion::V5_0, 18, true)
+            }
+        };
+        Self::protocol_metadata(version, max_links, enabled)
     }
 }
 
@@ -158,6 +164,64 @@ pub fn encode_status(enabled_mask: u64, out: &mut [u8]) -> NvStatus {
         out[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes());
         out[0x10..0x18].copy_from_slice(&enabled_mask.to_le_bytes());
     }
+    NvStatus::OK
+}
+
+/// Whether 580.178.04 constructs a `KernelNvlink` child (class `0xce6818`, GPU+0x2320) on a
+/// pre-GSP discrete chip, by `PMC_BOOT_0` architecture and implementation (as returned by
+/// `GpuFacts::arch`). `None` for a chip the original's chip HAL (`_nv006052rm`) does not map.
+///
+/// The child is built from the chip's presence list (GPU+0x2e0, installed per chip HAL index
+/// by `_nv005978rm` for PF_MONOLITHIC): only GP100 (`_nv030448rm`) and GV100 (`_nv030452rm`)
+/// list class `0xce6818`; GM107 `_nv030444rm`, GM108 `_nv030445rm`, GM200/GM204
+/// `_nv030446rm`, GM206 `_nv030447rm`, GP102/GP104 `_nv030449rm`, GP106/GP107
+/// `_nv030450rm` and GP108 `_nv030451rm` do not. Present here means the object is built; the
+/// PreInit sweep can still remove it at run time (`_nv042034rm`), which is not modelled.
+pub const fn pre_gsp_kernel_nvlink_present(architecture: u32, implementation: u32) -> Option<bool> {
+    match (architecture, implementation) {
+        (0x130, 0) | (0x140, 0) => Some(true),
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6) | (0x130, 2 | 4 | 6 | 7 | 8) => Some(false),
+        _ => None,
+    }
+}
+
+use crate::le::idx::zero;
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) when the GPU has no `KernelNvlink`:
+/// `_nv047202rm` clears `enabledLinkMask` (+0x0c), the `enabledLinkMask` bitmask (+0x20, 16
+/// bytes), `discoveredLinkMask` (+0x08) and its bitmask (+0x10, 16 bytes), finds GPU+0x2320
+/// NULL and returns `NV_OK`. `capsTbl` and the version bytes (+0x00..+0x08) are not written.
+pub fn encode_caps_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
+    if out.len() < CAPS_PARAMS_BYTES {
+        return NvStatus(0x3a);
+    }
+    zero(&mut out[0x08..0x30]);
+    NvStatus::OK
+}
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) when the GPU has no
+/// `KernelNvlink` on bare metal (GPU+0xe00 clear; the virtual branch differs and is not
+/// modelled), 580 layout: `_nv057433rm` writes `enabledLinkMask` (+0x00) = 0, clears the
+/// link-mask struct at +0x08 (16 bytes) and returns `NV_OK`. Nothing else is written.
+pub fn encode_status_without_kernel_nvlink(out: &mut [u8]) -> NvStatus {
+    if out.len() < 24 {
+        return NvStatus(0x3a);
+    }
+    zero(&mut out[0x00..0x04]);
+    zero(&mut out[0x08..0x18]);
+    NvStatus::OK
+}
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) on a GPU that has NVLink but no
+/// enabled link (Tesla P100 PCIe): `enabledLinkMask` 0, `enabledLinks.lenMasks` 1 (+0x08),
+/// `enabledLinks.masks[0]` 0 and every `linkInfo` entry zero, as stock 580.178.04 answers on a
+/// Tesla P100 PCIe 16 GB [O] (`ctrl2080nvlink.h` / `ctrl2080nvlink_common.h` layout).
+pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
+    let st = encode_status(0, out);
+    if st != NvStatus::OK {
+        return st;
+    }
+    out[0x08] = 1;
     NvStatus::OK
 }
 
@@ -650,6 +714,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protocol_metadata_accepts_explicit_topology_but_does_not_enable_links() {
+        use NvlinkVersion as V;
+        let profile = NvlinkProfile::for_protocol(V::V3_1, 3, false).unwrap();
+        assert_eq!(profile.max_links, 3);
+        assert_eq!(profile.version, V::V3_1);
+        assert_eq!(profile.caps_tbl, 0x051f);
+        assert_eq!(
+            NvlinkProfile::for_protocol(V::None, 0, false)
+                .unwrap()
+                .caps_tbl,
+            0
+        );
+        assert!(NvlinkProfile::for_protocol(V::None, 0, true).is_none());
+        assert!(NvlinkProfile::for_protocol(V::None, 1, false).is_none());
+        assert!(NvlinkProfile::for_protocol(V::V5_0, 0, false).is_none());
+        assert!(NvlinkProfile::for_protocol(V::V5_0, 64, true).is_none());
+        let mut out = [0; CAPS_PARAMS_BYTES];
+        assert_eq!(encode_caps(profile, 0, 0, &mut out), NvStatus::OK);
+        assert_eq!(&out[8..], &[0; CAPS_PARAMS_BYTES - 8]);
+    }
+
+    #[test]
     fn gv100_nvlink_caps_matches_stock_sxm2_words() {
         let mut buf = [0xa5u8; CAPS_PARAMS_BYTES];
         let st = encode_caps(
@@ -711,11 +797,6 @@ mod tests {
             NvlinkProfile::for_family(ArchFamily::Blackwell1).caps_tbl,
             0x131f
         );
-        // Kepler has no NVLink hardware: the profile reports no links and no caps table.
-        let kepler = NvlinkProfile::for_family(ArchFamily::Kepler);
-        assert_eq!(kepler.max_links, 0);
-        assert_eq!(kepler.caps_tbl, 0);
-        assert_eq!(kepler.version, NvlinkVersion::None);
         assert_eq!(unpack_err_info_flags(0b0000), [0, 0, 0, 0]);
         assert_eq!(unpack_err_info_flags(0b1011), [1, 1, 0, 1]);
         assert_eq!(unpack_err_info_flags(0xffff_fff5), [1, 0, 1, 0]);

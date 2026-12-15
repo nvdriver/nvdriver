@@ -65,6 +65,26 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     mod.main(["--check"])
 
+    def test_rmapi_supplement_preserves_existing_memory_controls(self):
+        mod = _load("generate_rmapi_tables", "tools/generate_rmapi_tables.py")
+        data = json.loads(mod.DOSSIER.read_text(encoding="utf-8"))
+        text, count, _ = mod.render_table(data, mod.SUPPLEMENTAL_METHODS)
+        self.assertEqual(text, mod.TARGET.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(count, len(data["methods"]))
+        self.assertIn("m(0x4789f2, 0x410110, 0x10208, 0, 16, 43653)", text)
+        self.assertIn("m(0x4789f2, 0x410118, 0x8, 0, 8, 43651)", text)
+
+    def test_rmapi_supplement_deduplicates_identical_and_rejects_conflicting_rows(self):
+        mod = _load("generate_rmapi_tables", "tools/generate_rmapi_tables.py")
+        row = (1, 0x101, 8, 0, 4, 1)
+        data = {
+            "class_defs": [{"name": "Obj", "classId": 1, "ancestors": []}],
+            "methods": [[0x101, "_nv000001rm", 8, 0, 4, "Obj", "m"]],
+        }
+        self.assertEqual(mod.render_table(data, (row,)), mod.render_table(data))
+        with self.assertRaisesRegex(ValueError, "conflicting supplemental"):
+            mod.render_table(data, ((1, 0x101, 8, 0, 8, 1),))
+
     def test_find_rm_object_and_sha256_mismatch_under_O(self):
         for rel in (
             "tools/generate_pf_board_ids.py",

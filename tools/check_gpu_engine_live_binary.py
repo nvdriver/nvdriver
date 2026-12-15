@@ -17,7 +17,9 @@ Two things are written per case:
 
 1. `construct` lines: the construction-time value of every field the Rust engine states
    (`gpu/engine_bodies.rs::States`, `gpu/engine_bodies_more.rs`) and their arguments hold,
-   read from the constructed objects before any pass runs.
+   read from the constructed objects before any pass runs. `construct-pointer` lines give a
+   pointer field the Rust constructor states (`gpu/timer/construct.rs`) as `null`, an offset
+   into its own object, or `outside`.
 
 2. Per live callback, a `live` block:
      live <descriptor> <slot> <wrapper> <body> <locked>
@@ -503,6 +505,48 @@ FIELDS = (
     ("Lpwr", 0x1208, 8),
     ("OBJINFOROM", 0x1f80, 1),
 )
+# State fields added to the connected engine bodies after the original
+# construction snapshot was defined. Capture the actual constructed bytes;
+# do not infer initial values from the later lifecycle writes.
+FIELDS += (
+    ("KernelMemorySystem", 0x290, 4), ("KernelMemorySystem", 0x298, 8),
+    ("KernelGraphics[0]", 0x1e0, 8), ("OBJBSP[0]", 0x4b8, 8),
+    *((f"OBJMSENC[{i}]", 0x308, 8) for i in range(3)),
+    ("KernelCE[0]", 0x24c, 1), ("KernelCE[0]", 0x238, 8),
+    ("OBJUVM", 0x230, 8), ("OBJUVM", 0x218, 8),
+    ("KernelHwpm", 0x118, 4), ("KernelHwpm", 0x11c, 4), ("KernelHwpm", 0x124, 4),
+    *(("KernelHwpm", off, 8) for off in (0x130, 0x138, 0x140, 0x148)),
+    ("OBJHWPM", 0x8a0, 9 * 8),
+    *(("Nvlink", off, 8) for off in (0xc70, 0xc88, 0xc90, 0x30700)),
+    ("Nvlink", 0x30740, 4),
+    *(("Nvlink", 0xd30 + i * 0x14d8, 1) for i in range(6)),
+    ("OBJBIF", 0xa54, 0x144), ("OBJBIF", 0xbcb, 1),
+    ("MemoryManager", 0x460, 8), ("MemoryManager", 0xbc0, 4), ("MemoryManager", 0xcfc, 4),
+    ("KernelGmmu", 0x490, 8), ("OBJLSFM", 0x194, 4),
+    *(("Perf", off, 1) for off in (0x35d, 0x35f)),
+    ("Perf", 0x1b64, 4), ("Perf", 0x8e0c8, 24),
+    ("Perf", 0x8e0e4, 8), ("Perf", 0x8f210, 8), ("Perf", 0x881ec, 4),
+    *(("Therm", off, 1) for off in (0x348, 0x34b, 0x34c, 0x648, 0x708c, 0x708d)),
+    *(("Therm", off, 4) for off in (0x6eb0, 0x6eb4, 0x6ebc, 0x6ec0, 0x6ec4, 0x6ecc,
+                                    0x705c, 0x7064, 0x7114, 0x7124)),
+    ("Therm", 0x7180, 8), ("Therm", 0x7788, 8),
+    ("Graphics[0]", 0x1589, 2), ("Graphics[0]", 0x1604, 4),
+    ("Graphics[0]", 0x1620, 4), ("Graphics[0]", 0x162c, 4),
+)
+# OBJTMR ConstructEngine _nv059547rm with _nv049710rm (gpu/timer/construct.rs): the
+# property byte it tests, the words it stores, and the two bytes of every alarm-pool entry.
+FIELDS += (
+    ("OBJTMR", 0x24b, 1), ("OBJTMR", 0x251c, 1), ("OBJTMR", 0x2510, 8),
+    ("OBJTMR", 0x2520, 8), ("OBJTMR", 0x2068, 8),
+) + tuple(("OBJTMR", 0x268 + 0x50 * entry + field, 1)
+          for entry in range(96) for field in (0x20, 0x30))
+# Pointer fields it stores, written as `construct-pointer <label>+<offset> <target>`: `null`,
+# `+<offset>` into the same object, or `outside` (the spinlock). The free-list heads, the next
+# link of every entry of both pools, and the event +24f8 (null unless OBJTMR+24b is set).
+OBJECT_POINTERS = (
+    ("OBJTMR", 0x2500), ("OBJTMR", 0x260), ("OBJTMR", 0x2070), ("OBJTMR", 0x24f8),
+) + tuple(("OBJTMR", 0x268 + 0x50 * entry + 0x48) for entry in range(96)) \
+  + tuple(("OBJTMR", 0x2078 + 0x20 * entry + 0x18) for entry in range(36))
 # Fields of other engines' objects: (label, GPU child offset, offset in that object, bytes).
 FOREIGN = (
     ("gpu_2068_337", 0x2068, 0x337, 1), ("gpu_1ec0_4384", 0x1ec0, 0x4384, 4),
@@ -891,6 +935,12 @@ def construct(selected):
     for label, offset, width in FIELDS:
         pointer = live["objects"][label][0]
         lines.append(f"construct {label}+{offset:x} {E.read(pointer + offset, width).hex()}")
+    for label, offset in OBJECT_POINTERS:
+        pointer, size = live["objects"][label]
+        value = E.q(pointer + offset)
+        target = ("null" if value == 0 else
+                  f"+{value - pointer:x}" if pointer <= value < pointer + size else "outside")
+        lines.append(f"construct-pointer {label}+{offset:x} {target}")
     for label, child, offset, width in FOREIGN:
         pointer = E.q(gpu + child)
         lines.append(f"construct {label} " +

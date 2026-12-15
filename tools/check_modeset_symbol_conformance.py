@@ -38,6 +38,10 @@ import tempfile
 from pathlib import Path
 from typing import Iterator
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
+import stock_abi  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 VERSION_MK = ROOT / "version.mk"
 RUST_OBJ = ROOT / "kernel-open/nvidia/nv-rust.o_binary"
@@ -121,18 +125,6 @@ _SYMBOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 # struct modversion_info { unsigned long crc; char name[MODULE_NAME_LEN - sizeof(unsigned long)]; }
 _MODULE_NAME_LEN = 64
 _ULONG_SIZE = struct.calcsize("N")
-# GNU readelf pads the bracketed index ("[ 5]"), so match the row instead of splitting it.
-_SECTION_ROW_RE = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+\S+\s+(\S+)\s+(\S+)")
-
-
-def read_section_bytes(ko: Path, section: str) -> bytes | None:
-    """Raw bytes of an ELF section, or None when the section is absent."""
-    for line in run("readelf", "-SW", str(ko)).splitlines():
-        match = _SECTION_ROW_RE.match(line)
-        if match and match.group(1) == section:
-            offset, size = int(match.group(2), 16), int(match.group(3), 16)
-            return ko.read_bytes()[offset : offset + size]
-    return None
 
 
 def _parse_compact_versions(data: bytes) -> dict[str, str] | None:
@@ -178,10 +170,14 @@ def parse_versions_section(data: bytes) -> dict[str, str]:
 
 
 def parse_modversions(path: Path) -> dict[str, str] | None:
-    """Return symbol -> CRC mapping from __versions, or None if CONFIG_MODVERSIONS is off."""
+    """Return imported symbol CRCs, or None if CONFIG_MODVERSIONS is off."""
     out: dict[str, str] = {}
     modprobe_bin = find_tool("modprobe")
     with uncompressed_ko(path) as ko:
+        # Basic records omit long names even when kmod reports a successful dump.
+        extended = read_extended_modversions(ko)
+        if extended is not None:
+            return extended
         proc = subprocess.run(
             [modprobe_bin, "--dump-modversions", str(ko)],
             capture_output=True,
@@ -237,6 +233,7 @@ def evaluate_conformance(
     skipped_exact_gate: bool = False,
     allowed_crc_differences: frozenset[str] = frozenset(),
     stock_modeset_symvers: dict[str, str] | None = None,
+    require_stock_pair_check: bool = False,
 ) -> dict:
     required_from_nvidia = sorted((stock_ms_und | stock_drm_und) & stock_nv_def)
     drm_from_modeset = sorted(stock_drm_und & stock_ms_def)
@@ -306,7 +303,14 @@ def evaluate_conformance(
 
     nv_rs_direct_collisions = sorted(s for s in nv_rs_symvers if s in required_from_nvidia)
 
-    unexpected_crc_mismatches = [m for m in crc_mismatches if m["symbol"] not in allowed_crc_differences]
+    allowed_crc_mismatches = []
+    unexpected_crc_mismatches = []
+    for mismatch in crc_mismatches:
+        if (mismatch["symbol"] in allowed_crc_differences
+                and mismatch["stock_crc"] is not None and mismatch["bridge_crc"] is not None):
+            allowed_crc_mismatches.append(mismatch)
+        else:
+            unexpected_crc_mismatches.append(mismatch)
     stock_pair_checked = stock_modeset_symvers is not None and stock_drm_crcs is not None
     stock_pair_crc_mismatches = []
     if stock_modeset_symvers is not None and stock_drm_crcs is not None:
@@ -318,7 +322,11 @@ def evaluate_conformance(
             }
             for symbol in drm_from_modeset
             if symbol.startswith("nvKmsKapi")
-            and stock_drm_crcs.get(symbol) != stock_modeset_symvers.get(symbol)
+            and (
+                symbol not in stock_drm_crcs
+                or symbol not in stock_modeset_symvers
+                or stock_drm_crcs[symbol] != stock_modeset_symvers[symbol]
+            )
         ]
     exact_checks = {
         "stock_required_nvidia_symbol_count_nonzero": len(required_from_nvidia) > 0,
@@ -326,7 +334,10 @@ def evaluate_conformance(
         "all_stock_modeset_drm_modversions_crcs_match": (not modversions_mismatch) and not unexpected_crc_mismatches,
     }
     internal_checks = {
-        "stock_drm_modeset_nvkmskapi_crcs_match": not stock_pair_crc_mismatches,
+        "stock_drm_modeset_nvkmskapi_crcs_match": (
+            (not stock_pair_crc_mismatches)
+            and (stock_pair_checked or not require_stock_pair_check)
+        ),
         "all_bridge_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == 8
             and len(missing_rust_defs) == 0
@@ -350,7 +361,7 @@ def evaluate_conformance(
         "required_from_nvidia": required_from_nvidia,
         "drm_from_modeset": drm_from_modeset,
         "allowed_crc_differences": sorted(allowed_crc_differences),
-        "allowed_crc_mismatches": [m for m in crc_mismatches if m["symbol"] in allowed_crc_differences],
+        "allowed_crc_mismatches": allowed_crc_mismatches,
         "unexpected_crc_mismatches": unexpected_crc_mismatches,
         "stock_drm_modeset_nvkmskapi_checked": stock_pair_checked,
         "stock_drm_modeset_nvkmskapi_crc_mismatches": stock_pair_crc_mismatches,
@@ -401,6 +412,13 @@ def main() -> int:
         help="stock nvidia.ko that provides the RM ops (default: modinfo -n nvidia)",
     )
     parser.add_argument(
+        "--target-stock-abi",
+        help=(
+            "stock release to conform to: 580, 620 or a full release such as 620.73.04 "
+            f"(default: ${stock_abi.ENV}); makes the exact gate mandatory"
+        ),
+    )
+    parser.add_argument(
         "--report",
         help="report path (default: reports/modeset-symbol-conformance.json)",
     )
@@ -425,6 +443,7 @@ def main() -> int:
     args = parser.parse_args()
 
     report_out = Path(args.report) if args.report else REPORT_OUT
+    target = stock_abi.target_abi(args.target_stock_abi)
 
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
@@ -443,8 +462,10 @@ def main() -> int:
             return 2
     reference_version = read_reference_driver_version()
     stock_nvidia_version = run(modinfo_bin, "-F", "version", str(stock_nv_ko)).strip()
+    stock_abi.require_stock_release(target, stock_nvidia_version)
     strict_conformance = (
-        os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
+        target is not None
+        or os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
         or bool(args.stock_modeset_ko or args.stock_drm_ko or args.stock_nvidia_ko or args.stock_symvers)
         or any(os.environ.get(key) for key in (
             "NV_RS_STOCK_MODESET_KO", "NV_RS_STOCK_DRM_KO", "NV_RS_STOCK_NVIDIA_KO",
@@ -517,6 +538,7 @@ def main() -> int:
         skipped_exact_gate=skipped_exact_gate,
         allowed_crc_differences=frozenset(args.allow_crc_difference),
         stock_modeset_symvers=stock_modeset_symvers,
+        require_stock_pair_check=bool(args.stock_symvers),
     )
     report["stock_symvers"] = str(stock_symvers_path) if stock_modeset_symvers is not None else None
     passed = report["passed"]

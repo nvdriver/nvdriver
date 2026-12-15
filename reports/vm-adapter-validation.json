@@ -10,7 +10,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 20,
+      "dma_poll_reads": 23,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -40,7 +40,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 20,
+      "dma_poll_reads": 23,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -88,17 +88,17 @@
     "-device",
     "edu,addr=01.0,dma_mask=4294967295",
     "-kernel",
-    "/home/jesusisgod/Documents/nvdriver/target/vm/vmlinuz",
+    "/mnt/fast-storage/projects/nvdriver-contrib.PcQwGl/headless-guest-sandbox/rmapi-page-batch-production-d8839439/target/vm/vmlinuz",
     "-initrd",
-    "/home/jesusisgod/Documents/nvdriver/target/vm/initramfs.cpio.gz",
+    "/mnt/fast-storage/projects/nvdriver-contrib.PcQwGl/headless-guest-sandbox/rmapi-page-batch-production-d8839439/target/vm/initramfs.cpio.gz",
     "-append",
     "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel"
   ],
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
-    "target/vm/vmlinuz": "f080f76ab2012d27d408635dab803f4cda43f706639c8f98515702762df60b2d",
-    "target/vm/initramfs.cpio.gz": "4a791e0f945dceb26b2eca2954548ab0f2e70d9e519c087d47e6fb27cdb21f3c",
-    "target/vm-module/nv_rs_edu_test.ko": "5b6332ac5a8a85bdc1016380708e9dcbbf914243e1cf8865d1bf55104cc5c704"
+    "target/vm/vmlinuz": "f464286ec94db4bfb112a60250eee25630131305a0478c01ee7e9ea46e240130",
+    "target/vm/initramfs.cpio.gz": "e63ab1dd72824960356b9208b850a9aedd5757038683fffa23102f43fdd1489f",
+    "target/vm-module/nv_rs_edu_test.ko": "1a054cee8c5be28f33a7c680b1d3568b7c3f0d6b385b55f303ea09fd00e6b0ce"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }

@@ -170,6 +170,22 @@ pub mod chip {
             }
         }
 
+        /// NUL-terminated `dev_err` text when this chip's pre-GSP pack is not loaded.
+        /// Names the `request_firmware` path and `tools/extract_gv100_firmware.py`.
+        pub const fn missing_firmware_log(self) -> &'static [u8] {
+            match self {
+                Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gm20x.fw failed; extract with tools/extract_gv100_firmware.py --family gm20x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+                Self::Gp100 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with tools/extract_gv100_firmware.py --family gp100, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+                Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => {
+                    b"pre-gsp firmware: nvidia-rs/580.178.04/gp10x.fw failed; extract with tools/extract_gv100_firmware.py --family gp10x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
+                }
+            }
+        }
+
         /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
         /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
@@ -306,14 +322,19 @@ pub enum MmioOp {
 /// - `_nv040836rm`: `gmmuInstBlkInitPdb_GM20X` (adds per-VAS big page size bit 11)
 /// - `_nv040839rm`: `gmmuInstBlkInitVaLimit_GM10X`
 /// - `_nv040940rm`: `gmmuInvalidateTlbPdb_GM10X` (`0x100cb8` only)
-/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc` + `0x100c80` bit 15)
+/// - `_nv040639rm`: wait for `0x100c80` bits 23:16 (`PRI_FIFO_SPACE`) nonzero, before the trigger
+/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc`, then `0x100c80` bit 15 set)
 pub mod mmu_v1 {
     use super::chip::ChipId;
     use super::MmioOp;
     use nv_rs_abi::NvStatus;
 
+    /// The two `NV_PFB_PRI_MMU_CTRL` waits are the same on Maxwell and Pascal: stock installs
+    /// `_nv040639rm` (HAL slot `0x160`, wait for `PRI_FIFO_SPACE` nonzero) and `_nv040663rm`
+    /// (slot `0x168`, trigger then wait for `PRI_FIFO_EMPTY` set) for both families.
+    pub use super::mmu_v2_pascal::{invalidate_space, MMU_CTRL_PRI_FIFO_EMPTY};
+
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
-    pub const NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT: u32 = 1 << 15;
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     /// `_nv041678rm`: `NV_PFB_CSTATUS` / `NV_USABLE_FB_SIZE_IN_MB` (`reg << 20`).
@@ -696,7 +717,9 @@ pub mod mmu_v1 {
         pub ack_type: u8,
     }
 
-    /// Exact `_nv040940rm` + `_nv040663rm` Maxwell TLB invalidation MMIO trace.
+    /// Exact `_nv040940rm` + `_nv040663rm` Maxwell TLB invalidation MMIO trace. The final poll
+    /// waits for `PRI_FIFO_EMPTY` (bit 15) to be set, which is also what an idle MMU reads.
+    /// The caller waits for [`invalidate_space`] first (`_nv040639rm`).
     /// Note: Maxwell writes ONLY `0x100cb8` (`NV_PFB_PRI_MMU_INVALIDATE_PDB`),
     /// never `0x100cec` (which was introduced on Pascal).
     pub fn encode_tlb_invalidate_mmio(p: TlbInvalidateParams) -> [MmioOp; 3] {
@@ -726,8 +749,8 @@ pub mod mmu_v1 {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT,
-                expect: 0,
+                mask: MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -756,6 +779,23 @@ pub mod mmu_v2_pascal {
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     pub const NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB: u32 = 0x0010_0cec;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_SPACE` (23:16): room for a new invalidate.
+    pub const MMU_CTRL_PRI_FIFO_SPACE: u32 = 0x00ff_0000;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY` (15): 1 once the invalidates sent are done. An
+    /// idle P100 reads `0x0020_8001` (space 0x20, empty set).
+    pub const MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
+
+    /// A TLB invalidate may be sent: the PRI FIFO has space (as nouveau's
+    /// `gf100_vmm_invalidate` and NVIDIA's open RM wait before the writes).
+    pub const fn invalidate_space(ctrl: u32) -> bool {
+        ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_SPACE != 0
+    }
+
+    /// The invalidates sent are done: the PRI FIFO is empty again (`PRI_FIFO_EMPTY` set, as
+    /// nouveau waits for after the trigger).
+    pub const fn invalidate_done(ctrl: u32) -> bool {
+        ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_EMPTY != 0
+    }
 
     /// Pascal fault interrupt control via `NV_PMC_INTR_EN_SET(0)` / `NV_PMC_INTR_EN_CLEAR(0)`
     /// (`_nv040696rm` / `_nv040684rm`), vs Volta `NV_PFB_PRI_MMU_FAULT_BUFFER_*` (`0x100a2c`/`0x100a34`).
@@ -777,6 +817,91 @@ pub mod mmu_v2_pascal {
         pub entry_size: u8,
         pub num_sub_levels: u8,
         pub is_page_table: bool,
+    }
+
+    /// One 2 MiB Pascal BAR1 page-table span backed by owned VRAM.
+    ///
+    /// The caller must zero all five table pages before writing the returned
+    /// entries. Unused directory slots and PTEs must remain invalid.
+    pub struct Bar1VramSpan {
+        table: u64,
+        data: u64,
+        pages: u16,
+    }
+
+    impl Bar1VramSpan {
+        pub const PAGE: u64 = 0x1000;
+        pub const VA: u64 = 0x20_0000;
+        pub const TABLE_BYTES: u64 = 5 * Self::PAGE;
+
+        pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
+            if table == 0
+                || data == 0
+                || bytes == 0
+                || bytes > Self::VA
+                || (table | data | bytes) & (Self::PAGE - 1) != 0
+            {
+                return None;
+            }
+            let table_end = table.checked_add(Self::TABLE_BYTES)?;
+            let data_end = data.checked_add(bytes)?;
+            if table_end > 1 << 37 || data_end > 1 << 37 || (table < data_end && data < table_end) {
+                return None;
+            }
+            Some(Self {
+                table,
+                data,
+                pages: (bytes / Self::PAGE) as u16,
+            })
+        }
+
+        pub fn directories(&self) -> [(u64, u64); 4] {
+            let single = |page| {
+                encode_pde_single(PdeSingleParams {
+                    aperture: Aperture::VideoMemory,
+                    volatile: false,
+                    addr: self.table + page * Self::PAGE,
+                })
+            };
+            let dual = encode_pde_multi(PdeMultiParams {
+                aperture_big: Aperture::Invalid,
+                vol_big: false,
+                addr_big: 0,
+                aperture_small: Aperture::VideoMemory,
+                vol_small: false,
+                addr_small: self.table + 4 * Self::PAGE,
+            });
+            // VA = 2 MiB uses PDE0 index 1 and zero for the upper indices.
+            [
+                (0, single(1)),
+                (Self::PAGE, single(2)),
+                (2 * Self::PAGE, single(3)),
+                (3 * Self::PAGE + 16 + 8, dual[1]),
+            ]
+        }
+
+        pub fn pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.pages {
+                return None;
+            }
+            let page = u64::from(index);
+            let word = encode_pte(PteParams {
+                valid: true,
+                aperture: Aperture::VideoMemory,
+                volatile: false,
+                encrypted: false,
+                privilege: false,
+                read_only: false,
+                atomic_disable: true,
+                phys_addr: self.data + page * Self::PAGE,
+                peer_id: 0,
+                comptagline: 0,
+                kind: 0,
+            });
+            // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
+            // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
+            Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+        }
     }
 
     /// Exact `_nv040762rm` (`gmmuFmtInitLevels_GP10X`): 6 levels covering 49-bit VA.
@@ -1138,8 +1263,8 @@ pub mod mmu_v2_pascal {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: 1 << 15,
-                expect: 0,
+                mask: MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -1504,6 +1629,65 @@ pub mod pre_gsp_boot {
             },
         ]
     }
+
+    /// Poll iterations for `exec_mmio_ops`. Matches the kernel bring-up loops
+    /// (10_000 x 1 us); a poll that never matches must fail loudly, never
+    /// silently continue with the last observed value.
+    pub const MMIO_POLL_ITERATIONS: u32 = 10_000;
+
+    /// Failure classes for `exec_mmio_ops`. `Register` preserves the provider's
+    /// own error; `BusLost` is a `0xffff_ffff`/`0xbad*` BAR0 readback (device
+    /// gone or reset); `Timeout` means the poll exhausted `MMIO_POLL_ITERATIONS`
+    /// without matching.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ExecError<E> {
+        Register(E),
+        BusLost,
+        Timeout,
+    }
+
+    /// Executes a slice of `MmioOp` against a caller-owned register provider,
+    /// returning the last read value (if any). Polls are decomposed into plain
+    /// `Read32` operations, so the provider never receives `Poll32`. A poll
+    /// that reads a lost BAR0 (`0xffff_ffff` or `0xbad*_****`) or never reaches
+    /// its condition is an error instead of a silent success with a stale
+    /// readback.
+    pub fn exec_mmio_ops<E: Copy>(
+        mut apply: impl FnMut(MmioOp) -> Result<u32, E>,
+        ops: &[MmioOp],
+        mut delay_us: impl FnMut(),
+    ) -> Result<u32, ExecError<E>> {
+        let mut last_read = 0u32;
+        for &op in ops {
+            match op {
+                MmioOp::Write32 { .. } => {
+                    apply(op).map_err(ExecError::Register)?;
+                }
+                MmioOp::Read32 { .. } => {
+                    last_read = apply(op).map_err(ExecError::Register)?;
+                }
+                MmioOp::Poll32 { reg, mask, expect } => {
+                    let mut matched = false;
+                    for _ in 0..MMIO_POLL_ITERATIONS {
+                        let value = apply(MmioOp::Read32 { reg }).map_err(ExecError::Register)?;
+                        if value == u32::MAX || value >> 20 == 0xbad {
+                            return Err(ExecError::BusLost);
+                        }
+                        last_read = value;
+                        if value & mask == expect {
+                            matched = true;
+                            break;
+                        }
+                        delay_us();
+                    }
+                    if !matched {
+                        return Err(ExecError::Timeout);
+                    }
+                }
+            }
+        }
+        Ok(last_read)
+    }
 }
 
 /// Maxwell & Pascal FIFO Runlist (8-byte entries), CCSR (`0x800000`), and PBDMA/RAMFC
@@ -1558,6 +1742,85 @@ pub mod fifo {
         profile_for_chip(chip).runlist_entry_bytes
     }
 
+    /// Chips whose copy-engine runlists are read from the PTOP device-info table.
+    pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
+        matches!(
+            chip,
+            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+        )
+    }
+
+    /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
+    pub fn copy_runlist_mask(copy: [Option<u8>; 9]) -> u32 {
+        copy.into_iter().flatten().fold(0, |mask, runlist| {
+            mask | (1u32 << (u32::from(runlist) & 31))
+        })
+    }
+
+    /// Runlists 1..=5 are video runlists. 16-byte runlist chips always skip the hardware TSG
+    /// preempt there. Maxwell keeps that guard unless PTOP confirms a copy engine on the runlist.
+    /// Pascal puts copy engines there, so it preempts in hardware.
+    pub const fn skips_tsg_preempt(
+        legacy_8b_runlist: bool,
+        is_maxwell: bool,
+        runlist: u8,
+        copy_runlist_mask: u32,
+    ) -> bool {
+        matches!(runlist, 1..=5)
+            && (!legacy_8b_runlist
+                || (is_maxwell && (copy_runlist_mask & (1u32 << (runlist as u32))) == 0))
+    }
+
+    /// Decode the copy-engine records in the Pascal PTOP device-info table.
+    pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
+        let mut copy = [None; 9];
+        let mut fields = 0u8;
+        let mut instance = None;
+        let mut runlist = None;
+        let mut engine_type = None;
+
+        for word in words {
+            if word == u32::MAX || word >> 20 == 0xbad {
+                return None;
+            }
+            let tag = word & 3;
+            if word == 0 && fields == 0 {
+                continue;
+            }
+            if tag == 0 || fields & (1 << tag) != 0 {
+                return None;
+            }
+            fields |= 1 << tag;
+            match tag {
+                1 => instance = Some(((word >> 26) & 15) as usize),
+                2 if word & 16 != 0 => runlist = Some(((word >> 21) & 15) as u8),
+                3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
+                _ => {}
+            }
+            if word >> 31 != 0 {
+                continue;
+            }
+
+            let ce = match engine_type? {
+                ty @ 1..=3 => Some((ty - 1) as usize),
+                0x13 => Some(instance?),
+                _ => None,
+            };
+            if let Some(ce) = ce {
+                let slot = copy.get_mut(ce)?;
+                if slot.replace(runlist?).is_some() {
+                    return None;
+                }
+            }
+            fields = 0;
+            instance = None;
+            runlist = None;
+            engine_type = None;
+        }
+
+        (fields == 0).then_some(copy)
+    }
+
     /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
     pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
         [chid & 0x0fff, 0]
@@ -1579,6 +1842,33 @@ pub mod fifo {
             | ((tsg_length as u32) << 16);
         let w1 = tsg_id & 0x0fff;
         [w0, w1]
+    }
+
+    /// Pascal TSG identifier, timeslice and member count share word zero.
+    pub const fn encode_pascal_runlist_tsg(
+        id: u32,
+        length: u8,
+        scale: u8,
+        timeout: u8,
+    ) -> Option<[u32; 2]> {
+        if id >= 4096 || length >= 64 || scale >= 16 {
+            return None;
+        }
+        let control = (1 << 13) | (scale as u32) << 14 | (timeout as u32) << 18;
+        Some([id | control | (length as u32) << 26, 0])
+    }
+
+    /// Pascal stores the CHID/runqueue and VRAM instance page in separate words.
+    pub const fn encode_pascal_runlist_channel(entry: [u32; 4]) -> Option<[u32; 2]> {
+        if entry[0] & 0x30 != 0 || entry[3] > 0xfff {
+            return None;
+        }
+        let channel = entry[2] & 0xfff;
+        let runqueue = (entry[0] >> 1) & 1;
+        Some([
+            channel | (runqueue << 14),
+            (entry[2] >> 12) | (entry[3] << 20),
+        ])
     }
 
     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
@@ -1723,6 +2013,118 @@ mod tests {
             self.bytes[start..start + length].copy_from_slice(&value.to_le_bytes()[..length]);
             Ok(())
         }
+    }
+
+    #[test]
+    fn gtx_850m_copy_runlists_come_from_ptop_and_preempt_in_hardware() {
+        // Nonzero words of BAR0 0x22700, read on a GTX 850M (10de:1391) under the stock 580.178.04.
+        let gm107 = [
+            0x8006183e, 0x80000003, 0x400005, 0x90828c3e, 0x80000007, 0x1040ad, 0x9403aa3e,
+            0x8000000f, 0x1060dd, 0x84289e3e, 0x80000043, 0x84085, 0x8c679c3e, 0x80000037, 0x87095,
+            0x8848243e, 0x8000003b, 0x1c80cd,
+        ];
+        let copy = fifo::pascal_copy_runlists(gm107).unwrap();
+        assert_eq!(copy[..3], [Some(4), None, Some(0)]);
+        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm107));
+        let mask = fifo::copy_runlist_mask(copy);
+        assert_ne!(mask & (1 << 4), 0);
+        assert_ne!(mask & (1 << 0), 0);
+        for video_runlist in [1, 2, 3, 5] {
+            assert_eq!(mask & (1 << video_runlist), 0);
+            assert!(fifo::skips_tsg_preempt(true, true, video_runlist, mask));
+            assert!(fifo::skips_tsg_preempt(true, true, video_runlist, 0));
+            // 16-byte runlist chips keep the video guard whatever PTOP says.
+            assert!(fifo::skips_tsg_preempt(false, false, video_runlist, mask));
+            assert!(fifo::skips_tsg_preempt(
+                false,
+                false,
+                video_runlist,
+                u32::MAX
+            ));
+            // Pascal puts copy engines on these runlists and preempts in hardware.
+            assert!(!fifo::skips_tsg_preempt(true, false, video_runlist, 0));
+        }
+        assert!(!fifo::skips_tsg_preempt(true, true, 4, mask));
+        assert!(!fifo::skips_tsg_preempt(true, true, 0, mask));
+        assert!(!fifo::skips_tsg_preempt(true, true, 6, mask));
+        assert!(!fifo::skips_tsg_preempt(false, false, 0, 0));
+        assert!(!fifo::skips_tsg_preempt(false, false, 6, 0));
+        let malformed_mask = fifo::pascal_copy_runlists([u32::MAX])
+            .map(fifo::copy_runlist_mask)
+            .unwrap_or(0);
+        assert_eq!(malformed_mask, 0);
+        assert!(fifo::skips_tsg_preempt(true, true, 4, malformed_mask));
+        assert!(!fifo::copy_runlists_from_ptop(chip::ChipId::Gm204));
+        assert!(!fifo::skips_tsg_preempt(true, true, 0, 0));
+        assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));
+        assert!(!fifo::skips_tsg_preempt(true, false, 4, mask));
+        assert!(fifo::skips_tsg_preempt(false, false, 4, 1 << 4));
+    }
+
+    #[test]
+    fn pascal_copy_runlists_match_next_p100_and_p104() {
+        // PR #282 hardware fixtures (7d19fff). Nonzero words from the hardware PTOP table at BAR0 0x22700.
+        let gp100 = [
+            0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e,
+            0x8000004f, 0x41040b5, 0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043,
+            0x84015, 0x8c679c3e, 0x80000037, 0x87095, 0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e,
+            0x8000003b, 0x41cc08d, 0xa1052c3e, 0x8000004f, 0xc1040e5, 0xa525ae3e, 0x8000004f,
+            0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
+            0x800b320e, 0x8000004b, 0xa00001,
+        ];
+        let gp104 = [
+            0x8006183e, 0x80000003, 0x400005, 0x9c028c3e, 0x8000004f, 0x1040ad, 0xa0030e3e,
+            0x8000004f, 0x41040b5, 0x94a3aa3e, 0x8000004f, 0x81040dd, 0x8c679c3e, 0x80000037,
+            0x87095, 0x98c52c3e, 0x8000004f, 0xc1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(gp100),
+            Some([
+                Some(6),
+                Some(7),
+                Some(0),
+                Some(8),
+                Some(9),
+                Some(10),
+                None,
+                None,
+                None,
+            ])
+        );
+        assert_eq!(
+            fifo::pascal_copy_runlists(gp104),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ])
+        );
+
+        // A data word with runlist 5 followed by each direct CE type.
+        for ty in 1..=3 {
+            let copy = fifo::pascal_copy_runlists([0x80a0_0012, (ty << 2) | 3]).unwrap();
+            assert_eq!(copy[(ty - 1) as usize], Some(5));
+        }
+        let ce2 = [0x80a0_0012, 0x0f];
+        assert_eq!(fifo::pascal_copy_runlists(ce2.into_iter().chain(ce2)), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0], ce2[0], ce2[1]]), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0]]), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0], 0, ce2[1]]), None);
+        assert_eq!(fifo::pascal_copy_runlists([ce2[0], 0x4f]), None);
+        assert_eq!(fifo::pascal_copy_runlists([0x0f]), None);
+        assert_eq!(fifo::pascal_copy_runlists([0x80a0_0002, 0x0f]), None);
+        assert_eq!(
+            fifo::pascal_copy_runlists([ce2[0], 0x8000_004f, 0x2400_0001]),
+            None
+        );
+        assert_eq!(fifo::pascal_copy_runlists([u32::MAX]), None);
+        assert_eq!(fifo::pascal_copy_runlists([0xbad0_0000]), None);
     }
 
     #[test]
@@ -1924,6 +2326,41 @@ mod tests {
     }
 
     #[test]
+    fn pascal_bar1_vram_span_has_distinct_userd_pages() {
+        use mmu_v2_pascal::Bar1VramSpan as Span;
+        let table = 0x3fcd_fa000;
+        let data = 0x3fce_00000;
+        let span = Span::new(table, data, Span::VA).unwrap();
+        for index in 0..512 {
+            let (offset, pte) = span.pte(index).unwrap();
+            assert_eq!(offset, 4 * Span::PAGE + 8 * u64::from(index));
+            assert_eq!(pte & 7, 1); // Valid with a VRAM aperture.
+            assert_eq!(
+                ((pte >> 8) & 0x01ff_ffff) << 12,
+                data + u64::from(index) * Span::PAGE
+            );
+        }
+        assert!(span.pte(512).is_none());
+        assert!(Span::new(data, data, Span::PAGE).is_none());
+        assert!(Span::new(table, data, Span::VA + Span::PAGE).is_none());
+        assert_eq!(
+            span.directories(),
+            [
+                (0, 0x3fcdfb02),
+                (0x1000, 0x3fcdfc02),
+                (0x2000, 0x3fcdfd02),
+                (0x3018, 0x3fcdfe02),
+            ],
+        );
+        assert_eq!(span.pte(0), Some((0x4000, 0x3fce0081)));
+        assert_eq!(span.pte(511), Some((0x4ff8, 0x3fcfff81)));
+        let limit = 1u64 << 37;
+        assert!(Span::new(table, limit - Span::PAGE, Span::PAGE).is_some());
+        assert!(Span::new(table, limit, Span::PAGE).is_none());
+        assert!(Span::new(table, data + 1, Span::PAGE).is_none());
+    }
+
+    #[test]
     fn pascal_mmu_v2_levels_pde_pte_tlb_and_fault_buffer_match_rea() {
         assert!(!mmu_v2_pascal::is_version_supported(1));
         assert!(mmu_v2_pascal::is_version_supported(2));
@@ -2001,7 +2438,7 @@ mod tests {
         assert_eq!(mmu_v2_pascal::decode_pte(raw_pte), pte);
 
         // Pascal TLB invalidate writes BOTH 0x100cb8 and 0x100cec
-        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+        let params = mmu_v2_pascal::TlbInvalidateParams {
             pdb_phys: 0x0000_0501_2345_6000,
             pdb_is_sysmem: true,
             all_va: true,
@@ -2010,7 +2447,8 @@ mod tests {
             sys_membar: true,
             ack_type: 1,
             cache_level: 0,
-        });
+        };
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(params);
         assert_eq!(
             ops[0],
             MmioOp::Write32 {
@@ -2023,6 +2461,14 @@ mod tests {
             MmioOp::Write32 {
                 reg: 0x100cec,
                 val: 0x0000_0005
+            }
+        );
+        assert_eq!(
+            ops[3],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15,
             }
         );
 
@@ -2138,6 +2584,16 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(
+            fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
+            Some([0x2201_2007, 0])
+        );
+        assert_eq!(fifo::encode_pascal_runlist_tsg(7, 64, 0, 0x80), None);
+        assert_eq!(
+            fifo::encode_pascal_runlist_channel([2, 0, 0x3fc0_0007, 3]),
+            Some([0x4007, 0x0033_fc00]),
+        );
+        assert_eq!(fifo::encode_pascal_runlist_channel([0x30, 0, 7, 0]), None);
         let rl = fifo::encode_runlist_submit_mmio(0x12345, 2, 16, 1);
         assert_eq!(
             rl[0],
@@ -2182,6 +2638,102 @@ mod tests {
     }
 
     #[test]
+    fn exec_mmio_ops_reports_poll_timeout_bus_loss_and_last_read() {
+        use super::MmioOp;
+        use pre_gsp_boot::{exec_mmio_ops, ExecError};
+
+        // Writes return their provider result; the executor returns the last read.
+        let ops = [
+            MmioOp::Write32 { reg: 1, val: 7 },
+            MmioOp::Read32 { reg: 2 },
+        ];
+        let mut reads = 0u32;
+        let result: Result<u32, ExecError<i32>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Write32 { reg, val } => {
+                    assert_eq!((reg, val), (1, 7));
+                    Ok(0)
+                }
+                MmioOp::Read32 { reg } => {
+                    reads += 1;
+                    Ok(reg + 100)
+                }
+                MmioOp::Poll32 { .. } => Err(-22),
+            },
+            &ops,
+            || {},
+        );
+        assert_eq!(result, Ok(102));
+        assert_eq!(reads, 1);
+
+        // A poll that never matches is a timeout, never a silent success.
+        let poll = [MmioOp::Poll32 {
+            reg: 0x10_0c80,
+            mask: 1 << 15,
+            expect: 0,
+        }];
+        let result: Result<u32, ExecError<()>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Ok(1 << 15),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &poll,
+            || {},
+        );
+        assert_eq!(result, Err(ExecError::Timeout));
+
+        // A poll that observes a lost BAR0 (`0xffff_ffff`) fails immediately.
+        let result: Result<u32, ExecError<()>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Ok(u32::MAX),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &poll,
+            || {},
+        );
+        assert_eq!(result, Err(ExecError::BusLost));
+
+        // `0xbad*` PRI error readbacks are also bus loss.
+        let result: Result<u32, ExecError<()>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Ok(0xbad0_0001),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &poll,
+            || {},
+        );
+        assert_eq!(result, Err(ExecError::BusLost));
+
+        // A matching poll succeeds with the matched value as the last read.
+        let mut values = [1u32 << 15, 1 << 15, 0, 0x42].into_iter();
+        let result: Result<u32, ExecError<()>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Ok(values.next().unwrap()),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &poll,
+            || {},
+        );
+        assert_eq!(result, Ok(0));
+
+        // Provider errors are preserved.
+        let result: Result<u32, ExecError<&str>> = exec_mmio_ops(
+            |op| match op {
+                MmioOp::Read32 { .. } => Err("gone"),
+                MmioOp::Write32 { .. } => Ok(0),
+                MmioOp::Poll32 { .. } => unreachable!(),
+            },
+            &[MmioOp::Read32 { reg: 3 }],
+            || {},
+        );
+        assert_eq!(result, Err(ExecError::Register("gone")));
+    }
+
+    #[test]
     fn maxwell_pascal_vram_sizing_mmu_v1_walk_and_video_bases_match_580_rea() {
         // _nv041678rm: 0x1183a4 << 20
         assert_eq!(
@@ -2218,5 +2770,137 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+    }
+
+    /// Stock `_nv040663rm` writes `0x100cbc` and then reads `0x100c80` until bit 15
+    /// (`PRI_FIFO_EMPTY`) is set. An idle MMU already shows it set, so the wait must match
+    /// an idle readback and must not match a busy one.
+    #[test]
+    fn maxwell_tlb_invalidate_waits_for_pri_fifo_empty_set() {
+        let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+            pdb_phys: 0x0000_0001_2345_6000,
+            pdb_is_sysmem: true,
+            all_va: true,
+            all_pdb: true,
+            hubtlb_only: false,
+            sys_membar: true,
+            ack_type: 1,
+        });
+        let MmioOp::Poll32 { reg, mask, expect } = ops[2] else {
+            panic!("the Maxwell invalidate must end in a poll");
+        };
+        assert_eq!(reg, 0x0010_0c80);
+        let done = |ctrl: u32| ctrl & mask == expect;
+        // Idle: FIFO space nonzero, PRI_FIFO_EMPTY set.
+        assert!(done(0x0010_8000));
+        // Busy: the invalidate is still in the FIFO.
+        assert!(!done(0x0010_0000));
+        assert_eq!((mask, expect), (1 << 15, 1 << 15));
+    }
+
+    /// Stock `_nv040639rm` (HAL slot `0x160`, called ahead of the trigger) reads `0x100c80`
+    /// until bits 23:16 (`PRI_FIFO_SPACE`) are nonzero.
+    #[test]
+    fn maxwell_tlb_invalidate_space_is_pri_fifo_space_nonzero() {
+        use mmu_v1::invalidate_space;
+        assert!(invalidate_space(0x0010_8000));
+        assert!(invalidate_space(0x0001_0000) && invalidate_space(0x0080_0000));
+        // No space: every other bit set does not count.
+        assert!(!invalidate_space(0xff00_ffff));
+        assert!(!invalidate_space(0x0000_8000));
+        // A lost bus reads all ones.
+        assert!(!invalidate_space(u32::MAX));
+    }
+
+    /// The Maxwell arm of `LiveEngine::flush_tlb_checked` waits for PRI FIFO space before it
+    /// runs the invalidate ops, in the order stock calls slots `0x160` and `0x168`.
+    #[test]
+    fn maxwell_flush_tlb_waits_for_space_before_the_invalidate() {
+        let engine = include_str!("../../kernel/rmapi_engine.rs");
+        let arm = engine
+            .split_once("EngineArchMode::Maxwell(_) => {\n                let ops = mmu_v1::encode_tlb_invalidate_mmio")
+            .and_then(|(_, rest)| rest.split_once("EngineArchMode::Pascal(_) => {"))
+            .map(|(arm, _)| arm)
+            .expect("Maxwell arm of flush_tlb_checked");
+        let space = arm
+            .find("self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space)?;")
+            .expect("PRI FIFO space wait");
+        let run = arm
+            .find("self.exec_legacy_mmio_checked(op)?;")
+            .expect("invalidate ops");
+        assert!(space < run);
+    }
+
+    #[test]
+    fn pascal_invalidate_requires_fifo_empty() {
+        use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_done, invalidate_space};
+        let idle = 0x0020_8001;
+        assert!(invalidate_space(idle));
+        assert!(!invalidate_space(0x0000_8001));
+        assert!(!invalidate_space(u32::MAX));
+        let params = mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys: 0x1000,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: true,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        };
+        let ops = encode_tlb_invalidate_mmio(params);
+        let MmioOp::Poll32 { mask, expect, .. } = ops[3] else {
+            panic!("the fourth op is the poll");
+        };
+        assert!(invalidate_done(idle));
+        assert!(!invalidate_done(0x0001_0000));
+        assert!(!invalidate_done(u32::MAX));
+        assert_eq!(idle & mask, expect);
+        assert_ne!(0x0001_0000 & mask, expect);
+    }
+
+    #[test]
+    fn missing_pre_gsp_firmware_log_names_file_and_extractor() {
+        fn has(hay: &[u8], needle: &[u8]) -> bool {
+            hay.windows(needle.len()).any(|window| window == needle)
+        }
+        let cases: [(chip::ChipId, &[u8], &[u8]); 3] = [
+            (
+                chip::ChipId::Gp107,
+                b"nvidia-rs/580.178.04/gp10x.fw",
+                b"tools/extract_gv100_firmware.py --family gp10x",
+            ),
+            (
+                chip::ChipId::Gp100,
+                b"nvidia-rs/580.178.04/gp100.fw",
+                b"tools/extract_gv100_firmware.py --family gp100",
+            ),
+            (
+                chip::ChipId::Gm204,
+                b"nvidia-rs/580.178.04/gm20x.fw",
+                b"tools/extract_gv100_firmware.py --family gm20x",
+            ),
+        ];
+        for (id, path, hint) in cases {
+            let msg = id.missing_firmware_log();
+            assert_eq!(
+                msg.last().copied(),
+                Some(0),
+                "{id:?} log is not NUL-terminated"
+            );
+            assert!(has(msg, path), "{id:?} log does not name {path:?}: {msg:?}");
+            assert!(
+                has(msg, hint),
+                "{id:?} log does not name the extractor: {msg:?}"
+            );
+        }
+        assert_eq!(
+            chip::ChipId::Gp102.missing_firmware_log(),
+            chip::ChipId::Gp107.missing_firmware_log()
+        );
+        assert_eq!(
+            chip::ChipId::Gm107.missing_firmware_log(),
+            chip::ChipId::Gm204.missing_firmware_log()
+        );
     }
 }

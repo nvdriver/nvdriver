@@ -54,6 +54,35 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
         name: "NVIDIA CMP 100-210 (GV100 Unlocked)",
         route: Route::Proprietary,
     },
+    // CMP 100-200 (pci.ids `1d83  GV100 [CMP 100-200]`): 6 GB HBM2.
+    // It has no row in the 580.178.04 product matrix, so it is admitted here.
+    Product {
+        device: 0x1d83,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 100-200 (GV100 Unlocked)",
+        route: Route::Proprietary,
+    },
+    // Tesla T10 16GB (pci.ids `1e37  TU102GL [Tesla T10 16GB / GRID RTX T10-2/T10-4/T10-8]`,
+    // subsystems 10de:1304/1370). Headless datacenter TU102GL, same silicon and GSP route as the
+    // Quadro RTX 6000 (0x1e30); it has no row in the 580.178.04 product matrix, so without this
+    // entry KernelGpu::prepare ends the probe in -ENODEV after BAR setup.
+    Product {
+        device: 0x1e37,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA Tesla T10 16GB",
+        route: Route::BothGsp,
+    },
+    // Second CMP 100-210 PCI ID (pci.ids `1df4  GV100 [CMP 100-210]`, #399). Like 0x1d84 it
+    // has no row in the 580.178.04 product matrix, so it is admitted from this list only.
+    Product {
+        device: 0x1df4,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA CMP 100-210 (GV100 Unlocked)",
+        route: Route::Proprietary,
+    },
     Product {
         device: 0x20b9,
         subvendor: None,
@@ -131,9 +160,27 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
 /// Product listing is scope metadata, not proof the replacement can drive this GPU.
 pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static Product> {
     let mut generic = None;
-    for p in &PRODUCTS {
+    // Keep the original cheap early exact match for the first device group.
+    // Generic matches still fall through, since a later specific row wins.
+    if device == PRODUCTS[0].device {
+        for p in &PRODUCTS {
+            if p.device != device {
+                break;
+            }
+            if (p.subvendor.is_some() || p.subdevice.is_some())
+                && p.subvendor.is_none_or(|v| v == subvendor)
+                && p.subdevice.is_none_or(|v| v == subdevice)
+            {
+                return Some(p);
+            }
+        }
+    }
+    let index = &generated::PRODUCT_INDEX;
+    let first = index.partition_point(|&i| PRODUCTS[usize::from(i)].device < device);
+    for &i in &index[first..] {
+        let p = &PRODUCTS[usize::from(i)];
         if p.device != device {
-            continue;
+            break;
         }
         if p.subvendor.is_none() && p.subdevice.is_none() {
             generic = Some(p)
@@ -146,32 +193,8 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
     if generic.is_some() {
         return generic;
     }
-    CMP_UNLOCK_PRODUCTS
-        .iter()
-        .chain(LEGACY_KEPLER_PRODUCTS)
-        .find(|p| p.device == device)
+    CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == device)
 }
-/// Kepler legacy-branch GPUs that the 580.178.04 PCI blacklist refuses (legacy tag
-/// `branch != 0`) but whose last supporting branch, NVIDIA 470.256.02, admits.
-///
-/// REA of `rm_is_supported_pci_device` (`.text` 0x99dd10 in
-/// `/var/tmp/kepler-470.256.02/nv-kernel.o_binary`, SHA-256
-/// `f1a669292097e62ae6255cf5a62b5068cd5fe8a4157e5d0c38852d57d5038a43`) and its 24-byte
-/// PCI records at `.rodata+0x1458220`: the generic `10de:1292` row (`.rodata+0x145fad0`)
-/// carries legacy tag zero, as do the three Lenovo-board rows (subvendor `0x17aa`,
-/// subdevice `0x3675`/`0x367c`/`0x3684`, `.rodata+0x145fae8`, `+0xfb00`, `+0xfb18`), so
-/// the GK208M reaches the admitted path on any subsystem. The 580 rows recorded in
-/// `abi/hardware/pci-blacklist.json` mark the same device legacy tag 8, which is why
-/// `pci_admitted` refuses it before this unlock; NVIDIA's supported-product list places
-/// the GT 740M in the legacy 470 branch.
-pub const LEGACY_KEPLER_PRODUCTS: &[Product] = &[Product {
-    device: 0x1292,
-    subvendor: None,
-    subdevice: None,
-    name: "NVIDIA GK208M GeForce GT 740M (Kepler legacy branch, 470 unlock)",
-    route: Route::Proprietary,
-}];
-
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
 pub fn pci_admitted(
     class: u8,
@@ -184,16 +207,23 @@ pub fn pci_admitted(
     if class != 3 || subclass & 0xfd != 0 || vendor != 0x10de || device <= 0x1f {
         return false;
     }
-    if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device)
-        || LEGACY_KEPLER_PRODUCTS.iter().any(|p| p.device == device)
-    {
+    if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device) {
         return true;
     }
-    !LEGACY.iter().any(|r| {
-        r.device == device
-            && r.branch != 0
+    let index = &generated::LEGACY_INDEX;
+    let first = index.partition_point(|&i| LEGACY[usize::from(i)].device < device);
+    for &i in &index[first..] {
+        let r = &LEGACY[usize::from(i)];
+        if r.device != device {
+            break;
+        }
+        if r.branch != 0
             && (r.subdevice == 0 || (r.subdevice == subdevice && r.subvendor == subvendor))
-    })
+        {
+            return false;
+        }
+    }
+    true
 }
 pub fn soc_key(boot0: u32) -> u32 {
     let a = (boot0 >> 8) & 255;
@@ -350,6 +380,61 @@ pub const REMAINING_COVERAGE: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stable_indexes_preserve_all_original_admission_and_product_precedence() {
+        fn old_product(d: u16, v: u16, s: u16) -> Option<&'static Product> {
+            let mut generic = None;
+            for p in &PRODUCTS {
+                if p.device != d {
+                    continue;
+                }
+                if p.subvendor.is_none() && p.subdevice.is_none() {
+                    generic = Some(p);
+                } else if p.subvendor.is_none_or(|x| x == v) && p.subdevice.is_none_or(|x| x == s) {
+                    return Some(p);
+                }
+            }
+            generic.or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
+        }
+        fn check(d: u16, v: u16, s: u16) {
+            match (product(d, v, s), old_product(d, v, s)) {
+                (Some(a), Some(b)) => {
+                    // The unlocked fallback is a const slice, so identical
+                    // promoted values need not have pointer identity across
+                    // call sites in debug builds. Compare every public field.
+                    assert_eq!(
+                        (a.device, a.subvendor, a.subdevice, a.name, a.route),
+                        (b.device, b.subvendor, b.subdevice, b.name, b.route),
+                        "device {d:#x}"
+                    );
+                    if PRODUCTS.iter().any(|p| core::ptr::eq(p, b)) {
+                        assert!(core::ptr::eq(a, b), "source row precedence {d:#x}");
+                    }
+                }
+                (None, None) => {}
+                _ => panic!("product mismatch {d:#x}"),
+            }
+            let old = d > 0x1f
+                && (CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == d)
+                    || !LEGACY.iter().any(|r| {
+                        r.device == d
+                            && r.branch != 0
+                            && (r.subdevice == 0 || (r.subdevice == s && r.subvendor == v))
+                    }));
+            assert_eq!(pci_admitted(3, 2, 0x10de, d, v, s), old);
+        }
+        for d in 0..=u16::MAX {
+            check(d, 0, 0);
+            check(d, 0xffff, 0xffff);
+        }
+        for p in &PRODUCTS {
+            check(p.device, p.subvendor.unwrap_or(0), p.subdevice.unwrap_or(0));
+        }
+        for r in &LEGACY {
+            check(r.device, r.subvendor, r.subdevice);
+        }
+    }
+
     #[test]
     fn matrix_specificity_and_scope() {
         assert_eq!(PRODUCTS.len(), 1129);
@@ -584,38 +669,61 @@ mod tests {
         // The entry is unlocked from CMP_UNLOCK_PRODUCTS, not from the pinned product matrix.
         assert!(!PRODUCTS.iter().any(|p| p.device == 0x1b07));
     }
-
-    /// The host's only NVIDIA GPU is this board: PCI `01:00.0 10de:1292` rev a1,
-    /// Toshiba subsystem `1179:fa47`, probed by nouveau as `NVIDIA GK208 (108120a1)`.
-    /// 580 refuses it (`LEGACY` branch 8); the Kepler 470 branch admits it.
     #[test]
-    fn kepler_gk208_gt_740m_unlocked_from_the_470_legacy_branch() {
-        let card = product(0x1292, 0x1179, 0xfa47).expect("GT 740M unlock entry");
-        assert_eq!(
-            card.name,
-            "NVIDIA GK208M GeForce GT 740M (Kepler legacy branch, 470 unlock)"
-        );
+    fn cmp_100_200_pci_id_unlocked() {
+        // CMP 100-200 (0x1d83, GV100, 6 GB HBM2) is not in the pinned 580.178.04 product
+        // matrix or its legacy blacklist; without the entry the probe ends in -ENODEV.
+        let card = product(0x1d83, 0x10de, 0x12b5).expect("CMP 100-200 product entry");
+        assert_eq!(card.name, "NVIDIA CMP 100-200 (GV100 Unlocked)");
         assert_eq!(card.route, Route::Proprietary);
-        assert!(pci_admitted(3, 0, 0x10de, 0x1292, 0x1179, 0xfa47));
-        assert!(pci_admitted(3, 0, 0x10de, 0x1292, 0, 0));
-        assert!(pci_admitted(3, 2, 0x10de, 0x1292, 0x10de, 0));
-        // 470's table also records the three Lenovo GK208M boards on the same generic
-        // device; those reach the admitted path too.
-        for subdevice in [0x3675u16, 0x367c, 0x3684] {
-            assert!(pci_admitted(3, 0, 0x10de, 0x1292, 0x17aa, subdevice));
+        assert!(pci_admitted(3, 2, 0x10de, 0x1d83, 0x10de, 0x12b5));
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1d83));
+        assert!(!LEGACY.iter().any(|r| r.device == 0x1d83));
+        assert_eq!(
+            CMP_UNLOCK_PRODUCTS
+                .iter()
+                .filter(|p| p.device == 0x1d83)
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn tesla_t10_pci_id_admitted() {
+        // 10de:1e37 TU102GL Tesla T10 16GB: not in the pinned product matrix or legacy blacklist.
+        for subdevice in [0x1304u16, 0x1370, 0] {
+            let card = product(0x1e37, 0x10de, subdevice).expect("Tesla T10 product entry");
+            assert_eq!(card.name, "NVIDIA Tesla T10 16GB");
+            assert_eq!(card.route, Route::BothGsp);
+            assert!(pci_admitted(3, 2, 0x10de, 0x1e37, 0x10de, subdevice));
         }
-        // Not an NVIDIA display-class refusal, and not a vendor mismatch.
-        assert!(!pci_admitted(2, 0, 0x10de, 0x1292, 0x1179, 0xfa47));
-        assert!(!pci_admitted(3, 0, 0x10b8, 0x1292, 0x1179, 0xfa47));
-        // The unlock entry is not part of the pinned 580 product matrix.
-        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1292));
-        // ... and the 580 blacklist really does refuse the device before the unlock.
-        assert!(LEGACY.iter().any(|r| r.device == 0x1292 && r.branch != 0));
-        let gate = |sv: u16, sd: u16| {
-            LEGACY.iter().filter(|r| r.device == 0x1292).any(|r| {
-                r.branch != 0 && (r.subdevice == 0 || (r.subdevice == sd && r.subvendor == sv))
-            })
-        };
-        assert!(gate(0x1179, 0xfa47));
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1e37));
+        assert!(!LEGACY.iter().any(|r| r.device == 0x1e37));
+        assert_eq!(
+            CMP_UNLOCK_PRODUCTS
+                .iter()
+                .filter(|p| p.device == 0x1e37)
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn cmp_100_210_both_pci_ids_unlocked() {
+        // #399: CMP 100-210 ships under two PCI IDs, 0x1d84 and 0x1df4 (12 GB, 3 HBM2 stacks).
+        // Neither is in the pinned 580.178.04 product matrix or its legacy blacklist.
+        for device in [0x1d84u16, 0x1df4u16] {
+            let card = product(device, 0x10de, 0).expect("CMP 100-210 product entry");
+            assert_eq!(card.name, "NVIDIA CMP 100-210 (GV100 Unlocked)");
+            assert_eq!(card.route, Route::Proprietary);
+            assert!(pci_admitted(3, 2, 0x10de, device, 0x10de, 0));
+            assert!(!PRODUCTS.iter().any(|p| p.device == device));
+            assert!(!LEGACY.iter().any(|r| r.device == device));
+            assert_eq!(
+                CMP_UNLOCK_PRODUCTS
+                    .iter()
+                    .filter(|p| p.device == device)
+                    .count(),
+                1
+            );
+        }
     }
 }

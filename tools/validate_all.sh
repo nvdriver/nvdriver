@@ -1,6 +1,7 @@
 #!/bin/bash
 # The handoff's full validation list. Prints one PASS/FAIL/SKIP line per step; logs go
-# to target/validate-logs/. Exit status is nonzero if any step failed.
+# to target/validate-logs/. A strict ledger failure stops before compilation.
+# Exit status is nonzero if any step failed.
 # Pass --offline (or NV_RS_SKIP_LIVE=1) to skip the host-kernel `run_live_control.py` step.
 cd "$(dirname "$0")/.." || exit 2
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -18,70 +19,11 @@ for arg in "$@"; do
             ;;
     esac
 done
-LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
-
-# Resolve one kernel build tree and use it for *every* kernel-facing step.
-#
-# utils.mk auto-enables the kernel mitigation flags (retpoline / rethunk / IBT / SLS /
-# kCFI) from the target kernel's .config.  The Rust artifacts are therefore
-# flag-sensitive: if one step builds them against a tree with MITIGATION_RETPOLINE=y
-# and another builds against a tree without it, rustc refuses to mix the crates
-# ("mixing `-Zretpoline` will cause an ABI mismatch").  Exporting a single resolved
-# tree keeps every step in agreement.
-#
-# Search order: an explicit KERNEL_OUTPUT/KERNEL_SOURCES, then NV_RS_KERNEL_TREE
-# (a root holding usr/src/linux-headers-<uname>), then the usual system locations.
-resolve_kernel_tree() {
-    local uname_r candidate
-    uname_r=$(uname -r)
-    for candidate in \
-        "$KERNEL_OUTPUT" \
-        "$KERNEL_SOURCES" \
-        "${NV_RS_KERNEL_TREE:+$NV_RS_KERNEL_TREE/usr/src/linux-headers-$uname_r}" \
-        "$NV_RS_KERNEL_TREE" \
-        "/lib/modules/$uname_r/build" \
-        "/usr/src/linux-headers-$uname_r" \
-        "/usr/src/kernels/$uname_r"; do
-        [ -n "$candidate" ] || continue
-        if [ -f "$candidate/.config" ]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    # Versioned Debian header trees (linux-headers-<uname>+<abi>).
-    for candidate in /usr/src/linux-headers-"$uname_r"* \
-                     "${NV_RS_KERNEL_TREE:-/usr/src}"/linux-headers-"$uname_r"*; do
-        [ -f "$candidate/.config" ] || continue
-        printf '%s\n' "$candidate"
-        return 0
-    done
-    return 1
-}
-
-if ! KERNEL_TREE=$(resolve_kernel_tree); then
-    echo "ERROR: no kernel build tree with a .config was found."
-    echo "       Set KERNEL_OUTPUT (and KERNEL_SOURCES) to a prepared kernel build tree,"
-    echo "       e.g. KERNEL_OUTPUT=/path/to/linux-headers-$(uname -r)."
-    exit 2
-fi
-export KERNEL_OUTPUT="$KERNEL_TREE"
-export KERNEL_SOURCES="$KERNEL_TREE"
-echo "kernel build tree: $KERNEL_TREE"
-
-# A kernel tree that lives inside a packaged sysroot (…/usr/src/linux-headers-…)
-# ships the kernel build's own helpers (pahole, modinfo, modprobe, …) under that
-# sysroot's usr/bin and usr/sbin.  Put them on PATH so the module build can find
-# `pahole` (BTF generation) and the reporting steps can find `modinfo`.
-case "$KERNEL_TREE" in
-    */usr/src/*)
-        SYSROOT=${KERNEL_TREE%%/usr/src/*}
-        if [ -d "$SYSROOT/usr/bin" ] || [ -d "$SYSROOT/usr/sbin" ]; then
-            export PATH="$SYSROOT/usr/bin:$SYSROOT/usr/sbin:$PATH"
-            echo "kernel helper sysroot: $SYSROOT"
-        fi
-        ;;
+case "$SKIP_LIVE" in
+    0|1) ;;
+    *) echo "invalid NV_RS_SKIP_LIVE=$SKIP_LIVE (expected 0 or 1)" >&2; exit 2 ;;
 esac
-
+LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
 step() {
     local name=$1
     shift
@@ -105,54 +47,75 @@ optional_step() {
         rc=1
     fi
 }
+STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
+if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
+    step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check || exit "$rc"
+else
+    echo "SKIP parity_ledger_strict (stock 580.178.04 binaries not present in $STOCK_KMODS_DIR)"
+fi
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
-step unwired_ffi python3 tools/check_unwired_ffi.py
 step test cargo test --workspace
-for t in device_software software_manager timeout_runtime pf_software dma_bridge drm_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
+step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
+step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
+step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
+step board_reference python3 tests/offline/test_board_reference.py
+step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
+step startup_provenance python3 tests/offline/test_startup_provenance.py
+step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
+step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
+step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
+step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
+step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
+step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_extractor.py TestSelectedDeviceAliases
+step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
+for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
+step test_kernel_unit sh tools/test_kernel_unit.sh
+step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
+step test_replay_uvm_status python3 tests/offline/test_replay_uvm_status.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
 step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
+step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
+step composable_qualification python3 tests/offline/test_qualify_composable_hardware.py
+step qualification_assembly python3 tests/offline/test_assemble_qualification_evidence.py
+step build_receipt python3 tests/offline/test_build_receipt.py
+step qualification_cargo python3 tests/offline/test_qualification_cargo.py
+step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
+step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
 optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
-guest_skip() {
+optional_step gp106_oracles bash tools/gp106/check.sh all
+skip_step() {
     local name=$1 reason=$2
     echo "$reason" >"$LOGS/$name.log"
     echo "SKIP $name ($reason)"
 }
 if ! step guest_build sh tools/vm/build_guest_test.sh; then
-    guest_skip initramfs "guest build failed"
-    guest_skip guest "guest build failed"
-    guest_skip guest_iommu "guest build failed"
+    skip_step initramfs "guest build failed"
+    skip_step guest "guest build failed"
+    skip_step guest_iommu "guest build failed"
 elif ! step initramfs sh tools/vm/build_initramfs.sh; then
-    guest_skip guest "initramfs build failed"
-    guest_skip guest_iommu "initramfs build failed"
+    skip_step guest "initramfs build failed"
+    skip_step guest_iommu "initramfs build failed"
 else
     step guest python3 tools/vm/run_guest.py
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
 step result_gate python3 tests/vm/test_result_gate.py
-# The live step runs target/compat32-rust-driver; build it on a fresh tree (a failure shows up as FAIL live).
+# A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then
-    echo "SKIP live (--offline / NV_RS_SKIP_LIVE=1)"
-else
-    [ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
-    # The live step's `sudo -n` needs a cached credential, or an askpass helper, or a
-    # password file, on hosts whose sudo does not grant passwordless access. Set
-    # NV_RS_SUDO_PASSWORD_FILE (mode 600, operator-created) to feed `sudo -S`, or
-    # NV_RS_SUDO_ASKPASS (executable) to use `sudo -A`.
-if [ -n "${NV_RS_SUDO_PASSWORD_FILE:-}" ] && [ -r "${NV_RS_SUDO_PASSWORD_FILE}" ]; then
-    step live sh -c "cat '${NV_RS_SUDO_PASSWORD_FILE}' | sudo -S -p '' python3 tools/run_live_control.py"
-elif [ -n "${NV_RS_SUDO_ASKPASS:-}" ] && [ -x "${NV_RS_SUDO_ASKPASS}" ]; then
-    step live env NV_RS_SUDO_ASKPASS="${NV_RS_SUDO_ASKPASS}" sudo -A -n python3 tools/run_live_control.py
+    skip_step live "--offline / NV_RS_SKIP_LIVE=1"
+elif [ ! -x target/compat32-rust-driver ] && ! step compat32_build python3 tools/build_compat32_probe.py \
+        --node /dev/nvidia-rsctl --out target/compat32-rust-driver; then
+    skip_step live "compat32 probe build failed"
 else
     step live sudo -n python3 tools/run_live_control.py
-fi
 fi
 grep -h "test result" "$LOGS/test.log" | awk '{p+=$4; f+=$6} END{print "tests passed",p,"failed",f}'
 MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)

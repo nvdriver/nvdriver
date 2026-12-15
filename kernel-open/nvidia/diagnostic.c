@@ -13,8 +13,11 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "dma_adapter.h"
 #include "ioctl_policy.h"
 #include "pci_driver.h"
+#include "gpu_owner.h"
+#include "sriov_reveal.h"
 #include "file_cleanup.h"
 #include "event_work_adapter.h"
 #include "rmapi_node.h"
@@ -26,6 +29,9 @@ extern size_t nv_rs_device_size(void);
 extern size_t nv_rs_file_size(void);
 extern size_t nv_rs_state_align(void);
 extern int nv_rs_device_init(void *state);
+/* A notifier buffer the modeset module had to leave parked: it owns the descriptor from the
+ * moment the KMS device is freed. */
+extern void nv_rs_modeset_dma_drain(void);
 extern int nv_rs_file_open(void *device, void *file);
 extern int nv_rs_file_close(void *device, void *file);
 extern int nv_rs_nested_copy_error(u32 command, u8 *bytes, size_t length, bool output);
@@ -235,12 +241,18 @@ static int __init nvidia_rs_init(void)
     if (status) goto fail_software_manager;
     status = nv_rs_uvm_node_init();
     if (status) { nv_rs_rmapi_node_exit(); goto fail_software_manager; }
-    status = nv_rs_pci_driver_register();
+    status = nv_rs_sriov_reveal_init();
     if (status) { nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    status = nv_rs_pci_driver_register();
+    if (status) { nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
-    if (status) { nv_rs_pci_driver_unregister(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
-    pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u; GPU/CUDA unsupported\n", protocol_version);
+    if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    /* Commit module init once no fallible step remains so GV100 tuning and
+     * recovery reservations stay disabled during init-error unwind windows. */
+    nv_rs_gpu_module_init_commit();
+    pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u (runtime_engines=%u)\n",
+            protocol_version, nv_rs_runtime_engines() ? 1u : 0u);
     return 0;
 fail_software_manager:
     drain_software_manager();
@@ -255,6 +267,7 @@ static void __exit nvidia_rs_exit(void)
 {
     misc_deregister(&nv_rs_control);
     nv_rs_pci_driver_unregister();
+    nv_rs_sriov_reveal_exit();
     nv_rs_uvm_node_exit();
     nv_rs_rmapi_node_exit();
     nv_rs_event_workqueue_destroy();
@@ -262,11 +275,22 @@ static void __exit nvidia_rs_exit(void)
      * Join a last worker that has put its pin but has not returned yet. */
     nv_rs_file_cleanup_queue_destroy(&nv_rs_file_cleanup_queue);
     drain_software_manager();
+    /* The GPU and its GSP-RM sessions are gone by now, so a parked notifier buffer can no longer
+     * be owned by the firmware: this is the point where the last of them goes back. */
+    nv_rs_modeset_dma_drain();
     kfree(nv_rs_device_state);
+    /* Read after teardown: healthy contexts have closed and returned their
+     * tokens, so a non-zero count is exactly what no longer has an owner. */
+    {
+        unsigned int retained = nv_rs_dma_retained_count();
+        if (retained)
+            pr_warn("nvidia_rs: unloading leaves %u retained DMA token(s); their allocations are not reclaimed\n",
+                    retained);
+    }
 }
 module_init(nvidia_rs_init);
 module_exit(nvidia_rs_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Clean-room Rust NVIDIA GPU driver (Maxwell-Blackwell)");
 MODULE_AUTHOR("nvidia-driver-rs reconstruction project");
-MODULE_VERSION("0.2.0");
+MODULE_VERSION("0.3.2");
