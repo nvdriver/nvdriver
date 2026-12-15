@@ -75,12 +75,15 @@ if [[ "$CONFIGURE_MODPROBE" == "1" && "$BIND_DEV_NODES" == "1" && "$UNLOAD_STOCK
   MODPROBE_ARG_ARRAY=( uvm_sysfs_compat=1 )
 fi
 
-if [[ -n "$MODPROBE_ARGS" ]]; then
+if [[ -n ${MODPROBE_ARGS:-} ]]; then
   read -ra TEMP_MODPROBE <<< "$MODPROBE_ARGS"
   MODPROBE_ARG_ARRAY+=( "${TEMP_MODPROBE[@]}" )
   unset TEMP_MODPROBE
 else
-  MODPROBE_ARG_ARRAY+=( "runtime_engines=1 pci_target=*" )
+  MODPROBE_ARG_ARRAY+=(
+    "runtime_engines=1"
+    "pci_target=*"
+  )
 fi
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}

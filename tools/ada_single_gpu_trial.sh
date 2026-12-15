@@ -402,7 +402,7 @@ offline_gate() {
     fi
     rm -f "$PREP/validate.ok"
     log "== offline gate: tools/validate_all.sh --offline (log: $PREP/validate.txt; this takes a while)"
-    (cd "$REPO" && sh tools/validate_all.sh --offline) > "$PREP/validate.txt" 2>&1 \
+    (cd "$REPO" && bash tools/validate_all.sh --offline) > "$PREP/validate.txt" 2>&1 \
         || die "the offline gate failed (see $PREP/validate.txt and $REPO/target/validate-logs/): no hardware run before it passes"
     ! grep -q '^FAIL ' "$PREP/validate.txt" || die "the offline gate reported FAIL steps (see $PREP/validate.txt)"
     printf 'passed %s\n' "$rev" > "$PREP/validate.ok"
