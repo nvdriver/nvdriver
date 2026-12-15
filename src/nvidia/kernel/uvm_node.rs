@@ -226,6 +226,8 @@ struct SysmemPageTree {
     // Preserve the original file identity even if close_owner moves this
     // tree to KEPT_OWNER before a managed-range flush can complete.
     managed_flush_owner: Option<usize>,
+    /// Last evidence event tried by the bounded detached-root worker.
+    parked_peer_event: u64,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
     pdb_detached: bool,
@@ -265,42 +267,67 @@ impl SysmemPageTree {
         true
     }
 
-    fn detached_drain(&self) -> bool {
-        #[cfg(not(nv_rs_edu_guest))]
-        if !crate::gsp_route::peer_evidence_ready(self.gpu_id) {
-            return false;
+    // The requester and its system barrier are shared by all eligible
+    // leases under RM + UVM. Endpoint, generation and PCI checks are per
+    // cookie. A failed owner cannot veto a different owner's retirement.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn drain_peer_batch(&self, retired_only: bool, mut passed: impl FnMut(usize)) -> bool {
+        let session = crate::gsp_route::peer_session(self.gpu_id);
+        let mut idle = None;
+        let mut fenced = None;
+        let mut owners = [None; 5];
+        let mut complete = true;
+        for (index, slot) in self.peer_mappings.iter().enumerate() {
+            let Some(m) = slot else { continue };
+            if retired_only && m.state != PeerLeaseState::Retired { continue; }
+            let good = peer_read_drain(|step| match step {
+                0 | 5 => unsafe { nv_rs_peer_drainable(m.owner) },
+                1 => *idle.get_or_insert_with(||
+                    crate::gsp_route::peer_space_idle(self.gpu_id, self.rm_space_id)),
+                2 => {
+                    let Some(pin) = &m.pin else { return false };
+                    if session != m.requester_session
+                        || crate::gsp_route::peer_session(pin.gpu) != m.owner_session {
+                        return false;
+                    }
+                    for entry in &mut owners {
+                        match *entry {
+                            Some((gpu, ready)) if gpu == pin.gpu => return ready,
+                            None => {
+                                let ready = crate::gsp_route::peer_evidence_ready(pin.gpu);
+                                *entry = Some((pin.gpu, ready));
+                                return ready;
+                            }
+                            _ => (),
+                        }
+                    }
+                    false
+                }
+                3 => *fenced.get_or_insert_with(|| crate::gsp_route::tu116_peer_revoke(self.gpu_id)),
+                4 => unsafe { nv_rs_peer_reads_complete(m.owner) },
+                _ => false,
+            });
+            if good {
+                passed(index);
+            } else {
+                complete = false;
+                if !retired_only { break; }
+            }
         }
+        complete
+    }
+
+    fn detached_drain(&self) -> bool {
         if !self.peer_mappings.iter().any(Option::is_some) {
+            #[cfg(not(nv_rs_edu_guest))]
+            if !crate::gsp_route::peer_evidence_ready(self.gpu_id) { return false; }
             return unsafe { rmapi_node::flush_one_gpu_tlb(self.gpu_id, self.root_phys) };
         }
         #[cfg(nv_rs_edu_guest)]
         { false }
         #[cfg(not(nv_rs_edu_guest))]
-        {
-            let leases = || self.peer_mappings.iter().flatten();
-            let requester_session = crate::gsp_route::peer_session(self.gpu_id);
-            let mut owners = [None; 5];
-            peer_read_drain(|step| match step {
-                0 | 5 => leases().all(|m| unsafe { nv_rs_peer_drainable(m.owner) }),
-                1 => crate::gsp_route::peer_space_idle(self.gpu_id, self.rm_space_id),
-                2 => leases().all(|m| {
-                    let Some(pin) = &m.pin else { return false };
-                    if requester_session != m.requester_session
-                        || crate::gsp_route::peer_session(pin.gpu) != m.owner_session {
-                        return false;
-                    }
-                    // RM is locked through the whole pass. Multiple chunks
-                    // from one owner share a single channel evidence check.
-                    if owners.contains(&Some(pin.gpu)) { return true; }
-                    let Some(slot) = owners.iter_mut().find(|s| s.is_none()) else { return false };
-                    *slot = Some(pin.gpu);
-                    crate::gsp_route::peer_evidence_ready(pin.gpu)
-                }),
-                3 => crate::gsp_route::tu116_peer_revoke(self.gpu_id),
-                4 => leases().all(|m| unsafe { nv_rs_peer_reads_complete(m.owner) }),
-                _ => false,
-            })
-        }
+        { self.drain_peer_batch(false, |_| {}) }
     }
 
     const fn new() -> Self {
@@ -326,6 +353,7 @@ impl SysmemPageTree {
             has_pending_splits: false,
             tlb_rollback_pending: false,
             managed_flush_owner: None,
+            parked_peer_event: 0,
             pdb_detached: false,
             quarantine_unset_pending: false,
         }
@@ -475,6 +503,7 @@ impl SysmemPageTree {
         }
         self.pages.clear_and_free();
         self.managed_flush_owner = None;
+        self.parked_peer_event = 0;
         for mapping in self.peer_mappings.iter_mut().flatten() {
             mapping.release(dev);
         }
@@ -675,13 +704,24 @@ impl SysmemPageTree {
     /// The unmap alone does not fence DMA. Reuse a slot only after the
     /// same channel, global membar, PCI completion and gate checks as detach.
     #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
     fn reclaim_retired(&mut self) {
-        if self.tlb_rollback_pending || !self.has_retired_leases() || !self.detached_drain() {
+        if self.tlb_rollback_pending || !self.has_retired_leases() {
             return;
         }
-        for slot in self.peer_mappings.iter_mut() {
+        // One bit per provider slot. Keep proof local to this locked pass.
+        let mut ready = [0u64; 16];
+        self.drain_peer_batch(true, |index| {
+            if let Some(word) = ready.get_mut(index / 64) {
+                *word |= 1 << (index % 64);
+            }
+        });
+        for (index, slot) in self.peer_mappings.iter_mut().enumerate() {
+            if !ready.get(index / 64).is_some_and(|word| word & (1 << (index % 64)) != 0) {
+                continue;
+            }
             let Some(m) = slot.as_mut() else { continue };
-            if m.state == PeerLeaseState::Retired && unsafe { nv_rs_peer_retire_begin(m.owner) } {
+            if unsafe { nv_rs_peer_retire_begin(m.owner) } {
                 m.release(self.dev);
                 *slot = None;
                 unsafe { nv_rs_peer_retire_end() };
@@ -838,6 +878,10 @@ impl SysmemPageTree {
         if gpu_dma_retained(self.gpu_id) {
             return Err(status::BUSY_RETRY);
         }
+        // The root may be retained by a stale peer. Reclaim already
+        // unmapped leases independently before the all-or-nothing teardown.
+        #[cfg(not(nv_rs_edu_guest))]
+        self.reclaim_retired();
         if self.peer_mappings.iter().any(Option::is_some) {
             return if self.destroy_detached(pools) { Ok(()) } else { Err(status::BUSY_RETRY) };
         }
@@ -1284,9 +1328,16 @@ impl SysmemPageTree {
         let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
         if res.is_ok() {
             self.clear_all_pending_splits();
-            self.tlb_rollback_pending = false;
+            self.finish_tlb_recovery();
         }
         res
+    }
+
+    fn finish_tlb_recovery(&mut self) {
+        if self.tlb_rollback_pending && self.has_retired_leases() {
+            retry_peer_drain();
+        }
+        self.tlb_rollback_pending = false;
     }
 
     fn ensure_tlb_clean(&mut self) -> Result<(), NvStatus> {
@@ -1458,7 +1509,7 @@ impl Pde0Entry for Pde0Slot<'_> {
             unsafe { rmapi_node::flush_gpu_tlb_completed(self.tree.gpu_id, self.tree.root_phys) };
         if ok {
             self.tree.clear_all_pending_splits();
-            self.tree.tlb_rollback_pending = false;
+            self.tree.finish_tlb_recovery();
         }
         ok
     }
@@ -1492,6 +1543,15 @@ fn v3_tables(_gpu_id: u32) -> bool {
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
 static mut PENDING_TREE_RETRY_CURSOR: usize = 0;
 const PENDING_TREE_RETRY_BATCH: usize = 8;
+static PEER_DRAIN_EVENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn retry_peer_drain() {
+    PEER_DRAIN_EVENT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // Firmware teardown can drop channel records after work cancellation.
+    // The backing queue serializes new requests with its shutdown gate.
+    #[cfg(not(nv_rs_edu_guest))]
+    crate::uvm_interface_ffi::queue_backing_reclaim();
+}
 
 /// Owner of a kept page tree or semaphore pool once its file is gone (`nv_rs_uvm_file_release`): no file has this
 /// address, so nothing a later file does finds or reuses them.
@@ -4107,8 +4167,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
     }
 }
 
-/// Retry deferred flushes, frees and page tree removal. Return true while
-/// any managed pages, retired peer leases or tree operations need a retry.
+/// Retry deferred flushes, frees and page tree removal. Return true for a
+/// timed retry. Blocked peer drains wait for a new state change.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
@@ -4120,8 +4180,9 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
         for tree in trees.iter_mut() {
             #[cfg(not(nv_rs_edu_guest))]
             if tree.active && tree.hold == TreeHold::Normal {
+                // Channel release, a cleared hold or a new map can make
+                // progress. A blocked lease alone is not a timer request.
                 tree.reclaim_retired();
-                pending |= tree.has_retired_leases();
             }
             if !retry_live_quarantine_unset(tree, |client, handle, gsp_backed| {
                 rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed)
@@ -4198,9 +4259,10 @@ fn retry_pending_tree_removals(
 ) -> bool {
     let mut pending = false;
     let mut remaining = PENDING_TREE_RETRY_BATCH;
+    let event = PEER_DRAIN_EVENT.load(core::sync::atomic::Ordering::Relaxed);
     for index in (*cursor..trees.len()).chain(0..*cursor) {
         let tree = &mut trees[index];
-        if !tree.active || !tree.removal_pending() {
+        if !tree.active || !tree.removal_pending() || tree.parked_peer_event == event {
             continue;
         }
         if remaining == 0 {
@@ -4208,7 +4270,16 @@ fn retry_pending_tree_removals(
             return true;
         }
         remaining -= 1;
-        pending |= retry(tree, pools).is_err();
+        if retry(tree, pools).is_err() {
+            if tree.hold == TreeHold::PendingInvalidation
+                && tree.peer_mappings.iter().any(Option::is_some) {
+                // Leave this tree discoverable, but do not spin through
+                // another batch until a channel or requester changes.
+                tree.parked_peer_event = event;
+            } else {
+                pending = true;
+            }
+        }
     }
     pending
 }

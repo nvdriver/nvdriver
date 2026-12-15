@@ -593,6 +593,9 @@ fn clear_mirror_slot(idx: usize) {
     }
     t[idx].used = false;
     t[idx].next = 0;
+    if is_gsp_channel_class(e.class) && peer_session_slot(e.gpu).is_some() {
+        retry_native_drain();
+    }
     let mut hi = mirror_hi();
     while hi > 0 && !t[hi - 1].used {
         hi -= 1;
@@ -1027,14 +1030,26 @@ fn drop_subtree(
 }
 
 fn drop_client(gpu: u32, client: u32) {
+    retire_client_mirrors(gpu, client, false, false);
+}
+
+fn retire_client_mirrors(gpu: u32, client: u32, confirmed_bulk: bool, mut residual: bool) {
+    // Capture lost-reply evidence before deleting any mirrors.
+    let can_advance = confirmed_bulk && peer_session_slot(gpu).is_some()
+        && channel_evidence_intact(gpu);
     let hi = mirror_hi();
     for i in 0..hi {
         let e = table()[i];
         if e.used && e.gpu == gpu && e.client == client {
-            if is_gsp_channel_class(e.class) {
-                channel_uncertain(gpu);
-            }
+            residual |= is_gsp_channel_class(e.class);
             clear_mirror_slot(i);
+        }
+    }
+    if residual {
+        if can_advance {
+            advance_peer_generation(gpu);
+        } else {
+            channel_uncertain(gpu);
         }
     }
 }
@@ -7463,6 +7478,7 @@ fn close_native_channels(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: &mut Ga10xGpu,
     client: u32,
+    bulk_follows: bool,
 ) -> bool {
     let gpu = g.gpu_id;
     if !channel_evidence_intact(gpu) || find_root(gpu, client).is_none() {
@@ -7485,7 +7501,9 @@ fn close_native_channels(
             err(result),
         );
         if result != Ok(0) {
-            channel_uncertain(gpu);
+            // A client close still owns the mirror under RM until the bulk
+            // result below. A device-only release has no such confirmation.
+            if !bulk_follows { channel_uncertain(gpu); }
             break;
         }
         // Same acknowledged release as an explicit RM object FREE.
@@ -7556,10 +7574,7 @@ fn free_client(
         if let Some(g) = ga10x::get(gpu) {
             g.ev.cancel_kernel_cb(client, 0);
             if native_endpoint(gpus, gpu) {
-                retry |= close_native_channels(gpu_nice, g, client);
-            }
-            if g.objs.client_has_channels(client) {
-                channel_uncertain(gpu);
+                retry |= close_native_channels(gpu_nice, g, client, true);
             }
         }
     }
@@ -7592,6 +7607,11 @@ fn free_client(
                 err(r),
                 0,
             );
+            let residual = g.objs.client_has_channels(client);
+            if r != Ok(0) && (residual || table()[..mirror_hi()].iter().any(|m|
+                m.used && m.gpu == gpu && m.client == client && is_gsp_channel_class(m.class))) {
+                channel_uncertain(gpu);
+            }
             if rm_free_confirmed(r) {
                 objs::client_free(g, client);
                 // the client's events posted before the free must not wake a later client with the same handle
@@ -7600,7 +7620,7 @@ fn free_client(
                 // includes OBJECT_NOT_FOUND, because a retried free whose earlier reply was lost
                 // finds the object already gone -- the same status the reclaimer and the KMS
                 // teardown accept as a release.
-                drop_client(gpu, client);
+                retire_client_mirrors(gpu, client, r == Ok(0) && native_endpoint(gpus, gpu), residual);
                 if ncleared < cleared.len() {
                     cleared[ncleared] = gpu;
                     ncleared += 1;
@@ -7637,11 +7657,8 @@ fn free_client(
 // The UVM close worker may have run before the last channel disappeared.
 // Queue a new pass under RM -> UVM after this RM transaction. It can only
 // reclaim detached roots after a full drain.
-fn retry_native_drain() {
-    unsafe extern "C" {
-        fn nv_rs_uvm_schedule_deferred_drain();
-    }
-    unsafe { nv_rs_uvm_schedule_deferred_drain() };
+pub(crate) fn retry_native_drain() {
+    crate::uvm_node::retry_peer_drain();
 }
 
 #[inline(never)]
@@ -7931,7 +7948,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 fn release_detached_device(node: &mut Node, g: &mut Ga10xGpu, m: Mirror) {
     let gpu = g.gpu_id;
     let native = native_endpoint(&node.gpus, gpu);
-    let retry = native && close_native_channels(&mut node.gpu_nice, g, m.client);
+    let retry = native && close_native_channels(&mut node.gpu_nice, g, m.client, false);
     let r = g.rm_free(m.client, m.parent, m.object);
     trace(
         b"free detached device (client, object, status)\0",
@@ -8477,15 +8494,23 @@ pub(crate) fn peer_session(gpu: u32) -> u64 {
     peer_session_slot(gpu).map_or(0, |s| s.load(Ordering::SeqCst))
 }
 
-/// Only called under the RM node lock after successful firmware publication.
-/// The boot path refuses a predecessor with unconfirmed DMA shutdown.
-pub(crate) fn peer_session_published(gpu: u32) {
+// Advance the lease generation without clearing any uncertainty latch.
+// An accepted bulk FREE ends a client's ability to submit new work, but
+// cannot establish the individual channel acknowledgements for old DMA.
+fn advance_peer_generation(gpu: u32) {
     let Some(session) = peer_session_slot(gpu) else { return };
     let Some(next) = session.load(Ordering::SeqCst).checked_add(1) else {
         OVERFLOW.store(true, Ordering::SeqCst);
         return;
     };
     session.store(next, Ordering::SeqCst);
+    retry_native_drain();
+}
+
+/// Only successful firmware publication can clear a terminal error.
+pub(crate) fn peer_session_published(gpu: u32) {
+    if peer_session_slot(gpu).is_none() { return; }
+    advance_peer_generation(gpu);
     for slot in &UNCERTAIN {
         let _ = slot.compare_exchange(u64::from(gpu) + 1, 0, Ordering::SeqCst, Ordering::SeqCst);
     }

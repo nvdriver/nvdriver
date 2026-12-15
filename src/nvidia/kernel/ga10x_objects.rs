@@ -1710,6 +1710,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         let t = g.golden_held;
         g.golden_held.held = false;
         golden_release(g, t);
+        crate::gsp_route::retry_native_drain();
     }
     if g.golden_done {
         return Ok(());
@@ -2861,7 +2862,8 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
 pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
-            crate::gsp_route::channel_uncertain(g.gpu_id);
+            // free_client captured the residual channels before this
+            // cleanup and handles the bulk result under the same RM lock.
             chan_release(g, i);
         }
     }

@@ -171,7 +171,7 @@ fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
     if result.is_err(){assert!(t.ptes.is_empty());}
     let expected=if result.is_err(){PeerLeaseState::Retired}else{PeerLeaseState::Mapped};
     assert!(t.peer_mappings.iter().flatten().all(|l|
-        l.state==PeerLeaseState::Prepared || l.state==expected));
+        l.state==expected || (result.is_err() && l.state==PeerLeaseState::Prepared)));
  }
  t.release_prepared();
  let held=t.peer_mappings.iter().flatten().count();

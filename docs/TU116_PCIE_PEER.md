@@ -74,8 +74,19 @@ has no channels using that address space, the GPU flush and global
 memory barrier complete, and PCI reports no pending transactions.
 Unknown channel identities and unconfirmed invalidations delay reuse.
 An unrelated channel with a known, distinct address space can stay open.
-A verified new firmware session may admit new work, but its channel
-state cannot prove that the previous session finished using its leases.
+The worker retries blocked peer cleanup when channel records change,
+a retained firmware client is released or the requester recovers from
+a failed TLB invalidate. A new mapping also attempts reclamation.
+A stale owner does not prevent another owner's retired leases from
+draining on the same requester.
+
+If individual channel cleanup is incomplete but firmware explicitly
+acknowledges the bulk client FREE, the driver starts a new lease
+generation on that GPU. New requests can proceed if the remaining
+channel evidence is intact. Existing leases involving that GPU stay
+pinned, including leases from other clients. Republishing firmware also
+starts a new generation. Neither event authorizes release of older
+backing. A reboot may be needed to recover those slots and memory.
 
 Suspend gates new peer work on the affected endpoints until resume. A
 PCI error or removal closes admission on that endpoint for the rest
