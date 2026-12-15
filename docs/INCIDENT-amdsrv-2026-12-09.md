@@ -11,7 +11,7 @@ running. This is an incident record, not current recovery guidance.
 
 ## What I did
 
-I was running an extra confirmation around the separately observed NVIDIA 470
+I was running an extra confirmation around an unresolved report of NVIDIA 470
 Kepler device loss in a timeline-semaphore probe sequence.  The historical
 standalone sources at upstream revision `0c00a7f9`
 (`analysis/closed-driver-470/probes/semtest.c` and `tlsprobe.c`) did not form
@@ -66,10 +66,11 @@ reboot may hang because systemd cannot stop a session holding the driver.
   entirely. The information it was meant to give (does a binary-semaphore wait
   work) was already implied by the successful RADV runs.
 - **Kept the final confirmation run off the box that was already known to be
-  fragile.** Device loss and blocked close-path observations had already been
-  recorded around the timeline-API probes and ZONOS3 reproductions, although
-  the retained standalone submit did not isolate timeline signalling. The
-  extra `semtest` matrix added little and carried the whole risk.
+  fragile.** The investigation had an unresolved report of device loss around
+  the timeline-API probes, but no retained run record identifies that run or
+  its signal mapping. No blocked close path had yet been observed; that later
+  observation belongs to the second incident. The extra `semtest` matrix added
+  little and carried the whole risk.
 - **Never submitted work that waited on a semaphore which was never
   signalled.** A fenced, timed wait bounds only the observer's wait. It does
   not cancel the submission or prevent the queue from remaining blocked.
