@@ -2398,6 +2398,9 @@ pub struct LiveEngine {
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
+    /// Per-channel 4 KiB Falcon video context blocks allocated via `alloc_block()`,
+    /// reclaimed to `free_blocks` in `instance_free()` after channel unbind.
+    video_ctx_blocks: KernelVec<(u32, u64)>,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
@@ -2730,6 +2733,7 @@ impl LiveEngine {
             gr_ctx_measured_mask: 0,
             gr_ctx_vram: 0,
             tsg_gr_ctxs: KernelVec::new(),
+            video_ctx_blocks: KernelVec::new(),
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
@@ -2912,6 +2916,7 @@ impl LiveEngine {
         if runlist_clean {
             self.tracked_tsgs.clear_and_free();
             self.tracked_channels.clear_and_free();
+            self.video_ctx_blocks.clear_and_free();
             self.free_blocks.clear_and_free();
         }
         if clear_method_bufs {
@@ -15241,11 +15246,26 @@ impl Engine for LiveEngine {
     }
 
     /// Called after `unbind` (the core defers it while removal from a runlist is pending).
-    fn instance_free(&mut self, gpu: u32, _channel: u32, instance: Instance) {
+    fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance) {
         self.pending_promote_rollbacks
             .retain_unordered(|r| r.inst_addr != instance.address);
         if self.pending_promote_rollbacks.is_empty() && self.pending_gr0_sched_restore.is_some() {
             let _ = self.resolve_pending_gr0_sched_restore();
+        }
+        let mut i = 0usize;
+        while i < self.video_ctx_blocks.len() {
+            if self.video_ctx_blocks.as_slice()[i].0 == channel {
+                let (_, ctx_phys) = self.video_ctx_blocks.as_slice()[i];
+                let last = self.video_ctx_blocks.len() - 1;
+                if i != last {
+                    let tail = self.video_ctx_blocks.as_slice()[last];
+                    self.video_ctx_blocks.as_mut_slice()[i] = tail;
+                }
+                let _ = self.video_ctx_blocks.pop();
+                self.release_block(ctx_phys);
+            } else {
+                i += 1;
+            }
         }
         if instance.aperture == Aperture::Video {
             // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
@@ -15894,16 +15914,38 @@ impl Engine for LiveEngine {
             }
             return NvStatus(0x65); // NV_ERR_TIMEOUT
         }
-        // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
+        // 2. Reuse or allocate a 4 KiB zeroed Falcon engine context buffer from the reusable
+        //    block pool (reclaimed in `instance_free` after channel unbind) and map into the
         //    channel's VA space (`PDE3` at instance + 0x200).
-        let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
-            let cur_sched = self.rd32(SCHED_DISABLE_REG);
-            if cur_sched != u32::MAX {
-                let clear = rl_bit & !self.hbm_sched_held();
-                self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
-                self.flush_bus();
+        let existing_ctx = self
+            .video_ctx_blocks
+            .as_slice()
+            .iter()
+            .find(|&&(ch, _)| ch == channel)
+            .map(|&(_, pa)| pa);
+        let ctx_phys = if let Some(pa) = existing_ctx {
+            pa
+        } else {
+            if !self.video_ctx_blocks.reserve_one() {
+                let cur_sched = self.rd32(SCHED_DISABLE_REG);
+                if cur_sched != u32::MAX {
+                    let clear = rl_bit & !self.hbm_sched_held();
+                    self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
+                    self.flush_bus();
+                }
+                return status::NO_MEMORY;
             }
-            return status::NO_MEMORY;
+            let Some(pa) = self.alloc_block() else {
+                let cur_sched = self.rd32(SCHED_DISABLE_REG);
+                if cur_sched != u32::MAX {
+                    let clear = rl_bit & !self.hbm_sched_held();
+                    self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
+                    self.flush_bus();
+                }
+                return status::NO_MEMORY;
+            };
+            let _ = self.video_ctx_blocks.push((channel, pa));
+            pa
         };
         self.pramin_zero(ctx_phys, 0x1000);
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
