@@ -35,9 +35,11 @@ host.  The crash is in a different code path from the storage-buffer dispatch
 the probes exercise; the corrected probes have not been rerun and would not
 exercise this crash path anyway, so its mechanism is still open.
 
-NVK on the same card is correct but slow, because Kepler has 32-wide subgroups
-and 48 KiB of shared memory against the Kaveri's 64 and 64 KiB, which is what
-ggml's flash-attention tuning branches on.
+NVK completed the same workload with stable timings but was slow, because
+Kepler has 32-wide subgroups and 48 KiB of shared memory against the Kaveri's
+64 and 64 KiB, which is what ggml's flash-attention tuning branches on.  The
+separate simple-compute probe correctness remains unestablished pending a
+corrected rerun.
 
 ## The latent failure mode that was fixed
 

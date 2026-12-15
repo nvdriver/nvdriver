@@ -98,11 +98,12 @@ Real interest, with **people offering test hardware**:
 - `f1ac0`: "Nouveau is great for support, but it leaves performance on the table."
 - `spotuser`: older Apple iMacs (2011, self-upgraded MXM cards).
 
-This matches the argument in this investigation: **nouveau/NVK is correct but
-leaves performance on the table** (31.7 s per decode against the Kaveri's
-1.71-2.09 s). The 470 proprietary driver is faster and its simple Vulkan
-compute path is correct, but its ZAC decode path segfaults with its mechanism
-still unexplained, and its timeline-semaphore path can deadlock the host — see
+This matches the argument in this investigation: **nouveau/NVK completed
+the ZONOS3 workload at stable but much slower timings** (31.7 s per decode
+against the Kaveri's 1.71-2.09 s).  The 470 proprietary driver had lower
+pre-crash decode timings, but its simple Vulkan compute correctness remains
+unestablished, its ZAC decode path segfaults with its mechanism still
+unexplained, and its timeline-semaphore path can deadlock the host — see
 `KEPLER_VULKAN_ROOTCAUSE.md`.
 
 ## What a Kepler target would actually require

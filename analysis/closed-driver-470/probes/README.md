@@ -75,8 +75,8 @@ pointer is an immediate segfault that looks like a driver crash).
 
 | Probe | NVIDIA 470 / GTX 770 | RADV / Kaveri |
 |---|---|---|
-| `coherency` 10 cycles | prior 10/10 run withdrawn; corrected probe not rerun | 10/10 correct |
-| `execprobe` 10 cycles | prior 10/10 run withdrawn; corrected probe not rerun | 10/10 correct |
+| `coherency` 10 cycles | prior 10/10 run withdrawn; corrected probe not rerun | prior 10/10 run withdrawn; corrected probe not rerun |
+| `execprobe` 10 cycles | prior 10/10 run withdrawn; corrected probe not rerun | prior 10/10 run withdrawn; corrected probe not rerun |
 | `vkprobe` compute | PASS (single cycle) | PASS |
 | `vkprobe` 8x submit+wait | flat, ~0.05 ms | flat |
 | `perfprobe` dispatch/copy | flat | flat |
@@ -103,16 +103,17 @@ dispatch.
 probes also reused one primary command buffer without resetting it to the
 initial state before beginning it again. The command pool lacked
 `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, and the probes made no
-`vkResetCommandBuffer` call. The later 10/10 NVIDIA runs therefore used
-invalid Vulkan usage and do not establish that the proprietary driver's
-simple compute path is correct.
+`vkResetCommandBuffer` call. This applies to the recorded NVIDIA 10/10, NVK
+12/12, and RADV 8/8 runs. Those runs therefore used invalid Vulkan usage and
+do not establish simple-compute correctness for any of the three stacks.
 
 The probes now create a resettable command pool, reset the command buffer
 before every recording, reset the fence only after a successful wait proves
 it is no longer pending, and stop without reusing the fence, command buffer,
 or host buffer after a failed submit or wait. They have been compiled but
-have **not** been re-run on the proprietary NVIDIA host, so that host's
-simple-compute correctness and timing remain unestablished.
+have **not** been re-run with the corrected source on the proprietary NVIDIA,
+NVK, or RADV stacks, so their simple-compute correctness and timing remain
+unestablished.
 
 **Correction (2026-12-13).** The original `probe.comp` used `v[1]` as its
 loop bound while invocation 1 also wrote `v[1]`, so a concurrent invocation

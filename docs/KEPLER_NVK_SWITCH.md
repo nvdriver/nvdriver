@@ -6,22 +6,23 @@ Card: GeForce GTX 770, GK104, compute capability 3.0 (sm_30).
 
 ## The result in one table
 
-| Stack on the GTX 770 | Vulkan device | Compute correctness | ZONOS3 ZAC decode | Growth |
+| Stack on the GTX 770 | Vulkan device | Simple-compute probe | ZONOS3 ZAC decode | Growth |
 |---|---|---|---|---|
-| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **not established** (prior 10/10 runs were invalid) | segfaults (mechanism unknown) | **+2.00 s/iteration** on the separate ZONOS3 path |
-| **Mesa NVK 25.2.8 + nouveau** | `GeForce GTX 770 (NVK GK104)` | **12/12 correct** | 31.73 s, 31.74 s, 31.80 s, 31.81 s | **flat** |
-| AMD Kaveri / RADV (control) | `AMD Radeon R7 Graphics (RADV KAVERI)` | 8/8 correct | 2.11 s, 2.11 s, 2.13 s, 2.18 s | flat |
+| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **not established** (prior 10/10 run was invalid) | segfaults (mechanism unknown) | **+2.00 s/iteration** on the separate ZONOS3 path |
+| **Mesa NVK 25.2.8 + nouveau** | `GeForce GTX 770 (NVK GK104)` | **not established** (prior 12/12 run was invalid) | 31.73 s, 31.74 s, 31.80 s, 31.81 s | **flat** |
+| AMD Kaveri / RADV (control) | `AMD Radeon R7 Graphics (RADV KAVERI)` | **not established** (prior 8/8 run was invalid) | 2.11 s, 2.11 s, 2.13 s, 2.18 s | flat |
 
-The proprietary driver's simple Vulkan compute path is **not established** by
-the prior measurements.  The original "4/10, 6 dispatches silently dropped"
-result reused a signalled fence, and the later 10/10 result reused a command
-buffer without returning it to the initial state; both are invalid Vulkan
-usage.  The corrected probes reset those resources but have not been rerun on
-the proprietary host (see `KEPLER_VULKAN_ROOTCAUSE.md`).  What is still
-observed is the **ZAC decode path**, which segfaults with its mechanism still
-unexplained, and the timeline-semaphore path, which can deadlock the host. NVK
-on the same card, same host, same workload, is **correct and stable**, but 15x
-slower than the Kaveri.
+The separate ZONOS3 workload completed on NVK with stable decode timings and
+on RADV with faster stable timings.  Those are workload observations, not
+correctness evidence from the simple-compute probe.  The recorded NVIDIA
+10/10, NVK 12/12, and RADV probe results all predate the command-buffer reset
+and are invalid Vulkan usage, so simple-compute correctness is **not
+established for any stack**.  The corrected probes reset the command buffer
+and fence, but no corrected run is recorded in this repository (see
+`KEPLER_VULKAN_ROOTCAUSE.md`).  What is still observed for the proprietary
+driver is the **ZAC decode path**, which segfaults with its mechanism still
+unexplained, and the timeline-semaphore path, which can deadlock the host.  On
+the separate ZONOS3 workload, NVK is 15x slower than the Kaveri.
 
 ## How to switch the GTX 770 to NVK
 
@@ -74,7 +75,9 @@ reboot. Plan the switch accordingly.
 ### Verification
 
 Build the correctness probe and the exact shader path it reads before running
-it. From this `nvdriver` repository checkout:
+it.  The corrected probe resets the reused command buffer before each
+recording and resets the fence only after a successful wait.  No corrected
+target-host run is recorded.  From this `nvdriver` repository checkout:
 
 ```sh
 cd analysis/closed-driver-470
@@ -90,15 +93,15 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json vulkaninfo --summary
 #   deviceName = GeForce GTX 770 (NVK GK104)
 #   apiVersion = 1.2.318
 
-# and computes correctly
+# A corrected NVK rerun must report all 12 iterations correct before that
+# result can be cited.
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json \
     /tmp/execprobe 0x10de 0x1184 12
-#   12/12 correct
 ```
 
 ## Why NVK is slow here, and whether that matters
 
-NVK is correct but 15x slower than the Kaveri on this workload (RTF 20.7 vs
+The recorded NVK ZONOS3 workload was 15x slower than the Kaveri (RTF 20.7 vs
 1.38). The reasons are visible in ggml's own device report:
 
 ```
@@ -113,13 +116,14 @@ row-split path and halves the usable workgroup width, and the smaller shared
 memory budget caps the tile sizes. The flash-attention path is what the ZAC
 decoder spends its time in.
 
-So: **NVK makes the GTX 770 correct, not fast.** For ZONOS3 the Kaveri remains
-the right device.
+So: **NVK completed the GTX 770 workload at a stable but much slower rate;
+its simple-probe correctness remains unestablished pending a corrected
+rerun.** For ZONOS3 the Kaveri remains the right device.
 
 ## Recommendation for this host
 
-- **Vulkan workload: use the AMD Kaveri (RADV).** Correct, flat, faster than
-  realtime, and it leaves the 770 free.
+- **Vulkan workload: use the AMD Kaveri (RADV).** It completed the workload
+  with stable timings, faster than realtime, and it leaves the 770 free.
 - **NVIDIA Vulkan on the 770: only via NVK**, if it is needed at all, accepting
   the performance cost.
 - **Keep the proprietary driver for CUDA only.** sm_30 CUDA is correct on the
