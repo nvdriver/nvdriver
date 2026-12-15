@@ -87,9 +87,9 @@ directory and restrict their modes before comparing them:
 umask 077
 raw_dir=$(mktemp -d)
 chmod 700 "$raw_dir"
-mv captures/stock/cuda-basic.jsonl "$raw_dir/stock.jsonl"
+mv captures/stock/cuda-basic.jsonl "$raw_dir/cuda-basic.jsonl"
 mv captures/ours/cuda-basic.jsonl "$raw_dir/ours.jsonl"
-chmod 600 "$raw_dir/stock.jsonl" "$raw_dir/ours.jsonl"
+chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl"
 ```
 
 Run the coverage check and diff commands below in the same shell so they use
@@ -127,7 +127,7 @@ reports an expected length above the shim's 64 KiB limit:
 
 ```sh
 coverage_status=0
-for capture in "$raw_dir/stock.jsonl" "$raw_dir/ours.jsonl"; do
+for capture in "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl"; do
   python3 - "$capture" <<'PY' || coverage_status=$?
 import json
 import re
@@ -208,7 +208,7 @@ compare those payloads, so this coverage check makes no claim about them.
 
 ```sh
 python3 tools/ioctl_capture/replay_diff.py diff \
-  "$raw_dir/stock.jsonl" cuda-basic \
+  "$raw_dir/cuda-basic.jsonl" cuda-basic \
   "$raw_dir/ours.jsonl" --gold-raw --diff-payload
 ```
 
@@ -227,7 +227,7 @@ overall_status=0
   trap 'rm -rf -- "$payload_dir"' EXIT
 
   python3 tools/ioctl_capture/replay_diff.py golden \
-    "$raw_dir/stock.jsonl" -o "$payload_dir/stock-620-with-payload.json" \
+    "$raw_dir/cuda-basic.jsonl" -o "$payload_dir/stock-620-with-payload.json" \
     --keep-payload
 
   comparison_status=0
@@ -239,7 +239,12 @@ overall_status=0
   trap - EXIT
   exit "$comparison_status"
 ) || overall_status=$?
-rm -rf -- "$raw_dir" || overall_status=$?
+if [ "$overall_status" -eq 0 ]; then
+  rm -rf -- "$raw_dir" || overall_status=$?
+fi
+if [ "$overall_status" -ne 0 ]; then
+  echo "replay failed; raw captures retained in $raw_dir" >&2
+fi
 test "$overall_status" -eq 0
 ```
 
