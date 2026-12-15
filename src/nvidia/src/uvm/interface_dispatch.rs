@@ -4291,7 +4291,9 @@ mod tests {
         let (session, _) = reg.session_create().unwrap();
         let device = reg.device_create(session, &uuid).unwrap();
         let (vas, _) = reg.address_space_create(device, 0, 1 << 49, false).unwrap();
-        let rch = reg.retain_channel(vas, 0xc1d0_0001, 0xaaaa_0001).unwrap();
+        let rch = reg
+            .retain_channel(vas, 0xc1d0_0001, 0xaaaa_0001, BridgeOwner::default())
+            .unwrap();
         let expect_bar0 = reg
             .vas_hw_info(vas)
             .map(|(_, bar0, _, _)| bar0 as u64)
