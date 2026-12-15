@@ -3034,10 +3034,46 @@ extern int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
  * when dynamic BAR1 cannot map a VRAM buffer. Coherency/no-bounce is enforced by
  * `nv_rs_rmapi_register_kms_pages()` (rejecting non-coherent or SWIOTLB-bounced
  * devices so GEM CPU mmap writes can never diverge from GPU DMA views). */
+static bool kms_bind_fb_ctxdma(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_mem_entry *entry,
+			       u32 h_mem, u32 h_ctx)
+{
+	bool bind_ok = true;
+
+	if (dev->caps.window_channel_class >= 0xc97eU)
+		return false;
+	if (nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
+					   NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0,
+					   entry->mem.size - 1) != 0)
+		return false;
+	if (dev->hw_channels_ready) {
+		u32 h;
+
+		if (nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, dev->h_client,
+						  NV_KMS_H_CORE_CH, h_ctx) != 0)
+			bind_ok = false;
+		for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
+			if (dev->win_ready[h] &&
+			    nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, dev->h_client,
+							  NV_KMS_H_WIN_CH_BASE + h,
+							  h_ctx) != 0)
+				bind_ok = false;
+		}
+	}
+	if (bind_ok) {
+		entry->mem.rm_ctxdma_handle = h_ctx;
+		return true;
+	}
+	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+	return false;
+}
+
 static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 				       struct nv_rs_kms_mem_entry *entry)
 {
-	u32 h_mem = NV_KMS_H_FB_MEM_BASE + (u32)(entry->mem.handle_id & 0xffffU);
+	u32 slot = (u32)(entry->mem.handle_id & 0xffffU);
+	u32 h_mem = NV_KMS_H_FB_MEM_BASE + slot;
+	u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
 	int ret;
 
 	ret = nv_rs_rmapi_register_kms_pages(dev->h_client, NV_KMS_H_DEVICE, h_mem,
@@ -3046,6 +3082,8 @@ static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 	if (ret)
 		return ret;
 	entry->mem.rm_mem_handle = h_mem;
+	if (!entry->mem.no_scanout)
+		(void)kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx);
 	return 0;
 }
 
@@ -3248,37 +3286,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					    h_mem, 0x0040U, va.vram_offset, va.size,
 					    va.pte_kind, 0) == 0) {
 					entry->mem.rm_mem_handle = h_mem;
-					if (dev->caps.window_channel_class < 0xc97eU &&
-					    nv_rs_modeset_gsp_alloc_ctxdma(
-						    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
-						    NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0,
-						    va.size - 1) == 0) {
-						bool bind_ok = true;
-
-						if (dev->hw_channels_ready) {
-							u32 h;
-
-							if (nv_rs_modeset_gsp_bind_ctxdma(
-								    dev->gpu_id, dev->h_client,
-								    NV_KMS_H_CORE_CH, h_ctx) != 0)
-								bind_ok = false;
-							for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
-								if (dev->win_ready[h] &&
-								    nv_rs_modeset_gsp_bind_ctxdma(
-									    dev->gpu_id,
-									    dev->h_client,
-									    NV_KMS_H_WIN_CH_BASE + h,
-									    h_ctx) != 0)
-									bind_ok = false;
-							}
-						}
-						if (bind_ok) {
-							entry->mem.rm_ctxdma_handle = h_ctx;
-							ctx_ok = true;
-						} else {
-							kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
-						}
-					}
+					ctx_ok = kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx);
 				}
 				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
 					if (entry->mem.rm_mem_handle)
@@ -3305,12 +3313,29 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		return NULL;
 	}
 
-	for (i = 0; i < page_count; i++) {
-		entry->mem.pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
-		if (!entry->mem.pages[i]) {
-			entry->mem.page_count = i;
-			kms_free_memory_entry(dev, entry);
-			return NULL;
+	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) &&
+	    get_order(aligned_size) < MAX_ORDER) {
+		unsigned int order = get_order(aligned_size);
+		struct page *base_page = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN, order);
+
+		if (base_page) {
+			unsigned int total_pages = 1U << order;
+
+			split_page(base_page, order);
+			for (i = 0; i < page_count; i++)
+				entry->mem.pages[i] = base_page + i;
+			for (; i < total_pages; i++)
+				__free_page(base_page + i);
+		}
+	}
+	if (!entry->mem.pages[0]) {
+		for (i = 0; i < page_count; i++) {
+			entry->mem.pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+			if (!entry->mem.pages[i]) {
+				entry->mem.page_count = i;
+				kms_free_memory_entry(dev, entry);
+				return NULL;
+			}
 		}
 	}
 
