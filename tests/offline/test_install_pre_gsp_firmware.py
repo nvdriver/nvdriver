@@ -116,18 +116,28 @@ sudo() {
                 shift 2
                 printf '%s\n' "$@" > /work/modprobe-args
             fi ;;
-        tee:/etc/modprobe.d/nvdriver.conf) cat > /work/modprobe.conf ;;
-        tee:/etc/modules-load.d/nvdriver.conf|tee:/etc/systemd/system/nvdriver-devnodes.service)
-            cat >/dev/null ;;
+        tee:/etc/modprobe.d/nvdriver.conf)
+            mkdir -p /etc/modprobe.d
+            printf '%s\n' "write-modprobe" >> /work/order.log
+            tee /work/modprobe.conf /etc/modprobe.d/nvdriver.conf > /dev/null ;;
+        tee:/etc/modules-load.d/nvdriver.conf)
+            mkdir -p /etc/modules-load.d
+            printf '%s\n' "write-autoload" >> /work/order.log
+            tee /work/modules-load.conf /etc/modules-load.d/nvdriver.conf > /dev/null ;;
+        tee:/etc/systemd/system/nvdriver-devnodes.service)
+            mkdir -p /etc/systemd/system && cat > /etc/systemd/system/nvdriver-devnodes.service ;;
         bash:--list-bound)
             [ "$#" = 3 ] && [ "$2" = tools/bind_dev_nodes.sh ] || return 1
             if [ "${STOCK_WITH_ALIAS:-0}" = 1 ]; then printf 'nvidia-uvm\n'; fi ;;
         bash:nvidia-uvm) NV_RS_BIND_ALLOW_NONHOST_NS=1 "$@" ;;
         umount:*) touch /work/alias-unmounted ;;
-
+        mkdir:*|rm:*)
+            printf '%s\n' "$1 ${!#}" >> /work/order.log
+            "$@" ;;
         install:/lib/modules/*)
             if [ "$2" = -m ]; then printf '%s\n' "$4" >> /work/module-writes; fi ;;
-        install:*|systemctl:*|depmod:*|bash:--bind) return 0 ;;
+        systemctl:*) printf '%s\n' "$*" >>/work/systemctl.log; return 0 ;;
+        install:*|depmod:*|bash:--bind) return 0 ;;
         *) echo "unexpected sudo command: $*" >&2; return 98 ;;
     esac
 }
@@ -195,9 +205,20 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1", *, bulk_fails=False, existing_encoder=False, truncated=(), nonctx=None, nonctx_warning=False, gr_asset="sw_nonctx.bin", compressed_xz=False, xz_checks=None, xz_filters=None, xz_diagnostic=None, **settings):
+    def exercise(self, staged, extract="1", unit_present=False, stale_autoload=False, *, bulk_fails=False, existing_encoder=False, truncated=(), nonctx=None, nonctx_warning=False, gr_asset="sw_nonctx.bin", compressed_xz=False, xz_checks=None, xz_filters=None, xz_diagnostic=None, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
+            (work / "etc").mkdir()
+            if unit_present:
+                # A unit left behind by an earlier AUTOLOAD=1 install.
+                unit = work / "etc/systemd/system/nvdriver-devnodes.service"
+                unit.parent.mkdir(parents=True)
+                unit.write_text("[Unit]\nDescription=earlier run\n")
+            if stale_autoload:
+                # The autoload entry an earlier AUTOLOAD=1 install left behind.
+                entry = work / "etc/modules-load.d/nvdriver.conf"
+                entry.parent.mkdir(parents=True)
+                entry.write_text("nvidia_rs\n")
             shutil.copyfile(ROOT / "install.sh", work / "install.sh")
             (work / "hooks.sh").write_text(HOOKS + '\nexport INSTALLER_PID=$$\n')
             (work / "staging-signal.py").write_text(STAGING_SIGNAL)
@@ -267,11 +288,13 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--ro-bind", str(work / "sys"), "/sys",
                 "--ro-bind", str(work / "boot"), "/boot",
                 "--ro-bind", str(work / "src"), "/usr/src",
+                "--bind", str(work / "etc"), "/etc",
                 "--bind", str(work / "firmware"), "/usr/lib/firmware",
                 "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
                 "--setenv", "PATH", SANDBOX_PATH, "--setenv", "BASH_ENV", "/work/hooks.sh",
                 "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
+                "--setenv", "NVDRIVER_POLICY_LOCK", "/work/policy.lock",
                 *options,
                 "/bin/bash", "/work/install.sh",
             ], capture_output=True, text=True, timeout=15)
@@ -303,6 +326,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertIn("could not clean up firmware staging directory", proc.stderr)
                 self.assertEqual(list((work / "firmware" / FIRMWARE).glob("*.fw.*")), [])
             self.assertEqual(list((work / "firmware" / FIRMWARE).glob(".owner.*")), [])
+            log = work / "systemctl.log"
+            self.last_systemctl = log.read_text().splitlines() if log.exists() else []
+            self.last_policy_lock_left = (work / "policy.lock").exists()
+            order = work / "order.log"
+            self.last_order = order.read_text().splitlines() if order.exists() else []
+            etc = work / "etc"
+            self.last_etc = {str(path.relative_to(etc)): path.read_text()
+                             for path in etc.rglob("*") if path.is_file()}
             args = work / "extract-args"
             installed = {pack.name: pack.read_bytes()
                          for pack in (work / "firmware" / FIRMWARE).glob("*.fw")}
@@ -315,12 +346,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 contents = [entry.read_bytes() for entry in (work / "firmware" / FIRMWARE).glob("gp107-nvenc.fw.*/pack")]
                 self.assertEqual(contents, [b"foreign"])
             config = work / "modprobe.conf"
+            autoload = work / "modules-load.conf"
             return (args.read_text().splitlines() if args.exists() else [], installed,
                     (work / "modprobe-args").read_text().splitlines() if not interrupted else [],
-                    config.read_text() if config.exists() else None)
+                    config.read_text() if config.exists() else None,
+                    autoload.read_text() if autoload.exists() else None)
 
     def assert_extracts_missing_packs(self, staged, families):
-        args, installed, _, _ = self.exercise(staged)
+        args, installed, _, _, _ = self.exercise(staged)
         self.assertEqual(args, [
             f"--rm-object /usr/src/{RM_OBJECT} " +
             (f"--{family}" if family.startswith("gp107-") else f"--family {family}")
@@ -344,7 +377,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assert_extracts_missing_packs([], ["all"])
 
     def test_retries_missing_packs_against_same_object_after_partial_bulk_failure(self):
-        args, installed, _, _ = self.exercise([], bulk_fails=True)
+        args, installed, _, _, _ = self.exercise([], bulk_fails=True)
         prefix = "--rm-object /usr/src/nvidia-local/nvidia/nv-kernel.o_binary "
         self.assertEqual(args, [prefix + selection for selection in (
             "--family all", "--family gm20x", "--family gp100", "--family gp10x",
@@ -353,19 +386,19 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertEqual(installed, {name: pack_contents(name, "extracted") for name in PACKS})
 
     def test_skips_extraction_when_all_packs_are_staged(self):
-        args, installed, _, _ = self.exercise(PACKS)
+        args, installed, _, _, _ = self.exercise(PACKS)
         self.assertEqual(args, [])
         self.assertEqual(installed, {name: pack_contents(name, "staged") for name in PACKS})
 
     def test_extraction_opt_out_still_installs_staged_packs(self):
-        args, installed, _, _ = self.exercise(["gv100.fw"], extract="0")
+        args, installed, _, _, _ = self.exercise(["gv100.fw"], extract="0")
         self.assertEqual(args, [])
         self.assertEqual(installed, {"gv100.fw": b"staged"})
 
     def test_failed_optional_copy_still_loads_driver(self):
         for existing in (False, True):
             with self.subTest(existing=existing):
-                _, installed, _, _ = self.exercise(
+                _, installed, _, _, _ = self.exercise(
                     ["gp107-nvenc.fw", "gp10x.fw"], extract="0",
                     existing_encoder=existing, OPTIONAL_COPY="failed",
                 )
@@ -375,7 +408,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 self.assertEqual(installed, expected)
 
     def test_successful_copy_with_invalid_bytes_preserves_installed_pack(self):
-        _, installed, _, _ = self.exercise(
+        _, installed, _, _, _ = self.exercise(
             PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="corrupt",
         )
         expected = {name: pack_contents(name, "staged") for name in PACKS}
@@ -383,51 +416,51 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertEqual(installed, expected)
 
     def test_interrupted_copy_cleans_up_temporary_pack(self):
-        _, installed, _, _ = self.exercise(
+        _, installed, _, _, _ = self.exercise(
             PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="interrupted",
         )
         self.assertEqual(installed["gp107-nvenc.fw"], b"installed")
 
     def test_required_packs_fit_before_optional_packs(self):
-        _, installed, _, _ = self.exercise(PACKS, extract="0", LIMIT_PACKS="4")
+        _, installed, _, _, _ = self.exercise(PACKS, extract="0", LIMIT_PACKS="4")
         self.assertEqual(installed, dict.fromkeys(
             ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw"), b"staged",
         ))
 
     def test_required_module_fits_before_optional_packs(self):
-        _, installed, _, _ = self.exercise(PACKS, extract="0", LIMIT_PACKS="6")
+        _, installed, _, _, _ = self.exercise(PACKS, extract="0", LIMIT_PACKS="6")
         self.assertEqual(set(installed), set(PACKS[:4]))
 
     def test_preexisting_staging_directory_is_preserved(self):
-        _, installed, _, _ = self.exercise(
+        _, installed, _, _, _ = self.exercise(
             PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="collision",
         )
         self.assertEqual(installed["gp107-nvenc.fw"], b"installed")
 
     def test_required_gsp_blob_fits_before_optional_packs(self):
-        _, installed, _, _ = self.exercise(PACKS, extract="0", LIMIT_PACKS="5")
+        _, installed, _, _, _ = self.exercise(PACKS, extract="0", LIMIT_PACKS="5")
         self.assertEqual(set(installed), set(PACKS[:4]))
 
     def test_child_interruption_after_creation_cleans_up_pack(self):
-        _, installed, _, _ = self.exercise(
+        _, installed, _, _, _ = self.exercise(
             PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="child_interrupted_create",
         )
         self.assertEqual(installed["gp107-nvenc.fw"], b"installed")
 
     def test_interrupted_temporary_creation_cleans_up_pack(self):
-        _, installed, _, _ = self.exercise(
+        _, installed, _, _, _ = self.exercise(
             PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="interrupted_create",
         )
         self.assertEqual(installed["gp107-nvenc.fw"], b"installed")
 
     def test_signal_during_temporary_creation_preserves_encoder(self):
-        _, installed, _, _ = self.exercise(
+        _, installed, _, _, _ = self.exercise(
             PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="signal_child",
         )
         self.assertEqual(installed["gp107-nvenc.fw"], b"installed")
 
     def test_signal_during_temporary_cleanup_leaves_no_directory(self):
-        _, installed, _, _ = self.exercise(
+        _, installed, _, _, _ = self.exercise(
             PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="interrupted_cleanup",
         )
         self.assertEqual(installed["gp107-nvenc.fw"], b"installed")
@@ -461,7 +494,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     self.exercise(PACKS, nonctx=[("", size)], gr_asset=asset)
 
     def test_failed_temporary_cleanup_is_reported_and_retried(self):
-        _, installed, _, _ = self.exercise(PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="cleanup_fails")
+        _, installed, _, _, _ = self.exercise(PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="cleanup_fails")
         self.assertEqual(installed["gp107-nvenc.fw"], pack_contents("gp107-nvenc.fw", "staged"))
 
     @unittest.skipUnless(shutil.which("xz", path=SANDBOX_PATH), "requires xz in sandbox")
@@ -512,20 +545,20 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         )
 
     def test_cleanup_retry_preserves_ownership_when_rmdir_fails(self):
-        _, installed, _, _ = self.exercise(
+        _, installed, _, _, _ = self.exercise(
             PACKS, extract="0", existing_encoder=True, OPTIONAL_COPY="marker_recovery",
         )
         self.assertEqual(installed["gp107-nvenc.fw"], pack_contents("gp107-nvenc.fw", "staged"))
 
     def test_truncated_gp107_pack_is_reextracted(self):
         pack = "gp107-nvenc.fw"
-        args, installed, _, _ = self.exercise(PACKS, truncated=(pack,))
+        args, installed, _, _, _ = self.exercise(PACKS, truncated=(pack,))
         self.assertEqual(args, [f"--rm-object /usr/src/{RM_OBJECT} --gp107-nvenc"])
         self.assertEqual(installed[pack], pack_contents(pack, "extracted"))
 
     def test_truncated_gp107_pack_preserves_installed_copy(self):
         pack = "gp107-nvenc.fw"
-        args, installed, _, _ = self.exercise(
+        args, installed, _, _, _ = self.exercise(
             [pack, "gp10x.fw"], extract="0", existing_encoder=True, truncated=(pack,),
         )
         self.assertEqual(args, [])
@@ -543,7 +576,7 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         )
         for name, bind_nodes, configure_modprobe, settings, expected in cases:
             with self.subTest(name=name):
-                _, _, loaded, config = self.exercise(
+                _, _, loaded, config, _ = self.exercise(
                     PACKS, BIND_DEV_NODES=bind_nodes, CONFIGURE_MODPROBE=configure_modprobe, **settings,
                 )
                 self.assertEqual([arg for arg in loaded if arg.startswith("uvm_sysfs_compat=")], expected)
@@ -554,6 +587,60 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     directives = [line.split() for line in config.splitlines()]
                     saved = [words[2:] for words in directives if words[:2] == ["options", "nvidia_rs"]]
                     self.assertEqual(saved, [loaded])
+
+    def test_autoload_is_opt_in(self):
+        # Boot autoload and the stock blacklist go together: leaving them on by default
+        # boots a driver that has no framebuffer yet with nothing behind it.
+        _, _, _, config, autoload = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1")
+        self.assertIsNotNone(config)
+        self.assertNotIn("blacklist", config)
+        self.assertNotIn("install nvidia", config)
+        self.assertIsNone(autoload)
+        # Trial mode does not autoload nvidia_rs, so the boot-time binder would wait
+        # for a control node nobody creates and fail; it must stay disabled.
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
+
+        _, _, _, config, autoload = self.exercise(
+            PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="1", AUTOLOAD="1")
+        self.assertIn("blacklist nvidia\n", config)
+        self.assertIn("install nvidia /bin/false\n", config)
+        self.assertEqual(autoload.splitlines()[0], "nvidia_rs")
+        self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+
+        # A rerun with BIND_DEV_NODES=0 installs nothing, but must still disable the unit
+        # an earlier opt-in run enabled: at boot it would wait 60 s for a control node
+        # that nothing creates and then delay the services ordered after it.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="0", unit_present=True)
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
+
+        # A host that manages module loading itself (CONFIGURE_MODPROBE=0) keeps the
+        # binder: nvidia_rs still loads at boot, and only the unit creates the
+        # /dev/nvidia* nodes its workloads open.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="0", BIND_DEV_NODES="1")
+        self.assertIn("enable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertFalse(self.last_policy_lock_left)
+
+        # Converting a takeover to trial removes the autoload entry before it drops the
+        # blacklist: an interrupted conversion then boots with stock still blocked and
+        # nothing loading nvidia_rs, which keeps the console. The reverse order would
+        # leave nvidia_rs_drm (fbdev=0) able to claim the display ahead of the stock
+        # driver that trial mode is supposed to bring back.
+        self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="0", stale_autoload=True)
+        self.assertNotIn("modules-load.d/nvdriver.conf", self.last_etc)
+        self.assertNotIn("blacklist", self.last_etc["modprobe.d/nvdriver.conf"])
+        self.assertLess(self.last_order.index("rm /etc/modules-load.d/nvdriver.conf"),
+                        self.last_order.index("write-modprobe"))
+
+        # An all-off rerun writes no configuration file, but the binder reconcile still
+        # touches systemd state, so it has to take the same lock an opt-in install does:
+        # otherwise its disable can land right after that install enabled the unit.
+        self.exercise(PACKS, unit_present=True)
+        self.assertIn("disable nvdriver-devnodes.service", " ".join(self.last_systemctl))
+        self.assertIn("mkdir /work/policy.lock", self.last_order)
+        self.assertFalse(self.last_policy_lock_left)
 
 
 if __name__ == "__main__":

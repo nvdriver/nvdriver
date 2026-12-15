@@ -18,5 +18,6 @@ void nv_rs_uvm_begin_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
                                     struct device *dev);
 void nv_rs_uvm_finish_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
                                      bool dma_quiesced);
+void nv_rs_uvm_vid_area_ending(unsigned int gpu_id);
 void nv_rs_uvm_schedule_deferred_drain(void);
 #endif

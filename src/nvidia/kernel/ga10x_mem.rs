@@ -124,6 +124,9 @@ pub(crate) struct Ga10xMem {
     /// GSP-RM 615: the user register access map GSP-RM reports, which the stock CPU-RM's reserved heap includes
     /// (`Ga10xGpu::user_register_access_map`); 0 before the query or when GSP-RM reports none.
     pub access_map: u64,
+    /// The GPU's display is not fused off, so the stock CPU-RM has a KernelDisplay and its reserved memory holds
+    /// display instance memory (`fb_heap_gmc::cpu_rm_reserved`).
+    pub has_display: bool,
     map: *mut u64,
     pub int_used: u64,
     pub int_peak: u64,
@@ -143,13 +146,54 @@ pub(crate) struct Ga10xMem {
     /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
     /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
     pd0_cache: [(u64, u64, u64); 64],
+    /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
+    pub generation: u32,
+}
+
+/// The last [`Ga10xMem::generation`] handed out.
+static GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// [`Ga10xMem::pt_window`]: the kernel-side area through the BAR1 write-combined window, written without the
+/// allocator. Valid until that allocator's [`Ga10xMem::fini`] unmaps it; a UVM page tree drops its copy before then,
+/// under the UVM lock it writes under (`uvm_node::nv_rs_uvm_vid_area_lost`).
+#[derive(Clone, Copy)]
+pub(crate) struct PtWindow {
+    pci: *mut c_void,
+    floor: u64,
+    top: u64,
+}
+
+impl PtWindow {
+    /// One 8-byte entry at FB address `fb`; false: not written (`fb` unaligned or outside the area, or the write
+    /// failed).
+    pub fn wr64(&self, fb: u64, v: u64) -> bool {
+        (fb & 7) == 0
+            && fb >= self.floor
+            && fb.checked_add(8).is_some_and(|end| end <= self.top)
+            && unsafe { nv_rs_pci_bar1_wc_write64(self.pci, fb - self.floor, v) } == 0
+    }
+
+    /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
+    /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
+    pub fn rd64(&self, fb: u64) -> Option<u64> {
+        if (fb & 7) != 0 || fb < self.floor || !fb.checked_add(8).is_some_and(|end| end <= self.top) {
+            return None;
+        }
+        let mut v = 0u64;
+        if unsafe { nv_rs_pci_bar1_wc_read64(self.pci, fb - self.floor, &mut v) } == 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
 }
 
 impl Ga10xMem {
     /// The heap size the stock CPU-RM reports for GSP-RM's region table (615: `HEAP_SIZE`, CUDA's total memory);
     /// 0 when the region table is not known (580).
     pub fn pma_total(&self) -> u64 {
-        self.info.pma.total(self.access_map)
+        let reserved = nv_rs_core::gpu::fb_heap_gmc::cpu_rm_reserved(self.has_display, self.v3);
+        self.info.pma.total(self.access_map, reserved)
     }
 
     #[inline(never)]
@@ -164,6 +208,7 @@ impl Ga10xMem {
     ) -> Result<(), i32> {
         self.regs = Regs(pci);
         self.v3 = v3;
+        self.has_display = pool.has_display;
         self.info = info;
         self.bar1_phys = bar1_phys;
         self.bar1_size = bar1_size;
@@ -195,6 +240,7 @@ impl Ga10xMem {
             return Err(ENOMEM);
         }
         self.map = p;
+        self.generation = GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed).wrapping_add(1).max(1);
         Ok(())
     }
 
@@ -254,9 +300,19 @@ impl Ga10xMem {
         self.regs.rd(a)
     }
 
+    pub fn try_rd32(&self, fb: u64) -> Result<u32, i32> {
+        let a = self.window(fb);
+        self.regs.try_rd(a)
+    }
+
     pub fn wr32(&self, fb: u64, v: u32) {
         let a = self.window(fb);
         self.regs.wr(a, v);
+    }
+
+    pub fn try_wr32(&self, fb: u64, v: u32) -> Result<(), i32> {
+        let a = self.window(fb);
+        self.regs.try_wr(a, v)
     }
 
     /// Writes `words` sequentially within a single 64 KiB BAR0 window (or via BAR1 WC when in kernel pool).
@@ -312,13 +368,18 @@ impl Ga10xMem {
         u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
     }
 
+    /// The BAR1 write-combined window over `[int_floor, int_top)`; `None`: the area has none.
+    pub fn pt_window(&self) -> Option<PtWindow> {
+        self.pt_wc.then_some(PtWindow {
+            pci: self.regs.0,
+            floor: self.int_floor,
+            top: self.int_top,
+        })
+    }
+
     pub fn wr64(&self, fb: u64, v: u64) {
-        if (fb & 7) == 0 {
-            if let Some(rel) = self.pt_wc_off(fb, 8) {
-                if unsafe { nv_rs_pci_bar1_wc_write64(self.regs.0, rel, v) } == 0 {
-                    return;
-                }
-            }
+        if self.pt_window().is_some_and(|w| w.wr64(fb, v)) {
+            return;
         }
         let a = self.window(fb);
         self.regs.wr(a, v as u32);
@@ -675,19 +736,9 @@ impl Ga10xMem {
     /// PD0 entry. Version 2: PD3 (4 x 8 B, VA 48:47), PD2 (512 x 8 B, 46:38), PD1 (37:29), PD0 (256 x 16 B, 28:21).
     /// Version 3: PD4 (2 x 8 B, VA 56) above, and PD3 is a full table (55:47).
     fn dirs(&self, va: u64) -> ([u64; 5], usize) {
-        let (pd2, pd1) = (((va >> 38) & 0x1ff) * 8, ((va >> 29) & 0x1ff) * 8);
-        let pd0 = ((va >> 21) & 0xff) * 16 + 8;
+        let [_, _, pd2, pd1, pd0] = fw::v3_dirs(va);
         if self.v3 {
-            (
-                [
-                    ((va >> 56) & 1) * 8,
-                    ((va >> 47) & 0x1ff) * 8,
-                    pd2,
-                    pd1,
-                    pd0,
-                ],
-                5,
-            )
+            (fw::v3_dirs(va), 5)
         } else {
             ([((va >> 47) & 3) * 8, pd2, pd1, pd0, 0], 4)
         }
@@ -1282,6 +1333,12 @@ impl Ga10xMem {
         read_only: bool,
         volatile: bool,
     ) -> Result<(), (i32, u64)> {
+        if self.v3 {
+            return fw::v3_set_4k(self, root, va, pages_n, true, |i, _| {
+                fw::v3_range_pte(phys_start + (i << 12), false, kind, read_only, volatile)
+            })
+            .map_err(|done| (ENOMEM, done));
+        }
         let mut flags = 1u64 | (u64::from(kind) << 56);
         if volatile {
             flags |= 1 << 3;
@@ -1409,6 +1466,12 @@ impl Ga10xMem {
         read_only: bool,
         volatile: bool,
     ) -> Result<(), (i32, u64)> {
+        if self.v3 {
+            return fw::v3_set_4k(self, root, va, dmas.len() as u64, true, |i, _| {
+                fw::v3_range_pte(dmas[i as usize], true, kind, read_only, volatile)
+            })
+            .map_err(|done| (ENOMEM, done));
+        }
         let mut flags = 1u64 | (2 << 1) | (u64::from(kind) << 56);
         if volatile {
             flags |= 1 << 3;
@@ -1451,6 +1514,9 @@ impl Ga10xMem {
     pub fn sparsify_range(&mut self, root: u64, va: u64, len: u64) -> Result<(), i32> {
         let mut cur_va = va & !0xfff;
         let mut rem = len.div_ceil(0x1000).saturating_mul(0x1000);
+        if self.v3 {
+            return fw::v3_sparsify(self, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
+        }
         while rem > 0 {
             // Fast path 1: 512 MiB aligned PD1 sparse entry.
             if (cur_va & 0x1fff_ffff) == 0 && rem >= 0x2000_0000 {
@@ -1554,6 +1620,9 @@ impl Ga10xMem {
             .saturating_add(len)
             .div_ceil(0x1000)
             .saturating_mul(0x1000);
+        if self.v3 {
+            return fw::v3_unsparsify(self, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
+        }
         while rem > 0 {
             let pd1_rem = 0x2000_0000 - (cur_va & 0x1fff_ffff);
             let Some(pd1) = self.find_pd1(root, cur_va) else {
@@ -1623,6 +1692,14 @@ impl Ga10xMem {
         pages_n: u64,
         restore_sparse: bool,
     ) -> Result<(), i32> {
+        if self.v3 {
+            let fill = if restore_sparse {
+                mmu_v3::make_sparse_pte()
+            } else {
+                0
+            };
+            return fw::v3_set_4k(self, root, va, pages_n, false, |_, _| fill).map_err(|_| ENOMEM);
+        }
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
@@ -1707,6 +1784,13 @@ impl Ga10xMem {
         self.unmap4k_range_opt(root, va, pages_n, false)
     }
 
+    /// `va`'s small-page entry in the space `root`, read-only (`fw::walk_4k`).
+    #[inline(never)]
+    pub fn probe4k(&self, root: u64, va: u64) -> (u32, u64, u64) {
+        let (dirs, n) = self.dirs(va);
+        fw::walk_4k(&dirs[..n], root, va, |a| self.rd64(a), |e| self.pde_target(e))
+    }
+
     /// Clears one 4 KiB PTE at `va` in the kernel-managed space `root` if mapped.
     #[allow(dead_code)]
     #[inline(never)]
@@ -1737,6 +1821,18 @@ impl Ga10xMem {
             ExposurePolicy::LegacySplit
         };
         ExposedEngines::from_report(&self.info.engine_caps, policy)
+    }
+}
+
+impl fw::V3Tables for Ga10xMem {
+    fn rd64(&self, pa: u64) -> u64 {
+        Ga10xMem::rd64(self, pa)
+    }
+    fn wr64(&mut self, pa: u64, v: u64) {
+        Ga10xMem::wr64(self, pa, v)
+    }
+    fn alloc_table(&mut self) -> Option<u64> {
+        self.alloc(0x1000, 0x1000)
     }
 }
 

@@ -343,6 +343,7 @@ fn replay(path: &str, tally: &mut Tally) {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -676,7 +677,7 @@ fn replay(path: &str, tally: &mut Tally) {
                     "record {number}: capture holds {} of {len} bytes",
                     params.len()
                 );
-                node.execute_full(
+                node.execute_test_ioctl(
                     &mut os,
                     &mut engine,
                     &call,
