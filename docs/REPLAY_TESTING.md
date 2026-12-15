@@ -124,9 +124,10 @@ chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl" || exit 1
 
 The direct workflow requires the user's explicit approval and the approved
 driver swap/restore procedure described under **Re-recording** below.  After
-preparation, use `capture_stock.sh swap` with the approved
-`NV_RS_CAPTURE_BDF` to put the stock driver in place, and keep that variable
-set through the restore step.  Then run this capture block.  It verifies the
+preparation, export the approved `NV_RS_CAPTURE_BDF` and use
+`capture_stock.sh swap` to put the stock driver in place.  Keep that exported
+variable set through the restore step.  Then run this capture block.  It
+verifies the
 active driver before each capture, restores `nvidia_rs` between them, bounds
 both workloads, checks their exit statuses, and retains the private
 recordings on failure.  `CAPTURE_SUDO` is applied to both runs so development
@@ -433,9 +434,10 @@ The comparison does not validate GPU execution or memory contents.
 
 The swap unloads `nvidia_rs` and loads the stock modules built for the running kernel
 (`STOCK_SRC`, default `../nvidia-open-620.73.04/kernel-open`, from the NVIDIA tag
-`620.73.04`, `make modules SYSSRC=/usr/lib/modules/$(uname -r)/build`). It is opt-in: set
-`NV_RS_CAPTURE_BDF=<bdf>` to the one GPU it may unbind; it refuses if `nvidia_rs` is bound to any
-other device, so it cannot touch a multi-GPU host by accident. Never reset the GPU or
+`620.73.04`, `make modules SYSSRC=/usr/lib/modules/$(uname -r)/build`). It is opt-in: export
+`NV_RS_CAPTURE_BDF=<bdf>` for the one GPU it may unbind and keep it exported through `restore`; it
+refuses if `nvidia_rs` is bound to any other device, so it cannot touch a multi-GPU host by accident.
+Never reset the GPU or
 reboot from the script. After `swap`, run `sudo nvidia-modprobe -c0 -u -m` if the nodes are missing.
 `restore` drops caches and compacts memory first: after the stock driver ran, DMA32 order-7
 allocations fail with `runtime initialization failed: -12` otherwise.
