@@ -98,3 +98,30 @@ and a capture taken with it must be reported as such.
 Nothing in the patch touches GPU register programming, EVO display classes, the
 framebuffer sizing path or the RM core, so the capture's hardware facts remain the
 stock 470 values; the "stock driver" claim itself is qualified.
+
+## VBIOS acquisition on the Toshiba (2026-12-15 REA, offline)
+
+Full analysis: `reports/kepler-470/vbios-acquisition-rea-470.md` (working
+copy under `/var/tmp/nv-laptop-build/rea470/` with extracted binary + objdump).
+Facts that supersede the Dec-05 "first-open stall" reading in
+`reports/kepler-470/gk208m-470-256-02/RESULT.md`:
+
+- NVRM-470 **does** support ACPI `_ROM`: OS layer
+  `nv_acpi_rom_method` (`nv-acpi.c:1228`) evaluates `_ROM(offset:int,
+  length:int) -> Buffer` on the PCI device's ACPI handle, ≤0x1000 per
+  call (wrapper `_nv033116rm`); RM caller `_nv000256rm` via HAL/OS
+  table slot +0x1a8, selected by `_nv040209rm` (HAL slot +0x180) from
+  `_nv000712rm` in `rm_init_adapter`. Same contract nouveau uses
+  (`shadowacpi.c: acpi_init/acpi_read_bios`); the difference is
+  NVRM's gated source-selection state machine vs nouveau's
+  score-all-sources trial. Registry gate: `RMEnableAcpiRom` presence
+  (value ignored) sets `GPU+0xacc` in `_nv023190rm`.
+- Live Dec-15 test (`reports/kepler-470/vbios-wall-test-2026-12-15.md`):
+  stock 470 first-open **completes** on a client open (`nvidia-smi`)
+  with the ROM BAR disabled, and CUDA memcpy/kernel pass. The Dec-05
+  `Unknown`/`??` procfs state was the pre-open placeholder
+  (`rm_get_vbios_version` default), not a stall; those procfs fields
+  stay `??` even after successful init (cosmetic).
+- Dumped Toshiba VBIOS (nouveau debugfs, checksum-valid):
+  `reports/kepler-470/gk208m-e2045-vbios.rom` (61440 B,
+  `GK208 E2045 632 SKU VGA BIOS`, version `80.28.22.00.2D`).
