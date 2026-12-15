@@ -135,19 +135,27 @@ exist and are owned by the invoking user, an elevated capture does not make
 them root-owned:
 
 ```sh
-assert_driver() { # expected-module unexpected-module
-  grep -q "^$1 " /proc/modules || {
+check_driver() { # expected-module unexpected-module
+  if ! grep -q "^$1 " /proc/modules; then
     echo "expected driver module '$1' is not active" >&2
-    exit 1
-  }
+    return 1
+  fi
   if grep -q "^$2 " /proc/modules; then
     echo "both '$1' and '$2' are active; refusing the capture" >&2
-    exit 1
+    return 1
   fi
+  return 0
 }
 
 # The approved swap must already have put the stock driver in place.
-assert_driver nvidia nvidia_rs
+stock_driver_status=0
+check_driver nvidia nvidia_rs || stock_driver_status=$?
+if [ "$stock_driver_status" -ne 0 ]; then
+  restore_status=0
+  sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
+  echo "stock driver verification failed (restore_status=$restore_status); raw captures retained in $raw_dir" >&2
+  exit 1
+fi
 stock_status=0
 ${CAPTURE_SUDO:-} env \
   NV_CAPTURE_OUT="$raw_dir/cuda-basic.jsonl" \
@@ -166,7 +174,12 @@ if [ "$stock_status" -ne 0 ] || [ "$stock_mode_status" -ne 0 ] || \
   exit 1
 fi
 
-assert_driver nvidia_rs nvidia
+candidate_driver_status=0
+check_driver nvidia_rs nvidia || candidate_driver_status=$?
+if [ "$candidate_driver_status" -ne 0 ]; then
+  echo "candidate driver verification failed; raw captures retained in $raw_dir" >&2
+  exit 1
+fi
 candidate_status=0
 ${CAPTURE_SUDO:-} env \
   NV_CAPTURE_OUT="$raw_dir/ours.jsonl" \
