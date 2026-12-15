@@ -191,16 +191,50 @@ struct EncoderSlots {
 }
 
 /// Whether a GP102 PTOP encoder record is refused: its PRI base is outside the MSENC windows,
-/// it shares a base, reset bit or runlist with an instance already accepted, or its reset bit
-/// is one of `reserved` (SEC2, GR, FIFO), which releasing the encoder would otherwise disable.
+/// it shares a base, reset bit or runlist with an instance already accepted, its reset bit
+/// is one of `reserved` (SEC2, GR, FIFO), which releasing the encoder would otherwise disable,
+/// or its runlist is one of `reserved_runlists` (`gp102_non_encoder_runlists`), whose channels
+/// RM would otherwise build as encoder entries (`is_pascal_encoder_runlist`).
 fn gp102_encoder_refused(
     info: &nv_rs_core::gpu::legacy_hal::fifo::PascalEncoderPtop,
     accepted: &[Option<nv_rs_core::gpu::legacy_hal::fifo::PascalEncoderPtop>; 2],
     reserved: u32,
+    reserved_runlists: u32,
 ) -> bool {
     !GP102_NVENC_BASES.contains(&info.pri_base)
         || accepted.iter().flatten().any(|used| info.conflicts_with(used))
         || (1u32 << u32::from(info.reset_bit)) & reserved != 0
+        || (1u32 << u32::from(info.runlist)) & reserved_runlists != 0
+}
+
+/// Bit `r` set: the engine map gives runlist `r` to a non-encoder engine on GP102, that is
+/// GR (`graphics_runlist`, the runlist the graphics channel was built on) or a copy engine
+/// (its PTOP record, as `engine_runlist` reads it). A table whose copy records do not decode
+/// adds no copy runlists: `engine_runlist` then gives no copy engine a runlist either.
+fn gp102_non_encoder_runlists(graphics_runlist: u32, ptop: impl IntoIterator<Item = u32>) -> u32 {
+    use nv_rs_core::gpu::legacy_hal::fifo;
+    let copy = fifo::pascal_copy_runlists(ptop).map_or(0, fifo::copy_runlist_mask);
+    copy | 1u32.checked_shl(graphics_runlist).unwrap_or(0)
+}
+
+/// The 64 PTOP device-info words at `0x22700`, read as they are consumed. After a failed read
+/// `error` holds its error and every later word is `u32::MAX`, which the PTOP decoders refuse.
+fn ptop_words<'a>(
+    guard: &'a mut LockedGpuRegisters,
+    error: &'a mut Option<i32>,
+) -> impl Iterator<Item = u32> + 'a {
+    (0..64u32).map(move |index| {
+        if error.is_some() {
+            return u32::MAX;
+        }
+        match read_pri_status(guard, 0x22700 + index * 4) {
+            Ok(value) => value,
+            Err(failed) => {
+                *error = Some(failed);
+                u32::MAX
+            }
+        }
+    })
 }
 
 /// The bits of an encoder's `PMC_ENABLE` `mask` that this runtime turned on: those clear in
@@ -2801,15 +2835,48 @@ mod tests {
         let nvenc1 = PascalEncoderPtop { reset_bit: 19, runlist: 4, pri_base: 0x1c_c000 };
         // SEC2 bit 22, GR bit 12, FIFO bit 8.
         let reserved = (1 << 22) | (1 << 12) | PMC_ENABLE_FIFO;
-        assert!(!gp102_encoder_refused(&nvenc0, &[None, None], reserved));
-        assert!(!gp102_encoder_refused(&nvenc1, &[Some(nvenc0), None], reserved));
-        assert!(gp102_encoder_refused(&nvenc1, &[Some(nvenc1), None], reserved));
+        // GR on runlist 0, copy engines on 0, 5 and 6 (`gp102_non_encoder_runlists`).
+        let runlists = 1 | (1 << 5) | (1 << 6);
+        assert!(!gp102_encoder_refused(&nvenc0, &[None, None], reserved, runlists));
+        assert!(!gp102_encoder_refused(&nvenc1, &[Some(nvenc0), None], reserved, runlists));
+        assert!(gp102_encoder_refused(&nvenc1, &[Some(nvenc1), None], reserved, runlists));
         for bit in [22, 12, 8] {
             let bad = PascalEncoderPtop { reset_bit: bit, ..nvenc1 };
-            assert!(gp102_encoder_refused(&bad, &[None, None], reserved), "bit {bit}");
+            assert!(gp102_encoder_refused(&bad, &[None, None], reserved, runlists), "bit {bit}");
         }
         let outside = PascalEncoderPtop { pri_base: 0x1d_0000, ..nvenc1 };
-        assert!(gp102_encoder_refused(&outside, &[None, None], reserved));
+        assert!(gp102_encoder_refused(&outside, &[None, None], reserved, runlists));
+        // An encoder record on the GR or a copy-engine runlist is refused; RM would build that
+        // runlist's GR or copy channels as encoder entries.
+        for runlist in [0, 5, 6] {
+            let alias = PascalEncoderPtop { runlist, ..nvenc1 };
+            assert!(
+                gp102_encoder_refused(&alias, &[Some(nvenc0), None], reserved, runlists),
+                "runlist {runlist}"
+            );
+        }
+    }
+
+    #[test]
+    fn gp102_non_encoder_runlists_are_gr_and_ptop_copy_runlists() {
+        // PTOP device-info records from a Quadro P2000 Mobile (the `legacy_hal` fixture): copy
+        // engines on runlists 0, 0, 5 and 6; NVENC0/1 on 2 and 4.
+        let mut words = [u32::MAX; 64];
+        let fixture = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        words[..fixture.len()].copy_from_slice(&fixture);
+        words[fixture.len()..].fill(0);
+        let mask = gp102_non_encoder_runlists(0, words);
+        assert_eq!(mask, 1 | (1 << 5) | (1 << 6));
+        assert_eq!(mask & ((1 << 2) | (1 << 4)), 0);
+        // GR's runlist is reserved even when it is not a copy runlist.
+        assert_eq!(gp102_non_encoder_runlists(3, words), mask | (1 << 3));
+        // A table whose copy records do not decode reserves only GR's runlist.
+        assert_eq!(gp102_non_encoder_runlists(0, [0xbadf_0100]), 1);
     }
 
     #[test]
@@ -3325,32 +3392,38 @@ impl ActiveAcrCycle {
             return Ok(());
         }
         let mut ptop_err: Option<i32> = None;
-        let words = (0..64u32).map(|index| {
-            if ptop_err.is_some() {
-                return u32::MAX;
-            }
-            match read_pri_status(aperture.guard, 0x22700 + index * 4) {
-                Ok(value) => value,
-                Err(error) => {
-                    ptop_err = Some(error);
-                    u32::MAX
-                }
-            }
-        });
-        let Some(ptop) = nv_rs_core::gpu::legacy_hal::fifo::pascal_encoder_ptop(words) else {
+        let Some(ptop) = nv_rs_core::gpu::legacy_hal::fifo::pascal_encoder_ptop(ptop_words(
+            aperture.guard,
+            &mut ptop_err,
+        )) else {
             note(0x4c47_02a3, ptop_err.unwrap_or(-19) as u32);
             return Ok(());
         };
 
         let reserved =
             self.sec2_mask | self.state.graphics_state.unwrap_or(0) | PMC_ENABLE_FIFO;
+        // `start` checked the graphics channel exists before starting any encoder.
+        let Some(graphics_runlist) = self.state.channel.as_ref().map(|channel| channel.runlist)
+        else {
+            note(0x4c47_02a3, -5i32 as u32);
+            return Ok(());
+        };
+        // The copy records are read again rather than buffered: a 256-byte word buffer lowers
+        // to a `memset` call, which the kernel object must not make. A failed read here starts
+        // no encoder, like a failed read of the encoder records.
+        let reserved_runlists =
+            gp102_non_encoder_runlists(graphics_runlist, ptop_words(aperture.guard, &mut ptop_err));
+        if let Some(error) = ptop_err {
+            note(0x4c47_02a3, error as u32);
+            return Ok(());
+        }
         let mut accepted = [None; 2];
         for (instance, slot) in ptop.iter().enumerate() {
             let Some(info) = *slot else {
                 continue;
             };
             let base = info.pri_base;
-            if gp102_encoder_refused(&info, &accepted, reserved) {
+            if gp102_encoder_refused(&info, &accepted, reserved, reserved_runlists) {
                 note(0x4c47_02a8, base);
                 continue;
             }
