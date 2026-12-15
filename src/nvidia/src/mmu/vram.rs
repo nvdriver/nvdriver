@@ -202,11 +202,13 @@ pub enum VramSizing {
     },
     LocalMemoryRange,
     FbSizeMbWithGa100Fallback,
-    /// Kepler GK10x/GK11x.
-    ///
-    /// The NVIDIA 470.256.02 driver's Kepler VRAM sizing is not modelled yet:
-    /// Kepler has no `PMC_BOOT_42`, so neither the 580-era `0x1183a4` nor the
-    /// `0x10ce0` path is the one the original uses.  No size is claimed.
+    /// Kepler GK10x/GK11x (470.256.02 branch): `0x100ce0` bitfield via
+    /// [`usable_bytes`], sharing the `LocalMemoryRange` arm. The 470 decode
+    /// `_nv030509rm` (`.text 0x3605f0`) reads `0x100ce0` and applies exactly
+    /// that decode incl. the bit-30 ECC 15/16 adjustment; its installer-mask
+    /// membership per Kepler chip is not yet REA-closed, so this arm stays
+    /// fail-closed (`valid` + plausibility gates) and claims no per-chip
+    /// stock-mechanism parity. See `reports/kepler-gk208-readiness.md`.
     Kepler,
 }
 
@@ -235,6 +237,8 @@ impl VramSizing {
 ///   Stock wires `_nv041679rm` from GP102 on; GP100 takes `_nv043987rm` (the GM20x sum) in
 ///   580.178.04 but is still sized from `0x100ce0` here (unchanged, not yet compared).
 /// - Ampere+ (`GA100+`, `_nv041678rm`): `0x1183a4` (MB in `[19:0]` `<< 20`).
+/// - Kepler (`GK10x/GK11x`, 470 `_nv030509rm`): `0x100ce0` bitfield (`usable_bytes`),
+///   fail-closed; see [`VramSizing::Kepler`].
 pub fn read_vram_bytes_for_family(
     family: crate::gpu::chip_arch::ArchFamily,
     read32: impl FnMut(u32) -> Option<u32>,
@@ -250,30 +254,6 @@ pub fn read_vram_bytes(
 ) -> Option<u64> {
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match sizing {
-        VramSizing::Kepler => {
-            // Kepler has no `PMC_BOOT_42`, so the 580-era `0x1183a4` /
-            // `0x10ce0` paths are not the ones the original uses.  The 470
-            // driver's Kepler VRAM sizing is not modelled yet, so no size is
-            // claimed here. Callers already degrade gracefully (see
-            // `ga10x_gsp.rs`'s `unwrap_or(GSP_DEFAULT_FB_SIZE)` and the
-            // pre-GSP `legacy_vram_window` path).
-            //
-            // 470.256.02 REA (this branch, 2026-12-05): the Pascal/Volta/
-            // Turing decode is `_nv030509rm` (`nv-kernel.o_binary`
-            // 470.256.02, .text 0x3605f0) — it reads `0x100ce0` through the
-            // RM reg-read helper and applies exactly the
-            // `(raw>>4)&0x3f << ((raw&15)+20)` decode with the bit-30 ECC
-            // 15/16 adjustment, byte-for-byte the `usable_bytes` decode.
-            // The 470 text references neither `0x100f20c` (the 580 Maxwell
-            // tier) nor `0x10020c`, and `_nv030509rm` is referenced by
-            // address from a per-chip HAL pointer table (`_nv003073rm`,
-            // .text 0x88438b, holds the address at .text 0x889b18), so the
-            // per-arch register selection is the remaining REA step for
-            // the Kepler row. The live 470 first-open on the GK208M host
-            // stalled at the VBIOS stage, so its register dump does not
-            // settle the sizing register either.
-            return None;
-        }
         VramSizing::MaxwellFbpa { gm20x } => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
             // 0x100ce0 fallback rather than fail the final range check.
@@ -286,7 +266,9 @@ pub fn read_vram_bytes(
                 }
             }
         }
-        VramSizing::LocalMemoryRange => usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?),
+        VramSizing::Kepler | VramSizing::LocalMemoryRange => {
+            usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
+        }
         VramSizing::FbSizeMbWithGa100Fallback => {
             // GA100 (PMC_BOOT_42 chip 0x170) keeps `kmemsysReadUsableFbSize_GP102`: its 0x1183a4 is a
             // priv error. GA102 and later use `_GA102`, which has no fallback.
@@ -1046,6 +1028,54 @@ mod tests {
     fn complete_register_size_fields_match_original_instructions() {
         for &(raw, expected) in original::VECTORS {
             assert_eq!(usable_bytes(raw), expected);
+        }
+    }
+    #[test]
+    fn kepler_vram_sizing_reuses_local_memory_range_decode_fail_closed() {
+        use crate::gpu::chip_arch::ArchFamily;
+        // GK208M (GT 740M, 2048 MiB DDR3): magnitude 2, scale 10 -> 2 << 30.
+        let raw_2g = (2u32 << 4) | 10;
+        assert_eq!(usable_bytes(raw_2g), 2 << 30);
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Kepler, |r| (r == 0x10_0ce0).then_some(raw_2g)),
+            Some(2 << 30)
+        );
+        // ECC bit 30 reserves one sixteenth, as in `_nv030509rm`.
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |r| (r == 0x10_0ce0)
+                .then_some(raw_2g | (1 << 30))),
+            Some((2 << 30) / 16 * 15)
+        );
+        // Fail closed: zero, lost BAR, priv-error word, implausible size.
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Kepler, |_| Some(0)),
+            None
+        );
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Kepler, |_| Some(u32::MAX)),
+            None
+        );
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Kepler, |_| Some(0xbadf_5040)),
+            None
+        );
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Kepler, |r| (r == 0x10_0ce0).then_some(0x80)),
+            None
+        );
+        // Every plausible oracle vector must agree through the Kepler arm.
+        for &(raw, expected) in original::VECTORS {
+            if raw != 0
+                && raw != u32::MAX
+                && (raw >> 20) != 0xbad
+                && VRAM_BYTES_PLAUSIBLE.contains(&expected)
+            {
+                assert_eq!(
+                    read_vram_bytes(VramSizing::Kepler, |r| (r == LOCAL_MEMORY_RANGE)
+                        .then_some(raw)),
+                    Some(expected)
+                );
+            }
         }
     }
     #[test]
