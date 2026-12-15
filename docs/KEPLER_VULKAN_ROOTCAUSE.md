@@ -91,9 +91,10 @@ evidence identifies the exact failing signal mapping.
 
 **Do not use the NVIDIA proprietary Vulkan path on this card** — still the
 right advice, but for a narrower reason: it segfaults the ZONOS3 server.
-Separately, the incident account reports a timeline-API probe during a host
-wedge, while the retained `dmesg` records a blocked close task.  No retained
-record orders or causally links those observations.
+Separately, there is an incident account of a timeline-API probe and a retained
+`dmesg` record of a blocked close task on a host that became unusable.  No
+retained record places the probe during the host wedge or orders or causally
+links those observations.
 
 | | Kaveri / RADV | GTX 770 / NVIDIA 470 |
 |---|---|---|
