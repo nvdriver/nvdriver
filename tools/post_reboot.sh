@@ -79,9 +79,11 @@ fi
 say "module $(sha256sum "$ROOT/kernel-open/nvidia_rs.ko")"
 FIRST_OPEN_OUT=$(mktemp)
 trap 'rm -f "$FIRST_OPEN_OUT"' EXIT
+FIRST_OPEN_RC=0
+#shellcheck disable=SC2024
 sudo python3 "$ROOT/tools/run_hardware_first_open.py" --pci "$PCI" --confirm "$PCI" \
-    --label "b3-$STAMP" --bringup "${BRINGUP:-2}" ${BRINGUP_BAR1:+--bringup-bar1} 2>&1 | sudo tee "$FIRST_OPEN_OUT" > /dev/null
-FIRST_OPEN_RC=$?
+    --label "b3-$STAMP" --bringup "${BRINGUP:-2}" ${BRINGUP_BAR1:+--bringup-bar1} \
+    >"$FIRST_OPEN_OUT" 2>&1 || FIRST_OPEN_RC=$?
 tee -a "$LOG" <"$FIRST_OPEN_OUT"
 rm -f "$FIRST_OPEN_OUT"
 trap - EXIT
