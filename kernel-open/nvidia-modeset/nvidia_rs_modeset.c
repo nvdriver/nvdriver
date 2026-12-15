@@ -3146,6 +3146,21 @@ static bool kms_bind_fb_ctxdma(struct nv_rs_kms_device *dev,
 	return false;
 }
 
+static bool kms_pages_phys_contiguous(struct page **pages, u32 page_count)
+{
+	u32 i;
+	phys_addr_t base;
+
+	if (!pages || page_count == 0 || !pages[0])
+		return false;
+	base = page_to_phys(pages[0]);
+	for (i = 1; i < page_count; i++) {
+		if (!pages[i] || page_to_phys(pages[i]) != base + ((phys_addr_t)i << PAGE_SHIFT))
+			return false;
+	}
+	return true;
+}
+
 static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 				       struct nv_rs_kms_mem_entry *entry)
 {
@@ -3166,8 +3181,15 @@ static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 	}
 	entry->fb_slot = (u32)slot_id;
 	entry->mem.rm_mem_handle = h_mem;
-	if (!entry->mem.no_scanout)
-		(void)kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx, NULL);
+	if (!entry->mem.no_scanout && dev->caps.window_channel_class < 0xc97eU &&
+	    kms_pages_phys_contiguous(entry->mem.pages, entry->mem.page_count)) {
+		if (nv_rs_modeset_gsp_register_mem(
+			    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
+			    h_mem, 0x003eU, page_to_phys(entry->mem.pages[0]),
+			    entry->mem.size, 0, 0) == 0) {
+			(void)kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx, NULL);
+		}
+	}
 	return 0;
 }
 
@@ -3473,9 +3495,17 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	entry->mem.refcount = 1;
 
 	/* Preserve RM-exportable ownership (`0x00003d05`) on an active RM display client even
-	 * when dynamic BAR1 fell back to system pages. */
-	if (dev->rm_disp_ready && dev->h_client != 0)
+	 * when dynamic BAR1 fell back to system pages. For forced-sysmem pre-C9 scanout
+	 * (fbdev=1), require a bound display ctxdma so commits never silently skip ISO0. */
+	if (dev->rm_disp_ready && dev->h_client != 0) {
 		(void)kms_attach_sysmem_rm_handle(dev, entry);
+		if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !entry->mem.no_scanout &&
+		    dev->caps.window_channel_class < 0xc97eU &&
+		    entry->mem.rm_ctxdma_handle == 0U) {
+			kms_free_memory_entry(dev, entry);
+			return NULL;
+		}
+	}
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_add_tail(&entry->link, &dev->mem_list);
