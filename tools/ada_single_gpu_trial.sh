@@ -100,7 +100,7 @@ BOOT_FW_DIR=$FW_ROOT/nvidia/ad102/gsp
 USER_LIBS="libcuda libnvidia-ml libnvidia-ptxjitcompiler libnvidia-nvvm libnvidia-gpucomp"
 BLACKLIST_REQUIRED="nvidia nvidia_drm nvidia_modeset nvidia_uvm nouveau"
 CONFLICTING_MODULES="nvidia nvidia_drm nvidia_modeset nvidia_uvm nouveau nvidia_rs"
-(( TAINT_STOP_MASK = 16 | 128 | 16384 ))   # M (machine check), D (oops/die), L (soft lockup)
+(( TAINT_STOP_MASK = 16 | 128 | 16384 )) || true   # M (machine check), D (oops/die), L (soft lockup)
 INSMOD_ARGS="runtime_engines=1 enable_resizable_bar=0 ga10x_gsp=1 gsp_abi=580"
 GSP_RM=${GSP_RM:-580}
 case "$GSP_RM" in 615.71.09) GSP_RM=615 ;; 580.178.04) GSP_RM=580 ;; esac  # the exact release names the same mode
@@ -246,7 +246,7 @@ describe_pids() {
         fi
         if [[ -n "$stack" ]]; then
             printf '%s\n' "$stack"
-            (( DESCRIBED_STACKS++ ))
+            (( DESCRIBED_STACKS++ )) || true
         else
             echo "(stack not readable without root; capture it before rebooting: sudo cat /proc/$p/stack)"
         fi
@@ -273,7 +273,7 @@ bar1_bytes() {
         echo 0
     else
         local out
-        (( out = end - start + 1 ))
+        (( out = end - start + 1 )) || true
         echo "${out}"
     fi
 }
@@ -420,13 +420,15 @@ gate_key() {
 worst_case_minutes() {
     local worst_case
     local perf=0
-    [[ "${SKIP_PERF:-0}" == 1 ]] || (( perf = PERF_RUNS * (B_PERF + 70) ))
+    if [[ "${SKIP_PERF:-0}" != 1 ]]; then
+        (( perf = PERF_RUNS * (B_PERF + 70) )) || true
+    fi
     if [[ "$GSP_RM" == 615 ]]; then
         (( worst_case = (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY \
-                             + 6 * 70 + perf + 240 + 59) / 60 ))
+                             + 6 * 70 + perf + 240 + 59) / 60 )) || true
     else
         (( worst_case = (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY \
-                             + 7 * 70 + perf + 240 + 59) / 60 ))
+                             + 7 * 70 + perf + 240 + 59) / 60 )) || true
     fi
     echo "${worst_case}"
 }
@@ -439,8 +441,8 @@ ref_healthy() { # ref_healthy WHEN
     stuck=()
     mapfile -t stuck < <(stuck_pids driver)
     t=$(cat /proc/sys/kernel/tainted)
-    new=$(( t & ~REF_TAINT0 & TAINT_STOP_MASK ))
-    { (( new == 0 &&  ${#stuck[@]} == 0 )); } && return
+    new=$(( t & ~REF_TAINT0 & TAINT_STOP_MASK )) || true
+    { (( new == 0 && ${#stuck[@]} == 0 )); } && return
     local where
     { describe_pids "${stuck[@]}" > "$PREP/stuck.txt"; } 2>/dev/null
     if (( ${#stuck[@]} == 0 )); then
@@ -604,7 +606,7 @@ prepare() {
             t0=$(now)
             timeout -k 10 900 "$PREP/venv-cu128/bin/python" -c "$(perf_snippet)" >> "$PREP/reference-perf.jsonl" \
                 2>> "$PREP/reference-perf.err"
-            rc=$?; took=$(( $(now) - t0 ))
+            rc=$?; took=$(( $(now) - t0 )) || true
             (( rc == 0 )) || log "WARN: reference perf run $n failed (rc $rc)"
             ref_check "perf run $n" "$rc"
             (( took <= ( B_PERF / 2 ) )) \
@@ -745,7 +747,7 @@ emergency() { # emergency RUNDIR MESSAGE
 # overrun saves the evidence and restarts nothing.
 watchdog() { # watchdog RUNDIR
     local run=$1 hard dl t sync_pid=""
-    (( hard = $(now) + 3 * 3600 ))
+    (( hard = $(now) + 3 * 3600 )) || true
     while :; do
         [[ -e "$run/disarm" ]] && exit 0
         # Push the streamed kernel log to disk; never wait for it here.
@@ -881,7 +883,7 @@ health() {
     # the taint is read after the ~10 s stuck-task sampling, so a stop bit raised meanwhile counts too
     stuck=$(stuck_pids all | tr '\n' ' ')
     t=$(cat /proc/sys/kernel/tainted)
-    new=$(( t & ~TAINT0 & TAINT_STOP_MASK ))
+    new=$(( t & ~TAINT0 & TAINT_STOP_MASK )) || true
     echo "health after $(cat "$RUN/step"): tainted=$t new_stop_bits=$new stuck=[${stuck}]" >> "$RUN/summary.txt"
     if (( new != 0 )) || [[ -n "${stuck// /}" ]]; then
         # shellcheck disable=SC2086

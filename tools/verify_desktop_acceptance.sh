@@ -19,15 +19,15 @@ check() {
     shift
     if (( is_gpu == 1 && GPU_PROBE_ABORTED == 1 )); then
         echo "FAIL: ${name} (skipped after earlier GPU probe failure/timeout)"
-        (( FAIL++ ))
+        (( FAIL++ )) || true
         return 0
     fi
     if "$@"; then
         echo "PASS: ${name}"
-        (( PASS++ ))
+        (( PASS++ )) || true
     else
         echo "FAIL: ${name}"
-        (( FAIL++ ))
+        (( FAIL++ )) || true
         if (( is_gpu == 1 )); then
             GPU_PROBE_ABORTED=1
         fi

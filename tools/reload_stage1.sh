@@ -131,11 +131,11 @@ module_matches_mok() {
     if [[ -z "${id_type}" || -z "${b3}" ]] || (( id_type != 2 )); then
         return 1
     fi
-    (( sig_len = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 ))
+    (( sig_len = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3 )) || true
     if (( sig_len <= 0 || size <= (sig_len + 40) )); then
         return 1
     fi
-    (( payload_len = size - 40 - sig_len))
+    (( payload_len = size - 40 - sig_len)) || true
 
     tmpdir="$(mktemp -d)"
     if ! { openssl x509 -inform DER -in "${SELECTED_MOK_CERT}" -out "${tmpdir}/mok.pem" 2>/dev/null \
@@ -245,7 +245,7 @@ bind_nvidia_rs() {
 wait_nvidia_rs_unloadable() {
     local module=/sys/module/nvidia_rs
     local deadline refcnt
-    (( deadline = SECONDS + 60 ))
+    (( deadline = SECONDS + 60 )) || true
     while :; do
         if [[ ! -e "${module}" ]]; then
             return 0
