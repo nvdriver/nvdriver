@@ -36,7 +36,17 @@ struct Mock {
     fail: Option<(&'static str, NvStatus)>,
     /// The operation that gives `Err(Unavailable)` instead of running.
     unavailable: Option<&'static str>,
+    channel_unmap_failure: Option<u64>,
+    channel_map_failure: Option<(u32, NvStatus)>,
+    channel_map_unavailable: Option<u32>,
+    channel_stop_unavailable: bool,
+    reported_resource_count: Option<usize>,
+    channel_map_tokens: Vec<(u64, u64, u32, u64)>,
+    /// Scripted possibly-visible PTE and bind ownership, retained even on errors.
+    channel_mappings: Vec<(u64, u64, u64)>,
+    channel_bindings: Vec<(u64, Vec<u64>)>,
     pool_free_failure: Option<NvStatus>,
+    gpu_release_failure: Option<u8>,
     known: Vec<[u8; 16]>,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
@@ -123,6 +133,9 @@ impl Backend for Mock {
     }
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
+        if self.gpu_release_failure == Some(gpu) {
+            return Err(Unavailable("injected GPU release failure"));
+        }
         Ok(())
     }
     fn create_gpu_va_space(
@@ -176,6 +189,9 @@ impl Backend for Mock {
     }
     fn keep_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("keep_gpu_va_space {token:x}"));
+        if self.unavailable == Some("keep_gpu_va_space") {
+            return Err(Unavailable("whole-VA custody failed"));
+        }
         if let Some(tree) = self.tree(token) {
             tree.hold = TreeHold::Kept;
         }
@@ -295,6 +311,9 @@ impl Backend for Mock {
             info.resource_count = resources.len();
             info.resources[..resources.len()].copy_from_slice(resources);
         }
+        if let Some(count) = self.reported_resource_count {
+            info.resource_count = count;
+        }
         Ok(Ok(info))
     }
     fn map_channel_resource(
@@ -303,10 +322,31 @@ impl Backend for Mock {
         resource: &ChannelResource,
         va: u64,
     ) -> Result<NvStatus, Unavailable> {
-        Ok(self.step(
+        self.channel_mappings.push((token, va, resource.size));
+        let result = self.step(
             "map_channel_resource",
             format!("map_channel_resource {token:x} {} {va:x}", resource.id),
-        ))
+        );
+        if self.channel_map_unavailable == Some(resource.id) {
+            return Err(Unavailable("partial channel mapping publication"));
+        }
+        if let Some((id, status)) = self.channel_map_failure {
+            if id == resource.id {
+                return Ok(status);
+            }
+        }
+        Ok(result)
+    }
+    fn map_channel_resource_for(
+        &mut self,
+        channel: u64,
+        token: u64,
+        resource: &ChannelResource,
+        va: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        self.channel_map_tokens
+            .push((channel, token, resource.id, va));
+        self.map_channel_resource(token, resource, va)
     }
     fn unmap_channel_resource(
         &mut self,
@@ -316,6 +356,18 @@ impl Backend for Mock {
     ) -> Result<(), Unavailable> {
         self.log
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
+        if self.channel_unmap_failure == Some(va) {
+            return Err(Unavailable("channel resource invalidate failed"));
+        }
+        assert!(
+            !self
+                .channel_bindings
+                .iter()
+                .any(|(_, vas)| vas.contains(&va)),
+            "unmap of resource while a channel can still use it"
+        );
+        self.channel_mappings
+            .retain(|&(t, v, _)| t != token || v != va);
         Ok(())
     }
     fn bind_channel(
@@ -327,17 +379,27 @@ impl Backend for Mock {
             .iter()
             .map(|(id, va)| format!("{id}@{va:x}"))
             .collect();
-        Ok(self.step(
+        self.channel_bindings
+            .push((channel, bindings.iter().map(|&(_, va)| va).collect()));
+        let result = self.step(
             "bind_channel",
             format!("bind_channel {channel:x} {}", pairs.join(",")),
-        ))
+        );
+        if self.unavailable == Some("bind_channel") {
+            return Err(Unavailable("uncertain bind publication"));
+        }
+        Ok(result)
     }
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         // stock passes va_space->user_channel_stops_are_immediate, which is 0 outside a test
         // ioctl (uvm_user_channel.c:787-788): a stop with 1 shows up in the logs below
         let suffix = if immediate { " immediate" } else { "" };
         self.log.push(format!("stop_channel {channel:x}{suffix}"));
+        if self.channel_stop_unavailable {
+            return Err(Unavailable("STOP transport failure"));
+        }
         let Some(replies) = self.stop_replies else {
+            self.channel_bindings.retain(|&(t, _)| t != channel);
             return Ok(ChannelStop::Stopped);
         };
         let log = &mut self.log;
@@ -357,10 +419,16 @@ impl Backend for Mock {
             true,
             immediate,
         );
+        if stop.outcome() == ChannelStop::Stopped {
+            self.channel_bindings.retain(|&(t, _)| t != channel);
+        }
         Ok(stop.outcome())
     }
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         self.log.push(format!("release_channel {channel:x}"));
+        if self.unavailable == Some("release_channel") {
+            return Err(Unavailable("private channel release failed"));
+        }
         Ok(())
     }
     fn semaphore_pool_alloc(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
@@ -1971,10 +2039,8 @@ fn channels_follow_uvm_register_channel() {
         register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
         status::INVALID_CHANNEL.0
     );
-    assert_eq!(
-        mock.taken(),
-        ["retain_channel 101 84", "release_channel 9084"]
-    );
+    // A duplicate must not acquire another token whose failed release has no slot.
+    assert!(mock.taken().is_empty());
     mock.fail = Some(("retain_channel", status::INVALID_CHANNEL));
     assert_eq!(
         register_channel(&mut file, &mut mock, &UUID_A, 0x85, 0, 0),
@@ -2179,8 +2245,9 @@ fn channels_follow_uvm_register_channel() {
     );
     mock.fail = None;
     let log = mock.taken();
-    assert_eq!(log.len(), 9);
-    assert_eq!(log[8], "release_channel 9060");
+    assert_eq!(log.len(), 10);
+    assert_eq!(log[5], "stop_channel 9060");
+    assert_eq!(log[9], "release_channel 9060");
     assert_eq!(file.va_space().unwrap().registered_channels(), 3);
     // A transient NO_MEMORY during bind_channel (e.g. global context PT OOM) unwinds cleanly
     // and allows a subsequent bind retry to succeed.
@@ -6271,4 +6338,690 @@ fn an_unconfirmed_unmap_keeps_the_external_mapping_pinned() {
     assert_eq!(mock.pins.len(), 2);
     assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
     assert_eq!(mock.pins.len(), 1);
+}
+
+#[test]
+fn failed_gpu_release_preserves_unregister_retry() {
+    let mut mock = Mock::default();
+    let mut file = TestFile::open();
+    assert_eq!(initialize(&mut file, &mut mock, 0), status::OK.0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, status::OK.0);
+    mock.taken();
+    mock.gpu_release_failure = Some(0);
+    let route = ioctl::route_of(ioctl::UVM_UNREGISTER_GPU).unwrap();
+    let mut block = vec![0; route.size];
+    block[..16].copy_from_slice(&UUID_A);
+    for _ in 0..2 {
+        assert_eq!(
+            file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm),
+            Err(Unavailable("injected GPU release failure"))
+        );
+        assert_eq!(mock.taken(), ["release_gpu 0"]);
+    }
+    mock.gpu_release_failure = None;
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&block, route.status), status::OK.0);
+    assert_eq!(mock.taken(), ["release_gpu 0"]);
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&block, route.status), status::INVALID_DEVICE.0);
+    assert!(mock.taken().is_empty());
+}
+
+#[test]
+fn failed_gpu_release_preserves_file_cleanup_progress() {
+    let mut mock = Mock::default();
+    let mut file = TestFile::open();
+    assert_eq!(initialize(&mut file, &mut mock, 0), status::OK.0);
+    for uuid in [&UUID_A, &UUID_B, &UUID_C] {
+        assert_eq!(register_gpu(&mut file, &mut mock, uuid).0, status::OK.0);
+    }
+    mock.taken();
+    mock.gpu_release_failure = Some(1);
+    assert_eq!(
+        file.release(&mut mock),
+        Err(Unavailable("injected GPU release failure"))
+    );
+    assert_eq!(mock.taken(), ["release_gpu 0", "release_gpu 1"]);
+    assert_eq!(
+        file.release(&mut mock),
+        Err(Unavailable("injected GPU release failure"))
+    );
+    assert_eq!(mock.taken(), ["release_gpu 1"]);
+    mock.gpu_release_failure = None;
+    assert_eq!(file.release(&mut mock), Ok(()));
+    assert_eq!(mock.taken(), ["release_gpu 1", "release_gpu 2"]);
+    assert_eq!(file.release(&mut mock), Ok(()));
+    assert!(mock.taken().is_empty());
+    assert_eq!(initialize(&mut file, &mut mock, 0), status::OK.0);
+}
+
+#[test]
+fn failed_gpu_release_preserves_kernel_file_cleanup_progress() {
+    let mut mock = Mock::default();
+    let mut file = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut file, &mut mock, 0), status::OK.0);
+    let route = ioctl::route_of(ioctl::UVM_REGISTER_GPU).unwrap();
+    for uuid in [&UUID_A, &UUID_B, &UUID_C] {
+        let mut block = vec![0; route.size];
+        block[..16].copy_from_slice(uuid);
+        put32(&mut block, 0x18, u32::MAX);
+        assert_eq!(
+            file.ioctl(&ENV, &mut mock, route.command, &mut block, false, None),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(&block, route.status), status::OK.0);
+    }
+    mock.taken();
+    mock.gpu_release_failure = Some(1);
+    assert_eq!(
+        file.release(&mut mock),
+        Err(Unavailable("injected GPU release failure"))
+    );
+    assert_eq!(mock.taken(), ["release_gpu 0", "release_gpu 1"]);
+    assert_eq!(
+        file.release(&mut mock),
+        Err(Unavailable("injected GPU release failure"))
+    );
+    assert_eq!(mock.taken(), ["release_gpu 1"]);
+    mock.gpu_release_failure = None;
+    assert_eq!(file.release(&mut mock), Ok(()));
+    assert_eq!(mock.taken(), ["release_gpu 1", "release_gpu 2"]);
+    assert_eq!(file.release(&mut mock), Ok(()));
+    assert!(mock.taken().is_empty());
+    assert_eq!(kernel_initialize(&mut file, &mut mock, 0), status::OK.0);
+}
+
+#[test]
+fn channel_detach_retry_preserves_other_channel_ranges_and_failed_release() {
+    let (mut file, mut mock) = ready();
+    let shared = resource(0, 0x2000, 0x1000, 0x1000);
+    let private = resource(1, 0x1000, 0x1000, 0x1000);
+    mock.channels = vec![
+        (0x60, Some(5), vec![shared, private]),
+        (0x66, Some(5), vec![shared]),
+    ];
+    for channel in [0x60, 0x66] {
+        assert_eq!(
+            register_channel(&mut file, &mut mock, &UUID_A, channel, 0x200000, 0x10000),
+            0
+        );
+    }
+    mock.taken();
+    let route = ioctl::route_of(ioctl::UVM_UNREGISTER_CHANNEL).unwrap();
+    let mut block = vec![0; route.size];
+    put32(&mut block, 0x10, 0xc1d0_0001);
+    put32(&mut block, 0x14, 0x60);
+    mock.channel_unmap_failure = Some(0x201000);
+    for _ in 0..2 {
+        assert!(file
+            .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+            .is_err());
+        assert_eq!(file.va_space().unwrap().registered_channels(), 2);
+        assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+        assert_eq!(
+            mock.taken(),
+            [
+                "stop_channel 9060",
+                "unmap_channel_resource 101 201000 1000"
+            ]
+        );
+    }
+    mock.channel_unmap_failure = None;
+    mock.unavailable = Some("release_channel");
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9060",
+            "unmap_channel_resource 101 201000 1000",
+            "release_channel 9060"
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 2);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    // The shared range remains owned solely by the second channel. A failed
+    // private-handle free must not consume that reference on repeated attempts.
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
+    assert_eq!(mock.taken(), ["stop_channel 9060", "release_channel 9060"]);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    mock.unavailable = None;
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x60), 0);
+    assert_eq!(mock.taken(), ["stop_channel 9060", "release_channel 9060"]);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x66), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9066",
+            "unmap_channel_resource 101 200000 1000",
+            "release_channel 9066"
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+}
+
+// These go through the real File::ioctl dispatcher and retain backend-visible
+// mappings/binds on error. A failed ioctl never supplies a public channel token.
+fn registration_result(
+    file: &mut TestFile,
+    mock: &mut Mock,
+    channel: u32,
+    base: u64,
+    length: u64,
+) -> Result<NvStatus, Unavailable> {
+    let route = ioctl::route_of(ioctl::UVM_REGISTER_CHANNEL).unwrap();
+    let mut block = vec![0; route.size];
+    block[..16].copy_from_slice(&UUID_A);
+    put32(&mut block, 0x14, 0xc1d0_0001);
+    put32(&mut block, 0x18, channel);
+    put64(&mut block, 0x20, base);
+    put64(&mut block, 0x28, length);
+    file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm)?;
+    Ok(NvStatus(ioctl::get32(&block, route.status)))
+}
+fn unregister_va_result(file: &mut TestFile, mock: &mut Mock) -> Result<(), Unavailable> {
+    let route = ioctl::route_of(ioctl::UVM_UNREGISTER_GPU_VASPACE).unwrap();
+    let mut block = vec![0; route.size];
+    block[..16].copy_from_slice(&UUID_A);
+    file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm)?;
+    assert_eq!(ioctl::get32(&block, route.status), 0);
+    Ok(())
+}
+
+#[test]
+fn failed_registration_partial_maps_and_cleanup_survive_without_public_token() {
+    for transport in [false, true] {
+        let (mut file, mut mock) = ready();
+        mock.channels = vec![(
+            0x60,
+            None,
+            (0..3)
+                .map(|id| resource(id, 0x1000, 0x1000, 0x1000))
+                .collect(),
+        )];
+        if transport {
+            mock.channel_map_unavailable = Some(1);
+        } else {
+            mock.channel_map_failure = Some((1, status::NO_MEMORY));
+        }
+        mock.channel_unmap_failure = Some(0x201000);
+        assert!(registration_result(&mut file, &mut mock, 0x60, 0x200000, 0x10000).is_err());
+        assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+        assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+        assert_eq!(
+            mock.channel_map_tokens,
+            [(0x9060, 0x101, 0, 0x200000), (0x9060, 0x101, 1, 0x201000)]
+        );
+        assert_eq!(mock.channel_mappings, [(0x101, 0x201000, 0x1000)]);
+        let log = mock.taken();
+        assert!(!log.iter().any(|s| s.starts_with("bind_channel")
+            || s.starts_with("stop_channel")
+            || s.starts_with("release_channel")));
+        assert_eq!(
+            unregister_channel(&mut file, &mut mock, 0x60),
+            status::INVALID_CHANNEL.0
+        );
+        assert_eq!(
+            registration_result(&mut file, &mut mock, 0x60, 0x200000, 0x10000),
+            Ok(status::INVALID_CHANNEL)
+        );
+        assert_eq!(
+            registration_result(&mut file, &mut mock, 0x66, 0x200000, 0x10000),
+            Ok(status::INVALID_STATE)
+        );
+        assert!(mock.taken().is_empty());
+        for _ in 0..2 {
+            assert!(unregister_va_result(&mut file, &mut mock).is_err());
+            assert_eq!(mock.taken(), ["unmap_channel_resource 101 201000 1000"]);
+        }
+        mock.channel_unmap_failure = None;
+        mock.unavailable = Some("release_channel");
+        assert!(unregister_va_result(&mut file, &mut mock).is_err());
+        assert_eq!(
+            mock.taken(),
+            [
+                "unmap_channel_resource 101 201000 1000",
+                "release_channel 9060"
+            ]
+        );
+        assert!(mock.channel_mappings.is_empty());
+        assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+        for _ in 0..2 {
+            assert!(file.release(&mut mock).is_err());
+            assert_eq!(mock.taken(), ["release_channel 9060"]);
+            assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+        }
+        mock.unavailable = None;
+        file.release(&mut mock).unwrap();
+        assert!(file.va_space().is_none());
+        assert_eq!(
+            mock.taken(),
+            [
+                "release_channel 9060",
+                "destroy_gpu_va_space 101",
+                "release_gpu 0"
+            ]
+        );
+    }
+}
+
+#[test]
+fn failed_registration_does_not_decrement_shared_ranges_twice() {
+    let (mut file, mut mock) = ready();
+    let shared = resource(0, 0x2000, 0x1000, 0x1000);
+    mock.channels = vec![
+        (0x60, Some(5), vec![shared]),
+        (
+            0x66,
+            Some(5),
+            vec![shared, resource(1, 0x1000, 0x1000, 0x1000)],
+        ),
+    ];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x200000, 0x10000),
+        0
+    );
+    mock.taken();
+    mock.channel_map_unavailable = Some(1);
+    mock.channel_unmap_failure = Some(0x201000);
+    assert!(registration_result(&mut file, &mut mock, 0x66, 0x200000, 0x10000).is_err());
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+    let r = file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .find(|r| r.start == 0x200000)
+        .unwrap();
+    assert!(matches!(r.kind, RangeKind::Channel { ref_count: 1, .. }));
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 101 66",
+            "map_channel_resource 101 1 201000",
+            "unmap_channel_resource 101 201000 1000"
+        ]
+    );
+    // Only the successful owner removes the shared mapping; the failed attempt
+    // must never decrement it again, even after multiple later cleanup errors.
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x60), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9060",
+            "unmap_channel_resource 101 200000 1000",
+            "release_channel 9060"
+        ]
+    );
+    for _ in 0..2 {
+        assert!(file.release(&mut mock).is_err());
+        assert_eq!(mock.taken(), ["unmap_channel_resource 101 201000 1000"]);
+    }
+    mock.channel_unmap_failure = None;
+    mock.unavailable = Some("release_channel");
+    assert!(file.release(&mut mock).is_err());
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_channel_resource 101 201000 1000",
+            "release_channel 9066"
+        ]
+    );
+    assert!(file.release(&mut mock).is_err());
+    assert_eq!(mock.taken(), ["release_channel 9066"]);
+    mock.unavailable = None;
+    file.release(&mut mock).unwrap();
+    assert!(mock.channel_mappings.is_empty());
+}
+
+#[test]
+fn failed_registration_uncertain_bind_requires_stop_and_saves_cleanup_progress() {
+    for transport in [false, true] {
+        let (mut file, mut mock) = ready();
+        mock.channels = vec![(0x60, None, vec![resource(0, 0x1000, 0x1000, 0x1000)])];
+        if transport {
+            mock.unavailable = Some("bind_channel");
+        } else {
+            mock.fail = Some(("bind_channel", status::NO_MEMORY));
+        }
+        mock.channel_stop_unavailable = true;
+        assert!(registration_result(&mut file, &mut mock, 0x60, 0x200000, 0x10000).is_err());
+        assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+        assert_eq!(mock.channel_bindings, [(0x9060, vec![0x200000])]);
+        assert_eq!(mock.channel_mappings.len(), 1);
+        let log = mock.taken();
+        assert_eq!(log.last().unwrap(), "stop_channel 9060");
+        assert!(!log
+            .iter()
+            .any(|s| s.starts_with("unmap") || s.starts_with("release")));
+        for _ in 0..2 {
+            assert!(unregister_va_result(&mut file, &mut mock).is_err());
+            assert_eq!(mock.taken(), ["stop_channel 9060"]);
+        }
+        mock.channel_stop_unavailable = false;
+        mock.channel_unmap_failure = Some(0x200000);
+        assert!(unregister_va_result(&mut file, &mut mock).is_err());
+        assert_eq!(
+            mock.taken(),
+            [
+                "stop_channel 9060",
+                "unmap_channel_resource 101 200000 1000"
+            ]
+        );
+        assert!(mock.channel_bindings.is_empty());
+        assert!(unregister_va_result(&mut file, &mut mock).is_err());
+        assert_eq!(mock.taken(), ["unmap_channel_resource 101 200000 1000"]);
+        mock.channel_unmap_failure = None;
+        mock.unavailable = Some("release_channel");
+        assert!(file.release(&mut mock).is_err());
+        assert_eq!(
+            mock.taken(),
+            [
+                "unmap_channel_resource 101 200000 1000",
+                "release_channel 9060"
+            ]
+        );
+        assert!(file.release(&mut mock).is_err());
+        assert_eq!(mock.taken(), ["release_channel 9060"]);
+        mock.unavailable = None;
+        file.release(&mut mock).unwrap();
+        assert!(mock.channel_mappings.is_empty());
+    }
+}
+
+#[test]
+fn failed_registration_unconfirmed_stop_preserves_whole_va_custody() {
+    let (mut file, mut mock) = ready();
+    mock.channels = vec![(0x60, None, vec![resource(0, 0x1000, 0x1000, 0x1000)])];
+    mock.unavailable = Some("bind_channel");
+    mock.stop_replies = Some([Err(-110), Err(-110)]);
+    assert!(registration_result(&mut file, &mut mock, 0x60, 0x200000, 0x10000).is_err());
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    assert!(file.release(&mut mock).is_err());
+    assert!(mock
+        .log
+        .iter()
+        .all(|s| !s.starts_with("unmap") && !s.starts_with("release_channel")));
+    assert_eq!(mock.channel_mappings.len(), 1);
+    assert_eq!(mock.tree(0x101).unwrap().hold, TreeHold::Unstopped);
+    mock.stop_replies = None;
+    mock.unavailable = Some("keep_gpu_va_space");
+    mock.taken();
+    assert!(file.release(&mut mock).is_err());
+    assert_eq!(mock.taken(), ["stop_channel 9060", "keep_gpu_va_space 101"]);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    assert!(file.release(&mut mock).is_err());
+    assert_eq!(mock.taken(), ["keep_gpu_va_space 101"]);
+    mock.unavailable = None;
+    file.release(&mut mock).unwrap();
+    assert_eq!(mock.tree(0x101).unwrap().hold, TreeHold::Kept);
+    assert_eq!(mock.channel_mappings.len(), 1);
+    assert!(!mock
+        .log
+        .iter()
+        .any(|s| s.starts_with("unmap") || s.starts_with("release_channel")));
+}
+
+#[test]
+fn failed_registration_validation_retains_successful_retain_until_release() {
+    for case in 0..3 {
+        let (mut file, mut mock) = ready();
+        let size = if case == 1 { u64::MAX } else { 4096 };
+        mock.channels = vec![(0x60, None, vec![resource(0, 0x1000, size, 0x1000)])];
+        if case == 2 {
+            mock.reported_resource_count = Some(MAX_CHANNEL_RESOURCES + 1);
+        }
+        mock.unavailable = Some("release_channel");
+        assert!(registration_result(
+            &mut file,
+            &mut mock,
+            0x60,
+            if case == 0 { 1 } else { 0x200000 },
+            0x10000
+        )
+        .is_err());
+        assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+        assert_eq!(
+            mock.taken(),
+            ["retain_channel 101 60", "release_channel 9060"]
+        );
+        assert!(file.release(&mut mock).is_err());
+        assert_eq!(mock.taken(), ["release_channel 9060"]);
+        mock.unavailable = None;
+        file.release(&mut mock).unwrap();
+    }
+}
+
+#[test]
+fn channel_registration_reserves_cleanup_capacity_before_retain() {
+    let (mut file, mut mock) = ready();
+    // Fill the actual forty-slot file table with successful zero-resource CEs.
+    for channel in 0x100..0x128 {
+        assert_eq!(
+            register_channel(&mut file, &mut mock, &UUID_A, channel, 0, 0),
+            0
+        );
+    }
+    mock.taken();
+    assert_eq!(
+        registration_result(&mut file, &mut mock, 0x200, 0, 0),
+        Ok(status::NO_MEMORY)
+    );
+    assert!(mock.taken().is_empty());
+    assert_eq!(file.va_space().unwrap().registered_channels(), 40);
+    file.release(&mut mock).unwrap();
+}
+
+#[test]
+fn failed_registration_zero_resource_bind_still_requires_stop() {
+    let (mut file, mut mock) = ready();
+    mock.unavailable = Some("bind_channel");
+    mock.channel_stop_unavailable = true;
+    assert!(registration_result(&mut file, &mut mock, 0x60, 0, 0).is_err());
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 101 60",
+            "bind_channel 9060 ",
+            "stop_channel 9060"
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    mock.channel_stop_unavailable = false;
+    mock.unavailable = Some("release_channel");
+    assert!(file.release(&mut mock).is_err());
+    assert_eq!(mock.taken(), ["stop_channel 9060", "release_channel 9060"]);
+    assert!(file.release(&mut mock).is_err());
+    assert_eq!(mock.taken(), ["release_channel 9060"]);
+    mock.unavailable = None;
+    file.release(&mut mock).unwrap();
+}
+
+#[test]
+fn failed_registration_tracks_mapping_attempts_across_same_channel_aliases() {
+    for map_attempted in [false, true] {
+        let (mut file, mut mock) = ready();
+        let first = resource(0, 0x1000, 0x1000, 0x1000);
+        let alias = ChannelResource { id: 1, ..first };
+        let mut resources = vec![first, alias];
+        if !map_attempted {
+            // Range construction fails after two references to a reservation
+            // made by this attempt. Neither reference ever owned a mapping.
+            resources.push(resource(2, 0x1000, 0, 0x1000));
+        }
+        mock.channels = vec![(0x60, Some(5), resources)];
+        mock.channel_map_unavailable = Some(0);
+        mock.unavailable = Some("release_channel");
+        assert!(registration_result(&mut file, &mut mock, 0x60, 0x200000, 0x10000).is_err());
+        assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+        assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+        assert!(mock.channel_mappings.is_empty());
+        let log = mock.taken();
+        if map_attempted {
+            assert_eq!(
+                log,
+                [
+                    "retain_channel 101 60",
+                    "map_channel_resource 101 0 200000",
+                    "unmap_channel_resource 101 200000 1000",
+                    "release_channel 9060"
+                ]
+            );
+        } else {
+            assert_eq!(log, ["retain_channel 101 60", "release_channel 9060"]);
+        }
+        assert!(file.release(&mut mock).is_err());
+        assert_eq!(mock.taken(), ["release_channel 9060"]);
+        mock.unavailable = None;
+        file.release(&mut mock).unwrap();
+    }
+}
+
+/// The ac1 canonical-window check can reject after retain. T07 must keep that
+/// token when release fails, without publishing a range or bypassing the check.
+#[test]
+fn noncanonical_channel_rejection_retains_failed_release_without_mapping() {
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x1b0,
+            implementation: 2,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(initialize(&mut file, &mut mock, 0), 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    mock.channels = vec![(0x60, None, vec![resource(0, 0x1000, 0x1000, 0x1000)])];
+    mock.taken();
+    mock.unavailable = Some("release_channel");
+    assert_eq!(
+        registration_result(&mut file, &mut mock, 0x60, 1 << 56, 0x1000),
+        Err(Unavailable("private channel release failed"))
+    );
+    assert_eq!(
+        mock.taken(),
+        ["retain_channel 101 60", "release_channel 9060"]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    assert!(mock.channel_map_tokens.is_empty());
+    assert!(mock.channel_mappings.is_empty());
+    assert!(mock.channel_bindings.is_empty());
+    assert_eq!(
+        registration_result(&mut file, &mut mock, 0x61, 0x10000, 0x1000),
+        Ok(status::INVALID_STATE)
+    );
+    assert!(mock.taken().is_empty());
+    for _ in 0..2 {
+        assert_eq!(
+            unregister_va_result(&mut file, &mut mock),
+            Err(Unavailable("private channel release failed"))
+        );
+        assert_eq!(mock.taken(), ["release_channel 9060"]);
+    }
+    mock.unavailable = None;
+    assert_eq!(unregister_va_result(&mut file, &mut mock), Ok(()));
+    assert_eq!(
+        mock.taken(),
+        ["release_channel 9060", "destroy_gpu_va_space 101"]
+    );
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    mock.taken();
+    assert_eq!(
+        registration_result(&mut file, &mut mock, 0x60, 1 << 56, 0x1000),
+        Ok(status::OUT_OF_RANGE)
+    );
+    assert_eq!(
+        mock.taken(),
+        ["retain_channel 102 60", "release_channel 9060"]
+    );
+    assert!(mock.channel_map_tokens.is_empty());
+    assert_eq!(
+        registration_result(&mut file, &mut mock, 0x60, 0x10000, 0x1000),
+        Ok(status::OK)
+    );
+    assert_eq!(mock.channel_map_tokens, [(0x9060, 0x102, 0, 0x10000)]);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+}
+
+/// Keep the per-file short ABI and legacy handles/status offsets through an
+/// error after successful unmap, without repeating that range retirement.
+#[test]
+fn channel_release_retry_preserves_each_file_unregister_layout() {
+    for short in [false, true] {
+        let (mut file, mut mock) = ready();
+        file.set_r615_uvm_free(short);
+        mock.channels = vec![(0x60, None, vec![resource(0, 0x1000, 0x1000, 0x1000)])];
+        assert_eq!(
+            registration_result(&mut file, &mut mock, 0x60, 0x200000, 0x1000),
+            Ok(status::OK)
+        );
+        mock.taken();
+        let route = ioctl::route_for_file(short, ioctl::UVM_UNREGISTER_CHANNEL).unwrap();
+        assert_eq!(
+            (route.size, route.status),
+            if short { (12, 8) } else { (28, 24) }
+        );
+        let mut block = vec![0; route.size];
+        let at = if short {
+            0
+        } else {
+            block[..16].copy_from_slice(&UUID_A);
+            16
+        };
+        put32(&mut block, at, 0xc1d0_0001);
+        put32(&mut block, at + 4, 0x60);
+        mock.unavailable = Some("release_channel");
+        for attempt in 0..2 {
+            assert_eq!(
+                file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm),
+                Err(Unavailable("private channel release failed"))
+            );
+            let expected = if attempt == 0 {
+                vec![
+                    "stop_channel 9060",
+                    "unmap_channel_resource 101 200000 1000",
+                    "release_channel 9060",
+                ]
+            } else {
+                vec!["stop_channel 9060", "release_channel 9060"]
+            };
+            assert_eq!(mock.taken(), expected);
+            assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+            assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+            assert!(mock.channel_mappings.is_empty());
+            assert!(mock.channel_bindings.is_empty());
+        }
+        mock.unavailable = None;
+        assert_eq!(
+            file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(&block, route.status), status::OK.0);
+        assert_eq!(mock.taken(), ["stop_channel 9060", "release_channel 9060"]);
+        assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+        assert_eq!(
+            file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm),
+            Ok(0)
+        );
+        assert_eq!(
+            ioctl::get32(&block, route.status),
+            status::INVALID_CHANNEL.0
+        );
+        assert!(mock.taken().is_empty());
+    }
 }
