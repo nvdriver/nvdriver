@@ -338,6 +338,11 @@ or truncated payload, reports a non-null zero-`paramsSize` parameter buffer as
 unverified, and reports an expected length above the shim's 64 KiB limit:
 
 ```sh
+if [ -z "${NV_CAPTURE_ALLOC_CLASS_SIZES:-}" ] || \
+   [ ! -r "$NV_CAPTURE_ALLOC_CLASS_SIZES" ]; then
+  echo "NV_CAPTURE_ALLOC_CLASS_SIZES must name a readable JSON file" >&2
+  exit 1
+fi
 coverage_status=0
 for capture in "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl"; do
   python3 - "$capture" <<'PY' || coverage_status=$?
