@@ -19,9 +19,19 @@ cd "$(dirname "$0")/../.." || exit 2
 STOCK_SRC=${STOCK_SRC:-$(pwd)/../nvidia-open-620.73.04/kernel-open}
 SHIM_DIR=captures/.build
 
-private_capture_file() { # create/truncate one capture artifact and restrict its mode
-    : > "$1" || { echo "cannot create capture file '$1'" >&2; exit 2; }
+secure_capture_file() { # restrict an existing capture artifact without changing its contents
+    if [ -L "$1" ]; then
+        echo "refusing symlink capture file '$1'" >&2
+        exit 2
+    fi
+    [ -e "$1" ] || return 0
     chmod 600 "$1" || { echo "cannot secure capture file '$1'" >&2; exit 2; }
+}
+
+private_capture_file() { # create/truncate one capture artifact and restrict its mode
+    secure_capture_file "$1"
+    : > "$1" || { echo "cannot create capture file '$1'" >&2; exit 2; }
+    secure_capture_file "$1"
 }
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
@@ -84,6 +94,11 @@ run)
     stdout=captures/$name.stdout
     stderr=captures/$name.stderr
     mkdir -p "$(dirname "$out")"
+    # Tighten any existing artifacts without truncating them.  A preflight
+    # refusal below must preserve the previous diagnostics.
+    secure_capture_file "$out"
+    secure_capture_file "$stdout"
+    secure_capture_file "$stderr"
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
     if [ -n "${CAPTURE_SUDO:-}" ]; then
         if ! ${CAPTURE_SUDO} true; then

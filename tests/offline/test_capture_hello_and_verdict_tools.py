@@ -134,6 +134,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             for suffix in ("jsonl", "stdout", "stderr"):
                 artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
                 self.assertEqual(artifact.read_text(), "previous diagnostics\n")
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
