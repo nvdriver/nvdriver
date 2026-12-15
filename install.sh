@@ -240,7 +240,9 @@ POLICY_LOCK_HELD=0
 release_policy_lock() {
   if [[ "$POLICY_LOCK_HELD" == "1" ]]; then
     POLICY_LOCK_HELD=0
-    sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null || true
+    if ! sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null; then
+      echo "WARNING: could not remove $POLICY_LOCK directory and/or its contents" >&2
+    fi
   fi
 }
 acquire_policy_lock() {
