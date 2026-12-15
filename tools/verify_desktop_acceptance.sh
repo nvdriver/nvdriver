@@ -11,24 +11,24 @@ GPU_PROBE_ABORTED=0
 
 check() {
     local is_gpu=0
-    if [ "${1:-}" = "--gpu" ]; then
+    if [[ "${1:-}" == "--gpu" ]]; then
         is_gpu=1
         shift
     fi
     local name="$1"
     shift
-    if [ "${is_gpu}" -eq 1 ] && [ "${GPU_PROBE_ABORTED}" -ne 0 ]; then
+    if (( is_gpu == 1 && GPU_PROBE_ABORTED == 1 )); then
         echo "FAIL: ${name} (skipped after earlier GPU probe failure/timeout)"
-        FAIL=$((FAIL + 1))
+        (( FAIL++ ))
         return 0
     fi
     if "$@"; then
         echo "PASS: ${name}"
-        PASS=$((PASS + 1))
+        (( PASS++ ))
     else
         echo "FAIL: ${name}"
-        FAIL=$((FAIL + 1))
-        if [ "${is_gpu}" -eq 1 ]; then
+        (( FAIL++ ))
+        if (( is_gpu == 1 )); then
             GPU_PROBE_ABORTED=1
         fi
     fi
@@ -67,7 +67,7 @@ if (( (TAINT & 128) != 0 || (TAINT & 512) != 0 )); then
     exit 1
 fi
 STUCK_NV="$(ps -eo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
-if [ -n "${STUCK_NV}" ]; then
+if [[ -n "${STUCK_NV}" ]]; then
     echo "STOP: uninterruptible D-state NVIDIA task detected!" >&2
     echo "${STUCK_NV}" >&2
     exit 1
@@ -80,14 +80,14 @@ check "nvidia_rs_loaded" bash -c "lsmod | grep -q '^nvidia_rs '"
 
 echo "=== 2. Physical 4K DRM connectors ==="
 for c in /sys/class/drm/card0-*/status; do
-    [ -e "$c" ] || continue
+    [[ -e "$c" ]] || continue
     d="$(dirname "$c")"
     echo "  $(basename "$d"): $(cat "$c") modes=$(head -n 1 "$d/modes" 2>/dev/null || echo none)"
 done
 check "4k_connector_present" bash -c "grep -q '3840x2160' /sys/class/drm/card0-*/modes 2>/dev/null"
 
 echo "=== 3. GDM / GNOME Shell / Wayland health ==="
-ps -eo pid,user,stat,comm | grep -E 'gdm|gnome-shell|Xwayland' || true
+ps -o pid,user,stat,comm -p "$(pgrep -d, -f 'gdm|gnome-shell|Xwayland')" 2>/dev/null || true
 check "gnome_shell_running" pgrep -x gnome-shell >/dev/null
 check "xwayland_running" pgrep -x Xwayland >/dev/null
 check "zero_lock_front_buffer_err" check_log_absent 'Failed to lock front buffer' journalctl -b -t gnome-shell --no-pager
@@ -96,7 +96,7 @@ check "zero_rm_3d06_0x3b" check_log_absent 'cmd=0x3d06 status=0x3b' dmesg
 
 echo "=== 4. OpenGL ES / EGL / GBM render probe ==="
 PROBE="${REPO_ROOT}/target/desktop-gl-vk-probe"
-if [ -x "${PROBE}" ]; then
+if [[ -x "${PROBE}" ]]; then
     check --gpu "gl_egl_gbm_probe" run_gl_egl_gbm_probe
 else
     echo "SKIP: ${PROBE} not built"
@@ -281,4 +281,4 @@ echo "=== 7. Zero GPU Xid errors ==="
 check "zero_xid_errors" check_log_absent 'Xid,|NVRM: Xid' dmesg
 
 echo "=== Summary: ${PASS} passed, ${FAIL} failed ==="
-[ "${FAIL}" -eq 0 ]
+(( FAIL == 0 ))
