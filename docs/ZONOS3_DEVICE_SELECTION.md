@@ -31,9 +31,11 @@ correctness remains **unestablished** (`KEPLER_VULKAN_ROOTCAUSE.md`).
 
 What is still observed is that the proprietary path **segfaults** the ZONOS3
 server during the ZAC decode, with a `dmesg` segfault in
-`libc`/`libGLX_nvidia`, and that a timeline-semaphore failure was followed by
-an observed blocked close-path task.  The retained sequence does not isolate
-the causal mechanism.  The crash is in a different code path from the
+`libc`/`libGLX_nvidia`, and that a device loss in the timeline-API probe
+sequence was followed by an observed blocked close-path task.  The retained
+standalone submit did not form a valid timeline-signal mapping, and the
+application probe source is absent, so the timeline-specific cause remains
+unresolved.  The crash is in a different code path from the
 storage-buffer dispatch the probes exercise; the corrected probes have not
 been rerun and would not exercise this crash path anyway, so its mechanism is
 still open.

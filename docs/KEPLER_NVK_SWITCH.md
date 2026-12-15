@@ -21,9 +21,11 @@ established for any stack**.  The corrected probes reset the command buffer
 and fence, but no corrected run is recorded in this repository (see
 `KEPLER_VULKAN_ROOTCAUSE.md`).  What is still observed for the proprietary
 driver is the **ZAC decode path**, which segfaults with its mechanism still
-unexplained, and the timeline-semaphore failure followed by an observed
-blocked close-path task.  The retained sequence does not isolate the causal
-mechanism.  On the separate ZONOS3 workload, NVK is 15x slower than the Kaveri.
+unexplained, and a device loss in the timeline-API probe sequence followed by
+an observed blocked close-path task.  The retained standalone submit did not
+form a valid timeline-signal mapping, and the application probe source is
+absent, so the timeline-specific cause remains unresolved.  On the separate
+ZONOS3 workload, NVK is 15x slower than the Kaveri.
 
 ## How to switch the GTX 770 to NVK
 
@@ -150,9 +152,11 @@ corrected proprietary-driver rerun is recorded.  See
 
 What is still observed is different and narrower: the ZONOS3 ZAC decode
 **segfaults** on the proprietary driver (with a `dmesg` segfault in
-`libc`/`libGLX_nvidia`), and the timeline-semaphore failure was followed by an
-observed blocked close-path task.  The retained sequence does not isolate the
-causal mechanism.  The crash is in a different code path from the
+`libc`/`libGLX_nvidia`), and a device loss in the timeline-API probe sequence
+was followed by an observed blocked close-path task.  The retained standalone
+submit did not form a valid timeline-signal mapping, and the application probe
+source is absent, so the timeline-specific cause remains unresolved.  The crash
+is in a different code path from the
 storage-buffer dispatch path the probes exercise.  Because the corrected simple
 probes have not been rerun, that path's correctness remains unestablished; they
 also do not explain the crash.
@@ -175,8 +179,8 @@ Two points for the clean-room driver:
    ZAC decode crash is visible rather than silent, so it is a far smaller
    correctness problem than the withdrawn dispatch-drop claim — but it still
    makes the proprietary Vulkan path unusable for this workload, and the
-   timeline-semaphore failure with its observed blocked close path remains a
-   host-stability hazard.
+   timeline-API probe device loss with its observed blocked close path remains
+   a host-stability hazard.
 
 ## Files
 

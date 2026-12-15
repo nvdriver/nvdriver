@@ -102,22 +102,32 @@ sysfs".
 The sequence that produced it:
 
 1. `run-remote.sh` with `ZONOS3_VK_DEVICE=0` started the server on the GTX 770.
-2. The server's **first** action on the NVIDIA device is the patched probe: create
-   a timeline semaphore, submit a command buffer signalling it, then
-   `vkWaitSemaphores`.
-3. That submit fails with `VK_ERROR_DEVICE_LOST` (already established: the
-   NVIDIA 470 Kepler Vulkan timeline-semaphore implementation is broken).
-4. The probe then calls `vkWaitSemaphores`, which blocks for ~2 s and returns
-   `-4`.
+2. The server's **first** action on the NVIDIA device was reportedly the
+   patched probe: create a timeline semaphore, submit a command buffer intended
+   to signal it, then `vkWaitSemaphores`.  The application probe source is not
+   retained in this checkout, so its exact Vulkan signal mapping cannot be
+   verified here.
+3. That submit returned `VK_ERROR_DEVICE_LOST`.  The retained standalone
+   `semtest.c` and `tlsprobe.c` versions supplied
+   `VkTimelineSemaphoreSubmitInfo` signal values but omitted
+   `VkSubmitInfo::pSignalSemaphores` and `signalSemaphoreCount`; the
+   historical `semtest.c` also reused its command buffer without resetting it.
+   Their `VK_ERROR_DEVICE_LOST` results therefore do **not** establish a
+   failure of timeline-signal handling.  The application probe's source is
+   also absent,
+   so its timeline-specific role remains unresolved.
+4. The application probe then called `vkWaitSemaphores`, which blocked for
+   about 2 s and returned `-4`.
 5. After that device-loss result, a task was observed blocked in the driver's
    cleanup/close path.  The retained sequence does not by itself prove that
    the submit caused the later wait.
 
-**The probe still reached the broken path**, even though the patch was supposed
-to prevent it from being used.  The patch detects the failure and falls back,
-but detection happens only after the submit has already been issued.  The
-submit is the observed precursor to the blocked close path; the retained
-evidence does not isolate the causal mechanism.
+**The probe still reached the operation that failed**, even though the patch
+was supposed to prevent it from being used.  The patch detects the failure
+and falls back, but detection happens only after the submit has already been
+issued.  The submit is the observed precursor to the blocked close path; the
+retained evidence does not isolate the causal mechanism or establish that
+timeline signalling was the trigger.
 
 ## Correction to the approach
 
@@ -128,11 +138,13 @@ itself reaches the operation that failed. The capability has to be established
 Options, in order of preference:
 
 1. **Exclude proprietary NVIDIA 470 by driver identity before any capability
-   or entry-point check.** This exclusion is mandatory for NVIDIA 470: the
-   driver exposes `vkWaitSemaphores`, so an entry-point-only gate selects the
-   timeline path and a later submit can reproduce the observed device loss and
-   blocked close path. The identity check must therefore happen first and
-   must stop the NVIDIA 470 path before any timeline submit or wait.
+   or entry-point check.** This is a conservative safety exclusion: the driver
+   exposes `vkWaitSemaphores`, so an entry-point-only gate selects the timeline
+   path and a later submit in the same semaphore-probe sequence can reproduce
+   the observed device loss and blocked close path.  The retained evidence does
+   not isolate timeline signalling as the cause.  The identity check must
+   therefore happen first and must stop the NVIDIA 470 path before any
+   timeline submit or wait.
    - PCI vendor and device ID select the physical card, but do not identify
      the driver: the same GTX 770 also runs NVK. Use the driver's self-reported
      identity and version instead -- for example
@@ -152,16 +164,18 @@ Options, in order of preference:
      optional for NVIDIA 470; it must precede the capability and entry-point
      checks.
 3. **Do not issue a behavioural probe on the production host.** A scratch
-   queue does not make the broken submit safe, and a fenced timeout only
-   bounds the observer's wait; it neither cancels the submission nor unblocks
-   the queue. The submit is the observed precursor to the failed device state;
-   the later task remains blocked in the close path, but the trace does not
-   establish whether that wait, the submit, or their interaction caused it.
+   queue does not make the observed failing submit safe, and a fenced timeout
+   only bounds the observer's wait; it neither cancels the submission nor
+   unblocks the queue. The submit is the observed precursor to the failed
+   device state; the later task remains blocked in the close path, but the
+   trace does not establish whether that wait, the submit, or their interaction
+   caused it.
 
 **Conclusion: options 1 and 2, in that order, are the right fix.** The NVIDIA
-470 Kepler driver must be treated as "timeline semaphores unusable" without
-ever issuing a timeline submit. The decision must therefore start with
-non-behavioural driver identity and version metadata; capability and
+470 Kepler driver must be conservatively treated as "timeline semaphores
+unusable" without ever issuing a timeline submit.  This is a safety exclusion,
+not a proven timeline-specific diagnosis.  The decision must therefore start
+with non-behavioural driver identity and version metadata; capability and
 entry-point information may be consulted only after that exclusion. On this
 driver the capability information alone is not enough -- it reports
 `timelineSemaphore=true` and exports the entry points -- so the driver must be

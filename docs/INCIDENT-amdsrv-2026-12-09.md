@@ -1,4 +1,4 @@
-# Incident: amdsrv (192.168.4.5) wedged by the timeline-semaphore probe
+# Incident: amdsrv (192.168.4.5) wedged during the Vulkan semaphore probe
 
 Date: 2026-12-09
 Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare metal.
@@ -11,10 +11,13 @@ running. This is an incident record, not current recovery guidance.
 
 ## What I did
 
-I was running an extra confirmation of the separately observed NVIDIA 470
-Kepler timeline-semaphore failure. The mechanism of the ZAC-decode segfault
-remained unknown (see `KEPLER_VULKAN_ROOTCAUSE.md`); this incident concerns
-the unbounded-wait probe below.
+I was running an extra confirmation around the separately observed NVIDIA 470
+Kepler device loss in a timeline-semaphore probe sequence.  The retained
+standalone submit did not form a valid timeline-signal mapping, and the
+application probe source is not retained here, so the timeline-specific cause
+remained unresolved.  The mechanism of the ZAC-decode segfault was also
+unknown (see `KEPLER_VULKAN_ROOTCAUSE.md`); this incident concerns the
+unbounded-wait probe below.
 
 `/tmp/opencode/kepler-470/semtest.c` walks the Vulkan semaphore paths in order:
 plain submit, binary-semaphore signal, **binary-semaphore wait**, timeline
@@ -60,9 +63,10 @@ reboot may hang because systemd cannot stop a session holding the driver.
   entirely. The information it was meant to give (does a binary-semaphore wait
   work) was already implied by the successful RADV runs.
 - **Kept the final confirmation run off the box that was already known to be
-  fragile.** The timeline-semaphore failure had already been reproduced by
-  `tlsprobe`/`tlscheck` and the ZONOS3 reproductions. The extra `semtest`
-  matrix added little and carried the whole risk.
+  fragile.** Device loss and blocked close-path observations had already been
+  recorded around the timeline-API probes and ZONOS3 reproductions, although
+  the retained standalone submit did not isolate timeline signalling. The
+  extra `semtest` matrix added little and carried the whole risk.
 - **Never submitted work that waited on a semaphore which was never
   signalled.** A fenced, timed wait bounds only the observer's wait. It does
   not cancel the submission or prevent the queue from remaining blocked.
@@ -100,7 +104,7 @@ across that power cycle.
 - Docker containers, `ollama`, `netdata`, and the other services returned; the
   later ZONOS3 measurements show the workload running on the Kaveri.
 - **Do not use the proprietary NVIDIA Vulkan path on this card.** A
-  capability gate can prevent the known timeline-semaphore submit, but it
+  capability gate can prevent the observed semaphore-probe submit, but it
   cannot make the driver's already-observed blocked close path safe. Keep
   ZONOS3 on the Kaveri/RADV path. See
   `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md` and

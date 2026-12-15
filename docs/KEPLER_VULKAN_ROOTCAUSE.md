@@ -55,7 +55,7 @@ investigation. These stand, and they are separate from the probe:
 |---|---|
 | Simple storage-buffer compute path | **Not established by the prior 10/10 runs.** Those runs reused a command buffer without resetting it and are invalid Vulkan usage. No corrected proprietary-driver rerun is recorded. |
 | ZONOS3's ZAC decode **segfaults** on the 470 driver, with `dmesg` showing a segfault in `libc` / `libGLX_nvidia` during the decode | **Still observed** (app-level, with kernel log evidence). It is a crash in a different code path from the simple storage-buffer dispatch the probes exercise, so the corrected probes neither confirm nor refute it. |
-| Timeline-semaphore submit fails with `VK_ERROR_DEVICE_LOST`; a later cleanup/close-path task was observed blocked | **Still observed**, with the host wedge recorded in `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`; the retained sequence does not isolate the causal mechanism. |
+| Semaphore-probe submit returned `VK_ERROR_DEVICE_LOST`; a later cleanup/close-path task was observed blocked | **Still observed**, with the host wedge recorded in `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`. The retained standalone submit omitted the base semaphore-signal list, `semtest.c` also reused its command buffer, and the application probe source is absent, so the timeline-specific cause remains unresolved. |
 | PTX JIT ceiling: ISA <= 7.4 accepted, >= 7.5 rejected | **Still observed.** `ptxas` can target sm_30 only up to the CUDA 10.2 toolkit, so sm_30 SASS generation is capped at 10.2 regardless of driver. |
 | CUDA sm_30 (cubin and PTX JIT) and OpenCL 3.0 on the same card | **Correct**, bit-exact. |
 | ZONOS3 decode time on the 770 **under NVK/nouveau**: flat 31.7 s | **Still observed** — this figure is *NVK's*, not the proprietary driver's. |
@@ -79,13 +79,13 @@ as the probes and must happen only on an isolated, disposable host, because a
 task in **the 470 driver's close path was observed blocked** and the host
 became unusable (see `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`). A time
 bound does not cancel the outstanding work or prevent a later close-path
-block, and every run must avoid the timeline-semaphore path.
+block, and every run must avoid the observed failing semaphore-probe sequence.
 
 ## Recommendation
 
 **Do not use the NVIDIA proprietary Vulkan path on this card** — still the
 right advice, but for a narrower reason: it segfaults the ZONOS3 server, and
-its observed timeline-semaphore sequence was followed by a host wedge.
+its observed timeline-API probe sequence was followed by a host wedge.
 
 | | Kaveri / RADV | GTX 770 / NVIDIA 470 |
 |---|---|---|

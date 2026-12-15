@@ -103,8 +103,9 @@ the ZONOS3 workload at stable but much slower timings** (31.7 s per decode
 against the Kaveri's 1.71-2.09 s).  The 470 proprietary driver had lower
 pre-crash decode timings, but its simple Vulkan compute correctness remains
 unestablished, its ZAC decode path segfaults with its mechanism still
-unexplained, and its timeline-semaphore failure was followed by an observed
-blocked close-path task — see `KEPLER_VULKAN_ROOTCAUSE.md`.
+unexplained, and a device loss in its timeline-API probe sequence was followed
+by an observed blocked close-path task. The timeline-specific cause remains
+unresolved — see `KEPLER_VULKAN_ROOTCAUSE.md`.
 
 ## What a Kepler target would actually require
 
@@ -154,8 +155,8 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
 3. **Volunteer the hardware and the oracle.** This investigation already has:
    - a GTX 770 (`GK104`, `10de:1184`) on `192.168.4.5` as a live test card,
    - the 470.256.02 module extracted and REA-parsed,
-   - a measured characterisation of the proprietary driver's defects
-     (ZAC decode segfault, timeline-semaphore failure, 2 s per-iteration
+   - a measured characterisation of the proprietary driver's observed failures
+     (ZAC decode segfault, timeline-API probe device loss, 2 s per-iteration
      degradation, observed blocked close path) that a clean-room implementation
      must not inherit,
    - an AMD fallback (RADV Kaveri, Vulkan 1.3) that completes the workload
