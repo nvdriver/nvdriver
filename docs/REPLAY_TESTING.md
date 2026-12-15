@@ -95,13 +95,16 @@ Treat every payload result as **partial** until the expected captured length
 has been verified independently for every successful RM control or allocation
 step on both sides.  The following check mirrors the capture shim's
 control/allocation parameter-size decoding and `replay_diff.py`'s RM-status
-decoding; it rejects an empty or truncated payload and reports an expected
-length above the shim's 64 KiB limit:
+decoding.  It filters for RM (`type == 'F'`) requests on control/GPU nodes
+before decoding the RM offsets, rejects an empty or truncated payload, and
+reports an expected length above the shim's 64 KiB limit:
 
 ```sh
+coverage_status=0
 for capture in captures/stock/cuda-basic.jsonl captures/ours/cuda-basic.jsonl; do
-  python3 - "$capture" <<'PY'
+  python3 - "$capture" <<'PY' || coverage_status=$?
 import json
+import re
 import sys
 
 capture_limit = 1 << 16
@@ -113,11 +116,20 @@ for line_no, line in enumerate(open(path), 1):
     rec = json.loads(line)
     if rec["rc"] != 0:
         continue
+    request = int(rec["request"], 16)
+    if ((request >> 8) & 0xFF) != 0x46:  # RM request type 'F'
+        continue
+    base = rec.get("dev", "").rsplit("/", 1)[-1]
+    if not (base in ("nvidiactl", "nvidia-rs-rmapi-ctl") or
+            re.fullmatch(r"nvidia\d+", base) or
+            re.fullmatch(r"nvidia-rs-rmapi-gpu\d+", base)):
+        continue
+
     nr = int(rec["nr"], 16)
     if nr not in (0x2A, 0x2B):
         continue
 
-    ioctl_size = (int(rec["request"], 16) >> 16) & 0x3FFF
+    ioctl_size = (request >> 16) & 0x3FFF
     param_offset = 24 if nr == 0x2A or ioctl_size < 48 else 32
     status_offset = 28 if nr == 0x2A or ioctl_size < 48 else 40
     top_in = bytes.fromhex(rec.get("in", ""))
@@ -150,12 +162,19 @@ if checked == 0:
 sys.exit(1 if issues else 0)
 PY
 done
+test "$coverage_status" -eq 0
 ```
 
-Run the check for every raw recording used by the diff.  Only a zero exit from
-both sides permits the numeric payload summary to be treated as complete
-coverage; otherwise the comparison remains partial and must not be cited as
-full payload parity.
+Run the check for every raw recording used by the diff.  A failure from either
+side remains the loop's overall failure; a passing candidate check cannot hide
+a failed stock check.  The zero exit establishes **capture completeness only**.
+Before treating the numeric payload summary as complete, resolve every
+unmatched step and status divergence reported by `replay_diff.py`: unmatched
+steps are excluded from its payload percentage.  The percentage also covers
+only the payload bytes that remain after the ignore and volatile ranges in
+`tools/ioctl_capture/field_masks.json` are applied.  The resulting claim is
+complete coverage of the retained, **unmasked** bytes for aligned successful
+steps—not full payload parity.
 
 ```sh
 python3 tools/ioctl_capture/replay_diff.py diff \
