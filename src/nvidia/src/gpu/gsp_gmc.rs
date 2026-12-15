@@ -476,6 +476,239 @@ mod tests {
     }
 
     #[test]
+    fn native_boot_registry_encodes_explicit_resize_policy() {
+        use crate::gpu::nvkv::Value;
+        for &(profile, _) in SYSINFO_PROFILES {
+            crate::profile::set_thread_override(Some(Some(profile)));
+            for enabled in [false, true] {
+                let registry = native_boot_registry(enabled);
+                let mut output = [0xa5; 4096];
+                let words = encode_system_info(&mut output, &full_system_info(&[], &[], &registry))
+                    .unwrap();
+                let optional = native_boot_registry_with_bar_script(enabled, None).unwrap();
+                assert_eq!(optional.as_slice(), &registry);
+                let mut optional_output = [0xa5; 4096];
+                assert_eq!(
+                    encode_system_info(
+                        &mut optional_output,
+                        &full_system_info(&[], &[], optional.as_slice()),
+                    ),
+                    Ok(words)
+                );
+                assert_eq!(optional_output, output);
+                let keys = &profile.keys.si;
+                let mut name = None;
+                let mut decoded = std::vec::Vec::new();
+                crate::gpu::nvkv::decode(&output, words, |item| {
+                    match (item.key, item.value) {
+                        (key, Value::Array8(bytes)) if key == keys.regkey_name => {
+                            assert!(name.is_none());
+                            name = Some(bytes.to_vec());
+                        }
+                        (key, Value::U32(value)) if key == keys.regkey_value_u32 => {
+                            decoded.push((name.take().expect("registry name"), value));
+                        }
+                        _ => {}
+                    }
+                    true
+                })
+                .unwrap();
+                assert!(name.is_none());
+                assert_eq!(
+                    decoded,
+                    std::vec![
+                        (b"RMSecBusResetEnable\0".to_vec(), 1),
+                        (b"RMForcePcieConfigSave\0".to_vec(), 1),
+                        (b"RMDevidCheckIgnore\0".to_vec(), 1),
+                        (b"EnableResizableBar\0".to_vec(), u32::from(enabled)),
+                    ],
+                    "{}",
+                    profile.version
+                );
+                assert!(output[words as usize * 8..]
+                    .iter()
+                    .all(|&byte| byte == 0xa5));
+            }
+        }
+        crate::profile::set_thread_override(None);
+    }
+
+    fn prepared_bar_script() -> crate::gpu::bar_script_override::Plan {
+        use crate::gpu::bar_script_override;
+        let (before, rom) = bar_script_override::tests::fixture();
+        // Synthetic ROM with the supplied digest exercises constructor policy,
+        // not native hashing of a saved image or hardware execution.
+        bar_script_override::prepare(&before, &rom, &bar_script_override::ROM_SHA256).unwrap()
+    }
+
+    #[test]
+    fn native_boot_registry_bar_script_has_exact_binary_suffix() {
+        use crate::gpu::nvkv::Value;
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+        let plan = prepared_bar_script();
+        // Independent literal retained from the exact R620 transport fixture:
+        // NAME(14 bytes including NUL), BINARY(14 bytes), two padding bytes each.
+        let suffix = [
+            0x0000_000e_3000_3070u64,
+            0x7272_6576_4f6d_6f72,
+            0x0000_0030_3065_6469,
+            0x0000_000e_3000_3073,
+            0x00d8_4879_0043_0690,
+            0x0000_0000_1b81_0400,
+        ];
+        for enabled in [false, true] {
+            let base = native_boot_registry(enabled);
+            let registry = native_boot_registry_with_bar_script(enabled, Some(&plan)).unwrap();
+            assert_eq!(registry.as_slice().len(), 5);
+            assert_eq!(&registry.as_slice()[..4], &base);
+            let mut plain = [0xa5; 4096];
+            let base_words =
+                encode_system_info(&mut plain, &full_system_info(&[], &[], &base)).unwrap();
+            let mut output = [0xa5; 4096];
+            let words = encode_system_info(
+                &mut output,
+                &full_system_info(&[], &[], registry.as_slice()),
+            )
+            .unwrap();
+            assert_eq!(words, base_words + 6);
+            let start = base_words as usize * 8;
+            let end = words as usize * 8;
+            assert_eq!(&output[..start], &plain[..start]);
+            for (i, word) in suffix.iter().enumerate() {
+                assert_eq!(rd64(&output, start + 8 * i), Ok(*word));
+            }
+            assert!(output[end..].iter().all(|&byte| byte == 0xa5));
+            let keys = &crate::profile::keys().si;
+            let mut names = std::vec::Vec::new();
+            let mut binary = std::vec::Vec::new();
+            let mut dwords = 0;
+            crate::gpu::nvkv::decode(&output, words, |item| {
+                match (item.key, item.value) {
+                    (key, Value::Array8(bytes)) if key == keys.regkey_name => {
+                        assert_eq!(item.index, 0);
+                        names.push(bytes.to_vec());
+                    }
+                    (key, Value::Array8(bytes)) if key == keys.regkey_value_binary => {
+                        assert_eq!(item.index, 0);
+                        binary.push(bytes.to_vec());
+                    }
+                    (key, Value::U32(_)) if key == keys.regkey_value_u32 => dwords += 1,
+                    (key, _) if key == keys.regkey_value_string => panic!("unexpected string"),
+                    _ => {}
+                }
+                true
+            })
+            .unwrap();
+            assert_eq!(names.len(), 5);
+            assert_eq!(names.last().unwrap(), b"romOverride00\0");
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|n| n.as_slice() == b"romOverride00\0")
+                    .count(),
+                1
+            );
+            assert_eq!(dwords, 4);
+            // Binary length includes all embedded zeros, but not NVKV padding.
+            assert_eq!(
+                binary,
+                std::vec![b"\x90\x06\x43\x00\x79\x48\xd8\x00\x00\x04\x81\x1b\x00\x00".to_vec()]
+            );
+        }
+        crate::profile::set_thread_override(None);
+    }
+
+    #[test]
+    fn native_boot_registry_bar_script_invalid_plan_precedes_output() {
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+        let plan = crate::gpu::bar_script_override::Plan::default();
+        let mut output = [0xa5; 4096];
+        let result = native_boot_registry_with_bar_script(false, Some(&plan)).map(|registry| {
+            encode_system_info(
+                &mut output,
+                &full_system_info(&[], &[], registry.as_slice()),
+            )
+        });
+        assert_eq!(result, Err(NativeBootRegistryError::InvalidPlan));
+        assert_eq!(output, [0xa5; 4096]);
+        crate::profile::set_thread_override(None);
+    }
+
+    #[test]
+    fn native_boot_registry_bar_script_requires_effective_exact_profile() {
+        let plan = prepared_bar_script();
+        let profiles = crate::profile::PROFILES.iter().copied().map(Some);
+        for profile in core::iter::once(None).chain(profiles) {
+            crate::profile::set_thread_override(Some(profile));
+            for enabled in [false, true] {
+                let ordinary = native_boot_registry(enabled);
+                let no_plan = native_boot_registry_with_bar_script(enabled, None).unwrap();
+                assert_eq!(no_plan.as_slice(), &ordinary);
+                let mut old_output = [0xa5; 4096];
+                let old_result =
+                    encode_system_info(&mut old_output, &full_system_info(&[], &[], &ordinary));
+                let mut output = [0xa5; 4096];
+                assert_eq!(
+                    encode_system_info(
+                        &mut output,
+                        &full_system_info(&[], &[], no_plan.as_slice()),
+                    ),
+                    old_result
+                );
+                assert_eq!(output, old_output);
+                output.fill(0xa5);
+                let result =
+                    native_boot_registry_with_bar_script(enabled, Some(&plan)).map(|registry| {
+                        encode_system_info(
+                            &mut output,
+                            &full_system_info(&[], &[], registry.as_slice()),
+                        )
+                    });
+                if profile.is_some_and(|p| p.version == "620.85.02") {
+                    assert!(result.unwrap().is_ok());
+                } else {
+                    assert_eq!(result, Err(NativeBootRegistryError::UnsupportedProfile));
+                    assert_eq!(output, [0xa5; 4096]);
+                }
+            }
+        }
+        // No active profile above checks the helper's unchanged total fallback,
+        // not an R580 NVKV boot path; a plan is explicitly refused in that state.
+        crate::profile::set_thread_override(None);
+    }
+
+    #[test]
+    fn native_boot_registry_bar_script_bounds_are_not_transactional() {
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+        let plan = prepared_bar_script();
+        let registry = native_boot_registry_with_bar_script(false, Some(&plan)).unwrap();
+        let info = full_system_info(&[], &[], registry.as_slice());
+        let mut complete = [0xa5; 4096];
+        let words = encode_system_info(&mut complete, &info).unwrap();
+        let bytes = words as usize * 8;
+        let start = bytes - 48;
+        for cap in [0, 1, 63].into_iter().chain(start..bytes) {
+            let mut output = [0xa5; 4096];
+            assert_eq!(
+                encode_system_info(&mut output[..cap], &info),
+                Err(SystemInfoError::BufferTooSmall {
+                    needed_words: words
+                })
+            );
+            assert!(output[cap..].iter().all(|&byte| byte == 0xa5));
+            if cap >= start {
+                // A failed encoding can already contain complete base keys and
+                // even the added name; only Ok supplies a publishable word count.
+                assert_eq!(&output[..start], &complete[..start]);
+            }
+        }
+        let mut exact = std::vec![0xa5; bytes];
+        assert_eq!(encode_system_info(&mut exact, &info), Ok(words));
+        assert_eq!(&exact[..], &complete[..bytes]);
+        crate::profile::set_thread_override(None);
+    }
+
+    #[test]
     fn system_info_registry_and_bounds_rules() {
         let long = [b'a'; 300];
         let empty: [RegEntry<'_>; 0] = [];
@@ -741,6 +974,87 @@ pub struct RegEntry<'a> {
     /// NUL-terminated name.
     pub name: &'a [u8],
     pub value: RegValue<'a>,
+}
+
+/// Native boot's base keys and resize policy in the GMC registry representation.
+/// Other legacy unlock options are deliberately not added to this allowlist.
+pub fn native_boot_registry(enable_resizable_bar: bool) -> [RegEntry<'static>; 4] {
+    crate::gpu::ga10x_gsp::boot_registry_with_resize_policy(enable_resizable_bar).map(
+        |(name, value)| RegEntry {
+            name,
+            value: RegValue::Dword(value),
+        },
+    )
+}
+
+/// Native boot's four base entries, optionally followed by one validated ROM plan.
+/// Private storage prevents this adapter from accepting arbitrary or duplicate keys.
+pub struct NativeBootRegistry<'a> {
+    entries: [RegEntry<'a>; 5],
+    len: usize,
+}
+
+impl<'a> NativeBootRegistry<'a> {
+    pub fn as_slice(&self) -> &[RegEntry<'a>] {
+        &self.entries[..self.len]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeBootRegistryError {
+    InvalidPlan,
+    UnsupportedProfile,
+}
+
+/// Adds only the exact optional RAM ROM plan to the current typed registry.
+/// No plan preserves `native_boot_registry` on every profile. A plan must be
+/// prepared and the effective profile must be exactly 620.85.02; neither the
+/// no-profile R580 path nor the GMC helpers' fallback profile grants support.
+///
+/// Construction touches no output buffer. Pass the returned slice unchanged to
+/// `SystemInfo::registry`, then publish only `encode_system_info`'s `Ok` length:
+/// that encoder can write partial bytes on error. The effective profile must
+/// remain fixed through encoding, as native module-load selection requires.
+/// Native opt-in, immutable ROM and firmware digest verification, and final BAR admission remain caller
+/// prerequisites; this adapter neither performs nor replaces those checks.
+// Keep the aggregate result in its return storage at native kernel call sites.
+#[inline(never)]
+pub fn native_boot_registry_with_bar_script(
+    enable_resizable_bar: bool,
+    script: Option<&crate::gpu::bar_script_override::Plan>,
+) -> core::result::Result<NativeBootRegistry<'_>, NativeBootRegistryError> {
+    use crate::gpu::bar_script_override;
+    let script = script
+        .map(|plan| {
+            let payload = plan
+                .payload()
+                .map_err(|_| NativeBootRegistryError::InvalidPlan)?;
+            if !crate::profile::active()
+                .is_some_and(|p| core::ptr::eq(p, &crate::profile::v620_85_02::PROFILE))
+            {
+                return Err(NativeBootRegistryError::UnsupportedProfile);
+            }
+            Ok(RegEntry {
+                name: bar_script_override::NAME,
+                value: RegValue::Binary(payload),
+            })
+        })
+        .transpose()?;
+    let [reset, save, devid, resize] = native_boot_registry(enable_resizable_bar);
+    Ok(NativeBootRegistry {
+        entries: [
+            reset,
+            save,
+            devid,
+            resize,
+            // The unused slot is outside as_slice(), not an encoded empty key.
+            script.unwrap_or(RegEntry {
+                name: &[],
+                value: RegValue::Binary(&[]),
+            }),
+        ],
+        len: if script.is_some() { 5 } else { 4 },
+    })
 }
 
 /// Everything `_kgspEncodeSystemInfo` (`kernel_gsp.c:4975`) reads from GPU and RM state, in its terms.
