@@ -3551,8 +3551,11 @@ pub(crate) fn post(
                 if st != 0 {
                     wr(top, 12, st);
                 }
-            } else {
-                rm_free_object(&mut node.gpu_nice, root, parent, object, true);
+            } else if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
+                let st = err(r);
+                if st != 0 {
+                    wr(top, 12, st);
+                }
             }
             clear_pre_unmapped_dma();
         }
@@ -4192,6 +4195,25 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
             }
         }
         return Some(0);
+    }
+    if object != client && caller_owns_client {
+        if let Some(m) = find(client, object) {
+            if has_modeset_mem(m.gpu, client, object)
+                && node.classes.memory.find(client, object).is_some_and(|mem| {
+                    matches!(
+                        mem.backing,
+                        nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                    )
+                })
+            {
+                if let Some(r) = rm_free_object(&mut node.gpu_nice, client, parent, object, false) {
+                    let st = err(r);
+                    if st != 0 {
+                        return Some(st);
+                    }
+                }
+            }
+        }
     }
     if object == client || find(client, object).is_some() {
         return None;

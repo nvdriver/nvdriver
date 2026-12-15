@@ -16,6 +16,7 @@
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
@@ -744,6 +745,8 @@ struct nv_rs_kms_mem_entry {
 	u32 fb_slot;
 	u8 scanout_vram_valid;
 	u32 unconfirmed_ctxdma_handle;
+	struct sg_table *sysmem_dma_sgt;
+	struct device *sysmem_dma_dev;
 	bool exported;
 };
 
@@ -2340,7 +2343,7 @@ static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *mem)
 		iounmap(unmap_io);
 }
 
-static void kms_release_entry_rm_handles(struct nv_rs_kms_device *dev,
+static bool kms_release_entry_rm_handles(struct nv_rs_kms_device *dev,
 					 struct nv_rs_kms_mem_entry *entry,
 					 bool free_vram)
 {
@@ -2372,13 +2375,30 @@ static void kms_release_entry_rm_handles(struct nv_rs_kms_device *dev,
 			ida_free(&dev->fb_slot_ida, entry->fb_slot);
 		entry->fb_slot = 0;
 	}
+	return slot_free_ok;
+}
+
+static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *entry)
+{
+	u32 i;
+
+	if (entry->mem.pages) {
+		for (i = 0; i < entry->mem.page_count; i++) {
+			if (entry->mem.pages[i])
+				put_page(entry->mem.pages[i]);
+		}
+		kvfree(entry->mem.pages);
+		entry->mem.pages = NULL;
+	}
+	if (entry->mem.sysmem_pin_token) {
+		nv_rs_rmapi_os_release_kms_pages(entry->mem.sysmem_pin_token);
+		entry->mem.sysmem_pin_token = 0;
+	}
 }
 
 static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				  struct nv_rs_kms_mem_entry *entry)
 {
-	u32 i;
-
 	if (!entry)
 		return;
 	if (entry->mem.is_vidmem) {
@@ -2399,7 +2419,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
-		kms_release_entry_rm_handles(dev, entry, true);
+		(void)kms_release_entry_rm_handles(dev, entry, true);
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 		return;
@@ -2408,22 +2428,29 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		vunmap(entry->mem.kmap_addr);
 		entry->mem.kmap_addr = NULL;
 	}
-	/* Release KMS page references before dropping the RM allocation retention / handle
-	 * so an imported 0x003e allocation cannot return pages to the sysmem reuse pool
-	 * while KMS still holds page references. */
-	if (entry->mem.pages) {
-		for (i = 0; i < entry->mem.page_count; i++) {
-			if (entry->mem.pages[i])
-				put_page(entry->mem.pages[i]);
+	if (entry->sysmem_dma_sgt) {
+		/* A GSP-mirrored pre-C9 scanout sysmem handle holds a live GPU DMA
+		 * mapping. Confirm the RM/GSP free before unmapping DMA or releasing
+		 * page references; on refusal, retain the DMA mapping and pages so
+		 * firmware can never DMA from freed memory. */
+		if (kms_release_entry_rm_handles(dev, entry, false)) {
+			dma_unmap_sgtable(entry->sysmem_dma_dev,
+					  entry->sysmem_dma_sgt,
+					  DMA_TO_DEVICE, 0);
+			sg_free_table(entry->sysmem_dma_sgt);
+			kfree(entry->sysmem_dma_sgt);
+			entry->sysmem_dma_sgt = NULL;
+			put_device(entry->sysmem_dma_dev);
+			entry->sysmem_dma_dev = NULL;
+			kms_release_sysmem_pages(entry);
 		}
-		kvfree(entry->mem.pages);
-		entry->mem.pages = NULL;
+	} else {
+		/* Release KMS page references before dropping the RM allocation retention / handle
+		 * so an imported 0x003e allocation cannot return pages to the sysmem reuse pool
+		 * while KMS still holds page references. */
+		kms_release_sysmem_pages(entry);
+		(void)kms_release_entry_rm_handles(dev, entry, false);
 	}
-	if (entry->mem.sysmem_pin_token) {
-		nv_rs_rmapi_os_release_kms_pages(entry->mem.sysmem_pin_token);
-		entry->mem.sysmem_pin_token = 0;
-	}
-	kms_release_entry_rm_handles(dev, entry, false);
 	kms_destroy_mem_entry_sync(entry);
 	kfree(entry);
 }
@@ -3146,18 +3173,35 @@ static bool kms_bind_fb_ctxdma(struct nv_rs_kms_device *dev,
 	return false;
 }
 
-static bool kms_pages_phys_contiguous(struct page **pages, u32 page_count)
+static bool kms_sgt_dma_contiguous(struct sg_table *sgt, u64 expected_size,
+				   dma_addr_t *base_out)
 {
-	u32 i;
-	phys_addr_t base;
+	struct scatterlist *sg;
+	unsigned int i;
+	dma_addr_t base = 0, cursor = 0;
+	u64 total = 0;
 
-	if (!pages || page_count == 0 || !pages[0])
+	if (!sgt || sgt->nents == 0 || !base_out)
 		return false;
-	base = page_to_phys(pages[0]);
-	for (i = 1; i < page_count; i++) {
-		if (!pages[i] || page_to_phys(pages[i]) != base + ((phys_addr_t)i << PAGE_SHIFT))
-			return false;
+	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+		dma_addr_t addr = sg_dma_address(sg);
+		unsigned int len = sg_dma_len(sg);
+
+		if (len == 0)
+			continue;
+		if (total == 0) {
+			base = addr;
+			cursor = addr + len;
+		} else {
+			if (addr != cursor)
+				return false;
+			cursor += len;
+		}
+		total += len;
 	}
+	if (total != expected_size)
+		return false;
+	*base_out = base;
 	return true;
 }
 
@@ -3182,12 +3226,40 @@ static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 	entry->fb_slot = (u32)slot_id;
 	entry->mem.rm_mem_handle = h_mem;
 	if (!entry->mem.no_scanout && dev->caps.window_channel_class < 0xc97eU &&
-	    kms_pages_phys_contiguous(entry->mem.pages, entry->mem.page_count)) {
-		if (nv_rs_modeset_gsp_register_mem(
-			    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
-			    h_mem, 0x003eU, page_to_phys(entry->mem.pages[0]),
-			    entry->mem.size, 0, 0) == 0) {
-			(void)kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx, NULL);
+	    dev->caps.os_device_ptr && entry->mem.pages && entry->mem.page_count > 0) {
+		struct device *dma_dev = (struct device *)dev->caps.os_device_ptr;
+		struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+
+		if (sgt) {
+			dma_addr_t dma_base = 0;
+
+			if (sg_alloc_table_from_pages(sgt, entry->mem.pages,
+						      entry->mem.page_count, 0,
+						      entry->mem.size,
+						      GFP_KERNEL) == 0) {
+				if (dma_map_sgtable(dma_dev, sgt, DMA_TO_DEVICE, 0) == 0) {
+					if (kms_sgt_dma_contiguous(sgt, entry->mem.size,
+								   &dma_base) &&
+					    nv_rs_modeset_gsp_register_mem(
+						    dev->gpu_id, dev->h_client,
+						    NV_KMS_H_DEVICE, h_mem, 0x003eU,
+						    (u64)dma_base, entry->mem.size,
+						    0, 0) == 0) {
+						bool ctx_freed = true;
+
+						entry->sysmem_dma_sgt = sgt;
+						entry->sysmem_dma_dev = get_device(dma_dev);
+						if (!kms_bind_fb_ctxdma(dev, entry, h_mem,
+									h_ctx, &ctx_freed) &&
+						    !ctx_freed)
+							entry->unconfirmed_ctxdma_handle = h_ctx;
+						return 0;
+					}
+					dma_unmap_sgtable(dma_dev, sgt, DMA_TO_DEVICE, 0);
+				}
+				sg_free_table(sgt);
+			}
+			kfree(sgt);
 		}
 	}
 	return 0;
