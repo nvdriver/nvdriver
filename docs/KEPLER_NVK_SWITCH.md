@@ -142,9 +142,9 @@ also reused a command buffer without returning it to the initial state; the
 command pool lacked `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, and no
 `vkResetCommandBuffer` call was made.  Neither result set establishes the
 proprietary driver's simple-compute correctness or timing under valid Vulkan
-usage.  The corrected probes reset the command buffer and fence but have not
-been rerun on the proprietary host.  See `KEPLER_VULKAN_ROOTCAUSE.md` for the
-full correction.
+usage.  The corrected probes reset the command buffer and fence, but no
+corrected proprietary-driver rerun is recorded.  See
+`KEPLER_VULKAN_ROOTCAUSE.md` for the full correction.
 
 What is still observed is different and narrower: the ZONOS3 ZAC decode
 **segfaults** on the proprietary driver (with a `dmesg` segfault in

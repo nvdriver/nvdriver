@@ -25,9 +25,9 @@ based on 10/10 runs, but those runs also reused a command
 buffer without returning it to the initial state; the command pool lacked
 `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, and no
 `vkResetCommandBuffer` call was made.  Both result sets are invalid Vulkan
-usage.  The corrected probes reset the command buffer and fence but have not
-been rerun on the proprietary host, so its simple-compute correctness remains
-**unestablished** (`KEPLER_VULKAN_ROOTCAUSE.md`).
+usage.  The corrected probes reset the command buffer and fence, but no
+corrected proprietary-driver rerun is recorded, so its simple-compute
+correctness remains **unestablished** (`KEPLER_VULKAN_ROOTCAUSE.md`).
 
 What is still observed is that the proprietary path **segfaults** the ZONOS3
 server during the ZAC decode, with a `dmesg` segfault in

@@ -41,10 +41,10 @@ The probes now:
   reusing the fence, command buffer, or host buffer; and
 * read back the host buffer only after a successful fence wait.
 
-The corrected probes have been compiled but have **not** been re-run on the
-proprietary NVIDIA host in this session.  Until that rerun happens, the
-proprietary driver's simple-compute correctness and timing remain
-**unestablished**, rather than proven either correct or broken.
+The corrected probes have been compiled, but no corrected proprietary-driver
+rerun is recorded.  Until such an isolated-host rerun happens, the proprietary
+driver's simple-compute correctness and timing remain **unestablished**, rather
+than proven either correct or broken.
 
 ## What is still observed
 
@@ -53,7 +53,7 @@ investigation. These stand, and they are separate from the probe:
 
 | Observation | Status |
 |---|---|
-| Simple storage-buffer compute path | **Not established by the prior 10/10 runs.** Those runs reused a command buffer without resetting it and are invalid Vulkan usage. The corrected probes have not been re-run on the proprietary host. |
+| Simple storage-buffer compute path | **Not established by the prior 10/10 runs.** Those runs reused a command buffer without resetting it and are invalid Vulkan usage. No corrected proprietary-driver rerun is recorded. |
 | ZONOS3's ZAC decode **segfaults** on the 470 driver, with `dmesg` showing a segfault in `libc` / `libGLX_nvidia` during the decode | **Still observed** (app-level, with kernel log evidence). It is a crash in a different code path from the simple storage-buffer dispatch the probes exercise, so the corrected probes neither confirm nor refute it. |
 | Timeline-semaphore submit fails with `VK_ERROR_DEVICE_LOST`, and the driver's cleanup path can deadlock the host | **Still observed**, with the host wedge recorded in `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`. |
 | PTX JIT ceiling: ISA <= 7.4 accepted, >= 7.5 rejected | **Still observed.** `ptxas` can target sm_30 only up to the CUDA 10.2 toolkit, so sm_30 SASS generation is capped at 10.2 regardless of driver. |
@@ -75,10 +75,11 @@ The open question is what the ZAC decode path does differently from the
 probes' path: more Vulkan features, a different synchronisation pattern,
 larger allocations, or a driver bug in a path the probes do not exercise.
 Re-measuring ZONOS3 against the proprietary driver would need the same care
-as the probes, because **the 470 driver's close path is known to deadlock the
-host** and that path is exercised when the process exits (see
-`INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`). Every run must be
-time-bounded and must avoid the timeline-semaphore path.
+as the probes and must happen only on an isolated, disposable host, because
+**the 470 driver's close path is known to deadlock the host** and that path is
+exercised when the process exits (see
+`INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`). A time bound does not prevent
+the close-path deadlock, and every run must avoid the timeline-semaphore path.
 
 ## Recommendation
 
@@ -103,8 +104,8 @@ That is a configuration change, not new driver code.
 
 For the clean-room driver project, the case is now narrower and more precise.
 The earlier argument — "the proprietary driver's Vulkan compute is wrong" —
-is **not established**: the original runs were invalid, and the corrected
-probe has not been rerun on the proprietary host. What remains is:
+is **not established**: the original runs were invalid, and no corrected
+proprietary-driver rerun is recorded. What remains is:
 
 - the PTX ISA 7.4 ceiling, which a driver owning its own JIT lifts;
 - the **function-pointer 470 HAL**, whose per-chip bodies are REA-able from the
@@ -123,6 +124,13 @@ Those are concrete, bounded targets. "The proprietary driver drops work" is
 not an established conclusion.
 
 ## Reproduction
+
+**Run the proprietary-driver probes only on an isolated, disposable host where
+a host wedge and reboot are acceptable.  Do not run them on `amdsrv` or any
+other production host.**  A fenced timeout bounds only the observer's wait; it
+does not cancel the submission or unblock the proprietary driver's queue, and
+the driver can still deadlock while closing.  Arrange out-of-band recovery
+before starting the run.
 
 Probes in `analysis/closed-driver-470/probes/`:
 
@@ -156,5 +164,4 @@ successful submit and wait with no GPU-written value visible is reported as
 independent dispatch marker: it reports mismatching output as `WRONG` and the
 run as `GPU COMPUTE IS BROKEN`, without distinguishing a dropped dispatch from
 a visibility failure. `coherency` exits nonzero unless every requested
-iteration was correct. The proprietary host has not been rerun with these
-corrected probes.
+iteration was correct. No corrected proprietary-driver rerun is recorded.

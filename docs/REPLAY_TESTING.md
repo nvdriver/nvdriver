@@ -85,21 +85,77 @@ missing payload fields before treating the result as a payload comparison.
 A numeric percentage is the match rate over the payload bytes actually
 compared; it does **not** measure coverage of all successful stock steps.
 The comparator skips a successful stock step whose `pout` field is empty or
-missing, and a capture read failure can produce an empty field.  For example,
-one payload-bearing step that matches can still produce `payload 1/1 (100%
-bytes)` while another successful step was skipped.  Separately inspect each raw
-recording for successful RM control or allocation steps with missing expected
-payloads.  For the stock capture, for example:
+missing, and it compares only the shorter of the two retained payloads.  The
+capture shim caps each nested parameter buffer at 64 KiB (`1 << 16` bytes),
+and `safe_read` can stop at a failed page read and retain a shorter nonempty
+prefix.  If both recordings retain the same prefix, the comparator can report
+`payload 1/1 (100% bytes)` while leaving the remaining bytes unchecked.
+
+Treat every payload result as **partial** until the expected captured length
+has been verified independently for every successful RM control or allocation
+step on both sides.  The following check mirrors the capture shim's
+control/allocation parameter-size decoding and `replay_diff.py`'s RM-status
+decoding; it rejects an empty or truncated payload and reports an expected
+length above the shim's 64 KiB limit:
 
 ```sh
-jq -s '[.[] |
-  select(.rc == 0 and (.nr == "0x2a" or .nr == "0x2b")) |
-  select((.pout // "") == "") |
-  {seq, dev, request, nr}]' captures/stock/cuda-basic.jsonl
+for capture in captures/stock/cuda-basic.jsonl captures/ours/cuda-basic.jsonl; do
+  python3 - "$capture" <<'PY'
+import json
+import sys
+
+capture_limit = 1 << 16
+path = sys.argv[1]
+issues = 0
+checked = 0
+
+for line_no, line in enumerate(open(path), 1):
+    rec = json.loads(line)
+    if rec["rc"] != 0:
+        continue
+    nr = int(rec["nr"], 16)
+    if nr not in (0x2A, 0x2B):
+        continue
+
+    ioctl_size = (int(rec["request"], 16) >> 16) & 0x3FFF
+    param_offset = 24 if nr == 0x2A or ioctl_size < 48 else 32
+    status_offset = 28 if nr == 0x2A or ioctl_size < 48 else 40
+    top_in = bytes.fromhex(rec.get("in", ""))
+    top_out = bytes.fromhex(rec.get("out", ""))
+    if (len(top_in) < param_offset + 4 or
+            len(top_out) < status_offset + 4):
+        print(f"{path}:{line_no}: incomplete top-level capture", file=sys.stderr)
+        issues += 1
+        continue
+
+    expected = int.from_bytes(top_in[param_offset:param_offset + 4], "little")
+    rm_status = int.from_bytes(top_out[status_offset:status_offset + 4], "little")
+    if rm_status != 0:
+        continue
+
+    checked += 1
+    captured = len(bytes.fromhex(rec.get("pout", "")))
+    if expected > capture_limit:
+        print(f"{path}:{line_no}: expected {expected} payload bytes exceeds "
+              f"the {capture_limit}-byte capture limit", file=sys.stderr)
+        issues += 1
+    elif captured != expected:
+        print(f"{path}:{line_no}: captured {captured} payload bytes, "
+              f"expected {expected}", file=sys.stderr)
+        issues += 1
+
+if checked == 0:
+    print(f"{path}: no successful RM payload steps found", file=sys.stderr)
+    issues += 1
+sys.exit(1 if issues else 0)
+PY
+done
 ```
 
-Investigate every listed step before treating the diff summary as complete
-payload coverage.
+Run the check for every raw recording used by the diff.  Only a zero exit from
+both sides permits the numeric payload summary to be treated as complete
+coverage; otherwise the comparison remains partial and must not be cited as
+full payload parity.
 
 ```sh
 python3 tools/ioctl_capture/replay_diff.py diff \
