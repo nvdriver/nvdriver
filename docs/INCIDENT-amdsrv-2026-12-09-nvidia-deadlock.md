@@ -85,10 +85,10 @@ $ ps -eo pid,stat,comm | awk '$2 ~ /D/'
 ```
 
 All four are in **D state** (uninterruptible sleep). They cannot be killed by a
-signal. `nvidia-smi` itself hangs, and `vulkaninfo` hangs too, because the NVIDIA
-ICD's device open enters the driver's blocked mutex path. The host becomes
-unreachable for any work that touches the NVIDIA GPU, and `nvidia-smi`/NVML
-calls hang rather than fail.
+signal. `nvidia-smi` itself hangs, and `vulkaninfo` also hangs.  The captured
+traces do not show where `vulkaninfo` blocks.  The host becomes unreachable
+for any work that touches the NVIDIA GPU, and `nvidia-smi`/NVML calls hang
+rather than fail.
 
 This is the same failure class the repository's `AGENTS.md` describes for
 `geodd03` on 2026-11-18/19: "the original `nvidia` driver then failed its next

@@ -6,7 +6,7 @@ Host: `amdsrv`, `192.168.4.5`.
 ## Short answer
 
 **Yes, leave ZONOS3 on the AMD Kaveri.** It is the only device on this host that
-runs the workload correctly and quickly:
+completes the workload quickly and with stable timings:
 
 | | ZAC decode | Growth | Stable |
 |---|---|---|---|
@@ -17,10 +17,11 @@ runs the workload correctly and quickly:
 
 **Correction (2026-12-14).** An earlier version of this document said the
 GTX 770's proprietary Vulkan path is "**wrong**, not merely slow: it drops
-compute dispatches while reporting success".  That result was an artifact of
+compute dispatches while reporting success".  That result could have come from
 the probes, which reused a signalled fence without resetting it, so the host
-readback raced the dispatch.  A subsequent correction claimed that the simple
-path was correct based on 10/10 runs, but those runs also reused a command
+readback could have raced the dispatch.  No retained run record establishes
+that cause.  A subsequent correction claimed that the simple path was correct
+based on 10/10 runs, but those runs also reused a command
 buffer without returning it to the initial state; the command pool lacked
 `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, and no
 `vkResetCommandBuffer` call was made.  Both result sets are invalid Vulkan
@@ -171,6 +172,8 @@ card2 -> amdgpu        (RADV Kaveri, Vulkan 1.3 + Rusticl OpenCL 3.0)
 ```
 
 ZONOS3 on the Kaveri: `{"status":"ok"}`, 134 voices, decode 1.71-2.09 s flat.
+This records request completion and timing; no comparison of the generated
+output with an expected result is retained.
 
 ## Unrelated: minio is in a restart loop
 

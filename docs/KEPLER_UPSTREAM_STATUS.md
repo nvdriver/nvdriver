@@ -158,10 +158,11 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
      (ZAC decode segfault, timeline-semaphore failure, 2 s per-iteration
      degradation, close-path deadlock) that a clean-room implementation must
      not inherit,
-   - a working AMD fallback (RADV Kaveri, Vulkan 1.3) so the card can stay in
-     production use while the Kepler work proceeds.
-4. **Do not wait for Kepler to run ZONOS3.** The AMD Kaveri is faster and
-   correct today (`ZONOS3_DEVICE_SELECTION.md`).
+   - an AMD fallback (RADV Kaveri, Vulkan 1.3) that completes the workload
+     with stable timings, so the card can stay in production use while the
+     Kepler work proceeds.
+4. **Do not wait for Kepler to run ZONOS3.** The AMD Kaveri completes with
+   stable timings today (`ZONOS3_DEVICE_SELECTION.md`).
 
 ## What was checked and found empty
 

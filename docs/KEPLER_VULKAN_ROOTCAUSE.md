@@ -13,10 +13,12 @@ claim that the corrected probes established the driver's simple compute path
 as correct is also withdrawn, because the probes still reused a command buffer
 without returning it to the initial state.**
 
-The 2026-12-11 correction fixed one invalid-usage defect: both probes reused
-one fence without resetting it, so the wait could return before the dispatch.
-That defect invalidated the original "dropped dispatch" result.  It did not
-make the later measurement valid, however.  Both probes also allocated one
+The 2026-12-11 correction identified one invalid-usage defect: both probes
+reused one fence without resetting it, so the wait could return before the
+dispatch.  That makes the original result invalid as a valid-usage
+measurement, although no retained run record establishes that this defect
+caused the reported 4/10 split.  It did not make the later measurement valid,
+however.  Both probes also allocated one
 primary command buffer, recorded it, submitted it, and then began the same
 buffer again on the next iteration without resetting it.  Except when the
 command pool was created with

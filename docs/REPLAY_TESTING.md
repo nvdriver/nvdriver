@@ -82,6 +82,25 @@ the status line contains a `payload N/M (P% bytes)` summary with a numeric
 `P`.  If the summary is absent, or its percentage is `None`, investigate the
 missing payload fields before treating the result as a payload comparison.
 
+A numeric percentage is the match rate over the payload bytes actually
+compared; it does **not** measure coverage of all successful stock steps.
+The comparator skips a successful stock step whose `pout` field is empty or
+missing, and a capture read failure can produce an empty field.  For example,
+one payload-bearing step that matches can still produce `payload 1/1 (100%
+bytes)` while another successful step was skipped.  Separately inspect each raw
+recording for successful RM control or allocation steps with missing expected
+payloads.  For the stock capture, for example:
+
+```sh
+jq -s '[.[] |
+  select(.rc == 0 and (.nr == "0x2a" or .nr == "0x2b")) |
+  select((.pout // "") == "") |
+  {seq, dev, request, nr}]' captures/stock/cuda-basic.jsonl
+```
+
+Investigate every listed step before treating the diff summary as complete
+payload coverage.
+
 ```sh
 python3 tools/ioctl_capture/replay_diff.py diff \
   captures/stock/cuda-basic.jsonl cuda-basic \

@@ -91,12 +91,13 @@ pointer is an immediate segfault that looks like a driver crash).
 
 **Correction (2026-12-11).** An earlier version of this table reported
 `coherency` as "4 correct, 6 DISPATCH MISSING" and `execprobe` as
-"GPU COMPUTE IS BROKEN (5/8 wrong)". That was an artifact of the probes:
-both reused **one fence** across iterations and never reset it, so after the
-first iteration the fence was permanently signalled, `vkWaitForFences`
-returned immediately, and the host readback raced the dispatch. `coherency.c`
-also ignored the submit and wait results and never incremented its
-`dev_to_host` counter, so an early readback looked exactly like a dropped
+"GPU COMPUTE IS BROKEN (5/8 wrong)". That result could have been an artifact
+of the probes: both reused **one fence** across iterations and never reset it,
+so after the first iteration the fence would remain permanently signalled,
+`vkWaitForFences` could return immediately, and the host readback could race
+the dispatch. No retained run record establishes this as the cause.
+`coherency.c` also ignored the submit and wait results and never incremented
+its `dev_to_host` counter, so an early readback looked exactly like a dropped
 dispatch.
 
 **Correction (2026-12-14).** The 2026-12-11 fence fix was incomplete. Both

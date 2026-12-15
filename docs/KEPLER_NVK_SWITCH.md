@@ -134,9 +134,10 @@ rerun.** For ZONOS3 the Kaveri remains the right device.
 
 **Correction (2026-12-14).** An earlier version of this document said the
 proprietary 470 driver's Vulkan compute path "drops work on Kepler".  That
-result was an artifact of the probes, which reused a signalled fence without
-resetting it, so the host readback raced the dispatch.  A subsequent correction
-claimed that the simple path was correct based on 10/10 runs, but those runs
+result could have come from the probes, which reused a signalled fence without
+resetting it, so the host readback could have raced the dispatch.  No retained
+run record establishes that cause.  A subsequent correction claimed that the
+simple path was correct based on 10/10 runs, but those runs
 also reused a command buffer without returning it to the initial state; the
 command pool lacked `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`, and no
 `vkResetCommandBuffer` call was made.  Neither result set establishes the
