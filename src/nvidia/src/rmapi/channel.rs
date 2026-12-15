@@ -73,11 +73,13 @@ pub const fn is_compute_class(class: u32) -> bool {
     )
 }
 
-/// Compute classes from Volta on (`VOLTA_COMPUTE_A` `0xc3c0` .. Blackwell `0xcec0`): the
-/// classes `kgrobjSetComputeMmio` gives a DMA-mappable MMIO page.
+/// Compute classes from Maxwell (`0xb0c0`/`0xb1c0`) and Pascal (`0xc0c0`/`0xc1c0`)
+/// through Blackwell (`0xc3c0..=0xcfc0`): the classes stock 580.196.07 `_nv041217rm`
+/// (`kgrobjSetComputeMmio`) -> `_nv041180rm` (`kgrobjGetClassType == 3`) gives a
+/// DMA-mappable 4 KiB `SMSKED_MESSAGE` MMIO page.
 #[inline]
 pub const fn is_compute_mmio_class(class: u32) -> bool {
-    class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0
+    is_compute_class(class) || (class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0)
 }
 
 #[inline]
