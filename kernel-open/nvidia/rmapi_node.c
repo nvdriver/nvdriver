@@ -11131,8 +11131,8 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
             *retry_out = true;
         return 0;
     }
-    if (xid_code == 13u && deferred) {
-        /* Deferred recovery runs on system_unbound_wq; omit current->pid/comm so the
+    if (deferred) {
+        /* Deferred PGRAPH recovery runs on system_unbound_wq; omit current->pid/comm so the
          * worker thread is never misattributed as the faulting userspace client. */
         pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                bdf, xid_code, chid, tsg_id, (unsigned long long)fault_info, warp_esr,
