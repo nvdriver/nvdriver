@@ -23,6 +23,10 @@ extern u32 nv_rs_drm_query_display(u32 gpu_id, struct nv_rs_core_display_info *o
 extern u32 nv_rs_drm_get_dev_info(u32 gpu_id, struct nv_rs_core_dev_info *out);
 extern u32 nv_rs_drm_alloc_surface(u32 gpu_id, struct nv_rs_core_surface_alloc *req);
 extern u32 nv_rs_drm_free_surface(u32 gpu_id, u32 handle);
+extern u32 nv_rs_drm_map_surface(u32 gpu_id, u32 handle);
+extern u32 nv_rs_drm_unmap_surface(u32 gpu_id, u32 handle);
+extern u32 nv_rs_drm_surface_vram(u32 gpu_id, u32 handle, u64 *out_offset,
+                                  u64 *out_size);
 extern u32 nv_rs_drm_identify_surface(u32 gpu_id, u32 handle);
 extern u32 nv_rs_drm_surface_info(u32 gpu_id, u32 handle,
                                  struct nv_rs_core_surface_info *out);
@@ -42,6 +46,9 @@ EXPORT_SYMBOL(nv_rs_drm_query_display);
 EXPORT_SYMBOL(nv_rs_drm_get_dev_info);
 EXPORT_SYMBOL(nv_rs_drm_alloc_surface);
 EXPORT_SYMBOL(nv_rs_drm_free_surface);
+EXPORT_SYMBOL(nv_rs_drm_map_surface);
+EXPORT_SYMBOL(nv_rs_drm_unmap_surface);
+EXPORT_SYMBOL(nv_rs_drm_surface_vram);
 EXPORT_SYMBOL(nv_rs_drm_identify_surface);
 EXPORT_SYMBOL(nv_rs_drm_surface_info);
 EXPORT_SYMBOL(nv_rs_drm_set_mode);

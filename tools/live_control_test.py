@@ -45,11 +45,15 @@ def _read_optional_text(path, default):
 
 
 def expected_default_version():
+    # Mirrors `auto_default_version_for_abi` (src/nvidia/kernel/rmapi_node.rs): the R620
+    # line reports the newest verified release (620.85.02, whose GSP-RM wire protocol is
+    # byte-identical to the 620.73.04 tree this driver implements), and the 580 line
+    # reports 580.178.04.
     p = pathlib.Path('/sys/module/nvidia_rs/parameters')
     dv = _read_optional_text(p / 'driver_version', '580.178.04')
     if not dv or dv == 'auto':
         abi = _read_optional_text(p / 'gsp_abi', '620')
-        return b'580.178.04' if abi == '580' else b'620.73.04'
+        return b'580.178.04' if abi == '580' else b'620.85.02'
     return dv.encode()
 
 

@@ -363,6 +363,16 @@ const _: () = {
 ///   and `BLACKWELL_COMPUTE_B` (`0xcec0`).
 pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
     match family {
+        // Kepler (`0x10`) from the 470.256.02 class-recognition paths: the GPFIFO class
+        // `_nv035877rm` (`.text 0x6c7f10`) / `_nv037228rm` (`.text 0x6e71c0`) select for a
+        // Kepler CE channel is `0xa06f`, the copy engine `0xa0b5` is recognized by
+        // `_nv020953rm` (`.text 0x85de0`) / `_nv014220rm` (`.text 0xe84b0`) /
+        // `_nv008841rm` (`.text 0x381920`), and `0xa0c0` is the compute class those paths
+        // list. The pr-143 research records the shipped 470 `nvidia-uvm` A0B5 packet
+        // writers and the GPFIFO-selected host methods.
+        // REA-pending: the access-counter buffer count is `0` (Kepler exposes none); only
+        // the three class IDs are 470-derived.
+        ArchFamily::Kepler => (0xa06f, 0xa0b5, 0xa0c0, 0),
         ArchFamily::Maxwell1 => (0xa16f, 0xb0b5, 0xb0c0, 0),
         ArchFamily::Maxwell2 => (0xb06f, 0xb0b5, 0xb1c0, 0),
         ArchFamily::Pascal => (0xc06f, 0xc0b5, 0xc0c0, 0),
@@ -399,6 +409,9 @@ pub const fn arch_uvm_classes_for_chip(
 pub const fn arch_uvm_classes_for_boot0(boot0: u32) -> (u32, u32, u32, u32) {
     let arch = (boot0 >> 20) & 0x1ff;
     let family = match arch {
+        // GK208 is `PMC_BOOT_0 = 0x1080_00a1`: `(boot0 >> 20) & 0x1ff = 0x108` = the 470 chip
+        // table `_nv014453rm` row 22 `(architecture = 0x10, implementation = 0x8)`.
+        0x100..=0x10f => ArchFamily::Kepler,
         0x110..=0x11f => ArchFamily::Maxwell1,
         0x120..=0x12f => ArchFamily::Maxwell2,
         0x130..=0x13f => ArchFamily::Pascal,
@@ -465,6 +478,16 @@ mod tests {
         assert_eq!(
             arch_uvm_classes_for_boot0(0x1b20_00a1),
             (0xca6f, 0xcab5, 0xcec0, 2)
+        );
+        // GK208 (470.256.02 chip table `_nv014453rm` row 22 = (0x10, 0x08, 0)):
+        // `PMC_BOOT_0 = 0x1080_00a1` must decode to Kepler, not the Volta fallback.
+        assert_eq!(
+            arch_uvm_classes_for_boot0(0x1080_00a1),
+            (0xa06f, 0xa0b5, 0xa0c0, 0)
+        );
+        assert_eq!(
+            arch_uvm_classes_for_chip(ArchFamily::Kepler, 0x100, 0x8),
+            (0xa06f, 0xa0b5, 0xa0c0, 0)
         );
     }
 

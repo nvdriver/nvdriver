@@ -231,7 +231,12 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// `_nv040096rm` (EVO), `_nv040102rm` (Volta–Ada), and `_nv040103rm` (Blackwell).
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => regs::NV_UDISP_EVO_BASE,
+        // REA-pending: Kepler is expected to be EVO (pre-NVDisplay) like Maxwell/Pascal,
+        // so this keeps the EVO base; the GK208 `DispSfUser` base must still be confirmed
+        // against the 470.256.02 `nvidia-modeset` REA before it is claimed.
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            regs::NV_UDISP_EVO_BASE
+        }
         ArchFamily::Volta
         | ArchFamily::Turing
         | ArchFamily::Ampere
@@ -2334,6 +2339,9 @@ mod tests {
         assert_eq!(disp_sf_user_area(ArchFamily::Pascal).offset, 0x640000);
         assert_eq!(disp_sf_user_area(ArchFamily::Volta).offset, 0x690000);
         assert_eq!(disp_sf_user_area(ArchFamily::Blackwell1).offset, 0x6f0000);
+        // Kepler keeps the EVO base until the GK208 profile is REA'd (REA-pending arm).
+        assert_eq!(disp_sf_user_area(ArchFamily::Kepler).offset, 0x640000);
+        assert_eq!(disp_sf_user_area(ArchFamily::Kepler).size, 0x1000);
     }
 
     #[test]

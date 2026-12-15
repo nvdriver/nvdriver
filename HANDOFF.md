@@ -4,6 +4,98 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-12-05 UTC** belo
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0.1 In-flight status (2026-12-05 UTC, second round — "solve the honest limits")
+
+**Hardware status: nothing was touched.** The host used for this round has exactly one
+NVIDIA GPU — a **Kepler GK208M GeForce GT 740M** (`10de:1292`, Toshiba `1179:fa47`,
+`BOOT0 = 0x108000a1`, 2 GiB DDR3, owned by nouveau) — and `nvidia_rs` targets
+GV100 + Maxwell–Blackwell, so it cannot bind there. The stock closed driver also places the
+GT 740M in its legacy 470 branch (see the pr-143 research carried in
+`docs/PARITY_AND_UNLOCKS.md` on that branch). `sudo` is available non-interactively here
+(password supplied by the user for this round) and was used only for the kernel build tree
+and module audits. No GPU command, module load, unbind, reset, or reboot was performed.
+
+Done so far in this round:
+
+- **Kernel build tree restored on this host**: `/var/tmp/kbuild/6.12.118+deb13-amd64`
+  (linux-headers + linux-kbuild + common debs from trixie, `pahole` from trixie in the
+  sysroot; the arch `Makefile` stub was repointed inside the sysroot, original kept as
+  `Makefile.orig`). Export `KERNEL_OUTPUT`/`KERNEL_SOURCES` to
+  `/var/tmp/kbuild/6.12.118+deb13-amd64/usr/src/linux-headers-6.12.118+deb13-amd64` and put
+  the sysroot `usr/bin` on `PATH` (pahole). `make modules` + `tools/check_kernel_module.py`
+  are green on it (`largest_stack: 1016`, IBT gate enforced).
+- **GEM surfaces are now real video-memory objects of the RM API** (the round's main honest
+  limit: "block-linear video-memory GEM surfaces via the RM are not wired yet"):
+  - `src/nvidia/src/gpu/drm.rs`: NVKMS surfaces are allocated through the RM's own physical
+    memory allocator (`rmapi::memory::Table::video_alloc`) as `NV01_MEMORY_LOCAL_USER`
+    objects under the display-owned client `NVKMS_MEMORY_CLIENT`, with the exact
+    `nvKmsKapiAllocateVideoMemory` request encoding (`nvos.h` bit positions, `NV_EVO_SURFACE_ALIGNMENT`
+    0x1000, `NVOS32_TYPE_PRIMARY`/`IMAGE`, `PHYSICALITY_CONTIGUOUS`/`NONCONTIGUOUS`,
+    `GPU_CACHEABLE_NO`, `ISO`, `COMPR_ANY`+`DEPTH_32` for compressible block-linear, and the
+    block-linear format override that grants page kind `0xfe`). New FFI entry points
+    `nv_rs_drm_map_surface` / `unmap_surface` / `surface_vram`, surface map/unmap bookkeeping
+    (`nvKms->mapMemory`/`unmapMemory`), and a `set_video_region` registry hook fed from
+    `GpuFacts::video` at display registration so display allocations share the GPU's one
+    framebuffer heap with every client allocation.
+  - A parity bug was fixed on the way: `NV_ERR_NO_MEMORY` in this surface's ABI was
+    `0x0003`; NVIDIA's `nvstatuscodes.h` (and the 620 reference tree's own copy) says
+    `0x51`. `src/nvidia/src/gpu/drm.rs` + the FFI status paths now use `0x51`.
+  - Tests: 4 new/extended in `gpu::drm` (heap grant/reuse/exhaustion, KAPI parameter
+    encoding parity, map/unmap, no-heap refusal) and the DRM bridge's own tests now run as
+    a gate: **`tools/test_drm_bridge.sh`** (new, wired into `Makefile: test-host-adapters`
+    and `tools/validate_all.sh`) builds `src/nvidia/kernel` with `--test` + `feature="host"`
+    and runs its `drm_ffi` module; `tests/drm-bridge/kv_shim.c` (new) supplies the host-side
+    `kvzalloc`/`kvfree` and RM-API-lock shims the kernel build normally gets from
+    `kernel-open/nvidia/`.
+- **C side done**: `kernel-open/nvidia-drm/nvidia_rs_drm.c` now backs NVKMS-memory GEM
+  objects with those video-memory objects (`struct nv_rs_drm_gem` gains `rm_handle`,
+  `vram_offset/size`, `vram_backed`, `wcc`, `vm_mapped`); allocation goes through
+  `nv_rs_drm_alloc_surface` + `nv_rs_drm_surface_vram` + `nv_rs_drm_map_surface` and an
+  `ioremap_wc` of the BAR1 aperture (`nv_rs_drm_vram_phys`, BAR0 fallback), free drops the
+  mapping with `iounmap` + `nv_rs_drm_unmap_surface`/`free_surface` and never calls
+  `dma_free_coherent` on a VRAM object; `get_sg_table`/`vmap`/`mmap`/`handle_vma_fault`
+  follow stock's `nvidia-drm-gem-nvkms-memory.c` (contiguous pfn fault, `iosys_map_set_vaddr_iomem`),
+  and the previously-missing **dumb buffers** (`MODE_CREATE_DUMB`/`MAP_DUMB`/`DESTROY_DUMB`,
+  `NV_EVO_PITCH_ALIGNMENT`-rounded pitch, PAGE_SIZE-rounded size, always mapped up front)
+  are now implemented with the 6.4+ `dumb_destroy` removal guarded.
+- **Offline end-to-end KMS proof added**: `gpu::drm::tests::e2e_atomic_kms_pipeline_over_video_memory_surfaces`
+  drives the full userspace KMS sequence (block-linear scanout GEM -> offscreen image ->
+  map/mmap aperture arithmetic -> 16BX2 fb geometry in 64-byte blocks -> atomic commit ->
+  page flip -> CRC -> armed-surface refusal -> teardown + heap reuse -> every stock
+  negative path) with a golden-transcript comment block that a real syscall capture can be
+  diffed against.
+- **Full `tools/validate_all.sh` run: 36 PASS / 1 SKIP / 0 FAIL on this host** (`SKIP` is
+  `test_native_compute`, which needs the `NV_RS_COMPUTE_CLASSES_DIR` reference tree that is
+  absent here; a prior in-flight run failed only `live`, for two environment reasons and one
+  stale test):
+  - `tools/live_control_test.py`'s `expected_default_version()` still expected
+    `620.73.04` while the driver's `auto_default_version_for_abi`
+    (`src/nvidia/kernel/rmapi_node.rs`) reports the verified newest release `620.85.02`.
+    The test now mirrors the Rust source of truth.
+  - `/dev/nvidia-rsctl` is a `MISC_DYNAMIC_MINOR` node: on hosts whose udev does not stage
+    it, every live check failed with `ENOENT` through no fault of the driver (the same
+    class of host bug as the guest-initramfs `/dev/console` one). `tools/run_live_control.py`
+    now stages the node from sysfs (`/sys/class/misc/nvidia-rsctl/dev`) like udev would.
+  - `sudo -n` needs a credential on this host (sudoers carries `env_reset`+`use_pty`, so an
+    askpass helper is not usable); `tools/validate_all.sh` now honours
+    `NV_RS_SUDO_PASSWORD_FILE` (mode 600, operator-created) for the `live` step only
+    (`NV_RS_SUDO_ASKPASS` for `sudo -A` on hosts that allow it; plain `sudo -n` stays the
+    default). The module was insmod'ed with an **empty `pci_target`** (no GPU binding, no
+    DMA activation) and unloaded cleanly (`passed: true`, `module_unloaded: true`); no GPU
+    was touched at any point, on any run.
+- Other gates: `make modules` + `check_kernel_module.py` (`largest_stack: 1016`, IBT
+  enforced, 0 unsupported GOT relocations), `check_unwired_ffi.py` (251 exports, 0
+  unwired, 0 dead helpers, no stale keep-list entries), `test_drm_bridge.sh` 4/4,
+  `cargo test --workspace` 1300 passed / 0 failed, `cargo fmt`/`clippy -D warnings`
+  clean, `gsp_620_headers` PASS (the 620.85.02 oracle had previously SKIPped for a missing
+  reference tree; `/var/tmp/nv620/tree` provides it here).
+
+Honest limits still open at the time of writing (each is tracked, none is silently claimed):
+ - live scanout verification (needs a display-capable NVIDIA GPU; none on this host);
+ - PRIME dma-buf export of VRAM-backed objects (stock has its own dma-buf path for these);
+ - the block-linear *geometry* (GOB math) is the client's, carried by the NVKMS surface
+   request; the display engine's sampling of it is not modelled yet.
+
 ## 0. Latest status (2026-12-05 UTC)
 
 - **BUG AUDIT + FULL OPEN DRIVER-OWNED DRM/NVKMS STACK + LATEST-RELEASE SUPPORT, ALL
@@ -822,6 +914,42 @@ service; zeros for boot-descriptor words the original leaves uninitialized.
 
 ## 7. What is next, in order
 
+0. **Kepler/GK208 port (this host, `01:00.0 10de:1292` rev a1, Toshiba `1179:fa47`) — state after
+   2026-12-06.** PCI admission unlock and the identity gate are done (`docs/KEPLER_GK208_PORT.md`);
+   `ArchFamily::Kepler` plus the REA-verified 470 class IDs (`_nv025566rm`: compute `0xa0c0`,
+   3D `0xa097`; `_nv035877rm`/`_nv037228rm`/`_nv000076rm`: channel `0xa06f`; copy `0xa0b5`) are in
+   with tests. Still open: the legacy HAL slot `0x16` row, the EVO display classes, the boot
+   dispatch, and the GK208 framebuffer-sizing register (the `mmu/vram.rs` Kepler arm is REA-pending
+   and returns `None` until then). The stock 470.256.02 modules build for this host's 6.12.118
+   kernel (`reports/kepler-470-kernel-6.12-compat.patch`, four files, all documented) and
+   `tools/kepler_470_capture.sh` preflights clean.
+   **Incident (same day):** the first live capture attempt unbound nouveau and my harness killed
+   the unbind step mid-teardown. nouveau logged a warning trace (`nouveau_fence_emit`) and left
+   the GPU with no driver; re-binding hangs in `device_driver_attach` holding the device lock, so
+   **the card needs a reboot to return.** The harness no longer kills PCI bind/unbind steps
+   (`bounded()` leaves them alone on timeout), and every future capture run must let the unbind
+   finish. Until the reboot: the NVIDIA GPU is inert, the Intel iGPU drives the display, and no
+   other run may touch `0000:01:00.0`.
+   **Follow-on findings:** the nouveau unbind itself warns every time
+   (`nouveau_drm_remove` → `nouveau_fence_emit`), and on this host a post-unbind re-bind hangs
+   deterministically, so **one capture attempt costs one reboot**: after a reboot, unbind once and
+   go straight to loading the 470 modules — never retry the bind, because the hanging bind holds
+   the PCI device lock and then even `insmod` blocks. `tools/kepler_470_capture.sh` now skips the
+   unbind when the device is already unbound, no longer re-binds nouveau at the end (the card
+   stays on the 470 modules; `run … ` then `unload`), and documents that a reboot is what restores
+   nouveau. The display is on the Intel iGPU (card0/eDP), so an unbound NVIDIA card cannot blank
+   the screen.
+   **Outcome (restored):** the working load method is to blacklist nouveau
+   (`/etc/modprobe.d/blacklist-nouveau-kepler-capture.conf`, `update-initramfs -u`) and reboot with
+   the card unclaimed, then insmod the 470 modules — no unbind, no lock fight. With that, the stock
+   470.256.02 stack loads and attaches the GK208M (`nvidia-drm` minor 1, GPU ID `0x100`, IRQ 16,
+   DMA 36-bit, `GPU Excluded: No`), but the first open stalls at the VBIOS: the expansion ROM is
+   disabled at boot, and enabling it (sysfs `rom`, plus one config-space write
+   `setpci -s 01:00.0 0x30.l=f7000001`, restored afterwards) reads back 0 bytes — this laptop's
+   GK208M VBIOS comes from the system firmware, not the PCI ROM aperture. Evidence and analysis:
+   `reports/kepler-470/gk208m-470-256-02/RESULT.md`. The host is back on nouveau, the blacklist
+   file and the ROM bit are removed, and `/var/tmp/kepler-470.256.02` holds the build, the patch
+   (`reports/kepler-470-kernel-6.12-compat.patch`) and a pristine re-extraction for diffs.
 1. Rerun level 7 as a regression on the now-validating build (section 4). Suggest a commit to
    the user. Then bring `channel.rs` to zero differences against the channel record.
 2. **BAR1 level** on hardware. It is on the workload's critical path: libcuda writes its

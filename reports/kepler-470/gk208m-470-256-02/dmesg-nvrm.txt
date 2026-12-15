@@ -1,0 +1,13 @@
+[  605.482237] nvidia: loading out-of-tree module taints kernel.
+[  605.482255] nvidia: module license 'NVIDIA' taints kernel.
+[  605.482262] nvidia: module verification failed: signature and/or required key missing - tainting kernel
+[  605.482264] nvidia: module license taints kernel.
+[  606.023884] nvidia: unknown parameter 'NVreg_RegisterForPID0' ignored
+[  606.028549] nvidia-nvlink: Nvlink Core is being initialized, major device number 237
+[  606.028577] NVRM: loading NVIDIA UNIX x86_64 Kernel Module  470.256.02  Thu May  2 14:37:44 UTC 2024
+[  606.531039] nvidia_modeset: unknown parameter 'NVreg_RegisterForPID0' ignored
+[  606.532867] nvidia-modeset: Loading NVIDIA Kernel Mode Setting Driver for UNIX platforms  470.256.02  Thu May  2 14:50:40 UTC 2024
+[  607.520748] nvidia_drm: unknown parameter 'NVreg_RegisterForPID0' ignored
+[  607.524844] [drm] [nvidia-drm] [GPU ID 0x00000100] Loading driver
+[  607.524849] [drm] Initialized nvidia-drm 0.0.0 for 0000:01:00.0 on minor 1
+[  607.533383] Modules linked in: nvidia_drm(POE) nvidia_modeset(POE) nvidia(POE) ccm bnep xt_nat xt_tcpudp veth xt_conntrack nft_chain_nat xt_MASQUERADE nf_nat nf_conntrack_netlink nf_conntrack nf_defrag_ipv6 nf_defrag_ipv4 xfrm_user xfrm_algo xt_addrtype nft_compat br_netfilter bridge stp llc nf_tables libcrc32c snd_seq_dummy snd_hrtimer snd_seq snd_seq_device overlay qrtr binfmt_misc intel_rapl_msr intel_rapl_common ath9k x86_pkg_temp_thermal intel_powerclamp ath9k_common coretemp ath9k_hw kvm_intel snd_hda_codec_idt ath snd_hda_codec_generic snd_hda_codec_hdmi mac80211 kvm snd_hda_intel snd_intel_dspcfg snd_intel_sdw_acpi ath3k snd_hda_codec btusb pn544_mei mei_phy btrtl pn544 uvcvideo btintel hci snd_hda_core btbcm nfc libarc4 btmtk videobuf2_vmalloc mei_pxp uvc irqbypass mei_hdcp snd_hwdep videobuf2_memops rapl bluetooth cfg80211 snd_pcm videobuf2_v4l2 intel_cstate snd_timer toshiba_acpi videodev toshiba_wmi intel_uncore pcspkr sparse_keymap snd at24 mei_me videobuf2_common ecdh_generic wmi_bmof mc mei industrialio

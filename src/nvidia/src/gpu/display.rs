@@ -49,6 +49,28 @@ impl DisplayProfile {
     /// `nv-kernel.o_binary` `.rodata` per-chip `class_db` tables (`ENGINE_KERNEL_DISPLAY`).
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
+            // REA-pending: no GK208 display profile has been derived yet. The Kepler
+            // display engine is EVO-based (pre-NVDisplay, `NVE0` family per
+            // `docs/KEPLER_GK208_PORT.md`), but every class ID/head/SOR count above must
+            // come from the 470.256.02 `nvidia-modeset` REA that is still OPEN for that
+            // gap row. Returning the all-zero placeholder keeps a Kepler GPU from being
+            // handed a 580 EVO/NvDisplay profile it may not have: a `0` class ID is
+            // refused by every class-recognition path instead of silently succeeding.
+            ArchFamily::Kepler => Self {
+                family,
+                disp_class: 0,
+                sf_user_class: 0,
+                capabilities_class: 0,
+                core_channel_class: 0,
+                window_channel_class: 0,
+                window_imm_channel_class: 0,
+                cursor_channel_class: 0,
+                overlay_channel_class: 0,
+                max_heads: 0,
+                max_sors: 0,
+                max_windows: 0,
+                is_nvdisplay: false,
+            },
             ArchFamily::Maxwell1 => Self {
                 family,
                 disp_class: 0x9470,
@@ -324,6 +346,17 @@ pub struct MediaEngineProfile {
 impl MediaEngineProfile {
     pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
         match (family, boot42_impl) {
+            // REA-pending: Kepler media-engine classes (NVDEC/NVENC/NVJPG/OFA) are not
+            // derived yet; the GK208 media classes must come from the 470.256.02 REA of
+            // `nvidia-modeset`/`nv-kernel.o_binary` engine tags. Until then report "no
+            // media engine" rather than borrow a Maxwell profile.
+            (ArchFamily::Kepler, _) => Self {
+                family,
+                nvdec_class: 0,
+                nvenc_class: None,
+                nvjpg_class: None,
+                ofa_class: None,
+            },
             (ArchFamily::Maxwell1, _) => Self {
                 family,
                 nvdec_class: 0xb0b0,
@@ -690,6 +723,22 @@ mod tests {
         let m1_media = MediaEngineProfile::for_chip(ArchFamily::Maxwell1, 7);
         assert_eq!(m1_media.nvdec_class, 0xb0b0);
         assert_eq!(m1_media.nvenc_class, Some(0xc0b7));
+        // REA-pending Kepler arms: no GK208 display/media profile has been derived, so
+        // `for_family`/`for_chip` must stay on the all-zero placeholder rather than
+        // silently hand a Kepler GPU a 580 EVO/NvDisplay profile.
+        let kepler = DisplayProfile::for_family(ArchFamily::Kepler);
+        assert_eq!(kepler.disp_class, 0);
+        assert_eq!(kepler.sf_user_class, 0);
+        assert_eq!(kepler.core_channel_class, 0);
+        assert_eq!(kepler.max_heads, 0);
+        assert_eq!(kepler.max_sors, 0);
+        assert!(!kepler.is_nvdisplay);
+        assert_eq!(kepler, DisplayProfile::for_chip(ArchFamily::Kepler, 0x8));
+        let kepler_media = MediaEngineProfile::for_chip(ArchFamily::Kepler, 0x8);
+        assert_eq!(kepler_media.nvdec_class, 0);
+        assert_eq!(kepler_media.nvenc_class, None);
+        assert_eq!(kepler_media.nvjpg_class, None);
+        assert_eq!(kepler_media.ofa_class, None);
         let v_media = MediaEngineProfile::for_chip(ArchFamily::Volta, 0);
         assert_eq!(v_media.nvdec_class, 0xc3b0);
         assert_eq!(v_media.nvenc_class, Some(0xc3b7));

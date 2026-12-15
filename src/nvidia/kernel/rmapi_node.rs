@@ -253,6 +253,21 @@ static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
+/// The RM API node behind `/dev/nvidiactl`, or null before the first attach.
+///
+/// The DRM/NVKMS bridge reads the node's memory table so display allocations share the
+/// GPU's framebuffer heap with every client allocation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn node_ptr() -> *mut Node {
+    unsafe { RMAPI_NODE_PTR }
+}
+
+/// EDU guest builds never attach an RM node.
+#[cfg(nv_rs_edu_guest)]
+pub(crate) fn node_ptr() -> *mut Node {
+    ptr::null_mut()
+}
+
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
 /// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -3701,7 +3716,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                 {
                     let display_gpu_id = (&*node).gpus.gpu_id_of_minor(minor).unwrap_or(minor);
-                    crate::modeset_ffi::configure_live_display(display_gpu_id, words[0], words[1]);
+                    // The framebuffer region the first open's memory manager registered:
+                    // the range the NVKMS allocator's objects are granted from.
+                    let video = (&mut *node)
+                        .gpus
+                        .facts_mut(display_gpu_id)
+                        .and_then(|facts| facts.video)
+                        .unwrap_or(nv_rs_core::rmapi::memory::VideoRegion { base: 0, last: 0 });
+                    crate::modeset_ffi::configure_live_display(
+                        display_gpu_id,
+                        words[0],
+                        words[1],
+                        video.base,
+                        video.last,
+                    );
                 }
                 0
             }

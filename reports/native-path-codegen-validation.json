@@ -35,12 +35,12 @@
       440
     ],
     [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
-      392
-    ],
-    [
       "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
       376
+    ],
+    [
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
+      360
     ],
     [
       "nv_rs_codegen_audit::native_program::qmd",
@@ -87,11 +87,11 @@
       232
     ],
     [
-      "nv_rs_codegen_audit::native_program::populate",
+      "<nv_rs_core::mmu::table_store::TableStore<nv_rs_codegen_audit::dma::LinuxDma, 5>>::path",
       216
     ]
   ],
-  "object_sha256": "bf767e1e503ec91d6c936e892f0c5911dad885bd764be138131b62f41d8c9ddc",
+  "object_sha256": "2340e147f502e19d90efe80addb8ebb84e0b59e7ed1e149a86afff8cefd431e2",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

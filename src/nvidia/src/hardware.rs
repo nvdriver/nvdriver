@@ -146,8 +146,32 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
     if generic.is_some() {
         return generic;
     }
-    CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == device)
+    CMP_UNLOCK_PRODUCTS
+        .iter()
+        .chain(LEGACY_KEPLER_PRODUCTS)
+        .find(|p| p.device == device)
 }
+/// Kepler legacy-branch GPUs that the 580.178.04 PCI blacklist refuses (legacy tag
+/// `branch != 0`) but whose last supporting branch, NVIDIA 470.256.02, admits.
+///
+/// REA of `rm_is_supported_pci_device` (`.text` 0x99dd10 in
+/// `/var/tmp/kepler-470.256.02/nv-kernel.o_binary`, SHA-256
+/// `f1a669292097e62ae6255cf5a62b5068cd5fe8a4157e5d0c38852d57d5038a43`) and its 24-byte
+/// PCI records at `.rodata+0x1458220`: the generic `10de:1292` row (`.rodata+0x145fad0`)
+/// carries legacy tag zero, as do the three Lenovo-board rows (subvendor `0x17aa`,
+/// subdevice `0x3675`/`0x367c`/`0x3684`, `.rodata+0x145fae8`, `+0xfb00`, `+0xfb18`), so
+/// the GK208M reaches the admitted path on any subsystem. The 580 rows recorded in
+/// `abi/hardware/pci-blacklist.json` mark the same device legacy tag 8, which is why
+/// `pci_admitted` refuses it before this unlock; NVIDIA's supported-product list places
+/// the GT 740M in the legacy 470 branch.
+pub const LEGACY_KEPLER_PRODUCTS: &[Product] = &[Product {
+    device: 0x1292,
+    subvendor: None,
+    subdevice: None,
+    name: "NVIDIA GK208M GeForce GT 740M (Kepler legacy branch, 470 unlock)",
+    route: Route::Proprietary,
+}];
+
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
 pub fn pci_admitted(
     class: u8,
@@ -160,7 +184,9 @@ pub fn pci_admitted(
     if class != 3 || subclass & 0xfd != 0 || vendor != 0x10de || device <= 0x1f {
         return false;
     }
-    if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device) {
+    if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device)
+        || LEGACY_KEPLER_PRODUCTS.iter().any(|p| p.device == device)
+    {
         return true;
     }
     !LEGACY.iter().any(|r| {
@@ -557,5 +583,39 @@ mod tests {
         assert!(pci_admitted(3, 2, 0x10de, 0x1b07, 0x10de, 0));
         // The entry is unlocked from CMP_UNLOCK_PRODUCTS, not from the pinned product matrix.
         assert!(!PRODUCTS.iter().any(|p| p.device == 0x1b07));
+    }
+
+    /// The host's only NVIDIA GPU is this board: PCI `01:00.0 10de:1292` rev a1,
+    /// Toshiba subsystem `1179:fa47`, probed by nouveau as `NVIDIA GK208 (108120a1)`.
+    /// 580 refuses it (`LEGACY` branch 8); the Kepler 470 branch admits it.
+    #[test]
+    fn kepler_gk208_gt_740m_unlocked_from_the_470_legacy_branch() {
+        let card = product(0x1292, 0x1179, 0xfa47).expect("GT 740M unlock entry");
+        assert_eq!(
+            card.name,
+            "NVIDIA GK208M GeForce GT 740M (Kepler legacy branch, 470 unlock)"
+        );
+        assert_eq!(card.route, Route::Proprietary);
+        assert!(pci_admitted(3, 0, 0x10de, 0x1292, 0x1179, 0xfa47));
+        assert!(pci_admitted(3, 0, 0x10de, 0x1292, 0, 0));
+        assert!(pci_admitted(3, 2, 0x10de, 0x1292, 0x10de, 0));
+        // 470's table also records the three Lenovo GK208M boards on the same generic
+        // device; those reach the admitted path too.
+        for subdevice in [0x3675u16, 0x367c, 0x3684] {
+            assert!(pci_admitted(3, 0, 0x10de, 0x1292, 0x17aa, subdevice));
+        }
+        // Not an NVIDIA display-class refusal, and not a vendor mismatch.
+        assert!(!pci_admitted(2, 0, 0x10de, 0x1292, 0x1179, 0xfa47));
+        assert!(!pci_admitted(3, 0, 0x10b8, 0x1292, 0x1179, 0xfa47));
+        // The unlock entry is not part of the pinned 580 product matrix.
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1292));
+        // ... and the 580 blacklist really does refuse the device before the unlock.
+        assert!(LEGACY.iter().any(|r| r.device == 0x1292 && r.branch != 0));
+        let gate = |sv: u16, sd: u16| {
+            LEGACY.iter().filter(|r| r.device == 0x1292).any(|r| {
+                r.branch != 0 && (r.subdevice == 0 || (r.subdevice == sd && r.subvendor == sv))
+            })
+        };
+        assert!(gate(0x1179, 0xfa47));
     }
 }

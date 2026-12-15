@@ -54,11 +54,15 @@ impl NvlinkProfile {
     /// Returns the NVLink hardware profile for `family`, verified against `_nv047202rm`.
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => Self {
-                version: NvlinkVersion::None,
-                max_links: 0,
-                caps_tbl: 0,
-            },
+            // Kepler has no NVLink hardware (the `_nv047202rm` link is a Maxwell+
+            // feature); report "no links" instead of borrowing another family's caps.
+            ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => {
+                Self {
+                    version: NvlinkVersion::None,
+                    max_links: 0,
+                    caps_tbl: 0,
+                }
+            }
             ArchFamily::Pascal => Self {
                 version: NvlinkVersion::V1_0,
                 max_links: 4,
@@ -707,6 +711,11 @@ mod tests {
             NvlinkProfile::for_family(ArchFamily::Blackwell1).caps_tbl,
             0x131f
         );
+        // Kepler has no NVLink hardware: the profile reports no links and no caps table.
+        let kepler = NvlinkProfile::for_family(ArchFamily::Kepler);
+        assert_eq!(kepler.max_links, 0);
+        assert_eq!(kepler.caps_tbl, 0);
+        assert_eq!(kepler.version, NvlinkVersion::None);
         assert_eq!(unpack_err_info_flags(0b0000), [0, 0, 0, 0]);
         assert_eq!(unpack_err_info_flags(0b1011), [1, 1, 0, 1]);
         assert_eq!(unpack_err_info_flags(0xffff_fff5), [1, 0, 1, 0]);

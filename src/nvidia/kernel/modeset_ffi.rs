@@ -36,7 +36,13 @@ static mut MODESET_VERSION_CSTR: [u8; 64] = [0; 64];
 /// # Safety
 /// Must be called while `nv_rs_rm_api_lock` is already held (identical to `register_live_gpu`).
 #[inline(never)]
-pub(crate) unsafe fn configure_live_display(gpu_id: u32, boot0: u32, opt_display_fuse: u32) {
+pub(crate) unsafe fn configure_live_display(
+    gpu_id: u32,
+    boot0: u32,
+    opt_display_fuse: u32,
+    video_base: u64,
+    video_last: u64,
+) {
     unsafe {
         if (opt_display_fuse & 1) != 0 {
             // Display is fused off (headless / datacenter parts): the DRM layer exposes a
@@ -47,12 +53,17 @@ pub(crate) unsafe fn configure_live_display(gpu_id: u32, boot0: u32, opt_display
                 0,
                 0,
                 0,
+                video_base,
+                video_last,
             );
             return;
         }
         use nv_rs_core::gpu::chip_arch::ArchFamily;
         let arch_id = (boot0 >> 20) & 0x1ff;
         let family = match arch_id {
+            // GK208 is `PMC_BOOT_0 = 0x1080_00a1`: `(boot0 >> 20) & 0x1ff = 0x108`, i.e.
+            // 470 chip-table `_nv014453rm` row 22 `(architecture = 0x10, implementation = 0x8)`.
+            0x100..=0x10f => ArchFamily::Kepler,
             0x110..=0x11f => ArchFamily::Maxwell1,
             0x120..=0x12f => ArchFamily::Maxwell2,
             0x130..=0x13f => ArchFamily::Pascal,
@@ -77,6 +88,8 @@ pub(crate) unsafe fn configure_live_display(gpu_id: u32, boot0: u32, opt_display
             profile.max_heads as u32,
             profile.max_sors as u32,
             1,
+            video_base,
+            video_last,
         );
     }
 }

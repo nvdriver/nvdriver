@@ -88,16 +88,20 @@ const GIB4: u64 = 1 << 32;
 /// Frame size of the physical memory allocator.
 pub const FRAME: u64 = PAGE_64K;
 
+/// Little-endian 32-bit field reader for an `NV_MEMORY_ALLOCATION_PARAMS` block.
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
+/// Little-endian 64-bit field reader for an `NV_MEMORY_ALLOCATION_PARAMS` block.
 fn quad(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
-fn put(bytes: &mut [u8], offset: usize, value: u32) {
+/// Little-endian 32-bit field writer for an `NV_MEMORY_ALLOCATION_PARAMS` block.
+pub fn put(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
-fn put_quad(bytes: &mut [u8], offset: usize, value: u64) {
+/// Little-endian 64-bit field writer for an `NV_MEMORY_ALLOCATION_PARAMS` block.
+pub fn put_quad(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 

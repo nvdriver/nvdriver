@@ -1693,6 +1693,20 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+/// Resolved pre-GSP architecture family of the legacy profile that was booted
+/// (`ArchFamily` discriminant: Kepler = 11, Maxwell1 = 0, Maxwell2 = 1, Pascal = 2).
+const NOTE_LEGACY_FAMILY: u32 = 0x4c47_0009;
+
+/// Kepler (470.256.02 legacy branch) cold-open notes. `NOTE_KEPLER_BOOT_CHIP` carries the
+/// identity word `(boot42_arch << 8) | boot42_impl`; GK208 is `0x1008`
+/// (`arch 0x10`, `impl 0x8`).
+const NOTE_KEPLER_BOOT_CHIP: u32 = 0x4b42_0001;
+/// Kepler cold-open stage: `1` = identity, `2` = framebuffer sizing probe, `3` = stopped.
+const NOTE_KEPLER_BOOT_STAGE: u32 = 0x4b42_0002;
+/// Reason the Kepler cold open stopped: `1` = no legacy chip row, `2` = engine
+/// bring-up for the 470 chip slot is not REA'd yet (the pre-GSP sequence for that
+/// slot has no derived VBIOS/GR/FIFO evidence, so no path is fabricated for it).
+const NOTE_KEPLER_BOOT_STOP: u32 = 0x4b42_0003;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -1894,19 +1908,87 @@ fn exec_legacy_mmio_ops(
     Ok(last_read)
 }
 
-/// Live pre-GSP bring-up for Maxwell (`GM107`–`GM206`) and Pascal (`GP100`–`GP108`),
-/// wired directly to `nv_rs_core::gpu::legacy_hal::{chip, mmu_v1, mmu_v2_pascal, pre_gsp_boot, fifo}`.
+/// Resolves the pre-GSP legacy architecture family of one `legacy_hal` chip profile from
+/// the 6-bit `architecture` word of that profile row.
+///
+/// REA (470.256.02, SHA-256 `f1a669292097e62ae6255cf5a62b5068cd5fe8a4157e5d0c38852d57d5038a43`):
+/// the 82-row chip table `_nv014453rm` (`.rodata` VMA `0x167a0`, size `0x3d8`, 12-byte
+/// `(architecture, implementation, soc)` rows) is selected by the dispatcher
+/// `_nv026030rm` (`.text 0x5c40`), which compares `(boot42 >> 24) & 0x1f` against each
+/// row's first dword and `(boot42 >> 20) & 0xf` against the second and returns the row
+/// index — that row index is the HAL slot. The row byte-read (see
+/// `docs/KEPLER_GK208_PORT.md`) gives row 22 = `(0x10, 0x08, 0)` = GK208, row 23 =
+/// `(0x10, 0x06, 0)` = GK106, row 24 = `(0x11, 0x07, 0)` = GM107, row 25 = `(0x11, 0x08, 0)`
+/// = GM108 and row 26 = `(0x12, 0x00, 0)` = GM200.
+///
+/// So the HAL slot alone cannot order the families — GK208's slot `0x16` (22) sits below
+/// GM107's `0x18` (24) — and the family must come from the row's `architecture` word:
+/// `0x10` Kepler, `0x11` Maxwell-1, `0x12` Maxwell-2, `0x13` Pascal. A row outside that
+/// discrete pre-GSP set resolves to `None`, and the caller must refuse it rather than
+/// guess a sibling architecture.
+pub(crate) const fn pre_gsp_family_for_profile(
+    profile: &nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Option<nv_rs_core::gpu::chip_arch::ArchFamily> {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    match profile.arch {
+        0x10 => Some(ArchFamily::Kepler),
+        0x11 => Some(ArchFamily::Maxwell1),
+        0x12 => Some(ArchFamily::Maxwell2),
+        0x13 => Some(ArchFamily::Pascal),
+        _ => None,
+    }
+}
+
+/// Identity word carried by [`NOTE_KEPLER_BOOT_CHIP`]: `(arch << 8) | impl`.
+const fn kepler_identity_word(profile: &nv_rs_core::gpu::legacy_hal::chip::ChipProfile) -> u32 {
+    ((profile.arch as u32) << 8) | profile.impl_id as u32
+}
+
+/// Cold-open guard for a boot id whose legacy chip row did not resolve.
+///
+/// Returns the identity word to note (`(boot42_arch << 8) | impl`) when this is a
+/// pre-GSP *discrete* architecture that owns a `legacy_hal` chip table row — Kepler,
+/// Maxwell-1, Maxwell-2, Pascal — so the cold open must refuse instead of falling
+/// through to the GV100 (Volta) state-load path, which is driven from different
+/// architecture evidence. `None` means the boot id may continue down that path
+/// (Volta, or a GSP-RM family already handled by the earlier gate).
+pub(crate) const fn missing_legacy_chip_row_stop(
+    boot_id: &nv_rs_core::gpu::chip_arch::BootId,
+) -> Option<u32> {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    match boot_id.arch_family() {
+        Some(family)
+            if family.is_pre_gsp() && !matches!(family, ArchFamily::Volta) =>
+        {
+            Some((boot_id.boot42_arch() << 8) | boot_id.implementation)
+        }
+        _ => None,
+    }
+}
+
+/// Live pre-GSP bring-up for every legacy architecture the discrete chip rows cover —
+/// Maxwell (`GM107`–`GM206`), Pascal (`GP100`–`GP108`) and Kepler (GK208, the NVIDIA
+/// 470.256.02 legacy branch) — wired directly to
+/// `nv_rs_core::gpu::legacy_hal::{chip, mmu_v1, mmu_v2_pascal, pre_gsp_boot, fifo}`.
 ///
 /// GV100 (Volta) never enters this function and remains 100% on the existing faithful
 /// `run_first_open_stages` path.
 #[inline(never)]
-fn boot_maxwell_pascal_pre_gsp(
+fn boot_legacy_pre_gsp(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     level: u32,
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{mmu_v2_pascal, pre_gsp_boot, MmioOp};
+
+    // Kepler (GK208, HAL slot 0x16 = row 22 of the 470 chip table) has its own bounded
+    // first-open; nothing below this line is REA'd for that chip, so the pre-GSP
+    // Maxwell/Pascal sequence must not run on it.
+    if pre_gsp_family_for_profile(profile) == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Kepler)
+    {
+        return boot_kepler_pre_gsp(lease, profile, level);
+    }
 
     let pci = lease.pci_token();
     unsafe {
@@ -1938,13 +2020,20 @@ fn boot_maxwell_pascal_pre_gsp(
 
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
-    let family = if profile.id.is_pascal() {
-        nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
-    } else if profile.hal_index <= 1 {
-        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
-    } else {
-        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
-    };
+    //
+    // The family comes from the chip row's `architecture` word (`pre_gsp_family_for_profile`),
+    // not from the HAL slot: the 470 table interleaves Kepler rows *below* the Maxwell
+    // start (GK208 = slot 22 < GM107 = slot 24), so a slot-order test would report a
+    // Maxwell-2 VRAM tier for a Kepler part. `is_pascal()` cannot be used either: it is
+    // defined as `!is_maxwell()`, so a Kepler `ChipId` would take the Pascal branch.
+    let family = pre_gsp_family_for_profile(profile).unwrap_or_else(|| {
+        if profile.id.is_pascal() {
+            nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
+        } else {
+            nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
+        }
+    });
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FAMILY, family as u32) };
     let raw_vram_bytes =
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
             .unwrap_or(16 * 1024 * 1024 * 1024);
@@ -2211,6 +2300,95 @@ fn boot_maxwell_pascal_pre_gsp(
     } else {
         Err(-95)
     }
+}
+
+/// Live first open for Kepler (GK208, `arch 0x10`, `impl 0x8`), the NVIDIA 470.256.02
+/// legacy branch, reached through the 470 chip dispatcher `_nv026030rm` row 22
+/// (HAL slot `0x16`).
+///
+/// REA state (470.256.02 `nv-kernel.o_binary`, SHA-256
+/// `f1a669292097e62ae6255cf5a62b5068cd5fe8a4157e5d0c38852d57d5038a43`), covering the
+/// first-open path as far as the display path needs it:
+///
+/// * OS-side cold open — `nv_open_device` (linked module `nvidia.ko`, `.text 0x1420`):
+///   `os_is_vgx_hyper` (`+0x30`) → `nv_printf` "Opening GPU with minor number %d"
+///   (`.rodata.str1.8+0x4a0`) → `nv_get_rsync_info` (`+0xb6`) → `rm_ref_dynamic_power`
+///   (`+0xf0`) → `nv_init_ibmnpu_devices` (`+0x100`) → `rm_init_adapter` (`+0x13c`) →
+///   `rm_is_device_sequestered` (`+0x1d9`) on the failure side, with "rm_init_adapter
+///   failed, device minor number %d" (`.rodata.str1.8+0x730`).
+/// * Adapter init — `rm_init_adapter` (`nv-kernel.o_binary` `.text 0x99b7c0`, size `0xd7`)
+///   takes the RM API lock via `_nv036195rm`, chooses `_nv000712rm` over the RC-timer
+///   re-entry `_nv000734rm` (`testb $0x8,0x11(%r14)`), and releases via `_nv039844rm` /
+///   `_nv031506rm`. `_nv000712rm` (`RmInitAdapter`, `.text 0x9a1a10`, size `0x233c`)
+///   maps BARs (`.rodata+0x1465160` "Successfully mapped framebuffer and registers"),
+///   runs the ACPI method init (`_nv000711rm` at `+0xf17`), then reaches **the VBIOS
+///   stage**: the indirect call at `_nv000712rm+0xfb9` (`0x9a29c4`) through the function
+///   pointer at `+0x180` of the object interface reached as
+///   `pGpu_member(+0x20c8) → +0x170`, whose failure path prints `.rodata+0x14652d0`
+///   "Failed to copy vbios to system memory." and returns status `0x36a`. The live stock
+///   470 first open on this host stops exactly there — `reports/kepler-470/
+///   gk208m-470-256-02/RESULT.md`: "Video BIOS: ??.??.??.??", `Model: Unknown`, no
+///   `/dev/nvidia0`, because the GK208M's VBIOS is not reachable through the PCI
+///   expansion-ROM aperture (`reports/kepler-470/gk208m-470-romshadow`).
+/// * Chip/engine selection — the 82-row 470 chip table `_nv014453rm` (`.rodata` `0x167a0`)
+///   and its dispatcher `_nv026030rm` (`.text 0x5c40`, `cmp` `0x1f`/`0xf` masks on
+///   `boot42`, 12-byte row stride, `0x52` = 82 rows, `NV_ERR_NOT_SUPPORTED` = `0x56`
+///   when no row matches); row 22 = `(0x10, 0x08, 0)` is the GK208 row and its index is
+///   the HAL slot (`0x16`) this dispatch resolves.
+///
+/// What is **not** derived yet, and therefore not attempted here: the VBIOS/PROM entry
+/// the RM reaches for a Kepler part (the indirect callee above resolves only through an
+/// object interface whose owning class is not identified in this session), the GK208
+/// framebuffer-sizing register (`mmu::vram::read_vram_bytes_for_family`'s Kepler arm
+/// reports "unknown" on purpose), the GK208 ACR/PMU/FECS/GR sequence and the runlist
+/// (8-byte CCSR) HAL properties for slot 22. Rather than run the Maxwell/Pascal
+/// sequences on a GK208 — none of which is REA'd for it — this entry performs the
+/// identity and (harmless, read-only) framebuffer-sizing steps and then reports a clear
+/// unsupported status with `NOTE_KEPLER_BOOT_STOP`, so a GK208 cold open fails cleanly
+/// instead of following a fabricated path.
+fn boot_kepler_pre_gsp(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    level: u32,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+        }
+        let _ = nv_rs_pci_bus_master(pci, true);
+        nv_rs_bringup_note(pci, NOTE_KEPLER_BOOT_CHIP, kepler_identity_word(profile));
+        nv_rs_bringup_note(pci, NOTE_KEPLER_BOOT_STAGE, 1);
+    }
+    // The software-only no-write gate must hold for Kepler exactly as for Maxwell/Pascal.
+    if level == 0 {
+        return Err(-95);
+    }
+
+    // Framebuffer sizing: `read_vram_bytes_for_family`'s Kepler arm is deliberately
+    // REA-pending (`mmu/vram.rs`), so the read is a no-op that reports "unknown" and
+    // this port records that instead of guessing a Maxwell/Pascal tier.
+    {
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        let vram = nv_rs_core::mmu::vram::read_vram_bytes_for_family(
+            nv_rs_core::gpu::chip_arch::ArchFamily::Kepler,
+            |reg| guard.read(reg).ok(),
+        );
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_KEPLER_BOOT_STAGE,
+                0x0200_0000 | vram.map_or(0, |bytes| (bytes >> 20) as u32 & 0xffff),
+            );
+        }
+        drop(guard);
+    }
+
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_KEPLER_BOOT_STAGE, 3);
+        nv_rs_bringup_note(pci, NOTE_KEPLER_BOOT_STOP, 2);
+    }
+    Err(-95)
 }
 
 /// Resolves the effective opt-in downward VRAM ceiling (MiB) for `pci`, honoring
@@ -2507,6 +2685,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
                 // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.
+                // - Kepler (GK104/GK106/GK110/GK208) -> 470.256.02 legacy branch, own bounded first-open.
                 // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
                 let boot = lease.boot()?;
                 let boot_id =
@@ -2529,7 +2708,17 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
                     let (runtime, level) = resolve_bringup_mode();
-                    return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
+                    return boot_legacy_pre_gsp(&lease, legacy_profile, level, runtime);
+                }
+                // A pre-GSP discrete architecture with no legacy chip row (Kepler/GK208
+                // until the 470 HAL row lands) must NOT fall through to the Volta
+                // state-load path: that path is GV100-specific and would drive this
+                // card's registers from the wrong architecture's evidence. Report a
+                // clear unsupported-family status instead.
+                if let Some(identity) = missing_legacy_chip_row_stop(&boot_id) {
+                    nv_rs_bringup_note(lease.pci_token(), NOTE_KEPLER_BOOT_CHIP, identity);
+                    nv_rs_bringup_note(lease.pci_token(), NOTE_KEPLER_BOOT_STOP, 1);
+                    return Err(-95);
                 }
                 let (pci_token, _irq) = {
                     let mut guard = lease.lock_register_io()?;
@@ -2740,5 +2929,131 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+}
+
+/// Cold-open dispatch tests for the pre-GSP legacy families, including the Kepler
+/// (GK208) row of the 470.256.02 chip table.
+#[cfg(test)]
+mod pre_gsp_dispatch_tests {
+    use super::{
+        kepler_identity_word, missing_legacy_chip_row_stop, pre_gsp_family_for_profile,
+    };
+    use nv_rs_core::gpu::chip_arch::{BootId, ArchFamily};
+    use nv_rs_core::gpu::legacy_hal::chip::{self, ChipProfile};
+
+    /// A `ChipProfile` row copy with only the identity fields this dispatch reads.
+    fn row(arch: u8, impl_id: u8, hal_index: u32) -> ChipProfile {
+        let base = chip::profile_for_chip(chip::ChipId::Gm107);
+        ChipProfile {
+            arch,
+            impl_id,
+            hal_index,
+            ..*base
+        }
+    }
+
+    #[test]
+    fn the_470_chip_table_architecture_word_selects_the_family() {
+        // 470.256.02 `_nv014453rm` (.rodata 0x167a0) rows, byte-read this session:
+        // 22 = (0x10, 0x08, 0) GK208, 23 = (0x10, 0x06, 0) GK106,
+        // 24 = (0x11, 0x07, 0) GM107, 25 = (0x11, 0x08, 0) GM108, 26 = (0x12, 0x00, 0) GM200.
+        let gk208 = row(0x10, 0x08, 0x16);
+        assert_eq!(pre_gsp_family_for_profile(&gk208), Some(ArchFamily::Kepler));
+        // GK208's slot 22 sits *below* GM107's slot 24, so a slot-order rule would have
+        // labelled it Maxwell-2 (`hal_index > 1`); the row's `architecture` word decides.
+        assert!(gk208.hal_index > 1);
+        let gk106 = row(0x10, 0x06, 0x17);
+        assert_eq!(pre_gsp_family_for_profile(&gk106), Some(ArchFamily::Kepler));
+        let gm107 = row(0x11, 0x07, 0x18);
+        assert_eq!(pre_gsp_family_for_profile(&gm107), Some(ArchFamily::Maxwell1));
+        let gm108 = row(0x11, 0x08, 0x19);
+        assert_eq!(pre_gsp_family_for_profile(&gm108), Some(ArchFamily::Maxwell1));
+        let gm200 = row(0x12, 0x00, 0x1a);
+        assert_eq!(pre_gsp_family_for_profile(&gm200), Some(ArchFamily::Maxwell2));
+        let gp104 = row(0x13, 0x04, 0x1f);
+        assert_eq!(pre_gsp_family_for_profile(&gp104), Some(ArchFamily::Pascal));
+        // Volta is not a legacy_hal row; anything outside the discrete pre-GSP set
+        // resolves to `None` so the caller refuses it instead of guessing.
+        let volta = row(0x14, 0x00, 0x20);
+        assert_eq!(pre_gsp_family_for_profile(&volta), None);
+    }
+
+    #[test]
+    fn the_resolved_family_preserves_the_maxwell_pascal_vram_tiers() {
+        // The family that reaches `read_vram_bytes_for_family` must be unchanged for
+        // every row the Maxwell/Pascal table already had.
+        for id in [
+            chip::ChipId::Gm107,
+            chip::ChipId::Gm108,
+            chip::ChipId::Gm200,
+            chip::ChipId::Gm204,
+            chip::ChipId::Gm206,
+        ] {
+            let profile = chip::profile_for_chip(id);
+            assert_eq!(
+                pre_gsp_family_for_profile(profile),
+                Some(if id.is_maxwell_gen1() {
+                    ArchFamily::Maxwell1
+                } else {
+                    ArchFamily::Maxwell2
+                }),
+                "{id:?}"
+            );
+        }
+        for id in [
+            chip::ChipId::Gp100,
+            chip::ChipId::Gp102,
+            chip::ChipId::Gp104,
+            chip::ChipId::Gp106,
+            chip::ChipId::Gp107,
+            chip::ChipId::Gp108,
+        ] {
+            let profile = chip::profile_for_chip(id);
+            assert_eq!(pre_gsp_family_for_profile(profile), Some(ArchFamily::Pascal));
+        }
+    }
+
+    #[test]
+    fn kepler_identity_word_carries_arch_and_impl() {
+        let gk208 = row(0x10, 0x08, 0x16);
+        assert_eq!(kepler_identity_word(&gk208), 0x1008);
+        let gk106 = row(0x10, 0x06, 0x17);
+        assert_eq!(kepler_identity_word(&gk106), 0x1006);
+    }
+
+    #[test]
+    fn a_pre_gsp_family_without_a_chip_row_reports_a_stop_reason() {
+        // GK208 (probed by nouveau as `NVIDIA GK208 (108120a1)`; 470 chip table row 22 =
+        // `(0x10, 0x08, 0)`), the case this guard exists for.
+        let gk208 = BootId::from_pmc_boot(0x1080_00a1, 0x1080_0000);
+        assert_eq!(gk208.arch_family(), Some(ArchFamily::Kepler));
+        assert!(ArchFamily::Kepler.is_pre_gsp());
+        assert!(!ArchFamily::Kepler.uses_gsp_rm());
+        assert_eq!(missing_legacy_chip_row_stop(&gk208), Some(0x1008));
+        // GK106 keeps the same Kepler refusal (row 23 = `(0x10, 0x06, 0)`).
+        // `PMC_BOOT_42` packs `(arch << 4) | impl` into bits 20-29: `0x106 << 20`.
+        let gk106 = BootId::from_pmc_boot(0x1080_00a1, 0x1060_0000);
+        assert_eq!(gk106.arch_family(), Some(ArchFamily::Kepler));
+        assert_eq!(missing_legacy_chip_row_stop(&gk106), Some(0x1006));
+        // Maxwell/Pascal would take the same refusal if their row were ever missing,
+        // because they also own legacy_hal chip-table rows.
+        let gm107 = BootId::from_pmc_boot(0x1187_00a1, 0x1170_0000);
+        assert_eq!(
+            missing_legacy_chip_row_stop(&gm107),
+            Some(0x1107),
+            "maxwell-1 must refuse, not silently drop to the Volta path"
+        );
+        let gp104 = BootId::from_pmc_boot(0x1304_00a1, 0x1340_0000);
+        assert_eq!(missing_legacy_chip_row_stop(&gp104), Some(0x1304));
+        // Volta (GV100) and GSP-RM families continue to their own paths.
+        let gv100 = BootId::from_pmc_boot(0x1400_00a1, 0x1400_0000);
+        assert_eq!(gv100.arch_family(), Some(ArchFamily::Volta));
+        assert_eq!(missing_legacy_chip_row_stop(&gv100), None);
+        let tu102 = BootId::from_pmc_boot(0x1607_00a1, 0x1607_0000);
+        assert_eq!(missing_legacy_chip_row_stop(&tu102), None);
+        // An unknown architecture word also continues (the Volta path owns the refusal).
+        let unknown = BootId::from_pmc_boot(0x1e00_00a1, 0x1e00_0000);
+        assert_eq!(missing_legacy_chip_row_stop(&unknown), None);
     }
 }

@@ -1,6 +1,6 @@
 {
   "passed": true,
-  "ffi_export_count": 248,
+  "ffi_export_count": 251,
   "c_helper_count": 307,
   "checks": {
     "every_ffi_export_has_a_consumer": true,

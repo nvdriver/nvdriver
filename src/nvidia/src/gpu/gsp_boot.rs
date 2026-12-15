@@ -490,7 +490,11 @@ pub const fn wpr_params_for_profile(
             uses_legacy_hs_falcon: false,
             has_tu102_debug_fuse: false,
         },
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal | ArchFamily::Volta => {
+        ArchFamily::Kepler
+        | ArchFamily::Maxwell1
+        | ArchFamily::Maxwell2
+        | ArchFamily::Pascal
+        | ArchFamily::Volta => {
             GspFamilyWprParams {
                 heap_min_mb: 64,
                 heap_max_mb: 256,
@@ -503,6 +507,8 @@ pub const fn wpr_params_for_profile(
                 uses_legacy_hs_falcon: false,
                 has_tu102_debug_fuse: false,
             }
+            // Kepler joins the pre-GSP families: `hardware::firmware_capability` reports
+            // unsupported for `boot42_arch = 0x10`, so no WPR2 meta is ever built.
         }
     }
 }

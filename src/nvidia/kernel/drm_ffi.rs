@@ -14,9 +14,18 @@ use core::ptr;
 use nv_rs_core::gpu::drm::{
     DrmDevices, DrmDisplayInfo, DrmNvidiaDevInfo, DrmSurface, DrmSurfaceAlloc, NV_OK,
 };
+use nv_rs_core::rmapi::memory;
 
 /// The display/KMS registry shared by `nvidia_rs_drm.ko` and `nvidia_rs_modeset.ko`.
 static mut DRM_DEVICES: DrmDevices = DrmDevices::new();
+
+/// The memory table display allocations are recorded in.
+///
+/// With the RM node attached that is the node's own table, so display surfaces and client
+/// allocations share one framebuffer heap and `NVOS32_FUNCTION_INFO` accounts for both.
+/// Before the first attach (and in the unit tests below) this module-local table stands in
+/// and drives exactly the same allocator.
+static mut DRM_VM_TABLE: memory::Table = memory::Table::new();
 
 #[inline(always)]
 unsafe fn devices() -> &'static mut DrmDevices {
@@ -61,6 +70,30 @@ impl Drop for RmLock {
     #[inline(always)]
     fn drop(&mut self) {
         unsafe { nv_rs_rm_api_unlock() };
+    }
+}
+
+/// Frees a surface through the memory table the NVKMS allocator recorded it in.
+unsafe fn free_vm(gpu_id: u32, handle: u32) -> u32 {
+    unsafe {
+        let node = crate::rmapi_node::node_ptr();
+        if node.is_null() {
+            devices().free_surface(&mut *ptr::addr_of_mut!(DRM_VM_TABLE), gpu_id, handle)
+        } else {
+            devices().free_surface(&mut (*node).classes.memory, gpu_id, handle)
+        }
+    }
+}
+
+/// `DRM_NVIDIA_GEM_ALLOC_NVKMS_MEMORY` through the allocator.
+unsafe fn alloc_vm(gpu_id: u32, req: &mut DrmSurfaceAlloc) -> u32 {
+    unsafe {
+        let node = crate::rmapi_node::node_ptr();
+        if node.is_null() {
+            devices().alloc_surface(&mut *ptr::addr_of_mut!(DRM_VM_TABLE), gpu_id, req)
+        } else {
+            devices().alloc_surface(&mut (*node).classes.memory, gpu_id, req)
+        }
     }
 }
 
@@ -159,11 +192,14 @@ pub unsafe extern "C" fn nv_rs_drm_alloc_surface(gpu_id: u32, req: *mut DrmSurfa
             return 0x1f;
         }
         let _guard = RmLock::acquire();
-        devices().alloc_surface(gpu_id, &mut *req)
+        alloc_vm(gpu_id, &mut *req)
     }
 }
 
 /// Frees a registered surface; refuses surfaces still armed for scanout.
+///
+/// The video-memory object behind the surface is released back to the framebuffer heap the
+/// surface was granted from.
 ///
 /// # Safety
 /// Module context only.
@@ -171,7 +207,62 @@ pub unsafe extern "C" fn nv_rs_drm_alloc_surface(gpu_id: u32, req: *mut DrmSurfa
 pub unsafe extern "C" fn nv_rs_drm_free_surface(gpu_id: u32, handle: u32) -> u32 {
     unsafe {
         let _guard = RmLock::acquire();
-        devices().free_surface(gpu_id, handle)
+        free_vm(gpu_id, handle)
+    }
+}
+
+/// Records the CPU mapping of a surface (`nvKms->mapMemory`).
+///
+/// # Safety
+/// Module context only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_map_surface(gpu_id: u32, handle: u32) -> u32 {
+    unsafe {
+        let _guard = RmLock::acquire();
+        devices().map_surface(gpu_id, handle)
+    }
+}
+
+/// Drops the CPU mapping of a surface (`nvKms->unmapMemory`).
+///
+/// # Safety
+/// Module context only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_unmap_surface(gpu_id: u32, handle: u32) -> u32 {
+    unsafe {
+        let _guard = RmLock::acquire();
+        devices().unmap_surface(gpu_id, handle)
+    }
+}
+
+/// The framebuffer offset and size of a surface, for a CPU mapping of its video memory.
+///
+/// `out_offset` receives the offset inside the framebuffer region the surface was granted
+/// (the caller adds the PCI BAR aperture base, exactly as `nvRmApiMapMemory` answers with
+/// the RM-owned linear address), and `out_size` the granted byte count.
+///
+/// # Safety
+/// `out_offset`/`out_size` must be writable when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_surface_vram(
+    gpu_id: u32,
+    handle: u32,
+    out_offset: *mut u64,
+    out_size: *mut u64,
+) -> u32 {
+    unsafe {
+        if out_offset.is_null() || out_size.is_null() {
+            return 0x1f;
+        }
+        let _guard = RmLock::acquire();
+        match devices().surface_vram(gpu_id, handle) {
+            Some((offset, size)) => {
+                *out_offset = offset;
+                *out_size = size;
+                NV_OK
+            }
+            None => 0x1f,
+        }
     }
 }
 
@@ -375,14 +466,21 @@ pub unsafe extern "C" fn nv_rs_drm_registered_count() -> u32 {
 /// `page_kinds` table selects, `page_kind_generation = 2` for the Maxwell/Pascal kind
 /// `0x06` and `0` otherwise, and `sector_layout = 1`.
 ///
+/// `video_base`/`video_last` are the framebuffer region the first open's memory manager
+/// registered (`GpuFacts::video`); `has_video` is false when the GPU has no heap, which is
+/// what makes the surface path answer `NV_ERR_NOT_SUPPORTED` for it.
+///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock`; `gpu_id` identifies the probed GPU.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn register_display_for_gpu(
     gpu_id: u32,
     family: nv_rs_core::gpu::chip_arch::ArchFamily,
     num_heads: u32,
     num_sors: u32,
     supports_frame_lock: u32,
+    video_base: u64,
+    video_last: u64,
 ) {
     unsafe {
         let generic_page_kind = nv_rs_core::gpu::drm::page_kind_for_gpu(family, 1, 0);
@@ -397,6 +495,7 @@ pub(crate) unsafe fn register_display_for_gpu(
         info.family = family as u32;
         info.supports_frame_lock = supports_frame_lock;
         let _ = register_display(&info);
+        let _ = devices().set_video_region(gpu_id, video_base, video_last);
         if let Some(device) = devices().device_mut(gpu_id) {
             device.generic_page_kind = generic_page_kind;
             device.page_kind_generation = page_kind_generation;
@@ -411,6 +510,9 @@ mod tests {
     use super::*;
 
     /// The registry entry point used by the C shim, driven through the safe core model.
+    ///
+    /// A 4 GiB framebuffer region is registered so the NVKMS allocator has a heap to hand
+    /// out (a GPU without one answers `NV_ERR_NOT_SUPPORTED`, exactly like stock).
     fn register(gpu_id: u32) {
         let mut summary = DrmDisplayInfo::zeroed();
         summary.gpu_id = gpu_id;
@@ -420,6 +522,7 @@ mod tests {
         summary.family = 3;
         summary.supports_frame_lock = 1;
         assert_eq!(unsafe { register_display(&summary) }, NV_OK);
+        unsafe { assert!(devices().set_video_region(gpu_id, 0, 0xffff_ffff)) };
     }
 
     #[test]
@@ -458,6 +561,7 @@ mod tests {
         };
         unsafe {
             assert_eq!(nv_rs_drm_alloc_surface(0x0004_0007, &mut req), NV_OK);
+            // The RM's physical memory allocator grants whole 64 KiB frames.
             assert_eq!(req.allocated_size, 64 * 1024);
             assert_eq!(req.compressible, 1);
             let handle = req.rm_handle;

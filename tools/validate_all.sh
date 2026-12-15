@@ -109,7 +109,7 @@ step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step unwired_ffi python3 tools/check_unwired_ffi.py
 step test cargo test --workspace
-for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
+for t in device_software software_manager timeout_runtime pf_software dma_bridge drm_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
@@ -142,7 +142,17 @@ if [ "$SKIP_LIVE" = "1" ]; then
     echo "SKIP live (--offline / NV_RS_SKIP_LIVE=1)"
 else
     [ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
+    # The live step's `sudo -n` needs a cached credential, or an askpass helper, or a
+    # password file, on hosts whose sudo does not grant passwordless access. Set
+    # NV_RS_SUDO_PASSWORD_FILE (mode 600, operator-created) to feed `sudo -S`, or
+    # NV_RS_SUDO_ASKPASS (executable) to use `sudo -A`.
+if [ -n "${NV_RS_SUDO_PASSWORD_FILE:-}" ] && [ -r "${NV_RS_SUDO_PASSWORD_FILE}" ]; then
+    step live sh -c "cat '${NV_RS_SUDO_PASSWORD_FILE}' | sudo -S -p '' python3 tools/run_live_control.py"
+elif [ -n "${NV_RS_SUDO_ASKPASS:-}" ] && [ -x "${NV_RS_SUDO_ASKPASS}" ]; then
+    step live env NV_RS_SUDO_ASKPASS="${NV_RS_SUDO_ASKPASS}" sudo -A -n python3 tools/run_live_control.py
+else
     step live sudo -n python3 tools/run_live_control.py
+fi
 fi
 grep -h "test result" "$LOGS/test.log" | awk '{p+=$4; f+=$6} END{print "tests passed",p,"failed",f}'
 MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)

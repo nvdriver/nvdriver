@@ -1,0 +1,30 @@
+
+=== hardware ===
+01:00.0 0302: 10de:1292 (rev a1)
+0x1179
+0xfa47
+no driver bound (resume state: ready for the 470 modules)
+
+=== no stock modules loaded ===
+
+=== kernel taint and health ===
+taint=0 (known on this host: 128 is nouveau's own teardown BUG at
+ nouveau_fence_emit, set by every GK208M unbind; 12288 is out-of-tree+
+ unsigned; only a machine check or a bad page refuses.)
+
+=== built modules ===
+version:        470.256.02
+vermagic:       6.12.118+deb13-amd64 SMP preempt mod_unload modversions 
+version:        470.256.02
+vermagic:       6.12.118+deb13-amd64 SMP preempt mod_unload modversions 
+version:        470.256.02
+vermagic:       6.12.118+deb13-amd64 SMP preempt mod_unload modversions 
+
+=== display is not on this GPU ===
+card0
+card0-eDP-1
+card0-HDMI-A-1
+card0-VGA-1
+renderD128
+version
+preflight OK (run with NV_RS_KEPLER_CAPTURE=1)

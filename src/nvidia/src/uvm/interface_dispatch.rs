@@ -1096,6 +1096,12 @@ impl UvmInterfaceRegistry {
             Err(st) => return st,
         };
         let num_ces = match g.family {
+            // REA-pending: the GK208 copy-engine count has not been derived from
+            // 470.256.02 yet (the GK208M is a GK208B-class mobile part with a single
+            // CE pair in Nouveau's device table, but that is not the stock RM's own
+            // report). `0` reports "no copy engines", which is the honest answer until
+            // the 470 `_nv020953rm`-family CE enumeration is decoded for slot 22.
+            ArchFamily::Kepler => 0,
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => 3,
             ArchFamily::Pascal => 6,
             ArchFamily::Volta => 9,
@@ -2346,7 +2352,12 @@ impl UvmInterfaceRegistry {
 ///   `(0x00bb_0080, 0x00bb_0084)` (`NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET (0xb8_0000) + 0x30080/0x30084`).
 pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
     match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => (0x9400, 0x9410),
+        // REA-pending: Kepler is pre-Volta like Maxwell/Pascal, so the PTIMER
+        // `(0x9400, 0x9410)` pair is the conservative choice; the 470.256.02
+        // `_nv029315rm` equivalent must confirm the GK208 `TIME_0`/`TIME_1` BAR0 base.
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            (0x9400, 0x9410)
+        }
         ArchFamily::Volta => (0x0081_0080, 0x0081_0084),
         ArchFamily::Turing
         | ArchFamily::Ampere
@@ -2699,6 +2710,55 @@ mod tests {
         ] {
             assert_eq!(usermode_time_bar0_offsets(fam), (0x00bb_0080, 0x00bb_0084));
         }
+        // Kepler keeps the pre-Volta PTIMER pair (REA-pending 470 confirmation).
+        assert_eq!(
+            usermode_time_bar0_offsets(ArchFamily::Kepler),
+            (0x9400, 0x9410)
+        );
+    }
+
+    #[test]
+    fn gk208_uvm_info_uses_the_470_kepler_classes_and_no_copy_engines() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x08u8; 16];
+        // GK208 (470 chip table `_nv014453rm` row 22 = (0x10, 0x08, 0)).
+        let mut gk208 = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        gk208.family = ArchFamily::Kepler;
+        gk208.gpu_arch = 0x100;
+        gk208.gpu_implementation = 0x8;
+        reg.add_probed_gpu(gk208).unwrap();
+
+        let info = reg
+            .get_gpu_info(
+                &uuid,
+                UvmGpuClientInfo {
+                    h_client: 0,
+                    h_smc_part_ref: 0,
+                },
+            )
+            .expect("a probed GK208 must resolve");
+        // 470.256.02 class-recognition evidence: A06F GPFIFO (`_nv035877rm` 0x6c8283,
+        // `_nv037228rm` 0x6e78ab), A0B5 copy (`_nv020953rm` 0x85f36, `_nv014220rm`
+        // 0xe8528, `_nv008841rm` 0x381ac9) and A0C0 compute (`_nv020953rm` 0x85f8d,
+        // `_nv025566rm` 0x4fbfe0).
+        assert_eq!(info.host_class, 0xa06f);
+        assert_eq!(info.ce_class, 0xa0b5);
+        assert_eq!(info.compute_class, 0xa0c0);
+        // Kepler exposes no access counters (REA-pending count, hence `0`).
+        assert_eq!(info.access_cntr_buffer_count, 0);
+
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let mut caps = UvmGpuCopyEnginesCaps::default();
+        assert_eq!(
+            reg.query_copy_engines_caps_into(dev, &mut caps),
+            NvStatus::OK
+        );
+        // REA-pending GK208 copy-engine count: report "none" until the 470 CE
+        // enumeration is decoded for slot 22.
+        assert!(caps.copy_engine_caps.iter().all(|c| c.flags == 0));
+        assert!(caps.copy_engine_caps.iter().all(|c| c.ce_pce_mask == 0));
+        assert_eq!(reg.init_access_cntr_info(dev), Err(NV_ERR_NOT_SUPPORTED));
     }
 
     #[test]

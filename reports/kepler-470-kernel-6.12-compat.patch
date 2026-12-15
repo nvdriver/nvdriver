@@ -1,0 +1,658 @@
+Only in extracted/kernel: nv_compiler.h
+diff -ru '--exclude=conftest*' '--exclude=*.o' '--exclude=*.cmd' '--exclude=*.d' '--exclude=*.ko' '--exclude=*.mod' '--exclude=Module.symvers' '--exclude=modules.order' pristine/kernel/nvidia/nvidia.Kbuild extracted/kernel/nvidia/nvidia.Kbuild
+--- pristine/kernel/nvidia/nvidia.Kbuild	2024-05-02 11:16:35.000000000 -0400
++++ extracted/kernel/nvidia/nvidia.Kbuild	2026-12-06 13:58:47.264282008 -0500
+@@ -165,6 +165,7 @@
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += seq_read_iter
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += sg_page_iter_page
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += unsafe_follow_pfn
++NV_CONFTEST_FUNCTION_COMPILE_TESTS += follow_pfnmap
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += drm_gem_object_get
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += drm_gem_object_put_unlocked
+ NV_CONFTEST_FUNCTION_COMPILE_TESTS += set_close_on_exec
+diff -ru '--exclude=conftest*' '--exclude=*.o' '--exclude=*.cmd' '--exclude=*.d' '--exclude=*.ko' '--exclude=*.mod' '--exclude=Module.symvers' '--exclude=modules.order' pristine/kernel/nvidia/os-mlock.c extracted/kernel/nvidia/os-mlock.c
+--- pristine/kernel/nvidia/os-mlock.c	2024-05-02 11:16:35.000000000 -0400
++++ extracted/kernel/nvidia/os-mlock.c	2026-12-06 14:31:14.663110203 -0500
+@@ -13,6 +13,19 @@
+ #include "os-interface.h"
+ #include "nv-linux.h"
+ 
++/*
++ * The user-IO-memory lookup service needs a PFN-follow helper a proprietary
++ * module may link. Linux 6.12 removed follow_pfn() and the follow_pfnmap_start()/
++ * follow_pfnmap_end() pair that replaced it is EXPORT_SYMBOL_GPL, which nvidia.ko
++ * (MODULE_LICENSE("NVIDIA")) cannot use, so the service reports not-supported
++ * there. The pinned-page services below keep their own non-GPL get_user_pages
++ * path and are unaffected.
++ */
++#if defined(NV_UNSAFE_FOLLOW_PFN_PRESENT)
++#define NV_IO_PTE_LOOKUP_AVAILABLE
++#endif
++
++#if defined(NV_IO_PTE_LOOKUP_AVAILABLE)
+ static inline int nv_follow_pfn(struct vm_area_struct *vma,
+                                 unsigned long address,
+                                 unsigned long *pfn)
+@@ -140,6 +153,19 @@
+     return rmStatus;
+ }
+ 
++#else /* !NV_IO_PTE_LOOKUP_AVAILABLE */
++
++NV_STATUS NV_API_CALL os_lookup_user_io_memory(
++    void   *address,
++    NvU64   page_count,
++    NvU64 **pte_array
++)
++{
++    return NV_ERR_NOT_SUPPORTED;
++}
++
++#endif /* NV_IO_PTE_LOOKUP_AVAILABLE */
++
+ NV_STATUS NV_API_CALL os_lock_user_pages(
+     void   *address,
+     NvU64   page_count,
+diff -ru '--exclude=conftest*' '--exclude=*.o' '--exclude=*.cmd' '--exclude=*.d' '--exclude=*.ko' '--exclude=*.mod' '--exclude=Module.symvers' '--exclude=modules.order' pristine/kernel/nvidia-drm/nvidia-drm-drv.c extracted/kernel/nvidia-drm/nvidia-drm-drv.c
+--- pristine/kernel/nvidia-drm/nvidia-drm-drv.c	2024-05-02 10:50:00.000000000 -0400
++++ extracted/kernel/nvidia-drm/nvidia-drm-drv.c	2026-12-06 14:19:04.504979817 -0500
+@@ -88,6 +88,7 @@
+ 
+ #if defined(NV_DRM_ATOMIC_MODESET_AVAILABLE)
+ 
++#if defined(NV_DRM_MODE_CONFIG_FUNCS_HAS_OUTPUT_POLL_CHANGED)
+ static void nv_drm_output_poll_changed(struct drm_device *dev)
+ {
+     struct drm_connector *connector = NULL;
+@@ -131,6 +132,7 @@
+     nv_drm_connector_list_iter_end(&conn_iter);
+ #endif
+ }
++#endif /* NV_DRM_MODE_CONFIG_FUNCS_HAS_OUTPUT_POLL_CHANGED */
+ 
+ static struct drm_framebuffer *nv_drm_framebuffer_create(
+     struct drm_device *dev,
+@@ -167,8 +169,6 @@
+     .atomic_state_free  = nv_drm_atomic_state_free,
+     .atomic_check  = nv_drm_atomic_check,
+     .atomic_commit = nv_drm_atomic_commit,
+-
+-    .output_poll_changed = nv_drm_output_poll_changed,
+ };
+ 
+ static void nv_drm_event_callback(const struct NvKmsKapiEvent *event)
+Only in extracted/kernel: nvidia-drm.mod.c
+Only in extracted/kernel: nvidia.mod.c
+Only in extracted/kernel: nvidia-modeset.mod.c
+Only in extracted/kernel: nvidia-peermem.mod.c
+Only in extracted/kernel: nvidia-uvm.mod.c
+--- pristine/kernel/conftest.sh	2024-05-02 10:25:33.000000000 -0400
++++ extracted/kernel/conftest.sh	2026-12-06 13:58:47.272282139 -0500
+@@ -134,9 +134,7 @@
+     # may have a definition like this:
+     #   #define CONFIG_ARCH_<MACHUPPERCASE> 1
+     for _mach_dir in `ls -1d $SOURCES/arch/$KERNEL_ARCH/mach-* 2>/dev/null`; do
+-        _mach=`echo $_mach_dir | \
+-            sed -e "s,$SOURCES/arch/$KERNEL_ARCH/mach-,," | \
+-            tr 'a-z' 'A-Z'`
++        _mach=`echo $_mach_dir | sed -e "s,$SOURCES/arch/$KERNEL_ARCH/mach-,," | tr 'a-z' 'A-Z'`
+         grep "CONFIG_ARCH_$_mach \+1" $AUTOCONF_FILE > /dev/null 2>&1
+         if [ $? -eq 0 ]; then
+             MACH_CFLAGS="$MACH_CFLAGS -I$_mach_dir/include"
+@@ -276,7 +274,13 @@
+     echo "$CONFTEST_PREAMBLE
+     $CODE" > conftest$$.c
+ 
+-    $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    # Kernel 6.12 module CFLAGS turn implicit function declarations into hard
++    # errors, which inverts NVIDIA's function-probe logic: a removed symbol
++    # then looks "present" because its probe fails to compile. Restore the
++    # pre-6.x semantics so an unresolved symbol still marks the symbol absent.
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int \
++        -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes \
++        -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+     rm -f conftest$$.c
+ 
+     if [ -f conftest$$.o ]; then
+@@ -313,8 +317,7 @@
+     SYMBOL="$1"
+     TAB='	'
+ 
+-    if grep -e "${TAB}${SYMBOL}${TAB}.*${TAB}EXPORT_SYMBOL\(_GPL\)\?\s*\$" \
+-               "$OUTPUT/Module.symvers" >/dev/null 2>&1; then
++    if grep -e "${TAB}${SYMBOL}${TAB}.*${TAB}EXPORT_SYMBOL\(_GPL\)\?\s*\$"    "$OUTPUT/Module.symvers" >/dev/null 2>&1; then
+         echo "#define NV_IS_EXPORT_SYMBOL_PRESENT_$SYMBOL 1" |
+             append_conftest "symbols"
+     else
+@@ -334,8 +337,7 @@
+     SYMBOL="$1"
+     TAB='	'
+ 
+-    if grep -e "${TAB}${SYMBOL}${TAB}.*${TAB}EXPORT_\(UNUSED_\)*SYMBOL_GPL\s*\$" \
+-               "$OUTPUT/Module.symvers" >/dev/null 2>&1; then
++    if grep -e "${TAB}${SYMBOL}${TAB}.*${TAB}EXPORT_\(UNUSED_\)*SYMBOL_GPL\s*\$"    "$OUTPUT/Module.symvers" >/dev/null 2>&1; then
+         echo "#define NV_IS_EXPORT_SYMBOL_GPL_$SYMBOL 1" |
+             append_conftest "symbols"
+     else
+@@ -419,10 +421,8 @@
+         return 1
+     fi
+ 
+-    if grep -e "${tab}${sym_ib_register}${tab}.*${tab}EXPORT_SYMBOL.*\$"    \
+-               "${module_symvers}" > /dev/null 2>&1 &&
+-       grep -e "${tab}${sym_ib_unregister}${tab}.*${tab}EXPORT_SYMBOL.*\$"  \
+-               "${module_symvers}" > /dev/null 2>&1; then
++    if grep -e "${tab}${sym_ib_register}${tab}.*${tab}EXPORT_SYMBOL.*\$"       "${module_symvers}" > /dev/null 2>&1 &&
++       grep -e "${tab}${sym_ib_unregister}${tab}.*${tab}EXPORT_SYMBOL.*\$"     "${module_symvers}" > /dev/null 2>&1; then
+         return 0
+     else
+         return 1
+@@ -664,8 +664,7 @@
+             int conftest_acpi_device_ops_remove(struct acpi_device *device) {
+                 return conftest_op_remove_routine(device);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -766,8 +765,7 @@
+             void conftest_acpi_walk_namespace(void) {
+                 acpi_walk_namespace(0, NULL, 0, NULL, NULL, NULL, NULL);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -782,8 +780,7 @@
+             void conftest_acpi_walk_namespace(void) {
+                 acpi_walk_namespace(0, NULL, 0, NULL, NULL, NULL);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -869,8 +866,7 @@
+             int conftest_efi_enabled(void) {
+                 return efi_enabled(0);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -916,8 +912,7 @@
+             int conftest_vfio_register_notifier(void) {
+                 return vfio_register_notifier((struct device *) NULL, (struct notifier_block *) NULL);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -1681,8 +1676,7 @@
+             echo "$CONFTEST_PREAMBLE
+             #include <linux/of.h>
+             " > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -1715,8 +1709,7 @@
+             echo "$CONFTEST_PREAMBLE
+             #include <linux/of.h>
+             " > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -1751,8 +1744,7 @@
+             echo "$CONFTEST_PREAMBLE
+             #include <linux/of.h>
+             " > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -1817,8 +1809,7 @@
+             void conftest_kernel_write(void) {
+                 kernel_write();
+             }" > conftest$$.c;
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -1839,8 +1830,7 @@
+                 {
+                     return 0;
+                 }" > conftest$$.c;
+-
+-                $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+                 rm -f conftest$$.c
+ 
+                 if [ -f conftest$$.o ]; then
+@@ -1865,8 +1855,7 @@
+             {
+                 return 0;
+             }" > conftest$$.c;
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -1944,8 +1933,7 @@
+ 
+                 a = offsetof(struct drm_mode_config_funcs, atomic_state_alloc);
+             }" > conftest$$.c;
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -1962,8 +1950,7 @@
+                 void conftest_drm_atomic_set_mode_prop_for_crtc(void) {
+                     drm_atomic_set_mode_prop_for_crtc();
+                 }" > conftest$$.c;
+-
+-                $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+                 rm -f conftest$$.c
+ 
+                 if [ -f conftest$$.o ]; then
+@@ -2213,8 +2200,7 @@
+                             DRM_PLANE_TYPE_PRIMARY,
+                             NULL);  /* const char *name */
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+ 
+             if [ -f conftest$$.o ]; then
+                 rm -f conftest$$.o
+@@ -2245,8 +2231,7 @@
+                                 DRM_PLANE_TYPE_PRIMARY,
+                                 NULL);  /* const char *name */
+                 }" > conftest$$.c
+-
+-                $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+ 
+                 if [ -f conftest$$.o ]; then
+                     rm -f conftest$$.o
+@@ -2367,11 +2352,11 @@
+             #
+             echo "$CONFTEST_PREAMBLE
+             #include <linux/wait.h>
++            #include <linux/wait_bit.h>
+             void conftest_wait_on_bit_lock(void) {
+                 wait_on_bit_lock(NULL, 0, 0);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2382,11 +2367,11 @@
+ 
+             echo "$CONFTEST_PREAMBLE
+             #include <linux/wait.h>
++            #include <linux/wait_bit.h>
+             void conftest_wait_on_bit_lock(void) {
+                 wait_on_bit_lock(NULL, 0, NULL, 0);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2465,8 +2450,7 @@
+             {
+                 return;
+             }" > conftest$$.c;
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2491,8 +2475,7 @@
+                 {
+                     return;
+                 }" > conftest$$.c;
+-
+-                $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+                 rm -f conftest$$.c
+ 
+                 if [ -f conftest$$.o ]; then
+@@ -2515,8 +2498,7 @@
+             int conftest_mm_context_t(void) {
+                 return offsetof(mm_context_t, id);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2607,8 +2589,7 @@
+                                 struct vm_area_struct **vmas) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+             if [ -f conftest$$.o ]; then
+                 set_get_user_pages_defines "NV_GET_USER_PAGES_HAS_ARGS_WRITE_FORCE_VMAS"
+@@ -2632,8 +2613,7 @@
+                                 struct vm_area_struct **vmas) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2660,8 +2640,7 @@
+                                 struct vm_area_struct **vmas) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2683,8 +2662,7 @@
+                                 struct page **pages) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2777,8 +2755,7 @@
+             void conftest_get_user_pages_remote(void) {
+                 get_user_pages_remote();
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2804,8 +2781,7 @@
+                                        struct vm_area_struct **vmas) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2830,8 +2806,7 @@
+                                        struct vm_area_struct **vmas) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2858,8 +2833,7 @@
+                                        int *locked) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2883,8 +2857,7 @@
+                                        int *locked) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2906,8 +2879,7 @@
+                                        int *locked) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -2967,8 +2939,7 @@
+             void conftest_drm_gem_object_lookup(void) {
+                 drm_gem_object_lookup(NULL, NULL, 0);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -3060,8 +3031,7 @@
+             void conftest_pnv_npu2_init_context(void) {
+                 pnv_npu2_init_context();
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+             if [ -f conftest$$.o ]; then
+                 echo "#undef NV_PNV_NPU2_INIT_CONTEXT_PRESENT" | append_conftest "functions"
+@@ -3085,8 +3055,7 @@
+                 void *priv) {
+                 return NULL;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+             if [ -f conftest$$.o ]; then
+                 echo "#define NV_PNV_NPU2_INIT_CONTEXT_CALLBACK_RETURNS_VOID" | append_conftest "functions"
+@@ -3221,8 +3190,7 @@
+             void conftest_backlight_device_register(void) {
+                 backlight_device_register(NULL, NULL, NULL, NULL, NULL);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -3309,8 +3277,7 @@
+             void conftest_radix_tree_replace_slot(void) {
+                 radix_tree_replace_slot(NULL, NULL);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -3324,8 +3291,7 @@
+             void conftest_radix_tree_replace_slot(void) {
+                 radix_tree_replace_slot(NULL, NULL, NULL);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -3731,8 +3697,7 @@
+             echo "$CONFTEST_PREAMBLE
+             #include <linux/of.h>
+             " > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -3919,8 +3884,7 @@
+                 drm_connector_for_each_possible_encoder(connector, encoder, i) {
+                 }
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -4201,8 +4165,7 @@
+             void conftest_full_name_hash(void) {
+                 full_name_hash(NULL, NULL, 0);
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -4231,8 +4194,7 @@
+                 struct dummy *pos;
+                 hlist_for_each_entry(pos, head, hlist) {}
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -4569,8 +4531,7 @@
+                     struct drm_crtc *crtc, struct drm_atomic_state *state) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -4699,6 +4660,26 @@
+             compile_check_conftest "$CODE" "NV_UNSAFE_FOLLOW_PFN_PRESENT" "" "functions"
+         ;;
+ 
++        follow_pfnmap)
++            #
++            # Determine if follow_pfnmap_start()/follow_pfnmap_end() are present.
++            #
++            # follow_pfn() was removed in Linux 6.12 and the
++            # follow_pfnmap_start()/follow_pfnmap_end() pair that carries the
++            # vma, address and output pfn in struct follow_pfnmap_args is the
++            # replacement the NVIDIA 470 branch never learned about.
++            #
++            CODE="
++            #include <linux/mm.h>
++            void conftest_follow_pfnmap(void) {
++                struct follow_pfnmap_args args;
++                follow_pfnmap_start();
++                follow_pfnmap_end();
++            }"
++
++            compile_check_conftest "$CODE" "NV_FOLLOW_PFNMAP_PRESENT" "" "functions"
++        ;;
++
+         drm_plane_atomic_check_has_atomic_state_arg)
+             #
+             # Determine if drm_plane_helper_funcs::atomic_check takes 'state'
+@@ -4724,8 +4705,7 @@
+                     struct drm_plane *plane, struct drm_atomic_state *state) {
+                 return 0;
+             }" > conftest$$.c
+-
+-            $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+             rm -f conftest$$.c
+ 
+             if [ -f conftest$$.o ]; then
+@@ -4753,11 +4733,7 @@
+             VAR_DKMS_SOURCES_DIR=$(test -d /var/lib/dkms/mlnx-ofed-kernel &&
+                                    ls -d /var/lib/dkms/mlnx-ofed-kernel/*/build 2>/dev/null)
+ 
+-            if check_for_ib_peer_memory_symbols "$OUTPUT" || \
+-               check_for_ib_peer_memory_symbols "$MLNX_OFED_KERNEL_DIR/$ARCH/$KERNELRELEASE" || \
+-               check_for_ib_peer_memory_symbols "$MLNX_OFED_KERNEL_DIR/$KERNELRELEASE" || \
+-               check_for_ib_peer_memory_symbols "$MLNX_OFED_KERNEL_DIR/default" || \
+-               check_for_ib_peer_memory_symbols "$VAR_DKMS_SOURCES_DIR"; then
++            if check_for_ib_peer_memory_symbols "$OUTPUT" ||    check_for_ib_peer_memory_symbols "$MLNX_OFED_KERNEL_DIR/$ARCH/$KERNELRELEASE" ||    check_for_ib_peer_memory_symbols "$MLNX_OFED_KERNEL_DIR/$KERNELRELEASE" ||    check_for_ib_peer_memory_symbols "$MLNX_OFED_KERNEL_DIR/default" ||    check_for_ib_peer_memory_symbols "$VAR_DKMS_SOURCES_DIR"; then
+                 echo "#define NV_MLNX_IB_PEER_MEM_SYMBOLS_PRESENT" | append_conftest "symbols"
+             else
+                 echo "#undef NV_MLNX_IB_PEER_MEM_SYMBOLS_PRESENT" | append_conftest "symbols"
+@@ -5151,8 +5127,7 @@
+             exit 0
+         fi
+ 
+-        kernel_cc_string=`cat ${kernel_compile_h} | \
+-            grep LINUX_COMPILER | cut -f 2 -d '"'`
++        kernel_cc_string=`cat ${kernel_compile_h} | grep LINUX_COMPILER | cut -f 2 -d '"'`
+ 
+         kernel_cc_version=`echo ${kernel_cc_string} | grep -o '[0-9]\+\.[0-9]\+\.[0-9]\+' | head -n 1`
+         if [ -z "${kernel_cc_version}" ]; then
+@@ -5166,8 +5141,7 @@
+         #error \"cc version mismatch\"
+         #endif
+         " > conftest$$.c
+-
+-        $CC $CFLAGS -c conftest$$.c > /dev/null 2>&1
++    $CC $CFLAGS -Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=incompatible-pointer-types -Wno-error=strict-prototypes -Wno-error=return-type -c conftest$$.c > /dev/null 2>&1
+         rm -f conftest$$.c
+ 
+         if [ -f conftest$$.o ]; then
+@@ -5203,8 +5177,7 @@
+                 echo "*** Failed CC version check. Bailing out! ***";
+                 echo "";
+             elif [ "$VERBOSE" = "just_msg" ]; then
+-                echo "The kernel was built with ${kernel_cc_string}, but the" \
+-                     "current compiler version is `$CC --version | head -n 1`.";
++                echo "The kernel was built with ${kernel_cc_string}, but the"          "current compiler version is `$CC --version | head -n 1`.";
+             fi
+             exit 1;
+         fi
+@@ -5486,9 +5459,7 @@
+ 
+         TAB='	'
+ 
+-        if [ -f "$OUTPUT/Module.symvers" ] && \
+-             grep -e "^[^${TAB}]*${TAB}[^${TAB}]*${TAB}\+vmlinux" \
+-                     "$OUTPUT/Module.symvers" >/dev/null 2>&1; then
++        if [ -f "$OUTPUT/Module.symvers" ] &&  grep -e "^[^${TAB}]*${TAB}[^${TAB}]*${TAB}\+vmlinux"          "$OUTPUT/Module.symvers" >/dev/null 2>&1; then
+             exit 0
+         fi
+ 

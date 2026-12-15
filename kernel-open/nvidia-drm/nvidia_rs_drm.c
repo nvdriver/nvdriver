@@ -22,7 +22,9 @@
 #include <linux/atomic.h>
 #include <linux/dma-buf.h>
 #include <linux/err.h>
+#include <linux/io.h>
 #include <linux/module.h>
+#include <linux/mm.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -111,6 +113,15 @@ MODULE_PARM_DESC(fbdev, "Enable DRM fbdev emulation (default 0)");
 
 #define NV_RS_CORE_OK                0
 #define NV_RS_CORE_INVALID_ARGUMENT  0x1f
+
+/* NVKMS memory layouts (nvkms-types.h) a video-memory object is granted with. */
+#define NVKMS_LAYOUT_PITCH           0
+#define NVKMS_LAYOUT_BLOCK_LINEAR    1
+
+/* NV_EVO_SURFACE_ALIGNMENT (nvkms-kapi.c): scanout surfaces are 4 KiB aligned. */
+#define NV_EVO_SURFACE_ALIGNMENT     0x1000
+/* NV_EVO_PITCH_ALIGNMENT (nvkms-kapi.c): row pitches are 256-byte aligned. */
+#define NV_EVO_PITCH_ALIGNMENT       0x100
 
 /* ------------------------------------------------------------------------- */
 /* Exact UAPI parameter structures                                            */
@@ -304,6 +315,10 @@ extern __u32 nv_rs_drm_get_dev_info(__u32 gpu_id, struct nv_rs_core_dev_info *ou
 extern __u32 nv_rs_drm_alloc_surface(__u32 gpu_id,
                                      struct nv_rs_core_surface_alloc *req);
 extern __u32 nv_rs_drm_free_surface(__u32 gpu_id, __u32 handle);
+extern __u32 nv_rs_drm_map_surface(__u32 gpu_id, __u32 handle);
+extern __u32 nv_rs_drm_unmap_surface(__u32 gpu_id, __u32 handle);
+extern __u32 nv_rs_drm_surface_vram(__u32 gpu_id, __u32 handle, __u64 *out_offset,
+                                    __u64 *out_size);
 extern __u32 nv_rs_drm_identify_surface(__u32 gpu_id, __u32 handle);
 extern __u32 nv_rs_drm_surface_info(__u32 gpu_id, __u32 handle,
                                    struct nv_rs_core_surface_info *out);
@@ -328,135 +343,6 @@ _Static_assert(sizeof(struct nv_rs_core_dev_info) == 36, "dev info ABI");
 _Static_assert(sizeof(struct nv_rs_core_display_info) == 288, "display info ABI");
 _Static_assert(sizeof(struct nv_rs_core_surface_alloc) == 48, "surface alloc ABI");
 _Static_assert(sizeof(struct nv_rs_core_surface_info) == 48, "surface info ABI");
-
-/* ------------------------------------------------------------------------- */
-/* GEM objects                                                                */
-/* ------------------------------------------------------------------------- */
-
-struct nv_rs_drm_device;
-
-struct nv_rs_drm_mem {
-    void *cpu_addr;
-    dma_addr_t dma_addr;
-    u64 size_bytes;
-    struct page **pages;
-    unsigned long pages_count;
-    struct sg_table *sgt;
-    bool imported;
-};
-
-struct nv_rs_drm_gem {
-    struct drm_gem_object base;
-    struct nv_rs_drm_mem mem;
-    u32 object_type;
-    u32 surface_handle;
-    u32 gpu_id;
-};
-
-static struct nv_rs_drm_gem *to_nv_gem(struct drm_gem_object *obj)
-{
-    return obj ? container_of(obj, struct nv_rs_drm_gem, base) : NULL;
-}
-
-static void nv_rs_drm_gem_free(struct drm_gem_object *obj)
-{
-    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
-    unsigned long i;
-
-    if (!gem)
-        return;
-    if (gem->surface_handle != 0)
-        nv_rs_drm_free_surface(gem->gpu_id, gem->surface_handle);
-    if (gem->mem.cpu_addr && !gem->mem.imported)
-        dma_free_coherent(obj->dev->dev, gem->mem.size_bytes, gem->mem.cpu_addr,
-                          gem->mem.dma_addr);
-    if (gem->mem.sgt) {
-        sg_free_table(gem->mem.sgt);
-        kfree(gem->mem.sgt);
-    }
-    for (i = 0; i < gem->mem.pages_count; i++)
-        put_page(gem->mem.pages[i]);
-    kvfree(gem->mem.pages);
-    drm_gem_private_object_fini(obj);
-    kfree(gem);
-}
-
-static struct sg_table *nv_rs_drm_gem_get_sg_table(struct drm_gem_object *obj)
-{
-    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
-    struct sg_table *sgt;
-    struct scatterlist *sg;
-
-    if (!gem || !gem->mem.cpu_addr || !gem->mem.size_bytes)
-        return ERR_PTR(-EINVAL);
-    sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
-    if (!sgt)
-        return ERR_PTR(-ENOMEM);
-    if (sg_alloc_table(sgt, 1, GFP_KERNEL)) {
-        kfree(sgt);
-        return ERR_PTR(-ENOMEM);
-    }
-    sg = sgt->sgl;
-    sg_init_one(sg, gem->mem.cpu_addr, gem->mem.size_bytes);
-    sg_dma_address(sg) = gem->mem.dma_addr;
-    sg_dma_len(sg) = gem->mem.size_bytes;
-    return sgt;
-}
-
-static int nv_rs_drm_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
-{
-    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
-
-    if (!gem || !gem->mem.cpu_addr)
-        return -EINVAL;
-    iosys_map_set_vaddr(map, gem->mem.cpu_addr);
-    return 0;
-}
-
-static void nv_rs_drm_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
-{
-    (void)obj;
-    (void)map;
-}
-
-static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
-{
-    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
-
-    if (!gem || !gem->mem.cpu_addr)
-        return -EINVAL;
-    vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
-    return dma_mmap_coherent(obj->dev->dev, vma, gem->mem.cpu_addr, gem->mem.dma_addr,
-                             gem->mem.size_bytes);
-}
-
-static const struct drm_gem_object_funcs nv_rs_drm_gem_funcs = {
-    .free = nv_rs_drm_gem_free,
-    .get_sg_table = nv_rs_drm_gem_get_sg_table,
-    .vmap = nv_rs_drm_gem_vmap,
-    .vunmap = nv_rs_drm_gem_vunmap,
-    .mmap = nv_rs_drm_gem_mmap,
-};
-
-static struct nv_rs_drm_gem *
-nv_rs_drm_gem_create(struct drm_device *dev, u32 gpu_id, u64 size,
-                      u32 object_type, bool imported, void *cpu_addr, dma_addr_t dma_addr)
-{
-    struct nv_rs_drm_gem *gem;
-
-    gem = kzalloc(sizeof(*gem), GFP_KERNEL);
-    if (!gem)
-        return ERR_PTR(-ENOMEM);
-    gem->gpu_id = gpu_id;
-    gem->object_type = object_type;
-    gem->mem.cpu_addr = cpu_addr;
-    gem->mem.dma_addr = dma_addr;
-    gem->mem.size_bytes = size;
-    gem->mem.imported = imported;
-    drm_gem_private_object_init(dev, &gem->base, size);
-    gem->base.funcs = &nv_rs_drm_gem_funcs;
-    return gem;
-}
 
 /* ------------------------------------------------------------------------- */
 /* Per-GPU device and KMS objects                                             */
@@ -526,6 +412,422 @@ nv_connector_by_dpy_id(struct nv_rs_drm_device *nv_dev, u32 head)
 static bool nv_dev_display_available(struct drm_device *dev)
 {
     return to_nv_device(dev) != NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/* GEM objects                                                                */
+/* ------------------------------------------------------------------------- */
+
+struct nv_rs_drm_device;
+
+struct nv_rs_drm_mem {
+    void *cpu_addr;
+    dma_addr_t dma_addr;
+    u64 size_bytes;
+    struct page **pages;
+    unsigned long pages_count;
+    struct sg_table *sgt;
+    bool imported;
+};
+
+struct nv_rs_drm_gem {
+    struct drm_gem_object base;
+    struct nv_rs_drm_mem mem;
+    u32 object_type;
+    u32 surface_handle;
+    u32 gpu_id;
+    /* NVKMS-memory facts: the RM video-memory object behind the surface, the offset
+     * and size the framebuffer allocator granted it, and the write-combined ioremap
+     * of the BAR aperture that exposes it to the CPU while it is mapped. */
+    u32 rm_handle;
+    u64 vram_offset;
+    u64 vram_size;
+    bool vram_backed;
+    void __iomem *wcc;
+    bool vm_mapped;
+};
+
+static struct nv_rs_drm_gem *to_nv_gem(struct drm_gem_object *obj)
+{
+    return obj ? container_of(obj, struct nv_rs_drm_gem, base) : NULL;
+}
+
+static const struct drm_gem_object_funcs nv_rs_drm_gem_funcs;
+
+/*
+ * The aperture a CPU mapping of a video-memory object goes through: BAR1 when the
+ * GPU exposes one (it is the framebuffer aperture an RM mapMemory answer lands in),
+ * otherwise BAR0. `offset` is the offset inside the framebuffer region the surface
+ * was granted from, so the answer is the physical address of the object's first byte.
+ */
+static phys_addr_t nv_rs_drm_vram_phys(struct nv_rs_drm_device *nv_dev, u64 offset)
+{
+    struct pci_dev *pdev = nv_dev ? nv_dev->pdev : NULL;
+    resource_size_t base;
+
+    if (!pdev)
+        return 0;
+    base = pci_resource_start(pdev, 1);
+    if (base == 0 || pci_resource_len(pdev, 1) == 0)
+        base = pci_resource_start(pdev, 0);
+    if (base == 0)
+        return 0;
+    return base + offset;
+}
+
+/*
+ * Records the CPU mapping of a video-memory object (`nvKms->mapMemory`) and builds the
+ * write-combined ioremap of its aperture, mirroring stock's __nv_drm_gem_nvkms_map().
+ * Idempotent: an already-mapped object keeps the mapping it was granted.
+ */
+static int nv_rs_drm_gem_map_vram(struct nv_rs_drm_gem *gem)
+{
+    u64 offset = 0;
+    u64 size = 0;
+    phys_addr_t phys;
+
+    if (!gem || !gem->vram_backed || gem->rm_handle == 0)
+        return -EINVAL;
+    if (gem->vm_mapped)
+        return 0;
+    if (nv_rs_drm_surface_vram(gem->gpu_id, gem->rm_handle, &offset, &size) !=
+        NV_RS_CORE_OK) {
+        return -ENODEV;
+    }
+    if (size == 0)
+        return -EINVAL;
+    if (nv_rs_drm_map_surface(gem->gpu_id, gem->rm_handle) != NV_RS_CORE_OK)
+        return -EIO;
+    phys = nv_rs_drm_vram_phys(to_nv_device(gem->base.dev), offset);
+    if (phys == 0) {
+        nv_rs_drm_unmap_surface(gem->gpu_id, gem->rm_handle);
+        return -ENODEV;
+    }
+    gem->vram_offset = offset;
+    gem->vram_size = size;
+    gem->wcc = ioremap_wc(phys, size);
+    if (!gem->wcc) {
+        nv_rs_drm_unmap_surface(gem->gpu_id, gem->rm_handle);
+        return -ENOMEM;
+    }
+    gem->vm_mapped = true;
+    return 0;
+}
+
+static struct nv_rs_drm_gem *
+nv_rs_drm_gem_create_vram(struct drm_device *dev, u32 gpu_id, u64 size, u32 object_type,
+                          u32 rm_handle, u64 vram_offset, u64 vram_size)
+{
+    struct nv_rs_drm_gem *gem;
+
+    gem = kzalloc(sizeof(*gem), GFP_KERNEL);
+    if (!gem)
+        return ERR_PTR(-ENOMEM);
+    gem->gpu_id = gpu_id;
+    gem->object_type = object_type;
+    gem->surface_handle = rm_handle;
+    gem->rm_handle = rm_handle;
+    gem->vram_backed = true;
+    gem->vram_offset = vram_offset;
+    gem->vram_size = vram_size;
+    drm_gem_private_object_init(dev, &gem->base, size);
+    gem->base.funcs = &nv_rs_drm_gem_funcs;
+    return gem;
+}
+
+/*
+ * Allocates a video-memory object (RM NV01_MEMORY_LOCAL_USER) for an NVKMS-memory GEM
+ * surface and maps it for CPU access, the shape stock's NvKmsKapiAllocateMemoryParams +
+ * __nv_drm_nvkms_gem_obj_init + __nv_drm_gem_nvkms_map pair expresses. `block_linear`
+ * selects the swizzled layout, `flags` the NO_SCANOUT distinction between a scanout
+ * and an offscreen surface, and `out_compressible` receives the granted compressible
+ * bit, which the core clears when the layout cannot be compressed.
+ */
+static struct nv_rs_drm_gem *
+nv_rs_drm_gem_alloc_nvkms(struct drm_device *dev, struct nv_rs_drm_device *nv_dev,
+                          u64 size, u8 block_linear, u8 compressible, u32 flags,
+                          u8 *out_compressible)
+{
+    struct nv_rs_core_surface_alloc req;
+    struct nv_rs_drm_gem *gem;
+    u64 vram_offset = 0;
+    u64 vram_size = 0;
+
+    memset(&req, 0, sizeof(req));
+    req.memory_size = size;
+    req.block_linear = block_linear;
+    req.compressible = compressible;
+    req.flags = flags;
+    req.status = NV_RS_CORE_INVALID_ARGUMENT;
+    if (nv_rs_drm_alloc_surface(nv_dev->gpu_id, &req) != NV_RS_CORE_OK) {
+        if (out_compressible)
+            *out_compressible = req.compressible;
+        return ERR_PTR(-EINVAL);
+    }
+    if (out_compressible)
+        *out_compressible = req.compressible;
+    if (nv_rs_drm_surface_vram(nv_dev->gpu_id, req.rm_handle, &vram_offset,
+                               &vram_size) != NV_RS_CORE_OK) {
+        nv_rs_drm_free_surface(nv_dev->gpu_id, req.rm_handle);
+        return ERR_PTR(-ENODEV);
+    }
+    gem = nv_rs_drm_gem_create_vram(dev, nv_dev->gpu_id, req.allocated_size,
+                                    NV_GEM_OBJECT_NVKMS, req.rm_handle, vram_offset,
+                                    vram_size);
+    if (IS_ERR(gem)) {
+        nv_rs_drm_free_surface(nv_dev->gpu_id, req.rm_handle);
+        return gem;
+    }
+    if (nv_rs_drm_gem_map_vram(gem) != 0) {
+        /* nvkms_gem_obj_init_failed: drop the CPU mapping and the object behind it. */
+        nv_rs_drm_unmap_surface(nv_dev->gpu_id, req.rm_handle);
+        nv_rs_drm_free_surface(nv_dev->gpu_id, req.rm_handle);
+        gem->rm_handle = 0;
+        gem->surface_handle = 0;
+        gem->vram_backed = false;
+        drm_gem_object_put(&gem->base);
+        return ERR_PTR(-ENOMEM);
+    }
+    return gem;
+}
+
+static void nv_rs_drm_gem_free(struct drm_gem_object *obj)
+{
+    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
+    unsigned long i;
+
+    if (!gem)
+        return;
+    if (gem->vram_backed) {
+        /* Video-memory object: drop the CPU mapping of the aperture first, then the
+         * object itself. Never hand system-memory pages to dma_free_coherent here. */
+        if (gem->wcc)
+            iounmap(gem->wcc);
+        gem->wcc = NULL;
+        if (gem->rm_handle != 0) {
+            nv_rs_drm_unmap_surface(gem->gpu_id, gem->rm_handle);
+            nv_rs_drm_free_surface(gem->gpu_id, gem->rm_handle);
+        }
+        gem->rm_handle = 0;
+        gem->surface_handle = 0;
+        gem->vram_backed = false;
+        gem->vm_mapped = false;
+    } else if (gem->surface_handle != 0) {
+        nv_rs_drm_free_surface(gem->gpu_id, gem->surface_handle);
+    }
+    if (gem->mem.cpu_addr && !gem->mem.imported)
+        dma_free_coherent(obj->dev->dev, gem->mem.size_bytes, gem->mem.cpu_addr,
+                          gem->mem.dma_addr);
+    if (gem->mem.sgt) {
+        sg_free_table(gem->mem.sgt);
+        kfree(gem->mem.sgt);
+    }
+    for (i = 0; i < gem->mem.pages_count; i++)
+        put_page(gem->mem.pages[i]);
+    kvfree(gem->mem.pages);
+    drm_gem_private_object_fini(obj);
+    kfree(gem);
+}
+
+static struct sg_table *nv_rs_drm_gem_get_sg_table(struct drm_gem_object *obj)
+{
+    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
+    struct nv_rs_drm_device *nv_dev = to_nv_device(obj->dev);
+    struct sg_table *sgt;
+    struct scatterlist *sg;
+    phys_addr_t phys;
+
+    if (!gem)
+        return ERR_PTR(-EINVAL);
+    if (gem->vram_backed) {
+        /* A video-memory object is one contiguous range of the BAR aperture, so its
+         * scatter-gather entry is the aperture range itself. Stock refuses an sg
+         * table for anything it cannot page over; an unmapped object maps here. */
+        if (!gem->vram_size)
+            return ERR_PTR(-EINVAL);
+        if (nv_rs_drm_gem_map_vram(gem))
+            return ERR_PTR(-ENOMEM);
+        phys = nv_rs_drm_vram_phys(nv_dev, gem->vram_offset);
+        if (phys == 0)
+            return ERR_PTR(-EINVAL);
+        sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+        if (!sgt)
+            return ERR_PTR(-ENOMEM);
+        if (sg_alloc_table(sgt, 1, GFP_KERNEL)) {
+            kfree(sgt);
+            return ERR_PTR(-ENOMEM);
+        }
+        sg = sgt->sgl;
+        sg_init_one(sg, (void *)(uintptr_t)phys, gem->vram_size);
+        sg_dma_address(sg) = phys;
+        sg_dma_len(sg) = (unsigned int)gem->vram_size;
+        return sgt;
+    }
+    if (!gem->mem.cpu_addr || !gem->mem.size_bytes)
+        return ERR_PTR(-EINVAL);
+    sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+    if (!sgt)
+        return ERR_PTR(-ENOMEM);
+    if (sg_alloc_table(sgt, 1, GFP_KERNEL)) {
+        kfree(sgt);
+        return ERR_PTR(-ENOMEM);
+    }
+    sg = sgt->sgl;
+    sg_init_one(sg, gem->mem.cpu_addr, gem->mem.size_bytes);
+    sg_dma_address(sg) = gem->mem.dma_addr;
+    sg_dma_len(sg) = gem->mem.size_bytes;
+    return sgt;
+}
+
+static int nv_rs_drm_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
+
+    if (!gem)
+        return -EINVAL;
+    if (gem->vram_backed) {
+        /* The aperture ioremap is I/O memory, not a kernel direct-map mapping. */
+        if (!gem->wcc)
+            return -EINVAL;
+        iosys_map_set_vaddr_iomem(map, gem->wcc);
+        return 0;
+    }
+    if (!gem->mem.cpu_addr)
+        return -EINVAL;
+    iosys_map_set_vaddr(map, gem->mem.cpu_addr);
+    return 0;
+}
+
+static void nv_rs_drm_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+    (void)obj;
+    (void)map;
+}
+
+/*
+ * Stock's __nv_drm_gem_nvkms_mmap hands the vma to drm_gem_mmap_obj(), which installs
+ * the GEM vm_ops and lets the fault handler plug the aperture PFNs in. The DRM core's
+ * mmap path has already installed them by the time the driver's callback runs, so the
+ * GEM-owned bookkeeping and the vma flags it would have set are all that is left here.
+ *
+ * No GC6 blocker is taken: GC6 does not exist on this hardware, so there is no power
+ * state that can tear the video memory out from under a live mapping.
+ */
+static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
+
+    if (!gem)
+        return -EINVAL;
+    if (gem->vram_backed) {
+        if (nv_rs_drm_gem_map_vram(gem))
+            return -ENOMEM;
+        vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+        vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+#else
+        vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
+#endif
+        return 0;
+    }
+    if (!gem->mem.cpu_addr)
+        return -EINVAL;
+    vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+    return dma_mmap_coherent(obj->dev->dev, vma, gem->mem.cpu_addr, gem->mem.dma_addr,
+                             gem->mem.size_bytes);
+}
+
+/*
+ * Stock's __nv_drm_gem_nvkms_handle_vma_fault: the contiguous video-memory object is
+ * one aperture range, so the fault's page offset inside the GEM vma node yields the
+ * PFN directly; a page-backed object plugs its own page in. `handle_vma_fault` is an
+ * entry point of stock's nv_drm_gem_object_funcs, which this kernel's
+ * drm_gem_object_funcs does not have, so the entry point is dispatched from the vm_ops
+ * table below, exactly like stock's nv_drm_gem_vma_ops.
+ */
+static vm_fault_t
+nv_rs_drm_gem_handle_vma_fault(struct drm_gem_object *obj,
+                               struct vm_area_struct *vma, struct vm_fault *vmf)
+{
+    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
+    unsigned long address = vmf->address;
+    unsigned long page_offset;
+    unsigned long pfn;
+
+    if (!gem)
+        return VM_FAULT_SIGBUS;
+    page_offset = vmf->pgoff - drm_vma_node_start(&obj->vma_node);
+    if (gem->vram_backed) {
+        phys_addr_t phys;
+
+        phys = nv_rs_drm_vram_phys(to_nv_device(obj->dev), gem->vram_offset);
+        if (phys == 0)
+            return VM_FAULT_SIGBUS;
+        pfn = (phys >> PAGE_SHIFT) + page_offset;
+    } else {
+        WARN_ON_ONCE(page_offset >= gem->mem.pages_count);
+        if (page_offset >= gem->mem.pages_count)
+            return VM_FAULT_SIGBUS;
+        pfn = page_to_pfn(gem->mem.pages[page_offset]);
+    }
+    return vmf_insert_pfn(vma, address, pfn);
+}
+
+/*
+ * vm_ops.fault entry point. The redundant vma argument left the callback with commit
+ * 11bac8000449 in v4.11, so the older two-argument form is kept for old trees the way
+ * stock's NV_VM_OPS_FAULT_REMOVED_VMA_ARG guard does.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+static vm_fault_t nv_rs_drm_gem_vma_fault(struct vm_fault *vmf)
+{
+    struct vm_area_struct *vma = vmf->vma;
+#else
+static vm_fault_t nv_rs_drm_gem_vma_fault(struct vm_area_struct *vma,
+                                          struct vm_fault *vmf)
+{
+#endif
+    struct drm_gem_object *obj = vma->vm_private_data;
+    struct nv_rs_drm_gem *gem = to_nv_gem(obj);
+
+    if (!gem)
+        return VM_FAULT_SIGBUS;
+    return nv_rs_drm_gem_handle_vma_fault(obj, vma, vmf);
+}
+
+static const struct vm_operations_struct nv_rs_drm_gem_vm_ops = {
+    .open = drm_gem_vm_open,
+    .fault = nv_rs_drm_gem_vma_fault,
+    .close = drm_gem_vm_close,
+};
+
+static const struct drm_gem_object_funcs nv_rs_drm_gem_funcs = {
+    .free = nv_rs_drm_gem_free,
+    .get_sg_table = nv_rs_drm_gem_get_sg_table,
+    .vmap = nv_rs_drm_gem_vmap,
+    .vunmap = nv_rs_drm_gem_vunmap,
+    .mmap = nv_rs_drm_gem_mmap,
+    .vm_ops = &nv_rs_drm_gem_vm_ops,
+};
+
+static struct nv_rs_drm_gem *
+nv_rs_drm_gem_create(struct drm_device *dev, u32 gpu_id, u64 size,
+                      u32 object_type, bool imported, void *cpu_addr, dma_addr_t dma_addr)
+{
+    struct nv_rs_drm_gem *gem;
+
+    gem = kzalloc(sizeof(*gem), GFP_KERNEL);
+    if (!gem)
+        return ERR_PTR(-ENOMEM);
+    gem->gpu_id = gpu_id;
+    gem->object_type = object_type;
+    gem->mem.cpu_addr = cpu_addr;
+    gem->mem.dma_addr = dma_addr;
+    gem->mem.size_bytes = size;
+    gem->mem.imported = imported;
+    drm_gem_private_object_init(dev, &gem->base, size);
+    gem->base.funcs = &nv_rs_drm_gem_funcs;
+    return gem;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -976,10 +1278,8 @@ static int nv_rs_drm_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
 {
     struct nv_rs_drm_device *nv_dev = to_nv_device(dev);
     struct nv_rs_u_gem_alloc_nvkms_memory_params *params = data;
-    struct nv_rs_core_surface_alloc req;
     struct nv_rs_drm_gem *gem;
-    void *cpu_addr;
-    dma_addr_t dma_addr;
+    u8 compressible = params->compressible;
     int ret;
 
     if (!nv_dev)
@@ -988,30 +1288,12 @@ static int nv_rs_drm_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
         return -EINVAL;
     if (params->__pad0 != 0 || params->__pad1 != 0)
         return -EINVAL;
-    memset(&req, 0, sizeof(req));
-    req.memory_size = params->memory_size;
-    req.block_linear = params->block_linear;
-    req.compressible = params->compressible;
-    req.flags = params->flags;
-    req.status = NV_RS_CORE_INVALID_ARGUMENT;
-    if (nv_rs_drm_alloc_surface(nv_dev->gpu_id, &req) != NV_RS_CORE_OK) {
-        params->compressible = req.compressible;
-        return -EINVAL;
-    }
-    cpu_addr = dma_alloc_coherent(dev->dev, req.allocated_size, &dma_addr, GFP_KERNEL);
-    if (!cpu_addr) {
-        nv_rs_drm_free_surface(nv_dev->gpu_id, req.rm_handle);
-        return -ENOMEM;
-    }
-    gem = nv_rs_drm_gem_create(dev, nv_dev->gpu_id, req.allocated_size,
-                               NV_GEM_OBJECT_NVKMS, false, cpu_addr, dma_addr);
-    if (IS_ERR(gem)) {
-        dma_free_coherent(dev->dev, req.allocated_size, cpu_addr, dma_addr);
-        nv_rs_drm_free_surface(nv_dev->gpu_id, req.rm_handle);
+    gem = nv_rs_drm_gem_alloc_nvkms(dev, nv_dev, params->memory_size,
+                                    params->block_linear, compressible, params->flags,
+                                    &compressible);
+    params->compressible = compressible;
+    if (IS_ERR(gem))
         return PTR_ERR(gem);
-    }
-    gem->surface_handle = req.rm_handle;
-    params->compressible = req.compressible;
     ret = drm_gem_handle_create(file_priv, &gem->base, &params->handle);
     drm_gem_object_put(&gem->base);
     return ret;
@@ -1022,10 +1304,7 @@ static int nv_rs_drm_gem_import_nvkms_memory(struct drm_device *dev, void *data,
 {
     struct nv_rs_drm_device *nv_dev = to_nv_device(dev);
     struct nv_rs_u_gem_import_nvkms_memory_params *params = data;
-    struct nv_rs_core_surface_alloc req;
     struct nv_rs_drm_gem *gem;
-    void *cpu_addr;
-    dma_addr_t dma_addr;
     int ret;
 
     if (!nv_dev)
@@ -1034,28 +1313,85 @@ static int nv_rs_drm_gem_import_nvkms_memory(struct drm_device *dev, void *data,
         return -EINVAL;
     if (params->__pad != 0)
         return -EINVAL;
-    memset(&req, 0, sizeof(req));
-    req.memory_size = params->mem_size;
-    req.status = NV_RS_CORE_INVALID_ARGUMENT;
-    if (nv_rs_drm_alloc_surface(nv_dev->gpu_id, &req) != NV_RS_CORE_OK)
-        return -EINVAL;
-    cpu_addr = dma_alloc_coherent(dev->dev, req.allocated_size, &dma_addr, GFP_KERNEL);
-    if (!cpu_addr) {
-        nv_rs_drm_free_surface(nv_dev->gpu_id, req.rm_handle);
-        return -ENOMEM;
-    }
-    gem = nv_rs_drm_gem_create(dev, nv_dev->gpu_id, req.allocated_size,
-                               NV_GEM_OBJECT_NVKMS, false, cpu_addr, dma_addr);
-    if (IS_ERR(gem)) {
-        dma_free_coherent(dev->dev, req.allocated_size, cpu_addr, dma_addr);
-        nv_rs_drm_free_surface(nv_dev->gpu_id, req.rm_handle);
+    /* The import parameters carry no NVKMS surface of their own (stock hands this path
+     * to nvKms->importMemory with the caller's buffer), so the object is granted as a
+     * pitch surface with no scanout use, mapped for CPU access like every other one. */
+    gem = nv_rs_drm_gem_alloc_nvkms(dev, nv_dev, params->mem_size, 0, 0, 0, NULL);
+    if (IS_ERR(gem))
         return PTR_ERR(gem);
-    }
-    gem->surface_handle = req.rm_handle;
     ret = drm_gem_handle_create(file_priv, &gem->base, &params->handle);
     drm_gem_object_put(&gem->base);
     return ret;
 }
+
+/*
+ * Dumb buffers (nv_drm_dumb_create): a row-pitch scanout surface with the DRM-required
+ * PAGE_SIZE rounding, always mapped up front, because clients are only expected to use
+ * dumb buffers for software rendering.
+ */
+static int nv_rs_drm_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
+                                 struct drm_mode_create_dumb *args)
+{
+    struct nv_rs_drm_device *nv_dev = to_nv_device(dev);
+    struct nv_rs_drm_gem *gem;
+    u64 row_bytes;
+    int ret;
+
+    if (!nv_dev)
+        return -ENOENT;
+    if (!drm_core_check_feature(dev, DRIVER_MODESET))
+        return -EOPNOTSUPP;
+    if (args->bpp == 0 || args->bpp > 32)
+        return -EINVAL;
+    if (args->width == 0 || args->height == 0)
+        return -EINVAL;
+    row_bytes = (u64)args->width * ((args->bpp + 7) >> 3);
+    if (row_bytes == 0 || row_bytes > SZ_1G)
+        return -EINVAL;
+
+    args->pitch = roundup(row_bytes, NV_EVO_PITCH_ALIGNMENT);
+
+    /* Core DRM requires the GEM object size to be aligned with PAGE_SIZE. */
+    args->size = roundup((u64)args->height * args->pitch, PAGE_SIZE);
+    if (args->size == 0 || args->size > SZ_1G)
+        return -EINVAL;
+
+    gem = nv_rs_drm_gem_alloc_nvkms(dev, nv_dev, args->size, 0, 0, 0, NULL);
+    if (IS_ERR(gem))
+        return PTR_ERR(gem);
+    ret = drm_gem_handle_create(file_priv, &gem->base, &args->handle);
+    drm_gem_object_put(&gem->base);
+    return ret;
+}
+
+static int nv_rs_drm_dumb_map_offset(struct drm_file *file_priv,
+                                     struct drm_device *dev, u32 handle, u64 *offset)
+{
+    struct drm_gem_object *obj;
+    int ret;
+
+    obj = drm_gem_object_lookup(file_priv, handle);
+    if (!obj)
+        return -ENOENT;
+    ret = drm_gem_create_mmap_offset(obj);
+    if (!ret)
+        *offset = drm_vma_node_offset_addr(&obj->vma_node);
+    drm_gem_object_put(obj);
+    return ret;
+}
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
+/*
+ * dumb_destroy (nv_drm_dumb_destroy). The callback left struct drm_driver with commit
+ * 96a7b60f6ddb ("drm: remove dumb_destroy callback") in 6.4, so on newer kernels the
+ * DRM core's own GEM_CLOSE / file-close path releases the handle instead.
+ */
+static int nv_rs_drm_dumb_destroy(struct drm_file *file_priv,
+                                  __always_unused struct drm_device *dev, u32 handle)
+{
+    return drm_gem_handle_delete(file_priv, handle);
+}
+#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) */
 
 /*
  * Imports userspace pages as a GEM object. The pages are pinned with FOLL_LONGTERM so
@@ -1572,6 +1908,11 @@ static struct drm_driver nv_rs_drm_driver = {
     .ioctls = nv_rs_drm_ioctls,
     .num_ioctls = ARRAY_SIZE(nv_rs_drm_ioctls),
     .gem_prime_import = drm_gem_prime_import,
+    .dumb_create = nv_rs_drm_dumb_create,
+    .dumb_map_offset = nv_rs_drm_dumb_map_offset,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0)
+    .dumb_destroy = nv_rs_drm_dumb_destroy,
+#endif
     .open = nv_rs_drm_open,
     .postclose = nv_rs_drm_postclose,
     .name = "nvidia-drm",
