@@ -2630,15 +2630,46 @@ pub const fn v3_dirs(va: u64) -> [u64; 5] {
 }
 
 /// The version 3 4 KiB PTE for the attributes a version 2 range map takes: NVIDIA's kernel-side PTE
-/// (`mmu_v3::make_rm_pte`), uncached when `volatile`.
+/// (`mmu_v3::make_rm_pte`), with the uncached PCF bit controlled explicitly by `volatile`.
 pub const fn v3_range_pte(pa: u64, sys: bool, kind: u8, read_only: bool, volatile: bool) -> u64 {
-    // NV_MMU_VER3_PTE_PCF bit 0 (PTE bit 3): uncached
-    crate::uvm::mmu_v3::make_rm_pte(pa, sys, kind, false, read_only)
-        | if volatile { 1 << 3 } else { 0 }
+    // NV_MMU_VER3_PTE_PCF bit 0 (PTE bit 3): uncached. `make_rm_pte` defaults sysmem to uncached,
+    // so clear bit 3 when a cacheable sysmem mapping (`volatile == false`) is requested.
+    let base = crate::uvm::mmu_v3::make_rm_pte(pa, sys, kind, false, read_only);
+    if volatile {
+        base | (1 << 3)
+    } else {
+        base & !(1 << 3)
+    }
+}
+
+/// Splits a sparse MMU v3 PDE at `(t_pa, off)` (at directory level `depth`: 0=PD4..4=PD0) into a
+/// freshly allocated 4 KiB child table pre-filled with sparse entries for the child level.
+fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize) -> Option<u64> {
+    use crate::uvm::mmu_v3;
+    let child = t.alloc_table()?;
+    let fill = if depth == 4 {
+        mmu_v3::make_sparse_pte()
+    } else {
+        mmu_v3::make_sparse_single_pde(false)
+    };
+    for idx in 0..512u64 {
+        t.wr64(child + idx * 8, fill);
+    }
+    if depth == 4 {
+        // Clear the 64 KiB big-page half of the PD0 dual entry before pointing the small half at
+        // the new 4 KiB page table.
+        t.wr64(t_pa + off - 8, 0);
+    }
+    t.wr64(
+        t_pa + off,
+        mmu_v3::make_single_pde(Some((child, true)), false),
+    );
+    Some(child)
 }
 
 /// Sets the `n` 4 KiB entries from `va` in the version 3 space `root` to `entry(page index, old entry)`.
-/// `create`: make each missing directory and page table; otherwise pages without a page table are skipped.
+/// `create`: make each missing directory and page table (splitting sparse PDEs into sparse-filled
+/// child tables so sibling pages stay sparse); otherwise pages without a page table are skipped.
 /// An entry that is a leaf PTE above the page table is never replaced. `Err` carries the pages already set.
 pub fn v3_set_4k<T: V3Tables>(
     t: &mut T,
@@ -2649,19 +2680,21 @@ pub fn v3_set_4k<T: V3Tables>(
     mut entry: impl FnMut(u64, u64) -> u64,
 ) -> core::result::Result<(), u64> {
     use crate::uvm::mmu_v3;
-    // ponytail: 4 KiB entries only (no 64 KiB / 2 MiB leaves, no sparse directories); a page table per 2 MiB.
     let mut pt_for = (u64::MAX, None);
     for i in 0..n {
         let cur = va + (i << 12);
         if cur >> 21 != pt_for.0 {
             let mut table = Some(root);
-            for off in v3_dirs(cur) {
+            for (depth, off) in v3_dirs(cur).into_iter().enumerate() {
                 let Some(t_pa) = table else { break };
                 let e = t.rd64(t_pa + off);
                 table = match mmu_v3::pde_child(e) {
                     Some(child) => Some(child),
                     None if e & mmu_v3::PTE_VALID_TRUE != 0 && create => return Err(i),
                     None if !create => None,
+                    None if mmu_v3::is_sparse_single_pde(e) => {
+                        Some(v3_split_sparse_pde(t, t_pa, off, depth).ok_or(i)?)
+                    }
                     None => {
                         let child = t.alloc_table().ok_or(i)?;
                         t.wr64(
@@ -2679,6 +2712,198 @@ pub fn v3_set_4k<T: V3Tables>(
             let old = t.rd64(a);
             t.wr64(a, entry(i, old));
         }
+    }
+    Ok(())
+}
+
+/// Ensures the directory at `target_depth` (3 = PD1, 4 = PD0) exists for `va`.
+/// Returns `Ok(Some(dir_pa))` on success, `Ok(None)` when an ancestor is already sparse or a valid
+/// leaf PTE (nothing to populate), or `Err(())` when table allocation fails.
+fn v3_ensure_dir<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    target_depth: usize,
+) -> core::result::Result<Option<u64>, ()> {
+    use crate::uvm::mmu_v3;
+    let dirs = v3_dirs(va);
+    let mut table = root;
+    for &off in &dirs[..target_depth] {
+        let e = t.rd64(table + off);
+        if let Some(child) = mmu_v3::pde_child(e) {
+            table = child;
+        } else if mmu_v3::is_sparse_single_pde(e) || (e & mmu_v3::PTE_VALID_TRUE) != 0 {
+            return Ok(None);
+        } else {
+            let child = t.alloc_table().ok_or(())?;
+            t.wr64(
+                table + off,
+                mmu_v3::make_single_pde(Some((child, true)), false),
+            );
+            table = child;
+        }
+    }
+    Ok(Some(table))
+}
+
+/// Marks all unmapped entries in `[va, va + pages_n * 4 KiB)` as MMU v3 sparse, using 512 MiB PD1
+/// and 2 MiB PD0 sparse PDEs wherever aligned so multi-gigabyte sparse pools allocate O(1) tables.
+pub fn v3_sparsify<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    pages_n: u64,
+) -> core::result::Result<(), u64> {
+    use crate::uvm::mmu_v3;
+    let sparse_pde = mmu_v3::make_sparse_single_pde(false);
+    let sparse_pte = mmu_v3::make_sparse_pte();
+    let mut done = 0u64;
+    while done < pages_n {
+        let cur = va + (done << 12);
+        let rem = pages_n - done;
+
+        // Fast path 1: 512 MiB aligned PD1 sparse entry.
+        if (cur & 0x1fff_ffff) == 0 && rem >= (1 << 17) {
+            match v3_ensure_dir(t, root, cur, 3).map_err(|_| done)? {
+                None => {
+                    done += 1 << 17;
+                    continue;
+                }
+                Some(pd1) => {
+                    let off = v3_dirs(cur)[3];
+                    let e = t.rd64(pd1 + off);
+                    if e == 0 {
+                        t.wr64(pd1 + off, sparse_pde);
+                        done += 1 << 17;
+                        continue;
+                    } else if mmu_v3::is_sparse_single_pde(e) || (e & mmu_v3::PTE_VALID_TRUE) != 0 {
+                        done += 1 << 17;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Fast path 2: 2 MiB aligned PD0 sparse dual entry.
+        let pd0 = match v3_ensure_dir(t, root, cur, 4).map_err(|_| done)? {
+            Some(p) => p,
+            None => {
+                // Ancestor PD1 (or higher) is already sparse or a valid leaf PTE.
+                let pd1_rem = (0x2000_0000 - (cur & 0x1fff_ffff)) >> 12;
+                done += rem.min(pd1_rem);
+                continue;
+            }
+        };
+        let slot_off = ((cur >> 21) & 0xff) * 16;
+        let big = t.rd64(pd0 + slot_off);
+        let small = t.rd64(pd0 + slot_off + 8);
+        if (cur & 0x1f_ffff) == 0 && rem >= 512 {
+            if big == 0 && small == 0 {
+                t.wr64(pd0 + slot_off, sparse_pde);
+                t.wr64(pd0 + slot_off + 8, sparse_pde);
+                done += 512;
+                continue;
+            } else if mmu_v3::is_sparse_single_pde(small)
+                && (big == 0 || mmu_v3::is_sparse_single_pde(big))
+            {
+                done += 512;
+                continue;
+            }
+        }
+
+        let pt_idx = (cur >> 12) & 0x1ff;
+        let chunk = rem.min(512 - pt_idx);
+        if (mmu_v3::is_sparse_single_pde(small) && (big == 0 || mmu_v3::is_sparse_single_pde(big)))
+            || (big & mmu_v3::PTE_VALID_TRUE) != 0
+        {
+            done += chunk;
+            continue;
+        }
+        v3_set_4k(t, root, cur, chunk, true, |_, old| {
+            if old == 0 {
+                sparse_pte
+            } else {
+                old
+            }
+        })
+        .map_err(|k| done + k)?;
+        done += chunk;
+    }
+    Ok(())
+}
+
+/// Clears all sparse and valid entries in `[va, va + pages_n * 4 KiB)` back to `0` (`INVALID`).
+/// Whole 512 MiB / 2 MiB sparse PDEs are cleared without allocating; partial clears split cleanly.
+pub fn v3_unsparsify<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    pages_n: u64,
+) -> core::result::Result<(), u64> {
+    use crate::uvm::mmu_v3;
+    let mut done = 0u64;
+    while done < pages_n {
+        let cur = va + (done << 12);
+        let rem = pages_n - done;
+        let dirs = v3_dirs(cur);
+        let pd1_rem = (0x2000_0000 - (cur & 0x1fff_ffff)) >> 12;
+
+        // Walk PD4 -> PD3 -> PD2 without allocating.
+        let mut table = Some(root);
+        for &off in &dirs[..3] {
+            let Some(t_pa) = table else { break };
+            table = mmu_v3::pde_child(t.rd64(t_pa + off));
+        }
+        let Some(pd1) = table else {
+            done += rem.min(pd1_rem);
+            continue;
+        };
+
+        let pd1_off = dirs[3];
+        let mut pd1_e = t.rd64(pd1 + pd1_off);
+        if pd1_e == 0 {
+            done += rem.min(pd1_rem);
+            continue;
+        }
+        if mmu_v3::is_sparse_single_pde(pd1_e) {
+            if (cur & 0x1fff_ffff) == 0 && rem >= (1 << 17) {
+                t.wr64(pd1 + pd1_off, 0);
+                done += 1 << 17;
+                continue;
+            }
+            v3_split_sparse_pde(t, pd1, pd1_off, 3).ok_or(done)?;
+            pd1_e = t.rd64(pd1 + pd1_off);
+        }
+        let Some(pd0) = mmu_v3::pde_child(pd1_e) else {
+            done += rem.min(pd1_rem);
+            continue;
+        };
+
+        let slot_off = ((cur >> 21) & 0xff) * 16;
+        let pt_idx = (cur >> 12) & 0x1ff;
+        let step = rem.min(512 - pt_idx);
+        let big = t.rd64(pd0 + slot_off);
+        let small = t.rd64(pd0 + slot_off + 8);
+        if mmu_v3::is_sparse_single_pde(small) || (small == 0 && mmu_v3::is_sparse_single_pde(big))
+        {
+            if (cur & 0x1f_ffff) == 0 && step == 512 {
+                t.wr64(pd0 + slot_off, 0);
+                t.wr64(pd0 + slot_off + 8, 0);
+            } else {
+                let pt = v3_split_sparse_pde(t, pd0, slot_off + 8, 4).ok_or(done)?;
+                for idx in pt_idx..pt_idx + step {
+                    t.wr64(pt + idx * 8, 0);
+                }
+            }
+            done += step;
+            continue;
+        }
+        if let Some(pt) = mmu_v3::pde_child(small) {
+            for idx in pt_idx..pt_idx + step {
+                t.wr64(pt + idx * 8, 0);
+            }
+        }
+        done += step;
     }
     Ok(())
 }
@@ -7279,6 +7504,9 @@ mod tests {
         );
         assert_eq!(v3_range_pte(0x4000, false, 6, false, false), 0x4681);
         assert_eq!(v3_range_pte(0x4000, false, 6, true, true), 0x4000 | 0x6e9);
+        // Cacheable sysmem (`volatile == false`) must clear bit 3 (PCF uncached).
+        assert_eq!(v3_range_pte(0x4000, true, 0, false, false), 0x4085);
+        assert_eq!(v3_range_pte(0x4000, true, 0, false, true), 0x408d);
         v3_set_4k(&mut f, root, va, n, true, |i, _| pte(i)).unwrap();
         let walk = |f: &FakeVram, va: u64| {
             walk_4k(&v3_dirs(va), root, va, |a| f.rd64(a), mmu_v3::pde_child)
@@ -7341,5 +7569,64 @@ mod tests {
             v3_set_4k(&mut f, root, 0x1_6000_0000, 1, true, |i, _| pte(i)),
             Err(0)
         );
+    }
+
+    #[test]
+    fn v3_sparsify_uses_directory_entries_and_splits_on_map_and_unsparsify() {
+        use crate::uvm::mmu_v3;
+        let root = 0x1000u64;
+        let mut f = FakeVram {
+            words: Default::default(),
+            next: 0x10_0000,
+            room: 16,
+        };
+        let sparse_pde = mmu_v3::make_sparse_single_pde(false);
+        let sparse_pte = mmu_v3::make_sparse_pte();
+        assert_eq!(sparse_pde, 0x18);
+        assert!(mmu_v3::is_sparse_single_pde(sparse_pde));
+        assert!(!mmu_v3::is_sparse_single_pde(0));
+
+        // 1 GiB aligned sparse reservation (2 * 512 MiB PD1 entries) allocates only PD3+PD2+PD1 = 3 tables.
+        let base = 0x20_0000_0000u64; // 128 GiB, 512 MiB aligned
+        let one_gib_pages = 1u64 << 18;
+        v3_sparsify(&mut f, root, base, one_gib_pages).unwrap();
+        assert_eq!(
+            (f.next - 0x10_0000) / 0x1000,
+            3,
+            "1 GiB sparse reservation must only allocate PD3+PD2+PD1"
+        );
+        let pd1 = mmu_v3::pde_child(
+            f.rd64(mmu_v3::pde_child(f.rd64(mmu_v3::pde_child(f.rd64(root)).unwrap())).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(f.rd64(pd1 + v3_dirs(base)[3]), sparse_pde);
+        assert_eq!(f.rd64(pd1 + v3_dirs(base + 0x2000_0000)[3]), sparse_pde);
+
+        // Mapping 2 pages inside the first 512 MiB splits PD1 -> PD0 -> PT while keeping siblings sparse.
+        let target = base + 0x40_3000;
+        let mapped = v3_range_pte(0x8000_0000, false, 6, false, false);
+        v3_set_4k(&mut f, root, target, 2, true, |i, _| mapped + (i << 12)).unwrap();
+        let walk = |f: &FakeVram, va: u64| {
+            walk_4k(&v3_dirs(va), root, va, |a| f.rd64(a), mmu_v3::pde_child)
+        };
+        assert_eq!(walk(&f, target), (5, mapped, 0));
+        assert_eq!(walk(&f, target + 0x1000), (5, mapped + 0x1000, 0));
+        assert_eq!(walk(&f, target - 0x1000), (5, sparse_pte, 0));
+        assert_eq!(walk(&f, target + 0x2000), (5, sparse_pte, 0));
+        // Second 512 MiB slot is still a single sparse PD1 entry.
+        assert_eq!(f.rd64(pd1 + v3_dirs(base + 0x2000_0000)[3]), sparse_pde);
+
+        // Partial unsparsify of 1 page in the second 512 MiB splits PD1 -> PD0 -> PT, zeroing only that page.
+        let partial = base + 0x2000_0000 + 0x5000;
+        v3_unsparsify(&mut f, root, partial, 1).unwrap();
+        assert_eq!(walk(&f, partial), (5, 0, 0));
+        assert_eq!(walk(&f, partial + 0x1000), (5, sparse_pte, 0));
+        assert_eq!(walk(&f, partial - 0x1000), (5, sparse_pte, 0));
+
+        // Full unsparsify clears the entire 1 GiB back to invalid without failing.
+        v3_unsparsify(&mut f, root, base, one_gib_pages).unwrap();
+        assert_eq!(walk(&f, target), (5, 0, 0));
+        assert_eq!(walk(&f, target - 0x1000), (5, 0, 0));
+        assert_eq!(walk(&f, partial + 0x1000), (5, 0, 0));
     }
 }

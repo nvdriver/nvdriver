@@ -1459,15 +1459,7 @@ impl Ga10xMem {
         let mut cur_va = va & !0xfff;
         let mut rem = len.div_ceil(0x1000).saturating_mul(0x1000);
         if self.v3 {
-            let sparse = mmu_v3::make_sparse_pte();
-            return fw::v3_set_4k(self, root, cur_va, rem >> 12, true, |_, old| {
-                if old == 0 {
-                    sparse
-                } else {
-                    old
-                }
-            })
-            .map_err(|_| ENOMEM);
+            return fw::v3_sparsify(self, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
         }
         while rem > 0 {
             // Fast path 1: 512 MiB aligned PD1 sparse entry.
@@ -1573,7 +1565,7 @@ impl Ga10xMem {
             .div_ceil(0x1000)
             .saturating_mul(0x1000);
         if self.v3 {
-            return self.unmap4k_range_opt(root, cur_va, rem >> 12, false);
+            return fw::v3_unsparsify(self, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
         }
         while rem > 0 {
             let pd1_rem = 0x2000_0000 - (cur_va & 0x1fff_ffff);
