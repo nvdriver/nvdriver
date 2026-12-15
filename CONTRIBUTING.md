@@ -65,7 +65,7 @@ before a full validation run. For an intentional inventory change, run the
 same command without `--check` and review the generated JSON and Markdown
 in the same patch. If it also fails on clean `master` with the same inputs,
 refresh the upstream ledger separately. When stock modules are available,
-`tools/validate_all.sh` runs this check first and stops on failure.
+`bash tools/validate_all.sh` runs this check first and stops on failure.
 
 To see what a regenerated ledger actually changes, compare the two JSON files
 with `python3 tools/build_parity_ledger.py --semantic-diff OLD.json NEW.json`.
