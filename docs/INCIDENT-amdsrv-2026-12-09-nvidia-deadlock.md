@@ -102,7 +102,7 @@ sysfs".
 
 ## Trigger
 
-The sequence that produced it:
+The incident account and retained records distinguish these facts:
 
 1. `run-remote.sh` with `ZONOS3_VK_DEVICE=0` started the server on the GTX 770.
 2. The server's **first** action on the NVIDIA device was reportedly the
@@ -110,31 +110,34 @@ The sequence that produced it:
    to signal it, then `vkWaitSemaphores`.  The application probe source is not
    retained in this checkout, so its exact Vulkan signal mapping cannot be
    verified here.
-3. That submit returned `VK_ERROR_DEVICE_LOST`.  The historical standalone
-   sources at upstream revision `0c00a7f9`
+3. The incident account says that application submit returned
+   `VK_ERROR_DEVICE_LOST`, but no retained application-run log confirms that
+   result or its signal mapping.  Separately, the historical standalone sources
+   at upstream revision `0c00a7f9`
    (`analysis/closed-driver-470/probes/semtest.c` and `tlsprobe.c`) supplied
    `VkTimelineSemaphoreSubmitInfo` signal values but omitted
    `VkSubmitInfo::pSignalSemaphores` and `signalSemaphoreCount`; the
    historical `semtest.c` also reused its command buffer without resetting it.
    Their `VK_ERROR_DEVICE_LOST` results therefore do **not** establish a
-   failure of timeline-signal handling.  The current probe sources in this
-   follow-up set the signal count and list, reset reused resources, and stop on
-   checked semaphore-creation, command-record, reset, submit, and wait
-   failures; they are not the sources of the reported historical
-   result.  The application probe's source is also absent,
-   so its timeline-specific role remains unresolved.
-4. The application probe then called `vkWaitSemaphores`, which blocked for
-   about 2 s and returned `-4`.
-5. After that device-loss result, a task was observed blocked in the driver's
+   failure of timeline-signal handling or stand in for the missing
+   application run.  The current probe sources in this follow-up set the signal
+   count and list, reset reused resources, and stop on checked
+   semaphore-creation, command-record, reset, submit, and wait failures; they
+   are not the sources of the reported historical result.
+4. The retained standalone `tlsprobe` timeline wait blocked for 1970.60 ms and
+   returned `-4` after its malformed submit.  No retained application-run log
+   confirms that the application probe performed the same wait or returned the
+   same result, so that part of the application sequence remains unverified.
+5. Independently, a `zonos3-server` task was observed blocked in the driver's
    cleanup/close path.  The retained sequence does not by itself prove that
-   the submit caused the later wait.
+   the reported application submit caused the later wait.
 
-**The probe still reached the operation that failed**, even though the patch
-was supposed to prevent it from being used.  The patch detects the failure
-and falls back, but detection happens only after the submit has already been
-issued.  The submit is the observed precursor to the blocked close path; the
-retained evidence does not isolate the causal mechanism or establish that
-timeline signalling was the trigger.
+According to the incident account, the patch reached the operation that failed
+and only then detected the failure and fell back.  Because the application
+source is absent, that exact submit/wait path and detection path cannot be
+independently verified here.  The retained `dmesg` confirms the blocked close
+task, but not its cause or a link to timeline signalling.  The conservative
+driver exclusion below does not depend on resolving those causal questions.
 
 ## Correction to the approach
 

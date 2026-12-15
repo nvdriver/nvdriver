@@ -316,18 +316,27 @@ prefix.  If both recordings retain the same prefix, the comparator can report
 
 Treat every payload result as **partial** until the expected captured length
 has been verified independently for every successful RM control or allocation
-step on both sides.  The following check mirrors the capture shim's
-control/allocation parameter-size decoding and `replay_diff.py`'s RM-status
-decoding.  It filters for RM (`type == 'F'`) requests on control/GPU nodes
-before decoding the RM offsets, rejects an empty or truncated payload, reports
-a non-null zero-`paramsSize` parameter buffer as unverified, and reports an
-expected length above the shim's 64 KiB limit:
+step on both sides.  Allocation payloads need the class parameter size from
+the same stock release's NVOC definitions: the client-declared `paramsSize` may
+be smaller than the class size that the backend copies.  Set
+`NV_CAPTURE_ALLOC_CLASS_SIZES` to a JSON object mapping allocation class IDs
+to those class parameter sizes (for example, hexadecimal class keys to integer
+byte counts).  Do not infer class sizes from `paramsSize` or from a captured
+prefix.  A missing class entry or a `paramsSize` different from the class size
+fails the check.
+
+The following check mirrors the capture shim's control/allocation decoding and
+`replay_diff.py`'s RM-status decoding.  It filters for RM (`type == 'F'`)
+requests on control/GPU nodes before decoding the RM offsets, rejects an empty
+or truncated payload, reports a non-null zero-`paramsSize` parameter buffer as
+unverified, and reports an expected length above the shim's 64 KiB limit:
 
 ```sh
 coverage_status=0
 for capture in "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl"; do
   python3 - "$capture" <<'PY' || coverage_status=$?
 import json
+import os
 import re
 import sys
 
@@ -335,6 +344,14 @@ capture_limit = 1 << 16
 path = sys.argv[1]
 issues = 0
 checked = 0
+class_sizes = {}
+class_size_path = os.environ.get("NV_CAPTURE_ALLOC_CLASS_SIZES", "")
+if class_size_path:
+    with open(class_size_path) as fh:
+        class_sizes = {
+            int(class_id, 0): int(class_size)
+            for class_id, class_size in json.load(fh).items()
+        }
 
 for line_no, line in enumerate(open(path), 1):
     rec = json.loads(line)
@@ -370,6 +387,23 @@ for line_no, line in enumerate(open(path), 1):
     rm_status = int.from_bytes(top_out[status_offset:status_offset + 4], "little")
     if rm_status != 0:
         continue
+
+    if nr == 0x2B:
+        class_id = int.from_bytes(top_in[12:16], "little")
+        class_size = class_sizes.get(class_id)
+        if class_size is None:
+            print(f"{path}:{line_no}: no class parameter size for allocation "
+                  f"class 0x{class_id:x}; payload coverage is unverified",
+                  file=sys.stderr)
+            issues += 1
+            continue
+        if expected != class_size:
+            print(f"{path}:{line_no}: allocation class 0x{class_id:x} declares "
+                  f"paramsSize={expected}, expected class size={class_size}; "
+                  "payload coverage is unverified", file=sys.stderr)
+            issues += 1
+            continue
+        expected = class_size
 
     if expected == 0:
         parameter_pointer = int.from_bytes(top_in[16:24], "little")
@@ -408,9 +442,10 @@ steps are excluded from its payload percentage.  The percentage also covers
 only the payload bytes that remain after the ignore and volatile ranges in
 `tools/ioctl_capture/field_masks.json` are applied.  The resulting claim is
 complete coverage of the retained, **unmasked** bytes for aligned successful
-**RM control and allocation** payloads—not full payload parity.  The shim also
-records nested NVKMS and DRM data, but `replay_diff.py` does not normalize or
-compare those payloads, so this coverage check makes no claim about them.
+RM control payloads and allocation payloads whose release-specific class size
+matched the supplied map—not full payload parity.  The shim also records nested
+NVKMS and DRM data, but `replay_diff.py` does not normalize or compare those
+payloads, so this coverage check makes no claim about them.
 
 ```sh
 python3 tools/ioctl_capture/replay_diff.py diff \
