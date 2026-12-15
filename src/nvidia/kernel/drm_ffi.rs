@@ -25,7 +25,12 @@ static mut DRM_DEVICES: DrmDevices = DrmDevices::new();
 /// allocations share one framebuffer heap and `NVOS32_FUNCTION_INFO` accounts for both.
 /// Before the first attach (and in the unit tests below) this module-local table stands in
 /// and drives exactly the same allocator.
-static mut DRM_VM_TABLE: memory::Table = memory::Table::new();
+/// Typed with the kernel allocator (like the attached node's table), not
+/// the core's `DefaultAlloc`: outside `cfg(test)` builds that alias is
+/// `NoAlloc`, whose slabs can never insert an object, so a pre-attach
+/// surface allocation would always answer `NV_ERR_NO_MEMORY`.
+static mut DRM_VM_TABLE: memory::Table<crate::rmapi_node::kernel_alloc::KernelAlloc> =
+    memory::Table::new();
 
 #[inline(always)]
 unsafe fn devices() -> &'static mut DrmDevices {

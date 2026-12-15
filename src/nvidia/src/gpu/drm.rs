@@ -702,7 +702,10 @@ impl DrmDevices {
                 return req.status;
             }
         };
-        let granted = match table.video_alloc(gpu_id, &mut block, &region) {
+        // Upstream split the test-only `video_alloc` wrapper (which passed
+        // `false`) from production `video_alloc_for_arch`; keep `false` to
+        // preserve this path's original semantics pending per-arch wiring.
+        let granted = match table.video_alloc_for_arch(gpu_id, &mut block, &region, false) {
             Ok(granted) => granted,
             Err(status) => {
                 req.status = rm_status_to_nv(status);
@@ -724,9 +727,11 @@ impl DrmDevices {
                 },
                 p2p: 0,
                 duped: false,
+                device_read_only: false,
             })
             .is_err()
         {
+            #[cfg(test)]
             table.free_scatter_id(granted.scatter_id);
             req.status = NV_ERR_NO_MEMORY;
             return req.status;
@@ -1429,7 +1434,7 @@ mod tests {
 
         let a = vram_request(&mut registry, &mut table, 0x2b, 512 * 1024, 0, 0, 0);
         assert_eq!(a.status, NV_OK);
-        let b = vram_request(&mut registry, &mut table, 0x2b, 512 * 1024, 1, 0, 0);
+        let b = vram_request(&mut registry, &mut table, 0x2b, 512 * 1024, 1, 1, 0);
         assert_eq!(b.status, NV_OK);
         assert_eq!(a.allocated_size, 512 * 1024);
         assert_eq!(b.allocated_size, 512 * 1024);
@@ -1851,4 +1856,6 @@ mod tests {
             NV_ERR_INVALID_ARGUMENT
         );
     }
+
+
 }
