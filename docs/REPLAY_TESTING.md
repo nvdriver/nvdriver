@@ -269,8 +269,12 @@ approval should the operator remove the private directories (omit
 `$payload_dir` when the direct raw-stock workflow was used):
 
 ```sh
+[ -n "${raw_dir:-}" ] && [ -d "$raw_dir" ] || exit 1
 rm -rf -- "$raw_dir"
-rm -rf -- "$payload_dir"  # private-golden workflow only
+if [ -n "${payload_dir:-}" ]; then
+  [ -d "$payload_dir" ] || exit 1
+  rm -rf -- "$payload_dir"
+fi
 ```
 
 Raw captures embed machine-specific identifiers and are intentionally not

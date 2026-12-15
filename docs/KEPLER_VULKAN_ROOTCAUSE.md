@@ -129,7 +129,7 @@ not an established conclusion.
 a host wedge and reboot are acceptable.  Do not run them on `amdsrv` or any
 other production host.**  A fenced timeout bounds only the observer's wait; it
 does not cancel the submission or unblock the proprietary driver's queue, and
-the driver can still deadlock while closing.  Arrange out-of-band recovery
+a close-path task can still remain blocked.  Arrange out-of-band recovery
 before starting the run.
 
 Probes in `analysis/closed-driver-470/probes/`:
