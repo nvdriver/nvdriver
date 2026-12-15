@@ -245,7 +245,7 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 1)' --class ubuntu --class gnu-li
 	load_video
 	set gfxpayload=\$linux_gfx_mode
 	insmod gzio
-	if [[ \$grub_platform == xen ]]; then insmod xzio; insmod lzopio; fi
+	if [ "\$grub_platform" == 'xen' ]; then insmod xzio; insmod lzopio; fi
 	insmod part_gpt
 	insmod ext2
 	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
@@ -258,7 +258,7 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage 2)' --class ubuntu --class gnu-li
 	load_video
 	set gfxpayload=\$linux_gfx_mode
 	insmod gzio
-	if [[ \$grub_platform == xen ]]; then insmod xzio; insmod lzopio; fi
+	if [ "\$grub_platform" == 'xen' ]; then insmod xzio; insmod lzopio; fi
 	insmod part_gpt
 	insmod ext2
 	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
