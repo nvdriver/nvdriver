@@ -2701,6 +2701,9 @@ pub struct GpuFacts {
     pub ce: CeState,
     /// GP104 copy engines discovered from the live P4 FIFO table.
     pub gp104_topology: Option<kernel_ce::Gp104Topology>,
+    /// Bitmask of absent video engines from PTOP (`0x22700`), encoded in the upper bits of
+    /// `class_db::Stage::Loaded` (`STUBBED_NVENC_SHIFT` + `STUBBED_NVDEC_BIT`).
+    pub absent_video_mask: u32,
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
@@ -3067,6 +3070,7 @@ impl GpuFacts {
             swept: false,
             ce: CeState::NotLoaded,
             gp104_topology: None,
+            absent_video_mask: 0,
             video: None,
             vram_total_bytes: 0,
             bars: None,
@@ -3181,10 +3185,24 @@ impl GpuFacts {
         let fuse = self
             .display_fuse
             .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
+        let video_mask = self.absent_video_mask;
+        let apply_video = |stage: Stage| -> Stage {
+            if video_mask == 0 {
+                return stage;
+            }
+            match stage {
+                Stage::Constructed => Stage::Constructed,
+                Stage::Swept(f) => Stage::Loaded(f, video_mask),
+                Stage::Loaded(f, stubbed) => Stage::Loaded(f, stubbed | video_mask),
+            }
+        };
         if let Some(topology) = self.gp104_topology {
-            return Some(Stage::Loaded(fuse, !u32::from(topology.present)));
+            return Some(apply_video(Stage::Loaded(
+                fuse,
+                !u32::from(topology.present) & 0x00ff_ffff,
+            )));
         }
-        Some(match self.ce {
+        Some(apply_video(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
             // unless every copy engine is stubbed.
@@ -3192,7 +3210,7 @@ impl GpuFacts {
             // Failed post-switch snapshot: stub all 9 copy engines so copy-class admission is
             // blocked until a subsequent refresh reads back a verified CE mapping.
             CeState::Invalidated => Stage::Loaded(fuse, 0x1ff),
-        })
+        }))
     }
     /// The class database the engine table is built from; unknown on GV100 when the copy-engine
     /// registers were not read. Maxwell/Pascal fall back to `Stage::Swept(fuse)`.
@@ -12280,7 +12298,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COPY_PASCAL_A
             | channel::CLASS_COPY_PASCAL_B
             | channel::CLASS_NVDEC_GM107
+            | channel::CLASS_NVDEC_GM200
+            | channel::CLASS_NVDEC_GM206
             | channel::CLASS_NVENC_GM107
+            | channel::CLASS_NVENC_GM200
             | channel::CLASS_NVDEC_GP104
             | channel::CLASS_NVDEC
             | channel::CLASS_NVENC_GP104
@@ -14493,8 +14514,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 clear(self.nested);
                 if self.nested.len() >= 8 {
-                    self.nested[0] = 0x01;
-                    self.nested[4] = 0x16;
+                    if matches!(gpu.arch()[0], 0x110 | 0x120) {
+                        // `_nv046913rm` (`OBJBSP+0x1f0`): GM200 reads `BAR0[0x85304]`
+                        // (`NV_PNVDEC_CAP_REG0` = `0x0000_0006` on GM200) into `capsTbl[0..4]`.
+                        self.nested[0] = 0x06;
+                    } else {
+                        self.nested[0] = 0x01;
+                        self.nested[4] = 0x16;
+                    }
                 }
                 status::OK
             }
@@ -14516,8 +14543,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             0x80_1c02 => {
                 clear(params);
                 if params.len() >= 8 {
-                    params[0] = 0x01;
-                    params[4] = 0x16;
+                    if matches!(gpu.arch()[0], 0x110 | 0x120) {
+                        params[0] = 0x06;
+                    } else {
+                        params[0] = 0x01;
+                        params[4] = 0x16;
+                    }
                 }
                 status::OK
             }

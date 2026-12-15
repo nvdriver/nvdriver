@@ -100,13 +100,21 @@ LEGACY_FAMILY_BUNDLES = {
     # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader.
     "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
 }
-# Direct descriptors appended to legacy family packs (GR netlist + FECS/GPCCS/PMU LS sigs & bootloaders):
+# Direct descriptors appended to legacy family packs (GR netlist + FECS/GPCCS/PMU LS sigs & bootloaders
+# + GM200 NVDEC/MSENC Falcon microcode):
 #   GM200: _nv032818rm (0x11482b8 netlist), _nv027445rm (0x1148ac8 FECS sig),
 #          _nv027386rm/_nv027375rm (0x11492f0/0x11493f8 FECS BL img/desc),
 #          _nv029707rm (0x1149c80 GPCCS sig), _nv029649rm/_nv029639rm (0x114a478/0x114a568 GPCCS BL img/desc),
-#          _nv052121rm (0x114b0d8 GM200/GM204 PMU LS sig)
+#          _nv052121rm (0x114b0d8 GM200/GM204 PMU LS sig),
+#          _nv018312rm/_nv018286rm (0x1147028/0x1146ff8 GM200/GM204 NVDEC non-LS img/hdr),
+#          _nv018325rm/_nv018299rm/_nv018348rm (0x1147040/0x1147010/0x1147598 GM200/GM204 NVDEC LS img/hdr/sig),
+#          _nv046334rm/_nv046324rm/_nv046345rm (0x114ac88/0x114adc0/0x114aee0 GM200/GM204 MSENC LS img/hdr/sig)
 LEGACY_FAMILY_DIRECT = {
-    "gm20x": (0x11482b8, 0x1148ac8, 0x11492f0, 0x11493f8, 0x1149c80, 0x114a478, 0x114a568, 0x114b0d8),
+    "gm20x": (
+        0x11482b8, 0x1148ac8, 0x11492f0, 0x11493f8, 0x1149c80, 0x114a478, 0x114a568, 0x114b0d8,
+        0x1147028, 0x1146ff8, 0x1147040, 0x1147010, 0x1147598,
+        0x114ac88, 0x114adc0, 0x114aee0,
+    ),
 }
 
 # Direct descriptors used by the GP104 protected-region image writer.

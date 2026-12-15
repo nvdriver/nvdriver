@@ -1922,6 +1922,89 @@ pub mod fifo {
         (fields == 0).then_some(copy)
     }
 
+    /// Runlist ID and `NV_PMC_ENABLE` reset bit of one video/security engine from PTOP.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PtopEngineInfo {
+        pub runlist: u8,
+        pub reset_bit: u8,
+    }
+
+    /// Video & security engine runlists and PMC reset bits decoded from `NV_PTOP_DEVICE_INFO`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct PtopVideoRunlists {
+        pub nvdec0: Option<PtopEngineInfo>,
+        pub nvenc: [Option<PtopEngineInfo>; 3],
+        pub sec2: Option<PtopEngineInfo>,
+    }
+
+    /// Decode `NVDEC0` (`device_type = 0x10`), `NVENC0..2` (`0x0e`), and `SEC2` (`0x0d`)
+    /// runlist IDs and `NV_PMC_ENABLE` reset bits from the 64-word PTOP device-info table
+    /// (`BAR0 0x22700`, `_nv028142rm`).
+    pub fn ptop_video_runlists(words: impl IntoIterator<Item = u32>) -> Option<PtopVideoRunlists> {
+        let mut out = PtopVideoRunlists::default();
+        let mut fields = 0u8;
+        let mut instance = None;
+        let mut runlist = None;
+        let mut reset_bit = None;
+        let mut engine_type = None;
+
+        for word in words {
+            if word == u32::MAX || word >> 20 == 0xbad {
+                return None;
+            }
+            let tag = word & 3;
+            if word == 0 && fields == 0 {
+                continue;
+            }
+            if tag == 0 || fields & (1 << tag) != 0 {
+                return None;
+            }
+            fields |= 1 << tag;
+            match tag {
+                1 => instance = Some(((word >> 26) & 15) as usize),
+                2 => {
+                    if word & 16 != 0 {
+                        runlist = Some(((word >> 21) & 15) as u8);
+                    }
+                    if word & 4 != 0 {
+                        reset_bit = Some(((word >> 9) & 31) as u8);
+                    }
+                }
+                3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
+                _ => {}
+            }
+            if word >> 31 != 0 {
+                continue;
+            }
+
+            if let (Some(ty), Some(rl)) = (engine_type, runlist) {
+                let info = PtopEngineInfo {
+                    runlist: rl,
+                    reset_bit: reset_bit.unwrap_or(0),
+                };
+                let inst = instance.unwrap_or(0);
+                let slot = match ty {
+                    0x10 if inst == 0 => Some(&mut out.nvdec0),
+                    0x0e => out.nvenc.get_mut(inst),
+                    0x0d if inst == 0 => Some(&mut out.sec2),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    if slot.replace(info).is_some() {
+                        return None;
+                    }
+                }
+            }
+            fields = 0;
+            instance = None;
+            runlist = None;
+            reset_bit = None;
+            engine_type = None;
+        }
+
+        (fields == 0).then_some(out)
+    }
+
     /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
     pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
         [chid & 0x0fff, 0]
@@ -2206,6 +2289,39 @@ mod tests {
                 None,
                 None,
             ])
+        );
+        // Verify PTOP video runlist + PMC reset bit decoding on the GP100 hardware fixture.
+        let gp100_vid = fifo::ptop_video_runlists(gp100).unwrap();
+        assert_eq!(
+            gp100_vid.nvdec0,
+            Some(fifo::PtopEngineInfo {
+                runlist: 1,
+                reset_bit: 15,
+            })
+        );
+        assert_eq!(
+            gp100_vid.nvenc,
+            [
+                Some(fifo::PtopEngineInfo {
+                    runlist: 2,
+                    reset_bit: 18,
+                }),
+                Some(fifo::PtopEngineInfo {
+                    runlist: 4,
+                    reset_bit: 19,
+                }),
+                Some(fifo::PtopEngineInfo {
+                    runlist: 5,
+                    reset_bit: 4,
+                }),
+            ]
+        );
+        assert_eq!(
+            gp100_vid.sec2,
+            Some(fifo::PtopEngineInfo {
+                runlist: 3,
+                reset_bit: 14,
+            })
         );
 
         // A data word with runlist 5 followed by each direct CE type.

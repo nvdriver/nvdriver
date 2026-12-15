@@ -3721,6 +3721,24 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
             };
+            if matches!(facts.arch()[0], 0x110 | 0x120 | 0x130) {
+                if let Some(vid) = nv_rs_core::gpu::legacy_hal::fifo::ptop_video_runlists(
+                    (0u64..64).map(|i| rd(0x2_2700 + i * 4)),
+                ) {
+                    let mut mask = 0u32;
+                    if vid.nvdec0.is_none() {
+                        mask |= nv_rs_core::rmapi::providers::class_db::STUBBED_NVDEC_BIT;
+                    }
+                    for (i, slot) in vid.nvenc.iter().enumerate() {
+                        if slot.is_none() {
+                            mask |= 1u32
+                                << (nv_rs_core::rmapi::providers::class_db::STUBBED_NVENC_SHIFT
+                                    + i as u32);
+                        }
+                    }
+                    facts.absent_video_mask = mask;
+                }
+            }
             let try_rd = |off: u64| -> Option<u32> {
                 let mut v = 0u32;
                 if nv_rs_pci_read32(pci, off, &mut v) != 0 {

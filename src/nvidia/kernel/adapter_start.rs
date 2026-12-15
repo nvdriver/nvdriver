@@ -1841,6 +1841,8 @@ const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 const NOTE_LEGACY_ACR_UNLOAD_ROLLBACK: u32 = 0x4c47_00a3;
+const NOTE_LEGACY_NVDEC0: u32 = 0x4c47_0009;
+const NOTE_LEGACY_NVENC0: u32 = 0x4c47_000a;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2257,7 +2259,14 @@ const GM200_GPCCS_BL_META_DESC: u32 = 0x0114_a568;
 const GM200_PMU_SIG_DESC: u32 = 0x0114_b0d8;
 const GM200_PMU_LS_BUNDLE: u32 = 0x0114_3790;
 const GM200_PMU_OS_VERSION: u32 = 0x0249_8436;
-const GM200_WPR1_BYTES: u32 = 0x8_0000; // 512 KiB (PMU LS + FECS LS + GPCCS LS)
+const GM200_WPR1_BYTES: u32 = 0xc_0000; // 768 KiB (PMU LS + FECS LS + GPCCS LS + NVDEC LS + NVENC0 LS)
+const GM200_NVDEC_LS_UCODE_DESC: u32 = 0x0114_7040; // _nv018325rm (GM200 NVDEC LS img, 87,552 B)
+const GM200_NVDEC_LS_HDR_DESC: u32 = 0x0114_7010; // _nv018299rm (GM200 NVDEC LS hdr, 364 B)
+const GM200_NVDEC_LS_SIG_DESC: u32 = 0x0114_7598; // _nv018348rm (GM200 NVDEC LS sig, 192 B)
+const GM200_MSENC_UCODE_DESC: u32 = 0x0114_ac88; // _nv046334rm (OBJMSENC+0x218, 99,840 B)
+const GM200_MSENC_HDR_DESC: u32 = 0x0114_adc0; // _nv046324rm (OBJMSENC+0x230, 236 B)
+const GM200_MSENC_LS_SIG_DESC: u32 = 0x0114_aee0; // _nv046345rm (GM200/GM204 MSENC LS sig, 192 B, fid=5)
+const FALCON_MSENC: u32 = 5;
 
 fn gm200_pmu_args_offset(dmem_bytes: u32) -> Result<u32, i32> {
     if !(0x30..=0x1_0000).contains(&dmem_bytes) {
@@ -2282,11 +2291,19 @@ struct Gm200GrScratch {
     gpccs_bl_len: usize,
     gpccs_meta: [u8; 32],
     gpccs_meta_len: usize,
+    nvdec_sig: [u8; 256],
+    nvdec_sig_len: usize,
+    nvdec_hdr: [u8; 512],
+    nvdec_hdr_len: usize,
+    nvenc_sig: [u8; 256],
+    nvenc_sig_len: usize,
+    nvenc_hdr: [u8; 512],
+    nvenc_hdr_len: usize,
     pmu_sig: [u8; 256],
     pmu_sig_len: usize,
     pmu_loader: [u8; 1024],
     pmu_loader_len: usize,
-    wpr_blob: [u8; 0x4_8000],
+    wpr_blob: [u8; 0x9_0000],
     gpc_tpc_counts: [u8; 32],
     gpc_count: u8,
     tpc_count: u8,
@@ -2714,7 +2731,9 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     wpr_start: u64,
     pmu_bl_imem_off: u32,
     expected_args_off: u32,
-) -> Result<(), i32> {
+    boot_nvdec: bool,
+    boot_nvenc: bool,
+) -> Result<(u32, u32, u32), i32> {
     use nv_rs_core::gpu::{
         evo_v0205::{
             mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem, v1_pte_vidmem,
@@ -2970,7 +2989,31 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
         {
             return Err(-5);
         }
-        return Ok(());
+        let mut nvdec_rc = 0xffu32;
+        if boot_nvdec {
+            if let Ok(rc) = gm200_pmu_fbq_rpc(
+                guard,
+                pmu_surface,
+                init.memory_offset,
+                4,
+                &pmu_fbq::bootstrap_request(nv_rs_core::gpu::wpr_blob::FALCON_NVDEC, false),
+            ) {
+                nvdec_rc = u32::from(rc);
+            }
+        }
+        let mut nvenc_rc = 0xffu32;
+        if boot_nvenc {
+            if let Ok(rc) = gm200_pmu_fbq_rpc(
+                guard,
+                pmu_surface,
+                init.memory_offset,
+                5,
+                &pmu_fbq::bootstrap_request(FALCON_MSENC, false),
+            ) {
+                nvenc_rc = u32::from(rc);
+            }
+        }
+        return Ok((0, nvdec_rc, nvenc_rc));
     }
 
     // DMEM queue transport (GM200 `0x114f668`): validate DMEM cursor, `pmu_init::decode`
@@ -3052,7 +3095,7 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     {
         return Err(-5);
     }
-    if gm200_pmu_dmem_rpc(
+    let fecs_rc = gm200_pmu_dmem_rpc(
         guard,
         cmdq_off,
         cmdq_end,
@@ -3061,11 +3104,11 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
         pool_off,
         2,
         &pmu_fbq::bootstrap_request(pmu_fbq::FALCON_FECS, true),
-    )? != 0
-    {
+    )?;
+    if fecs_rc != 0 {
         return Err(-5);
     }
-    if gm200_pmu_dmem_rpc(
+    let gpccs_rc = gm200_pmu_dmem_rpc(
         guard,
         cmdq_off,
         cmdq_end,
@@ -3074,11 +3117,56 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
         pool_off,
         3,
         &pmu_fbq::bootstrap_request(pmu_fbq::FALCON_GPCCS, true),
-    )? != 0
-    {
+    )?;
+    if gpccs_rc != 0 {
         return Err(-5);
     }
-    Ok(())
+    let mut nvdec_rc = 0xffu32;
+    if boot_nvdec {
+        if let Ok(rc) = gm200_pmu_dmem_rpc(
+            guard,
+            cmdq_off,
+            cmdq_end,
+            msgq_off,
+            msgq_end,
+            pool_off,
+            4,
+            &pmu_fbq::bootstrap_request(nv_rs_core::gpu::wpr_blob::FALCON_NVDEC, false),
+        ) {
+            nvdec_rc = rc;
+        }
+    }
+    let mut nvenc_rc = 0xffu32;
+    if boot_nvenc {
+        if let Ok(rc) = gm200_pmu_dmem_rpc(
+            guard,
+            cmdq_off,
+            cmdq_end,
+            msgq_off,
+            msgq_end,
+            pool_off,
+            5,
+            &pmu_fbq::bootstrap_request(FALCON_MSENC, false),
+        ) {
+            nvenc_rc = rc;
+            if nvenc_rc != 0 {
+                if let Ok(rc2) = gm200_pmu_dmem_rpc(
+                    guard,
+                    cmdq_off,
+                    cmdq_end,
+                    msgq_off,
+                    msgq_end,
+                    pool_off,
+                    6,
+                    &pmu_fbq::bootstrap_request(FALCON_MSENC, true),
+                ) {
+                    nvenc_rc = (nvenc_rc << 8) | (rc2 & 0xff);
+                }
+            }
+        }
+    }
+    let gr_rc = ((fecs_rc & 0xff) << 8) | (gpccs_rc & 0xff);
+    Ok((gr_rc, nvdec_rc, nvenc_rc))
 }
 
 #[inline(never)]
@@ -3205,26 +3293,10 @@ const GM200_FIRMWARE_VRAM_RESERVE: u64 = 0x0080_0000;
 /// queries `FECS_METHOD_DISCOVER_IMAGE_SIZE`, and populates `scratch` for golden init.
 /// Sets `*wpr1_locked = true` as soon as ACR HS locks WPR1 so callers always unlock WPR1 on error.
 #[inline(never)]
-fn gm200_boot_acr_and_fecs(
-    pci: *mut core::ffi::c_void,
-    guard: &mut LockedGpuRegisters,
+fn gm200_unpack_wpr_assets(
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
-    phys_vram_bytes: u64,
     scratch: &mut Gm200GrScratch,
-    acr_scratch: &mut LegacyAcrScratch,
-    wpr1_locked: &mut bool,
-    acr_falcon_halted: &mut bool,
-) -> Result<u64, i32> {
-    use nv_rs_core::gpu::{
-        gr_images::{Architecture, Images},
-        gr_netlist::{Limits as NetLimits, Netlist},
-        legacy_hal::{chip::ChipId, pre_gsp_boot},
-        lsf_entry::{self, BootstrapOwner, Entry, Loader, Policy},
-        lsf_image::{Assets, Kind, Plan, Signature},
-        pmu_ls_start,
-    };
-
-    // 1. Unpack GM200 netlist + PMU/FECS/GPCCS bootloaders & LSF signatures from gm20x.fw.
+) -> Result<(), i32> {
     scratch.netlist_len =
         gm200_unpack_direct(pack, GM200_NETLIST_DESC, &mut scratch.ws, &mut scratch.netlist)?;
     scratch.fecs_sig_len =
@@ -3264,6 +3336,123 @@ fn gm200_boot_acr_and_fecs(
         &mut scratch.ws,
         &mut scratch.pmu_loader,
     )?;
+    scratch.nvdec_sig_len = gm200_unpack_direct(
+        pack,
+        GM200_NVDEC_LS_SIG_DESC,
+        &mut scratch.ws,
+        &mut scratch.nvdec_sig,
+    )
+    .unwrap_or(0);
+    scratch.nvdec_hdr_len = gm200_unpack_direct(
+        pack,
+        GM200_NVDEC_LS_HDR_DESC,
+        &mut scratch.ws,
+        &mut scratch.nvdec_hdr,
+    )
+    .unwrap_or(0);
+    scratch.nvenc_sig_len = gm200_unpack_direct(
+        pack,
+        GM200_MSENC_LS_SIG_DESC,
+        &mut scratch.ws,
+        &mut scratch.nvenc_sig,
+    )
+    .unwrap_or(0);
+    scratch.nvenc_hdr_len = gm200_unpack_direct(
+        pack,
+        GM200_MSENC_HDR_DESC,
+        &mut scratch.ws,
+        &mut scratch.nvenc_hdr,
+    )
+    .unwrap_or(0);
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_write_segments_ls_slot(
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    wpr_start: u64,
+    next_offset: u32,
+    wpr_slot: usize,
+    is_nvenc: bool,
+    scratch: &mut Gm200GrScratch,
+) -> Result<(u32, Option<u64>), i32> {
+    use nv_rs_core::gpu::{
+        lsf_entry::{BootstrapOwner, Entry, Policy, Segments},
+        lsf_image::Signature,
+    };
+    let ucode_desc = if is_nvenc {
+        GM200_MSENC_UCODE_DESC
+    } else {
+        GM200_NVDEC_LS_UCODE_DESC
+    };
+    let Some(img_rec) = pack.descriptor(ucode_desc) else {
+        return Ok((next_offset, None));
+    };
+    let (sig_slice, hdr_slice) = if is_nvenc {
+        (
+            &scratch.nvenc_sig[..scratch.nvenc_sig_len],
+            &scratch.nvenc_hdr[..scratch.nvenc_hdr_len],
+        )
+    } else {
+        (
+            &scratch.nvdec_sig[..scratch.nvdec_sig_len],
+            &scratch.nvdec_hdr[..scratch.nvdec_hdr_len],
+        )
+    };
+    if sig_slice.is_empty() || hdr_slice.is_empty() {
+        return Ok((next_offset, None));
+    }
+    let Ok(sig) = Signature::parse(sig_slice) else {
+        return Ok((next_offset, None));
+    };
+    let Ok(segs) = Segments::parse(hdr_slice) else {
+        return Ok((next_offset, None));
+    };
+    let policy = Policy {
+        bootstrap_owner: BootstrapOwner::None,
+        falcon_3a2: false,
+        owner_513: false,
+    };
+    let mut entry = Entry::from_segments(sig, segs, img_rec.header.decoded_size, policy);
+    let pl = entry.place(next_offset).map_err(|_| -22)?;
+    let total_blob = (pl.next_offset.checked_add(0xfff).ok_or(-22)? & !0xfff) as usize;
+    if total_blob > scratch.wpr_blob.len() || total_blob > GM200_WPR1_BYTES as usize {
+        return Err(-12);
+    }
+    let hdr_off = wpr_slot * 24;
+    let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(pl.lsb_offset as usize);
+    entry
+        .write_headers(&mut hdr_area[hdr_off..hdr_off + 24], &mut rest[0..240], true)
+        .map_err(|_| -22)?;
+    let len = entry.image_bytes() as usize;
+    let decoded = gm200_unpack_direct(
+        pack,
+        ucode_desc,
+        &mut scratch.ws,
+        &mut scratch.wpr_blob[pl.image_offset as usize..pl.image_offset as usize + len],
+    )?;
+    if decoded != len {
+        return Err(-22);
+    }
+    Ok((pl.next_offset, Some(wpr_start + u64::from(pl.image_offset))))
+}
+
+#[inline(never)]
+fn gm200_compose_wpr1(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    wpr_start: u64,
+    scratch: &mut Gm200GrScratch,
+) -> Result<(usize, u32, u32, Option<u64>, Option<u64>), i32> {
+    use nv_rs_core::gpu::{
+        gr_images::{Architecture, Images},
+        gr_netlist::{Limits as NetLimits, Netlist},
+        lsf_entry::{self, BootstrapOwner, Entry, Loader, Policy},
+        lsf_image::{Assets, Kind, Plan, Signature},
+        pmu_ls_start,
+    };
+
+    gm200_unpack_wpr_assets(pack, scratch)?;
     let pmu_img_rec = pack.tagged(GM200_PMU_LS_BUNDLE, 0x23).ok_or(-2)?;
     let pmu_img_bytes = pmu_img_rec.header.decoded_size;
     let pmu_loader = Loader::parse(&scratch.pmu_loader[..scratch.pmu_loader_len]).map_err(|_| -22)?;
@@ -3388,31 +3577,28 @@ fn gm200_boot_acr_and_fecs(
     let mut pmu_entry = Entry::from_loader(pmu_sig, pmu_loader, pmu_img_bytes, policy);
     let mut fecs_entry = Entry::from_plan(&fecs_plan, policy);
     let mut gpccs_entry = Entry::from_plan(&gpccs_plan, policy);
-    let cursor = lsf_entry::initial_cursor(3, 0).map_err(|_| -22)?;
+    let has_nvdec = scratch.nvdec_sig_len != 0
+        && scratch.nvdec_hdr_len != 0
+        && pack.descriptor(GM200_NVDEC_LS_UCODE_DESC).is_some();
+    let has_nvenc = scratch.nvenc_sig_len != 0
+        && scratch.nvenc_hdr_len != 0
+        && pack.descriptor(GM200_MSENC_UCODE_DESC).is_some();
+    let client_count: u16 = 3 + u16::from(has_nvdec) + u16::from(has_nvenc);
+    let cursor = lsf_entry::initial_cursor(client_count, 0).map_err(|_| -22)?;
     let pmu_pl = pmu_entry.place(cursor).map_err(|_| -22)?;
     let fecs_pl = fecs_entry.place(pmu_pl.next_offset).map_err(|_| -22)?;
     let gpccs_pl = gpccs_entry.place(fecs_pl.next_offset).map_err(|_| -22)?;
-    let total_blob = (gpccs_pl.next_offset.checked_add(0xfff).ok_or(-22)? & !0xfff) as usize;
-    if total_blob > scratch.wpr_blob.len() || total_blob > GM200_WPR1_BYTES as usize {
-        return Err(-12);
-    }
 
-    for b in scratch.wpr_blob[..total_blob].iter_mut() {
+    for b in scratch.wpr_blob.iter_mut() {
         *b = core::hint::black_box(0);
     }
 
-    let phys_top = phys_vram_bytes & !0x000f_ffff;
-    if phys_top < 0x0400_0000 {
-        return Err(-12);
-    }
-    let wpr_start = phys_top - 0x0040_0000;
     let pmu_hwcfg = guard.read(pmu_ls_start::HWCFG)?;
     if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(pmu_hwcfg) {
         return Err(-5);
     }
     let pmu_args_off = gm200_pmu_args_offset(pmu_ls_start::dmem_bytes(pmu_hwcfg))?;
-    // Write WPR headers (PMU slot 0, FECS slot 1, GPCCS slot 2, terminator slot 3) and LSB headers
-    // directly in `scratch.wpr_blob` (avoiding stack zero-init `memset`).
+    // Write WPR headers (PMU slot 0, FECS slot 1, GPCCS slot 2) and LSB headers.
     {
         let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(pmu_pl.lsb_offset as usize);
         pmu_entry
@@ -3426,10 +3612,6 @@ fn gm200_boot_acr_and_fecs(
         gpccs_entry
             .write_headers(&mut hdr_area[48..72], &mut rest[0..240], true)
             .map_err(|_| -22)?;
-        // Terminator at slot 3 (+72): falcon_id = 0xffff_ffff.
-        for i in 0..4 {
-            scratch.wpr_blob[72 + i] = core::hint::black_box(0xff);
-        }
     }
     // Unpack PMU LS image directly into WPR blob and write its 84-byte boot descriptor.
     let pmu_decoded = gm200_unpack_tagged(
@@ -3484,13 +3666,95 @@ fn gm200_boot_acr_and_fecs(
         )
         .map_err(|_| -22)?;
 
+    let mut next_slot = 3usize;
+    let (after_nvdec, nvdec_wpr_addr) = if has_nvdec {
+        let res = gm200_write_segments_ls_slot(
+            pack,
+            wpr_start,
+            gpccs_pl.next_offset,
+            next_slot,
+            false,
+            scratch,
+        )?;
+        if res.1.is_some() {
+            next_slot += 1;
+        }
+        res
+    } else {
+        (gpccs_pl.next_offset, None)
+    };
+    let (end_off, nvenc_wpr_addr) = if has_nvenc {
+        let res = gm200_write_segments_ls_slot(
+            pack,
+            wpr_start,
+            after_nvdec,
+            next_slot,
+            true,
+            scratch,
+        )?;
+        if res.1.is_some() {
+            next_slot += 1;
+        }
+        res
+    } else {
+        (after_nvdec, None)
+    };
+    let term_off = next_slot * 24;
+    for i in 0..4 {
+        scratch.wpr_blob[term_off + i] = core::hint::black_box(0xff);
+    }
+    let total_blob = (end_off.checked_add(0xfff).ok_or(-22)? & !0xfff) as usize;
+    if total_blob > scratch.wpr_blob.len() || total_blob > GM200_WPR1_BYTES as usize {
+        return Err(-12);
+    }
+    Ok((
+        total_blob,
+        pmu_bl_imem_off,
+        pmu_args_off,
+        nvdec_wpr_addr,
+        nvenc_wpr_addr,
+    ))
+}
+
+#[inline(never)]
+fn gm200_boot_acr_and_fecs(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    phys_vram_bytes: u64,
+    scratch: &mut Gm200GrScratch,
+    acr_scratch: &mut LegacyAcrScratch,
+    wpr1_locked: &mut bool,
+    acr_falcon_halted: &mut bool,
+) -> Result<u64, i32> {
+    use nv_rs_core::gpu::{
+        gr_netlist::{Limits as NetLimits, Netlist},
+        legacy_hal::{chip::ChipId, pre_gsp_boot},
+    };
+
+    let phys_top = phys_vram_bytes & !0x000f_ffff;
+    if phys_top < 0x0400_0000 {
+        return Err(-12);
+    }
+    let wpr_start = phys_top - 0x0040_0000;
+    let (total_blob, pmu_bl_imem_off, pmu_args_off, nvdec_wpr_addr, nvenc_wpr_addr) =
+        gm200_compose_wpr1(guard, pack, wpr_start, scratch)?;
+    let netlist = Netlist::parse(
+        &scratch.netlist[..scratch.netlist_len],
+        NetLimits {
+            max_bytes: scratch.netlist_len,
+            max_regions: 64,
+        },
+    )
+    .map_err(|_| -22)?;
+
     // Establish before any MMU/PMC write, engine reset, or WPR1 shadow upload that the loaded
     // pack carries valid, unpackable GM200 ACR unload and load images (including the load
     // image's 0x278-byte FLCN_ACR_DESC window at `os_data_off + 0x200`).
     preflight_gm200_acr_pack(guard, pack, acr_scratch)?;
 
-    // 2. Enable per-VAS big-page-size bit (`0x100c80[11]`), ensure PFIFO/PGRAPH/PMU/CE enabled
-    //    (keeping PDISP bit 30 untouched!), and reset PGRAPH cleanly.
+    // 2. Enable per-VAS big-page-size bit (`0x100c80[11]`), ensure PFIFO/PGRAPH/PMU/CE/NVDEC/NVENC0
+    //    enabled (keeping PDISP bit 30 untouched!), and reset them cleanly.
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
     let mmu_ctrl = guard.read(0x10_0c80)?;
     if is_pri_fault_word(mmu_ctrl) {
@@ -3504,7 +3768,15 @@ fn gm200_boot_acr_and_fecs(
     if is_pri_fault_word(pmc) {
         return Err(-5);
     }
-    let want_pmc = pmc | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 13) | (1 << 21);
+    let want_pmc = pmc
+        | (1 << 6)
+        | (1 << 7)
+        | (1 << 8)
+        | (1 << 12)
+        | (1 << 13)
+        | (1 << 15)
+        | (1 << 18)
+        | (1 << 21);
     if want_pmc != pmc {
         guard.write(0x200, want_pmc)?;
         let _ = guard.read(0x200)?;
@@ -3534,16 +3806,29 @@ fn gm200_boot_acr_and_fecs(
         }
     }
 
-    // Pulse PFIFO + PGRAPH + CE0..2 reset (`NV_PMC_ENABLE` bits 6, 7, 8, 12, 21 — leaving
-    // PMU bit 13 and PDISP bit 30 untouched) + clear pending GR/PFIFO interrupts so any
-    // wedged PFIFO/PBDMA/FECS state from a prior session is cleanly reset.
-    let reset_mask = (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 21);
+    // Pulse PFIFO + PGRAPH + CE0..2 + NVDEC0 + NVENC0 reset (`NV_PMC_ENABLE` bits 6, 7, 8, 12, 15,
+    // 18, 21 — leaving PMU bit 13 and PDISP bit 30 untouched) + clear pending GR/PFIFO interrupts.
+    let reset_mask = (1 << 6) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 15) | (1 << 18) | (1 << 21);
     guard.write(0x200, want_pmc & !reset_mask)?;
     let _ = guard.read(0x200)?;
     unsafe { nv_rs_os_busy_us(100) };
     guard.write(0x200, want_pmc)?;
     let _ = guard.read(0x200)?;
     unsafe { nv_rs_os_busy_us(100) };
+    for (enabled, base) in [
+        (nvdec_wpr_addr.is_some(), 0x08_4000u32),
+        (nvenc_wpr_addr.is_some(), 0x1c_8000u32),
+    ] {
+        if enabled {
+            for _ in 0..10_000 {
+                let v = guard.read(base + 0x10c).unwrap_or(u32::MAX);
+                if v == u32::MAX || (v & 0x6) == 0 {
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1) };
+            }
+        }
+    }
     guard.write(0x7_0000, 1)?;
     let mut flushed = false;
     for _ in 0..10_000 {
@@ -3650,8 +3935,15 @@ fn gm200_boot_acr_and_fecs(
     *wpr1_locked = true;
 
     // 5b. Start PMU LS (bootstrapped into LS mode by ACR_LOAD) and send UNIT_ACR
-    //     region + FECS/GPCCS bootstrap requests so PMU loads FECS & GPCCS in LS mode.
-    gm200_boot_pmu_ls_and_bootstrap_gr(guard, wpr_start, pmu_bl_imem_off, pmu_args_off)?;
+    //     region + FECS/GPCCS/NVDEC/NVENC0 bootstrap requests so PMU loads them in LS mode.
+    let (_gr_ls_rc, nvdec_ls_rc, nvenc_ls_rc) = gm200_boot_pmu_ls_and_bootstrap_gr(
+        guard,
+        wpr_start,
+        pmu_bl_imem_off,
+        pmu_args_off,
+        nvdec_wpr_addr.is_some(),
+        nvenc_wpr_addr.is_some(),
+    )?;
 
     // 6. Start LS-bootstrapped FECS & GPCCS (`falcon_ls_start::fecs_start` / `gpccs_start` +
     //    `gr_fecs_start`: clear mailbox 0 via 0x409840, program 0x409a20 = 0x80000002,
@@ -3728,7 +4020,14 @@ fn gm200_boot_acr_and_fecs(
         guard.write(0x2a04, w | 0x3fff_ffff)?;
         for p in 0u32..3 {
             guard.write(0x4_012c + p * 0x2000, 0x000f_4240)?;
+            let v = read_checked(guard, 0x4_013c + p * 0x2000)?;
+            guard.write(0x4_013c + p * 0x2000, v & !0x800)?;
+            guard.write(0x4_0108 + p * 0x2000, 0xffff_ffff)?;
+            guard.write(0x4_010c + p * 0x2000, 0xffff_f7ff)?;
+            guard.write(0x4_0148 + p * 0x2000, 0xffff_ffff)?;
+            guard.write(0x4_014c + p * 0x2000, 0xffff_ffff)?;
         }
+        let _ = guard.write(0x2258, 0x30);
     }
 
     // 7. Probe GM200 GPC/TPC/PPC floorsweep for golden context initialization,
@@ -3830,7 +4129,86 @@ fn gm200_boot_acr_and_fecs(
             scratch.preempt_ctx_size = 0;
         }
     }
+    gm200_boot_video_engines(
+        pci,
+        guard,
+        nvdec_wpr_addr.filter(|_| nvdec_ls_rc == 0),
+        nvenc_wpr_addr.filter(|_| (nvenc_ls_rc & 0xff) == 0),
+    );
     Ok(main_size)
+}
+
+/// Starts an ACR-bootstrapped LS segment-table video Falcon (`NVDEC0` at `0x84000` or
+/// `NVENC0` at `0x1c8000`) on GM200 following `_nv028401rm`: program `IRQMSET`/`IRQDEST`,
+/// wait `DMATRFCMD` not-full, set `DMATRFBASE = wpr_addr >> 8` (32-bit only on Maxwell
+/// Falcon v5), zero `DMATRFMOFFS`/`DMATRFFBOFFS`, trigger `STARTCPU` via `CPUCTL_ALIAS`
+/// (`+0x130`) when `CPUCTL.ALIAS_EN` (`bit 6`) is set, and enable `ITFEN` (`CTXEN | MTHDEN`).
+#[inline(never)]
+fn gm200_start_ls_video_falcon(
+    guard: &mut LockedGpuRegisters,
+    base: u32,
+    wpr_addr: u64,
+) -> u32 {
+    // `_nv028467rm` (`flcnEnable` 0x577892): write `NV_PMC_BOOT_0` to `FALCON_RM` (+0x84)
+    // before starting the Falcon so LS ucode knows the chip identity (`0x1200_00a1` on GM200).
+    if let Ok(boot0) = guard.read(0x0) {
+        let _ = guard.write(base + 0x084, boot0);
+    }
+    let _ = guard.write(base + 0x010, 0xffd2); // IRQMSET
+    let _ = guard.write(base + 0x01c, 0xfff2); // IRQDEST
+    for _ in 0..10_000 {
+        let v = guard.read(base + 0x118).unwrap_or(u32::MAX);
+        if v == u32::MAX || (v & 1) == 0 {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    let _ = guard.write(base + 0x110, (wpr_addr >> 8) as u32);
+    let _ = guard.write(base + 0x114, 0);
+    let _ = guard.write(base + 0x11c, 0);
+    let cpuctl = guard.read(base + 0x100).unwrap_or(0);
+    let start_reg = if cpuctl & 0x40 != 0 { 0x130 } else { 0x100 };
+    let _ = guard.write(base + start_reg, 0x2); // STARTCPU
+    if let Ok(pre_itfen) = guard.read(base + 0x048) {
+        let _ = guard.write(base + 0x048, pre_itfen | 3);
+    }
+    unsafe { nv_rs_os_busy_us(50) };
+    let irqmask = guard.read(base + 0x018).unwrap_or(0);
+    let after_cpu = guard.read(base + 0x100).unwrap_or(0);
+    let itfen = guard.read(base + 0x048).unwrap_or(0);
+    let idle = guard.read(base + 0x04c).unwrap_or(0);
+    ((irqmask & 0xff) << 24)
+        | ((idle & 0xff) << 16)
+        | ((after_cpu & 0xff) << 8)
+        | (itfen & 0xff)
+}
+
+/// Best-effort GM200 LS NVDEC0 (`0x84000`) and LS NVENC0 (`0x1c8000`) Falcon start after
+/// PMU `UNIT_ACR` has bootstrapped their authenticated WPR1 images into LS mode.
+#[inline(never)]
+fn gm200_boot_video_engines(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    nvdec_wpr_addr: Option<u64>,
+    nvenc_wpr_addr: Option<u64>,
+) {
+    let Some(ptop) = nv_rs_core::gpu::legacy_hal::fifo::ptop_video_runlists(
+        (0..64).map(|i| guard.read(0x2_2700 + i * 4).unwrap_or(u32::MAX)),
+    ) else {
+        return;
+    };
+    if let (Some(_), Some(wpr_addr)) = (ptop.nvdec0, nvdec_wpr_addr) {
+        let status = gm200_start_ls_video_falcon(guard, 0x08_4000, wpr_addr);
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_LEGACY_NVDEC0, status);
+        }
+    }
+    if let (Some(_), Some(wpr_addr)) = (ptop.nvenc[0], nvenc_wpr_addr) {
+        let status = gm200_start_ls_video_falcon(guard, 0x1c_8000, wpr_addr);
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_LEGACY_NVENC0, status);
+        }
+    }
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
