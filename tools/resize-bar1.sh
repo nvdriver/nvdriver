@@ -100,7 +100,7 @@ gpus=$(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}')
 for dev in $gpus; do
   p=$(readlink -f "/sys/bus/pci/devices/$dev")
   port=$(echo "$p" | grep -o '[0-9a-f]\{4\}:[0-9a-f]\{2\}:[0-9a-f]\{2\}\.[0-9a-f]' | head -1)
-  case " $ports " in *" $port "*) ;; *) ports+="$port";; esac
+  case " $ports " in *" $port "*) ;; *) ports+=" $port";; esac
 done
 echo "root ports:$ports"
 if [[ -z "$ports" ]]; then
