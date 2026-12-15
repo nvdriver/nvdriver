@@ -697,6 +697,36 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
+TEARDOWN_DEFERRED_MARKER = "NV_RS_VFIO_TEARDOWN_DEFERRED"
+
+
+def build_post_command_block(unload_block: str) -> str:
+    """Generated guest shell that runs after the workload command.
+
+    A zero RC takes the normal path: unbind, unload, dump evidence and power
+    off.  Any nonzero RC must not unbind, unload or power off.  The guest
+    prints an explicit deferral marker and idles until the caller's finite
+    QEMU deadline kills the VM.  In particular, a CUDA child timeout or any
+    other workload failure must never reach in-guest teardown, matching the
+    harness no-unbind failure policy.
+    """
+    evidence = (
+        "dmesg | grep -E 'unload: (falcon reset failed|GSP mailbox0|BAR0 reads all-ones)"
+        "|GSP-RM not confirmed stopped|4752001a|BUG:|Oops:|Kernel panic' || true\n"
+        "dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120\n"
+    )
+    return f"""if [ "$RC" -ne 0 ]; then
+    echo "{TEARDOWN_DEFERRED_MARKER} rc=$RC; skipping unbind, rmmod and poweroff until the external QEMU deadline"
+{evidence}    while :; do
+        sleep 3600
+    done
+fi
+{unload_block}
+{evidence}sync
+poweroff -f
+"""
+
+
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
     fs = out_dir / "root"
     if fs.exists():
@@ -880,12 +910,7 @@ echo "NV_RS_VFIO_RUN_START"
 {guest_cmd}
 RC=$?
 echo "NV_RS_VFIO_RUN_END rc=$RC"
-{unload_block}
-dmesg | grep -E 'unload: (falcon reset failed|GSP mailbox0|BAR0 reads all-ones)|GSP-RM not confirmed stopped|4752001a|BUG:|Oops:|Kernel panic' || true
-dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
-sync
-poweroff -f
-"""
+{build_post_command_block(unload_block)}"""
     init_path = fs / "init"
     init_path.write_text(init_script)
     init_path.chmod(0o755)
