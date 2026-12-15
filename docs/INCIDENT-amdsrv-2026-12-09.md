@@ -12,12 +12,15 @@ running. This is an incident record, not current recovery guidance.
 ## What I did
 
 I was running an extra confirmation around the separately observed NVIDIA 470
-Kepler device loss in a timeline-semaphore probe sequence.  The retained
-standalone submit did not form a valid timeline-signal mapping, and the
-application probe source is not retained here, so the timeline-specific cause
-remained unresolved.  The mechanism of the ZAC-decode segfault was also
-unknown (see `KEPLER_VULKAN_ROOTCAUSE.md`); this incident concerns the
-unbounded-wait probe below.
+Kepler device loss in a timeline-semaphore probe sequence.  The historical
+standalone sources at upstream revision `0c00a7f9`
+(`analysis/closed-driver-470/probes/semtest.c` and `tlsprobe.c`) did not form
+a valid timeline-signal mapping; the current follow-up sources do, but were
+not used for the reported historical result.  The application probe source is
+not retained here, so the timeline-specific cause remained unresolved.  The
+mechanism of the ZAC-decode segfault was also unknown (see
+`KEPLER_VULKAN_ROOTCAUSE.md`); this incident concerns the unbounded-wait probe
+below.
 
 `/tmp/opencode/kepler-470/semtest.c` walks the Vulkan semaphore paths in order:
 plain submit, binary-semaphore signal, **binary-semaphore wait**, timeline
@@ -104,9 +107,11 @@ across that power cycle.
 - Docker containers, `ollama`, `netdata`, and the other services returned; the
   later ZONOS3 measurements show the workload running on the Kaveri.
 - **Do not use the proprietary NVIDIA Vulkan path on this card.** A
-  capability gate can prevent the observed semaphore-probe submit, but it
-  cannot make the driver's already-observed blocked close path safe. Keep
-  ZONOS3 on the Kaveri/RADV path. See
+  driver-identity capability gate can prevent the patched application's
+  timeline-submit probe before it issues that submit.  It cannot prevent the
+  standalone `semtest.c` section C binary-semaphore wait on an unsignalled
+  semaphore, nor make the driver's already-observed blocked close path safe.
+  Keep ZONOS3 on the Kaveri/RADV path. See
   `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md` and
   `KEPLER_VULKAN_ROOTCAUSE.md`.
 

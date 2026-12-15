@@ -197,7 +197,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             self.assertEqual(timed.returncode, 124, timed.stdout + timed.stderr)
 
-            for bad_timeout in ("--help", "0", "-5", "abc"):
+            for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
                     ["sh", tmp_script, "run", "sub/bad_timeout", "--", "true"],
                     env={**allow_env, "CAPTURE_TIMEOUT": bad_timeout},

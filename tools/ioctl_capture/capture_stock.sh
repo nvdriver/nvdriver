@@ -108,10 +108,14 @@ run)
     fi
     timeout_s=${CAPTURE_TIMEOUT:-120}
     case "$timeout_s" in
-    ""|*[!0-9]*|0)
+    ""|*[!0-9]*)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2 ;;
     esac
+    if printf '%s\n' "$timeout_s" | grep -Eq '^0+$'; then
+        echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
+        exit 2
+    fi
     # Do not destroy any previous diagnostics until all preflight checks pass.
     private_capture_file "$out"
     private_capture_file "$stdout"

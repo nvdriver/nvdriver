@@ -110,14 +110,17 @@ The sequence that produced it:
    to signal it, then `vkWaitSemaphores`.  The application probe source is not
    retained in this checkout, so its exact Vulkan signal mapping cannot be
    verified here.
-3. That submit returned `VK_ERROR_DEVICE_LOST`.  The retained standalone
-   `semtest.c` and `tlsprobe.c` versions supplied
+3. That submit returned `VK_ERROR_DEVICE_LOST`.  The historical standalone
+   sources at upstream revision `0c00a7f9`
+   (`analysis/closed-driver-470/probes/semtest.c` and `tlsprobe.c`) supplied
    `VkTimelineSemaphoreSubmitInfo` signal values but omitted
    `VkSubmitInfo::pSignalSemaphores` and `signalSemaphoreCount`; the
    historical `semtest.c` also reused its command buffer without resetting it.
    Their `VK_ERROR_DEVICE_LOST` results therefore do **not** establish a
-   failure of timeline-signal handling.  The application probe's source is
-   also absent,
+   failure of timeline-signal handling.  The current probe sources in this
+   follow-up set the signal count and list, reset reused resources, and stop on
+   operation failure; they are not the sources of the reported historical
+   result.  The application probe's source is also absent,
    so its timeline-specific role remains unresolved.
 4. The application probe then called `vkWaitSemaphores`, which blocked for
    about 2 s and returned `-4`.

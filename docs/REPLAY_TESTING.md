@@ -106,11 +106,15 @@ gcc -shared -fPIC -O1 -pthread \
 
 capture_timeout_s=${CAPTURE_TIMEOUT:-120}
 case "$capture_timeout_s" in
-  ""|*[!0-9]*|0)
+  ""|*[!0-9]*)
     echo "invalid CAPTURE_TIMEOUT=$capture_timeout_s (expected positive integer seconds)" >&2
     exit 2
     ;;
 esac
+if printf '%s\n' "$capture_timeout_s" | grep -Eq '^0+$'; then
+  echo "invalid CAPTURE_TIMEOUT=$capture_timeout_s (expected positive integer seconds)" >&2
+  exit 2
+fi
 if [ -n "${CAPTURE_SUDO:-}" ]; then
   ${CAPTURE_SUDO} true || {
     echo "CAPTURE_SUDO (${CAPTURE_SUDO}) failed; refusing the capture" >&2
@@ -133,7 +137,21 @@ both workloads, checks their exit statuses, and retains the private
 recordings on failure.  `CAPTURE_SUDO` is applied to both runs so development
 mode's root-only nodes remain accessible; because the output files already
 exist and are owned by the invoking user, an elevated capture does not make
-them root-owned:
+them root-owned.
+
+If `capture_stock.sh swap` fails or times out, stop before any capture.  Its
+bounded helper can leave a timed-out command running and reports that command's
+PID.  First check that reported PID (and any other swap process) has exited;
+do not run `restore` concurrently with it.  Then recover the clean-room
+driver with the exported `NV_RS_CAPTURE_BDF` still set:
+
+```sh
+sh tools/ioctl_capture/capture_stock.sh restore
+```
+
+Do not resume the capture until restore has completed and the active driver
+has been verified.  The private recordings remain in `$raw_dir` for
+diagnosis.
 
 ```sh
 check_driver() { # expected-module unexpected-module
@@ -437,10 +455,21 @@ The swap unloads `nvidia_rs` and loads the stock modules built for the running k
 `620.73.04`, `make modules SYSSRC=/usr/lib/modules/$(uname -r)/build`). It is opt-in: export
 `NV_RS_CAPTURE_BDF=<bdf>` for the one GPU it may unbind and keep it exported through `restore`; it
 refuses if `nvidia_rs` is bound to any other device, so it cannot touch a multi-GPU host by accident.
-Never reset the GPU or
-reboot from the script. After `swap`, run `sudo nvidia-modprobe -c0 -u -m` if the nodes are missing.
-`restore` drops caches and compacts memory first: after the stock driver ran, DMA32 order-7
-allocations fail with `runtime initialization failed: -12` otherwise.
+Never reset the GPU or reboot from the script. After `swap`, run `sudo nvidia-modprobe -c0 -u -m` if
+the nodes are missing. `restore` drops caches and compacts memory first: after the stock driver ran,
+DMA32 order-7 allocations fail with `runtime initialization failed: -12` otherwise.
+
+If `swap` fails or times out, its bounded helper may leave the timed-out
+command running and reports that command's PID.  Check that PID (and any other
+swap process) has exited before running `restore` concurrently with it.  Then
+recover the clean-room driver with the exported BDF still set:
+
+```sh
+sh tools/ioctl_capture/capture_stock.sh restore
+```
+
+Do not resume capture work until restore has completed and the active driver
+has been verified.
 
 ## What the golden transcript shows (stock 620.73.04)
 
