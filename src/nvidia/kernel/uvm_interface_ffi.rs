@@ -3115,7 +3115,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     let obj_kind = backing.pte_kind;
                     let is_peer_vram =
                         is_video && vas_gpu_id != 0 && mem_gpu_id != 0 && vas_gpu_id != mem_gpu_id;
-                    let (mut prot, cached) = match mmu_v2::external_mapping_attributes(
+                    let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
                         mapping_type,
                         caching_type,
                         backing.device_read_only,
@@ -3135,9 +3135,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         0
                     };
                     if is_peer_vram {
-                        // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
+                        // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): always uncached in local L2 (`VOL=1`),
+                        // even if the caller passes `caching_type=2` (`ForceCached`).
                         // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
                         // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
+                        cached = false;
                         let has_nvlink =
                             crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id) > 0
                                 && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
