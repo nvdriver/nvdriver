@@ -38,6 +38,16 @@ if [ "$1" = "configure" ]; then
     fi
   fi
 
+  # Install modprobe/modules-load config only after DKMS succeeded so a failed build
+  # never leaves stock nvidia blacklisted. Preserve existing admin-customized files.
+  mkdir -p /etc/modprobe.d /etc/modules-load.d
+  if [ ! -e /etc/modprobe.d/nvdriver-p102.conf ] && [ -r /usr/share/nvdriver-p102/nvdriver-p102.modprobe.conf ]; then
+    install -m 0644 /usr/share/nvdriver-p102/nvdriver-p102.modprobe.conf /etc/modprobe.d/nvdriver-p102.conf
+  fi
+  if [ ! -e /etc/modules-load.d/nvdriver-p102.conf ] && [ -r /usr/share/nvdriver-p102/nvdriver-p102.modules-load ]; then
+    install -m 0644 /usr/share/nvdriver-p102/nvdriver-p102.modules-load /etc/modules-load.d/nvdriver-p102.conf
+  fi
+
   if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules 2>/dev/null || true
   fi

@@ -3839,6 +3839,7 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
         let cursor = &mut *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR);
         retry_pending_tree_removals(trees.as_mut_slice(), pools, cursor, retry_tree_removal)
             || pending_unset
+            || TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire)
     }
 }
 

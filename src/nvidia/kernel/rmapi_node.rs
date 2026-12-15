@@ -2854,23 +2854,30 @@ pub(crate) unsafe fn update_live_telemetry(
                 rd(u64::from(reg))
             })
             .unwrap_or(0);
-        let mut pwm0 = 0u32;
-        let mut pwm1 = 0u32;
-        f.live_fan_pwm_fxp16 = if nv_rs_pci_read32(
-            pci,
-            u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
-            &mut pwm0,
-        ) == 0
-            && nv_rs_pci_read32(
+        let sci_pwm_pair = f.fan_pwm_inverted.and_then(|inverted| {
+            nv_rs_core::gpu::fan_cooler::read_gm107_pwm_pair(checked_read, inverted)
+        });
+        f.live_fan_pwm = sci_pwm_pair.map(|(pwm, _)| pwm);
+        let fan_pwm = f.live_fan_pwm;
+        f.live_fan_pwm_fxp16 = sci_pwm_pair.map(|(_, fxp16)| fxp16).or_else(|| {
+            let mut pwm0 = 0u32;
+            let mut pwm1 = 0u32;
+            if nv_rs_pci_read32(
                 pci,
-                u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM1_SHARED),
-                &mut pwm1,
+                u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
+                &mut pwm0,
             ) == 0
-        {
-            nv_rs_core::gpu::fan_cooler::read_live_pwm_fxp16(pwm0, pwm1)
-        } else {
-            None
-        };
+                && nv_rs_pci_read32(
+                    pci,
+                    u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM1_SHARED),
+                    &mut pwm1,
+                ) == 0
+            {
+                nv_rs_core::gpu::fan_cooler::read_live_pwm_fxp16(pwm0, pwm1)
+            } else {
+                None
+            }
+        });
         let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
         let boost3_scope = is_gp102_legacy_telemetry(f.boot0, f.pci_device_id);
         let published_gpc_mhz = if matches!(f.arch()[0], 0x110 | 0x120) {
@@ -3018,14 +3025,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_power_mw = 0;
         }
         #[cfg(test)]
-        let _ = invalidate_hwmon_mem_clk;
-        let fan_pwm = if let Some(inverted) = f.fan_pwm_inverted {
-            let pwm = nv_rs_core::gpu::fan_cooler::read_gm107_pwm_255(checked_read, inverted);
-            f.live_fan_pwm = pwm;
-            pwm
-        } else {
-            None
-        };
+        let _ = (invalidate_hwmon_mem_clk, fan_pwm);
         #[cfg(not(test))]
         {
             unsafe extern "C" {

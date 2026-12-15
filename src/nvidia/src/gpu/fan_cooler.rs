@@ -67,11 +67,11 @@ pub const GT215_TACH_COUNT_REG: u32 = 0x0000_e728;
 
 const DCB_GPIO_FUNC_FAN: u8 = 0x09;
 
-/// Decodes GM107/GP102 SCI PWM registers to Linux hwmon `pwm1` (`0..=255`).
+/// Decodes GM107/GP102 SCI PWM registers to a `(pwm_255, pwm_fxp16)` pair.
 ///
 /// Requires a period the PMU fan gate also accepts (`gp10x_fan::is_sane_pwm_period`, which
 /// covers the 1000 and 1080 periods seen on GP102) and rejects bus-error words.
-pub fn decode_gm107_pwm_255(div_reg: u32, duty_reg: u32, inverted: bool) -> Option<u8> {
+pub fn decode_gm107_pwm_pair(div_reg: u32, duty_reg: u32, inverted: bool) -> Option<(u8, u32)> {
     if (div_reg >> 20) == 0xbad
         || (duty_reg >> 20) == 0xbad
         || div_reg == u32::MAX
@@ -89,16 +89,38 @@ pub fn decode_gm107_pwm_255(div_reg: u32, duty_reg: u32, inverted: bool) -> Opti
     } else {
         raw_duty
     };
-    Some(((eff_duty * 255 + period / 2) / period).min(255) as u8)
+    let pwm_255 = ((eff_duty * 255 + period / 2) / period).min(255) as u8;
+    let fxp16 = (((u64::from(eff_duty) << 16) + u64::from(period) / 2) / u64::from(period))
+        .min(0x1_0000) as u32;
+    Some((pwm_255, fxp16))
+}
+
+/// Decodes GM107/GP102 SCI PWM registers to Linux hwmon `pwm1` (`0..=255`).
+pub fn decode_gm107_pwm_255(div_reg: u32, duty_reg: u32, inverted: bool) -> Option<u8> {
+    decode_gm107_pwm_pair(div_reg, duty_reg, inverted).map(|(pwm, _)| pwm)
+}
+
+/// Decodes GM107/GP102 SCI PWM registers to NVML `UFXP16_16` (`0..=0x1_0000`).
+pub fn decode_gm107_pwm_fxp16(div_reg: u32, duty_reg: u32, inverted: bool) -> Option<u32> {
+    decode_gm107_pwm_pair(div_reg, duty_reg, inverted).map(|(_, fxp16)| fxp16)
+}
+
+/// Reads the SCI PWM period and duty once and decodes both hwmon `pwm1` (`0..=255`) and
+/// NVML `UFXP16_16` (`0..=0x1_0000`).
+pub fn read_gm107_pwm_pair(
+    mut read: impl FnMut(u32) -> Option<u32>,
+    inverted: bool,
+) -> Option<(u8, u32)> {
+    let div = read(GM107_PWM_DIV_REG)?;
+    let duty = read(GM107_PWM_DUTY_REG)?;
+    decode_gm107_pwm_pair(div, duty, inverted)
 }
 
 /// Reads the SCI PWM period and duty and decodes them to `pwm1`. `read` returns `None` for
 /// an access the bus refused (frozen or removed BAR0); nothing is decoded then, because a
 /// duty that reads as 0 after a refused access is not a duty of 0.
-pub fn read_gm107_pwm_255(mut read: impl FnMut(u32) -> Option<u32>, inverted: bool) -> Option<u8> {
-    let div = read(GM107_PWM_DIV_REG)?;
-    let duty = read(GM107_PWM_DUTY_REG)?;
-    decode_gm107_pwm_255(div, duty, inverted)
+pub fn read_gm107_pwm_255(read: impl FnMut(u32) -> Option<u32>, inverted: bool) -> Option<u8> {
+    read_gm107_pwm_pair(read, inverted).map(|(pwm, _)| pwm)
 }
 
 /// Decodes GT215-GM107 tachometer RPM (`tach * 60 / 2` when `ctrl` bit 0 is set).
@@ -452,10 +474,38 @@ mod tests {
         // Traced active-low info1 `0xbf` (`log[0]` bit 0 set), same entry as `OUR_GPIO_ENTRIES`.
         let rom = fan_gpio_prom(0xbf);
         let inverted = dcb_fan_pwm_inverted_from_prom(read_prom(&rom, None, None)).unwrap();
-        // Observed GP102 values: period 1000 (`0x3e8`), duty 935 (`0x3a7`) -> pwm 17.
+        // Observed GP102 values: period 1000 (`0x3e8`), duty 935 (`0x3a7`) -> pwm 17, ~6.5% fxp16.
         assert_eq!(
             decode_gm107_pwm_255(0x1900_03e8, 0x0000_03a7, inverted),
             Some(17)
+        );
+        assert_eq!(
+            decode_gm107_pwm_fxp16(0x1900_03e8, 0x0000_03a7, inverted),
+            Some(4260) // round(65 * 65536 / 1000)
+        );
+        // 50% duty on period 1080 (`0x438`) -> pwm 128, fxp16 0x8000.
+        assert_eq!(
+            decode_gm107_pwm_pair(0x0000_0438, 0x0000_021c, false),
+            Some((128, 0x8000))
+        );
+        assert_eq!(
+            decode_gm107_pwm_pair(0x0000_0438, 0x0000_021c, true),
+            Some((128, 0x8000))
+        );
+        // Active-low 0% (raw = period) vs 100% (raw = 0).
+        assert_eq!(
+            decode_gm107_pwm_pair(0x0000_0438, 0x0000_0438, true),
+            Some((0, 0))
+        );
+        assert_eq!(
+            decode_gm107_pwm_pair(0x0000_0438, 0x0000_0000, true),
+            Some((255, 0x1_0000))
+        );
+        // Bus error or out-of-range duty returns None.
+        assert_eq!(decode_gm107_pwm_fxp16(0xbadf_0000, 0, false), None);
+        assert_eq!(
+            decode_gm107_pwm_fxp16(0x0000_0438, 0x0000_0500, false),
+            None
         );
     }
 

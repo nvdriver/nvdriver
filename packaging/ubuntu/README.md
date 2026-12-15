@@ -34,10 +34,13 @@ Useful flags:
 
 ### Step A — Provision Pre-GSP Firmware (Required Before First Boot)
 
-Extract the signed pre-GSP firmware packs (`gp107-acr.fw`, `gp107-pmu.fw`, `gp10x.fw`) from the NVIDIA `580.178.04` installer into `/lib/firmware/nvidia-rs/580.178.04/` before loading `nvidia_rs` or rebooting:
+Extract the signed pre-GSP firmware packs (`gp107-acr.fw`, `gp107-pmu.fw`, `gp10x.fw`) from the NVIDIA `580.178.04` kernel object (`nv-kernel.o_binary`, either already installed under `/usr/src/nvidia-*-580.178.04/nvidia/` or unpacked with `sh NVIDIA-Linux-x86_64-580.178.04.run --extract-only`) into `/lib/firmware/nvidia-rs/580.178.04/` before loading `nvidia_rs` or rebooting:
 
 ```bash
-sudo python3 tools/extract_gv100_firmware.py --installer NVIDIA-Linux-x86_64-580.178.04.run --output /lib/firmware/nvidia-rs/580.178.04
+sudo python3 tools/extract_gv100_firmware.py \
+  --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary \
+  --family all \
+  --out /lib/firmware/nvidia-rs/580.178.04/gv100.fw
 ```
 
 ### Step B — Install a Root-Owned Rust Toolchain
@@ -57,7 +60,7 @@ sudo apt install ./target/ubuntu-debs/nvdriver-p102-dkms_*.deb
 
 > **Host-wide blacklist note:** `/etc/modprobe.d/nvdriver-p102.conf` blacklists stock `nvidia`, `nvidia_drm`, `nvidia_modeset`, `nvidia_uvm`, and `nouveau` **across the entire host**, not only on `10de:1b07`. Do not install this package unmodified on a mixed-GPU host that needs stock `nvidia.ko` for another GPU.
 >
-> **Cold-boot first-open note:** When `nvidia_rs` runs cold DevInit-on-PMU POST itself on an un-posted P102-100 (`adapter_start.rs` `cold_posted` safety gate, bringup note `0x4c47_01f6`), that first open stays at boot clocks; once POST has settled, the next runtime open activates Boost 3.0, 5508 MHz MCLK, and PMU fan control.
+> **Cold-boot first-open note:** When `nvidia_rs` runs cold DevInit-on-PMU POST itself on an un-posted P102-100 (`adapter_start.rs` `cold_posted` safety gate, bringup note `0x4c47_01f6`), that first runtime worker stays at boot clocks until it is retired (via `prepare_remove` → PCI unbind/rebind or module reload); the next runtime open on the now-POSTed card activates Boost 3.0, 5508 MHz MCLK, and PMU fan control.
 
 What happens automatically:
 1. Registers `/usr/src/nvdriver-p102-<ver>` with DKMS, compiles `nvidia_rs.ko` (plus companion modules), verifies the built ELF with `tools/check_kernel_module.py`, and installs into `/lib/modules/<kver>/updates/dkms/`.

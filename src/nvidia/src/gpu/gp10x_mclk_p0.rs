@@ -25,8 +25,12 @@ pub const SEQ_MAX_WORDS: usize = SEQ_MAX_BYTES / 4;
 
 pub const PMU_UNIT_SEQ: u8 = 0x02;
 pub const FBP_COUNT: usize = 6;
-/// Active FBP count on P102-100 (FBPs 0..5 active; FBP5 fused off).
+/// Active FBP count on P102-100 (5 of 6 FBPs active; any single FBP may be fused off).
 pub const P102_ACTIVE_FBP_COUNT: usize = 5;
+/// `NV_FUSE_STATUS_OPT_FBIO` / FBPA fuse word: set bit = FBPA fused off.
+pub const FUSE_OPT_FBPA: u32 = 0x0002_1c14;
+/// `NV_FUSE_STATUS_OPT_FBP` (`MAXWELL_FUSE_OPT_FBP`): set bit in `[5:0]` = FBP floorswept.
+pub const FUSE_OPT_FBP: u32 = 0x0002_1d38;
 /// One bit per FBP.
 pub const FBP_MASK: u8 = (1 << FBP_COUNT) - 1;
 pub const FBP_STRIDE: u32 = 0x4000;
@@ -410,9 +414,9 @@ impl<'a> SeqBuilder<'a> {
         }
     }
 
-    fn write_list_with_subp_n(
+    fn write_list_with_subp_mask(
         &mut self,
-        fbp_count: usize,
+        active_fbp_mask: u8,
         prefix: &[(u32, u32)],
         active_subp0: u8,
         subp_val: u32,
@@ -420,7 +424,10 @@ impl<'a> SeqBuilder<'a> {
     ) {
         let mut subp_pairs = [(0u32, 0u32); 12];
         let mut n = 0usize;
-        for fbp in 0..fbp_count.min(FBP_COUNT) {
+        for fbp in 0..FBP_COUNT {
+            if (active_fbp_mask & (1 << fbp)) == 0 {
+                continue;
+            }
             let base = 0x0090_0000 + (fbp as u32) * FBP_STRIDE;
             if (active_subp0 & (1 << fbp)) != 0 {
                 subp_pairs[n] = (base + 0x910, subp_val);
@@ -453,14 +460,24 @@ impl<'a> SeqBuilder<'a> {
         subp_val: u32,
         suffix: &[(u32, u32)],
     ) {
-        self.write_list_with_subp_n(FBP_COUNT, prefix, active_subp0, subp_val, suffix);
+        self.write_list_with_subp_mask(FBP_MASK, prefix, active_subp0, subp_val, suffix);
     }
 
-    fn poll_training_status_n(&mut self, fbp_count: usize, active_subp0: u8, timeout_ns: u32) {
-        for fbp in 0..fbp_count.min(FBP_COUNT) {
+    fn poll_training_status_mask(
+        &mut self,
+        active_fbp_mask: u8,
+        active_subp0: u8,
+        timeout_ns: u32,
+    ) {
+        let mut first = true;
+        for fbp in 0..FBP_COUNT {
+            if (active_fbp_mask & (1 << fbp)) == 0 {
+                continue;
+            }
             let status_reg = 0x0090_0974 + (fbp as u32) * FBP_STRIDE;
             let mask = training_status_mask(active_subp0, fbp);
-            if fbp == 0 {
+            if first {
+                first = false;
                 self.poll_bitmask(status_reg, mask, 0, timeout_ns);
             } else {
                 self.poll_next_reg(status_reg, mask, timeout_ns);
@@ -469,7 +486,7 @@ impl<'a> SeqBuilder<'a> {
     }
 
     fn poll_training_status(&mut self, active_subp0: u8, timeout_ns: u32) {
-        self.poll_training_status_n(FBP_COUNT, active_subp0, timeout_ns);
+        self.poll_training_status_mask(FBP_MASK, active_subp0, timeout_ns);
     }
 
     fn exit(&mut self) {
@@ -1049,12 +1066,17 @@ pub struct P102PadCal {
 ///
 /// Evidence class: original-driver mmiotrace observation
 /// (`reports/original-mmiotrace-p102-mclk-p0-summary.json`, burst 0, lines 715132-715227).
-pub fn build_p102_seq1_init_p8(active_subp0: u8, pad_b14: u32, out: &mut [u32]) -> Option<usize> {
+pub fn build_p102_seq1_init_p8(
+    active_fbp_mask: u8,
+    active_subp0: u8,
+    pad_b14: u32,
+    out: &mut [u32],
+) -> Option<usize> {
     let b14_p8 = pad_cal_rmw(pad_b14, 0x5555);
     let mut b = SeqBuilder::new(out);
     b.fb_stop(true);
-    b.write_list_with_subp_n(
-        P102_ACTIVE_FBP_COUNT,
+    b.write_list_with_subp_mask(
+        active_fbp_mask,
         &[(0x009a_0200, 0x028f_9002)],
         active_subp0,
         0x080c_0000,
@@ -1113,14 +1135,14 @@ pub fn build_p102_seq1_init_p8(active_subp0: u8, pad_b14: u32, out: &mut [u32]) 
         (0x009a_0200, 0x028f_9002),
     ]);
     b.wait_ns(1_000);
-    b.write_list_with_subp_n(
-        P102_ACTIVE_FBP_COUNT,
+    b.write_list_with_subp_mask(
+        active_fbp_mask,
         &[(0x009a_0978, 0x887a_3e4f), (0x009a_0830, 0x0027_1091)],
         active_subp0,
         0x880a_0000,
         &[],
     );
-    b.poll_training_status_n(P102_ACTIVE_FBP_COUNT, active_subp0, 500_000);
+    b.poll_training_status_mask(active_fbp_mask, active_subp0, 500_000);
     b.write_list(&[(0x009a_0830, 0x0127_1091), (0x009a_0830, 0x0027_1091)]);
     b.fb_stop(false);
     b.write_list(&[(0x009a_0200, 0x028f_9802)]);
@@ -1134,6 +1156,7 @@ pub fn build_p102_seq1_init_p8(active_subp0: u8, pad_b14: u32, out: &mut [u32]) 
 /// (`reports/original-mmiotrace-p102-mclk-p0-summary.json`, burst 1 lines 721907-722076,
 /// cross-checked against Cycle 2 burst 3 lines 952174-952343).
 pub fn build_p102_seq2_p8_to_p0(
+    active_fbp_mask: u8,
     active_subp0: u8,
     pad_b00: u32,
     pad: P102PadCal,
@@ -1153,8 +1176,8 @@ pub fn build_p102_seq2_p8_to_p0(
         (0x0000_d604, 0x0000_0001),
     ]);
     b.wait_ns(20_000);
-    b.write_list_with_subp_n(
-        P102_ACTIVE_FBP_COUNT,
+    b.write_list_with_subp_mask(
+        active_fbp_mask,
         &[(0x009a_0200, 0x028f_9002)],
         active_subp0,
         0x080c_0000,
@@ -1296,17 +1319,17 @@ pub fn build_p102_seq2_p8_to_p0(
         ]);
     }
     b.wait_ns(1_000);
-    b.write_list_with_subp_n(
-        P102_ACTIVE_FBP_COUNT,
+    b.write_list_with_subp_mask(
+        active_fbp_mask,
         &[(0x009a_0978, 0x887e_1e4f)],
         active_subp0,
         0xa40e_0000,
         &[],
     );
-    b.poll_training_status_n(P102_ACTIVE_FBP_COUNT, active_subp0, 500_000);
+    b.poll_training_status_mask(active_fbp_mask, active_subp0, 500_000);
     b.wait_ns(1_000);
-    b.write_list_with_subp_n(
-        P102_ACTIVE_FBP_COUNT,
+    b.write_list_with_subp_mask(
+        active_fbp_mask,
         &[(0x009a_0800, 0x0000_0004)],
         active_subp0,
         0x250c_0000,
@@ -1324,6 +1347,7 @@ pub fn build_p102_seq2_p8_to_p0(
 /// (`reports/original-mmiotrace-p102-mclk-p0-summary.json`, burst 2 lines 904198-904353,
 /// cross-checked against Cycle 2 burst 4 lines 1403336-1403491).
 pub fn build_p102_seq3_p0_to_p8(
+    active_fbp_mask: u8,
     active_subp0: u8,
     pad: P102PadCal,
     out: &mut [u32],
@@ -1334,8 +1358,8 @@ pub fn build_p102_seq3_p0_to_p8(
     let b18_p8 = pad_cal_rmw(pad.b18, 0x5555);
     let mut b = SeqBuilder::new(out);
     b.fb_stop(true);
-    b.write_list_with_subp_n(
-        P102_ACTIVE_FBP_COUNT,
+    b.write_list_with_subp_mask(
+        active_fbp_mask,
         &[],
         active_subp0,
         0x240c_0000,
@@ -1456,14 +1480,14 @@ pub fn build_p102_seq3_p0_to_p8(
         (0x009a_0200, 0x028f_9002),
     ]);
     b.wait_ns(1_000);
-    b.write_list_with_subp_n(
-        P102_ACTIVE_FBP_COUNT,
+    b.write_list_with_subp_mask(
+        active_fbp_mask,
         &[(0x009a_0978, 0x887a_3e4f), (0x009a_0830, 0x0027_1091)],
         active_subp0,
         0x880a_0000,
         &[],
     );
-    b.poll_training_status_n(P102_ACTIVE_FBP_COUNT, active_subp0, 500_000);
+    b.poll_training_status_mask(active_fbp_mask, active_subp0, 500_000);
     b.write_list(&[(0x009a_0830, 0x0127_1091), (0x009a_0830, 0x0027_1091)]);
     b.fb_stop(false);
     b.write_list(&[(0x009a_0200, 0x028f_9802), (0x0017_e298, 0x0000_0000)]);
@@ -1517,10 +1541,14 @@ impl MclkBoardProfile {
     }
 }
 
-/// Verified board identity and subpartition layout returned by the multi-board scope guard.
+/// Verified board identity, active FBP bitmask, and subpartition layout returned by the
+/// multi-board scope guard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MclkBoardScope {
     pub profile: MclkBoardProfile,
+    /// Active FBP bitmask (`!(0x21d38) & 0x3f`): `0x3f` on GTX 1080 Ti (6 FBPs),
+    /// 5-bit mask (e.g. `0x1f` with FBP5 fused or `0x3e` with FBP0 fused) on P102-100.
+    pub active_fbp_mask: u8,
     pub active_subp0: u8,
 }
 
@@ -1537,6 +1565,10 @@ pub struct ScopeProbe {
     pub fbp_count: u32,
     /// `0x021c00`; a set bit in 5:0 is an FBP whose subpartition 0 is fused off.
     pub fuse_subp0: u32,
+    /// `0x021c14`, FBPA/FBIO fuse word (set bit = FBPA fused off).
+    pub fuse_fbpa: u32,
+    /// `0x021d38`, FBP fuse word (set bit = FBP fused off).
+    pub fuse_fbp: u32,
 }
 
 impl ScopeProbe {
@@ -1547,9 +1579,10 @@ impl ScopeProbe {
         super::gr_golden::is_pri_error(self.strap)
     }
 
-    /// The first of the five probe words that is a failed BAR0 access, in read order
-    /// (`boot0`, `pci_id`, `strap`, `fbp_count`, `fuse_subp0`). `None` when every word
-    /// is a real value, including a readable layout this scope does not support.
+    /// The first of the seven probe words that is a failed BAR0 access, in read order
+    /// (`boot0`, `pci_id`, `strap`, `fbp_count`, `fuse_subp0`, `fuse_fbpa`, `fuse_fbp`).
+    /// `None` when every word is a real value, including a readable layout this scope does not
+    /// support.
     pub const fn failed_word(&self) -> Option<u32> {
         if super::gr_golden::is_pri_error(self.boot0) {
             Some(self.boot0)
@@ -1561,6 +1594,10 @@ impl ScopeProbe {
             Some(self.fbp_count)
         } else if super::gr_golden::is_pri_error(self.fuse_subp0) {
             Some(self.fuse_subp0)
+        } else if super::gr_golden::is_pri_error(self.fuse_fbpa) {
+            Some(self.fuse_fbpa)
+        } else if super::gr_golden::is_pri_error(self.fuse_fbp) {
+            Some(self.fuse_fbp)
         } else {
             None
         }
@@ -1582,11 +1619,15 @@ impl ScopeProbe {
 /// (`nvkm_fb_bios_memtype()`), so no positive GDDR5X register check is made here.
 ///
 /// A failed BAR0 read of any probe word (`boot0`, `pci_id`, `strap`, `fbp_count`,
-/// `fuse_subp0`: `0xbad0xxxx` or all ones) is not a layout (`read_failed`).
-/// [`mclk_probe_scope`] reports that as a register-access error so it is not cached.
-/// A readable fuse word is still refused when it gives any layout other than
-/// `TRACED_ACTIVE_SUBP0`: the scripts for another set of fused-off subpartitions were
-/// never observed. Its bits above 5 are not interpreted.
+/// `fuse_subp0`, `fuse_fbpa`, `fuse_fbp`: `0xbad0xxxx` or all ones) is not a layout
+/// (`read_failed`). [`mclk_probe_scope`] reports that as a register-access error so it
+/// is not cached. A readable fuse word is still refused when it gives any layout other
+/// than `TRACED_ACTIVE_SUBP0`: the scripts for another set of fused-off subpartitions
+/// were never observed. Its bits above 5 are not interpreted.
+///
+/// The FBPA (`0x21c14`) and FBP (`0x21d38`) fuse words must both read 0: the scripts
+/// assume all six FBPs and FBPAs are present. `0x21c00` alone cannot tell the traced
+/// layout from a board with all of FBP0 fused off, since both read `1` there.
 pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
     if probe.read_failed() {
         return None;
@@ -1597,6 +1638,8 @@ pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
         || probe.pci_id != PCI_ID_GTX_1080_TI
         || strap != 0
         || probe.fbp_count != FBP_COUNT as u32
+        || probe.fuse_fbpa != 0
+        || probe.fuse_fbp != 0
     {
         return None;
     }
@@ -1787,9 +1830,12 @@ pub fn mclk_scope_decision(scope: Result<u8, NvStatus>) -> Result<Option<u8>, Nv
     }
 }
 
-/// Multi-board GP102 strap-0 scope guard: accepts only the traced GTX 1080 Ti
-/// (`10de:1b06`, `active_subp0 = 0x3e`) and traced P102-100 (`10de:1b07`,
-/// `active_subp0 = 0x1f`) layouts.
+/// Multi-board GP102 strap-0 scope guard: accepts the traced GTX 1080 Ti
+/// (`10de:1b06`, `0x21c14 = 0`, `0x21d38 = 0`, `active_fbp_mask = 0x3f`,
+/// `active_subp0 = 0x3e`) and single-FBP-harvested 10 GiB P102-100 (`10de:1b07`,
+/// 5 active full FBPs where `0x21c14 == 0x21d38` with no bits above 5 set and
+/// `active_subp0 == active_fbp_mask`, covering both FBP5-fused `0x1f` and
+/// FBP0-fused `0x3e` boards).
 pub fn gp102_board_scope(probe: &ScopeProbe) -> Option<MclkBoardScope> {
     if probe.read_failed() {
         return None;
@@ -1800,15 +1846,36 @@ pub fn gp102_board_scope(probe: &ScopeProbe) -> Option<MclkBoardScope> {
         return None;
     }
     let active_subp0 = !(probe.fuse_subp0 as u8) & FBP_MASK;
-    match (probe.pci_id, active_subp0) {
-        (PCI_ID_GTX_1080_TI, TRACED_ACTIVE_SUBP0) => Some(MclkBoardScope {
-            profile: MclkBoardProfile::Gtx1080Ti,
-            active_subp0,
-        }),
-        (PCI_ID_P102_100, P102_TRACED_ACTIVE_SUBP0) => Some(MclkBoardScope {
-            profile: MclkBoardProfile::P102,
-            active_subp0,
-        }),
+    match probe.pci_id {
+        PCI_ID_GTX_1080_TI
+            if probe.fuse_fbpa == 0
+                && probe.fuse_fbp == 0
+                && active_subp0 == TRACED_ACTIVE_SUBP0 =>
+        {
+            Some(MclkBoardScope {
+                profile: MclkBoardProfile::Gtx1080Ti,
+                active_fbp_mask: FBP_MASK,
+                active_subp0,
+            })
+        }
+        PCI_ID_P102_100
+            if (probe.fuse_fbpa & !u32::from(FBP_MASK)) == 0
+                && (probe.fuse_fbp & !u32::from(FBP_MASK)) == 0
+                && probe.fuse_fbpa == probe.fuse_fbp =>
+        {
+            let active_fbp_mask = !(probe.fuse_fbp as u8) & FBP_MASK;
+            if active_fbp_mask.count_ones() == P102_ACTIVE_FBP_COUNT as u32
+                && active_subp0 == active_fbp_mask
+            {
+                Some(MclkBoardScope {
+                    profile: MclkBoardProfile::P102,
+                    active_fbp_mask,
+                    active_subp0,
+                })
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -2694,6 +2761,8 @@ mod tests {
         strap: 0x0000_0000,
         fbp_count: 6,
         fuse_subp0: 0x0000_0001,
+        fuse_fbpa: 0,
+        fuse_fbp: 0,
     };
 
     #[test]
@@ -2768,6 +2837,8 @@ mod tests {
             strap: 0x0040_0080,
             fbp_count: 6,
             fuse_subp0: 0x0000_0020,
+            fuse_fbpa: 0x0000_0020,
+            fuse_fbp: 0x0000_0020,
         };
         assert_eq!(gp102_strap0_scope(&p102_100), None);
         // 1b07 with the TRACED layout: refused by the pci_id term alone — the Layer 1
@@ -3035,6 +3106,14 @@ mod tests {
                 },
                 ScopeProbe {
                     strap: bad,
+                    ..IN_SCOPE
+                },
+                ScopeProbe {
+                    fuse_fbpa: bad,
+                    ..IN_SCOPE
+                },
+                ScopeProbe {
+                    fuse_fbp: bad,
                     ..IN_SCOPE
                 },
             ] {
@@ -3968,13 +4047,15 @@ mod tests {
             }
         };
 
-        let n1 = build_p102_seq1_init_p8(active_subp0, 0x5555_e3e3, &mut buf).unwrap();
+        let n1 =
+            build_p102_seq1_init_p8(active_subp0, active_subp0, 0x5555_e3e3, &mut buf).unwrap();
         validate_seq_stream(&buf[..n1]);
         assert_eq!(n1, 185);
         assert_eq!(fnv1a_words(&buf[..n1]), 0xd1c8_6967);
         assert_no_fbp5(&buf[..n1]);
 
         let n2_c1 = build_p102_seq2_p8_to_p0(
+            active_subp0,
             active_subp0,
             PAD_CAL_CFG_STOCK,
             P102PadCal {
@@ -3995,6 +4076,7 @@ mod tests {
 
         let n3_c1 = build_p102_seq3_p0_to_p8(
             active_subp0,
+            active_subp0,
             P102PadCal {
                 b04: 0x3333_3e61,
                 b14: 0x3333_e2e2,
@@ -4010,6 +4092,7 @@ mod tests {
         assert_no_fbp5(&buf[..n3_c1]);
 
         let n2_c2 = build_p102_seq2_p8_to_p0(
+            active_subp0,
             active_subp0,
             PAD_CAL_CFG_STOCK,
             P102PadCal {
@@ -4030,6 +4113,7 @@ mod tests {
 
         let n3_c2 = build_p102_seq3_p0_to_p8(
             active_subp0,
+            active_subp0,
             P102PadCal {
                 b04: 0x3333_3f61,
                 b14: 0x3333_e1e1,
@@ -4046,6 +4130,65 @@ mod tests {
     }
 
     #[test]
+    fn p102_seq_scripts_handle_fbp0_fused_topology() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        let fbp0_fused_mask = 0x3eu8; // FBP0 fused off, FBPs 1..=5 active
+        let pad = P102PadCal {
+            b04: 0x5555_3e60,
+            b14: 0x5555_e3e3,
+            b08: 0x5555_48da,
+            b18: 0x5555_e3e3,
+        };
+        let assert_fbp0_skipped_and_fbp1_to_5_covered = |words: &[u32]| {
+            for &dead in &[0x0090_0910u32, 0x0090_0914, 0x0090_0974] {
+                assert!(
+                    !words.contains(&dead),
+                    "FBP0-fused P102 SEQ stream unexpectedly referenced dead FBP0 reg {dead:#x}"
+                );
+            }
+            for fbp in 1..FBP_COUNT {
+                let base = 0x0090_0000 + (fbp as u32) * FBP_STRIDE;
+                assert!(words.contains(&(base + 0x910)));
+                assert!(words.contains(&(base + 0x914)));
+                assert!(words.contains(&(base + 0x974)));
+            }
+            // First active FBP (FBP1 = 0x904974) must initialize the expected-zero accumulator
+            // via poll_bitmask (`0x0002_0000, 0, 0x0002_0001, 0x0090_4974, 0x0003_0015, 0x0f`).
+            assert!(
+                words.windows(6).any(|w| {
+                    w == [0x0002_0000, 0, 0x0002_0001, 0x0090_4974, 0x0003_0015, 0x0f]
+                }),
+                "FBP1 must start training poll with poll_bitmask"
+            );
+        };
+
+        let n1 = build_p102_seq1_init_p8(fbp0_fused_mask, fbp0_fused_mask, 0x5555_e3e3, &mut buf)
+            .unwrap();
+        validate_seq_stream(&buf[..n1]);
+        assert_eq!(n1, 185);
+        assert_fbp0_skipped_and_fbp1_to_5_covered(&buf[..n1]);
+
+        let n2 = build_p102_seq2_p8_to_p0(
+            fbp0_fused_mask,
+            fbp0_fused_mask,
+            PAD_CAL_CFG_STOCK,
+            pad,
+            DRAMPLL_COEFF_P0,
+            MRS14_STOCK,
+            &mut buf,
+        )
+        .unwrap();
+        validate_seq_stream(&buf[..n2]);
+        assert_eq!(n2, 334);
+        assert_fbp0_skipped_and_fbp1_to_5_covered(&buf[..n2]);
+
+        let n3 = build_p102_seq3_p0_to_p8(fbp0_fused_mask, fbp0_fused_mask, pad, &mut buf).unwrap();
+        validate_seq_stream(&buf[..n3]);
+        assert_eq!(n3, 308);
+        assert_fbp0_skipped_and_fbp1_to_5_covered(&buf[..n3]);
+    }
+
+    #[test]
     fn p102_seq2_cold_boot_and_small_buffers() {
         let mut buf = [0u32; SEQ_MAX_WORDS];
         let pad = P102PadCal {
@@ -4055,6 +4198,7 @@ mod tests {
             b18: 0x5555_e3e3,
         };
         let n_cold = build_p102_seq2_p8_to_p0(
+            P102_TRACED_ACTIVE_SUBP0,
             P102_TRACED_ACTIVE_SUBP0,
             0x0122_2206,
             pad,
@@ -4076,8 +4220,15 @@ mod tests {
             .any(|w| w == [0x009a_035c, MRS14_STOCK]));
 
         let mut tiny = [0u32; 8];
-        assert!(build_p102_seq1_init_p8(P102_TRACED_ACTIVE_SUBP0, 0, &mut tiny).is_none());
+        assert!(build_p102_seq1_init_p8(
+            P102_TRACED_ACTIVE_SUBP0,
+            P102_TRACED_ACTIVE_SUBP0,
+            0,
+            &mut tiny
+        )
+        .is_none());
         assert!(build_p102_seq2_p8_to_p0(
+            P102_TRACED_ACTIVE_SUBP0,
             P102_TRACED_ACTIVE_SUBP0,
             PAD_CAL_CFG_STOCK,
             pad,
@@ -4086,7 +4237,13 @@ mod tests {
             &mut tiny
         )
         .is_none());
-        assert!(build_p102_seq3_p0_to_p8(P102_TRACED_ACTIVE_SUBP0, pad, &mut tiny).is_none());
+        assert!(build_p102_seq3_p0_to_p8(
+            P102_TRACED_ACTIVE_SUBP0,
+            P102_TRACED_ACTIVE_SUBP0,
+            pad,
+            &mut tiny
+        )
+        .is_none());
     }
 
     #[test]
@@ -4095,53 +4252,120 @@ mod tests {
             gp102_board_scope(&IN_SCOPE),
             Some(MclkBoardScope {
                 profile: MclkBoardProfile::Gtx1080Ti,
+                active_fbp_mask: FBP_MASK,
                 active_subp0: TRACED_ACTIVE_SUBP0,
             })
         );
-        let p102 = ScopeProbe {
+        let p102_fbp5_fused = ScopeProbe {
             boot0: 0x1320_00a1,
             pci_id: PCI_ID_P102_100,
             strap: 0x0040_0080,
             fbp_count: 6,
             fuse_subp0: 0x0000_0020,
+            fuse_fbpa: 0x0000_0020,
+            fuse_fbp: 0x0000_0020,
         };
         assert_eq!(
-            gp102_board_scope(&p102),
+            gp102_board_scope(&p102_fbp5_fused),
             Some(MclkBoardScope {
                 profile: MclkBoardProfile::P102,
+                active_fbp_mask: 0x1f,
                 active_subp0: P102_TRACED_ACTIVE_SUBP0,
+            })
+        );
+        let p102_fbp0_fused = ScopeProbe {
+            fuse_subp0: 0x0000_0001,
+            fuse_fbpa: 0x0000_0001,
+            fuse_fbp: 0x0000_0001,
+            ..p102_fbp5_fused
+        };
+        assert_eq!(
+            gp102_board_scope(&p102_fbp0_fused),
+            Some(MclkBoardScope {
+                profile: MclkBoardProfile::P102,
+                active_fbp_mask: 0x3e,
+                active_subp0: 0x3e,
             })
         );
         assert_eq!(MclkBoardProfile::Gtx1080Ti.active_fbp_count(), 6);
         assert_eq!(MclkBoardProfile::P102.active_fbp_count(), 5);
 
-        // Cross-fused or unsupported boards are refused.
+        // Cross-fused, FBPA/FBP mismatch, high bits set, 4-FBP, or unsupported boards are refused.
         for refused in [
             ScopeProbe {
-                fuse_subp0: 0x0000_0001,
-                ..p102
-            },
+                fuse_fbpa: 0,
+                fuse_fbp: 0,
+                ..p102_fbp0_fused
+            }, // 11 GiB GTX 1080 Ti layout on 1b07
+            ScopeProbe {
+                fuse_fbp: 0x20,
+                ..p102_fbp0_fused
+            }, // fuse_fbp disagrees with fuse_fbpa/fuse_subp0
+            ScopeProbe {
+                fuse_fbpa: 0x00,
+                ..p102_fbp0_fused
+            }, // fuse_fbpa disagrees with fuse_fbp
+            ScopeProbe {
+                fuse_fbpa: 0x0000_8020,
+                fuse_fbp: 0x0000_8020,
+                ..p102_fbp5_fused
+            }, // high bits above 5 set
+            ScopeProbe {
+                fuse_subp0: 0x0000_0003,
+                fuse_fbpa: 0x0000_0003,
+                fuse_fbp: 0x0000_0003,
+                ..p102_fbp5_fused
+            }, // 4 active FBPs (8 GiB)
             ScopeProbe {
                 fuse_subp0: 0x0000_0020,
                 ..IN_SCOPE
             },
             ScopeProbe {
+                fuse_fbpa: 0x01,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                fuse_fbp: 0x01,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
                 strap: 0x0040_0084,
-                ..p102
+                ..p102_fbp5_fused
             },
             ScopeProbe {
                 pci_id: 0x1b38_10de,
-                ..p102
+                ..p102_fbp5_fused
             },
         ] {
-            assert_eq!(gp102_board_scope(&refused), None);
-            assert_eq!(mclk_probe_board(&refused), Ok(None));
+            assert_eq!(gp102_board_scope(&refused), None, "{refused:x?}");
+            assert_eq!(mclk_probe_board(&refused), Ok(None), "{refused:x?}");
         }
-        let io_err = ScopeProbe {
-            strap: 0xbadf_1100,
-            ..p102
-        };
-        assert_eq!(mclk_probe_board(&io_err), Err(NvStatus(0xffff)));
+        // Single-board GTX 1080 Ti guard also rejects any non-zero fuse_fbpa or fuse_fbp.
+        for (fuse_fbpa, fuse_fbp) in [(1, 0), (0, 1), (1, 1), (0x20, 0), (0, 0x8000)] {
+            let probe = ScopeProbe {
+                fuse_fbpa,
+                fuse_fbp,
+                ..IN_SCOPE
+            };
+            assert_eq!(gp102_strap0_scope(&probe), None, "{probe:x?}");
+            assert_eq!(mclk_probe_scope(&probe), Ok(None), "{probe:x?}");
+        }
+        for io_err in [
+            ScopeProbe {
+                strap: 0xbadf_1100,
+                ..p102_fbp5_fused
+            },
+            ScopeProbe {
+                fuse_fbpa: 0xbadf_1100,
+                ..p102_fbp5_fused
+            },
+            ScopeProbe {
+                fuse_fbp: 0xbadf_1100,
+                ..p102_fbp5_fused
+            },
+        ] {
+            assert_eq!(mclk_probe_board(&io_err), Err(NvStatus(0xffff)));
+        }
         assert_eq!(mclk_board_decision(Err(NvStatus::NOT_SUPPORTED)), Ok(None));
         assert_eq!(
             mclk_board_decision(Err(NvStatus(0xffff))),

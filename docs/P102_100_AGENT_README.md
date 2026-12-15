@@ -12,7 +12,7 @@ These facts are verified on physical `10de:1b07` silicon (ZOTAC `19da:3474`, VBI
 | Property | Verified Value | Agent Constraint |
 |---|---|---|
 | PCI ID / Architecture | `10de:1b07` / GP102 A1 (`sm_61`) | Same GP102 die family as GTX 1080 Ti (`10de:1b06`), with hardware fuses below. |
-| Compute / Memory | 25 SMs (3200 CUDA cores), 10 GiB (`10240 MiB`) GDDR5X, 320-bit bus | 5 active FBPs (`0..4`), FBP5 fused off (`fbp_count=6`, `fuse_subp0=0x20`, `active_subp0=0x1f`, 10 active subpartitions). |
+| Compute / Memory | 25 SMs (3200 CUDA cores), 10 GiB (`10240 MiB`) GDDR5X, 320-bit bus | 5 active FBPs out of 6 (`fbp_count=6`, 10 active subpartitions, `0x12006c=0x0a` LTCs). Different boards fuse off different single FBPs (e.g. FBP5 fused: `0x21d38=0x20`, `0x21c00=0x20`, `active_fbp_mask=0x1f`; FBP0 fused: `0x21d38=0x01`, `0x21c00=0x01`, `active_fbp_mask=0x3e`). Always iterate by active FBP bitmask from `0x21d38`/`0x21c00`. |
 | Display Engine (PDISP) | **Physically fused off** (`0x21c04 = 1`) | No PDISP vblank preamble in MCLK SEQ scripts; DPU HWCFG reads as fused off in `prepare_runtime_clock`. Never require PDISP readiness on `10de:1b07`. |
 | Video Engines (NVENC / NVDEC) | **Physically fused off** (`0x084108`, `0x1c8108`, `0x1cc108` = `0xbadf1301`) | `NV_PTOP_DEVICE_INFO` exposes only `GR0`, `SEC2`, `CE0..CE3`. Do not enable NVENC/NVDEC engines or NVDEC scrubber paths on `10de:1b07`. |
 | PCIe Link | **Silicon-fused Gen1 `2.5 GT/s x4`** (`~0.81–0.85 GB/s` H2D/D2H) | `force_pcie_gen` cannot override this fuse. Do not treat `0.81 GB/s` H2D/D2H as a driver regression. |
@@ -40,8 +40,8 @@ Use this map to locate the exact owner module before grepping or editing:
 ## 3. Known Failure Traps (Mandatory Reading)
 
 1. **Cold-Boot First-Open Clock Gate (`0x4c47_01f6` in `src/nvidia/kernel/adapter_start.rs:2849`):**
-   - On the first open after a cold BIOS POST (when `nvidia_rs` runs DevInit-on-PMU itself), `adapter_start.rs` keeps the `cold_posted` safety gate (`0x4c47_01f6`) and stays at boot clocks for that session.
-   - Once DevInit has settled, the next runtime open enters `try_gp107_runtime_clock` with Boost 3.0, 5508 MHz MCLK, and PMU fan control enabled.
+   - On the first open after a cold BIOS POST (when `nvidia_rs` runs DevInit-on-PMU itself), `adapter_start.rs` keeps the `cold_posted` safety gate (`0x4c47_01f6`) and stays at boot clocks for that runtime worker.
+   - To enter `try_gp107_runtime_clock` (Boost 3.0, 5508 MHz MCLK, PMU fan control) on the now-POSTed board, retire that worker first via `prepare_remove` → PCI unbind/rebind (or `rmmod` + `insmod nvidia_rs`), then open the device again.
 2. **Cold-DevInit FLL FFR→VR Teardown Failure (`4c4701b7 = 0x40`):**
    - After cold DevInit-on-PMU POST, GPCPLL starts in FFR regime (`0x3020_030c`, `ndiv=48`).
    - PMU runtime clock control switches the FLL to VR regime (`0x1020_0305`).
@@ -50,9 +50,10 @@ Use this map to locate the exact owner module before grepping or editing:
 3. **Live Pad-Cal Register Drift (`0x9a0b04`, `0x9a0b08`, `0x9a0b14`, `0x9a0b18`):**
    - All four pad-calibration registers exhibit live lower-16-bit drift across MCLK cycles and temperature.
    - Always apply `pad_cal_rmw()` to all four registers; never hardcode full 32-bit constants.
-4. **5-FBP vs 6-FBP Scope Guard (`0x1f` vs `0x3e`):**
-   - GTX 1080 Ti (`10de:1b06`) uses `0x3e` (5.5 FBP / 11 GiB); P102-100 (`10de:1b07`) uses `0x1f` (5 FBP / 10 GiB, FBP5 fused off).
-   - Keep SEQ tables and training status reads (`0x900974..0x910974`) keyed strictly by board/FBP mask.
+4. **5-FBP vs 6-FBP Scope Guard (`0x21c14` + `0x21d38` + `0x21c00`):**
+   - GTX 1080 Ti (`10de:1b06`) has all 6 FBPs/FBPAs active (`0x21c14 = 0`, `0x21d38 = 0`, `active_fbp_mask = 0x3f`) with FBP0 subp0 fused (`active_subp0 = 0x3e`, 11 GiB).
+   - P102-100 (`10de:1b07`) has 5 active full FBPs (`0x21c14 == 0x21d38`, `active_fbp_mask.count_ones() == 5`, `active_subp0 == active_fbp_mask`, 10 GiB), e.g. `0x1f` (FBP5 fused) or `0x3e` (FBP0 fused).
+   - Keep SEQ subp writes, training status polls, and `0x900050`/`0x900974` loops keyed strictly by `active_fbp_mask` and `active_subp0` — never assume `0..5`.
 5. **Upstream PR Stack Dependencies:**
    - This branch builds on upstream open PRs `#476` (GP102 MCLK), `#483` (GP102 PMU fan), `#530` (GP102 Boost 3.0), `#568` (UVM `GPU_CACHEABLE` L2 eviction), selected commits from `#1496` (real VRAM, idle P8, power hold avg, job idle, bugfixes), and `#1554`/`#1555`/`#1559` (sysmem/IRQ/UVM perf).
    - When rebasing after any of those PRs merge to `master`, drop the superseded commits and re-run the full validation gate below.
@@ -109,7 +110,7 @@ python3 -m unittest discover -s tests/offline -v
 
 ### B. Physical Silicon Acceptance Gate (`10de:1b07`)
 
-1. **Cold boot POST:** Load `nvidia_rs.ko` on an un-posted cold-booted P102-100; confirm DevInit-on-PMU succeeds (`44490001 -> 44490004`, `10240 MiB` VRAM). Note that the first open running cold POST stays at boot clocks under the `cold_posted` safety gate (`0x4c47_01f6`); after POST settles, confirm the runtime open exposes Boost 3.0 / Peak VF clocks, `5508 MHz` MCLK, live temp, fan, and power in `nvidia-smi`.
+1. **Cold boot POST:** Load `nvidia_rs.ko` on an un-posted cold-booted P102-100; confirm DevInit-on-PMU succeeds (`44490001 -> 44490004`, `10240 MiB` VRAM). Note that the first runtime worker running cold POST stays at boot clocks under the `cold_posted` safety gate (`0x4c47_01f6`); retire that worker (`prepare_remove` → PCI unbind/rebind or reload `nvidia_rs`) and confirm the next runtime open exposes Boost 3.0 / Peak VF clocks, `5508 MHz` MCLK, live temp, fan, and power in `nvidia-smi`.
 2. **Clean P102-100 teardown (`prepare_remove` required):** Before unbinding `nvidia_rs.ko`, close all GPU clients and write `1` to `/sys/bus/pci/devices/<bdf>/prepare_remove` (must return success; do not unbind if `prepare_remove` refuses). Then unbind and `rmmod nvidia_rs`, and verify `dmesg` shows `4c4701b7 = 0` (no retained DMA) and clean rebind to stock `nvidia.ko` without rebooting.
 3. **Correctness & performance parity:** Compare deterministic CUDA / PyTorch output checksums against stock `580.196.07`.
 

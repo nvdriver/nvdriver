@@ -100,17 +100,30 @@ trap 'rm -rf "${WORK}"' EXIT
 
 install_common_files() {
   local root="$1"
+  local include_modprobe_conffiles="${2:-1}"
   install -d -m 0755 \
     "${root}/DEBIAN" \
-    "${root}/etc/modprobe.d" \
-    "${root}/etc/modules-load.d" \
     "${root}/etc/udev/rules.d" \
     "${root}/usr/sbin"
 
-  install -m 0644 "${SCRIPT_DIR}/config/nvdriver-p102.modprobe.conf" \
-    "${root}/etc/modprobe.d/nvdriver-p102.conf"
-  install -m 0644 "${SCRIPT_DIR}/config/nvdriver-p102.modules-load" \
-    "${root}/etc/modules-load.d/nvdriver-p102.conf"
+  if [ "${include_modprobe_conffiles}" = "1" ]; then
+    install -d -m 0755 \
+      "${root}/etc/modprobe.d" \
+      "${root}/etc/modules-load.d"
+    install -m 0644 "${SCRIPT_DIR}/config/nvdriver-p102.modprobe.conf" \
+      "${root}/etc/modprobe.d/nvdriver-p102.conf"
+    install -m 0644 "${SCRIPT_DIR}/config/nvdriver-p102.modules-load" \
+      "${root}/etc/modules-load.d/nvdriver-p102.conf"
+  else
+    # Stage templates outside /etc/modprobe.d until dkms-postinst confirms a working
+    # nvidia_rs.ko build so a failed DKMS build never leaves stock nvidia blacklisted.
+    install -d -m 0755 "${root}/usr/share/nvdriver-p102"
+    install -m 0644 "${SCRIPT_DIR}/config/nvdriver-p102.modprobe.conf" \
+      "${root}/usr/share/nvdriver-p102/nvdriver-p102.modprobe.conf"
+    install -m 0644 "${SCRIPT_DIR}/config/nvdriver-p102.modules-load" \
+      "${root}/usr/share/nvdriver-p102/nvdriver-p102.modules-load"
+  fi
+
   install -m 0644 "${SCRIPT_DIR}/config/70-nvdriver-p102.rules" \
     "${root}/etc/udev/rules.d/70-nvdriver-p102.rules"
   install -m 0755 "${SCRIPT_DIR}/scripts/nvdriver-p102-ctl" \
@@ -157,7 +170,7 @@ BUILT_DEBS=()
 if [ "${BUILD_DKMS}" = "1" ]; then
   echo "== Building nvdriver-p102-dkms_${VERSION}_${DEB_ARCH}.deb =="
   DKMS_ROOT="${WORK}/nvdriver-p102-dkms"
-  install_common_files "${DKMS_ROOT}"
+  install_common_files "${DKMS_ROOT}" 0
   install -d -m 0755 "${DKMS_ROOT}/etc/default"
   install -m 0644 "${SCRIPT_DIR}/config/nvdriver-p102.default" "${DKMS_ROOT}/etc/default/nvdriver-p102"
 
@@ -185,8 +198,6 @@ EOF
 
   cat > "${DKMS_ROOT}/DEBIAN/conffiles" <<'EOF'
 /etc/default/nvdriver-p102
-/etc/modprobe.d/nvdriver-p102.conf
-/etc/modules-load.d/nvdriver-p102.conf
 /etc/udev/rules.d/70-nvdriver-p102.rules
 EOF
 
