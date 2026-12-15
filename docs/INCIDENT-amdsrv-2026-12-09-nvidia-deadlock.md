@@ -59,9 +59,10 @@ INFO: task zonos3-server:488212 blocked for more than 122 seconds.
   ... rm_ioctl -> nvidia_ioctl -> nvidia_frontend_unlocked_ioctl
 ```
 
-Note the second stack: it is in `nvidia_close`, i.e. **closing** the device
-triggers the deadlock. The 470 driver cannot complete a close once the work
-queue is stuck.
+Note the second stack: that task was blocked during `nvidia_close`.  The stack
+does **not** show that closing the device triggered the driver-wide deadlock,
+or that the close waited specifically on `nv_queue`.  It establishes only that
+a close-path task was blocked concurrently with the `nv_queue` wait.
 
 **What the stack does and does not establish.** It shows `nv_queue` blocked in
 `down` and shows other driver threads blocked in mutex acquisition.  It also
@@ -108,27 +109,29 @@ The sequence that produced it:
    NVIDIA 470 Kepler Vulkan timeline-semaphore implementation is broken).
 4. The probe then calls `vkWaitSemaphores`, which blocks for ~2 s and returns
    `-4`.
-5. The device is now in a failed state, and the driver's cleanup/close path
-   deadlocks on the mutex.
+5. After that device-loss result, a task was observed blocked in the driver's
+   cleanup/close path.  The retained sequence does not by itself prove that
+   the submit caused the later wait.
 
-**The probe is still the trigger**, even though the patch was supposed to prevent
-the broken path from being used. The patch correctly detects the failure and
-falls back, but detection happens *after* the broken submit has already been
-issued, and that submit is what poisons the driver's state.
+**The probe still reached the broken path**, even though the patch was supposed
+to prevent it from being used.  The patch detects the failure and falls back,
+but detection happens only after the submit has already been issued.  The
+submit is the observed precursor to the blocked close path; the retained
+evidence does not isolate the causal mechanism.
 
 ## Correction to the approach
 
-A runtime probe that *uses* the broken feature cannot work: the probe itself
-triggers the fault. The capability has to be established **without** performing
-the operation that fails.
+A runtime probe that *uses* the broken feature cannot work safely: the probe
+itself reaches the operation that failed. The capability has to be established
+**without** performing that operation.
 
 Options, in order of preference:
 
 1. **Exclude proprietary NVIDIA 470 by driver identity before any capability
    or entry-point check.** This exclusion is mandatory for NVIDIA 470: the
    driver exposes `vkWaitSemaphores`, so an entry-point-only gate selects the
-   timeline path and a later submit can reproduce the device loss and
-   close-path deadlock. The identity check must therefore happen first and
+   timeline path and a later submit can reproduce the observed device loss and
+   blocked close path. The identity check must therefore happen first and
    must stop the NVIDIA 470 path before any timeline submit or wait.
    - PCI vendor and device ID select the physical card, but do not identify
      the driver: the same GTX 770 also runs NVK. Use the driver's self-reported
@@ -151,8 +154,9 @@ Options, in order of preference:
 3. **Do not issue a behavioural probe on the production host.** A scratch
    queue does not make the broken submit safe, and a fenced timeout only
    bounds the observer's wait; it neither cancels the submission nor unblocks
-   the queue. The submit itself is the poisoning step, and the driver
-   deadlocks on *close*, not on the wait.
+   the queue. The submit is the observed precursor to the failed device state;
+   the later task remains blocked in the close path, but the trace does not
+   establish whether that wait, the submit, or their interaction caused it.
 
 **Conclusion: options 1 and 2, in that order, are the right fix.** The NVIDIA
 470 Kepler driver must be treated as "timeline semaphores unusable" without
@@ -165,8 +169,9 @@ excluded by identity before those checks are consulted, and it must never
 reach a timeline submit or wait.
 
 Additional consideration for the NVIDIA case specifically: even with a correct
-gate, the 470 driver's `nvidia_close` path can deadlock, so any NVIDIA Vulkan
-usage on this box carries the risk of wedging the host. On this host the NVIDIA
+gate, a task in the 470 driver's `nvidia_close` path was observed blocked, so
+any NVIDIA Vulkan usage on this box carries the risk of wedging the host. On
+this host the NVIDIA
 GPU is **not needed** — the AMD Kaveri provides RADV Vulkan 1.3 and Rusticl
 OpenCL 3.0 and runs ZONOS3 faster than realtime.
 

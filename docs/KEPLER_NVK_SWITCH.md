@@ -21,8 +21,9 @@ established for any stack**.  The corrected probes reset the command buffer
 and fence, but no corrected run is recorded in this repository (see
 `KEPLER_VULKAN_ROOTCAUSE.md`).  What is still observed for the proprietary
 driver is the **ZAC decode path**, which segfaults with its mechanism still
-unexplained, and the timeline-semaphore path, which can deadlock the host.  On
-the separate ZONOS3 workload, NVK is 15x slower than the Kaveri.
+unexplained, and the timeline-semaphore failure followed by an observed
+blocked close-path task.  The retained sequence does not isolate the causal
+mechanism.  On the separate ZONOS3 workload, NVK is 15x slower than the Kaveri.
 
 ## How to switch the GTX 770 to NVK
 
@@ -126,7 +127,7 @@ rerun.** For ZONOS3 the Kaveri remains the right device.
   with stable timings, faster than realtime, and it leaves the 770 free.
 - **NVIDIA Vulkan on the 770: only via NVK**, if it is needed at all, accepting
   the performance cost.  This avoids the proprietary driver's observed crash
-  and close-path deadlock; NVK's generated output was not separately checked.
+  and blocked close path; NVK's generated output was not separately checked.
 - **Keep the proprietary driver for CUDA only.** sm_30 CUDA is correct on the
   470 driver (bit-exact, measured, both the cubin and the PTX JIT paths), and
   CUDA 10.2 is the ceiling anyway.
@@ -149,11 +150,12 @@ corrected proprietary-driver rerun is recorded.  See
 
 What is still observed is different and narrower: the ZONOS3 ZAC decode
 **segfaults** on the proprietary driver (with a `dmesg` segfault in
-`libc`/`libGLX_nvidia`), and the timeline-semaphore path can deadlock the
-host.  The crash is in a different code path from the storage-buffer dispatch
-path the probes exercise.  Because the corrected simple probes have not been
-rerun, that path's correctness remains unestablished; they also do not explain
-the crash.
+`libc`/`libGLX_nvidia`), and the timeline-semaphore failure was followed by an
+observed blocked close-path task.  The retained sequence does not isolate the
+causal mechanism.  The crash is in a different code path from the
+storage-buffer dispatch path the probes exercise.  Because the corrected simple
+probes have not been rerun, that path's correctness remains unestablished; they
+also do not explain the crash.
 
 That still makes the 470 line worth REA, for a different reason. The 470
 module is unstripped with 38,640 `_nv*rm` symbols and analyses cleanly, and
@@ -173,7 +175,8 @@ Two points for the clean-room driver:
    ZAC decode crash is visible rather than silent, so it is a far smaller
    correctness problem than the withdrawn dispatch-drop claim — but it still
    makes the proprietary Vulkan path unusable for this workload, and the
-   timeline-semaphore deadlock remains a host-stability hazard.
+   timeline-semaphore failure with its observed blocked close path remains a
+   host-stability hazard.
 
 ## Files
 
@@ -183,4 +186,4 @@ Two points for the clean-room driver:
 | `analysis/closed-driver-470/probes/coherency.c` + `marker.comp` | classifies successful-but-invisible output as ambiguous rather than claiming a missing dispatch |
 | `docs/KEPLER_VULKAN_ROOTCAUSE.md` | full root-cause analysis, with the corrections |
 | `docs/INCIDENT-amdsrv-2026-12-09.md` | first incident (my unbounded wait) |
-| `docs/INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md` | second incident (driver deadlock on close) |
+| `docs/INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md` | second incident (observed blocked close path) |

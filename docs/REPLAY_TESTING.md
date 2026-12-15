@@ -91,6 +91,7 @@ if [ -z "$raw_dir" ] || [ ! -d "$raw_dir" ]; then
   exit 1
 fi
 chmod 700 "$raw_dir" || exit 1
+printf 'private raw-capture directory: %s\n' "$raw_dir"
 mv captures/stock/cuda-basic.jsonl "$raw_dir/cuda-basic.jsonl" || exit 1
 mv captures/ours/cuda-basic.jsonl "$raw_dir/ours.jsonl" || exit 1
 chmod 600 "$raw_dir/cuda-basic.jsonl" "$raw_dir/ours.jsonl" || exit 1
@@ -233,13 +234,17 @@ if [ -z "$payload_dir" ] || [ ! -d "$payload_dir" ]; then
   exit 1
 fi
 chmod 700 "$payload_dir" || exit 1
+printf 'private payload-golden directory: %s\n' "$payload_dir"
 
 overall_status=0
 (
-  set -e
+  export_status=0
   python3 tools/ioctl_capture/replay_diff.py golden \
     "$raw_dir/cuda-basic.jsonl" -o "$payload_dir/stock-620-with-payload.json" \
-    --keep-payload
+    --keep-payload || export_status=$?
+  if [ "$export_status" -ne 0 ]; then
+    exit "$export_status"
+  fi
 
   comparison_status=0
   python3 tools/ioctl_capture/replay_diff.py diff \

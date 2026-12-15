@@ -101,7 +101,7 @@ across that power cycle.
   later ZONOS3 measurements show the workload running on the Kaveri.
 - **Do not use the proprietary NVIDIA Vulkan path on this card.** A
   capability gate can prevent the known timeline-semaphore submit, but it
-  cannot make the driver's already-observed close-path deadlock safe. Keep
+  cannot make the driver's already-observed blocked close path safe. Keep
   ZONOS3 on the Kaveri/RADV path. See
   `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md` and
   `KEPLER_VULKAN_ROOTCAUSE.md`.
