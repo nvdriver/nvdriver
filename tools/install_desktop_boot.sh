@@ -147,7 +147,7 @@ else
     check_nvidia_rs_param driver_version "\${DRIVER_VER}"
 fi
 
-if [[ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ][]; then
+if [[ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ]]; then
     echo "\${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
 fi
 if [[ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ]]; then
