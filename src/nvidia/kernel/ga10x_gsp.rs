@@ -2980,7 +2980,7 @@ impl Ga10xGsp {
                     }
                 }
                 StatusRecord::GmcEvent { command, size } => {
-                    if self.gmc_event_gmc(command, size).is_err() {
+                    if self.gmc_event_gmc(command, size, u64::MAX).is_err() {
                         break; // the transport was taken out of service
                     }
                     drained += 1;
@@ -3302,8 +3302,12 @@ impl Ga10xGsp {
     /// into RISC-V, LibOS arguments in its mailboxes, SEC2 started to reload GSP-RM, wait for
     /// `NV_PGC6_BSI_SECURE_SCRATCH_14_BOOT_STAGE_3_HANDOFF`, SEC2 mailbox0 must be 0, `FALCON_OS` = the bootloader's
     /// `appVersion` (0), RISC-V active.
+    ///
+    /// `end` is the caller's absolute deadline (ns, `u64::MAX`: none). The handoff wait gets `timeout_us`, capped to
+    /// what is left until `end` when the wait starts (after the reset and the SEC2 start); a passed deadline is a
+    /// timeout. The reset itself keeps its fixed waits and is not capped.
     #[inline(never)]
-    fn core_resume(&mut self, timeout_us: u64) -> Result<(), i32> {
+    fn core_resume(&mut self, timeout_us: u64, end: u64) -> Result<(), i32> {
         self.reset_riscv()?;
         self.fwr(GSP, 0x040, self.libos.addr() as u32);
         self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
@@ -3312,7 +3316,12 @@ impl Ga10xGsp {
         } else {
             self.fwr(SEC2, 0x100, 2);
         }
-        if !poll_sleep(timeout_us, || self.rd(0x11_80f8) & 0x0400_0000 != 0) {
+        let now = now_ns();
+        if now >= end {
+            return Err(ETIMEDOUT);
+        }
+        let us = timeout_us.min((end - now) / 1000);
+        if !poll_sleep(us, || self.rd(0x11_80f8) & 0x0400_0000 != 0) {
             return Err(ETIMEDOUT);
         }
         if self.frd(SEC2, 0x040) != 0 {
@@ -3430,7 +3439,7 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreResume => {
-                    self.core_resume(2_000_000)?;
+                    self.core_resume(2_000_000, u64::MAX)?;
                     counts[3] += 1;
                 }
             }
@@ -4779,7 +4788,24 @@ fn status_payload(elem: &[u8]) -> &[u8] {
 const ELEM_GMC_DATA: usize = ELEM_PAYLOAD + nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES;
 
 /// `EXEC_HS_BINARY` on the GSP falcon: register access and the HAL steps of `kgspLoadAndExecuteHsBinary_GA102`.
-struct GspHs<'a>(&'a mut Ga10xGsp);
+/// The second field is the absolute deadline (ns) of the drain that dispatched the request. The binary's own waits
+/// (`poll`, `wait_processor_suspend`, `wait_for_halt`, the handoff wait in `core_resume`) get at most `GPU_TIMEOUT_US`
+/// and never more than the drain has left, and a step that starts after the deadline fails as a timeout. The falcon
+/// resets (`falcon_reset`, and the RISC-V reset at the start of `core_resume`) keep their fixed HAL waits once
+/// started (at most about 80 ms and 20 ms), so a drain can end that much after its deadline; it is not a bound on
+/// the whole transition.
+struct GspHs<'a>(&'a mut Ga10xGsp, u64);
+
+impl GspHs<'_> {
+    /// The wait budget in microseconds: `GPU_TIMEOUT_US`, capped to what is left until the drain deadline.
+    fn budget(&self) -> Result<u64, u32> {
+        let now = now_ns();
+        if now >= self.1 {
+            return Err(NV_ERR_TIMEOUT);
+        }
+        Ok(GPU_TIMEOUT_US.min((self.1 - now) / 1000))
+    }
+}
 
 impl gsp_gmc::HsFalconIo for GspHs<'_> {
     fn rd(&mut self, addr: u32) -> u32 {
@@ -4789,22 +4815,26 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         self.0.wr(addr, value)
     }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> Result<(), u32> {
+        let us = self.budget()?;
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.rd(addr) & mask == value) {
+        if poll_sleep(us, || g.rd(addr) & mask == value) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)
         }
     }
     fn wait_processor_suspend(&mut self) -> Result<(), u32> {
+        let us = self.budget()?;
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.gsp_suspended()) {
+        if poll_sleep(us, || g.gsp_suspended()) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)
         }
     }
     fn falcon_reset(&mut self) -> Result<(), u32> {
+        // as in `core_resume`: a deadline that has already passed fails before the reset, whose own waits are fixed
+        self.budget()?;
         self.0.flcn_reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
     }
     fn start_cpu(&mut self) {
@@ -4815,15 +4845,19 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         }
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
+        let us = self.budget()?;
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.frd(GSP, 0x100) & 0x10 != 0) {
+        if poll_sleep(us, || g.frd(GSP, 0x100) & 0x10 != 0) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)
         }
     }
     fn core_resume(&mut self) -> Result<(), u32> {
-        self.0.core_resume(GPU_TIMEOUT_US).map_err(|e| {
+        // a deadline that has already passed fails before the reset; the handoff wait itself is capped to what is
+        // left when it starts
+        self.budget()?;
+        self.0.core_resume(GPU_TIMEOUT_US, self.1).map_err(|e| {
             if e == ETIMEDOUT {
                 NV_ERR_TIMEOUT
             } else {
@@ -5116,7 +5150,9 @@ impl Ga10xGsp {
             match gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq) {
                 StatusRecord::Awaited => return Ok(true),
                 StatusRecord::RpcEvent { function, .. } => self.rpc_event_gmc(function)?,
-                StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
+                StatusRecord::GmcEvent { command, size } => {
+                    self.gmc_event_gmc(command, size, end)?
+                }
                 StatusRecord::OversizedGmcEvent { command, size } => {
                     self.oversized_gmc_event(command, size)?
                 }
@@ -5227,8 +5263,12 @@ impl Ga10xGsp {
     /// only at its end), so no later RPC may be sent to it. The reference only logs here ("GMCAPI event failed") and
     /// relies on its RPC timeout and GPU recovery handling, which nvidia_rs does not have; every later request would
     /// otherwise wait out its timeout under `nv_rs_rmapi_lock`.
+    ///
+    /// `end` is the absolute deadline (ns) of the drain that took the record (`u64::MAX`: none): the binary's waits
+    /// are capped to it, and one that runs out fails the request like any other timeout, on the path above. The falcon
+    /// resets keep their fixed waits once started ([`GspHs`]), so the drain can overrun `end` by those.
     #[inline(never)]
-    fn gmc_event_gmc(&mut self, command: u32, size: u32) -> Result<(), i32> {
+    fn gmc_event_gmc(&mut self, command: u32, size: u32, end: u64) -> Result<(), i32> {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         // the GMCAPI header's data length must fit the event's own record (and so the element)
         let room = status_payload(elem)
@@ -5254,7 +5294,7 @@ impl Ga10xGsp {
                     u64::from(p.ucode_imem_size) << 32 | u64::from(p.ucode_dmem_size),
                     u64::from(p.engine_id_mask) << 32 | u64::from(p.ucode_id),
                 );
-                match gsp_gmc::exec_hs_binary(&mut GspHs(self), &p) {
+                match gsp_gmc::exec_hs_binary(&mut GspHs(self, end), &p) {
                     Ok(()) => self.note(
                         b"gmc: EXEC_HS_BINARY done, GSP core resumed (mailbox0)\0",
                         u64::from(self.frd(GSP, 0x040)),
