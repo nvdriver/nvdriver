@@ -4752,6 +4752,23 @@ impl LiveEngine {
                     self.note(0x4d58_0211 + p as u32, self.rd32(0x4_0148 + p * 0x2000));
                 }
                 self.note(0x4d58_0219, (self.userd_prealloc >> 12) as u32);
+                // FIFO capability and enable state. `0x2004` NV_PFIFO_CFG0 carries the
+                // PBDMA count in bits 7:0, `0x2008` CFG1 the channel count, `0x204` the
+                // PBDMA enable mask (`gk104_fifo_init_pbdmas` writes `(1 << nr) - 1`
+                // there), and `0x2a04` is set to `0xbfffffff` with it. A zero `0x204`
+                // means no PBDMA services any runlist, which would explain a bound and
+                // enabled channel that is never loaded.
+                self.note(0x4d58_0230, self.rd32(0x204));
+                self.note(0x4d58_0231, self.rd32(0x2a04));
+                self.note(0x4d58_0232, self.rd32(0x2004));
+                self.note(0x4d58_0233, self.rd32(0x2008));
+                self.note(0x4d58_0234, self.rd32(0x2140));
+                // `0x2640 + 8*e` is the engine (ESCHED) status (`gk104_engn_status`):
+                // busy bit 31, faulted 30, next tsg 28, next chid 27:16, chsw 15, save
+                // 14, load 13, prev tsg 12, prev chid 11:0.
+                for e in 0..4u64 {
+                    self.note(0x4d58_0235 + e as u32, self.rd32(0x2640 + e * 8));
+                }
                 // Runlist 0 (the client's) exactly as written: both buffers, first six entries.
                 self.note(0x4d58_00d2, u32::from(self.runlist_flip[0]));
                 self.note(0x4d58_00d3, self.runlist_write_pos);
