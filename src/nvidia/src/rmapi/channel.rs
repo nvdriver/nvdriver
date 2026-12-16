@@ -395,6 +395,13 @@ pub trait Engine {
         false
     }
 
+    /// Releases `group`'s RM-managed TSG GR context once its last retiring
+    /// member channel has confirmed runlist removal and CCSR unbind.
+    fn release_group_rm_gr_ctx(&mut self, _gpu: u32, _group: u32) {}
+
+    /// Retries pending release of any quarantined RM-managed TSG GR contexts on `gpu`.
+    fn retry_retained_rm_gr_ctxs(&mut self, _gpu: u32) {}
+
     /// The reserved VRAM pool and the slot's framebuffer address, if backed.
     fn pascal_userd_slot(&self, _gpu: u32, _channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
         Ok(None)
@@ -1942,6 +1949,8 @@ pub struct Object {
     pub engine_descriptor: u32,
     /// The NV2080 engine type 0x906f0101 reports.
     pub engine: u32,
+    /// True when `class` is a graphics/compute GR class on an RM-managed VA space.
+    pub rm_managed_gr: bool,
 }
 
 /// What UVM's `retain_channel` and `bind_channel_resources` read of a channel.
@@ -2379,6 +2388,13 @@ impl<A: RmAlloc> Table<A> {
         self.unique
     }
 
+    fn has_retiring_group_member(&self, gpu: u32, group_id: u32) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == gpu && ch.retire_pending && ch.group_id == group_id)
+    }
+
     /// `kfifoChidMgrAllocChannelGroupHwID_IMPL`: the least unused group id.
     fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds, engine: &dyn Engine) -> Option<u32> {
         (0..kernel.channels).find(|id| {
@@ -2389,11 +2405,7 @@ impl<A: RmAlloc> Table<A> {
                     .iter()
                     .flatten()
                     .any(|group| group.gpu == gpu && group.id == *id)
-                && !self
-                    .channels
-                    .iter()
-                    .flatten()
-                    .any(|ch| ch.gpu == gpu && ch.retire_pending && ch.group_id == *id)
+                && !self.has_retiring_group_member(gpu, *id)
         })
     }
 
@@ -2470,6 +2482,7 @@ impl<A: RmAlloc> Table<A> {
         }
         // kchangrpInit: group id, default timeslice, the heaps, the method buffers, the
         // unique id.
+        engine.retry_retained_rm_gr_ctxs(request.gpu);
         let kernel = engine.kernel_ids(request.gpu);
         let Some(id) = self.allocate_group_id(request.gpu, &kernel, engine) else {
             // `_nv040225rm` with a full bitmap.
@@ -2532,12 +2545,8 @@ impl<A: RmAlloc> Table<A> {
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
         // alias recycled BAR2 slots while a bound channel is still draining.
-        let has_unretired_member = self
-            .channels
-            .iter()
-            .flatten()
-            .any(|ch| ch.gpu == group.gpu && ch.retire_pending && ch.group_id == group.id);
-        if !has_unretired_member {
+        if !self.has_retiring_group_member(group.gpu, group.id) {
+            engine.release_group_rm_gr_ctx(group.gpu, group.id);
             engine.method_buffers_free(group.gpu, group.id);
             engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
@@ -3212,16 +3221,13 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
-    fn has_group_rm_gr_object(&self, resolver: &dyn Resolver, client: u32, group: u32) -> bool {
+    fn has_group_rm_gr_object(&self, client: u32, group: u32) -> bool {
         self.objects.iter().flatten().any(|object| {
             object.client == client
-                && is_gr_class(object.class)
-                && self.channel(client, object.channel).is_some_and(|member| {
-                    member.group == group
-                        && !resolver
-                            .space(client, member.space)
-                            .is_ok_and(|s| s.space.externally_owned)
-                })
+                && object.rm_managed_gr
+                && self
+                    .channel(client, object.channel)
+                    .is_some_and(|member| member.group == group)
         })
     }
 
@@ -3284,19 +3290,18 @@ impl<A: RmAlloc> Table<A> {
         if channel.runlist == 0 && engine.gr_reset_in_flight(channel.gpu) {
             return status::BUSY_RETRY;
         }
-        let joined_gr = if graphics
-            && !external
-            && self.has_group_rm_gr_object(resolver, client, channel.group)
-        {
-            let gr_obj = Self::sibling_gr_object(channel.group_id, &channel, false, true, false);
-            let result = engine.gr_object_alloc(channel.gpu, &gr_obj);
-            if result != status::OK {
-                return result;
-            }
-            Some(gr_obj)
-        } else {
-            None
-        };
+        let joined_gr =
+            if graphics && !external && self.has_group_rm_gr_object(client, channel.group) {
+                let gr_obj =
+                    Self::sibling_gr_object(channel.group_id, &channel, false, true, false);
+                let result = engine.gr_object_alloc(channel.gpu, &gr_obj);
+                if result != status::OK {
+                    return result;
+                }
+                Some(gr_obj)
+            } else {
+                None
+            };
         let Ok(word) = fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
         else {
             if let Some(gr_obj) = joined_gr.as_ref() {
@@ -3606,6 +3611,7 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
+        let mut rm_managed_gr = false;
         if is_gr_class(request.class) {
             let Some(group) = self.group(request.client, ch_group) else {
                 return status::INVALID_STATE;
@@ -3614,8 +3620,9 @@ impl<A: RmAlloc> Table<A> {
             let external_space = resolver
                 .space(request.client, ch_space)
                 .is_ok_and(|space| space.space.externally_owned);
+            rm_managed_gr = !external_space;
             let first_rm_in_group =
-                !external_space && !self.has_group_rm_gr_object(resolver, request.client, ch_group);
+                !external_space && !self.has_group_rm_gr_object(request.client, ch_group);
             let primary = GrObject {
                 group: group.id,
                 channel: ch_id,
@@ -3687,6 +3694,7 @@ impl<A: RmAlloc> Table<A> {
             class: request.class,
             engine_descriptor: descriptor,
             engine: engine_type,
+            rm_managed_gr,
         });
         status::OK
     }
@@ -3719,8 +3727,8 @@ impl<A: RmAlloc> Table<A> {
         let external_space = resolver
             .space(client, channel.space)
             .is_ok_and(|space| space.space.externally_owned);
-        let last_rm =
-            !external_space && !self.has_group_rm_gr_object(resolver, client, channel.group);
+        let last_rm = !external_space && !self.has_group_rm_gr_object(client, channel.group);
+        let release_rm_ctx = last_rm && !self.has_retiring_group_member(channel.gpu, group.id);
         if last_rm {
             for other in self
                 .members(client, channel.group)
@@ -3746,7 +3754,7 @@ impl<A: RmAlloc> Table<A> {
                 external_space,
                 first_in_group: last,
                 unbind_instance: last_rm,
-                release_rm_ctx: last_rm,
+                release_rm_ctx,
                 restore_enable: channel.enabled,
             },
         );
@@ -5395,17 +5403,23 @@ impl<A: RmAlloc> Table<A> {
                 }
                 self.free_channel_instance(engine, idx, &ch);
                 let gid = ch.group_id;
-                let group_still_owned = self
+                let live_group = self
                     .groups
                     .iter()
                     .flatten()
-                    .any(|g| g.gpu == ch.gpu && g.id == gid)
-                    || self
-                        .channels
-                        .iter()
-                        .flatten()
-                        .any(|other| other.gpu == ch.gpu && other.group_id == gid);
-                if !group_still_owned {
+                    .copied()
+                    .find(|g| g.gpu == ch.gpu && g.id == gid);
+                if !self.has_retiring_group_member(ch.gpu, gid)
+                    && !live_group.is_some_and(|g| self.has_group_rm_gr_object(g.client, g.handle))
+                {
+                    engine.release_group_rm_gr_ctx(ch.gpu, gid);
+                }
+                let any_channel_with_gid = self
+                    .channels
+                    .iter()
+                    .flatten()
+                    .any(|other| other.gpu == ch.gpu && other.group_id == gid);
+                if live_group.is_none() && !any_channel_with_gid {
                     engine.method_buffers_free(ch.gpu, gid);
                 }
                 if ch.userd_aperture == Aperture::Video

@@ -7793,6 +7793,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// device-default directory or `DeviceDefault` aliases; `space_pdb != 0` for an
     /// explicit SplitVAS directory) currently hosts a live RM-managed GR object or a
     /// retained per-TSG GR context in `engine`.
+    /// Retries pending release of quarantined RM-managed TSG GR contexts when the
+    /// target page directory currently reports one, then returns whether the global
+    /// GR circular-buffer VA range remains active in that directory.
+    pub fn retry_and_check_rm_gr_global_va(
+        &self,
+        engine: &mut dyn Engine,
+        client: u32,
+        va_space_handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+    ) -> bool {
+        let target_is_default =
+            space_pdb == 0 && self.is_device_default_space(client, va_space_handle);
+        if (space_pdb != 0 || target_is_default)
+            && engine.has_retained_rm_gr_ctx_in_pdb(gpu, space_pdb)
+        {
+            engine.retry_retained_rm_gr_ctxs(gpu);
+        }
+        self.has_active_rm_gr_global_va(engine, client, va_space_handle, gpu, space_pdb)
+    }
+
     pub fn has_active_rm_gr_global_va(
         &self,
         engine: &dyn Engine,
@@ -10070,7 +10091,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             })
         } else if reserves_kernel_ctx_va
             && !space.externally_owned
-            && self.classes.has_active_rm_gr_global_va(
+            && self.classes.retry_and_check_rm_gr_global_va(
                 self.engine,
                 object.client,
                 handle,

@@ -2126,6 +2126,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .classes
                 .space(client, va_space_handle)
                 .is_some_and(|s| s.externally_owned);
+        if !is_gsp_rm && reserves_kernel_ctx_va && !externally_owned {
+            let _ = self.classes.retry_and_check_rm_gr_global_va(
+                engine,
+                client,
+                va_space_handle,
+                gpu,
+                space_pdb,
+            );
+        }
         let rm_reserved_va_conflict = |classes: &super::gpu::GpuClasses<R, A>,
                                        eng: &dyn channel::Engine,
                                        va_lo: u64,

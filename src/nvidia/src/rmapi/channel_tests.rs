@@ -71,6 +71,7 @@ pub(super) struct RecordingEngine {
     rm_bound_channels: Vec<(u32, u32)>,
     rm_active_groups: Vec<u32>,
     allow_vram_dma_map: bool,
+    can_recover_retained_gr: bool,
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
@@ -110,6 +111,7 @@ impl Default for RecordingEngine {
             rm_bound_channels: Vec::new(),
             rm_active_groups: Vec::new(),
             allow_vram_dma_map: false,
+            can_recover_retained_gr: false,
             instances: 0,
         }
     }
@@ -233,6 +235,7 @@ impl Engine for RecordingEngine {
         })
     }
     fn instance_free(&mut self, _: u32, channel: u32, instance: Instance) {
+        self.rm_bound_channels.retain(|&(_, c)| c != channel);
         self.log.push(format!(
             "instance-free ch={channel:x} {:x}",
             instance.address
@@ -277,6 +280,16 @@ impl Engine for RecordingEngine {
     }
     fn has_retained_rm_gr_ctx_in_pdb(&self, _: u32, space_pdb: u64) -> bool {
         self.retained_gr_pdbs.contains(&space_pdb)
+            || (space_pdb == 0 && self.default_pdb.is_some() && !self.rm_active_groups.is_empty())
+    }
+    fn release_group_rm_gr_ctx(&mut self, _: u32, group: u32) {
+        self.rm_active_groups.retain(|&g| g != group);
+    }
+    fn retry_retained_rm_gr_ctxs(&mut self, _: u32) {
+        if self.can_recover_retained_gr {
+            self.retained_gr_pdbs.clear();
+            self.quarantined_groups.clear();
+        }
     }
     fn map_default_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
         if self.allow_vram_dma_map {
@@ -7732,7 +7745,86 @@ fn device_default_alias_and_retained_gr_ctx_block_low_va_global_overwrites_and_q
     let gid2 = world.node.classes.channels.group(client2, tsg2).unwrap().id;
     assert_ne!(gid2, gid1);
 
-    // Once retained GR context releases, normal fixed map at 0x1_0000_6000 succeeds.
-    world.engine.retained_gr_pdbs.clear();
+    // Once hardware recovers, map_memory_dma triggers retry_retained_rm_gr_ctxs and reopens 0x1_0000_6000.
+    world.engine.can_recover_retained_gr = true;
     assert_eq!(map_fixed(&mut world, 0x1_0000_6000), status::OK);
+    assert!(world.engine.quarantined_groups.is_empty());
+}
+
+#[test]
+fn retiring_sibling_holds_rm_gr_ctx_until_runlist_recovery() {
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    world.engine.allow_vram_dma_map = true;
+    let dev2 = 0x5c00_0301;
+    let tsg = 0x5c00_0302;
+    let ch_a = 0x5c00_0303;
+    let ch_b = 0x5c00_0304;
+    let obj_a = 0x5c00_0305;
+    let client2 = world.root(0x3333);
+    world.client = client2;
+    world.who.owner = 0x3333;
+    let mut dev_params = [0u8; 56];
+    put(&mut dev_params, 4, client2);
+    assert_eq!(world.alloc(client2, dev2, 0x80, &dev_params).0, 0);
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client2);
+    assert_eq!(world.alloc(dev2, USERD, memory::CLASS_VIDEO, &video).0, 0);
+    assert_eq!(
+        world
+            .alloc(dev2, tsg, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg, ch_a, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg, ch_b, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(world.alloc(ch_a, obj_a, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    assert_eq!(world.control(tsg, 0xa06c_0101, &[1, 0, 0]).0, 0);
+    let gid = world.node.classes.channels.group(client2, tsg).unwrap().id;
+    let id_a = world
+        .node
+        .classes
+        .channels
+        .channel(client2, ch_a)
+        .unwrap()
+        .id;
+    let id_b = world
+        .node
+        .classes
+        .channels
+        .channel(client2, ch_b)
+        .unwrap()
+        .id;
+    assert!(world.engine.rm_active_groups.contains(&gid));
+
+    // Free sibling ch_b while runlist update fails -> ch_b enters retire_pending.
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(ch_b), 0);
+    world.engine.fail = None;
+
+    // Freeing the last RM GR object on ch_a unbinds ch_a, but MUST keep the TSG GR
+    // context active and mapped until ch_b finishes retiring.
+    assert_eq!(world.free(obj_a), 0);
+    assert!(!world.engine.rm_bound_channels.contains(&(gid, id_a)));
+    assert!(world.engine.rm_bound_channels.contains(&(gid, id_b)));
+    assert!(world.engine.rm_active_groups.contains(&gid));
+
+    // Once runlist recovery unbinds retiring ch_b, the TSG GR context releases.
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(world.engine.rm_bound_channels.is_empty());
+    assert!(!world.engine.rm_active_groups.contains(&gid));
 }

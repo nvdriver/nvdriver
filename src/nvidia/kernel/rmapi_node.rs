@@ -2553,7 +2553,11 @@ pub(crate) unsafe fn stop_channel_context(
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 if eng.active {
                     use nv_rs_core::rmapi::channel::Engine;
-                    let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    if eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance)
+                        != nv_rs_core::rmapi::status::OK
+                    {
+                        return ChannelStop::Unconfirmed;
+                    }
                 }
             }
         }
