@@ -153,7 +153,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
                 self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
 
-            # A caller can isolate one invocation's artifacts and preload build.
+            # A caller can isolate one invocation's artifacts.  The preload
+            # library stays under the trusted checkout and is removed afterward.
             private_root = tmp_root / "private-run"
             isolated = subprocess.run(
                 ["sh", tmp_script, "run", "isolated", "--", "sh", "-c", "echo isolated"],
@@ -167,42 +168,50 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact = private_root / f"isolated.{suffix}"
                 self.assertTrue(artifact.is_file(), artifact)
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
-            self.assertTrue((private_root / ".build" / "nv_ioctl_capture.so").is_file())
+            self.assertFalse((private_root / ".build").exists())
+            self.assertEqual(list((tmp_root / "captures/.build").glob("run.*")), [])
 
-            # LD_PRELOAD splits its value on whitespace and colons and expands
-            # loader tokens.  Reject an unsafe default build path, while
-            # allowing a spaced artifact root with an explicitly
-            # loader-compatible build directory.
-            for bad_root in (
+            # Artifact-root names are ordinary file-system paths, not LD_PRELOAD
+            # values.  Spaces, colons, dollar tokens, and a trailing newline are
+            # therefore preserved rather than interpreted or trimmed.
+            for index, special_root in enumerate((
                 tmp_root / "private run",
                 tmp_root / "private:root",
                 tmp_root / "$ORIGIN",
                 tmp_root / "${LIB}",
                 tmp_root / "$PLATFORM",
-            ):
-                unsafe = subprocess.run(
-                    ["sh", tmp_script, "run", "unsafe", "--", "true"],
-                    env=capture_env(NV_CAPTURE_ROOT=str(bad_root)),
+                Path(str(tmp_root / "trailing\nroot")),
+            )):
+                name = f"special-{index}"
+                special = subprocess.run(
+                    ["sh", tmp_script, "run", name, "--", "true"],
+                    env=capture_env(NV_CAPTURE_ROOT=str(special_root)),
                     capture_output=True,
                     text=True,
                 )
-                self.assertEqual(unsafe.returncode, 2, unsafe.stdout + unsafe.stderr)
-                self.assertIn("loader-incompatible capture build path", unsafe.stderr)
+                self.assertEqual(
+                    special.returncode, 0,
+                    special.stdout + special.stderr,
+                )
+                self.assertTrue((special_root / f"{name}.jsonl").is_file())
 
-            spaced_root = tmp_root / "private run"
-            safe_build = tmp_root / "safe-build"
-            spaced = subprocess.run(
-                ["sh", tmp_script, "run", "spaced", "--", "true"],
-                env=capture_env(
-                    NV_CAPTURE_ROOT=str(spaced_root),
-                    NV_CAPTURE_BUILD_DIR=str(safe_build),
-                ),
+            # The checkout's build path is the LD_PRELOAD value, so it remains
+            # subject to loader delimiter and token restrictions.
+            space_checkout = tmp_root / "checkout with space"
+            space_tools = space_checkout / "tools/ioctl_capture"
+            space_tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                (space_tools / name).write_text(
+                    (tmp_root / "tools/ioctl_capture" / name).read_text()
+                )
+            unsafe_build = subprocess.run(
+                ["sh", str(space_tools / "capture_stock.sh"), "run", "unsafe", "--", "true"],
+                env=capture_env(),
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(spaced.returncode, 0, spaced.stdout + spaced.stderr)
-            self.assertTrue((spaced_root / "spaced.jsonl").is_file())
-            self.assertTrue((safe_build / "nv_ioctl_capture.so").is_file())
+            self.assertEqual(unsafe_build.returncode, 2, unsafe_build.stdout + unsafe_build.stderr)
+            self.assertIn("loader-incompatible capture build path", unsafe_build.stderr)
 
             # A refused rerun must preserve the previous capture diagnostics.
             for suffix in ("jsonl", "stdout", "stderr", "verdict"):
@@ -354,7 +363,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
         self.assertIn('flock -n 9', source)
         self.assertIn('mktemp -d "$PWD/captures/ours/replay.XXXXXX"', source)
         self.assertIn('NV_CAPTURE_ROOT="$run_dir"', source)
-        self.assertIn('NV_CAPTURE_BUILD_DIR="$run_dir/.build"', source)
+        self.assertNotIn('NV_CAPTURE_BUILD_DIR', source)
         self.assertNotIn('captures/ours/$name.jsonl', source)
 
     def test_replay_live_serializes_handoff_and_survives_parent_exit(self) -> None:

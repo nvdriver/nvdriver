@@ -76,7 +76,7 @@ for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python
     # nonzero verdict before diffing or updating a baseline. Stop the loop
     # immediately on timeout (exit 124).
     # shellcheck disable=SC2086
-    NV_CAPTURE_ROOT="$run_dir" NV_CAPTURE_BUILD_DIR="$run_dir/.build" \
+    NV_CAPTURE_ROOT="$run_dir" \
         CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 \
         sh tools/ioctl_capture/capture_stock.sh run "$name" -- $cmd >/dev/null
     cap_rc=$?

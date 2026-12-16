@@ -8,9 +8,9 @@
 # NV_CAPTURE_LIBRARY_PATH overrides the workload library path after CAPTURE_SUDO.
 # Use only trusted library directories, especially for privileged captures.
 # NV_CAPTURE_ROOT selects the artifact root for this invocation; it defaults to
-# captures/.  NV_CAPTURE_BUILD_DIR selects its private preload-library build
-# directory; it defaults to <artifact-root>/.build and must contain no
-# whitespace, colon, or dollar sign because LD_PRELOAD uses those specially.
+# captures/.  The preload library is always built in a private run directory
+# under this checkout's trusted captures/.build tree, never under an
+# operator-selected artifact root.
 # Needs the stock modules built for the running kernel (STOCK_SRC, default
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
@@ -20,20 +20,18 @@ set -u
 # permissive.
 umask 077
 cd "$(dirname "$0")/../.." || exit 2
-STOCK_SRC=${STOCK_SRC:-$(pwd)/../nvidia-open-620.73.04/kernel-open}
+repo_root=$(pwd)
+STOCK_SRC=${STOCK_SRC:-$repo_root/../nvidia-open-620.73.04/kernel-open}
 
-absolute_capture_path() { # relative paths are rooted at the repository
-    case "$1" in
-    /*) printf '%s\n' "$1" ;;
-    *) printf '%s/%s\n' "$(pwd)" "$1" ;;
-    esac
-}
-
-# A caller can give one invocation its own artifact root and shim build
-# directory.  Replay uses that to keep concurrent runs from replacing each
-# other's transcript or preload library.
-CAPTURE_ROOT=$(absolute_capture_path "${NV_CAPTURE_ROOT:-captures}")
-SHIM_DIR=$(absolute_capture_path "${NV_CAPTURE_BUILD_DIR:-$CAPTURE_ROOT/.build}")
+# Preserve the configured artifact root byte-for-byte; command substitution
+# would silently remove a trailing newline and could route artifacts elsewhere.
+configured_root=${NV_CAPTURE_ROOT:-captures}
+case "$configured_root" in
+/*) CAPTURE_ROOT=$configured_root ;;
+*) CAPTURE_ROOT=$repo_root/$configured_root ;;
+esac
+BUILD_ROOT=$repo_root/captures/.build
+SHIM_DIR=
 
 secure_capture_file() { # restrict an existing capture artifact without changing its contents
     if [ -L "$1" ]; then
@@ -104,13 +102,25 @@ run)
         echo "invalid capture name: $name"; exit 2 ;;
     esac
     [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
+    mkdir -p "$CAPTURE_ROOT" "$BUILD_ROOT"
+    SHIM_DIR=$(mktemp -d "$BUILD_ROOT/run.XXXXXX") || {
+        echo "could not create a private preload build directory" >&2
+        exit 2
+    }
+    cleanup_build() {
+        if [ -n "$SHIM_DIR" ]; then
+            rm -rf "$SHIM_DIR"
+        fi
+    }
+    trap cleanup_build 0
+    trap 'exit 2' 1 2 15
+    chmod 700 "$SHIM_DIR" || exit 2
     case "$SHIM_DIR" in
     *:*|*[[:space:]]*|*\$*)
         echo "loader-incompatible capture build path: $SHIM_DIR" >&2
-        echo "NV_CAPTURE_BUILD_DIR must contain no whitespace, colon, or dollar sign" >&2
+        echo "the checkout path must contain no whitespace, colon, or dollar sign" >&2
         exit 2 ;;
     esac
-    mkdir -p "$CAPTURE_ROOT" "$SHIM_DIR"
     gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
     out=$CAPTURE_ROOT/$name.jsonl
     stdout=$CAPTURE_ROOT/$name.stdout

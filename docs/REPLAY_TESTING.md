@@ -107,14 +107,16 @@ legacy entries are not matched exactly as stored.
 Raw JSONL files contain unmasked RM payloads and machine-specific identifiers,
 including the GPU UUID.  `capture_stock.sh run` now applies `umask 077` and
 creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
-`0600`; this also tightens the mode of existing files.  `NV_CAPTURE_ROOT` lets
-one invocation use a private artifact root; its preload library then defaults
-to that root's `.build` directory, which `NV_CAPTURE_BUILD_DIR` can override.
-Because the loader splits `LD_PRELOAD` on whitespace and colons and expands
-loader tokens such as `$ORIGIN`, `$LIB`, and `$PLATFORM`, the resolved build
-path must contain no whitespace, colon, or dollar sign.  An artifact root with
-any of those characters needs an explicit token-free build directory.
-`replay_live.sh` uses those controls for its run-specific candidate captures.
+`0600`; this also tightens the mode of existing files.  `NV_CAPTURE_ROOT`
+lets one invocation use a private artifact root.  The preload library is
+always compiled into a unique mode-`0700` run directory under this checkout's
+trusted `captures/.build` tree and removed after the capture; it is never built
+under the operator-selected artifact root.  Consequently an artifact root may
+contain whitespace, colons, or dollar signs.  The checkout's own build path
+must still contain none of those because `LD_PRELOAD` splits on whitespace and
+colons and expands loader tokens such as `$ORIGIN`, `$LIB`, and `$PLATFORM`.
+`replay_live.sh` uses the artifact-root control for its run-specific candidate
+captures.
 
 For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
 set `umask 077` **before** either workload starts, then direct both
@@ -318,7 +320,7 @@ stock_status=0
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 CAPTURE_TIMEOUT="$capture_timeout_s" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
-NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
+NV_CAPTURE_ROOT="$raw_dir" \
   sh tools/ioctl_capture/capture_stock.sh run cuda-basic -- \
   python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
 if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then
@@ -345,7 +347,7 @@ candidate_status=0
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 CAPTURE_TIMEOUT="$capture_timeout_s" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
-NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
+NV_CAPTURE_ROOT="$raw_dir" \
   sh tools/ioctl_capture/capture_stock.sh run ours -- \
   python3 tools/ioctl_capture/cuda_basic.py || candidate_status=$?
 if [ "$candidate_status" -ne 0 ]; then
@@ -694,7 +696,7 @@ The comparison does not validate GPU execution or memory contents.
   memory. Nested pointers inside parameter buffers are not followed.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
-  `NV_CAPTURE_BUILD_DIR` defaults to `<artifact-root>/.build` and must contain no whitespace, colon, or dollar sign.
+  The preload library is built under the checkout's trusted `captures/.build` tree, never under the selected artifact root.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
   `diff` aligns a candidate with it step by step and gates on a baseline.
