@@ -7573,6 +7573,7 @@ struct nv_rs_kms_device_slot {
 	bool conns_valid;
 	u32 handle;
 	u32 rm_device_id;
+	u32 gpu_id;
 	u32 mig_device;
 	u32 num_disps;
 	u32 num_heads;
@@ -7628,7 +7629,7 @@ static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask)
 		for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
 			struct nv_rs_kms_device_slot *slot = &f->devices[i];
 
-			if (!slot->in_use || slot->rm_device_id != gpu_id)
+			if (!slot->in_use || slot->gpu_id == 0U || slot->gpu_id != gpu_id)
 				continue;
 			if (!want_dpy_changed &&
 			    (slot->dynamic_dpy_interest_mask & dpy_mask) == 0)
@@ -7746,6 +7747,7 @@ static int nv_rs_modeset_release(struct inode *inode, struct file *file)
 				f->devices[i].kms_dev = NULL;
 			}
 			f->devices[i].in_use = false;
+			f->devices[i].gpu_id = 0;
 		}
 		nv_rs_modeset_release_owner_locked(f, 0, true);
 		mutex_unlock(&f->lock);
@@ -7887,6 +7889,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		slot->conns_valid = conns_valid;
 		slot->handle = handle;
 		slot->rm_device_id = req.rm_device_id;
+		slot->gpu_id = kms_dev ? kms_dev->gpu_id : 0U;
 		slot->mig_device = req.mig_device;
 		slot->num_disps = num_disps;
 		slot->num_heads = num_heads;
@@ -7918,13 +7921,19 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		mutex_lock(&nv_rs_modeset_owner_lock);
 		mutex_lock(&f->lock);
 		if (slot->in_use && slot->handle == handle) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
 			drop_dev = slot->kms_dev;
 			slot->kms_dev = NULL;
-			nv_rs_modeset_release_owner_locked(f, handle, false);
 			slot->in_use = false;
 			slot->has_ownership = false;
 			slot->conns_valid = false;
 			slot->handle = 0;
+			slot->rm_device_id = 0;
+			slot->gpu_id = 0;
+			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
+			nv_rs_modeset_release_owner_locked(f, handle, false);
 		}
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
@@ -7941,13 +7950,19 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		mutex_lock(&nv_rs_modeset_owner_lock);
 		mutex_lock(&f->lock);
 		if (slot->in_use && slot->handle == handle) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
 			drop_dev = slot->kms_dev;
 			slot->kms_dev = NULL;
-			nv_rs_modeset_release_owner_locked(f, handle, false);
 			slot->in_use = false;
 			slot->has_ownership = false;
 			slot->conns_valid = false;
 			slot->handle = 0;
+			slot->rm_device_id = 0;
+			slot->gpu_id = 0;
+			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
+			nv_rs_modeset_release_owner_locked(f, handle, false);
 		}
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
@@ -7989,10 +8004,12 @@ static long nv_rs_modeset_free_device(struct nv_rs_modeset_file *f,
 			drop_dev = f->devices[i].kms_dev;
 			f->devices[i].kms_dev = NULL;
 			f->devices[i].in_use = false;
+			f->devices[i].gpu_id = 0;
 			f->devices[i].has_ownership = false;
 			f->devices[i].conns_valid = false;
 			f->devices[i].handle = 0;
 			f->devices[i].rm_device_id = 0;
+			f->devices[i].gpu_id = 0;
 			f->devices[i].mig_device = 0;
 			f->devices[i].num_disps = 0;
 			f->devices[i].num_heads = 0;
