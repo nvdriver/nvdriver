@@ -5413,6 +5413,13 @@ impl Engine for LiveEngine {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
+        // Does the enable land?  A poll seconds later reads 0x1 from this slot, i.e.
+        // without the 0x400 written below, so either the write is dropped (the slot is
+        // not writable yet), the hardware reports the applied state in another bit, or
+        // something clears the slot after this call.  Record the word read, the word
+        // written and the immediate readback to separate those three.
+        self.note(0x4d58_02a0, cur);
+        self.note(0x4d58_02a1, cur | 0x400);
         if self.uses_mmu_v1() {
             // GM200: the enable is `_nv040207rm` (bit 10). `_nv027818rm` (FORCE_CTX_RELOAD,
             // bit 8) is not written here: declared deviation, its 580 call condition is
@@ -5427,10 +5434,14 @@ impl Engine for LiveEngine {
             self.wr32(reg, cur | 0x400);
         }
         let _ = self.rd32(reg);
+        // 0x401 read back here means the bit was accepted and something cleared it
+        // later; 0x1 means the write never took effect.
+        self.note(0x4d58_02a2, self.rd32(reg));
         status::OK
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        self.note(0x4d58_02a5, channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() {
@@ -5444,6 +5455,8 @@ impl Engine for LiveEngine {
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
 
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        // An unbind after the enable would explain a slot that lost its 0x400.
+        self.note(0x4d58_02a3, channel);
         if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_unbind_mmio(channel));
         } else {
