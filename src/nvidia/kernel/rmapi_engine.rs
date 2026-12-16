@@ -13364,7 +13364,8 @@ impl Engine for LiveEnginePool {
     fn video_heap_blocked(&self, gpu: u32) -> bool {
         // An unsuccessful teardown unpublishes the live slot, but the
         // modeset fallback can still see the last published video region.
-        crate::ga10x::dma_quarantined(gpu)
+        crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
+            != crate::gsp_bringup::PM_QUARANTINE_NONE
             || crate::ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::unclean(g))
     }
 

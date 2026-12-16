@@ -274,9 +274,9 @@ fn check(g:u32,good:bool){
     assert_eq!(gsp_route::endpoint(true,gpu),gpu==0x2800||gpu==0x2900);
  }
  for (id,rpc,status,success) in [(41,Ok((0,16)),0,true),(42,Err(-110),0,false),
-     (43,Ok((0,16)),5,false),(44,Ok((0,15)),0,false),(45,Ok((7,16)),0,false)] {
+     (43,Ok((0,16)),5,false),(44,Ok((0,15)),0,false),(45,Ok((7,16)),0,false),(46,Err(-110),0,false)] {
     let mut buf=[0u8;16]; let mut g=ga10x::get(id).unwrap();
-    g.scratch=buf.as_mut_ptr();g.rpc=rpc;g.status=status;
+    g.scratch=buf.as_mut_ptr();g.rpc=rpc;g.status=status;g.published=id!=46;
     let m=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu:id,class:0xc46f,used:true,free_reply_lost:false};
     g.objs.chan[0].handle=42;
     gsp_route::table()[0]=m;
@@ -284,6 +284,8 @@ fn check(g:u32,good:bool){
     assert_eq!(gsp_route::close_channels(&mut g),success);
     assert_eq!(g.objs.no_live_channels(),success);
     assert_eq!(gsp_route::table()[0].used,!success);
+    assert_eq!(gsp_route::table()[0].free_reply_lost,matches!(id,42|44));
+    assert!(!gsp_route::table()[1].free_reply_lost);
     assert!(gsp_route::table()[1].used);
     assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()),42);
     // A later bulk client FREE is never evidence for a failed individual FREE.

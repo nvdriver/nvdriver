@@ -7650,7 +7650,11 @@ fn close_native_channels(
         if !m.used || m.gpu != gpu || m.client != client || m.class != 0xc46f {
             continue;
         }
-        let result = g.rm_free(client, m.parent, m.object);
+        let staged = g.rm_free_staged(client, m.parent, m.object);
+        if matches!(staged, Err((_, true))) {
+            table()[i].free_reply_lost = true;
+        }
+        let result = staged.map_err(|(err, _)| err);
         trace(
             b"native close channel (client, gpu, object, status)\0",
             client,
@@ -10964,11 +10968,14 @@ pub(crate) fn tu116_peer_revoke(gpu: u32) -> bool {
     }
     let Some(g) = ga10x::get(gpu) else { return false };
     if g.gpu_id != gpu || g.mem.v3 { return false; }
-    if g.mem.tu116_peer_revoke().is_err() {
-        channel_uncertain(gpu);
-        return false;
+    match g.mem.tu116_peer_revoke() {
+        Ok(()) => true,
+        Err((_, false)) => false,
+        Err((_, true)) => {
+            channel_uncertain(gpu);
+            false
+        }
     }
-    true
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs), after the posted BAR1 writes of video memory page tables are drained.

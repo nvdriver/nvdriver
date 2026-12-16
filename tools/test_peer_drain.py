@@ -47,7 +47,7 @@ fn main(){
  }
  for status in [-19,-5,1,2] {
   let result=peer_read_drain(|step|{assert!(step<4);true},||status);
-  assert_eq!(result,Err(if status==1 {PeerBlocker::PciPending}else{PeerBlocker::Evidence}));
+  assert_eq!(result,Err(if matches!(status,1|2) {PeerBlocker::PciPending}else{PeerBlocker::Evidence}));
  }
 }
 """)
@@ -132,7 +132,7 @@ static FENCES:AtomicUsize=AtomicUsize::new(0);
 static IDLE:AtomicBool=AtomicBool::new(true);
 static PENDING:AtomicUsize=AtomicUsize::new(0);
 unsafe fn nv_rs_peer_drainable(owner:usize)->bool{owner!=0}
-unsafe fn nv_rs_peer_read_status(owner:usize)->i32{i32::from(PENDING.load(SeqCst)==owner)}
+unsafe fn nv_rs_peer_read_status(owner:usize)->i32{let p=PENDING.load(SeqCst);if p==owner{1}else if p==1024+owner{2}else{0}}
 mod gsp_route{
  use super::*;
  pub fn peer_session(_:u32)->u64{1}
@@ -191,6 +191,9 @@ fn main(){
  assert!(t.reclaim_retired());
  assert_eq!(FENCES.load(SeqCst),1);
  assert_eq!(t.peer_mappings.iter().flatten().map(|m|m.owner).collect::<Vec<_>>(),[1,2,3,4,5]);
+ PENDING.store(1024+4,SeqCst);
+ assert!(t.reclaim_retired());
+ assert!(t.peer_mappings[3].is_some());
  PENDING.store(0,SeqCst);
  BLOCK.store(0,SeqCst);
  assert!(!t.reclaim_retired());
@@ -299,3 +302,75 @@ fn main(){
 }
 """)
 print('blocked peer trees park across bounded batches and retry on new evidence PASS')
+
+# Provider removal touches only still-live runs of the removed owner. The
+# backing pin outlives DMA withdrawal, including when a channel stays open.
+withdraw = function('uvm_node.rs', 'fn clear_inbound_ptes(') + function('uvm_node.rs', 'fn withdraw_provider(')
+check("""
+use std::sync::atomic::{AtomicUsize,Ordering::SeqCst};
+const PAGE_4K:u64=4096;
+static FAIL:AtomicUsize=AtomicUsize::new(0);
+static STAGE:AtomicUsize=AtomicUsize::new(0);
+fn gpu_dma_retained(_:u32)->bool{false}
+mod gsp_route {
+ use super::*;
+ pub fn peer_session(_:u32)->u64{7}
+ pub fn tu116_peer_revoke(_:u32)->bool{
+    assert_eq!(STAGE.swap(1,SeqCst),0);
+    FAIL.load(SeqCst)!=2
+ }
+}
+unsafe fn nv_rs_peer_drainable(cookie:usize)->bool{assert_eq!(cookie,29);true}
+unsafe fn nv_rs_peer_read_status(_:usize)->i32{
+ assert_eq!(STAGE.swap(2,SeqCst),1);
+ match FAIL.load(SeqCst){3=>1,4=>-5,_=>0}
+}
+unsafe fn nv_rs_peer_retire_begin(_:usize)->bool{
+ assert_eq!(STAGE.swap(3,SeqCst),2);
+ FAIL.load(SeqCst)!=5
+}
+unsafe fn nv_rs_peer_withdraw_dma(_:usize)->bool{
+ assert_eq!(STAGE.swap(4,SeqCst),3);
+ FAIL.load(SeqCst)!=6
+}
+unsafe fn nv_rs_peer_retire_end(){assert_eq!(STAGE.swap(5,SeqCst),4)}
+struct Pin{gpu:u32}
+struct Win{bytes:u64}
+#[derive(Clone,Copy,PartialEq,Debug)]
+enum PeerLeaseState{Mapped,Retired,Prepared,Uncleared}
+struct Lease{state:PeerLeaseState,owner:usize,pin:Option<Pin>,requester_session:u64,
+             window:Win,va:u64,retired:Vec<usize>}
+struct Tree{gpu_id:u32,vid_lost:bool,peer_mappings:Vec<Option<Lease>>,clears:Vec<(u64,u64)>}
+impl Tree{
+ fn unmap_range(&mut self,va:u64,len:u64)->bool{
+    assert_eq!(STAGE.load(SeqCst),0);
+    self.clears.push((va/PAGE_4K,len/PAGE_4K));
+    FAIL.load(SeqCst)!=1
+ }
+""" + withdraw + """
+}
+fn main(){
+ use PeerLeaseState::*;
+ for failure in 0..=6{
+    FAIL.store(failure,SeqCst);
+    STAGE.store(0,SeqCst);
+    let lease=|gpu,state,requester_session|Some(Lease{state,owner:gpu as usize,pin:Some(Pin{gpu}),
+        requester_session,window:Win{bytes:67*PAGE_4K},va:PAGE_4K,retired:vec![2,1]});
+    let mut t=Tree{gpu_id:21,vid_lost:false,clears:vec![],peer_mappings:vec![
+        lease(28,Mapped,7),lease(29,Mapped,6),lease(29,Uncleared,7),lease(29,Mapped,7)]};
+    t.withdraw_provider(29);
+    let m=t.peer_mappings[3].as_ref().unwrap();
+    assert!(m.pin.is_some());
+    assert_eq!(m.state,if failure==0{Retired}else{Mapped});
+    assert_eq!(STAGE.load(SeqCst),[5,0,1,2,2,3,5][failure]);
+    if failure!=1 {assert_eq!(t.clears,[(1,1),(3,62),(66,2)]);}
+    if failure==0 {
+        t.clears.clear();
+        STAGE.store(0,SeqCst);
+        t.withdraw_provider(29);
+        assert!(t.clears.is_empty());
+    }
+ }
+}
+""")
+print('provider withdrawal skips reused pages, gates DMA detach and retains pins PASS')

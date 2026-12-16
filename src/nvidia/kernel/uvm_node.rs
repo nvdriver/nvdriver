@@ -34,6 +34,8 @@ unsafe extern "C" {
     fn nv_rs_peer_retire_begin(cookie: *mut c_void) -> bool;
     fn nv_rs_peer_retire_end();
     fn nv_rs_peer_read_status(cookie: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_peer_withdraw_dma(cookie: *mut c_void) -> bool;
     fn nv_rs_uvm_peer_map(
         dev: *mut c_void,
         owner_gpu: u32,
@@ -294,6 +296,8 @@ fn free_children(children: *mut u32) {
 enum PeerLeaseState {
     Prepared,
     Installing,
+    // Failed PTE stores require root teardown, even if a later TLB flush succeeds.
+    Uncleared,
     Mapped,
     Retired,
 }
@@ -372,7 +376,7 @@ struct SysmemPageTree {
     tlb_rollback_pending: bool,
     /// Last evidence event tried by the bounded detached-root worker.
     parked_peer_event: u64,
-    /// Set only for a pending transaction observed during this removal attempt.
+    /// PCI needs another poll for outstanding work or a transient read failure.
     peer_pci_pending: bool,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
@@ -403,7 +407,7 @@ fn peer_read_drain(
     }
     match read_status() {
         0 if step(4) => Ok(()),
-        1 => Err(PeerBlocker::PciPending),
+        1 | 2 => Err(PeerBlocker::PciPending),
         _ => Err(PeerBlocker::Evidence),
     }
 }
@@ -844,6 +848,69 @@ impl SysmemPageTree {
         Ok(())
     }
 
+    // Already retired subranges can now belong to other allocations.
+    // Clear only the remaining runs. Their boundaries were split by the
+    // earlier partial unmaps, or coincide with the original mapping edges.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn clear_inbound_ptes(&mut self, index: usize) -> bool {
+        let mut page = 0;
+        loop {
+            let Some(m) = self.peer_mappings.as_slice()[index].as_ref() else { return false };
+            let pages = (m.window.bytes / PAGE_4K) as usize;
+            let retired = |p: usize| {
+                let width = usize::BITS as usize;
+                m.retired.as_slice()[p / width] & (1usize << (p % width)) != 0
+            };
+            while page < pages && retired(page) { page += 1; }
+            if page == pages { return true; }
+            let start = page;
+            while page < pages && !retired(page) { page += 1; }
+            let base = m.va + start as u64 * PAGE_4K;
+            if !self.unmap_range(base, (page - start) as u64 * PAGE_4K) {
+                return false;
+            }
+        }
+    }
+
+    /// Withdraw DMA only. A live channel may still own the backing, so
+    /// leave the cookie and pin for the regular idle-only retirement path.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn withdraw_provider(&mut self, provider: u32) {
+        if self.vid_lost || gpu_dma_retained(self.gpu_id) { return; }
+        let session = crate::gsp_route::peer_session(self.gpu_id);
+        for index in 0..self.peer_mappings.len() {
+            let Some(m) = &self.peer_mappings.as_slice()[index] else { continue };
+            if m.pin.as_ref().map(|p| p.gpu) != Some(provider)
+                || m.requester_session != session
+                || !unsafe { nv_rs_peer_drainable(m.owner) } {
+                continue;
+            }
+            let cookie = m.owner;
+            match m.state {
+                PeerLeaseState::Mapped => {
+                    if !self.clear_inbound_ptes(index) { continue; }
+                }
+                PeerLeaseState::Retired => (),
+                _ => continue,
+            }
+            // No new PTE can be published for this provider. Fence after
+            // the last clear, even for an already retired lease. Never use
+            // PCI status alone, or a fence from a replacement requester.
+            if !crate::gsp_route::tu116_peer_revoke(self.gpu_id)
+                || unsafe { nv_rs_peer_read_status(cookie) } != 0
+                || !unsafe { nv_rs_peer_retire_begin(cookie) } {
+                continue;
+            }
+            if unsafe { nv_rs_peer_withdraw_dma(cookie) } {
+                if let Some(m) = self.peer_mappings.as_mut_slice()[index].as_mut() {
+                    m.state = PeerLeaseState::Retired;
+                }
+            }
+            unsafe { nv_rs_peer_retire_end() };
+        }
+    }
+
     /// The PTEs are clear and this requester's TLB invalidate completed.
     fn retire_peer_range(&mut self, base: u64, end: u64) {
         for slot in self.peer_mappings.iter_mut() {
@@ -886,14 +953,18 @@ impl SysmemPageTree {
             && self.publish_peer_leases() {
             return status::OK;
         }
-        self.unmap_range(base, bytes);
+        let cleared = self.unmap_range(base, bytes);
         #[cfg(not(nv_rs_edu_guest))]
         let revoked = crate::gsp_route::tu116_peer_revoke(self.gpu_id);
         #[cfg(nv_rs_edu_guest)]
         let revoked = false;
-        self.finish_installing_peer_leases(PeerLeaseState::Retired);
+        self.finish_installing_peer_leases(if cleared {
+            PeerLeaseState::Retired
+        } else {
+            PeerLeaseState::Uncleared
+        });
         unsafe { nv_rs_uvm_schedule_deferred_drain() };
-        if !revoked || result.is_ok() {
+        if !cleared || !revoked {
             self.tlb_rollback_pending = true;
             return status::INVALID_STATE;
         }
@@ -1553,10 +1624,12 @@ impl SysmemPageTree {
         }
     }
 
-    fn unmap_range(&mut self, base: u64, length: u64) {
-        if !self.active {
-            return;
+    /// False if a store failed or a partial huge leaf still needs a split.
+    fn unmap_range(&mut self, base: u64, length: u64) -> bool {
+        if !self.active || self.vid_lost {
+            return false;
         }
+        let mut cleared = true;
         let mut cur = 0u64;
         while cur < length {
             let va = base.wrapping_add(cur);
@@ -1564,10 +1637,11 @@ impl SysmemPageTree {
                 let (_, _, _, i0, _) = self.indices(va);
                 if let Some(p0) = self.find_dir0(va) {
                     if let Some(table) = self.find_child(p0, i0) {
-                        self.zero64_batch(table, 0, 512);
+                        cleared &= self.zero64_batch(table, 0, 512);
                     } else {
                         let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
                         pde0_split::unmap_2m(&mut entry);
+                        cleared &= entry.landed;
                     }
                 }
                 cur += PAGE_2M;
@@ -1579,20 +1653,27 @@ impl SysmemPageTree {
                 let n = remain_pages.min(remain_in_window);
                 if let Some(p0) = self.find_dir0(va) {
                     if let Some(table) = self.find_child(p0, i0) {
-                        self.zero64_batch(table, (page_in_pt as u32) * 8, n as u32);
-                    } else if self
-                        .read64(p0, u32::from(i0) * 16)
-                        .is_some_and(|v| (v & mmu_v2::PTE_VALID_TRUE) != 0)
-                    {
-                        let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
-                        for k in 0..n {
-                            pde0_split::unmap_4k(&mut entry, ip + k as u16);
+                        cleared &= self.zero64_batch(table, (page_in_pt as u32) * 8, n as u32);
+                    } else {
+                        match self.read64(p0, u32::from(i0) * 16) {
+                            None => cleared = false,
+                            Some(v) if v & mmu_v2::PTE_VALID_TRUE != 0 => {
+                                // Non-peer callers can defer a split. Peer callers
+                                // must prepare partial leaves before this point.
+                                cleared = false;
+                                let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
+                                for k in 0..n {
+                                    pde0_split::unmap_4k(&mut entry, ip + k as u16);
+                                }
+                            }
+                            Some(_) => (),
                         }
                     }
                 }
                 cur = cur.saturating_add(n * PAGE_4K);
             }
         }
+        cleared
     }
 
     fn pending_split_slot(&self, p0: usize, slot: u16) -> bool {
@@ -3251,13 +3332,13 @@ impl Backend for KernelUvmBackend {
             {
                 return Err(Unavailable("cannot split peer page table"));
             }
-            tree.unmap_range(base, length);
+            let cleared = tree.unmap_range(base, length);
             if peer {
                 #[cfg(nv_rs_edu_guest)]
                 let revoked = false;
                 #[cfg(not(nv_rs_edu_guest))]
                 let revoked = crate::gsp_route::tu116_peer_revoke(tree.gpu_id);
-                if !revoked {
+                if !cleared || !revoked {
                     tree.tlb_rollback_pending = true;
                     return Ok(nv_rs_core::rmapi::status::TIMEOUT);
                 }
@@ -4817,6 +4898,24 @@ fn retry_pending_tree_removals(
 }
 
 /// # Safety
+/// Withdraw every import before PCI releases the BAR1 provider.
+///
+/// # Safety
+/// Caller holds RM then UVM, with provider admission closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_withdraw_provider(gpu: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        for tree in trees.iter_mut().filter(|t| t.active && t.gpu_id != gpu) {
+            tree.withdraw_provider(gpu);
+        }
+        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu;
+}
+
 /// The PCI device has drained or disconnected. Caller holds the UVM lock.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {

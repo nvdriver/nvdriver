@@ -54,6 +54,7 @@ const DMA:u64=0x20_0000_0000;
 const OFFSET:u64=3*PAGE_4K;
 #[derive(Default)]
 struct State{
+    fail_publish:bool,fail_revoke:bool,fail_clear:bool,
     extents:Vec<(u64,u64,u64)>,aperture:u64,pins:usize,maps:usize,calls:usize,attempts:usize,
     alloc:usize,blocks:usize,fail_alloc:usize,fail_pin:usize,bad_phys:usize,fail_map:usize,stage:u32,map_errno:i32,incumbent:usize,
 }
@@ -61,7 +62,7 @@ thread_local!{static STATE: RefCell<State> = RefCell::new(State::default());}
 fn cfg<T>(f:impl FnOnce(&mut State)->T)->T { STATE.with(|x| f(&mut x.borrow_mut())) }
 mod gsp_route{
  pub fn peer_session(_:u32)->u64{1}
- pub fn tu116_peer_revoke(_:u32)->bool{true}
+ pub fn tu116_peer_revoke(_:u32)->bool{super::cfg(|x|!x.fail_revoke)}
  pub fn ga10x_peer_bar1_resource(g:u32,o:u32,p:u64,n:u64)->Option<u64>{
     assert_eq!((g,o),(0x2900,0x2800));
     super::peer_identity_resource(super::BAR,super::cfg(|x| x.aperture),p,n)
@@ -70,7 +71,7 @@ mod gsp_route{
 mod rmapi_node{
  use super::*;
  pub struct DmabufPin{pub gpu:u32}
- pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}
+ pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{super::cfg(|x|!x.fail_publish)}
  pub fn native_pair(g:u32,o:u32)->bool{g==0x2900 && o==0x2800}
  pub unsafe fn visit_video_range(c:u32,h:u32,off:u64,_:u64,mut visit:impl FnMut(u64,u64,u64)->Result<(),NvStatus>)->Result<(),NvStatus>{
     assert_eq!((c,h,off),(1,2,OFFSET));
@@ -129,10 +130,11 @@ impl SysmemPageTree{
     if self.failure==va{return false}
     self.ptes.push((va,pte,PAGE_4K)); true
  }
- fn unmap_range(&mut self,base:u64,len:u64){
+ fn unmap_range(&mut self,base:u64,len:u64)->bool{
     let before:u64=self.ptes.iter().map(|p|p.2).sum();
     self.ptes.retain(|p|p.0<base || p.0>=base+len);
     assert_eq!(before-self.ptes.iter().map(|p|p.2).sum::<u64>(),len);
+    cfg(|x|!x.fail_clear)
  }
 }
 """ + "\n".join(body(name) for name in [
@@ -167,9 +169,14 @@ fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
     }else{
         assert_eq!(VA+mapped,fail);
     }
-    assert_eq!(t.finish_peer_map(VA,mapped,result),result.err().unwrap_or(status::OK));
+    let st=t.finish_peer_map(VA,mapped,result);
+    if cfg(|x|x.fail_publish){
+        assert_eq!(st,status::INVALID_STATE);
+        assert_eq!(t.tlb_rollback_pending,cfg(|x|x.fail_clear||x.fail_revoke));
+        result=Err(st);
+    }else{assert_eq!(st,result.err().unwrap_or(status::OK));}
     if result.is_err(){assert!(t.ptes.is_empty());}
-    let expected=if result.is_err(){PeerLeaseState::Retired}else{PeerLeaseState::Mapped};
+    let expected=if cfg(|x|x.fail_clear){PeerLeaseState::Uncleared}else if result.is_err(){PeerLeaseState::Retired}else{PeerLeaseState::Mapped};
     assert!(t.peer_mappings.iter().flatten().all(|l|
         l.state==expected || (result.is_err() && l.state==PeerLeaseState::Prepared)));
  }
@@ -210,6 +217,9 @@ fn check_lab_replacement(){
 fn main(){
  check_lab_replacement();
  assert_eq!(run(big(),320*M,0),(Ok(()),5,0));
+ for (fail_clear,fail_revoke) in [(false,false),(true,false),(false,true)]{
+    assert!(run(State{fail_publish:true,fail_clear,fail_revoke,..big()},320*M,0).0.is_err());
+ }
  assert_eq!(run(State{extents:vec![(0,96*M,5<<30)],..big()},5<<30,0),(Ok(()),80,0));
  let odd=129*M+4096;
  let scatter=||State{extents:vec![(0,96*M,odd),(odd,850*M+4096,320*M-odd)],..big()};

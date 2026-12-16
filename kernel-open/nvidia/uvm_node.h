@@ -6,6 +6,7 @@ struct pci_dev;
 bool nv_rs_peer_pm_busy(struct pci_dev *d);
 void nv_rs_peer_pm_done(struct pci_dev *d);
 bool nv_rs_peer_block_endpoint(struct pci_dev *d);
+void nv_rs_peer_withdraw_provider(struct pci_dev *d, unsigned int gpu);
 struct nv_rs_pci;
 void nv_rs_peer_retire_requester(struct pci_dev *d, struct nv_rs_pci *pci);
 bool nv_rs_lab_no_unbind(void);

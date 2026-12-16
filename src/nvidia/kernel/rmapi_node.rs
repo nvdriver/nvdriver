@@ -8019,11 +8019,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
         (&mut *node).gpus.force_p2p = force_p2p;
         #[cfg(not(nv_rs_edu_guest))]
         {
-            unsafe extern "C" { fn nv_rs_lab_read_enabled() -> bool; }
-            (&mut *node).gpus.lab_vmm = nv_rs_lab_read_enabled();
+            unsafe extern "C" {
+                fn nv_rs_lab_read_configured() -> bool;
+                fn nv_rs_peer_endpoints_open(a: u32, b: u32) -> bool;
+            }
+            (&mut *node).gpus.lab_vmm = nv_rs_lab_read_configured();
             unsafe extern "C" { fn nv_rs_native_mask() -> u32; }
             (&mut *node).gpus.native_mask = nv_rs_native_mask();
-            (&mut *node).gpus.native_caller = Some(|| nv_rs_os_capable_admin());
+            (&mut *node).gpus.peer_admission = Some(|a, b| {
+                nv_rs_os_capable_admin() && nv_rs_peer_endpoints_open(a, b)
+            });
         }
         0
     }

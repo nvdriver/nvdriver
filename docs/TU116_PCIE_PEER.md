@@ -57,7 +57,9 @@ RM and UVM consult the pair policy. The driver pins each backing extent,
 prepares DMA mappings for the requesting GPU and uses the returned DMA
 addresses in uncached, non-atomic PCIe mappings. A successful capability
 query alone cannot guarantee that a given range fits or that its DMA
-mapping will succeed.
+mapping will succeed. Each native requester needs a DMA IOMMU domain.
+A missing or identity domain fails mapping with `-ERANGE` and logs
+`reason=domain`. Bidirectional access requires a DMA domain on both GPUs.
 
 In the separate read-only lab mode, a replacement from the same owner
 can stage one new mapping at the exact address and size of the live
@@ -78,8 +80,9 @@ The worker retries blocked peer cleanup when channel records change,
 a retained firmware client is released or the requester recovers from
 a failed TLB invalidate. When PCI reports a pending requester transaction,
 the worker retries on a timer because completion need not trigger an RM
-event. Every attempt rechecks the drain prerequisites. A new mapping also
-attempts reclamation.
+event. A failed PCI read on a live requester allows up to three more
+timed polls. Every attempt rechecks the drain prerequisites. A successful
+read resets this budget. A new mapping also attempts reclamation.
 A stale owner does not prevent another owner's retired leases from
 draining on the same requester.
 
@@ -94,8 +97,15 @@ backing. A reboot may be needed to recover those slots and memory.
 
 Suspend gates new peer work on the affected endpoints until resume. A
 PCI error or removal closes admission on that endpoint for the rest
-of the module lifetime. Removal stops the runtime before attempting
-requester retirement. PCI transaction status alone cannot confirm
+of the module lifetime. Before provider teardown, removal clears the
+remaining peer PTEs on each requester, flushes BAR1 writes, requests a
+global system barrier and checks PCI transaction status. Only a confirmed
+drain permits DMA detach. Backing pins still require normal retirement.
+Removal waits only for inbound attachments and drops the driver locks
+between attempts. If a failed requester cannot confirm the fence, provider
+removal can remain blocked and require a power cycle.
+
+Removal stops the runtime before attempting requester retirement. PCI transaction status alone cannot confirm
 completion of posted writes. If the requester disappears with native
 leases still attached, the driver retains the page trees and backing
 pins. Plan to reboot to recover those resources. Hot unplug remains

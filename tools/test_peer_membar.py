@@ -17,15 +17,28 @@ impl Reg{
  fn rd(&self,r:u32)->u32{assert_eq!(r,fw::VF_MMU_INVALIDATE);self.reads.borrow_mut().remove(0)}
  fn wr(&self,r:u32,v:u32){self.writes.borrow_mut().push((r,v))}
 }
-struct Mem{regs:Reg}
+struct Mem{regs:Reg,flush:bool}
 impl Mem{
+ fn fb_flush(&self)->Result<(),i32>{
+    assert!(self.regs.writes.borrow().is_empty());
+    self.regs.writes.borrow_mut().push((0x70000,1));
+    if self.flush{Ok(())}else{Err(-110)}
+ }
 '''+function('ga10x_mem.rs','fn invalidate_wait(')+function('ga10x_mem.rs',method)+r'''}
 fn main(){
  let busy=1<<31;
- for (reads,ok,count) in [(vec![busy,0,busy,0],true,1),(vec![busy;3],false,0),(vec![0,busy,busy,busy],false,1),(vec![u32::MAX;3],false,0)]{
- let m=Mem{regs:Reg{reads:RefCell::new(reads),writes:RefCell::new(vec![])}};
- assert_eq!(CALL.is_ok(),ok);
- assert_eq!(*m.regs.writes.borrow(),vec![(0xb830b0,0x800000c3);count]);
+ for (reads,flush,result) in [
+    (vec![],false,Err((-110,false))),
+    (vec![busy,0,busy,0],true,Ok(())),
+    (vec![busy,busy,busy,0,0],true,Ok(())),
+    (vec![busy;6],true,Err((-110,false))),
+    (vec![0,busy,busy,busy],true,Err((-110,true))),
+    (vec![u32::MAX;6],true,Err((-110,false)))]{
+ let m=Mem{flush,regs:Reg{reads:RefCell::new(reads),writes:RefCell::new(vec![])}};
+ assert_eq!(CALL,result);
+ let mut expected=vec![(0x70000,1)];
+ if result!=Err((-110,false)){expected.push((0xb830b0,0x800000c3))}
+ assert_eq!(*m.regs.writes.borrow(),expected);
  }
 }
 '''.replace('CALL',call)

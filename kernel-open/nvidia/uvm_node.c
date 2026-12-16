@@ -2,6 +2,7 @@
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
 #include <linux/device.h>
+#include <linux/wait.h>
 #include <linux/sizes.h>
 #include <linux/dma-mapping.h>
 #include <linux/iommu.h>
@@ -63,6 +64,8 @@ extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
+extern void nv_rs_uvm_withdraw_provider(u32 gpu);
+bool nv_rs_peer_withdraw_dma(void *cookie);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
@@ -248,12 +251,18 @@ void nv_rs_peer_retire_end(void);
 int nv_rs_peer_read_status(void *cookie);
 
 u32 nv_rs_native_mask(void) { return 0; }
+bool nv_rs_lab_read_configured(void);
+bool nv_rs_peer_endpoints_open(u32 a, u32 b);
+bool nv_rs_lab_read_configured(void) { return false; }
+bool nv_rs_peer_endpoints_open(u32 a, u32 b) { return false; }
 bool nv_rs_lab_read_enabled(void) { return false; }
 bool nv_rs_lab_no_unbind(void) { return false; }
 bool nv_rs_peer_probe_enabled(void) { return false; }
 int nv_rs_peer_probe_once(void *dev, u32 owner, u64 resource) { return -EOPNOTSUPP; }
 void nv_rs_peer_retire_requester(struct pci_dev *d, struct nv_rs_pci *pci) {}
 bool nv_rs_peer_block_endpoint(struct pci_dev *d) { return false; }
+void nv_rs_peer_withdraw_provider(struct pci_dev *d, unsigned int gpu) {}
+bool nv_rs_peer_withdraw_dma(void *cookie) { return false; }
 bool nv_rs_peer_pm_busy(struct pci_dev *d) { return false; }
 void nv_rs_peer_pm_done(struct pci_dev *d) {}
 int nv_rs_peer_provider_init(struct pci_dev *d) { return 0; }
@@ -292,9 +301,14 @@ MODULE_PARM_DESC(peer_vmm_relay, "Allow one RO window per direction per SG12 pai
 module_param(peer_vmm_read, bool, 0400);
 MODULE_PARM_DESC(peer_vmm_read, "Maintenance only: explicit RO TU116 VMM, no implicit peer access");
 bool nv_rs_lab_read_enabled(void);
+bool nv_rs_lab_read_configured(void);
+bool nv_rs_lab_read_configured(void)
+{
+    return peer_vmm_read && !peer_route_probe;
+}
 bool nv_rs_lab_read_enabled(void)
 {
-    return peer_vmm_read && !peer_route_probe && capable(CAP_SYS_ADMIN);
+    return nv_rs_lab_read_configured() && capable(CAP_SYS_ADMIN);
 }
 bool nv_rs_lab_no_unbind(void) { return peer_vmm_read || nv_rs_native_mask(); }
 module_param(peer_route_probe, bool, 0400);
@@ -316,10 +330,23 @@ bool nv_rs_peer_probe_enabled(void)
     return peer_route_probe && capable(CAP_SYS_ADMIN);
 }
 static unsigned long nv_peer_blocked;
+
+/* RM queries are advisory. Publication revalidates the devices under the gate. */
+bool nv_rs_peer_endpoints_open(u32 a, u32 b);
+bool nv_rs_peer_endpoints_open(u32 a, u32 b)
+{
+    unsigned int i = (a >> 8) - 0x21, j = (b >> 8) - 0x21;
+
+    return i <= 8 && j <= 8 && !(READ_ONCE(nv_peer_blocked) & (BIT(i) | BIT(j)));
+}
+
 /* Only bus 21 and 25..29 on domain zero are eligible. One admission hold
  * per device until it resumes. AER/removal use separate terminal flags. */
 static unsigned long nv_peer_pm_holds;
 static atomic_t nv_peer_refs[9];
+/* DMA mappings of this provider, independent of the longer-lived RM pins. */
+static atomic_t nv_peer_inbound[9];
+static DECLARE_WAIT_QUEUE_HEAD(nv_peer_wait);
 static atomic_t nv_peer_active = ATOMIC_INIT(0);
 bool nv_rs_peer_valid(void *cookie);
 bool nv_rs_peer_drainable(void *cookie);
@@ -334,6 +361,7 @@ struct nv_peer_buf {
     struct dma_buf_attachment *att;
     struct sg_table *sgt;
     unsigned int slot;
+    unsigned int status_errors;
     bool invalid;
 };
 
@@ -506,6 +534,32 @@ bool nv_rs_peer_block_endpoint(struct pci_dev *d)
     return active;
 }
 
+/* The provider cannot outlive PCI remove. The terminal admission bit is
+ * already set, so inbound can only decrease. Never wait for outbound
+ * mappings or for an RM pin, and drop all driver locks between passes.
+ * A timeout is a reason to retry, never permission to discard a mapping. */
+void nv_rs_peer_withdraw_provider(struct pci_dev *d, unsigned int gpu)
+{
+    atomic_t *inbound;
+    unsigned int delay = 20;
+
+    if (!nv_peer_member(d))
+        return;
+    inbound = &nv_peer_inbound[d->bus->number - 0x21];
+    while (atomic_read(inbound)) {
+        nv_rs_rmapi_node_lock();
+        mutex_lock(&nv_rs_uvm_lock);
+        nv_rs_uvm_withdraw_provider(gpu);
+        mutex_unlock(&nv_rs_uvm_lock);
+        nv_rs_rmapi_node_unlock();
+        if (wait_event_timeout(nv_peer_wait, !atomic_read(inbound), msecs_to_jiffies(delay)))
+            break;
+        delay = min(delay * 2, 1000U);
+        dev_warn_ratelimited(&d->dev, "waiting for %d inbound BAR1 DMA mappings\n",
+                             atomic_read(inbound));
+    }
+}
+
 /* Only the requester can issue DMA via this mapping. An offline owner
  * forbids publication, but must not prevent a healthy requester from
  * fencing its own transactions and detaching an existing mapping. */
@@ -519,7 +573,7 @@ bool nv_rs_peer_drainable(void *cookie)
 bool nv_rs_peer_valid(void *cookie)
 {
     struct nv_peer_buf *p = cookie;
-    return nv_rs_peer_drainable(p) && nv_peer_endpoint(to_pci_dev(p->owner));
+    return nv_rs_peer_drainable(p) && p->sgt && nv_peer_endpoint(to_pci_dev(p->owner));
 }
 
 /* Lock order RM -> UVM -> peer_gate. Suspend/removal drops peer_gate
@@ -540,8 +594,10 @@ void nv_rs_peer_retire_end(void)
 }
 
 /* Non-posted transactions only. Never use as a fence for posted writes.
- * Positive means PCI explicitly reports outstanding work. Only this
- * result can clear without a channel or endpoint event. */
+ * 1 means PCI explicitly reports outstanding work. 2 requests another
+ * timed poll after a transient config failure. Bound consecutive failures
+ * per cookie so a permanently unreadable device cannot spin the worker.
+ * RM and UVM serialize all reads. Only a fresh zero permits retirement. */
 int nv_rs_peer_read_status(void *cookie)
 {
     struct nv_peer_buf *p = cookie;
@@ -549,10 +605,17 @@ int nv_rs_peer_read_status(void *cookie)
     if (!nv_rs_peer_drainable(p) || !pci_is_pcie(to_pci_dev(p->requester)))
         return -ENODEV;
     if (pcie_capability_read_word(to_pci_dev(p->requester), PCI_EXP_DEVSTA, &status)
-        || status == 0xffff)
-        return -EIO;
+        || status == 0xffff) {
+        if (!nv_rs_peer_drainable(p))
+            return -ENODEV;
+        if (p->status_errors >= 3)
+            return -EIO;
+        p->status_errors++;
+        return 2;
+    }
     if (!nv_rs_peer_drainable(p))
         return -ENODEV;
+    p->status_errors = 0;
     return !!(status & PCI_EXP_DEVSTA_TRPND);
 }
 
@@ -726,6 +789,7 @@ static int nv_peer_map_locked(void *local_dev, u32 owner_gpu, u64 cpu_resource, 
     if (nv_rs_native_mask())
         dev_info_ratelimited(dev,"TU116 native BAR1 verified owner=%s bytes=%llu slot=%d\n",
                              dev_name(owner),bytes,slot);
+    atomic_inc(&nv_peer_inbound[pdev->bus->number - 0x21]);
     atomic_inc(&nv_peer_refs[pdev->bus->number - 0x21]);
     atomic_inc(&nv_peer_refs[to_pci_dev(dev)->bus->number - 0x21]);
     p->slot = slot;
@@ -765,15 +829,46 @@ int nv_rs_uvm_peer_map(void *local_dev, u32 owner_gpu, u64 cpu_resource, u64 byt
     return ret;
 }
 
+/* Release the provider attachment exactly once. The cookie and backing
+ * survive until the normal channel, generation and retirement checks. */
+static void nv_peer_detach_dma(struct nv_peer_buf *p)
+{
+    unsigned int owner = to_pci_dev(p->owner)->bus->number - 0x21;
+
+    if (!p->sgt)
+        return;
+    dma_buf_unmap_attachment_unlocked(p->att, p->sgt,
+                                      nv_rs_native_mask() ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE);
+    dma_buf_detach(p->buf, p->att);
+    p->sgt = NULL;
+    p->att = NULL;
+    if (atomic_dec_and_test(&nv_peer_inbound[owner]))
+        wake_up_all(&nv_peer_wait);
+}
+
+/* RM -> UVM -> peer_gate held. The requester just completed a checked
+ * PTE downgrade, global system barrier and PCI transaction drain. */
+bool nv_rs_peer_withdraw_dma(void *cookie)
+{
+    struct nv_peer_buf *p = cookie;
+
+    lockdep_assert_held(&nv_peer_gate);
+    if (!nv_rs_peer_drainable(p) ||
+        !(nv_peer_blocked & BIT(to_pci_dev(p->owner)->bus->number - 0x21)))
+        return false;
+    nv_peer_detach_dma(p);
+    return true;
+}
+
 void nv_rs_uvm_peer_unmap(void *local_dev, void *owner_dev, u64 dma, u64 bytes)
 {
     struct nv_peer_buf *p = owner_dev;
     unsigned int owner = to_pci_dev(p->owner)->bus->number - 0x21;
     unsigned int requester = to_pci_dev(p->requester)->bus->number - 0x21;
 
-    WARN_ON_ONCE(p->requester != local_dev || p->vec.len != bytes || sg_dma_address(p->sgt->sgl) != dma);
-    dma_buf_unmap_attachment_unlocked(p->att, p->sgt, nv_rs_native_mask() ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE);
-    dma_buf_detach(p->buf, p->att);
+    WARN_ON_ONCE(p->requester != local_dev || p->vec.len != bytes ||
+                 (p->sgt && sg_dma_address(p->sgt->sgl) != dma));
+    nv_peer_detach_dma(p);
     WRITE_ONCE(nv_peer_slots[p->slot], NULL);
     dma_buf_put(p->buf);
     if (peer_vmm_read)
