@@ -156,6 +156,8 @@ extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
+extern bool nv_rs_rmapi_hint_caller_version(void *node, u64 file_owner, u32 pid,
+                                            const char *version, size_t len);
 extern bool nv_rs_rmapi_driver_version_supported(void);
 #ifndef NV_RS_PCI_TEST_EDU
 extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
@@ -10374,6 +10376,135 @@ static int nv_rs_rmapi_ctrl_prepare_fallback(struct nv_rs_rmapi_file *context,
     return step;
 }
 
+static size_t nv_rs_rmapi_parse_libcuda_version(const char *name, size_t len,
+                                                char *out, size_t out_cap)
+{
+    static const char prefix[] = "libcuda.so.";
+    const size_t prefix_len = sizeof(prefix) - 1;
+    size_t ver_len, pos = 0, digits = 0;
+
+    if (len <= prefix_len || strncmp(name, prefix, prefix_len) != 0)
+        return 0;
+    name += prefix_len;
+    ver_len = len - prefix_len;
+    if (ver_len == 0 || ver_len >= out_cap)
+        return 0;
+
+    /* Require a dotted numeric release version: 3-4 digit major + '.' + 1-4 digit minor
+     * + optional ('.' + 1-4 digit patch), skipping symlinks like libcuda.so.1. */
+    while (pos < ver_len && isdigit((unsigned char)name[pos])) {
+        pos++;
+        digits++;
+    }
+    if (digits < 3 || digits > 4 || pos >= ver_len || name[pos] != '.')
+        return 0;
+    pos++;
+    digits = 0;
+    while (pos < ver_len && isdigit((unsigned char)name[pos])) {
+        pos++;
+        digits++;
+    }
+    if (digits < 1 || digits > 4)
+        return 0;
+    if (pos < ver_len) {
+        if (name[pos] != '.')
+            return 0;
+        pos++;
+        digits = 0;
+        while (pos < ver_len && isdigit((unsigned char)name[pos])) {
+            pos++;
+            digits++;
+        }
+        if (digits < 1 || digits > 4 || pos != ver_len)
+            return 0;
+    }
+    memcpy(out, name, ver_len);
+    out[ver_len] = '\0';
+    return ver_len;
+}
+
+/* Detect the mapped libcuda.so.<ver> release of the calling process before
+ * taking nv_rs_rmapi_lock (so mmap_read_lock never nests inside it). Returns 0
+ * when no libcuda.so.<ver> mapping exists or when two different releases are
+ * mapped in the same process (#1592). */
+static size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
+{
+    struct mm_struct *mm = current->mm;
+    struct vm_area_struct *vma;
+    char cand[32];
+    size_t found_len = 0;
+    bool ambiguous = false;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+    VMA_ITERATOR(vmi, mm, 0);
+#endif
+
+    if (!mm || !out || out_cap < 8)
+        return 0;
+
+    mmap_read_lock(mm);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+    for_each_vma(vmi, vma) {
+#else
+    for (vma = mm->mmap; vma; vma = vma->vm_next) {
+#endif
+        struct dentry *dentry;
+        size_t len;
+
+        if (!(vma->vm_flags & VM_EXEC) || !vma->vm_file)
+            continue;
+        dentry = vma->vm_file->f_path.dentry;
+        if (!dentry)
+            continue;
+        spin_lock(&dentry->d_lock);
+        len = nv_rs_rmapi_parse_libcuda_version((const char *)dentry->d_name.name,
+                                                dentry->d_name.len, cand, sizeof(cand));
+        spin_unlock(&dentry->d_lock);
+        if (!len)
+            continue;
+        if (len >= out_cap) {
+            ambiguous = true;
+            break;
+        }
+        if (!found_len) {
+            memcpy(out, cand, len + 1);
+            found_len = len;
+        } else if (len != found_len || memcmp(out, cand, len) != 0) {
+            ambiguous = true;
+            break;
+        }
+    }
+    mmap_read_unlock(mm);
+
+    if (ambiguous) {
+        out[0] = '\0';
+        return 0;
+    }
+    return found_len;
+}
+
+static noinline int nv_rs_rmapi_hint_for_build_version(u64 file_owner, u32 command,
+                                                       const u8 *top, size_t size)
+{
+    u32 ctrl_cmd;
+    char ver[32];
+    size_t ver_len;
+
+    if (command != 0x2a || size < 12)
+        return 0;
+    ctrl_cmd = *(const u32 *)(top + 8);
+    if (ctrl_cmd != 0x101u && ctrl_cmd != 0x13eu)
+        return 0;
+    ver_len = nv_rs_rmapi_detect_caller_lib_version(ver, sizeof(ver));
+    if (!ver_len)
+        return 0;
+    if (nv_rs_rmapi_lock_acquire_interruptible())
+        return -ERESTARTSYS;
+    nv_rs_rmapi_hint_caller_version(nv_rs_rmapi_state, file_owner,
+                                    (u32)task_tgid_nr(current), ver, ver_len);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return 0;
+}
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -10603,6 +10734,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp))
         pp.status = nv_rs_rmapi_os_lock_user_pages(pp.address, pp.pages, pp.writable, &pp.token);
+    result = nv_rs_rmapi_hint_for_build_version(file_owner, request.command, top, request.size);
+    if (result)
+        goto out;
     if (nv_rs_rmapi_lock_acquire_interruptible()) {
         result = -ERESTARTSYS;
         goto out;
