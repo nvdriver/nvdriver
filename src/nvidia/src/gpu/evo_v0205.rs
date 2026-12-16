@@ -25,6 +25,8 @@ pub const NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER: u32 = 0x0073_0295;
 pub const NV0073_CTRL_CMD_DFP_ASSIGN_SOR: u32 = 0x0073_1152;
 
 pub const NV_ERR_NOT_READY: u32 = 0x55;
+pub const NV_ERR_TIMEOUT: u32 = 0x65;
+pub const NV_ERR_GENERIC: u32 = 0xffff;
 /// Maximum cached EDID payload per output (base block + up to 1 CTA-861 extension = 256 bytes).
 pub const MAX_CACHED_EDID_BYTES: usize = 256;
 
@@ -948,7 +950,54 @@ impl PreGspDisplayTopology {
                 if params.len() < 20 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                Some(NV_ERR_NOT_SUPPORTED)
+                let raw_dpy = idx::u32(params, 4);
+                let power = idx::u32(params, 8);
+                let head_idx = idx::u32(params, 12);
+                if power > 1 {
+                    return Some(NV_ERR_INVALID_ARGUMENT);
+                }
+                let display_id = if raw_dpy != 0 {
+                    raw_dpy
+                } else if head_idx < self.head_dpy.len() as u32 {
+                    self.head_dpy[head_idx as usize]
+                } else {
+                    return Some(NV_ERR_INVALID_ARGUMENT);
+                };
+                if Nv0073GetEdidV2Header::validate_single_display_id(display_id).is_err() {
+                    return Some(NV_ERR_INVALID_ARGUMENT);
+                }
+                let Some((_, out)) = self.board.output_for_dpy_id(display_id) else {
+                    return Some(NV_ERR_INVALID_ARGUMENT);
+                };
+                let Some(io) = regs else {
+                    return Some(NV_ERR_NOT_SUPPORTED);
+                };
+                let mut target_sor: Option<u32> = None;
+                let mut s = 0usize;
+                while s < self.sor_assign.len() {
+                    if self.sor_assign[s] == display_id {
+                        target_sor = Some(s as u32);
+                        break;
+                    }
+                    s += 1;
+                }
+                if target_sor.is_none() && !self.has_sor_crossbar() && out.entry.or_mask != 0 {
+                    let cand = out.entry.or_mask.trailing_zeros();
+                    if cand < 4
+                        && (self.sor_assign[cand as usize] == 0
+                            || self.sor_assign[cand as usize] == display_id)
+                    {
+                        target_sor = Some(cand);
+                    }
+                }
+                let Some(sor) = target_sor else {
+                    // No SOR is currently driving this output (detached/inactive).
+                    return Some(NV_OK);
+                };
+                match evo_sor_set_power(io, delay_us, sor, power == 1) {
+                    Ok(()) => Some(NV_OK),
+                    Err(st) => Some(st),
+                }
             }
             _ => None,
         }
@@ -1082,8 +1131,153 @@ pub const REG_PDISP_SOR0_PLL1: u32 = 0x61c010;
 pub const REG_PDISP_SOR0_PLL2: u32 = 0x61c014;
 /// `NV_PDISP_SOR_PLL3(s)` (`0x61c018 + s * 0x800`) — `_nv057028rm`.
 pub const REG_PDISP_SOR0_PLL3: u32 = 0x61c018;
+/// `NV_PDISP_SOR_SEQ_CTL(s)` (`0x61c030 + s * 0x800`) — `_nv057213rm` / `_nv057056rm`.
+pub const REG_PDISP_SOR0_SEQ_CTL: u32 = 0x61c030;
+/// `NV_PDISP_SOR_LANE_SEQ_CTL(s)` (`0x61c034 + s * 0x800`) — `_nv056917rm` / `_nv056911rm` / `_nv057062rm`.
+pub const REG_PDISP_SOR0_LANE_SEQ_CTL_HW: u32 = 0x61c034;
 /// `NV_PDISP_SOR_LANE_SEQ_CTL(s)` (`0x61c080 + s * 0x800`).
 pub const REG_PDISP_SOR0_LANE_SEQ_CTL: u32 = 0x61c080;
+/// `NV_PDISP_SOR_DP_PADCTL(s, 0)` (`0x61c130 + s * 0x800`) — link A pad/lane PD bits `[3:0]`.
+pub const REG_PDISP_SOR0_DP_PADCTL0: u32 = 0x61c130;
+/// `NV_PDISP_SOR_DP_PADCTL(s, 1)` (`0x61c1b0 + s * 0x800`) — link B pad/lane PD bits `[3:0]`.
+pub const REG_PDISP_SOR0_DP_PADCTL1: u32 = 0x61c1b0;
+
+const EVO_SOR_POLL_TRIES: u32 = 1000;
+const EVO_SOR_POLL_DELAY_US: u32 = 10;
+
+fn evo_io_rd32_valid<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, u32> {
+    let val = io.read32(offset).map_err(|_| NV_ERR_GENERIC)?;
+    if val == u32::MAX {
+        return Err(NV_ERR_GENERIC);
+    }
+    Ok(val)
+}
+
+fn evo_io_wr32<R: RegisterIo>(io: &mut R, offset: u32, val: u32) -> Result<(), u32> {
+    io.write32(offset, val).map_err(|_| NV_ERR_GENERIC)
+}
+
+fn evo_sor_wait_lane_seq_idle<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    delay_us: &mut D,
+    lane_seq_reg: u32,
+) -> Result<u32, u32> {
+    let mut tries = 0u32;
+    while tries < EVO_SOR_POLL_TRIES {
+        let v = evo_io_rd32_valid(io, lane_seq_reg)?;
+        if (v & 0x9000_0000) == 0 {
+            return Ok(v);
+        }
+        delay_us(EVO_SOR_POLL_DELAY_US);
+        tries += 1;
+    }
+    Err(NV_ERR_TIMEOUT)
+}
+
+fn evo_sor_wait_pwr_idle<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    delay_us: &mut D,
+    pwr_reg: u32,
+    seq_ctl_reg: u32,
+) -> Result<u32, u32> {
+    let mut tries = 0u32;
+    while tries < EVO_SOR_POLL_TRIES {
+        let p = evo_io_rd32_valid(io, pwr_reg)?;
+        let q = evo_io_rd32_valid(io, seq_ctl_reg)?;
+        if (p & 0x8000_0000) == 0 && (q & 0x1000_0000) == 0 {
+            return Ok(p);
+        }
+        delay_us(EVO_SOR_POLL_DELAY_US);
+        tries += 1;
+    }
+    Err(NV_ERR_TIMEOUT)
+}
+
+/// Sequences EVO v02_05 SOR `sor` (`0..4`) TX lanes up or down via `NV_PDISP_SOR_DP_PADCTL`
+/// (`0x61c130`/`0x61c1b0`) and `NV_PDISP_SOR_LANE_SEQ_CTL` (`0x61c034`), matching
+/// `_nv056917rm` (power down) and `_nv056911rm` (power up).
+pub fn evo_sor_set_lanes_power<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    delay_us: &mut D,
+    sor: u32,
+    on: bool,
+) -> Result<(), u32> {
+    if sor >= 4 {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    let base = sor * 0x800;
+    let pll2 = evo_io_rd32_valid(io, REG_PDISP_SOR0_PLL2 + base)?;
+    if (pll2 & 0x0400_0008) != 0 {
+        return Ok(());
+    }
+    let lane_seq_reg = REG_PDISP_SOR0_LANE_SEQ_CTL_HW + base;
+    let pad0_reg = REG_PDISP_SOR0_DP_PADCTL0 + base;
+    let pad1_reg = REG_PDISP_SOR0_DP_PADCTL1 + base;
+
+    let _ = evo_sor_wait_lane_seq_idle(io, delay_us, lane_seq_reg)?;
+    let pad0 = evo_io_rd32_valid(io, pad0_reg)?;
+    let pad1 = evo_io_rd32_valid(io, pad1_reg)?;
+    if on {
+        evo_io_wr32(io, pad0_reg, pad0 & !0x0f)?;
+        evo_io_wr32(io, pad1_reg, pad1 & !0x0f)?;
+    } else {
+        evo_io_wr32(io, pad0_reg, pad0 | 0x0f)?;
+        evo_io_wr32(io, pad1_reg, pad1 | 0x0f)?;
+    }
+    let cur_lsc = evo_io_rd32_valid(io, lane_seq_reg)?;
+    let next_lsc = if on {
+        (cur_lsc & 0xffff_0fff) | 0x8011_1000
+    } else {
+        (cur_lsc & 0xffee_0fff) | 0x8000_1000
+    };
+    evo_io_wr32(io, lane_seq_reg, next_lsc)?;
+    let _ = evo_sor_wait_lane_seq_idle(io, delay_us, lane_seq_reg)?;
+    Ok(())
+}
+
+/// Transitions EVO v02_05 `NV_PDISP_SOR_PWR(sor)` (`0x61c004`) between `NORMAL_STATE=PU` (`on=true`)
+/// and `NORMAL_STATE=PD` (`on=false`) with `NV_PDISP_SOR_SEQ_CTL` (`0x61c030`) idle checks
+/// (`_nv057213rm` / `_nv024851rm`).
+pub fn evo_sor_set_seq_power<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    delay_us: &mut D,
+    sor: u32,
+    on: bool,
+) -> Result<(), u32> {
+    if sor >= 4 {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    let base = sor * 0x800;
+    let pwr_reg = REG_PDISP_SOR0_PWR + base;
+    let seq_ctl_reg = REG_PDISP_SOR0_SEQ_CTL + base;
+
+    let cur_pwr = evo_sor_wait_pwr_idle(io, delay_us, pwr_reg, seq_ctl_reg)?;
+    let expected = if on { 0x0000_0001 } else { 0x0000_0000 };
+    if (cur_pwr & 0x9003_0003) != expected {
+        evo_io_wr32(io, pwr_reg, 0x8000_0000 | expected)?;
+        let _ = evo_sor_wait_pwr_idle(io, delay_us, pwr_reg, seq_ctl_reg)?;
+    }
+    Ok(())
+}
+
+/// Powers EVO v02_05 SOR `sor` (`0..4`) on or off in symmetric order:
+/// - `on == false`: sequence TX lanes down -> power down SOR via `NV_PDISP_SOR_PWR`
+/// - `on == true`: power up SOR via `NV_PDISP_SOR_PWR` -> sequence TX lanes up
+pub fn evo_sor_set_power<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    delay_us: &mut D,
+    sor: u32,
+    on: bool,
+) -> Result<(), u32> {
+    if on {
+        evo_sor_set_seq_power(io, delay_us, sor, true)?;
+        evo_sor_set_lanes_power(io, delay_us, sor, true)?;
+    } else {
+        evo_sor_set_lanes_power(io, delay_us, sor, false)?;
+        evo_sor_set_seq_power(io, delay_us, sor, false)?;
+    }
+    Ok(())
+}
 /// EVO user-area BAR0 base (`0x640000`, stride `0x1000` per channel).
 pub const REG_PDISP_USER_BASE: u32 = 0x640000;
 
@@ -2435,7 +2629,7 @@ mod tests {
         );
         topo.board.outputs.dcb_version = 0x41;
 
-        // SET_MONITOR_POWER validates 20-byte struct length and reports NOT_SUPPORTED.
+        // SET_MONITOR_POWER validates 20-byte struct length, power enum, displayId, and IO presence.
         let mut pwr_short = [0u8; 12];
         assert_eq!(
             topo.handle_nv0073_ctrl(
@@ -2446,12 +2640,26 @@ mod tests {
             ),
             Some(NV_ERR_INVALID_ARGUMENT)
         );
-        let mut pwr_ok_len = [0u8; 20];
+        let mut pwr_bad_val = [0u8; 20];
+        idx::put_u32(&mut pwr_bad_val, 4, 1);
+        idx::put_u32(&mut pwr_bad_val, 8, 2);
         assert_eq!(
             topo.handle_nv0073_ctrl(
                 NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
-                &mut pwr_ok_len,
+                &mut pwr_bad_val,
                 Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_ERR_INVALID_ARGUMENT)
+        );
+        let mut pwr_no_io = [0u8; 20];
+        idx::put_u32(&mut pwr_no_io, 4, 1);
+        idx::put_u32(&mut pwr_no_io, 8, 0);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut pwr_no_io,
+                None::<&mut MockEdidI2c>,
                 &mut delay,
             ),
             Some(NV_ERR_NOT_SUPPORTED)
@@ -2796,7 +3004,6 @@ mod tests {
         assert!(!rt.channels[new_slot].alloc_quarantined);
         assert!(rt.channels[live_slot].in_use);
     }
-
     #[test]
     fn fast_presence_detects_monitor_swap_and_refreshes_edid() {
         const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm200-980ti-dcb.bin");
@@ -2861,5 +3068,182 @@ mod tests {
         assert_eq!(idx::u32(&conn, 8), 0x0000_0001);
         assert_eq!(topo.edids[0].data[10], swapped[10]);
         assert_eq!(topo.edids[0].data[54], swapped[54]);
+    }
+
+    #[test]
+    fn evo_sor_dpms_power_down_and_up_match_580_rea() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+
+        struct MockSorPowerIo {
+            sor: u32,
+            pll2: u32,
+            pwr: u32,
+            seq_ctl: u32,
+            lane_seq: u32,
+            pad0: u32,
+            pad1: u32,
+            writes: Vec<(u32, u32)>,
+            sticky_busy: bool,
+        }
+
+        impl MockSorPowerIo {
+            fn new(sor: u32) -> Self {
+                Self {
+                    sor,
+                    pll2: 0x0002_0000,
+                    pwr: 0x0000_0001, // PU
+                    seq_ctl: 0x0000_8800,
+                    lane_seq: 0x0011_1000,
+                    pad0: 0x0040_0600,
+                    pad1: 0x0040_0600,
+                    writes: Vec::new(),
+                    sticky_busy: false,
+                }
+            }
+
+            fn base(&self) -> u32 {
+                self.sor * 0x800
+            }
+        }
+
+        impl RegisterIo for MockSorPowerIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let b = self.base();
+                if offset == REG_PDISP_SOR0_PLL2 + b {
+                    Ok(self.pll2)
+                } else if offset == REG_PDISP_SOR0_PWR + b {
+                    Ok(self.pwr | if self.sticky_busy { 0x8000_0000 } else { 0 })
+                } else if offset == REG_PDISP_SOR0_SEQ_CTL + b {
+                    Ok(self.seq_ctl)
+                } else if offset == REG_PDISP_SOR0_LANE_SEQ_CTL_HW + b {
+                    Ok(self.lane_seq | if self.sticky_busy { 0x9000_0000 } else { 0 })
+                } else if offset == REG_PDISP_SOR0_DP_PADCTL0 + b {
+                    Ok(self.pad0)
+                } else if offset == REG_PDISP_SOR0_DP_PADCTL1 + b {
+                    Ok(self.pad1)
+                } else {
+                    Ok(0)
+                }
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                let b = self.base();
+                if offset == REG_PDISP_SOR0_PWR + b {
+                    // Hardware clears bit 31 TRIGGER once transition completes.
+                    self.pwr = value & !0x8000_0000;
+                } else if offset == REG_PDISP_SOR0_LANE_SEQ_CTL_HW + b {
+                    // Hardware clears bit 31 TRIGGER once lane sequencing completes.
+                    self.lane_seq = value & !0x8000_0000;
+                } else if offset == REG_PDISP_SOR0_DP_PADCTL0 + b {
+                    self.pad0 = value;
+                } else if offset == REG_PDISP_SOR0_DP_PADCTL1 + b {
+                    self.pad1 = value;
+                }
+                Ok(())
+            }
+        }
+
+        const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gm200-980ti-dcb.bin");
+        const DCB_OFFSET: usize = 0x5075;
+        let mut rom = [0u8; DCB_OFFSET + SLICE.len()];
+        rom[DCB_OFFSET..].copy_from_slice(SLICE);
+
+        let mut topo = PreGspDisplayTopology::empty();
+        topo.board.outputs =
+            BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM200 DCB");
+        topo.finalize_init(0x0000_0800, ArchFamily::Maxwell2, 4);
+
+        let mut io = MockSorPowerIo::new(1);
+        let mut delay = |_us: u32| {};
+
+        // 1. Detached output (no SOR assigned on DCB 4.1 crossbar): returns NV_OK with no MMIO.
+        let mut params = [0u8; 20];
+        idx::put_u32(&mut params, 4, 0x0000_0001);
+        idx::put_u32(&mut params, 8, 0);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut params,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert!(io.writes.is_empty());
+
+        // 2. Assign SOR 1 to displayId 1 and power OFF via NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER.
+        topo.sor_assign[1] = 0x0000_0001;
+        topo.set_head_active(0, 0x0000_0001, true);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut params,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        let b = 0x800u32;
+        // Exact order: PADCTL0/1 PD_TXD=0xf -> LANE_SEQ_CTL DOWN -> SOR_PWR PD.
+        assert_eq!(
+            io.writes,
+            alloc::vec![
+                (REG_PDISP_SOR0_DP_PADCTL0 + b, 0x0040_060f),
+                (REG_PDISP_SOR0_DP_PADCTL1 + b, 0x0040_060f),
+                (REG_PDISP_SOR0_LANE_SEQ_CTL_HW + b, 0x8000_1000),
+                (REG_PDISP_SOR0_PWR + b, 0x8000_0000),
+            ]
+        );
+        assert_eq!(io.pwr, 0x0000_0000);
+        assert_eq!(io.pad0 & 0x0f, 0x0f);
+        assert_eq!(io.pad1 & 0x0f, 0x0f);
+
+        // 3. Power ON via head-based lookup (displayId = 0, head = 0, power = 1).
+        io.writes.clear();
+        let mut wake_params = [0u8; 20];
+        idx::put_u32(&mut wake_params, 4, 0);
+        idx::put_u32(&mut wake_params, 8, 1);
+        idx::put_u32(&mut wake_params, 12, 0);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut wake_params,
+                Some(&mut io),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        // Exact reverse order: SOR_PWR PU -> PADCTL0/1 PD_TXD=0 -> LANE_SEQ_CTL UP.
+        assert_eq!(
+            io.writes,
+            alloc::vec![
+                (REG_PDISP_SOR0_PWR + b, 0x8000_0001),
+                (REG_PDISP_SOR0_DP_PADCTL0 + b, 0x0040_0600),
+                (REG_PDISP_SOR0_DP_PADCTL1 + b, 0x0040_0600),
+                (REG_PDISP_SOR0_LANE_SEQ_CTL_HW + b, 0x8011_1000),
+            ]
+        );
+        assert_eq!(io.pwr, 0x0000_0001);
+        assert_eq!(io.pad0 & 0x0f, 0);
+        assert_eq!(io.pad1 & 0x0f, 0);
+
+        // 4. SOR_PLL2 override bit (0x0400_0008) skips lane sequencer while still toggling SOR_PWR.
+        io.writes.clear();
+        io.pll2 = 0x0402_0000;
+        assert_eq!(evo_sor_set_power(&mut io, &mut delay, 1, false), Ok(()));
+        assert_eq!(
+            io.writes,
+            alloc::vec![(REG_PDISP_SOR0_PWR + b, 0x8000_0000)]
+        );
+
+        // 5. Sticky busy sequencer returns NV_ERR_TIMEOUT cleanly.
+        io.pll2 = 0x0002_0000;
+        io.sticky_busy = true;
+        assert_eq!(
+            evo_sor_set_power(&mut io, &mut delay, 1, true),
+            Err(NV_ERR_TIMEOUT)
+        );
     }
 }
