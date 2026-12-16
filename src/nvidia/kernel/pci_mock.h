@@ -44,8 +44,10 @@ typedef uint64_t resource_size_t;
 #define IS_ENABLED(option) NV_RS_IS_ENABLED_1(option)
 #endif
 static unsigned int fixture_pci_module_refs;
+static bool fixture_pci_module_going;
 #define THIS_MODULE NULL
 #define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
+#define try_module_get(m) (!fixture_pci_module_going && (__module_get(m), true))
 #define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
 struct mutex {int placeholder;};
 #define DEFINE_MUTEX(name) struct mutex name = {0}
@@ -62,6 +64,7 @@ typedef struct { bool held; } raw_spinlock_t;
 } while (0)
 struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
+static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
 struct device {u64 mask,stream;bool locked;};
@@ -143,7 +146,20 @@ int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 static int fls(unsigned long x){int r=0;while(x){x>>=1;r++;}return r;}
 static void clear_bit(int nr,unsigned long *addr){*addr &= ~(1UL<<nr);}
 static unsigned long pci_rebar_get_possible_sizes(struct pci_dev *p,int bar){(void)p;(void)bar;return rebar_possible_sizes;}
-static int pci_rebar_bytes_to_size(u64 bytes){if(bytes<(1ULL<<20))return -1;int s=0;u64 sz=1ULL<<20;while(sz<bytes&&s<30){sz<<=1;s++;}return sz==bytes?s:-1;}
+static int pci_rebar_bytes_to_size(u64 bytes)
+{
+    u64 remaining;
+    int size = 0;
+
+    if (!bytes)
+        return -1;
+    remaining = (bytes - 1) >> 20;
+    while (remaining) {
+        remaining >>= 1;
+        size++;
+    }
+    return size;
+}
 static struct pci_host_bridge *pci_find_host_bridge(unsigned int bus){(void)bus;return &rebar_host_bridge;}
 static struct pci_dev *vga_default_device(void){return rebar_vga_default;}
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
@@ -155,8 +171,11 @@ static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;reb
 static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  if(rebar_resize_calls<8)rebar_resize_history[rebar_resize_calls]=size;
  rebar_resize_calls++;
- /* As in Linux: a resize needs the BAR released first (3-argument pci_resize_resource()). */
+ /* Linux requires memory decoding disabled and the BAR released for resize. */
+ if(rebar_pci_cmd&PCI_COMMAND_MEMORY)return -EBUSY;
  if(!(p->resource[bar].flags&IORESOURCE_UNSET))return -EBUSY;
+ if(size<0 || size >= (int)(sizeof(rebar_possible_sizes)*8) ||
+    !(rebar_possible_sizes&(1UL<<size)))return -EINVAL;
  if(rebar_resize_error_size>=0&&size==rebar_resize_error_size)return -EIO;
  if(rebar_enospc_above_size>=0&&size>rebar_enospc_above_size)return -ENOSPC;
  p->resource[bar].end=p->resource[bar].start+((1ULL<<20)<<size)-1;

@@ -7,6 +7,7 @@
 //! are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and buffer clears
 //! use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
 use crate::le::idx::{put_u32, u16 as get_u16, u32 as get_u32};
+use crate::rmapi::ctrl_common::{zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -270,22 +271,6 @@ pub const CMD_PMGR_E6_E634: u32 = 0x2080_e634;
 pub const CMD_PMGR_E6_E635: u32 = 0x2080_e635;
 /// `_nv058568rm` (34 B): GV100 REA-verified [T1_UNICORN] (`st0=0x56`, `stA=0x56`).
 pub const CMD_PMGR_E6_E639: u32 = 0x2080_e639;
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
 
 /// `0x20801109` (`_nv057711rm`): `u32@0 > 0x100` -> `INVALID_PARAM_STRUCT` (`0x3a`), `0` -> `OK`,
 /// else `INVALID_ARGUMENT`.
@@ -618,7 +603,7 @@ fn check_ff_inv_else_unsup(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20801805` / `0x2080206f`: `1` -> `NOT_SUPPORTED`, else `INVALID_ARGUMENT`.
+/// `0x20801805`: `1` -> `NOT_SUPPORTED`, else `INVALID_ARGUMENT`.
 #[inline(never)]
 fn check_1unsup_else_inv(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
@@ -628,6 +613,29 @@ fn check_1unsup_else_inv(params: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     } else {
         status::INVALID_ARGUMENT
+    }
+}
+
+/// `0x2080206f` (`_nv058509rm` -> `_nv058510rm`, 12 B): client (`u32@0`) must be in `1..=4`
+/// (else `INVALID_ARGUMENT`), flags (`u32@8`) `> 1` is cleared to `0`, and `mode` (`u32@4`)
+/// `== 0` (reset, called by `nvidia-smi -rgc` / `nvmlDeviceResetGpuLockedClocks` with
+/// `client=2, mode=0, flags=0`) returns `OK` (else `NOT_SUPPORTED`).
+#[inline(never)]
+fn perf_206f(params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let client = get_u32(params, 0);
+    if !(1..=4).contains(&client) {
+        return status::INVALID_ARGUMENT;
+    }
+    if get_u32(params, 8) > 1 {
+        put_u32(params, 8, 0);
+    }
+    if get_u32(params, 4) == 0 {
+        status::OK
+    } else {
+        status::NOT_SUPPORTED
     }
 }
 
@@ -727,7 +735,8 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_FB_1346 => fb_1346_ms(params),
         CMD_FB_1351 => fb_1351(params),
         CMD_FB_1356 | CMD_BIF3B_3B03 => check_ff_inv_else_unsup(params),
-        CMD_BUS_1805 | CMD_PERF20_206F => check_1unsup_else_inv(params),
+        CMD_BUS_1805 => check_1unsup_else_inv(params),
+        CMD_PERF20_206F => perf_206f(params),
         CMD_PERF20_205A => perf_205a(params),
         CMD_PERF20_205D => perf_205d_ms(params),
         CMD_PERF20_2093 => perf_2093_ms(params),

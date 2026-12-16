@@ -20,7 +20,9 @@ void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
- * mapped is this driver's kernel mapping, never a userspace-visible address. */
+ * mapped is this driver's kernel mapping, never a userspace-visible address.
+ * Refuses missing mappings or current geometry that differs from the geometry
+ * retained at mapping creation. Error paths leave the outputs unchanged. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
 /* Caller quiesces engines/IRQs first; leases retain OS resources until drained. */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
@@ -57,6 +59,8 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
+/* Takes a PCI reference for the deferred LiveEngine DMA handoff. */
+void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present);
 /* Read-only target config access. Missing target is ENOENT, disconnected owner

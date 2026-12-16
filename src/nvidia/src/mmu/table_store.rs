@@ -742,6 +742,7 @@ mod tests {
     fn satisfies_page_table_contract() {
         let (mut table, _) = new::<8>();
         crate::mmu::page_table::exercise(&mut table, 0x1000, pte()).unwrap();
+        crate::mmu::page_table::exercise_transitions(&mut table, 0x2000, pte());
     }
     #[test]
     fn bottom_up_published_tree_and_adjacent_mapping() {
@@ -935,6 +936,74 @@ mod tests {
         assert_eq!(other.state(), State::Editable);
         assert!(tree.thaw(pins.take().unwrap()).is_ok());
         tree.drain().unwrap();
+        other.drain().unwrap();
+    }
+    #[test]
+    fn partial_freeze_retaining_recovers_by_thawing_the_retained_pins() {
+        let (mut tree, _) = new::<5>();
+        tree.initialize().unwrap();
+        tree.map_4k(0, pte()).unwrap();
+        // Replace the leaf's handle with one from another manager so the pin loop
+        // fails after pinning the upper levels: the documented partial state.
+        let leaf = tree.nodes.iter().rposition(|n| n.is_some()).unwrap();
+        let original = tree.nodes[leaf].as_ref().unwrap().handle;
+        let (mut other, _) = new::<5>();
+        other.initialize().unwrap();
+        let foreign = other.nodes.iter().find_map(|n| n.as_ref()).unwrap().handle;
+        tree.nodes[leaf].as_mut().unwrap().handle = foreign;
+
+        let mut pins = None;
+        assert!(tree.freeze_retaining(&mut pins).is_err());
+        assert!(pins.is_some(), "the partial pins stay retained");
+        assert_eq!(tree.state(), State::Frozen);
+        // Thawing the retained set releases the pins that were taken and returns
+        // the tree to editable.
+        assert!(tree.thaw(pins.take().unwrap()).is_ok());
+        assert_eq!(tree.state(), State::Editable);
+
+        tree.nodes[leaf].as_mut().unwrap().handle = original;
+        tree.drain().unwrap();
+    }
+
+    #[test]
+    fn thaw_partial_failure_retains_the_remaining_pins_for_retry() {
+        let (mut table, _) = new::<5>();
+        table.initialize().unwrap();
+        table.map_4k(0, pte()).unwrap();
+        let mut pins = match table.freeze() {
+            Ok(pins) => pins,
+            Err(_) => panic!("freeze"),
+        };
+        let last = pins.pins.iter().rposition(|p| p.is_some()).unwrap();
+        let original = pins.pins[last].take().unwrap();
+
+        let (mut other, _) = new::<5>();
+        other.initialize().unwrap();
+        other.map_4k(0, pte()).unwrap();
+        let mut other_pins = match other.freeze() {
+            Ok(pins) => pins,
+            Err(_) => panic!("freeze"),
+        };
+        let foreign_idx = other_pins.pins.iter().position(|p| p.is_some()).unwrap();
+        let foreign = other_pins.pins[foreign_idx].take().unwrap();
+        pins.pins[last] = Some(foreign);
+
+        // Unpinning the foreign pin fails after the earlier pins were released:
+        // the state stays Frozen and the remaining pins are returned for retry.
+        let mut failure = match table.thaw(pins) {
+            Ok(()) => panic!("thaw must fail"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(failure.error, Error::Dma(_)));
+        assert_eq!(table.state(), State::Frozen);
+
+        let foreign = failure.pins.pins[last].take().unwrap();
+        other_pins.pins[foreign_idx] = Some(foreign);
+        failure.pins.pins[last] = Some(original);
+        assert!(other.thaw(other_pins).is_ok());
+        assert!(table.thaw(failure.pins).is_ok());
+        assert_eq!(table.state(), State::Editable);
+        table.drain().unwrap();
         other.drain().unwrap();
     }
 }

@@ -71,6 +71,31 @@ class UpdateScheduling(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
 class TorchMath(unittest.TestCase):
+    def test_one_update_reads_each_loader_microbatch_once(self):
+        import torch
+
+        inputs = torch.arange(1, 6, dtype=torch.float64).view(-1, 1)
+        reads = []
+
+        class Samples(torch.utils.data.TensorDataset):
+            def __getitem__(self, index):
+                reads.append(index)
+                return super().__getitem__(index)
+
+        for one_shot in (True, False):
+            with self.subTest(one_shot=one_shot):
+                reads.clear()
+                loader = torch.utils.data.DataLoader(Samples(inputs, 3 * inputs), batch_size=2)
+                model = torch.nn.Linear(1, 1, bias=False, dtype=torch.float64)
+                torch.nn.init.zeros_(model.weight)
+                optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+                loss_sum = torch.nn.MSELoss(reduction="sum")
+                losses = train_update(model, optimizer, iter(loader) if one_shot else loader, loss_sum)
+                self.assertEqual(reads, list(range(5)))
+                self.assertEqual(len(losses), 3)
+                # Mean squared error over five targets gives gradient -66 at weight zero.
+                self.assertAlmostEqual(model.weight.item(), 6.6)
+
     def test_ddp_digest_covers_every_parameter(self):
         import torch
         from pytorch_nccl_cudnn_parity import ddp_parameter_digests
@@ -88,6 +113,30 @@ class TorchMath(unittest.TestCase):
                                      name != "0.weight")
                     parameter.copy_(original)
         self.assertEqual(ddp_parameter_digests(model), baseline)
+
+    def test_fp16_overflow_fails_alongside_finite_fp32_output(self):
+        import torch
+        from pytorch_nccl_cudnn_parity import _all_finite
+
+        matrix = torch.full((2, 2), 1000.0)
+        fp32 = matrix @ matrix
+        self.assertTrue(_all_finite(fp32, matrix.half()))
+        self.assertFalse(_all_finite(fp32, fp32.half()))
+
+    def test_ddp_nonfinite_final_bias_fails_even_with_unchanged_first_weight(self):
+        import torch
+        from pytorch_nccl_cudnn_parity import ddp_parameter_digests
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Linear(8, 4))
+        baseline = ddp_parameter_digests(model)
+        self.assertTrue(baseline["ddp_parameters_finite"])
+        with torch.no_grad():
+            for value in (float("nan"), float("inf"), -float("inf")):
+                with self.subTest(value=value):
+                    model[-1].bias[-1] = value
+                    report = ddp_parameter_digests(model)
+                    self.assertFalse(report["ddp_parameters_finite"])
+                    self.assertEqual(report["ddp_weight_digest"], baseline["ddp_weight_digest"])
 
     def test_two_rank_cpu_reduction_count(self):
         import torch.distributed as dist
@@ -185,6 +234,7 @@ class TorchMath(unittest.TestCase):
                                             + [13] * parity.ALL_GATHER_CHUNK_SIZE),
                 "ddp_weight_digest": "fixture",
                 "ddp_parameters_digest": "all-fixture-parameters",
+                "ddp_parameters_finite": True,
             }
             results.get.side_effect = [
                 dict(common, rank=0, reduce_scatter_val=3.0,
@@ -198,7 +248,9 @@ class TorchMath(unittest.TestCase):
             patch.object(parity.torch.backends.cudnn, "version", return_value=None),
             patch.object(parity.torch.cuda.nccl, "version", return_value=(2, 21)),
             patch.object(parity.torch.cuda, "get_device_name", return_value="fixture"),
-            patch.object(parity, "run_single_gpu_suite", return_value={}),
+            patch.object(parity, "run_single_gpu_suite", return_value={
+                "cuda_graph_matches_eager": True, "outputs_finite": True,
+            }),
             patch.object(parity.mp, "get_context", return_value=SimpleNamespace(Queue=lambda: results)),
             patch.object(parity.mp, "spawn", side_effect=fake_spawn),
             patch.object(parity.dist, "is_available", return_value=True),

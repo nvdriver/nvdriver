@@ -2,7 +2,7 @@
 //!
 //! Boot order (nouveau `ga102_gsp` / `r535_gsp_oneinit`, checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090): the VBIOS is read through the PROM window and FWSEC located in it; the bootloader, the
-//! GSP-RM image (`.fwimage` of `gsp_ga10x.bin` in 2 MiB runs under a radix3 table), the LibOS arguments and the two
+//! GSP-RM image (`.fwimage` of `gsp_ga10x.bin`, page by page under a radix3 table), the LibOS arguments and the two
 //! message queues go to system memory; `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` are queued; FWSEC-FRTS runs on the
 //! GSP falcon and carves WPR2; the GSP core is reset into RISC-V and Booter Load runs on SEC2 with the WPR metadata;
 //! GSP-RM then runs the CPU sequencer through us and sends `GSP_INIT_DONE`. Unload: `UNLOADING_GUEST_DRIVER`,
@@ -20,6 +20,7 @@ use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 
 use crate::dma::LinuxDma;
+use crate::kernel_vec::AutoKernelVec;
 use crate::pci::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
@@ -40,6 +41,20 @@ unsafe extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
+    fn nv_rs_provenance_begin(pci: *mut c_void, generation: u64) -> u64;
+    fn nv_rs_provenance_aux(pci: *mut c_void, attempt: u64, role: u32,
+                            source: u32, data: *const u8, size: usize);
+    fn nv_rs_provenance_staged(pci: *mut c_void, attempt: u64, role: u32,
+                               handle: *const c_void, version: *const u8, version_len: u32);
+    fn nv_rs_gsp_radix3_alloc(
+        pci: *mut c_void,
+        fw: *const u8,
+        len: usize,
+        out_lvl0: *mut u64,
+        out_handle: *mut *mut c_void,
+    ) -> i32;
+    fn nv_rs_gsp_radix3_free(handle: *mut c_void);
+    fn nv_rs_gsp_radix3_abandon_pci(handle: *mut c_void);
     fn nv_rs_ga10x_note(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_error(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_text(
@@ -80,6 +95,7 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
+    fn nv_rs_rmapi_lock_is_contended() -> bool;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -137,9 +153,12 @@ const RV: u32 = 0x1000;
 /// and framing of `gsp_bringup`'s path, not this one.
 const RPC_ABI: nv_rs_core::gpu::gsp_rpc::GspAbiVersion =
     nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580;
+/// The element and RPC headers at the start of a MSGQ message.
+const MSGQ_HEAD_BYTES: usize = fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES;
+type MsgqHead = [u8; MSGQ_HEAD_BYTES];
 const QUEUE_BYTES: u64 = 0x4_0000;
-const IMAGE_RUN: u64 = 0x20_0000;
-const MAX_IMAGE_RUNS: usize = 48;
+/// GSP pages per radix3 level-2 table page.
+const RADIX3_L2_PAGES: u64 = 512;
 const VBIOS_BYTES: usize = 0x10_0000;
 const RPC_TIMEOUT_MS: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
@@ -153,8 +172,6 @@ fn profile_fw(z: &'static [u8]) -> &'static [u8] {
         _ => z,
     }
 }
-/// 2 MiB runs of `ucodes_ga10x.bin` (up to 96 MiB; the 615.71.09 file is 58,215,936 bytes = 28 runs).
-const MAX_UCODE_RUNS: usize = 48;
 /// 615: the LibOS log regions stock 615.71.09 maps on AD10x (LibOS 3), in its order
 /// (`_kgspInitLibosLoggingStructures`: task logs with the default registry sizes, then `LOGKRNL`;
 /// `nv_firmware_get_task_log_infos`). The 580 path keeps its three.
@@ -226,7 +243,11 @@ pub(crate) struct PciInfo {
     pub fhb_vendor_id: u16,
     pub fhb_subdevice_id: u16,
     pub fhb_subvendor_id: u16,
-    pub pad2: [u8; 6],
+    /// `nv->primary_vga` (nv-pci.c): the ROM resource is the shadowed boot VGA ROM.
+    pub primary_vga: u8,
+    pub pad2: [u8; 5],
+    /// `nv_get_screen_info`'s size of a firmware framebuffer console mapped on this GPU, 0 without one.
+    pub console_fb_size: u64,
 }
 
 // ---- logging: a static message and up to four values ----
@@ -265,11 +286,41 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Sleeping poll for up to `us` microseconds (process context): brief spin for the first 250 us
-/// so fast GSP-RM RPCs complete without scheduler sleep latency, then `sleep_us(20)`.
+/// Uncontended busy-spin ceiling for GSP-RM RPC polling (200 us).
+const RPC_SPIN_NS: u64 = 200_000;
+/// Contended busy-spin ceiling when another thread is waiting on `nv_rs_rmapi_lock` (50 us).
+/// Yielding to `sleep_us(20)` past 50 us under contention stops Linux `mutex_spin_on_owner`
+/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU.
+const RPC_CONTENDED_SPIN_NS: u64 = 50_000;
+
+#[inline]
+const fn rpc_spin_should_continue(elapsed_ns: u64, lock_contended: bool) -> bool {
+    if elapsed_ns < RPC_CONTENDED_SPIN_NS {
+        true
+    } else if elapsed_ns < RPC_SPIN_NS {
+        !lock_contended
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn keep_rpc_spinning(now: u64, start: u64) -> bool {
+    let elapsed = now.saturating_sub(start);
+    if elapsed < RPC_CONTENDED_SPIN_NS {
+        return true;
+    }
+    if elapsed >= RPC_SPIN_NS {
+        return false;
+    }
+    rpc_spin_should_continue(elapsed, unsafe { nv_rs_rmapi_lock_is_contended() })
+}
+
+/// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 200 us
+/// (capped at 50 us when `nv_rs_rmapi_lock` is contended) so fast GSP-RM RPCs complete without
+/// scheduler sleep latency while contended stalls fall back to `sleep_us(20)`.
 pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     let start = now_ns();
-    let spin_end = start + 250_000;
     let end = start + us * 1000;
     loop {
         if cond() {
@@ -279,7 +330,7 @@ pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
         if now > end {
             return cond();
         }
-        if now < spin_end {
+        if keep_rpc_spinning(now, start) {
             for _ in 0..16 {
                 core::hint::spin_loop();
                 if cond() {
@@ -306,14 +357,19 @@ impl Regs {
         v
     }
 
+    pub fn try_rd(&self, a: u32) -> Result<u32, i32> {
+        let mut v = u32::MAX;
+        let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
+        if rc == 0 { Ok(v) } else { Err(rc) }
+    }
+
     pub fn wr(&self, a: u32, v: u32) {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
     }
 
-    pub fn mask(&self, a: u32, m: u32, v: u32) -> u32 {
-        let o = self.rd(a);
-        self.wr(a, (o & !m) | v);
-        o
+    pub fn try_wr(&self, a: u32, v: u32) -> Result<(), i32> {
+        let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
     }
 }
 
@@ -394,6 +450,72 @@ impl Drop for Bytes {
     }
 }
 
+// ---- radix3 tables ----
+
+/// The GSP-RM image under a LibOS radix3 table (`kgspCreateRadix3`): the table pages and one host page
+/// per data page, allocated page by page by `kernel-open/nvidia/gsp_dma_adapter.c`. No contiguous run of
+/// any size is needed, so a fragmented ZONE_DMA32 cannot fail the boot (#1193); stock falls back the same
+/// way when its `RM_PAGE_SIZE_HUGE` request fails.
+#[derive(Clone, Copy)]
+pub(crate) struct Radix3 {
+    addr: u64,
+    bytes: u64,
+    handle: *mut c_void,
+}
+
+impl Radix3 {
+    fn alloc(pci: *mut c_void, bytes: &[u8]) -> Result<Self, i32> {
+        let mut addr = 0u64;
+        let mut handle: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            nv_rs_gsp_radix3_alloc(pci, bytes.as_ptr(), bytes.len(), &mut addr, &mut handle)
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self {
+            addr,
+            bytes: bytes.len() as u64,
+            handle,
+        })
+    }
+
+    fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    fn pages(&self) -> u64 {
+        self.bytes.div_ceil(GSP_PAGE)
+    }
+
+    /// Level-2 table pages (the `.fwimage`'s page count over 512 entries per table page).
+    fn table_pages(&self) -> u64 {
+        self.pages().div_ceil(RADIX3_L2_PAGES)
+    }
+
+    fn free(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { nv_rs_gsp_radix3_free(self.handle) };
+            self.handle = ptr::null_mut();
+            self.addr = 0;
+            self.bytes = 0;
+        }
+    }
+
+    /// Drops the image's PCI lease without freeing it, for a teardown that could not prove the falcons
+    /// stopped: firmware may still read the pages, so they stay mapped, but BAR0 must not stay claimed
+    /// or the slot cannot be rebound. The caller has already verified PCIe DMA quiescence.
+    fn abandon_pci(&mut self) {
+        if self.handle.is_null() {
+            return;
+        }
+        unsafe { nv_rs_gsp_radix3_abandon_pci(self.handle) };
+        self.handle = ptr::null_mut();
+        self.addr = 0;
+        self.bytes = 0;
+    }
+}
+
 // ---- DMA buffers ----
 
 /// One coherent system-memory buffer of a [`LinuxDma`] context; `live` false = none (valid all-zero).
@@ -446,7 +568,12 @@ impl DmaBuf {
     }
 
     pub fn rd32(&self, dma: &LinuxDma, off: u64) -> u32 {
-        unsafe { dma.read_shared_word(&self.backing, &self.mapping, off) }.unwrap_or(0)
+        self.try_rd32(dma, off).unwrap_or(0)
+    }
+
+    /// DMA read of one word. `Err` is a failed read, not the value 0.
+    pub fn try_rd32(&self, dma: &LinuxDma, off: u64) -> Result<u32, i32> {
+        unsafe { dma.read_shared_word(&self.backing, &self.mapping, off) }.map_err(|e| e.0)
     }
 
     pub fn wr32(&self, dma: &LinuxDma, off: u64, v: u32) -> Result<(), i32> {
@@ -460,7 +587,10 @@ impl msgq_gmc::Regs for PciRegIo<'_> {
         Regs(self.0).rd(reg)
     }
     fn write(&mut self, reg: u32, value: u32) {
-        PciRegIo::write(self, reg, value);
+        let _ = PciRegIo::write(self, reg, value);
+    }
+    fn try_write(&mut self, reg: u32, value: u32) -> bool {
+        PciRegIo::write(self, reg, value) == 0
     }
 }
 
@@ -489,50 +619,6 @@ impl msgq_gmc::QueueMem for ShmMem<'_> {
             .write(self.dma, self.cmd + u64::from(offset), src)
             .is_ok()
     }
-}
-
-/// `data` in system memory under a LibOS radix3 table (`kgspCreateRadix3`): the table in `table`, the data in
-/// 2 MiB runs in `runs`. Returns (data pages, runs used).
-#[inline(never)]
-fn radix3_load(
-    dma: &mut LinuxDma,
-    elem: *mut u8,
-    table: &mut DmaBuf,
-    runs: &mut [DmaBuf],
-    data: &[u8],
-) -> Result<(u64, usize), i32> {
-    let r3 = fw::Radix3::new(data.len() as u64).map_err(fw_errno)?;
-    let n = (data.len() as u64).div_ceil(IMAGE_RUN) as usize;
-    if n > runs.len() {
-        return Err(E2BIG);
-    }
-    table.alloc_into(dma, r3.table_bytes())?;
-    let table_dma = table.addr();
-    {
-        let elem = unsafe { core::slice::from_raw_parts_mut(elem, fw::MAX_ELEMENT_BYTES) };
-        let upper = &mut elem[..2 * GSP_PAGE as usize];
-        fw::zero(upper);
-        r3.write_upper(upper, table_dma).map_err(fw_errno)?;
-        table.write(dma, 0, upper)?;
-    }
-    // each run's pages into level 2 (one table page at a time)
-    let mut page = 0u64;
-    for (run, buf) in runs.iter_mut().enumerate().take(n) {
-        let off = run as u64 * IMAGE_RUN;
-        let len = (data.len() as u64 - off).min(IMAGE_RUN);
-        buf.alloc_into(dma, len)?;
-        buf.write(dma, 0, &data[off as usize..(off + len) as usize])?;
-        let base = buf.addr();
-        let pages = len.div_ceil(GSP_PAGE);
-        let elem = unsafe { core::slice::from_raw_parts_mut(elem, fw::MAX_ELEMENT_BYTES) };
-        let ptes = &mut elem[..(pages * 8) as usize];
-        for i in 0..pages {
-            fw::wr64(ptes, (i * 8) as usize, base + i * GSP_PAGE).map_err(fw_errno)?;
-        }
-        table.write(dma, r3.l2_entry(page), ptes)?;
-        page += pages;
-    }
-    Ok((page, n))
 }
 
 /// A heavy-secure ucode ready to run: its image in system memory and where its signatures are.
@@ -600,6 +686,7 @@ pub(crate) struct Ga10xGsp {
     dma_open: bool,
     bus_master: BootBusMaster,
     suspend_gen: u64,
+    provenance_id: u64,
     tearing_down: bool,
     teardown_write_failed: Cell<bool>,
     /// Set right before the boot's first step that can start firmware on a falcon, once that step's fallible
@@ -624,14 +711,15 @@ pub(crate) struct Ga10xGsp {
     boot_manifest: u32,
     sig: DmaBuf,
     sig_len: u64,
-    radix3: DmaBuf,
-    image: [DmaBuf; MAX_IMAGE_RUNS],
+    radix3: Radix3,
     image_len: u64,
     wpr_meta: DmaBuf,
     libos: DmaBuf,
     logs: [DmaBuf; 8],
     /// 615: `kgspAllocRmStateMonitorBuffer` (4 KiB, `GSP_ARGUMENTS_CACHED.rmStateMonitorBufferArgs`).
     rm_state_monitor: DmaBuf,
+    /// R620 OOMRPT input: retained with the firmware DMA context until quiescence.
+    oom_report: DmaBuf,
     rmargs: DmaBuf,
     shm: DmaBuf,
     /// Direct coherent CPU mapping of `shm` for lockless CMDQ/MSGQ polling and element copies.
@@ -668,11 +756,15 @@ pub(crate) struct Ga10xGsp {
     posted_events: [PostedEvent; POSTED_EVENT_RING],
     posted_head: u16,
     posted_count: u16,
+    /// Records read while `posted_events` was full (only an RPC `wait()` reads past a full ring), oldest at
+    /// `posted_spill_head`. They come after every ring record, and the overflow is empty whenever the ring has room.
+    /// The records already taken are dropped from the front before it grows ([`Self::reserve_spill_slot`]).
+    posted_spill: AutoKernelVec<PostedEvent>,
+    posted_spill_head: usize,
     /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
     pub gmc: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
-    ucodes_radix3: DmaBuf,
-    ucodes: [DmaBuf; MAX_UCODE_RUNS],
+    ucodes_radix3: Radix3,
     ucodes_len: u64,
     /// 615: the RM task queue pair (`msgq.c` state; head and tail live in GSP registers).
     mq: msgq_gmc::Msgq,
@@ -681,6 +773,10 @@ pub(crate) struct Ga10xGsp {
     gmc_rx_stalls: u8,
     /// 615: the static info from the `GSP_INIT` answer, in the form the kernel side uses.
     pub static_gmc: fw::StaticInfo,
+    /// Channel id the CE scrubber is watching. `0` means none. An `EVENT_RC_TRIGGERED`
+    /// for this id sets `scrub_rc`. The scrubber consumes the flag; this struct only records it.
+    pub scrub_watch_chid: u32,
+    pub scrub_rc: bool,
 }
 
 impl Ga10xGsp {
@@ -1361,6 +1457,7 @@ impl Ga10xGsp {
         let (data, size, handle) = self.request_fw_path(path)?;
         let blob = unsafe { core::slice::from_raw_parts(data, size) };
         let res = self.booter_build_from_blob(which, blob, true);
+        if res.is_ok() { self.observe_aux(1 + u32::from(which), 1, blob); }
         unsafe { nv_rs_firmware_release(handle) };
         res
     }
@@ -1472,6 +1569,7 @@ impl Ga10xGsp {
             self.boot_code = u.code_offset;
             self.boot_data = u.data_offset;
             self.boot_manifest = u.manifest_offset;
+            self.observe_aux(0, 0, u.image);
             return Ok(());
         }
         let path = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family);
@@ -1487,6 +1585,7 @@ impl Ga10xGsp {
             self.boot_manifest = manifest_off;
             Ok(())
         })();
+        if res.is_ok() { self.observe_aux(0, 1, bytes); }
         unsafe { nv_rs_firmware_release(handle) };
         res
     }
@@ -1499,6 +1598,58 @@ impl Ga10xGsp {
             nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => b"580.196.07",
             _ => b"580.178.04",
         }
+    }
+
+    pub(crate) fn provenance_enabled(&self) -> bool {
+        self.provenance_id != 0
+    }
+
+    fn observe_aux(&self, role: u32, source: u32, bytes: &[u8]) {
+        if self.provenance_id == 0 { return; }
+        // Observation only; never change the existing preparation result.
+        unsafe { nv_rs_provenance_aux(self.pci, self.provenance_id, role, source,
+                                      bytes.as_ptr(), bytes.len()) };
+    }
+
+    fn begin_provenance(&mut self) {
+        self.provenance_id = unsafe { nv_rs_provenance_begin(self.pci, self.suspend_gen) };
+    }
+
+    fn observe_staged(&self, role: u32, handle: *mut c_void) {
+        if self.provenance_id == 0 { return; }
+        let version = if self.gmc {
+            nv_rs_core::profile::current().version.as_bytes()
+        } else {
+            self.booted_driver_version()
+        };
+        // This handle remains owned by the caller until release_firmware.
+        unsafe { nv_rs_provenance_staged(self.pci, self.provenance_id, role, handle,
+                                        version.as_ptr(), version.len() as u32) };
+    }
+
+    /// Facts already read by the existing owner. These partial observations
+    /// do not constitute a complete topology or board-limit digest.
+    pub(crate) fn observe_startup(&self, pci: &PciInfo, info: &fw::StaticInfo) {
+        let id = self.provenance_id;
+        if id == 0 { return; }
+        let chip = self.boot_id;
+        let product = u64::from(pci.vendor) << 16 | u64::from(pci.device);
+        let subsystem = u64::from(pci.subsystem_vendor) << 16 | u64::from(pci.subsystem_device);
+        self.note(b"provenance v2 identity (attempt, chip, product, subsystem)\0",
+                  id, u64::from(chip.chip_id), product, subsystem);
+        self.note(b"provenance v2 revisions (attempt, boot42 revisions, pci rev, gmc)\0",
+                  id, u64::from(chip.major_rev << 8 | chip.minor_rev << 4 | chip.minor_ext_rev),
+                  u64::from(pci.revision), u64::from(self.gmc));
+        self.note(b"provenance v2 engine report (attempt, caps0, caps1, caps2)\0",
+                  id, u64::from(info.engine_caps[0]), u64::from(info.engine_caps[1]), u64::from(info.engine_caps[2]));
+        self.note(b"provenance v2 memory (attempt, fb bytes, heap base, heap limit)\0",
+                  id, info.fb_length, info.heap_base, info.heap_limit);
+        self.note(b"provenance v2 bars (attempt, bar0 bytes, bar1 bytes, bar2 bytes)\0",
+                  id, pci.bar_len[0], pci.bar_len[1], pci.bar_len[2]);
+        // before GSP-RM reports the user register access map: the stock heap size without it and without the CPU-RM
+        // reserved memory
+        self.note(b"provenance v2 limits (attempt, pma bytes, max user va, split vas)\0",
+                  id, info.pma.total(0, 0), pci.max_user_va, u64::from(info.split_vas));
     }
 
     #[inline(never)]
@@ -1557,6 +1708,9 @@ impl Ga10xGsp {
             }
         }
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
+        if r.is_ok() {
+            self.observe_staged(0, handle);
+        }
         unsafe { nv_rs_firmware_release(handle) };
         r
     }
@@ -1574,6 +1728,9 @@ impl Ga10xGsp {
             )
         })?;
         let r = self.gsprm_copy(unsafe { core::slice::from_raw_parts(data, size) });
+        if r.is_ok() {
+            self.observe_staged(0, handle);
+        }
         unsafe { nv_rs_firmware_release(handle) };
         r?;
         let (data, size, handle) = self.request_fw_bytes(profile_fw(nv_rs_core::profile::current().firmware.ucodes_ga10x)).inspect_err(|&e| {
@@ -1586,15 +1743,8 @@ impl Ga10xGsp {
             )
         })?;
         let bytes = unsafe { core::slice::from_raw_parts(data, size) };
-        let r = radix3_load(
-            &mut self.dma,
-            self.elem,
-            &mut self.ucodes_radix3,
-            &mut self.ucodes,
-            bytes,
-        );
-        unsafe { nv_rs_firmware_release(handle) };
-        let (pages, runs) = r.inspect_err(|&e| {
+        self.ucodes_radix3.free();
+        let r = Radix3::alloc(self.pci, bytes).inspect_err(|&e| {
             self.error(
                 b"ucodes_ga10x.bin: radix3 (error, bytes)\0",
                 e as u64,
@@ -1602,14 +1752,20 @@ impl Ga10xGsp {
                 0,
                 0,
             )
-        })?;
+        });
+        if r.is_ok() {
+            self.observe_staged(1, handle);
+        }
+        unsafe { nv_rs_firmware_release(handle) };
+        let radix3 = r?;
+        self.ucodes_radix3 = radix3;
         self.ucodes_len = size as u64;
         self.note(
-            b"ucodes_ga10x.bin: bytes, pages, runs, radix3\0",
+            b"ucodes_ga10x.bin: bytes, pages, table pages, radix3\0",
             self.ucodes_len,
-            pages,
-            runs as u64,
-            self.ucodes_radix3.addr(),
+            radix3.pages(),
+            radix3.table_pages(),
+            radix3.addr(),
         );
         Ok(())
     }
@@ -1635,22 +1791,18 @@ impl Ga10xGsp {
         let image = elf.fwimage().ok_or(EINVAL)?;
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
         let sig = elf.signature_for(&profile, false).ok_or(EINVAL)?;
-        let (page, runs) = radix3_load(
-            &mut self.dma,
-            self.elem,
-            &mut self.radix3,
-            &mut self.image,
-            image,
-        )?;
+        self.radix3.free();
+        let radix3 = Radix3::alloc(self.pci, image)?;
+        self.radix3 = radix3;
         self.image_len = image.len() as u64;
         self.sig_len = fw::align_up(sig.len() as u64, 256);
         self.sig.alloc_into(&mut self.dma, self.sig_len)?;
         self.sig.write(&mut self.dma, 0, sig)?;
         self.note(
-            b"gsp_ga10x.bin: .fwimage bytes, pages, runs, signature bytes\0",
+            b"gsp_ga10x.bin: .fwimage bytes, pages, table pages, signature bytes\0",
             self.image_len,
-            page,
-            runs as u64,
+            radix3.pages(),
+            radix3.table_pages(),
             sig.len() as u64,
         );
         Ok(())
@@ -1734,6 +1886,7 @@ impl Ga10xGsp {
             GSP_PAGE,
         )
         .map_err(fw_errno)?;
+        self.append_oom_report(args, LOGS_GMC.len() + 1)?;
         self.libos.write(&mut self.dma, 0, args)?;
         if self.gmc {
             return self.queues_init_gmc();
@@ -1757,6 +1910,45 @@ impl Ga10xGsp {
             u64::from(q.count),
         );
         Ok(())
+    }
+
+    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`, exact 620.85.02.
+    /// Keep failures fatal here: this release's Turing RM unconditionally queries
+    /// the normal OOMRPT region. A successful boot without the input is not valid.
+    /// Other release profiles retain their current input contract until reviewed.
+    #[inline(never)]
+    fn append_oom_report(&mut self, args: &mut [u8], index: usize) -> Result<(), i32> {
+        if !self.gmc
+            || !core::ptr::eq(
+                nv_rs_core::profile::current(),
+                &nv_rs_core::profile::v620_85_02::PROFILE,
+            )
+        {
+            return Ok(());
+        }
+        self.oom_report
+            .alloc_into(&mut self.dma, fw::GSP_OOM_REPORT_BYTES)?;
+        // Preserve the argument page while initializing every byte. Publish only
+        // after the coherent backing's full fence succeeds. Partial allocations
+        // remain owned by self.dma and use the existing checked fini path.
+        let zeros = unsafe {
+            core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
+        };
+        fw::zero(zeros);
+        for offset in (0..fw::GSP_OOM_REPORT_BYTES).step_by(GSP_PAGE as usize) {
+            self.oom_report.write(&mut self.dma, offset, zeros)?;
+        }
+        self.dma
+            .flush_backing(&self.oom_report.backing)
+            .map_err(|e| e.0)?;
+        fw::write_libos_arg(
+            args,
+            index,
+            fw::libos_id8(b"OOMRPT"),
+            self.oom_report.addr(),
+            fw::GSP_OOM_REPORT_BYTES,
+        )
+        .map_err(fw_errno)
     }
 
     /// 615: `GspMsgQueuesInit` / `_gspMsgQueueInit` (page table, `msgqTxCreate` on the command queue with
@@ -1980,7 +2172,33 @@ impl Ga10xGsp {
         let q = self.queues;
         let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
         let r = self.shm_rd32(q.msgq_read_ptr()) % q.count;
-        (w + q.count - r) % q.count
+        fw::queue_used_normalized(w, r, q.count)
+    }
+
+    #[inline]
+    fn msgq_used_from(&self, rptr: u32) -> u32 {
+        let q = self.queues;
+        let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
+        fw::queue_used_normalized(w, rptr, q.count)
+    }
+
+    /// The element and RPC headers of the next message into `head`, read without consuming it, and the read pointer
+    /// it is at. `Ok(None)`: none within `timeout_us`.
+    #[inline]
+    fn msgq_head(&mut self, timeout_us: u64, head: &mut MsgqHead) -> Result<Option<u32>, i32> {
+        // The serialized host consumer owns the read cursor. Sample it
+        // once per receive; continue to acquire-read producer availability.
+        let q = self.queues;
+        let rptr = self.shm_rd32(q.msgq_read_ptr()) % q.count;
+        if timeout_us == 0 {
+            if self.msgq_used_from(rptr) < 1 {
+                return Ok(None);
+            }
+        } else if !poll_sleep(timeout_us, || self.msgq_used_from(rptr) >= 1) {
+            return Ok(None);
+        }
+        self.shm_read(q.msgq_entry(rptr), head)?;
+        Ok(Some(rptr))
     }
 
     /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
@@ -1988,19 +2206,13 @@ impl Ga10xGsp {
     /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
     #[inline(never)]
     fn recv(&mut self, timeout_us: u64) -> Result<Option<fw::RpcReply>, i32> {
-        if timeout_us == 0 {
-            if self.msgq_used() < 1 {
-                return Ok(None);
-            }
-        } else if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
+        let mut head = [0u8; MSGQ_HEAD_BYTES];
+        let Some(rptr) = self.msgq_head(timeout_us, &mut head)? else {
             return Ok(None);
-        }
+        };
+        let q = self.queues;
         let abi = RPC_ABI;
         let hdr = fw::element_header_bytes(abi);
-        let q = self.queues;
-        let rptr = self.shm_rd32(q.msgq_read_ptr()) % q.count;
-        let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
-        self.shm_read(q.msgq_entry(rptr), &mut head)?;
         let rpc = match fw::parse_reply_abi(&head, abi) {
             Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - hdr => r,
             _ => return self.drop_message(rptr, &head),
@@ -2012,13 +2224,13 @@ impl Ga10xGsp {
         };
         if timeout_us == 0 {
             let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
-            if self.msgq_used() < pages {
+            if self.msgq_used_from(rptr) < pages {
                 if pages == 0 || pages > max_pages || pages >= q.count {
                     return self.drop_message(rptr, &head);
                 }
                 return Ok(None);
             }
-        } else if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
+        } else if !poll_sleep(1_000_000, || self.msgq_used_from(rptr) >= pages) {
             return self.drop_message(rptr, &head);
         }
         let len = rpc.length as usize;
@@ -2115,6 +2327,14 @@ impl Ga10xGsp {
                 return Err(ETIMEDOUT);
             }
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
+            match self.posted_room_for_read(function, seq, left) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    self.mark_stale(function, seq);
+                    return Err(e);
+                }
+            }
             let m = match self.recv(left) {
                 Ok(Some(m)) => m,
                 Ok(None) => continue,
@@ -2212,6 +2432,64 @@ impl fw::LargeRpcIo for Ga10xGsp {
     }
 }
 
+/// [`fw::LargeRpcIo`] adapter for GMCAPI-generation RM RPCs (`CONTINUATION_RECORD` `0x47`).
+struct GmcLargeRpcIo<'a> {
+    gsp: &'a mut Ga10xGsp,
+    max: usize,
+    /// Shared reply deadline across all fragments of one logical large RPC.
+    end: u64,
+    /// Set if `push_gmc_record` failed ambiguously (after `msgqTxSubmitBuffers`), even on record 0.
+    published_on_err: bool,
+}
+
+impl fw::LargeRpcIo for GmcLargeRpcIo<'_> {
+    fn take_seq(&mut self) -> u32 {
+        let s = self.gsp.rpc_seq;
+        self.gsp.rpc_seq = self.gsp.rpc_seq.wrapping_add(1);
+        s
+    }
+
+    fn push_record(
+        &mut self,
+        function: u32,
+        payload: &[u8],
+        seq: u32,
+    ) -> core::result::Result<(), i32> {
+        self.gsp
+            .push_gmc_record(function, payload, seq, self.max, Some(self.end))
+            .map_err(|(e, published)| {
+                if published {
+                    self.published_on_err = true;
+                }
+                e
+            })
+    }
+
+    fn wait_record(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+    ) -> core::result::Result<(u32, usize), i32> {
+        self.gsp
+            .wait_gmc_record(function, seq, rx, self.max, self.end)
+    }
+
+    fn mark_stale_record(&mut self, function: u32, seq: u32) {
+        self.gsp.mark_stale(function, seq);
+    }
+
+    fn note_early_end(&mut self, function: u32, joined: usize, tx_len: usize) {
+        self.gsp.error(
+            b"gmc: large rpc reply ended early (fn, len, tx_len)\0",
+            u64::from(function),
+            joined as u64,
+            tx_len as u64,
+            0,
+        );
+    }
+}
+
 impl Ga10xGsp {
     #[inline(never)]
     fn event(&mut self, m: &fw::RpcReply) -> Result<(), i32> {
@@ -2251,6 +2529,7 @@ impl Ga10xGsp {
                 // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi
                 if n >= 0x2c {
                     let r = |o| u64::from(fw::rd32(p, o).unwrap_or(0));
+                    let chid = fw::rd32(p, 4).unwrap_or(0);
                     self.error(
                         b"GSP-RM: RC triggered (engine, chid, type, fault address)\0",
                         r(0),
@@ -2258,6 +2537,9 @@ impl Ga10xGsp {
                         r(16),
                         r(32) << 32 | r(28),
                     );
+                    if chid != 0 && chid == self.scrub_watch_chid {
+                        self.scrub_rc = true;
+                    }
                 }
             }
             function::EVENT_MMU_FAULT_QUEUED => {
@@ -2289,11 +2571,11 @@ impl Ga10xGsp {
                     };
                     if !self.push_posted_event(ev) {
                         self.error(
-                            b"msgq: posted_events FIFO full (client, event, notify_index, count)\0",
+                            b"msgq: posted_events FIFO full and its overflow not grown: post lost (client, event, notify_index, overflow)\0",
                             u64::from(ev.client),
                             u64::from(ev.event),
                             u64::from(ev.notify_index),
-                            u64::from(self.posted_count),
+                            (self.posted_spill.0.len() - self.posted_spill_head) as u64,
                         );
                     }
                     unsafe { nv_rs_rmapi_engine_events_later() };
@@ -2329,19 +2611,22 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    /// Queues `ev` behind every queued record. `false` only when the ring is full, no queued record is identical
+    /// and the overflow could not grow: the post is lost. A reader that goes on past a full ring checks
+    /// [`Self::posted_room_for_read`] (615: [`Self::posted_room_for_gmc_read`]) before it takes a record, so it never
+    /// gets here without a free slot.
     fn push_posted_event(&mut self, ev: PostedEvent) -> bool {
-        let cap = POSTED_EVENT_RING;
-        if (self.posted_count as usize) < cap {
-            let tail = (usize::from(self.posted_head) + usize::from(self.posted_count)) % cap;
-            self.posted_events[tail] = ev;
-            self.posted_count += 1;
+        if self.push_posted_ring(ev) {
             return true;
         }
-        // Full (can only happen while an RPC `wait()` must keep reading MSGQ to reach its reply):
-        // never overwrite a distinct completion; coalesce only with an identical pending entry.
-        for off in 0..usize::from(self.posted_count) {
-            let idx = (usize::from(self.posted_head) + off) % cap;
-            let cur = &mut self.posted_events[idx];
+        // Full (can only happen while an RPC `wait()` must keep reading MSGQ to reach its reply). The read pointer
+        // has already moved past this record, and stock handles each post as it reads it (`_kgspRpcDrainEvents`),
+        // so a distinct one is never dropped: an identical queued record absorbs it, else it goes to the overflow.
+        let (wrapped, from_head) = self
+            .posted_events
+            .split_at_mut(usize::from(self.posted_head));
+        let spilled = &mut self.posted_spill.0.as_mut_slice()[self.posted_spill_head..];
+        for cur in from_head.iter_mut().chain(wrapped).chain(spilled) {
             if cur.client == ev.client
                 && cur.event == ev.event
                 && cur.notify_index == ev.notify_index
@@ -2355,7 +2640,138 @@ impl Ga10xGsp {
                 return true;
             }
         }
-        false
+        self.reserve_spill_slot() && self.posted_spill.0.push(ev).is_some()
+    }
+
+    /// A free overflow slot for one more record. When the allocation is full, the records already taken are dropped
+    /// from its front first (the others keep their order), so it grows with the records not yet taken, not with all
+    /// those that passed through it while the event pass took only some of them each time. `false` when every slot
+    /// holds such a record and the allocation cannot grow.
+    fn reserve_spill_slot(&mut self) -> bool {
+        if self.posted_spill.0.len() == self.posted_spill.0.cap() && self.posted_spill_head > 0 {
+            self.retain_spilled(|_| true);
+        }
+        self.posted_spill.0.reserve_one()
+    }
+
+    /// Keeps the overflow records not yet taken that `keep` accepts, in order, from the overflow's front.
+    fn retain_spilled(&mut self, mut keep: impl FnMut(&PostedEvent) -> bool) {
+        let taken = self.posted_spill_head;
+        let mut idx = 0usize;
+        self.posted_spill.0.retain(|ev| {
+            idx += 1;
+            idx > taken && keep(ev)
+        });
+        self.posted_spill_head = 0;
+    }
+
+    /// Room for one more `EVENT_POST_EVENT` record: a free ring slot, or else a free overflow slot.
+    fn posted_room(&mut self) -> bool {
+        usize::from(self.posted_count) < POSTED_EVENT_RING || self.reserve_spill_slot()
+    }
+
+    /// Before a reader that goes on past a full ring (an RPC wait for `function` / `seq` reaching its reply) takes the
+    /// next message off GSP-RM's queue, waiting up to `timeout_us` for one: `Ok(true)` to read it, `Ok(false)` when
+    /// none came. An `EVENT_POST_EVENT` read needs a free overflow slot, and the queue's read pointer moves past a
+    /// message when it is read. Without one, the next message is looked at in place: any other message (the reply
+    /// itself) is read, but a post (`ENOMEM`) is left in the queue for the event pass, which reads only while the
+    /// ring has room, and the reader ends as when an event it handles fails: the post is delivered later, not read
+    /// and lost with whatever waits for it (an OS event, a kernel callback).
+    #[inline(never)]
+    fn posted_room_for_read(&mut self, function: u32, seq: u32, timeout_us: u64) -> Result<bool, i32> {
+        if self.posted_room() {
+            return Ok(true);
+        }
+        let mut head = [0u8; MSGQ_HEAD_BYTES];
+        if self.msgq_head(timeout_us, &mut head)?.is_none() {
+            return Ok(false);
+        }
+        // a header that does not parse is no post: `recv` drops the message
+        if fw::parse_reply_abi(&head, RPC_ABI).is_ok_and(|r| r.function == function::EVENT_POST_EVENT) {
+            return Err(self.no_posted_room(function, seq));
+        }
+        Ok(true)
+    }
+
+    /// [`Self::posted_room_for_read`] on the 615 status queue, for an awaited `expected` / `seq`: `Ok(None)` to read
+    /// the head record, `Ok(Some(_))` when there is none to read (an empty queue, a head not yet published whole;
+    /// nothing consumed, as `recv_gmc` leaves them). Without room for a post, the head record is looked at in place
+    /// and read unless it is an RM RPC `EVENT_POST_EVENT` (`ENOMEM`). A stale head (`MCTP_MAGIC_SEEN`) also ends the
+    /// read with `ENOMEM`: the receive would retire it and read the record behind it, not looked at here.
+    #[inline(never)]
+    fn posted_room_for_gmc_read(&mut self, expected: u32, seq: u32) -> Result<Option<GmcRx>, i32> {
+        if self.posted_room() {
+            return Ok(None);
+        }
+        let (cmd, stat) = Self::stat_queue_offset_gmc();
+        let mut mem = ShmMem {
+            dma: &mut self.dma,
+            shm: self.shm,
+            cmd,
+            stat,
+        };
+        let mut regs = PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed));
+        // the MCTP/NVDM header and the RM RPC header up to its sequence (`classify_status_record`)
+        let mut head = [0u8; ELEM_PAYLOAD + 28];
+        let post = match msgq_gmc::peek_status(&mut self.mq, &mut regs, &mut mem) {
+            Ok(msgq_gmc::StatusPeek::Empty) => return Ok(Some(GmcRx::Empty)),
+            Ok(msgq_gmc::StatusPeek::Incomplete) => return Ok(Some(GmcRx::Incomplete)),
+            Ok(msgq_gmc::StatusPeek::Stale(_)) => true,
+            Ok(msgq_gmc::StatusPeek::Ready) => {
+                let off = self.mq.rx_read_buffer(&mut regs, 0).ok_or(EIO)?;
+                if !msgq_gmc::QueueMem::read_status(&mut mem, off, &mut head) {
+                    return Err(EIO);
+                }
+                // MCTP_MSG_HEADER_NVDM_TYPE 31:24
+                let nvdm_type = (fw::rd32(&head, 12).unwrap_or(0) >> 24) as u8;
+                matches!(
+                    gsp_gmc::classify_status_record(nvdm_type, status_payload(&head), expected, seq),
+                    gsp_gmc::StatusRecord::RpcEvent { function: function::EVENT_POST_EVENT, .. }
+                )
+            }
+            Err(_) => return Err(EIO),
+        };
+        if post {
+            return Err(self.no_posted_room(expected, seq));
+        }
+        Ok(None)
+    }
+
+    /// A reader past a full ring stops before a post it has no room for: logged, `ENOMEM`.
+    #[cold]
+    fn no_posted_room(&mut self, function: u32, seq: u32) -> i32 {
+        self.error(
+            b"msgq: posted_events FIFO full and its overflow not grown: wait ended before a post (function, seq, overflow)\0",
+            u64::from(function),
+            u64::from(seq),
+            (self.posted_spill.0.len() - self.posted_spill_head) as u64,
+            0,
+        );
+        ENOMEM
+    }
+
+    /// Appends `ev` at the ring's tail; `false` when the ring is full.
+    fn push_posted_ring(&mut self, ev: PostedEvent) -> bool {
+        let cap = POSTED_EVENT_RING;
+        if usize::from(self.posted_count) >= cap {
+            return false;
+        }
+        let tail = (usize::from(self.posted_head) + usize::from(self.posted_count)) % cap;
+        self.posted_events[tail] = ev;
+        self.posted_count += 1;
+        true
+    }
+
+    /// Takes the oldest overflow record, if any.
+    fn pop_spilled(&mut self) -> Option<PostedEvent> {
+        let ev = *self.posted_spill.0.as_slice().get(self.posted_spill_head)?;
+        self.posted_spill_head += 1;
+        if self.posted_spill_head == self.posted_spill.0.len() {
+            // all taken: the allocation stays for the next burst
+            self.posted_spill.0.clear_len();
+            self.posted_spill_head = 0;
+        }
+        Some(ev)
     }
 
     /// True if any decoded `EVENT_POST_EVENT` records are queued in `posted_events`.
@@ -2384,10 +2800,47 @@ impl Ga10xGsp {
         let ev = self.posted_events[usize::from(self.posted_head)];
         self.posted_head = ((usize::from(self.posted_head) + 1) % cap) as u16;
         self.posted_count -= 1;
+        // the oldest overflow record takes the freed slot, so the ring stays ahead of the overflow
+        if let Some(next) = self.pop_spilled() {
+            self.push_posted_ring(next);
+        }
         if self.has_pending_msgq() && (self.posted_count as usize) < cap {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
         Some(ev)
+    }
+
+    /// Drops the queued `EVENT_POST_EVENT` records of `client` (with `Some(event)`, only those for its event `event`)
+    /// and keeps the rest in order. Called once GSP-RM confirmed the free: records it posted before the free (read by
+    /// that free's own `wait()` at the latest) would otherwise wait here for the next drain and wake whatever the
+    /// client allocates next under the same handle. Stock resolves each record by handle as it reads it
+    /// (`_kgspRpcPostEvent`), so none outlives the object. Returns the number dropped.
+    pub(crate) fn purge_posted_events(&mut self, client: u32, event: Option<u32>) -> usize {
+        let cap = POSTED_EVENT_RING;
+        let head = usize::from(self.posted_head);
+        let count = usize::from(self.posted_count);
+        let purged = |ev: &PostedEvent| ev.client == client && event.is_none_or(|h| ev.event == h);
+        let mut kept = 0usize;
+        for off in 0..count {
+            let ev = self.posted_events[(head + off) % cap];
+            if purged(&ev) {
+                continue;
+            }
+            self.posted_events[(head + kept) % cap] = ev;
+            kept += 1;
+        }
+        self.posted_count = kept as u16;
+        // the overflow likewise (and without the records already taken), then it tops the ring up in order
+        let spilled = self.posted_spill.0.len() - self.posted_spill_head;
+        self.retain_spilled(|ev| !purged(ev));
+        let dropped = count - kept + spilled - self.posted_spill.0.len();
+        while usize::from(self.posted_count) < cap {
+            let Some(ev) = self.pop_spilled() else {
+                break;
+            };
+            self.push_posted_ring(ev);
+        }
+        dropped
     }
 
     /// Non-blocking drain of unsolicited async events in GSP-RM's message queue
@@ -2554,50 +3007,95 @@ impl Ga10xGsp {
         })
     }
 
-    /// 615: one RM RPC over the MCTP/NVDM queues (`_kgspRpcSendMessage` with `NVDM_TYPE_RM_RPC`, then
-    /// `_kgspRpcRecvPoll` for function and sequence; the sequence counter is shared with GMCAPI requests). The
-    /// message buffer is zeroed before the header is written (`rpcWriteCommonHeader`), so the tail of the last queue
-    /// element is zero. The reply payload replaces `buf` (up to its length): `(rpc_result, reply payload bytes)`.
-    /// Errors carry whether the request was published, as [`Self::rpc_inplace_staged`]'s do.
+    /// Stages and sends one RM RPC record over the MCTP/NVDM command queue (`_kgspRpcSendMessage` with
+    /// `NVDM_TYPE_RM_RPC`). The message buffer is zeroed before the header is written (`rpcWriteCommonHeader`
+    /// for record 0; zeroed `rpc_message_header_v` for `CONTINUATION_RECORD` per `rpc.c` `_issueRpcLarge`),
+    /// so the tail of the last queue element is zero.
+    ///
+    /// Returns `Err((errno, published))`: `ETIMEDOUT`, `E2BIG`, and `EFAULT` return before
+    /// `msgqTxSubmitBuffers`, so nothing was published; any other error is ambiguous and counted as published
+    /// (with `(function, seq)` marked stale).
     #[inline(never)]
-    fn rpc_gmc(
+    fn push_gmc_record(
         &mut self,
         function: u32,
-        buf: &mut [u8],
-        tx_len: usize,
-    ) -> Result<(u32, usize), (i32, bool)> {
-        use nv_rs_core::gpu::gsp_rpc::{RpcHeader, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
-        let max = gsp_gmc::gmc::max_rpc_size() as usize;
-        if tx_len + RPC_HEADER_BYTES > max {
+        payload: &[u8],
+        seq: u32,
+        max: usize,
+        deadline: Option<u64>,
+    ) -> Result<(), (i32, bool)> {
+        use nv_rs_core::gpu::gsp_rpc::{func, RpcHeader, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
+        if payload.len() + RPC_HEADER_BYTES > max {
             return Err((E2BIG, false));
         }
-        // before the request is staged: the drain below uses the same element scratch
-        self.gmc_head_settled().map_err(|e| (e, false))?;
-        let seq = self.rpc_seq;
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let msg = &mut elem[ELEM_PAYLOAD..ELEM_PAYLOAD + max];
-        fw::zero(msg);
-        RpcHeader::request(function, tx_len as u32, seq, 0)
-            .encode(msg)
-            .map_err(|_| (EINVAL, false))?;
+        // Only zero the unused tail of the final 4 KiB queue element (`send_command` copies
+        // whole `ELEMENT_SIZE_MIN` slices up to `padded`).
+        let total = ELEM_PAYLOAD + RPC_HEADER_BYTES + payload.len();
+        let elem_min = msgq_gmc::ELEMENT_SIZE_MIN as usize;
+        let padded = total.div_ceil(elem_min) * elem_min;
+        let tail_end = (padded - ELEM_PAYLOAD).min(max);
+        if RPC_HEADER_BYTES + payload.len() < tail_end {
+            fw::zero(&mut msg[RPC_HEADER_BYTES + payload.len()..tail_end]);
+        }
+        let hdr = if function == func::CONTINUATION_RECORD {
+            RpcHeader::continuation(payload.len() as u32, seq)
+        } else {
+            RpcHeader::request(function, payload.len() as u32, seq, 0)
+        };
+        hdr.encode(msg).map_err(|_| (EINVAL, false))?;
         fw::copy(
-            &mut msg[RPC_HEADER_BYTES..RPC_HEADER_BYTES + tx_len],
-            &buf[..tx_len],
+            &mut msg[RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload.len()],
+            payload,
         );
-        // the write pointer moves only in msgqTxSubmitBuffers: no room before it (ETIMEDOUT), a record too long
-        // (E2BIG) or a failed copy into the queue (EFAULT) published nothing; any other failure is counted as
-        // published (ambiguous)
-        self.send_gmc(NVDM_TYPE_RM_RPC, (RPC_HEADER_BYTES + tx_len) as u32)
-            .map_err(|e| (e, e != ETIMEDOUT && e != E2BIG && e != EFAULT))?;
-        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        // the write pointer moves only after a successful BAR0 head write in msgqTxSubmitBuffers:
+        // no room or expired deadline before it (ETIMEDOUT), a record too long (E2BIG), a failed
+        // queue copy (EFAULT), or a refused head write before writel (ENODEV) published nothing;
+        // any other failure is counted as published (ambiguous)
+        self.send_gmc_until(
+            NVDM_TYPE_RM_RPC,
+            (RPC_HEADER_BYTES + payload.len()) as u32,
+            deadline,
+        )
+        .map_err(|e| {
+            let published = e != ETIMEDOUT && e != E2BIG && e != EFAULT && e != ENODEV;
+            if published {
+                self.mark_stale(function, seq);
+            }
+            (e, published)
+        })
+    }
+
+    /// Waits for one RM RPC reply record `(function, seq)` over the MCTP/NVDM status queue
+    /// (`_kgspRpcRecvPoll`) until `end`, copying up to `rx.len()` payload bytes into `rx` and
+    /// returning `(rpc_result, payload_bytes)`. Marks `(function, seq)` stale if the wait aborts
+    /// before the reply arrives so any late reply is dropped by [`Self::rpc_event_gmc`].
+    #[inline(never)]
+    fn wait_gmc_record(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+        max: usize,
+        end: u64,
+    ) -> Result<(u32, usize), i32> {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 200 us
+        // normally, or 50 us when `nv_rs_rmapi_lock` is contended, then fall back to `sleep_us(20)`
+        // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
+        let start = now_ns();
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
                 Ok(true) => break,
                 Ok(false) => {}
-                Err(e) => return Err((e, true)),
+                Err(e) => {
+                    self.mark_stale(function, seq);
+                    return Err(e);
+                }
             }
-            if now_ns() > end {
+            let now = now_ns();
+            if now > end {
                 self.error(
                     b"gmc: rpc timeout (function, sequence)\0",
                     u64::from(function),
@@ -2606,24 +3104,103 @@ impl Ga10xGsp {
                     0,
                 );
                 self.dump_gmc();
-                return Err((ETIMEDOUT, true));
+                self.mark_stale(function, seq);
+                return Err(ETIMEDOUT);
             }
-            sleep_us(20);
+            if keep_rpc_spinning(now, start) {
+                for _ in 0..8 {
+                    core::hint::spin_loop();
+                }
+            } else {
+                sleep_us(20);
+            }
         }
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
-        // the reply is read from its own record only: a length past the record is a malformed reply
+        // the reply is read from its own record only: a length past the record or max_rpc_size is malformed
         let payload = status_payload(elem);
-        let m = fw::RpcReply::parse(payload).map_err(|_| (EIO, true))?;
-        if m.length as usize > payload.len() {
-            return Err((EIO, true));
-        }
-        let n = (m.length as usize)
-            .saturating_sub(RPC_HEADER_BYTES)
-            .min(max - RPC_HEADER_BYTES);
-        let c = n.min(buf.len());
+        let m = match fw::RpcReply::parse(payload) {
+            Ok(m) if (m.length as usize) <= payload.len() && (m.length as usize) <= max => m,
+            _ => return Err(EIO),
+        };
+        let n = m.payload_len();
+        let c = n.min(rx.len());
         let from = ELEM_PAYLOAD + RPC_HEADER_BYTES;
-        fw::copy(&mut buf[..c], &elem[from..from + c]);
+        fw::copy(&mut rx[..c], &elem[from..from + c]);
         Ok((m.result, n))
+    }
+
+    /// Multi-record GMCAPI RM RPC (`CONTINUATION_RECORD` `0x47`), matching stock `rpc.c` `_issueRpcLarge`
+    /// and paralleling 580's [`Self::rpc_large`] using the caller's scratch buffer (no large stack arrays).
+    #[inline(never)]
+    fn rpc_gmc_large(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+        max: usize,
+        max_payload: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
+        let buf_len = buf.len();
+        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        let mut io = GmcLargeRpcIo {
+            gsp: self,
+            max,
+            end,
+            published_on_err: false,
+        };
+        let res = fw::rpc_large_for(&mut io, function, buf, tx_len, max_payload);
+        let published_on_err = io.published_on_err;
+        res.map_err(|e| match e {
+            fw::LargeRpcErr::TooLarge => (E2BIG, false),
+            fw::LargeRpcErr::Push(e, pushed) => (e, pushed || published_on_err),
+            fw::LargeRpcErr::Wait(e) => (e, true),
+            fw::LargeRpcErr::Overflow(len) => {
+                self.error(
+                    b"gmc: large rpc reply does not fit the buffer (fn, len, buf)\0",
+                    u64::from(function),
+                    len as u64,
+                    buf_len as u64,
+                    0,
+                );
+                (EIO, true)
+            }
+        })
+    }
+
+    /// 615+: one RM RPC over the MCTP/NVDM queues (`_kgspRpcSendMessage` with `NVDM_TYPE_RM_RPC`, then
+    /// `_kgspRpcRecvPoll` for function and sequence; the sequence counter is shared with GMCAPI requests).
+    /// Requests larger than a single queue element are fragmented across `CONTINUATION_RECORD` (`0x47`)
+    /// records via [`Self::rpc_gmc_large`], matching stock `rpc.c` `_issueRpcLarge`. The reply payload
+    /// replaces `buf` (up to its length): `(rpc_result, reply payload bytes)`. Errors carry whether the
+    /// request was published, as [`Self::rpc_inplace_staged`]'s do.
+    #[inline(never)]
+    fn rpc_gmc(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+    ) -> Result<(u32, usize), (i32, bool)> {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
+        let Some(max_payload) = max.checked_sub(RPC_HEADER_BYTES).filter(|&m| m > 0) else {
+            return Err((E2BIG, false));
+        };
+        if tx_len > max_payload
+            && fw::rpc_records_for(tx_len, max_payload) > fw::RPC_LARGE_MAX_RECORDS
+        {
+            return Err((E2BIG, false));
+        }
+        // before the request is staged: the drain below uses the same element scratch
+        self.gmc_head_settled().map_err(|e| (e, false))?;
+        if tx_len > max_payload {
+            return self.rpc_gmc_large(function, buf, tx_len, max, max_payload);
+        }
+        let seq = self.rpc_seq;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        self.push_gmc_record(function, &buf[..tx_len], seq, max, None)?;
+        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        self.wait_gmc_record(function, seq, buf, max, end)
+            .map_err(|e| (e, true))
     }
 
     /// Whether the DMA context is closed: GSP-RM and the falcons are stopped and their system memory freed.
@@ -3351,6 +3928,22 @@ impl Ga10xGsp {
         }
         self.bootloader_load()?;
         self.gsprm_load()?;
+        if self.provenance_id != 0 {
+            // Final release chosen, including any successful fallback and
+            // transactional GA10x booter replacement. No stale pair is logged.
+            let fmc = self.is_fmc_boot();
+            if !fmc {
+                self.observe_aux(3, 2, rom_slice(self.vbios));
+                if self.tu_falcons() || self.fw_family == GspFirmwareChipFamily::Ga10x {
+                    if let Some((load, unload)) = booters_for(self.fw_family, self.release) {
+                        self.observe_aux(1, 0, load);
+                        self.observe_aux(2, 0, unload);
+                    }
+                }
+            }
+            self.note(b"provenance v2 auxiliary set (attempt, required roles, reserved, reserved)\0",
+                      self.provenance_id, if fmc { 1 } else { 15 }, 0, 0);
+        }
         self.libos_init()?;
         if !self.gmc {
             // 615: GSP_SET_SYSTEM_INFO and SET_REGISTRY are deprecated; the data goes with GMCAPI GSP_INIT
@@ -3936,10 +4529,11 @@ impl Ga10xGsp {
         ] {
             hs.buf.free(dma);
         }
+        self.radix3.free();
+        self.ucodes_radix3.free();
         for b in [
             &mut self.boot,
             &mut self.sig,
-            &mut self.radix3,
             &mut self.wpr_meta,
             &mut self.libos,
             &mut self.rmargs,
@@ -3953,14 +4547,8 @@ impl Ga10xGsp {
         for b in self.logs.iter_mut() {
             b.free(dma);
         }
-        for b in self.image.iter_mut() {
-            b.free(dma);
-        }
-        self.ucodes_radix3.free(dma);
         self.rm_state_monitor.free(dma);
-        for b in self.ucodes.iter_mut() {
-            b.free(dma);
-        }
+        self.oom_report.free(dma);
     }
 
     pub(crate) fn release_os(&mut self) {
@@ -4031,16 +4619,19 @@ impl Ga10xGsp {
         }
     }
 
+    /// Abandons the DMA context and the radix3 images after PCIe DMA quiescence was verified: their
+    /// PCI leases are dropped, the memory stays (a leaked image, not a freed one). The radix3 handover
+    /// cannot fail; `false` means the DMA context could not be abandoned, so BAR0 may stay claimed.
     pub(crate) fn abandon_dma_pci(&mut self) -> bool {
-        if !self.dma_open {
-            return true;
-        }
-        if self.dma.abandon_pci().is_ok() {
+        if self.dma_open {
+            if self.dma.abandon_pci().is_err() {
+                return false;
+            }
             self.dma_open = false;
-            true
-        } else {
-            false
         }
+        self.radix3.abandon_pci();
+        self.ucodes_radix3.abandon_pci();
+        true
     }
 }
 
@@ -4185,19 +4776,73 @@ impl Ga10xGsp {
     /// reference waits up to 1 s per element; here the whole record gets 1 s per element.
     #[inline(never)]
     fn send_gmc(&mut self, nvdm_type: u8, size: u32) -> Result<(), i32> {
+        self.send_gmc_until(nvdm_type, size, None)
+    }
+
+    /// [`Self::send_gmc`] capped by an optional shared `deadline` (nanoseconds): refuses to wait
+    /// or publish the command-head write past `deadline`, returning `ETIMEDOUT` before publishing.
+    #[inline(never)]
+    fn send_gmc_until(
+        &mut self,
+        nvdm_type: u8,
+        size: u32,
+        deadline: Option<u64>,
+    ) -> Result<(), i32> {
+        struct DeadlineRegs<'a> {
+            inner: PciRegIo<'a>,
+            deadline: Option<u64>,
+            expired: bool,
+        }
+        impl msgq_gmc::Regs for DeadlineRegs<'_> {
+            fn read(&mut self, reg: u32) -> u32 {
+                msgq_gmc::Regs::read(&mut self.inner, reg)
+            }
+            fn write(&mut self, reg: u32, value: u32) {
+                msgq_gmc::Regs::write(&mut self.inner, reg, value);
+            }
+            fn try_write(&mut self, reg: u32, value: u32) -> bool {
+                if self.deadline.is_some_and(|d| now_ns() > d) {
+                    self.expired = true;
+                    return false;
+                }
+                msgq_gmc::Regs::try_write(&mut self.inner, reg, value)
+            }
+        }
+        if deadline.is_some_and(|d| now_ns() > d) {
+            self.error(
+                b"gmc: command queue: rpc deadline expired before send (nvdm type, bytes)\0",
+                u64::from(nvdm_type),
+                u64::from(size),
+                0,
+                0,
+            );
+            return Err(ETIMEDOUT);
+        }
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let elements = msgq_gmc::bytes_to_elements(msgq_gmc::ELEMENT_HDR_BYTES.saturating_add(size));
-        let end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
+        let default_end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
+        let end = match deadline {
+            Some(d) => default_end.min(d),
+            None => default_end,
+        };
         let mut mem = ShmMem {
             dma: &mut self.dma,
             shm: self.shm,
             cmd,
             stat,
         };
+        let mut regs = DeadlineRegs {
+            inner: PciRegIo(
+                self.pci,
+                self.tearing_down.then_some(&self.teardown_write_failed),
+            ),
+            deadline,
+            expired: false,
+        };
         let r = msgq_gmc::send_command(
             &mut self.mq,
-            &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
+            &mut regs,
             &mut mem,
             elem,
             nvdm_type,
@@ -4212,9 +4857,27 @@ impl Ga10xGsp {
             },
         );
         if let Err(e) = r {
+            if e == msgq_gmc::QueueError::RegWrite && regs.expired {
+                self.error(
+                    b"gmc: command queue: rpc deadline expired before publish (nvdm type, bytes)\0",
+                    u64::from(nvdm_type),
+                    u64::from(size),
+                    0,
+                    0,
+                );
+                return Err(ETIMEDOUT);
+            }
             if e == msgq_gmc::QueueError::Memory {
                 self.error(
                     b"gmc: command queue: shared memory write failed (nvdm type, bytes)\0",
+                    u64::from(nvdm_type),
+                    u64::from(size),
+                    0,
+                    0,
+                );
+            } else if e == msgq_gmc::QueueError::RegWrite {
+                self.error(
+                    b"gmc: command queue: head register write refused (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
                     u64::from(size),
                     0,
@@ -4229,11 +4892,12 @@ impl Ga10xGsp {
                     0,
                 );
             }
-            // the first three return before msgqTxSubmitBuffers, so the record was not published
+            // the first four return without advancing the command head, so the record was not published
             return Err(match e {
                 msgq_gmc::QueueError::BusyRetry => ETIMEDOUT,
                 msgq_gmc::QueueError::InvalidParamStruct => E2BIG,
                 msgq_gmc::QueueError::Memory => EFAULT,
+                msgq_gmc::QueueError::RegWrite => ENODEV,
                 _ => EIO,
             });
         }
@@ -4362,8 +5026,15 @@ impl Ga10xGsp {
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
-            if now_ns() > end {
+            if out.records > 0 && now_ns() > end {
                 return Ok(false);
+            }
+            // an awaited record can sit behind posts read while the ring is full, as in `wait`
+            if expected != u32::MAX {
+                if let Some(rx) = self.posted_room_for_gmc_read(expected, seq)? {
+                    out.empty = rx == GmcRx::Empty;
+                    return Ok(false);
+                }
             }
             let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {
                 GmcRx::Record(t) => t,
@@ -4448,6 +5119,28 @@ impl Ga10xGsp {
                 return Ok(());
             }
         };
+        if self.take_stale(m.function, m.sequence) {
+            if m.result != 0 {
+                self.error(
+                    b"gmc: dropped reply carried an error (function, result, private, seq)\0",
+                    u64::from(m.function),
+                    u64::from(m.result),
+                    u64::from(m.result_private),
+                    u64::from(m.sequence),
+                );
+            }
+            return Ok(());
+        }
+        if m.function == nv_rs_core::gpu::gsp_rpc::func::CONTINUATION_RECORD {
+            self.note(
+                b"gmc: unsolicited continuation record dropped (result, seq, len)\0",
+                u64::from(m.result),
+                u64::from(m.sequence),
+                u64::from(m.length),
+                0,
+            );
+            return Ok(());
+        }
         if m.function == function::EVENT_RUN_CPU_SEQUENCER {
             self.error(b"gmc: GSP_RUN_CPU_SEQUENCER received (no CPU sequencer on the GMCAPI path): ignored (length)\0", u64::from(m.length), 0, 0, 0);
             return Ok(());
@@ -4673,6 +5366,11 @@ impl Ga10xGsp {
             gpu_behind_bridge: info.behind_bridge != 0,
             is_passthru: info.is_passthru != 0,
             is_primary: primary,
+            console_mem_size: gsp_gmc::reserved_console_size(
+                info.console_fb_size,
+                info.primary_vga != 0,
+            ),
+            reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(self.fw_family),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
             registry: &REGISTRY_GMC,
@@ -5011,8 +5709,473 @@ pub(crate) fn gmc_active() -> bool {
 
 /// The zeroed state [`boot`] runs on, or `None` when the allocation fails (nothing touched).
 pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
-    // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
+    // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context, an
+    // empty `AutoKernelVec`).
     unsafe { Heap::<Ga10xGsp>::zeroed() }
+}
+
+#[cfg(test)]
+fn with_test_transport_inner<T>(
+    running: bool,
+    msgq_writes: u32,
+    expect_cmdq_writes: u32,
+    expect_running_after: bool,
+    run: impl FnOnce(&mut Ga10xGsp) -> T,
+) -> T {
+    let queues    = fw::Queues::new(3 * GSP_PAGE);
+    let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
+    let mut elem  = std::vec![0; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp       = state.get();
+    gsp.queues    = queues;
+    gsp.shm_cpu   = shm.as_mut_ptr().cast();
+    gsp.shm_bytes = queues.total_bytes() as usize;
+    gsp.elem      = elem.as_mut_ptr();
+    gsp.running   = running;
+    // A queued zeroed record has no valid RPC header or page count.
+    gsp.shm_wr32(queues.msgq_write_ptr(), msgq_writes).unwrap();
+
+    let result = run(gsp);
+    assert_eq!(gsp.shm_rd32(queues.cmdq_write_ptr()), expect_cmdq_writes);
+    assert_eq!(gsp.running, expect_running_after);
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_rm_replies<T>(
+    replies: &[(u32, &[u8])],
+    run: impl FnOnce(&mut Ga10xGsp) -> T,
+) -> T {
+    let total_pages = 32u64;
+    let queues = fw::Queues::new(total_pages * GSP_PAGE);
+    let mut shm = std::vec![0u32; queues.total_bytes() as usize / 4];
+    let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.queues = queues;
+    gsp.shm_cpu = shm.as_mut_ptr().cast();
+    gsp.shm_bytes = queues.total_bytes() as usize;
+    gsp.elem = elem.as_mut_ptr();
+    gsp.running = true;
+
+    let mut wptr = 0u32;
+    for (idx, &(function, payload)) in replies.iter().enumerate() {
+        let mut framed = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+        let len = fw::frame_element_abi(&mut framed, function, payload, idx as u32, idx as u32, RPC_ABI)
+            .unwrap();
+        let hdr = fw::element_header_bytes(RPC_ABI);
+        fw::wr32(&mut framed, hdr + 16, 0).unwrap(); // rpc_result = 0 (reply)
+        fw::wr32(&mut framed, hdr + 20, 0).unwrap(); // rpc_result_private = 0
+        fw::wr32(&mut framed, 32, 0).unwrap();
+        let mut sum = 0u64;
+        for w in 0..len / 8 {
+            sum ^= fw::rd64(&framed, w * 8).unwrap();
+        }
+        fw::wr32(&mut framed, 32, ((sum >> 32) ^ sum) as u32).unwrap();
+        let pages = (len as u64).div_ceil(GSP_PAGE) as u32;
+        assert!(wptr + pages < queues.count);
+        gsp.shm_write(queues.msgq_entry(wptr), &framed[..len]).unwrap();
+        wptr += pages;
+    }
+    gsp.shm_wr32(queues.msgq_write_ptr(), wptr).unwrap();
+
+    let result = run(gsp);
+    assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), wptr);
+    result
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    with_test_transport_inner(
+        published,
+        u32::from(published),
+        u32::from(published),
+        false,
+        run,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    with_test_transport_inner(true, 0, 0, true, run)
+}
+
+#[cfg(test)]
+impl Ga10xGsp {
+    /// The first `len` payload bytes (after the element and RPC headers) of the RPC element at CMDQ page `page`.
+    pub(crate) fn test_cmdq_payload(&mut self, page: u32, len: usize) -> std::vec::Vec<u8> {
+        let off = fw::element_header_bytes(RPC_ABI) + fw::RPC_HEADER_BYTES;
+        let mut b = std::vec![0u8; off + len];
+        self.shm_read(self.queues.cmdq_entry(page), &mut b).unwrap();
+        b.split_off(off)
+    }
+
+    /// Queues an `EVENT_POST_EVENT` record for `(client, event)` as a drain or an RPC `wait()` does.
+    pub(crate) fn test_post_event(&mut self, client: u32, event: u32) {
+        assert!(self.push_posted_event(PostedEvent {
+            client,
+            event,
+            ..PostedEvent::default()
+        }));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn purge_posted_events_keeps_the_order_of_other_records_across_the_wrap() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    // start two slots before the end of the ring so the queued records wrap
+    gsp.posted_head = (POSTED_EVENT_RING - 2) as u16;
+    for (client, event) in [(1, 0xa), (2, 0xa), (1, 0xb), (1, 0xa), (3, 0xa)] {
+        gsp.test_post_event(client, event);
+    }
+    // one event of client 1
+    assert_eq!(gsp.purge_posted_events(1, Some(0xa)), 2);
+    // all of client 3
+    assert_eq!(gsp.purge_posted_events(3, None), 1);
+    // nothing of a client without records
+    assert_eq!(gsp.purge_posted_events(4, None), 0);
+    let mut left = std::vec::Vec::new();
+    while let Some(ev) = gsp.take_posted_event() {
+        left.push((ev.client, ev.event));
+    }
+    assert_eq!(left, [(2, 0xa), (1, 0xb)]);
+    assert!(!gsp.has_posted_events());
+}
+
+/// An `EVENT_POST_EVENT` payload (`rpc_post_event_v17_00`, no event data) for `(client, event)`.
+#[cfg(test)]
+fn test_post_event_payload(client: u32, event: u32) -> [u8; 0x1d] {
+    let mut p = [0u8; 0x1d];
+    fw::wr32(&mut p, 0x00, client).unwrap();
+    fw::wr32(&mut p, 0x04, event).unwrap();
+    p
+}
+
+#[cfg(test)]
+#[test]
+fn rpc_wait_keeps_distinct_posts_read_while_the_posted_ring_is_full() {
+    let first = test_post_event_payload(2, 0x100);
+    let second = test_post_event_payload(2, 0x101);
+    // GSP-RM posts two events, then answers the request sent with sequence 2
+    let replies: [(u32, &[u8]); 3] = [
+        (function::EVENT_POST_EVENT, &first),
+        (function::EVENT_POST_EVENT, &second),
+        (function::GSP_RM_CONTROL, &[]),
+    ];
+    with_test_rm_replies(&replies, |gsp| {
+        // 255 records queued across the ring's end: the first post fills the ring, the second finds it full
+        gsp.posted_head = (POSTED_EVENT_RING - 2) as u16;
+        for event in 0..(POSTED_EVENT_RING - 1) as u32 {
+            gsp.test_post_event(1, event);
+        }
+        let mut rx = [0u8; 4];
+        assert_eq!(
+            gsp.wait(function::GSP_RM_CONTROL, 2, &mut rx, 1000),
+            Ok((0, 0))
+        );
+        assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+        assert_eq!(gsp.posted_spill.0.len(), 1);
+        let mut got = std::vec::Vec::new();
+        while let Some(ev) = gsp.take_posted_event() {
+            got.push((ev.client, ev.event));
+        }
+        let mut want: std::vec::Vec<_> = (0..(POSTED_EVENT_RING - 1) as u32)
+            .map(|e| (1, e))
+            .collect();
+        want.extend([(2, 0x100), (2, 0x101)]);
+        assert_eq!(got, want);
+        assert!(!gsp.has_posted_events());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn posted_overflow_refills_the_ring_in_order_through_takes_and_purges() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.posted_head = 5;
+    for event in 0..POSTED_EVENT_RING as u32 {
+        gsp.test_post_event(1, event);
+    }
+    // the ring is full: the distinct posts go to the overflow, the one identical to a queued record is absorbed
+    for (client, event) in [(2, 0xa), (3, 0xa), (2, 0xb), (1, 7)] {
+        gsp.test_post_event(client, event);
+    }
+    assert_eq!(gsp.posted_spill.0.len(), 3);
+    // a take moves the oldest overflow record into the ring
+    assert_eq!(
+        gsp.take_posted_event().map(|ev| (ev.client, ev.event)),
+        Some((1, 0))
+    );
+    assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+    // a purge drops from the ring and the overflow, then tops the ring up
+    assert_eq!(gsp.purge_posted_events(1, Some(7)), 1);
+    assert_eq!(gsp.purge_posted_events(2, None), 2);
+    let mut left = std::vec::Vec::new();
+    while let Some(ev) = gsp.take_posted_event() {
+        left.push((ev.client, ev.event));
+    }
+    let mut want: std::vec::Vec<_> = (1..POSTED_EVENT_RING as u32)
+        .filter(|&e| e != 7)
+        .map(|e| (1, e))
+        .collect();
+    want.push((3, 0xa));
+    assert_eq!(left, want);
+    assert_eq!(gsp.posted_spill.0.len(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn posted_overflow_stays_within_its_live_records_through_partial_takes() {
+    use crate::kernel_vec::{Heap as _, UvmHeap};
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    for event in 0..POSTED_EVENT_RING as u32 {
+        gsp.test_post_event(1, event);
+    }
+    // three overflow records stay queued: each pass reads two more posts, and the event pass takes only two
+    let mut next = 0u32;
+    let mut post = |gsp: &mut Ga10xGsp, n: u32| {
+        for _ in 0..n {
+            gsp.test_post_event(2, next);
+            next += 1;
+        }
+    };
+    post(gsp, 3);
+    let mut got = std::vec::Vec::new();
+    for _ in 0..1000 {
+        post(gsp, 2);
+        for _ in 0..2 {
+            let ev = gsp.take_posted_event().unwrap();
+            got.push((ev.client, ev.event));
+        }
+        assert_eq!(gsp.posted_spill.0.len() - gsp.posted_spill_head, 3);
+        // at most five live records: the first allocation holds them all, whatever has passed through it
+        assert_eq!(gsp.posted_spill.0.cap(), UvmHeap::INITIAL_CAP);
+    }
+    while let Some(ev) = gsp.take_posted_event() {
+        got.push((ev.client, ev.event));
+    }
+    let want: std::vec::Vec<_> = (0..POSTED_EVENT_RING as u32)
+        .map(|e| (1, e))
+        .chain((0..2003).map(|e| (2, e)))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(gsp.posted_spill.0.len(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn rpc_wait_leaves_a_post_queued_when_the_full_ring_has_no_overflow_slot() {
+    let first = test_post_event_payload(2, 0x100);
+    let second = test_post_event_payload(2, 0x101);
+    // GSP-RM posts two events, then answers the request sent with sequence 2
+    let replies: [(u32, &[u8]); 3] = [
+        (function::EVENT_POST_EVENT, &first),
+        (function::EVENT_POST_EVENT, &second),
+        (function::GSP_RM_CONTROL, &[]),
+    ];
+    with_test_rm_replies(&replies, |gsp| {
+        // 255 records queued: the first post fills the ring, and the overflow cannot be allocated for the second
+        for event in 0..(POSTED_EVENT_RING - 1) as u32 {
+            gsp.test_post_event(1, event);
+        }
+        let mut rx = [0u8; 4];
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(
+                gsp.wait(function::GSP_RM_CONTROL, 2, &mut rx, 1000),
+                Err(ENOMEM)
+            );
+        }
+        // the second post and the reply are still in GSP-RM's queue, nothing was dropped
+        assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+        assert_eq!(gsp.posted_spill.0.len(), 0);
+        assert!(gsp.has_pending_msgq());
+        // once the event pass has taken records, the next drain reads the post and drops the stale reply
+        let mut got = std::vec::Vec::new();
+        for _ in 0..2 {
+            let ev = gsp.take_posted_event().unwrap();
+            got.push((ev.client, ev.event));
+        }
+        assert_eq!(gsp.drain_events(), 1);
+        assert!(!gsp.has_pending_msgq());
+        while let Some(ev) = gsp.take_posted_event() {
+            got.push((ev.client, ev.event));
+        }
+        let mut want: std::vec::Vec<_> = (0..(POSTED_EVENT_RING - 1) as u32)
+            .map(|e| (1, e))
+            .collect();
+        want.extend([(2, 0x100), (2, 0x101)]);
+        assert_eq!(got, want);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn rpc_wait_reads_its_reply_when_the_full_ring_has_no_overflow_slot() {
+    let post = test_post_event_payload(2, 0x100);
+    // GSP-RM answers the request sent with sequence 0, then posts an event
+    let replies: [(u32, &[u8]); 2] = [
+        (function::GSP_RM_CONTROL, &[]),
+        (function::EVENT_POST_EVENT, &post),
+    ];
+    with_test_rm_replies(&replies, |gsp| {
+        for event in 0..POSTED_EVENT_RING as u32 {
+            gsp.test_post_event(1, event);
+        }
+        let mut rx = [0u8; 4];
+        {
+            // no room for a post: the reply is read all the same, the post behind it is not
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(
+                gsp.wait(function::GSP_RM_CONTROL, 0, &mut rx, 1000),
+                Ok((0, 0))
+            );
+        }
+        assert!(!gsp.take_stale(function::GSP_RM_CONTROL, 0));
+        assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+        assert_eq!(gsp.posted_spill.0.len(), 0);
+        assert!(gsp.has_pending_msgq());
+        // the event pass reads the post once it has taken a record
+        let mut got = std::vec::Vec::new();
+        let ev = gsp.take_posted_event().unwrap();
+        got.push((ev.client, ev.event));
+        assert_eq!(gsp.drain_events(), 1);
+        assert!(!gsp.has_pending_msgq());
+        while let Some(ev) = gsp.take_posted_event() {
+            got.push((ev.client, ev.event));
+        }
+        let mut want: std::vec::Vec<_> = (0..POSTED_EVENT_RING as u32).map(|e| (1, e)).collect();
+        want.push((2, 0x100));
+        assert_eq!(got, want);
+    });
+}
+
+/// A 615 transport over the DMA and GSP register fixtures: the status queue linked, `records` (NVDM type, payload)
+/// published in it one element each, and the posted ring full.
+#[cfg(test)]
+fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    use nv_rs_core::gpu::gsp_rpc::{MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV};
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_gsp_regs(on: bool);
+    }
+    struct RegsOff;
+    impl Drop for RegsOff {
+        fn drop(&mut self) {
+            unsafe { fixture_gsp_regs(false) };
+        }
+    }
+    let pci = unsafe { fixture_pci_create() };
+    assert!(!pci.is_null());
+    unsafe { fixture_gsp_regs(true) };
+    let _regs_off = RegsOff;
+    let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.ok().unwrap();
+    gsp.elem = elem.as_mut_ptr();
+    gsp.gmc = true;
+    gsp.running = true;
+    let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+    let size = gsp_gmc::queue::status_queue_bytes() as u32;
+    gsp.shm.alloc_into(&mut gsp.dma, stat + u64::from(size)).unwrap();
+    let msg = gsp_gmc::queue::element_size_min();
+    let mut regs = PciRegIo(ptr::null_mut(), None);
+    let r = gsp.mq.tx_create(
+        &mut regs,
+        gsp_gmc::queue::command_queue_bytes() as u32,
+        msg,
+        gsp_gmc::queue::header_align(),
+        gsp_gmc::queue::element_align(),
+        msgq_gmc::gsp_queue_head(0),
+        msgq_gmc::gsp_queue_tail(0),
+        |_| true,
+    );
+    assert_eq!(r, 0);
+    let entry_off = 1u32 << gsp_gmc::queue::element_align();
+    let their = msgq_gmc::TxHeader {
+        version_major: msgq_gmc::VERSION_MAJOR,
+        version_minor: 0,
+        size,
+        msg_size: msg,
+        msg_count: (size - entry_off) / msg,
+        entry_off,
+    };
+    let r = gsp.mq.rx_link(
+        &mut regs,
+        &their,
+        size,
+        msg,
+        msgq_gmc::gsp_msgq_head(0),
+        msgq_gmc::gsp_msgq_tail(0),
+    );
+    assert_eq!(r, 0);
+    for (i, &(nvdm_type, payload)) in records.iter().enumerate() {
+        let len = ELEM_PAYLOAD + payload.len();
+        let mut rec = std::vec![0u8; len];
+        fw::wr32(&mut rec, 0, MCTP_MAGIC).unwrap();
+        fw::wr32(&mut rec, 4, len as u32).unwrap();
+        fw::wr32(&mut rec, 8, 1).unwrap(); // MCTP_HEADER_VERSION
+        fw::wr32(&mut rec, 12, (MCTP_MSG_HEADER_VENDOR_ID_NV << 8) | (u32::from(nvdm_type) << 24)).unwrap();
+        rec[ELEM_PAYLOAD..].copy_from_slice(payload);
+        let off = stat + u64::from(entry_off + i as u32 * msg);
+        gsp.shm.write(&mut gsp.dma, off, &rec).unwrap();
+    }
+    Regs(ptr::null_mut()).wr(msgq_gmc::gsp_msgq_head(0), records.len() as u32);
+    for event in 0..POSTED_EVENT_RING as u32 {
+        gsp.test_post_event(1, event);
+    }
+
+    let result = run(gsp);
+    gsp.shm.free(&mut gsp.dma);
+    assert!(gsp.dma.close_in_place().is_ok());
+    drop(state);
+    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    result
+}
+
+/// An RM RPC header (`rpc_message_header_v`) for a 615 status record: `function` at 12, `sequence` at 24.
+#[cfg(test)]
+fn test_gmc_rpc_header(function: u32, sequence: u32) -> [u8; 32] {
+    let mut p = [0u8; 32];
+    fw::wr32(&mut p, 12, function).unwrap();
+    fw::wr32(&mut p, 24, sequence).unwrap();
+    p
+}
+
+#[cfg(test)]
+#[test]
+fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
+    use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC as RM_RPC;
+    let reply = test_gmc_rpc_header(function::GSP_RM_CONTROL, 5);
+    let post = test_gmc_rpc_header(function::EVENT_POST_EVENT, 0);
+    // GSP-RM answers the request sent with sequence 5, then posts an event
+    with_test_gmc_status(&[(RM_RPC, &reply), (RM_RPC, &post)], |gsp| {
+        let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+        // no room for a post: the awaited reply is read all the same
+        let mut out = DrainOut::default();
+        assert_eq!(
+            gsp.drain_gmc(function::GSP_RM_CONTROL, 5, u64::MAX, &mut out),
+            Ok(true)
+        );
+        assert_eq!(out.records, 1);
+        assert!(gsp.has_pending_msgq());
+        // the post behind it is not: the next awaited drain ends before it, and it stays queued
+        let mut out = DrainOut::default();
+        assert_eq!(
+            gsp.drain_gmc(function::GSP_RM_CONTROL, 6, u64::MAX, &mut out),
+            Err(ENOMEM)
+        );
+        assert_eq!(out.records, 0);
+        assert!(gsp.has_pending_msgq());
+        assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+        assert_eq!(gsp.posted_spill.0.len(), 0);
+    });
 }
 
 #[cfg(test)]
@@ -5121,6 +6284,7 @@ pub(crate) fn boot(
         }
     })?;
     g.dma_open = true;
+    g.begin_provenance();
     // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
     // leaves the device as it was
     let r = if !fw::is_turing(family) {
@@ -5147,4 +6311,22 @@ pub(crate) fn boot(
         });
     }
     Ok(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rpc_spin_should_continue;
+
+    #[test]
+    fn rpc_spin_policy_respects_50us_contended_and_200us_uncontended_ceilings() {
+        assert!(rpc_spin_should_continue(0, false));
+        assert!(rpc_spin_should_continue(0, true));
+        assert!(rpc_spin_should_continue(49_999, true));
+        assert!(!rpc_spin_should_continue(50_000, true));
+        assert!(rpc_spin_should_continue(50_000, false));
+        assert!(rpc_spin_should_continue(199_999, false));
+        assert!(!rpc_spin_should_continue(199_999, true));
+        assert!(!rpc_spin_should_continue(200_000, false));
+        assert!(!rpc_spin_should_continue(200_000, true));
+    }
 }

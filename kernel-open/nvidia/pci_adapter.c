@@ -164,6 +164,7 @@ struct nv_rs_pci {
     struct pci_dev *pdev;
     void __iomem *bar0;
     resource_size_t length;
+    resource_size_t bar0_physical;
     void __iomem *bar2;
     resource_size_t bar2_length;
     void __iomem *bar1;
@@ -182,6 +183,7 @@ struct nv_rs_pci {
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
     bool retained_dma;
+    bool dma_module_pin;
     bool devinit_dma_retained;
     bool removed_dma_drained;
     unsigned int dma_bits;
@@ -220,7 +222,7 @@ static void nv_rs_pci_track_retained_dma_locked(struct nv_rs_pci *p)
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
-    bool pinned = p->devinit_dma_retained;
+    bool pinned = p->dma_module_pin;
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
     if (!p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev))
         pci_clear_master(p->pdev);
@@ -241,7 +243,7 @@ static void nv_rs_pci_release(struct kref *ref)
         }
         mutex_unlock(&retained_lock);
         dev_info(&p->pdev->dev, "%s DMA cleanup complete; BAR0 released\n",
-                 pinned ? "Devinit" : "Retained");
+                 p->devinit_dma_retained ? "Devinit" : "Retained");
     }
     pci_dev_put(p->pdev);
     kfree(p);
@@ -272,8 +274,11 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
 {
     if (!p || !mapped || !physical || !bytes) return -EINVAL;
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    /* Do not pair a stale CPU mapping with freshly rebased Linux metadata. */
+    if (!p->bar0 || p->bar0_physical != pci_resource_start(p->pdev, 0) ||
+        p->length != pci_resource_len(p->pdev, 0)) return -EIO;
     *mapped=(u64)(unsigned long)p->bar0;
-    *physical=pci_resource_start(p->pdev,0);
+    *physical=p->bar0_physical;
     *bytes=p->length;
     return 0;
 }
@@ -978,6 +983,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     error = pci_request_region(pdev, 0, "nvidia_rs");
     if (error) goto fail_enable;
     p->length = pci_resource_len(pdev, 0);
+    p->bar0_physical = pci_resource_start(pdev, 0);
     p->bar0 = pci_iomap(pdev, 0, 0);
     if (!p->bar0) { error = -ENOMEM; goto fail_region; }
     /* Matches original probe's conservative initial addressability. A chip/HAL
@@ -1136,6 +1142,15 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
         error = -EACCES;
     } else if (enable) {
         u16 cmd;
+
+        /* Acquire the pin before enabling DMA. A failed readback can still
+         * leave mastering enabled, so keep it through PCI lease retirement. */
+        if (!p->dma_module_pin) {
+            if (!try_module_get(THIS_MODULE))
+                return -ENODEV;
+            p->dma_module_pin = true;
+            dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this GPU before unloading\n");
+        }
         pci_set_master(p->pdev);
         if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) ||
             cmd == U16_MAX || !(cmd & PCI_COMMAND_MASTER))
@@ -1256,19 +1271,29 @@ int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *p)
     return nv_rs_pci_quiesce_dma_context(p, true);
 }
 
-void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
+void nv_rs_pci_retain_removed_dma(struct nv_rs_pci *p)
 {
-    /* Called under the same GPU operation lock that serializes removal. */
-    if (p->devinit_dma_retained)
-        return;
-    /* The first-open GPU lease already pins this module. Transfer an extra
-     * pin to cleanup so rmmod reports busy before module_exit can wait. */
-    __module_get(THIS_MODULE);
-    p->devinit_dma_retained = true;
+    kref_get(&p->refs);
     mutex_lock(&p->access);
     nv_rs_pci_track_retained_dma_locked(p);
     mutex_unlock(&p->access);
-    dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
+}
+
+void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->access);
+    if (!p->devinit_dma_retained) {
+        /* Devinit can inherit Bus Master. The first-open lease pins the module
+         * until its PCI lease takes over responsibility for retained DMA. */
+        if (!p->dma_module_pin) {
+            __module_get(THIS_MODULE);
+            p->dma_module_pin = true;
+        }
+        p->devinit_dma_retained = true;
+        nv_rs_pci_track_retained_dma_locked(p);
+        dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
+    }
+    mutex_unlock(&p->access);
 }
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
 {
@@ -1639,6 +1664,16 @@ int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
     }
     return 0;
 }
+static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
+{
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
+    writeq_relaxed(pte, dst);
+#else
+    writel_relaxed((u32)pte, dst);
+    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
+#endif
+}
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
 {
     if (!p || (rel_off & 7)) return -EINVAL;
@@ -1646,8 +1681,7 @@ int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
     if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
     {
         char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
-        writel_relaxed((u32)value, dst);
-        writel_relaxed((u32)(value >> 32), dst + 4);
+        nv_rs_pci_write_pte64(value, dst);
         nv_rs_pci_context_wc_flush();
     }
     return 0;
@@ -1681,16 +1715,6 @@ int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *p, u64 rel_off, u32 value, u32 co
         nv_rs_pci_context_wc_flush();
     }
     return 0;
-}
-static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
-{
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
-    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
-    writeq_relaxed(pte, dst);
-#else
-    writel_relaxed((u32)pte, dst);
-    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
-#endif
 }
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys_start,
                                       u64 step_bytes, u64 flags, u32 count)

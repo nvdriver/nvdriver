@@ -17,12 +17,14 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import check_modeset_symbol_conformance as ms_check  # noqa: E402
 import check_uvm_symbol_conformance as uvm_check  # noqa: E402
+import stock_abi  # noqa: E402
 
 
 class TestSymbolConformance(unittest.TestCase):
     def _uvm_base_inputs(self, modversions: bool = True) -> dict:
         uvm_syms = [f"nvUvmInterfaceSym{i:02d}" for i in range(76)]
         rust_syms = [f"nv_rs_uvm_iface_sym{i:02d}" for i in range(76)]
+        rust_syms += sorted(uvm_check.REQUIRED_BRIDGE_HELPERS)
         crc = "0x12345678" if modversions else "0x00000000"
         return {
             "stock_uvm_ko": "/fake/nvidia-uvm.ko",
@@ -58,6 +60,48 @@ class TestSymbolConformance(unittest.TestCase):
             "nv_rs_symvers": {s: crc for s in rust_syms},
             "rust_def": set(rust_syms),
         }
+
+    def test_target_abi_parsing(self) -> None:
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(stock_abi.target_abi(None))
+            self.assertEqual(stock_abi.target_abi("620"), "620")
+        with mock.patch.dict("os.environ", {stock_abi.ENV: "620.73.04"}, clear=True):
+            self.assertEqual(stock_abi.target_abi(None), "620.73.04")
+            self.assertEqual(stock_abi.target_abi("580"), "580")
+        for bad in ("570", "620.x", "abc", "6200", "620.73", "620.73.04.1"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                stock_abi.target_abi(bad)
+
+    def test_target_abi_release_match_and_symbol_count(self) -> None:
+        self.assertTrue(stock_abi.matches("620", "620.73.04"))
+        self.assertTrue(stock_abi.matches("620.73.04", "620.73.04"))
+        self.assertFalse(stock_abi.matches("620.73.04", "620.70.06"))
+        self.assertFalse(stock_abi.matches("62", "620.73.04"))
+        stock_abi.require_stock_release(None, "580.178.04")
+        with self.assertRaises(SystemExit):
+            stock_abi.require_stock_release("620", "580.178.04")
+        self.assertEqual(stock_abi.uvm_symbol_count(None), 76)
+        self.assertEqual(stock_abi.uvm_symbol_count("580.178.04"), 76)
+        self.assertEqual(stock_abi.uvm_symbol_count("620.73.04"), 79)
+
+    def test_main_refuses_a_stock_tree_of_another_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ko = Path(tmp) / "stock.ko"
+            ko.write_bytes(b"")
+            for module, argv in (
+                (uvm_check, ["--stock-uvm-ko", str(ko), "--stock-nvidia-ko", str(ko)]),
+                (ms_check, ["--stock-modeset-ko", str(ko), "--stock-drm-ko", str(ko),
+                            "--stock-nvidia-ko", str(ko)]),
+            ):
+                artifacts = {n: ko for n in (
+                    "RUST_OBJ", "NVIDIA_RS_KO", "NVIDIA_RS_SYMVERS", "BRIDGE_KO", "BRIDGE_SYMVERS")}
+                with self.subTest(module=module.__name__), \
+                        mock.patch.multiple(module, **artifacts), \
+                        mock.patch.object(module, "run", return_value="580.178.04\n"), \
+                        mock.patch.object(module.sys, "argv", ["x", "--target-stock-abi", "620"] + argv):
+                    with self.assertRaises(SystemExit) as caught:
+                        module.main()
+                    self.assertIn("target stock ABI is 620", str(caught.exception))
 
     def test_uvm_passes_with_modversions(self) -> None:
         report = uvm_check.evaluate_conformance(**self._uvm_base_inputs(modversions=True))
@@ -95,6 +139,20 @@ class TestSymbolConformance(unittest.TestCase):
         report = uvm_check.evaluate_conformance(**inputs)
         self.assertTrue(report["passed"])
         self.assertTrue(report["checks"]["r620_access_bits_handlers_wired"])
+
+    def test_uvm_rejects_wrong_bridge_helper_with_correct_import_count(self) -> None:
+        for helper in sorted(uvm_check.REQUIRED_BRIDGE_HELPERS):
+            with self.subTest(helper=helper):
+                inputs = self._uvm_base_inputs(modversions=False)
+                replacement = "nv_rs_uvm_iface_unrelated"
+                inputs["bridge_und"].remove(helper)
+                inputs["bridge_und"].add(replacement)
+                inputs["rust_def"].add(replacement)
+                inputs["nv_rs_symvers"][replacement] = "0x00000000"
+
+                report = uvm_check.evaluate_conformance(**inputs)
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["missing_bridge_helpers"], [helper])
 
     def test_uvm_fails_without_modversions_when_export_missing(self) -> None:
         inputs = self._uvm_base_inputs(modversions=False)

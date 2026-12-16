@@ -254,6 +254,11 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
+        ArchFamily::Kepler => {
+            // Kepler's class is metadata only.  No local allocation path
+            // accepts it yet, so fail closed if this helper is reached.
+            return DispUserArea { offset: 0, size: 0 };
+        }
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
             regs::NV_UDISP_EVO_SFUSER_BASE
         }
@@ -779,6 +784,18 @@ pub enum DispIrqEventKind {
     Hotplug = 1,
     Vblank = 2,
     RgLine = 3,
+}
+
+impl DispIrqEventKind {
+    /// Decodes the `kind` number the C side passes.
+    pub const fn from_u32(kind: u32) -> Option<Self> {
+        match kind {
+            1 => Some(Self::Hotplug),
+            2 => Some(Self::Vblank),
+            3 => Some(Self::RgLine),
+            _ => None,
+        }
+    }
 }
 
 /// Registered display IRQ callback slot (hotplug / vblank / RG-line).
@@ -3132,7 +3149,10 @@ impl DisplayEngineState {
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE => {
-                if params.len() < 16 {
+                let min_len =
+                    crate::rmapi::abi::system_get_active_param_size(crate::rmapi::abi::current())
+                        as usize;
+                if params.len() < min_len {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 // No production caller applies modesets to this model in the
@@ -3146,6 +3166,10 @@ impl DisplayEngineState {
                     return None;
                 }
                 wr_u32(params, 0x0c, self.active_display_mask);
+                if params.len() >= 20 {
+                    // R620 appended `staleSorIndex` (+0x10, ctrl0073system.h:669).
+                    wr_u32(params, 0x10, 0);
+                }
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HEAD_ROUTING_MAP => {
@@ -3722,6 +3746,22 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The C side passes these numbers (`nv_rs_modeset_register_irq_callback`,
+    /// `nv_rs_modeset_dispatch_irq`), and the registry stores `kind as u32`.
+    #[test]
+    fn disp_irq_event_kind_values_are_pinned_and_decode_back() {
+        for (kind, value) in [
+            (DispIrqEventKind::Hotplug, 1),
+            (DispIrqEventKind::Vblank, 2),
+            (DispIrqEventKind::RgLine, 3),
+        ] {
+            assert_eq!(kind as u32, value);
+            assert_eq!(DispIrqEventKind::from_u32(kind as u32), Some(kind));
+        }
+        assert_eq!(DispIrqEventKind::from_u32(0), None);
+        assert_eq!(DispIrqEventKind::from_u32(4), None);
+    }
 
     #[test]
     fn disp_channel_class_mapping_matches_nv040104rm() {
@@ -5377,6 +5417,38 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 0x04);
+
+        // R620 20-byte struct: under R580 clears trailing `staleSorIndex`; under GMC rejects 16 B
+        // and serves 20 B cleanly.
+        let mut p20 = [0xffu8; 20];
+        assert_eq!(
+            routed.handle_nv0073_ctrl(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE, &mut p20, &mut irqs),
+            Some(NV_OK)
+        );
+        assert_eq!(u32::from_le_bytes(p20[12..16].try_into().unwrap()), 0x04);
+        assert_eq!(u32::from_le_bytes(p20[16..20].try_into().unwrap()), 0);
+
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+        let mut p16_gmc = [0u8; 16];
+        let mut p20_gmc = [0xffu8; 20];
+        let r16 = routed.handle_nv0073_ctrl(
+            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE,
+            &mut p16_gmc,
+            &mut irqs,
+        );
+        let r20 = routed.handle_nv0073_ctrl(
+            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE,
+            &mut p20_gmc,
+            &mut irqs,
+        );
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!(r16, Some(NV_ERR_INVALID_ARGUMENT));
+        assert_eq!(r20, Some(NV_OK));
+        assert_eq!(
+            u32::from_le_bytes(p20_gmc[12..16].try_into().unwrap()),
+            0x04
+        );
+        assert_eq!(u32::from_le_bytes(p20_gmc[16..20].try_into().unwrap()), 0);
     }
 
     #[test]

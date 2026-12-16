@@ -37,6 +37,23 @@ int main(void){
  CHECK(nv_rs_pci_bar0_info(lease,NULL,&physical,&extent)==-EINVAL);
  CHECK(nv_rs_pci_bar0_info(NULL,&mapped,&physical,&extent)==-EINVAL);
  p.disconnected=true;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);p.disconnected=false;
+ /* Fresh Linux geometry must not be paired with an older CPU BAR0 mapping. */
+ mapped=11;physical=22;extent=33;
+ p.start+=0x100000;
+ CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-EIO);
+ CHECK(mapped==11&&physical==22&&extent==33);
+ p.start-=0x100000;
+ p.length-=4096;
+ CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-EIO);
+ CHECK(mapped==11&&physical==22&&extent==33);
+ p.length+=4096;
+ void *saved_bar0=lease->bar0;lease->bar0=NULL;
+ CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-EIO);
+ CHECK(mapped==11&&physical==22&&extent==33);
+ lease->bar0=saved_bar0;
+ CHECK(!nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent));
+ CHECK(mapped==(u64)(unsigned long)mmio&&physical==p.start&&extent==p.length);
+ CHECK(mmio_reads==0&&mmio_writes==0&&p.references==2&&p.mappings==1);
  /* Lookup never acquires resources or changes another driver's device. */
  struct pci_dev target=initial();target.driver=&other;target.domain=0x12345;target.bus=255;target.slot=31;target.function=7;lookup_device=&target;
  bool present=true;unsigned int queries=lookup_calls;
@@ -232,6 +249,39 @@ int main(void){
  CHECK(!nv_rs_pci_quiesce_retained_dma(lease)&&!p.master);
  nv_rs_pci_put(lease);
  clean(&p);
+
+ /* The DMA owner blocks unload from activation through drain or disconnect. */
+ for (unsigned int recover = 0; recover < 2; recover++) {
+     p=initial();p.pcie=true;
+     CHECK(!nv_rs_pci_open(&p,&lease));
+     CHECK(fixture_pci_module_refs==0);
+     fixture_pci_module_going=true;
+     CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV&&!p.master);
+     fixture_pci_module_going=false;
+     CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);
+     CHECK(fixture_pci_module_refs==1);
+     p.command_read_error=-EIO;
+     CHECK(nv_rs_pci_bus_master(lease,true)==-EIO&&fixture_pci_module_refs==1);
+     nv_rs_pci_retain_removed_dma(lease);
+     nv_rs_pci_mark_removed(lease);
+     p.driver=NULL;
+     CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO);
+     nv_rs_pci_put(lease);
+     CHECK(p.region==1&&p.references==2&&p.mappings==1&&fixture_pci_module_refs==1);
+     if (recover) {
+         p.command_read_error=0;
+         CHECK(!nv_rs_pci_drain_removed_dma(lease));
+     } else {
+         CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO);
+         CHECK(p.region==1&&p.mappings==1);
+         p.disconnected=true;
+         CHECK(!nv_rs_pci_drain_removed_dma(lease));
+     }
+     CHECK(fixture_pci_module_refs==1);
+     nv_rs_pci_put(lease);
+     clean(&p);
+     CHECK(fixture_pci_module_refs==0);
+ }
 
  /* A permanent config error must keep the pin and mappings until disconnect. */
  p=initial();p.pcie=true;p.command_read_error=-EIO;
