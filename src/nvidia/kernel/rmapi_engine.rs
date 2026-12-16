@@ -2459,12 +2459,14 @@ impl ScrubCeState {
     }
 }
 
-/// One per-channel 4 KiB Falcon video context block allocated via `alloc_block()`,
-/// tracking any VA mapping (`(pdb, va)`) so `instance_free()` unmaps and TLB-invalidates
-/// it before returning `phys` to `free_blocks` (or quarantines it on unmap/TLB failure).
+/// One per-instance 4 KiB Falcon video context block allocated via `alloc_block()`,
+/// tracking owning `(channel, inst_addr)` and any VA mapping (`(pdb, va)`) so a successor
+/// channel reusing `channel` while a retired UVM-pinned instance is still live never inherits
+/// the old instance's context page, and `instance_free()` retires only its own instance's block.
 #[derive(Clone, Copy)]
 struct VideoCtxBlock {
     channel: u32,
+    inst_addr: u64,
     phys: u64,
     pdb: u64,
     va: u64,
@@ -16083,6 +16085,7 @@ impl LiveEngine {
             if self.unmap_in_pdb_checked(entry.pdb, entry.va, 0x1000, false) != status::OK {
                 let slot = &mut self.video_ctx_blocks.as_mut_slice()[idx];
                 slot.channel = u32::MAX;
+                slot.inst_addr = 0;
                 slot.quarantined = true;
                 return false;
             }
@@ -16102,6 +16105,7 @@ impl LiveEngine {
         } else {
             let slot = &mut self.video_ctx_blocks.as_mut_slice()[idx];
             slot.channel = u32::MAX;
+            slot.inst_addr = 0;
             slot.quarantined = true;
             false
         }
@@ -16927,7 +16931,8 @@ impl Engine for LiveEngine {
         let mut i = 0usize;
         while i < self.video_ctx_blocks.len() {
             let entry = self.video_ctx_blocks.as_slice()[i];
-            if !entry.quarantined && entry.channel == channel {
+            if !entry.quarantined && entry.channel == channel && entry.inst_addr == instance.address
+            {
                 if !self.try_retire_video_ctx_block_at(i) {
                     i += 1;
                 }
@@ -17690,11 +17695,9 @@ impl Engine for LiveEngine {
         //    block pool (unmapped & reclaimed in `instance_free` after channel unbind) and map
         //    into the channel's VA space (`PDE3` at instance + 0x200).
         self.drain_quarantined_video_ctx_blocks(None, 4);
-        let existing_idx = self
-            .video_ctx_blocks
-            .as_slice()
-            .iter()
-            .position(|b| !b.quarantined && b.channel == channel);
+        let existing_idx = self.video_ctx_blocks.as_slice().iter().position(|b| {
+            !b.quarantined && b.channel == channel && b.inst_addr == instance.address
+        });
         let (ctx_idx, ctx_phys, is_new_block) = if let Some(idx) = existing_idx {
             (idx, self.video_ctx_blocks.as_slice()[idx].phys, false)
         } else {
@@ -17709,6 +17712,7 @@ impl Engine for LiveEngine {
             let idx = self.video_ctx_blocks.len();
             let _ = self.video_ctx_blocks.push(VideoCtxBlock {
                 channel,
+                inst_addr: instance.address,
                 phys: pa,
                 pdb: 0,
                 va: 0,
@@ -17739,13 +17743,15 @@ impl Engine for LiveEngine {
             0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000
         };
         // Never overwrite an earlier live mapping on a different `(pdb, va)` without unmapping
-        // it first, and never collide with a still-quarantined entry for `(pde3, target_va)`.
+        // it first, and never collide with any other entry (quarantined or owned by a retired
+        // UVM-pinned instance sharing the recycled channel ID) mapping `(pde3, target_va)`.
         let mut can_map_va = pde3 != 0
             && (pdb_lo & 0x3) == 0
             && !self
                 .video_ctx_blocks
                 .iter()
-                .any(|b| b.quarantined && b.pdb == pde3 && b.va == target_va);
+                .enumerate()
+                .any(|(idx, b)| idx != ctx_idx && b.pdb == pde3 && b.va == target_va);
         if can_map_va {
             let prev = self.video_ctx_blocks.as_slice()[ctx_idx];
             if prev.pdb != 0 && (prev.pdb != pde3 || prev.va != target_va) {
@@ -35672,6 +35678,60 @@ mod tests {
         assert!(!eng.has_quarantined_video_ctx_blocks());
         assert!(eng.video_ctx_blocks.is_empty());
         assert!(eng.free_blocks.as_slice().contains(&rec2.phys));
+
+        // 3. Recycled channel ID while a retired UVM-pinned instance still owns a video context:
+        //    successor instance must allocate its own freshly zeroed block (never inheriting the
+        //    old instance's page or colliding on its live `(pdb, va)`), and delayed `instance_free`
+        //    of the old instance must retire only the old instance's block.
+        let ch3 = 7u32;
+        let inst_old = eng.instance_alloc(0, ch3).expect("inst_old");
+        let inst_new = eng.instance_alloc(0, ch3).expect("inst_new");
+        assert_ne!(inst_old.address, inst_new.address);
+        let pdb_new = eng.alloc_v1_128k_rollbackable().expect("pdb_new").0;
+        mock.with(|m| {
+            m.write64(inst_old.address + 0x200, pdb);
+            m.write64(inst_new.address + 0x200, pdb_new);
+            m.runlist_preempt_val = 0;
+        });
+        assert_eq!(
+            eng.video_object_alloc(
+                0,
+                ch3,
+                3,
+                inst_old,
+                nv_rs_core::rmapi::channel::CLASS_NVDEC_GM200
+            ),
+            status::OK
+        );
+        assert_eq!(eng.video_ctx_blocks.len(), 1);
+        let rec_old = eng.video_ctx_blocks.as_slice()[0];
+        assert_eq!(rec_old.inst_addr, inst_old.address);
+        // Write stale data into the old instance's context page and ensure successor gets a
+        // distinct, zeroed page.
+        mock.with(|m| m.write64(rec_old.phys, 0xdead_beef_cafe_babe));
+        assert_eq!(
+            eng.video_object_alloc(
+                0,
+                ch3,
+                4,
+                inst_new,
+                nv_rs_core::rmapi::channel::CLASS_NVDEC_GM200
+            ),
+            status::OK
+        );
+        assert_eq!(eng.video_ctx_blocks.len(), 2);
+        let rec_new = eng.video_ctx_blocks.as_slice()[1];
+        assert_eq!(rec_new.inst_addr, inst_new.address);
+        assert_ne!(rec_new.phys, rec_old.phys);
+        assert_eq!(mock.with(|m| m.read64(rec_new.phys)), 0);
+        // Delayed free of the retired instance retires ONLY `rec_old`, leaving `rec_new` intact.
+        eng.instance_free(0, ch3, inst_old);
+        assert_eq!(eng.video_ctx_blocks.len(), 1);
+        assert_eq!(eng.video_ctx_blocks.as_slice()[0].inst_addr, inst_new.address);
+        assert_eq!(eng.video_ctx_blocks.as_slice()[0].phys, rec_new.phys);
+        eng.instance_free(0, ch3, inst_new);
+        assert!(eng.video_ctx_blocks.is_empty());
+        assert!(eng.free_vaspace_page_dir(0, pdb_new));
         eng.clear_and_free();
     }
 }
