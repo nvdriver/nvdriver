@@ -5,6 +5,7 @@
 #include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
@@ -12,6 +13,7 @@
 #include <linux/namei.h>
 #include <linux/pci.h>
 #include <linux/sched.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/utsname.h>
@@ -95,7 +97,36 @@ static bool nv_rs_fw_custom_path(char *buf, size_t len)
  * /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware. Each is tried
  * with the file itself and the compressed forms this kernel's loader decompresses (.zst with
  * CONFIG_FW_LOADER_COMPRESS_ZSTD, .xz with CONFIG_FW_LOADER_COMPRESS_XZ, or with CONFIG_FW_LOADER_COMPRESS before
- * 5.19, which meant XZ only). */
+ * 5.19, which meant XZ only). The paths are resolved as request_firmware() opens them
+ * (kernel_read_file_from_path_initns), not from the process whose open boots the GPU:
+ *  - 7.3 and later open the path with filp_open() under scoped_with_init_fs(), that is with userspace init's fs
+ *    (PID 1 after the initramfs switched to the real root; init_task.fs stays on the kernel's own rootfs, which has no
+ *    /lib/firmware): an absolute path from its root, a relative firmware_class.path from its working directory.
+ *  - Before, file_open_root() on init_task.fs's root, which PID 1 shares (CLONE_FS): every path from that root. */
+#if defined(NV_RS_HAVE_USERSPACE_INIT_FS) && defined(scoped_with_init_fs)
+#define NV_RS_FW_SCOPED_INIT_FS 1
+#endif
+
+static bool nv_rs_fw_file_exists(const struct path *root, const char *full)
+{
+    struct path path;
+    bool found = false;
+    int err;
+
+#if defined(NV_RS_FW_SCOPED_INIT_FS)
+    (void)root;
+    scoped_with_init_fs()
+        err = kern_path(full, LOOKUP_FOLLOW, &path);
+#else
+    err = vfs_path_lookup(root->dentry, root->mnt, full, LOOKUP_FOLLOW, &path);
+#endif
+    if (err == 0) {
+        found = d_is_reg(path.dentry);
+        path_put(&path);
+    }
+    return found;
+}
+
 bool nv_rs_firmware_installed(const u8 *name);
 bool nv_rs_firmware_installed(const u8 *name)
 {
@@ -111,7 +142,7 @@ bool nv_rs_firmware_installed(const u8 *name)
     };
     const char *release = init_utsname()->release;
     char *full, *custom;
-    struct path path;
+    struct path root = {};
     bool found = false;
     size_t i, j;
 
@@ -126,6 +157,15 @@ bool nv_rs_firmware_installed(const u8 *name)
     }
     if (!nv_rs_fw_custom_path(custom, PATH_MAX))
         custom[0] = '\0';
+#if defined(NV_RS_FW_SCOPED_INIT_FS)
+    /* nv_rs_fw_file_exists() resolves under scoped_with_init_fs() */
+#elif defined(NV_RS_HAVE_USERSPACE_INIT_FS)
+    get_fs_root(userspace_init_fs, &root);
+#else
+    task_lock(&init_task);
+    get_fs_root(init_task.fs, &root);
+    task_unlock(&init_task);
+#endif
     for (i = 0; i < 5 && !found; i++) {
         for (j = 0; j < ARRAY_SIZE(suffixes) && !found; j++) {
             int n;
@@ -152,12 +192,12 @@ bool nv_rs_firmware_installed(const u8 *name)
             }
             if (n >= PATH_MAX)
                 continue;
-            if (kern_path(full, LOOKUP_FOLLOW, &path) == 0) {
-                found = d_is_reg(path.dentry);
-                path_put(&path);
-            }
+            found = nv_rs_fw_file_exists(&root, full);
         }
     }
+#if !defined(NV_RS_FW_SCOPED_INIT_FS)
+    path_put(&root);
+#endif
     kfree(custom);
     kfree(full);
     return found;

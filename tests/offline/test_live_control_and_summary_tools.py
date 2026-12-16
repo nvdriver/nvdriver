@@ -58,6 +58,41 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                         mock.patch.object(live, "_gsp_firmware_installed", return_value=True):
                     self.assertEqual(live.expected_default_versions(), (expected,))
 
+    def test_live_control_firmware_lookup_uses_the_loaders_view(self):
+        """GSP-RM images are looked up where request_firmware() reads them: inside init's root, absolute symlinks
+        included, and a relative firmware_class.path from init's working directory on 7.3 and later (from its root
+        before)."""
+        live = _load("live_control_test", "tools/live_control_test.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "root")
+            image = "nvidia/580.196.07/gsp_ga10x.bin"
+            (root / "cwd/fw" / image).parent.mkdir(parents=True)
+            (root / "cwd/fw" / image).write_bytes(b"x")
+            (root / "usr/lib/firmware").mkdir(parents=True)
+            # init's /lib is an absolute symlink: it must resolve inside init's root, not this process's
+            os.symlink("/usr/lib", root / "lib")
+
+            def installed(release, custom, init_root=root, cwd="/cwd"):
+                values = {"path": custom}
+                with mock.patch.object(live, "_INIT_ROOT", str(init_root)), \
+                        mock.patch.object(live, "_init_cwd_in_root", return_value=cwd), \
+                        mock.patch.object(live.os, "uname", return_value=mock.Mock(release=release)), \
+                        mock.patch.object(live, "_firmware_suffixes", return_value=([""], [])), \
+                        mock.patch.object(live, "_read_optional_text",
+                                          side_effect=lambda path, default: values.get(path.name, default)):
+                    return live._gsp_firmware_installed("580.196.07")
+
+            self.assertIs(installed("7.3.1", "fw"), True)
+            self.assertIs(installed("7.2.0", "fw"), False)
+            self.assertIs(installed("7.3.1", ""), False)
+            # init's working directory cannot be placed inside its root: unknown, not absent
+            self.assertIsNone(installed("7.3.1", "fw", cwd=None))
+            (root / "usr/lib/firmware" / image).parent.mkdir(parents=True)
+            (root / "usr/lib/firmware" / image).write_bytes(b"x")
+            self.assertIs(installed("7.2.0", ""), True)
+            # init's root cannot be opened: the caller's own view does not decide
+            self.assertIsNone(installed("7.3.1", "", init_root=Path(tmp, "missing")))
+
     def test_live_control_expected_version_follows_installed_gsp_firmware(self):
         live = _load("live_control_test", "tools/live_control_test.py")
         # (580.178.04 installed, 580.196.07 installed) -> versions driver_version=auto may answer

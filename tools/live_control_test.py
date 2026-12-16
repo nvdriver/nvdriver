@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Test only the isolated Rust control node; never opens a GPU device."""
-import ctypes,os,struct,errno,json,hashlib,pathlib
+import ctypes,os,re,stat,struct,errno,json,hashlib,pathlib
 _LIBC=ctypes.CDLL(None,use_errno=True)
 _LIBC.ioctl.argtypes=[ctypes.c_int,ctypes.c_ulong,ctypes.c_void_p]
 _LIBC.ioctl.restype=ctypes.c_int
@@ -67,23 +67,95 @@ def _firmware_suffixes():
     return suffixes, []
 
 
+# Userspace init's root and working directory: request_firmware() opens firmware with init's fs, not the caller's.
+_INIT_ROOT = '/proc/1/root'
+_INIT_CWD = '/proc/1/cwd'
+_SYS_OPENAT2 = 437  # the same number on every architecture
+_RESOLVE_IN_ROOT = 0x10
+
+
+class _OpenHow(ctypes.Structure):
+    _fields_ = [('flags', ctypes.c_uint64), ('mode', ctypes.c_uint64), ('resolve', ctypes.c_uint64)]
+
+
+def _kernel_opens_firmware_with_init_cwd(release):
+    """7.3 and later open firmware with filp_open() under scoped_with_init_fs(): a relative firmware_class.path
+    resolves from init's working directory. Before, file_open_root() resolved every path from init's root."""
+    m = re.match(r'(\d+)\.(\d+)', release)
+    return bool(m) and (int(m.group(1)), int(m.group(2))) >= (7, 3)
+
+
+def _init_cwd_in_root():
+    """Init's working directory as a path inside init's root, or None when this process cannot tell: readlink of
+    /proc/1/cwd names it from this process's root, which is only init's root when the two are the same."""
+    try:
+        here, there = os.stat('/'), os.stat(_INIT_ROOT + '/')
+        if (here.st_dev, here.st_ino) != (there.st_dev, there.st_ino):
+            return None
+        return os.readlink(_INIT_CWD)
+    except OSError:
+        return None
+
+
+def _is_file_in_init_root(root_fd, path):
+    """Whether `path` names a regular file when resolved inside init's root, as the kernel resolves it: absolute
+    paths and absolute symlinks from that root, never from this process's (openat2 RESOLVE_IN_ROOT, final symlink
+    followed). True or False, or None when the lookup cannot be reproduced (no openat2, or refused)."""
+    how = _OpenHow(flags=os.O_PATH | os.O_CLOEXEC, mode=0, resolve=_RESOLVE_IN_ROOT)
+    ctypes.set_errno(0)
+    fd = _LIBC.syscall(ctypes.c_long(_SYS_OPENAT2), ctypes.c_int(root_fd), ctypes.c_char_p(os.fsencode(path)),
+                       ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
+    if fd < 0:
+        err = ctypes.get_errno()
+        return False if err in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) else None
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+
+
 def _gsp_firmware_installed(version):
     # Same directories and order as nv_rs_firmware_installed: firmware_class.path when set, then
-    # /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware.
-    # True or False when known; None when only images of unknown loader support are present.
+    # /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware, looked up as
+    # the firmware loader opens them: inside init's root (absolute symlinks included), and a relative
+    # firmware_class.path from init's working directory on 7.3 and later.
+    # True or False when known; None when only images of unknown loader support are present, or when this process
+    # cannot reproduce the loader's lookup (then its own view does not decide).
     release = os.uname().release
     custom = _read_optional_text(pathlib.Path('/sys/module/firmware_class/parameters/path'), '').rstrip('\n/')
-    roots = ([custom] if custom else []) + [f'/lib/firmware/updates/{release}', '/lib/firmware/updates',
-                                            f'/lib/firmware/{release}', '/lib/firmware']
+    dirs = [f'/lib/firmware/updates/{release}', '/lib/firmware/updates', f'/lib/firmware/{release}', '/lib/firmware']
+    if custom:
+        if custom.startswith('/') or not _kernel_opens_firmware_with_init_cwd(release):
+            dirs.insert(0, custom)
+        else:
+            cwd = _init_cwd_in_root()
+            if cwd is None:
+                return None
+            dirs.insert(0, f"{cwd.rstrip('/')}/{custom}")
     names = [f'{ns}/{version}/gsp_{chip}.bin' for ns in ('nvidia', 'nvdriver') for chip in ('ga10x', 'tu10x')]
     supported, unknown = _firmware_suffixes()
+    try:
+        root_fd = os.open(_INIT_ROOT, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        def present(suffixes):
+            seen_unknown = False
+            for d in dirs:
+                for name in names:
+                    for suffix in suffixes:
+                        found = _is_file_in_init_root(root_fd, f'{d}/{name}{suffix}')
+                        if found:
+                            return True
+                        seen_unknown = seen_unknown or found is None
+            return None if seen_unknown else False
 
-    def present(suffixes):
-        return any(os.path.isfile(f'{root}/{name}{suffix}') for name in names for root in roots for suffix in suffixes)
-
-    if present(supported):
-        return True
-    return None if present(unknown) else False
+        found = present(supported)
+        if found is not False:
+            return found
+        return None if present(unknown) is not False else False
+    finally:
+        os.close(root_fd)
 
 
 def expected_default_versions():
