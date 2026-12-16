@@ -46,7 +46,7 @@ decision.
 | #643 / #645 | OPEN, idle | Older Maxwell MMU/FIFO and netlist/FECS/GPCCS proposals, superseded as the active landing path by the #1337 series |
 | #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only; not a stock oracle, page-tree-operation test, or hardware qualification |
 | #1653 | merged | Read-only legacy hardware inventory for Maxwell/Pascal |
-| #1588 | merged | Cold-POST path for a GP107 Quadro P400; Maxwell1 precedent, no Kepler arm |
+| #1588 | merged | Cold-POST path for a GP107 Quadro P400; Pascal precedent, no Kepler arm |
 | #1732 | merged | Passes the live PCI device and BAR0 address for legacy Pascal/Maxwell UVM/RMAPI; no Kepler arm |
 | #1735 | merged | Passes legacy family and architecture into Pascal/Maxwell BAR0 timer offsets; no Kepler arm |
 | #1737 | merged | Stock-parity Maxwell sparse-texture/compute mode control; no Kepler arm |
