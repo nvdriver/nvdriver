@@ -4980,14 +4980,25 @@ static int kms_dp_read_rx_link_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id
 				     &aux_rd_int, 1U, false))
 		return KMS_DP_RX_CAPS_UNAVAILABLE;
 	if ((aux_rd_int & NV_DPCD14_EXTENDED_RX_CAP_BIT) != 0U) {
-		return kms_dp_aux_transfer_gsp(dev, dpy_id,
-					       NV_DPCD14_EXTENDED_MAX_LINK_RATE,
-					       rx_caps, 2U, false) ?
-		       KMS_DP_RX_CAPS_OK : KMS_DP_RX_CAPS_EXT_FAILED;
+		if (kms_dp_aux_transfer_gsp(dev, dpy_id,
+					    NV_DPCD14_EXTENDED_MAX_LINK_RATE,
+					    rx_caps, 2U, false) ||
+		    (kms_dp_aux_transfer_gsp(dev, dpy_id,
+					     NV_DPCD14_EXTENDED_MAX_LINK_RATE,
+					     &rx_caps[0], 1U, false) &&
+		     kms_dp_aux_transfer_gsp(dev, dpy_id,
+					     NV_DPCD14_EXTENDED_MAX_LINK_RATE + 1U,
+					     &rx_caps[1], 1U, false)))
+			return KMS_DP_RX_CAPS_OK;
 	}
-	return kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD_MAX_LINK_RATE,
-				       rx_caps, 2U, false) ?
-	       KMS_DP_RX_CAPS_OK : KMS_DP_RX_CAPS_UNAVAILABLE;
+	if (kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD_MAX_LINK_RATE,
+				    rx_caps, 2U, false) ||
+	    (kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD_MAX_LINK_RATE,
+				     &rx_caps[0], 1U, false) &&
+	     kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD_MAX_LINK_RATE + 1U,
+				     &rx_caps[1], 1U, false)))
+		return KMS_DP_RX_CAPS_OK;
+	return KMS_DP_RX_CAPS_UNAVAILABLE;
 }
 
 /* Issues NV0073_CTRL_CMD_DP_SET_MANUAL_DISPLAYPORT (0x00731365, 4 bytes; stock
@@ -5620,6 +5631,7 @@ try_uncomp_sst:
 	 * uncompressed sessions leave dp_manual_enabled=false and keep RM auto-watermarks. */
 	{
 		u32 tu = 0U, wm = 0U, hb = 0U, vb = 0U;
+		u32 err = 0U, retry_ms = 0U;
 		bool have_wm;
 		int last_wm_rc = 0;
 
@@ -5656,6 +5668,19 @@ try_uncomp_sst:
 		memcpy(params + 0x0c, &data, sizeof(data));
 		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 				    NV0073_CMD_DP_CTRL, params, sizeof(params));
+		memcpy(&err, params + 0x10, sizeof(err));
+		memcpy(&retry_ms, params + 0x14, sizeof(retry_ms));
+		if (st != 0U && retry_ms > 0U) {
+			msleep(retry_ms > 50U ? 50U : retry_ms);
+			memset(params, 0, sizeof(params));
+			memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+			memcpy(params + 0x08, &cmd, sizeof(cmd));
+			memcpy(params + 0x0c, &data, sizeof(data));
+			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+					    NV0073_CMD_DP_CTRL, params, sizeof(params));
+			memcpy(&err, params + 0x10, sizeof(err));
+			memcpy(&retry_ms, params + 0x14, sizeof(retry_ms));
+		}
 		if (st != 0) {
 			/* Stock ctrl0073dp.h: NV0073_CTRL_DP_CMD_FALLBACK_CONFIG_TRUE is bit 14 (0x4000). */
 			cmd |= 0x00004000U;
@@ -5665,7 +5690,22 @@ try_uncomp_sst:
 			memcpy(params + 0x0c, &data, sizeof(data));
 			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 					    NV0073_CMD_DP_CTRL, params, sizeof(params));
+			memcpy(&err, params + 0x10, sizeof(err));
 		}
+		if (st != 0) {
+			/* NV0073_CTRL_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION (0x0800). */
+			cmd |= 0x00000800U;
+			memset(params, 0, sizeof(params));
+			memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+			memcpy(params + 0x08, &cmd, sizeof(cmd));
+			memcpy(params + 0x0c, &data, sizeof(data));
+			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+					    NV0073_CMD_DP_CTRL, params, sizeof(params));
+			memcpy(&err, params + 0x10, sizeof(err));
+		}
+		if (st != 0U)
+			pr_warn("nvidia_rs_modeset: DP_CTRL failed dpy=0x%x head=%u sor=%u st=0x%x err=0x%x retry_ms=%u\n",
+				dpy_id, head, sor, st, err, retry_ms);
 
 		if (flush_entered)
 			flush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);
@@ -5783,6 +5823,10 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 				    const struct nv_rs_kms_head_commit *commit)
 {
 	bool cur_valid = false;
+
+	/* Blackwell C9/CA HW cursor methods are gated off in favor of SW cursor. */
+	if (nvdisp_core_is_c9_plus(dev))
+		return;
 
 	if (commit->cursor_mem && commit->cursor_w > 0) {
 		u32 sz_code = nvdisp_cursor_size_code(commit->cursor_w);
@@ -6614,6 +6658,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			    commit->connector_type == NV_RS_KMS_CONN_EDP) &&
 			   (sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B)) {
 			/* A passive dual-mode adapter carries TMDS over the physical DP port. */
+			/* Wake the sink before AUX/link training on cold/DPMS-off heads. */
+			(void)kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 			link_ok = kms_train_dp_link_gsp(dev, commit->dpy_id, sor, head,
 							sor_proto, m, pclk_hz, is_10bpc,
 							hs->hw_dsc_enabled, &hs->pending_dsc_plan);
@@ -6743,9 +6789,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				       sor_proto == NVDISP_SOR_PROTO_DP_B) ?
 				      0x30U : (0x50U + (sor & 0x7U));
 
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC,
-					hs->crc_notifier_ctxdma);
+			if (!nvdisp_core_is_c9_plus(dev))
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC,
+						hs->crc_notifier_ctxdma);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_CRC_CONTROL,
 					(crc_src << 12) | (win & 0x1fU));

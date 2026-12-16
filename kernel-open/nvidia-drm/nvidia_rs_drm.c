@@ -1017,11 +1017,90 @@ static void nv_rs_gem_close_object(struct drm_gem_object *obj,
 	mutex_unlock(&nv_gem->fence_ctx_lifecycle_lock);
 }
 
+static struct sg_table *nv_rs_vidmem_map_dma_buf(
+	struct dma_buf_attachment *attach, enum dma_data_direction dir)
+{
+	struct drm_gem_object *obj = attach->dmabuf->priv;
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+	struct sg_table *sgt;
+	dma_addr_t dma_addr;
+	int ret;
+
+	if (!nv_gem->kms_mem || !nv_gem->kms_mem->bar1_phys ||
+	    nv_gem->kms_mem->bar1_revoked)
+		return ERR_PTR(-ENODEV);
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+
+	ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
+	if (ret) {
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
+
+	dma_addr = dma_map_resource(attach->dev, nv_gem->kms_mem->bar1_phys,
+				    obj->size, dir, DMA_ATTR_SKIP_CPU_SYNC);
+	if (dma_mapping_error(attach->dev, dma_addr)) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		return ERR_PTR(-EIO);
+	}
+
+	sg_set_page(sgt->sgl, NULL, obj->size, 0);
+	sg_dma_address(sgt->sgl) = dma_addr;
+	sg_dma_len(sgt->sgl) = obj->size;
+	return sgt;
+}
+
+static void nv_rs_vidmem_unmap_dma_buf(struct dma_buf_attachment *attach,
+				       struct sg_table *sgt,
+				       enum dma_data_direction dir)
+{
+	if (sgt && sgt->sgl) {
+		dma_unmap_resource(attach->dev, sg_dma_address(sgt->sgl),
+				   sg_dma_len(sgt->sgl), dir,
+				   DMA_ATTR_SKIP_CPU_SYNC);
+		sg_free_table(sgt);
+	}
+	kfree(sgt);
+}
+
+static const struct dma_buf_ops nv_rs_vidmem_dmabuf_ops = {
+	.map_dma_buf   = nv_rs_vidmem_map_dma_buf,
+	.unmap_dma_buf = nv_rs_vidmem_unmap_dma_buf,
+	.release       = drm_gem_dmabuf_release,
+	.mmap          = drm_gem_dmabuf_mmap,
+	.vmap          = drm_gem_dmabuf_vmap,
+	.vunmap        = drm_gem_dmabuf_vunmap,
+};
+
+static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj,
+					      int flags)
+{
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+
+	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem &&
+	    nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys &&
+	    !nv_gem->kms_mem->bar1_revoked) {
+		DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+
+		exp_info.ops = &nv_rs_vidmem_dmabuf_ops;
+		exp_info.size = obj->size;
+		exp_info.flags = flags;
+		exp_info.resv = obj->resv;
+		exp_info.priv = obj;
+		return drm_gem_dmabuf_export(obj->dev, &exp_info);
+	}
+	return drm_gem_prime_export(obj, flags);
+}
+
 static const struct drm_gem_object_funcs nv_rs_gem_object_funcs = {
 	.free         = nv_rs_gem_free_object,
 	.open         = nv_rs_gem_open_object,
 	.close        = nv_rs_gem_close_object,
-	.export       = drm_gem_prime_export,
+	.export       = nv_rs_gem_prime_export,
 	.get_sg_table = nv_rs_gem_get_sg_table,
 #ifdef NV_RS_HAVE_DRM_IOSYS_MAP
 	.vmap         = nv_rs_gem_vmap,
@@ -3371,9 +3450,16 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
-	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
-	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
-		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_CURSOR) {
+		struct nv_rs_drm_device *nv_dev = plane->dev->dev_private;
+
+		/* C9/CA HW cursor is gated off in modeset; reject atomic cursor plane
+		 * so Wayland compositors fall back to visible software cursors. */
+		if (nv_dev && nv_dev->caps.core_channel_class >= 0xc97dU)
+			return -EINVAL;
+		if (new_state->crtc_w > 256 || new_state->crtc_h > 256)
+			return -EINVAL;
+	}
 	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
 	if (!crtc_state)
 		return 0;
@@ -3691,7 +3777,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 		memset(&commit, 0, sizeof(commit));
 		commit.head = nv_crtc->head;
 		commit.enable = 0;
-		for (tries = 0; tries < 3; tries++) {
+		for (tries = 0; tries < 30; tries++) {
 			rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
 			if (rc != -EBUSY)
 				break;
@@ -3856,12 +3942,31 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.fb_offset = ps->fb->offsets[0];
 			if (nv_fb->nv_gem) {
 				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
-				    nv_fb->nv_gem->import_sgt &&
-				    nv_fb->nv_gem->import_sgt->nents == 1 &&
-				    nv_fb->nv_gem->import_sgt->sgl)
+				    nv_fb->nv_gem->base.import_attach &&
+				    nv_fb->nv_gem->base.import_attach->dmabuf &&
+				    nv_fb->nv_gem->base.import_attach->dmabuf->ops ==
+					    &nv_rs_vidmem_dmabuf_ops) {
+					struct drm_gem_object *src_obj =
+						nv_fb->nv_gem->base.import_attach->dmabuf->priv;
+					struct nv_rs_gem_object *src_gem =
+						src_obj ? to_nv_gem(src_obj) : NULL;
+
+					if (src_gem && src_gem->nv_dev == nv_dev &&
+					    src_gem->kms_mem) {
+						commit.primary_mem = src_gem->kms_mem;
+					} else if (nv_fb->nv_gem->import_sgt &&
+						   nv_fb->nv_gem->import_sgt->nents == 1 &&
+						   nv_fb->nv_gem->import_sgt->sgl) {
+						commit.primary_dma_addr =
+							sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
+					}
+				} else if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+					   nv_fb->nv_gem->import_sgt &&
+					   nv_fb->nv_gem->import_sgt->nents == 1 &&
+					   nv_fb->nv_gem->import_sgt->sgl) {
 					commit.primary_dma_addr =
 						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
-				else if (nv_fb->nv_gem->kms_mem) {
+				} else if (nv_fb->nv_gem->kms_mem) {
 					commit.primary_mem = nv_fb->nv_gem->kms_mem;
 					if (!nv_fb->nv_gem->kms_mem->is_vidmem &&
 					    nv_fb->nv_gem->fbdev_sgt &&
