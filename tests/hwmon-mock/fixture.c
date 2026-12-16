@@ -150,6 +150,10 @@ static void reset_slot(void)
     mock_on_poll = NULL;
     mock_rmapi_lock_calls = 0;
     mock_rmapi_lock_depth = 0;
+    mock_pm_enabled = false;
+    mock_pm_get_rc = 0;
+    mock_pm_usage = 0;
+    mock_pm_gets = 0;
     mock_set_hwmon_poll_ms(500);
     sample_temp(40000);
 }
@@ -174,6 +178,51 @@ static void test_successful_equal_temperatures(void)
     CHECK(read_temp() == 40000, "first successful acquisition");
     mock_jiffies += 1000;
     CHECK(read_temp() == 40000, "equal consecutive temperature stays valid");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static int mock_pm_usage_in_poll;
+
+static void note_pm_usage(void)
+{
+    mock_pm_usage_in_poll = mock_pm_usage;
+}
+
+/* State exercised: a GPU that was never opened is the one that can be suspended here. After the
+ * first open the runtime worker keeps it in D0 and pm_runtime_get_if_in_use() returns 1. */
+static void test_runtime_pm_never_wakes_and_balances(void)
+{
+    reset_slot();
+    mock_on_poll = note_pm_usage;
+    mock_pm_enabled = true;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 1) == 0, "register");
+    mock_jiffies += 1000;
+    CHECK(read_temp() == -ENODATA && mock_poll_calls == 0 && mock_pm_gets == 1,
+          "a suspended GPU is not polled");
+    CHECK(mock_pm_usage == 0, "a refused get leaves no usage reference");
+
+    mock_pm_get_rc = 1;
+    mock_pm_usage_in_poll = 0;
+    CHECK(read_temp() == 40000 && mock_poll_calls == 1, "a GPU in use is polled at once");
+    CHECK(mock_pm_usage_in_poll == 1, "the poll runs with the usage reference held");
+    CHECK(mock_pm_usage == 0, "a successful poll drops its usage reference");
+
+    mock_poll_rc = -5;
+    mock_jiffies += 1000;
+    (void)read_temp();
+    CHECK(mock_poll_calls == 2 && mock_pm_usage == 0, "a failed poll drops its usage reference");
+
+    mock_poll_rc = -EOPNOTSUPP;
+    mock_jiffies += 1000;
+    (void)read_temp();
+    CHECK(mock_poll_calls == 3 && mock_pm_usage == 0,
+          "an unsupported poll drops its usage reference");
+
+    mock_poll_rc = 0;
+    mock_pm_get_rc = -EINVAL;
+    mock_jiffies += 1000;
+    CHECK(read_temp() == 40000 && mock_poll_calls == 4 && mock_pm_usage == 0,
+          "runtime PM disabled meanwhile: polled without a reference to drop");
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
@@ -818,6 +867,7 @@ int main(void)
     failures = 0;
 #if IS_ENABLED(CONFIG_HWMON)
     test_successful_equal_temperatures();
+    test_runtime_pm_never_wakes_and_balances();
     test_first_read_error_and_recovery();
     test_repeated_read_errors();
     test_partial_sample_without_temperature();

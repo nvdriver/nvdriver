@@ -4298,6 +4298,7 @@ pub extern "C" fn nv_rs_modeset_register_gpu(
     _slot: u8,
     _function: u8,
     _os_device_ptr: *mut core::ffi::c_void,
+    _attachment: u64,
 ) -> bool {
     true
 }
@@ -6039,6 +6040,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_uuid(
     }
 }
 
+/// Live client video-heap usage of `gpu_id` (the `FB_GET_INFO_V2` used-heap figure),
+/// read by RTD3 runtime suspend against the video memory threshold. `0` or `-ENOMEM`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`; `node` is the RM API state or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_video_allocated_bytes(
+    node: *mut Node,
+    gpu_id: u32,
+    out_bytes: *mut u64,
+) -> i32 {
+    unsafe {
+        if !valid(node) || out_bytes.is_null() {
+            return EINVAL;
+        }
+        match (&mut *node).classes.memory.video_allocated_bytes(gpu_id) {
+            Ok(bytes) => {
+                ptr::write(out_bytes, bytes);
+                0
+            }
+            Err(_) => -12,
+        }
+    }
+}
+
 unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
     unsafe {
         if length == 0 {
@@ -6909,6 +6935,28 @@ pub(crate) unsafe fn modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
 pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32> {
     let node = unsafe { live_rmapi_node_ref() }?;
     node.classes.find(client, handle).map(|e| e.gpu_id)
+}
+
+/// `f` on the attached GPUs. The caller holds `nv_rs_rmapi_lock`.
+unsafe fn with_attached_gpus(f: impl FnOnce(&nv_rs_core::rmapi::system::GpuTable) -> Option<u32>) -> Option<u32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    let node = unsafe { RMAPI_NODE_PTR };
+    #[cfg(nv_rs_edu_guest)]
+    let node: *mut Node = ptr::null_mut();
+    if !valid(node) {
+        return None;
+    }
+    f(unsafe { &(*node).gpus })
+}
+
+/// Device instance RM gave the attached GPU `gpu_id`. The caller holds `nv_rs_rmapi_lock`.
+pub(crate) unsafe fn device_instance_of(gpu_id: u32) -> Option<u32> {
+    unsafe { with_attached_gpus(|gpus| gpus.device_instance_of(gpu_id)) }
+}
+
+/// GPU id of the attached GPU with this device instance. The caller holds `nv_rs_rmapi_lock`.
+pub(crate) unsafe fn gpu_of_device_instance(instance: u32) -> Option<u32> {
+    unsafe { with_attached_gpus(|gpus| gpus.attached_device(instance)) }
 }
 
 /// Invalidates the C fast non-stall snapshot before an RMAPI operation or teardown that may

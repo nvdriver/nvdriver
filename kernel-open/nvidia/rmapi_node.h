@@ -74,6 +74,10 @@ void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 #endif
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
+/* Client video-heap bytes on pdev for RTD3; -EAGAIN when the RM API lock is busy. */
+int nv_rs_rmapi_node_vram_used(struct pci_dev *pdev, u64 *out_bytes);
+/* The loaded RTD3 module parameters (pci_driver.c), for /proc/driver/nvidia/params. */
+void nv_rs_rtd3_params(u32 *mode, u32 *vram_threshold_mib);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
@@ -106,6 +110,6 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
-void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, u64 *attachment);
+void nv_rs_rmapi_kernel_close_gpu(u64 attachment);
 #endif

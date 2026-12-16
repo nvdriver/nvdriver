@@ -14,6 +14,8 @@ int main(int argc, char **argv)
         .unpriv_profiling = true,
         .nvlink = true,
         .enable_resizable_bar = true,
+        .dynamic_power_management = 3,
+        .dynamic_power_management_vram_threshold = 200,
     };
     const char *mode = argc > 1 ? argv[1] : "";
 
@@ -28,6 +30,8 @@ int main(int argc, char **argv)
         live.enable_msi = 0;
         live.unpriv_profiling = false;
         live.nvlink = false;
+        live.dynamic_power_management = 1;
+        live.dynamic_power_management_vram_threshold = 77;
         live.enable_resizable_bar = false;
         live.registry_dwords = "RMForceP2PType=2;RmLogonRC=0";
         live.registry_dwords_per_device = "pci=0000:01:00.0;EnableMSI=0";

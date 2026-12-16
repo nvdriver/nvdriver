@@ -16,6 +16,7 @@
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
@@ -60,6 +61,8 @@ struct nv_rs_gpu_owner {
     struct mutex runtime_gr_reset_lock;
     spinlock_t runtime_gr_reset_spin;
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
+    /* NV_RS_RTD3_* runtime-PM steps probe took; remove undoes exactly these. */
+    u8 rtd3_flags;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
@@ -1332,6 +1335,18 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
         return;
     smp_store_release(&owner->aer_recovering, recovering);
 }
+
+/* Probe and remove run under device_lock, so no further locking is needed. */
+void nv_rs_gpu_owner_set_rtd3_flags(struct nv_rs_gpu_owner *owner, u8 flags)
+{
+    if (owner)
+        owner->rtd3_flags = flags;
+}
+
+u8 nv_rs_gpu_owner_rtd3_flags(struct nv_rs_gpu_owner *owner)
+{
+    return owner ? owner->rtd3_flags : 0;
+}
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     if (!pci)
@@ -1609,6 +1624,9 @@ static int open_gpu(struct inode *inode, struct file *file)
         return -EBUSY;
     error = open_gpu_locked(owner);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+    /* The power reference of this open ended without an idle request (nv_rs_pci_power_put). */
+    pm_runtime_mark_last_busy(device->parent);
+    pm_request_autosuspend(device->parent);
     return error;
 }
 

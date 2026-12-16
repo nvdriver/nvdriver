@@ -145,4 +145,26 @@ static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
 #define EOPNOTSUPP 95
 #define ENODEV 19
 
+/* Runtime PM: get_if_in_use answers mock_pm_get_rc and takes a reference only when positive. */
+static bool mock_pm_enabled;
+static int mock_pm_get_rc;
+static int mock_pm_usage;
+static int mock_pm_gets;
+static inline bool pm_runtime_enabled(struct device *dev) { (void)dev; return mock_pm_enabled; }
+static inline int pm_runtime_get_if_in_use(struct device *dev)
+{
+    (void)dev;
+    mock_pm_gets++;
+    if (mock_pm_get_rc > 0)
+        mock_pm_usage++;
+    return mock_pm_get_rc;
+}
+static inline void pm_runtime_mark_last_busy(struct device *dev) { (void)dev; }
+static inline int pm_runtime_put_autosuspend(struct device *dev)
+{
+    (void)dev;
+    mock_pm_usage--;
+    return 0;
+}
+
 #endif

@@ -31,6 +31,119 @@ pub struct SavedVramExtent {
     pub size_bytes: u64,
 }
 
+/// `NVreg_DynamicPowerManagement` values (`nv-reg.h`: NEVER/COARSE/FINE/DEFAULT).
+pub const DPM_REGKEY_NEVER: u32 = 0;
+pub const DPM_REGKEY_COARSE: u32 = 1;
+pub const DPM_REGKEY_FINE: u32 = 2;
+pub const DPM_REGKEY_DEFAULT: u32 = 3;
+/// `nvp->dynamic_power.regkey` before `rm_init_dynamic_power_management` runs (`-1`).
+pub const DPM_REGKEY_UNSET: u32 = u32::MAX;
+
+/// `nvp->dynamic_power.mode` (`OBJ + 0x1f0`): `NV_DYNAMIC_PM_NEVER/COARSE/FINE`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rtd3Mode {
+    Never = 0,
+    Coarse = 1,
+    Fine = 2,
+}
+
+impl Rtd3Mode {
+    pub const fn from_u32(raw: u32) -> Self {
+        match raw {
+            1 => Self::Coarse,
+            2 => Self::Fine,
+            _ => Self::Never,
+        }
+    }
+}
+
+/// Platform facts `rm_init_dynamic_power_management` (580.178.04 `0x107070`) reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rtd3Platform {
+    /// `NV_PMC_BOOT_42`; bits `[29:20]` are compared against `0x171` (GA102+).
+    pub boot42: u32,
+    /// `nv_is_chassis_notebook` (SMBIOS chassis type 9 or 10).
+    pub notebook: bool,
+    /// `nv_acpi_is_battery_present`.
+    pub battery: bool,
+    /// `nv_acpi_power_resource_method_present` on the upstream bridge (bare metal) or
+    /// on the GPU itself (under a hypervisor).
+    pub pr3: bool,
+    /// `nv_dynamic_power_available` (the PCI sysfs config file could be opened).
+    pub available: bool,
+}
+
+/// Result of the stock RTD3 init decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rtd3Config {
+    pub regkey: u32,
+    pub mode: Rtd3Mode,
+    /// `nv_allow_runtime_suspend` is called (fine-grained chosen by the default regkey).
+    pub allow_runtime_suspend: bool,
+}
+
+/// Mirrors `rm_init_dynamic_power_management` for a non-Tegra dGPU: the default regkey
+/// picks fine-grained only on GA102+ notebooks/battery systems; any mode needs the PCI
+/// config file and `_PR3`; unknown regkey values fall back to NEVER.
+pub const fn rtd3_init_policy(regkey: u32, platform: Rtd3Platform) -> Rtd3Config {
+    let mut requested = regkey;
+    if regkey == DPM_REGKEY_DEFAULT {
+        let chip = (platform.boot42 >> 20) & 0x3ff;
+        requested = if chip > 0x171 && (platform.notebook || platform.battery) {
+            DPM_REGKEY_FINE
+        } else {
+            DPM_REGKEY_NEVER
+        };
+    }
+    if !platform.available || !platform.pr3 {
+        requested = DPM_REGKEY_NEVER;
+    }
+    let mode = match requested {
+        DPM_REGKEY_COARSE => Rtd3Mode::Coarse,
+        DPM_REGKEY_FINE => Rtd3Mode::Fine,
+        _ => Rtd3Mode::Never,
+    };
+    Rtd3Config {
+        regkey,
+        mode,
+        allow_runtime_suspend: matches!(mode, Rtd3Mode::Fine) && regkey == DPM_REGKEY_DEFAULT,
+    }
+}
+
+/// `NVreg_DynamicPowerManagementVideoMemoryThreshold` (MiB) to bytes; values above
+/// 1024 clamp to 1024 MiB as in `rm_init_dynamic_power_management`.
+pub const fn vram_threshold_bytes(threshold_mb: u32) -> u64 {
+    let mb = if threshold_mb > 1024 {
+        1024
+    } else {
+        threshold_mb
+    };
+    (mb as u64) << 20
+}
+
+/// `Runtime D3 status` string chosen by `rm_get_power_info` (`0x108a90`).
+pub const fn rtd3_status_str(mode: Rtd3Mode, regkey: u32) -> &'static [u8] {
+    match mode {
+        Rtd3Mode::Fine => b"Enabled (fine-grained)\0",
+        Rtd3Mode::Coarse => b"Enabled (coarse-grained)\0",
+        Rtd3Mode::Never => match regkey {
+            DPM_REGKEY_NEVER => b"Disabled\0",
+            DPM_REGKEY_DEFAULT => b"Disabled by default\0",
+            _ => b"Not supported\0",
+        },
+    }
+}
+
+/// `Video Memory` string of `rm_get_power_info`: `Off` while the GPU is powered down.
+pub const fn vidmem_status_str(powered_off: bool) -> &'static [u8] {
+    if powered_off {
+        b"Off\0"
+    } else {
+        b"Active\0"
+    }
+}
+
 /// Per-GPU RTD3 & S3/S4 power management controller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rtd3PmController {
@@ -50,10 +163,14 @@ impl Default for Rtd3PmController {
 
 impl Rtd3PmController {
     pub const fn new() -> Self {
+        Self::with_threshold(200 * 1024 * 1024) // 200 MiB stock RTD3 threshold
+    }
+
+    pub const fn with_threshold(vram_threshold_bytes: u64) -> Self {
         Self {
             state: GpuPowerState::D0Active,
             force_d3hot: false,
-            vram_threshold_bytes: 200 * 1024 * 1024, // 200 MiB stock RTD3 threshold
+            vram_threshold_bytes,
             preservation_mode: VramPreservationMode::None,
             saved_extents: [None; 32],
             suspend_count: 0,
@@ -161,5 +278,99 @@ mod tests {
         assert_eq!(pm.enter_s3(), NvStatus::OK);
         assert_eq!(pm.resume_to_d0(), 1);
         assert_eq!(pm.state, GpuPowerState::D0Active);
+    }
+
+    const GA102: u32 = 0x172 << 20;
+    const GV100: u32 = 0x140 << 20;
+    const GA100: u32 = 0x170 << 20;
+    fn plat(boot42: u32, notebook: bool, battery: bool, pr3: bool) -> Rtd3Platform {
+        Rtd3Platform {
+            boot42,
+            notebook,
+            battery,
+            pr3,
+            available: true,
+        }
+    }
+
+    #[test]
+    fn default_regkey_matches_stock_auto_rules() {
+        // Server GV100 / GA100, or any desktop chassis: disabled by default.
+        for b in [GV100, GA100, GA102] {
+            let c = rtd3_init_policy(DPM_REGKEY_DEFAULT, plat(b, false, false, true));
+            assert_eq!(c.mode, Rtd3Mode::Never);
+            assert!(!c.allow_runtime_suspend);
+            assert_eq!(rtd3_status_str(c.mode, c.regkey), b"Disabled by default\0");
+        }
+        assert_eq!(
+            rtd3_init_policy(DPM_REGKEY_DEFAULT, plat(GV100, true, true, true)).mode,
+            Rtd3Mode::Never
+        );
+        // GA102+ notebook or battery with _PR3: fine-grained and runtime suspend allowed.
+        for (nb, bat) in [(true, false), (false, true)] {
+            let c = rtd3_init_policy(DPM_REGKEY_DEFAULT, plat(GA102, nb, bat, true));
+            assert_eq!(c.mode, Rtd3Mode::Fine);
+            assert!(c.allow_runtime_suspend);
+        }
+        // No _PR3 (VFIO guest without ACPI power resources) or no sysfs config: never.
+        assert_eq!(
+            rtd3_init_policy(DPM_REGKEY_DEFAULT, plat(GA102, true, true, false)).mode,
+            Rtd3Mode::Never
+        );
+        let mut p = plat(GA102, true, true, true);
+        p.available = false;
+        assert_eq!(
+            rtd3_init_policy(DPM_REGKEY_DEFAULT, p).mode,
+            Rtd3Mode::Never
+        );
+    }
+
+    #[test]
+    fn explicit_regkeys_need_pr3_and_never_auto_allow() {
+        let c = rtd3_init_policy(DPM_REGKEY_COARSE, plat(GV100, false, false, true));
+        assert_eq!((c.mode, c.allow_runtime_suspend), (Rtd3Mode::Coarse, false));
+        assert_eq!(
+            rtd3_status_str(c.mode, c.regkey),
+            b"Enabled (coarse-grained)\0"
+        );
+        let c = rtd3_init_policy(DPM_REGKEY_FINE, plat(GV100, false, false, true));
+        assert_eq!((c.mode, c.allow_runtime_suspend), (Rtd3Mode::Fine, false));
+        assert_eq!(
+            rtd3_status_str(c.mode, c.regkey),
+            b"Enabled (fine-grained)\0"
+        );
+        let c = rtd3_init_policy(DPM_REGKEY_FINE, plat(GA102, true, true, false));
+        assert_eq!(c.mode, Rtd3Mode::Never);
+        assert_eq!(rtd3_status_str(c.mode, c.regkey), b"Not supported\0");
+        let c = rtd3_init_policy(DPM_REGKEY_NEVER, plat(GA102, true, true, true));
+        assert_eq!(rtd3_status_str(c.mode, c.regkey), b"Disabled\0");
+        let c = rtd3_init_policy(7, plat(GA102, true, true, true));
+        assert_eq!(rtd3_status_str(c.mode, c.regkey), b"Not supported\0");
+        assert_eq!(
+            rtd3_status_str(Rtd3Mode::Never, DPM_REGKEY_UNSET),
+            b"Not supported\0"
+        );
+    }
+
+    #[test]
+    fn vram_threshold_and_vidmem_strings() {
+        assert_eq!(vram_threshold_bytes(200), 200 << 20);
+        assert_eq!(vram_threshold_bytes(1024), 1 << 30);
+        assert_eq!(vram_threshold_bytes(5000), 1 << 30);
+        assert_eq!(vram_threshold_bytes(0), 0);
+        assert_eq!(vidmem_status_str(false), b"Active\0");
+        assert_eq!(vidmem_status_str(true), b"Off\0");
+        let mut pm = Rtd3PmController::with_threshold(vram_threshold_bytes(200));
+        assert_eq!(
+            pm.evaluate_rtd3_entry((200 << 20) + 1, 0),
+            Ok(GpuPowerState::D3Hot)
+        );
+        assert_eq!(pm.preservation_mode, VramPreservationMode::SelfRefresh);
+        pm.resume_to_d0();
+        assert_eq!(
+            pm.evaluate_rtd3_entry(200 << 20, 0),
+            Ok(GpuPowerState::D3Cold)
+        );
+        assert_eq!(pm.preservation_mode, VramPreservationMode::EvacuateToSysmem);
     }
 }

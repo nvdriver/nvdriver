@@ -32,6 +32,7 @@ FIXTURE = r"""
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t u8;
@@ -53,8 +54,10 @@ static struct { u32 flags; } acpi_gbl_FADT;
 
 #define NV_RS_RMAPI_MAX_GPUS 4
 %(defines)s
+struct nv_rs_gpu_owner { const char *dynamic, *vidmem; };
 struct nv_rs_rmapi_gpu_node {
     bool live;
+    struct nv_rs_gpu_owner *owner;
     u32 gpu_id;
     atomic_t gcx_support;
     atomic_t idle_pstate_mode;
@@ -64,6 +67,18 @@ struct nv_rs_rmapi_gpu_node {
 };
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static int nv_rs_rmapi_gpu_dev_lock;
+static int nv_rs_rmapi_lock;
+static void nv_rs_rmapi_lock_acquire(void) { if (nv_rs_rmapi_lock++) abort(); }
+static void mutex_unlock(int *lock) { if (--*lock) abort(); }
+static struct nv_rs_gpu_owner *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner; }
+/* The owner and its power state are read under the lock only. */
+static void nv_rs_gpu_pm_rtd3_status(struct nv_rs_gpu_owner *state, const char **dynamic, const char **vidmem)
+{
+    if (nv_rs_rmapi_lock != 1)
+        abort();
+    *dynamic = state->dynamic;
+    *vidmem = state->vidmem;
+}
 static bool idle_pstate;
 static bool nv_rs_idle_pstate(void) { return idle_pstate; }
 
@@ -121,19 +136,25 @@ int main(void)
     /* 4: GC6 only */
     nv_rs_rmapi_set_gcx_support(0x100, true, false);
     show(node);
+    /* 5: runtime PM on and suspended */
+    node->owner = &(struct nv_rs_gpu_owner){ "Enabled (fine-grained)", "Off" };
+    show(node);
+    /* 6: the owner of a GPU that is not live is not read */
+    node->live = false;
+    show(node);
     return 0;
 }
 """
 
 
-def stock(gc6, gcoff, s0ix_platform):
-    """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 never enabled
-    ("Not supported"), GC-OFF never entered ("Active"), s0ix_pm_enabled clear ("Disabled"), NVPCF
+def stock(gc6, gcoff, s0ix_platform, rtd3="Not supported", vidmem="Active"):
+    """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 and video
+    memory state of the GPU's owner ("Not supported" and "Active" without one), s0ix_pm_enabled clear ("Disabled"), NVPCF
     GET_SUPPORTED answered NOT_SUPPORTED ("Not Supported")."""
     supported = lambda b: "Supported" if b else "Not Supported"
     return (
-        "Runtime D3 status:          %s\n" % "Not supported"
-        + "Video Memory:               %s\n\n" % "Active"
+        "Runtime D3 status:          %s\n" % rtd3
+        + "Video Memory:               %s\n\n" % vidmem
         + "GPU Hardware Support:\n"
         + " Video Memory Self Refresh: %s\n" % supported(gc6)
         + " Video Memory Off:          %s\n\n" % supported(gcoff)
@@ -190,8 +211,36 @@ class ProcfsPowerTest(unittest.TestCase):
                 stock(False, True, False) + running,
                 stock(False, False, False) + extras("active", 0, 0, "Default"),
                 stock(True, False, False) + running,
+                stock(True, False, False, "Enabled (fine-grained)", "Off") + running,
+                stock(True, False, False) + running,
             ],
         )
+
+    def test_params_show_the_loaded_rtd3_parameters(self):
+        pci = SOURCE.with_name("pci_driver.c").read_text()
+        accessor = re.search(r"(?ms)^void nv_rs_rtd3_params\(.*?^}\n", pci).group()
+        show = re.search(r"(?ms)^static int nv_rs_proc_params_show\(.*?^}\n", SOURCE.read_text()).group()
+        fixture = """
+#define NV_RS_PROCFS_PARAMS_FIXTURE
+#include "procfs_params.h"
+#define seq_file _IO_FILE
+static unsigned int dynamic_power_management = 1, dynamic_power_management_vram_threshold = 77;
+static bool nv_rs_unpriv_profiling(void) { return false; }
+static bool nv_rs_nvlink_enabled(void) { return true; }
+static bool nv_rs_pci_resizable_bar_enabled(void) { return true; }
+static u32 nv_rs_registry_msi_options(const char **a, const char **b) { (void)a; (void)b; return 1; }
+""" + accessor + show + "int main(void) { return nv_rs_proc_params_show(stdout, 0); }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            src, binary = Path(tmp) / "params.c", Path(tmp) / "params"
+            src.write_text(fixture)
+            subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", f"-I{SOURCE.parent}", src,
+                            "-o", binary], check=True, timeout=60)
+            lines = subprocess.run([binary], check=True, timeout=5, capture_output=True, text=True).stdout.splitlines()
+        self.assertIn("DynamicPowerManagement: 1", lines)
+        self.assertIn("DynamicPowerManagementVideoMemoryThreshold: 77", lines)
+        # the values around the two are still in order
+        self.assertIn("EnableResizableBar: 1", lines)
+        self.assertIn("RmProfilingAdminOnly: 1", lines)
 
 
 if __name__ == "__main__":
