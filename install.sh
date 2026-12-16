@@ -500,26 +500,34 @@ EOF
     echo "note: stock nvidia is blacklisted and nvidia_rs loads at boot via /etc/modules-load.d/nvdriver.conf"
   else
     # Options only: no blacklist, no install override, no char-major-195 alias, so the
-    # stock driver still loads at boot and takes the card back on a reboot. The autoload
-    # entry goes first and the blacklist is dropped after it: an interrupted conversion
-    # then boots with stock still blacklisted and nothing loading nvidia_rs, which leaves
-    # the console to the firmware driver. The other order would drop the blacklist while
-    # nvidia_rs still autoloads, so a reboot could put nvidia_rs_drm (fbdev=0) in front of
-    # the stock driver trial mode is meant to bring back. Both files are read back below.
-    if [[ -e /etc/modules-load.d/nvdriver.conf ]]; then
-      sudo rm -f /etc/modules-load.d/nvdriver.conf
-      echo "note: removed /etc/modules-load.d/nvdriver.conf so the next boot does not autoload nvidia_rs"
+    # stock driver still loads at boot and takes the card back on a reboot. Replace the
+    # autoload file with a managed, comment-only file before dropping the blacklist: an
+    # interrupted conversion then boots with stock still blacklisted and nothing loading
+    # nvidia_rs, which leaves the console to the firmware driver. Stage the replacement
+    # beside the original and rename it into place only after it is written successfully,
+    # so a failed write leaves the old file intact. The other order could put
+    # nvidia_rs_drm (fbdev=0) in front of the stock driver trial mode is meant to bring
+    # back. Both files are read back below.
+    modules_load_tmp=$(mktemp) || {
+      echo "ABORT: could not stage /etc/modules-load.d/nvdriver.conf; the existing file was left unchanged." >&2
+      exit 1
+    }
+    if ! printf '%s\n' '# Managed by nvdriver ./install.sh (AUTOLOAD=0: no boot-time module autoload)' |
+      nvdriver_modprobe_options | tee "$modules_load_tmp" >/dev/null; then
+      rm -f "$modules_load_tmp"
+      echo "ABORT: could not write the replacement /etc/modules-load.d/nvdriver.conf; the existing file was left unchanged." >&2
+      exit 1
     fi
-    {
-      cat <<'EOF'
-# Managed by nvdriver ./install.sh (AUTOLOAD=0: stock nvidia stays loadable on purpose)
-EOF
-      nvdriver_modprobe_options
-    } | sudo tee /etc/modprobe.d/nvdriver.conf >/dev/null
+    if ! cat "$modules_load_tmp" | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null; then
+      rm -f "$modules_load_tmp"
+      echo "ABORT: could not replace /etc/modules-load.d/nvdriver.conf; the existing file was left unchanged." >&2
+      exit 1
+    fi
+    echo "note: replaced /etc/modules-load.d/nvdriver.conf with a no-autoload entry for the next boot"
     # A leftover autoload entry or a blacklist means the conversion stopped half-way, so
     # the next boot would not end the trial. Fail now and name the fix instead of leaving
     # a machine that silently ignores the fallback it was promised.
-    if [[ -e /etc/modules-load.d/nvdriver.conf ]] ||
+    if grep -qE '^[[:space:]]*nvidia_rs([[:space:]_]|$)' /etc/modules-load.d/nvdriver.conf ||
        grep -qE '^[[:space:]]*(blacklist[[:space:]]+nvidia|install[[:space:]]+nvidia[[:space:]])' /etc/modprobe.d/nvdriver.conf; then
       echo "ABORT: the trial configuration is only half applied (an nvdriver autoload entry or a stock nvidia blacklist is still in place). Rerun ./install.sh before rebooting." >&2
       exit 1
@@ -607,10 +615,14 @@ if command -v systemctl >/dev/null 2>&1 && [[ -e /etc/systemd/system/nvdriver-de
     sudo systemctl enable nvdriver-devnodes.service 2>/dev/null || true
   else
     sudo systemctl disable nvdriver-devnodes.service 2>/dev/null || true
-    if [[ "$BIND_DEV_NODES" != "1" ]]; then
-      echo "note: nvdriver-devnodes.service is disabled (BIND_DEV_NODES=0: no /dev/nvidia* bind mounts at boot)"
+    if systemctl is-enabled nvdriver-devnodes.service 2>/dev/null; then
+      echo "WARN: failed to disable nvdriver-devnodes.service" >&2
     else
-      echo "note: nvdriver-devnodes.service is installed but not enabled (AUTOLOAD=0: nvidia_rs does not autoload at boot)"
+      if [[ "$BIND_DEV_NODES" != "1" ]]; then
+        echo "note: nvdriver-devnodes.service is disabled (BIND_DEV_NODES=0: no /dev/nvidia* bind mounts at boot)"
+      else
+        echo "note: nvdriver-devnodes.service is installed but not enabled (AUTOLOAD=0: nvidia_rs does not autoload at boot)"
+      fi
     fi
   fi
 fi
