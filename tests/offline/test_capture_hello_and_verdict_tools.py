@@ -3,14 +3,37 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+CAPTURE_ENV_KEYS = {
+    "CAPTURE_ALLOW_WORKLOAD_FAIL",
+    "CAPTURE_BUILD_DIR",
+    "CAPTURE_ROOT",
+    "CAPTURE_SUDO",
+    "CAPTURE_TIMEOUT",
+    "NV_CAPTURE_ALLOW_WORKLOAD_FAIL",
+    "NV_CAPTURE_BUILD_DIR",
+    "NV_CAPTURE_LIBRARY_PATH",
+    "NV_CAPTURE_PCI_BUS_ID",
+    "NV_CAPTURE_ROOT",
+    "NV_RS_CAPTURE_BDF",
+    "STOCK_SRC",
+}
+
+
+def capture_env(**overrides: str) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in CAPTURE_ENV_KEYS}
+    env.update(overrides)
+    return env
 
 
 def load_module(name: str, rel_path: str):
@@ -76,18 +99,24 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
     def test_capture_stock_rejects_bad_bdf_and_path_traversal(self) -> None:
         script = str(ROOT / "tools/ioctl_capture/capture_stock.sh")
         for bad_bdf in ("", "0000:01:00.0;id", "0000:01:00.8", "0000:01:00.A", "ffff:ff:ff.0"):
-            env = {**os.environ, "NV_RS_CAPTURE_BDF": bad_bdf}
+            env = capture_env(NV_RS_CAPTURE_BDF=bad_bdf)
             res = subprocess.run(["sh", script, "swap"], env=env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 2, f"bdf={bad_bdf!r}: {res.stdout}{res.stderr}")
 
         for bad_name in ("../escape", "/abs", "a/../b", "bad name", "trailing/"):
-            res = subprocess.run(["sh", script, "run", bad_name, "--", "true"], capture_output=True, text=True)
+            res = subprocess.run(
+                ["sh", script, "run", bad_name, "--", "true"],
+                env=capture_env(), capture_output=True, text=True)
             self.assertEqual(res.returncode, 2, f"name={bad_name!r}: {res.stdout}{res.stderr}")
 
-        res_nocmd = subprocess.run(["sh", script, "run", "okname", "--"], capture_output=True, text=True)
+        res_nocmd = subprocess.run(
+            ["sh", script, "run", "okname", "--"],
+            env=capture_env(), capture_output=True, text=True)
         self.assertEqual(res_nocmd.returncode, 2, res_nocmd.stdout + res_nocmd.stderr)
 
-        res_extra = subprocess.run(["sh", script, "restore", "extra"], capture_output=True, text=True)
+        res_extra = subprocess.run(
+            ["sh", script, "restore", "extra"],
+            env=capture_env(), capture_output=True, text=True)
         self.assertEqual(res_extra.returncode, 2, res_extra.stdout + res_extra.stderr)
 
     def test_capture_stock_run_propagates_exit_code_and_creates_subdir(self) -> None:
@@ -109,6 +138,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact.chmod(0o644)
             ok = subprocess.run(
                 ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
+                env=capture_env(),
                 capture_output=True,
                 text=True,
             )
@@ -126,10 +156,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             private_root = tmp_root / "private-run"
             isolated = subprocess.run(
                 ["sh", tmp_script, "run", "isolated", "--", "sh", "-c", "echo isolated"],
-                env={
-                    **os.environ,
-                    "NV_CAPTURE_ROOT": str(private_root),
-                },
+                env=capture_env(NV_CAPTURE_ROOT=str(private_root)),
                 capture_output=True,
                 text=True,
             )
@@ -148,7 +175,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact.chmod(0o644)
             refused = subprocess.run(
                 ["sh", tmp_script, "run", "sub/preflight_case", "--", "true"],
-                env={**os.environ, "CAPTURE_TIMEOUT": "0"},
+                env=capture_env(CAPTURE_TIMEOUT="0"),
                 capture_output=True,
                 text=True,
             )
@@ -160,6 +187,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
+                env=capture_env(),
                 capture_output=True,
                 text=True,
             )
@@ -172,7 +200,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits ordinary non-zero workload exits when
             # ioctl records were captured, but keeps sudo failures, empty captures (0 records),
             # launch errors (126/127), and timeouts (124) fatal.
-            allow_env = {**os.environ, "NV_CAPTURE_ALLOW_WORKLOAD_FAIL": "1"}
+            allow_env = capture_env(NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1")
             allowed = subprocess.run(
                 [
                     "sh",
@@ -203,7 +231,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             sudo_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/sudo_fail", "--", "true"],
-                env={**allow_env, "CAPTURE_SUDO": "false"},
+                env=capture_env(
+                    NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1", CAPTURE_SUDO="false"),
                 capture_output=True,
                 text=True,
             )
@@ -245,6 +274,153 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
         self.assertIn('NV_CAPTURE_BUILD_DIR="$run_dir/.build"', source)
         self.assertNotIn('captures/ours/$name.jsonl', source)
 
+    def test_replay_live_serializes_handoff_and_survives_parent_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tool_dir = root / "tools/ioctl_capture"
+            tool_dir.mkdir(parents=True)
+            (root / "captures/golden").mkdir(parents=True)
+            (root / "captures/golden/stock-620.73.04.json").write_text("{}\n")
+            (root / "tools/fake-nvidia-rs").write_text("")
+            (root / "tools/dev_health.sh").write_text("#!/bin/sh\nexit 0\n")
+
+            source = (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
+            module_check = (
+                '[ -d /sys/module/nvidia_rs ] || '
+                '{ echo "nvidia_rs is not loaded"; exit 1; }'
+            )
+            self.assertIn(module_check, source)
+            source = source.replace(
+                module_check,
+                '[ -f tools/fake-nvidia-rs ] || '
+                '{ echo "nvidia_rs is not loaded"; exit 1; }',
+            )
+            script = tool_dir / "replay_live.sh"
+            script.write_text(source)
+
+            (tool_dir / "capture_stock.sh").write_text(textwrap.dedent("""\
+                #!/bin/sh
+                set -eu
+                [ "$1" = "run" ] || exit 2
+                name=$2
+                shift 2
+                [ "$1" = "--" ] && shift
+                capture_root=${NV_CAPTURE_ROOT:?}
+                mkdir -p "$capture_root"
+                printf '{}\\n' > "$capture_root/$name.jsonl"
+                : > "$capture_root/$name.stdout"
+                : > "$capture_root/$name.stderr"
+                printf 'exit=0 records=1\\n' > "$capture_root/$name.verdict"
+                if [ -n "${FAKE_CAPTURE_BLOCK:-}" ]; then
+                    trap '' HUP TERM INT
+                    : > "$FAKE_CAPTURE_MARKER"
+                    sleep "$FAKE_CAPTURE_BLOCK"
+                    : > "$FAKE_CAPTURE_DONE"
+                fi
+                """))
+            (tool_dir / "replay_diff.py").write_text(textwrap.dedent("""\
+                #!/usr/bin/env python3
+                import json
+                import os
+                from pathlib import Path
+                import sys
+
+                candidate = Path(sys.argv[4])
+                verdict = candidate.with_suffix(".verdict")
+                if not verdict.is_file():
+                    raise SystemExit(f"missing verdict for {candidate}")
+                baseline = Path(sys.argv[sys.argv.index("--baseline") + 1])
+                update = "--update-baseline" in sys.argv
+                if update:
+                    baseline.parent.mkdir(parents=True, exist_ok=True)
+                    baseline.write_text("[]\\n")
+                record = {
+                    "candidate": str(candidate),
+                    "verdict": str(verdict),
+                    "baseline": str(baseline),
+                    "update": update,
+                }
+                with open(os.environ["FAKE_DIFF_LOG"], "a") as log:
+                    log.write(json.dumps(record) + "\\n")
+                """))
+
+            diff_log = root / "diff.jsonl"
+            normal = subprocess.run(
+                ["sh", str(script), "--update"],
+                cwd=root,
+                env=capture_env(FAKE_DIFF_LOG=str(diff_log)),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(normal.returncode, 0, normal.stdout + normal.stderr)
+            records = [json.loads(line) for line in diff_log.read_text().splitlines()]
+            self.assertEqual(len(records), 3)
+            for record in records:
+                candidate = Path(record["candidate"])
+                verdict = Path(record["verdict"])
+                self.assertTrue(candidate.is_file())
+                self.assertTrue(verdict.is_file())
+                self.assertEqual(candidate.parent, verdict.parent)
+                self.assertTrue(candidate.parent.name.startswith("replay."))
+                self.assertTrue(record["update"])
+
+            marker = root / "capture.started"
+            done = root / "capture.done"
+            block_env = capture_env(
+                FAKE_CAPTURE_BLOCK="3",
+                FAKE_CAPTURE_MARKER=str(marker),
+                FAKE_CAPTURE_DONE=str(done),
+                FAKE_DIFF_LOG=str(root / "blocked-diff.jsonl"),
+            )
+            first = None
+            try:
+                with (root / "first.stdout").open("w") as stdout, \
+                        (root / "first.stderr").open("w") as stderr:
+                    first = subprocess.Popen(
+                        ["sh", str(script)],
+                        cwd=root,
+                        env=block_env,
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                    deadline = time.monotonic() + 5
+                    while not marker.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(marker.exists(), "fake capture did not start")
+
+                    overlap = subprocess.run(
+                        ["sh", str(script)], cwd=root, env=block_env,
+                        capture_output=True, text=True, timeout=5)
+                    self.assertEqual(overlap.returncode, 2, overlap.stdout + overlap.stderr)
+                    self.assertIn("another live replay", overlap.stderr)
+
+                    first.terminate()
+                    first.wait(timeout=5)
+                    after_parent = subprocess.run(
+                        ["sh", str(script)], cwd=root, env=block_env,
+                        capture_output=True, text=True, timeout=5)
+                    self.assertEqual(
+                        after_parent.returncode, 2,
+                        after_parent.stdout + after_parent.stderr,
+                    )
+                    self.assertIn("another live replay", after_parent.stderr)
+
+                    deadline = time.monotonic() + 6
+                    while not done.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(done.exists(), "surviving capture child did not finish")
+            finally:
+                if first is not None and first.poll() is None:
+                    first.terminate()
+                    first.wait(timeout=5)
+
+            released = subprocess.run(
+                ["sh", str(script)], cwd=root,
+                env=capture_env(FAKE_DIFF_LOG=str(root / "released-diff.jsonl")),
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
+
     def test_replay_live_arguments_without_golden(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -253,7 +429,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             script.write_text((ROOT / "tools/ioctl_capture/replay_live.sh").read_text())
 
             def run(*args):
-                return subprocess.run(["sh", script, *args], capture_output=True, text=True, timeout=5)
+                return subprocess.run(
+                    ["sh", script, *args], env=capture_env(),
+                    capture_output=True, text=True, timeout=5)
 
             for flag in ("-h", "--help"):
                 result = run(flag)
@@ -268,7 +446,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, args)
                 self.assertIn("usage:", result.stderr)
 
-            pinned_env = {**os.environ, "NV_CAPTURE_PCI_BUS_ID": "0000:b3:00.0"}
+            pinned_env = capture_env(NV_CAPTURE_PCI_BUS_ID="0000:b3:00.0")
             for args in ((), ("--update",)):
                 result = subprocess.run(
                     ["sh", script, *args],

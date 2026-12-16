@@ -15,9 +15,13 @@ whose committed golden and baseline it owns.  It rejects a nonempty
 PCI-pinned device, and compare that pair with the matching pinned stock
 reference rather than the ordinary golden or baseline.  Each live-replay
 invocation takes an exclusive checkout lock and writes its transcript,
-verdict, stdout, and stderr to one private run-specific directory.  Concurrent
-live replays are therefore serialized through comparison and any baseline
-update, and one invocation cannot consume another invocation's transcript.
+verdict, stdout, and stderr to one private run-specific directory.  At most one
+live replay is admitted in a checkout; a concurrent invocation is refused.  The
+lock remains inherited through capture and comparison, so a surviving child
+keeps the handoff fail-closed if the replay parent is interrupted, and one
+invocation cannot consume another invocation's transcript.  If a capture times
+out, confirm that its surviving workload has exited before retrying; never
+remove or replace the lock file to force progress.
 
 ## Compare saved recordings offline
 
@@ -28,6 +32,11 @@ python3 tools/ioctl_capture/replay_diff.py diff \
   captures/golden/stock-620.73.04.json cuda-basic \
   captures/ours/cuda-basic.jsonl
 ```
+
+`captures/ours/cuda-basic.jsonl` in this example is a conventional saved
+recording.  `replay_live.sh` writes each invocation below
+`captures/ours/replay.XXXXXX/` and prints that run directory; use the printed
+path when comparing a live-replay candidate.
 
 The arguments after `diff` are the golden file, its workload name, and the
 candidate JSONL file. The committed golden contains `nvidia-smi-L`,
@@ -279,7 +288,9 @@ before the candidate command:
 ```sh
 export NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF"
 
+# check_driver is defined in the earlier block and must remain in this shell.
 # The approved swap must already have put the stock driver in place.
+check_driver nvidia nvidia_rs || exit 1
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
@@ -287,6 +298,8 @@ NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
   python3 tools/ioctl_capture/cuda_basic.py || exit 1
 
 # Restore and verify nvidia_rs before this command.
+sh tools/ioctl_capture/capture_stock.sh restore || exit 1
+check_driver nvidia_rs nvidia || exit 1
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
@@ -633,7 +646,8 @@ The comparison does not validate GPU execution or memory contents.
   (top struct before/after, and the RM_CONTROL/RM_ALLOC parameter buffer) as JSONL. It only reads
   memory. Nested pointers inside parameter buffers are not followed.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
-  (record into `captures/NAME.jsonl`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
+  (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
+  `NV_CAPTURE_BUILD_DIR` defaults to `<artifact-root>/.build`.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
   `diff` aligns a candidate with it step by step and gates on a baseline.

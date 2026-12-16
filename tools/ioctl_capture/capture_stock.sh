@@ -2,7 +2,7 @@
 # Swaps the laptop GPU to the stock NVIDIA open modules, records userspace ioctls, swaps back.
 #
 #   sh tools/ioctl_capture/capture_stock.sh swap      # unload nvidia_rs, load stock nvidia + nvidia-uvm
-#   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into captures/NAME.jsonl (+ .stdout/.stderr/.verdict)
+#   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into <artifact-root>/NAME.jsonl (+ .stdout/.stderr/.verdict)
 #   sh tools/ioctl_capture/capture_stock.sh restore   # unload stock, reload nvidia_rs via dev_reload.sh
 #
 # NV_CAPTURE_LIBRARY_PATH overrides the workload library path after CAPTURE_SUDO.

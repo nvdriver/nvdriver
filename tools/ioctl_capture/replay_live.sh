@@ -47,13 +47,20 @@ command -v flock >/dev/null 2>&1 || {
     exit 2
 }
 # Keep this lock file in place: replacing it would let a new process lock a
-# different inode while this invocation still owns the old one.
-exec 9>>"$PWD/captures/.replay.lock" || {
+# different inode while this invocation still owns the old one.  The descriptor
+# stays inherited by capture and comparison children, so a surviving child
+# keeps the handoff fail-closed if this parent is interrupted.
+lock_path="$PWD/captures/ours/.replay.lock"
+exec 9>>"$lock_path" || {
     echo "could not open the live-replay lock" >&2
     exit 2
 }
 flock -n 9 || {
     echo "another live replay is running in this checkout; refusing to overlap" >&2
+    exit 2
+}
+[ "/proc/$$/fd/9" -ef "$lock_path" ] || {
+    echo "live-replay lock file was replaced; refusing a split lock" >&2
     exit 2
 }
 run_dir=$(mktemp -d "$PWD/captures/ours/replay.XXXXXX") || {
@@ -71,7 +78,6 @@ for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python
     # shellcheck disable=SC2086
     NV_CAPTURE_ROOT="$run_dir" NV_CAPTURE_BUILD_DIR="$run_dir/.build" \
         CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 \
-        sh -c 'exec 9>&-; exec "$@"' _ \
         sh tools/ioctl_capture/capture_stock.sh run "$name" -- $cmd >/dev/null
     cap_rc=$?
     if [ "$cap_rc" -eq 124 ]; then
@@ -93,8 +99,7 @@ for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python
         rc=1
         continue
     fi
-    sh -c 'exec 9>&-; exec "$@"' _ \
-        python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
+    python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
         "$run_dir/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
 done
 exit $rc
