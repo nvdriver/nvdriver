@@ -195,48 +195,44 @@ check(r"""
 use std::{ptr, sync::atomic::{AtomicBool,AtomicUsize,Ordering::SeqCst}};
 static FAIL_FIRST: AtomicBool = AtomicBool::new(true);
 static FREED: AtomicUsize = AtomicUsize::new(0);
-static SCHEDULED: AtomicBool = AtomicBool::new(false);
+static TLB_FLUSH_PENDING: AtomicBool = AtomicBool::new(true);
 struct SysmemPageTree {
-    active: bool, gpu_id: u32, root_phys: u64, managed_flush_owner: Option<usize>
+    active: bool, gpu_id: u32, owner: usize, closed_owner: u16, drain_flush_failed: bool
 }
 static mut PAGE_TREES: [SysmemPageTree;2] = [
-    SysmemPageTree{active:true,gpu_id:1,root_phys:101,managed_flush_owner:None},
-    SysmemPageTree{active:true,gpu_id:2,root_phys:102,managed_flush_owner:Some(22)}
+    SysmemPageTree{active:true,gpu_id:1,owner:usize::MAX,closed_owner:11,drain_flush_failed:false},
+    SysmemPageTree{active:true,gpu_id:2,owner:usize::MAX,closed_owner:22,drain_flush_failed:false}
 ];
-struct ManagedRange {pending_free:bool, owner:usize, pages:u32, cpu_pages:usize}
+struct ManagedRange {pending_free:bool, owner:usize, closed_owner:u16, pages:u32, cpu_pages:usize}
 impl ManagedRange {
-    fn empty()->Self{Self{pending_free:false,owner:0,pages:0,cpu_pages:0}}
+    fn empty()->Self{Self{pending_free:false,owner:0,closed_owner:0,pages:0,cpu_pages:0}}
+""" + function('uvm_node.rs','fn matches_tree(') + r"""
 }
 static mut MANAGED_RANGES: [ManagedRange;2] = [
-    ManagedRange{pending_free:true,owner:11,pages:1,cpu_pages:1},
-    ManagedRange{pending_free:true,owner:22,pages:1,cpu_pages:2}
+    ManagedRange{pending_free:true,owner:usize::MAX,closed_owner:11,pages:1,cpu_pages:1},
+    ManagedRange{pending_free:true,owner:usize::MAX,closed_owner:22,pages:1,cpu_pages:2}
 ];
-mod rmapi_node {
-    pub unsafe fn flush_gpu_tlb_trylock(_:u32,_:u64)->bool{false}
-    pub unsafe fn flush_gpu_tlb_completed(gpu:u32,phys:u64)->bool{
-        assert_eq!(phys,100+gpu as u64);
-        gpu!=1 || !super::FAIL_FIRST.load(super::SeqCst)
-    }
+fn managed_tlb_flushed(tree:&SysmemPageTree,locked:bool)->bool{
+    assert!(locked);
+    tree.gpu_id!=1 || !FAIL_FIRST.load(SeqCst)
 }
-unsafe fn nv_rs_uvm_schedule_deferred_drain(){SCHEDULED.store(true,SeqCst)}
 fn free_managed_backing_pages(n:usize,p:usize){
     assert_eq!(n,1);
     assert_eq!(FREED.fetch_or(p,SeqCst)&p,0);
 }
-""" + function('uvm_node.rs','fn flush_managed_tree(') +
-      function('uvm_node.rs','fn drain_deferred_tlb_and_frees(') + r"""
+""" + function('uvm_node.rs','fn drain_deferred_tlb_and_frees(') + r"""
 fn main(){
-    assert!(!flush_managed_tree(unsafe{&mut PAGE_TREES[0]},11,false));
-    assert!(SCHEDULED.load(SeqCst));
-    assert!(drain_deferred_tlb_and_frees(true));
+    drain_deferred_tlb_and_frees(true);
+    assert!(TLB_FLUSH_PENDING.load(SeqCst));
     assert_eq!(FREED.load(SeqCst),2);
     FAIL_FIRST.store(false,SeqCst);
-    assert!(!drain_deferred_tlb_and_frees(true));
+    drain_deferred_tlb_and_frees(true);
+    assert!(!TLB_FLUSH_PENDING.load(SeqCst));
     assert_eq!(FREED.load(SeqCst),3);
-    assert!(!drain_deferred_tlb_and_frees(true));
+    drain_deferred_tlb_and_frees(true);
 }
 """)
-print('managed retries retain only the affected owner and free exactly once PASS')
+print('managed retries retain only the affected closed owner and free exactly once PASS')
 
 # A blocked peer must not keep the timer running, even if the worker has
 # to resume from its cursor more than once. A state change wakes all of them.

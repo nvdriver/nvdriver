@@ -580,6 +580,61 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
     })
 }
 
+/// The PERF TEST SPEC record of the VBIOS as stock 580.178.04 keeps it (perf `+0x88198`) and
+/// returns it through RM control `0x2080a034` (`_nv058407rm`), in reply byte order: bytes 0-5
+/// and 8-19. Bytes 6-7 are never written by stock and stay 0 here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerfTestSpec {
+    pub reply: [u8; 20],
+}
+
+/// Reads the PERF TEST SPEC table (BIT `'P'` version 2 data dword 17) from the PROM.
+///
+/// Stock (`_nv000248rm`, `reports/perf-test-spec-rea/`) reads header bytes 0-1, ignores the
+/// version byte, and unpacks `3b1w1d4b` when the header size is 13 or `3b1w1d5b` when it is 14
+/// or more. It stores `byte2 << 8`, the word at 3, the dword at 5, bytes 9-12 and
+/// `byte13 << 8` (0 in the 13-byte form).
+///
+/// `None`, which keeps the zero reply, when there is no version 2 `'P'` token reaching dword
+/// 17, the pointer is 0, the header size is below 13 (stock: `0xffff`, record not written), or
+/// the table runs past the PROM window (stock: unpack error, record not written). For pointer
+/// 0 this deliberately differs from stock, which reads the image header at offset 0 as a table.
+#[inline(never)]
+pub fn read_prom_perf_test_spec(mut rd32: impl FnMut(u64) -> u32) -> Option<PerfTestSpec> {
+    let tables = prom_perf_tables(&mut rd32)?;
+    if tables.perf_token_size < 0x48 {
+        return None;
+    }
+    let raw = prom_u32(&mut rd32, tables.perf_token_ptr + 0x44);
+    let ptr = adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)?;
+    let size = if ptr.checked_add(2)? <= PROM_BYTES {
+        prom_u8(&mut rd32, ptr + 1)
+    } else {
+        return None;
+    };
+    let long = match size {
+        0..=12 => return None,
+        13 => false,
+        _ => true,
+    };
+    if ptr.checked_add(if long { 14 } else { 13 })? > PROM_BYTES {
+        return None;
+    }
+    let mut reply = [0u8; 20];
+    put(&mut reply, 0, u32::from(prom_u8(&mut rd32, ptr + 2)) << 8);
+    crate::le::idx::put_u16(&mut reply, 4, prom_u16(&mut rd32, ptr + 3));
+    put(&mut reply, 8, prom_u32(&mut rd32, ptr + 5));
+    let mut k = 0u32;
+    while k < 4 {
+        reply[12 + k as usize] = prom_u8(&mut rd32, ptr + 9 + k);
+        k += 1;
+    }
+    if long {
+        put(&mut reply, 16, u32::from(prom_u8(&mut rd32, ptr + 13)) << 8);
+    }
+    Some(PerfTestSpec { reply })
+}
+
 /// Decodes the Clock Domains 3.0/3.5 header (`BIT 'C'[2]`, `clocksHAL` at `+4`, `_nv059905rm`),
 /// returning `(cptr, gpc_idx, gpc_div2, mclk_idx)`.
 fn prom_clocks_domain_map(
@@ -871,6 +926,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         perf_token_size: _,
         image0_end,
         expansion_delta,
+        ..
     } = prom_perf_tables(&mut rd32)?;
 
     // Maxwell (P-state Table 4.0): only the P0 memory clock is taken. The graphics clocks of
@@ -3295,6 +3351,77 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
     None
 }
 
+/// Reads the Total GPU Power (TGP) policy envelope `(min_mw, default_mw, max_mw)` from
+/// PROM VBIOS Power Policy Table 3.x (`BIT 'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`,
+/// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
+/// `gpu::gv100_pmu_tables::pwr_policy_tgp_limits`).
+#[inline(never)]
+pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
+    const TOKEN_PERF: u8 = 0x50;
+    const PWR_POLICY_SLOT: u32 = 0x2c;
+
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
+
+    let mut pwr_policy_raw = 0u32;
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(&mut rd32, p) != TOKEN_PERF || prom_u8(&mut rd32, p + 1) != 2 {
+            continue;
+        }
+        let tsize = u32::from(prom_u16(&mut rd32, p + 2));
+        let Some(dptr) = adjust_prom_ptr(
+            prom_bit_token_pointer(&mut rd32, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        ) else {
+            continue;
+        };
+        if tsize > PROM_BYTES - dptr || tsize < PWR_POLICY_SLOT + 4 {
+            continue;
+        }
+        pwr_policy_raw = prom_u32(&mut rd32, dptr + PWR_POLICY_SLOT);
+    }
+
+    let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
+    if ptr.checked_add(4)? > PROM_BYTES {
+        return None;
+    }
+    let ver = prom_u8(&mut rd32, ptr);
+    if !(0x30..0x40).contains(&ver) {
+        return None;
+    }
+    let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
+    let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
+    let ent_cnt = u32::from(prom_u8(&mut rd32, ptr + 3));
+    if hdr_sz <= 0x0a
+        || ent_sz < 14
+        || ent_cnt == 0
+        || ent_cnt > 32
+        || ptr.checked_add(hdr_sz)? > PROM_BYTES
+    {
+        return None;
+    }
+    let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + 0x0a));
+    if tgp_idx >= ent_cnt {
+        return None;
+    }
+    let entry = ptr
+        .checked_add(hdr_sz)?
+        .checked_add(tgp_idx.checked_mul(ent_sz)?)?;
+    if entry.checked_add(14)? > PROM_BYTES {
+        return None;
+    }
+    let limits = PwrLimits {
+        min_mw: prom_u32(&mut rd32, entry + 2),
+        default_mw: prom_u32(&mut rd32, entry + 6),
+        max_mw: prom_u32(&mut rd32, entry + 10),
+    };
+    (limits.is_ordered() && limits.max_mw <= 1_000_000).then_some(limits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3355,6 +3482,122 @@ mod tests {
         prom[0x1bc..0x1c2].copy_from_slice(&[id, version, s[0], s[1], 0x00, 0x04]);
         prom[0x400 + 0x43] = flags;
         prom
+    }
+
+    /// PROM with a checksummed BIT header, one `'P'` token (`version`, `size`) at 0x400 whose
+    /// dword 17 is `table`, and `bytes` written at `table` when it falls inside the array.
+    fn prom_with_perf_test_spec(version: u8, size: u16, table: u32, bytes: &[u8]) -> [u8; 0x600] {
+        let mut prom = [0u8; 0x600];
+        bit_header_at(&mut prom, 0x1b0, 12, 6, 1, true);
+        let s = size.to_le_bytes();
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', version, s[0], s[1], 0x00, 0x04]);
+        prom[0x444..0x448].copy_from_slice(&table.to_le_bytes());
+        let at = table as usize;
+        if at != 0 && at + bytes.len() <= prom.len() {
+            prom[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        prom
+    }
+
+    /// The reply bytes for a PERF TEST SPEC table, or `None`.
+    fn perf_test_spec_of(prom: &[u8]) -> Option<[u8; 20]> {
+        read_prom_perf_test_spec(prom_reader(prom)).map(|spec| spec.reply)
+    }
+
+    fn hex20(text: &str) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        for (index, byte) in text.split_whitespace().enumerate() {
+            out[index] = u8::from_str_radix(byte, 16).unwrap();
+        }
+        out
+    }
+
+    /// Stock replies with the 2-byte padding shown as `00`: the Quadro K1200 and Tesla M10
+    /// replies captured under stock by SAFry76 (#1382), and the GTX 750 Ti reply of stock's
+    /// own instructions under Unicorn. The tables are rebuilt from those replies.
+    #[test]
+    fn perf_test_spec_matches_the_qualified_stock_replies() {
+        let cases: [(&[u8], &str); 3] = [
+            (
+                &[
+                    0x10, 0x0e, 0x4c, 0x00, 0x00, 0x3f, 0x42, 0x0f, 0x00, 0x01, 0x82, 0x00, 0x1e,
+                    0x51,
+                ],
+                "00 4c 00 00 00 00 00 00 3f 42 0f 00 01 82 00 1e 00 51 00 00",
+            ),
+            (
+                &[0x10, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+            ),
+            (
+                &[
+                    0x10, 0x0e, 0x45, 0x00, 0x00, 0x3f, 0x42, 0x0f, 0x00, 0x02, 0x82, 0x00, 0x1e,
+                    0x47,
+                ],
+                "00 45 00 00 00 00 00 00 3f 42 0f 00 02 82 00 1e 00 47 00 00",
+            ),
+        ];
+        for (table, reply) in cases {
+            let prom = prom_with_perf_test_spec(2, 0x68, 0x500, table);
+            assert_eq!(perf_test_spec_of(&prom), Some(hex20(reply)));
+        }
+    }
+
+    /// Stock (`_nv000248rm`) ignores the version byte, takes size 13 as the short form (no byte
+    /// 13) and any size from 14 up as the long form.
+    #[test]
+    fn perf_test_spec_header_size_selects_the_form_and_the_version_is_ignored() {
+        let long = [
+            0x10, 0x0e, 0x45, 0x00, 0x00, 0x3f, 0x42, 0x0f, 0x00, 0x02, 0x82, 0x00, 0x1e, 0x47,
+        ];
+        let expected = hex20("00 45 00 00 00 00 00 00 3f 42 0f 00 02 82 00 1e 00 47 00 00");
+        let mut short = long;
+        short[1] = 0x0d;
+        let mut short_reply = expected;
+        short_reply[17] = 0;
+        let prom = prom_with_perf_test_spec(2, 0x68, 0x500, &short);
+        assert_eq!(perf_test_spec_of(&prom), Some(short_reply));
+        let mut version = long;
+        version[0] = 0x20;
+        let prom = prom_with_perf_test_spec(2, 0x68, 0x500, &version);
+        assert_eq!(perf_test_spec_of(&prom), Some(expected));
+        let mut wide = long;
+        wide[1] = 0x40;
+        let prom = prom_with_perf_test_spec(2, 0x68, 0x500, &wide);
+        assert_eq!(perf_test_spec_of(&prom), Some(expected));
+    }
+
+    /// No record, so the reply keeps zero fields: a header size below 13 (stock returns 0xffff
+    /// and writes nothing), a table past the PROM window (stock's unpack fails), pointer 0
+    /// (stock reads the image header at offset 0; not reproduced), a `'P'` token too short for
+    /// dword 17, and a version 1 token.
+    #[test]
+    fn perf_test_spec_is_absent_for_unusable_tables() {
+        let mut small = [0u8; 14];
+        small[0] = 0x10;
+        small[1] = 0x0c;
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(2, 0x68, 0x500, &small)),
+            None
+        );
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(2, 0x68, 0, &[])),
+            None
+        );
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(2, 0x68, PROM_BYTES - 10, &[])),
+            None
+        );
+        let table = [0x10, 0x0e, 0x45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x47];
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(2, 0x44, 0x500, &table)),
+            None
+        );
+        assert_eq!(
+            perf_test_spec_of(&prom_with_perf_test_spec(1, 0x68, 0x500, &table)),
+            None
+        );
+        assert_eq!(read_prom_perf_test_spec(|_| 0), None);
     }
 
     fn prom_reader(prom: &[u8]) -> impl FnMut(u64) -> u32 + '_ {
@@ -4841,5 +5084,46 @@ mod tests {
             fan_cooler_get_status(Some(0x8000), &mut st),
             status::INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn read_prom_vbios_pwr_limits_parses_gm200_980ti_policy30() {
+        let mut prom = prom_with_tokens(8, &[(0x50, 2, 0x30, 0x300)]);
+        bit_header_at(&mut prom, 0x1b0, 12, 8, 1, true);
+        prom[0x400 + 0x43] = 0;
+        prom[0x500 + 0x43] = 0;
+        // BIT 'P' +0x2c -> Power Policy Table 3.0 at 0x380.
+        prom[0x300 + 0x2c..0x300 + 0x30].copy_from_slice(&0x0380u32.to_le_bytes());
+        // Header from physical MSI GeForce GTX 980 Ti (GM200, 1462:3232, VBIOS 84.00.36.00.07):
+        // ver=0x30, hdr_sz=31, ent_sz=46, ent_cnt=15, tgpPolicyIdx=5.
+        prom[0x380] = 0x30;
+        prom[0x381] = 31;
+        prom[0x382] = 46;
+        prom[0x383] = 15;
+        prom[0x38a] = 5;
+        let e5 = 0x380 + 31 + 5 * 46;
+        prom[e5] = 0x21;
+        prom[e5 + 1] = 0x03;
+        prom[e5 + 2..e5 + 6].copy_from_slice(&150_000u32.to_le_bytes());
+        prom[e5 + 6..e5 + 10].copy_from_slice(&275_000u32.to_le_bytes());
+        prom[e5 + 10..e5 + 14].copy_from_slice(&300_000u32.to_le_bytes());
+
+        assert_eq!(
+            read_prom_vbios_pwr_limits(prom_reader(&prom)),
+            Some(PwrLimits {
+                min_mw: 150_000,
+                default_mw: 275_000,
+                max_mw: 300_000,
+            })
+        );
+
+        // Out-of-range tgpPolicyIdx (0xff) yields None.
+        prom[0x38a] = 0xff;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
+
+        // Non-3.x version yields None.
+        prom[0x38a] = 5;
+        prom[0x380] = 0x20;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
     }
 }

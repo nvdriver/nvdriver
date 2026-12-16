@@ -4076,6 +4076,45 @@ fn nvml_complete_parity_controls() {
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
 }
 
+/// `0x2080a034` (`_nv058407rm`) writes bytes 0-5 and 8-19 and never bytes 6-7, with or without
+/// a PERF TEST SPEC record; a buffer under 20 bytes is refused before anything is written.
+#[test]
+fn perf_get_info_a034_keeps_the_padding_bytes() {
+    use super::ctrl_ext;
+    use super::nvml_ctrl::PerfTestSpec;
+
+    let mut reply = [0u8; 20];
+    reply[1] = 0x4c;
+    reply[8..12].copy_from_slice(&0x000f_423fu32.to_le_bytes());
+    reply[12..16].copy_from_slice(&[0x01, 0x82, 0x00, 0x1e]);
+    reply[17] = 0x51;
+    let spec = PerfTestSpec { reply };
+
+    let mut params = [0xa5u8; 20];
+    assert_eq!(
+        ctrl_ext::perf_get_info_a034(&mut params, Some(&spec)),
+        status::OK
+    );
+    let mut expected = reply;
+    expected[6] = 0xa5;
+    expected[7] = 0xa5;
+    assert_eq!(params, expected);
+
+    let mut params = [0xa5u8; 20];
+    assert_eq!(ctrl_ext::perf_get_info_a034(&mut params, None), status::OK);
+    let mut zeros = [0u8; 20];
+    zeros[6] = 0xa5;
+    zeros[7] = 0xa5;
+    assert_eq!(params, zeros);
+
+    let mut short = [0xa5u8; 19];
+    assert_eq!(
+        ctrl_ext::perf_get_info_a034(&mut short, Some(&spec)),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, [0xa5u8; 19]);
+}
+
 /// `0x2080a709` (`_nv058610rm`) returns GPU+0x6b40 as a u64. Stock's HAL binder sets it to
 /// 8,000,000 on Maxwell and 20,000,000 on Pascal and GV100; other chips keep 0 here.
 #[test]
@@ -24661,6 +24700,179 @@ fn gm107_graphics_caps_match_stock() {
         &hex("b0620000000000010000001000080010100000001c8000")[..]
     );
     assert_eq!(params[0x28], 1);
+}
+
+/// A device and subdevice on a pre-GSP GPU with `boot0` and a GR floorsweeping record.
+fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32) {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = (pci_id >> 16) as u16;
+    let mut facts = GpuFacts::new(boot0, pci_id, 0, boot0 as u8);
+    facts.gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0b11,
+        tpc_masks: [0b11111, 0b1111, 0, 0, 0, 0, 0, 0],
+    });
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    (node, call, owner, device, subdevice)
+}
+
+/// GR_GET_CAPS on a GTX 1060 3GB (GP106, 10de:1c02) in all three layouts, against stock 580.196.07
+/// on that card [O]. Before, `0x801102` was INVALID_ARGUMENT (the NVIDIA Vulkan ICD then fails
+/// `vkCreateInstance`), `0x801109` gave unrelated bytes and `0x20801227` the GV100 table.
+#[test]
+fn gp106_graphics_caps_match_stock_in_all_three_layouts() {
+    let stock = hex("b062000000000001000000100108001010000000048300");
+    let (mut node, call, owner, device, subdevice) = pre_gsp_caps_node(0x1360_00a1, 0x1c02_10de);
+    let mut engine = super::channel::NoEngine;
+    let mut query = |object, cmd, params: &mut [u8], nested: &mut [u8]| {
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, object],
+            cmd,
+            params,
+            nested,
+        )
+    };
+
+    let mut legacy = [0; 16];
+    legacy[..4].copy_from_slice(&23u32.to_le_bytes());
+    legacy[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+    let mut table = [0xa5; 23];
+    assert_eq!(
+        query(device, 0x80_1102, &mut legacy, &mut table),
+        status::OK.0
+    );
+    assert_eq!(&table[..], &stock[..]);
+    // Stock: capsTblSize other than 23, or a null table, is INVALID_ARGUMENT.
+    legacy[0] = 22;
+    assert_eq!(
+        query(device, 0x80_1102, &mut legacy, &mut table),
+        status::INVALID_ARGUMENT.0
+    );
+    legacy[0] = 23;
+    legacy[8..].fill(0);
+    assert_eq!(
+        query(device, 0x80_1102, &mut legacy, &mut table),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // Stock answers for an already populated table filled with 0x00, 0xff, 0x55 and 0xaa.
+    let merged = [
+        (0x00, "0000000000000000000000100000000010000000000300"),
+        (0xff, "fbf3ffffffffbfbfffffffffff7ffffffffffeeffff7ff"),
+        (0x55, "5151555555551515555555555555555555555445555755"),
+        (0xaa, "aaa2aaaaaaaaaaaaaaaaaabaaa2aaaaabaaaaaaaaaa3aa"),
+    ];
+    for cmd in [0x80_1109, CMD_GR_CAPS_V2] {
+        let object = if cmd == CMD_GR_CAPS_V2 {
+            subdevice
+        } else {
+            device
+        };
+        let mut inline = [0u8; 48];
+        assert_eq!(query(object, cmd, &mut inline, &mut []), status::OK.0);
+        assert_eq!(&inline[..23], &stock[..]);
+        assert_eq!(inline[0x28], 1);
+        assert!(inline[23..0x28]
+            .iter()
+            .chain(&inline[0x29..])
+            .all(|&b| b == 0));
+        for (fill, expected) in merged {
+            let mut populated = [0u8; 48];
+            populated[..23].fill(fill);
+            populated[0x28] = 1;
+            assert_eq!(query(object, cmd, &mut populated, &mut []), status::OK.0);
+            assert_eq!(
+                &populated[..23],
+                &hex(expected)[..],
+                "{cmd:#x} fill {fill:#x}"
+            );
+            assert_eq!(populated[0x28], 1);
+        }
+    }
+}
+
+/// The Maxwell/Pascal chips not checked on a card: tables derived from the stock 580.196.07 caps
+/// builder and property initializers [A] (see `pre_gsp_gr_caps`), not observed.
+#[test]
+fn maxwell_pascal_graphics_caps_follow_the_chip_properties() {
+    for (boot0, pci_id, expected) in [
+        (
+            0x1180_00a2u32,
+            0x1347_10deu32,
+            "b0620000000000010000001000080010100000001c8000",
+        ),
+        (
+            0x1200_00a1,
+            0x17c8_10de,
+            "b062000000000001000000100108001010000000058000",
+        ),
+        (
+            0x1240_00a1,
+            0x13c2_10de,
+            "b062000000000001000000100108001010000000058000",
+        ),
+        (
+            0x1260_00a1,
+            0x1401_10de,
+            "b062000000000001000000100108001010000000058000",
+        ),
+        (
+            0x1300_00a1,
+            0x15f8_10de,
+            "b062000000000001000000100108001010000000e48000",
+        ),
+        (
+            0x1320_00a1,
+            0x1b06_10de,
+            "b062000000000001000000100108001010000000048300",
+        ),
+        (
+            0x1340_00a1,
+            0x1b80_10de,
+            "b062000000000001000000100108001010000000048300",
+        ),
+        (
+            0x1370_00a1,
+            0x1c82_10de,
+            "b062000000000001000000100108001010000000048200",
+        ),
+        (
+            0x1380_00a1,
+            0x1d01_10de,
+            "b062000000000001000000100108001010000000048200",
+        ),
+    ] {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, pci_id);
+        let mut engine = super::channel::NoEngine;
+        let mut inline = [0u8; 48];
+        let rc = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, device],
+            0x80_1109,
+            &mut inline,
+            &mut [],
+        );
+        assert_eq!(rc, status::OK.0);
+        assert_eq!(&inline[..23], &hex(expected)[..], "{boot0:#x}");
+    }
 }
 
 /// Pre-GSP `0x2080_1802` / `0x2080_1823` delegate PCIe link capability and control/status indices

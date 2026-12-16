@@ -1854,7 +1854,8 @@ pub struct Channel {
     pub share: u32,
     /// The address space object (0: default space of the device).
     pub space: u32,
-    system_roots: Option<usize>,
+    /// The page directories the channel was built with, as `(address, sysmem)` ([`Table::root_in_use`]).
+    roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
@@ -2033,7 +2034,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub unique: u32,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
-    system_roots: Slab<DynVec<u64, A>, 0, A>,
+    roots: Slab<DynVec<(u64, bool), A>, 0, A>,
     /// Instance blocks that nvidia-uvm holds through `nvUvmInterfaceRetainChannel`.
     uvm_pins: Slab<UvmPin, 0, A>,
     /// Retired channel instance blocks waiting for their last UVM retain to drop.
@@ -2168,9 +2169,9 @@ impl<A: RmAlloc> Table<A> {
             unique: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
+            roots: Slab::new(),
             uvm_pins: Slab::new(),
             deferred_instances: Slab::new(),
-            system_roots: Slab::new(),
         }
     }
 
@@ -3110,7 +3111,7 @@ impl<A: RmAlloc> Table<A> {
                 privileged: request.admin,
             },
         );
-        let system_roots = match built {
+        let roots = match built {
             Ok(roots) => roots,
             Err(error) => {
                 engine.instance_free(request.gpu, id, instance);
@@ -3132,7 +3133,7 @@ impl<A: RmAlloc> Table<A> {
             veid,
             share: share_handle,
             space: space.handle,
-            system_roots,
+            roots,
             notifier,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -3231,8 +3232,8 @@ impl<A: RmAlloc> Table<A> {
         let gpu = physical.gpu;
         let instance = physical.instance;
         let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
-        let mut system_roots = DynVec::new();
-        if physical.directory.sysmem && !system_roots.try_push(physical.directory.address) {
+        let mut roots = DynVec::new();
+        if !roots.try_push((physical.directory.address, physical.directory.sysmem)) {
             return Err(status::NO_MEMORY);
         }
         // `_nv019335rm` -> `_nv040832rm`.
@@ -3274,10 +3275,8 @@ impl<A: RmAlloc> Table<A> {
             else {
                 return Ok(None);
             };
-            if directory.sysmem
-                && !system_roots.contains(&directory.address)
-                && !system_roots.try_push(directory.address)
-            {
+            let root = (directory.address, directory.sysmem);
+            if !roots.contains(&root) && !roots.try_push(root) {
                 return Err(status::NO_MEMORY);
             }
             Ok(Some(PdbWords::new(&directory, space.fault_capable)))
@@ -3359,13 +3358,10 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return Err(result);
         }
-        if system_roots.is_empty() {
+        if roots.is_empty() {
             Ok(None)
         } else {
-            self.system_roots
-                .insert(system_roots)
-                .map(Some)
-                .ok_or(status::NO_MEMORY)
+            self.roots.insert(roots).map(Some).ok_or(status::NO_MEMORY)
         }
     }
 
@@ -5599,12 +5595,13 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    pub(super) fn system_root_in_use(&self, gpu: u32, root: u64) -> bool {
+    /// Whether a channel on `gpu` was built with the page directory at `root` in that aperture.
+    pub(super) fn root_in_use(&self, gpu: u32, root: u64, sysmem: bool) -> bool {
         self.channels.iter().flatten().any(|ch| {
             ch.gpu == gpu
-                && ch
-                    .system_roots
-                    .is_some_and(|slot| self.system_roots[slot].as_ref().unwrap().contains(&root))
+                && ch.roots.is_some_and(|slot| {
+                    self.roots[slot].as_ref().unwrap().contains(&(root, sysmem))
+                })
         })
     }
 
@@ -5612,8 +5609,8 @@ impl<A: RmAlloc> Table<A> {
     // the whole copied `Channel`, which the kernel object may only move as a `memcpy` call.
     #[inline(always)]
     fn free_channel_instance(&mut self, engine: &mut dyn Engine, index: usize, channel: &Channel) {
-        if let Some(slot) = channel.system_roots {
-            self.system_roots.clear_slot(slot);
+        if let Some(slot) = channel.roots {
+            self.roots.clear_slot(slot);
         }
         self.channels.clear_slot(index);
         // A UVM retain pins the instance block: mark the pre-reserved deferred record as
@@ -6160,7 +6157,7 @@ mod unit_tests {
                 pascal_bar1_userd: false,
                 gpfifo: 0,
                 entries: 16,
-                system_roots: None,
+                roots: None,
                 notifier: None,
                 pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6466,7 +6463,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6689,7 +6686,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6920,7 +6917,7 @@ mod unit_tests {
                 userd_pages: 0,
                 gpfifo: 0,
                 entries: 16,
-                system_roots: None,
+                roots: None,
                 notifier: None,
                 pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -7166,7 +7163,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -7245,7 +7242,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -7582,7 +7579,7 @@ mod unit_tests {
             userd_pages: 0x77,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -7626,7 +7623,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -7753,7 +7750,7 @@ mod unit_tests {
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
-                    system_roots: None,
+                    roots: None,
                 });
             }
             (table, client, 0xc56f_0001, 0xc56f_0002)

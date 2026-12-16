@@ -47,6 +47,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
+    /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
+    fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gpc_clk_offset_mhz() -> i32;
@@ -2375,15 +2377,15 @@ impl Ga10xGpu {
         self.mem.fini();
         let mut dma_leaked = false;
         let mut pending_hbm_baseline = 0u32;
-        if !self.gsp.is_null() {
-            let gsp = unsafe { &mut *self.gsp };
-            let fini = gsp.fini();
+        let gsp_ptr = self.gsp;
+        if !gsp_ptr.is_null() {
+            let fini = unsafe { &mut *gsp_ptr }.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
                 dma_leaked = !self.sys.close();
-                drop(unsafe { Heap::from_raw(self.gsp) });
                 self.gsp = ptr::null_mut();
+                drop(unsafe { Heap::from_raw(gsp_ptr) });
             } else {
                 dma_leaked = true;
                 ga10x_gsp::error(
@@ -2438,17 +2440,19 @@ impl Ga10xGpu {
             crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
         }
         self.mem.fini();
-        if !self.gsp.is_null() {
-            unsafe { &mut *self.gsp }.release_os();
+        let gsp_ptr = self.gsp;
+        if !gsp_ptr.is_null() {
+            unsafe { &mut *gsp_ptr }.release_os();
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
     }
 
     fn abandon_dma(&mut self) -> bool {
-        if !self.gsp.is_null() && unsafe { &mut *self.gsp }.abandon_dma_pci() {
-            drop(unsafe { Heap::from_raw(self.gsp) });
+        let gsp_ptr = self.gsp;
+        if !gsp_ptr.is_null() && unsafe { &mut *gsp_ptr }.abandon_dma_pci() {
             self.gsp = ptr::null_mut();
+            drop(unsafe { Heap::from_raw(gsp_ptr) });
         }
         self.sys.abandon_pci() && self.gsp.is_null()
     }
@@ -2916,8 +2920,8 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
 fn publish_heap_locked(gpu_id: u32) {
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
-        let mobile = g.mem.info.is_mobile;
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile) };
+        let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
+        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, gcx) };
         start_client_heap_scrub(gpu_id, g, base, last);
     }
 }
@@ -3011,7 +3015,12 @@ fn end_with_restore(
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            // `ga10x::get(gpu_id)` can no longer return `p`. Drain every in-flight
+            // lock-decoupled fast semsurf pin on `gpu_id` BEFORE `Heap::from_raw(p)`
+            // tears down or frees `Ga10xGpu`.
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             let mut dma_leaked = false;
             let mut pending_hbm = 0u32;
             let mut pci_raw = ptr::null_mut();
@@ -3110,7 +3119,11 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
+            // quarantining/retiring `Ga10xGpu`.
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());
@@ -3262,6 +3275,21 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.state.store(ACTIVE, Ordering::Release);
     run()
+}
+
+/// One slot for a flush test. `clean_stop`: teardown finished and DMA was not left running
+/// (`FREE`). Otherwise the slot has left `ACTIVE` and the stop is not finished (`ENDING`).
+#[cfg(test)]
+pub(crate) fn set_gsp_slot_for_test(gpu_id: u32, clean_stop: bool) {
+    let slot = &SLOTS[0];
+    slot.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+    slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+    slot.pci_token.store(0, Ordering::Relaxed);
+    slot.dsn.store(0, Ordering::Relaxed);
+    slot.dma_leaked.store(false, Ordering::Relaxed);
+    slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
+    slot.state
+        .store(if clean_stop { FREE } else { ENDING }, Ordering::Release);
 }
 
 #[cfg(test)]

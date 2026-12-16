@@ -194,7 +194,11 @@ Suggested first slice, in the project's own style:
 
 1. Extract the 470 module into `analysis/closed-driver-470/` and build the REA project.
 2. Generate the 470 RM control table + per-chip class DB, alongside the existing
-   `tools/build_parity_ledger.py` flow.
+   `tools/build_parity_ledger.py` flow. **Metadata recovery is complete:** the
+   470 oracle yields 216 resource rows, 108 internal class definitions, 49
+   exporting classes, and 1,633 exported methods in
+   `analysis/closed-driver-470/evidence/Kepler470RmControlCatalogue.txt`.
+   This completion does not admit Kepler or authorize live hardware work.
 3. Add a `v470_256_02` driver profile with an `Abi::R470` legacy-RM variant.
 4. Port the complete Kepler HAL required by that profile from the recovered 470
    per-chip bodies; do not substitute the Maxwell HAL or a partial subset.
@@ -205,8 +209,10 @@ Suggested first slice, in the project's own style:
    full/live gate or touch the GPU if any offline check fails.
 7. Only after the offline checks pass, run
    `NV_RS_SKIP_LIVE=0 tools/validate_all.sh`. The explicit value prevents an
-   inherited skip setting from bypassing the live check. The full gate,
-   including the kernel-module gate (36/36) and a live `PASS`, must succeed.
+   inherited skip setting from bypassing the live check, and the script now
+   stops before the live test if any repeated check in the full invocation
+   fails. The full gate, including the kernel-module gate (36/36) and a live
+   `PASS`, must succeed.
 8. Only after steps 4 and 5 are complete and that full gate passes, perform
    initial GK104 bring-up with the diagnostic checks in
    `docs/GPU_BRINGUP_GUIDE.md` (GPU information page, device minor, session

@@ -63,20 +63,30 @@ pub fn gsp_debug_mode(
 
 /// Whether the GPU can have a display engine, so the driver may send display controls such as
 /// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM`. Stock `kdispStatePreInitLocked` returns
-/// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100 (and
-/// GH100) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE. The other families read
-/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`). GH100 is not changed here.
+/// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100, GH100,
+/// and GB100/GB102/GB110/GB112 (`Gb10x`) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE
+/// (`g_gpu_nvoc.c:2129-2151`, `_nv005980rm` in `nv-kernel.o_binary`). GB20B/GB20C (`Gb20y`) use
+/// `gpuFuseSupportsDisplay_e661f0` (constant NV_TRUE); the other families read
+/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`).
 pub const fn has_display(family: GspFirmwareChipFamily) -> bool {
-    !matches!(family, GspFirmwareChipFamily::Ga100)
+    !matches!(
+        family,
+        GspFirmwareChipFamily::Ga100 | GspFirmwareChipFamily::Gh100 | GspFirmwareChipFamily::Gb10x
+    )
 }
 
 /// Whether display is absent, so `kgspPopulateWprMeta_TU102` does not read
 /// NV_PDISP_VGA_WORKSPACE_BASE (0x625f04) and the VGA workspace is the last MiB of FB.
-/// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on Ampere and later; bit 0 set
-/// (and not a PRI error) is fused off. GA100 reads no fuse: stock `gpuFuseSupportsDisplay_d69453`.
+/// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on GA10x/AD10x/GB10B/GB20x; bit 0
+/// set (and not a PRI error) is fused off. GA100/GH100/GB10x read no fuse (constant fused-off:
+/// stock `gpuFuseSupportsDisplay_d69453`); GB20B/GB20C (`Gb20y`) read no fuse (constant present:
+/// stock `gpuFuseSupportsDisplay_e661f0`).
 pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32) -> u32) -> bool {
     if !has_display(family) {
         return true;
+    }
+    if matches!(family, GspFirmwareChipFamily::Gb20y) {
+        return false;
     }
     let reg = if is_turing(family) {
         crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY
@@ -1774,6 +1784,9 @@ impl Radix3 {
 
 pub const LIBOS_ARG_BYTES: usize = 0x20;
 pub const LIBOS_LOG_BYTES: u64 = 0x1_0000;
+/// R620 `GSP_OOM_REPORT_BUFFER_SIZE` (`gsp_oom_report.h`); an independent
+/// contiguous SYSMEM LibOS argument, not WPR partition metadata.
+pub const GSP_OOM_REPORT_BYTES: u64 = 16 * 1024;
 
 /// LibOS region names as `id8` (big-endian ASCII packed into a u64, as `LIBOS_MEMORY_REGION_ID8`).
 pub const fn libos_id8(name: &[u8]) -> u64 {
@@ -3258,6 +3271,13 @@ pub mod static_info {
     /// 0x66c ... `bIsTesla` 0x673, `bIsMobile` 0x674). [A] `_nv041368rm` (kgspInitRm)
     /// reads `+0x674` into GPU+0x94c (`PDB_PROP_GPU_IS_MOBILE`), `+0x675..0x677` into the RTD3 properties, in header order.
     pub const IS_MOBILE: usize = 0x674;
+    /// `bIsGc6Rtd3Allowed`, `bIsGcOffRtd3Allowed` and `bIsGcoffLegacyAllowed`. [D] 580.196.07 `_nv041376rm`
+    /// (`_kgspInitGpuProperties` inlined, 0x716d5e..0x716da6) stores `+0x675` in GPU+0x94e
+    /// (`PDB_PROP_GPU_RTD3_GC6_SUPPORTED`), `+0x677` in GPU+0x959 (`_RTD3_GCOFF_SUPPORTED`) and `+0x678` in GPU+0x958
+    /// (`_LEGACY_GCOFF_SUPPORTED`); `rm_get_power_info` tests +0x94e and the halfword at +0x958.
+    pub const GC6_RTD3: usize = 0x675;
+    pub const GCOFF_RTD3: usize = 0x677;
+    pub const GCOFF_LEGACY: usize = 0x678;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
@@ -3287,6 +3307,29 @@ pub struct StaticInfo {
     pub is_tesla: bool,
     /// `BRANDING_IS_MOBILE` of the static config (`bIsMobile`, `PDB_PROP_GPU_IS_MOBILE`).
     pub is_mobile: bool,
+    /// The GC6 / GC-OFF properties of the static config (`_kgspInitGpuProperties`).
+    pub gcx: GcxSupport,
+}
+
+/// `PDB_PROP_GPU_RTD3_GC6_SUPPORTED`, `_RTD3_GCOFF_SUPPORTED` and `_LEGACY_GCOFF_SUPPORTED`, as GSP-RM reports them
+/// in its static config. All false when not known (no GSP-RM static config).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcxSupport {
+    pub gc6_rtd3: bool,
+    pub gcoff_rtd3: bool,
+    pub gcoff_legacy: bool,
+}
+
+impl GcxSupport {
+    /// `RmGetGpuGcxSupport(pGpu, NV_TRUE)`: the "Video Memory Self Refresh" line of `/proc/.../power`.
+    pub const fn gc6(self) -> bool {
+        self.gc6_rtd3
+    }
+
+    /// `RmGetGpuGcxSupport(pGpu, NV_FALSE)`: the "Video Memory Off" line, GC-OFF by RTD3 or the legacy path.
+    pub const fn gcoff(self) -> bool {
+        self.gcoff_rtd3 || self.gcoff_legacy
+    }
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -3351,6 +3394,11 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
         bar2_pde: rd64(b, BAR2_PDE)?,
         split_vas: rd8(b, SPLIT_VAS)? != 0,
         is_mobile: rd8(b, IS_MOBILE)? != 0,
+        gcx: GcxSupport {
+            gc6_rtd3: rd8(b, GC6_RTD3)? != 0,
+            gcoff_rtd3: rd8(b, GCOFF_RTD3)? != 0,
+            gcoff_legacy: rd8(b, GCOFF_LEGACY)? != 0,
+        },
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
         subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
@@ -3644,8 +3692,8 @@ mod tests {
             (Ga10x, true),
             (Ad10x, true),
             (Null, true),
-            (Gh100, true),
-            (Gb10x, true),
+            (Gh100, false),
+            (Gb10x, false),
             (Gb20x, true),
             (Gb10y, true),
             (Gb20y, true),
@@ -3657,8 +3705,15 @@ mod tests {
     #[test]
     fn display_fused_off_reads_no_fuse_on_ga100() {
         use GspFirmwareChipFamily::*;
-        // stock gpuFuseSupportsDisplay_d69453: GA100 reads no fuse and has no display
-        assert!(display_fused_off(Ga100, |r| panic!("GA100 read {r:#x}")));
+        // stock gpuFuseSupportsDisplay_d69453: GA100, GH100, GB10x read no fuse and have no display
+        for f in [Ga100, Gh100, Gb10x] {
+            assert!(
+                display_fused_off(f, |r| panic!("{f:?} read {r:#x}")),
+                "{f:?}"
+            );
+        }
+        // stock gpuFuseSupportsDisplay_e661f0: GB20B/GB20C (Gb20y) read no fuse and always have display
+        assert!(!display_fused_off(Gb20y, |r| panic!("Gb20y read {r:#x}")));
         let fuse = |reg: u32, v: u32| {
             move |r: u32| {
                 assert_eq!(r, reg);
@@ -3669,7 +3724,7 @@ mod tests {
         assert!(!display_fused_off(Tu10x, fuse(0x2_1c04, 0xbadf_1101)));
         assert!(display_fused_off(Tu10x, fuse(0x2_1c04, 1)));
         assert!(display_fused_off(Tu11x, fuse(0x2_1c04, 1)));
-        for f in [Ga10x, Ad10x, Gh100, Gb20x] {
+        for f in [Ga10x, Ad10x, Gb20x, Gb10y] {
             assert!(display_fused_off(f, fuse(0x82_0c04, 1)), "{f:?}");
             assert!(!display_fused_off(f, fuse(0x82_0c04, 0)), "{f:?}");
             // a PRI error with bit 0 set is not fused off
@@ -7506,7 +7561,7 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 2] = [
+        const ALLOWED: [(&str, &str, usize); 3] = [
             (
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
@@ -7516,6 +7571,13 @@ mod tests {
                 "kernel-open/nvidia/platform_driver.c",
                 "pm_runtime_put_sync(",
                 2,
+            ),
+            (
+                // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
+                // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
+                "kernel-open/nvidia-modeset/nvidia_rs_modeset.c",
+                "pm_runtime_put_autosuspend(",
+                1,
             ),
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -7567,6 +7629,10 @@ mod tests {
         assert!(power.contains("pm_runtime_put_noidle(dev);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+        let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
+        let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
+        assert!(eld.contains("pm_runtime_resume_and_get(&hda_pdev->dev)"));
+        assert!(eld.contains("pm_runtime_put_autosuspend(&hda_pdev->dev)"));
     }
 
     /// The poll itself drains. A drain only above `poll_sleep` does not count.

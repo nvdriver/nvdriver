@@ -15,6 +15,27 @@ What *does* exist is a lot of **pre-Maxwell and pre-GSP bring-up work on the
 generation immediately above Kepler**, and one independent Kepler REA that
 cross-checks this repository's findings.  Both are directly reusable.
 
+### 2026-12-14 recheck
+
+The previously identified Kepler-specific branches were checked again and
+were unchanged: `s-b-repo`'s two branches still date from 2026-12-08, while
+the reusable GP107, GP104, GF106, and Pascal branches still date from
+2026-12-06 through 2026-12-10.  No new complementary Kepler implementation
+was found in that targeted recheck.
+
+`s-b-repo`'s independent work is now upstream PR #972, still open and still
+conflicting with the advanced `master`; it contains the same class/boot REA
+already cross-checked above.  Two later upstream PRs are adjacent rather
+than competing: #643 carries the Maxwell V1 page-table/FIFO work reused by
+Kepler, and #1441 carries Kepler-vGPU interoperability for class
+`0xa080`.  PR #1238 was merged as `0c00a7f9`; upstream `master` is now
+`ac1dd0bbb00263890f507cda1f340e8ddedc342b` (module version `0.3.2`).
+Thirty-nine commits followed the merge, including the display-profile tuple
+fix, the `TickAux` heap move in #1560, the v0.3.1/v0.3.2 security hardening
+in #1610/#1614, and the R620 UVM fault-batch pipeline work in #1556; the merge
+itself landed on top of 60 earlier upstream commits covering display, RM, UVM,
+and validation.
+
 | Fork / branch | What it is | Relevance to Kepler |
 |---|---|---|
 | `randomchaos7800-hub/nvdriver@gp102-1080ti` | 118 commits ahead. A **GP102 (Pascal) / GP107 (Maxwell1) bring-up** submitted upstream as a **stacked PR series**: #545 (CUDA runtime), #530 (GPU Boost 3.0), #483 (PMU fan curve / memory-clock thermal safety), #524 (pre-GSP PCIe link retrain through the XP block), #568 (UVM `GPU_CACHEABLE` + L2 evict), #612 (gpu-nice worker spin). | The **template** for landing a pre-Maxwell generation in this project: one stacked PR per subsystem, each with its own oracle. |

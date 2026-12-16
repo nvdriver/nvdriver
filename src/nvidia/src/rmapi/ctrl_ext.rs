@@ -203,7 +203,7 @@ pub const CMD_BIOS_GET_BOARD_880F: u32 = 0x2080_880f;
 pub const CMD_PERF_GET_MON_A029: u32 = 0x2080_a029;
 /// `_nv058383rm` -> `_nv050422rm` (2 B): GV100 perf caps (`0x02` when `flag==0`, `b & 0xfa` when `flag!=0`).
 pub const CMD_PERF_GET_CAPS_A02E: u32 = 0x2080_a02e;
-/// `_nv058407rm` (20 B): copies 20 bytes from `perf+0x88198..+0x881ab` (zero on GV100), returns `OK`.
+/// `_nv058407rm` (20 B): copies the PERF TEST SPEC record (`perf+0x88198`) to bytes 0-5 and 8-19.
 pub const CMD_PERF_GET_INFO_A034: u32 = 0x2080_a034;
 /// `_nv058508rm` (56 B): `perf+0x8da2c == 0` on GV100 -> `NOT_SUPPORTED`.
 pub const CMD_PERF_GET_INFO_A06D: u32 = 0x2080_a06d;
@@ -460,15 +460,28 @@ pub fn internal_perf_get_8f1f0(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x2080a034` (`_nv058407rm`): clears `[0..6]` and `[8..20]` (preserving 2-byte struct padding
-/// at `[6..8]`), returns `OK`.
+/// `0x2080a034` (`_nv058407rm`): fills bytes 0-5 and 8-19 from the VBIOS PERF TEST SPEC
+/// record and leaves the 2-byte padding at 6-7 untouched, as stock does; returns `OK`.
+/// Without a record (no table, a malformed one, or no GPU facts) the fields are 0.
+/// Stock reply verified on hardware by SAFry76 (#1382): Quadro K1200 populated, Tesla M10 zero.
 #[inline(never)]
-pub fn perf_get_info_a034(params: &mut [u8]) -> NvStatus {
+pub fn perf_get_info_a034(
+    params: &mut [u8],
+    spec: Option<&crate::rmapi::nvml_ctrl::PerfTestSpec>,
+) -> NvStatus {
     if params.len() < 20 {
         return status::INVALID_PARAM_STRUCT;
     }
-    zero_slice(&mut params[0..6]);
-    zero_slice(&mut params[8..20]);
+    match spec {
+        Some(spec) => {
+            crate::le::idx::copy(&mut params[0..6], &spec.reply[0..6]);
+            crate::le::idx::copy(&mut params[8..20], &spec.reply[8..20]);
+        }
+        None => {
+            zero_slice(&mut params[0..6]);
+            zero_slice(&mut params[8..20]);
+        }
+    }
     status::OK
 }
 
@@ -631,7 +644,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         // ---- Subdevice: PERF (`0x2080a0xx` / `0x2080e0xx`), PMGR (`0x2080a6xx`), LPWR (`0x2080a7xx`) ----
         CMD_PERF_GET_MON_A029 => zero_and_return(params, 1, status::OK),
         CMD_PERF_GET_CAPS_A02E => perf_get_caps_a02e(params),
-        CMD_PERF_GET_INFO_A034 => perf_get_info_a034(params),
+        CMD_PERF_GET_INFO_A034 => perf_get_info_a034(params, None),
         CMD_PERF_GET_INFO_A06D => status::NOT_SUPPORTED,
         CMD_PERF_GET_LIMITS_A088 => zero_and_return(params, 12, status::OK),
         CMD_PERF_GENERIC_A0B2 => status::UNKNOWN_ESCAPE,

@@ -1,7 +1,7 @@
 # Kepler in nvdriver: upstream status, and what a Kepler target would actually require
 
 Date: 2026-12-10
-Checked against `origin/master` at `7f9cbe7d` and the live GitHub issue/PR list.
+Checked against upstream `master` at `ac1dd0bb` and the live GitHub issue/PR list.
 
 ## The short version
 
@@ -98,11 +98,15 @@ Real interest, with **people offering test hardware**:
 - `f1ac0`: "Nouveau is great for support, but it leaves performance on the table."
 - `spotuser`: older Apple iMacs (2011, self-upgraded MXM cards).
 
-This matches the argument in this investigation: **nouveau/NVK is correct but
-leaves performance on the table** (31.7 s per decode against the Kaveri's
-1.71-2.09 s). The 470 proprietary driver is faster and its simple Vulkan
-compute path is correct, but its ZAC decode path segfaults with its mechanism
-still unexplained, and its timeline-semaphore path can deadlock the host — see
+This matches the argument in this investigation: **nouveau/NVK completed
+the ZONOS3 workload at stable but much slower timings** (31.7 s per decode
+against the Kaveri's 1.71-2.09 s).  The 470 proprietary driver had lower
+pre-crash decode timings, but its simple Vulkan compute correctness remains
+unestablished, its ZAC decode path segfaults with its mechanism still
+unexplained, and the retained evidence contains a standalone historical
+timeline-API submit/device-loss result and, separately, an observed blocked
+close-path task. No retained record orders or causally links those
+observations; the timeline-specific cause remains unresolved — see
 `KEPLER_VULKAN_ROOTCAUSE.md`.
 
 ## What a Kepler target would actually require
@@ -153,14 +157,17 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
 3. **Volunteer the hardware and the oracle.** This investigation already has:
    - a GTX 770 (`GK104`, `10de:1184`) on `192.168.4.5` as a live test card,
    - the 470.256.02 module extracted and REA-parsed,
-   - a measured characterisation of the proprietary driver's defects
-     (ZAC decode segfault, timeline-semaphore failure, 2 s per-iteration
-     degradation, close-path deadlock) that a clean-room implementation must
-     not inherit,
-   - a working AMD fallback (RADV Kaveri, Vulkan 1.3) so the card can stay in
-     production use while the Kepler work proceeds.
-4. **Do not wait for Kepler to run ZONOS3.** The AMD Kaveri is faster and
-   correct today (`ZONOS3_DEVICE_SELECTION.md`).
+   - a measured characterisation of the proprietary driver's confirmed observed
+     failures (ZAC decode segfault, 2 s per-iteration degradation, observed
+     blocked close path) that a clean-room implementation must not inherit,
+     plus a separate standalone timeline-submit device-loss observation with an
+     unresolved cause (the retained submit omitted the base semaphore-signal
+     list),
+   - an AMD fallback (RADV Kaveri, Vulkan 1.3) that completes the workload
+     with stable timings, so the card can stay in production use while the
+     Kepler work proceeds.
+4. **Do not wait for Kepler to run ZONOS3.** The AMD Kaveri completes with
+   stable timings today (`ZONOS3_DEVICE_SELECTION.md`).
 
 ## What was checked and found empty
 
