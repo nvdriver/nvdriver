@@ -24,8 +24,9 @@ PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`.
 Upstream `master` is now
 `3222e0c6abdaee895f7df4b52284884eafa74a8d`, 56 commits after the
 `ac1dd0bb` snapshot above.  The relevant additions are metadata, tests, and
-Maxwell/Pascal work: #1668 adds a Maxwell MMU-v1 regression fixture, #1636
-adds the stock-parity `GR_GET_CAPS` control for Maxwell/Pascal, #1686 records
+Maxwell/Pascal work: #1668 adds a Maxwell MMU-v1 index-bit geometry and
+PDE/PTE encoder fixture; #1636 adds the stock-parity `GR_GET_CAPS` control
+for Maxwell/Pascal, #1686 records
 a GP104 field report, and #1634 updates the README to identify the current
 Maxwell CUDA series (#1337/#1493/#1623/#1633).  None adds Kepler admission,
 a Kepler HAL, or a Kepler runtime path.

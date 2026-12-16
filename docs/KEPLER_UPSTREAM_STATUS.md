@@ -44,16 +44,18 @@ decision.
 | #1633 | OPEN | Per-GPU Maxwell MMU page geometry (GM10x 128 KiB, GM20x 64 KiB) |
 | #1653 | OPEN | Read-only legacy hardware inventory for Maxwell/Pascal |
 | #643 / #645 | OPEN, idle | Older Maxwell MMU/FIFO and netlist/FECS/GPCCS proposals, superseded as the active landing path by the #1337 series |
-| #1668 | merged | Maxwell MMU-v1 regression fixture only; not a stock oracle or hardware qualification |
+| #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only; not a stock oracle, page-tree-operation test, or hardware qualification |
 | #1636 | merged | Stock-parity `GR_GET_CAPS` control for Maxwell/Pascal; no Kepler arm |
 | #611 | closed | `PRI_FIFO_EMPTY` wait polarity |
 | #617 / #1045 | merged | Maxwell per-FBPA VRAM sizing and GM107 copy-engine enable order |
 | #856 | closed | Maxwell runlist/CCSR/UVM bring-up proposal, not merged |
 
 The merged #1238/#1608 work now recovers complete per-chip Kepler class sets
-and the shared V1 MMU geometry, so Kepler-era class IDs are no longer only
-partly known.  The current Maxwell series remains the implementation template;
-none of these PRs adds Kepler admission or runtime support.
+for the chips represented in the recovered tuple table, together with the
+shared V1 MMU geometry.  Kepler-era class IDs for those chips are no longer
+only partly known; GK210 remains outside the recovered tuple table.  The
+current Maxwell series remains the implementation template; none of these PRs
+adds Kepler admission or runtime support.
 
 The README's support matrix has Maxwell 1 (`GM107`–`GM108`) at **50% bring-up**
 for both Core and CUDA, with Graphics and Display blank.
@@ -152,8 +154,9 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
 3. **The pre-Maxwell FIFO/PMU and older-generation register work.** Kepler
    shares Maxwell1's V1 page-table encoding and geometry, including matching
    PDE/PTE construction. The current #1337/#1493/#1623/#1633 Maxwell series is
-   the reusable implementation precedent; merged #1668 pins its V1 page-tree
-   regressions. The register-level work still differs: Kepler has its own
+   the reusable implementation precedent; merged #1668 pins its V1 index-bit
+   geometry and PDE/PTE encoders, not page-tree operations. The register-level
+   work still differs: Kepler has its own
    FIFO runlist format, channel/CCSR layout and PMU/ACR plan.  The complete
    #1608 class catalogue and tuple metadata make the shapes known, but the
    remaining pre-Maxwell runtime work is new.
@@ -204,7 +207,7 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 | #1238 / #1608 | merged | Metadata-only 470 recovery and complete RM-control catalogue; no admission or runtime path |
 | #972 | open and conflicting | Independent GK208 identity/control-smoke implementation reference, not landed |
 | #1493 / #1623 / #1633 / #1653 | open | Current Maxwell/Pascal implementation and diagnostic series |
-| #1668 | merged | Maxwell MMU-v1 regression fixture only |
+| #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only |
 | #1636 | merged | Maxwell/Pascal `GR_GET_CAPS`; no Kepler arm |
 
 No other Kepler runtime implementation was found in the surveyed forks, and
