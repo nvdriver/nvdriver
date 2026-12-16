@@ -47,7 +47,7 @@ check_log_absent() {
 
 run_gl_egl_gbm_probe() {
     local out
-    out="$(timeout 15 "${PROBE}" /dev/dri/renderD128)" || return $?
+    out="$(timeout -k 2 15 "${PROBE}" /dev/dri/renderD128)" || return $?
     printf '%s\n' "${out}" >&2
     grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}"
 }
@@ -103,7 +103,7 @@ extract_vulkan_device_names() {
 
 run_vulkan_probe() {
     local out devices
-    out="$(timeout 15 vulkaninfo --summary 2>/dev/null)" || return $?
+    out="$(timeout -k 2 15 vulkaninfo --summary 2>/dev/null)" || return $?
     printf '%s\n' "${out}" >&2
     devices="$(extract_vulkan_device_names <<<"${out}")"
     grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${devices}"
@@ -128,14 +128,31 @@ find_nvidia_render_node() {
         printf '%s\n' "${EXPECTED_RENDER_NODE}"
         return 0
     fi
-    local card rnode
-    if card="$(find_nvidia_drm_card)"; then
-        for rnode in "${DRM_SYSFS_ROOT}/${card}/device/drm"/renderD*; do
+    local card base vendor rnode
+    if [ -n "${EXPECTED_DRM_CARD:-}" ]; then
+        for rnode in "${DRM_SYSFS_ROOT}/${EXPECTED_DRM_CARD}/device/drm"/renderD*; do
             [ -e "$rnode" ] || continue
             printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
             return 0
         done
+        return 1
     fi
+    for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
+        [ -e "$card" ] || continue
+        base="$(basename -- "$card")"
+        case "$base" in
+            card*-*) continue ;;
+        esac
+        vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
+        if [ "${vendor,,}" != "0x10de" ]; then
+            continue
+        fi
+        for rnode in "${card}/device/drm"/renderD*; do
+            [ -e "$rnode" ] || continue
+            printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
+            return 0
+        done
+    done
     return 1
 }
 
@@ -152,7 +169,7 @@ driver_health_ok() {
 
 run_vaapi_probe() {
     local render_node="$1" out
-    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
     printf '%s\n' "${out}" >&2
     grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
 }
@@ -219,7 +236,7 @@ else
 fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="
-check --gpu "gl_depth_stencil_clear" timeout 15 python3 -c '
+check --gpu "gl_depth_stencil_clear" timeout -k 2 15 python3 -c '
 import ctypes
 
 c_void_p = ctypes.c_void_p
@@ -390,7 +407,7 @@ if [ "${REQUIRE_VAAPI}" = "1" ] || {
         else
             echo "FAIL: vaapi_nvdec_profiles (rc=${vaapi_rc}, device=${NV_RENDER_NODE})"
             FAIL=$((FAIL + 1))
-            if [ "${vaapi_rc}" -eq 124 ] || ! driver_health_ok; then
+            if [ "${vaapi_rc}" -eq 124 ] || [ "${vaapi_rc}" -eq 137 ] || ! driver_health_ok; then
                 GPU_PROBE_ABORTED=1
             fi
         fi
@@ -410,7 +427,7 @@ else
 fi
 
 echo "=== 6. CUDA coexistence while GDM/Wayland active ==="
-check --gpu "cuda_coexistence_h2d_d2h" timeout 15 python3 -c '
+check --gpu "cuda_coexistence_h2d_d2h" timeout -k 2 15 python3 -c '
 import ctypes
 cu = ctypes.CDLL("libcuda.so.1")
 assert cu.cuInit(0) == 0

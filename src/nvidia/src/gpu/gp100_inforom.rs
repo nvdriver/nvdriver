@@ -432,55 +432,75 @@ fn collect_versions<F: FnMut(u64) -> u32>(
     Some(())
 }
 
-/// Reads the GP100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
-/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B). Returns
-/// `Some(obj_size)` when a complete, checksum-valid `PBL` object was reassembled (#1683).
-#[inline(never)]
-pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Option<usize> {
-    const SPLIT: u16 = 896; // 8 * 112B max per pass so each [Option<Chunk>; 8] stays <= 96B
-    let mut prom = Prom { rd32 };
-    let (base, size) = prom.find_area()?;
-    let mut lo = [None; MAX_CHUNKS];
-    let mut hi = [None; MAX_CHUNKS];
-    pick_chunks_in_range(&mut prom, base, size, b"PBL", 0, SPLIT, &mut lo)?;
-    pick_chunks_in_range(
-        &mut prom,
-        base,
-        size,
-        b"PBL",
-        SPLIT,
-        buf.len() as u16,
-        &mut hi,
-    )?;
-    for chunk in lo.iter().chain(hi.iter()).flatten() {
-        let start = usize::from(chunk.offset);
-        let len = usize::from(chunk.len);
-        if start.saturating_add(len) > buf.len() {
-            return None;
-        }
-        let mut i = 0u32;
-        while (i as usize) < len {
-            let at = start + i as usize;
-            buf[at] = prom.byte(chunk.block + BLOCK_HEADER + i)?;
-            i += 1;
-        }
-    }
-    let has_byte = |pos: usize| -> bool {
-        for chunk in lo.iter().chain(hi.iter()).flatten() {
-            let s = usize::from(chunk.offset);
-            if pos >= s && pos < s.saturating_add(usize::from(chunk.len)) {
-                return true;
+/// Picks the newest checksum-valid current chunk of `tag` covering byte offset `pos`.
+/// Returns `None` on PROM read failure, `Some(None)` if no valid chunk covers `pos`.
+fn pick_chunk_covering<F: FnMut(u64) -> u32>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+    tag: &[u8; 3],
+    pos: u16,
+) -> Option<Option<Chunk>> {
+    let mut best: Option<Chunk> = None;
+    let mut block = base + BLOCK;
+    while block < base + size {
+        let h = prom.header(block)?;
+        if h.current()
+            && h.tag[0] == tag[0]
+            && h.tag[1] == tag[1]
+            && h.tag[2] == tag[2]
+            && u32::from(h.len) <= BLOCK - BLOCK_HEADER
+            && h.len > 0
+            && h.offset <= pos
+            && pos < h.offset.saturating_add(u16::from(h.len))
+        {
+            let replace = match best {
+                Some(old) => newer(h.seq, old.seq),
+                None => true,
+            };
+            if replace && prom.block_sum_ok(block)? {
+                best = Some(Chunk {
+                    offset: h.offset,
+                    len: h.len,
+                    seq: h.seq,
+                    block,
+                });
             }
         }
-        false
-    };
-    let mut at = 0usize;
-    while at < 8 {
-        if !has_byte(at) {
-            return None;
-        }
-        at += 1;
+        block += BLOCK;
     }
+    Some(best)
+}
+
+/// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
+/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B). Reassembles
+/// iteratively by byte offset so any valid chunk length (1..=112 bytes) is supported
+/// without fixed-size chunk arrays. Returns `Some(obj_size)` when a complete `PBL` object
+/// was reassembled (#1683).
+#[inline(never)]
+pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Option<usize> {
+    let mut prom = Prom { rd32 };
+    let (base, size) = prom.find_area()?;
+    let mut fill_up_to = |buf: &mut [u8; 1536], pos: &mut usize, limit: usize| -> Option<()> {
+        while *pos < limit {
+            let chunk = pick_chunk_covering(&mut prom, base, size, b"PBL", *pos as u16)??;
+            let start = usize::from(chunk.offset);
+            let end = start.saturating_add(usize::from(chunk.len));
+            if end <= *pos || end > buf.len() {
+                return None;
+            }
+            let mut at = *pos;
+            while at < end {
+                let delta = (at - start) as u32;
+                buf[at] = prom.byte(chunk.block + BLOCK_HEADER + delta)?;
+                at += 1;
+            }
+            *pos = end;
+        }
+        Some(())
+    };
+    let mut pos = 0usize;
+    fill_up_to(buf, &mut pos, 8)?;
     if buf[0] != b'P' || buf[1] != b'B' || buf[2] != b'L' {
         return None;
     }
@@ -488,12 +508,7 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Opti
     if obj_len < 16 || obj_len > buf.len() {
         return None;
     }
-    while at < obj_len {
-        if !has_byte(at) {
-            return None;
-        }
-        at += 1;
-    }
+    fill_up_to(buf, &mut pos, obj_len)?;
     // GP100/GV100 block-FS protects every 128-byte block with its own checksum
     // (`prom.block_sum_ok` above) and does not maintain the inner InfoROM object
     // checksum byte, so do not reject objects on `inforom_verify_checksum`.
@@ -816,5 +831,25 @@ mod tests {
         assert_eq!(&ecc_on[..2], &[0x12345, 0x34567]);
         assert_eq!(&ecc_off[..2], &[0x23456, 0x45678]);
         assert_eq!(&sources[..2], &[2, 1]);
+
+        // Also verify short chunks (64 bytes each -> 21 chunks, well beyond 8 per range).
+        let mut short_im = Image::new(0x2_0000);
+        let mut off = 0usize;
+        while off < pbl.len() {
+            let chunk_len = (pbl.len() - off).min(64);
+            short_im.block(0x06, b"PBL", off as u16, 2, &pbl[off..off + chunk_len]);
+            off += chunk_len;
+        }
+        let sbytes = &short_im.bytes;
+        let mut sbuf = [0u8; 1536];
+        let sgot = read_pbl_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                u32::from_le_bytes(sbytes[at..at + 4].try_into().unwrap())
+            },
+            &mut sbuf,
+        );
+        assert_eq!(sgot, Some(1292));
+        assert_eq!(&sbuf[..1292], &pbl[..]);
     }
 }

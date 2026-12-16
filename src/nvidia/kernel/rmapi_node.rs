@@ -2621,6 +2621,24 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciPromRegs {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+unsafe fn pci_dev_and_bar0_vaddr(pci: *mut core::ffi::c_void) -> (usize, usize) {
+    unsafe extern "C" {
+        fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn nv_rs_pci_bar0_info(
+            pci: *mut core::ffi::c_void,
+            mapped: *mut u64,
+            physical: *mut u64,
+            bytes: *mut u64,
+        ) -> i32;
+    }
+    let mut bar0_mapped = 0u64;
+    let mut bar0_phys = 0u64;
+    let mut bar0_bytes = 0u64;
+    let _ = unsafe { nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes) };
+    (unsafe { nv_rs_pci_pdev(pci) } as usize, bar0_mapped as usize)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn populate_live_inforom(
     pci: *mut core::ffi::c_void,
@@ -2889,20 +2907,13 @@ pub(crate) unsafe fn activate_runtime(
             gv100_reg = Some((uuid, f.pci_device_id, f.ecc_enabled));
         }
         if let Some((uuid, pci_device_id, gv100_ecc_enabled)) = gv100_reg {
-            apply_live_inforom_retired_pages(node, gpu_id, gv100_ecc_enabled, pci, false)?;
-            unsafe extern "C" {
-                fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-                fn nv_rs_pci_bar0_info(
-                    pci: *mut core::ffi::c_void,
-                    mapped: *mut u64,
-                    physical: *mut u64,
-                    bytes: *mut u64,
-                ) -> i32;
+            if let Err(err) =
+                apply_live_inforom_retired_pages(node, gpu_id, gv100_ecc_enabled, pci, true)
+            {
+                let _ = deactivate_runtime(pci);
+                return Err(err);
             }
-            let mut bar0_mapped = 0u64;
-            let mut bar0_phys = 0u64;
-            let mut bar0_bytes = 0u64;
-            let _ = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes);
+            let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
             let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
                 .by_gpu(gpu_id)
                 .map_or((0usize, 0u32), |e| {
@@ -2913,8 +2924,8 @@ pub(crate) unsafe fn activate_runtime(
                 uuid,
                 pci_device_id,
                 clamped_vram,
-                nv_rs_pci_pdev(pci) as usize,
-                bar0_mapped as usize,
+                pdev_cookie,
+                bar0_vaddr,
                 fault_ring_cpu,
                 fault_ring_size,
                 (pma_base, pma_limit),
@@ -3422,17 +3433,23 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .gpus
             .facts(gpu_id)
             .map_or((false, false), |f| (f.ecc_enabled, f.is_gp100()));
-        apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled, pci, is_gp100)?;
+        if let Err(err) =
+            apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled, pci, is_gp100)
+        {
+            let _ = deactivate_runtime(pci);
+            return Err(err);
+        }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
+        let (legacy_pdev_cookie, legacy_bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
         crate::uvm_interface_ffi::register_live_gv100(
             gpu_id,
             legacy_uuid,
             legacy_pci_dev_id,
             total_vram,
-            0,
-            0,
+            legacy_pdev_cookie,
+            legacy_bar0_vaddr,
             0,
             0,
             (legacy_pma_base, legacy_pma_limit),

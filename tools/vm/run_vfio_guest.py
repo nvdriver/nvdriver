@@ -837,7 +837,7 @@ STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
 {stock_drm_preload_line(kver)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
-echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
+mark "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ mark "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
 mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null || true
 i=0
 while [ "$i" -lt "$GPU_COUNT" ]; do
@@ -849,14 +849,14 @@ UVM_MAJ=$(awk '$2=="nvidia-uvm"{{print $1}}' /proc/devices)
 """
         unload_block = """
 rmmod nvidia_uvm 2>/dev/null || true
-if rmmod nvidia; then echo "NV_RS_VFIO_RMMOD_OK"; else echo "NV_RS_VFIO_RMMOD_FAIL"; fi
+if rmmod nvidia; then mark "NV_RS_VFIO_RMMOD_OK"; else mark "NV_RS_VFIO_RMMOD_FAIL"; fi
 """
     else:
         load_block = f"""
 if insmod /repo/kernel-open/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
-    echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
+    mark "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
 else
-    echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
+    mark "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
     dmesg | tail -n 40
     poweroff -f
 fi
@@ -898,11 +898,9 @@ for bdf in $GPU_BDF_LIST; do
     echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/unbind 2>/dev/null || true
 done
 if rmmod nvidia_rs; then
-    dmesg -n 1 2>/dev/null || true
-    printf '\\nNV_RS_VFIO_RMMOD_OK\\n'
+    mark "NV_RS_VFIO_RMMOD_OK"
 else
-    dmesg -n 1 2>/dev/null || true
-    printf '\\nNV_RS_VFIO_RMMOD_FAIL\\n'
+    mark "NV_RS_VFIO_RMMOD_FAIL"
 fi
 """
 
@@ -916,7 +914,11 @@ mount -t devpts devpts /dev/pts
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mount -t tmpfs tmpfs /tmp
 
-echo "NV_RS_VFIO_BOOT_OK"
+# Emit guest result markers via /dev/kmsg (booted with printk.devkmsg=on) so
+# kernel log lines cannot split a marker on the shared serial console (#1648).
+mark() {{ if [ -c /dev/kmsg ] && [ -w /dev/kmsg ]; then printf '<0>%s\n' "$*" > /dev/kmsg 2>/dev/null || echo "$*"; else echo "$*"; fi; }}
+
+mark "NV_RS_VFIO_BOOT_OK"
 {kmod_insmod_lines}
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
@@ -925,7 +927,7 @@ mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
-echo "NV_RS_VFIO_PCI_DEVICES:"
+mark "NV_RS_VFIO_PCI_DEVICES:"
 ls -la /sys/bus/pci/devices/
 GPU_BDF=""
 GPU_BDFS=""
@@ -949,19 +951,19 @@ for p in /sys/bus/pci/devices/*; do
         fi
         GPU_BDF_LIST="$GPU_BDF_LIST $bdf"
         GPU_COUNT=$((GPU_COUNT + 1))
-        echo "NV_RS_VFIO_FOUND_GPU $bdf vendor=$v device=$d class=$c index=$((GPU_COUNT - 1))"
+        mark "NV_RS_VFIO_FOUND_GPU $bdf vendor=$v device=$d class=$c index=$((GPU_COUNT - 1))"
     fi
 done
 
 if [ "$GPU_COUNT" -eq 0 ]; then
-    echo "NV_RS_VFIO_ERROR no_nvidia_gpu_found"
+    mark "NV_RS_VFIO_ERROR no_nvidia_gpu_found"
     poweroff -f
 fi
 {load_block}
-echo "NV_RS_VFIO_RUN_START"
+mark "NV_RS_VFIO_RUN_START"
 {guest_cmd}
 RC=$?
-echo "NV_RS_VFIO_RUN_END rc=$RC"
+mark "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
 dmesg | grep -E 'unload: (falcon reset failed|GSP mailbox0|BAR0 reads all-ones)|GSP-RM not confirmed stopped|4752001a|BUG:|Oops:|Kernel panic' || true
 dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
@@ -1152,7 +1154,7 @@ def build_qemu_cmd(
         *extra_args,
         "-kernel", str(vmlinuz),
         "-initrd", str(initramfs),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc ignore_loglevel printk.devkmsg=on",
     ]
     return qemu_cmd
 

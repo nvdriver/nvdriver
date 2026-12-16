@@ -41,18 +41,18 @@ On Tesla V100 (`GV100`), `nvdriver` also supports opt-in HBM2 overclocking to 11
 
 ### Single-GPU & 2-GPU NVLink Head-to-Head (Identical VFIO VMs, `0000:b2/b3:00.0`)
 
-| Benchmark | Proprietary `580.178.04` | **`nvdriver` (`1107 MHz` HBM2)** | Delta |
-|---|---:|---:|---:|
-| **PyTorch STREAM Triad** (768 MiB) | `821.85 GB/s` | **`1,041.72 GB/s`** | **+26.8%** |
-| **HBM2 D2D Copy** (512 MiB) | `819.01 GB/s` | **`1,013.65 GB/s`** | **+23.8%** |
-| **FP16 Tensor Core GEMM** (8192³) | `97.69 TFLOPS` | **`107.17 TFLOPS`** | **+9.7%** |
-| **FP32 GEMM** (8192³) | `14.18 TFLOPS` | **`14.37 TFLOPS`** | **+1.3%** |
-| **Memory-Bound LayerNorm + GELU** | `2.612 ms` | **`2.126 ms`** | **1.23x faster** |
-| **`llama.cpp` Prompt Eval (`pp512`)** | `31,067 tok/s` | **`34,884 tok/s`** | **+12.3%** |
-| **Transformer Layer Fwd + Bwd** | `13.245 ms` | **`12.885 ms`** | **+2.7% faster** |
-| **CUDA Graph 50-op Replay** | `76.17 µs` | **`80.20 µs`** | **95.0% parity** |
-| **PCIe Pinned H2D / D2H** (256 MiB) | `12.39 / 13.16 GB/s` | **`12.40 / 13.16 GB/s`** | **100% parity** |
-| **2-GPU NVLink 2.0 `NV2` Bidir / Unidir** | `94.0 / 48.1 GB/s` | **`96.98 / 48.49 GB/s`** | **+3.2% (25.781 Gbps)** |
+| Benchmark | Proprietary `580.178.04` (`877.5 MHz` HBM2) | `nvdriver` Stock HBM2 (`877.5 MHz`) | **`nvdriver` Opt-in Tuned** (`1107 MHz` HBM2 `v100_hbm_ndiv=82` + `1425`/`1380`/`1410 MHz` GPC/XBAR/SYS) | Tuned vs. Proprietary |
+|---|---:|---:|---:|---:|
+| **PyTorch STREAM Triad** (768 MiB) | `821.85 GB/s` | `831.78 GB/s` | **`1,040.75 GB/s`** | **+26.6% (>1 TB/s!)** |
+| **HBM2 D2D Copy** (512 MiB) | `819.01 GB/s` | `817.51 GB/s` | **`1,018.28 GB/s`** | **+24.3% (>1 TB/s!)** |
+| **FP16 Tensor Core GEMM** (8192³) | `97.69 TFLOPS` | `103.39 TFLOPS` | **`107.17 TFLOPS`** | **+9.7%** |
+| **FP32 GEMM** (8192³) | `14.18 TFLOPS` | `13.91 TFLOPS` | **`14.37 TFLOPS`** | **+1.3%** |
+| **Memory-Bound LayerNorm + GELU** | `2.612 ms` | `2.636 ms` | **`2.126 ms`** | **1.23x faster** |
+| **`llama.cpp` Prompt Eval (`pp512`)** | `31,067 tok/s` | `32,886 tok/s` | **`34,884 tok/s`** | **+12.3%** |
+| **Transformer Layer Fwd + Bwd** | `13.245 ms` | `14.174 ms` | **`12.885 ms`** | **+2.7% faster** |
+| **CUDA Graph 50-op Replay** | `76.17 µs` | `80.20 µs` | **`80.20 µs`** | **95.0% parity** |
+| **PCIe Pinned H2D / D2H** (256 MiB) | `12.39 / 13.16 GB/s` | `12.37 / 13.16 GB/s` | **`12.40 / 13.16 GB/s`** | **100% parity** |
+| **2-GPU NVLink 2.0 `NV2` Bidir / Unidir** | `94.0 / 48.1 GB/s` | `96.98 / 48.49 GB/s` | **`96.98 / 48.49 GB/s`** | **+3.2% (25.781 Gbps)** |
 
 ### Bare-Metal 8x Tesla V100-SXM2-32GB (`geodd03`, 256 GiB VRAM)
 
