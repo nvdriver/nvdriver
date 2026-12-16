@@ -3730,7 +3730,7 @@ mod tests {
         assert!(xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 501));
         assert!(xal_uflush_completed(
             XAL_UFLUSH_TOKEN_MASK,
-            XAL_UFLUSH_STATUS_BUSY | 0
+            XAL_UFLUSH_STATUS_BUSY
         ));
         // Bus loss (0xffff_ffff) is never treated as completed.
         assert!(!xal_uflush_completed(500, u32::MAX));
