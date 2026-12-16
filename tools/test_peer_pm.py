@@ -60,7 +60,7 @@ static int provider_calls;
 #define pcim_p2pdma_init(d) (++provider_calls, 0)
 static int nv_peer_refs[9], nv_peer_gate;
 typedef int atomic_t;
-static atomic_t nv_peer_inbound[9];
+static atomic_t nv_peer_inbound[9], nv_peer_outbound[9];
 static unsigned unmaps, detaches, wakes, attempts;
 #define atomic_dec_and_test(v) (!--*(v))
 #define wake_up_all(queue) (++wakes)
@@ -135,6 +135,11 @@ static void capacity(void)
         for (int j = 0; j < 137; j++)
             publish(&cookies[used++], &gpu[i], hub);
     assert(used == 960 && nv_peer_native_slot(0, 31) < 0);
+    /* A requester with outbound DMA only must still refuse reset. */
+    mutex_unlock(&nv_peer_gate);
+    assert(nv_rs_peer_block_endpoint(&gpu[4]));
+    nv_peer_blocked = 0;
+    mutex_lock(&nv_peer_gate);
     while (used) {
         struct nv_peer_buf *p = &cookies[--used];
         nv_rs_uvm_peer_unmap(p->requester, p, 0, 0);
@@ -178,7 +183,7 @@ static void capacity(void)
     for (int i = 0; i < 10; i++)
         assert(!nv_peer_attached[i]);
     for (int i = 0; i < 9; i++)
-        assert(!nv_peer_inbound[i] && !nv_peer_refs[i]);
+        assert(!nv_peer_inbound[i] && !nv_peer_outbound[i] && !nv_peer_refs[i]);
     assert(!nv_peer_active && unmaps == 960 + ARRAY_SIZE(cookies) && detaches == unmaps);
     mutex_unlock(&nv_peer_gate);
 }
@@ -296,6 +301,16 @@ int main(void) {
     assert(retired == 1 && !nv_peer_gate && !rm_lock && !nv_rs_uvm_lock);
     assert(nv_rs_peer_provider_init(&gpu) == -EBUSY);
     assert(nv_rs_peer_pm_busy(&gpu) && nv_peer_blocked);
+    /* Only the reverse mapping remains attached. Both endpoints still
+     * have DMA exposure until it too has been detached. */
+    assert(nv_rs_peer_block_endpoint(&gpu));
+    nv_rs_uvm_peer_unmap(&gpu, &outbound, 0, 0);
+    assert(nv_peer_refs[0] == 1 && nv_peer_refs[8] == 1);
+    assert(nv_rs_peer_pm_busy(&second) && nv_rs_peer_drainable(&inbound));
+    assert(!nv_rs_peer_block_endpoint(&gpu));
+    assert(!nv_rs_peer_block_endpoint(&second));
+    assert(!nv_rs_peer_endpoints_open(0x2100, 0x2900));
+    assert(nv_peer_registered(&inbound) && !nv_rs_peer_drainable(&inbound));
     return 0;
 }
 """

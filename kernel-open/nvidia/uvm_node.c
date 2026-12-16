@@ -347,8 +347,9 @@ bool nv_rs_peer_endpoints_open(u32 a, u32 b)
  * per device until it resumes. AER/removal use separate terminal flags. */
 static unsigned long nv_peer_pm_holds;
 static atomic_t nv_peer_refs[9];
-/* DMA mappings of this provider, independent of the longer-lived RM pins. */
+/* Attached DMA by endpoint role. RM pins and PM holds can outlive both. */
 static atomic_t nv_peer_inbound[9];
+static atomic_t nv_peer_outbound[9];
 static DECLARE_WAIT_QUEUE_HEAD(nv_peer_wait);
 /* Counts live cookies, including withdrawn ones awaiting final retirement. */
 static atomic_t nv_peer_active = ATOMIC_INIT(0);
@@ -532,15 +533,19 @@ void nv_rs_peer_pm_done(struct pci_dev *d)
     mutex_unlock(&nv_peer_gate);
 }
 
-/* Do not take RM/UVM locks here: PCI remove holds the device lock. */
+/* Do not take RM/UVM locks here: PCI remove holds the device lock.
+ * Close admission permanently. Only DMA that could still cross this
+ * endpoint prevents a recoverable PCI error from reaching slot reset. */
 bool nv_rs_peer_block_endpoint(struct pci_dev *d)
 {
+    unsigned int index;
     bool active;
     if (!nv_peer_member(d))
         return false;
     mutex_lock(&nv_peer_gate);
-    WRITE_ONCE(nv_peer_blocked, nv_peer_blocked | BIT(d->bus->number - 0x21));
-    active = atomic_read(&nv_peer_refs[d->bus->number - 0x21]) != 0;
+    index = d->bus->number - 0x21;
+    WRITE_ONCE(nv_peer_blocked, nv_peer_blocked | BIT(index));
+    active = atomic_read(&nv_peer_inbound[index]) || atomic_read(&nv_peer_outbound[index]);
     mutex_unlock(&nv_peer_gate);
     return active;
 }
@@ -723,11 +728,13 @@ static int nv_peer_native_slot(int route, unsigned int mask)
 static void nv_peer_register_slot(struct nv_peer_buf *p, unsigned int slot)
 {
     unsigned int owner = to_pci_dev(p->owner)->bus->number - 0x21;
+    unsigned int requester = to_pci_dev(p->requester)->bus->number - 0x21;
 
     lockdep_assert_held(&nv_peer_gate);
     atomic_inc(&nv_peer_inbound[owner]);
+    atomic_inc(&nv_peer_outbound[requester]);
     atomic_inc(&nv_peer_refs[owner]);
-    atomic_inc(&nv_peer_refs[to_pci_dev(p->requester)->bus->number - 0x21]);
+    atomic_inc(&nv_peer_refs[requester]);
     p->slot = slot;
     if (nv_rs_native_mask())
         atomic_inc(&nv_peer_attached[slot / NV_PEER_DMA_LIMIT]);
@@ -889,6 +896,7 @@ static void nv_peer_detach_dma(struct nv_peer_buf *p)
     p->att = NULL;
     if (nv_rs_native_mask())
         atomic_dec(&nv_peer_attached[p->slot / NV_PEER_DMA_LIMIT]);
+    atomic_dec(&nv_peer_outbound[to_pci_dev(p->requester)->bus->number - 0x21]);
     if (atomic_dec_and_test(&nv_peer_inbound[owner]))
         wake_up_all(&nv_peer_wait);
 }
