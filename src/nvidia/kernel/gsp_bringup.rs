@@ -18,8 +18,17 @@
 //! - `_nv054887rm`: `rpcRmApiDupObject` (`DUP_OBJECT` `0x15`)
 //! - `_nv054844rm`: `rpcMapMemoryDma` (`MAP_MEMORY_DMA` `0x0e`)
 //! - `_nv054924rm`: `UNLOADING_GUEST_DRIVER` v1 (`0x2f`)
+#[cfg_attr(nv_rs_edu_guest, path = "gsp_bringup/ce_scrub.rs")]
+mod ce_scrub;
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) use ce_scrub::{
+    async_scrub_video_memory_locked, bar1_identity_window_locked, has_async_scrub_ready_locked,
+    has_scrub_provider_locked, scrub_video_memory_for_kind_locked,
+};
+
 use crate::{
     dma::LinuxDma,
+    firmware_pack::{self, RequestError, Requested},
     gpu::{GpuLease, LockedGpuRegisters},
 };
 use core::{
@@ -54,6 +63,11 @@ use nv_rs_core::{
         registers::RegisterIo,
     },
 };
+use nv_rs_core::le::idx;
+
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "gsp_bringup/ga102_boot.rs"]
+pub(crate) mod ga102_boot;
 
 const GSP_RING_PAGES: u32 = 4;
 const GSP_RING_BYTES: usize = (GSP_RING_PAGES as usize) * MSG_PAGE_BYTES;
@@ -70,12 +84,19 @@ const GSP_WPR_META_DMA_BYTES: u64 = 0x1000;
 /// run size is only an allocator choice: this keeps the ~30 MB `.fwimage` from ever needing a
 /// single contiguous allocation while staying far below the per-context DMA slot count.
 const GSP_RADIX3_CHUNK_BYTES: u64 = 0x20_0000;
-/// Runs needed to cover 64 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
-const GSP_RADIX3_MAX_CHUNKS: usize = 32;
+/// Runs needed to cover 128 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
+/// The GB20x bundle is ~72 MiB (`0x478d7f0` observed on GB203), so 32 runs capped
+/// the allocation at 64 MiB and `boot_gsp_rm` returned `-ENOMEM` before the
+/// bootloader was even requested.
+const GSP_RADIX3_MAX_CHUNKS: usize = 64;
 const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
 const MAX_GSP_SESSIONS: usize = 8;
+#[cfg(not(nv_rs_edu_guest))]
+const ACCESS_BITS_OWNER_SLOTS: usize = u32::BITS as usize;
+#[cfg(not(nv_rs_edu_guest))]
+const ACCESS_BITS_RETRY_ATTEMPTS: usize = 1;
 const MAX_QUARANTINED_GPUS: usize = 16;
 
 /// PM/AER DMA quarantine levels shared with `kernel-open/nvidia/pci_driver.c`.
@@ -106,13 +127,6 @@ pub fn gsp_abi() -> GspAbiVersion {
 }
 
 unsafe extern "C" {
-    fn nv_rs_firmware_request(
-        pci: *mut c_void,
-        name: *const u8,
-        data: *mut *const u8,
-        size: *mut usize,
-        handle: *mut *mut c_void,
-    ) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
@@ -134,63 +148,6 @@ unsafe extern "C" {
     fn nv_rs_os_capable_nice() -> bool;
 }
 
-#[inline]
-fn zero_bytes_novec(dst: &mut [u8]) {
-    let mut i = 0usize;
-    while i < dst.len() {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
-    }
-}
-
-#[inline]
-fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    let mut i = 0usize;
-    while i < n {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
-    }
-}
-
-#[inline]
-fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline]
-fn rd_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-#[inline]
-fn wr_u32_le(buf: &mut [u8], off: usize, val: u32) {
-    let b = val.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
-#[inline]
-fn wr_u64_le(buf: &mut [u8], off: usize, val: u64) {
-    let b = val.to_le_bytes();
-    let mut i = 0usize;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
 struct LoadedGspFirmware {
     handle: NonNull<c_void>,
     data: NonNull<u8>,
@@ -200,66 +157,26 @@ struct LoadedGspFirmware {
 impl LoadedGspFirmware {
     unsafe fn request(pci: *mut c_void, family: GspFirmwareChipFamily) -> Result<Self, i32> {
         unsafe {
-            // One candidate per release the session's ABI is defined for: R580 has one,
-            // R620 has 620.70.06 and then 620.73.04. A host installs one of them, so the
-            // first path that loads wins; -ENOENT on a missing one is expected.
-            let mut last = -95;
-            for release in gsp_image::releases_for_abi(gsp_abi()) {
-                let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, *release)
-                else {
-                    continue;
-                };
-                let mut data = ptr::null();
-                let mut size = 0usize;
-                let mut handle = ptr::null_mut();
-                let err =
-                    nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
-                if err != 0 {
-                    last = err;
-                    continue;
-                }
-                let (Some(handle), Some(data)) =
-                    (NonNull::new(handle), NonNull::new(data.cast_mut()))
-                else {
-                    if !handle.is_null() {
-                        nv_rs_firmware_release(handle);
-                    }
-                    return Err(-5);
-                };
-                return Ok(Self { handle, data, size });
-            }
-            Err(last)
+            // Preserve the diagnostic loader's retry policy. NoData stops,
+            // while loader errors advance only within the selected ABI.
+            let (_, Requested { handle, data, size }) = gsp_image::probe_firmware(
+                family,
+                gsp_image::releases_for_abi(gsp_abi()).iter().copied(),
+                gsp_image::FirmwareRetryPolicy::AnyLoaderError,
+                |name| firmware_pack::request_cstr(pci, name.as_ptr()),
+            )
+            .map_err(|err| match err {
+                gsp_image::FirmwareProbeError::NoImage => -95,
+                gsp_image::FirmwareProbeError::Request(error) => error.errno(),
+            })?;
+            Ok(Self { handle, data, size })
         }
     }
 
-    #[inline(never)]
     unsafe fn request_path(pci: *mut c_void, path: &str) -> Result<Self, i32> {
-        let raw = path.as_bytes();
-        if raw.is_empty() || raw.len() >= 96 {
-            return Err(-22);
-        }
-        let mut buf = core::mem::MaybeUninit::<[u8; 96]>::uninit();
-        let dst = buf.as_mut_ptr().cast::<u8>();
-        for (i, &b) in raw.iter().enumerate() {
-            unsafe { ptr::write_volatile(dst.add(i), b) };
-        }
-        unsafe { ptr::write_volatile(dst.add(raw.len()), 0) };
-        let mut data = ptr::null();
-        let mut size = 0usize;
-        let mut handle = ptr::null_mut();
-        let err = unsafe {
-            nv_rs_firmware_request(pci, dst.cast_const(), &mut data, &mut size, &mut handle)
-        };
-        if err != 0 {
-            return Err(err);
-        }
-        let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
-        else {
-            if !handle.is_null() {
-                unsafe { nv_rs_firmware_release(handle) };
-            }
-            return Err(-5);
-        };
+        let Requested { handle, data, size } =
+            unsafe { firmware_pack::request_bytes(pci, path.as_bytes()) }
+                .map_err(RequestError::errno)?;
         Ok(Self { handle, data, size })
     }
 
@@ -522,6 +439,9 @@ pub(crate) struct GspWorkspace {
     /// parent removes descendant TSG and subdevice tracking entries.
     #[cfg(not(nv_rs_edu_guest))]
     legacy_objects: LegacyObjectTable<MAX_LEGACY_OBJECTS>,
+    /// Scratch pushbuffer and async-scrub extent tracker for the GSP CE VRAM scrubber.
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    ce_scrub: ce_scrub::GspCeScrubWorkspace,
 }
 
 struct HeapWorkspace(NonNull<GspWorkspace>);
@@ -566,6 +486,11 @@ impl DmaBuffer {
             }
         };
         Ok(Self { backing, mapping })
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn read_u32(&self, dma: &LinuxDma, offset: u64) -> Option<u32> {
+        unsafe { dma.read_shared_word(&self.backing, &self.mapping, offset) }.ok()
     }
 
     fn release(self, dma: &mut LinuxDma) {
@@ -1081,6 +1006,93 @@ pub struct GspRpcEngine {
     evicted_cont_seq: Option<u32>,
 }
 
+/// Writes a `GSP_RM_CONTROL` request (`rpcRmApiControl`: RM control header with status 0, then `params`) into
+/// `tx_buf` and returns its length; the reply must fit `rx_len` bytes too.
+fn put_rm_control(
+    tx_buf: &mut [u8],
+    rx_len: usize,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &[u8],
+) -> Result<usize, NvStatus> {
+    let total = RM_CONTROL_HEADER_BYTES
+        .checked_add(params.len())
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    if total > rx_len {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    RmControlHeader {
+        client,
+        object,
+        cmd,
+        status: 0,
+        params_size: params.len() as u32,
+    }
+    .encode(params, tx_buf)
+    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+}
+
+/// Writes a `GSP_RM_ALLOC` request (`rpcRmApiAlloc`: RM alloc header with status 0, then `params`) into `tx_buf` and
+/// returns its length; the reply must fit `rx_len` bytes too.
+fn put_rm_alloc(
+    tx_buf: &mut [u8],
+    rx_len: usize,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    params: &[u8],
+) -> Result<usize, NvStatus> {
+    let total = RM_ALLOC_HEADER_BYTES
+        .checked_add(params.len())
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    if total > rx_len {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    RmAllocHeader {
+        client,
+        parent,
+        object,
+        class,
+        status: 0,
+        params_size: params.len() as u32,
+    }
+    .encode(params, tx_buf)
+    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+}
+
+/// Copies the parameters of a `GSP_RM_CONTROL` reply (`rx_buf[..rx_len]`) back into `params`, as far as both reach;
+/// returns how many bytes (0 for a reply too short or not decodable).
+fn copy_back_rm_control(rx_buf: &[u8], rx_len: usize, params: &mut [u8]) -> usize {
+    if rx_len < RM_CONTROL_HEADER_BYTES {
+        return 0;
+    }
+    match RmControlHeader::decode(&rx_buf[..rx_len]) {
+        Ok((_out_hdr, out_params)) => {
+            let n = out_params.len().min(params.len());
+            idx::copy(&mut params[..n], &out_params[..n]);
+            n
+        }
+        Err(_) => 0,
+    }
+}
+
+/// [`copy_back_rm_control`] for a `GSP_RM_ALLOC` reply.
+fn copy_back_rm_alloc(rx_buf: &[u8], rx_len: usize, params: &mut [u8]) -> usize {
+    if rx_len < RM_ALLOC_HEADER_BYTES {
+        return 0;
+    }
+    match RmAllocHeader::decode(&rx_buf[..rx_len]) {
+        Ok((_out_hdr, out_params)) => {
+            let n = out_params.len().min(params.len());
+            idx::copy(&mut params[..n], &out_params[..n]);
+            n
+        }
+        Err(_) => 0,
+    }
+}
+
 impl GspRpcEngine {
     pub const fn new(indices: RingIndices, max_poll_iters: u32) -> Self {
         Self {
@@ -1399,11 +1411,11 @@ impl GspRpcEngine {
         if tx_buf.len() < ALLOC_ROOT_PAYLOAD_BYTES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        zero_bytes_novec(&mut tx_buf[..ALLOC_ROOT_PAYLOAD_BYTES]);
-        wr_u32_le(tx_buf, 0x00, client);
-        wr_u32_le(tx_buf, 0x04, process_id);
+        idx::zero(&mut tx_buf[..ALLOC_ROOT_PAYLOAD_BYTES]);
+        idx::put_u32(tx_buf, 0x00, client);
+        idx::put_u32(tx_buf, 0x04, process_id);
         let copy_len = name.len().min(99);
-        copy_bytes_novec(&mut tx_buf[0x08..0x08 + copy_len], &name[..copy_len]);
+        idx::copy(&mut tx_buf[0x08..0x08 + copy_len], &name[..copy_len]);
         let (st, _) = self.rpc_call(
             host,
             cmdq,
@@ -1435,19 +1447,7 @@ impl GspRpcEngine {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, (NvStatus, bool)> {
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or((NvStatus::INVALID_ARGUMENT, false))?;
-        if total > tx_buf.len() || total > rx_buf.len() {
-            return Err((NvStatus::INVALID_ARGUMENT, false));
-        }
-        zero_bytes_novec(&mut tx_buf[..RM_CONTROL_HEADER_BYTES]);
-        wr_u32_le(tx_buf, 0x00, client);
-        wr_u32_le(tx_buf, 0x04, object);
-        wr_u32_le(tx_buf, 0x08, cmd);
-        wr_u32_le(tx_buf, 0x0c, 0);
-        wr_u32_le(tx_buf, 0x10, params.len() as u32);
-        copy_bytes_novec(&mut tx_buf[RM_CONTROL_HEADER_BYTES..total], params);
+        let total = put_rm_control(tx_buf, rx_buf.len(), client, object, cmd, params).map_err(|st| (st, false))?;
         let (st, rx_len) = self.rpc_call_with_abi_staged(
             host,
             cmdq,
@@ -1459,12 +1459,7 @@ impl GspRpcEngine {
             total,
             gsp_abi(),
         )?;
-        if rx_len >= RM_CONTROL_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&rx_buf[..rx_len]) {
-                let n = out_params.len().min(params.len());
-                copy_bytes_novec(&mut params[..n], &out_params[..n]);
-            }
-        }
+        copy_back_rm_control(rx_buf, rx_len, params);
         Ok(st)
     }
 
@@ -1472,6 +1467,7 @@ impl GspRpcEngine {
     /// so callers can verify that GSP-RM returned the full parameter block before reading output words.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     pub fn rm_control_with_copyback<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1485,19 +1481,7 @@ impl GspRpcEngine {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<(NvStatus, usize), NvStatus> {
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > tx_buf.len() || total > rx_buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        zero_bytes_novec(&mut tx_buf[..RM_CONTROL_HEADER_BYTES]);
-        wr_u32_le(tx_buf, 0x00, client);
-        wr_u32_le(tx_buf, 0x04, object);
-        wr_u32_le(tx_buf, 0x08, cmd);
-        wr_u32_le(tx_buf, 0x0c, 0);
-        wr_u32_le(tx_buf, 0x10, params.len() as u32);
-        copy_bytes_novec(&mut tx_buf[RM_CONTROL_HEADER_BYTES..total], params);
+        let total = put_rm_control(tx_buf, rx_buf.len(), client, object, cmd, params)?;
         let (st, rx_len) = self
             .rpc_call_with_abi_staged(
                 host,
@@ -1511,13 +1495,11 @@ impl GspRpcEngine {
                 gsp_abi(),
             )
             .map_err(|(s, _)| s)?;
-        let mut copied_back = 0usize;
-        if st == NvStatus::OK && rx_len >= RM_CONTROL_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmControlHeader::decode(&rx_buf[..rx_len]) {
-                copied_back = out_params.len().min(params.len());
-                copy_bytes_novec(&mut params[..copied_back], &out_params[..copied_back]);
-            }
-        }
+        let copied_back = if st == NvStatus::OK {
+            copy_back_rm_control(rx_buf, rx_len, params)
+        } else {
+            0
+        };
         Ok((st, copied_back))
     }
 
@@ -1547,6 +1529,7 @@ impl GspRpcEngine {
     /// so callers can verify the reply parameter length before reading output metadata.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     pub fn rm_alloc_with_copyback<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1561,20 +1544,7 @@ impl GspRpcEngine {
         class: u32,
         params: &mut [u8],
     ) -> Result<(NvStatus, usize), NvStatus> {
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > tx_buf.len() || total > rx_buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        zero_bytes_novec(&mut tx_buf[..RM_ALLOC_HEADER_BYTES]);
-        wr_u32_le(tx_buf, 0x00, client);
-        wr_u32_le(tx_buf, 0x04, parent);
-        wr_u32_le(tx_buf, 0x08, object);
-        wr_u32_le(tx_buf, 0x0c, class);
-        wr_u32_le(tx_buf, 0x10, 0);
-        wr_u32_le(tx_buf, 0x14, params.len() as u32);
-        copy_bytes_novec(&mut tx_buf[RM_ALLOC_HEADER_BYTES..total], params);
+        let total = put_rm_alloc(tx_buf, rx_buf.len(), client, parent, object, class, params)?;
         let (st, rx_len) = self.rpc_call(
             host,
             cmdq,
@@ -1585,13 +1555,11 @@ impl GspRpcEngine {
             rx_buf,
             total,
         )?;
-        let mut copied_back = 0usize;
-        if st == NvStatus::OK && rx_len >= RM_ALLOC_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmAllocHeader::decode(&rx_buf[..rx_len]) {
-                copied_back = out_params.len().min(params.len());
-                copy_bytes_novec(&mut params[..copied_back], &out_params[..copied_back]);
-            }
-        }
+        let copied_back = if st == NvStatus::OK {
+            copy_back_rm_alloc(rx_buf, rx_len, params)
+        } else {
+            0
+        };
         Ok((st, copied_back))
     }
 
@@ -1612,20 +1580,7 @@ impl GspRpcEngine {
         class: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > tx_buf.len() || total > rx_buf.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        zero_bytes_novec(&mut tx_buf[..RM_ALLOC_HEADER_BYTES]);
-        wr_u32_le(tx_buf, 0x00, client);
-        wr_u32_le(tx_buf, 0x04, parent);
-        wr_u32_le(tx_buf, 0x08, object);
-        wr_u32_le(tx_buf, 0x0c, class);
-        wr_u32_le(tx_buf, 0x10, 0);
-        wr_u32_le(tx_buf, 0x14, params.len() as u32);
-        copy_bytes_novec(&mut tx_buf[RM_ALLOC_HEADER_BYTES..total], params);
+        let total = put_rm_alloc(tx_buf, rx_buf.len(), client, parent, object, class, params)?;
         let (st, rx_len) = self.rpc_call(
             host,
             cmdq,
@@ -1636,11 +1591,7 @@ impl GspRpcEngine {
             rx_buf,
             total,
         )?;
-        if rx_len >= RM_ALLOC_HEADER_BYTES {
-            if let Ok((_out_hdr, out_params)) = RmAllocHeader::decode(&rx_buf[..rx_len]) {
-                copy_bytes_novec(params, out_params);
-            }
-        }
+        copy_back_rm_alloc(rx_buf, rx_len, params);
         Ok(st)
     }
 
@@ -1825,10 +1776,21 @@ struct LiveGspSession {
     /// Tracked `(client, 0x2080 subdevice)` allocations forwarded through `forward_escape`.
     #[cfg(not(nv_rs_edu_guest))]
     subdevices: [(u32, u32); 32],
+    /// Monotonic non-zero session generation assigned on `GspSessionPool::install`.
+    session_gen: u64,
     /// Tracked `(handle, client)` owners for GSP-RM `0xc763`/`0xc863` access-bit buffers so
     /// `access_bits_buf_dump` and `access_bits_buf_free` always use the exact allocating client.
     #[cfg(not(nv_rs_edu_guest))]
-    access_bits_owners: [(u32, u32); 32],
+    access_bits_owners: [(u32, u32); ACCESS_BITS_OWNER_SLOTS],
+    #[cfg(not(nv_rs_edu_guest))]
+    access_bits_pending_free: u32,
+    /// BAR1 identity window, page-table VRAM allocator, and GSP CE VRAM scrubber state.
+    ///
+    /// Session install leaves both BAR1 windows empty and `scrub_ce.active == false` until
+    /// the follow-up GSP channel/VRAM bring-up stage provisions the BAR1 mapping and
+    /// `SCRUB_CE_CLIENT`; readiness predicates gate dispatch so uninitialized sessions are
+    /// never treated as active scrubbers.
+    ce_scrub: ce_scrub::GspBar1CeScrubState,
 }
 
 impl LiveGspSession {
@@ -1855,8 +1817,12 @@ impl LiveGspSession {
             bootloader_dma: None,
             #[cfg(not(nv_rs_edu_guest))]
             subdevices: [(0, 0); 32],
+            session_gen: 0,
             #[cfg(not(nv_rs_edu_guest))]
-            access_bits_owners: [(0, 0); 32],
+            access_bits_owners: [(0, 0); ACCESS_BITS_OWNER_SLOTS],
+            #[cfg(not(nv_rs_edu_guest))]
+            access_bits_pending_free: 0,
+            ce_scrub: ce_scrub::GspBar1CeScrubState::empty(),
         }
     }
 
@@ -1870,6 +1836,42 @@ impl LiveGspSession {
             owner.0 = core::hint::black_box(0);
             owner.1 = core::hint::black_box(0);
         }
+        self.access_bits_pending_free = 0;
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn free_access_bits(
+        &mut self,
+        generation: u64,
+        handle: u32,
+        retiring: bool,
+        send: impl FnMut(&mut Self, u32, u32) -> NvStatus,
+    ) -> NvStatus {
+        if generation == 0 || self.session_gen != generation {
+            return NvStatus::OK;
+        }
+        let Some(index) = self.access_bits_owners.iter().position(|&(h, c)| h == handle && c != 0) else {
+            return NvStatus::OK;
+        };
+        if retiring {
+            self.access_bits_pending_free |= 1 << index;
+        }
+        self.free_access_bits_owner(index, send)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn free_access_bits_owner(
+        &mut self,
+        index: usize,
+        mut send: impl FnMut(&mut Self, u32, u32) -> NvStatus,
+    ) -> NvStatus {
+        let (handle, client) = self.access_bits_owners[index];
+        let status = send(self, client, handle);
+        if status == NvStatus::OK {
+            self.access_bits_owners[index] = (0, 0);
+            self.access_bits_pending_free &= !(1 << index);
+        }
+        status
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -1913,9 +1915,10 @@ impl LiveGspSession {
                 *slot = (0, 0);
             }
         }
-        for owner in self.access_bits_owners.iter_mut() {
+        for (index, owner) in self.access_bits_owners.iter_mut().enumerate() {
             if owner.1 == client {
                 *owner = (0, 0);
+                self.access_bits_pending_free &= !(1 << index);
             }
         }
     }
@@ -1942,6 +1945,7 @@ impl LiveGspSession {
     }
 
     fn clear_dma_descriptors(&mut self) {
+        self.ce_scrub.scrub_ce.ctrl_dma = None;
         self.bootloader_dma = None;
         self.crash_report_dma = None;
         self.signature_dma = None;
@@ -1972,6 +1976,21 @@ impl LiveGspSession {
                 queue,
             };
             let ws = unsafe { &mut *self.workspace };
+            if self.ce_scrub.scrub_ce.client != 0 {
+                let sc_client = self.ce_scrub.scrub_ce.client;
+                self.ce_scrub.scrub_ce.active = false;
+                self.ce_scrub.scrub_ce.client = 0;
+                let _ = self.engine.rm_free_staged(
+                    &mut host,
+                    &mut ws.cmdq,
+                    &mut ws.msgq,
+                    &mut ws.scratch,
+                    &mut ws.tx_payload,
+                    &mut ws.rx_payload,
+                    sc_client,
+                    sc_client,
+                );
+            }
             let st = self.engine.unloading_guest_driver(
                 &mut host,
                 &mut ws.cmdq,
@@ -2012,6 +2031,9 @@ impl LiveGspSession {
         let mut dma_closed = true;
         if let Some(mut dma) = self.dma.take() {
             if engine_stopped {
+                if let Some(b) = self.ce_scrub.scrub_ce.ctrl_dma.take() {
+                    b.release(&mut dma);
+                }
                 if let Some(b) = self.bootloader_dma.take() {
                     b.release(&mut dma);
                 }
@@ -2043,6 +2065,7 @@ impl LiveGspSession {
             }
         }
         self.clear_dma_descriptors();
+        self.ce_scrub.reset();
         if !self.workspace.is_null() {
             let raw = self.workspace;
             self.workspace = ptr::null_mut();
@@ -2056,6 +2079,7 @@ impl LiveGspSession {
             self.clear_subdevices();
         }
         self.active.store(0, Ordering::Release);
+        self.session_gen = 0;
         self.gpu_id = 0;
         self.pci = ptr::null_mut();
         engine_stopped && dma_closed
@@ -2072,6 +2096,7 @@ impl LiveGspSession {
             dma.retire();
         }
         self.clear_dma_descriptors();
+        self.ce_scrub.reset();
         if !self.workspace.is_null() {
             let raw = self.workspace;
             self.workspace = ptr::null_mut();
@@ -2085,6 +2110,7 @@ impl LiveGspSession {
             self.clear_subdevices();
         }
         self.active.store(0, Ordering::Release);
+        self.session_gen = 0;
         self.gpu_id = 0;
         self.pci = ptr::null_mut();
     }
@@ -2119,12 +2145,16 @@ fn release_boot_dma(
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
+    #[cfg(not(nv_rs_edu_guest))]
+    access_bits_retry_cursor: usize,
 }
 
 impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
+            #[cfg(not(nv_rs_edu_guest))]
+            access_bits_retry_cursor: 0,
         }
     }
 
@@ -2215,6 +2245,7 @@ impl GspSessionPool {
         slot.gpu_id = gpu_id;
         slot.pci = pci;
         slot.family = family;
+        slot.session_gen = next_gsp_session_gen();
         slot.engine.reset(indices, GSP_RPC_POLL_ITERS);
         #[cfg(not(nv_rs_edu_guest))]
         slot.clear_subdevices();
@@ -2466,10 +2497,14 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
         drained &= slot.retry(gpu_id, |dma| dma.abandon_pci().is_ok());
     }
     #[cfg(not(nv_rs_edu_guest))]
-    {
+    let rmapi_drained = {
+        drained &= ga102_boot::retry_retained_dma(gpu_id);
         drained &= crate::ga10x::retry_retained_dma(gpu_id);
-    }
-    drained
+        crate::rmapi_node::retire_removed_pci_engine(gpu_id)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let rmapi_drained = true;
+    rmapi_drained && drained
 }
 
 #[unsafe(no_mangle)]
@@ -2480,7 +2515,17 @@ pub extern "C" fn nv_rs_gpu_pm_retry_dma_leases(gpu_id: u32) -> bool {
 }
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
+static NEXT_GSP_SESSION_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 static NATIVE_DMA_QUARANTINE: DmaQuarantineSet = DmaQuarantineSet::new();
+
+fn next_gsp_session_gen() -> u64 {
+    loop {
+        let g = NEXT_GSP_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
+        if g != 0 {
+            return g;
+        }
+    }
+}
 
 /// Returns `true` if `gpu_id` (or the fail-closed overflow latch) has unresolved native/skipped
 /// GSP DMA quarantine.
@@ -2504,6 +2549,7 @@ pub fn has_session_for(gpu_id: u32) -> bool {
 /// R620 `MMU_VIDMEM_ACCESS_BIT_BUFFER` class ID for Ampere/Ada (`0xc763`) and
 /// Hopper/Blackwell/Rubin (`0xc863`). Returns `None` on pre-Ampere architectures.
 #[inline]
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const fn access_bits_buf_class(family: ArchFamily) -> Option<u32> {
     match family {
         ArchFamily::Ampere | ArchFamily::Ada => Some(0xc763),
@@ -2516,16 +2562,20 @@ const fn access_bits_buf_class(family: ArchFamily) -> Option<u32> {
 }
 
 /// `NV_ERR_INVALID_STATE` (`0x40`).
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const NV_ERR_INVALID_STATE: NvStatus = NvStatus(0x40);
 
 /// `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` (`ctrlc763.h`): 536-byte parameter block.
 /// Layout: `+0x00 bMetadata (u8 + 3 pad)`, `+0x04 op_enum (u32)`, `+0x08 accessBits[64] (512 B)`,
 /// `+0x208 gpcDisable (u64)`, `+0x210 hubDisable (u32)`, `+0x214 hsceDisable (u16)`, `+0x216 linkDisable (u8)`.
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const CMD_NVC763_ACCESS_BIT_DUMP: u32 = 0xc763_0103;
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const NVC763_ACCESS_BIT_DUMP_BYTES: usize = 536;
 /// `NV_VIDMEM_ACCESS_BIT_ALLOCATION_PARAMS` (`nvos.h:3312-3325`): 528-byte parameter block.
 /// Layout: `+0x00 bDirtyTracking (u8 + 3 pad)`, `+0x04 granularity (u32)`,
 /// `+0x08 accessBitMask[64] (512 B)`, `+0x208 noOfEntries (u32)`, `+0x20c addrSpace (u32)`.
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 const NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES: usize = 528;
 
 /// Lock-guarded scratch buffer for `NVC763` alloc/dump so the kernel call frame stays
@@ -2548,12 +2598,13 @@ pub(crate) fn access_bits_buf_alloc(
     dirty_out: Option<&mut bool>,
     granularity_out: Option<&mut u32>,
     mask_out: Option<&mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]>,
-) -> Result<(), NvStatus> {
+) -> Result<u64, NvStatus> {
     let _guard = NodeLockGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
         return Err(NvStatus::NOT_SUPPORTED);
     };
+    let session_gen = session.session_gen;
     let Some(class_id) = access_bits_buf_class(session.family) else {
         return Err(NvStatus::NOT_SUPPORTED);
     };
@@ -2583,7 +2634,7 @@ pub(crate) fn access_bits_buf_alloc(
     let ws = unsafe { &mut *session.workspace };
     let alloc_params =
         unsafe { &mut (&mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH))[..NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES] };
-    zero_bytes_novec(alloc_params);
+    idx::zero(alloc_params);
     session.access_bits_owners[owner_slot] = (handle, client);
     let (st, copied_back) = match session.engine.rm_alloc_with_copyback(
         &mut host,
@@ -2665,7 +2716,7 @@ pub(crate) fn access_bits_buf_alloc(
             mask[i] = core::hint::black_box(u64::from(lo) | (u64::from(hi) << 32));
         }
     }
-    Ok(())
+    Ok(session_gen)
 }
 
 #[cfg(any(test, nv_rs_edu_guest))]
@@ -2675,32 +2726,36 @@ pub(crate) fn access_bits_buf_alloc(
     _dirty_out: Option<&mut bool>,
     _granularity_out: Option<&mut u32>,
     _mask_out: Option<&mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]>,
-) -> Result<(), NvStatus> {
+) -> Result<u64, NvStatus> {
     Err(NvStatus::NOT_SUPPORTED)
 }
 
-/// Frees a GSP-RM `0xc763`/`0xc863` object previously allocated by [`access_bits_buf_alloc`],
-/// using the exact RM client recorded at allocation time.
+/// Frees a GSP-RM `0xc763`/`0xc863` object previously allocated by [`access_bits_buf_alloc`]
+/// under the exact `session_gen`, using the exact RM client recorded at allocation time.
+/// Returns `NvStatus::OK` (no-op) if the owning session has already retired or been replaced.
 /// Caller must NOT hold `nv_rs_uvm_lock`.
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 #[inline(never)]
-pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
+pub(crate) fn access_bits_buf_free_for_session(
+    gpu_id: u32,
+    session_gen: u64,
+    handle: u32,
+    retiring: bool,
+) -> NvStatus {
     let _guard = NodeLockGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(session) = pool.by_gpu_mut(gpu_id) else {
         return NvStatus::OK;
     };
+    session.free_access_bits(session_gen, handle, retiring, send_access_bits_free)
+}
+
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[inline(never)]
+fn send_access_bits_free(session: &mut LiveGspSession, client: u32, handle: u32) -> NvStatus {
     if session.pci.is_null() || session.workspace.is_null() {
-        return NvStatus::OK;
+        return NV_ERR_INVALID_STATE;
     }
-    let Some(idx) = session
-        .access_bits_owners
-        .iter()
-        .position(|&(h, c)| h == handle && c != 0)
-    else {
-        return NvStatus::OK;
-    };
-    let client = session.access_bits_owners[idx].1;
     let queue = match (
         session.dma.as_mut(),
         session.cmdq_dma.as_ref(),
@@ -2715,7 +2770,7 @@ pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
         queue,
     };
     let ws = unsafe { &mut *session.workspace };
-    let st = match session.engine.rm_free_staged(
+    match session.engine.rm_free_staged(
         &mut host,
         &mut ws.cmdq,
         &mut ws.msgq,
@@ -2727,16 +2782,129 @@ pub(crate) fn access_bits_buf_free(gpu_id: u32, handle: u32) -> NvStatus {
     ) {
         Ok(st) => st,
         Err((st, _)) => st,
-    };
-    if st == NvStatus::OK {
-        session.access_bits_owners[idx] = (0, 0);
     }
-    st
 }
 
-#[cfg(any(test, nv_rs_edu_guest))]
-pub(crate) fn access_bits_buf_free(_gpu_id: u32, _handle: u32) -> NvStatus {
+#[cfg(not(nv_rs_edu_guest))]
+fn retry_access_bits_frees(
+    sessions: &mut [LiveGspSession],
+    cursor: &mut usize,
+    mut send: impl FnMut(&mut LiveGspSession, u32, u32) -> NvStatus,
+) -> bool {
+    let slots = sessions.len() * ACCESS_BITS_OWNER_SLOTS;
+    let mut attempts = 0;
+    for slot in (*cursor..slots).chain(0..*cursor) {
+        let session = &mut sessions[slot / ACCESS_BITS_OWNER_SLOTS];
+        let owner = slot % ACCESS_BITS_OWNER_SLOTS;
+        if !session.is_active() || session.access_bits_pending_free & (1 << owner) == 0 {
+            continue;
+        }
+        session.free_access_bits_owner(owner, &mut send);
+        *cursor = (slot + 1) % slots;
+        attempts += 1;
+        if attempts == ACCESS_BITS_RETRY_ATTEMPTS {
+            break;
+        }
+    }
+    sessions.iter().any(|session| session.is_active() && session.access_bits_pending_free != 0)
+}
+
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[inline(never)]
+pub(crate) fn retry_access_bits_buf_frees() -> bool {
+    let _guard = NodeLockGuard::acquire();
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    retry_access_bits_frees(&mut pool.sessions, &mut pool.access_bits_retry_cursor, send_access_bits_free)
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) fn retry_access_bits_buf_frees() -> bool {
+    false
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) fn access_bits_buf_free_for_session(
+    _gpu_id: u32,
+    _session_gen: u64,
+    _handle: u32,
+    _retiring: bool,
+) -> NvStatus {
     NvStatus::OK
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+std::thread_local! {
+    static TEST_ACCESS_BITS_SESSION: core::cell::RefCell<Option<(LiveGspSession, TestAccessBitsSessionState, usize)>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) struct TestAccessBitsSessionState {
+    pub gpu_id: u32,
+    pub session_gen: u64,
+    pub handle: u32,
+    pub free_status: NvStatus,
+    pub calls: std::vec::Vec<(u32, u64, u32)>,
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+impl TestAccessBitsSessionState {
+    fn send_free(&mut self, session: &mut LiveGspSession, client: u32, handle: u32) -> NvStatus {
+        assert_eq!(client, 1);
+        self.calls.push((session.gpu_id, session.session_gen, handle));
+        self.free_status
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn set_test_access_bits_session(state: Option<TestAccessBitsSessionState>) {
+    TEST_ACCESS_BITS_SESSION.with_borrow_mut(|previous| {
+        *previous = state.map(|state| {
+            let retained = previous.take().map(|(session, _, cursor)| (session, cursor)).filter(|(s, _)| {
+                s.gpu_id == state.gpu_id && s.session_gen == state.session_gen
+            });
+            let (session, cursor) = retained.unwrap_or_else(|| {
+                let mut session = LiveGspSession::empty();
+                session.active.store(1, Ordering::Relaxed);
+                session.gpu_id = state.gpu_id;
+                session.session_gen = state.session_gen;
+                session.access_bits_owners[0] = (state.handle, 1);
+                (session, 0)
+            });
+            (session, state, cursor)
+        });
+    });
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn take_test_access_bits_calls() -> std::vec::Vec<(u32, u64, u32)> {
+    TEST_ACCESS_BITS_SESSION.with_borrow_mut(|slot| {
+        slot.as_mut().map(|(_, state, _)| core::mem::take(&mut state.calls)).unwrap_or_default()
+    })
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn access_bits_buf_free_for_session(
+    gpu_id: u32,
+    session_gen: u64,
+    handle: u32,
+    retiring: bool,
+) -> NvStatus {
+    TEST_ACCESS_BITS_SESSION.with_borrow_mut(|slot| {
+        let Some((session, state, _)) = slot.as_mut().filter(|(session, _, _)| session.gpu_id == gpu_id) else {
+            return NvStatus::OK;
+        };
+        session.free_access_bits(session_gen, handle, retiring, |s, c, h| state.send_free(s, c, h))
+    })
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn retry_access_bits_buf_frees() -> bool {
+    TEST_ACCESS_BITS_SESSION.with_borrow_mut(|slot| {
+        slot.as_mut().is_some_and(|(session, state, cursor)| {
+            retry_access_bits_frees(core::slice::from_mut(session), cursor, |s, c, h| state.send_free(s, c, h))
+        })
+    })
 }
 
 /// Executes `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` (`0xc7630103`) against the live GSP-RM
@@ -2784,9 +2952,9 @@ pub(crate) fn access_bits_buf_dump(
     };
     let ws = unsafe { &mut *session.workspace };
     let params = unsafe { &mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH) };
-    zero_bytes_novec(params);
+    idx::zero(params);
     // `ctrlc763.h`: +0x00 bMetadata (0), +0x04 op_enum (mode).
-    wr_u32_le(params, 0x04, mode);
+    idx::put_u32(params, 0x04, mode);
     let (st, copied_back) = session.engine.rm_control_with_copyback(
         &mut host,
         &mut ws.cmdq,
@@ -2906,6 +3074,7 @@ fn is_legacy_gsp_gr_class(class: u32) -> bool {
         class,
         0x902d
             | 0xa140
+            | 0xcd40
             | 0xc3c0
             | 0xc4c0
             | 0xc5c0
@@ -2995,7 +3164,12 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
         NATIVE_DMA_QUARANTINE.record(gpu_id);
     }
     #[cfg(not(nv_rs_edu_guest))]
-    crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+    {
+        crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+        // Lost-GPU suspend skips `nv_rs_gpu_pm_suspend_cleanup`; forget this load's
+        // heap-zero record here under the node lock so a later boot zeros VRAM again.
+        unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
+    }
 }
 
 /// Retries releasing PCI leases from retained DMA contexts without freeing backing pages.
@@ -3011,6 +3185,21 @@ pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
     }
 }
 
+/// Forgets this load's heap zero under the node lock, for a Nested suspend that skips
+/// `nv_rs_gpu_pm_suspend_cleanup`. The next boot zeros the heap again.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_forget_heap_zero(gpu_id: u32) {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
+}
+
 /// Tears down any remaining GA10x or native GSP-RM session for `gpu_id` under
 /// `nv_rs_rmapi_node_lock` during PM suspend / runtime suspend / PCI remove.
 /// Returns `0` when all sessions stopped cleanly, or `-5` (`-EIO`) when either GA10x or native
@@ -3023,6 +3212,8 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     #[cfg(not(nv_rs_edu_guest))]
     let ga10x_err = {
         let r = crate::ga10x::end(gpu_id, removing);
+        // A hibernated card may come back from another OS, a D3cold one with VRAM lost.
+        unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
         crate::gsp_route::forget_gpu(gpu_id, None);
         r.err().unwrap_or(0)
     };
@@ -3183,7 +3374,7 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
             if preempt_wait {
                 pr[0] = 1; // bWait = NV_TRUE
                 pr[1] = 1; // bManualTimeout = NV_TRUE
-                wr_u32_le(&mut pr, 4, 5_000);
+                idx::put_u32(&mut pr, 4, 5_000);
             }
             let r_pr = engine.rm_control_staged(
                 host,
@@ -3292,9 +3483,9 @@ fn apply_channel_preempt_mode_with_host<H: SequencerHost>(
         )
     {
         let mut p = [0u8; 32];
-        wr_u32_le(&mut p, 0, 1); // CILP_SET
-        wr_u32_le(&mut p, 4, channel_handle);
-        wr_u32_le(&mut p, 12, policy.compute_preempt_mode as u32);
+        idx::put_u32(&mut p, 0, 1); // CILP_SET
+        idx::put_u32(&mut p, 4, channel_handle);
+        idx::put_u32(&mut p, 12, policy.compute_preempt_mode as u32);
         let r = engine.rm_control_staged(
             host,
             cmdq,
@@ -3342,9 +3533,9 @@ fn apply_channel_preempt_mode_with_host<H: SequencerHost>(
         || nv_rs_core::gpu_nice::needs_gfx_preempt_write(applied_gfx, policy.gfx_preempt_mode)
     {
         let mut p = [0u8; 32];
-        wr_u32_le(&mut p, 0, 2); // GFXP_SET
-        wr_u32_le(&mut p, 4, channel_handle);
-        wr_u32_le(&mut p, 8, policy.gfx_preempt_mode as u32);
+        idx::put_u32(&mut p, 0, 2); // GFXP_SET
+        idx::put_u32(&mut p, 4, channel_handle);
+        idx::put_u32(&mut p, 8, policy.gfx_preempt_mode as u32);
         let r = engine.rm_control_staged(
             host,
             cmdq,
@@ -3667,8 +3858,8 @@ pub fn forward_escape(
     let status = match escape {
         // NV_ESC_RM_FREE (0x29, 0x10 bytes: hRoot, hObjectParent, hObjectOld, status)
         0x29 if top.len() >= 0x10 => {
-            let client = rd_u32_le(top, 0);
-            let object = rd_u32_le(top, 8);
+            let client = idx::u32(top, 0);
+            let object = idx::u32(top, 8);
             let rpc_res = session.engine.rm_free_staged(
                 &mut host,
                 &mut ws.cmdq,
@@ -3711,18 +3902,23 @@ pub fn forward_escape(
                 _ => {}
             }
             let st = rpc_res.unwrap_or_else(|(e, _)| e);
-            wr_u32_le(top, 12, st.0);
+            idx::put_u32(top, 12, st.0);
             Some(st)
         }
         // NV_ESC_RM_CONTROL (0x2a, 0x20 bytes: hClient, hObject, cmd, flags, params_ptr, params_size, status)
         0x2a if top.len() >= 0x20 => {
-            let client = rd_u32_le(top, 0);
-            let object = rd_u32_le(top, 4);
-            let cmd = rd_u32_le(top, 8);
+            let client = idx::u32(top, 0);
+            let object = idx::u32(top, 4);
+            let cmd = idx::u32(top, 8);
+            // SET_INTERLEAVE_LEVEL: under 580/615 (`table_nice == true`) stock CPU-RM answers NOT_SUPPORTED for any
+            // GSP-RM RPC failure (including `level > 2`); under 620.73.04+ (`table_nice == false`)
+            // `kfifoValidateInterleaveLevelAccess_IMPL` returns INVALID_ARGUMENT for `level > 2` and propagates
+            // RPC errors via `NV_CHECK_OK_OR_RETURN`. See `gsp_route::pre`.
             let st = if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
-                let req_level = rd_u32_le(params, 0);
+                let req_level = idx::u32(params, 0);
+                let table_nice = nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd);
                 if req_level > 2 {
-                    NvStatus::INVALID_ARGUMENT
+                    nv_rs_core::gpu_nice::interleave_invalid_level_status(table_nice)
                 } else {
                     #[cfg(not(nv_rs_edu_guest))]
                     let (has_nice_cap, can_unpriv_high, eff_level) = unsafe {
@@ -3736,7 +3932,13 @@ pub fn forward_escape(
                     };
                     #[cfg(nv_rs_edu_guest)]
                     let (has_nice_cap, can_unpriv_high, eff_level) = (true, true, req_level);
-                    if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+                    if !nv_rs_core::gpu_nice::interleave_level_permitted(
+                        table_nice,
+                        req_level,
+                        eff_level,
+                        has_nice_cap,
+                        can_unpriv_high,
+                    ) {
                         nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
                     } else {
                         let mut p = eff_level.to_le_bytes();
@@ -3770,7 +3972,14 @@ pub fn forward_escape(
                                 },
                                 _ => {}
                             }
-                            rpc_res.unwrap_or_else(|(e, _)| e)
+                            match rpc_res {
+                                Ok(NvStatus::OK) => NvStatus::OK,
+                                Ok(st) | Err((st, _)) => {
+                                    nv_rs_core::gpu_nice::interleave_rpc_error_status(
+                                        table_nice, st,
+                                    )
+                                }
+                            }
                         };
                         #[cfg(nv_rs_edu_guest)]
                         let st = session
@@ -3793,7 +4002,7 @@ pub fn forward_escape(
                 }
             } else if cmd == 0xa06c_0103 && params.len() >= 8 {
                 let written_us =
-                    u64::from(rd_u32_le(params, 0)) | (u64::from(rd_u32_le(params, 4)) << 32);
+                    u64::from(idx::u32(params, 0)) | (u64::from(idx::u32(params, 4)) << 32);
                 #[cfg(not(nv_rs_edu_guest))]
                 let st = {
                     let rpc_res = session.engine.rm_control_staged(
@@ -3846,10 +4055,10 @@ pub fn forward_escape(
             } else if cmd == 0x2080_1210 && params.len() >= 32 {
                 #[cfg(not(nv_rs_edu_guest))]
                 let st = {
-                    let flags = rd_u32_le(params, 0);
-                    let h_channel = rd_u32_le(params, 4);
-                    let gfxp_mode = rd_u32_le(params, 8);
-                    let cilp_mode = rd_u32_le(params, 12);
+                    let flags = idx::u32(params, 0);
+                    let h_channel = idx::u32(params, 4);
+                    let gfxp_mode = idx::u32(params, 8);
+                    let cilp_mode = idx::u32(params, 12);
                     let rpc_res = session.engine.rm_control_staged(
                         &mut host,
                         &mut ws.cmdq,
@@ -3925,15 +4134,15 @@ pub fn forward_escape(
                     )
                     .unwrap_or_else(|e| e)
             };
-            wr_u32_le(top, 28, st.0);
+            idx::put_u32(top, 28, st.0);
             Some(st)
         }
         // NV_ESC_RM_ALLOC (0x2b, 0x20 or 0x30 bytes: hRoot, hObjectParent, hObjectNew, hClass, ...)
         0x2b if top.len() >= 0x20 => {
-            let client = rd_u32_le(top, 0);
-            let parent = rd_u32_le(top, 4);
-            let object = rd_u32_le(top, 8);
-            let class = rd_u32_le(top, 12);
+            let client = idx::u32(top, 0);
+            let parent = idx::u32(top, 4);
+            let object = idx::u32(top, 8);
+            let class = idx::u32(top, 12);
             let status_off = if top.len() >= 0x30 { 40 } else { 28 };
             let st = if class == 0x0000 || class == 0x0041 {
                 session
@@ -3954,13 +4163,13 @@ pub fn forward_escape(
                 #[cfg(not(nv_rs_edu_guest))]
                 if !ws.legacy_objects.has_slot_for(client, object) {
                     let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
-                    wr_u32_le(top, status_off, st.0);
+                    idx::put_u32(top, status_off, st.0);
                     return Some(st);
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 let device_mirror_inserted = if class == 0x0080 {
                     let h_client_share = if params.len() >= 8 {
-                        rd_u32_le(params, 4)
+                        idx::u32(params, 4)
                     } else {
                         0
                     };
@@ -3976,7 +4185,7 @@ pub fn forward_escape(
                     } {
                         Ok(inserted) => inserted,
                         Err(st) => {
-                            wr_u32_le(top, status_off, st.0);
+                            idx::put_u32(top, status_off, st.0);
                             return Some(st);
                         }
                     }
@@ -4063,7 +4272,7 @@ pub fn forward_escape(
                         session.record_subdevice(client, object);
                     } else if class == 0xa06c {
                         let eng_type = if params.len() >= 16 {
-                            rd_u32_le(params, 12)
+                            idx::u32(params, 12)
                         } else {
                             1
                         };
@@ -4148,18 +4357,18 @@ pub fn forward_escape(
                 }
                 st
             };
-            wr_u32_le(top, status_off, st.0);
+            idx::put_u32(top, status_off, st.0);
             Some(st)
         }
         // NV_ESC_RM_DUP_OBJECT (0x34, 0x1c bytes)
         0x34 if top.len() >= 0x1c => {
             let payload = DupObjectPayload {
-                client: rd_u32_le(top, 0),
-                parent: rd_u32_le(top, 4),
-                object: rd_u32_le(top, 8),
-                client_src: rd_u32_le(top, 12),
-                object_src: rd_u32_le(top, 16),
-                flags: rd_u32_le(top, 20),
+                client: idx::u32(top, 0),
+                parent: idx::u32(top, 4),
+                object: idx::u32(top, 8),
+                client_src: idx::u32(top, 12),
+                object_src: idx::u32(top, 16),
+                flags: idx::u32(top, 20),
                 status: 0,
             };
             #[cfg(not(nv_rs_edu_guest))]
@@ -4168,7 +4377,7 @@ pub fn forward_escape(
                 .has_slot_for(payload.client, payload.object)
             {
                 let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
-                wr_u32_le(top, 24, st.0);
+                idx::put_u32(top, 24, st.0);
                 return Some(st);
             }
             let st = session
@@ -4199,20 +4408,20 @@ pub fn forward_escape(
                     )
                 };
             }
-            wr_u32_le(top, 24, st.0);
+            idx::put_u32(top, 24, st.0);
             Some(st)
         }
         // NV_ESC_RM_MAP_MEMORY_DMA (0x57, 0x40 bytes: hClient, hDevice, hDma, hMemory, offset, length, flags, dmaOffset, status)
         0x57 if top.len() >= 0x40 => {
             let mut payload = MapMemoryDmaPayload {
-                client: rd_u32_le(top, 0x00),
-                device: rd_u32_le(top, 0x04),
-                dma: rd_u32_le(top, 0x08),
-                memory: rd_u32_le(top, 0x0c),
-                offset: rd_u64_le(top, 0x10),
-                length: rd_u64_le(top, 0x18),
-                flags: rd_u32_le(top, 0x20),
-                dma_offset: rd_u64_le(top, 0x28),
+                client: idx::u32(top, 0x00),
+                device: idx::u32(top, 0x04),
+                dma: idx::u32(top, 0x08),
+                memory: idx::u32(top, 0x0c),
+                offset: idx::u64(top, 0x10),
+                length: idx::u64(top, 0x18),
+                flags: idx::u32(top, 0x20),
+                dma_offset: idx::u64(top, 0x28),
             };
             let st = session
                 .engine
@@ -4227,9 +4436,9 @@ pub fn forward_escape(
                 )
                 .unwrap_or_else(|e| e);
             if st == NvStatus::OK {
-                wr_u64_le(top, 0x28, payload.dma_offset);
+                idx::put_u64(top, 0x28, payload.dma_offset);
             }
-            wr_u32_le(top, 0x38, st.0);
+            idx::put_u32(top, 0x38, st.0);
             Some(st)
         }
         _ => None,
@@ -4263,6 +4472,77 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
 
 fn diagnostic_boot_result(result: Result<(), i32>, dma_released: bool) -> Result<(), i32> {
     result.and(if dma_released { Ok(()) } else { Err(-5) })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ga102R620Route {
+    /// Run the GA102/GA106 R620 diagnostic bring-up & teardown path (`level < 9`).
+    Diagnostic,
+    /// Reject runtime mode (`level >= 9`) because the diagnostic path tears down its
+    /// session and does not install a persistent live `GspRpcSession`.
+    RejectRuntime,
+    /// Use the native `boot_gsp_rm` path.
+    Native,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const fn ga102_r620_route(
+    fw_family: GspFirmwareChipFamily,
+    abi: GspAbiVersion,
+    level: u32,
+) -> Ga102R620Route {
+    if matches!(fw_family, GspFirmwareChipFamily::Ga10x) && matches!(abi, GspAbiVersion::R620) {
+        if level >= 9 {
+            Ga102R620Route::RejectRuntime
+        } else {
+            Ga102R620Route::Diagnostic
+        }
+    } else {
+        Ga102R620Route::Native
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpenPrecheck {
+    Done(Result<(), i32>),
+    ContinueNative,
+}
+
+fn check_quarantine_and_dispatch_ga102_r620(
+    gpu_id: u32,
+    fw_family: GspFirmwareChipFamily,
+    abi: GspAbiVersion,
+    level: u32,
+    diagnostic_boot: impl FnOnce() -> Result<(), i32>,
+) -> OpenPrecheck {
+    if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+        return OpenPrecheck::Done(Err(-16)); // -EBUSY
+    }
+    #[cfg(not(test))]
+    let already_live = {
+        let _node_guard = NodeLockGuard::acquire();
+        if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+            return OpenPrecheck::Done(Err(-16));
+        }
+        level >= 9 && has_session_for(gpu_id)
+    };
+    #[cfg(test)]
+    let already_live = level >= 9 && has_session_for(gpu_id);
+    if already_live {
+        return OpenPrecheck::Done(Ok(()));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    match ga102_r620_route(fw_family, abi, level) {
+        Ga102R620Route::Diagnostic => return OpenPrecheck::Done(diagnostic_boot()),
+        Ga102R620Route::RejectRuntime => return OpenPrecheck::Done(Err(-95)),
+        Ga102R620Route::Native => {}
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (fw_family, abi, diagnostic_boot);
+
+    OpenPrecheck::ContinueNative
 }
 
 /// Executes the Turing–Blackwell GSP-RM firmware loader and boot handshake pipeline:
@@ -4308,21 +4588,19 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // just created, publishing a session whose engine is stopped. Never reuse or re-boot a
     // GPU whose prior session is DMA-quarantined.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
-        return Err(-16); // -EBUSY
-    }
-    #[cfg(not(test))]
-    let already_live = {
-        let _node_guard = NodeLockGuard::acquire();
-        if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
-            return Err(-16);
-        }
-        level >= 9 && has_session_for(gpu_id)
-    };
-    #[cfg(test)]
-    let already_live = level >= 9 && has_session_for(gpu_id);
-    if already_live {
-        return Ok(());
+    if let OpenPrecheck::Done(result) =
+        check_quarantine_and_dispatch_ga102_r620(gpu_id, fw_family, gsp_abi(), level, || {
+            #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+            {
+                ga102_boot::boot_ga102_r620_diagnostic(lease, boot_id, level)
+            }
+            #[cfg(any(nv_rs_edu_guest, test))]
+            {
+                Err(-95)
+            }
+        })
+    {
+        return result;
     }
 
     let suspend_gen = unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(pci) };
@@ -4625,11 +4903,17 @@ pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
+pub(crate) fn mark_native_quarantine_for_test(gpu_id: u32) {
+    NATIVE_DMA_QUARANTINE.record(gpu_id);
+}
+
+#[cfg(test)]
 pub(crate) fn reset_native_quarantine_for_test() {
     NATIVE_DMA_QUARANTINE.reset_for_test();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for s in pool.sessions.iter_mut() {
         s.active.store(0, Ordering::Relaxed);
+        s.session_gen = 0;
         s.gpu_id = 0;
         s.pci = ptr::null_mut();
         s.workspace = ptr::null_mut();
@@ -4646,6 +4930,33 @@ mod tests {
         unpack_message_620, AllocRootPayload, ContinuationSplitter, NVDM_TYPE_RM_RPC,
         NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn access_bits_retry_budget_rotates_across_sessions_and_keeps_failed_owners() {
+        let mut sessions = [const { LiveGspSession::empty() }; 2];
+        for (index, session) in sessions.iter_mut().enumerate() {
+            session.active.store(1, Ordering::Relaxed);
+            session.gpu_id = index as u32;
+            for owner in [0, ACCESS_BITS_OWNER_SLOTS - 1] {
+                session.access_bits_owners[owner] = (owner as u32 + 1, index as u32 + 1);
+                session.access_bits_pending_free |= 1 << owner;
+            }
+        }
+
+        let mut cursor = 0;
+        for (index, (gpu, handle)) in [(0, 1), (0, 32), (1, 1), (1, 32), (0, 1)].into_iter().enumerate() {
+            let mut calls = 0;
+            let pending = retry_access_bits_frees(&mut sessions, &mut cursor, |session, client, actual| {
+                assert_eq!((session.gpu_id, client, actual), (gpu, gpu + 1, handle));
+                calls += 1;
+                if index == 0 { nv_rs_core::rmapi::status::TIMEOUT } else { NvStatus::OK }
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(pending, index < 4);
+        }
+        assert!(sessions.iter().all(|session| session.access_bits_owners.iter().all(|&owner| owner == (0, 0))));
+    }
 
     /// Pure mock BAR0 + sequencer host for unit-testing `GspRpcEngine` round-trips.
     struct MockGspHost {
@@ -5865,6 +6176,82 @@ mod tests {
         );
         assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu), -5);
         assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu), PM_QUARANTINE_NONE);
+
+        reset_native_quarantine_for_test();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn ga102_r620_route_distinguishes_diagnostic_and_runtime_levels() {
+        for level in 1..=8 {
+            assert_eq!(
+                ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R620, level),
+                Ga102R620Route::Diagnostic
+            );
+        }
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R620, 9),
+            Ga102R620Route::RejectRuntime
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R620, 10),
+            Ga102R620Route::RejectRuntime
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R580, 8),
+            Ga102R620Route::Native
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R580, 9),
+            Ga102R620Route::Native
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Tu10x, GspAbiVersion::R620, 8),
+            Ga102R620Route::Native
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ad10x, GspAbiVersion::R620, 8),
+            Ga102R620Route::Native
+        );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn quarantined_gpu_blocks_subsequent_open_for_ga10x_r620() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        let gpu_id = 0x0003_0001u32;
+
+        // Clean GPU at diagnostic level invokes the GA10x/R620 diagnostic callback.
+        let mut called = false;
+        let clean_res = check_quarantine_and_dispatch_ga102_r620(
+            gpu_id,
+            GspFirmwareChipFamily::Ga10x,
+            GspAbiVersion::R620,
+            8,
+            || {
+                called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(clean_res, OpenPrecheck::Done(Ok(())));
+        assert!(called);
+
+        // Quarantined GPU at the same diagnostic level returns -EBUSY without calling it.
+        mark_native_quarantine_for_test(gpu_id);
+        let mut quarantined_called = false;
+        let blocked_res = check_quarantine_and_dispatch_ga102_r620(
+            gpu_id,
+            GspFirmwareChipFamily::Ga10x,
+            GspAbiVersion::R620,
+            8,
+            || {
+                quarantined_called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(blocked_res, OpenPrecheck::Done(Err(-16)));
+        assert!(!quarantined_called);
 
         reset_native_quarantine_for_test();
     }

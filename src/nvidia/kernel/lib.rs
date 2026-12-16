@@ -3,6 +3,7 @@
 mod acr_bringup;
 mod adapter_start;
 mod bar1_bringup;
+mod bar2_io;
 #[allow(dead_code)]
 mod bar2_tables;
 #[allow(dead_code)]
@@ -50,9 +51,14 @@ mod ga10x_events;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_gsp;
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod ga10x_kchan;
+#[cfg(not(nv_rs_edu_guest))]
 mod ga10x_mem;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_objects;
+#[cfg(not(nv_rs_edu_guest))]
+mod ga10x_scrub;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]

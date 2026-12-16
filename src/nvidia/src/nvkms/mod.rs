@@ -64,9 +64,9 @@ pub const fn validate_free_device(address: u64, size: u32, device_handle: u32) -
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_QUERY_DISP` (`cmd = 2`, 172 bytes) on a headless
-/// device (`numDisps == 0`): validates buffer size/alignment and rejects unknown
-/// `dispHandle` with `-EINVAL` (matching stock `nvKmsQueryDisp`).
+/// Validates `NVKMS_IOCTL_QUERY_DISP` (`cmd = 2`, 172 bytes): validates buffer
+/// size/alignment and rejects unknown `dispHandle` with `-EINVAL` (matching
+/// stock `nvKmsQueryDisp`).
 pub const fn validate_query_disp(
     address: u64,
     size: u32,
@@ -74,7 +74,13 @@ pub const fn validate_query_disp(
     disp_handle: u32,
     num_disps: u32,
 ) -> Result<(), i32> {
-    if address == 0 || size != 172 || !device_exists || disp_handle == 0 || num_disps == 0 {
+    if address == 0
+        || size != 172
+        || !device_exists
+        || disp_handle == 0
+        || num_disps == 0
+        || disp_handle > num_disps
+    {
         return Err(EINVAL);
     }
     Ok(())
@@ -473,7 +479,10 @@ impl SurfaceRegistry {
         if !use_fd || plane0_fd < 0 {
             return Err(EINVAL);
         }
-        if width == 0 || width > MAX_SURFACE_DIM_PX || height == 0 || height > MAX_SURFACE_DIM_PX {
+        if (width == 0) != (height == 0)
+            || width > MAX_SURFACE_DIM_PX
+            || height > MAX_SURFACE_DIM_PX
+        {
             return Err(EINVAL);
         }
         if layout > 1 {
@@ -1033,20 +1042,17 @@ pub const fn validate_check_lut_notifier(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_IDLE_BASE_CHANNEL` (`cmd = 14`, 36 bytes).
+/// Validates `NVKMS_IOCTL_IDLE_BASE_CHANNEL` (`cmd = 14`, 36 bytes). [D] stock 580.178.04 table entry:
+/// paramSize 0x24, copy-in 0x14 at +0 (`deviceHandle`, `subDevicesPerHead[4]`), copy-out 0x10 at +0x14
+/// (`stopSubDevicesPerHead[4]`); there is no disp handle and no mask range check. A zero `deviceHandle` is not
+/// refused here: stock's handle lookup fails and the ioctl returns `-EPERM` from the owner gate.
 pub const fn validate_idle_base_channel(
     address: u64,
     size: u32,
     device_handle: u32,
-    disp_handle: u32,
-    head_mask: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 36).is_err()
-        || device_handle == 0
-        || disp_handle == 0
-        || head_mask == 0
-        || (head_mask & !((1u32 << MAX_HEADS_PER_DISP) - 1)) != 0
-    {
+    let _ = device_handle;
+    if check_addr_and_size(address, size, 36).is_err() {
         return Err(EINVAL);
     }
     Ok(())
@@ -1848,6 +1854,7 @@ mod tests {
         assert_eq!(validate_query_disp(0x1000, 172, false, 1, 1), Err(EINVAL));
         assert_eq!(validate_query_disp(0x1000, 172, true, 0, 1), Err(EINVAL));
         assert_eq!(validate_query_disp(0x1000, 172, true, 1, 0), Err(EINVAL));
+        assert_eq!(validate_query_disp(0x1000, 172, true, 2, 1), Err(EINVAL));
         assert_eq!(validate_query_disp(0x1000, 172, true, 1, 1), Ok(()));
     }
 
@@ -1945,8 +1952,16 @@ mod tests {
         let h2 = reg
             .register(1, 10, 0, true, 4, 1024, 16, 263168, 256, 256, 0, 4)
             .expect("valid block-linear surface");
+        let h3 = reg
+            .register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 0, 1, 0)
+            .expect("valid 0x0 notifier surface");
+        assert_eq!(
+            reg.register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 64, 1, 0),
+            Err(EINVAL)
+        );
         assert_ne!(h1, 0);
         assert_ne!(h2, h1);
+        assert_ne!(h3, h2);
     }
 
     #[test]
@@ -2066,19 +2081,9 @@ mod tests {
 
     #[test]
     fn test_idle_base_channel() {
-        assert_eq!(validate_idle_base_channel(0x1000, 36, 1, 1, 0x1), Ok(()));
-        assert_eq!(
-            validate_idle_base_channel(0x1000, 36, 1, 1, 0x100),
-            Err(EINVAL)
-        );
-        assert_eq!(
-            validate_idle_base_channel(0x1000, 32, 1, 1, 0x1),
-            Err(EINVAL)
-        );
-        assert_eq!(
-            validate_idle_base_channel(0x1000, 36, 0, 1, 0x1),
-            Err(EINVAL)
-        );
+        assert_eq!(validate_idle_base_channel(0x1000, 36, 1), Ok(()));
+        assert_eq!(validate_idle_base_channel(0x1000, 32, 1), Err(EINVAL));
+        assert_eq!(validate_idle_base_channel(0x1000, 36, 0), Ok(()));
     }
 
     #[test]

@@ -9,7 +9,9 @@ Measures:
   5. Memory-bound LayerNorm+GELU block & FP16 Transformer fwd+bwd (ms/iter)
   6. llama.cpp (sm_70) LLM prompt eval (pp512) & token generation (tg128) (tok/s)
 
-Emits one JSON object on stdout with `"passed": true`.
+Emits one JSON object on stdout with `"passed": true` on success.
+Transfer bandwidth is reported only after final destination validation outside
+the timed loops; use the same script revision for comparisons.
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import subprocess
 import time
 
 from cuda_transfer_bench import bench_pcie_and_d2d
+from llama_cpp_parity import has_cuda_model_offload
 try:
     import torch
 except ImportError:  # pragma: no cover - allows offline helper imports without torch
@@ -70,7 +73,10 @@ def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
         fn()
     end.record()
     torch.cuda.synchronize()
-    return max((start.elapsed_time(end) / 1000.0) / iters, 1e-12)
+    elapsed_ms = start.elapsed_time(end)
+    if not math.isfinite(elapsed_ms) or elapsed_ms <= 0:
+        raise ValueError(f"invalid CUDA event interval: {elapsed_ms} ms for {iters} iterations")
+    return elapsed_ms / 1000.0 / iters
 
 
 def bench_pytorch() -> dict:
@@ -196,14 +202,17 @@ def bench_llama_cpp() -> dict:
         return {"llama_skipped": f"missing {missing}"}
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = ld + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json"]
+    cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json", "--verbose"]
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
     try:
-        return parse_llama_bench(json.loads(proc.stdout))
+        results = parse_llama_bench(json.loads(proc.stdout))
     except ValueError as err:
         raise RuntimeError(str(err)) from err
+    if not has_cuda_model_offload(proc.stderr):
+        raise RuntimeError("llama-bench did not report CUDA model offload")
+    return results
 
 
 def main(argv=None) -> int:
@@ -214,22 +223,22 @@ def main(argv=None) -> int:
     if torch is None:
         print(json.dumps({"passed": False, "error": "PyTorch is not installed"}))
         return 1
-    if torch.cuda.device_count() < 1:
-        print(json.dumps({"passed": False, "error": "no CUDA GPUs detected"}))
+    res = {}
+    try:
+        if torch.cuda.device_count() < 1:
+            raise RuntimeError("no CUDA GPUs detected")
+        name = torch.cuda.get_device_name(0)
+        _init = torch.empty(1, device="cuda:0")
+        torch.cuda.synchronize()
+        del _init
+        res.update(device_name=name, torch_version=torch.__version__)
+        res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers))
+        res.update(bench_pytorch())
+        res.update(bench_llama_cpp())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print(json.dumps({**res, "passed": False, "error": str(exc)}))
         return 1
-    name = torch.cuda.get_device_name(0)
-    # Force CUDA primary context creation before direct libcuda calls.
-    _init = torch.empty(1, device="cuda:0")
-    torch.cuda.synchronize()
-    del _init
-    res = {
-        "passed": True,
-        "device_name": name,
-        "torch_version": torch.__version__,
-    }
-    res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers))
-    res.update(bench_pytorch())
-    res.update(bench_llama_cpp())
+    res["passed"] = True
     print(json.dumps(res))
     return 0
 
