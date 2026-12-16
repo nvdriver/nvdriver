@@ -146,7 +146,7 @@ driver_health_ok() {
     if [ $((taint & (128 | 512))) -ne 0 ]; then
         return 1
     fi
-    stuck="$(ps -eo stat,comm,wchan:32 2>/dev/null | awk '$1 ~ /^D/ && ($2 ~ /nv_open_q|nvidia/) && !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait")')"
+    stuck="$(ps -eLo stat,comm,wchan:32 2>/dev/null | awk '$1 ~ /^D/ && ($2 ~ /nv_open_q|nvidia/) && !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait")')"
     [ -z "${stuck}" ]
 }
 
@@ -177,7 +177,7 @@ if (( (TAINT & 128) != 0 || (TAINT & 512) != 0 )); then
     echo "STOP: kernel oops/WARN bit set in /proc/sys/kernel/tainted (${TAINT})" >&2
     exit 1
 fi
-STUCK_NV="$(ps -eo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
+STUCK_NV="$(ps -eLo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
 if [ -n "${STUCK_NV}" ]; then
     echo "STOP: uninterruptible D-state NVIDIA task detected!" >&2
     echo "${STUCK_NV}" >&2
