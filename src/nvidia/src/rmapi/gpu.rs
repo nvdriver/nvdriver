@@ -122,6 +122,7 @@ pub const CLASS_HOPPER_NVJPG: u32 = 0xc9d1;
 pub const CLASS_MEMORY_MULTICAST_FABRIC: u32 = 0x00fd;
 pub const CLASS_SEMAPHORE_SURFACE: u32 = 0x00da;
 pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
+pub const CLASS_MPS_COMPUTE: u32 = 0x900e;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
 
@@ -5344,6 +5345,7 @@ pub enum Kind {
     /// 0x00da (`NV_SEMAPHORE_SURFACE`); `instance` holds the `SemSurfEntry::id` (0 if unbound).
     SemaphoreSurface,
     ConfidentialCompute,
+    MpsCompute,
     /// `0xc639` (`AMPERE_SMC_CONFIG_SESSION`) or `0xc640` (`AMPERE_SMC_MONITOR_SESSION`);
     /// its retained `/dev/nvidia-caps` descriptor token lives in `cap_sessions`.
     SmcSession,
@@ -10069,7 +10071,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 memory::ADDR_SPACE_FBMEM
             }
             // An object without a GPU behind it.
-            Kind::ConfidentialCompute | Kind::SmcSession => return status::INVALID_OBJECT,
+            Kind::ConfidentialCompute | Kind::MpsCompute | Kind::SmcSession => {
+                return status::INVALID_OBJECT;
+            }
             _ => return status::NOT_SUPPORTED,
         };
         put(params, 8, kind);
@@ -11285,6 +11289,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CLASS_CONFIDENTIAL_COMPUTE => self.child(object, Kind::ConfidentialCompute),
+            // `MPS_COMPUTE` (`0x900e`, `MpsApi`, `mps_api.c:35-52`, `resource_list.h:94-103`):
+            // host-side non-privileged root-client tag object (`RS_NONE` params, single-instance).
+            CLASS_MPS_COMPUTE => self.child(object, Kind::MpsCompute),
             CLASS_AMPERE_SMC_CONFIG_SESSION | CLASS_AMPERE_SMC_MONITOR_SESSION => {
                 self.construct_smc_session(object, params, scope)
             }

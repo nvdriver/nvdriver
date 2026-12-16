@@ -5175,6 +5175,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     .object(entry.client, entry.handle)
                                     .is_some_and(|obj| obj.class == class)
                         }
+                        pi::PidQuery::MpsCompute => {
+                            entry.kind == Kind::Subdevice
+                                && self
+                                    .classes
+                                    .entries()
+                                    .any(|e| e.client == entry.client && e.kind == Kind::MpsCompute)
+                        }
                         pi::PidQuery::Nothing => false,
                     };
                     if holds {
