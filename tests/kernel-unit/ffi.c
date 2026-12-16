@@ -539,6 +539,8 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 
 /* These host fixtures have no PCI provider or live native peer leases. */
 u32 nv_rs_native_mask(void) { return 0; }
+bool nv_rs_lab_read_enabled(void) { return false; }
+bool nv_rs_pcie_peers_forced_off(void) { return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_probe_stage, u32, u32, u64)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_valid, void *)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_drainable, void *)
