@@ -9,7 +9,8 @@
 # Use only trusted library directories, especially for privileged captures.
 # NV_CAPTURE_ROOT selects the artifact root for this invocation; it defaults to
 # captures/.  NV_CAPTURE_BUILD_DIR selects its private preload-library build
-# directory; it defaults to <artifact-root>/.build.
+# directory; it defaults to <artifact-root>/.build and must contain no
+# whitespace or colon because LD_PRELOAD uses those as separators.
 # Needs the stock modules built for the running kernel (STOCK_SRC, default
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
@@ -103,6 +104,12 @@ run)
         echo "invalid capture name: $name"; exit 2 ;;
     esac
     [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
+    case "$SHIM_DIR" in
+    *:*|*[[:space:]]*)
+        echo "loader-incompatible capture build path: $SHIM_DIR" >&2
+        echo "NV_CAPTURE_BUILD_DIR must contain no whitespace or colon" >&2
+        exit 2 ;;
+    esac
     mkdir -p "$CAPTURE_ROOT" "$SHIM_DIR"
     gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
     out=$CAPTURE_ROOT/$name.jsonl

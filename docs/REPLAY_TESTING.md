@@ -98,7 +98,10 @@ creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
 `0600`; this also tightens the mode of existing files.  `NV_CAPTURE_ROOT` lets
 one invocation use a private artifact root; its preload library then defaults
 to that root's `.build` directory, which `NV_CAPTURE_BUILD_DIR` can override.
-`replay_live.sh` uses those controls for its run-specific candidate captures.
+Because the loader splits `LD_PRELOAD` on whitespace and colons, the resolved
+build path must contain neither; an artifact root with either character needs
+an explicit loader-compatible build directory.  `replay_live.sh` uses those
+controls for its run-specific candidate captures.
 
 For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
 set `umask 077` **before** either workload starts, then direct both
@@ -647,7 +650,7 @@ The comparison does not validate GPU execution or memory contents.
   memory. Nested pointers inside parameter buffers are not followed.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
-  `NV_CAPTURE_BUILD_DIR` defaults to `<artifact-root>/.build`.
+  `NV_CAPTURE_BUILD_DIR` defaults to `<artifact-root>/.build` and must contain no whitespace or colon.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
   `diff` aligns a candidate with it step by step and gates on a baseline.

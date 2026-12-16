@@ -168,6 +168,34 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
             self.assertTrue((private_root / ".build" / "nv_ioctl_capture.so").is_file())
 
+            # LD_PRELOAD splits its value on whitespace and colons.  Reject an
+            # unsafe default build path, while allowing a spaced artifact root
+            # with an explicitly loader-compatible build directory.
+            for bad_root in (tmp_root / "private run", tmp_root / "private:root"):
+                unsafe = subprocess.run(
+                    ["sh", tmp_script, "run", "unsafe", "--", "true"],
+                    env=capture_env(NV_CAPTURE_ROOT=str(bad_root)),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(unsafe.returncode, 2, unsafe.stdout + unsafe.stderr)
+                self.assertIn("loader-incompatible capture build path", unsafe.stderr)
+
+            spaced_root = tmp_root / "private run"
+            safe_build = tmp_root / "safe-build"
+            spaced = subprocess.run(
+                ["sh", tmp_script, "run", "spaced", "--", "true"],
+                env=capture_env(
+                    NV_CAPTURE_ROOT=str(spaced_root),
+                    NV_CAPTURE_BUILD_DIR=str(safe_build),
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(spaced.returncode, 0, spaced.stdout + spaced.stderr)
+            self.assertTrue((spaced_root / "spaced.jsonl").is_file())
+            self.assertTrue((safe_build / "nv_ioctl_capture.so").is_file())
+
             # A refused rerun must preserve the previous capture diagnostics.
             for suffix in ("jsonl", "stdout", "stderr", "verdict"):
                 artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
