@@ -1820,6 +1820,9 @@ DRM_CLOCK_TEST_HEADER = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#ifndef DRM_MODE_FLAG_INTERLACE
+#define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
 
 struct drm_device { int dummy; };
 struct drm_format_info { u32 format; };
@@ -2074,6 +2077,9 @@ DISABLE_ORDER_HEADER = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#ifndef DRM_MODE_FLAG_INTERLACE
+#define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
 
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
@@ -2781,6 +2787,9 @@ int main(void) {{
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#ifndef DRM_MODE_FLAG_INTERLACE
+#define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
 typedef int64_t s64;
 
 #define __iomem
@@ -3195,6 +3204,9 @@ int main(void) {{
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#ifndef DRM_MODE_FLAG_INTERLACE
+#define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
 
 #define U32_MAX 0xffffffffU
 #define BIT(n) (1U << (n))
@@ -3521,6 +3533,9 @@ int main(void) {{
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#ifndef DRM_MODE_FLAG_INTERLACE
+#define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
 typedef int64_t s64;
 
 #define __iomem
@@ -3630,9 +3645,6 @@ static inline void nv_rs_modeset_mem_park_free(void *p) {{ free(p); }}
 static inline bool nv_rs_modeset_has_unconfirmed_evo_client(u32 g) {{ (void)g; return false; }}
 static inline void kms_release_retained_mem_list(struct list_head *h) {{ (void)h; }}
 static inline void kms_release_pending_mem_list(u32 g, struct list_head *h) {{ (void)g; (void)h; }}
-static inline int nv_rs_modeset_evo_service_sv(u32 g, u32 h, u32 s, u32 d, u32 p, u32 e) {{
-    (void)g; (void)h; (void)s; (void)d; (void)p; (void)e; return 0;
-}}
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
     u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class;
@@ -4293,6 +4305,9 @@ int main(void)
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#ifndef DRM_MODE_FLAG_INTERLACE
+#define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
 typedef int32_t s32;
 
 #define __KERNEL__
@@ -5081,6 +5096,9 @@ int main(void) {{
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#ifndef DRM_MODE_FLAG_INTERLACE
+#define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define U32_MAX 0xffffffffU
