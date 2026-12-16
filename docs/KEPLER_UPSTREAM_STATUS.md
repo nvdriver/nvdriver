@@ -144,9 +144,12 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
    of it.
    - The 470 module is REA-able: unstripped, 38,640 `_nv*rm` symbols, parses
      cleanly under REA (`analysis/closed-driver-470/`).
-   - #1608 merged the complete 470 catalogue: 216 resource rows, 108 internal
-     classes, 49 exporting classes, and 1,633 exported methods.  That completes
-     metadata recovery, not Kepler behavior or admission.
+   - #1608 merged the complete 470 RM-control catalogue: 216 resource rows,
+     108 internal classes, 49 exporting classes, and 1,633 exported methods.
+     That completes the catalogue's metadata recovery, not all metadata
+     recovery: media classes still lack a complete per-chip mapping, GK210
+     still needs tuple and class-set recovery, and no Kepler behavior or
+     admission was added.
    - 2,180 of this repo's 4,542 `_nv*rm` names also exist in 470. This is a
      symbol-name overlap, not a class-ID comparison; the Kepler class IDs
      are recovered separately from the 470 class tables and UVM sources.
@@ -208,7 +211,7 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 |---|---|---|
 | #5 | open, `needs volunteer` | Canonical coordination issue; no newer maintainer runtime approval |
 | #1716 | open, `enhancement` | Tesla K80/GK210 hardware and validation lead; no implementation |
-| #1238 / #1608 | merged | Metadata-only 470 recovery and complete RM-control catalogue; no admission or runtime path |
+| #1238 / #1608 | merged | Metadata-only 470 analysis and complete RM-control catalogue; media/per-chip and GK210 gaps remain, with no admission or runtime path |
 | #972 | open and conflicting | Independent GK208 identity/control-smoke implementation reference, not landed |
 | #1493 / #1623 / #1633 / #1653 | open | Current Maxwell/Pascal implementation and diagnostic series |
 | #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only |

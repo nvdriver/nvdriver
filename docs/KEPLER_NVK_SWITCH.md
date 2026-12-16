@@ -175,10 +175,12 @@ module remains unstripped with 38,640 `_nv*rm` symbols, and the 470 `.run`
 ships the complete **UVM** source, including Kepler's page-table implementation
 and the `hwref/kepler/gk104/dev_mmu.h` bit layout.
 
-This is **metadata recovery, not Kepler runtime support**.  Upstream still has
-no Kepler admission, complete HAL port, or runtime path; those remain the
-implementation and qualification work.  The host-specific recommendation is
-unchanged: use NVK for Kepler Vulkan rather than the proprietary driver.
+This is **metadata analysis and partial recovery, not Kepler runtime
+support**.  Media-class per-chip mapping and GK210 recovery remain incomplete,
+and upstream still has no Kepler admission, complete HAL port, or runtime path.
+Those remain the implementation and qualification work.  The host-specific
+recommendation is unchanged: use NVK for Kepler Vulkan rather than the
+proprietary driver.
 
 Two points for the clean-room driver:
 
