@@ -2136,6 +2136,10 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+    /// Teardown could not confirm hardware/Falcon preemption before deferring retirement;
+    /// `finalize_retired_on_runlist_with` must re-confirm `preempt_group` before unbinding
+    /// or freeing the instance/context block.
+    pub preempt_pending: bool,
 }
 
 impl Channel {
@@ -3471,6 +3475,7 @@ impl<A: RmAlloc> Table<A> {
                 directory.address
             },
             retire_pending: false,
+            preempt_pending: false,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -5647,6 +5652,17 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
+                if ch.preempt_pending {
+                    if engine.preempt_group(ch.gpu, ch.group_id, true, None) != status::OK {
+                        // Keep the channel, its group_id, and its Falcon context block reserved
+                        // until hardware/Falcon preemption is explicitly confirmed.
+                        continue;
+                    }
+                    engine.bus_flush(ch.gpu);
+                    if let Some(slot) = self.channels[idx].as_mut() {
+                        slot.preempt_pending = false;
+                    }
+                }
                 // The stop may have timed out: the group can still save into the instance and
                 // the context until its own status says it left.
                 if engine.group_on_gpu(gpu, ch.group_id) {
@@ -5909,8 +5925,14 @@ impl<A: RmAlloc> Table<A> {
                 engine.bus_flush(gpu);
             }
             if !preempt_confirmed {
+                if let Some(channel) = self.channels[index].as_mut() {
+                    channel.preempt_pending = true;
+                }
                 removal_confirmed = false;
             } else if on_runlist || removal_unconfirmed {
+                if let Some(channel) = self.channels[index].as_mut() {
+                    channel.preempt_pending = false;
+                }
                 if engine.runlist_wait(gpu, runlist) == status::OK {
                     if on_runlist {
                         if let Some(channel) = self.channels[index].as_mut() {
@@ -5946,7 +5968,12 @@ impl<A: RmAlloc> Table<A> {
                     removal_confirmed = false;
                 }
             } else if bound && engine.runlist_wait(gpu, runlist) != status::OK {
+                if let Some(channel) = self.channels[index].as_mut() {
+                    channel.preempt_pending = false;
+                }
                 removal_confirmed = false;
+            } else if let Some(channel) = self.channels[index].as_mut() {
+                channel.preempt_pending = false;
             }
             if removal_confirmed {
                 engine.runlist_flush(gpu);
@@ -6670,6 +6697,7 @@ mod unit_tests {
                 rm_group: 0,
                 page_dir_address: 0,
                 retire_pending: false,
+                preempt_pending: false,
             });
         }
 
@@ -7000,6 +7028,7 @@ mod unit_tests {
             rm_group: 0,
             page_dir_address: 0,
             retire_pending: false,
+            preempt_pending: false,
         });
     }
 
@@ -7226,6 +7255,7 @@ mod unit_tests {
             rm_group: 0,
             page_dir_address: 0,
             retire_pending: false,
+            preempt_pending: false,
         });
 
         eng2.fail_submit = None;
@@ -7459,6 +7489,7 @@ mod unit_tests {
                 rm_group: 0,
                 page_dir_address: 0,
                 retire_pending: false,
+                preempt_pending: false,
             });
         }
 
@@ -7707,6 +7738,7 @@ mod unit_tests {
             rm_group: 0,
             page_dir_address: 0,
             retire_pending: false,
+            preempt_pending: false,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -7788,12 +7820,266 @@ mod unit_tests {
             rm_group: 0,
             page_dir_address: 0,
             retire_pending: false,
+            preempt_pending: false,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
         table.channel_free(&mut eng, client, chan);
         assert_eq!(eng.unbinds, 2);
         assert_eq!(eng.instance_frees, 2);
+        assert!(table.channels.iter().flatten().count() == 0);
+    }
+
+    #[test]
+    fn reaper_reconfirms_unconfirmed_preempt_before_unbind_and_instance_free() {
+        struct PreemptGateEngine {
+            inner: ScheduleRetryEngine,
+            fail_preempt: bool,
+            preempt_calls: u32,
+            unbinds: u32,
+            instance_frees: u32,
+        }
+        impl Engine for PreemptGateEngine {
+            fn present(&self, gpu: u32) -> bool {
+                self.inner.present(gpu)
+            }
+            fn kernel_ids(&mut self, g: u32) -> KernelIds {
+                self.inner.kernel_ids(g)
+            }
+            fn engine_runlist(&mut self, g: u32, e: u32) -> Option<u32> {
+                self.inner.engine_runlist(g, e)
+            }
+            fn ramfc_policy(&mut self, g: u32) -> RamfcPolicy {
+                self.inner.ramfc_policy(g)
+            }
+            fn timestamp(&mut self, g: u32) -> [u32; 2] {
+                self.inner.timestamp(g)
+            }
+            fn dummy_page(&mut self, g: u32) -> Option<u64> {
+                self.inner.dummy_page(g)
+            }
+            fn method_buffers_alloc(
+                &mut self,
+                g: u32,
+                grp: u32,
+            ) -> Result<[u64; RUNQUEUES], NvStatus> {
+                self.inner.method_buffers_alloc(g, grp)
+            }
+            fn method_buffers_free(&mut self, g: u32, grp: u32) {
+                self.inner.method_buffers_free(g, grp);
+            }
+            fn instance_alloc(&mut self, g: u32, ch: u32) -> Result<Instance, NvStatus> {
+                self.inner.instance_alloc(g, ch)
+            }
+            fn instance_free(&mut self, g: u32, ch: u32, inst: Instance) {
+                self.instance_frees += 1;
+                self.inner.instance_free(g, ch, inst);
+            }
+            fn instance_begin(&mut self, g: u32, inst: Instance, p: Phase) -> NvStatus {
+                self.inner.instance_begin(g, inst, p)
+            }
+            fn instance_end(&mut self, g: u32, inst: Instance, p: Phase) {
+                self.inner.instance_end(g, inst, p);
+            }
+            fn instance_zero(&mut self, g: u32, inst: Instance, o: u32, b: u32) -> NvStatus {
+                self.inner.instance_zero(g, inst, o, b)
+            }
+            fn instance_write(&mut self, g: u32, inst: Instance, w: &[(u32, u32)]) -> NvStatus {
+                self.inner.instance_write(g, inst, w)
+            }
+            fn instance_write64(&mut self, g: u32, inst: Instance, o: u32, v: u64) -> NvStatus {
+                self.inner.instance_write64(g, inst, o, v)
+            }
+            fn instance_flush(&mut self, g: u32, inst: Instance) {
+                self.inner.instance_flush(g, inst);
+            }
+            fn instance_modify(
+                &mut self,
+                g: u32,
+                inst: Instance,
+                o: u32,
+                c: u32,
+                s: u32,
+            ) -> NvStatus {
+                self.inner.instance_modify(g, inst, o, c, s)
+            }
+            fn userd_clear(&mut self, g: u32, a: u64, b: u32) -> NvStatus {
+                self.inner.userd_clear(g, a, b)
+            }
+            fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
+                self.inner.bind(g, c, w)
+            }
+            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.enable(g, c)
+            }
+            fn disable(&mut self, g: u32, c: u32) -> NvStatus {
+                self.inner.disable(g, c)
+            }
+            fn channel_idle(&mut self, g: u32, c: u32) {
+                self.inner.channel_idle(g, c);
+            }
+            fn unbind(&mut self, g: u32, c: u32) -> NvStatus {
+                self.unbinds += 1;
+                self.inner.unbind(g, c)
+            }
+            fn channel_status(&mut self, g: u32, c: u32) -> u32 {
+                self.inner.channel_status(g, c)
+            }
+            fn bus_flush(&mut self, g: u32) {
+                self.inner.bus_flush(g);
+            }
+            fn runlist_flush(&mut self, g: u32) {
+                self.inner.runlist_flush(g);
+            }
+            fn runlist_wait(&mut self, _: u32, _: u32) -> NvStatus {
+                status::OK
+            }
+            fn runlist_begin(&mut self, g: u32, rl: u32) -> NvStatus {
+                self.inner.runlist_begin(g, rl)
+            }
+            fn runlist_group(&mut self, g: u32, h: [u32; 4]) -> NvStatus {
+                self.inner.runlist_group(g, h)
+            }
+            fn runlist_channel(&mut self, g: u32, e: [u32; 4]) -> NvStatus {
+                self.inner.runlist_channel(g, e)
+            }
+            fn runlist_submit(&mut self, g: u32, rl: u32) -> NvStatus {
+                self.inner.runlist_submit(g, rl)
+            }
+            fn timeslice_fields(&mut self, g: u32, us: u64) -> Result<(u8, u8), NvStatus> {
+                self.inner.timeslice_fields(g, us)
+            }
+            fn set_timeslice(&mut self, g: u32, rl: Option<u32>, grp: u32, us: u64) -> NvStatus {
+                self.inner.set_timeslice(g, rl, grp, us)
+            }
+            fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+                self.preempt_calls += 1;
+                if self.fail_preempt {
+                    status::TIMEOUT
+                } else {
+                    status::OK
+                }
+            }
+            fn rc_recover_preempt_timeout(&mut self, _: u32, _: u32, _: bool) -> bool {
+                false
+            }
+            fn gr_object_alloc(&mut self, g: u32, o: &GrObject) -> NvStatus {
+                self.inner.gr_object_alloc(g, o)
+            }
+            fn gr_object_free(&mut self, g: u32, o: &GrObject) {
+                self.inner.gr_object_free(g, o);
+            }
+            fn gr_context_buffers(
+                &mut self,
+                g: u32,
+                grp: u32,
+                b: &mut [ContextBuffer; CONTEXT_BUFFERS],
+            ) -> Result<usize, NvStatus> {
+                self.inner.gr_context_buffers(g, grp, b)
+            }
+        }
+
+        let mut table = Table::new();
+        let client = 0xc1d0_0055;
+        let group = 0x5500_0001;
+        let chan = 0x5500_0002;
+        let gslot = table.groups.alloc_slot().unwrap();
+        table.groups[gslot] = Some(Group {
+            client,
+            handle: group,
+            gpu: 0,
+            space: None,
+            error_notifier: 0,
+            engine_param: 0,
+            id: 21,
+            unique_id: 21,
+            runlist: 1,
+            runlist_assigned: true,
+            timeslice_us: DEFAULT_TIMESLICE_US,
+            interleave_level: 1,
+            legacy: false,
+            subcontexts: 0,
+            method_buffers: [0x2000, 0x3000],
+            context: 0,
+            graphics_context: 0,
+            legacy_shares: [0; 2],
+            in_use: true,
+            schedule_pending: false,
+        });
+        let cslot = table.channels.alloc_slot().unwrap();
+        table.channels[cslot] = Some(Channel {
+            client,
+            handle: chan,
+            physical: 0xc572_0001,
+            gpu: 0,
+            group,
+            group_id: 21,
+            share: 0,
+            space: 0,
+            veid: 0,
+            id: 7,
+            cid: 7,
+            runlist: 1,
+            runlist_set: true,
+            runqueue: 0,
+            flag_3b0: false,
+            instance: Instance {
+                address: 0x4000,
+                aperture: Aperture::Video,
+            },
+            userd_memory: 0,
+            internal_userd: false,
+            pascal_bar1_userd: false,
+            userd_base: 0,
+            userd: 0,
+            userd_aperture: Aperture::Video,
+            userd_pages: 0,
+            gpfifo: 0,
+            entries: 16,
+            roots: None,
+            notifier: None,
+            pending_xid: None,
+            token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
+            disables: 0,
+            bound: true,
+            enabled: true,
+            on_runlist: true,
+            runlist_removal_state: 0,
+            enable_staged: true,
+            context_bound: false,
+            rm_group: 0,
+            page_dir_address: 0,
+            retire_pending: false,
+            preempt_pending: false,
+        });
+
+        let mut eng = PreemptGateEngine {
+            inner: ScheduleRetryEngine::new(None),
+            fail_preempt: true,
+            preempt_calls: 0,
+            unbinds: 0,
+            instance_frees: 0,
+        };
+        // Close with unconfirmed preemption keeps channel pending and skips unbind/instance_free.
+        table.channel_free(&mut eng, client, chan);
+        assert_eq!(eng.unbinds, 0);
+        assert_eq!(eng.instance_frees, 0);
+        assert!(table.channels[cslot].is_some_and(|ch| ch.retire_pending && ch.preempt_pending));
+
+        // Reaping while preemption is still unconfirmed must NOT unbind or retire the context
+        // even though replacement runlist publication succeeds.
+        let before = eng.preempt_calls;
+        table.reap_retired_channels(&mut eng, 0, 1);
+        assert!(eng.preempt_calls > before);
+        assert_eq!(eng.unbinds, 0);
+        assert_eq!(eng.instance_frees, 0);
+        assert!(table.channels[cslot].is_some_and(|ch| ch.retire_pending && ch.preempt_pending));
+
+        // Once preemption succeeds, reaping confirms preemption, unbinds, and frees the instance.
+        eng.fail_preempt = false;
+        table.reap_retired_channels(&mut eng, 0, 1);
+        assert_eq!(eng.unbinds, 1);
+        assert_eq!(eng.instance_frees, 1);
         assert!(table.channels.iter().flatten().count() == 0);
     }
 
@@ -8137,6 +8423,7 @@ mod unit_tests {
             rm_group: 0,
             page_dir_address: 0,
             retire_pending: false,
+            preempt_pending: false,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -8183,6 +8470,7 @@ mod unit_tests {
             rm_group: 0,
             page_dir_address: 0,
             retire_pending: false,
+            preempt_pending: false,
         });
 
         let mut eng = PendingRecoveryEngine {
@@ -8307,6 +8595,7 @@ mod unit_tests {
                     rm_group: 0,
                     page_dir_address: 0,
                     retire_pending: false,
+                    preempt_pending: false,
                     roots: None,
                 });
             }
