@@ -274,6 +274,7 @@ struct NegotiatedVersion {
     owner: u64,
     pid: u32,
     len: u8,
+    hinted: bool,
     version: [u8; 64],
 }
 
@@ -706,27 +707,45 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Use the process's delivered build-version reply if its open control files have no
-    /// explicit negotiation. Conflicting explicit versions leave the ABI ambiguous.
+    /// explicit negotiation or caller hint. Explicit `0xd2` records take precedence over
+    /// inferred hints; conflicting explicit records leave the ABI ambiguous.
     #[inline(never)]
     pub fn negotiated_major_for_pid(&self, pid: u32, build_major: Option<u32>) -> Option<u32> {
         if pid == 0 {
             return None;
         }
-        let mut matched: Option<u32> = None;
+        let mut explicit: Option<u32> = None;
+        let mut explicit_conflict = false;
+        let mut hinted: Option<u32> = None;
+        let mut hinted_conflict = false;
         for entry in self.negotiated_versions.iter().flatten() {
             if entry.pid == pid {
                 let len = usize::from(entry.len).min(63);
                 let Some(major) = parse_version_major(&entry.version[..len]) else {
                     continue;
                 };
-                match matched {
-                    None => matched = Some(major),
-                    Some(prev) if prev == major => {}
-                    Some(_) => return None,
+                if entry.hinted {
+                    match hinted {
+                        None => hinted = Some(major),
+                        Some(prev) if prev == major => {}
+                        Some(_) => hinted_conflict = true,
+                    }
+                } else {
+                    match explicit {
+                        None => explicit = Some(major),
+                        Some(prev) if prev == major => {}
+                        Some(_) => explicit_conflict = true,
+                    }
                 }
             }
         }
-        matched.or(build_major)
+        if explicit.is_some() {
+            return (!explicit_conflict).then_some(explicit).flatten();
+        }
+        if hinted.is_some() {
+            return (!hinted_conflict).then_some(hinted).flatten();
+        }
+        build_major
     }
 
     #[inline(never)]
@@ -735,6 +754,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         owner: u64,
         pid: u32,
         version: &[u8],
+        hinted: bool,
     ) -> bool {
         let len = version.len().min(63);
         if len == 0 {
@@ -746,6 +766,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     entry.pid = pid;
                 }
                 entry.len = len as u8;
+                entry.hinted = hinted;
                 let mut i = 0usize;
                 while i < len {
                     entry.version[i] = core::hint::black_box(version[i]);
@@ -760,6 +781,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 owner,
                 pid,
                 len: len as u8,
+                hinted,
                 version: [0; 64],
             };
             let mut i = 0usize;
@@ -850,7 +872,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let store = client::global_version_store();
         let slots = &mut self.negotiated_versions;
         store.perform_version_check(bytes, cur_slice, |negotiated| {
-            Self::set_negotiated_version_in(slots, owner, pid, negotiated)
+            Self::set_negotiated_version_in(slots, owner, pid, negotiated, false)
         })
     }
 
@@ -864,27 +886,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `strict_version_check=0`, provided `file_owner` has not already negotiated a
     /// version explicitly via `NV_ESC_CHECK_VERSION_STR` (`0xd2`).
     ///
+    /// Returns `0` when the hint is recorded or safely ignored (non-auto, strict,
+    /// unsupported version, or `file_owner` already has a record), and `-12`
+    /// (`-ENOMEM`) when an eligible hint cannot be stored.
+    ///
     /// Per-file only: never mutates the global driver version, so mixed-release
     /// non-negotiating clients (e.g. R580 and R620 `libcuda`) each receive a
     /// `0x101`/`0x13e` build-version reply and per-PID layout matching their own
     /// build without affecting any other process (#1592, keeping #1581 fixed).
     #[inline(never)]
-    pub fn hint_caller_build_version(&mut self, file_owner: u64, pid: u32, version: &[u8]) -> bool {
+    pub fn hint_caller_build_version(&mut self, file_owner: u64, pid: u32, version: &[u8]) -> i32 {
         if file_owner == 0 || version.is_empty() || version.len() > 63 {
-            return false;
+            return 0;
         }
         let store = self.version_store();
         if !store.is_auto_mode() || store.is_strict_check() {
-            return false;
+            return 0;
         }
         if !client::driver_version_major_supported(version) {
-            return false;
+            return 0;
         }
         let mut cur_buf = [0u8; 64];
         if self.copy_negotiated_version(file_owner, &mut cur_buf) != 0 {
-            return false;
+            return 0;
         }
-        Self::set_negotiated_version_in(&mut self.negotiated_versions, file_owner, pid, version)
+        if Self::set_negotiated_version_in(
+            &mut self.negotiated_versions,
+            file_owner,
+            pid,
+            version,
+            true,
+        ) {
+            0
+        } else {
+            -12 // ENOMEM
+        }
     }
 
     /// The cache key of a request the cache may answer or keep: the command is cacheable
@@ -7446,14 +7482,20 @@ mod version_negotiation_tests {
 
         // 2. Non-negotiating R620 libcuda process hints 620.73.04 on its probe fd.
         let (pid_620, probe_620, main_620) = (6201u32, 0x9201u64, 0x9202u64);
-        assert!(node.hint_caller_build_version(probe_620, pid_620, b"620.73.04"));
+        assert_eq!(
+            node.hint_caller_build_version(probe_620, pid_620, b"620.73.04"),
+            0
+        );
         let major_620 = probe_0x101(&mut node, probe_620, pid_620, 0xc100_0620);
         assert_eq!(major_620, 620);
         node.close(probe_620);
 
         // 3. Non-negotiating R580 libcuda process hints 580.178.04 on its probe fd.
         let (pid_580, probe_580, main_580) = (5801u32, 0x9301u64, 0x9302u64);
-        assert!(node.hint_caller_build_version(probe_580, pid_580, b"580.178.04"));
+        assert_eq!(
+            node.hint_caller_build_version(probe_580, pid_580, b"580.178.04"),
+            0
+        );
         let major_580 = probe_0x101(&mut node, probe_580, pid_580, 0xc100_0580);
         assert_eq!(major_580, 580);
         node.close(probe_580);
@@ -7490,19 +7532,53 @@ mod version_negotiation_tests {
             run_version_ioctl(&mut node, explicit_fd, true, 0, b"580.178.04").0,
             0
         );
-        assert!(!node.hint_caller_build_version(explicit_fd, 5803, b"620.73.04"));
+        assert_eq!(
+            node.hint_caller_build_version(explicit_fd, 5803, b"620.73.04"),
+            0
+        );
         assert_eq!(node.negotiated_major(explicit_fd), Some(580));
-        assert!(!node.hint_caller_build_version(0x9502, 5804, b"999.00.00"));
-        assert!(!node.hint_caller_build_version(0, 5804, b"620.73.04"));
+        assert_eq!(
+            node.hint_caller_build_version(0x9502, 5804, b"999.00.00"),
+            0
+        );
+        assert_eq!(node.negotiated_major(0x9502), Some(580));
+        assert_eq!(node.hint_caller_build_version(0, 5804, b"620.73.04"), 0);
 
-        // 7. Pinned driver_version (non-auto) and strict_version_check=1 both ignore caller hints.
+        // 7. An inferred hint on one fd never conflicts with an explicit 0xd2 negotiation
+        //    on another fd in the same PID; explicit 0xd2 records take precedence.
+        let mixed_pid = 7701u32;
+        let (hinted_580_fd, explicit_620_fd) = (0x9510u64, 0x9511u64);
+        assert_eq!(
+            node.hint_caller_build_version(hinted_580_fd, mixed_pid, b"580.178.04"),
+            0
+        );
+        let mut req620 = [0u8; 72];
+        req620[8..17].copy_from_slice(b"620.73.04");
+        assert_eq!(
+            node.check_version_str_for_pid(explicit_620_fd, mixed_pid, &mut req620),
+            0
+        );
+        assert_eq!(node.negotiated_major_for_pid(mixed_pid, None), Some(620));
+        assert!(node.userspace_from_r620_for_caller(0x9512, 0x9512, mixed_pid, None));
+        node.close(hinted_580_fd);
+        node.close(explicit_620_fd);
+
+        // 8. Pinned driver_version (non-auto) and strict_version_check=1 both ignore caller hints.
         let mut pinned: ControlNode<0, 0> = ControlNode::new();
         pinned.configure_version_for_test(false, false, b"580.178.04");
-        assert!(!pinned.hint_caller_build_version(0x9601, 6202, b"620.73.04"));
+        assert_eq!(
+            pinned.hint_caller_build_version(0x9601, 6202, b"620.73.04"),
+            0
+        );
+        assert_eq!(pinned.negotiated_major(0x9601), Some(580));
 
         let mut strict: ControlNode<0, 0> = ControlNode::new();
         strict.configure_version_for_test(true, true, b"580.178.04");
-        assert!(!strict.hint_caller_build_version(0x9602, 6203, b"620.73.04"));
+        assert_eq!(
+            strict.hint_caller_build_version(0x9602, 6203, b"620.73.04"),
+            0
+        );
+        assert_eq!(strict.negotiated_major(0x9602), Some(580));
     }
 
     fn ga102_gpu() -> system::Gpu {

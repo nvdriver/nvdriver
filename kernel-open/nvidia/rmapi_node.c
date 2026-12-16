@@ -156,8 +156,8 @@ extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
-extern bool nv_rs_rmapi_hint_caller_version(void *node, u64 file_owner, u32 pid,
-                                            const char *version, size_t len);
+extern int nv_rs_rmapi_hint_caller_version(void *node, u64 file_owner, u32 pid,
+                                           const char *version, size_t len);
 extern bool nv_rs_rmapi_driver_version_supported(void);
 #ifndef NV_RS_PCI_TEST_EDU
 extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
@@ -10499,10 +10499,12 @@ static noinline int nv_rs_rmapi_hint_for_build_version(u64 file_owner, u32 comma
         return 0;
     if (nv_rs_rmapi_lock_acquire_interruptible())
         return -ERESTARTSYS;
-    nv_rs_rmapi_hint_caller_version(nv_rs_rmapi_state, file_owner,
-                                    (u32)task_tgid_nr(current), ver, ver_len);
-    mutex_unlock(&nv_rs_rmapi_lock);
-    return 0;
+    {
+        int rc = nv_rs_rmapi_hint_caller_version(nv_rs_rmapi_state, file_owner,
+                                                 (u32)task_tgid_nr(current), ver, ver_len);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        return rc;
+    }
 }
 
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
