@@ -562,6 +562,7 @@ struct LiveIrqContext {
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
     nonstall_mask: AtomicU32,
+    nonstall_mask_dirty: AtomicBool,
     nonstall_pending: AtomicU32,
 }
 
@@ -582,6 +583,7 @@ impl LiveIrqContext {
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
             nonstall_mask: AtomicU32::new(MAXWELL_NONSTALL_MASK),
+            nonstall_mask_dirty: AtomicBool::new(false),
             nonstall_pending: AtomicU32::new(0),
         }
     }
@@ -732,6 +734,7 @@ impl LiveIrqContext {
                 if stuck != 0 {
                     let next = self.nonstall_mask.fetch_and(!stuck, Ordering::AcqRel) & !stuck;
                     if irq_io.write32(0x644, next).is_err() {
+                        self.nonstall_mask_dirty.store(true, Ordering::Release);
                         mask_failed = true;
                     }
                 }
@@ -991,11 +994,30 @@ impl LiveIrqContext {
                         closed_intentionally = true;
                         break;
                     }
-                    let wrote = (0..2).any(|_| {
-                        io.write32(XVE_EOI, 0).is_ok()
-                            && io.write32(PMC_INTR_EN_0, 1).is_ok()
-                            && io.write32(PMC_INTR_EN_1, 1).is_ok()
-                    });
+                    let mut tree1_ok = true;
+                    if self.nonstall_mask_dirty.load(Ordering::Acquire) {
+                        let want_ns = self.nonstall_mask.load(Ordering::Acquire);
+                        let confirmed = (0..2).any(|_| {
+                            io.write32(0x644, want_ns).is_ok()
+                                && io
+                                    .read32(0x644)
+                                    .is_ok_and(|v| !is_pri_fault_word(v) && (v & !want_ns) == 0)
+                        });
+                        if confirmed {
+                            self.nonstall_mask_dirty.store(false, Ordering::Release);
+                        } else {
+                            // Keep tree 1 disabled and retain `nonstall_mask_dirty` for recovery
+                            // rather than re-enabling tree 1 with an unconfirmed quarantine mask.
+                            let _ = io.write32(PMC_INTR_EN_1, 0);
+                            tree1_ok = false;
+                        }
+                    }
+                    let wrote = tree1_ok
+                        && (0..2).any(|_| {
+                            io.write32(XVE_EOI, 0).is_ok()
+                                && io.write32(PMC_INTR_EN_0, 1).is_ok()
+                                && io.write32(PMC_INTR_EN_1, 1).is_ok()
+                        });
                     self.unlock_pmc();
                     rearmed = wrote;
                     break;
@@ -1556,6 +1578,7 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
             {
                 return -5;
             }
+            irq.nonstall_mask_dirty.store(false, Ordering::Release);
             let Ok(raw_intr) = irq_io.read32(PMC_INTR_0) else {
                 return -5;
             };
@@ -3265,6 +3288,7 @@ impl LiveEngine {
         irq_ctx
             .nonstall_mask
             .store(MAXWELL_NONSTALL_MASK, Ordering::Release);
+        irq_ctx.nonstall_mask_dirty.store(false, Ordering::Release);
         irq_ctx.nonstall_pending.store(0, Ordering::Release);
         irq_ctx.sync_from_engine(self.pci, self.gpu_id, self.runtime_gen, self.irq_servicer);
         let setup_ok = (|| -> Result<(), NvStatus> {
@@ -3323,6 +3347,7 @@ impl LiveEngine {
             irq_ctx
                 .nonstall_mask
                 .store(MAXWELL_NONSTALL_MASK, Ordering::Release);
+            irq_ctx.nonstall_mask_dirty.store(false, Ordering::Release);
             irq_ctx.nonstall_pending.store(0, Ordering::Release);
             let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
             self.pci_write32_checked(0x640, mask)?;
@@ -15892,8 +15917,14 @@ impl Engine for LiveEngine {
             ) {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+                let sched = match self.pci_read32_checked(SCHED_DISABLE_REG) {
+                    Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => v,
+                    Ok(_) => return status::TIMEOUT,
+                    Err(st) => return st,
+                };
+                if let Err(st) = self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit) {
+                    return st;
+                }
                 let mut st = status::OK;
                 if self.arch_mode.is_maxwell()
                     && rl < 8
@@ -15902,30 +15933,40 @@ impl Engine for LiveEngine {
                     // Non-TSG Maxwell video runlists (NVDEC0/NVENC0) with a bound LS Falcon
                     // context must execute hardware RUNLIST_PREEMPT (`0x2638`) so the Falcon
                     // saves and unloads its context before channel unbind frees context VRAM.
-                    self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
-                    if wait {
+                    // Require a successful preempt write and checked reads before accepting idle.
+                    if let Err(werr) = self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit) {
+                        st = werr;
+                    } else if wait {
                         let limit = timeout_us.unwrap_or(50_000).clamp(1, 500_000);
                         let mut preempted = false;
                         for _ in 0..limit {
-                            let v = self.rd32(RUNLIST_PREEMPT_REG);
-                            if v == u32::MAX {
-                                break;
-                            }
-                            if (v & rl_bit) == 0 {
-                                preempted = true;
-                                break;
+                            match self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
+                                Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
+                                    if (v & rl_bit) == 0 {
+                                        preempted = true;
+                                        break;
+                                    }
+                                }
+                                Ok(_) => {
+                                    st = status::TIMEOUT;
+                                    break;
+                                }
+                                Err(rerr) => {
+                                    st = rerr;
+                                    break;
+                                }
                             }
                             unsafe { nv_rs_os_busy_us(1) };
                         }
-                        if !preempted {
+                        if st == status::OK && !preempted {
                             st = status::TIMEOUT;
                         }
                     }
                 }
                 self.clear_pfifo_pbdma_intrs_inner(false);
                 let clear = rl_bit & !self.hbm_sched_held();
-                self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
-                self.flush_bus();
+                let _ = self.pci_write32_checked(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
+                let _ = self.flush_bus_checked();
                 return st;
             }
         }
@@ -16007,9 +16048,6 @@ impl Engine for LiveEngine {
         if !self.active || self.pci.is_null() {
             return status::OK;
         }
-        if !self.uses_mmu_v2() {
-            return status::NOT_SUPPORTED;
-        }
         // `_nv028382rm` -> `_nv019334rm` -> `_nv028292rm`:
         // 1. Disable & preempt the channel's runlist BEFORE allocating VRAM or modifying
         //    page tables / `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (0x210/0x214) / `NV_RAMFC_TARGET`
@@ -16052,8 +16090,8 @@ impl Engine for LiveEngine {
             .as_slice()
             .iter()
             .position(|b| !b.quarantined && b.channel == channel);
-        let (ctx_idx, ctx_phys) = if let Some(idx) = existing_idx {
-            (idx, self.video_ctx_blocks.as_slice()[idx].phys)
+        let (ctx_idx, ctx_phys, is_new_block) = if let Some(idx) = existing_idx {
+            (idx, self.video_ctx_blocks.as_slice()[idx].phys, false)
         } else {
             if !self.video_ctx_blocks.reserve_one() {
                 let cur_sched = self.rd32(SCHED_DISABLE_REG);
@@ -16081,9 +16119,11 @@ impl Engine for LiveEngine {
                 va: 0,
                 quarantined: false,
             });
-            (idx, pa)
+            (idx, pa, true)
         };
-        self.pramin_zero(ctx_phys, 0x1000);
+        if is_new_block {
+            self.pramin_zero(ctx_phys, 0x1000);
+        }
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
@@ -16122,6 +16162,7 @@ impl Engine for LiveEngine {
                 mmu_v1::NV_MMU_PTE_KIND_PITCH,
                 false,
                 false,
+                true,
                 |_| Ok(ctx_phys),
             );
             if st == status::OK || self.last_map_touched_ptes {

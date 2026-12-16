@@ -2996,7 +2996,7 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
             match gm200_pmu_fbq_rpc(
                 guard,
                 pmu_surface,
-                init.memory_offset,
+                heap_off,
                 4,
                 &pmu_fbq::bootstrap_request(nv_rs_core::gpu::wpr_blob::FALCON_NVDEC, false),
             ) {
@@ -3009,7 +3009,7 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
             if let Ok(rc) = gm200_pmu_fbq_rpc(
                 guard,
                 pmu_surface,
-                init.memory_offset,
+                heap_off,
                 5,
                 &pmu_fbq::bootstrap_request(FALCON_MSENC, false),
             ) {
