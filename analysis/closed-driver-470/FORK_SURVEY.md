@@ -22,7 +22,7 @@ implementation or runtime-support claim.
 
 PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`.
 Upstream `master` is now
-`d9ae5ddeff7649f54f28ef58ca0e342cedd519a7`, 59 commits after the
+`c6167e260c7444790e9e8091329e600ceee80725`, 60 commits after the
 `ac1dd0bb` snapshot above.  The relevant additions are metadata, tests, and
 Maxwell/Pascal work: #1668 adds a Maxwell MMU-v1 index-bit geometry and
 PDE/PTE encoder fixture; #1636 adds the stock-parity `GR_GET_CAPS` control
