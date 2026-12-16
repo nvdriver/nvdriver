@@ -1527,7 +1527,7 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 			channelInstanceInfo->workSubmissionOffset = (bar0_vaddr != 0)
 				? (volatile NvU32 *)((u8 *)(uintptr_t)bar0_vaddr + 0x810090)
 				: work_token;
-			channelInstanceInfo->workSubmissionToken = chid;
+			channelInstanceInfo->workSubmissionToken = *work_token;
 			channelInstanceInfo->pWorkSubmissionToken = work_token;
 		}
 #endif

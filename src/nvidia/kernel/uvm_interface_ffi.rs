@@ -2748,8 +2748,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 // by design and still publishes.
                 let publish_submission = cfg!(nv_rs_edu_guest) || ch_lookup.is_some();
                 if publish_submission && (!bar0_out.is_null() || !work_token_out.is_null()) {
+                    // Seed the cell with the token RM returns for the channel,
+                    // not the raw chid. The EDU guest cfg has no RM lookup and
+                    // keeps the previous (zeroed) values.
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let submission_token =
+                        crate::rmapi_node::channel_work_submit_token(user_client, user_channel)
+                            .unwrap_or(chid);
+                    #[cfg(nv_rs_edu_guest)]
+                    let submission_token = chid;
                     let (bar0, token) = iface
-                        .retained_channel_submission(h, chid)
+                        .retained_channel_submission(h, submission_token)
                         .unwrap_or((0, core::ptr::null_mut()));
                     if !bar0_out.is_null() {
                         *bar0_out = bar0;

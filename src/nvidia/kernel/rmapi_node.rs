@@ -2414,6 +2414,45 @@ pub(crate) unsafe fn lookup_channel(
     }
 }
 
+/// The work-submit token RM publishes for a `0xc36f` channel, as the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl returns it: the HAL encoder
+/// (`kfifoGenerateWorkSubmitTokenHal_*`) over the channel's runlist and
+/// hardware chid, with bit 30 set on Blackwell2 boots. Legacy (non-GSP)
+/// arch modes keep the plain chid token.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_work_submit_token(client: u32, handle: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let node = &*ptr;
+        let info = node.classes.channels.channel_info(client, handle)?;
+        let mode = (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(info.gpu)
+            .map(|e| e.arch_mode);
+        match mode {
+            Some(
+                crate::rmapi_engine::EngineArchMode::Maxwell(_)
+                | crate::rmapi_engine::EngineArchMode::Pascal(_)
+                | crate::rmapi_engine::EngineArchMode::VoltaGv100,
+            ) => Some(info.id & 0xfff),
+            _ => {
+                let gb20x = matches!(
+                    mode,
+                    Some(crate::rmapi_engine::EngineArchMode::GspRm(
+                        nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
+                    ))
+                );
+                Some(
+                    nv_rs_core::gpu::kchan::work_submit_token(info.runlist, info.id, 0, gb20x)
+                        .0,
+                )
+            }
+        }
+    }
+}
+
 /// Pins the channel's instance block while nvidia-uvm retains the channel, so RM
 /// free does not hand it to another channel (decision in `channel::Table::uvm_pin`).
 #[cfg(not(nv_rs_edu_guest))]

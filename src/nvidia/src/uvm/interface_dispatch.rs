@@ -2962,12 +2962,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     /// Work-submission metadata for a retained channel: the BAR0 base of the
     /// channel's VA space and a pointer to the token cell owned by the
-    /// retained-channel slot, seeded with the channel's hardware chid.
+    /// retained-channel slot, seeded with the work-submit token RM returns
+    /// for the channel (published by the caller).
     /// The cell stays valid until `release_channel` clears the slot.
     pub fn retained_channel_submission(
         &mut self,
         retained_channel: u64,
-        chid: u32,
+        token: u32,
     ) -> Option<(u64, *mut u32)> {
         let va_space = self
             .retained_channels
@@ -2981,7 +2982,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .unwrap_or(0);
         for slot in self.retained_channels.iter_mut().flatten() {
             if slot.handle == retained_channel {
-                slot.work_submit_token = chid;
+                slot.work_submit_token = token;
                 return Some((bar0, &mut slot.work_submit_token as *mut u32));
             }
         }
@@ -4305,13 +4306,13 @@ mod tests {
                 .find(|c| c.handle == rch)
                 .map(|c| c.work_submit_token)
         };
-        let (bar0, token) = reg.retained_channel_submission(rch, 7).unwrap();
+        let (bar0, token) = reg.retained_channel_submission(rch, 0x4000_0007).unwrap();
         assert_eq!(bar0, expect_bar0);
-        assert_eq!(cell(&reg), Some(7));
+        assert_eq!(cell(&reg), Some(0x4000_0007));
         // A later submission re-seeds the same cell.
-        let (_, token2) = reg.retained_channel_submission(rch, 9).unwrap();
+        let (_, token2) = reg.retained_channel_submission(rch, 0x4000_0009).unwrap();
         assert_eq!(token2, token);
-        assert_eq!(cell(&reg), Some(9));
+        assert_eq!(cell(&reg), Some(0x4000_0009));
         assert!(reg.retained_channel_submission(0x9999, 1).is_none());
     }
 
