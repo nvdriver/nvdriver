@@ -686,6 +686,45 @@ pub const XAL_UFLUSH_FB_FLUSH_COMPLETED: u32 = 0x10_f804;
 pub const XAL_UFLUSH_TOKEN_MASK: u32 = 0x7fff_ffff;
 pub const XAL_UFLUSH_STATUS_BUSY: u32 = 1 << 31;
 pub const XAL_UFLUSH_MAX_OUTSTANDING: u32 = 140;
+/// `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (0-byte payload), sent by stock 580.178.04
+/// `kbusSendSysmembarSingle_KERNEL` (`kern_bus.c:433-447`) on GH100, GB100, and GB102.
+pub const CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0a70;
+
+/// Per-chip sysmembar flush mechanism matching stock 580.178.04 `kbusSendSysmembarSingle`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysmembarFlush {
+    /// Turing, Ampere, Ada (`NV_UFLUSH_FB_FLUSH` `0x70000`).
+    LegacyUflush = 0,
+    /// GB10B, GB10C, GB110, GB112, GB20x, GB20B, GB20C, Rubin (`0x10f800`/`0x10f804`).
+    XalUflush = 1,
+    /// GH100, GB100, GB102 (`kbusSendSysmembarSingle_KERNEL` -> GSP control `0x2080_0a70`).
+    GspControl = 2,
+}
+
+impl SysmembarFlush {
+    /// Selects the stock 580.178.04 `kbusSendSysmembarSingle` transport for `boot`.
+    pub const fn for_boot(boot: crate::gpu::chip_arch::BootId) -> Self {
+        use crate::gpu::chip_arch::ArchFamily;
+        match (boot.arch_family(), boot.implementation) {
+            // GH100 (0x18:0), GB100 (0x1a:0), GB102 (0x1a:2): kbusSendSysmembarSingle_KERNEL.
+            (Some(ArchFamily::Hopper), 0x0) | (Some(ArchFamily::Blackwell1), 0x0 | 0x2) => {
+                Self::GspControl
+            }
+            // GB10B/GB10C/GB110/GB112, GB20x/GB20B/GB20C, Rubin: direct XAL UFLUSH 0x10f800/0x10f804.
+            (
+                Some(
+                    ArchFamily::Hopper
+                    | ArchFamily::Blackwell1
+                    | ArchFamily::Blackwell2
+                    | ArchFamily::Rubin,
+                ),
+                _,
+            ) => Self::XalUflush,
+            _ => Self::LegacyUflush,
+        }
+    }
+}
 
 /// Returns `true` when `completed_raw` (read from [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]) indicates
 /// the flush started by `start_token` has completed (status bit 31 clear, or token distance
@@ -3752,6 +3791,55 @@ mod tests {
         );
         assert!(ok);
         assert_eq!(step, 3);
+    }
+
+    #[test]
+    fn sysmembar_flush_selection_matches_stock_580_per_chip() {
+        use crate::gpu::chip_arch::BootId;
+        let id = |arch: u32, imp: u32| BootId::decode(0, (arch << 24) | (imp << 20));
+        // Turing, Ampere, Ada -> LegacyUflush (0x70000)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x16, 0x2)),
+            SysmembarFlush::LegacyUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x17, 0x0)),
+            SysmembarFlush::LegacyUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x19, 0x2)),
+            SysmembarFlush::LegacyUflush
+        );
+        // GH100, GB100, GB102 -> GspControl (0x2080_0a70)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x18, 0x0)),
+            SysmembarFlush::GspControl
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x0)),
+            SysmembarFlush::GspControl
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x2)),
+            SysmembarFlush::GspControl
+        );
+        // GB10B, GB110, GB112, GB20x, GB20B -> XalUflush (0x10f800/0x10f804)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0xb)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x6)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1b, 0x2)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1b, 0xb)),
+            SysmembarFlush::XalUflush
+        );
     }
 
     #[test]

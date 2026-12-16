@@ -850,6 +850,25 @@ impl Ga10xGpu {
     /// also update `params` on error with `retryTimeMs` / `replyType`; other errors leave `params`
     /// unchanged.
     #[inline(never)]
+    /// Architecture-matched sysmembar flush (`kbusSendSysmembarSingle`):
+    /// - GH100 / GB100 / GB102 (`SysmembarFlush::GspControl`): GSP internal control
+    ///   `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (`0x2080_0a70`, 0-byte payload).
+    /// - GB10B / GB10C / GB110 / GB112 / GB20x / GB20B / GB20C / Rubin (`SysmembarFlush::XalUflush`):
+    ///   direct XAL UFLUSH ticket pair `0x10f800` / `0x10f804`.
+    /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
+    pub fn fb_flush(&mut self) -> Result<(), i32> {
+        if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
+            self.mem.drain_bar1_wc();
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
+                Ok(0) => Ok(()),
+                Ok(_) => Err(5), // EIO
+                Err(e) => Err(e),
+            };
+        }
+        self.mem.fb_flush()
+    }
+
     pub fn rm_control(
         &mut self,
         client: u32,
@@ -1917,6 +1936,7 @@ impl Ga10xGpu {
         };
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+        self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if self.mem.info.pma != Default::default() {
             self.mem.access_map = self.user_register_access_map()?;
         }
@@ -1958,7 +1978,7 @@ impl Ga10xGpu {
             && let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000)
         {
             let _ = self.mem.fill(pa, 0, 0x1_0000);
-            let _ = self.mem.fb_flush();
+            let _ = self.fb_flush();
             let mut p = [0u8; 24];
             let _ = fw::wr64(&mut p, 0x00, pa);
             let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
