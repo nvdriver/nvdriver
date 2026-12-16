@@ -8,8 +8,9 @@ Checked against upstream `master` at `3222e0c` and the live GitHub issue/PR list
 **Kepler runtime support remains an open upstream request: issue #5, "Kepler
 support"** (opened by Rito95-bot, label `needs volunteer`).  The
 analysis is no longer unstarted: #1238 and #1608 merged metadata-only recovery
-of the 470 class sets, chip tuples, HAL surface, V1 MMU geometry, and complete
-RM-control catalogue.  **No Kepler admission or runtime path exists.**
+of the 470 per-chip compute/graphics/channel/copy class sets, media-class
+identities, chip tuples, HAL surface, V1 MMU geometry, and complete RM-control
+catalogue.  **No Kepler admission or runtime path exists.**
 
 The maintainer's stated position (ehartford, issue #5, 2026-12-01):
 
@@ -50,12 +51,14 @@ decision.
 | #617 / #1045 | merged | Maxwell per-FBPA VRAM sizing and GM107 copy-engine enable order |
 | #856 | closed | Maxwell runlist/CCSR/UVM bring-up proposal, not merged |
 
-The merged #1238/#1608 work now recovers complete per-chip Kepler class sets
-for the chips represented in the recovered tuple table, together with the
-shared V1 MMU geometry.  Kepler-era class IDs for those chips are no longer
-only partly known; GK210 remains outside the recovered tuple table.  The
-current Maxwell series remains the implementation template; none of these PRs
-adds Kepler admission or runtime support.
+The merged #1238/#1608 work now recovers the per-chip compute, graphics,
+channel, and copy class sets for chips represented in the recovered tuple
+table, together with the shared V1 MMU geometry.  Media-class identities are
+also recovered, but do not have a complete per-chip mapping.  The primary-role
+class IDs for the covered chips are therefore no longer only partly known;
+GK210 remains outside the recovered tuple table.  The current Maxwell series
+remains the implementation template; none of these PRs adds Kepler admission
+or runtime support.
 
 The README's support matrix has Maxwell 1 (`GM107`–`GM108`) at **50% bring-up**
 for both Core and CUDA, with Graphics and Display blank.

@@ -128,7 +128,7 @@ corrected per-chip class mapping.
 1. **The admission mechanism is not new, but runtime admission remains
    closed.**  It is the existing `(architecture, implementation, soc)` gate
    with the 470's 82-row table.  The merged metadata recovery now includes
-   the `0x10 => Kepler` classification and per-chip class sets, but those
+   the `0x10 => Kepler` classification and per-chip primary-role class sets, but those
    classifiers do not admit a Kepler GPU until the complete HAL and remaining
    runtime gates exist.
 2. **The boot path has a template.**  `volh`'s `gp107_acr.rs` / `gp107_pmu.rs` /

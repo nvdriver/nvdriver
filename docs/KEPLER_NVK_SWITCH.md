@@ -167,8 +167,9 @@ storage-buffer dispatch path the probes exercise.  Because the corrected simple
 probes have not been rerun, that path's correctness remains unestablished; they
 also do not explain the crash.
 
-The 470 line has now been analyzed in merged #1238/#1608: class sets,
-chip tuples, HAL surface and slots, exact GK104 dispatch bodies, GR binding,
+The 470 line has now been analyzed in merged #1238/#1608: per-chip
+compute/graphics/channel/copy class sets, media-class identities, chip tuples,
+HAL surface and slots, exact GK104 dispatch bodies, GR binding,
 V1 MMU geometry, and the complete RM-control catalogue are committed.  The
 module remains unstripped with 38,640 `_nv*rm` symbols, and the 470 `.run`
 ships the complete **UVM** source, including Kepler's page-table implementation
