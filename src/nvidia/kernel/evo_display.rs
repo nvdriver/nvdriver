@@ -17,19 +17,19 @@ use nv_rs_core::gpu::display::DisplayProfile;
 use nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_into;
 use nv_rs_core::gpu::evo_v0205::{
     bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_ctxdma_descriptor,
-    evo_inst_mem0_reg, evo_pbbase_reg, mmu_invalidate_pdb_vidmem, v1_inst_block_words,
-    v1_pde_big_vidmem, v1_pte_vidmem, EvoAperture, EvoMemEntry, EvoRuntimeState, EvoVpllCoeffs,
-    PreGspDisplayTopology, EVO_INSTMEM_BYTES, MMU_CTRL_INVALIDATE_DONE, MMU_INVALIDATE_BAR1, REG_PBUS_BAR0_WINDOW,
+    evo_inst_mem0_reg, evo_pbbase_reg, evo_sor_set_lanes_power, evo_sor_set_power,
+    mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem, v1_pte_vidmem, EvoAperture,
+    EvoMemEntry, EvoRuntimeState, EvoVpllCoeffs, PreGspDisplayTopology, EVO_INSTMEM_BYTES,
+    MMU_CTRL_INVALIDATE_DONE, MMU_INVALIDATE_BAR1, NV_ERR_TIMEOUT, REG_PBUS_BAR0_WINDOW,
     REG_PBUS_BAR1_BLOCK, REG_PBUS_BIND_STATUS, REG_PDISP_CHNCTL_BASE0, REG_PDISP_CHNCTL_CORE,
     REG_PDISP_CHNCTL_CURS0, REG_PDISP_CLIENT_ID_CORE, REG_PDISP_CLK_REM_SOR0,
     REG_PDISP_CLK_REM_VPLL0, REG_PDISP_DSI_INST_MEM0, REG_PDISP_DSI_RM_INTR_EN0_AWAKEN,
     REG_PDISP_DSI_RM_INTR_EN0_SV, REG_PDISP_DSI_RM_INTR_SV, REG_PDISP_DSI_SUPERVISOR_HEAD0,
-    REG_PDISP_DSI_SUPERVISOR_MAIN,
-    REG_PDISP_PBBASE_CORE, REG_PDISP_RG0_DPCA, REG_PDISP_SOR0_LANE_SEQ_CTL, REG_PDISP_SOR0_PLL0,
-    REG_PDISP_SOR0_PLL1, REG_PDISP_SOR0_PLL2, REG_PDISP_SOR0_PLL3, REG_PDISP_SOR0_PWR,
-    REG_PDISP_SUBDEV_CORE, REG_PDISP_USER_BASE, REG_PDISP_VPLL0_CFG, REG_PDISP_VPLL0_COEFF,
-    REG_PDISP_VPLL0_SSD0, REG_PFB_PRI_MMU_CTRL, REG_PFB_PRI_MMU_INVALIDATE,
-    REG_PFB_PRI_MMU_INVALIDATE_PDB, REG_PRAMIN_BASE,
+    REG_PDISP_DSI_SUPERVISOR_MAIN, REG_PDISP_PBBASE_CORE, REG_PDISP_RG0_DPCA,
+    REG_PDISP_SOR0_LANE_SEQ_CTL, REG_PDISP_SOR0_PLL0, REG_PDISP_SOR0_PLL1, REG_PDISP_SOR0_PLL2,
+    REG_PDISP_SOR0_PLL3, REG_PDISP_SOR0_PWR, REG_PDISP_SUBDEV_CORE, REG_PDISP_USER_BASE,
+    REG_PDISP_VPLL0_CFG, REG_PDISP_VPLL0_COEFF, REG_PDISP_VPLL0_SSD0, REG_PFB_PRI_MMU_CTRL,
+    REG_PFB_PRI_MMU_INVALIDATE, REG_PFB_PRI_MMU_INVALIDATE_PDB, REG_PRAMIN_BASE,
 };
 use nv_rs_core::gpu::registers::RegisterIo;
 
@@ -2129,8 +2129,9 @@ unsafe fn program_sor_tmds(
         let r130 = rd32_valid(pci, 0x61c130 + base).map_err(|_| -5)?;
         let r1b0 = rd32_valid(pci, 0x61c1b0 + base).map_err(|_| -5)?;
         let r5bc = rd32_valid(pci, 0x61c5bc + base).map_err(|_| -5)?;
-        wr32_checked(pci, 0x61c130 + base, (r130 & 0xffbf_f0ff) | 0x0040_0600).map_err(|_| -5)?;
-        wr32_checked(pci, 0x61c1b0 + base, (r1b0 & 0xffbf_f0ff) | 0x0040_0600).map_err(|_| -5)?;
+        // Clear PD_TXD_0..3 (bits [3:0]) in case DPMS-off previously powered down the lanes.
+        wr32_checked(pci, 0x61c130 + base, (r130 & 0xffbf_f0f0) | 0x0040_0600).map_err(|_| -5)?;
+        wr32_checked(pci, 0x61c1b0 + base, (r1b0 & 0xffbf_f0f0) | 0x0040_0600).map_err(|_| -5)?;
         wr32_checked(pci, 0x61c5bc + base, (r5bc & 0x0000_ffff) | 0x0214_0000).map_err(|_| -5)?;
 
         // Power up SOR normal state (`0x8000_0001` = TRIGGER | MODE=NORMAL | NORMAL_STATE=PU,
@@ -2153,6 +2154,15 @@ unsafe fn program_sor_tmds(
             if !pwr_done {
                 return Err(-110);
             }
+        }
+
+        // Sequence SOR TX lanes up via `NV_PDISP_SOR_LANE_SEQ_CTL` (`0x61c034`, `_nv056911rm`)
+        // so wake from DPMS-off restores TMDS/DP pad drivers cleanly.
+        {
+            let mut io = EvoPciBar0 { pci };
+            let mut delay = |us: u32| delay_us(us);
+            evo_sor_set_lanes_power(&mut io, &mut delay, sor, true)
+                .map_err(|st| if st == NV_ERR_TIMEOUT { -110 } else { -5 })?;
         }
 
         // Ensure TMDS lanes are powered up (`POWER_STATE_UP` = bit 14 clear, matching live 0x0004_1eb0).
@@ -2445,6 +2455,31 @@ pub(crate) unsafe fn service_supervisor(
                 slot.topo.set_head_active(head, submitted_dpy, true);
             } else if enable_mode == 2 {
                 slot.topo.set_head_active(head, 0, false);
+                // Power down the detached SOR (lanes + SOR_PWR -> PD) for DPMS standby once
+                // no active or pending-detach head still owns this SOR.
+                let mut sor_still_in_use = slot.topo.sor_assign[sor as usize] != 0;
+                if !sor_still_in_use && !slot.topo.has_sor_crossbar() {
+                    let mut h = 0usize;
+                    while h < slot.topo.head_dpy.len() {
+                        let dpy = slot.topo.head_dpy[h] | slot.topo.head_pending_detach_dpy[h];
+                        if dpy != 0 {
+                            if let Some((_, out)) = slot.topo.board.output_for_dpy_id(dpy) {
+                                if out.entry.or_mask != 0
+                                    && out.entry.or_mask.trailing_zeros() == sor
+                                {
+                                    sor_still_in_use = true;
+                                    break;
+                                }
+                            }
+                        }
+                        h += 1;
+                    }
+                }
+                if !sor_still_in_use {
+                    let mut io = EvoPciBar0 { pci };
+                    let mut delay = |us: u32| delay_us(us);
+                    let _ = evo_sor_set_power(&mut io, &mut delay, sor, false);
+                }
             }
         } else if enable_mode == 1 {
             slot.topo.clear_head_active_keep_sor(head, submitted_dpy, sor);
