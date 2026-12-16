@@ -598,6 +598,7 @@ struct LiveIrqContext {
     pending_pbdma_w1c_i1: [AtomicU32; 3],
     pending_ctxsw_timeout_ack: AtomicBool,
     nonstall_mask: AtomicU32,
+    nonstall_retry_mask: AtomicU32,
     nonstall_mask_dirty: AtomicBool,
     nonstall_pending: AtomicU32,
 }
@@ -632,6 +633,7 @@ impl LiveIrqContext {
             pending_pbdma_w1c_i1: [const { AtomicU32::new(0) }; 3],
             pending_ctxsw_timeout_ack: AtomicBool::new(false),
             nonstall_mask: AtomicU32::new(MAXWELL_NONSTALL_MASK),
+            nonstall_retry_mask: AtomicU32::new(0),
             nonstall_mask_dirty: AtomicBool::new(false),
             nonstall_pending: AtomicU32::new(0),
         }
@@ -750,7 +752,8 @@ impl LiveIrqContext {
             use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
             let intr0 = irq_io.read32(PMC_INTR_0).unwrap_or(u32::MAX);
             let intr1 = irq_io.read32(PMC_INTR_1).unwrap_or(u32::MAX);
-            let ns_mask = self.nonstall_mask.load(Ordering::Acquire);
+            let ns_mask = self.nonstall_mask.load(Ordering::Acquire)
+                & !self.nonstall_retry_mask.load(Ordering::Acquire);
             let p0 = if is_pri_fault_word(intr0) {
                 0
             } else {
@@ -765,6 +768,7 @@ impl LiveIrqContext {
                 return NONE;
             }
             let mut mask_failed = false;
+            let mut stuck_ns = 0u32;
             if p1 != 0 {
                 let (mut got, mut stuck) = (0u32, 0u32);
                 for (bit, base, slot) in [
@@ -824,8 +828,12 @@ impl LiveIrqContext {
                     }
                 }
                 if stuck != 0 {
-                    let next = self.nonstall_mask.fetch_and(!stuck, Ordering::AcqRel) & !stuck;
-                    if irq_io.write32(0x644, next).is_err() {
+                    // Temporarily mask failed sources in `0x644` and wake the threaded
+                    // handler for bounded retries before permanently quarantining them.
+                    stuck_ns = stuck;
+                    let retry_all = self.nonstall_retry_mask.fetch_or(stuck, Ordering::AcqRel) | stuck;
+                    let eff = self.nonstall_mask.load(Ordering::Acquire) & !retry_all;
+                    if irq_io.write32(0x644, eff).is_err() {
                         self.nonstall_mask_dirty.store(true, Ordering::Release);
                         mask_failed = true;
                     }
@@ -845,7 +853,11 @@ impl LiveIrqContext {
                     let _ = got;
                 }
             }
-            if p0 == 0 && !mask_failed && self.nonstall_pending.load(Ordering::Acquire) == 0 {
+            if p0 == 0
+                && stuck_ns == 0
+                && !mask_failed
+                && self.nonstall_pending.load(Ordering::Acquire) == 0
+            {
                 if irq_io.write32(XVE_EOI, 0).is_ok() {
                     return HANDLED;
                 }
@@ -879,6 +891,101 @@ impl LiveIrqContext {
             }
         }
         let mut io = IrqCheckedIo(pci);
+        // Bounded threaded recovery for non-stall sources that failed a single top-half read/ack:
+        // retry leaf status/ack up to 4 times; restore healthy sources into `0x644`, and only
+        // permanently quarantine sources that remain stuck across all retries.
+        let retry_bits = self.nonstall_retry_mask.swap(0, Ordering::AcqRel);
+        if retry_bits != 0 {
+            const MAXWELL_NONSTALL_RETRIES: u32 = 4;
+            let mut still_stuck = retry_bits;
+            let mut recovered_events = 0u32;
+            for attempt in 0..MAXWELL_NONSTALL_RETRIES {
+                if still_stuck == 0 {
+                    break;
+                }
+                let intr1 = io.read32(PMC_INTR_1).unwrap_or(u32::MAX);
+                let intr1_valid = !is_pri_fault_word(intr1);
+                for (bit, base, slot) in [
+                    (PMC_BIT_MAXWELL_CE0, 0x10_4000u32, NONSTALL_SLOT_CE0),
+                    (PMC_BIT_MAXWELL_CE1, 0x10_5000u32, NONSTALL_SLOT_CE1),
+                    (PMC_BIT_MAXWELL_CE2, 0x10_6000u32, NONSTALL_SLOT_CE2),
+                ] {
+                    if (still_stuck & bit) != 0 {
+                        let st = io.read32(base + 0x908).unwrap_or(u32::MAX);
+                        let en = io.read32(base + 0x904).unwrap_or(u32::MAX);
+                        if !is_pri_fault_word(st) && !is_pri_fault_word(en) {
+                            if (st & en & 0x2) != 0 {
+                                if io.write32(base + 0x908, 0x2).is_ok() {
+                                    recovered_events |= 1u32 << slot;
+                                    still_stuck &= !bit;
+                                }
+                            } else if intr1_valid && (intr1 & bit) == 0 {
+                                still_stuck &= !bit;
+                            }
+                        }
+                    }
+                }
+                if (still_stuck & PMC_BIT_PGRAPH) != 0 {
+                    let s = io.read32(0x40_0120).unwrap_or(u32::MAX);
+                    if !is_pri_fault_word(s) {
+                        if s != 0 {
+                            if io.write32(0x40_0120, s).is_ok() {
+                                recovered_events |= 1u32 << NONSTALL_SLOT_GR0;
+                                still_stuck &= !PMC_BIT_PGRAPH;
+                            }
+                        } else if intr1_valid && (intr1 & PMC_BIT_PGRAPH) == 0 {
+                            still_stuck &= !PMC_BIT_PGRAPH;
+                        }
+                    }
+                }
+                if (still_stuck & PMC_BIT_MAXWELL_NVDEC0) != 0 {
+                    let s = io.read32(0x08_4008).unwrap_or(u32::MAX);
+                    if !is_pri_fault_word(s) {
+                        if (s & 0x80) != 0 {
+                            if io.write32(0x08_4004, 0x80).is_ok() {
+                                recovered_events |= 1u32 << NONSTALL_SLOT_NVDEC0;
+                                still_stuck &= !PMC_BIT_MAXWELL_NVDEC0;
+                            }
+                        } else if intr1_valid && (intr1 & PMC_BIT_MAXWELL_NVDEC0) == 0 {
+                            still_stuck &= !PMC_BIT_MAXWELL_NVDEC0;
+                        }
+                    }
+                }
+                if (still_stuck & PMC_BIT_MAXWELL_NVENC0) != 0 {
+                    let s = io.read32(0x1c_8008).unwrap_or(u32::MAX);
+                    if !is_pri_fault_word(s) {
+                        if (s & 0x80) != 0 {
+                            if io.write32(0x1c_8004, 0x80).is_ok() {
+                                recovered_events |= 1u32 << NONSTALL_SLOT_NVENC0;
+                                still_stuck &= !PMC_BIT_MAXWELL_NVENC0;
+                            }
+                        } else if intr1_valid && (intr1 & PMC_BIT_MAXWELL_NVENC0) == 0 {
+                            still_stuck &= !PMC_BIT_MAXWELL_NVENC0;
+                        }
+                    }
+                }
+                if still_stuck != 0 && attempt + 1 < MAXWELL_NONSTALL_RETRIES {
+                    unsafe { nv_rs_os_busy_us(10) };
+                }
+            }
+            if recovered_events != 0 {
+                #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+                {
+                    let gpu_id = self.gpu_id.load(Ordering::Acquire);
+                    if unsafe { nv_rs_rmapi_engine_events(gpu_id, recovered_events) } < 0 {
+                        self.nonstall_pending
+                            .fetch_or(recovered_events, Ordering::AcqRel);
+                        unsafe { nv_rs_rmapi_engine_events_later() };
+                    }
+                }
+                #[cfg(any(test, nv_rs_edu_guest))]
+                let _ = recovered_events;
+            }
+            if still_stuck != 0 {
+                self.nonstall_mask.fetch_and(!still_stuck, Ordering::AcqRel);
+            }
+            self.nonstall_mask_dirty.store(true, Ordering::Release);
+        }
         let rd = |io: &mut IrqCheckedIo, reg: u32| io.read32(reg).unwrap_or(u32::MAX);
         let wr = |io: &mut IrqCheckedIo, reg: u32, val: u32| {
             let _ = io.write32(reg, val);
@@ -1224,19 +1331,22 @@ impl LiveIrqContext {
                         break;
                     }
                     let mut tree1_ok = true;
-                    let want_ns = self.nonstall_mask.load(Ordering::Acquire);
+                    let want_ns = self.nonstall_mask.load(Ordering::Acquire)
+                        & !self.nonstall_retry_mask.load(Ordering::Acquire);
                     if self.nonstall_mask_dirty.load(Ordering::Acquire) {
                         let confirmed = (0..2).any(|_| {
                             io.write32(0x644, want_ns).is_ok()
-                                && io
-                                    .read32(0x644)
-                                    .is_ok_and(|v| !is_pri_fault_word(v) && (v & !want_ns) == 0)
+                                && io.read32(0x644).is_ok_and(|v| {
+                                    !is_pri_fault_word(v)
+                                        && (v & MAXWELL_NONSTALL_MASK)
+                                            == (want_ns & MAXWELL_NONSTALL_MASK)
+                                })
                         });
                         if confirmed {
                             self.nonstall_mask_dirty.store(false, Ordering::Release);
                         } else {
                             // Keep tree 1 disabled and retain `nonstall_mask_dirty` for recovery
-                            // rather than re-enabling tree 1 with an unconfirmed quarantine mask.
+                            // rather than re-enabling tree 1 with an unconfirmed mask.
                             let _ = io.write32(PMC_INTR_EN_1, 0);
                             tree1_ok = false;
                         }
@@ -1798,26 +1908,13 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         }
         let mut irq_io = IrqTopIo(pci);
         if irq.is_maxwell.load(Ordering::Acquire) {
-            use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
             let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
-            let ns_mask = irq.nonstall_mask.load(Ordering::Acquire);
-            if let Ok(gr_ns) = irq_io.read32(0x40_0120) {
-                if is_pri_fault_word(gr_ns) {
-                    return -5;
-                }
-                if gr_ns != 0 {
-                    let _ = irq_io.write32(0x40_0120, gr_ns);
-                }
-            }
-            for base in [0x10_4000u32, 0x10_5000, 0x10_6000] {
-                if let Ok(st) = irq_io.read32(base + 0x908) {
-                    if !is_pri_fault_word(st) && (st & 0x2) != 0 {
-                        let _ = irq_io.write32(base + 0x908, 0x2);
-                    }
-                }
-            }
-            let _ = irq_io.write32(0x08_4004, 0x80);
-            let _ = irq_io.write32(0x1c_8004, 0x80);
+            let ns_mask = irq.nonstall_mask.load(Ordering::Acquire)
+                & !irq.nonstall_retry_mask.load(Ordering::Acquire);
+            // Leave pending GR/CE/NVDEC0/NVENC0 non-stall leaf status bits untouched during
+            // RM recovery unmask so completions that arrived while tree 1 was quiesced fire
+            // normally once `0x644` / `PMC_INTR_EN_1` are re-enabled (initial stale-status
+            // clearing happens in `arm_maxwell_irq`).
             if irq_io.write32(0x640, mask).is_err()
                 || irq_io.write32(0x644, ns_mask).is_err()
                 || irq_io.write32(0x648, 0).is_err()
@@ -3588,6 +3685,7 @@ impl LiveEngine {
         irq_ctx
             .nonstall_mask
             .store(MAXWELL_NONSTALL_MASK, Ordering::Release);
+        irq_ctx.nonstall_retry_mask.store(0, Ordering::Release);
         irq_ctx.nonstall_mask_dirty.store(false, Ordering::Release);
         irq_ctx.nonstall_pending.store(0, Ordering::Release);
         irq_ctx.sync_from_engine(self.pci, self.gpu_id, self.runtime_gen, self.irq_servicer);
@@ -17562,6 +17660,16 @@ impl Engine for LiveEngine {
             let _ = self.restore_non_gr_sched_mask(rl_bit);
             return status::TIMEOUT;
         }
+        // Resolve any earlier failed pointer rollback for this instance while the runlist
+        // is paused & preempted before installing or reusing a video context block.
+        self.drain_pending_promote_rollbacks();
+        if self
+            .pending_promote_rollbacks
+            .iter()
+            .any(|r| r.inst_addr == instance.address)
+        {
+            return status::INVALID_STATE;
+        }
         // 2. Reuse or allocate a 4 KiB zeroed Falcon engine context buffer from the reusable
         //    block pool (unmapped & reclaimed in `instance_free` after channel unbind) and map
         //    into the channel's VA space (`PDE3` at instance + 0x200).
@@ -17814,15 +17922,58 @@ impl Engine for LiveEngine {
             }
             if rolled_back {
                 let _ = self.restore_non_gr_sched_mask(rl_bit);
+            } else if self.arch_mode.is_maxwell() && matches!(runlist, 1 | 2) {
+                self.maxwell_video_live_runlists |= 1u8 << runlist;
+            }
+            return st;
+        }
+        if let Err(st) = self.restore_non_gr_sched_mask(rl_bit) {
+            // Scheduler restore failed after pointers were installed. Re-establish pause +
+            // preempt and roll back the pointers so RM does not receive an error while leaving
+            // untracked live pointers; if pause or rollback fails, retain a pending rollback
+            // record alongside `pending_non_gr_sched_restore_mask` and mark the runlist live
+            // so teardown preempts and recovers both.
+            let paused_again = self.pci_read32_checked(SCHED_DISABLE_REG).is_ok_and(|cur| {
+                !is_pri_fault_word(cur)
+                    && ((cur & rl_bit) != 0
+                        || self.pci_write32_checked(SCHED_DISABLE_REG, cur | rl_bit).is_ok())
+            }) && self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit).is_ok()
+                && (0..50_000).any(|_| {
+                    if let Ok(word) = self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
+                        if !is_pri_fault_word(word) && (word & rl_bit) == 0 {
+                            return true;
+                        }
+                    }
+                    unsafe { nv_rs_os_busy_us(1) };
+                    false
+                });
+            let rolled_back = if paused_again {
+                self.rollback_promote_ctx_with_eng(
+                    instance.address,
+                    prev_wfi,
+                    if touched_ramfc { prev_ramfc_ac } else { None },
+                    if touched_eng { prev_eng_ctx } else { None },
+                )
+            } else {
+                let _ = self.pending_promote_rollbacks.push(PendingPromoteRollback {
+                    inst_addr: instance.address,
+                    prev_wfi,
+                    prev_ramfc_ac: if touched_ramfc { prev_ramfc_ac } else { None },
+                    prev_eng_ctx: if touched_eng { prev_eng_ctx } else { None },
+                });
+                false
+            };
+            if rolled_back {
+                let _ = self.restore_non_gr_sched_mask(rl_bit);
+            } else if self.arch_mode.is_maxwell() && matches!(runlist, 1 | 2) {
+                self.maxwell_video_live_runlists |= 1u8 << runlist;
             }
             return st;
         }
         if self.arch_mode.is_maxwell() && matches!(runlist, 1 | 2) {
             self.maxwell_video_live_runlists |= 1u8 << runlist;
         }
-        self.restore_non_gr_sched_mask(rl_bit)
-            .err()
-            .unwrap_or(status::OK)
+        status::OK
     }
 
     #[inline(never)]
@@ -35364,16 +35515,52 @@ mod tests {
         });
         assert_eq!(irq.nonstall_mask.load(Ordering::Acquire), MAXWELL_NONSTALL_MASK);
 
-        // Stuck NVDEC0 bit (PMC_INTR_1 bit 17 set without FALCON_IRQSTAT bit 7) is quarantined in 0x644.
+        // 1. Transient NVENC0 leaf failure temporarily masks NVENC0 in 0x644, wakes thread,
+        //    and restores NVENC0 in 0x644 once the threaded retry succeeds.
+        mock.with(|m| {
+            m.extra_reg_reads
+                .insert(u64::from(PMC_INTR_1), PMC_BIT_MAXWELL_NVENC0);
+            m.extra_reg_reads.insert(0x1c_8008, 0);
+            m.extra_reg_writes.clear();
+        });
+        assert_eq!(irq.top_half(), WAKE_THREAD);
+        assert_eq!(irq.nonstall_mask.load(Ordering::Acquire), MAXWELL_NONSTALL_MASK);
+        assert_eq!(
+            irq.nonstall_retry_mask.load(Ordering::Acquire),
+            PMC_BIT_MAXWELL_NVENC0
+        );
+        let temp_nvenc_mask = MAXWELL_NONSTALL_MASK & !PMC_BIT_MAXWELL_NVENC0;
+        assert!(mock.with(|m| m.extra_reg_writes.contains(&(0x644, temp_nvenc_mask))));
+        mock.with(|m| {
+            m.extra_reg_reads.insert(0x1c_8008, 0x80);
+            m.extra_reg_reads.insert(0x644, MAXWELL_NONSTALL_MASK);
+            m.extra_reg_writes.clear();
+        });
+        let mut batch = FatalFaultBatch::new(0);
+        irq.service_maxwell_thread(mock.pci(), &mut batch);
+        assert_eq!(irq.nonstall_mask.load(Ordering::Acquire), MAXWELL_NONSTALL_MASK);
+        assert_eq!(irq.nonstall_retry_mask.load(Ordering::Acquire), 0);
+        assert!(mock.with(|m| m.extra_reg_writes.contains(&(0x1c_8004, 0x80))));
+        assert!(mock.with(|m| m.extra_reg_writes.contains(&(0x644, MAXWELL_NONSTALL_MASK))));
+
+        // 2. Permanently stuck NVDEC0 bit (PMC_INTR_1 bit 17 set without FALCON_IRQSTAT bit 7)
+        //    is temporarily masked in top_half and permanently quarantined after threaded retries fail.
         mock.with(|m| {
             m.extra_reg_reads
                 .insert(u64::from(PMC_INTR_1), PMC_BIT_MAXWELL_NVDEC0);
             m.extra_reg_reads.insert(0x08_4008, 0);
             m.extra_reg_writes.clear();
         });
-        assert_eq!(irq.top_half(), HANDLED);
+        assert_eq!(irq.top_half(), WAKE_THREAD);
         let expected_mask = MAXWELL_NONSTALL_MASK & !PMC_BIT_MAXWELL_NVDEC0;
+        assert!(mock.with(|m| m.extra_reg_writes.contains(&(0x644, expected_mask))));
+        mock.with(|m| {
+            m.extra_reg_reads.insert(0x644, expected_mask);
+            m.extra_reg_writes.clear();
+        });
+        irq.service_maxwell_thread(mock.pci(), &mut batch);
         assert_eq!(irq.nonstall_mask.load(Ordering::Acquire), expected_mask);
+        assert_eq!(irq.nonstall_retry_mask.load(Ordering::Acquire), 0);
         assert!(mock.with(|m| m.extra_reg_writes.contains(&(0x644, expected_mask))));
     }
 
