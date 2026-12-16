@@ -9,6 +9,7 @@ use crate::kernel_vec::KernelVec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gv100_irq_service::{
     StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
@@ -2320,9 +2321,19 @@ impl LiveEngine {
             return;
         }
         for p in 0..14u64 {
+            // Stop at the end of the PFIFO window, not only on a failed read. A PBDMA
+            // block this chip does not implement answers with a PRI fault word
+            // (`0xbad00100` from `0x4_46000` on GM204, measured 2026-12-16), which is not
+            // `u32::MAX`, so the old test fell through and W1C'd the fault word back into
+            // an undecoded address on every call.
             let i0 = self.rd32(0x4_0108 + p * 0x2000);
             if i0 == u32::MAX {
                 return;
+            }
+            if is_pri_fault_word(i0) {
+                // Past the last PBDMA: stop the walk but still clear the global PFIFO and
+                // MMU fault words below, which this loop used to reach on GM204.
+                break;
             }
             if i0 != 0 {
                 self.wr32(0x4_0108 + p * 0x2000, i0);
@@ -2330,6 +2341,9 @@ impl LiveEngine {
             let i1 = self.rd32(0x4_0148 + p * 0x2000);
             if i1 == u32::MAX {
                 return;
+            }
+            if is_pri_fault_word(i1) {
+                break;
             }
             if i1 != 0 {
                 self.wr32(0x4_0148 + p * 0x2000, i1);
