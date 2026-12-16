@@ -20,10 +20,24 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 struct drm_device { int refs, sections; bool unplugged; };
 struct drm_crtc { int vblanks; };
 struct nv_rs_drm_crtc { struct drm_crtc base; };
-struct nv_rs_drm_device { u32 gpu_id, num_heads; bool suspended, mode_config_inited; struct drm_device *dev; struct nv_rs_drm_crtc crtcs[2]; };
+typedef void nv_rs_drm_atomic_state_t;
+struct nv_rs_drm_device {
+    u32 gpu_id, num_heads;
+    bool suspended, mode_config_inited, removing, evo_poll_valid;
+    struct { u32 disp_class; } caps;
+    struct mutex evo_poll_lock;
+    nv_rs_drm_atomic_state_t *suspend_state;
+    struct drm_device *dev;
+    struct nv_rs_drm_crtc crtcs[2];
+};
+#define NV_RS_KMS_MAX_GPUS 8U
 #define NV_RS_KMS_MAX_HEADS 2U
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define IS_ERR(p) ((p) == NULL)
 static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { (void)c; }
+static nv_rs_drm_atomic_state_t *drm_atomic_helper_suspend(struct drm_device *d) { (void)d; return NULL; }
+static int drm_atomic_helper_resume(struct drm_device *d, nv_rs_drm_atomic_state_t *s) { (void)d; (void)s; return 0; }
+static void nv_rs_drm_atomic_state_put(nv_rs_drm_atomic_state_t *s) { (void)s; }
 static struct drm_device drm[2];
 static struct nv_rs_drm_device devices[2] = {
     { .gpu_id = 0x100, .num_heads = 2, .dev = &drm[0] }, { .gpu_id = 0x200, .num_heads = 2, .dev = &drm[1] } };
