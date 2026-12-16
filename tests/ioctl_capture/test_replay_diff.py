@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -142,7 +143,54 @@ class ReplayDiffTests(unittest.TestCase):
             with mock.patch.object(rd.os, "replace", side_effect=OSError("no space")):
                 self.assertEqual(rd.main(args), 2)
             self.assertEqual(baseline.read_text(), '["accepted"]\n')
-            self.assertEqual(list(Path(td).glob(".baseline.json.*")), [])
+            self.assertEqual(list(Path(td).glob(f".{baseline.name}.*")), [])
+
+    def test_baseline_aliases_and_shared_identity_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gold, ours, baseline = (root / name for name in ("g", "o", "b"))
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            args = [
+                "diff", str(gold), "test", str(ours), "--gold-raw",
+                "--baseline", str(baseline), "--update-baseline",
+            ]
+
+            baseline.write_text('["accepted"]\n')
+            self.assertEqual(
+                rd.main([*args, "--json-report", str(baseline)]), 2
+            )
+            self.assertEqual(baseline.read_text(), '["accepted"]\n')
+
+            baseline.unlink()
+            target = root / "target"
+            target.write_text('["accepted"]\n')
+            baseline.symlink_to(target)
+            self.assertEqual(rd.main(args), 2)
+            self.assertTrue(baseline.is_symlink())
+            self.assertEqual(target.read_text(), '["accepted"]\n')
+
+            baseline.unlink()
+            os.link(target, baseline)
+            self.assertEqual(rd.main(args), 2)
+            self.assertEqual(target.read_text(), '["accepted"]\n')
+
+    def test_baseline_update_preserves_existing_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gold, ours, baseline = (root / name for name in ("g", "o", "b"))
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            baseline.write_text('["accepted"]\n')
+            baseline.chmod(0o640)
+            args = [
+                "diff", str(gold), "test", str(ours), "--gold-raw",
+                "--baseline", str(baseline), "--update-baseline",
+            ]
+            self.assertEqual(rd.main(args), 0)
+            self.assertEqual(baseline.stat().st_mode & 0o777, 0o640)
 
     def test_status_and_not_supported_metrics(self) -> None:
         s1 = rd.step_of(_rm_control_rec(0x20800102, 588, 0, b"\x00" * 16), keep_payload=True)

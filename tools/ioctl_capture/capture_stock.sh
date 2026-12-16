@@ -136,7 +136,6 @@ run)
     secure_capture_file "$stdout"
     secure_capture_file "$stderr"
     secure_capture_file "$verdict"
-    secure_capture_file "$capture_status"
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
     if [ -n "${CAPTURE_SUDO:-}" ]; then
         if ! ${CAPTURE_SUDO} true; then
@@ -154,31 +153,76 @@ run)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2
     fi
+    command -v flock >/dev/null 2>&1 || {
+        echo "flock is required to serialize captures for one destination" >&2
+        exit 2
+    }
+    lock_digest=$(python3 - "$out" <<'PY' || exit 2
+import hashlib
+import os
+import sys
+
+print(hashlib.sha256(os.fsencode(os.path.realpath(sys.argv[1]))).hexdigest())
+PY
+)
+    lock_dir=$repo_root/captures/ours/.locks
+    mkdir -p "$lock_dir" || exit 2
+    exec 8>>"$lock_dir/$lock_digest.lock" || exit 2
+    flock -n 8 || {
+        echo "another capture is already using this destination; refusing to overlap" >&2
+        exit 2
+    }
+    rm -f "$capture_status".started.* "$capture_status".done.* "$capture_status".tmp.*
     # Do not destroy any previous diagnostics until all preflight checks pass.
     private_capture_file "$out"
     private_capture_file "$stdout"
     private_capture_file "$stderr"
     private_capture_file "$verdict"
-    private_capture_file "$capture_status"
     # Apply the explicit library path to the workload, not the timeout supervisor.
     if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
         # Pass the path as data and exec the exact argv; env would parse a
         # workload executable containing "=" as another assignment.
         set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$out" NV_CAPTURE_STATUS="$capture_status" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
+    ${CAPTURE_SUDO:-} timeout -k 5 -- "$timeout_s" env \
+        NV_CAPTURE_OUT="$out" NV_CAPTURE_STATUS="$capture_status" \
+        NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" \
+        LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" "$@" \
         > "$stdout" 2> "$stderr"
     rc=$?
     records=$(wc -l < "$out" | tr -d '[:space:]')
     verdict_status=0
-    capture_result=failed
-    if [ -s "$capture_status" ] && ! grep -qv '^complete=1 ' "$capture_status"; then
-        capture_result=complete
-    else
+    capture_result=complete
+    started_count=0
+    done_count=0
+    for started in "$capture_status".started.*; do
+        [ -f "$started" ] || continue
+        started_count=$((started_count + 1))
+        writer_pid=${started##*.}
+        done_file=$capture_status.done.$writer_pid
+        if ! grep -Eq "^started pid=$writer_pid$" "$started" || \
+           ! grep -Eq "^complete=1 pid=$writer_pid$" "$done_file" || \
+           [ "$(tail -c 1 "$done_file" 2>/dev/null | od -An -t x1 | tr -d ' \n')" != "0a" ]; then
+            verdict_status=2
+            capture_result=failed
+            echo "capture writer $writer_pid did not complete its transcript" >&2
+            continue
+        fi
+    done
+    for done_file in "$capture_status".done.*; do
+        [ -f "$done_file" ] || continue
+        done_count=$((done_count + 1))
+    done
+    if [ "$started_count" -eq 0 ]; then
         verdict_status=2
-        echo "capture writer did not report a complete transcript" >&2
+        capture_result=failed
+        echo "no capture writer registered" >&2
+    elif [ "$done_count" -ne "$started_count" ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture writer completion records do not match" >&2
     fi
-    digest_line=$(sha256sum "$out" 2>/dev/null) || verdict_status=2
+    digest_line=$(sha256sum < "$out" 2>/dev/null) || verdict_status=2
     if [ "$verdict_status" -eq 0 ]; then
         transcript_sha256=${digest_line%% *}
     else

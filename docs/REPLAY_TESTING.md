@@ -705,9 +705,12 @@ The comparison does not validate GPU execution or memory contents.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   The preload library is built under the checkout's trusted `captures/.build` tree, never under the selected artifact root.
-  Its writer reports transcript completion separately in a `.status` sidecar;
-  the verdict records `capture=complete` only when every writer completed
-  successfully, plus the SHA-256 digest of the completed transcript.
+  Each actual capture writer atomically publishes `.status.started.PID` and
+  `.status.done.PID` records; the timeout supervisor does not load the shim.
+  The verdict records `capture=complete` only when every registered writer
+  completed successfully, plus the SHA-256 digest and record count of the
+  completed transcript.  Direct captures to one destination are serialized
+  across truncation, workload execution, and verdict publication.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
   `diff` aligns a candidate with it step by step, can require a digest-bound companion verdict, and gates on a baseline.
@@ -719,7 +722,11 @@ The comparison does not validate GPU execution or memory contents.
   `replay_live.sh --update` or `replay_diff.py diff --update-baseline` (not committed).
   Ordinary comparisons report new and resolved divergences without rewriting the baseline;
   an explicit update can add or remove accepted divergences.  Updates publish an
-  atomic replacement, so a failed write preserves the previous baseline.
+  atomic replacement, so a failed write preserves the previous baseline and an
+  existing mode is retained.  A baseline must be a regular, singly linked file
+  owned by the updater; symlinks, hard links, and a JSON report aliasing the
+  baseline are rejected.  Atomic publication therefore requires authority to
+  replace entries in the baseline directory.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.

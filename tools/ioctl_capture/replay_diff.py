@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -142,9 +143,22 @@ def load_raw(path, *, keep_payload=False, expected_sha256=None):
     ]
 
 
-def atomic_write_json(path, data):
+def atomic_write_json(path, data, *, preserve_identity=False):
     """Publish JSON atomically, preserving the old file if any write fails."""
     target = Path(path)
+    mode = 0o600
+    if target.exists() or target.is_symlink():
+        if target.is_symlink():
+            raise ValueError(f"refusing to replace symlink {target}")
+        metadata = target.stat()
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError(f"refusing to replace non-regular file {target}")
+        if preserve_identity:
+            if metadata.st_nlink != 1:
+                raise ValueError(f"refusing to replace multiply-linked file {target}")
+            if metadata.st_uid != os.geteuid():
+                raise PermissionError(f"refusing to replace file owned by another user: {target}")
+        mode = stat.S_IMODE(metadata.st_mode)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(
         prefix=f".{target.name}.", dir=target.parent, text=True
@@ -154,7 +168,7 @@ def atomic_write_json(path, data):
             json.dump(data, fh, indent=0)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(temporary, 0o600)
+        os.chmod(temporary, mode)
         os.replace(temporary, target)
     except BaseException:
         try:
@@ -406,6 +420,18 @@ def cmd_diff(a):
     if a.update_baseline and not a.baseline:
         print("error: --update-baseline requires --baseline", file=sys.stderr)
         return 2
+    if a.baseline and a.json_report:
+        baseline_path = Path(a.baseline)
+        report_path = Path(a.json_report)
+        same_file = baseline_path.resolve() == report_path.resolve()
+        if not same_file and baseline_path.exists() and report_path.exists():
+            try:
+                same_file = os.path.samefile(baseline_path, report_path)
+            except OSError:
+                same_file = False
+        if same_file:
+            print("error: --json-report and --baseline must name different files", file=sys.stderr)
+            return 2
     expected_sha256 = None
     expected_records = None
     if a.require_verdict:
@@ -489,16 +515,19 @@ def cmd_diff(a):
             print(f"error: refusing to overwrite masks file {mask_target} with --json-report", file=sys.stderr)
             return 2
         report = {"metrics": metrics, "divergences": issues, "new": new, "fixed": sorted(fixed)}
-        Path(a.json_report).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.json_report).write_text(json.dumps(report, indent=2) + "\n")
+        try:
+            atomic_write_json(a.json_report, report)
+        except (OSError, ValueError) as exc:
+            print(f"error: could not atomically replace report {a.json_report}: {exc}", file=sys.stderr)
+            return 2
     if a.update_baseline:
         mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
         if Path(a.baseline).resolve() == mask_target:
             print(f"error: refusing to overwrite masks file {mask_target} with --baseline", file=sys.stderr)
             return 2
         try:
-            atomic_write_json(a.baseline, sorted(issues))
-        except OSError as exc:
+            atomic_write_json(a.baseline, sorted(issues), preserve_identity=True)
+        except (OSError, ValueError) as exc:
             print(f"error: could not atomically replace baseline {a.baseline}: {exc}", file=sys.stderr)
             return 2
         print("baseline written", a.baseline)

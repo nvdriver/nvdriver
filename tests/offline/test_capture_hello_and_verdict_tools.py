@@ -132,6 +132,24 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
             tmp_script = str(tmp_root / "tools/ioctl_capture/capture_stock.sh")
+            fake_writer = tmp_root / "fake-writer.sh"
+            fake_writer.write_text(
+                "#!/bin/sh\n"
+                "pid=$$\n"
+                "printf 'started pid=%s\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
+                "if [ \"${FAKE_WRITER_DONE:-1}\" = 1 ]; then\n"
+                "  if [ \"${FAKE_WRITER_PARTIAL:-0}\" = 1 ]; then\n"
+                "    printf 'complete=1 pid=%s' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "  else\n"
+                "    printf 'complete=1 pid=%s\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "  fi\n"
+                "fi\n"
+                "exec \"$@\"\n"
+            )
+            fake_writer.chmod(0o755)
             # Existing permissive capture artifacts must be tightened before use.
             (tmp_root / "captures/sub").mkdir(parents=True)
             for suffix in ("jsonl", "stdout", "stderr", "verdict"):
@@ -139,7 +157,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact.write_text("old private data\n")
                 artifact.chmod(0o644)
             ok = subprocess.run(
-                ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
+                ["sh", tmp_script, "run", "sub/ok_case", "--", str(fake_writer),
+                 "sh", "-c", "echo hi"],
                 env=capture_env(),
                 capture_output=True,
                 text=True,
@@ -155,9 +174,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     (tmp_root / "captures/sub/ok_case.jsonl").read_bytes()
                 ).hexdigest(),
             )
-            self.assertIn(
-                "complete=1 ",
-                (tmp_root / "captures/sub/ok_case.status").read_text(),
+            self.assertEqual(
+                len(list((tmp_root / "captures/sub").glob("ok_case.status.started.*"))), 1
+            )
+            self.assertEqual(
+                len(list((tmp_root / "captures/sub").glob("ok_case.status.done.*"))), 1
             )
             for suffix in ("jsonl", "stdout", "stderr", "verdict"):
                 mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
@@ -167,7 +188,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # library stays under the trusted checkout and is removed afterward.
             private_root = tmp_root / "private-run"
             isolated = subprocess.run(
-                ["sh", tmp_script, "run", "isolated", "--", "sh", "-c", "echo isolated"],
+                ["sh", tmp_script, "run", "isolated", "--", str(fake_writer),
+                 "sh", "-c", "echo isolated"],
                 env=capture_env(NV_CAPTURE_ROOT=str(private_root)),
                 capture_output=True,
                 text=True,
@@ -190,11 +212,10 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     "run",
                     "writer_failed",
                     "--",
-                    "sh",
-                    "-c",
-                    'printf "complete=0 pid=%s\\n" "$$" > "$NV_CAPTURE_STATUS"',
+                    str(fake_writer),
+                    "true",
                 ],
-                env=capture_env(),
+                env=capture_env(FAKE_WRITER_DONE="0"),
                 capture_output=True,
                 text=True,
             )
@@ -203,9 +224,29 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 writer_failed.stdout + writer_failed.stderr,
             )
             self.assertIn(
-                "capture writer did not report a complete transcript",
+                "capture writer",
                 writer_failed.stderr,
             )
+
+            partial_writer = subprocess.run(
+                [
+                    "sh",
+                    tmp_script,
+                    "run",
+                    "partial_writer",
+                    "--",
+                    str(fake_writer),
+                    "true",
+                ],
+                env=capture_env(FAKE_WRITER_PARTIAL="1"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                partial_writer.returncode, 2,
+                partial_writer.stdout + partial_writer.stderr,
+            )
+            self.assertIn("capture writer", partial_writer.stderr)
 
             # Artifact-root names are ordinary file-system paths, not LD_PRELOAD
             # values.  Spaces, colons, dollar tokens, and a trailing newline are
@@ -220,7 +261,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )):
                 name = f"special-{index}"
                 special = subprocess.run(
-                    ["sh", tmp_script, "run", name, "--", "true"],
+                    ["sh", tmp_script, "run", name, "--", str(fake_writer), "true"],
                     env=capture_env(NV_CAPTURE_ROOT=str(special_root)),
                     capture_output=True,
                     text=True,
@@ -229,7 +270,51 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     special.returncode, 0,
                     special.stdout + special.stderr,
                 )
-                self.assertTrue((special_root / f"{name}.jsonl").is_file())
+                transcript = special_root / f"{name}.jsonl"
+                self.assertTrue(transcript.is_file())
+                verdict = (special_root / f"{name}.verdict").read_text()
+                self.assertEqual(
+                    verdict.split("sha256=", 1)[1].strip(),
+                    hashlib.sha256(transcript.read_bytes()).hexdigest(),
+                )
+
+            # Direct captures to one destination are serialized for the full
+            # truncation/workload/verdict span.
+            overlap_marker = tmp_root / "overlap.started"
+            first = subprocess.Popen(
+                [
+                    "sh",
+                    tmp_script,
+                    "run",
+                    "overlap_case",
+                    "--",
+                    str(fake_writer),
+                    "sh",
+                    "-c",
+                    'touch "$OVERLAP_MARKER"; sleep 2',
+                ],
+                env=capture_env(OVERLAP_MARKER=str(overlap_marker)),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not overlap_marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(overlap_marker.exists(), "first capture did not start")
+                overlap = subprocess.run(
+                    ["sh", tmp_script, "run", "overlap_case", "--", "true"],
+                    env=capture_env(),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(overlap.returncode, 2, overlap.stdout + overlap.stderr)
+                self.assertIn("another capture is already using", overlap.stderr)
+            finally:
+                first.stdout.close()
+                first.stderr.close()
+                first.wait(timeout=5)
 
             # The checkout's build path is the LD_PRELOAD value, so it remains
             # subject to loader delimiter and token restrictions.
@@ -267,7 +352,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
 
             fail = subprocess.run(
-                ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
+                ["sh", tmp_script, "run", "sub/fail_case", "--", str(fake_writer),
+                 "sh", "-c", "exit 7"],
                 env=capture_env(),
                 capture_output=True,
                 text=True,
@@ -291,6 +377,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     "run",
                     "sub/allowed_fail",
                     "--",
+                    str(fake_writer),
                     "sh",
                     "-c",
                     'printf "{}\\n" >> "$NV_CAPTURE_OUT"; exit 7',
@@ -307,7 +394,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
 
             empty_fail = subprocess.run(
-                ["sh", tmp_script, "run", "sub/empty_fail", "--", "sh", "-c", "exit 7"],
+                ["sh", tmp_script, "run", "sub/empty_fail", "--", str(fake_writer),
+                 "sh", "-c", "exit 7"],
                 env=allow_env,
                 capture_output=True,
                 text=True,
@@ -332,15 +420,15 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(missing.returncode, 127, missing.stdout + missing.stderr)
 
             timed = subprocess.run(
-                ["sh", tmp_script, "run", "sub/timeout_case", "--", "sleep", "5"],
-                env={**allow_env, "CAPTURE_TIMEOUT": "1"},
+                ["sh", tmp_script, "run", "sub/timeout_case", "--", str(fake_writer), "sleep", "5"],
+                env={**allow_env, "CAPTURE_TIMEOUT": "1", "FAKE_WRITER_DONE": "0"},
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(timed.returncode, 124, timed.stdout + timed.stderr)
             self.assertTrue(
                 (tmp_root / "captures/sub/timeout_case.verdict").read_text().startswith(
-                    "exit=124 records=0 capture=complete sha256="
+                    "exit=124 records=0 capture=failed sha256="
                 )
             )
 
@@ -372,6 +460,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     "run",
                     "sub/status_verdict",
                     "--",
+                    str(fake_writer),
                     "sh",
                     "-c",
                     'touch "$FAKE_CHMOD_FAIL_MARKER"; exec sleep 5',
@@ -380,6 +469,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     PATH=f"{fake_bin}:{os.environ['PATH']}",
                     CAPTURE_TIMEOUT="1",
                     FAKE_CHMOD_FAIL_MARKER=str(chmod_marker),
+                    FAKE_WRITER_DONE="0",
                     NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1",
                 ),
                 capture_output=True,
@@ -456,7 +546,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 : > "$capture_root/$name.stderr"
                 digest_line=$(sha256sum "$capture_root/$name.jsonl")
                 digest=${digest_line%% *}
-                printf 'complete=1 pid=%s\\n' "$$" > "$capture_root/$name.status"
+                printf 'started pid=%s\\n' "$$" > "$capture_root/$name.status.started.$$"
+                printf 'complete=1 pid=%s\\n' "$$" > "$capture_root/$name.status.done.$$"
                 printf 'exit=0 records=1 capture=complete sha256=%s\\n' "$digest" > "$capture_root/$name.verdict"
                 if [ -n "${FAKE_CAPTURE_RELEASE:-}" ]; then
                     trap '' HUP TERM INT

@@ -12,12 +12,14 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -26,6 +28,8 @@
 static FILE *out;
 static const char *capture_status_path;
 static int capture_failed;
+static int capture_writer;
+static int completion_published;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t ioctl_once = PTHREAD_ONCE_INIT;
 static pthread_once_t out_once = PTHREAD_ONCE_INIT;
@@ -36,32 +40,75 @@ static void resolve_real_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
 }
 
+static int publish_status(const char *kind, int complete) {
+    if (!capture_status_path) return -1;
+    char final_path[PATH_MAX], temporary_path[PATH_MAX], line[64];
+    long pid = (long)getpid();
+    int final_length = snprintf(final_path, sizeof final_path, "%s.%s.%ld",
+                                capture_status_path, kind, pid);
+    int temporary_length = snprintf(temporary_path, sizeof temporary_path, "%s.tmp.%s.%ld",
+                                   capture_status_path, kind, pid);
+    if (final_length < 0 || final_length >= (int)sizeof final_path ||
+        temporary_length < 0 || temporary_length >= (int)sizeof temporary_path)
+        return -1;
+    int length;
+    if (strcmp(kind, "started") == 0)
+        length = snprintf(line, sizeof line, "started pid=%ld\n", pid);
+    else
+        length = snprintf(line, sizeof line, "complete=%d pid=%ld\n", complete, pid);
+    if (length < 0 || length >= (int)sizeof line) return -1;
+
+    unlink(final_path);
+    unlink(temporary_path);
+    int fd = open(temporary_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (fchmod(fd, 0644) != 0) {
+        close(fd);
+        unlink(temporary_path);
+        return -1;
+    }
+    size_t written = 0;
+    while (written < (size_t)length) {
+        ssize_t count = write(fd, line + written, (size_t)length - written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            close(fd);
+            unlink(temporary_path);
+            return -1;
+        }
+        written += (size_t)count;
+    }
+    int failed = fsync(fd) != 0;
+    if (close(fd) != 0) failed = 1;
+    if (!failed && rename(temporary_path, final_path) != 0) failed = 1;
+    if (failed) {
+        unlink(temporary_path);
+        return -1;
+    }
+    return 0;
+}
+
 static void open_capture_out(void) {
     const char *path = getenv("NV_CAPTURE_OUT");
     capture_status_path = getenv("NV_CAPTURE_STATUS");
+    capture_writer = 1;
+    if (publish_status("started", 0) != 0) capture_failed = 1;
     out = fopen(path ? path : "/dev/stderr", "a");
     if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
     else if (path) capture_failed = 1;
 }
 
-__attribute__((destructor)) static void close_capture_out(void) {
+__attribute__((destructor)) static void finish_capture_out(void) {
+    /* Keep the stream open for later library finalizers; process exit closes it. */
+    if (!capture_writer) return;
+    pthread_mutex_lock(&lock);
     if (out) {
-        if (fflush(out) != 0 || ferror(out)) capture_failed = 1;
-        if (fclose(out) != 0) capture_failed = 1;
-        out = NULL;
+        if (fflush(out) != 0 || ferror(out) || fsync(fileno(out)) != 0)
+            capture_failed = 1;
     }
-    const char *status_path = capture_status_path ? capture_status_path : getenv("NV_CAPTURE_STATUS");
-    if (!status_path) return;
-    int fd = open(status_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
-    if (fd < 0) return;
-    char line[64];
-    int length = snprintf(line, sizeof line, "complete=%d pid=%ld\n",
-                          capture_failed ? 0 : 1, (long)getpid());
-    if (length > 0) {
-        ssize_t written = write(fd, line, (size_t)length);
-        if (written != length) capture_failed = 1;
-    }
-    close(fd);
+    completion_published = 1;
+    if (publish_status("done", capture_failed ? 0 : 1) != 0) capture_failed = 1;
+    pthread_mutex_unlock(&lock);
 }
 
 static size_t safe_read(const void *p, void *dst, size_t n) {
@@ -200,6 +247,10 @@ int ioctl(int fd, unsigned long req, ...) {
         }
         fprintf(out, "}\n");
         if (fflush(out) != 0 || ferror(out)) capture_failed = 1;
+        if (completion_published) {
+            capture_failed = 1;
+            if (publish_status("done", 0) != 0) capture_failed = 1;
+        }
         pthread_mutex_unlock(&lock);
     }
     errno = err;
