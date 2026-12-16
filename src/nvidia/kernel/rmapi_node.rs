@@ -1370,6 +1370,47 @@ pub(crate) unsafe fn visit_video_range(
     }
 }
 
+/// Initializes a forward-only cursor over a `0x40` video memory object's physical backing for
+/// monotonic sub-range visits via [`visit_video_range_cursor`].
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn video_range_cursor(
+    client: u32,
+    handle: u32,
+) -> Result<nv_rs_core::rmapi::memory::VideoRangeCursor, nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        let table = &(&*ptr).classes.memory;
+        let Some(obj) = table.find(client, handle) else {
+            return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+        };
+        table.video_range_cursor(&obj)
+    }
+}
+
+/// Advances a [`VideoRangeCursor`] across `[start_off, start_off + length)` in logical order,
+/// visiting each overlapping physical sub-range without restarting at the scatter-chain head.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn visit_video_range_cursor(
+    cursor: &mut nv_rs_core::rmapi::memory::VideoRangeCursor,
+    start_off: u64,
+    length: u64,
+    visit: impl FnMut(u64, u64, u64) -> Result<(), nv_rs_abi::NvStatus>,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        (&*ptr)
+            .classes
+            .memory
+            .visit_video_range_cursor(cursor, start_off, length, visit)
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 unsafe extern "C" {
     fn nv_rs_current_tgid() -> u32;
@@ -2649,6 +2690,60 @@ unsafe fn populate_live_inforom(
     props.populate_inforom_from_prom(&mut regs, scratch);
 }
 
+/// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
+/// `populate_live_inforom` scan (or GP100 block-FS fallback when `rd` is supplied) to
+/// `node.classes.memory` for `gpu_id` (#1683). Returns `-ENOMEM` (`-12`) if the
+/// retired-page ledger cannot be updated so activation fails closed rather than
+/// admitting allocations over known-bad VRAM pages.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn apply_live_inforom_retired_pages(
+    node: &mut Node,
+    gpu_id: u32,
+    ecc_enabled: bool,
+    pci: *mut core::ffi::c_void,
+    try_gp100_block_fs: bool,
+) -> Result<(), i32> {
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    if scratch.pbl_entry_count == 0 && try_gp100_block_fs {
+        let mut regs = PciPromRegs { pci };
+        let rd32 = |addr: u64| {
+            use nv_rs_core::gpu::registers::RegisterIo;
+            regs.read32(addr as u32).unwrap_or(u32::MAX)
+        };
+        if let Some(len) =
+            nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
+        {
+            if let Ok((_, n)) =
+                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                    &scratch.obj_buf[..len],
+                    false,
+                    &mut scratch.pbl_ecc_on_pages,
+                    &mut scratch.pbl_ecc_off_pages,
+                    &mut scratch.pbl_sources,
+                )
+            {
+                scratch.pbl_entry_count = n;
+            }
+        }
+    }
+    let count = scratch
+        .pbl_entry_count
+        .min(nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
+    if count == 0 {
+        return Ok(());
+    }
+    let pfns = if ecc_enabled {
+        &scratch.pbl_ecc_on_pages[..count]
+    } else {
+        &scratch.pbl_ecc_off_pages[..count]
+    };
+    node.classes
+        .memory
+        .set_retired_pfns(gpu_id, pfns)
+        .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe extern "C" {
@@ -2822,6 +2917,7 @@ pub(crate) unsafe fn activate_runtime(
             // the engine is active again; a failed read keeps it `Invalidated` (#500).
             refresh_invalidated_ce_states(node);
         }
+        let mut gv100_reg: Option<([u8; 16], u32, bool)> = None;
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
                 (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
@@ -2849,6 +2945,21 @@ pub(crate) unsafe fn activate_runtime(
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
+            // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
+            // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
+            let ecc_ctl = rd(0x9a_050c);
+            if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
+                f.ecc_enabled = (ecc_ctl & 1) != 0;
+            }
+            gv100_reg = Some((uuid, f.pci_device_id, f.ecc_enabled));
+        }
+        if let Some((uuid, pci_device_id, gv100_ecc_enabled)) = gv100_reg {
+            if let Err(err) =
+                apply_live_inforom_retired_pages(node, gpu_id, gv100_ecc_enabled, pci, true)
+            {
+                let _ = deactivate_runtime(pci);
+                return Err(err);
+            }
             let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
             let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
                 .by_gpu(gpu_id)
@@ -2858,7 +2969,7 @@ pub(crate) unsafe fn activate_runtime(
             crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
-                f.pci_device_id,
+                pci_device_id,
                 clamped_vram,
                 pdev_cookie,
                 bar0_vaddr,
@@ -3055,7 +3166,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = u;
             u
         };
-        if let Some(mw) = hw_power_mw.filter(|mw| (10_000..=350_000).contains(mw)) {
+        if let Some(mw) = hw_power_mw.filter(|mw| (100..=450_000).contains(mw)) {
             f.live_power_mw = mw;
         } else {
             f.live_power_mw = 0;
@@ -3091,6 +3202,36 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_mem_util_pct,
             );
         }
+    }
+}
+
+/// Returns the VBIOS-discovered INA3221 configuration for `pci`, acquiring
+/// `nv_rs_rmapi_node_lock` (after the caller's `nv_rs_rm_api_lock`) so concurrent
+/// GPU removal cannot race with reading `node.gpus`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn legacy_ina3221_config(
+    pci: *mut core::ffi::c_void,
+) -> Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221> {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        if pci.is_null() {
+            return None;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return None;
+        }
+        nv_rs_rmapi_node_lock();
+        let cfg = if RMAPI_NODE_PTR.is_null() {
+            None
+        } else {
+            (*RMAPI_NODE_PTR).gpus.facts(gpu_id).and_then(|f| f.vbios_ina3221)
+        };
+        nv_rs_rmapi_node_unlock();
+        cfg
     }
 }
 
@@ -3199,6 +3340,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
+                facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             } else {
                 // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
                 // (their BIT tokens do not require the `0x42` version token) unless the ACPI
@@ -3295,6 +3437,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         vbios_pwr_limits = acpi_pwr.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd)
                         });
+                        let acpi_ina =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(|addr| {
+                                acpi_cache.read32(addr, acpi_fetch)
+                            });
+                        let acpi_ina = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_ina
+                        };
+                        facts.vbios_ina3221 = acpi_ina.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd)
+                        });
                         let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
                             |addr| acpi_cache.read32(addr, acpi_fetch),
                         );
@@ -3322,6 +3476,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                     vbios_pwr_limits =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
+                    facts.vbios_ina3221 =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 }
             }
             let has_user_override = gpu_power_limit_mw(gpu_id) != 0;
@@ -3373,6 +3529,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 legacy_impl = imp;
             }
             legacy_ecc = facts.ecc_enabled;
+        }
+        let (legacy_ecc_enabled, is_gp100) = node
+            .gpus
+            .facts(gpu_id)
+            .map_or((false, false), |f| (f.ecc_enabled, f.is_gp100()));
+        if let Err(err) =
+            apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled, pci, is_gp100)
+        {
+            let _ = deactivate_runtime(pci);
+            return Err(err);
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);

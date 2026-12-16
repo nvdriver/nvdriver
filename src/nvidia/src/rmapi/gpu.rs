@@ -2777,6 +2777,9 @@ pub struct GpuFacts {
     /// (BIT `'P'` slot `0x2c`, `tgpPolicyIdx`), when available; overrides the static
     /// PCI-ID fallback in `nvml_ctrl::pwr_limits_for_board`.
     pub vbios_pwr_limits: Option<crate::rmapi::nvml_ctrl::PwrLimits>,
+    /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` `+0x28` + DCB),
+    /// used for live pre-GSP board power telemetry.
+    pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
@@ -3075,6 +3078,7 @@ impl GpuFacts {
             power_limit_mw: default_pwr_mw,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
+            vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
@@ -7421,6 +7425,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let entry = self.entries[slot].as_ref()?;
         (entry.kind == Kind::ContextDma && entry.instance != 0)
             .then(|| (entry.instance, self.entry_ids.get(slot)))
+    }
+
+    /// Returns the monotonic instance identity of a live `Kind::ContextDma` entry.
+    pub fn context_dma_object_id(&self, client: u32, handle: u32) -> Option<u64> {
+        let slot = self.entry_slot(client, handle)?;
+        let entry = self.entries[slot].as_ref()?;
+        (entry.kind == Kind::ContextDma).then(|| self.entry_ids.get(slot))
     }
 
     fn mem_mapper_semsurf_id(&self, client: u32, handle: u32) -> Option<u64> {
