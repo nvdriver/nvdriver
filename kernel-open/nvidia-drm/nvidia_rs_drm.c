@@ -416,6 +416,7 @@ struct nv_rs_drm_device {
 	u32 num_heads;
 	u32 num_connectors;
 	bool mode_config_inited;
+	bool is_placeholder;
 	bool removing;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
@@ -4205,9 +4206,28 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 #endif
 }
 
+static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
+				    struct drm_device *dev)
+{
+	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
+	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
+	if (dev) {
+		drm_dev_unplug(dev);
+		if (modeset)
+			drm_atomic_helper_shutdown(dev);
+	}
+
+	mutex_lock(&nv_rs_drm_list_lock);
+	list_del_init(&found->link);
+	mutex_unlock(&nv_rs_drm_list_lock);
+}
+
+static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);
+
 static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 {
-	struct nv_rs_drm_device *nv_dev;
+	struct nv_rs_drm_device *nv_dev, *placeholder = NULL;
+	struct drm_device *placeholder_dev = NULL;
 	struct device *parent_dev = NULL;
 	int ret;
 
@@ -4220,12 +4240,34 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id) {
+			/* If nvidia_rs binds a real GPU after nvidia_rs_drm created a
+			 * placeholder for it, unplug the placeholder and register the
+			 * live display device in its place (#1674). */
+			if (!fallback_pdev && nv_dev->is_placeholder && !nv_dev->removing) {
+				nv_dev->removing = true;
+				placeholder = nv_dev;
+				if (nv_dev->dev) {
+					drm_dev_get(nv_dev->dev);
+					placeholder_dev = nv_dev->dev;
+				}
+				break;
+			}
 			mutex_unlock(&nv_rs_drm_list_lock);
 			mutex_unlock(&nv_rs_drm_reg_lock);
 			return 0;
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
+
+	if (placeholder) {
+		nv_rs_drm_unplug_locked(placeholder, placeholder_dev);
+		if (placeholder_dev) {
+			drm_dev_put(placeholder_dev); /* temporary ref */
+			drm_dev_put(placeholder_dev); /* list ownership ref */
+		} else {
+			nv_rs_drm_destroy_device(placeholder);
+		}
+	}
 
 	nv_dev = kzalloc(sizeof(*nv_dev), GFP_KERNEL);
 	if (!nv_dev) {
@@ -4241,6 +4283,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
 	if (ret)
 		goto err_close_kms;
+	nv_dev->is_placeholder = (nv_dev->caps.os_device_ptr == 0);
 
 	if (nv_dev->caps.os_device_ptr) {
 		parent_dev = (struct device *)nv_dev->caps.os_device_ptr;
@@ -4382,17 +4425,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 		return;
 	}
 
-	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
-	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
-	if (dev) {
-		drm_dev_unplug(dev);
-		if (modeset)
-			drm_atomic_helper_shutdown(dev);
-	}
-
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_del_init(&found->link);
-	mutex_unlock(&nv_rs_drm_list_lock);
+	nv_rs_drm_unplug_locked(found, dev);
 	mutex_unlock(&nv_rs_drm_reg_lock);
 
 	if (dev) {
