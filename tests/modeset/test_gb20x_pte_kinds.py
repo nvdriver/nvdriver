@@ -73,9 +73,10 @@ class Gb20xPteKinds(unittest.TestCase):
             re.S,
         )
         assert pm is not None, "MemoryKinds::for_existing_boot() not found"
-        self.assertIn("ArchFamily::Blackwell2", pm.group(1))
-        self.assertIn("Self::GenericOnly", pm.group(1))
-        self.assertIn("Self::Existing", pm.group(1))
+        self.assertRegex(
+            pm.group(1),
+            r"if\s+matches!\(\s*boot\.arch_family\(\),\s*Some\(ArchFamily::Blackwell2\)\s*\)\s*\{\s*Self::GenericOnly\s*\}\s*else\s*\{\s*Self::Existing\s*\}",
+        )
 
     def test_kind_table(self):
         mem = MEMORY.read_text()
