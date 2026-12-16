@@ -4720,27 +4720,24 @@ impl LiveEngine {
                 for chid in 0..8u32 {
                     self.note(0x4d58_00c0 + chid, self.rd32(CCSR_BASE + 4 + 8 * u64::from(chid)));
                 }
-                // PFIFO scheduling state, the reason a bound channel is still not loaded:
-                // the global scheduling-disable mask, the engine status of runlist tags 0
-                // and 5, and the first four PBDMA status words. Constants from
-                // `nv_rs_core::fifo::load`: SCHEDULING_DISABLE 0x2630, ENGINE_STATUS
-                // 0x2640 + 8*tag, PBDMA_STATUS 0x3080 + 4*pbdma.
+                // PFIFO scheduling state: the reason a bound channel is still not loaded.
                 // Maxwell addresses only (`legacy_hal::fifo`): `0x262c` is
-                // `NV_PFIFO_SCHED_DISABLE` (`_nv028126rm`, one bit per runlist), and a
-                // PBDMA owns `0x40000 + id * 0x2000`, its GP base at `+0x48`
-                // (`_nv027896rm`). A PBDMA that claimed this channel reports the
-                // channel's USERD base there; every one reading 0 means none did.
-                self.note(0x4d58_00e0, self.rd32(0x0000_262c));
-                for p in 0..4u64 {
-                    self.note(0x4d58_00e1 + p as u32, self.rd32(0x4_0000 + p * 0x2000));
+                // `NV_PFIFO_SCHED_DISABLE` (`_nv028126rm`, one bit per runlist).
+                // These ids start at 0x200 because the runlist dump below computes
+                // `0xd8 + b*12 + 2*e` and covers 0xd8..0xef: an earlier block at 0x4d58_00e0
+                // was overwritten by that dump, so every value appeared twice with two
+                // different meanings.
+                self.note(0x4d58_0200, self.rd32(0x0000_262c));
+                // PBDMA `p` owns `0x4_0000 + p*0x2000` (`NV_PPBDMA_BASE`/`STRIDE`). Its two
+                // interrupt words are the addresses `clear_pfifo_pbdma_intrs` already reads
+                // and W1Cs, so they are known to decode here; a block that does not exist
+                // answers with a PRI fault word (`0xbad0_xxxx`) instead of a value.
+                for p in 0..8u64 {
+                    self.note(0x4d58_0201 + p as u32, self.rd32(0x4_0000 + p * 0x2000));
+                    self.note(0x4d58_0209 + p as u32, self.rd32(0x4_0108 + p * 0x2000));
+                    self.note(0x4d58_0211 + p as u32, self.rd32(0x4_0148 + p * 0x2000));
                 }
-                for p in 0..4u64 {
-                    self.note(0x4d58_00e5 + p as u32, self.rd32(0x4_0048 + p * 0x2000));
-                }
-                for chid in 0..3u64 {
-                    self.note(0x4d58_00e9 + chid as u32, self.rd32(0x80_0004 + 8 * chid));
-                }
-                self.note(0x4d58_00ec, (self.userd_prealloc >> 12) as u32);
+                self.note(0x4d58_0219, (self.userd_prealloc >> 12) as u32);
                 // Runlist 0 (the client's) exactly as written: both buffers, first six entries.
                 self.note(0x4d58_00d2, u32::from(self.runlist_flip[0]));
                 self.note(0x4d58_00d3, self.runlist_write_pos);
