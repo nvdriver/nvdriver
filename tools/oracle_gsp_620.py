@@ -22,10 +22,10 @@ _REPO_REFERENCE_ROOT = Path(__file__).resolve().parent.parent / "target" / "ref"
 # (`auto_default_version_for_abi`). Each passing run overwrites
 # `reports/gsp-620-release-conformance.json` with the tag it validated, so that file is the
 # record of the most recent passing run rather than a history of every accepted release.
-# This is header and userspace parity only: the GSP firmware containers this driver can
-# load still have to carry a `.fwversion` in
-# `gsp_image::accepted_fw_versions(GspAbiVersion::R620)` (620.70.06 or 620.73.04), so an
-# installation must keep one of those images in place.
+# This is header and userspace parity only (not physical qualification): the GSP firmware
+# containers this driver can load have to carry a `.fwversion` in
+# `gsp_image::accepted_fw_versions(GspAbiVersion::R620)` (620.70.06, 620.73.04, or 620.85.02),
+# so an installation must keep one of those images in place.
 # Matching `gsp_image::releases_for_abi(GspAbiVersion::R620)`.
 EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04", "620.85.02")
 # Where a passing run records the release it verified. Overridable per call so tests (and
