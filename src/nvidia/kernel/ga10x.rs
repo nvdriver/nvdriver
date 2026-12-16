@@ -865,6 +865,25 @@ impl Ga10xGpu {
     /// also update `params` on error with `retryTimeMs` / `replyType`; other errors leave `params`
     /// unchanged.
     #[inline(never)]
+    /// Architecture-matched sysmembar flush (`kbusSendSysmembarSingle`):
+    /// - GH100 / GB100 / GB102 (`SysmembarFlush::GspControl`): GSP internal control
+    ///   `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (`0x2080_0a70`, 0-byte payload).
+    /// - GB10B / GB10C / GB110 / GB112 / GB20x / GB20B / GB20C / Rubin (`SysmembarFlush::XalUflush`):
+    ///   direct XAL UFLUSH ticket pair `0x10f800` / `0x10f804`.
+    /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
+    pub fn fb_flush(&mut self) -> Result<(), i32> {
+        if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
+            self.mem.drain_bar1_wc();
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
+                Ok(0) => Ok(()),
+                Ok(_) => Err(EIO),
+                Err(e) => Err(e),
+            };
+        }
+        self.mem.fb_flush()
+    }
+
     pub fn rm_control(
         &mut self,
         client: u32,
@@ -1944,6 +1963,7 @@ impl Ga10xGpu {
         };
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+        self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if self.mem.info.pma != Default::default() {
             self.mem.access_map = self.user_register_access_map()?;
         }
@@ -1985,39 +2005,42 @@ impl Ga10xGpu {
             && let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000)
         {
             let _ = self.mem.fill(pa, 0, 0x1_0000);
-            let _ = self.mem.fb_flush();
-            let mut p = [0u8; 24];
-            let _ = fw::wr64(&mut p, 0x00, pa);
-            let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-            let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
-            let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
-            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
-            let note_rc = match rc {
-                Ok(0) => 0u64,
-                Ok(st) => u64::from(st),
-                Err((e, _)) => e as u64,
-            };
-            ga10x_gsp::note(
-                self.pci,
-                b"display instmem: pa, size, rc\0",
-                pa,
-                0x1_0000,
-                note_rc,
-                0,
-            );
-            match rc {
-                Ok(0) => {
-                    self.disp_instmem_pa = pa;
-                }
-                Ok(_) | Err((_, false)) => {
-                    // Confirmed rejection by GSP-RM or transport error before publication.
-                    self.mem.free(pa, 0x1_0000);
-                }
-                Err((_, true)) => {
-                    // Published to GSP-RM with unconfirmed outcome: keep backing allocated
-                    // (without exposing `disp_instmem_pa`) until teardown when firmware can no
-                    // longer access the region.
+            if self.fb_flush().is_err() {
+                self.mem.free(pa, 0x1_0000);
+            } else {
+                let mut p = [0u8; 24];
+                let _ = fw::wr64(&mut p, 0x00, pa);
+                let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
+                let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
+                let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
+                let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+                let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
+                let note_rc = match rc {
+                    Ok(0) => 0u64,
+                    Ok(st) => u64::from(st),
+                    Err((e, _)) => e as u64,
+                };
+                ga10x_gsp::note(
+                    self.pci,
+                    b"display instmem: pa, size, rc\0",
+                    pa,
+                    0x1_0000,
+                    note_rc,
+                    0,
+                );
+                match rc {
+                    Ok(0) => {
+                        self.disp_instmem_pa = pa;
+                    }
+                    Ok(_) | Err((_, false)) => {
+                        // Confirmed rejection by GSP-RM or transport error before publication.
+                        self.mem.free(pa, 0x1_0000);
+                    }
+                    Err((_, true)) => {
+                        // Published to GSP-RM with unconfirmed outcome: keep backing allocated
+                        // (without exposing `disp_instmem_pa`) until teardown when firmware can no
+                        // longer access the region.
+                    }
                 }
             }
         }

@@ -8290,6 +8290,34 @@ pub extern "C" fn nv_rs_rmapi_driver_version_supported() -> bool {
     nv_rs_core::rmapi::client::driver_version_major_supported(&buf[..len])
 }
 
+/// Records the calling process's own library build version (for example from a
+/// mapped `libcuda.so.<ver>`) on `file_owner` in `driver_version=auto` permissive
+/// mode when `file_owner` has not explicitly negotiated via `0xd2` (#1592).
+/// Returns `0` when recorded or safely ignored, or `-ENOMEM` (`-12`) when an
+/// eligible hint cannot be stored.
+///
+/// # Safety
+/// `node` must be a valid initialized `Node` pointer held under `nv_rs_rmapi_lock`.
+/// `version` must be valid for `len` bytes when `len != 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_hint_caller_version(
+    node: *mut Node,
+    file_owner: u64,
+    pid: u32,
+    version: *const u8,
+    len: usize,
+) -> i32 {
+    unsafe {
+        if !valid(node) || version.is_null() || len == 0 {
+            return 0;
+        }
+        let s = slice::from_raw_parts(version, len.min(63));
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        let _ver_guard = VersionLockGuard::acquire();
+        (&mut *node).hint_caller_build_version(file_owner, pid, &s[..end])
+    }
+}
+
 /// Sets an optional runtime override for the reported NVIDIA driver version string.
 /// Empty or `"auto"` enables auto-selection: 615.71.09 under the 615 interface, else from `gsp_abi`
 /// (`620.73.04` / `580.178.04`)

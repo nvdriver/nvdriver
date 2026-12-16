@@ -687,6 +687,107 @@ pub fn fb_flush_wait(
     }
 }
 
+/// Hopper+ `NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` (`XAL_BASE 0x10f000 + 0x800`) and
+/// `NV_XAL_EP_ZB_UFLUSH_FB_FLUSH_COMPLETED` (`0x10f000 + 0x804`), derived from stock 580.178.04
+/// `kbusSendSysmembarSingleWithXalUflush_GH100` (`kern_bus_gh100.c:3100-3160`,
+/// `dev_nv_xal_ep_zb.h:36-44`, `dev_nv_xal_zb_addendum.h:29`).
+pub const XAL_UFLUSH_FB_FLUSH: u32 = 0x10_f800;
+pub const XAL_UFLUSH_FB_FLUSH_COMPLETED: u32 = 0x10_f804;
+pub const XAL_UFLUSH_TOKEN_MASK: u32 = 0x7fff_ffff;
+pub const XAL_UFLUSH_STATUS_BUSY: u32 = 1 << 31;
+pub const XAL_UFLUSH_MAX_OUTSTANDING: u32 = 140;
+/// `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (0-byte payload), sent by stock 580.178.04
+/// `kbusSendSysmembarSingle_KERNEL` (`kern_bus.c:433-447`) on GH100, GB100, and GB102.
+pub const CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0a70;
+
+/// Per-chip sysmembar flush mechanism matching stock 580.178.04 `kbusSendSysmembarSingle`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysmembarFlush {
+    /// Turing, Ampere, Ada (`NV_UFLUSH_FB_FLUSH` `0x70000`).
+    LegacyUflush = 0,
+    /// GB10B, GB10C, GB110, GB112, GB20x, GB20B, GB20C, Rubin (`0x10f800`/`0x10f804`).
+    XalUflush = 1,
+    /// GH100, GB100, GB102 (`kbusSendSysmembarSingle_KERNEL` -> GSP control `0x2080_0a70`).
+    GspControl = 2,
+}
+
+impl SysmembarFlush {
+    /// Selects the stock 580.178.04 `kbusSendSysmembarSingle` transport for `boot`.
+    pub const fn for_boot(boot: crate::gpu::chip_arch::BootId) -> Self {
+        use crate::gpu::chip_arch::ArchFamily;
+        match (boot.arch_family(), boot.implementation) {
+            // GH100 (0x18:0), GB100 (0x1a:0), GB102 (0x1a:2): kbusSendSysmembarSingle_KERNEL.
+            (Some(ArchFamily::Hopper), 0x0) | (Some(ArchFamily::Blackwell1), 0x0 | 0x2) => {
+                Self::GspControl
+            }
+            // GB10B/GB10C/GB110/GB112, GB20x/GB20B/GB20C, Rubin: direct XAL UFLUSH 0x10f800/0x10f804.
+            (
+                Some(
+                    ArchFamily::Hopper
+                    | ArchFamily::Blackwell1
+                    | ArchFamily::Blackwell2
+                    | ArchFamily::Rubin,
+                ),
+                _,
+            ) => Self::XalUflush,
+            _ => Self::LegacyUflush,
+        }
+    }
+}
+
+/// Returns `true` when `completed_raw` (read from [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]) indicates
+/// the flush started by `start_token` has completed (status bit 31 clear, or token distance
+/// past [`XAL_UFLUSH_MAX_OUTSTANDING`]). Bus-loss (`u32::MAX`) is never treated as done.
+pub const fn xal_uflush_completed(start_token: u32, completed_raw: u32) -> bool {
+    if completed_raw == u32::MAX {
+        return false;
+    }
+    if completed_raw & XAL_UFLUSH_STATUS_BUSY == 0 {
+        return true;
+    }
+    let completed = completed_raw & XAL_UFLUSH_TOKEN_MASK;
+    (start_token.wrapping_sub(completed) & XAL_UFLUSH_TOKEN_MASK) > XAL_UFLUSH_MAX_OUTSTANDING
+}
+
+/// Hopper/Blackwell sysmembar wait (`kbusSendSysmembarSingleWithXalUflush_GH100`):
+/// takes `start_raw` read from [`XAL_UFLUSH_FB_FLUSH`], then polls [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]
+/// until [`xal_uflush_completed`], timeout, or bus loss (`u32::MAX`).
+pub fn xal_fb_flush_wait(
+    start_raw: u32,
+    mut read_completed: impl FnMut() -> u32,
+    mut now_ns: impl FnMut() -> u64,
+    mut pause: impl FnMut(),
+) -> bool {
+    if start_raw == u32::MAX {
+        return false;
+    }
+    let start_token = start_raw & XAL_UFLUSH_TOKEN_MASK;
+    for _ in 0..FB_FLUSH_FAST_READS {
+        let raw = read_completed();
+        if raw == u32::MAX {
+            return false;
+        }
+        if xal_uflush_completed(start_token, raw) {
+            return true;
+        }
+    }
+    let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
+    loop {
+        let raw = read_completed();
+        if raw == u32::MAX {
+            return false;
+        }
+        if xal_uflush_completed(start_token, raw) {
+            return true;
+        }
+        if now_ns() > end {
+            return xal_uflush_completed(start_token, read_completed());
+        }
+        pause();
+    }
+}
+
 /// Which invalidate a BAR1 change uses. All-zero is [`Self::AllPdbs`], so a zeroed
 /// `Ga10xMem` stays on the generic invalidate.
 ///
@@ -3665,6 +3766,90 @@ mod tests {
     #[test]
     fn fb_flush_wait_treats_bit1_as_busy() {
         assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+    }
+
+    #[test]
+    fn xal_fb_flush_wait_matches_gh100_token_and_bus_loss_rules() {
+        // Bit 31 clear = idle -> immediate completion.
+        assert!(xal_uflush_completed(500, 490));
+        // Bit 31 set, distance <= 140 -> still busy.
+        assert!(!xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 500));
+        assert!(!xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 360));
+        // Bit 31 set, completed advanced past start (unsigned wrap > 140) -> completed.
+        assert!(xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 501));
+        assert!(xal_uflush_completed(
+            XAL_UFLUSH_TOKEN_MASK,
+            XAL_UFLUSH_STATUS_BUSY
+        ));
+        // Bus loss (0xffff_ffff) is never treated as completed.
+        assert!(!xal_uflush_completed(500, u32::MAX));
+        assert!(!xal_fb_flush_wait(u32::MAX, || 0, || 0, || {}));
+        assert!(!xal_fb_flush_wait(500, || u32::MAX, || 0, || {}));
+        let mut step = 0u32;
+        let ok = xal_fb_flush_wait(
+            500,
+            || {
+                step += 1;
+                if step < 3 {
+                    XAL_UFLUSH_STATUS_BUSY | 495
+                } else {
+                    XAL_UFLUSH_STATUS_BUSY | 501
+                }
+            },
+            || 0,
+            || {},
+        );
+        assert!(ok);
+        assert_eq!(step, 3);
+    }
+
+    #[test]
+    fn sysmembar_flush_selection_matches_stock_580_per_chip() {
+        use crate::gpu::chip_arch::BootId;
+        let id = |arch: u32, imp: u32| BootId::decode(0, (arch << 24) | (imp << 20));
+        // Turing, Ampere, Ada -> LegacyUflush (0x70000)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x16, 0x2)),
+            SysmembarFlush::LegacyUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x17, 0x0)),
+            SysmembarFlush::LegacyUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x19, 0x2)),
+            SysmembarFlush::LegacyUflush
+        );
+        // GH100, GB100, GB102 -> GspControl (0x2080_0a70)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x18, 0x0)),
+            SysmembarFlush::GspControl
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x0)),
+            SysmembarFlush::GspControl
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x2)),
+            SysmembarFlush::GspControl
+        );
+        // GB10B, GB110, GB112, GB20x, GB20B -> XalUflush (0x10f800/0x10f804)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0xb)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x6)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1b, 0x2)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1b, 0xb)),
+            SysmembarFlush::XalUflush
+        );
     }
 
     #[test]
