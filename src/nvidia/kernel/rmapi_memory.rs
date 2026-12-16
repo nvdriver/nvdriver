@@ -210,6 +210,7 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
             // the 1:1 window, and the bound MMU-v1 page table (when the bring-up created
             // one) serves everything above it.
             let aperture = unsafe { super::legacy_bar1_aperture(gpu) };
+            unsafe { super::legacy_note(gpu, 0x4d58_0088, (aperture >> 12) as u32) };
             if aperture == 0 || offset.checked_add(length).is_none_or(|end| end <= aperture) {
                 return Ok(offset);
             }
@@ -423,9 +424,11 @@ impl OsMemory for KernelOs {
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
         // descriptor whose device node is not `gpu`.
-        match unsafe {
+        let rc = unsafe {
             nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
-        } {
+        };
+        unsafe { super::legacy_note(gpu, 0x4d58_008a, rc) };
+        match rc {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }

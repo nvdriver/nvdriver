@@ -8626,21 +8626,21 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                             request.command, request.size, result);
     if (nv_rs_runtime_engines() && result == 0) {
         if (request.command == 0x2b && request.size >= 0x20) {
+            u32 hobject = *(u32 *)(top + 8);
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
-            if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC pid=%d comm=%s class=0x%x status=0x%x\n",
-                                    current->pid, current->comm, hclass, st);
+            pr_info("nvidia_rs: rt RM_ALLOC pid=%d comm=%s class=0x%x obj=0x%x status=0x%x\n",
+                    current->pid, current->comm, hclass, hobject, st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
             u32 st = *(u32 *)(top + 28);
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size. */
-            if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
+            if (cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165)
-                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u p0=0x%x\n",
-                                    cmd, st, size,
-                                    (length >= 4) ? *(u32 *)params : 0);
+                pr_info("nvidia_rs: rt RM_CONTROL pid=%d comm=%s cmd=0x%x status=0x%x size=%u p0=0x%x\n",
+                        current->pid, current->comm, cmd, st, size,
+                        (length >= 4) ? *(u32 *)params : 0);
         } else if (request.command == 0x4e && request.size >= 0x38) {
             u32 st = *(u32 *)(top + 40);
             if (st != 0) {

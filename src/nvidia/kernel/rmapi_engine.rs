@@ -7,7 +7,7 @@
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::KernelVec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gv100_irq_service::{
@@ -1270,27 +1270,49 @@ impl LiveEngine {
     /// walk (`mmu_v1::walk_va` with 64 KiB big pages) the golden context's VA space uses.
     #[inline(never)]
     pub fn legacy_bar1_map_vram(&mut self, phys: u64, bytes: u64, read_only: bool) -> Option<u64> {
+        self.note(0x4d58_0086, (self.bar1_v1_cursor >> 12) as u32);
         if self.bar1_v1_inst == 0 || bytes == 0 || !self.active {
+            self.note(
+                0x4d58_0087,
+                if self.bar1_v1_inst == 0 {
+                    1
+                } else if bytes == 0 {
+                    2
+                } else {
+                    3
+                },
+            );
             return None;
         }
         let pages = bytes.div_ceil(0x1000);
         let span = pages.checked_mul(0x1000)?;
         let va = self.bar1_v1_cursor.checked_add(0xfff)? & !0xfff;
         if va.checked_add(span)? > self.bar1_v1_end {
+            self.note(0x4d58_0087, 4);
             self.note(0x4d58_0076, (va >> 12) as u32);
             return None;
         }
         for page in 0..pages {
             let page_va = va + page * 0x1000;
-            let walk = mmu_v1::walk_va(page_va, 16).ok()?;
+            let walk = match mmu_v1::walk_va(page_va, 16) {
+                Ok(walk) => walk,
+                Err(_) => {
+                    self.note(0x4d58_0087, 5);
+                    return None;
+                }
+            };
             let pde = walk.pde_index as usize;
             if pde >= self.bar1_v1_pt.len() {
+                self.note(0x4d58_0087, 6);
                 return None;
             }
             let pt = if self.bar1_v1_pt[pde] != 0 {
                 self.bar1_v1_pt[pde]
             } else {
-                let pt = self.alloc_vram(Self::BAR1_V1_PT_BYTES, 0x1000)?;
+                let Some(pt) = self.alloc_vram(Self::BAR1_V1_PT_BYTES, 0x1000) else {
+                    self.note(0x4d58_0087, 7);
+                    return None;
+                };
                 self.pramin_zero(pt, Self::BAR1_V1_PT_BYTES);
                 self.pramin_write64(
                     self.bar1_v1_pdb + pde as u64 * 8,
@@ -1326,9 +1348,11 @@ impl LiveEngine {
         }
         self.flush_bus();
         if !self.flush_tlb(self.bar1_v1_pdb) {
+            self.note(0x4d58_0087, 8);
             return None;
         }
         self.bar1_v1_cursor = va + span;
+        self.note(0x4d58_0087, 9);
         Some(va)
     }
 
@@ -3466,6 +3490,16 @@ impl LiveEngine {
     #[inline(never)]
     pub fn flush_tlb_checked(&mut self, pdb_phys: u64) -> Result<(), NvStatus> {
         if !self.active || self.pci.is_null() || pdb_phys == 0 {
+            self.note(
+                0x4d58_008b,
+                if !self.active {
+                    3
+                } else if self.pci.is_null() {
+                    4
+                } else {
+                    5
+                },
+            );
             return Err(status::INVALID_STATE);
         }
         let pdb_in_vram = pdb_phys >= self.vram_floor
@@ -3483,9 +3517,17 @@ impl LiveEngine {
                     ack_type: 1,
                 });
                 for op in ops {
-                    self.exec_legacy_mmio_checked(op)?;
+                    if let Err(e) = self.exec_legacy_mmio_checked(op) {
+                        self.note(0x4d58_008b, 1);
+                        self.note(0x4d58_008c, e.0);
+                        return Err(e);
+                    }
                 }
-                self.flush_bus_checked()?;
+                if let Err(e) = self.flush_bus_checked() {
+                    self.note(0x4d58_008b, 2);
+                    self.note(0x4d58_008c, e.0);
+                    return Err(e);
+                }
                 return Ok(());
             }
             EngineArchMode::Pascal(_) => {
@@ -4624,6 +4666,76 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return;
         }
+        // Diagnostics for the SERVICE_INTERRUPTS poll loop: what is pending when libcuda
+        // asks us to service, and whether a runlist submit was ever performed.
+        {
+            static POLLS: AtomicU32 = AtomicU32::new(0);
+            let poll = POLLS.fetch_add(1, Ordering::Relaxed);
+            if poll < 8 || poll % 5 == 0 {
+                self.note(0x4d58_0094, poll);
+                self.note(0x4d58_0095, self.rd32(0x2100));
+                self.note(0x4d58_0096, self.rd32(0x2a00));
+                self.note(0x4d58_0097, self.rd32(0x40_0100));
+                self.note(0x4d58_0098, self.rd32(RUNLIST_SUBMIT_REG));
+                self.note(0x4d58_0099, self.rd32(RUNLIST_BASE_REG));
+                self.note(0x4d58_009a, self.rd32(0x100));
+                self.note(0x4d58_009b, self.rd32(0x140));
+                // Per-runlist engine status (`NV_PFIFO_ENG_RUNLIST(rl)`, bit 20 = PENDING) and
+                // the first four entries of the runlist PFIFO was last pointed at.
+                for rl in 0..8u32 {
+                    self.note(0x4d58_00a0 + rl, self.rd32(0x2284 + 8 * u64::from(rl)));
+                }
+                let base = u64::from(self.rd32(RUNLIST_BASE_REG)) << 12;
+                for e in 0..4u64 {
+                    let words = self.vram_read64(base + 8 * e).unwrap_or(u64::MAX);
+                    self.note(0x4d58_00a8 + 2 * e as u32, words as u32);
+                    self.note(0x4d58_00a9 + 2 * e as u32, (words >> 32) as u32);
+                }
+                // Channel 0 (libcuda's first): CCSR state, instance block, USERD GP_PUT/GET.
+                let ccsr = self.rd32(CCSR_BASE + 4);
+                let bind = self.rd32(CCSR_BASE);
+                self.note(0x4d58_00b6, ccsr);
+                self.note(0x4d58_00b7, bind);
+                if bind & 0x8000_0000 != 0 {
+                    let inst = u64::from(bind & 0x0fff_ffff) << 12;
+                    self.note(0x4d58_00b8, self.pramin_read32(inst + 0x08));
+                    self.note(0x4d58_00b9, self.pramin_read32(inst + 0x48));
+                    self.note(0x4d58_00ba, self.pramin_read32(inst + 0x4c));
+                    let userd = u64::from(self.pramin_read32(inst + 0x08) & !0x3);
+                    self.note(0x4d58_00bb, self.pramin_read32(userd + 0x8c));
+                    self.note(0x4d58_00bc, self.pramin_read32(userd + 0x88));
+                    // Instance block words stock writes (`_nv028300rm`): PDB, limit, signature,
+                    // subdevice mask, ChID, and the RAMFC GP_PUT/GP_GET slots.
+                    self.note(0x4d58_00c8, self.pramin_read32(inst + 0x200));
+                    self.note(0x4d58_00c9, self.pramin_read32(inst + 0x204));
+                    self.note(0x4d58_00ca, self.pramin_read32(inst + 0x208));
+                    self.note(0x4d58_00cb, self.pramin_read32(inst + 0x10));
+                    self.note(0x4d58_00cc, self.pramin_read32(inst + 0x94));
+                    self.note(0x4d58_00cd, self.pramin_read32(inst + 0xe8));
+                    self.note(0x4d58_00ce, self.pramin_read32(inst + 0x00));
+                    self.note(0x4d58_00cf, self.pramin_read32(inst + 0x14));
+                }
+                // CCSR status of every channel: bit 0 = bound, and the loaded-on-a-PBDMA
+                // bits stock reads back as 0x11000001.
+                for chid in 0..8u32 {
+                    self.note(0x4d58_00c0 + chid, self.rd32(CCSR_BASE + 4 + 8 * u64::from(chid)));
+                }
+                // Runlist 0 (the client's) exactly as written: both buffers, first six entries.
+                self.note(0x4d58_00d2, u32::from(self.runlist_flip[0]));
+                self.note(0x4d58_00d3, self.runlist_write_pos);
+                self.note(0x4d58_00d4, self.runlist_entries);
+                for b in 0..2usize {
+                    let buf = self.runlist_bufs[0][b];
+                    self.note(0x4d58_00d0 + b as u32, (buf >> 12) as u32);
+                    for e in 0..6u64 {
+                        let w = self.vram_read64(buf + 8 * e).unwrap_or(u64::MAX);
+                        let code = 0x4d58_00d8 + b as u32 * 12 + 2 * e as u32;
+                        self.note(code, w as u32);
+                        self.note(code + 1, (w >> 32) as u32);
+                    }
+                }
+            }
+        }
         let fifo = self.rd32(0x2100);
         if fifo == u32::MAX {
             return;
@@ -5230,12 +5342,15 @@ impl Engine for LiveEngine {
     }
 
     fn bind(&mut self, _gpu: u32, channel: u32, word: u32) -> NvStatus {
+        self.note(0x4d58_00b0, channel);
+        self.note(0x4d58_00b1, word);
         self.record_channel(channel);
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
         status::OK
     }
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        self.note(0x4d58_00b2, channel);
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
@@ -5441,6 +5556,7 @@ impl Engine for LiveEngine {
     }
 
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
+        self.note(0x4d58_00b3, (self.runlist_active << 16) | (entry[2] & 0x0fff));
         let entry_bytes = if self.arch_mode.is_legacy_8b_runlist() {
             8u32
         } else {
@@ -5478,6 +5594,7 @@ impl Engine for LiveEngine {
     }
 
     fn runlist_submit(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
+        self.note(0x4d58_00b4, (runlist << 16) | self.runlist_entries.min(0xffff));
         let rl = runlist as usize;
         if rl >= MAX_RUNLISTS {
             return status::INVALID_ARGUMENT;
