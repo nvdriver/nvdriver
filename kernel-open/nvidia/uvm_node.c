@@ -347,6 +347,7 @@ static atomic_t nv_peer_refs[9];
 /* DMA mappings of this provider, independent of the longer-lived RM pins. */
 static atomic_t nv_peer_inbound[9];
 static DECLARE_WAIT_QUEUE_HEAD(nv_peer_wait);
+/* Counts live cookies, including withdrawn ones awaiting final retirement. */
 static atomic_t nv_peer_active = ATOMIC_INIT(0);
 bool nv_rs_peer_valid(void *cookie);
 bool nv_rs_peer_drainable(void *cookie);
@@ -365,10 +366,17 @@ struct nv_peer_buf {
     bool invalid;
 };
 
-/* A slot belongs to a directed pair until detach, even after VA unmap.
- * RM and UVM locks serialize publication and rollback. The removal gate
- * additionally serializes final validation and retirement with hot removal. */
-static struct nv_peer_buf *nv_peer_slots[1024];
+/* A native cookie keeps its identity until final unpin. Each direction has
+ * its own range of indices so a withdrawn cookie cannot occupy another
+ * route's entry. Withdrawal requires a terminally blocked owner, hence
+ * that direction can never refill while its old cookies are registered.
+ * The mutually exclusive lab and probe modes use the first 20 entries. */
+#define NV_PEER_PAIRS 5
+#define NV_PEER_ROUTES (2 * NV_PEER_PAIRS)
+#define NV_PEER_DMA_LIMIT 1024
+#define NV_PEER_RESERVE 16
+static struct nv_peer_buf *nv_peer_slots[NV_PEER_ROUTES * NV_PEER_DMA_LIMIT];
+static atomic_t nv_peer_attached[NV_PEER_ROUTES];
 
 static int nv_peer_slot(bool relay, unsigned int requester, unsigned int owner)
 {
@@ -385,7 +393,7 @@ static int nv_peer_slot(bool relay, unsigned int requester, unsigned int owner)
         return -1;
     if (!relay)
         return 0;
-    return index + (owner == 0x29 ? 5 : 0);
+    return index + (owner == 0x29 ? NV_PEER_PAIRS : 0);
 }
 
 static bool nv_peer_registered(struct nv_peer_buf *p)
@@ -456,7 +464,7 @@ static bool nv_peer_member(struct pci_dev *d)
     return d->vendor == PCI_VENDOR_ID_NVIDIA && d->device == 0x21c4 &&
            pci_domain_nr(d->bus) == 0 && !d->devfn &&
            ((mask && (d->bus->number == 0x29 ||
-             (slot >= 0 && (mask & BIT(slot % 5))))) ||
+             (slot >= 0 && (mask & BIT(slot % NV_PEER_PAIRS))))) ||
             (peer_route_probe && !peer_vmm_read && (d->bus->number == 0x25 || d->bus->number == 0x26)) ||
             (peer_vmm_read && !peer_route_probe && (d->bus->number == 0x21 ||
              (d->bus->number >= 0x25 && d->bus->number <= 0x29))));
@@ -666,17 +674,61 @@ static int nv_peer_lab_slot(int route, struct nv_peer_buf *incumbent)
 {
     struct nv_peer_buf *a, *b;
 
-    if (route < 0 || route >= 10)
+    if (route < 0 || route >= NV_PEER_ROUTES)
         return -1;
     a = READ_ONCE(nv_peer_slots[route]);
-    b = READ_ONCE(nv_peer_slots[route + 10]);
+    b = READ_ONCE(nv_peer_slots[route + NV_PEER_ROUTES]);
     if (!incumbent)
         return !a && !b ? route : -1;
     if (a == incumbent && !b)
-        return route + 10;
+        return route + NV_PEER_ROUTES;
     if (b == incumbent && !a)
         return route;
     return -1;
+}
+
+/* Publication is serialized by peer_gate. Rollback may only reduce the
+ * counts while we check them. Charge each enabled direction at least its
+ * reserve, so unused reservations are never lent out to another route. */
+static int nv_peer_native_slot(int route, unsigned int mask)
+{
+    unsigned int i, charged = 0, first;
+
+    lockdep_assert_held(&nv_peer_gate);
+    if (route < 0 || route >= NV_PEER_ROUTES || !(mask & BIT(route % NV_PEER_PAIRS)))
+        return -1;
+    for (i = 0; i < NV_PEER_ROUTES; i++) {
+        unsigned int count;
+
+        if (!(mask & BIT(i % NV_PEER_PAIRS)))
+            continue;
+        count = atomic_read(&nv_peer_attached[i]);
+        if (i == route)
+            count++;
+        charged += max(count, NV_PEER_RESERVE);
+    }
+    if (charged > NV_PEER_DMA_LIMIT)
+        return -1;
+
+    first = route * NV_PEER_DMA_LIMIT;
+    for (i = first; i < first + NV_PEER_DMA_LIMIT; i++)
+        if (!READ_ONCE(nv_peer_slots[i]))
+            return i;
+    return -1;
+}
+
+static void nv_peer_register_slot(struct nv_peer_buf *p, unsigned int slot)
+{
+    unsigned int owner = to_pci_dev(p->owner)->bus->number - 0x21;
+
+    lockdep_assert_held(&nv_peer_gate);
+    atomic_inc(&nv_peer_inbound[owner]);
+    atomic_inc(&nv_peer_refs[owner]);
+    atomic_inc(&nv_peer_refs[to_pci_dev(p->requester)->bus->number - 0x21]);
+    p->slot = slot;
+    if (nv_rs_native_mask())
+        atomic_inc(&nv_peer_attached[slot / NV_PEER_DMA_LIMIT]);
+    WRITE_ONCE(nv_peer_slots[slot], p);
 }
 
 static int nv_peer_map_locked(void *local_dev, u32 owner_gpu, u64 cpu_resource, u64 bytes,
@@ -712,13 +764,7 @@ static int nv_peer_map_locked(void *local_dev, u32 owner_gpu, u64 cpu_resource, 
     }
     if (nv_rs_native_mask()) {
         int route = nv_peer_slot(true, to_pci_dev(dev)->bus->number, pdev->bus->number);
-        if (route < 0 || !(nv_rs_native_mask() & BIT(route % 5)))
-            goto put;
-        for (slot=0;slot<ARRAY_SIZE(nv_peer_slots);slot++)
-            if (!READ_ONCE(nv_peer_slots[slot]))
-                break;
-        if (slot == ARRAY_SIZE(nv_peer_slots))
-            goto put;
+        slot = nv_peer_native_slot(route, nv_rs_native_mask());
     }
     if (slot < 0 || READ_ONCE(nv_peer_slots[slot]))
         goto put;
@@ -789,11 +835,7 @@ static int nv_peer_map_locked(void *local_dev, u32 owner_gpu, u64 cpu_resource, 
     if (nv_rs_native_mask())
         dev_info_ratelimited(dev,"TU116 native BAR1 verified owner=%s bytes=%llu slot=%d\n",
                              dev_name(owner),bytes,slot);
-    atomic_inc(&nv_peer_inbound[pdev->bus->number - 0x21]);
-    atomic_inc(&nv_peer_refs[pdev->bus->number - 0x21]);
-    atomic_inc(&nv_peer_refs[to_pci_dev(dev)->bus->number - 0x21]);
-    p->slot = slot;
-    WRITE_ONCE(nv_peer_slots[slot], p);
+    nv_peer_register_slot(p, slot);
     *dma_out = sg_dma_address(sg);
     *owner_out = p;
     dev_info_ratelimited(dev, "P2PDMA owner=%s bytes=%llu dma_matches_bus=%d (not a transfer or route classification)\n",
@@ -842,6 +884,8 @@ static void nv_peer_detach_dma(struct nv_peer_buf *p)
     dma_buf_detach(p->buf, p->att);
     p->sgt = NULL;
     p->att = NULL;
+    if (nv_rs_native_mask())
+        atomic_dec(&nv_peer_attached[p->slot / NV_PEER_DMA_LIMIT]);
     if (atomic_dec_and_test(&nv_peer_inbound[owner]))
         wake_up_all(&nv_peer_wait);
 }

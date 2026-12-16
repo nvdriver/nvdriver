@@ -1,7 +1,7 @@
 import pathlib,subprocess,tempfile
 s=(pathlib.Path(__file__).resolve().parents[1]/'kernel-open/nvidia/uvm_node.c').read_text()
 start=s.index('static int nv_peer_slot(')
-route=s[start:s.index('\n}',start)+2]
+route=s[s.index('#define NV_PEER_PAIRS'):s.index('#define NV_PEER_ROUTES')]+s[start:s.index('\n}',start)+2]
 a=s.index('static bool nv_peer_extent(')
 b=s.index('\n}',a)+2
 with tempfile.TemporaryDirectory() as d:

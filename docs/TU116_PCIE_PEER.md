@@ -61,6 +61,18 @@ mapping will succeed. Each native requester needs a DMA IOMMU domain.
 A missing or identity domain fails mapping with `-ERANGE` and logs
 `reason=domain`. Bidirectional access requires a DMA domain on both GPUs.
 
+The module allows up to 1,024 simultaneous native DMA attachments. It
+reserves 16 for each enabled direction. With all five pairs enabled,
+864 more are shared, so one direction can use at most 880. Disabled
+pairs consume no reserve. Clients on the same direction share its
+allowance. A request can still exceed the available shared capacity or
+the separate limit of 1,024 leases per requester page tree.
+
+A quarantined attachment counts against its direction until DMA detach.
+Confirmed withdrawal returns its DMA capacity immediately. The cookie
+remains registered in that direction and the backing stays pinned until
+safe retirement. Retained leases still count toward the page tree limit.
+
 In the separate read-only lab mode, a replacement from the same owner
 can stage one new mapping at the exact address and size of the live
 window. Failed preparation leaves the original intact. Allocation failure
@@ -93,7 +105,7 @@ driver marks the GPU uncertain and leaves the generation unchanged.
 Existing leases involving that GPU stay
 pinned, including leases from other clients. Republishing firmware also
 starts a new generation. Neither event authorizes release of older
-backing. A reboot may be needed to recover those slots and memory.
+backing. A reboot may be needed to recover those leases and memory.
 
 Suspend gates new peer work on the affected endpoints until resume. A
 PCI error or removal closes admission on that endpoint for the rest
