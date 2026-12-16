@@ -753,8 +753,9 @@ impl LiveIrqContext {
                             self.gpu_id.load(Ordering::Acquire),
                             got,
                         );
-                        if rem != 0 {
+                        if rem != 0 && self.runtime_alive.load(Ordering::Acquire) {
                             self.nonstall_pending.fetch_or(rem, Ordering::AcqRel);
+                            unsafe { nv_rs_rmapi_engine_events_later() };
                         }
                     }
                     #[cfg(any(test, nv_rs_edu_guest))]
@@ -3576,11 +3577,13 @@ impl LiveEngine {
         let mut rearm_failed = false;
         let mut nonstall_dirty = false;
         let mut nonstall_retry = 0u32;
+        let mut nonstall_pending = 0u32;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
             rearm_failed = irq_ctx.rearm_failed.load(Ordering::Acquire);
             nonstall_dirty = irq_ctx.nonstall_mask_dirty.load(Ordering::Acquire);
             nonstall_retry = irq_ctx.nonstall_retry_mask.load(Ordering::Acquire);
+            nonstall_pending = irq_ctx.nonstall_pending.load(Ordering::Acquire);
         }
         if only_if_stuck
             && self.irq_servicer.active_mask != 0
@@ -3588,6 +3591,7 @@ impl LiveEngine {
             && !rearm_failed
             && !nonstall_dirty
             && nonstall_retry == 0
+            && nonstall_pending == 0
         {
             return;
         }
