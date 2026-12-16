@@ -838,72 +838,122 @@ fn push_scatter_chain_extents<A: RmAlloc>(
     Ok(())
 }
 
+/// Forward-only cursor over a `0x40` video allocation's physical backing (contiguous or scatter
+/// chain) for ordered sub-range visits in O(S + Q) total time across `Q` monotonic queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoRangeCursor {
+    offset: u64,
+    bytes: u64,
+    /// `0` when contiguous (`scatter_id == 0`) or after advancing past the final scatter segment.
+    seg_id: u32,
+    /// Remaining scatter-chain hops allowed (bounds malformed cyclic chains).
+    guard: usize,
+    contiguous: bool,
+}
+
+impl VideoRangeCursor {
+    fn from_object(object: &Object, scatter_len: usize) -> Result<Self, NvStatus> {
+        let Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } = object.backing
+        else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        Ok(Self {
+            offset,
+            bytes,
+            seg_id: scatter_id,
+            guard: scatter_len,
+            contiguous: scatter_id == 0,
+        })
+    }
+
+    fn visit_in_slab<A: RmAlloc>(
+        &mut self,
+        scatters: &Slab<ScatterSegment, 0, A>,
+        start_off: u64,
+        length: u64,
+        mut visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        if length == 0 {
+            return Ok(());
+        }
+        let req_end = start_off.checked_add(length).ok_or(status::INVALID_BASE)?;
+        if req_end > self.bytes {
+            return Err(status::INVALID_BASE);
+        }
+        if self.contiguous {
+            let phys = self
+                .offset
+                .checked_add(start_off)
+                .ok_or(status::INVALID_BASE)?;
+            return visit(0, phys, length);
+        }
+        let mut cur_off = start_off;
+        while self.seg_id != 0 && cur_off < req_end && self.guard > 0 {
+            let Some(seg) = scatters
+                .as_slice()
+                .get((self.seg_id - 1) as usize)
+                .and_then(|s| s.as_ref())
+            else {
+                return Err(status::INVALID_STATE);
+            };
+            let seg_len = seg
+                .extent
+                .last
+                .checked_sub(seg.extent.base)
+                .and_then(|d| d.checked_add(1))
+                .ok_or(status::INVALID_STATE)?;
+            let seg_end = seg
+                .logical_offset
+                .checked_add(seg_len)
+                .ok_or(status::INVALID_STATE)?;
+            if cur_off < seg.logical_offset {
+                // Scatter chains are strictly ordered by `logical_offset`; once the cursor has
+                // passed `cur_off` (or a gap exists), no later segment can cover it.
+                return Err(status::INVALID_BASE);
+            }
+            if cur_off < seg_end {
+                let within = cur_off - seg.logical_offset;
+                let phys = seg
+                    .extent
+                    .base
+                    .checked_add(within)
+                    .ok_or(status::INVALID_STATE)?;
+                let chunk = (seg_end - cur_off).min(req_end - cur_off);
+                visit(cur_off - start_off, phys, chunk)?;
+                cur_off += chunk;
+                if cur_off < seg_end {
+                    // The current segment still covers subsequent offsets; keep `seg_id` here so
+                    // the next monotonic query continues without advancing past it.
+                    break;
+                }
+            }
+            self.guard -= 1;
+            self.seg_id = seg.next;
+        }
+        if cur_off != req_end {
+            return Err(status::INVALID_BASE);
+        }
+        Ok(())
+    }
+}
+
 fn visit_video_range_in_slab<A: RmAlloc>(
     scatters: &Slab<ScatterSegment, 0, A>,
     object: &Object,
     start_off: u64,
     length: u64,
-    mut visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
+    visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
 ) -> Result<(), NvStatus> {
     if length == 0 {
         return Ok(());
     }
-    let Backing::Video {
-        offset,
-        bytes,
-        scatter_id,
-        ..
-    } = object.backing
-    else {
-        return Err(status::INVALID_ARGUMENT);
-    };
-    let req_end = start_off.checked_add(length).ok_or(status::INVALID_BASE)?;
-    if req_end > bytes {
-        return Err(status::INVALID_BASE);
-    }
-    if scatter_id == 0 {
-        let phys = offset.checked_add(start_off).ok_or(status::INVALID_BASE)?;
-        return visit(0, phys, length);
-    }
-    let mut cur_off = start_off;
-    let mut id = scatter_id;
-    let mut guard = scatters.len();
-    while id != 0 && cur_off < req_end && guard > 0 {
-        guard -= 1;
-        let Some(seg) = scatters
-            .as_slice()
-            .get((id - 1) as usize)
-            .and_then(|s| s.as_ref())
-        else {
-            return Err(status::INVALID_STATE);
-        };
-        let seg_len = seg
-            .extent
-            .last
-            .checked_sub(seg.extent.base)
-            .and_then(|d| d.checked_add(1))
-            .ok_or(status::INVALID_STATE)?;
-        let seg_end = seg
-            .logical_offset
-            .checked_add(seg_len)
-            .ok_or(status::INVALID_STATE)?;
-        if cur_off >= seg.logical_offset && cur_off < seg_end {
-            let within = cur_off - seg.logical_offset;
-            let phys = seg
-                .extent
-                .base
-                .checked_add(within)
-                .ok_or(status::INVALID_STATE)?;
-            let chunk = (seg_end - cur_off).min(req_end - cur_off);
-            visit(cur_off - start_off, phys, chunk)?;
-            cur_off += chunk;
-        }
-        id = seg.next;
-    }
-    if cur_off != req_end {
-        return Err(status::INVALID_BASE);
-    }
-    Ok(())
+    let mut cursor = VideoRangeCursor::from_object(object, scatters.len())?;
+    cursor.visit_in_slab(scatters, start_off, length, visit)
 }
 
 /// Computes whole `frame_page`-aligned bytes available in `[low, high]`, plus the lowest
@@ -2665,6 +2715,122 @@ pub fn hw_space_matches(
     }
 }
 
+/// Cached hardware VA-space root identity for a `Backing::Virtual`,
+/// `Backing::QuarantinedVirtual`, or `reserves_va` [`DmaMapping`] entry.
+/// Eliminates `O(|entries|)` `resolve_hw_root_in` scans from virtual allocation
+/// (`0x4a`/`0x2b`), `MAP_MEMORY_DMA` (`0x57`), and sparse free (`0x29`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtRootStamp {
+    pub gpu: u32,
+    pub space_id: u64,
+    pub space_pdb: u64,
+    pub explicit_new: bool,
+    pub stamped: bool,
+    pub valid: bool,
+}
+
+impl VirtRootStamp {
+    pub const UNSTAMPED: Self = Self {
+        gpu: 0,
+        space_id: 0,
+        space_pdb: 0,
+        explicit_new: false,
+        stamped: false,
+        valid: false,
+    };
+
+    pub const INVALID: Self = Self {
+        gpu: 0,
+        space_id: 0,
+        space_pdb: 0,
+        explicit_new: false,
+        stamped: true,
+        valid: false,
+    };
+
+    pub const fn resolved(gpu: u32, explicit_new: bool, space_pdb: u64, space_id: u64) -> Self {
+        Self {
+            gpu,
+            space_id,
+            space_pdb,
+            explicit_new,
+            stamped: true,
+            valid: true,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn in_sid_index(self) -> bool {
+        self.stamped && self.valid && self.space_id != 0
+    }
+
+    #[inline(always)]
+    pub const fn in_pdb_index(self) -> bool {
+        self.stamped && self.valid && (self.space_pdb != 0 || !self.explicit_new)
+    }
+
+    #[inline(always)]
+    pub const fn is_nosid_pdb(self) -> bool {
+        self.stamped && self.valid && self.space_id == 0 && self.space_pdb != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_zero_sid(self) -> bool {
+        self.stamped && self.valid && self.space_id == 0
+    }
+}
+
+/// Returns `true` when two resolved VA-space roots share the same hardware page-table
+/// root on the same GPU (matching `gpu::hw_root_matches`).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn virt_root_matches(
+    a_gpu: u32,
+    a_explicit_new: bool,
+    a_pdb: u64,
+    a_sid: u64,
+    b_gpu: u32,
+    b_explicit_new: bool,
+    b_pdb: u64,
+    b_sid: u64,
+) -> bool {
+    if a_gpu != b_gpu {
+        return false;
+    }
+    if a_sid != 0 && b_sid != 0 && a_sid == b_sid {
+        return true;
+    }
+    if (a_explicit_new && a_pdb == 0) || (b_explicit_new && b_pdb == 0) {
+        return false;
+    }
+    hw_space_matches(a_gpu, a_pdb, a_sid, b_gpu, b_pdb, b_sid)
+}
+
+#[inline(always)]
+pub(crate) fn space_sid_key(gpu: u32, space_id: u64) -> (u32, u32) {
+    (
+        gpu.wrapping_mul(0x9e37_79b1) ^ ((space_id >> 32) as u32),
+        space_id as u32,
+    )
+}
+
+#[inline(always)]
+pub(crate) fn space_pdb_key(gpu: u32, space_pdb: u64) -> (u32, u32) {
+    (
+        gpu.wrapping_mul(0x85eb_ca77) ^ ((space_pdb >> 32) as u32),
+        space_pdb as u32,
+    )
+}
+
+#[inline(always)]
+fn sparse_ext_key(gpu: u32, ext: Extent) -> (u32, u32) {
+    let k0 = gpu.wrapping_mul(0x9e37_79b1)
+        ^ ((ext.base >> 32) as u32)
+        ^ ((ext.last >> 32) as u32).rotate_left(13);
+    let k1 = (ext.base as u32) ^ (ext.last as u32).rotate_left(7);
+    (k0, k1)
+}
+
 pub const ATTR2_PROTECTION_DEVICE_READ_ONLY: u32 = 1 << 23;
 
 /// One memory object (the resource server holds its handle).
@@ -2786,6 +2952,32 @@ pub struct DmaMapping {
     /// The GPU whose one RM default page directory holds the PTEs (a GPU without GSP-RM maps every client
     /// there); `None` when each client has its own directory or no PTEs were written.
     pub shared_gpu: Option<(u32, u64)>,
+    /// Resolved owning GPU id for O(1) VA-space matching.
+    pub gpu: u32,
+    /// Resolved monotonic VA-space identity (`SpaceEntry::space_id` or `Entry::default_space_id`).
+    pub space_id: u64,
+    /// Resolved page-directory physical root address (`0` if native default root or unbound).
+    pub space_pdb: u64,
+    /// True when backed by an explicit `Constructed::New` SplitVAS (`0x90f1`).
+    pub explicit_new: bool,
+    /// True when `(gpu, space_id, space_pdb, explicit_new)` has been stamped.
+    pub root_stamped: bool,
+    /// True when root resolution succeeded.
+    pub root_valid: bool,
+}
+
+impl DmaMapping {
+    #[inline(always)]
+    pub const fn root_stamp(&self) -> VirtRootStamp {
+        VirtRootStamp {
+            gpu: self.gpu,
+            space_id: self.space_id,
+            space_pdb: self.space_pdb,
+            explicit_new: self.explicit_new,
+            stamped: self.root_stamped,
+            valid: self.root_valid,
+        }
+    }
 }
 
 pub const OBJECTS: usize = 2560;
@@ -2801,6 +2993,41 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
     dma_refs_disabled: bool,
+    /// Per-`objects`-slot cached VA-space root stamp for `Backing::Virtual` and
+    /// `Backing::QuarantinedVirtual` objects.
+    virt_stamps: DynVec<VirtRootStamp, A>,
+    virt_stamps_disabled: bool,
+    /// O(1) chained hash index over stamped ranged virtual & quarantined objects with `space_id != 0`.
+    virt_by_sid: HandleIndex<A>,
+    virt_sid_live: usize,
+    /// O(1) chained hash index over stamped ranged virtual & quarantined objects with `space_pdb != 0 || !explicit_new`.
+    virt_by_pdb: HandleIndex<A>,
+    virt_pdb_live: usize,
+    /// Slot indices of ranged `Backing::Virtual` objects inserted without a stamp (drained lazily).
+    virt_unstamped: DynVec<u32, A>,
+    virt_unstamped_overflow: bool,
+    /// Count of stamped virtual/quarantined objects with `space_id == 0 && space_pdb != 0`.
+    virt_nosid_pdb_live: usize,
+    /// Count of stamped virtual/quarantined objects with `space_id == 0`.
+    virt_zero_sid_live: usize,
+    /// O(1) chained hash index over live (`handle != 0`) `FLAG_SPARSE` ranged virtual objects.
+    sparse_virt_index: HandleIndex<A>,
+    sparse_virt_live: usize,
+    /// O(1) chained hash index over stamped `reserves_va` `dma_mappings` with `space_id != 0`.
+    dma_va_by_sid: HandleIndex<A>,
+    dma_va_sid_live: usize,
+    /// O(1) chained hash index over stamped `reserves_va` `dma_mappings` with `space_pdb != 0 || !explicit_new`.
+    dma_va_by_pdb: HandleIndex<A>,
+    dma_va_pdb_live: usize,
+    /// Slot indices of `reserves_va` `dma_mappings` inserted without a stamp (drained lazily).
+    dma_va_unstamped: DynVec<u32, A>,
+    dma_va_unstamped_overflow: bool,
+    /// Count of stamped `reserves_va` `dma_mappings` with `space_id == 0 && space_pdb != 0`.
+    dma_va_nosid_pdb_live: usize,
+    /// Count of stamped `reserves_va` `dma_mappings` with `space_id == 0`.
+    dma_va_zero_sid_live: usize,
+    /// Reusable off-stack slot scratch for PDB late-bind refresh without stack temporaries.
+    refresh_slot_scratch: DynVec<u32, A>,
     pub mappings: Slab<Mapping, 0, A>,
     pub dma_mappings: Slab<DmaMapping, 0, A>,
     /// O(1) chained hash index over `dma_mappings` keyed by `(client, dma_base_key(base))`.
@@ -2817,6 +3044,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
     scatter_id_scratch: DynVec<u32, A>,
+    /// Per-GPU retired 4 KiB physical VRAM page byte addresses (from InfoROM `PBL`, #1683).
+    retired_pages: DynVec<(u32, u64), A>,
     /// Cached sorted, disjoint, maximally-merged occupied video extents for `video_cache_gpu`.
     /// When `video_cache_valid` is true, `video_cache[..video_cache_len]` matches the exact
     /// output of `collect_video_extents + sort_extents_by_base + merge_sorted_extents`.
@@ -2928,6 +3157,27 @@ impl<A: RmAlloc> Table<A> {
             object_ids: ObjectIdentities::new(),
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
+            virt_stamps: DynVec::new(),
+            virt_stamps_disabled: false,
+            virt_by_sid: HandleIndex::new(),
+            virt_sid_live: 0,
+            virt_by_pdb: HandleIndex::new(),
+            virt_pdb_live: 0,
+            virt_unstamped: DynVec::new(),
+            virt_unstamped_overflow: false,
+            virt_nosid_pdb_live: 0,
+            virt_zero_sid_live: 0,
+            sparse_virt_index: HandleIndex::new(),
+            sparse_virt_live: 0,
+            dma_va_by_sid: HandleIndex::new(),
+            dma_va_sid_live: 0,
+            dma_va_by_pdb: HandleIndex::new(),
+            dma_va_pdb_live: 0,
+            dma_va_unstamped: DynVec::new(),
+            dma_va_unstamped_overflow: false,
+            dma_va_nosid_pdb_live: 0,
+            dma_va_zero_sid_live: 0,
+            refresh_slot_scratch: DynVec::new(),
             mappings: Slab::new(),
             dma_mappings: Slab::new(),
             dma_index: HandleIndex::new(),
@@ -2937,6 +3187,7 @@ impl<A: RmAlloc> Table<A> {
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
+            retired_pages: DynVec::new(),
             video_cache_gpu: 0,
             video_cache_valid: false,
             video_cache_len: 0,
@@ -3046,6 +3297,24 @@ impl<A: RmAlloc> Table<A> {
         visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
     ) -> Result<(), NvStatus> {
         visit_video_range_in_slab(&self.scatter_segments, object, start_off, length, visit)
+    }
+
+    /// Initializes a forward-only cursor over `object`'s physical backing for monotonic sub-range
+    /// queries via [`Self::visit_video_range_cursor`].
+    pub fn video_range_cursor(&self, object: &Object) -> Result<VideoRangeCursor, NvStatus> {
+        VideoRangeCursor::from_object(object, self.scatter_segments.len())
+    }
+
+    /// Advances `cursor` across `[start_off, start_off + length)` in logical order, visiting each
+    /// overlapping physical sub-range without restarting at the scatter-chain head.
+    pub fn visit_video_range_cursor(
+        &self,
+        cursor: &mut VideoRangeCursor,
+        start_off: u64,
+        length: u64,
+        visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        cursor.visit_in_slab(&self.scatter_segments, start_off, length, visit)
     }
 
     /// Collects every physical sub-range of `object` overlapping `[start_off, start_off + length)`
@@ -3392,12 +3661,94 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Registers InfoROM `PBL` retired 4 KiB physical VRAM page frame numbers for `gpu`
+    /// (`phys_byte_addr = u64::from(pfn) << 12`), excluding `[phys, phys + 0xfff]` from
+    /// all future contiguous and scatter video allocations on `gpu` (#1683).
+    ///
+    /// Reserves storage before mutating the ledger so an OOM error leaves both the
+    /// existing retired-page list and `video_cache` coherent.
+    pub fn set_retired_pfns(&mut self, gpu: u32, pfns: &[u32]) -> Result<(), NvStatus> {
+        let mut kept = 0usize;
+        for &(rgpu, _) in self.retired_pages.as_slice() {
+            if rgpu != gpu {
+                kept += 1;
+            }
+        }
+        let mut add_count = 0usize;
+        for (idx, &raw_pfn) in pfns.iter().enumerate() {
+            let pfn = raw_pfn & 0x0fff_ffff;
+            if pfn == 0 {
+                continue;
+            }
+            let mut dup = false;
+            for &prev in &pfns[..idx] {
+                if (prev & 0x0fff_ffff) == pfn {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                add_count += 1;
+            }
+        }
+        if !self
+            .retired_pages
+            .reserve_total(kept.saturating_add(add_count))
+        {
+            return Err(status::NO_MEMORY);
+        }
+        if self.video_cache_gpu == gpu {
+            self.video_cache_valid = false;
+        }
+        let mut write = 0usize;
+        let len = self.retired_pages.len();
+        for read in 0..len {
+            let entry = self.retired_pages.as_slice()[read];
+            if entry.0 != gpu {
+                self.retired_pages.as_mut_slice()[write] = entry;
+                write += 1;
+            }
+        }
+        while self.retired_pages.len() > write {
+            let _ = self.retired_pages.pop();
+        }
+        for (idx, &raw_pfn) in pfns.iter().enumerate() {
+            let pfn = raw_pfn & 0x0fff_ffff;
+            if pfn == 0 {
+                continue;
+            }
+            let mut dup = false;
+            for &prev in &pfns[..idx] {
+                if (prev & 0x0fff_ffff) == pfn {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                let base = u64::from(pfn) << 12;
+                let _ = self.retired_pages.try_push((gpu, base));
+            }
+        }
+        Ok(())
+    }
+
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
     /// Returns `Ok(true)` if any `scatter_id` was referenced more than once (aliased scatter).
     fn collect_video_extents(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         self.scratch.clear();
         self.scatter_id_scratch.clear();
+        for &(rgpu, base) in self.retired_pages.as_slice() {
+            if rgpu == gpu {
+                let ext = Extent {
+                    base,
+                    last: base.saturating_add(0xfff),
+                };
+                if !self.scratch.try_push(ext) {
+                    return Err(status::NO_MEMORY);
+                }
+            }
+        }
         for object in self.objects.iter().flatten() {
             if object.gpu == gpu {
                 collect_backing_extent_or_scatter(
@@ -4439,6 +4790,847 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    fn link_virt_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+        if st.in_sid_index() {
+            let (k0, k1) = space_sid_key(st.gpu, st.space_id);
+            self.virt_by_sid.insert(k0, k1, slot);
+            self.virt_sid_live += 1;
+        }
+        if st.in_pdb_index() {
+            let (k0, k1) = space_pdb_key(st.gpu, st.space_pdb);
+            self.virt_by_pdb.insert(k0, k1, slot);
+            self.virt_pdb_live += 1;
+        }
+        if st.is_nosid_pdb() {
+            self.virt_nosid_pdb_live += 1;
+        }
+        if st.is_zero_sid() {
+            self.virt_zero_sid_live += 1;
+        }
+    }
+
+    fn unlink_virt_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+        if st.in_sid_index() {
+            let (k0, k1) = space_sid_key(st.gpu, st.space_id);
+            self.virt_by_sid.remove(k0, k1, slot);
+            self.virt_sid_live = self.virt_sid_live.saturating_sub(1);
+        }
+        if st.in_pdb_index() {
+            let (k0, k1) = space_pdb_key(st.gpu, st.space_pdb);
+            self.virt_by_pdb.remove(k0, k1, slot);
+            self.virt_pdb_live = self.virt_pdb_live.saturating_sub(1);
+        }
+        if st.is_nosid_pdb() {
+            self.virt_nosid_pdb_live = self.virt_nosid_pdb_live.saturating_sub(1);
+        }
+        if st.is_zero_sid() {
+            self.virt_zero_sid_live = self.virt_zero_sid_live.saturating_sub(1);
+        }
+    }
+
+    fn link_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+        if st.in_sid_index() {
+            let (k0, k1) = space_sid_key(st.gpu, st.space_id);
+            self.dma_va_by_sid.insert(k0, k1, slot);
+            self.dma_va_sid_live += 1;
+        }
+        if st.in_pdb_index() {
+            let (k0, k1) = space_pdb_key(st.gpu, st.space_pdb);
+            self.dma_va_by_pdb.insert(k0, k1, slot);
+            self.dma_va_pdb_live += 1;
+        }
+        if st.is_nosid_pdb() {
+            self.dma_va_nosid_pdb_live += 1;
+        }
+        if st.is_zero_sid() {
+            self.dma_va_zero_sid_live += 1;
+        }
+    }
+
+    fn unlink_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+        if st.in_sid_index() {
+            let (k0, k1) = space_sid_key(st.gpu, st.space_id);
+            self.dma_va_by_sid.remove(k0, k1, slot);
+            self.dma_va_sid_live = self.dma_va_sid_live.saturating_sub(1);
+        }
+        if st.in_pdb_index() {
+            let (k0, k1) = space_pdb_key(st.gpu, st.space_pdb);
+            self.dma_va_by_pdb.remove(k0, k1, slot);
+            self.dma_va_pdb_live = self.dma_va_pdb_live.saturating_sub(1);
+        }
+        if st.is_nosid_pdb() {
+            self.dma_va_nosid_pdb_live = self.dma_va_nosid_pdb_live.saturating_sub(1);
+        }
+        if st.is_zero_sid() {
+            self.dma_va_zero_sid_live = self.dma_va_zero_sid_live.saturating_sub(1);
+        }
+    }
+
+    fn set_virt_object_stamp(&mut self, slot: usize, new_stamp: VirtRootStamp) {
+        if self.virt_stamps_disabled {
+            return;
+        }
+        while self.virt_stamps.len() <= slot {
+            if !self.virt_stamps.try_push(VirtRootStamp::UNSTAMPED) {
+                self.virt_stamps_disabled = true;
+                return;
+            }
+        }
+        let old = self.virt_stamps[slot];
+        if old == new_stamp {
+            return;
+        }
+        if old.stamped {
+            self.unlink_virt_stamp_indices(slot, old);
+        }
+        self.virt_stamps[slot] = new_stamp;
+        if new_stamp.stamped {
+            self.link_virt_stamp_indices(slot, new_stamp);
+        }
+    }
+
+    fn set_dma_mapping_stamp(&mut self, slot: usize, new_stamp: VirtRootStamp) {
+        let Some(mut m) = self.dma_mappings[slot] else {
+            return;
+        };
+        if !m.reserves_va {
+            return;
+        }
+        let old = m.root_stamp();
+        if old == new_stamp {
+            return;
+        }
+        if old.stamped {
+            self.unlink_dma_va_stamp_indices(slot, old);
+        }
+        m.gpu = new_stamp.gpu;
+        m.space_id = new_stamp.space_id;
+        m.space_pdb = new_stamp.space_pdb;
+        m.explicit_new = new_stamp.explicit_new;
+        m.root_stamped = new_stamp.stamped;
+        m.root_valid = new_stamp.valid;
+        self.dma_mappings[slot] = Some(m);
+        if new_stamp.stamped {
+            self.link_dma_va_stamp_indices(slot, new_stamp);
+        }
+    }
+
+    #[inline(always)]
+    pub fn virt_object_stamp(&self, slot: usize) -> VirtRootStamp {
+        if !self.virt_stamps_disabled && slot < self.virt_stamps.len() {
+            self.virt_stamps[slot]
+        } else {
+            VirtRootStamp::UNSTAMPED
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_unstamped_virtuals(&self) -> bool {
+        !self.virt_unstamped.is_empty()
+            || self.virt_unstamped_overflow
+            || !self.dma_va_unstamped.is_empty()
+            || self.dma_va_unstamped_overflow
+    }
+
+    #[inline(always)]
+    pub fn has_zero_sid_virtuals(&self) -> bool {
+        self.virt_zero_sid_live > 0 || self.dma_va_zero_sid_live > 0
+    }
+
+    #[inline(always)]
+    pub fn can_use_virt_root_index(&self) -> bool {
+        !self.virt_stamps_disabled
+            && !self.virt_unstamped_overflow
+            && !self.dma_va_unstamped_overflow
+            && self.virt_unstamped.is_empty()
+            && self.dma_va_unstamped.is_empty()
+            && (self.virt_sid_live == 0 || self.virt_by_sid.is_active())
+            && (self.virt_pdb_live == 0 || self.virt_by_pdb.is_active())
+            && (self.dma_va_sid_live == 0 || self.dma_va_by_sid.is_active())
+            && (self.dma_va_pdb_live == 0 || self.dma_va_by_pdb.is_active())
+    }
+
+    /// Resolves and indexes any ranged `Backing::Virtual` or `reserves_va` `DmaMapping`
+    /// entries that were inserted without an explicit [`VirtRootStamp`].
+    #[inline(never)]
+    pub fn drain_unstamped_virtual_roots(
+        &mut self,
+        mut resolve: impl FnMut(u32, u32, u32, u32) -> Option<(u32, bool, u64, u64)>,
+    ) {
+        if !self.has_unstamped_virtuals() {
+            return;
+        }
+        if !self.virt_stamps_disabled {
+            if self.virt_unstamped_overflow {
+                self.virt_unstamped.clear();
+                self.virt_unstamped_overflow = false;
+                for slot in 0..self.objects.len() {
+                    if self.virt_stamps_disabled {
+                        break;
+                    }
+                    let Some(obj) = self.objects[slot] else {
+                        continue;
+                    };
+                    if let Backing::Virtual {
+                        space,
+                        range: Some(_),
+                        ..
+                    } = obj.backing
+                    {
+                        if !self.virt_object_stamp(slot).stamped {
+                            let st = resolve(obj.client, obj.handle, obj.gpu, space)
+                                .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                                    VirtRootStamp::resolved(g, exp, pdb, sid)
+                                });
+                            self.set_virt_object_stamp(slot, st);
+                        }
+                    }
+                }
+            } else {
+                let len = self.virt_unstamped.len();
+                for i in 0..len {
+                    if self.virt_stamps_disabled {
+                        break;
+                    }
+                    let slot = self.virt_unstamped[i] as usize;
+                    if slot >= self.objects.len() {
+                        continue;
+                    }
+                    let Some(obj) = self.objects[slot] else {
+                        continue;
+                    };
+                    if let Backing::Virtual {
+                        space,
+                        range: Some(_),
+                        ..
+                    } = obj.backing
+                    {
+                        if !self.virt_object_stamp(slot).stamped {
+                            let st = resolve(obj.client, obj.handle, obj.gpu, space)
+                                .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                                    VirtRootStamp::resolved(g, exp, pdb, sid)
+                                });
+                            self.set_virt_object_stamp(slot, st);
+                        }
+                    }
+                }
+                self.virt_unstamped.clear();
+            }
+        } else {
+            self.virt_unstamped.clear();
+        }
+        if self.dma_va_unstamped_overflow {
+            self.dma_va_unstamped.clear();
+            self.dma_va_unstamped_overflow = false;
+            for slot in 0..self.dma_mappings.len() {
+                let Some(m) = self.dma_mappings[slot] else {
+                    continue;
+                };
+                if m.reserves_va && !m.root_stamped {
+                    let dma_gpu = self.find(m.client, m.dma).map_or(0, |o| o.gpu);
+                    let st = resolve(m.client, m.dma, dma_gpu, m.space)
+                        .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                            VirtRootStamp::resolved(g, exp, pdb, sid)
+                        });
+                    self.set_dma_mapping_stamp(slot, st);
+                }
+            }
+        } else {
+            let len = self.dma_va_unstamped.len();
+            for i in 0..len {
+                let slot = self.dma_va_unstamped[i] as usize;
+                if slot >= self.dma_mappings.len() {
+                    continue;
+                }
+                let Some(m) = self.dma_mappings[slot] else {
+                    continue;
+                };
+                if m.reserves_va && !m.root_stamped {
+                    let dma_gpu = self.find(m.client, m.dma).map_or(0, |o| o.gpu);
+                    let st = resolve(m.client, m.dma, dma_gpu, m.space)
+                        .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                            VirtRootStamp::resolved(g, exp, pdb, sid)
+                        });
+                    self.set_dma_mapping_stamp(slot, st);
+                }
+            }
+            self.dma_va_unstamped.clear();
+        }
+    }
+
+    /// Re-resolves and re-indexes stamped virtual objects & `reserves_va` DMA mappings
+    /// currently indexed under `(gpu, space_id)` after a page-directory bind/unbind.
+    #[inline(never)]
+    pub fn refresh_virtual_roots_for_space(
+        &mut self,
+        gpu: u32,
+        space_id: u64,
+        mut resolve: impl FnMut(u32, u32, u32, u32) -> Option<(u32, bool, u64, u64)>,
+    ) {
+        if space_id == 0 {
+            return;
+        }
+        if !self.virt_stamps_disabled && self.virt_sid_live > 0 {
+            let (k0, k1) = space_sid_key(gpu, space_id);
+            let mut overflow = false;
+            self.refresh_slot_scratch.clear();
+            if self.virt_by_sid.is_active() {
+                let Self {
+                    objects,
+                    virt_stamps,
+                    virt_by_sid,
+                    refresh_slot_scratch,
+                    ..
+                } = self;
+                let _ = virt_by_sid.find(k0, k1, |slot| {
+                    if slot < virt_stamps.len() {
+                        let st = virt_stamps[slot];
+                        if st.stamped
+                            && st.valid
+                            && st.gpu == gpu
+                            && st.space_id == space_id
+                            && objects[slot].is_some_and(|o| {
+                                matches!(o.backing, Backing::Virtual { range: Some(_), .. })
+                            })
+                            && !refresh_slot_scratch.try_push(slot as u32)
+                        {
+                            overflow = true;
+                            return true;
+                        }
+                    }
+                    false
+                });
+            } else {
+                overflow = true;
+            }
+            if overflow {
+                for slot in 0..self.objects.len() {
+                    if let Some(obj) = self.objects[slot] {
+                        if let Backing::Virtual {
+                            space,
+                            range: Some(_),
+                            ..
+                        } = obj.backing
+                        {
+                            let old = self.virt_object_stamp(slot);
+                            if old.stamped
+                                && old.valid
+                                && old.gpu == gpu
+                                && old.space_id == space_id
+                            {
+                                let st = resolve(obj.client, obj.handle, obj.gpu, space)
+                                    .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                                        VirtRootStamp::resolved(g, exp, pdb, sid)
+                                    });
+                                self.set_virt_object_stamp(slot, st);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let len = self.refresh_slot_scratch.len();
+                for i in 0..len {
+                    let slot = self.refresh_slot_scratch[i] as usize;
+                    if let Some(obj) = self.objects[slot] {
+                        if let Backing::Virtual {
+                            space,
+                            range: Some(_),
+                            ..
+                        } = obj.backing
+                        {
+                            let st = resolve(obj.client, obj.handle, obj.gpu, space)
+                                .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                                    VirtRootStamp::resolved(g, exp, pdb, sid)
+                                });
+                            self.set_virt_object_stamp(slot, st);
+                        }
+                    }
+                }
+            }
+            self.refresh_slot_scratch.clear();
+        }
+        if self.dma_va_sid_live > 0 {
+            let (k0, k1) = space_sid_key(gpu, space_id);
+            let mut overflow = false;
+            self.refresh_slot_scratch.clear();
+            if self.dma_va_by_sid.is_active() {
+                let Self {
+                    dma_mappings,
+                    dma_va_by_sid,
+                    refresh_slot_scratch,
+                    ..
+                } = self;
+                let _ = dma_va_by_sid.find(k0, k1, |slot| {
+                    if let Some(m) = dma_mappings[slot] {
+                        if m.reserves_va
+                            && m.root_stamped
+                            && m.root_valid
+                            && m.gpu == gpu
+                            && m.space_id == space_id
+                            && !refresh_slot_scratch.try_push(slot as u32)
+                        {
+                            overflow = true;
+                            return true;
+                        }
+                    }
+                    false
+                });
+            } else {
+                overflow = true;
+            }
+            if overflow {
+                for slot in 0..self.dma_mappings.len() {
+                    if let Some(m) = self.dma_mappings[slot] {
+                        if m.reserves_va
+                            && m.root_stamped
+                            && m.root_valid
+                            && m.gpu == gpu
+                            && m.space_id == space_id
+                        {
+                            let dma_gpu = self.find(m.client, m.dma).map_or(0, |o| o.gpu);
+                            let st = resolve(m.client, m.dma, dma_gpu, m.space)
+                                .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                                    VirtRootStamp::resolved(g, exp, pdb, sid)
+                                });
+                            self.set_dma_mapping_stamp(slot, st);
+                        }
+                    }
+                }
+            } else {
+                let len = self.refresh_slot_scratch.len();
+                for i in 0..len {
+                    let slot = self.refresh_slot_scratch[i] as usize;
+                    if let Some(m) = self.dma_mappings[slot] {
+                        if m.reserves_va {
+                            let dma_gpu = self.find(m.client, m.dma).map_or(0, |o| o.gpu);
+                            let st = resolve(m.client, m.dma, dma_gpu, m.space)
+                                .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                                    VirtRootStamp::resolved(g, exp, pdb, sid)
+                                });
+                            self.set_dma_mapping_stamp(slot, st);
+                        }
+                    }
+                }
+            }
+            self.refresh_slot_scratch.clear();
+        }
+    }
+
+    /// Re-resolves stamped virtual objects & `reserves_va` DMA mappings matching `space_id`
+    /// across any GPU (used only when the `SpaceEntry`'s owning GPU id is unknown / `0`).
+    #[inline(never)]
+    pub fn refresh_virtual_roots_for_space_any_gpu(
+        &mut self,
+        space_id: u64,
+        mut resolve: impl FnMut(u32, u32, u32, u32) -> Option<(u32, bool, u64, u64)>,
+    ) {
+        if space_id == 0 {
+            return;
+        }
+        if !self.virt_stamps_disabled && self.virt_sid_live > 0 {
+            for slot in 0..self.objects.len() {
+                if let Some(obj) = self.objects[slot] {
+                    if let Backing::Virtual {
+                        space,
+                        range: Some(_),
+                        ..
+                    } = obj.backing
+                    {
+                        let old = self.virt_object_stamp(slot);
+                        if old.stamped && old.valid && old.space_id == space_id {
+                            let st = resolve(obj.client, obj.handle, obj.gpu, space)
+                                .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                                    VirtRootStamp::resolved(g, exp, pdb, sid)
+                                });
+                            self.set_virt_object_stamp(slot, st);
+                        }
+                    }
+                }
+            }
+        }
+        if self.dma_va_sid_live > 0 {
+            for slot in 0..self.dma_mappings.len() {
+                if let Some(m) = self.dma_mappings[slot] {
+                    if m.reserves_va && m.root_stamped && m.root_valid && m.space_id == space_id {
+                        let dma_gpu = self.find(m.client, m.dma).map_or(0, |o| o.gpu);
+                        let st = resolve(m.client, m.dma, dma_gpu, m.space)
+                            .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                                VirtRootStamp::resolved(g, exp, pdb, sid)
+                            });
+                        self.set_dma_mapping_stamp(slot, st);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-resolves stamped virtual objects & `reserves_va` DMA mappings belonging to `client`
+    /// (used for synthetic `default_space_id == 0` Device PDB updates or late Device creation).
+    #[inline(never)]
+    pub fn refresh_virtual_roots_for_client(
+        &mut self,
+        client: u32,
+        mut resolve: impl FnMut(u32, u32, u32, u32) -> Option<(u32, bool, u64, u64)>,
+    ) {
+        if client == 0 {
+            return;
+        }
+        if !self.virt_stamps_disabled {
+            for slot in 0..self.objects.len() {
+                if let Some(obj) = self.objects[slot] {
+                    if obj.client == client {
+                        if let Backing::Virtual {
+                            space,
+                            range: Some(_),
+                            ..
+                        } = obj.backing
+                        {
+                            if self.virt_object_stamp(slot).stamped {
+                                let st = resolve(obj.client, obj.handle, obj.gpu, space)
+                                    .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                                        VirtRootStamp::resolved(g, exp, pdb, sid)
+                                    });
+                                self.set_virt_object_stamp(slot, st);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for slot in 0..self.dma_mappings.len() {
+            if let Some(m) = self.dma_mappings[slot] {
+                if m.client == client && m.reserves_va && m.root_stamped {
+                    let dma_gpu = self.find(m.client, m.dma).map_or(0, |o| o.gpu);
+                    let st = resolve(m.client, m.dma, dma_gpu, m.space)
+                        .map_or(VirtRootStamp::INVALID, |(g, exp, pdb, sid)| {
+                            VirtRootStamp::resolved(g, exp, pdb, sid)
+                        });
+                    self.set_dma_mapping_stamp(slot, st);
+                }
+            }
+        }
+    }
+
+    /// Appends all occupied virtual extents (`Backing::Virtual { range: Some(_) }`,
+    /// `Backing::QuarantinedVirtual` when `include_quarantined`, and `reserves_va` `DmaMapping`)
+    /// matching `(gpu, explicit_new, space_pdb, space_id)` into `self.scratch` using O(1)
+    /// per-space bucket indexes. Returns `false` if `self.scratch` ran out of capacity.
+    #[inline(never)]
+    fn collect_matching_virtual_extents_indexed(
+        &mut self,
+        gpu: u32,
+        explicit_new: bool,
+        space_pdb: u64,
+        space_id: u64,
+        include_quarantined: bool,
+    ) -> bool {
+        let Self {
+            objects,
+            virt_stamps,
+            virt_by_sid,
+            virt_sid_live,
+            virt_by_pdb,
+            virt_pdb_live,
+            virt_nosid_pdb_live,
+            dma_mappings,
+            dma_va_by_sid,
+            dma_va_sid_live,
+            dma_va_by_pdb,
+            dma_va_pdb_live,
+            dma_va_nosid_pdb_live,
+            scratch,
+            ..
+        } = self;
+
+        let push_obj = |slot: usize, scratch: &mut DynVec<Extent, A>| -> bool {
+            let Some(obj) = objects[slot] else {
+                return true;
+            };
+            let ext = match obj.backing {
+                Backing::Virtual {
+                    range: Some(ext), ..
+                } => ext,
+                Backing::QuarantinedVirtual { range: ext, .. } if include_quarantined => ext,
+                _ => return true,
+            };
+            scratch.try_push(ext)
+        };
+
+        if explicit_new && space_pdb == 0 {
+            if space_id != 0 {
+                let (k0, k1) = space_sid_key(gpu, space_id);
+                if *virt_sid_live > 0
+                    && virt_by_sid
+                        .find(k0, k1, |slot| {
+                            if slot < virt_stamps.len() {
+                                let st = virt_stamps[slot];
+                                if st.stamped
+                                    && st.valid
+                                    && st.gpu == gpu
+                                    && st.space_id == space_id
+                                {
+                                    return !push_obj(slot, scratch);
+                                }
+                            }
+                            false
+                        })
+                        .is_some()
+                {
+                    return false;
+                }
+                if *dma_va_sid_live > 0
+                    && dma_va_by_sid
+                        .find(k0, k1, |slot| {
+                            if let Some(m) = dma_mappings[slot] {
+                                if m.reserves_va
+                                    && m.root_stamped
+                                    && m.root_valid
+                                    && m.gpu == gpu
+                                    && m.space_id == space_id
+                                {
+                                    return !scratch.try_push(Extent {
+                                        base: m.base,
+                                        last: m.last,
+                                    });
+                                }
+                            }
+                            false
+                        })
+                        .is_some()
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if space_pdb != 0 && space_id != 0 {
+            let (sk0, sk1) = space_sid_key(gpu, space_id);
+            if *virt_sid_live > 0
+                && virt_by_sid
+                    .find(sk0, sk1, |slot| {
+                        if slot < virt_stamps.len() {
+                            let st = virt_stamps[slot];
+                            if st.stamped && st.valid && st.gpu == gpu && st.space_id == space_id {
+                                return !push_obj(slot, scratch);
+                            }
+                        }
+                        false
+                    })
+                    .is_some()
+            {
+                return false;
+            }
+            if *virt_nosid_pdb_live > 0 && *virt_pdb_live > 0 {
+                let (pk0, pk1) = space_pdb_key(gpu, space_pdb);
+                if virt_by_pdb
+                    .find(pk0, pk1, |slot| {
+                        if slot < virt_stamps.len() {
+                            let st = virt_stamps[slot];
+                            if st.stamped
+                                && st.valid
+                                && st.gpu == gpu
+                                && st.space_id == 0
+                                && st.space_pdb == space_pdb
+                            {
+                                return !push_obj(slot, scratch);
+                            }
+                        }
+                        false
+                    })
+                    .is_some()
+                {
+                    return false;
+                }
+            }
+            if *dma_va_sid_live > 0
+                && dma_va_by_sid
+                    .find(sk0, sk1, |slot| {
+                        if let Some(m) = dma_mappings[slot] {
+                            if m.reserves_va
+                                && m.root_stamped
+                                && m.root_valid
+                                && m.gpu == gpu
+                                && m.space_id == space_id
+                            {
+                                return !scratch.try_push(Extent {
+                                    base: m.base,
+                                    last: m.last,
+                                });
+                            }
+                        }
+                        false
+                    })
+                    .is_some()
+            {
+                return false;
+            }
+            if *dma_va_nosid_pdb_live > 0 && *dma_va_pdb_live > 0 {
+                let (pk0, pk1) = space_pdb_key(gpu, space_pdb);
+                if dma_va_by_pdb
+                    .find(pk0, pk1, |slot| {
+                        if let Some(m) = dma_mappings[slot] {
+                            if m.reserves_va
+                                && m.root_stamped
+                                && m.root_valid
+                                && m.gpu == gpu
+                                && m.space_id == 0
+                                && m.space_pdb == space_pdb
+                            {
+                                return !scratch.try_push(Extent {
+                                    base: m.base,
+                                    last: m.last,
+                                });
+                            }
+                        }
+                        false
+                    })
+                    .is_some()
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if space_pdb != 0 {
+            let (pk0, pk1) = space_pdb_key(gpu, space_pdb);
+            if *virt_pdb_live > 0
+                && virt_by_pdb
+                    .find(pk0, pk1, |slot| {
+                        if slot < virt_stamps.len() {
+                            let st = virt_stamps[slot];
+                            if st.stamped && st.valid && st.gpu == gpu && st.space_pdb == space_pdb
+                            {
+                                return !push_obj(slot, scratch);
+                            }
+                        }
+                        false
+                    })
+                    .is_some()
+            {
+                return false;
+            }
+            if *dma_va_pdb_live > 0
+                && dma_va_by_pdb
+                    .find(pk0, pk1, |slot| {
+                        if let Some(m) = dma_mappings[slot] {
+                            if m.reserves_va
+                                && m.root_stamped
+                                && m.root_valid
+                                && m.gpu == gpu
+                                && m.space_pdb == space_pdb
+                            {
+                                return !scratch.try_push(Extent {
+                                    base: m.base,
+                                    last: m.last,
+                                });
+                            }
+                        }
+                        false
+                    })
+                    .is_some()
+            {
+                return false;
+            }
+            return true;
+        }
+
+        // Case 4: `space_pdb == 0 && !explicit_new` (native default root or unbound device default).
+        let (pk0, pk1) = space_pdb_key(gpu, 0);
+        if *virt_pdb_live > 0
+            && virt_by_pdb
+                .find(pk0, pk1, |slot| {
+                    if slot < virt_stamps.len() {
+                        let st = virt_stamps[slot];
+                        if st.stamped
+                            && st.valid
+                            && st.gpu == gpu
+                            && !st.explicit_new
+                            && st.space_pdb == 0
+                        {
+                            return !push_obj(slot, scratch);
+                        }
+                    }
+                    false
+                })
+                .is_some()
+        {
+            return false;
+        }
+        if space_id != 0 && *virt_sid_live > 0 {
+            let (sk0, sk1) = space_sid_key(gpu, space_id);
+            if virt_by_sid
+                .find(sk0, sk1, |slot| {
+                    if slot < virt_stamps.len() {
+                        let st = virt_stamps[slot];
+                        if st.stamped
+                            && st.valid
+                            && st.gpu == gpu
+                            && st.space_id == space_id
+                            && (st.explicit_new || st.space_pdb != 0)
+                        {
+                            return !push_obj(slot, scratch);
+                        }
+                    }
+                    false
+                })
+                .is_some()
+            {
+                return false;
+            }
+        }
+        if *dma_va_pdb_live > 0
+            && dma_va_by_pdb
+                .find(pk0, pk1, |slot| {
+                    if let Some(m) = dma_mappings[slot] {
+                        if m.reserves_va
+                            && m.root_stamped
+                            && m.root_valid
+                            && m.gpu == gpu
+                            && !m.explicit_new
+                            && m.space_pdb == 0
+                        {
+                            return !scratch.try_push(Extent {
+                                base: m.base,
+                                last: m.last,
+                            });
+                        }
+                    }
+                    false
+                })
+                .is_some()
+        {
+            return false;
+        }
+        if space_id != 0 && *dma_va_sid_live > 0 {
+            let (sk0, sk1) = space_sid_key(gpu, space_id);
+            if dma_va_by_sid
+                .find(sk0, sk1, |slot| {
+                    if let Some(m) = dma_mappings[slot] {
+                        if m.reserves_va
+                            && m.root_stamped
+                            && m.root_valid
+                            && m.gpu == gpu
+                            && m.space_id == space_id
+                            && (m.explicit_new || m.space_pdb != 0)
+                        {
+                            return !scratch.try_push(Extent {
+                                base: m.base,
+                                last: m.last,
+                            });
+                        }
+                    }
+                    false
+                })
+                .is_some()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn insert_dma_mapping(&mut self, m: DmaMapping) -> Option<usize> {
         let slot = self.dma_mappings.insert(m)?;
         self.dma_index.insert(m.client, dma_base_key(m.base), slot);
@@ -4447,6 +5639,11 @@ impl<A: RmAlloc> Table<A> {
             self.bump_dma_ref(m.client, m.memory, 1);
         }
         if m.reserves_va {
+            if m.root_stamped {
+                self.link_dma_va_stamp_indices(slot, m.root_stamp());
+            } else if !self.dma_va_unstamped.try_push(slot as u32) {
+                self.dma_va_unstamped_overflow = true;
+            }
             self.virt_cache_on_add(
                 m.client,
                 m.space,
@@ -4467,6 +5664,9 @@ impl<A: RmAlloc> Table<A> {
             self.bump_dma_ref(m.client, m.memory, -1);
         }
         if m.reserves_va {
+            if m.root_stamped {
+                self.unlink_dma_va_stamp_indices(slot, m.root_stamp());
+            }
             self.virt_cache_on_remove(
                 m.client,
                 m.space,
@@ -4575,6 +5775,7 @@ impl<A: RmAlloc> Table<A> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub fn virtual_alloc_reserved_matching_with_pending(
         &mut self,
         block: &mut [u8],
@@ -4650,6 +5851,62 @@ impl<A: RmAlloc> Table<A> {
             turing_plus,
         )
     }
+
+    /// Indexed O(|own space|) fast path for [`Self::virtual_alloc_reserved_matching_with_pending`]:
+    /// caller must have called [`Self::drain_unstamped_virtual_roots`] and verified
+    /// [`Self::can_use_virt_root_index`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn virtual_alloc_reserved_indexed(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
+        turing_plus: bool,
+        gpu: u32,
+        explicit_new: bool,
+        space_pdb: u64,
+        space_id: u64,
+        mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.scratch.clear();
+        if let Some(res) = reserved {
+            if !self.scratch.try_push(res) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        if let Some(extra) = extra_reserved {
+            if !self.scratch.try_push(extra) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        {
+            let scratch = &mut self.scratch;
+            if !push_pending(&mut |ext| scratch.try_push(ext)) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        let include_quarantined = !(explicit_new && space_pdb == 0);
+        if !self.collect_matching_virtual_extents_indexed(
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            include_quarantined,
+        ) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
+        virtual_memory_sorted_for_arch(
+            block,
+            heap,
+            &self.scratch.as_slice()[..merged_len],
+            reserved,
+            turing_plus,
+        )
+    }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
     /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
     /// above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range, checking reservations
@@ -4686,6 +5943,7 @@ impl<A: RmAlloc> Table<A> {
     /// root and pending-cleanup DMA ranges whose hardware unmaps have not yet completed) as well
     /// as quarantined orphan virtual ranges matching `hw_space`.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub fn alloc_dma_va_in_space_with_extra(
         &mut self,
         client: u32,
@@ -4789,6 +6047,94 @@ impl<A: RmAlloc> Table<A> {
             mapped_size,
             reserves_va: true,
             shared_gpu,
+            gpu: 0,
+            space_id: 0,
+            space_pdb: 0,
+            explicit_new: false,
+            root_stamped: false,
+            root_valid: false,
+        })?;
+        Some((base, slot))
+    }
+
+    /// Indexed O(|own space|) fast path for [`Self::alloc_dma_va_in_space_with_extra`]:
+    /// caller must have called [`Self::drain_unstamped_virtual_roots`] and verified
+    /// [`Self::can_use_virt_root_index`]. Stamps the newly inserted [`DmaMapping`] directly.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn alloc_dma_va_indexed(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        size: u64,
+        mapped_size: u64,
+        gpu: u32,
+        explicit_new: bool,
+        space_pdb: u64,
+        space_id: u64,
+        mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Option<(u64, usize)> {
+        const DYN_VA_BASE: u64 = 0x1_2000_0000;
+        const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+        let align: u64 = if size >= 0x20_0000 {
+            0x20_0000
+        } else {
+            0x1_0000
+        };
+        let span = size.max(0x1000).checked_add(align - 1)? & !(align - 1);
+        self.scratch.clear();
+        let include_quarantined = !(explicit_new && space_pdb == 0);
+        if !self.collect_matching_virtual_extents_indexed(
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            include_quarantined,
+        ) {
+            return None;
+        }
+        {
+            let scratch = &mut self.scratch;
+            if !push_extra(&mut |ext| scratch.try_push(ext)) {
+                return None;
+            }
+        }
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
+        let base = free_blocks_sorted(
+            DYN_VA_BASE,
+            DYN_VA_LIMIT,
+            &self.scratch.as_slice()[..merged_len],
+            false,
+            |gap_lo, gap_hi| {
+                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
+                let end = cand.checked_add(span - 1)?;
+                if end <= gap_hi {
+                    Some(cand)
+                } else {
+                    None
+                }
+            },
+        )?;
+        let last = base + span - 1;
+        let slot = self.insert_dma_mapping(DmaMapping {
+            client,
+            space,
+            dma,
+            memory,
+            base,
+            last,
+            mapped_size,
+            reserves_va: true,
+            shared_gpu: None,
+            gpu,
+            space_id,
+            space_pdb,
+            explicit_new,
+            root_stamped: true,
+            root_valid: true,
         })?;
         Some((base, slot))
     }
@@ -4867,6 +6213,12 @@ impl<A: RmAlloc> Table<A> {
             mapped_size,
             reserves_va,
             shared_gpu,
+            gpu: 0,
+            space_id: 0,
+            space_pdb: 0,
+            explicit_new: false,
+            root_stamped: false,
+            root_valid: false,
         };
         match self.insert_dma_mapping(new_mapping) {
             Some(slot) => Some((slot, prev)),
@@ -5049,6 +6401,20 @@ impl<A: RmAlloc> Table<A> {
     }
 
     pub fn insert(&mut self, object: Object) -> Result<(), NvStatus> {
+        self.insert_inner(object, None)
+    }
+
+    /// Inserts `object` with a pre-resolved [`VirtRootStamp`] for ranged `Backing::Virtual`
+    /// objects so they enter the per-space bucket indexes immediately without lazy resolution.
+    pub fn insert_stamped(&mut self, object: Object, stamp: VirtRootStamp) -> Result<(), NvStatus> {
+        self.insert_inner(object, Some(stamp))
+    }
+
+    fn insert_inner(
+        &mut self,
+        object: Object,
+        stamp: Option<VirtRootStamp>,
+    ) -> Result<(), NvStatus> {
         let slot = self
             .objects
             .alloc_slot()
@@ -5068,15 +6434,69 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         self.video_cache_on_add(object.gpu, object.backing);
-        if let Backing::Virtual {
-            space,
-            range: Some(ext),
-            ..
-        } = object.backing
-        {
-            self.virt_cache_on_add(object.client, space, ext);
+        match object.backing {
+            Backing::Virtual {
+                space,
+                range: Some(ext),
+                sparse,
+                ..
+            } => {
+                self.virt_cache_on_add(object.client, space, ext);
+                if sparse && object.handle != 0 {
+                    let (k0, k1) = sparse_ext_key(object.gpu, ext);
+                    self.sparse_virt_index.insert(k0, k1, slot);
+                    self.sparse_virt_live += 1;
+                }
+                if let Some(st) = stamp {
+                    self.set_virt_object_stamp(slot, st);
+                } else {
+                    if !self.virt_stamps_disabled && slot < self.virt_stamps.len() {
+                        self.virt_stamps[slot] = VirtRootStamp::UNSTAMPED;
+                    }
+                    if !self.virt_unstamped.try_push(slot as u32) {
+                        self.virt_unstamped_overflow = true;
+                    }
+                }
+            }
+            Backing::QuarantinedVirtual {
+                space_pdb,
+                space_id,
+                ..
+            } => {
+                self.set_virt_object_stamp(
+                    slot,
+                    VirtRootStamp::resolved(object.gpu, false, space_pdb, space_id),
+                );
+            }
+            _ => {
+                if !self.virt_stamps_disabled && slot < self.virt_stamps.len() {
+                    self.virt_stamps[slot] = VirtRootStamp::UNSTAMPED;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn unlink_virt_object_slot(&mut self, slot: usize, removed: &Object) {
+        if let Backing::Virtual {
+            range: Some(ext),
+            sparse: true,
+            ..
+        } = removed.backing
+        {
+            if removed.handle != 0 {
+                let (k0, k1) = sparse_ext_key(removed.gpu, ext);
+                self.sparse_virt_index.remove(k0, k1, slot);
+                self.sparse_virt_live = self.sparse_virt_live.saturating_sub(1);
+            }
+        }
+        if !self.virt_stamps_disabled && slot < self.virt_stamps.len() {
+            let st = self.virt_stamps[slot];
+            if st.stamped {
+                self.unlink_virt_stamp_indices(slot, st);
+            }
+            self.virt_stamps[slot] = VirtRootStamp::UNSTAMPED;
+        }
     }
     pub fn has_room(&self) -> bool {
         self.objects.has_room()
@@ -5101,6 +6521,7 @@ impl<A: RmAlloc> Table<A> {
             self.dma_refs[slot] = 0;
         }
         self.video_cache_on_remove(removed.gpu, removed.backing);
+        self.unlink_virt_object_slot(slot, &removed);
         if let Backing::Virtual {
             space,
             range: Some(ext),
@@ -5110,6 +6531,25 @@ impl<A: RmAlloc> Table<A> {
             self.virt_cache_on_remove(removed.client, space, ext);
         }
         Some(removed)
+    }
+    /// Retires all memory objects owned by `client` on `gpu` (used on GPU removal for
+    /// internal clients such as `MODESET_VRAM_CLIENT` that are not children of a `0x0080`
+    /// device handle, so surviving GEM objects cannot leak VRAM extents across reprobe).
+    pub fn remove_client_gpu(&mut self, os: &mut dyn OsMemory, client: u32, gpu: u32) {
+        let len = self.objects.len();
+        for slot in 0..len {
+            let Some(obj) = self.objects[slot] else {
+                continue;
+            };
+            if obj.client != client || obj.gpu != gpu {
+                continue;
+            }
+            let handle = obj.handle;
+            self.drop_mappings(client, handle, |mapping| {
+                release_video_mapping(os, gpu, mapping);
+            });
+            let _ = self.remove(client, handle);
+        }
     }
     /// Returns `true` if any remaining live memory handle or FD export slot still references
     /// the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
@@ -5142,8 +6582,63 @@ impl<A: RmAlloc> Table<A> {
         ext: Extent,
         mut same_space: impl FnMut(u32, u32, u32, bool) -> bool,
     ) -> Option<(u32, u32)> {
-        self.objects.iter().flatten().find_map(|obj| {
-            (obj.handle != 0
+        self.has_other_sparse_virtual_stamped(client, handle, gpu, ext, |c, h, s, d, _stamp| {
+            same_space(c, h, s, d)
+        })
+    }
+
+    /// O(1) indexed variant of [`Self::has_other_sparse_virtual`] using `sparse_virt_index`
+    /// and passing each candidate's cached [`VirtRootStamp`] to `same_space`.
+    pub fn has_other_sparse_virtual_stamped(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu: u32,
+        ext: Extent,
+        mut same_space: impl FnMut(u32, u32, u32, bool, VirtRootStamp) -> bool,
+    ) -> Option<(u32, u32)> {
+        if self.sparse_virt_live == 0 {
+            return None;
+        }
+        if self.sparse_virt_index.is_active() {
+            let (k0, k1) = sparse_ext_key(gpu, ext);
+            let mut found = None;
+            let _ = self.sparse_virt_index.find(k0, k1, |slot| {
+                let Some(obj) = self.objects[slot] else {
+                    return false;
+                };
+                if obj.handle != 0
+                    && (obj.client != client || obj.handle != handle)
+                    && obj.gpu == gpu
+                    && matches!(
+                        obj.backing,
+                        Backing::Virtual {
+                            space,
+                            range: Some(other_ext),
+                            sparse: true,
+                            ..
+                        } if other_ext == ext
+                            && same_space(
+                                obj.client,
+                                obj.handle,
+                                space,
+                                obj.duped,
+                                self.virt_object_stamp(slot),
+                            )
+                    )
+                {
+                    found = Some((obj.client, obj.handle));
+                    return true;
+                }
+                false
+            });
+            return found;
+        }
+        for (slot, entry) in self.objects.iter().enumerate() {
+            let Some(obj) = entry else {
+                continue;
+            };
+            if obj.handle != 0
                 && (obj.client != client || obj.handle != handle)
                 && obj.gpu == gpu
                 && matches!(
@@ -5153,10 +6648,20 @@ impl<A: RmAlloc> Table<A> {
                         range: Some(other_ext),
                         sparse: true,
                         ..
-                    } if other_ext == ext && same_space(obj.client, obj.handle, space, obj.duped)
-                ))
-            .then_some((obj.client, obj.handle))
-        })
+                    } if other_ext == ext
+                        && same_space(
+                            obj.client,
+                            obj.handle,
+                            space,
+                            obj.duped,
+                            self.virt_object_stamp(slot),
+                        )
+                )
+            {
+                return Some((obj.client, obj.handle));
+            }
+        }
+        None
     }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
@@ -5170,6 +6675,7 @@ impl<A: RmAlloc> Table<A> {
                 {
                     let _ = self.objects.clear_slot(i);
                     self.obj_index.remove(object.client, object.handle, i);
+                    self.unlink_virt_object_slot(i, &object);
                     dropped = true;
                 }
             }
@@ -8107,5 +9613,454 @@ mod tests {
         assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
         table.unpin_object(pin, &mut NoOs);
         assert_eq!(table.video_allocated_bytes(5), Ok(0));
+    }
+
+    #[test]
+    fn video_range_cursor_advances_once_per_segment_across_ordered_windows() {
+        // Region [0, 20 MiB) with 2 MiB blockers at [4,6), [8,10), [12,14):
+        //   Hole 0: [0, 4 MiB)   -> 4 MiB (covers two 2 MiB windows)
+        //   Hole 1: [6, 8 MiB)   -> 2 MiB
+        //   Hole 2: [10, 12 MiB) -> 2 MiB
+        //   Hole 3: [14, 16 MiB) -> 2 MiB
+        // Total non-contiguous allocation = 10 MiB across 4 scatter segments.
+        let region = VideoRegion {
+            base: 0,
+            last: 0x013f_ffff,
+        };
+        let mut table: Table = Table::new();
+        for (i, blocker_base) in [0x0040_0000u64, 0x0080_0000, 0x00c0_0000]
+            .into_iter()
+            .enumerate()
+        {
+            table
+                .insert(Object {
+                    client: 1,
+                    handle: 100 + i as u32,
+                    gpu: 7,
+                    size: PAGE_2M,
+                    backing: Backing::Video {
+                        offset: blocker_base,
+                        bytes: PAGE_2M,
+                        page: PAGE_2M,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                    p2p: 0,
+                    duped: false,
+                    device_read_only: false,
+                })
+                .unwrap();
+        }
+        let mut blk = make_video_block(5 * PAGE_2M, 3, 0, 0);
+        let granted = table.video_alloc(7, &mut blk, &region).unwrap();
+        assert_ne!(granted.scatter_id, 0);
+        assert_eq!(table.scatter_segment_count(), 4);
+        let scatter_obj = Object {
+            client: 1,
+            handle: 200,
+            gpu: 7,
+            size: granted.size,
+            backing: Backing::Video {
+                offset: granted.offset,
+                bytes: granted.size,
+                page: granted.page,
+                pte_kind: granted.pte_kind,
+                scatter_id: granted.scatter_id,
+            },
+            p2p: 0,
+            duped: false,
+            device_read_only: false,
+        };
+        table.insert(scatter_obj).unwrap();
+
+        // Ordered queries across windows 0, 1 (same 4 MiB segment), 2, skipping 3, then 4:
+        let mut cursor = table.video_range_cursor(&scatter_obj).unwrap();
+        let initial_guard = cursor.guard;
+        let queried = [
+            (0u64, 0x0000_0000u64, 0usize), // stays on seg 0 (still has [2M, 4M))
+            (PAGE_2M, 0x0020_0000, 1),      // finishes seg 0 -> advances to seg 1
+            (2 * PAGE_2M, 0x0060_0000, 2),  // finishes seg 1 -> advances to seg 2
+            (4 * PAGE_2M, 0x00e0_0000, 4),  // skips seg 2, finishes seg 3 -> exhausted
+        ];
+        for (win_off, expected_phys, expected_hops) in queried {
+            let mut got = std::vec::Vec::new();
+            table
+                .visit_video_range_cursor(&mut cursor, win_off, PAGE_2M, |d, p, l| {
+                    got.push((d, p, l));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(got, std::vec![(0, expected_phys, PAGE_2M)]);
+            assert_eq!(initial_guard - cursor.guard, expected_hops);
+        }
+        // Backward query after advancing fails cleanly.
+        assert_eq!(
+            table.visit_video_range_cursor(&mut cursor, 0, PAGE_2M, |_, _, _| Ok(())),
+            Err(status::INVALID_BASE)
+        );
+
+        // Straddling windows (offset shifted by 1 MiB) still match `visit_video_range` exactly
+        // while visiting each scatter segment once.
+        let mut straddle = table.video_range_cursor(&scatter_obj).unwrap();
+        let straddle_guard = straddle.guard;
+        for win_off in [0x0010_0000u64, 0x0030_0000, 0x0050_0000, 0x0070_0000] {
+            let mut cur_out = std::vec::Vec::new();
+            let mut ref_out = std::vec::Vec::new();
+            table
+                .visit_video_range_cursor(&mut straddle, win_off, PAGE_2M, |d, p, l| {
+                    cur_out.push((d, p, l));
+                    Ok(())
+                })
+                .unwrap();
+            table
+                .visit_video_range(&scatter_obj, win_off, PAGE_2M, |d, p, l| {
+                    ref_out.push((d, p, l));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(cur_out, ref_out);
+        }
+        // Ended at 0x0090_0000 (midway through seg 3), so only segs 0, 1, 2 were hopped past.
+        assert_eq!(straddle_guard - straddle.guard, 3);
+
+        // Contiguous video backing (`scatter_id == 0`) works across repeated cursor queries.
+        let contig_obj = table.find(1, 100).unwrap();
+        let mut contig_cursor = table.video_range_cursor(&contig_obj).unwrap();
+        let mut contig_got = std::vec::Vec::new();
+        table
+            .visit_video_range_cursor(&mut contig_cursor, 0, PAGE_4K, |d, p, l| {
+                contig_got.push((d, p, l));
+                Ok(())
+            })
+            .unwrap();
+        table
+            .visit_video_range_cursor(&mut contig_cursor, PAGE_4K, PAGE_4K, |d, p, l| {
+                contig_got.push((d, p, l));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            contig_got,
+            std::vec![(0, 0x0040_0000, PAGE_4K), (0, 0x0040_1000, PAGE_4K)]
+        );
+    }
+
+    #[test]
+    fn virt_root_indexed_alloc_dma_and_sparse_ref_semantics() {
+        let mut table: Table = Table::new();
+        let heap = Heap {
+            start: 0x20_0000,
+            limit: 0x0000_00ff_ffff_ffff,
+            externally_owned: false,
+        };
+        let mut req = [0u8; PARAMS];
+        put(&mut req, 0, 1);
+        put(&mut req, 8, FLAG_VIRTUAL);
+        put_quad(&mut req, 64, 0x20_0000);
+        put_quad(&mut req, 72, 0x20_0000);
+
+        // Client 1 (space_id=10, pdb=0x1_0000_0000) gets base 0x20_0000.
+        let mut b1 = req;
+        let r1 = table
+            .virtual_alloc_reserved_indexed(
+                &mut b1,
+                &heap,
+                None,
+                None,
+                true,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                |_| true,
+            )
+            .unwrap()
+            .expect("r1 range");
+        table
+            .insert_stamped(
+                Object {
+                    client: 1,
+                    handle: 0x100,
+                    gpu: 1,
+                    size: 0x20_0000,
+                    backing: Backing::Virtual {
+                        space: 0,
+                        range: Some(r1),
+                        pte_kind: 0,
+                        page_size: PAGE_64K,
+                        sparse: true,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                },
+                VirtRootStamp::resolved(1, false, 0x1_0000_0000, 10),
+            )
+            .unwrap();
+
+        // Client 2 (isolated space_id=20, pdb=0x2_0000_0000) receives the SAME starting VA
+        // without colliding with Client 1.
+        let mut b2 = req;
+        let r2 = table
+            .virtual_alloc_reserved_indexed(
+                &mut b2,
+                &heap,
+                None,
+                None,
+                true,
+                1,
+                false,
+                0x2_0000_0000,
+                20,
+                |_| true,
+            )
+            .unwrap()
+            .expect("r2 range");
+        assert_eq!(
+            r2, r1,
+            "isolated client space must not collide with client 1"
+        );
+
+        // Same space_id=10 second allocation avoids r1.
+        let mut b1b = req;
+        let r1b = table
+            .virtual_alloc_reserved_indexed(
+                &mut b1b,
+                &heap,
+                None,
+                None,
+                true,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                |_| true,
+            )
+            .unwrap()
+            .expect("r1b range");
+        assert!(r1b.base > r1.last);
+
+        // QuarantinedVirtual in (gpu=1, pdb=0x1_0000_0000, sid=0) blocks same PDB via nosid_pdb path.
+        table
+            .insert(Object {
+                client: 0,
+                handle: 0,
+                gpu: 1,
+                size: 0x20_0000,
+                backing: Backing::QuarantinedVirtual {
+                    space_pdb: 0x1_0000_0000,
+                    space_id: 0,
+                    range: r1b,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        let mut b1c = req;
+        let r1c = table
+            .virtual_alloc_reserved_indexed(
+                &mut b1c,
+                &heap,
+                None,
+                None,
+                true,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                |_| true,
+            )
+            .unwrap()
+            .expect("r1c range");
+        assert!(
+            r1c.base > r1b.last,
+            "quarantined range on same PDB must be avoided"
+        );
+
+        // Unbound explicit_new space_id=30 (pdb=0) ignores native pdb=0 and quarantined ranges.
+        let mut b3 = req;
+        let r3 = table
+            .virtual_alloc_reserved_indexed(
+                &mut b3,
+                &heap,
+                None,
+                None,
+                true,
+                1,
+                true,
+                0,
+                30,
+                |_| true,
+            )
+            .unwrap()
+            .expect("r3 range");
+        assert_eq!(r3, r1);
+
+        // Indexed dynamic DMA VA allocation stamps the DmaMapping and avoids prior allocations.
+        let (va1, slot1) = table
+            .alloc_dma_va_indexed(
+                1,
+                0,
+                0x70,
+                0x80,
+                0x20_0000,
+                0x20_0000,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                |_| true,
+            )
+            .expect("dma va 1");
+        let dm1 = table.dma_mappings[slot1].expect("dma slot 1");
+        assert!(dm1.root_stamped && dm1.root_valid);
+        assert_eq!(
+            (dm1.gpu, dm1.space_id, dm1.space_pdb),
+            (1, 10, 0x1_0000_0000)
+        );
+        let (va2, _slot2) = table
+            .alloc_dma_va_indexed(
+                1,
+                0,
+                0x70,
+                0x81,
+                0x20_0000,
+                0x20_0000,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                |_| true,
+            )
+            .expect("dma va 2");
+        assert!(va2 >= va1 + 0x20_0000);
+        // Client 2 gets the exact same base va1 in its isolated space.
+        let (va_c2, _) = table
+            .alloc_dma_va_indexed(
+                2,
+                0,
+                0x70,
+                0x82,
+                0x20_0000,
+                0x20_0000,
+                1,
+                false,
+                0x2_0000_0000,
+                20,
+                |_| true,
+            )
+            .expect("dma va c2");
+        assert_eq!(va_c2, va1);
+
+        // Sparse index O(1) lookup distinguishes same-extent handles across isolated spaces.
+        table
+            .insert_stamped(
+                Object {
+                    client: 2,
+                    handle: 0x200,
+                    gpu: 1,
+                    size: 0x20_0000,
+                    backing: Backing::Virtual {
+                        space: 0,
+                        range: Some(r1),
+                        pte_kind: 0,
+                        page_size: PAGE_64K,
+                        sparse: true,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                },
+                VirtRootStamp::resolved(1, false, 0x2_0000_0000, 20),
+            )
+            .unwrap();
+        assert_eq!(
+            table.has_other_sparse_virtual_stamped(1, 0x100, 1, r1, |_, _, _, _, st| {
+                virt_root_matches(
+                    st.gpu,
+                    st.explicit_new,
+                    st.space_pdb,
+                    st.space_id,
+                    1,
+                    false,
+                    0x1_0000_0000,
+                    10,
+                )
+            }),
+            None
+        );
+        table
+            .insert_stamped(
+                Object {
+                    client: 3,
+                    handle: 0x300,
+                    gpu: 1,
+                    size: 0x20_0000,
+                    backing: Backing::Virtual {
+                        space: 0,
+                        range: Some(r1),
+                        pte_kind: 0,
+                        page_size: PAGE_64K,
+                        sparse: true,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: true,
+                },
+                VirtRootStamp::resolved(1, false, 0x1_0000_0000, 10),
+            )
+            .unwrap();
+        assert_eq!(
+            table.has_other_sparse_virtual_stamped(1, 0x100, 1, r1, |_, _, _, _, st| {
+                virt_root_matches(
+                    st.gpu,
+                    st.explicit_new,
+                    st.space_pdb,
+                    st.space_id,
+                    1,
+                    false,
+                    0x1_0000_0000,
+                    10,
+                )
+            }),
+            Some((3, 0x300))
+        );
+        assert!(table.remove(3, 0x300).is_some());
+        assert_eq!(
+            table.has_other_sparse_virtual_stamped(1, 0x100, 1, r1, |_, _, _, _, st| {
+                virt_root_matches(
+                    st.gpu,
+                    st.explicit_new,
+                    st.space_pdb,
+                    st.space_id,
+                    1,
+                    false,
+                    0x1_0000_0000,
+                    10,
+                )
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn retired_pfns_are_excluded_from_video_extents() {
+        let mut table: Table = Table::new();
+        // Retire physical 4 KiB page at 0x0010_0000 (pfn = 0x100) on GPU 7.
+        table.set_retired_pfns(7, &[0x100, 0x100, 0]).unwrap();
+        table.ensure_video_cache(7).unwrap();
+        let cached = &table.video_cache.as_slice()[..table.video_cache_len];
+        assert_eq!(cached.len(), 1);
+        assert_eq!(
+            cached[0],
+            Extent {
+                base: 0x0010_0000,
+                last: 0x0010_0fff,
+            }
+        );
+        // Unrelated GPU 8 sees no retired pages from GPU 7.
+        table.ensure_video_cache(8).unwrap();
+        assert_eq!(table.video_cache_len, 0);
     }
 }

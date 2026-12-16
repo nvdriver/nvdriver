@@ -111,6 +111,8 @@ pub(crate) struct Ga10xMem {
     pub regs: Regs,
     /// Hopper and later: MMU format version 3 (`MmuFormat::Ver3`).
     pub v3: bool,
+    /// Per-chip sysmembar flush transport (stock 580.178.04 `kbusSendSysmembarSingle`).
+    pub flush_mode: fw::SysmembarFlush,
     pub info: fw::StaticInfo,
     pub bar1_phys: u64,
     pub bar1_size: u64,
@@ -146,6 +148,46 @@ pub(crate) struct Ga10xMem {
     /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
     /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
     pd0_cache: [(u64, u64, u64); 64],
+    /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
+    pub generation: u32,
+}
+
+/// The last [`Ga10xMem::generation`] handed out.
+static GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// [`Ga10xMem::pt_window`]: the kernel-side area through the BAR1 write-combined window, written without the
+/// allocator. Valid until that allocator's [`Ga10xMem::fini`] unmaps it; a UVM page tree drops its copy before then,
+/// under the UVM lock it writes under (`uvm_node::nv_rs_uvm_vid_area_lost`).
+#[derive(Clone, Copy)]
+pub(crate) struct PtWindow {
+    pci: *mut c_void,
+    floor: u64,
+    top: u64,
+}
+
+impl PtWindow {
+    /// One 8-byte entry at FB address `fb`; false: not written (`fb` unaligned or outside the area, or the write
+    /// failed).
+    pub fn wr64(&self, fb: u64, v: u64) -> bool {
+        (fb & 7) == 0
+            && fb >= self.floor
+            && fb.checked_add(8).is_some_and(|end| end <= self.top)
+            && unsafe { nv_rs_pci_bar1_wc_write64(self.pci, fb - self.floor, v) } == 0
+    }
+
+    /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
+    /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
+    pub fn rd64(&self, fb: u64) -> Option<u64> {
+        if (fb & 7) != 0 || fb < self.floor || !fb.checked_add(8).is_some_and(|end| end <= self.top) {
+            return None;
+        }
+        let mut v = 0u64;
+        if unsafe { nv_rs_pci_bar1_wc_read64(self.pci, fb - self.floor, &mut v) } == 0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
 }
 
 impl Ga10xMem {
@@ -200,6 +242,7 @@ impl Ga10xMem {
             return Err(ENOMEM);
         }
         self.map = p;
+        self.generation = GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed).wrapping_add(1).max(1);
         Ok(())
     }
 
@@ -239,19 +282,25 @@ impl Ga10xMem {
 
     // ---- video memory through the BAR0 window ----
 
-    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
-    fn window(&self, fb: u64) -> u32 {
+    /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
+    fn try_window(&self, fb: u64) -> Result<u32, i32> {
         let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
         let reg = if self.v3 {
             XAL_EP_BAR0_WINDOW
         } else {
             PBUS_BAR0_WINDOW
         };
-        if self.regs.rd(reg) != want {
-            self.regs.wr(reg, want);
-            let _ = self.regs.rd(reg);
+        if self.regs.try_rd(reg)? != want {
+            self.regs.try_wr(reg, want)?;
+            let _ = self.regs.try_rd(reg)?;
         }
-        PRAMIN + (fb & 0xffff) as u32
+        Ok(PRAMIN + (fb & 0xffff) as u32)
+    }
+
+    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
+    fn window(&self, fb: u64) -> u32 {
+        self.try_window(fb)
+            .unwrap_or(PRAMIN + (fb & 0xffff) as u32)
     }
 
     pub fn rd32(&self, fb: u64) -> u32 {
@@ -260,7 +309,7 @@ impl Ga10xMem {
     }
 
     pub fn try_rd32(&self, fb: u64) -> Result<u32, i32> {
-        let a = self.window(fb);
+        let a = self.try_window(fb)?;
         self.regs.try_rd(a)
     }
 
@@ -270,7 +319,7 @@ impl Ga10xMem {
     }
 
     pub fn try_wr32(&self, fb: u64, v: u32) -> Result<(), i32> {
-        let a = self.window(fb);
+        let a = self.try_window(fb)?;
         self.regs.try_wr(a, v)
     }
 
@@ -293,25 +342,42 @@ impl Ga10xMem {
         }
     }
 
-    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
-    /// and pulses `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so Display FE and GPU engines observe
-    /// updated instance memory and page tables immediately before `tlb_invalidate()`.
-    /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
-    pub fn fb_flush(&self) -> Result<(), i32> {
+    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback).
+    pub fn drain_bar1_wc(&self) {
         if self.pt_wc {
             let mut dummy = 0u64;
             let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
         }
-        self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
-        if fw::fb_flush_wait(
-            || self.regs.rd(fw::UFLUSH_FB_FLUSH),
-            crate::ga10x_gsp::now_ns,
-            || crate::ga10x_gsp::busy_us(1),
-        ) {
-            Ok(())
-        } else {
-            Err(ETIMEDOUT)
-        }
+    }
+
+    /// Drains any posted BAR1 WC page-table writes and pulses the direct-MMIO sysmembar flush
+    /// (`NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` `0x10f800`/`0x10f804` for [`fw::SysmembarFlush::XalUflush`]
+    /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
+    /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
+    /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
+    pub fn fb_flush(&self) -> Result<(), i32> {
+        self.drain_bar1_wc();
+        let ok = match self.flush_mode {
+            fw::SysmembarFlush::XalUflush => {
+                let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
+                fw::xal_fb_flush_wait(
+                    start,
+                    || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::LegacyUflush => {
+                self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
+                fw::fb_flush_wait(
+                    || self.regs.rd(fw::UFLUSH_FB_FLUSH),
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
+        };
+        if ok { Ok(()) } else { Err(ETIMEDOUT) }
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -327,13 +393,18 @@ impl Ga10xMem {
         u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
     }
 
+    /// The BAR1 write-combined window over `[int_floor, int_top)`; `None`: the area has none.
+    pub fn pt_window(&self) -> Option<PtWindow> {
+        self.pt_wc.then_some(PtWindow {
+            pci: self.regs.0,
+            floor: self.int_floor,
+            top: self.int_top,
+        })
+    }
+
     pub fn wr64(&self, fb: u64, v: u64) {
-        if (fb & 7) == 0 {
-            if let Some(rel) = self.pt_wc_off(fb, 8) {
-                if unsafe { nv_rs_pci_bar1_wc_write64(self.regs.0, rel, v) } == 0 {
-                    return;
-                }
-            }
+        if self.pt_window().is_some_and(|w| w.wr64(fb, v)) {
+            return;
         }
         let a = self.window(fb);
         self.regs.wr(a, v as u32);
@@ -923,12 +994,6 @@ impl Ga10xMem {
         let (dirs, _) = self.dirs(va);
         for i in 0..n - 1 {
             self.wr64(pd[i] + dirs[i], self.pde(pd[i + 1]));
-        }
-        if let Err(e) = self.fb_flush() {
-            for &p in pd[..n].iter() {
-                self.free(p, 0x1000);
-            }
-            return Err(e);
         }
         fw::zero(&mut params[..0xb8]);
         let w = |p: &mut [u8], o: usize, v: u64| fw::wr64(p, o, v).map_err(|_| EINVAL);
