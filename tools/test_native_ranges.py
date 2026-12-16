@@ -35,7 +35,8 @@ unsafe extern "C" { fn calloc(count:usize,bytes:usize)->*mut c_void; fn free(p:*
     if !p.is_null(){cfg(|x| x.blocks-=1);free(p);}
 }
 mod va_space {#[derive(Copy,Clone)]pub enum Protection {ReadOnly,ReadWrite,ReadWriteAtomic}}
-#[path = "MMUPATH"] mod mmu_v2;
+#[path = "MMUPATH/mmu_v2.rs"] mod mmu_v2;
+#[path = "MMUPATH/mmu_v3.rs"] mod mmu_v3;
 use mmu_v2::{PAGE_4K,PAGE_2M};
 use va_space::Protection;
 extern crate self as nv_rs_abi;
@@ -325,7 +326,7 @@ int main(void){
 """
 with tempfile.TemporaryDirectory() as d:
     d = Path(d)
-    rust = rust.replace("KVEC",str(kernel/"kernel_vec.rs")).replace("MMUPATH",str(core/"uvm/mmu_v2.rs"))
+    rust = rust.replace("KVEC",str(kernel/"kernel_vec.rs")).replace("MMUPATH",str(core/"uvm"))
     subprocess.run(["rustc","--edition=2021","-","-o",d/"check"],text=True,input=rust,check=True)
     subprocess.run([d/"check"],check=True)
     print("PASS 64 MiB, 320 MiB, 5 GiB, scatter, discontiguous DMA addresses, aperture and lease limits")

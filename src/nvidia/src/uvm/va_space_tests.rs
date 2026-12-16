@@ -6889,6 +6889,9 @@ mod policy_tests {
     }
 
     impl Backend for PolicySpy {
+        fn peer_access_supported(&self, _: u8, _: u8) -> bool {
+            false
+        }
         fn retain_gpu(
             &mut self,
             _uuid: &[u8; 16],

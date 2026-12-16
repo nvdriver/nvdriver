@@ -33,18 +33,20 @@ mod rmapi_node{
 }
 enum TreeHold { Normal }
 impl TreeHold {fn takes_new_mappings(&self)->bool{true}}
-struct SysmemPageTree{active:bool,token:u64,rm_space_id:u64,hold:TreeHold,vid:Option<u32>}
+struct SysmemPageTree{active:bool,token:u64,rm_space_id:u64,hold:TreeHold}
 impl SysmemPageTree {
- fn new()->Self{Self{active:false,token:0,rm_space_id:0,hold:TreeHold::Normal,vid:None}}
+ unsafe fn init_empty(dst:*mut Self){
+    unsafe {dst.write(Self{active:false,token:0,rm_space_id:0,hold:TreeHold::Normal})};
+ }
  fn init(&mut self,t:u64,_:u32,id:u64)->bool{self.active=true;self.token=t;self.rm_space_id=id;true}
 }
 struct Pool(Vec<SysmemPageTree>);
 impl Pool{
  fn iter(&self)->std::slice::Iter<'_,SysmemPageTree>{self.0.iter()}
  fn iter_mut(&mut self)->std::slice::IterMut<'_,SysmemPageTree>{self.0.iter_mut()}
- fn push_zeroed_with(&mut self,init:impl FnOnce(&mut std::mem::MaybeUninit<SysmemPageTree>))->Option<usize>{
-    let mut slot=std::mem::MaybeUninit::new(SysmemPageTree::new());
-    init(&mut slot);
+ unsafe fn push_with(&mut self,init:impl FnOnce(*mut SysmemPageTree))->Option<usize>{
+    let mut slot=std::mem::MaybeUninit::uninit();
+    init(slot.as_mut_ptr());
     self.0.push(unsafe{slot.assume_init()});
     Some(self.0.len()-1)
  }

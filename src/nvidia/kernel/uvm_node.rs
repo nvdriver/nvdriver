@@ -578,10 +578,7 @@ impl SysmemPageTree {
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
-            // Keep the new vector separate so LLVM does not lower the entire
-            // page-tree initializer to a kernel-forbidden memset call.
-            peer_mappings: core::hint::black_box(KernelVec::new()),
-
+            peer_mappings: KernelVec::new(),
             reserved_pages: [const { KernelVec::new() }; 6],
             deferred_external_pins: KernelVec::new(),
             semaphore_pools: KernelVec::new(),
@@ -615,6 +612,7 @@ impl SysmemPageTree {
             ptr::write_volatile(ptr::addr_of_mut!((*dst).hold), TreeHold::Normal);
             ptr::write_volatile(ptr::addr_of_mut!((*dst).vid), None);
             ptr::write_volatile(ptr::addr_of_mut!((*dst).pages), KernelVec::new());
+            ptr::write_volatile(ptr::addr_of_mut!((*dst).peer_mappings), KernelVec::new());
             let reserved_base =
                 ptr::addr_of_mut!((*dst).reserved_pages).cast::<KernelVec<PtPage>>();
             for i in 0..6 {
