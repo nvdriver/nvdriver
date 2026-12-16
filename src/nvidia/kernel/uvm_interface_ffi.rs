@@ -2731,13 +2731,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     crate::rmapi_node::gsp_channel_submission(gpu_id, user_client, user_channel)
                 };
                 #[cfg(nv_rs_edu_guest)]
-                let gsp_submission: Option<(u32, u32, u32, u64)> = None;
-                let gsp_token = gsp_submission.map(|(token, _, _, _)| token);
+                let gsp_submission: Option<(u32, u32, u32)> = None;
+                let gsp_token = gsp_submission.map(|(token, _, _)| token);
+                // The GSP fallback publishes no instance: GSP channels have
+                // no retain pin tracking yet, so the instance stays 0 (the
+                // `uvm_pin` contract for a channel with no record) instead
+                // of dangling after `chan_release` frees it.
                 let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
                     if let Some(v) = ch_lookup {
                         v
-                    } else if let Some((_, runlist, chid, inst)) = gsp_submission {
-                        (runlist, 0, chid, inst, 0, 0)
+                    } else if let Some((_, runlist, chid)) = gsp_submission {
+                        (runlist, 0, chid, 0, 0, 0)
                     } else {
                         (0, 0, 0, 0, 0, 0)
                     };

@@ -2477,7 +2477,7 @@ pub(crate) unsafe fn channel_doorbell_offset(client: u32, handle: u32) -> Option
 }
 
 /// Submission values for a GSP-hosted (`0xc96f`) channel, which has no
-/// RMAPI channel-table record: `(token, runlist, chid, inst)` from the
+/// RMAPI channel-table record: `(token, runlist, chid)` from the
 /// GSP object table, with the token encoded exactly as the
 /// `GET_WORK_SUBMIT_TOKEN` ctrl computes it. The caller holds the RM
 /// API node's lock, as `ga10x::get` requires.
@@ -2486,7 +2486,7 @@ pub(crate) unsafe fn gsp_channel_submission(
     gpu_id: u32,
     client: u32,
     handle: u32,
-) -> Option<(u32, u32, u32, u64)> {
+) -> Option<(u32, u32, u32)> {
     let g = crate::ga10x::get(gpu_id)?;
     crate::ga10x_objects::retained_channel_token(g, client, handle)
 }

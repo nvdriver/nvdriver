@@ -2885,18 +2885,21 @@ fn chan_submit_token(g: &mut Ga10xGpu, c: usize) -> Option<(u32, u32)> {
 }
 
 /// Submission values for a retained GSP-hosted channel:
-/// `(token, runlist, chid, instance)`. The token is the value the
+/// `(token, runlist, chid)`. The token is the value the
 /// `GET_WORK_SUBMIT_TOKEN` ctrl returns for the channel; unlike the ctrl
-/// path this does not write the error-notifier record.
+/// path this does not write the error-notifier record. The instance is
+/// deliberately not returned: GSP channels have no retain pin tracking
+/// yet (`chan_release` frees the instance immediately), so publishing it
+/// would hand UVM an address that can dangle.
 pub(crate) fn retained_channel_token(
     g: &mut Ga10xGpu,
     client: u32,
     object: u32,
-) -> Option<(u32, u32, u32, u64)> {
+) -> Option<(u32, u32, u32)> {
     let c = g.objs.live_chan(client, object)?;
     let (token, runlist) = chan_submit_token(g, c)?;
     let ch = g.objs.chan[c];
-    Some((token, runlist, ch.chid, ch.inst))
+    Some((token, runlist, ch.chid))
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
