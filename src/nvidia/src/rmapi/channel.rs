@@ -3495,9 +3495,28 @@ impl<A: RmAlloc> Table<A> {
         if current.runlist_set && current.runlist != runlist {
             return status::INVALID_STATE;
         }
-        let members = self.member_count(client, current.group);
-        if let Some(group) = self.group_mut(client, current.group) {
-            if members == 1 || !group.runlist_assigned {
+        let current_gpu = current.gpu;
+        let current_group = current.group;
+        let current_group_id = current.group_id;
+        let members = self.member_count(client, current_group);
+        let retired_preempt_runlist = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|ch| {
+                ch.gpu == current_gpu
+                    && ch.retire_pending
+                    && ch.preempt_pending
+                    && ch.group_id == current_group_id
+            })
+            .map(|ch| ch.runlist);
+        if let Some(locked_rl) = retired_preempt_runlist
+            && locked_rl != runlist
+        {
+            return status::INVALID_STATE;
+        }
+        if let Some(group) = self.group_mut(client, current_group) {
+            if (members == 1 || !group.runlist_assigned) && retired_preempt_runlist.is_none() {
                 group.runlist = runlist;
                 group.runlist_assigned = true;
             } else if group.runlist != runlist {
@@ -5377,6 +5396,19 @@ impl<A: RmAlloc> Table<A> {
                         .any(|other| other.gpu == ch.gpu && other.group_id == gid);
                 if !group_still_owned {
                     engine.method_buffers_free(ch.gpu, gid);
+                } else {
+                    let any_live_or_preempt = self.channels.iter().flatten().any(|other| {
+                        other.gpu == ch.gpu
+                            && other.group_id == gid
+                            && (!other.retire_pending || other.preempt_pending)
+                    });
+                    if !any_live_or_preempt {
+                        for g in self.groups.iter_mut().flatten() {
+                            if g.gpu == ch.gpu && g.id == gid {
+                                g.runlist_assigned = false;
+                            }
+                        }
+                    }
                 }
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
@@ -5840,8 +5872,15 @@ impl<A: RmAlloc> Table<A> {
         } else {
             self.free_channel_instance(engine, index, &channel);
         }
-        // kchangrpRemoveChannel: an empty group has no runlist.
-        if self.member_count(client, group_handle) == 0 {
+        // kchangrpRemoveChannel: an empty group has no runlist unless a retired
+        // channel on this group_id still has hardware/Falcon preemption pending.
+        let preempt_held = self.channels.iter().flatten().any(|ch| {
+            ch.gpu == channel.gpu
+                && ch.retire_pending
+                && ch.preempt_pending
+                && ch.group_id == channel.group_id
+        });
+        if self.member_count(client, group_handle) == 0 && !preempt_held {
             if let Some(group) = self.group_mut(client, group_handle) {
                 group.runlist_assigned = false;
             }
@@ -7685,6 +7724,59 @@ mod unit_tests {
         assert_eq!(eng.unbinds, 0);
         assert_eq!(eng.instance_frees, 0);
         assert!(table.channels[cslot].is_some_and(|ch| ch.retire_pending && ch.preempt_pending));
+        assert!(table.groups[gslot].is_some_and(|g| g.runlist_assigned && g.runlist == 1));
+
+        // While the retired channel still has `preempt_pending` on runlist 1, a new channel
+        // joining the same group must NOT be allowed to remap the group to runlist 2.
+        let chan_b = 0x5500_0003;
+        let cslot_b = table.channels.alloc_slot().unwrap();
+        table.channels[cslot_b] = Some(Channel {
+            client,
+            handle: chan_b,
+            physical: 0xc572_0002,
+            gpu: 0,
+            group,
+            group_id: 21,
+            share: 0,
+            space: 0,
+            veid: 0,
+            id: 8,
+            cid: 8,
+            runlist: 0,
+            runlist_set: false,
+            runqueue: 0,
+            flag_3b0: false,
+            instance: Instance {
+                address: 0x5000,
+                aperture: Aperture::Video,
+            },
+            userd_memory: 0,
+            internal_userd: false,
+            pascal_bar1_userd: false,
+            userd_base: 0,
+            userd: 0,
+            userd_aperture: Aperture::Video,
+            userd_pages: 0,
+            gpfifo: 0,
+            entries: 16,
+            roots: None,
+            notifier: None,
+            pending_xid: None,
+            token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
+            disables: 0,
+            bound: false,
+            enabled: false,
+            on_runlist: false,
+            runlist_removal_state: 0,
+            enable_staged: false,
+            context_bound: false,
+            rm_group: 0,
+            page_dir_address: 0,
+            retire_pending: false,
+            preempt_pending: false,
+        });
+        assert_eq!(table.set_runlist(client, chan_b, 2), status::INVALID_STATE);
+        assert!(table.groups[gslot].is_some_and(|g| g.runlist == 1));
 
         // Reaping while preemption is still unconfirmed must NOT unbind or retire the context
         // even though replacement runlist publication succeeds.
@@ -7695,12 +7787,15 @@ mod unit_tests {
         assert_eq!(eng.instance_frees, 0);
         assert!(table.channels[cslot].is_some_and(|ch| ch.retire_pending && ch.preempt_pending));
 
-        // Once preemption succeeds, reaping confirms preemption, unbinds, and frees the instance.
+        // Once preemption succeeds, reaping confirms preemption, unbinds, and frees the instance;
+        // the new channel B can then assign the group to runlist 2.
         eng.fail_preempt = false;
         table.reap_retired_channels(&mut eng, 0, 1);
         assert_eq!(eng.unbinds, 1);
         assert_eq!(eng.instance_frees, 1);
-        assert!(table.channels.iter().flatten().count() == 0);
+        assert!(table.channels[cslot].is_none());
+        assert_eq!(table.set_runlist(client, chan_b, 2), status::OK);
+        assert!(table.groups[gslot].is_some_and(|g| g.runlist_assigned && g.runlist == 2));
     }
 
     #[test]
