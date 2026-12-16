@@ -916,7 +916,7 @@ mount -t tmpfs tmpfs /tmp
 
 # Emit guest result markers via /dev/kmsg (booted with printk.devkmsg=on) so
 # kernel log lines cannot split a marker on the shared serial console (#1648).
-mark() {{ echo "$*" > /dev/kmsg 2>/dev/null || echo "$*"; }}
+mark() {{ printf '<0>%s\n' "$*" > /dev/kmsg 2>/dev/null || echo "$*"; }}
 
 mark "NV_RS_VFIO_BOOT_OK"
 {kmod_insmod_lines}
@@ -1154,7 +1154,7 @@ def build_qemu_cmd(
         *extra_args,
         "-kernel", str(vmlinuz),
         "-initrd", str(initramfs),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc printk.devkmsg=on",
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc ignore_loglevel printk.devkmsg=on",
     ]
     return qemu_cmd
 
