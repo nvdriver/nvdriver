@@ -26,7 +26,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_os_capable_admin() -> bool;
-    fn nv_rs_os_tgid() -> u32;
+    pub(crate) fn nv_rs_os_tgid() -> u32;
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
 
@@ -40,43 +40,6 @@ const MAX_SHARE: usize = 1024;
 const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
 const TSG_IDS: usize = 512;
-
-/// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH).
-/// Ampere/Ada default `[0x19_6000, 0x1_1b00, 0x5000]`; scaled cleanly for Hopper/Blackwell.
-const CTX_SIZE: [u64; 3] = [0x19_6000, 0x1_1b00, 0x5000];
-
-/// Returns the GPFIFO channel class for the active GSP-RM architecture family.
-#[allow(dead_code)]
-pub(crate) const fn channel_class_for_family(
-    family: nv_rs_core::gpu::chip_arch::ArchFamily,
-) -> u32 {
-    use nv_rs_core::gpu::chip_arch::ArchFamily;
-    match family {
-        ArchFamily::Turing => 0xc46f,
-        ArchFamily::Ampere | ArchFamily::Ada => 0xc56f,
-        ArchFamily::Hopper => 0xc86f,
-        ArchFamily::Blackwell1 => 0xc96f,
-        ArchFamily::Blackwell2 | ArchFamily::Rubin => 0xca6f,
-        _ => 0xc56f,
-    }
-}
-
-/// Returns `(main, pm, patch)` GR context buffer sizes for a GSP-RM architecture family.
-#[allow(dead_code)]
-pub(crate) const fn ctx_sizes_for_family(
-    family: nv_rs_core::gpu::chip_arch::ArchFamily,
-) -> [u64; 3] {
-    use nv_rs_core::gpu::chip_arch::ArchFamily;
-    match family {
-        ArchFamily::Turing => [0x18_0000, 0x1_0000, 0x5000],
-        ArchFamily::Ampere | ArchFamily::Ada => CTX_SIZE,
-        ArchFamily::Hopper => [0x24_0000, 0x2_0000, 0x8000],
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
-            [0x28_0000, 0x2_0000, 0x8000]
-        }
-        _ => CTX_SIZE,
-    }
-}
 
 const ST_INSERT_DUPLICATE_NAME: u32 = nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
 const ST_NO_MEMORY: u32 = 0x51;
@@ -325,6 +288,19 @@ impl Objects {
         (from..CHIDS).find(|&i| !self.chid_used(i))
     }
 
+    pub(crate) fn alloc_internal_chid(&mut self) -> Option<u32> {
+        let chid = self.free_chid(CHID_MIN)?;
+        self.chid_set(chid, true);
+        Some(chid as u32)
+    }
+
+    pub(crate) fn free_internal_chid(&mut self, chid: u32) {
+        let idx = chid as usize;
+        if idx < CHIDS {
+            self.chid_set(idx, false);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_seed_chan(&mut self, slot: usize, client: u32, parent: u32, handle: u32, chid: u32) {
         self.chan[slot].client = client;
@@ -482,6 +458,39 @@ impl SysPool {
             0,
             0,
         );
+    }
+
+    #[inline(never)]
+    pub fn alloc_dma_buf(&mut self, buf: &mut DmaBuf, bytes: u64) -> Result<(), i32> {
+        if !self.open || bytes == 0 {
+            return Err(EINVAL);
+        }
+        let aligned = fw::align_up(bytes, 0x1000);
+        buf.alloc_into(&mut self.dma, aligned)?;
+        let mut off = 0u64;
+        while off < aligned {
+            if let Err(e) = buf.write(&mut self.dma, off, &ZERO_PAGE) {
+                buf.free(&mut self.dma);
+                return Err(e);
+            }
+            off += 0x1000;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn free_dma_buf(&mut self, buf: &mut DmaBuf) {
+        if self.open && buf.live {
+            buf.free(&mut self.dma);
+        }
+    }
+
+    pub fn dma(&self) -> &LinuxDma {
+        &self.dma
+    }
+
+    pub fn dma_mut(&mut self) -> &mut LinuxDma {
+        &mut self.dma
     }
 
     pub fn abandon_pci(&mut self) -> bool {
@@ -643,6 +652,10 @@ pub(crate) fn vas_kernel_side_staged(
         .mem
         .vas_server_pdes(&mut p.get()[..0xb8])
         .map_err(|e| (e, false, 0))?;
+    if let Err(e) = g.fb_flush() {
+        free_space(g, root);
+        return Err((e, false, 0));
+    }
     let st = match g.rm_page_directory_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
         Ok(st) => st,
         Err((e, false)) => {
@@ -784,7 +797,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     let global = g.objs.unretired_vas_oom || root == 0;
     let inv_root = if global { 0 } else { root };
-    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(inv_root).is_err() {
+    if g.fb_flush().is_err() || g.mem.tlb_invalidate(inv_root).is_err() {
         return Some(false);
     }
     let n = g.objs.unretired_vas.len();
@@ -1059,7 +1072,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
+        if g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -1207,7 +1220,7 @@ fn share_release(g: &mut Ga10xGpu, i: usize) {
     };
 }
 
-fn put_memdesc(
+pub(crate) fn put_memdesc(
     p: &mut [u8],
     off: usize,
     base: u64,
@@ -1615,7 +1628,7 @@ pub(crate) fn channel_layout(g: &Ga10xGpu) -> nv_rs_core::gpu::gsp_gmc::rm_layou
 
 // ---- GR contexts ----
 
-const GOLD_CLIENT: u32 = 0xc1e0_f001;
+const GOLD_CLIENT: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_GOLDEN;
 const GOLD_DEVICE: u32 = 0xcaf0_0000;
 const GOLD_SUBDEV: u32 = 0xcaf0_0001;
 const GOLD_GROUP: u32 = 0xcaf0_0002;
@@ -2185,8 +2198,8 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            let _ = g.mem.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+            g.fb_flush()?;
+            g.mem.tlb_invalidate(root)?;
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {
@@ -2455,6 +2468,14 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     }
 }
 
+
+/// Builds the `NV_VIRTUAL_FUNCTION_DOORBELL` work-submit token for `(runlist, chid)` across
+/// Turing through Blackwell (`kfifoGenerateWorkSubmitTokenHal_{TU102,GA100,GB100,GB202}`).
+pub(crate) fn work_submit_token_for(g: &Ga10xGpu, runlist: u8, chid: u32) -> u32 {
+    // Same encoder as `work_submit_token`; the scrubber already knows its runlist id.
+    nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id())
+        .encode(runlist, chid)
+}
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the

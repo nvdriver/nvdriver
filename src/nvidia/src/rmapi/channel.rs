@@ -195,6 +195,13 @@ pub struct KernelIds {
     pub channels: u32,
 }
 
+/// Whether a freed 4 KiB internal block may go on the provider's reuse list. The
+/// top-down arena handed out only aligned blocks at or above its cursor `arena_low`; a
+/// block that is already on the list `free` would be handed to two owners.
+pub fn reusable_block(addr: u64, arena_low: u64, free: &[u64]) -> bool {
+    addr != 0 && addr.is_multiple_of(0x1000) && addr >= arena_low && !free.contains(&addr)
+}
+
 /// An instance block the provider allocated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instance {
@@ -297,6 +304,11 @@ pub trait Engine {
     /// Unmaps and frees what `method_buffers_alloc` made (`kchangrpDestroy`). Level 4.
     fn method_buffers_free(&mut self, gpu: u32, group: u32);
 
+    /// After `method_buffers_free`: no channel can reach these buffers any more, so the
+    /// provider may hand them out again. Not called while a retired channel of the
+    /// GPU may still be on an in-flight runlist.
+    fn method_buffers_reuse(&mut self, _gpu: u32, _buffers: [u64; RUNQUEUES]) {}
+
     /// `kchannelAllocMem` / `_kchannelAllocOrDescribeInstMem`: one instance block
     /// (`kfifoGetInstMemInfo`, 4 KiB) from the internal heap (top-down), video memory, and
     /// its 4 KiB zeroed through a BAR2 mapping (map with flag 0x800, fill, unmap). No
@@ -305,6 +317,10 @@ pub trait Engine {
 
     /// Returns the instance block to its heap. Called after `unbind`.
     fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance);
+
+    /// Called once a channel has finished retirement and cleared its page-directory root
+    /// references, even when its instance block remains pinned by UVM.
+    fn channel_retired(&mut self, _gpu: u32) {}
 
     /// Maps the instance block for one phase of the channel construction
     /// (`_nv043739rm`, a BAR2 CPU mapping) and [`Engine::instance_end`] unmaps it:
@@ -645,14 +661,74 @@ pub trait Engine {
         self.scrub_video_memory(gpu, offset, bytes, runlists)
     }
 
-    /// Optional background-scrub optimization hook called when a VRAM extent is freed
-    /// (`pmaFreePages -> scrubSubmitPages`).
+    /// Background scrub when a VRAM extent is freed (`pmaFreePages` -> `scrubSubmitPages`).
     ///
-    /// Defaults to a no-op; `LiveEnginePool` defers live GSP CE background scrubbing to a
-    /// follow-up change (PR-16). Correctness does not rely on this hook because synchronous
-    /// allocation-time scrubbing via [`Self::scrub_video_memory_for_kind`] zeroes every newly
-    /// allocated VRAM extent before reuse.
+    /// The default is a no-op. A GSP-RM GPU with an active CE scrubber does not use this:
+    /// the free path calls [`Self::video_scrub_submit`] and marks the frames SCRUBBING.
+    /// Pre-GSP chips stay on this no-op, and their alloc path still zeroes synchronously.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
+
+    /// True when frees of `gpu` must be marked SCRUBBING instead of zeroed at the next alloc.
+    fn video_scrub_active(&mut self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Submits an async zero of `[offset, offset + bytes)` and records one chunk per push.
+    /// False: nothing was submitted.
+    fn video_scrub_submit(&mut self, _gpu: u32, _offset: u64, _bytes: u64) -> bool {
+        false
+    }
+
+    fn video_scrub_chunks(&mut self, _gpu: u32) -> usize {
+        0
+    }
+
+    fn video_scrub_chunk(&mut self, _gpu: u32, _index: usize) -> (u64, u64, u32) {
+        (0, 0, 0)
+    }
+
+    /// Waits until `seq` has completed. `INSUFFICIENT_RESOURCES` when the wait fails
+    /// (PMA spec 5.1 step 17, line 691). A timeout leaves the scrubber running, as stock
+    /// `_waitForPayload` does; a fault is left for [`Self::video_scrub_take_fault`].
+    fn video_scrub_wait(&mut self, _gpu: u32, _seq: u32) -> NvStatus {
+        status::OK
+    }
+
+    /// Retires the scrubber so a later alloc cannot see a live channel and a cleared
+    /// SCRUBBING map at the same time.
+    fn video_scrub_retire(&mut self, _gpu: u32) {}
+
+    /// Completed seq, or `None` when the read failed, the channel has faulted, the
+    /// channel is not active, or this engine has no semaphore. `None` is not seq 0:
+    /// `scrub_seq_reached(0, seq)` is true for a finished fence, so a missing read
+    /// must not look like completion.
+    fn video_scrub_sample(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
+    /// `Some(true)`: the scrub client stopped; drop SCRUBBING spans.
+    /// `Some(false)`: the client may still be writing; fail every video alloc closed.
+    /// `None`: no fault to consume.
+    fn video_scrub_take_fault(&mut self, _gpu: u32) -> Option<bool> {
+        None
+    }
+
+    /// True when the last retire stopped the scrub client.
+    fn video_scrub_retired_clean(&mut self, _gpu: u32) -> bool {
+        true
+    }
+
+    /// CPU-zero `[offset, offset + bytes)` without waiting on the copy engine.
+    /// `NOT_SUPPORTED` when this engine cannot zero VRAM.
+    fn video_scrub_sync_zero(&mut self, _gpu: u32, _offset: u64, _bytes: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Build a new scrub channel after a clean stop. False: the caller leaves the gpu
+    /// on the synchronous alloc path. An engine whose client is still live returns false.
+    fn video_scrub_rearm(&mut self, _gpu: u32) -> bool {
+        false
+    }
 
     /// Retries any deferred dynamic BAR1 hardware unmaps on `gpu` so recovered hardware
     /// can retire both BAR1 aperture reservations and their retained VRAM backing extents.
@@ -720,6 +796,7 @@ pub trait Engine {
 
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
+    /// `read_only`: the PTEs get READ_ONLY (MMU v2 bit 6).
     fn map_default_sysmem(
         &mut self,
         _gpu: u32,
@@ -727,6 +804,7 @@ pub trait Engine {
         _os_token: u64,
         _start_page: u64,
         _page_count: u64,
+        _read_only: bool,
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
@@ -811,11 +889,13 @@ pub trait Engine {
         _restore_sparse: bool,
     ) -> NvStatus {
         let kind_ok = pte_kind == 0 || (pdb_phys == 0 && pte_kind == 0x06);
-        if !kind_ok || read_only || !volatile {
+        // The default mapper can install read-only PTEs for native kind 0.
+        let read_only_ok = pdb_phys == 0 && pte_kind == 0;
+        if !kind_ok || (read_only && !read_only_ok) || !volatile {
             return status::NOT_SUPPORTED;
         }
         if pdb_phys == 0 {
-            self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+            self.map_default_sysmem(gpu, va, os_token, start_page, page_count, read_only)
         } else {
             self.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count)
         }
@@ -969,6 +1049,506 @@ pub trait RunlistOwner {
     }
 }
 
+/// What a teardown does with scrub-on-free. Stock waits in `scrubberDestruct`,
+/// then `scrubberConstruct` runs again on the next scheduling enable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrubRelease {
+    /// The client may still be writing. Leave the spans and fail allocs closed.
+    Hold,
+    /// The wait finished and the client stopped. The next boot may arm.
+    Rearm,
+    /// A free was not confirmed scrubbed. Stay on the synchronous path this load.
+    Close,
+}
+
+/// `waited` is the destruct wait, not merely "retire returned". A client that is
+/// still live is a hold even when the wait itself returned.
+pub fn scrub_release(waited: bool, client_stopped: bool) -> ScrubRelease {
+    if !client_stopped {
+        ScrubRelease::Hold
+    } else if waited {
+        ScrubRelease::Rearm
+    } else {
+        ScrubRelease::Close
+    }
+}
+
+/// `failed`: the channel is already dead, so this teardown did not wait on it.
+/// `can_wait`: it was active, the ring was live, and a push had been submitted.
+/// `wait_ok`: that wait reached the last submit. Otherwise nothing was submitted.
+#[inline]
+pub fn scrub_destruct_waited(failed: bool, can_wait: bool, wait_ok: bool) -> bool {
+    if failed {
+        false
+    } else if can_wait {
+        wait_ok
+    } else {
+        true
+    }
+}
+
+/// Applies [`scrub_release`] to the span table. `reached` is the semaphore sampled
+/// before retire. `None` means the channel was not running, so no span is reached.
+#[inline(never)]
+pub fn apply_scrub_release_table<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    waited: bool,
+    client_stopped: bool,
+    reached: Option<u32>,
+    zero: &mut dyn FnMut(u64, u64) -> bool,
+) {
+    match scrub_release(waited, client_stopped) {
+        ScrubRelease::Hold => {
+            let _ = memory.hold_video(gpu);
+        }
+        ScrubRelease::Rearm => {
+            let zeroed = memory.sync_zero_unreached(gpu, reached, zero);
+            if zeroed {
+                memory.drop_scrub_channel(gpu);
+            } else {
+                let _ = memory.hold_video(gpu);
+            }
+        }
+        ScrubRelease::Close => {
+            // Teardown: no later call on this channel would finish a partial zero.
+            let zeroed = memory.sync_zero_pending(gpu, u64::MAX, zero);
+            memory.disarm_scrub(gpu);
+            if !zeroed {
+                let _ = memory.hold_video(gpu);
+            }
+        }
+    }
+}
+
+/// Zeros spans parked after a drop. False: the zero failed and the gpu is closed,
+/// so the next boot must not arm.
+#[inline(never)]
+pub fn prepare_dropped_boot<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    zero: &mut dyn FnMut(u64, u64) -> bool,
+) -> bool {
+    if !memory.scrub_dropped(gpu) {
+        return true;
+    }
+    if !memory.sync_zero_parked(gpu, zero) {
+        memory.disarm_scrub(gpu);
+        return false;
+    }
+    memory.clear_scrub_dropped(gpu);
+    true
+}
+
+/// Zeros every free frame of `gpu`'s client heap once per load, and again after the gpu
+/// is removed and bound again or suspended and resumed, before the first Clean grant. A
+/// new table has no record of what an earlier load, another driver, or a never-armed gpu
+/// left in VRAM, and a rebound or resumed card may have been written while away. Stock
+/// does not zero at load; this does, so a reload, a rebind or a resume cannot hand that
+/// data out as Clean.
+///
+/// Each free gap goes to `submit`, which queues it on the copy engine and passes each
+/// chunk to `note`. A noted chunk is a SCRUBBING span, so an alloc waits only for the
+/// seq that zeros its frames. Live objects are skipped. False: the gpu is closed and
+/// stays on the Fallback path for this load. The caller stops the copy engine.
+#[inline(never)]
+pub fn zero_client_heap<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    heap: memory::VideoRegion,
+    submit: &mut dyn FnMut(u64, u64, &mut dyn FnMut(u64, u64, u32) -> bool) -> bool,
+) -> bool {
+    if memory.heap_zeroed(gpu) {
+        return true;
+    }
+    let mut from = heap.base;
+    let queued = loop {
+        let gap = match memory.free_video_gap(gpu, heap, from) {
+            Ok(Some(gap)) => gap,
+            Ok(None) => break true,
+            Err(_) => break false,
+        };
+        // A frame a dynamic BAR1 translation still reaches is left for its own release.
+        let run = match memory.clip_pinned(gpu, gap) {
+            Some(run) => run,
+            None => match gap.last.checked_add(1) {
+                Some(next) if gap.last < heap.last => {
+                    from = next;
+                    continue;
+                }
+                _ => break true,
+            },
+        };
+        let len = run.last - run.base + 1;
+        if !submit(run.base, len, &mut |base, len, seq| {
+            memory.mark_scrubbing(gpu, base, len, seq)
+        }) {
+            break false;
+        }
+        match run.last.checked_add(1) {
+            Some(next) if run.last < heap.last => from = next,
+            _ => break true,
+        }
+    };
+    if queued && memory.note_heap_zeroed(gpu) {
+        return true;
+    }
+    memory.disarm_scrub(gpu);
+    false
+}
+
+/// What [`settle_scrub_fault`] did with a stopped scrubber.
+pub(crate) enum ScrubSettle {
+    /// No fault. The caller keeps the current scrub state.
+    Clear,
+    /// The client may still be writing, or a pending span could not be zeroed.
+    Held,
+    /// Pending spans were zeroed. The gpu is re-armed, or on the synchronous path.
+    Ready,
+}
+
+/// Consumes one scrub fault. A clean stop is CPU-zeroed and re-armed. An unclean
+/// client is held and not zeroed: the CE may still be writing those frames.
+#[inline(never)]
+pub(crate) fn settle_scrub_fault<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> ScrubSettle {
+    match engine.video_scrub_take_fault(gpu) {
+        Some(false) => {
+            let _ = memory.hold_video(gpu);
+            ScrubSettle::Held
+        }
+        Some(true) => finish_stopped_scrubber(memory, engine, gpu),
+        None => release_held_or_parked(memory, engine, gpu),
+    }
+}
+
+/// A failed recovery zero stays held with its spans. The next alloc or free tries
+/// the zero again. When the CE channel is still active, only parked spans are
+/// CPU-zeroed here so live in-flight `SCRUBBING` spans are never dropped under the CE.
+#[inline(never)]
+fn release_held_or_parked<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> ScrubSettle {
+    let held = memory.video_held(gpu);
+    if held && !engine.video_scrub_active(gpu) {
+        return finish_stopped_scrubber(memory, engine, gpu);
+    }
+    if !held && !memory.has_parked(gpu) {
+        return ScrubSettle::Clear;
+    }
+    let zeroed = memory.sync_zero_parked(gpu, &mut |base, len| {
+        engine.video_scrub_sync_zero(gpu, base, len) == status::OK
+    });
+    if !zeroed {
+        let _ = memory.hold_video(gpu);
+        return ScrubSettle::Held;
+    }
+    if held {
+        memory.clear_video_hold(gpu);
+    }
+    ScrubSettle::Clear
+}
+
+/// CPU-zero work [`finish_stopped_scrubber`] does per call, under the RM node lock.
+/// Right after a load the pending spans can be the whole client heap.
+// ponytail: a fixed byte budget, not a time budget. 256 MiB is about a second through
+// the PRAMIN window; a dead CE then fails allocs for heap/256 MiB calls before re-arm.
+// Upgrade path: re-arm first and resubmit the spans to the new channel.
+pub const RECOVERY_ZERO_BYTES: u64 = 256 << 20;
+
+/// CPU-zero the pending spans, then bring the copy channel back. Each call zeros at
+/// most [`RECOVERY_ZERO_BYTES`] and holds the gpu until every span is zeroed; the next
+/// alloc or free goes on. A failed zero leaves the span and holds the gpu. A failed
+/// re-arm drops the gpu onto the synchronous path and does not hold a stopped client.
+#[inline(never)]
+fn finish_stopped_scrubber<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> ScrubSettle {
+    let zeroed = memory.sync_zero_pending(gpu, RECOVERY_ZERO_BYTES, &mut |base, len| {
+        engine.video_scrub_sync_zero(gpu, base, len) == status::OK
+    });
+    if !zeroed {
+        let _ = memory.hold_video(gpu);
+        return ScrubSettle::Held;
+    }
+    if !memory.scrub_closed(gpu) && engine.video_scrub_rearm(gpu) {
+        let _ = memory.arm_scrub(gpu);
+        memory.clear_video_hold(gpu);
+    } else {
+        memory.disarm_scrub(gpu);
+        memory.clear_video_hold(gpu);
+    }
+    ScrubSettle::Ready
+}
+
+/// Submits one freed VRAM span. When the CE scrubber is active, `note` records each
+/// chunk as SCRUBBING. False: the channel is down, or a note failed after one retire.
+/// A submit the channel refused while staying up is sync-zeroed here.
+#[inline(never)]
+pub fn release_video_scrub(
+    engine: &mut dyn Engine,
+    gpu: u32,
+    base: u64,
+    len: u64,
+    note: &mut dyn FnMut(u64, u64, u32) -> bool,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if !engine.video_scrub_active(gpu) {
+        engine.async_scrub_video_memory(gpu, base, len);
+        return true;
+    }
+    if !engine.video_scrub_submit(gpu, base, len) {
+        if engine.video_scrub_active(gpu) {
+            return engine.video_scrub_sync_zero(gpu, base, len) == status::OK;
+        }
+        return false;
+    }
+    let n = engine.video_scrub_chunks(gpu);
+    let mut i = 0;
+    while i < n {
+        let (chunk_base, chunk_len, seq) = engine.video_scrub_chunk(gpu, i);
+        if chunk_len != 0 && !note(chunk_base, chunk_len, seq) {
+            if engine.video_scrub_active(gpu) {
+                engine.video_scrub_retire(gpu);
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A free that cannot be zeroed now: the client may still be writing, or a zero
+/// failed. Hold the gpu and park every piece, so recovery zeros them before the
+/// next grant. A piece a dynamic BAR1 translation still reaches is pinned, not
+/// parked: recovery must not zero it while the translation is live (R2 MED-2).
+/// A record that does not land closes the gpu, so a later arm cannot grant those
+/// frames Clean.
+#[inline(never)]
+fn note_blocked_free<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &dyn Engine,
+    gpu: u32,
+    offset: u64,
+    bytes: u64,
+    scatter_id: u32,
+) {
+    let _ = memory.hold_video(gpu);
+    let Ok(n) = memory.stage_video_extents(offset, bytes, scatter_id) else {
+        memory.disarm_scrub(gpu);
+        return;
+    };
+    // The client may still be writing, so this is not zeroed now. Park every
+    // piece. A live semaphore must not retire it: that seq is a push this free
+    // did not submit, and a later Rearm would drop a non-parked span.
+    let mut i = 0;
+    while i < n {
+        let ext = memory.staged_video_extent(i);
+        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+        let landed = if engine.bar1_pins_overlap_vram(gpu, ext.base, ext.last) {
+            memory.mark_pinned(gpu, ext.base, len)
+        } else {
+            memory.mark_parked(gpu, ext.base, len)
+        };
+        if !landed {
+            memory.disarm_scrub(gpu);
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// Scrub-on-free for every physical piece of a freed video backing.
+#[inline(never)]
+pub fn scrub_freed_video<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    offset: u64,
+    bytes: u64,
+    scatter_id: u32,
+) {
+    if bytes == 0 {
+        return;
+    }
+    // Settle before collect. A free during a hold is parked, not named by the
+    // live semaphore. Collecting first would drop a span this free did not submit.
+    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+        note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
+        return;
+    }
+    if let Some(done) = engine.video_scrub_sample(gpu) {
+        memory.collect_scrubbed(gpu, done);
+    }
+    let staged = memory.stage_video_extents(offset, bytes, scatter_id);
+    let Ok(n) = staged else {
+        // The pieces have no names. Do not re-arm: a Clean grant would skip the zero.
+        if engine.video_scrub_active(gpu) {
+            engine.video_scrub_retire(gpu);
+        }
+        match engine.video_scrub_take_fault(gpu) {
+            Some(false) => {
+                // Keep scrubbing permanently closed so a later recovery cannot re-arm
+                // and grant unrecorded freed frames as Clean (CWE-226).
+                memory.close_scrub_permanently(gpu);
+                let _ = memory.hold_video(gpu);
+            }
+            _ => {
+                memory.disarm_scrub(gpu);
+                memory.clear_video_hold(gpu);
+            }
+        }
+        return;
+    };
+    let mut i = 0;
+    let mut channel_down = false;
+    while i < n {
+        let ext = memory.staged_video_extent(i);
+        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+        if len != 0 && engine.bar1_pins_overlap_vram(gpu, ext.base, ext.last) {
+            // A dynamic BAR1 translation still reaches this piece (#1272). It is not
+            // zeroed now and not granted: the span occupies until `release_unpinned`
+            // sees the pin gone. A mark that does not land closes the gpu.
+            if !memory.mark_pinned(gpu, ext.base, len) {
+                memory.disarm_scrub(gpu);
+                return;
+            }
+            i += 1;
+            continue;
+        }
+        // Closed: the CE must not be submitted, retired, and rebuilt on this free.
+        // A Fallback zero may already have brought that channel up.
+        if engine.video_scrub_active(gpu) && !memory.scrub_closed(gpu) {
+            if !release_video_scrub(engine, gpu, ext.base, len, &mut |base, len, seq| {
+                memory.mark_scrubbing(gpu, base, len, seq)
+            }) {
+                if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
+                    // One piece failed. Park the whole free. A mark that does not
+                    // land closes the gpu, so a later piece cannot come back Clean.
+                    note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
+                    return;
+                }
+                channel_down = true;
+            }
+        } else if memory.scrub_armed(gpu) || memory.scrub_closed(gpu) {
+            // Armed and down: the inactive submit path is a no-op, so this piece
+            // is CPU-zeroed. Closed: same zero, and no channel rebuild. A failed
+            // zero on a closed gpu is not recorded (the gpu is not armed); the
+            // alloc path still zeros that frame. A failed zero while armed parks
+            // every piece. A mark that does not land closes the gpu.
+            if len != 0 && engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
+                if memory.scrub_armed(gpu) {
+                    note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
+                }
+                return;
+            }
+            channel_down = memory.scrub_armed(gpu);
+        } else if memory.scrub_dropped(gpu) {
+            // Dropped this load, and the GPU object is gone, so this free cannot
+            // be zeroed yet. Park it for the next boot. A never-armed pre-GSP gpu
+            // is not dropped and keeps the async path below.
+            if len != 0 && !memory.mark_parked(gpu, ext.base, len) {
+                memory.disarm_scrub(gpu);
+                return;
+            }
+        } else {
+            engine.async_scrub_video_memory(gpu, ext.base, len);
+        }
+        i += 1;
+    }
+    if channel_down {
+        let _ = settle_scrub_fault(memory, engine, gpu);
+    }
+}
+
+/// Retries the deferred dynamic BAR1 unmaps of `gpu`, then frees every pinned span whose
+/// translation is gone through the same path as a fresh free (#1272): a CE scrub when
+/// armed, a CPU zero when the channel is down, the async hook on the synchronous path.
+/// A span still pinned stays. Runs before a grant, where stock retries the unmaps.
+#[inline(never)]
+pub fn release_unpinned<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) {
+    engine.retry_bar1_pending_unmaps(gpu);
+    let mut from = 0;
+    while let Some((slot, ext)) = memory.next_pinned_span(gpu, from) {
+        from = slot + 1;
+        if engine.bar1_pins_overlap_vram(gpu, ext.base, ext.last) {
+            continue;
+        }
+        memory.clear_scrub_span(slot);
+        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+        scrub_freed_video(memory, engine, gpu, ext.base, len, 0);
+    }
+}
+
+/// Final release of a video backing: scrub, then drop its scatter chain.
+/// Other backings are left to the caller.
+pub fn release_video_final<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    backing: Backing,
+) {
+    let Backing::Video {
+        offset,
+        bytes,
+        scatter_id,
+        ..
+    } = backing
+    else {
+        return;
+    };
+    scrub_freed_video(memory, engine, gpu, offset, bytes, scatter_id);
+    memory.release_video_scatter(backing);
+}
+
+/// [`release_video_final`] once no live memory handle or export pin still holds
+/// `(gpu, backing)`. True when nothing held it.
+pub fn release_video_if_unreferenced<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    backing: Backing,
+) -> bool {
+    if memory.has_backing_ref(gpu, backing) {
+        return false;
+    }
+    release_video_final(memory, engine, gpu, backing);
+    true
+}
+
+/// Synchronous zero of every physical piece of a granted video range for `pte_kind`.
+pub fn zero_granted_video<A: RmAlloc>(
+    memory: &memory::Table<A>,
+    engine: &mut dyn Engine,
+    runlists: &dyn RunlistOwner,
+    gpu: u32,
+    video: &memory::Video,
+    pte_kind: u8,
+) -> Result<(), NvStatus> {
+    memory.visit_video_extents(video.offset, video.size, video.scatter_id, |ext| {
+        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+        let st = engine.scrub_video_memory_for_kind(gpu, ext.base, len, pte_kind, runlists);
+        if st == status::OK {
+            Ok(())
+        } else {
+            Err(st)
+        }
+    })
+}
+
 /// No FIFO side: what the kernel node passes. Every channel-class constructor answers
 /// NOT_SUPPORTED, so none of the other methods is ever reached.
 pub struct NoEngine;
@@ -1091,7 +1671,7 @@ impl Engine for NoEngine {
     ) -> NvStatus {
         status::OK
     }
-    fn map_default_sysmem(&mut self, _: u32, _: u64, _: u64, _: u64, _: u64) -> NvStatus {
+    fn map_default_sysmem(&mut self, _: u32, _: u64, _: u64, _: u64, _: u64, _: bool) -> NvStatus {
         status::OK
     }
     fn map_default_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
@@ -1268,7 +1848,8 @@ pub struct Channel {
     pub share: u32,
     /// The address space object (0: default space of the device).
     pub space: u32,
-    system_roots: Option<usize>,
+    /// The page directories the channel was built with, as `(address, sysmem)` ([`Table::root_in_use`]).
+    roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
@@ -1301,6 +1882,14 @@ pub struct Channel {
     pub bound: bool,
     pub enabled: bool,
     pub on_runlist: bool,
+    /// Tracks runlist-removal confirmation separately from `on_runlist`:
+    /// `0` = clean (matches `on_runlist`),
+    /// `1` = a prior removal submission failed after staging/submit attempt so hardware's
+    ///       active runlist image may still reference this channel until a replacement image
+    ///       is confirmed submitted,
+    /// `2` = temporarily cleared from `on_runlist` for the current `submit_runlist_internal`
+    ///       call so pre-submission failures restore only channels that were previously on-list.
+    pub runlist_removal_state: u8,
     /// True once `schedule` (or `schedule_joined`) has executed the enable/disable-ref step for
     /// this channel in the current scheduled lifetime (cleared on RC recovery or channel stop).
     pub enable_staged: bool,
@@ -1439,7 +2028,29 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub unique: u32,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
-    system_roots: Slab<DynVec<u64, A>, 0, A>,
+    roots: Slab<DynVec<(u64, bool), A>, 0, A>,
+    /// Instance blocks that nvidia-uvm holds through `nvUvmInterfaceRetainChannel`.
+    uvm_pins: Slab<UvmPin, 0, A>,
+    /// Retired channel instance blocks waiting for their last UVM retain to drop.
+    deferred_instances: Slab<DeferredInstance, 0, A>,
+}
+
+/// One UVM retain of a channel: stock pins the instance memdesc for the whole retain
+/// (`uvm_channel_retainer.c:75-83`), because nvidia-uvm routes faults by instance address.
+/// Scoped to `(gpu, address)` so another GPU with the same numeric offset is unaffected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UvmPin {
+    pub retained: u64,
+    pub gpu: u32,
+    pub address: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredInstance {
+    gpu: u32,
+    id: u32,
+    instance: Instance,
+    retired: bool,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1552,8 +2163,109 @@ impl<A: RmAlloc> Table<A> {
             unique: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
-            system_roots: Slab::new(),
+            roots: Slab::new(),
+            uvm_pins: Slab::new(),
+            deferred_instances: Slab::new(),
         }
+    }
+
+    /// Pins the instance block of channel `(client, handle)` for UVM retain `retained`.
+    /// An unknown channel needs no pin (UVM then gets instance 0). Reserves the deferred
+    /// release record up front so retirement while pinned cannot lose the block on OOM.
+    pub fn uvm_pin(&mut self, retained: u64, client: u32, handle: u32) -> NvStatus {
+        let Some(ch) = self.channel(client, handle) else {
+            return status::OK;
+        };
+        let has_deferred = self
+            .deferred_instances
+            .iter()
+            .flatten()
+            .any(|d| d.gpu == ch.gpu && d.instance.address == ch.instance.address);
+        let reserved_slot = if has_deferred {
+            None
+        } else {
+            match self.deferred_instances.insert(DeferredInstance {
+                gpu: ch.gpu,
+                id: ch.id,
+                instance: ch.instance,
+                retired: false,
+            }) {
+                Some(slot) => Some(slot),
+                None => return status::NO_MEMORY,
+            }
+        };
+        let pin = UvmPin {
+            retained,
+            gpu: ch.gpu,
+            address: ch.instance.address,
+        };
+        match self.uvm_pins.insert(pin) {
+            Some(_) => status::OK,
+            None => {
+                if let Some(slot) = reserved_slot {
+                    self.deferred_instances.clear_slot(slot);
+                }
+                status::NO_MEMORY
+            }
+        }
+    }
+
+    /// Drops the pin of UVM retain `retained` and returns any retired instance block
+    /// whose final pin just ended so the caller can return it to the engine pool.
+    /// Reclaims any unused reservation when release precedes channel retirement.
+    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+        let mut removed = None;
+        for slot in self.uvm_pins.iter_mut() {
+            if let Some(p) = *slot
+                && p.retained == retained
+            {
+                *slot = None;
+                removed = Some((p.gpu, p.address));
+            }
+        }
+        let (gpu, address) = removed?;
+        if self.uvm_pinned(gpu, address) {
+            return None;
+        }
+        for slot in self.deferred_instances.iter_mut() {
+            if let Some(d) = *slot
+                && d.gpu == gpu
+                && d.instance.address == address
+            {
+                *slot = None;
+                return if d.retired {
+                    Some((d.gpu, d.id, d.instance))
+                } else {
+                    None
+                };
+            }
+        }
+        None
+    }
+
+    /// Discards deferred channel instance records for `gpu` on runtime deactivation so
+    /// blocks from an old runtime generation can never enter a reactivated engine's free list.
+    pub fn clear_deferred_instances(&mut self, gpu: u32) {
+        for slot in self.deferred_instances.iter_mut() {
+            if slot.is_some_and(|d| d.gpu == gpu) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Drops the pin of UVM retain `retained` and recycles any retired instance block
+    /// through `engine` once the last pin on `(gpu, address)` ends.
+    pub fn uvm_unpin_with_engine(&mut self, engine: &mut dyn Engine, retained: u64) {
+        if let Some((gpu, ch_id, inst)) = self.uvm_unpin(retained) {
+            engine.instance_free(gpu, ch_id, inst);
+        }
+    }
+
+    fn uvm_pinned(&self, gpu: u32, address: u64) -> bool {
+        self.uvm_pins
+            .iter()
+            .flatten()
+            .any(|p| p.gpu == gpu && p.address == address)
     }
 
     pub fn group(&self, client: u32, handle: u32) -> Option<Group> {
@@ -1583,6 +2295,25 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .find(|c| !c.retire_pending && c.client == client && c.handle == handle)
             .map(|c| (c.gpu, c.userd, c.userd_aperture))
+    }
+
+    /// Whether the channel at instance `inst` on `gpu` is `faulting` or a channel of
+    /// the same group (FECS loads a TSG context through any member's instance block).
+    pub fn same_group_instance(&self, gpu: u32, inst: u64, faulting: u64) -> bool {
+        if inst == faulting {
+            return true;
+        }
+        let find = |addr: u64| {
+            self.channels
+                .iter()
+                .flatten()
+                .find(|ch| ch.gpu == gpu && ch.instance.address == addr)
+                .map(|ch| (ch.client, ch.group))
+        };
+        match (find(inst), find(faulting)) {
+            (Some(a), Some(b)) => a == b && a.1 != 0,
+            _ => false,
+        }
     }
 
     #[inline(always)]
@@ -1735,6 +2466,7 @@ impl<A: RmAlloc> Table<A> {
             (request.internal)(request.handle, CLASS_GRAPHICS_CONTEXT),
         ) else {
             engine.method_buffers_free(request.gpu, id);
+            engine.method_buffers_reuse(request.gpu, method_buffers);
             return status::INSUFFICIENT_RESOURCES;
         };
         let unique_id = self.next_unique();
@@ -1781,6 +2513,7 @@ impl<A: RmAlloc> Table<A> {
             .any(|ch| ch.gpu == group.gpu && ch.retire_pending && ch.group_id == group.id);
         if !has_unretired_member {
             engine.method_buffers_free(group.gpu, group.id);
+            engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
     }
 
@@ -2201,97 +2934,100 @@ impl<A: RmAlloc> Table<A> {
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
         let mut pascal_bar1_userd = false;
-        let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) = if userd_memory
-            == 0
-        {
-            if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
-                let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
-                let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
-                    match engine.pascal_userd_slot(request.gpu, id) {
-                        Ok(Some(slot)) => {
-                            pascal_bar1_userd = true;
-                            slot
+        let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) =
+            if userd_memory == 0 {
+                if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                    let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
+                    let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
+                        match engine.pascal_userd_slot(request.gpu, id) {
+                            Ok(Some(slot)) => {
+                                pascal_bar1_userd = true;
+                                slot
+                            }
+                            Ok(None) => (slot_off, slot_off),
+                            Err(error) => {
+                                cleanup_rm_group(self, engine);
+                                return error;
+                            }
                         }
-                        Ok(None) => (slot_off, slot_off),
-                        Err(error) => {
-                            cleanup_rm_group(self, engine);
-                            return error;
-                        }
-                    }
+                    } else {
+                        (slot_off, slot_off)
+                    };
+                    (base, userd, Aperture::Video, 0, 0, None)
                 } else {
-                    (slot_off, slot_off)
-                };
-                (base, userd, Aperture::Video, 0, 0, None)
-            } else {
-                cleanup_rm_group(self, engine);
-                return status::NOT_SUPPORTED;
-            }
-        } else {
-            let Some(memory) = resolver.memory(request.client, userd_memory) else {
-                cleanup_rm_group(self, engine);
-                return status::OBJECT_NOT_FOUND;
-            };
-            let slot_offset = userd_offset & !0x1ff;
-            let in_bounds = slot_offset
-                .checked_add(fifo::USERD_BYTES as u64)
-                .is_some_and(|end| end <= memory.size);
-            match memory.backing {
-                Backing::Video {
-                    offset: base,
-                    scatter_id: 0,
-                    ..
-                } => {
-                    let Some(addr) = base.checked_add(userd_offset).filter(|_| in_bounds) else {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    };
-                    (base, addr, Aperture::Video, memory.handle, 0, None)
-                }
-                Backing::System {
-                    pages,
-                    kernel_mapped,
-                    ..
-                } if request.allow_sysmem_userd => {
-                    if !in_bounds {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    }
-                    let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
-                        Ok(dma) => dma,
-                        Err(status) => {
-                            cleanup_rm_group(self, engine);
-                            return status;
-                        }
-                    };
-                    if page_dma & 0xfff != 0 {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    }
-                    let Some(addr) = page_dma.checked_add(userd_offset & 0xfff) else {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    };
-                    (
-                        0,
-                        addr,
-                        Aperture::SystemCoherent,
-                        memory.handle,
-                        pages,
-                        Some(SysmemUserd {
-                            pages,
-                            offset: slot_offset,
-                            size: memory.size,
-                            kernel_mapped,
-                        }),
-                    )
-                }
-                _ => {
                     cleanup_rm_group(self, engine);
-                    // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
                     return status::NOT_SUPPORTED;
                 }
-            }
-        };
+            } else {
+                let Some(memory) = resolver.memory(request.client, userd_memory) else {
+                    cleanup_rm_group(self, engine);
+                    return status::OBJECT_NOT_FOUND;
+                };
+                let slot_offset = userd_offset & !0x1ff;
+                let in_bounds = userd_offset
+                    .checked_add(fifo::USERD_BYTES as u64)
+                    .is_some_and(|end| end <= memory.size);
+                match memory.backing {
+                    Backing::Video {
+                        offset: base,
+                        scatter_id: 0,
+                        ..
+                    } => {
+                        let Some(addr) = base.checked_add(userd_offset) else {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        };
+                        if !in_bounds {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ARGUMENT;
+                        }
+                        (base, addr & !0x1ff, Aperture::Video, memory.handle, 0, None)
+                    }
+                    Backing::System {
+                        pages,
+                        kernel_mapped,
+                        ..
+                    } if request.allow_sysmem_userd => {
+                        if !in_bounds {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ARGUMENT;
+                        }
+                        let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
+                            Ok(dma) => dma,
+                            Err(status) => {
+                                cleanup_rm_group(self, engine);
+                                return status;
+                            }
+                        };
+                        if page_dma & 0xfff != 0 {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        }
+                        let Some(addr) = page_dma.checked_add(slot_offset & 0xfff) else {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        };
+                        (
+                            0,
+                            addr,
+                            Aperture::SystemCoherent,
+                            memory.handle,
+                            pages,
+                            Some(SysmemUserd {
+                                pages,
+                                offset: slot_offset,
+                                size: memory.size,
+                                kernel_mapped,
+                            }),
+                        )
+                    }
+                    _ => {
+                        cleanup_rm_group(self, engine);
+                        // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
+                        return status::NOT_SUPPORTED;
+                    }
+                }
+            };
         if pascal_bar1_userd
             && !self.channels.iter().flatten().any(|channel| {
                 channel.gpu == request.gpu && channel.id / CHID_BLOCK == id / CHID_BLOCK
@@ -2369,7 +3105,7 @@ impl<A: RmAlloc> Table<A> {
                 privileged: request.admin,
             },
         );
-        let system_roots = match built {
+        let roots = match built {
             Ok(roots) => roots,
             Err(error) => {
                 engine.instance_free(request.gpu, id, instance);
@@ -2391,7 +3127,7 @@ impl<A: RmAlloc> Table<A> {
             veid,
             share: share_handle,
             space: space.handle,
-            system_roots,
+            roots,
             notifier,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -2411,6 +3147,7 @@ impl<A: RmAlloc> Table<A> {
             bound: false,
             enabled: false,
             on_runlist: false,
+            runlist_removal_state: 0,
             enable_staged: false,
             flag_3b0,
             rm_group,
@@ -2489,8 +3226,8 @@ impl<A: RmAlloc> Table<A> {
         let gpu = physical.gpu;
         let instance = physical.instance;
         let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
-        let mut system_roots = DynVec::new();
-        if physical.directory.sysmem && !system_roots.try_push(physical.directory.address) {
+        let mut roots = DynVec::new();
+        if !roots.try_push((physical.directory.address, physical.directory.sysmem)) {
             return Err(status::NO_MEMORY);
         }
         // `_nv019335rm` -> `_nv040832rm`.
@@ -2532,10 +3269,8 @@ impl<A: RmAlloc> Table<A> {
             else {
                 return Ok(None);
             };
-            if directory.sysmem
-                && !system_roots.contains(&directory.address)
-                && !system_roots.try_push(directory.address)
-            {
+            let root = (directory.address, directory.sysmem);
+            if !roots.contains(&root) && !roots.try_push(root) {
                 return Err(status::NO_MEMORY);
             }
             Ok(Some(PdbWords::new(&directory, space.fault_capable)))
@@ -2617,13 +3352,10 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return Err(result);
         }
-        if system_roots.is_empty() {
+        if roots.is_empty() {
             Ok(None)
         } else {
-            self.system_roots
-                .insert(system_roots)
-                .map(Some)
-                .ok_or(status::NO_MEMORY)
+            self.roots.insert(roots).map(Some).ok_or(status::NO_MEMORY)
         }
     }
 
@@ -3968,6 +4700,16 @@ impl<A: RmAlloc> Table<A> {
         result
     }
 
+    /// `(client, space)` of the channel whose instance block is at `address` on
+    /// `gpu` (a fault packet's instance pointer), as `rc_recover_by_instance` finds it.
+    pub fn space_by_instance(&self, gpu: u32, address: u64) -> Option<(u32, u32)> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|ch| ch.gpu == gpu && ch.instance.address == address)
+            .map(|ch| (ch.client, ch.space))
+    }
+
     /// Robust Channel (RC) fault recovery matching 580.178.04
     /// (`_nv028158rm` -> `_nv053789rm` -> `_nv042146rm` -> `_nv042148rm` -> `_nv046736rm`):
     ///
@@ -3981,6 +4723,40 @@ impl<A: RmAlloc> Table<A> {
     ///    of the faulting TSG so `libcuda` observes `CUDA_ERROR_ILLEGAL_ADDRESS` (700)
     ///    without hanging.
     ///
+    fn is_live_rc_channel(ch: &Channel, gpu: u32, instance_address: u64) -> bool {
+        !ch.retire_pending
+            && ch.client != 0
+            && ch.group != 0
+            && ch.gpu == gpu
+            && ch.instance.address == instance_address
+    }
+
+    /// Returns `true` if a live (non-retiring) channel on `gpu` currently owns
+    /// `instance_address` and resolves to an active TSG.
+    pub fn has_live_instance(&self, gpu: u32, instance_address: u64) -> bool {
+        self.channels.iter().flatten().any(|ch| {
+            Self::is_live_rc_channel(ch, gpu, instance_address)
+                && self.group(ch.client, ch.group).is_some()
+        })
+    }
+
+    /// Returns `true` when GR0 (`runlist == 0`) has no other active (bound, on-runlist, or
+    /// unconfirmed-removal) TSG besides the channel identified by `(gpu, instance_address)`,
+    /// so destructive GR0 reset / FECS ctxsw recovery will not disrupt unrelated graphics work.
+    pub fn can_reset_shared_gr0_for_instance(&self, gpu: u32, instance_address: u64) -> bool {
+        for ch in self.channels.iter().flatten() {
+            if Self::is_live_rc_channel(ch, gpu, instance_address) {
+                return ch.runlist == 0
+                    && !self.has_other_active_group_on_runlist(
+                        gpu,
+                        0,
+                        Some((ch.client, ch.group)),
+                    );
+            }
+        }
+        !self.has_other_active_group_on_runlist(gpu, 0, None)
+    }
+
     /// Returns `Some((fault_chid, group_id, runlist, notified_channels))`.
     pub fn rc_recover_by_instance(
         &mut self,
@@ -3993,45 +4769,129 @@ impl<A: RmAlloc> Table<A> {
     ) -> Option<(u32, u32, u32, u32)> {
         let mut found: Option<(u32, u32, u32, u32)> = None;
         for ch in self.channels.iter().flatten() {
-            if ch.gpu == gpu && ch.instance.address == instance_address {
+            if Self::is_live_rc_channel(ch, gpu, instance_address) {
                 found = Some((ch.client, ch.group, ch.id, ch.runlist));
                 break;
             }
         }
         let (client, group_handle, fault_chid, runlist) = found?;
-        let group_id = self.group(client, group_handle).map_or(0, |g| g.id);
+        let group_id = self.group(client, group_handle)?.id;
+        let allow_shared_gr_reset = runlist != 0
+            || !self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group_handle)));
 
-        // 1. Disable all channels in the faulting TSG and remove them from the runlist.
+        // 1. Disable all live channels in the faulting TSG (matching `stop_channel` order:
+        //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
+        let mut needs_runlist_removal = false;
+        let mut had_bound = false;
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
-                if ch.client == client && ch.group == group_handle {
+                if !ch.retire_pending && ch.client == client && ch.group == group_handle {
                     let chid = ch.id;
                     ch.enabled = false;
-                    ch.on_runlist = false;
                     ch.enable_staged = false;
                     ch.disables = ch.disables.saturating_add(1);
+                    if ch.on_runlist || ch.runlist_removal_state != 0 {
+                        needs_runlist_removal = true;
+                    }
+                    if ch.bound {
+                        had_bound = true;
+                    }
                     let _ = engine.disable(gpu, chid);
                 }
             }
         }
 
-        // 2. Preempt the faulting TSG, unbind its channels (`_nv028131rm` -> `_nv027719rm`),
-        //    and rebuild the runlist excluding it.
-        let _ = engine.preempt_group(gpu, group_id, true, None);
-        for idx in 0..self.channels.len() {
-            if let Some(ch) = self.channels[idx].as_mut() {
-                if ch.client == client && ch.group == group_handle {
-                    let chid = ch.id;
-                    ch.bound = false;
-                    let _ = engine.unbind(gpu, chid);
+        // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
+        let mut preempt_confirmed = engine.preempt_group(gpu, group_id, true, None) == status::OK;
+        if !preempt_confirmed {
+            preempt_confirmed =
+                engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
+                    && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+        }
+        engine.bus_flush(gpu);
+
+        // 3. Confirm runlist removal before unbinding any channel so hardware never parses
+        //    a live runlist entry referencing an unbound channel. Preserve each member's
+        //    prior `on_runlist` flag if staging fails before submission, and retain
+        //    `runlist_removal_state = 1` if submission fails without confirmation so a
+        //    subsequent close/recovery must still confirm a replacement runlist image.
+        let mut removal_confirmed = preempt_confirmed;
+        if removal_confirmed && needs_runlist_removal {
+            if engine.runlist_wait(gpu, runlist) == status::OK {
+                for idx in 0..self.channels.len() {
+                    if let Some(ch) = self.channels[idx].as_mut() {
+                        if !ch.retire_pending
+                            && ch.client == client
+                            && ch.group == group_handle
+                            && ch.on_runlist
+                        {
+                            ch.on_runlist = false;
+                            ch.runlist_removal_state = 2;
+                        }
+                    }
+                }
+                let (rm_st, _, submit_attempted) =
+                    self.submit_runlist_internal(engine, gpu, runlist);
+                if rm_st == status::OK {
+                    for idx in 0..self.channels.len() {
+                        if let Some(ch) = self.channels[idx].as_mut() {
+                            if ch.gpu == gpu && ch.runlist == runlist && !ch.on_runlist {
+                                ch.runlist_removal_state = 0;
+                            }
+                        }
+                    }
+                } else {
+                    removal_confirmed = false;
+                    for idx in 0..self.channels.len() {
+                        if let Some(ch) = self.channels[idx].as_mut() {
+                            if !ch.retire_pending
+                                && ch.client == client
+                                && ch.group == group_handle
+                                && ch.runlist_removal_state == 2
+                            {
+                                if !submit_attempted {
+                                    ch.on_runlist = true;
+                                    ch.runlist_removal_state = 0;
+                                } else {
+                                    ch.runlist_removal_state = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                removal_confirmed = false;
+            }
+        } else if removal_confirmed && had_bound && engine.runlist_wait(gpu, runlist) != status::OK
+        {
+            removal_confirmed = false;
+        }
+
+        // 4. Unbind TSG channels only after preemption and runlist removal are confirmed,
+        //    and clear `ch.bound` only when `engine.unbind` returns `status::OK`.
+        let mut all_unbound = removal_confirmed;
+        if removal_confirmed {
+            engine.runlist_flush(gpu);
+            for idx in 0..self.channels.len() {
+                if let Some(ch) = self.channels[idx].as_mut() {
+                    if !ch.retire_pending && ch.client == client && ch.group == group_handle {
+                        let chid = ch.id;
+                        if !ch.bound || engine.unbind(gpu, chid) == status::OK {
+                            ch.bound = false;
+                        } else {
+                            all_unbound = false;
+                        }
+                    }
                 }
             }
         }
+        engine.bus_flush(gpu);
         if let Some(group) = self.group_mut(client, group_handle) {
-            group.in_use = false;
+            if all_unbound {
+                group.in_use = false;
+            }
             group.schedule_pending = false;
         }
-        let _ = self.submit_runlist(engine, gpu, runlist);
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let xid = XidNotification {
@@ -4041,7 +4901,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut notified = 0u32;
         for ch in self.channels.iter_mut().flatten() {
-            if ch.client != client || ch.group != group_handle {
+            if ch.retire_pending || ch.client != client || ch.group != group_handle {
                 continue;
             }
             let Some(notifier) = ch.notifier else {
@@ -4494,14 +5354,13 @@ impl<A: RmAlloc> Table<A> {
         &self,
         gpu: u32,
         runlist: u32,
-        client: u32,
-        group_handle: u32,
+        exclude: Option<(u32, u32)>,
     ) -> bool {
         self.channels.iter().flatten().any(|ch| {
             ch.gpu == gpu
                 && ch.runlist == runlist
-                && (ch.on_runlist || ch.bound)
-                && (ch.client != client || ch.group != group_handle)
+                && (ch.on_runlist || ch.bound || ch.runlist_removal_state != 0)
+                && exclude != Some((ch.client, ch.group))
         })
     }
 
@@ -4513,19 +5372,29 @@ impl<A: RmAlloc> Table<A> {
     ) {
         // Only scalars are taken out: a copy of the whole record made this frame larger
         // than the kernel build allows.
-        let Some((gpu, id, client, group_handle, runlist, on_runlist, bound, flag_3b0)) =
-            self.channels[index].as_ref().map(|channel| {
-                (
-                    channel.gpu,
-                    channel.id,
-                    channel.client,
-                    channel.group,
-                    channel.runlist,
-                    channel.on_runlist,
-                    channel.bound,
-                    channel.flag_3b0,
-                )
-            })
+        let Some((
+            gpu,
+            id,
+            client,
+            group_handle,
+            runlist,
+            on_runlist,
+            removal_unconfirmed,
+            bound,
+            flag_3b0,
+        )) = self.channels[index].as_ref().map(|channel| {
+            (
+                channel.gpu,
+                channel.id,
+                channel.client,
+                channel.group,
+                channel.runlist,
+                channel.on_runlist,
+                channel.runlist_removal_state != 0,
+                channel.bound,
+                channel.flag_3b0,
+            )
+        })
         else {
             return;
         };
@@ -4542,7 +5411,7 @@ impl<A: RmAlloc> Table<A> {
         // OBJFIFO+0x600: is the channel loaded?
         engine.channel_status(gpu, id);
         let allow_shared_gr_reset = runlist != 0
-            || !self.has_other_active_group_on_runlist(gpu, runlist, client, group_handle);
+            || !self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group_handle)));
         let mut removal_confirmed = true;
         if !flag_3b0 {
             if several {
@@ -4577,20 +5446,35 @@ impl<A: RmAlloc> Table<A> {
             }
             if !preempt_confirmed {
                 removal_confirmed = false;
-            } else if on_runlist {
+            } else if on_runlist || removal_unconfirmed {
                 if engine.runlist_wait(gpu, runlist) == status::OK {
-                    if let Some(channel) = self.channels[index].as_mut() {
-                        channel.on_runlist = false;
+                    if on_runlist {
+                        if let Some(channel) = self.channels[index].as_mut() {
+                            channel.on_runlist = false;
+                            channel.runlist_removal_state = 2;
+                        }
                     }
                     let (rm_st, _, submit_attempted) =
                         self.submit_runlist_internal(engine, gpu, runlist);
                     if rm_st == status::OK {
+                        for idx in 0..self.channels.len() {
+                            if let Some(ch) = self.channels[idx].as_mut() {
+                                if ch.gpu == gpu && ch.runlist == runlist && !ch.on_runlist {
+                                    ch.runlist_removal_state = 0;
+                                }
+                            }
+                        }
                         self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
                     } else {
                         removal_confirmed = false;
-                        if !submit_attempted {
-                            if let Some(channel) = self.channels[index].as_mut() {
-                                channel.on_runlist = true;
+                        if let Some(channel) = self.channels[index].as_mut() {
+                            if channel.runlist_removal_state == 2 {
+                                if !submit_attempted {
+                                    channel.on_runlist = true;
+                                    channel.runlist_removal_state = 0;
+                                } else {
+                                    channel.runlist_removal_state = 1;
+                                }
                             }
                         }
                     }
@@ -4705,21 +5589,44 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    pub(super) fn system_root_in_use(&self, gpu: u32, root: u64) -> bool {
+    /// Whether a channel on `gpu` was built with the page directory at `root` in that aperture.
+    pub(super) fn root_in_use(&self, gpu: u32, root: u64, sysmem: bool) -> bool {
         self.channels.iter().flatten().any(|ch| {
             ch.gpu == gpu
-                && ch
-                    .system_roots
-                    .is_some_and(|slot| self.system_roots[slot].as_ref().unwrap().contains(&root))
+                && ch.roots.is_some_and(|slot| {
+                    self.roots[slot].as_ref().unwrap().contains(&(root, sysmem))
+                })
         })
     }
 
+    // Inlined so the callers keep reading `channel` field by field: an out-of-line call takes
+    // the whole copied `Channel`, which the kernel object may only move as a `memcpy` call.
+    #[inline(always)]
     fn free_channel_instance(&mut self, engine: &mut dyn Engine, index: usize, channel: &Channel) {
-        engine.instance_free(channel.gpu, channel.id, channel.instance);
-        if let Some(slot) = channel.system_roots {
-            self.system_roots.clear_slot(slot);
+        if let Some(slot) = channel.roots {
+            self.roots.clear_slot(slot);
         }
         self.channels.clear_slot(index);
+        // A UVM retain pins the instance block: mark the pre-reserved deferred record as
+        // retired so the last `uvm_unpin` returns it to the engine pool without allocating
+        // during teardown, and always notify the UVM reclaimer that root refs are cleared.
+        if self.uvm_pinned(channel.gpu, channel.instance.address) {
+            let mut marked = false;
+            for slot in self.deferred_instances.iter_mut() {
+                if let Some(d) = slot.as_mut()
+                    && d.gpu == channel.gpu
+                    && d.instance.address == channel.instance.address
+                {
+                    d.retired = true;
+                    marked = true;
+                    break;
+                }
+            }
+            debug_assert!(marked, "uvm_pin must pre-reserve deferred_instances slot");
+        } else {
+            engine.instance_free(channel.gpu, channel.id, channel.instance);
+        }
+        engine.channel_retired(channel.gpu);
     }
 
     /// `kchannelDestruct_IMPL` `_nv039971rm` once the engine objects and the physical
@@ -5244,7 +6151,7 @@ mod unit_tests {
                 pascal_bar1_userd: false,
                 gpfifo: 0,
                 entries: 16,
-                system_roots: None,
+                roots: None,
                 notifier: None,
                 pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -5252,6 +6159,7 @@ mod unit_tests {
                 bound: false,
                 enabled: false,
                 on_runlist: false,
+                runlist_removal_state: 0,
                 enable_staged: false,
                 context_bound: false,
                 rm_group: 0,
@@ -5549,7 +6457,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -5557,6 +6465,7 @@ mod unit_tests {
             bound: false,
             enabled: false,
             on_runlist: false,
+            runlist_removal_state: 0,
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
@@ -5636,6 +6545,10 @@ mod unit_tests {
             NvStatus(0x65)
         );
         eng2.fail_submit = None;
+        // The fault's instance pointer finds the channel's space.
+        assert_eq!(t2.space_by_instance(0, 0x4000), Some((client, 0)));
+        assert_eq!(t2.space_by_instance(1, 0x4000), None);
+        assert_eq!(t2.space_by_instance(0, 0x5000), None);
         assert!(t2
             .rc_recover_by_instance(&mut eng2, &mut os2, 0, 0x4000, 31, 0)
             .is_some());
@@ -5767,7 +6680,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -5775,6 +6688,7 @@ mod unit_tests {
             bound: false,
             enabled: false,
             on_runlist: false,
+            runlist_removal_state: 0,
             enable_staged: false,
             context_bound: false,
             rm_group: 0,
@@ -5997,7 +6911,7 @@ mod unit_tests {
                 userd_pages: 0,
                 gpfifo: 0,
                 entries: 16,
-                system_roots: None,
+                roots: None,
                 notifier: None,
                 pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6005,6 +6919,7 @@ mod unit_tests {
                 bound: true,
                 enabled: true,
                 on_runlist: true,
+                runlist_removal_state: 0,
                 enable_staged: true,
                 context_bound: false,
                 rm_group: 0,
@@ -6242,7 +7157,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6250,6 +7165,7 @@ mod unit_tests {
             bound: true,
             enabled: true,
             on_runlist: true,
+            runlist_removal_state: 0,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -6320,7 +7236,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6328,6 +7244,7 @@ mod unit_tests {
             bound: true,
             enabled: true,
             on_runlist: true,
+            runlist_removal_state: 0,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -6592,6 +7509,7 @@ mod unit_tests {
                 gpu: 0,
                 size: 0x1000,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
                 backing: Backing::System {
                     pages: 0x77,
@@ -6611,6 +7529,7 @@ mod unit_tests {
                 gpu: 0,
                 size: 0x1000,
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
                 backing: Backing::Video {
                     offset: 0x88_0000,
@@ -6654,7 +7573,7 @@ mod unit_tests {
             userd_pages: 0x77,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6662,6 +7581,7 @@ mod unit_tests {
             bound: true,
             enabled: true,
             on_runlist: true,
+            runlist_removal_state: 0,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -6697,7 +7617,7 @@ mod unit_tests {
             userd_pages: 0,
             gpfifo: 0,
             entries: 16,
-            system_roots: None,
+            roots: None,
             notifier: None,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
@@ -6705,6 +7625,7 @@ mod unit_tests {
             bound: true,
             enabled: true,
             on_runlist: true,
+            runlist_removal_state: 0,
             enable_staged: true,
             context_bound: false,
             rm_group: 0,
@@ -6818,11 +7739,12 @@ mod unit_tests {
                     bound: true,
                     enabled: true,
                     on_runlist: true,
+                    runlist_removal_state: 0,
                     enable_staged: true,
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
-                    system_roots: None,
+                    roots: None,
                 });
             }
             (table, client, 0xc56f_0001, 0xc56f_0002)

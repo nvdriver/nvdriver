@@ -640,6 +640,18 @@ class BuildQemuCmdTests(unittest.TestCase):
         )
         self.assertLess(cmd.index("-drive"), cmd.index("-kernel"))
 
+    def test_pass_audio_attaches_multifunction_hda_sibling(self) -> None:
+        cmd = self._cmd(
+            ["0000:2b:00.0"],
+            rombar_off=True,
+            audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+        )
+        self.assertIn(
+            "vfio-pci,host=0000:2b:00.0,bus=rp0,addr=00.0,multifunction=on,rombar=0",
+            cmd,
+        )
+        self.assertIn("vfio-pci,host=0000:2b:00.1,bus=rp0,addr=00.1", cmd)
+
 
 class StockLoadBlockTests(unittest.TestCase):
     def test_drm_insmod_is_best_effort(self) -> None:
@@ -877,6 +889,130 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                         ["0000:26:00.0", "0000:27:00.0"], sys_root=sysfs
                     )
                 self.assertIn("non-NVIDIA device", str(ctx.exception))
+                mock_sh.assert_not_called()
+
+    def test_host_framebuffer_refuses_before_unbind_even_when_forced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            gpu = self._mkdev(
+                sysfs, "0000:26:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:26:00.0"],
+            )
+            fb = sysfs / "class/graphics/fb0"
+            fb.mkdir(parents=True)
+            (fb / "device").symlink_to(gpu)
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                for force in (False, True):
+                    with self.assertRaisesRegex(RuntimeError, "host framebuffer fb0"):
+                        vfio.ensure_vfio_bound("0000:26:00.0", force_unbind=force, sys_root=sysfs)
+                mock_sh.assert_not_called()
+
+    def test_framebuffer_on_another_gpu_does_not_block_target(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(sysfs, "0000:26:00.0", "0x10de", "0x030000")
+            other = self._mkdev(sysfs, "0000:27:00.0", "0x10de", "0x030000")
+            fb = sysfs / "class/graphics/fb0"
+            fb.mkdir(parents=True)
+            (fb / "device").symlink_to(other)
+            vfio.check_no_gpu_framebuffer("0000:26:00.0", sys_root=sysfs)
+
+    def test_second_gpu_framebuffer_blocks_all_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            for bdf in ("0000:26:00.0", "0000:27:00.0"):
+                self._mkdev(sysfs, bdf, "0x10de", "0x030000", iommu_members=[bdf])
+            fb = sysfs / "class/graphics/fb0"
+            fb.mkdir(parents=True)
+            (fb / "device").symlink_to(sysfs / "bus/pci/devices/0000:27:00.0")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "host framebuffer fb0"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:26:00.0", "0000:27:00.0"], sys_root=sysfs
+                    )
+                mock_sh.assert_not_called()
+
+    def test_separately_grouped_audio_sibling_is_validated_and_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            plans = vfio.validate_vfio_targets(
+                ["0000:2b:00.0"],
+                sys_root=sysfs,
+                audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+            )
+            self.assertEqual(plans, [["0000:2b:00.0", "0000:2b:00.1"]])
+
+    def test_separately_grouped_audio_sibling_unisolated_blocks_all_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1", "0000:2c:00.0"],
+            )
+            self._mkdev(sysfs, "0000:2c:00.0", "0x8086", "0x020000")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "not isolated"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+                mock_sh.assert_not_called()
+
+    def test_separately_grouped_audio_bound_to_snd_hda_intel_refuses_before_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            aud_dir = self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            drv_dir = sysfs / "bus/pci/drivers/snd_hda_intel"
+            drv_dir.mkdir(parents=True)
+            (aud_dir / "driver").symlink_to(drv_dir)
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "snd_hda_intel"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+                mock_sh.assert_not_called()
+
+    def test_separately_grouped_audio_sharing_group_with_usb_sibling_refuses(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1", "0000:2b:00.2"],
+            )
+            self._mkdev(sysfs, "0000:2b:00.2", "0x10de", "0x0c0330")
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaisesRegex(RuntimeError, "additional same-slot functions"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
                 mock_sh.assert_not_called()
 
 

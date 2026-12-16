@@ -51,6 +51,7 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+AUTO_TUNE=${AUTO_TUNE:-1}
 # Autoloading at boot and the stock blacklist come as one package, and it is opt-in.
 # AUTOLOAD=0 (default) writes module options only: the stock driver keeps loading at
 # boot, so a reboot after a failed bring-up comes back with a working desktop instead
@@ -206,6 +207,14 @@ if [[ "$BUILD_BRIDGES" == "1" ]]; then
     kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko
   )
 fi
+HAS_NVDRIVER_TUNE_BIN=0
+if [ "$AUTO_TUNE" = "1" ] && [ -f src/tools/nvdriver-tune/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+  echo "== build nvdriver-tune =="
+  cargo build --release --manifest-path src/tools/nvdriver-tune/Cargo.toml
+  if [ -x target/release/nvdriver-tune ]; then
+    HAS_NVDRIVER_TUNE_BIN=1
+  fi
+fi
 
 if sb_enabled; then
   echo "== Secure Boot is enabled: signing =="
@@ -272,11 +281,55 @@ if [[ "$CONFIGURE_MODPROBE" == "1" || "$CONFIGURE_UDEV" == "1" || "$BIND_DEV_NOD
   acquire_policy_lock
 fi
 
+# Two installs that select opposite AUTOLOAD modes must not interleave their
+# policy writes: trial mode removes /etc/modules-load.d/nvdriver.conf, so a
+# concurrent opt-in install could leave the stock blacklist in place with
+# nothing to autoload at boot. The lock is taken before the unload phase, not
+# around the configuration writes: refusing a stale lock after the display
+# driver was already stopped and the module files replaced would leave the
+# machine without the driver it booted with. It is released before the reload,
+# so the wait never covers the current-boot driver state.
+POLICY_LOCK=${NVDRIVER_POLICY_LOCK:-/run/lock/nvdriver-policy.lock}
+POLICY_LOCK_HELD=0
+release_policy_lock() {
+  if [ "$POLICY_LOCK_HELD" = "1" ]; then
+    POLICY_LOCK_HELD=0
+    sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null || true
+  fi
+}
+acquire_policy_lock() {
+  local tries=${NVDRIVER_POLICY_LOCK_TRIES:-60}
+  # /run/lock is not guaranteed to exist (minimal images, hosts without systemd), and a
+  # missing parent would turn every acquire into a full wait that ends in the ERROR path.
+  # Use mkdir -p so existing parent directory permissions (e.g. /run/lock) are preserved.
+  sudo mkdir -p -- "$(dirname -- "$POLICY_LOCK")" 2>/dev/null || true
+  while ! sudo mkdir -- "$POLICY_LOCK" 2>/dev/null; do
+    tries=$((tries - 1))
+    if [ "$tries" -le 0 ]; then
+      echo "ERROR: cannot create $POLICY_LOCK; another install may hold it - remove the directory once no install is running." >&2
+      exit 3
+    fi
+    sleep 1
+  done
+  POLICY_LOCK_HELD=1
+  trap release_policy_lock EXIT
+}
+if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
+   [ "$AUTO_TUNE" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
+   [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+  # The binder reconcile below writes systemd state even when every configuration
+  # switch is off, so an existing unit puts that run in the same lock domain as an
+  # install that enables it: without the lock an all-off rerun could disable the
+  # unit right after a concurrent opt-in install enabled it.
+  acquire_policy_lock
+fi
+
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
   PERSISTENCED_WAS_ACTIVE=1
 fi
+sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
@@ -623,6 +676,40 @@ if command -v systemctl >/dev/null 2>&1 && [[ -e /etc/systemd/system/nvdriver-de
       else
         echo "note: nvdriver-devnodes.service is installed but not enabled (AUTOLOAD=0: nvidia_rs does not autoload at boot)"
       fi
+  fi
+fi
+
+if [[ "$HAS_NVDRIVER_TUNE_BIN" == "1" ]] && command -v systemctl >/dev/null 2>&1; then
+  echo "== install automatic per-GPU calibrator & fault ratchet (nvdriver-tune.service) =="
+  sudo install -m 0755 target/release/nvdriver-tune /usr/local/sbin/nvdriver-tune
+  sudo tee /etc/systemd/system/nvdriver-tune.service >/dev/null <<'EOF'
+[Unit]
+Description=Per-GPU silicon calibrator, profile applier, and fault ratchet for nvidia_rs
+ConditionPathIsDirectory=/sys/module/nvidia_rs/parameters
+After=systemd-modules-load.service systemd-udev-trigger.service nvdriver-devnodes.service
+
+[Service]
+Type=simple
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/nvdriver-tune watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  sudo systemctl daemon-reload 2>/dev/null || true
+fi
+if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+  if [[ "$AUTO_TUNE" == "1" ]] && [[ "$AUTOLOAD" == "1" || "$CONFIGURE_MODPROBE" == "0" ]]; then
+    sudo systemctl enable nvdriver-tune.service 2>/dev/null || true
+  else
+    sudo systemctl disable nvdriver-tune.service 2>/dev/null || true
+    if [[ "$AUTO_TUNE" != "1" ]]; then
+      echo "note: nvdriver-tune.service is disabled (AUTO_TUNE=0)"
+    else
+      echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
     fi
   fi
 fi
@@ -673,6 +760,9 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
 echo "nvdriver installed and verified."
 if [[ "$PERSISTENCED_WAS_ACTIVE" == "1" ]]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
+fi
+if [ "$AUTO_TUNE" = "1" ] && [ -e /etc/systemd/system/nvdriver-tune.service ] && command -v systemctl >/dev/null 2>&1; then
+  sudo systemctl start nvdriver-tune.service 2>/dev/null || true
 fi
 
 install_volta_forever
