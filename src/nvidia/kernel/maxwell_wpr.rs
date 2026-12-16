@@ -222,55 +222,46 @@ pub(crate) fn prepare(
             return None;
         }
     }
-    // What the ACR is programmed with is the WPR descriptor the compose patched into the
-    // image. Verify those fields against the region we allocated, reading them back from
-    // the primary copy through BAR1. The 40 KiB byte compare this replaces was our own
-    // invention and it failed on the old placement's decode hole, not on a real mismatch.
-    let primary_end = region.primary + u64::from(region.bytes);
-    let Some(at) = acr_wpr_descriptor(image, &region) else {
-        mark(pci, ST_ERROR, 8);
-        return None;
-    };
-    mark(pci, ST_DESCRIPTOR, at as u32);
-    for (offset, want) in [
-        (0x20usize, (region.primary >> 8) as u32),
-        (0x24, (primary_end >> 8) as u32),
-        (0x38, (region.shadow >> 8) as u32),
-    ] {
-        let mut got = 0u32;
-        if !crate::bar1_bringup::read_vram32(
-            pci,
-            region.primary + at as u64 + offset as u64,
-            &mut got,
-        ) || got != want
-        {
-            mark(pci, ST_ERROR, 0x7000 | offset as u32);
-            return None;
-        }
-    }
+    // The WPR descriptor those fields belong to is not in this image: `patch_wpr` writes
+    // it into the ACR scratch image (`run_legacy_acr_hs_falcon`), so it is checked there
+    // (`note_acr_descriptor`) and the hardware's own WPR1 bounds are compared against the
+    // region after the ACR (`report_status`). Scanning this image for it can only fail.
     Some(region)
 }
 
-/// Offset of the WPR descriptor the compose patched: region start and end in 256-byte units
-/// at +0x20/+0x24, the attributes at +0x2c/+0x30, the shadow at +0x38 (`gp106_acr::patch_wpr`
-/// writes those from the region). `None` when the image holds no such descriptor.
-fn acr_wpr_descriptor(image: &[u8], region: &WprRegion) -> Option<usize> {
-    let primary = (region.primary >> 8) as u32;
-    let primary_end = ((region.primary + u64::from(region.bytes)) >> 8) as u32;
-    let shadow = (region.shadow >> 8) as u32;
-    let word = |at: usize| -> Option<u32> {
-        let slice = image.get(at..at.checked_add(4)?)?;
-        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-    };
-    (0..image.len().saturating_sub(0x78))
-        .step_by(4)
-        .find(|&at| {
-            word(at + 0x20) == Some(primary)
-                && word(at + 0x24) == Some(primary_end)
-                && word(at + 0x38) == Some(shadow)
-                && word(at + 0x2c) == Some(region.attributes[0])
-                && word(at + 0x30) == Some(region.attributes[1])
-        })
+/// Checks the WPR descriptor the ACR was actually given: `gp106_acr::patch_wpr` fills the
+/// `_nv016753rm` descriptor at `data + 0x200` of the ACR scratch image (region start and end
+/// in 256-byte units at +0x20/+0x24, attributes at +0x2c/+0x30, shadow at +0x38). Marks
+/// `ST_DESCRIPTOR` with 1 when every word matches the region we allocated, or with
+/// `0x8000_0000 | offset` naming the first field that does not.
+#[inline(never)]
+pub(crate) fn note_acr_descriptor(
+    guard: &mut LockedGpuRegisters,
+    image: &[u8],
+    data_offset: u32,
+    region: &WprRegion,
+) -> bool {
+    let pci = guard.pci_token();
+    let at = data_offset as usize + 0x200;
+    let primary_end = region.primary + u64::from(region.bytes);
+    let want = [
+        (0x20usize, (region.primary >> 8) as u32),
+        (0x24, (primary_end >> 8) as u32),
+        (0x2c, region.attributes[0]),
+        (0x30, region.attributes[1]),
+        (0x38, (region.shadow >> 8) as u32),
+    ];
+    let mut bad = 0u32;
+    for (offset, value) in want {
+        let got = image
+            .get(at + offset..at + offset + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        if got != Some(value) && bad == 0 {
+            bad = 0x8000_0000 | offset as u32;
+        }
+    }
+    mark(pci, ST_DESCRIPTOR, if bad == 0 { 1 } else { bad });
+    bad == 0
 }
 
 /// After the ACR: the WPR header status words (+0x14) of the first `clients` (2 or 3) clients

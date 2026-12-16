@@ -14,7 +14,7 @@ original live MMIO trace `reports/original-mmiotrace-b3-first/b3-bar0.txt`
 | # | rule | citation | what we do today | match? |
 |---|---|---|---|---|
 | 1 | First-open engine reset on OBJMC+0x130: clear PCI_COMMAND BUS_MASTER; `PMC_ENABLE = (rd & ~0x100) \| 0x10000`; clear 0x1000 (bit 12) unless skip GR; set 0x1000\|0x100 and write; `MC 1c0 = rd(PMC_ENABLE) \| 0x2000_000c`; snapshot `PMC_INTR_EN_0` (0x140), abort unless `& !3 == 0`; write `PMC_ENABLE = 0xffffffff` (with optional clears 0x40000000 / 0x100000); read back `gpu_de8` | `mc_reset.rs:303-347`; `_nv043608rm` at `7adb10` in nvk-dasm.txt; trace `W 000200 0xffffffff` … `R 000200 0x5fecdff1` at b3-bar0.txt:139244 | `gm107_reset_all_engines` (same shape), note `4c4701a1 = gpu_de8` (adapter_start.rs:2513) | PARTIAL — see row 2 |
-| 2 | The reset function also clears bits 0x40 (6), 0x80 (7), 0x200000 (21) of the same local holding the enable word and later sets 0x40 and 0x200000 (`andl $0xffffffbf,0x24(%rbp)`, `andl $0xffffff7f,0x24(%rbp)`, `and $0xffdfffff,%r8d`, `orl $0x40,0x24(%rbp)`, `or $0x200000,%r8d`) | nvk-dasm.txt `_nv043608rm`: 7adc10, 7adc2a, 7adc4b, 7add36, 7add71 | **no such operations; our constants cover only bits 5, 8, 12, 16, 20, 30** | **NO — top candidate** |
+| 2 | The bit 6/7/21 operations (`andl ~0x40/0x80/0x200000`, `or 0x40/0x80/0x200000`) are in the **partial-engine branch** (linear path after `_nv017899rm` is-all returns 0 at 7adb25-7adb41, predicates on engines 0xf/0x10/0x11); the all-engines path taken by `_nv017895rm` (is-all → `jne 7addd8`) touches only bits 8 and 12 | nvk-dasm.txt `_nv043608rm` `7adb25` reloc `_nv017899rm`, `7adb3b jne 7addd8`, partial ops `7adc10/7adc2a/7adc4b/7add36/7add50/7add71`; GTX 750 Ti physical capture in tools/check_gpu_mc_reset_binary.py `gm107_oracle` (`w:200:d0012020`, `w:200:d0013120`); relocation-verified `objdump -dr` | same all-engines sequence; partial branch not implemented (not used by first-owner) | **YES (all-engines path)** — candidate 1 was a misread and reverted |
 | 3 | `PMC_ENABLE` readback after `0xffffffff` is the fused/implemented engine mask, not the written value | b3 trace: write ffffffff, read 5fecdff1 (line 139244); our runs: good `dc2df1e1`, bad `c0013020` | note `4c4701a1`; bits only-in-good = {0,6,7,8,14,15,18,19,21,26,27,28} | divergence observed; cause UNVERIFIED |
 | 4 | Interrupt snapshot gate before the final enable: read 0x140 must have `& !3 == 0` | `mc_reset.rs:332-338`; trace `R 000140 0x0` before `W 000200 0xffffffff` | same check; `PMC_INTR_EN_0 = 0` in our runs | YES |
 | 5 | WPR region placement: first-fit from 256 KiB, 256 KiB aligned, instance target | nouveau `gm200.c:169` (MIT, cross-check only) | was `BELOW_TOP` 128 MiB (`maxwell_wpr.rs` before b095f88d); now `FIRST_FIT = 0x40000` (b095f88d) | changed; stock binary UNVERIFIED (user: placement is not the cause) |
@@ -58,14 +58,15 @@ original live MMIO trace `reports/original-mmiotrace-b3-first/b3-bar0.txt`
 
 ### Ranked fix list
 
-1. **`gm107_reset_all_engines` misses the bit 6 / 7 / 21 operations of
-   `_nv043608rm`** (row 2). Evidence: the disassembly clears 0x40, 0x80,
-   0x200000 and sets 0x40 and 0x200000 on the enable local; our port has no
-   constants for those bits; the only-in-good readback bits include 6, 7 and
-   21. Cheapest falsifying measurement: re-run the current module
-   (`maxwell_devinit=2, maxwell_wpr=1`) twice and check whether `4c4701a1`
-   correlates with bits 6/7/21; if yes, port the missing ops (read-only phase
-   ended, needs user approval to edit).
+1. **Activation gate / entry state (Q1)** — the only remaining explanation for
+   `4c4701a1` good `dc2df1e1` vs bad `c0013020`: our reset sequence matches the
+   stock all-engines path byte for byte (physical capture `w:200:d0012020`,
+   `w:200:d0013120`, `w:200:ffffffff`), so the difference is the hardware state
+   `PMC_ENABLE` is in before the reset (devinit/activation). Cheapest
+   falsifying measurement: log `PMC_ENABLE` immediately before
+   `gm107_reset_all_engines` and after `maxwell_devinit::run` in the same run.
+   (The earlier candidate 1, porting the bit 6/7/21 ops, was a misread of the
+   partial-engine branch and was reverted before commit.)
 2. **0x2a04 mask** — nouveau writes 0xbfffffff, hardware reads
    0x800003ff (row 12). Only relevant after activation succeeds.
 3. **CCSR enable ordering / persistence** — enable reads back 1, not

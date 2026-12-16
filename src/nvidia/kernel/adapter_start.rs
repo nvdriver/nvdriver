@@ -1934,6 +1934,14 @@ fn run_legacy_acr_hs_falcon(
         ]);
         nv_rs_core::gpu::gp106_acr::patch_wpr(&mut scratch.image[..img_len], layout, region)
             .map_err(|_| -22)?;
+        // Confirm the descriptor the ACR will actually consume names the region we
+        // allocated; the descriptor is only in this scratch image, not in the WPR blob.
+        let _ = crate::maxwell_wpr::note_acr_descriptor(
+            guard,
+            &scratch.image[..img_len],
+            os_data_off as u32,
+            &region,
+        );
     }
 
     // Opt-in GM200 WPR mode: reset the PMU Falcon first, as nouveau `gm200_flcn_fw_reset`
