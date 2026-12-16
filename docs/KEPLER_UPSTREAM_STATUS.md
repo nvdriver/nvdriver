@@ -156,10 +156,11 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
    PDE/PTE construction. The current #1337/#1493/#1623/#1633 Maxwell series is
    the reusable implementation precedent; merged #1668 pins its V1 index-bit
    geometry and PDE/PTE encoders, not page-tree operations. The register-level
-   work still differs: Kepler has its own
-   FIFO runlist format, channel/CCSR layout and PMU/ACR plan.  The complete
-   #1608 class catalogue and tuple metadata make the shapes known, but the
-   remaining pre-Maxwell runtime work is new.
+   work still differs: Kepler's FIFO runlist format, channel/CCSR layout, and
+   PMU/ACR plan remain to be recovered.  The complete #1608 class catalogue and
+   tuple metadata recover class and tuple metadata, not those hardware layouts;
+   in particular, the Kepler PMU register set and power/thermal HAL details
+   remain unresolved.
 4. **Native POST.** The GTX 750 Ti result shows consumer cards complete POST
    natively but **stall in CUDA context creation** without stock preparation.
    Kepler will have the same or a worse version of this problem, and solving it
