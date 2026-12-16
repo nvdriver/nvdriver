@@ -346,10 +346,18 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 : > "$capture_root/$name.stdout"
                 : > "$capture_root/$name.stderr"
                 printf 'exit=0 records=1\\n' > "$capture_root/$name.verdict"
-                if [ -n "${FAKE_CAPTURE_BLOCK:-}" ]; then
+                if [ -n "${FAKE_CAPTURE_RELEASE:-}" ]; then
                     trap '' HUP TERM INT
                     : > "$FAKE_CAPTURE_MARKER"
-                    sleep "$FAKE_CAPTURE_BLOCK"
+                    waited=0
+                    while [ ! -e "$FAKE_CAPTURE_RELEASE" ]; do
+                        waited=$((waited + 1))
+                        if [ "$waited" -gt 10 ]; then
+                            echo "fake capture release watchdog expired" >&2
+                            exit 99
+                        fi
+                        sleep 1
+                    done
                     : > "$FAKE_CAPTURE_DONE"
                 fi
                 """))
@@ -402,8 +410,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
 
             marker = root / "capture.started"
             done = root / "capture.done"
+            release = root / "capture.release"
             block_env = capture_env(
-                FAKE_CAPTURE_BLOCK="3",
+                FAKE_CAPTURE_RELEASE=str(release),
                 FAKE_CAPTURE_MARKER=str(marker),
                 FAKE_CAPTURE_DONE=str(done),
                 FAKE_DIFF_LOG=str(root / "blocked-diff.jsonl"),
@@ -441,11 +450,13 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     )
                     self.assertIn("another live replay", after_parent.stderr)
 
+                    release.touch()
                     deadline = time.monotonic() + 6
                     while not done.exists() and time.monotonic() < deadline:
                         time.sleep(0.02)
                     self.assertTrue(done.exists(), "surviving capture child did not finish")
             finally:
+                release.touch()
                 if first is not None and first.poll() is None:
                     first.terminate()
                     first.wait(timeout=5)

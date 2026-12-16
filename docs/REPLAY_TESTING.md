@@ -285,27 +285,41 @@ For helper-created pinned captures, do not stage shared `captures/stock` and
 `captures/ours` files after the fact: moving the transcript and its
 diagnostics separately can combine artifacts from different runs.  Instead,
 give the helper the private directory directly and use distinct names for the
-stock and candidate invocations.  Run the stock command only after the
-approved swap and driver verification, then restore and verify `nvidia_rs`
-before the candidate command.  The stock status is saved so an ordinary
-nonzero workload failure is reported only after restoration.  If the stock
-capture times out, first confirm that no workload process survived before
-executing the restore command; retain the private artifacts for diagnosis.
+stock and candidate invocations.
+
+Run the stock capture first.  An unexpected driver state is a refusal, not a
+reason to capture blindly: check whether the approved swap changed state and
+whether any swap process is still running, then follow the swap recovery
+procedure above before retrying.  The stock status is saved so an ordinary
+nonzero workload failure is reported only after restoration.
 
 ```sh
 export NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF"
 
 # check_driver is defined in the earlier block and must remain in this shell.
 # The approved swap must already have put the stock driver in place.
-check_driver nvidia nvidia_rs || exit 1
+if ! check_driver nvidia nvidia_rs; then
+  echo "stock driver verification failed; do not capture. Check whether the swap changed state and whether a swap process is still running, then follow the swap recovery procedure above." >&2
+  exit 1
+fi
 stock_status=0
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
   sh tools/ioctl_capture/capture_stock.sh run cuda-basic -- \
   python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
+if [ "$stock_status" -eq 124 ]; then
+  echo "stock capture timed out; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2
+fi
+```
 
-# For stock_status=124, confirm that the workload stopped before restoring.
+After the stock capture returns without a timeout, run the restore and
+candidate block immediately.  After a timeout, first confirm that the
+workload exited; only then run that block.  It restores and verifies
+`nvidia_rs` before the candidate capture and retains the private artifacts on
+failure:
+
+```sh
 restore_status=0
 sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
 if [ "$stock_status" -ne 0 ] || [ "$restore_status" -ne 0 ]; then
