@@ -730,8 +730,13 @@ pub mod mmu_v1 {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
+                // `_nv040663rm` (`gmmuInvalidateTlbTrigger_GM10X`, REA pseudocode in
+                // `reports/channel-fault-bar2-tlb-rea/_nv040663rm.rea.json`) returns success
+                // only when `0x100c80 & 0x8000 != 0`: the trigger *sets* bit 15 as the ack.
+                // Polling for it clear (the old encoding) matched only the idle value
+                // (`0x208001`) before the ack landed and then timed out once it did.
                 mask: NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT,
-                expect: 0,
+                expect: NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT,
             },
         ]
     }
