@@ -60,6 +60,7 @@ const ST_NO_MEMORY: u32 = 0x51;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
+const ST_INVALID_CHANNEL: u32 = nv_rs_core::rmapi::status::INVALID_CHANNEL.0;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
 pub(crate) const ST_OBJECT_NOT_FOUND: u32 = 0x57;
@@ -422,6 +423,23 @@ impl Objects {
 
     pub(crate) fn channel_tsg(&self, client: u32, handle: u32) -> Option<u32> {
         self.chan(client, handle).map(|i| self.chan[i].tsg)
+    }
+
+    /// The live channel an `RC_TRIGGERED` names: by `chid` (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`,
+    /// `kfifoChidMgrGetKernelChannel`), else by its instance block (`kfifoConvertInstToKernelChannel_GM107`: aperture
+    /// `INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0 like `NV_MMU_PTE_APERTURE_VIDEO_MEMORY`, where nvidia_rs puts every
+    /// channel's instance block; then the address). A PF record only (`gfid` 0, the caller's check).
+    pub(crate) fn rc_channel(&self, rc: &crate::ga10x_gsp::RcNotify) -> Option<usize> {
+        use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+        const INST_BLOCK_APERTURE_VIDEO_MEMORY: u32 = 0;
+        let live = |ch: &Chan| ch.handle != 0 && !ch.host_retired;
+        if rc.info_type == RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
+            (0..self.chan_end).find(|&i| live(&self.chan[i]) && self.chan[i].chid == rc.chid)
+        } else if rc.instblk_aperture == INST_BLOCK_APERTURE_VIDEO_MEMORY && rc.instblk != 0 {
+            (0..self.chan_end).find(|&i| live(&self.chan[i]) && self.chan[i].inst == rc.instblk)
+        } else {
+            None
+        }
     }
 
     /// The process of the channel with `chid` (`kfifoChidMgrGetKernelChannel` -> `KernelChannel::ProcessID` and the
@@ -2924,14 +2942,41 @@ fn set_error_notifier_with(
     client: u32,
     object: u32,
     each_in_tsg: bool,
-    mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
-    mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
-    mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+    sample_time: impl FnMut(&Ga10xGpu) -> u64,
+    write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
+    on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
 ) -> u32 {
     let Some(c) = g.objs.live_chan(client, object) else {
         return ST_OBJECT_NOT_FOUND;
     };
     let engine = chan_engine_nv2080(g, c).unwrap_or(1);
+    write_error_notifiers(
+        g,
+        c,
+        each_in_tsg,
+        fw::ROBUST_CHANNEL_GR_EXCEPTION,
+        engine,
+        sample_time,
+        write_slot,
+        on_write,
+    )
+}
+
+/// `krcErrorSetNotifier_IMPL` on channel `c`: slot 0 of the error notifier of the channel, or of every live member
+/// of its TSG in insertion order when `each_in_tsg` (`RC_NOTIFIER_SCOPE_TSG`; subcontexts are supported on every
+/// GSP chip), with `except_type` in `info32` and `engine` in `info16` (`krcErrorWriteNotifier_CPU`). `on_write`
+/// notifies the events of an error context DMA that was written.
+#[allow(clippy::too_many_arguments)]
+fn write_error_notifiers(
+    g: &mut Ga10xGpu,
+    c: usize,
+    each_in_tsg: bool,
+    except_type: u32,
+    engine: u32,
+    mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
+    mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
+    mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+) -> u32 {
     let (ch_client, ch_tsg, ch_err_ctxdma, ch_err_ctxdma_id) = (
         g.objs.chan[c].client,
         g.objs.chan[c].tsg,
@@ -2963,7 +3008,7 @@ fn set_error_notifier_with(
             let member = &g.objs.chan[idx];
             // Stock `krcErrorSetNotifier_IMPL` invokes the notifier writer per TSG member,
             // sampling PTIMER independently inside each member's write (`method_notification.c`).
-            let rec = fw::error_notifier_record(sample_time(g), engine);
+            let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
             let st = write_slot(g, member, &rec);
             if st != 0 {
                 return if notify_err != 0 { notify_err } else { st };
@@ -2978,7 +3023,7 @@ fn set_error_notifier_with(
         }
         notify_err
     } else {
-        let rec = fw::error_notifier_record(sample_time(g), engine);
+        let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
         let st = write_slot(g, &g.objs.chan[c], &rec);
         if st == 0 && ch_err_ctxdma != 0 {
             return on_write(g, ch_err_ctxdma, ch_err_ctxdma_id);
@@ -3008,6 +3053,44 @@ pub(crate) fn set_error_notifier(
         ptimer,
         write_error_notifier_slot0,
         on_write,
+    )
+}
+
+/// The CPU-RM half of an `RC_TRIGGERED` (`_kgspRpcRCTriggered`, 615.71.09 and later): for a PF record
+/// (`gfid` 0) whose engine has a CHID manager, the channel is found by `chid` (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`) or by its instance block
+/// (`kfifoConvertInstToKernelChannel_GM107`: video-memory aperture, the same `gfid`, the instance block address),
+/// and its error notifier is written (`krcErrorSetNotifier`, scope as the record says). A channel nvidia_rs does not
+/// hold is `NV_ERR_INVALID_CHANNEL`, as stock, and nothing is written. A VF record is not CPU-RM's. `on_write` gets
+/// the channel's client with the error context DMA it wakes.
+pub(crate) fn rc_set_error_notifier(
+    g: &mut Ga10xGpu,
+    rc: &crate::ga10x_gsp::RcNotify,
+    mut on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
+) -> u32 {
+    /// `RC_NOTIFIER_SCOPE_TSG` (`RC_NOTIFIER_SCOPE_CHANNEL` is 0).
+    const RC_NOTIFIER_SCOPE_TSG: u32 = 1;
+    if rc.gfid != 0 {
+        return 0;
+    }
+    // `kfifoGetChidMgrFromType` for the record's engine first (615.71.09 kernel_gsp.c:734-744): an engine without a
+    // reported runlist has no CHID manager, and the handler stops there with the lookup's status (only traced here)
+    if g.engine_topology().observed_runlist(rc.engine).is_none() {
+        return ST_INVALID_ARGUMENT;
+    }
+    let Some(c) = g.objs.rc_channel(rc) else {
+        return ST_INVALID_CHANNEL;
+    };
+    // every channel `write_error_notifiers` writes is of this one's client (a TSG's members are)
+    let client = g.objs.chan[c].client;
+    write_error_notifiers(
+        g,
+        c,
+        rc.scope == RC_NOTIFIER_SCOPE_TSG,
+        rc.except_type,
+        rc.engine,
+        ptimer,
+        write_error_notifier_slot0,
+        |g, err_ctxdma, err_ctxdma_id| on_write(g, client, err_ctxdma, err_ctxdma_id),
     )
 }
 
@@ -4133,6 +4216,47 @@ mod tests {
         o.vas[5].retained = false;
         o.shrink_vas_end();
         assert_eq!(o.active_vas().len(), 0);
+    }
+
+    #[test]
+    fn rc_channel_by_chid_or_by_instance_block() {
+        use crate::ga10x_gsp::RcNotify;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                for (slot, chid, inst, retired) in [
+                    (0usize, 5u32, 0x7_0000_1000u64, false),
+                    (1, 6, 0x7_0000_2000, false),
+                    (2, 7, 0x7_0000_3000, true),
+                ] {
+                    let c = &mut g.objs.chan[slot];
+                    c.client = 0xc1d0_0001;
+                    c.handle = 0xc36f_0001 + slot as u32;
+                    c.chid = chid;
+                    c.inst = inst;
+                    c.host_retired = retired;
+                    g.objs.note_chan_used(slot);
+                }
+                let by_chid = |chid| RcNotify { chid, ..RcNotify::default() };
+                let by_inst = |instblk, instblk_aperture| RcNotify {
+                    info_type: 1,
+                    chid: 5,
+                    instblk,
+                    instblk_aperture,
+                    ..RcNotify::default()
+                };
+                assert_eq!(g.objs.rc_channel(&by_chid(6)), Some(1));
+                assert_eq!(g.objs.rc_channel(&by_chid(9)), None);
+                // a host-retired channel is gone for RC
+                assert_eq!(g.objs.rc_channel(&by_chid(7)), None);
+                // by instance block, whatever chid says
+                assert_eq!(g.objs.rc_channel(&by_inst(0x7_0000_2000, 0)), Some(1));
+                assert_eq!(g.objs.rc_channel(&by_inst(0x7_0000_3000, 0)), None);
+                // a system-memory instance block is none of nvidia_rs's channels
+                assert_eq!(g.objs.rc_channel(&by_inst(0x7_0000_2000, 2)), None);
+                assert_eq!(g.objs.rc_channel(&by_inst(0, 0)), None);
+            });
+        });
     }
 
     #[test]

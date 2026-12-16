@@ -1365,6 +1365,7 @@ pub(crate) fn retry(
             let mut p = e.pending.swap(0, Ordering::AcqRel);
             if g.has_posted_events()
                 || g.ecc_ack_owed()
+                || g.has_rc_notify()
                 || g.has_pending_gsp_msgq()
                 || crate::gsp_route::has_deferred_kcbs(g.gpu_id)
             {

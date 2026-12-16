@@ -740,6 +740,29 @@ pub(crate) struct PostedEvent {
 
 const POSTED_EVENT_RING: usize = 256;
 
+/// An `RC_TRIGGERED` whose PF channel CPU-RM notifies (615.71.09 and later, `_kgspRpcRCTriggered`): taken by the GPU
+/// level ([`crate::ga10x_objects::rc_set_error_notifier`]) in the event pass. Plain fields: lives in zero-initialised
+/// memory.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RcNotify {
+    /// `NV2080_ENGINE_TYPE_*` of the record (`nv2080EngineType`), written to the notifier's `info16`.
+    pub engine: u32,
+    pub chid: u32,
+    pub gfid: u32,
+    /// `exceptType`, the notifier's `info32`.
+    pub except_type: u32,
+    /// `RC_NOTIFIER_SCOPE_*`.
+    pub scope: u32,
+    /// `rcChannelInfoType`: `chid` names the channel, or its instance block does.
+    pub info_type: u32,
+    pub instblk: u64,
+    pub instblk_aperture: u32,
+}
+
+/// `RC_TRIGGERED` records waiting for the GPU level ([`RcNotify`]); one RC per channel error, taken in every event
+/// pass. A full queue drops the record with an error (stock handles each one inside the drain).
+const RC_NOTIFY_RING: usize = 64;
+
 /// See [`Ga10xGsp::recovery`]. Plain fields: lives in zero-initialised memory.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RecoveryState {
@@ -883,6 +906,10 @@ pub(crate) struct Ga10xGsp {
     pub recovery: RecoveryState,
     /// Events whose subsystem nvidia_rs does not construct, by `NV_VGPU_MSG_EVENT_*` - 0x1000: logged once each.
     absent_seen: u64,
+    /// `RC_TRIGGERED` records whose channel's error notifier CPU-RM writes, oldest at `rc_notify_head`.
+    rc_notify: [RcNotify; RC_NOTIFY_RING],
+    rc_notify_head: u8,
+    rc_notify_count: u8,
 }
 
 impl Ga10xGsp {
@@ -2686,19 +2713,35 @@ impl Ga10xGsp {
                     }
                     return Ok(());
                 }
-                let rc = rc.xid_report();
+                let report = rc.xid_report();
                 self.error(
                     b"GSP-RM: RC triggered (engine, chid, type, fault address)\0",
-                    u64::from(rc.engine),
-                    u64::from(rc.chid),
-                    u64::from(rc.xid),
-                    rc.fault_va,
+                    u64::from(report.engine),
+                    u64::from(report.chid),
+                    u64::from(report.xid),
+                    report.fault_va,
                 );
-                if self.xid.push_rc_triggered(&rc) {
+                if self.xid.push_rc_triggered(&report) {
                     self.xids_later();
                 }
-                if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
+                if report.chid != 0 && report.chid == self.scrub_watch_chid {
                     self.scrub_rc = true;
+                }
+                // 615.71.09 and later: CPU-RM writes the error notifier of a PF channel itself, since GSP-RM may skip it
+                // (`_kgspRpcRCTriggered`). Those releases' record names how the channel is found
+                // (`rcChannelInfoType`); 580.178.04's has no such field, and there GSP-RM writes the notifier (CPU-RM only
+                // with Confidential Computing, which nvidia_rs does not run).
+                if let Some(info_type) = rc.channel_info_type {
+                    self.push_rc_notify(RcNotify {
+                        engine: rc.nv2080_engine,
+                        chid: rc.chid,
+                        gfid: rc.gfid,
+                        except_type: rc.except_type,
+                        scope: rc.scope,
+                        info_type,
+                        instblk: rc.instblk_addr.unwrap_or(0),
+                        instblk_aperture: rc.instblk_aperture.unwrap_or(0),
+                    });
                 }
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
@@ -2854,6 +2897,39 @@ impl Ga10xGsp {
         } else {
             self.error(what, u64::from(kind), u64::from(value), 0, 0);
         }
+    }
+
+    /// Queues an RC for [`crate::ga10x_objects::rc_set_error_notifier`] and asks for an event pass.
+    fn push_rc_notify(&mut self, rc: RcNotify) {
+        if usize::from(self.rc_notify_count) >= RC_NOTIFY_RING {
+            self.error(
+                b"GSP-RM: RC queue full, error notifier not written (engine, chid, type)\0",
+                u64::from(rc.engine),
+                u64::from(rc.chid),
+                u64::from(rc.except_type),
+                0,
+            );
+            return;
+        }
+        let tail = (usize::from(self.rc_notify_head) + usize::from(self.rc_notify_count)) % RC_NOTIFY_RING;
+        self.rc_notify[tail] = rc;
+        self.rc_notify_count += 1;
+        unsafe { nv_rs_rmapi_engine_events_later() };
+    }
+
+    /// The oldest RC waiting for its error notifier ([`Self::push_rc_notify`]).
+    pub(crate) fn take_rc_notify(&mut self) -> Option<RcNotify> {
+        if self.rc_notify_count == 0 {
+            return None;
+        }
+        let rc = self.rc_notify[usize::from(self.rc_notify_head)];
+        self.rc_notify_head = ((usize::from(self.rc_notify_head) + 1) % RC_NOTIFY_RING) as u8;
+        self.rc_notify_count -= 1;
+        Some(rc)
+    }
+
+    pub(crate) fn has_rc_notify(&self) -> bool {
+        self.rc_notify_count != 0
     }
 
     /// The chips whose `gpuWritePBusScratch` is `gpuWritePBusScratch_TU102` (`NV_PBUS_SW_SCRATCH(i)` at

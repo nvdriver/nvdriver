@@ -11630,6 +11630,23 @@ unsafe fn gpu_events(
                     }
                 }
             }
+            // `_kgspRpcRCTriggered` (615.71.09+): CPU-RM writes the channel's error notifier and wakes the events of
+            // its error context DMA
+            while let Some(rc) = g.take_rc_notify() {
+                let classes = &node.classes;
+                let st = objs::rc_set_error_notifier(g, &rc, |g, client, err_ctxdma, err_ctxdma_id| {
+                    notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
+                });
+                if st != 0 {
+                    trace(
+                        b"RC: error notifier not written (chid, type, status)\0",
+                        rc.chid,
+                        rc.except_type,
+                        st,
+                        0,
+                    );
+                }
+            }
             g.log_gsp_xids(gpu);
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
                 let awaken_win = g.ev.take_awaken_win();
