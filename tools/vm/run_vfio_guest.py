@@ -916,7 +916,7 @@ mount -t tmpfs tmpfs /tmp
 
 # Emit guest result markers via /dev/kmsg (booted with printk.devkmsg=on) so
 # kernel log lines cannot split a marker on the shared serial console (#1648).
-mark() {{ printf '<0>%s\n' "$*" > /dev/kmsg 2>/dev/null || echo "$*"; }}
+mark() {{ if [ -c /dev/kmsg ] && [ -w /dev/kmsg ]; then printf '<0>%s\n' "$*" > /dev/kmsg 2>/dev/null || echo "$*"; else echo "$*"; fi; }}
 
 mark "NV_RS_VFIO_BOOT_OK"
 {kmod_insmod_lines}
