@@ -4720,6 +4720,17 @@ impl LiveEngine {
                 for chid in 0..8u32 {
                     self.note(0x4d58_00c0 + chid, self.rd32(CCSR_BASE + 4 + 8 * u64::from(chid)));
                 }
+                // PFIFO scheduling state, the reason a bound channel is still not loaded:
+                // the global scheduling-disable mask, the engine status of runlist tags 0
+                // and 5, and the first four PBDMA status words. Constants from
+                // `nv_rs_core::fifo::load`: SCHEDULING_DISABLE 0x2630, ENGINE_STATUS
+                // 0x2640 + 8*tag, PBDMA_STATUS 0x3080 + 4*pbdma.
+                self.note(0x4d58_00e0, self.rd32(0x2630));
+                self.note(0x4d58_00e1, self.rd32(0x2640));
+                self.note(0x4d58_00e2, self.rd32(0x2668));
+                for n in 0..4u64 {
+                    self.note(0x4d58_00e3 + n as u32, self.rd32(0x3080 + 4 * n));
+                }
                 // Runlist 0 (the client's) exactly as written: both buffers, first six entries.
                 self.note(0x4d58_00d2, u32::from(self.runlist_flip[0]));
                 self.note(0x4d58_00d3, self.runlist_write_pos);
