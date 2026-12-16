@@ -2314,6 +2314,18 @@ impl ScrubCeState {
     }
 }
 
+/// One per-channel 4 KiB Falcon video context block allocated via `alloc_block()`,
+/// tracking any VA mapping (`(pdb, va)`) so `instance_free()` unmaps and TLB-invalidates
+/// it before returning `phys` to `free_blocks` (or quarantines it on unmap/TLB failure).
+#[derive(Clone, Copy)]
+struct VideoCtxBlock {
+    channel: u32,
+    phys: u64,
+    pdb: u64,
+    va: u64,
+    quarantined: bool,
+}
+
 /// One GV100 hardware P2P peer slot (`peer_id` in `0..8`, NVLink HSHUB or PCIe Mailbox).
 #[derive(Clone, Copy)]
 pub struct P2pPeerSlot {
@@ -2653,8 +2665,8 @@ pub struct LiveEngine {
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
     /// Per-channel 4 KiB Falcon video context blocks allocated via `alloc_block()`,
-    /// reclaimed to `free_blocks` in `instance_free()` after channel unbind.
-    video_ctx_blocks: KernelVec<(u32, u64)>,
+    /// unmapped and reclaimed to `free_blocks` in `instance_free()` after channel unbind.
+    video_ctx_blocks: KernelVec<VideoCtxBlock>,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
@@ -3195,7 +3207,9 @@ impl LiveEngine {
         if runlist_clean {
             self.tracked_tsgs.clear_and_free();
             self.tracked_channels.clear_and_free();
-            self.video_ctx_blocks.clear_and_free();
+            if !self.has_quarantined_video_ctx_blocks() {
+                self.video_ctx_blocks.clear_and_free();
+            }
             self.free_blocks.clear_and_free();
         }
         if clear_method_bufs {
@@ -3221,6 +3235,7 @@ impl LiveEngine {
     pub fn clear_and_free(&mut self) {
         self.reset_pending_mmu_fault_w1c();
         self.unresolved_pt_detaches.clear_and_free();
+        self.video_ctx_blocks.clear_and_free();
         self.clear_runtime_vecs_preserving_unconfirmed(true, true, true);
         self.dyn_bar1.clear_and_free();
         self.prepared_map_links.clear_and_free();
@@ -13312,6 +13327,7 @@ impl LiveEngine {
                 self.drain_pending_promote_rollbacks();
                 let _ = self.resolve_pending_gr0_sched_restore();
             }
+            self.drain_quarantined_video_ctx_blocks();
             if self.golden_scratch_unretired && quiesced {
                 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
                 let unload_ok = if self.golden_scratch_inst != 0 {
@@ -13344,6 +13360,7 @@ impl LiveEngine {
             && self.pending_v1_reclaim_8k.is_empty()
             && self.pending_v1_pt_publishes.is_empty()
             && self.uncertain_v1_detaches.is_empty()
+            && !self.has_quarantined_video_ctx_blocks()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
         let pbdma_clean = self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
         // On Maxwell, keep BAR1_USERD_BASE and the retained BAR1 binding installed until
@@ -13418,6 +13435,12 @@ impl LiveEngine {
                         .saturating_add(self.pending_v1_reclaim_128k.len())
                         .saturating_add(self.pending_v1_reclaim_8k.len())
                         .saturating_add(self.pending_v1_pt_publishes.len())
+                        .saturating_add(
+                            self.video_ctx_blocks
+                                .iter()
+                                .filter(|b| b.quarantined)
+                                .count(),
+                        )
                         .saturating_add(self.pending_promote_rollbacks.len())
                         .saturating_add(usize::from(self.pending_gr0_sched_restore.is_some()))
                         .saturating_add(usize::from(!runlist_clean))
@@ -15809,6 +15832,39 @@ impl LiveEngine {
             }
         }
     }
+
+    fn has_quarantined_video_ctx_blocks(&self) -> bool {
+        self.video_ctx_blocks.iter().any(|b| b.quarantined)
+    }
+
+    /// Retries unmapping and TLB-invalidating any previously quarantined Falcon video
+    /// context blocks, returning each block to `free_blocks` only once its PTE is cleared
+    /// and TLB invalidation is confirmed.
+    #[inline(never)]
+    fn drain_quarantined_video_ctx_blocks(&mut self) {
+        let mut i = 0usize;
+        while i < self.video_ctx_blocks.len() {
+            let entry = self.video_ctx_blocks.as_slice()[i];
+            if !entry.quarantined {
+                i += 1;
+                continue;
+            }
+            let unmapped = entry.pdb == 0
+                || entry.va == 0
+                || self.unmap_in_pdb_checked(entry.pdb, entry.va, 0x1000, false) == status::OK;
+            if unmapped {
+                let last = self.video_ctx_blocks.len() - 1;
+                if i != last {
+                    let tail = self.video_ctx_blocks.as_slice()[last];
+                    self.video_ctx_blocks.as_mut_slice()[i] = tail;
+                }
+                let _ = self.video_ctx_blocks.pop();
+                self.release_block(entry.phys);
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 impl Engine for LiveEngine {
@@ -15968,10 +16024,12 @@ impl Engine for LiveEngine {
         {
             return false;
         }
-        // Do not pool any page directory or child tables while a PTE recovery record
-        // still targets this root (prevents a later retry from zeroing a recycled table).
+        // Do not pool any page directory or child tables while a PTE recovery record or
+        // live/quarantined Falcon video context block still targets this root.
+        self.drain_quarantined_video_ctx_blocks();
         if self.failed_pte_restores_overflow
             || self.failed_pte_restores.iter().any(|r| r.pdb == pdb)
+            || self.video_ctx_blocks.iter().any(|b| b.pdb == pdb)
         {
             return false;
         }
@@ -16577,17 +16635,31 @@ impl Engine for LiveEngine {
                 unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
             }
         }
+        self.drain_quarantined_video_ctx_blocks();
         let mut i = 0usize;
         while i < self.video_ctx_blocks.len() {
-            if self.video_ctx_blocks.as_slice()[i].0 == channel {
-                let (_, ctx_phys) = self.video_ctx_blocks.as_slice()[i];
-                let last = self.video_ctx_blocks.len() - 1;
-                if i != last {
-                    let tail = self.video_ctx_blocks.as_slice()[last];
-                    self.video_ctx_blocks.as_mut_slice()[i] = tail;
+            let entry = self.video_ctx_blocks.as_slice()[i];
+            if !entry.quarantined && entry.channel == channel {
+                let unmapped = entry.pdb == 0
+                    || entry.va == 0
+                    || self.unmap_in_pdb_checked(entry.pdb, entry.va, 0x1000, false) == status::OK;
+                if unmapped {
+                    let last = self.video_ctx_blocks.len() - 1;
+                    if i != last {
+                        let tail = self.video_ctx_blocks.as_slice()[last];
+                        self.video_ctx_blocks.as_mut_slice()[i] = tail;
+                    }
+                    let _ = self.video_ctx_blocks.pop();
+                    self.release_block(entry.phys);
+                } else {
+                    // Keep the block quarantined out of `free_blocks` until unmap + TLB
+                    // invalidation succeeds so another channel sharing this PDB can never
+                    // access a recycled page through a stale PTE (CWE-416).
+                    let slot = &mut self.video_ctx_blocks.as_mut_slice()[i];
+                    slot.channel = u32::MAX;
+                    slot.quarantined = true;
+                    i += 1;
                 }
-                let _ = self.video_ctx_blocks.pop();
-                self.release_block(ctx_phys);
             } else {
                 i += 1;
             }
@@ -17295,16 +17367,16 @@ impl Engine for LiveEngine {
             return NvStatus(0x65); // NV_ERR_TIMEOUT
         }
         // 2. Reuse or allocate a 4 KiB zeroed Falcon engine context buffer from the reusable
-        //    block pool (reclaimed in `instance_free` after channel unbind) and map into the
-        //    channel's VA space (`PDE3` at instance + 0x200).
-        let existing_ctx = self
+        //    block pool (unmapped & reclaimed in `instance_free` after channel unbind) and map
+        //    into the channel's VA space (`PDE3` at instance + 0x200).
+        self.drain_quarantined_video_ctx_blocks();
+        let existing_idx = self
             .video_ctx_blocks
             .as_slice()
             .iter()
-            .find(|&&(ch, _)| ch == channel)
-            .map(|&(_, pa)| pa);
-        let ctx_phys = if let Some(pa) = existing_ctx {
-            pa
+            .position(|b| !b.quarantined && b.channel == channel);
+        let (ctx_idx, ctx_phys) = if let Some(idx) = existing_idx {
+            (idx, self.video_ctx_blocks.as_slice()[idx].phys)
         } else {
             if !self.video_ctx_blocks.reserve_one() {
                 let cur_sched = self.rd32(SCHED_DISABLE_REG);
@@ -17324,15 +17396,47 @@ impl Engine for LiveEngine {
                 }
                 return status::NO_MEMORY;
             };
-            let _ = self.video_ctx_blocks.push((channel, pa));
-            pa
+            let idx = self.video_ctx_blocks.len();
+            let _ = self.video_ctx_blocks.push(VideoCtxBlock {
+                channel,
+                phys: pa,
+                pdb: 0,
+                va: 0,
+                quarantined: false,
+            });
+            (idx, pa)
         };
         self.pramin_zero(ctx_phys, 0x1000);
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
-        let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 && self.arch_mode.is_maxwell() {
-            let va = MAXWELL_VIDEO_CTX_VA_BASE + u64::from(channel & 0xfff) * 0x1000;
+        let target_va = if self.arch_mode.is_maxwell() {
+            MAXWELL_VIDEO_CTX_VA_BASE + u64::from(channel & 0xfff) * 0x1000
+        } else {
+            0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000
+        };
+        // Never overwrite an earlier live mapping on a different `(pdb, va)` without unmapping
+        // it first, and never collide with a still-quarantined entry for `(pde3, target_va)`.
+        let mut can_map_va = pde3 != 0
+            && (pdb_lo & 0x3) == 0
+            && !self
+                .video_ctx_blocks
+                .iter()
+                .any(|b| b.quarantined && b.pdb == pde3 && b.va == target_va);
+        if can_map_va {
+            let prev = self.video_ctx_blocks.as_slice()[ctx_idx];
+            if prev.pdb != 0 && (prev.pdb != pde3 || prev.va != target_va) {
+                if self.unmap_in_pdb_checked(prev.pdb, prev.va, 0x1000, false) == status::OK {
+                    let slot = &mut self.video_ctx_blocks.as_mut_slice()[ctx_idx];
+                    slot.pdb = 0;
+                    slot.va = 0;
+                } else {
+                    can_map_va = false;
+                }
+            }
+        }
+        let (wfi_lo, wfi_hi) = if can_map_va && self.arch_mode.is_maxwell() {
+            let va = target_va;
             let st = self.map_v1_pages_in_pdb(
                 pde3,
                 va,
@@ -17343,6 +17447,11 @@ impl Engine for LiveEngine {
                 false,
                 |_| Ok(ctx_phys),
             );
+            if st == status::OK || self.last_map_touched_ptes {
+                let slot = &mut self.video_ctx_blocks.as_mut_slice()[ctx_idx];
+                slot.pdb = pde3;
+                slot.va = va;
+            }
             if st == status::OK {
                 self.flush_bus();
                 if self.flush_tlb(pde3) {
@@ -17353,19 +17462,36 @@ impl Engine for LiveEngine {
             } else {
                 ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
             }
-        } else if pde3 != 0 && (pdb_lo & 0x3) == 0 {
-            let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
+        } else if can_map_va {
+            let va = target_va;
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
             if let Ok(pte4k) = self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
                 let pte_idx = (va >> 12) & 0x1ff;
-                self.pramin_write64(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01);
-                self.flush_bus();
-                if self.flush_tlb(pde3) {
-                    (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
-                } else {
-                    self.pramin_write64(pte4k + pte_idx * 8, 0);
-                    self.retire_created_pt_links(pde3, &mut created_links.0);
-                    ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                match self
+                    .pramin_write64_checked(pte4k + pte_idx * 8, ((ctx_phys >> 12) << 8) | 0x01)
+                {
+                    Ok(()) => {
+                        let slot = &mut self.video_ctx_blocks.as_mut_slice()[ctx_idx];
+                        slot.pdb = pde3;
+                        slot.va = va;
+                        self.flush_bus();
+                        if self.flush_tlb(pde3) {
+                            (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
+                        } else {
+                            let _ = self.pramin_write64_checked(pte4k + pte_idx * 8, 0);
+                            self.retire_created_pt_links(pde3, &mut created_links.0);
+                            ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                        }
+                    }
+                    Err((_, may_have_stored)) => {
+                        if may_have_stored {
+                            let slot = &mut self.video_ctx_blocks.as_mut_slice()[ctx_idx];
+                            slot.pdb = pde3;
+                            slot.va = va;
+                        }
+                        self.retire_created_pt_links(pde3, &mut created_links.0);
+                        ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
+                    }
                 }
             } else {
                 self.retire_created_pt_links(pde3, &mut created_links.0);
@@ -34972,5 +35098,99 @@ mod tests {
         let expected_mask = MAXWELL_NONSTALL_MASK & !PMC_BIT_MAXWELL_NVDEC0;
         assert_eq!(irq.nonstall_mask.load(Ordering::Acquire), expected_mask);
         assert!(mock.with(|m| m.extra_reg_writes.contains(&(0x644, expected_mask))));
+    }
+
+    #[test]
+    fn maxwell_video_ctx_instance_free_unmaps_and_quarantines_on_tlb_failure() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
+        eng.vram_floor = 0x100_0000;
+        eng.vram_cursor = 0x200_0000;
+
+        let pdb = eng.alloc_v1_128k().expect("pdb");
+        eng.rm_default_pdb = pdb;
+
+        // 1. Happy path: video_object_alloc maps the context block into `pdb`, and
+        //    instance_free clears the PTE, flushes TLB, and returns `ctx_phys` to `free_blocks`.
+        let ch1 = 5u32;
+        let inst1 = eng.instance_alloc(0, ch1).expect("inst1");
+        mock.with(|m| {
+            m.write64(inst1.address + 0x200, pdb);
+            m.runlist_preempt_val = 0;
+        });
+        assert_eq!(
+            eng.video_object_alloc(
+                0,
+                ch1,
+                1,
+                inst1,
+                nv_rs_core::rmapi::channel::CLASS_NVDEC_GM200
+            ),
+            status::OK
+        );
+        assert_eq!(eng.video_ctx_blocks.len(), 1);
+        let rec1 = eng.video_ctx_blocks.as_slice()[0];
+        let va1 = MAXWELL_VIDEO_CTX_VA_BASE + u64::from(ch1) * 0x1000;
+        assert_eq!(rec1.channel, ch1);
+        assert_eq!(rec1.pdb, pdb);
+        assert_eq!(rec1.va, va1);
+        assert!(!rec1.quarantined);
+        let walk1 = mmu_v1::walk_va(va1, 16).expect("walk1");
+        let raw_pde1 = mock.with(|m| m.read64(pdb + u64::from(walk1.pde_index) * 8));
+        let dec1 = mmu_v1::decode_pde_multi(raw_pde1);
+        assert_eq!(dec1.aperture_small, mmu_v1::PdeAperture::VideoMemory);
+        let pte1_addr = dec1.addr_small + u64::from(walk1.small_pte_index) * 8;
+        assert_ne!(mock.with(|m| m.read64(pte1_addr)) & 1, 0);
+
+        let tlb_before = mock.with(|m| m.tlb_flushes);
+        eng.instance_free(0, ch1, inst1);
+        assert_eq!(mock.with(|m| m.read64(pte1_addr)), 0);
+        assert!(mock.with(|m| m.tlb_flushes) > tlb_before);
+        assert!(eng.video_ctx_blocks.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&rec1.phys));
+
+        // 2. Failure path: if TLB invalidation fails during instance_free, the video ctx block
+        //    must be quarantined out of `free_blocks` (preventing CWE-416) and must block
+        //    `free_vaspace_page_dir` on a custom PDB until retry confirms invalidation.
+        let custom_pdb = eng.alloc_v1_128k().expect("custom_pdb");
+        let ch2 = 6u32;
+        let inst2 = eng.instance_alloc(0, ch2).expect("inst2");
+        mock.with(|m| {
+            m.write64(inst2.address + 0x200, custom_pdb);
+            m.runlist_preempt_val = 0;
+        });
+        assert_eq!(
+            eng.video_object_alloc(
+                0,
+                ch2,
+                2,
+                inst2,
+                nv_rs_core::rmapi::channel::CLASS_NVENC_GM200
+            ),
+            status::OK
+        );
+        let rec2 = eng.video_ctx_blocks.as_slice()[0];
+        assert_eq!(rec2.pdb, custom_pdb);
+        eng.free_blocks.clear_and_free();
+
+        mock.with(|m| m.fail_tlb_flush = true);
+        eng.instance_free(0, ch2, inst2);
+        assert!(
+            !eng.free_blocks.as_slice().contains(&rec2.phys),
+            "failed unmap/TLB flush must keep video ctx block out of free_blocks"
+        );
+        assert!(eng.has_quarantined_video_ctx_blocks());
+        assert!(!eng.free_vaspace_page_dir(0, custom_pdb));
+
+        // Once TLB invalidation recovers, draining retires the quarantined block and frees PDB.
+        mock.with(|m| m.fail_tlb_flush = false);
+        assert!(eng.free_vaspace_page_dir(0, custom_pdb));
+        assert!(!eng.has_quarantined_video_ctx_blocks());
+        assert!(eng.video_ctx_blocks.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&rec2.phys));
+        eng.clear_and_free();
     }
 }
