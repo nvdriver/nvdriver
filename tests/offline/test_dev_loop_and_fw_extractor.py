@@ -64,6 +64,7 @@ class TestDevLoopScripts(unittest.TestCase):
             if not fresh:
                 params.mkdir(parents=True)
                 (params / "uvm_sysfs_compat").write_text("Y\n")
+                (params.parent / "initstate").write_text("live\n")
             if display_status is not None:
                 (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
                 (root / "nvidia_rs_modeset.ko").touch()
@@ -279,6 +280,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        CAPTURE_TIMEOUT="10", LD_LIBRARY_PATH="/inherited")
             env.pop("LD_PRELOAD", None)
             env.pop("NV_CAPTURE_ALLOW_WORKLOAD_FAIL", None)
+            env.pop("NV_CAPTURE_ROOT", None)
+            env.pop("NV_CAPTURE_BUILD_DIR", None)
             explicit = str(root / "versioned libs") + ":/another"
             for value, sudo, expected, status in (
                 (None, True, "", 0),
@@ -406,6 +409,26 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertNotIn("sudo:rmmod", proc.stderr)
         self.assertNotIn("sudo:insmod", proc.stderr)
 
+    def test_failed_unbind_restores_persistence_without_unloading(self):
+        for options in ({}, {"bind_status": 1}, {"start_status": 1},
+                        {"verify_status": 1}, {"start_timeout": True}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload("nvidiactl nvidia-uvm",
+                    unbind_status=1, persisted=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("failed to unbind", proc.stderr)
+                self.assertIn("bash tools/bind_dev_nodes.sh --bind --only", proc.stdout)
+                self.assertNotIn("sudo:rmmod", proc.stderr)
+                self.assertNotIn("sudo:insmod", proc.stderr)
+                self.assertNotIn("health:post", calls)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 2, calls)
+                self.assertEqual(calls.count("health:pre"), 2, calls)
+                if options.get("start_timeout"):
+                    self.assertIn("systemd job may still be running", proc.stderr)
+                    self.assertNotIn("is-active --quiet", calls)
+                else:
+                    self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
+
     def test_display_timeout_does_not_restore_aliases_or_persistence(self):
         for module in ("nvidia_rs_modeset", "nvidia_rs_drm"):
             for status in (124, 1):
@@ -437,7 +460,8 @@ class TestDevLoopScripts(unittest.TestCase):
 
 
 class TestBindDevNodesArguments(unittest.TestCase):
-    def run_script(self, args, uvm_entry=None, node_names=(), unbind_success=False):
+    def run_script(self, args, uvm_entry=None, node_names=(), unbind_success=False,
+                   foreign_mount_ns=False, extra_env=None, container_marker=False):
         bash = shutil.which("bash")
         if bash is None:
             self.skipTest("bash not available")
@@ -457,10 +481,18 @@ class TestBindDevNodesArguments(unittest.TestCase):
             source = (REPO / "tools/bind_dev_nodes.sh").read_text()
             for name in ("dev", "sys", "proc"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = source.replace("/.dockerenv", f"{root}/.dockerenv").replace(
+                "/run/.containerenv", f"{root}/run/.containerenv")
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
             for name in ("nvidiactl", *node_names):
                 (root / "dev" / name).touch()
+            if container_marker:
+                (root / ".dockerenv").touch()
+            if foreign_mount_ns:
+                for pid in ("1", "self"):
+                    (root / "proc" / pid / "ns").mkdir(parents=True)
+                    (root / "proc" / pid / "ns" / "mnt").touch()
             log = root / "commands.log"
             for name in ("mountpoint", "mount", "umount", "mknod", "chmod", "rm", "rmdir",
                          "mkdir", "touch", "stat", "grep", "awk", "cat"):
@@ -473,7 +505,9 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 )
                 command.chmod(0o755)
             env = os.environ.copy()
+            env.pop("NV_RS_BIND_ALLOW_NONHOST_NS", None)
             env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
+            env.update(extra_env or {})
             proc = subprocess.run(
                 [bash, str(script), *args],
                 env=env, capture_output=True, text=True, timeout=5,
@@ -521,6 +555,21 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn("nvidia-rs-rmapi-ctl not found", proc.stderr)
                 self.assertEqual(calls, "")
+
+    def test_bind_refuses_a_foreign_mount_namespace(self):
+        proc, calls = self.run_script(["--bind"], foreign_mount_ns=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("not in the host mount namespace", proc.stderr)
+        self.assertEqual(calls, "")
+        proc, _ = self.run_script(["--bind"], foreign_mount_ns=True,
+                                  extra_env={"NV_RS_BIND_ALLOW_NONHOST_NS": "1"})
+        self.assertNotIn("not in the host mount namespace", proc.stderr)
+
+    def test_bind_refuses_a_container_marker(self):
+        proc, calls = self.run_script(["--bind"], container_marker=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("not in the host mount namespace", proc.stderr)
+        self.assertEqual(calls, "")
 
     def test_builtin_uvm_sysfs_alias_allows_binding(self):
         proc, calls = self.run_script(["--bind"], uvm_entry="nvidia_rs")
@@ -587,7 +636,8 @@ class TestBindDevNodesArguments(unittest.TestCase):
 class TestSelectedDeviceAliases(unittest.TestCase):
     def exercise(self, args, mounted=(), missing=(), foreign=(), caps=False,
                  symlink_sources=(), mount_error=0, unmount_error=False, vanish_after_ctl=False,
-                 modeset_entry=None):
+                 modeset_entry=None, stale=None, stale_fs="0:5", rdev=None):
+        real_stat = shutil.which("stat")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
@@ -607,7 +657,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 if alias not in missing:
                     (root / "dev" / src).write_text("source")
                 dest = root / "dev" / alias
-                if alias in mounted and alias not in foreign:
+                if alias in mounted and alias not in foreign and alias not in (stale or {}):
                     dest.hardlink_to(root / "dev" / src)
                 else:
                     dest.write_text("unrelated")
@@ -617,6 +667,17 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     source_path.rename(actual)
                     source_path.symlink_to(actual.name)
             (root / "dev/nvidia0-backup").write_text("unrelated")
+            # Stale aliases: the mount on the alias names its root (source) as the kernel prints it.
+            if stale is not None:
+                lines = [f"22 1 0:5 / {root}/dev rw,nosuid shared:2 - devtmpfs udev rw"]
+                # A tuple of roots gives several records at one alias, in that order (an overmount).
+                records = [(alias, mount_root) for alias, roots in stale.items()
+                           for mount_root in ((roots,) if isinstance(roots, str) else roots)]
+                for mount_id, (alias, mount_root) in enumerate(records, 30):
+                    lines.append(f"{mount_id} 22 {stale_fs} {mount_root} {root}/dev/{alias} "
+                                 "rw,nosuid shared:2 - devtmpfs udev rw")
+                (root / "proc/self").mkdir()
+                (root / "proc/self/mountinfo").write_text("\n".join(lines) + "\n")
             source = (REPO / "tools/bind_dev_nodes.sh").read_text()
             for name in ("dev", "sys", "proc"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
@@ -640,6 +701,12 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     'fi\n'
                 )
                 command.chmod(0o755)
+            if rdev:
+                # Regular files all report device 0:0; rdev gives an alias another "%t:%T" for stat.
+                cases = "".join(f'  {alias}) echo {value}; exit 0;;\n' for alias, value in rdev.items())
+                (root / "bin/stat").write_text("#!/bin/sh\nfor path do :; done\ncase \"${path##*/}\" in\n"
+                                               f"{cases}esac\nexec {real_stat} \"$@\"\n")
+                (root / "bin/stat").chmod(0o755)
             env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}", TEST_ROOT=td,
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
                        TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
@@ -665,6 +732,66 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("refusing unrelated mount", proc.stderr)
         self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_lists_alias_whose_own_source_was_deleted(self):
+        # A raw rmmod deletes /dev/nvidia-rs-uvm but leaves the bind mount; after a reload udev makes a new node.
+        for missing in (("nvidia-uvm",), ()):
+            with self.subTest(source_missing=bool(missing)):
+                proc, calls = self.exercise(["--list-bound"], mounted=("nvidia-uvm",), missing=missing,
+                                            stale={"nvidia-uvm": "/nvidia-rs-uvm//deleted"})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.split(), ["nvidia-uvm"])
+                self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_still_refuses_other_deleted_or_live_sources(self):
+        for mount_root, fs in (("/nvidia-rs-rmapi-gpu12//deleted", "0:5"), ("/nvidia-uvm//deleted", "0:5"),
+                               ("/nvidia-rs-uvm", "0:5"), ("/nvidia-rs-uvm//deleted", "0:99")):
+            with self.subTest(root=mount_root, fs=fs):
+                proc, calls = self.exercise(["--list-bound"], mounted=("nvidia-uvm",),
+                                            stale={"nvidia-uvm": mount_root}, stale_fs=fs)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("refusing unrelated mount", proc.stderr)
+                self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_snapshot_refuses_stale_record_hidden_by_another_mount(self):
+        # Two records at the alias (an unrelated mount over or under our deleted node's bind): ambiguous, refused.
+        for roots in (("/nvidia-rs-uvm//deleted", "/nvidia-uvm"), ("/nvidia-uvm", "/nvidia-rs-uvm//deleted"),
+                      ("/nvidia-rs-uvm//deleted", "/nvidia-rs-uvm//deleted")):
+            with self.subTest(roots=roots):
+                proc, calls = self.exercise(["--list-bound"], mounted=("nvidia-uvm",),
+                                            stale={"nvidia-uvm": roots})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("refusing unrelated mount", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+                self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
+
+    def test_stale_alias_with_the_live_device_number_is_kept_on_bind(self):
+        # The stale mount still opens the live device: --bind leaves it, so a failed rebind cannot drop the alias.
+        stale = {"nvidia-uvm": "/nvidia-rs-uvm//deleted"}
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm"], mounted=("nvidia-uvm",), stale=stale)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls), calls)
+
+    def test_stale_alias_is_replaced_on_bind_and_dropped_on_unbind(self):
+        stale = {"nvidia-uvm": "/nvidia-rs-uvm//deleted"}
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm"], mounted=("nvidia-uvm",), stale=stale,
+                                    rdev={"nvidia-uvm": "c3:1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        mutations = [line for line in calls if not line.startswith("mountpoint ")]
+        self.assertEqual(len(mutations), 2, calls)
+        self.assertTrue(mutations[0].startswith("umount ") and mutations[0].endswith("/dev/nvidia-uvm"), calls)
+        command, src, dst = mutations[1].rsplit(" ", 2)
+        self.assertEqual(command, "mount --bind", calls)
+        self.assertTrue(src.endswith("/dev/nvidia-rs-uvm") and dst.endswith("/dev/nvidia-uvm"), calls)
+        # A deleted node of the same name on another filesystem is not ours: --bind keeps today's handling.
+        proc, calls = self.exercise(["--bind", "--only", "nvidia-uvm"], mounted=("nvidia-uvm",), stale=stale,
+                                    stale_fs="0:99")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls), calls)
+        proc, calls = self.exercise(["--unbind", "--only", "nvidia-uvm"], mounted=("nvidia-uvm",), stale=stale)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(any(line.startswith("umount ") and line.endswith("/dev/nvidia-uvm") for line in calls),
+                        calls)
 
     def test_snapshot_reports_mountpoint_errors_without_mutation(self):
         for status in (1, 126):

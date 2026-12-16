@@ -57,6 +57,17 @@ record_alias_failure() {
     ALIAS_FAILED=1
 }
 
+# A raw rmmod without --unbind lets udev delete our node but leaves the bind mount on the alias. mountinfo then
+# shows the alias mount's root as "/<node>//deleted" on the filesystem mounted at /dev. Only that exact source
+# (this alias's own nvidia-rs node, deleted) counts as stale; any other mount stays unrelated. More than one
+# record at the alias means an overmount: the visible one cannot be told from a hidden one, so none is stale.
+stale_alias_mount() {
+    awk -v dst="$1" -v dir="${1%/*}" -v root="/${2##*/}//deleted" '
+        $5 == dir { dev = $3 }
+        $5 == dst { mnt = $3 " " $4; n++ }
+        END { exit !(n == 1 && dev != "" && mnt == dev " " root) }' /proc/self/mountinfo 2>/dev/null
+}
+
 bind_one() {
     local src="$1"
     local dst="$2"
@@ -70,6 +81,8 @@ bind_one() {
     if mountpoint -q "$dst" 2>/dev/null; then
         local dst_dev
         dst_dev=$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)
+        # A mount with the source's device number still opens the live device, stale or not: keep it rather
+        # than unmount it and risk leaving the alias offline if the new bind fails.
         if [ "$dst_dev" = "$src_dev" ]; then
             return 0
         fi
@@ -118,7 +131,8 @@ case "$MODE" in
             src=$(alias_source "$alias") || continue
             [ -e "$dst" ] || [ -L "$dst" ] || continue
             if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
-                if [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; then
+                if { [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; } &&
+                    ! stale_alias_mount "$dst" "$src"; then
                     echo "refusing unrelated mount at $dst" >&2
                     exit 1
                 fi
@@ -130,6 +144,17 @@ case "$MODE" in
         done
         exit 0 ;;
     --bind)
+        # A bind-mount made inside a container/unshare mount namespace is invisible to the host: nvidia-smi
+        # still enumerates, but cuInit then fails with NO_DEVICE (#367). Refuse unless explicitly overridden.
+        # PID 1 of a container with its own PID namespace shares the container's mount namespace, so the
+        # namespace comparison alone misses that case; the container markers cover it.
+        if [ "${NV_RS_BIND_ALLOW_NONHOST_NS:-0}" != 1 ] \
+            && { [ -e /.dockerenv ] || [ -e /run/.containerenv ] \
+                || { [ -e /proc/1/ns/mnt ] && [ -e /proc/self/ns/mnt ] \
+                    && [ ! /proc/1/ns/mnt -ef /proc/self/ns/mnt ]; }; }; then
+            echo "ABORT: not in the host mount namespace (container marker present or mount namespace differs from PID 1); bind mounts would not reach host processes. Run on the host, or set NV_RS_BIND_ALLOW_NONHOST_NS=1 to bind for this namespace only." >&2
+            exit 1
+        fi
         if stock_nvidia_loaded \
             || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } \
             || [ -d /sys/module/nvidia_drm ]; then
