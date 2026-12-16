@@ -508,18 +508,18 @@ EOF
     # so a failed write leaves the old file intact. The other order could put
     # nvidia_rs_drm (fbdev=0) in front of the stock driver trial mode is meant to bring
     # back. Both files are read back below.
-    modules_load_tmp=$(mktemp) || {
+    modules_load_tmp=$(sudo mktemp -p /etc/modules-load.d) || {
       echo "ABORT: could not stage /etc/modules-load.d/nvdriver.conf; the existing file was left unchanged." >&2
       exit 1
     }
-    if ! printf '%s\n' '# Managed by nvdriver ./install.sh (AUTOLOAD=0: no boot-time module autoload)' |
-      nvdriver_modprobe_options | tee "$modules_load_tmp" >/dev/null; then
-      rm -f "$modules_load_tmp"
+    if ! { printf '%s\n' '# Managed by nvdriver ./install.sh (AUTOLOAD=0: no boot-time module autoload)' ;
+      nvdriver_modprobe_options ;} | sudo tee "$modules_load_tmp" >/dev/null; then
+      sudo rm -f "$modules_load_tmp"
       echo "ABORT: could not write the replacement /etc/modules-load.d/nvdriver.conf; the existing file was left unchanged." >&2
       exit 1
     fi
-    if ! cat "$modules_load_tmp" | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null; then
-      rm -f "$modules_load_tmp"
+    if ! sudo mv "$modules_load_tmp" /etc/modules-load.d/nvdriver.conf; then
+      sudo rm -f "$modules_load_tmp"
       echo "ABORT: could not replace /etc/modules-load.d/nvdriver.conf; the existing file was left unchanged." >&2
       exit 1
     fi
