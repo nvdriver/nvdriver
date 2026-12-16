@@ -740,9 +740,9 @@ pub(crate) struct PostedEvent {
 
 const POSTED_EVENT_RING: usize = 256;
 
-/// An `RC_TRIGGERED` whose PF channel CPU-RM notifies (615.71.09 and later, `_kgspRpcRCTriggered`): taken by the GPU
-/// level ([`crate::ga10x_objects::rc_set_error_notifier`]) in the event pass. Plain fields: lives in zero-initialised
-/// memory.
+/// An `RC_TRIGGERED` whose CPU-RM half (`_kgspRpcRCTriggered`: error notifier from 615.71.09, client notifications
+/// in every release) runs at the GPU level ([`crate::ga10x_objects::rc_triggered`]) in the event pass. Plain fields:
+/// lives in zero-initialised memory.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RcNotify {
     /// `NV2080_ENGINE_TYPE_*` of the record (`nv2080EngineType`), written to the notifier's `info16`.
@@ -765,6 +765,11 @@ pub(crate) struct RcNotify {
     pub tsg_limit: u64,
     /// TSG scope: the first listener failure of a member an earlier pass finished; the record ends with it.
     pub notify_err: u32,
+    /// `partitionAttributionId`, the `info16` of `NV2080_NOTIFIERS_RC_ERROR`.
+    pub partition: u16,
+    /// The record has `rcChannelInfoType`: the release's handler is the 615.71.09 one (CPU-RM writes the PF channel's
+    /// error notifier, a VF record notifies nobody, a channel without an error context DMA gets its own RC event).
+    pub handler_615: bool,
 }
 
 /// How long a GPU's Xid lines have waited for a busy RC notifier ([`Ga10xGsp::rc_busy_holds_xids`]): the first pass
@@ -2794,25 +2799,23 @@ impl Ga10xGsp {
                 if report.chid != 0 && report.chid == self.scrub_watch_chid {
                     self.scrub_rc = true;
                 }
-                // 615.71.09 and later: CPU-RM writes the error notifier of a PF channel itself, since GSP-RM may skip it
-                // (`_kgspRpcRCTriggered`). Those releases' record names how the channel is found
-                // (`rcChannelInfoType`); 580.178.04's has no such field, and there GSP-RM writes the notifier (CPU-RM only
-                // with Confidential Computing, which nvidia_rs does not run).
-                if let Some(info_type) = rc.channel_info_type {
-                    self.push_rc_notify(RcNotify {
-                        engine: rc.nv2080_engine,
-                        chid: rc.chid,
-                        gfid: rc.gfid,
-                        except_type: rc.except_type,
-                        scope: rc.scope,
-                        info_type,
-                        instblk: rc.instblk_addr.unwrap_or(0),
-                        instblk_aperture: rc.instblk_aperture.unwrap_or(0),
-                        tsg_done: 0,
-                        tsg_limit: u64::MAX,
-                        notify_err: 0,
-                    });
-                }
+                // the CPU-RM half of `_kgspRpcRCTriggered` needs the GPU's channels: queued for the event pass. Which
+                // handler applies follows the release's record (`rcChannelInfoType` from 615.71.09)
+                self.push_rc_notify(RcNotify {
+                    engine: rc.nv2080_engine,
+                    chid: rc.chid,
+                    gfid: rc.gfid,
+                    except_type: rc.except_type,
+                    scope: rc.scope,
+                    info_type: rc.channel_info_type.unwrap_or(0),
+                    instblk: rc.instblk_addr.unwrap_or(0),
+                    instblk_aperture: rc.instblk_aperture.unwrap_or(0),
+                    partition: rc.partition_attribution_id,
+                    handler_615: rc.channel_info_type.is_some(),
+                    tsg_done: 0,
+                    tsg_limit: u64::MAX,
+                    notify_err: 0,
+                });
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
             Event::PostEvent(pe) => {
@@ -2969,8 +2972,8 @@ impl Ga10xGsp {
         }
     }
 
-    /// Queues an RC for [`crate::ga10x_objects::rc_set_error_notifier`] and asks for an event pass. Only a failed
-    /// allocation loses the record.
+    /// Queues an RC for [`crate::ga10x_objects::rc_triggered`] and asks for an event pass. Only a failed allocation
+    /// loses the record.
     fn push_rc_notify(&mut self, rc: RcNotify) {
         let q = &mut self.rc_notify.0;
         if q.len() == q.cap() && self.rc_notify_head > 0 {
@@ -2978,7 +2981,7 @@ impl Ga10xGsp {
         }
         if !q.reserve_one() || q.push(rc).is_none() {
             self.error(
-                b"GSP-RM: RC not queued (no memory), error notifier not written (engine, chid, type)\0",
+                b"GSP-RM: RC not queued (no memory), record not handled (engine, chid, type)\0",
                 u64::from(rc.engine),
                 u64::from(rc.chid),
                 u64::from(rc.except_type),
