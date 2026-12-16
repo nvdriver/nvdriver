@@ -401,53 +401,55 @@ gm20x_find_effective_installed_fw() {
   return 1
 }
 
-# Inspect a GM20x firmware pack (plain or kernel-supported .zst/.xz) and classify it into:
-#   full       = valid GM200 cold-boot pack (legacy ACR + GM200 netlist/PMU LS/ACR load)
-#   legacy     = valid GM204/GM206 ACR pack only (missing GM200 cold-boot records)
-#   invalid    = missing, corrupt, unsupported kernel compression header, or SHA-256 mismatch
-#   unreadable = present on disk but unreadable (or .zst without zstd decompressor)
-gm20x_pack_tier() {
+# Returns a capability bitmask for a GM20x firmware pack (plain or kernel-supported .zst/.xz):
+#  -1 = present on disk but unreadable (or .zst without zstd decompressor)
+#   0 = invalid / corrupt / missing / unsupported kernel compression / SHA-256 mismatch
+#   1 = legacy GM204/GM206 ACR usable (nonempty unload records + valid ACR section/patch bounds)
+#   2 = GM200 cold-boot core ready (netlist + PMU LS + ACR HS load; implies bit 0)
+#   4 = GM200 NVDEC0 firmware present (implies bit 1)
+#   8 = GM200 NVENC0/MSENC firmware present (implies bit 1)
+gm20x_pack_caps() {
   local path="$1" py_script
-  [ -f "$path" ] || { printf 'invalid\n'; return 0; }
+  [ -f "$path" ] || { printf '0\n'; return 0; }
   py_script='
 import hashlib, lzma, struct, subprocess, sys, zlib
 path, mode = sys.argv[1], sys.argv[2]
 try:
     raw = open(path, "rb").read() if mode == "file" else sys.stdin.buffer.read()
 except OSError:
-    print("unreadable")
+    print(-1)
     sys.exit(0)
 if path.endswith(".xz"):
     # Linux CONFIG_FW_LOADER_COMPRESS_XZ (lib/xz) supports only CHECK_NONE (0) and CHECK_CRC32 (1).
     if len(raw) < 12 or raw[:6] != b"\xfd7zXZ\x00" or raw[6] != 0 or (raw[7] & 0x0f) not in (0, 1):
-        print("invalid")
+        print(0)
         sys.exit(0)
     try:
         dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
         data = dec.decompress(raw)
         if not dec.eof or dec.unused_data:
-            print("invalid")
+            print(0)
             sys.exit(0)
     except Exception:
-        print("invalid")
+        print(0)
         sys.exit(0)
 elif path.endswith(".zst"):
     # Linux fw_decompress_zstd() rejects frames without a declared frame content size.
     if len(raw) < 5 or raw[:4] != b"\x28\xb5\x2f\xfd":
-        print("invalid")
+        print(0)
         sys.exit(0)
     fhd = raw[4]
     fcs_flag = (fhd >> 6) & 3
     single_seg = (fhd >> 5) & 1
     if fcs_flag == 0 and single_seg == 0:
-        print("invalid")
+        print(0)
         sys.exit(0)
     dict_id_flag = fhd & 3
     dict_id_sz = (0, 1, 2, 4)[dict_id_flag]
     fcs_off = 5 + (0 if single_seg else 1) + dict_id_sz
     fcs_sz = 1 if fcs_flag == 0 else (2, 4, 8)[fcs_flag - 1]
     if len(raw) < fcs_off + fcs_sz:
-        print("invalid")
+        print(0)
         sys.exit(0)
     if fcs_sz == 1:
         declared_fcs = raw[fcs_off]
@@ -462,31 +464,34 @@ elif path.endswith(".zst"):
         try:
             data = _py_zstd.decompress(raw)
         except Exception:
-            print("invalid")
+            print(0)
             sys.exit(0)
     except ImportError:
         try:
             res = subprocess.run(["zstd", "-dc"], input=raw, capture_output=True)
         except FileNotFoundError:
-            print("unreadable")
+            print(-1)
             sys.exit(0)
         if res.returncode != 0:
-            print("invalid")
+            print(0)
             sys.exit(0)
         data = res.stdout
     if len(data) != declared_fcs:
-        print("invalid")
+        print(0)
         sys.exit(0)
 else:
     data = raw
 if len(data) < 48 or not data.startswith(b"NVRSFW01"):
-    print("invalid")
+    print(0)
     sys.exit(0)
 version, count = struct.unpack_from("<II", data, 8)
 table_end = 48 + count * 64
 if version != 1 or count == 0 or count > 4096 or table_end > len(data):
-    print("invalid")
+    print(0)
     sys.exit(0)
+nvdec_descs = {0x1147028, 0x1146ff8, 0x1147040, 0x1147010, 0x1147598}
+nvenc_descs = {0x114ac88, 0x114adc0, 0x114aee0}
+optional_video_descs = nvdec_descs | nvenc_descs
 descs = set()
 nonempty_descs = set()
 first_tagged = {}
@@ -498,32 +503,35 @@ for i in range(count):
     off = 48 + i * 64
     desc, bundle, tag, decoded, stored, flags, rec_off = struct.unpack_from("<IIIIIII", data, off)
     if rec_off < table_end or rec_off + stored > len(data):
-        print("invalid")
+        print(0)
+        sys.exit(0)
+    if desc in descs:
+        print(0)
         sys.exit(0)
     payload = data[rec_off : rec_off + stored]
+    expected_sha = data[off + 32 : off + 64]
+    if hashlib.sha256(payload).digest() != expected_sha:
+        print(0)
+        sys.exit(0)
+    descs.add(desc)
+    decode_ok = True
+    decoded_bytes = b""
     if (flags & 1) == 0:
         if decoded != stored:
-            print("invalid")
+            print(0)
             sys.exit(0)
         decoded_bytes = payload
     else:
         try:
             decoded_bytes = zlib.decompress(payload, -15)
         except zlib.error:
-            print("invalid")
+            decode_ok = False
+        if decode_ok and len(decoded_bytes) != decoded:
+            decode_ok = False
+        if not decode_ok and desc not in optional_video_descs:
+            print(0)
             sys.exit(0)
-        if len(decoded_bytes) != decoded:
-            print("invalid")
-            sys.exit(0)
-    if desc in descs:
-        print("invalid")
-        sys.exit(0)
-    expected_sha = data[off + 32 : off + 64]
-    if hashlib.sha256(payload).digest() != expected_sha:
-        print("invalid")
-        sys.exit(0)
-    descs.add(desc)
-    nonempty = decoded > 0 and stored > 0
+    nonempty = decode_ok and decoded > 0 and stored > 0
     if nonempty:
         nonempty_descs.add(desc)
     # Match driver first-match selection by bundle/tag: a leading empty or undersized record
@@ -574,38 +582,43 @@ has_unload_sig = (
     and (sig_dbg is None or sig_dbg >= 16)
 )
 legacy_ok = legacy_acr_tagged.issubset(nonempty_tagged) and acr_hdrs_ok and has_unload_loc and has_unload_sig
+if not legacy_ok:
+    print(0)
+    sys.exit(0)
+caps = 1
 gm200_descs = {
     0x11482b8, 0x1148ac8, 0x11492f0, 0x11493f8,
     0x1149c80, 0x114a478, 0x114a568, 0x114b0d8,
-    0x1147028, 0x1146ff8, 0x1147040, 0x1147010, 0x1147598,
-    0x114ac88, 0x114adc0, 0x114aee0,
 }
 gm200_tagged = {
     (0x1143790, 0x12), (0x1143790, 0x23),
 }
-full_ok = legacy_ok and gm200_descs.issubset(nonempty_descs) and gm200_tagged.issubset(nonempty_tagged)
-if full_ok:
-    print("full")
-elif legacy_ok:
-    print("legacy")
-else:
-    print("invalid")
+core_ok = gm200_descs.issubset(nonempty_descs) and gm200_tagged.issubset(nonempty_tagged)
+if core_ok:
+    caps |= 2
+    nvdec_descs = {0x1147028, 0x1146ff8, 0x1147040, 0x1147010, 0x1147598}
+    nvenc_descs = {0x114ac88, 0x114adc0, 0x114aee0}
+    if nvdec_descs.issubset(nonempty_descs):
+        caps |= 4
+    if nvenc_descs.issubset(nonempty_descs):
+        caps |= 8
+print(caps)
 '
   if [ -r "$path" ]; then
     python3 -c "$py_script" "$path" "file"
   else
-    local tier="" cat_rc=0
-    tier=$(sudo cat -- "$path" 2>/dev/null | python3 -c "$py_script" "$path" "stdin"; exit "${PIPESTATUS[0]}") || cat_rc=$?
-    if [ "$cat_rc" -ne 0 ] || [ -z "$tier" ]; then
-      printf 'unreadable\n'
+    local caps="" cat_rc=0
+    caps=$(sudo cat -- "$path" 2>/dev/null | python3 -c "$py_script" "$path" "stdin"; exit "${PIPESTATUS[0]}") || cat_rc=$?
+    if [ "$cat_rc" -ne 0 ] || [ -z "$caps" ]; then
+      printf -- '-1\n'
     else
-      printf '%s\n' "$tier"
+      printf '%s\n' "$caps"
     fi
   fi
 }
 
 is_valid_gm20x_pack() {
-  [ "$(gm20x_pack_tier "$1")" = "full" ]
+  [ "$(gm20x_pack_caps "$1")" -eq 15 ]
 }
 
 strip_modprobe_quotes() {
@@ -833,32 +846,37 @@ gm200_runtime_target_present() {
 # Validate and publish a staged gm20x.fw snapshot into /lib/firmware so a stale/incomplete
 # cached pack cannot overwrite or shadow a known-good installed pack (plain or compressed).
 publish_gm20x_pack_snapshot() {
-  local src_label="$1" tmp_file="$2" dst_dir="$3" dst_file="$4" staged_tier existing_cand installed_tier fw_rel
-  staged_tier=$(gm20x_pack_tier "$tmp_file")
-  if [ "$staged_tier" = "invalid" ] || [ "$staged_tier" = "unreadable" ]; then
+  local src_label="$1" tmp_file="$2" dst_dir="$3" dst_file="$4" staged_caps existing_cand installed_caps fw_rel
+  staged_caps=$(gm20x_pack_caps "$tmp_file")
+  if [ "$staged_caps" -le 0 ]; then
     echo "WARN: skipping corrupt/empty staged $src_label; leaving any existing /lib/firmware copy intact." >&2
     sudo rm -f -- "$tmp_file" 2>/dev/null || true
     return 0
-  elif [ "$staged_tier" = "legacy" ]; then
+  fi
+  if [ "$staged_caps" -ne 15 ]; then
     fw_rel="${dst_file#/lib/firmware/}"
     existing_cand=$(gm20x_find_effective_installed_fw "$fw_rel" || true)
     if [ -n "$existing_cand" ]; then
-      installed_tier=$(gm20x_pack_tier "$existing_cand")
-      if [ "$installed_tier" = "full" ] || [ "$installed_tier" = "unreadable" ]; then
-        echo "WARN: skipping legacy-only staged $src_label; preserving existing $existing_cand." >&2
+      installed_caps=$(gm20x_pack_caps "$existing_cand")
+      if [ "$installed_caps" -lt 0 ] || (( (installed_caps & ~staged_caps) != 0 )); then
+        echo "WARN: skipping staged $src_label (caps=$staged_caps); preserving existing $existing_cand (caps=$installed_caps) to avoid downgrading engine firmware." >&2
         sudo rm -f -- "$tmp_file" 2>/dev/null || true
         return 0
       fi
     fi
     if [ -f "$dst_file" ] && [ "$dst_file" != "$existing_cand" ]; then
-      installed_tier=$(gm20x_pack_tier "$dst_file")
-      if [ "$installed_tier" = "full" ] || [ "$installed_tier" = "unreadable" ]; then
-        echo "WARN: skipping legacy-only staged $src_label; preserving existing $dst_file." >&2
+      installed_caps=$(gm20x_pack_caps "$dst_file")
+      if [ "$installed_caps" -lt 0 ] || (( (installed_caps & ~staged_caps) != 0 )); then
+        echo "WARN: skipping staged $src_label (caps=$staged_caps); preserving existing $dst_file (caps=$installed_caps) to avoid downgrading engine firmware." >&2
         sudo rm -f -- "$tmp_file" 2>/dev/null || true
         return 0
       fi
     fi
-    echo "WARN: installing legacy-only $src_label (usable for GM204/GM206 ACR, missing GM200 cold-boot records)." >&2
+    if [ "$staged_caps" -eq 1 ]; then
+      echo "WARN: installing legacy-only $src_label (usable for GM204/GM206 ACR, missing GM200 cold-boot records)." >&2
+    else
+      echo "note: installing GM200 firmware pack $src_label (caps=$staged_caps; some optional NVDEC/NVENC blobs absent)." >&2
+    fi
   fi
   if ! sudo install -d -m 0755 "$dst_dir"; then
     sudo rm -f -- "$tmp_file" 2>/dev/null || true
@@ -875,10 +893,10 @@ publish_gm20x_pack_snapshot() {
 qualify_gm200_runtime_firmware() {
   gm200_runtime_target_present || return 0
   local fw_rel="nvidia-rs/580.178.04/gm20x.fw"
-  local staged_tier="missing" cand="" cand_tier="missing" dir suf dirs_out pass_nonregular=""
+  local staged_caps=0 cand="" cand_caps=0 dir suf dirs_out pass_nonregular=""
   local -a dirs=() suffixes=()
   if [ -n "$STAGED_GM20X_SNAPSHOT" ] && [ -e "$STAGED_GM20X_SNAPSHOT" ]; then
-    staged_tier=$(gm20x_pack_tier "$STAGED_GM20X_SNAPSHOT")
+    staged_caps=$(gm20x_pack_caps "$STAGED_GM20X_SNAPSHOT")
   fi
   dirs_out=$(gm20x_fw_search_dirs)
   mapfile -t dirs <<<"$dirs_out"
@@ -897,25 +915,34 @@ qualify_gm200_runtime_firmware() {
       fi
       # If a verified full staged snapshot will be published at /lib/firmware/$fw_rel, it
       # becomes the plain file Linux loads (beating compressed variants in higher dirs).
-      if [ "$staged_tier" = "full" ]; then
+      if [ "$staged_caps" -eq 15 ]; then
         return 0
       fi
-      if [ -f "$cand" ]; then
-        cand_tier=$(gm20x_pack_tier "$cand")
-        if [ "$cand_tier" = "full" ]; then
+      if [ "$staged_caps" -gt 0 ] && (( (staged_caps & 2) != 0 )); then
+        if [ ! -f "$cand" ]; then
           return 0
         fi
-        echo "ABORT: GM200 GPU detected with runtime_engines=1, but no verified full GM200 firmware pack" >&2
-        echo "       ($fw_rel) is available (staged=$staged_tier, installed=$cand_tier)." >&2
+        cand_caps=$(gm20x_pack_caps "$cand")
+        if [ "$cand_caps" -ge 0 ]; then
+          return 0
+        fi
+      fi
+      if [ -f "$cand" ]; then
+        cand_caps=$(gm20x_pack_caps "$cand")
+        if [ "$cand_caps" -gt 0 ] && (( (cand_caps & 2) != 0 )); then
+          return 0
+        fi
+        echo "ABORT: GM200 GPU detected with runtime_engines=1, but no verified GM200 core firmware pack" >&2
+        echo "       ($fw_rel) is available (staged_caps=$staged_caps, installed_caps=$cand_caps)." >&2
         echo "       Leaving the running driver untouched. Extract gm20x.fw from 580.178.04 nv-kernel.o_binary" >&2
         echo "       or pass MODPROBE_ARGS=\"runtime_engines=0 pci_target=*\" for display/probe-only mode." >&2
         exit 1
       fi
     elif [ -f "$cand" ]; then
-      cand_tier=$(gm20x_pack_tier "$cand")
-      if [ "$cand_tier" != "full" ]; then
+      cand_caps=$(gm20x_pack_caps "$cand")
+      if [ "$cand_caps" -le 0 ] || (( (cand_caps & 2) == 0 )); then
         echo "ABORT: GM200 GPU detected with runtime_engines=1, and higher-precedence firmware path" >&2
-        echo "       $cand shadows /lib/firmware/$fw_rel with tier=$cand_tier (need full)." >&2
+        echo "       $cand shadows /lib/firmware/$fw_rel with caps=$cand_caps (need GM200 core bit 2)." >&2
         echo "       Leaving the running driver untouched. Replace or remove $cand and rerun." >&2
         exit 1
       fi
@@ -940,15 +967,15 @@ qualify_gm200_runtime_firmware() {
       cand="$dir/$fw_rel$suf"
       pass_nonregular=""
       if [ -f "$cand" ]; then
-        cand_tier=$(gm20x_pack_tier "$cand")
-        if [ "$cand_tier" != "full" ]; then
+        cand_caps=$(gm20x_pack_caps "$cand")
+        if [ "$cand_caps" -le 0 ] || (( (cand_caps & 2) == 0 )); then
           if [ "$dir" != "/lib/firmware" ]; then
             echo "ABORT: GM200 GPU detected with runtime_engines=1, and higher-precedence firmware path" >&2
-            echo "       $cand shadows /lib/firmware/$fw_rel with tier=$cand_tier (need full)." >&2
+            echo "       $cand shadows /lib/firmware/$fw_rel with caps=$cand_caps (need GM200 core bit 2)." >&2
             echo "       Leaving the running driver untouched. Replace or remove $cand and rerun." >&2
           else
-            echo "ABORT: GM200 GPU detected with runtime_engines=1, but no verified full GM200 firmware pack" >&2
-            echo "       ($fw_rel) is available (staged=$staged_tier, installed=$cand_tier)." >&2
+            echo "ABORT: GM200 GPU detected with runtime_engines=1, but no verified GM200 core firmware pack" >&2
+            echo "       ($fw_rel) is available (staged_caps=$staged_caps, installed_caps=$cand_caps)." >&2
             echo "       Leaving the running driver untouched. Extract gm20x.fw from 580.178.04 nv-kernel.o_binary" >&2
             echo "       or pass MODPROBE_ARGS=\"runtime_engines=0 pci_target=*\" for display/probe-only mode." >&2
           fi
@@ -966,8 +993,8 @@ qualify_gm200_runtime_firmware() {
       exit 1
     fi
   done
-  echo "ABORT: GM200 GPU detected with runtime_engines=1, but no verified full GM200 firmware pack" >&2
-  echo "       ($fw_rel) is available (staged=$staged_tier, installed=missing)." >&2
+  echo "ABORT: GM200 GPU detected with runtime_engines=1, but no verified GM200 core firmware pack" >&2
+  echo "       ($fw_rel) is available (staged_caps=$staged_caps, installed_caps=0)." >&2
   echo "       Leaving the running driver untouched. Extract gm20x.fw from 580.178.04 nv-kernel.o_binary" >&2
   echo "       or pass MODPROBE_ARGS=\"runtime_engines=0 pci_target=*\" for display/probe-only mode." >&2
   exit 1

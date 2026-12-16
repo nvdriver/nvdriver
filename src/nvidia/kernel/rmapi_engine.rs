@@ -16208,14 +16208,52 @@ impl Engine for LiveEngine {
         offset: u64,
         bytes: &[u8],
     ) -> NvStatus {
+        let Some(base) = address.checked_add(offset) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if (base & 3) != 0 && bytes.len() >= 4 {
+            return status::INVALID_ARGUMENT;
+        }
         let mut i = 0usize;
         while i + 4 <= bytes.len() {
+            let Some(p) = base.checked_add(i as u64) else {
+                return status::INVALID_ARGUMENT;
+            };
             let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-            self.pramin_write32(address + offset + (i as u64), w);
+            if let Err(st) = self.pramin_write32_checked(p, w) {
+                return st;
+            }
             i += 4;
         }
-        self.flush_bus();
-        status::OK
+        let rem = bytes.len() - i;
+        if rem != 0 {
+            let Some(tail_addr) = base.checked_add(i as u64) else {
+                return status::INVALID_ARGUMENT;
+            };
+            let byte_in_word = (tail_addr & 3) as usize;
+            if byte_in_word + rem > 4 {
+                return status::INVALID_ARGUMENT;
+            }
+            let word_addr = tail_addr & !3;
+            let Some(cur) = self.pramin_read32_checked(word_addr) else {
+                return status::INVALID_STATE;
+            };
+            // Merge trailing bytes with explicit shifts so LLVM never lowers to `memcpy`.
+            let mut merged = cur;
+            let mut k = 0usize;
+            while k < rem {
+                let shift = (byte_in_word + k) * 8;
+                merged = (merged & !(0xffu32 << shift)) | (u32::from(bytes[i + k]) << shift);
+                k += 1;
+            }
+            if let Err(st) = self.pramin_write32_checked(word_addr, merged) {
+                return st;
+            }
+        }
+        match self.flush_bus_checked() {
+            Ok(()) => status::OK,
+            Err(st) => st,
+        }
     }
 
     fn video_notify_end(&mut self, _gpu: u32, _address: u64) {}
