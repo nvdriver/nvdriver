@@ -2605,6 +2605,18 @@ impl System {
     }
 }
 
+/// `memSetSysmemCacheAttrib`: the sysmem cache type is fixed at allocation from the
+/// coherency bits of `NV_MEMORY_ALLOCATION_PARAMS.attr[31:29]` (0 uncached, 1 cached,
+/// 2 write-combined). The NVOS33 mmap flags do not retroactively change it.
+/// `NV_MEMORY_CACHED` is 0, `UNCACHED` 1, `WRITECOMBINED` 2.
+pub fn sysmem_cache(coherency: u32) -> u32 {
+    match coherency {
+        0 => 1,
+        2 => 2,
+        _ => 0,
+    }
+}
+
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
     system_for_arch(block, false)
@@ -2643,12 +2655,7 @@ pub fn system_for_geom(
     params.set_physicality(if contiguous { 2 } else { 1 });
     params.offset = 0;
     params.limit = params.size - 1;
-    // memSetSysmemCacheAttrib: NV_MEMORY_CACHED is 0, UNCACHED 1, WRITECOMBINED 2.
-    let cache = match params.coherency() {
-        0 => 1,
-        2 => 2,
-        _ => 0,
-    };
+    let cache = sysmem_cache(params.coherency());
     let request = System {
         size: params.size,
         page,
