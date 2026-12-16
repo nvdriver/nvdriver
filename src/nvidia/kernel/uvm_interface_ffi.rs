@@ -4326,13 +4326,30 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_log_encryption(csl_ctx: u64, buffer
     }
 }
 
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_csl_encrypt(
+#[inline]
+fn csl_derive_nonce(iv: &[u8; 12], mask: &[u8; 12]) -> [u8; 12] {
+    [
+        iv[0] ^ mask[0],
+        iv[1] ^ mask[1],
+        iv[2] ^ mask[2],
+        iv[3] ^ mask[3],
+        iv[4] ^ mask[4],
+        iv[5] ^ mask[5],
+        iv[6] ^ mask[6],
+        iv[7] ^ mask[7],
+        iv[8] ^ mask[8],
+        iv[9] ^ mask[9],
+        iv[10] ^ mask[10],
+        iv[11] ^ mask[11],
+    ]
+}
+
+unsafe fn csl_crypt(
     csl_ctx: u64,
     input: *const u8,
     output: *mut u8,
     len: usize,
+    encrypt: bool,
 ) -> u32 {
     unsafe {
         if input.is_null() || output.is_null() || len == 0 {
@@ -4342,26 +4359,45 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_encrypt(
         let Some(ctx) = csl_find_mut(csl_ctx) else {
             return CSL_NV_ERR_INVALID_ARGUMENT;
         };
-        if csl_increment_iv_raw(ctx.mode, &mut ctx.enc_iv, 1).is_err() {
+        let (key, iv, iv_mask, msg_count, byte_count) = if encrypt {
+            (
+                &ctx.enc_key,
+                &mut ctx.enc_iv,
+                &ctx.enc_iv_mask,
+                &mut ctx.enc_msg_count,
+                &mut ctx.enc_bytes,
+            )
+        } else {
+            (
+                &ctx.dec_key,
+                &mut ctx.dec_iv,
+                &ctx.dec_iv_mask,
+                &mut ctx.dec_msg_count,
+                &mut ctx.dec_bytes,
+            )
+        };
+        if csl_increment_iv_raw(ctx.mode, iv, 1).is_err() {
             return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
         }
-        let mut nonce = [0u8; 12];
-        let mut i = 0usize;
-        while i < 12 {
-            nonce[i] = ctx.enc_iv[i] ^ ctx.enc_iv_mask[i];
-            i += 1;
-        }
+        let nonce = csl_derive_nonce(iv, iv_mask);
         let mut tag = [0u8; 16];
-        aes256_gcm_crypt(&ctx.enc_key, &nonce, &[], input, output, len, true, &mut tag);
-        let mut j = 0usize;
-        while j < 16 {
-            ctx.last_tag[j] = tag[j];
-            j += 1;
-        }
-        ctx.enc_msg_count = ctx.enc_msg_count.wrapping_add(1);
-        ctx.enc_bytes = ctx.enc_bytes.wrapping_add(len as u64);
+        aes256_gcm_crypt(key, &nonce, &[], input, output, len, encrypt, &mut tag);
+        nv_rs_core::le::idx::copy(&mut ctx.last_tag, &tag);
+        *msg_count = msg_count.wrapping_add(1);
+        *byte_count = byte_count.wrapping_add(len as u64);
         CSL_NV_OK
     }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_csl_encrypt(
+    csl_ctx: u64,
+    input: *const u8,
+    output: *mut u8,
+    len: usize,
+) -> u32 {
+    unsafe { csl_crypt(csl_ctx, input, output, len, true) }
 }
 
 #[unsafe(no_mangle)]
@@ -4372,43 +4408,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_decrypt(
     output: *mut u8,
     len: usize,
 ) -> u32 {
-    unsafe {
-        if input.is_null() || output.is_null() || len == 0 {
-            return CSL_NV_ERR_INVALID_ARGUMENT;
-        }
-        let _guard = LockGuard::acquire();
-        let Some(ctx) = csl_find_mut(csl_ctx) else {
-            return CSL_NV_ERR_INVALID_ARGUMENT;
-        };
-        if csl_increment_iv_raw(ctx.mode, &mut ctx.dec_iv, 1).is_err() {
-            return CSL_NV_ERR_INSUFFICIENT_RESOURCES;
-        }
-        let mut nonce = [0u8; 12];
-        let mut i = 0usize;
-        while i < 12 {
-            nonce[i] = ctx.dec_iv[i] ^ ctx.dec_iv_mask[i];
-            i += 1;
-        }
-        let mut tag = [0u8; 16];
-        aes256_gcm_crypt(
-            &ctx.dec_key,
-            &nonce,
-            &[],
-            input,
-            output,
-            len,
-            false,
-            &mut tag,
-        );
-        let mut j = 0usize;
-        while j < 16 {
-            ctx.last_tag[j] = tag[j];
-            j += 1;
-        }
-        ctx.dec_msg_count = ctx.dec_msg_count.wrapping_add(1);
-        ctx.dec_bytes = ctx.dec_bytes.wrapping_add(len as u64);
-        CSL_NV_OK
-    }
+    unsafe { csl_crypt(csl_ctx, input, output, len, false) }
 }
 
 #[unsafe(no_mangle)]
@@ -4949,5 +4949,15 @@ mod gsp_root_recovery_tests {
         );
         assert_eq!(writes, [None, Some(previous), None, Some(previous)]);
         assert_eq!(recovery.retry(|_| panic!("only invalidation remains"), || Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn csl_derive_nonce_xors_all_twelve_bytes() {
+        let iv = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76];
+        let mask = [0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x0f, 0x2d, 0x4b, 0x69];
+        assert_eq!(
+            csl_derive_nonce(&iv, &mask),
+            [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x1f, 0x1f, 0x1f]
+        );
     }
 }
