@@ -22,7 +22,7 @@ implementation or runtime-support claim.
 
 PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`.
 Upstream `master` is now
-`ec0724889f3e0302b65f9a1cf6e54fed2904b539`, 55 commits after the
+`3222e0c6abdaee895f7df4b52284884eafa74a8d`, 56 commits after the
 `ac1dd0bb` snapshot above.  The relevant additions are metadata, tests, and
 Maxwell/Pascal work: #1668 adds a Maxwell MMU-v1 regression fixture, #1636
 adds the stock-parity `GR_GET_CAPS` control for Maxwell/Pascal, #1686 records
