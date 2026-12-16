@@ -2350,15 +2350,15 @@ impl Ga10xGpu {
         self.mem.fini();
         let mut dma_leaked = false;
         let mut pending_hbm_baseline = 0u32;
-        if !self.gsp.is_null() {
-            let gsp = unsafe { &mut *self.gsp };
-            let fini = gsp.fini();
+        let gsp_ptr = self.gsp;
+        if !gsp_ptr.is_null() {
+            let fini = unsafe { &mut *gsp_ptr }.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
                 dma_leaked = !self.sys.close();
-                drop(unsafe { Heap::from_raw(self.gsp) });
                 self.gsp = ptr::null_mut();
+                drop(unsafe { Heap::from_raw(gsp_ptr) });
             } else {
                 dma_leaked = true;
                 ga10x_gsp::error(
@@ -2413,17 +2413,19 @@ impl Ga10xGpu {
             crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
         }
         self.mem.fini();
-        if !self.gsp.is_null() {
-            unsafe { &mut *self.gsp }.release_os();
+        let gsp_ptr = self.gsp;
+        if !gsp_ptr.is_null() {
+            unsafe { &mut *gsp_ptr }.release_os();
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
     }
 
     fn abandon_dma(&mut self) -> bool {
-        if !self.gsp.is_null() && unsafe { &mut *self.gsp }.abandon_dma_pci() {
-            drop(unsafe { Heap::from_raw(self.gsp) });
+        let gsp_ptr = self.gsp;
+        if !gsp_ptr.is_null() && unsafe { &mut *gsp_ptr }.abandon_dma_pci() {
             self.gsp = ptr::null_mut();
+            drop(unsafe { Heap::from_raw(gsp_ptr) });
         }
         self.sys.abandon_pci() && self.gsp.is_null()
     }
