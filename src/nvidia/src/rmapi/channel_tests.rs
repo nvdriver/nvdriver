@@ -62,9 +62,15 @@ pub(super) struct RecordingEngine {
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
+    default_pdb: Option<u64>,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
+    quarantined_groups: Vec<u32>,
+    retained_gr_pdbs: Vec<u64>,
+    rm_bound_channels: Vec<(u32, u32)>,
+    rm_active_groups: Vec<u32>,
+    allow_vram_dma_map: bool,
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
@@ -94,10 +100,16 @@ impl Default for RecordingEngine {
             timeslice: None,
             dummy: None,
             pascal_pool: None,
+            default_pdb: None,
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
             pinned_userd_block_owner: None,
+            quarantined_groups: Vec::new(),
+            retained_gr_pdbs: Vec::new(),
+            rm_bound_channels: Vec::new(),
+            rm_active_groups: Vec::new(),
+            allow_vram_dma_map: false,
             instances: 0,
         }
     }
@@ -121,6 +133,9 @@ impl RecordingEngine {
 impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
+    }
+    fn default_page_dir(&mut self, _: u32) -> Option<u64> {
+        self.default_pdb
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
@@ -257,6 +272,40 @@ impl Engine for RecordingEngine {
         *word = *word & !clear | set;
         self.result("modify")
     }
+    fn group_id_available(&self, _: u32, group: u32) -> bool {
+        !self.quarantined_groups.contains(&group)
+    }
+    fn has_retained_rm_gr_ctx_in_pdb(&self, _: u32, space_pdb: u64) -> bool {
+        self.retained_gr_pdbs.contains(&space_pdb)
+    }
+    fn map_default_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
+        if self.allow_vram_dma_map {
+            status::OK
+        } else {
+            status::NOT_SUPPORTED
+        }
+    }
+    fn map_space_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
+        if self.allow_vram_dma_map {
+            status::OK
+        } else {
+            status::NOT_SUPPORTED
+        }
+    }
+    fn unmap_default_vram_checked(&mut self, _: u32, _: u64, _: u64, _: bool) -> NvStatus {
+        if self.allow_vram_dma_map {
+            status::OK
+        } else {
+            status::NOT_SUPPORTED
+        }
+    }
+    fn unmap_space(&mut self, _: u32, _: u64, _: u64, _: u64) -> NvStatus {
+        if self.allow_vram_dma_map {
+            status::OK
+        } else {
+            status::NOT_SUPPORTED
+        }
+    }
     fn userd_block_available(&self, _: u32, block: u32, owner: u64) -> bool {
         if self.unavailable_userd_block == Some(block) {
             return false;
@@ -370,7 +419,19 @@ impl Engine for RecordingEngine {
             u8::from(object.external_space),
             u8::from(object.first_in_group)
         ));
-        self.result("gr-alloc")
+        let st = self.result("gr-alloc");
+        if st == status::OK && !object.external_space {
+            if !self.rm_active_groups.contains(&object.group) {
+                self.rm_active_groups.push(object.group);
+            }
+            if !self
+                .rm_bound_channels
+                .contains(&(object.group, object.channel))
+            {
+                self.rm_bound_channels.push((object.group, object.channel));
+            }
+        }
+        st
     }
     fn gr_object_free(&mut self, _: u32, object: &GrObject) {
         self.log.push(format!(
@@ -379,6 +440,15 @@ impl Engine for RecordingEngine {
             object.channel,
             u8::from(object.first_in_group)
         ));
+        if !object.external_space {
+            if object.unbind_instance {
+                self.rm_bound_channels
+                    .retain(|&(g, c)| !(g == object.group && c == object.channel));
+            }
+            if object.release_rm_ctx {
+                self.rm_active_groups.retain(|&g| g != object.group);
+            }
+        }
     }
     fn gr_context_buffers(
         &mut self,
@@ -7386,4 +7456,283 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, vec![0, 1]);
+}
+
+#[test]
+fn rm_managed_graphics_channel_joins_scheduled_group_and_skips_external_siblings() {
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    let rm_space = 0x5c00_0008;
+    let rm_tsg = 0x5c00_0015;
+    let obj_3d = 0x5c00_0060;
+    let mut space_params = [0u8; 56];
+    space_params[40..48].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    assert_eq!(
+        world
+            .alloc(DEVICE, rm_space, vaspace::CLASS_VASPACE, &space_params)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                rm_tsg,
+                channel::CLASS_GROUP,
+                &group_params(0, rm_space, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(rm_tsg, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(world.alloc(CH0, obj_3d, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    assert_eq!(
+        world.control(rm_tsg, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(rm_tsg, CH1, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
+    );
+    let log = world.engine.take();
+    assert!(log
+        .iter()
+        .any(|l| l.starts_with("gr-alloc ") && l.ends_with("first=0")));
+    assert!(log.iter().any(|l| l.starts_with("bind ch=1 ")));
+    assert!(log.iter().any(|l| l == "enable ch=1"));
+}
+
+#[test]
+fn mixed_external_and_rm_tsg_binds_and_retires_rm_siblings_independently() {
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    let rm_space = 0x5c00_0101;
+    let mixed_tsg = 0x5c00_0102;
+    let sh_rm_a = 0x5c00_0103;
+    let sh_ext_b = 0x5c00_0104;
+    let sh_rm_c = 0x5c00_0105;
+    let ch_a = 0x5c00_0106;
+    let ch_b = 0x5c00_0107;
+    let ch_c = 0x5c00_0108;
+    let obj_b = 0x5c00_0109;
+    let obj_a = 0x5c00_010a;
+    let mut space_params = [0u8; 56];
+    space_params[40..48].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    assert_eq!(
+        world
+            .alloc(DEVICE, rm_space, vaspace::CLASS_VASPACE, &space_params)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                mixed_tsg,
+                channel::CLASS_GROUP,
+                &group_params(0, 0, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                mixed_tsg,
+                sh_rm_a,
+                channel::CLASS_SHARE,
+                &share_params(rm_space, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                mixed_tsg,
+                sh_ext_b,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                mixed_tsg,
+                sh_rm_c,
+                channel::CLASS_SHARE,
+                &share_params(rm_space, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(mixed_tsg, ch_a, &ChannelParams::workload(0, 0, sh_rm_a))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(mixed_tsg, ch_b, &ChannelParams::workload(1, 0, sh_ext_b))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(mixed_tsg, ch_c, &ChannelParams::workload(2, 0, sh_rm_c))
+            .0,
+        0
+    );
+    let gid = world
+        .node
+        .classes
+        .channels
+        .group(world.client, mixed_tsg)
+        .unwrap()
+        .id;
+    let id_a = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, ch_a)
+        .unwrap()
+        .id;
+    let id_c = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, ch_c)
+        .unwrap()
+        .id;
+
+    // Allocate external GR object on B first, then RM GR object on A: both RM siblings A & C bind.
+    assert_eq!(world.alloc(ch_b, obj_b, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    assert!(world.engine.rm_bound_channels.is_empty());
+    assert_eq!(world.alloc(ch_a, obj_a, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    assert!(world.engine.rm_active_groups.contains(&gid));
+    assert!(world.engine.rm_bound_channels.contains(&(gid, id_a)));
+    assert!(world.engine.rm_bound_channels.contains(&(gid, id_c)));
+
+    // Freeing A (the last RM GR object) while B (external) remains evicts A & C and releases RM ctx.
+    assert_eq!(world.free(obj_a), 0);
+    assert!(!world.engine.rm_active_groups.contains(&gid));
+    assert!(world.engine.rm_bound_channels.is_empty());
+    assert_eq!(world.free(obj_b), 0);
+}
+
+#[test]
+fn device_default_alias_and_retained_gr_ctx_block_low_va_global_overwrites_and_quarantined_gid_skips(
+) {
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    world.engine.allow_vram_dma_map = true;
+    // Allow device-default VA space (va_mode = 0) so index-3 DeviceDefault alias can be created.
+    let dev2 = 0x5c00_0201;
+    let alias_space = 0x5c00_0202;
+    let tsg1 = 0x5c00_0203;
+    let ch_alias = 0x5c00_0204;
+    let obj_gr = 0x5c00_0205;
+    let tsg2 = 0x5c00_0208;
+    let mut dev_params = [0u8; 56];
+    let client2 = world.root(0x2222);
+    world.client = client2;
+    world.who.owner = 0x2222;
+    put(&mut dev_params, 4, client2);
+    assert_eq!(world.alloc(client2, dev2, 0x80, &dev_params).0, 0);
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client2);
+    assert_eq!(world.alloc(dev2, USERD, memory::CLASS_VIDEO, &video).0, 0);
+    let mut alias_params = [0u8; 56];
+    put(&mut alias_params, 0, 3); // index 3 = DeviceDefault
+    assert_eq!(
+        world
+            .alloc(dev2, alias_space, vaspace::CLASS_VASPACE, &alias_params)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                dev2,
+                tsg1,
+                channel::CLASS_GROUP,
+                &group_params(0, alias_space, 1),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg1, ch_alias, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(ch_alias, obj_gr, channel::CLASS_3D_VOLTA, &[])
+            .0,
+        0
+    );
+
+    // Fixed map into space 0 (default PDB) at 0x1_0000_6000.
+    let map_fixed = |world: &mut World, va: u64| {
+        let mut top = [0u8; 0x40];
+        put(&mut top, 0, client2);
+        put(&mut top, 4, dev2);
+        put(&mut top, 8, dev2);
+        put(&mut top, 12, USERD);
+        top[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        put(&mut top, 32, 0x0000_8000); // FLAG_DMA_OFFSET_FIXED
+        top[48..56].copy_from_slice(&va.to_le_bytes());
+        let who = world.who;
+        let (rc, reply, _) = world.call(&who, 0x57, true, &top, &[], &mut []);
+        assert_eq!(rc, 0);
+        NvStatus(word(&reply, 56))
+    };
+    // Blocked via alias-backed GR object in shared default PDB.
+    assert_eq!(
+        map_fixed(&mut world, 0x1_0000_6000),
+        status::INVALID_ARGUMENT
+    );
+
+    // Simulate unconfirmed GR retirement after freeing obj_gr: retained PDB still blocks fixed map,
+    // and quarantined group ID is skipped on successor TSG allocation.
+    let gid1 = world.node.classes.channels.group(client2, tsg1).unwrap().id;
+    world.engine.retained_gr_pdbs.push(0);
+    world.engine.quarantined_groups.push(gid1);
+    assert_eq!(world.free(obj_gr), 0);
+    assert_eq!(
+        map_fixed(&mut world, 0x1_0000_6000),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(world.free(ch_alias), 0);
+    assert_eq!(world.free(tsg1), 0);
+    assert_eq!(
+        world
+            .alloc(
+                dev2,
+                tsg2,
+                channel::CLASS_GROUP,
+                &group_params(0, alias_space, 1)
+            )
+            .0,
+        0
+    );
+    let gid2 = world.node.classes.channels.group(client2, tsg2).unwrap().id;
+    assert_ne!(gid2, gid1);
+
+    // Once retained GR context releases, normal fixed map at 0x1_0000_6000 succeeds.
+    world.engine.retained_gr_pdbs.clear();
+    assert_eq!(map_fixed(&mut world, 0x1_0000_6000), status::OK);
 }

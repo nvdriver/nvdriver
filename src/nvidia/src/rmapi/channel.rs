@@ -238,6 +238,15 @@ pub struct GrObject {
     pub external_space: bool,
     /// No other 0xc3c0 object exists in the group.
     pub first_in_group: bool,
+    /// On `gr_object_free`, clear this channel's instance-block GR WFI binding even
+    /// when `first_in_group` (`last`) is `false`.
+    pub unbind_instance: bool,
+    /// True when the last RM-managed (`!externally_owned`) GR object in the group is
+    /// being freed so `LiveEngine::gr_object_free` releases the RM TSG GR context.
+    pub release_rm_ctx: bool,
+    /// True when the channel remains scheduled/enabled in `Table` after `gr_object_free`
+    /// so `LiveEngine` restores its CCSR enable state after evicting WFI.
+    pub restore_enable: bool,
 }
 
 /// One phase of the channel construction during which the instance block is mapped.
@@ -372,6 +381,18 @@ pub trait Engine {
     /// A page containing eight CHIDs may still be mapped by another RM owner.
     fn userd_block_available(&self, _gpu: u32, _block: u32, _owner: u64) -> bool {
         true
+    }
+
+    /// False while `gpu` holds `group` in GR context retirement quarantine so
+    /// `Table::allocate_group_id` skips the blocked ID on destroy-and-recreate.
+    fn group_id_available(&self, _gpu: u32, _group: u32) -> bool {
+        true
+    }
+
+    /// True while `gpu` holds an active or unconfirmed-retired RM GR context
+    /// mapped into hardware page directory `space_pdb` (`0` = `rm_default_pdb`).
+    fn has_retained_rm_gr_ctx_in_pdb(&self, _gpu: u32, _space_pdb: u64) -> bool {
+        false
     }
 
     /// The reserved VRAM pool and the slot's framebuffer address, if backed.
@@ -2359,9 +2380,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// `kfifoChidMgrAllocChannelGroupHwID_IMPL`: the least unused group id.
-    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds) -> Option<u32> {
+    fn allocate_group_id(&self, gpu: u32, kernel: &KernelIds, engine: &dyn Engine) -> Option<u32> {
         (0..kernel.channels).find(|id| {
             !(*id < 64 && kernel.groups >> id & 1 != 0)
+                && engine.group_id_available(gpu, *id)
                 && !self
                     .groups
                     .iter()
@@ -2449,7 +2471,7 @@ impl<A: RmAlloc> Table<A> {
         // kchangrpInit: group id, default timeslice, the heaps, the method buffers, the
         // unique id.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) = self.allocate_group_id(request.gpu, &kernel) else {
+        let Some(id) = self.allocate_group_id(request.gpu, &kernel, engine) else {
             // `_nv040225rm` with a full bitmap.
             return status::NO_FREE_FIFOS;
         };
@@ -3161,7 +3183,7 @@ impl<A: RmAlloc> Table<A> {
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
             // `_nv019368rm` itself (`_nv028267rm(.., 1, 1, 0, 0, 0)`), unless phys+0x3b0.
-            let result = self.schedule_joined(engine, request.client, request.handle);
+            let result = self.schedule_joined(engine, resolver, request.client, request.handle);
             if result != status::OK {
                 self.channel_free(engine, request.client, request.handle);
                 return result;
@@ -3180,31 +3202,120 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
+    fn has_group_gr_object(&self, client: u32, group: u32) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.client == client
+                && is_gr_class(object.class)
+                && self
+                    .channel(client, object.channel)
+                    .is_some_and(|member| member.group == group)
+        })
+    }
+
+    fn has_group_rm_gr_object(&self, resolver: &dyn Resolver, client: u32, group: u32) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.client == client
+                && is_gr_class(object.class)
+                && self.channel(client, object.channel).is_some_and(|member| {
+                    member.group == group
+                        && !resolver
+                            .space(client, member.space)
+                            .is_ok_and(|s| s.space.externally_owned)
+                })
+        })
+    }
+
+    /// True when any live GR object on `gpu` belongs to a channel whose`(client, space)`
+    /// satisfies `matches_space`.
+    pub fn has_rm_gr_object_matching(
+        &self,
+        gpu: u32,
+        mut matches_space: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            is_gr_class(object.class)
+                && self
+                    .channel(object.client, object.channel)
+                    .is_some_and(|ch| ch.gpu == gpu && matches_space(object.client, ch.space))
+        })
+    }
+
+    fn sibling_gr_object(
+        group_id: u32,
+        channel: &Channel,
+        external_space: bool,
+        unbind_instance: bool,
+        restore_enable: bool,
+    ) -> GrObject {
+        GrObject {
+            group: group_id,
+            channel: channel.id,
+            veid: channel.veid,
+            instance: channel.instance,
+            external_space,
+            first_in_group: false,
+            unbind_instance,
+            release_rm_ctx: false,
+            restore_enable,
+        }
+    }
+
     /// Bind, enable, runlist membership and flush for one channel that joined a
     /// scheduled group.
-    fn schedule_joined(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) -> NvStatus {
+    fn schedule_joined(
+        &mut self,
+        engine: &mut dyn Engine,
+        resolver: &dyn Resolver,
+        client: u32,
+        handle: u32,
+    ) -> NvStatus {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
-        if Self::is_graphics(engine, &channel) != Some(false) {
-            // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
-            // false (0x40); that predicate was not read. A graphics channel cannot be
-            // context-bound at this point, so its outcome here is not established.
+        let Some(graphics) = Self::is_graphics(engine, &channel) else {
+            return status::NOT_SUPPORTED;
+        };
+        let external = resolver
+            .space(client, channel.space)
+            .is_ok_and(|space| space.space.externally_owned);
+        if graphics && external {
             return status::NOT_SUPPORTED;
         }
         if channel.runlist == 0 && engine.gr_reset_in_flight(channel.gpu) {
             return status::BUSY_RETRY;
         }
+        let joined_gr = if graphics
+            && !external
+            && self.has_group_rm_gr_object(resolver, client, channel.group)
+        {
+            let gr_obj = Self::sibling_gr_object(channel.group_id, &channel, false, true, false);
+            let result = engine.gr_object_alloc(channel.gpu, &gr_obj);
+            if result != status::OK {
+                return result;
+            }
+            Some(gr_obj)
+        } else {
+            None
+        };
         let Ok(word) = fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
         else {
+            if let Some(gr_obj) = joined_gr.as_ref() {
+                engine.gr_object_free(channel.gpu, gr_obj);
+            }
             return status::INVALID_STATE;
         };
         let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
+            if let Some(gr_obj) = joined_gr.as_ref() {
+                engine.gr_object_free(channel.gpu, gr_obj);
+            }
             return result;
         }
         let result = engine.enable(channel.gpu, channel.id);
         if result != status::OK {
+            if let Some(gr_obj) = joined_gr.as_ref() {
+                engine.gr_object_free(channel.gpu, gr_obj);
+            }
             return result;
         }
         if let Some(channel) = self.channel_mut(client, handle) {
@@ -3403,12 +3514,12 @@ impl<A: RmAlloc> Table<A> {
         resolver: &dyn Resolver,
         request: &ObjectRequest,
     ) -> NvStatus {
-        let Some((ch_gpu, ch_group, ch_id, ch_veid, ch_instance, ch_space)) = self
+        let Some((ch_gpu, ch_group, ch_id, ch_veid, ch_instance, ch_space, ch_enabled)) = self
             .channels
             .iter()
             .flatten()
             .find(|c| c.client == request.client && c.handle == request.parent)
-            .map(|c| (c.gpu, c.group, c.id, c.veid, c.instance, c.space))
+            .map(|c| (c.gpu, c.group, c.id, c.veid, c.instance, c.space, c.enabled))
         else {
             return status::INVALID_OBJECT_PARENT;
         };
@@ -3499,34 +3610,68 @@ impl<A: RmAlloc> Table<A> {
             let Some(group) = self.group(request.client, ch_group) else {
                 return status::INVALID_STATE;
             };
-            let first_in_group = !self.objects.iter().flatten().any(|object| {
-                object.client == request.client
-                    && is_gr_class(object.class)
-                    && self
-                        .channels
-                        .iter()
-                        .flatten()
-                        .find(|other| {
-                            other.client == request.client && other.handle == object.channel
-                        })
-                        .is_some_and(|other| other.group == ch_group)
-            });
+            let first_in_group = !self.has_group_gr_object(request.client, ch_group);
             let external_space = resolver
                 .space(request.client, ch_space)
                 .is_ok_and(|space| space.space.externally_owned);
-            let result = engine.gr_object_alloc(
-                ch_gpu,
-                &GrObject {
-                    group: group.id,
-                    channel: ch_id,
-                    veid: ch_veid,
-                    instance: ch_instance,
-                    external_space,
-                    first_in_group,
-                },
-            );
+            let first_rm_in_group =
+                !external_space && !self.has_group_rm_gr_object(resolver, request.client, ch_group);
+            let primary = GrObject {
+                group: group.id,
+                channel: ch_id,
+                veid: ch_veid,
+                instance: ch_instance,
+                external_space,
+                first_in_group,
+                unbind_instance: first_rm_in_group,
+                release_rm_ctx: first_rm_in_group,
+                restore_enable: ch_enabled,
+            };
+            let result = engine.gr_object_alloc(ch_gpu, &primary);
             if result != status::OK {
                 return result;
+            }
+            if first_rm_in_group {
+                let mut failed_sibling: Option<(u32, NvStatus)> = None;
+                for other in self
+                    .members(request.client, ch_group)
+                    .filter(|other| other.handle != request.parent)
+                {
+                    let other_ext = resolver
+                        .space(request.client, other.space)
+                        .is_ok_and(|space| space.space.externally_owned);
+                    if other_ext {
+                        continue;
+                    }
+                    let gr_obj =
+                        Self::sibling_gr_object(group.id, other, false, true, other.enabled);
+                    let sibling_st = engine.gr_object_alloc(ch_gpu, &gr_obj);
+                    if sibling_st != status::OK {
+                        failed_sibling = Some((other.handle, sibling_st));
+                        break;
+                    }
+                }
+                if let Some((failed_handle, sibling_st)) = failed_sibling {
+                    for other in self
+                        .members(request.client, ch_group)
+                        .filter(|other| other.handle != request.parent)
+                    {
+                        if other.handle == failed_handle {
+                            break;
+                        }
+                        let other_ext = resolver
+                            .space(request.client, other.space)
+                            .is_ok_and(|space| space.space.externally_owned);
+                        if other_ext {
+                            continue;
+                        }
+                        let gr_obj =
+                            Self::sibling_gr_object(group.id, other, false, true, other.enabled);
+                        engine.gr_object_free(ch_gpu, &gr_obj);
+                    }
+                    engine.gr_object_free(ch_gpu, &primary);
+                    return sibling_st;
+                }
             }
         } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
             let result =
@@ -3570,13 +3715,27 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, channel.group) else {
             return;
         };
-        let last = !self.objects.iter().flatten().any(|other| {
-            other.client == client
-                && is_gr_class(other.class)
-                && self
-                    .channel(client, other.channel)
-                    .is_some_and(|member| member.group == channel.group)
-        });
+        let last = !self.has_group_gr_object(client, channel.group);
+        let external_space = resolver
+            .space(client, channel.space)
+            .is_ok_and(|space| space.space.externally_owned);
+        let last_rm =
+            !external_space && !self.has_group_rm_gr_object(resolver, client, channel.group);
+        if last_rm {
+            for other in self
+                .members(client, channel.group)
+                .filter(|other| other.handle != object.channel)
+            {
+                let other_ext = resolver
+                    .space(client, other.space)
+                    .is_ok_and(|space| space.space.externally_owned);
+                if other_ext {
+                    continue;
+                }
+                let gr_obj = Self::sibling_gr_object(group.id, other, false, true, other.enabled);
+                engine.gr_object_free(channel.gpu, &gr_obj);
+            }
+        }
         engine.gr_object_free(
             channel.gpu,
             &GrObject {
@@ -3584,10 +3743,11 @@ impl<A: RmAlloc> Table<A> {
                 channel: channel.id,
                 veid: channel.veid,
                 instance: channel.instance,
-                external_space: resolver
-                    .space(client, channel.space)
-                    .is_ok_and(|space| space.space.externally_owned),
+                external_space,
                 first_in_group: last,
+                unbind_instance: last_rm,
+                release_rm_ctx: last_rm,
+                restore_enable: channel.enabled,
             },
         );
     }
