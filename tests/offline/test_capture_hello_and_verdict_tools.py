@@ -358,6 +358,13 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 )
                 self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
 
+    def test_capture_signal_traps_preserve_signal_status(self) -> None:
+        source = (ROOT / "tools/ioctl_capture/capture_stock.sh").read_text()
+        self.assertIn("trap 'exit 129' 1", source)
+        self.assertIn("trap 'exit 130' 2", source)
+        self.assertIn("trap 'exit 143' 15", source)
+        self.assertNotIn("trap 'exit 2' 1 2 15", source)
+
     def test_replay_live_uses_run_specific_artifacts_and_lock(self) -> None:
         source = (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
         self.assertIn('flock -n 9', source)

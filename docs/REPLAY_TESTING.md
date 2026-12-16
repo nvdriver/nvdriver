@@ -89,8 +89,14 @@ mkdir -p captures/baseline
 python3 tools/ioctl_capture/replay_diff.py diff \
   captures/golden/stock-620.73.04.json cuda-basic \
   "$replay_candidate" \
+  --require-verdict \
   --baseline captures/baseline/cuda-basic.json --update-baseline
 ```
+
+`--require-verdict` derives the companion `.verdict` path from the selected
+candidate and refuses a missing, empty, or failed verdict before comparison or
+baseline acceptance.  This keeps retained partial evidence ineligible for
+ordinary baseline approval.
 
 Updating a baseline accepts the current differences and leaves the golden
 unchanged. The comparator checks the normalized ioctl sequence and statuses.

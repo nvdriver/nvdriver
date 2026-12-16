@@ -113,7 +113,9 @@ run)
         fi
     }
     trap cleanup_build 0
-    trap 'exit 2' 1 2 15
+    trap 'exit 129' 1
+    trap 'exit 130' 2
+    trap 'exit 143' 15
     chmod 700 "$SHIM_DIR" || exit 2
     case "$SHIM_DIR" in
     *:*|*[[:space:]]*|*\$*)
