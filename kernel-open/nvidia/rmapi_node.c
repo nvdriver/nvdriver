@@ -8432,6 +8432,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     if (result)
         return result;
+    /* Escape-level trace for the enumeration gate: libcuda never reaches an RM object when
+     * an escape before it fails, so log every non-RM escape with the GPU it targets. */
+    if (nv_rs_runtime_engines() && request.command != 0x2a && request.command != 0x2b)
+        pr_info("nvidia_rs: rt ESC pid=%d comm=%s cmd=0x%x size=%u gpu=%d\n",
+                current->pid, current->comm, request.command, request.size, context->gpu);
     user = u64_to_user_ptr(request.pointer);
     if (request.size <= sizeof(top_buf)) {
         top = top_buf;
