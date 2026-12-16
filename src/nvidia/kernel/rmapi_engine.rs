@@ -2413,6 +2413,7 @@ pub struct LiveEngine {
     /// Per-channel 4 KiB Falcon video context blocks allocated via `alloc_block()`,
     /// unmapped and reclaimed to `free_blocks` in `instance_free()` after channel unbind.
     video_ctx_blocks: KernelVec<VideoCtxBlock>,
+    video_ctx_drain_cursor: usize,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
@@ -2746,6 +2747,7 @@ impl LiveEngine {
             gr_ctx_vram: 0,
             tsg_gr_ctxs: KernelVec::new(),
             video_ctx_blocks: KernelVec::new(),
+            video_ctx_drain_cursor: 0,
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
@@ -2956,6 +2958,7 @@ impl LiveEngine {
     pub fn clear_and_free(&mut self) {
         self.unresolved_pt_detaches.clear_and_free();
         self.video_ctx_blocks.clear_and_free();
+        self.video_ctx_drain_cursor = 0;
         self.clear_runtime_vecs_preserving_unconfirmed(true, true, true);
         self.dyn_bar1.clear_and_free();
         self.prepared_map_links.clear_and_free();
@@ -12313,7 +12316,7 @@ impl LiveEngine {
                 self.drain_pending_promote_rollbacks();
                 let _ = self.resolve_pending_gr0_sched_restore();
             }
-            self.drain_quarantined_video_ctx_blocks();
+            self.drain_quarantined_video_ctx_blocks(None, usize::MAX);
             if self.golden_scratch_unretired && quiesced {
                 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
                 let unload_ok = if self.golden_scratch_inst != 0 {
@@ -12415,7 +12418,7 @@ impl LiveEngine {
                         .saturating_add(
                             self.video_ctx_blocks
                                 .iter()
-                                .filter(|b| b.quarantined)
+                                .filter(|b| b.quarantined && b.pdb != 0 && b.va != 0)
                                 .count(),
                         )
                         .saturating_add(self.pending_promote_rollbacks.len())
@@ -14565,36 +14568,85 @@ impl LiveEngine {
     }
 
     fn has_quarantined_video_ctx_blocks(&self) -> bool {
-        self.video_ctx_blocks.iter().any(|b| b.quarantined)
+        self.video_ctx_blocks
+            .iter()
+            .any(|b| b.quarantined && b.pdb != 0 && b.va != 0)
     }
 
-    /// Retries unmapping and TLB-invalidating any previously quarantined Falcon video
-    /// context blocks, returning each block to `free_blocks` only once its PTE is cleared
-    /// and TLB invalidation is confirmed.
+    /// Shared fallible retirement for one `video_ctx_blocks[idx]` entry:
+    /// 1. If still VA-mapped, unmap + confirm TLB invalidation first; on failure, keep
+    ///    the block quarantined out of `free_blocks` (preventing CWE-416).
+    /// 2. Once unmapped, clear `(pdb, va)` and return `phys` to `free_blocks` only if
+    ///    `free_blocks.push(phys)` succeeds; on OOM, retain a recycle-only quarantined
+    ///    record (`pdb = 0, va = 0`) so ownership of the 4 KiB block is never lost.
+    /// Returns `true` iff `video_ctx_blocks[idx]` was popped.
     #[inline(never)]
-    fn drain_quarantined_video_ctx_blocks(&mut self) {
-        let mut i = 0usize;
-        while i < self.video_ctx_blocks.len() {
-            let entry = self.video_ctx_blocks.as_slice()[i];
-            if !entry.quarantined {
-                i += 1;
+    fn try_retire_video_ctx_block_at(&mut self, idx: usize) -> bool {
+        let entry = self.video_ctx_blocks.as_slice()[idx];
+        if entry.pdb != 0 && entry.va != 0 {
+            if self.unmap_in_pdb_checked(entry.pdb, entry.va, 0x1000, false) != status::OK {
+                let slot = &mut self.video_ctx_blocks.as_mut_slice()[idx];
+                slot.channel = u32::MAX;
+                slot.quarantined = true;
+                return false;
+            }
+            let slot = &mut self.video_ctx_blocks.as_mut_slice()[idx];
+            slot.pdb = 0;
+            slot.va = 0;
+        }
+        let recycled = entry.phys == 0 || self.free_blocks.push(entry.phys).is_some();
+        if recycled {
+            let last = self.video_ctx_blocks.len() - 1;
+            if idx != last {
+                let tail = self.video_ctx_blocks.as_slice()[last];
+                self.video_ctx_blocks.as_mut_slice()[idx] = tail;
+            }
+            let _ = self.video_ctx_blocks.pop();
+            true
+        } else {
+            let slot = &mut self.video_ctx_blocks.as_mut_slice()[idx];
+            slot.channel = u32::MAX;
+            slot.quarantined = true;
+            false
+        }
+    }
+
+    /// Retries unmapping/recycling previously quarantined Falcon video context blocks,
+    /// bounding retry work to `max_attempts` per call in round-robin order (or targeting
+    /// `target_pdb` when a specific custom PDB is being freed).
+    #[inline(never)]
+    fn drain_quarantined_video_ctx_blocks(&mut self, target_pdb: Option<u64>, max_attempts: usize) {
+        let mut attempts = 0usize;
+        let mut scanned = 0usize;
+        let mut idx = if self.video_ctx_blocks.is_empty() {
+            0
+        } else {
+            self.video_ctx_drain_cursor % self.video_ctx_blocks.len()
+        };
+        while !self.video_ctx_blocks.is_empty()
+            && scanned < self.video_ctx_blocks.len()
+            && attempts < max_attempts
+        {
+            if idx >= self.video_ctx_blocks.len() {
+                idx = 0;
+            }
+            let entry = self.video_ctx_blocks.as_slice()[idx];
+            if !entry.quarantined || target_pdb.is_some_and(|pdb| entry.pdb != pdb) {
+                idx += 1;
+                scanned += 1;
                 continue;
             }
-            let unmapped = entry.pdb == 0
-                || entry.va == 0
-                || self.unmap_in_pdb_checked(entry.pdb, entry.va, 0x1000, false) == status::OK;
-            if unmapped {
-                let last = self.video_ctx_blocks.len() - 1;
-                if i != last {
-                    let tail = self.video_ctx_blocks.as_slice()[last];
-                    self.video_ctx_blocks.as_mut_slice()[i] = tail;
-                }
-                let _ = self.video_ctx_blocks.pop();
-                self.release_block(entry.phys);
-            } else {
-                i += 1;
+            attempts = attempts.saturating_add(1);
+            if !self.try_retire_video_ctx_block_at(idx) {
+                idx += 1;
+                scanned += 1;
             }
         }
+        self.video_ctx_drain_cursor = if self.video_ctx_blocks.is_empty() {
+            0
+        } else {
+            idx % self.video_ctx_blocks.len()
+        };
     }
 }
 
@@ -14733,7 +14785,7 @@ impl Engine for LiveEngine {
         }
         // Do not pool any page directory or child tables while a PTE recovery record or
         // live/quarantined Falcon video context block still targets this root.
-        self.drain_quarantined_video_ctx_blocks();
+        self.drain_quarantined_video_ctx_blocks(Some(pdb), 4);
         if self.failed_pte_restores_overflow
             || self.failed_pte_restores.iter().any(|r| r.pdb == pdb)
             || self.video_ctx_blocks.iter().any(|b| b.pdb == pdb)
@@ -15310,29 +15362,12 @@ impl Engine for LiveEngine {
         if self.pending_promote_rollbacks.is_empty() && self.pending_gr0_sched_restore.is_some() {
             let _ = self.resolve_pending_gr0_sched_restore();
         }
-        self.drain_quarantined_video_ctx_blocks();
+        self.drain_quarantined_video_ctx_blocks(None, 4);
         let mut i = 0usize;
         while i < self.video_ctx_blocks.len() {
             let entry = self.video_ctx_blocks.as_slice()[i];
             if !entry.quarantined && entry.channel == channel {
-                let unmapped = entry.pdb == 0
-                    || entry.va == 0
-                    || self.unmap_in_pdb_checked(entry.pdb, entry.va, 0x1000, false) == status::OK;
-                if unmapped {
-                    let last = self.video_ctx_blocks.len() - 1;
-                    if i != last {
-                        let tail = self.video_ctx_blocks.as_slice()[last];
-                        self.video_ctx_blocks.as_mut_slice()[i] = tail;
-                    }
-                    let _ = self.video_ctx_blocks.pop();
-                    self.release_block(entry.phys);
-                } else {
-                    // Keep the block quarantined out of `free_blocks` until unmap + TLB
-                    // invalidation succeeds so another channel sharing this PDB can never
-                    // access a recycled page through a stale PTE (CWE-416).
-                    let slot = &mut self.video_ctx_blocks.as_mut_slice()[i];
-                    slot.channel = u32::MAX;
-                    slot.quarantined = true;
+                if !self.try_retire_video_ctx_block_at(i) {
                     i += 1;
                 }
             } else {
@@ -15989,7 +16024,7 @@ impl Engine for LiveEngine {
         // 2. Reuse or allocate a 4 KiB zeroed Falcon engine context buffer from the reusable
         //    block pool (unmapped & reclaimed in `instance_free` after channel unbind) and map
         //    into the channel's VA space (`PDE3` at instance + 0x200).
-        self.drain_quarantined_video_ctx_blocks();
+        self.drain_quarantined_video_ctx_blocks(None, 4);
         let existing_idx = self
             .video_ctx_blocks
             .as_slice()
