@@ -22,13 +22,14 @@ implementation or runtime-support claim.
 
 PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`.
 Upstream `master` is now
-`db93604801839ae1f275b3caff10f22ed294f19a7`, 63 commits after the
+`e8f9765730b0e0910e5a03799272d486fcbdd866`, 65 commits after the
 `ac1dd0bb` snapshot above.  The relevant additions are metadata, tests, and
 Maxwell/Pascal work: #1668 adds a Maxwell MMU-v1 index-bit geometry and
 PDE/PTE encoder fixture; #1636 adds the stock-parity `GR_GET_CAPS` control
-for Maxwell/Pascal, #1686 records
-a GP104 field report, and #1634 updates the README to identify the current
-Maxwell CUDA series (#1337/#1493/#1623/#1633).  None adds Kepler admission,
+for Maxwell/Pascal; #1732 adds live PCI-device/BAR0 plumbing for legacy
+Pascal/Maxwell; #1686 records a GP104 field report; and #1634 updates the
+README to identify the current Maxwell CUDA series
+(#1337/#1493/#1623/#1633).  None adds Kepler admission,
 a Kepler HAL, or a Kepler runtime path.
 
 The independent #972 Kepler branch remains open and conflicting with current

@@ -1,7 +1,7 @@
 # Kepler in nvdriver: upstream status, and what a Kepler target would actually require
 
 Date: 2026-12-16
-Checked against upstream `master` at `db936048` and the live GitHub issue/PR list.
+Checked against upstream `master` at `e8f97657` and the live GitHub issue/PR list.
 
 ## The short version
 
@@ -46,6 +46,7 @@ decision.
 | #1653 | OPEN | Read-only legacy hardware inventory for Maxwell/Pascal |
 | #643 / #645 | OPEN, idle | Older Maxwell MMU/FIFO and netlist/FECS/GPCCS proposals, superseded as the active landing path by the #1337 series |
 | #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only; not a stock oracle, page-tree-operation test, or hardware qualification |
+| #1732 | merged | Passes the live PCI device and BAR0 address for legacy Pascal/Maxwell UVM/RMAPI; no Kepler arm |
 | #1636 | merged | Stock-parity `GR_GET_CAPS` control for Maxwell/Pascal; no Kepler arm |
 | #611 | closed | `PRI_FIFO_EMPTY` wait polarity |
 | #617 / #1045 | merged | Maxwell per-FBPA VRAM sizing and GM107 copy-engine enable order |
@@ -181,12 +182,14 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
    GK106/107, K1000M) is already visible there. A Kepler target that does not
    have maintainer alignment is likely to be a large unreviewed effort.
 2. **Propose Kepler against the current Maxwell work, not against 580.** The
-   relevant precedent is the #1337/#1493/#1623/#1633 series: MMU-v1 geometry,
-   ACR/PMU/FECS/GPCCS, FIFO runlists, and golden context. Kepler is the
-   generation *before* Maxwell, so it should reuse the same pre-GSP scaffolding
-   (`legacy_hal.rs`, `chip_arch.rs`, `rmapi_node.c`, `va_space.rs`) with its
-   own register set and its own `0x1147e08`-style netlist descriptor from the
-   470 module.
+   relevant precedent is the #1337/#1493/#1623/#1633 series plus merged #1732
+   legacy PCI-device/BAR0 plumbing: MMU-v1 geometry, ACR/PMU/FECS/GPCCS, FIFO
+   runlists, and golden context. Kepler is the generation *before* Maxwell, so
+   it should reuse the same pre-GSP scaffolding (`legacy_hal.rs`,
+   `chip_arch.rs`, `rmapi_node.c`, `va_space.rs`) with its own register set.
+   Firmware/netlist recovery remains unresolved: the 470 module has no
+   580-style firmware descriptor table and its netlists are encrypted, so a
+   `0x1147e08`-style descriptor cannot be assumed to be obtainable from it.
 3. **Volunteer the hardware and the oracle.** This investigation already has:
    - a GTX 770 (`GK104`, `10de:1184`) on `192.168.4.5` as a live test card,
    - the 470.256.02 module extracted and REA-parsed,
@@ -215,6 +218,7 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 | #972 | open and conflicting | Independent GK208 identity/control-smoke implementation reference, not landed |
 | #1493 / #1623 / #1633 / #1653 | open | Current Maxwell/Pascal implementation and diagnostic series |
 | #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only |
+| #1732 | merged | Legacy Pascal/Maxwell PCI-device/BAR0 plumbing; no Kepler arm |
 | #1636 | merged | Maxwell/Pascal `GR_GET_CAPS`; no Kepler arm |
 
 No other Kepler runtime implementation was found in the surveyed forks, and
