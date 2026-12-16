@@ -3438,10 +3438,15 @@ fn run_runtime_engines(
                                                     };
                                                 let mut ok = false;
                                                 for _ in 0..max_polls {
-                                                    if regs
-                                                        .read32(nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS)
-                                                        == Ok(0)
-                                                    {
+                                                    let Ok(st) = regs.read32(
+                                                        nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS,
+                                                    ) else {
+                                                        break;
+                                                    };
+                                                    if st == u32::MAX {
+                                                        break;
+                                                    }
+                                                    if st == 0 {
                                                         ok = true;
                                                         break;
                                                     }
