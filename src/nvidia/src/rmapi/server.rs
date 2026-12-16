@@ -216,11 +216,22 @@ pub enum ControlPlan {
     Copy(usize),
 }
 
-/// Classes whose NVOC `resCanCopy` method is `NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h`),
-/// so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
+/// Classes whose NVOC `resCanCopy` method is `NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h`;
+/// `NV9010_VBLANK_CALLBACK` inherits `resCanCopy_IMPL`, 615 `g_vblank_callback_nvoc.c:231`,
+/// `rs_resource.c:335`), so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
 /// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640)
+    matches!(class, 0xc639 | 0xc640 | 0x9010)
+}
+
+/// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
+/// stay a leaf free: no pending-free list growth and no event cancellation (which waits for a running callback) under
+/// the RM locks. Stock accepts any-parent classes such as events (`0x78`) beneath a `VblankCallback`
+/// (`eventapiConstruct_IMPL` checks only `hSrcResource`); no stock caller does so, and nvidia-modeset allocates none.
+/// Allocation, duplication, import, internal duplicates and mirroring beneath it are refused with
+/// `NV_ERR_INVALID_OBJECT_PARENT`.
+pub(crate) const fn is_childless_class(class: u32) -> bool {
+    matches!(class, 0x9010)
 }
 
 /// Validated destination/source authorization and `resCanCopy` state produced by
@@ -989,7 +1000,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if is_non_copyable_class(src.class) {
             return Err(status::INVALID_ARGUMENT);
         }
-        if !parent_in_server {
+        if !parent_in_server || self.childless_parent(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         if !self.may_share_from(caller, src_client, Some(&src)) {
@@ -1076,7 +1087,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
-        if !self.object_exists(dst_client, dst_parent) {
+        if !self.object_exists(dst_client, dst_parent)
+            || self.childless_parent(dst_client, dst_parent)
+        {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         let handle = if *dst_handle == 0 {
@@ -1198,7 +1211,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.slot_owned_by(dst_client_slot, caller.owner) {
             return Err(status::INVALID_CLIENT);
         }
-        if !self.object_exists(dst_client, dst_parent) {
+        if !self.object_exists(dst_client, dst_parent)
+            || self.childless_parent(dst_client, dst_parent)
+        {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         let handle = if *dst_handle == 0 {
@@ -1313,6 +1328,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
     fn object_exists(&self, client: u32, handle: u32) -> bool {
         handle == client || self.resource_slot(client, handle).is_some()
+    }
+
+    /// Whether `(client, parent)` is a resource of a class that takes no children ([`is_childless_class`]).
+    fn childless_parent(&self, client: u32, parent: u32) -> bool {
+        self.resource_slot(client, parent)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|resource| is_childless_class(resource.class))
     }
 
     /// `_serverCreateEntryAndLockForNewClient` with a zero handle: the index advances once
@@ -1474,6 +1496,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INVALID_CLASS;
         }
         if let Some(parent) = parent {
+            if is_childless_class(parent.class) {
+                return status::INVALID_OBJECT_PARENT;
+            }
             if !descriptor.multi_instance {
                 let parent_has_children = parent.handle == request.root
                     || self
@@ -1671,7 +1696,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(parent_obj) = self.object(root, parent) else {
             return status::OBJECT_NOT_FOUND;
         };
-        if !descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class) {
+        if is_childless_class(parent_obj.class)
+            || (!descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class))
+        {
             return status::INVALID_OBJECT_PARENT;
         }
         if handle == 0 || handle == root || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&handle) {
