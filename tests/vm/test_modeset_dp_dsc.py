@@ -4239,7 +4239,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
     u8 active; u32 dpy_id, flip_seq; bool hw_win_off, hw_win_off_unconfirmed;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
-    u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 dpy_id, hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
@@ -5611,7 +5611,7 @@ int main(void) {{
     def test_cursor_off_invalidates_hw_cursor_cache_and_enforces_ownership(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
-        auth_fn = extract_function(source, "static int nv_rs_modeset_authorize_disp_head(")
+        auth_fn = extract_function(source, "static int nv_rs_modeset_authorize_disp_head_locked(")
         set_cursor_fn = extract_function(source, "static long nv_rs_modeset_set_cursor_image(")
         set_lut_fn = extract_function(source, "static long nv_rs_modeset_set_lut(")
         harness = f"""
@@ -5708,7 +5708,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
-    u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 dpy_id, hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u32 cursor_surface_handle, lut_seq;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
@@ -5746,7 +5746,9 @@ struct nv_rs_kms_device_slot {{
 struct nv_rs_modeset_file {{
     int lock;
     bool is_owner;
-    bool has_modeset_perm;
+    u32 perm_head_mask;
+    u32 perm_dpy_mask;
+    u8 perm_layer_mask;
     struct nv_rs_kms_device_slot dev;
 }};
 
@@ -5762,20 +5764,20 @@ static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f,
     (void)d;
     return f->is_owner;
 }}
-static int nv_rs_nvkms_perm_has(u64 file_id, u32 rm_id, u32 perm) {{
+static u8 nv_rs_nvkms_perm_has_head(u64 file_id, u32 rm_id, u32 disp_idx, u32 head,
+                                    u32 head_dpy_mask, u8 required_layers) {{
     const struct nv_rs_modeset_file *f = (const struct nv_rs_modeset_file *)(uintptr_t)file_id;
     (void)rm_id;
-    return (f->has_modeset_perm && perm == 2U) ? 1 : 0;
+    if (disp_idx != 0U || head >= NV_RS_KMS_MAX_HEADS)
+        return 0U;
+    if ((f->perm_head_mask & (1U << head)) == 0U)
+        return 0U;
+    if (head_dpy_mask != 0U && (f->perm_dpy_mask & head_dpy_mask) == 0U)
+        return 0U;
+    if (required_layers != 0U && (f->perm_layer_mask & required_layers) != required_layers)
+        return 0U;
+    return 1U;
 }}
-static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h,
-                                          u32 *a, u32 *b, u32 *c,
-                                          struct nv_rs_kms_device **out_dev) {{
-    (void)a; (void)b; (void)c;
-    if (!f->dev.in_use || f->dev.handle != h) return false;
-    *out_dev = f->dev.kms_dev;
-    return true;
-}}
-static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; }}
 static int nv_rs_nvkms_validate_set_cursor_image(u64 a, u32 sz, u32 d, u32 disp, u32 head) {{
     (void)a; (void)sz; (void)d; (void)disp; (void)head; return 0;
 }}
@@ -5873,7 +5875,9 @@ int main(void) {{
     f_other.is_owner = false;
     f_other.dev = f_owner.dev;
     f_perm.is_owner = false;
-    f_perm.has_modeset_perm = true;
+    f_perm.perm_head_mask = 1U << 0;
+    f_perm.perm_dpy_mask = 1U;
+    f_perm.perm_layer_mask = 1U;
     f_perm.dev = f_owner.dev;
 
     /* 1. Initial DRM commit with a cursor. */
@@ -5934,10 +5938,24 @@ int main(void) {{
     assert(last_cursor_push_handle == 0x42ULL && last_cursor_push_w == 64U);
     assert(dev.heads[0].hw_cursor_handle_id == 0x42ULL && dev.heads[0].hw_cursor_w == 64U);
 
-    /* 5. Owner and a file with granted MODESET permission can issue disabled SET_LUT. */
+    /* 5. Owner and a file with head/display-scoped permission can issue disabled SET_LUT
+     * on the granted head/display, while ungranted head, ungranted display, and cursor-off fail -EPERM. */
     assert(nv_rs_modeset_set_lut(&f_owner, &lut_p) == 0);
     assert(dev.heads[0].lut_seq == 1U);
     assert(nv_rs_modeset_set_lut(&f_perm, &lut_p) == 0);
+    assert(dev.heads[0].lut_seq == 2U);
+    assert(nv_rs_modeset_set_cursor_image(&f_perm, &cur_p) == -EPERM);
+
+    u8 lut_head1_buf[72];
+    memset(lut_head1_buf, 0, sizeof(lut_head1_buf));
+    u32 lut_head1_req[3] = {{ 1U, 1U, 1U }};
+    memcpy(lut_head1_buf, lut_head1_req, sizeof(lut_head1_req));
+    struct nv_rs_kms_ioctl_params lut_head1_p = {{ .address = (u64)(uintptr_t)lut_head1_buf, .size = sizeof(lut_head1_buf) }};
+    assert(nv_rs_modeset_set_lut(&f_perm, &lut_head1_p) == -EPERM);
+    assert(dev.heads[1].lut_seq == 0U);
+
+    dev.heads[0].hw_dpy_id = 2U;
+    assert(nv_rs_modeset_set_lut(&f_perm, &lut_p) == -EPERM);
     assert(dev.heads[0].lut_seq == 2U);
     return 0;
 }}

@@ -3632,6 +3632,30 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_has(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_perm_has_head(
+    file_id: u64,
+    rm_device_id: u32,
+    disp_idx: u32,
+    head: u32,
+    head_dpy_mask: u32,
+    required_layers: u8,
+) -> u8 {
+    let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
+    if tbl.has_head_layer_permission(
+        file_id,
+        rm_device_id,
+        disp_idx,
+        head,
+        head_dpy_mask,
+        required_layers,
+    ) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_fifo_register(
     file_id: u64,
     device_handle: u32,

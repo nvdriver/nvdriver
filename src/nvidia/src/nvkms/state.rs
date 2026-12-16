@@ -69,6 +69,39 @@ fn subtract_payload(dst: &mut [u8; PERM_PAYLOAD_BYTES], mask: &[u8; PERM_PAYLOAD
     rem == 0
 }
 
+fn u32_le_at(p: &[u8; PERM_PAYLOAD_BYTES], off: usize) -> u32 {
+    u32::from(p[off])
+        | (u32::from(p[off + 1]) << 8)
+        | (u32::from(p[off + 2]) << 16)
+        | (u32::from(p[off + 3]) << 24)
+}
+
+fn subtract_dpy_mask(
+    perm_type: u32,
+    payload: &mut [u8; PERM_PAYLOAD_BYTES],
+    dpy_mask: u32,
+) -> bool {
+    let b0 = (dpy_mask & 0xff) as u8;
+    let b1 = ((dpy_mask >> 8) & 0xff) as u8;
+    let b2 = ((dpy_mask >> 16) & 0xff) as u8;
+    let b3 = ((dpy_mask >> 24) & 0xff) as u8;
+    let slots = if perm_type == PERM_TYPE_MODESET {
+        PERM_PAYLOAD_BYTES / 4
+    } else {
+        1
+    };
+    let mut slot = 0;
+    while slot < slots {
+        let off = slot * 4;
+        payload[off] &= !b0;
+        payload[off + 1] &= !b1;
+        payload[off + 2] &= !b2;
+        payload[off + 3] &= !b3;
+        slot += 1;
+    }
+    payload_is_zero(payload)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PermGrantEntry {
     in_use: bool,
@@ -393,21 +426,13 @@ impl PermissionTable {
         if type_mask == 0 || (type_mask & !PERM_REVOKE_VALID_MASK) != 0 {
             return Err(EINVAL);
         }
-        let mut dpy_sub = [0u8; PERM_PAYLOAD_BYTES];
-        if dpy_mask != 0 {
-            let b = dpy_mask.to_le_bytes();
-            dpy_sub[0] = b[0];
-            dpy_sub[1] = b[1];
-            dpy_sub[2] = b[2];
-            dpy_sub[3] = b[3];
-        }
         for g in &mut self.grants {
             if g.in_use
                 && g.owner_file_id == owner_file_id
                 && g.rm_device_id == rm_device_id
                 && ((type_mask & (1u32 << g.perm_type)) != 0)
             {
-                if dpy_mask == 0 || subtract_payload(&mut g.payload, &dpy_sub) {
+                if dpy_mask == 0 || subtract_dpy_mask(g.perm_type, &mut g.payload, dpy_mask) {
                     g.in_use = false;
                     g.pending_commit = false;
                 }
@@ -419,7 +444,7 @@ impl PermissionTable {
                 && a.rm_device_id == rm_device_id
                 && ((type_mask & (1u32 << a.perm_type)) != 0)
             {
-                if dpy_mask == 0 || subtract_payload(&mut a.payload, &dpy_sub) {
+                if dpy_mask == 0 || subtract_dpy_mask(a.perm_type, &mut a.payload, dpy_mask) {
                     a.in_use = false;
                     a.pending_commit = false;
                 }
@@ -437,6 +462,65 @@ impl PermissionTable {
                 && a.perm_type == perm_type
             {
                 return true;
+            }
+        }
+        false
+    }
+
+    /// Checks whether `file_id` holds layer/head-scoped permissions on `(disp_idx, head)` for
+    /// `rm_device_id`, honoring `SUB_OWNERSHIP` (device-wide or matching `head_dpy_mask`),
+    /// `MODESET` (`disp[disp_idx].head[head].dpyIdList` matching `head_dpy_mask`), and
+    /// accumulated `FLIPPING` (`disp[disp_idx].head[head].layerMask` covering `required_layers`).
+    pub fn has_head_layer_permission(
+        &self,
+        file_id: u64,
+        rm_device_id: u32,
+        disp_idx: u32,
+        head: u32,
+        head_dpy_mask: u32,
+        required_layers: u8,
+    ) -> bool {
+        if file_id == 0
+            || rm_device_id >= MAX_RM_DEVICES
+            || disp_idx >= 8
+            || head >= MAX_HEADS_PER_DISP
+        {
+            return false;
+        }
+        let slot = (disp_idx * 4 + head) as usize;
+        let mut granted_layers = 0u8;
+        for a in &self.acquires {
+            if !a.in_use
+                || a.pending_commit
+                || a.acquirer_file_id != file_id
+                || a.rm_device_id != rm_device_id
+            {
+                continue;
+            }
+            match a.perm_type {
+                PERM_TYPE_SUB_OWNERSHIP => {
+                    let dpy_bits = u32_le_at(&a.payload, 0);
+                    if payload_is_zero(&a.payload)
+                        || head_dpy_mask == 0
+                        || (dpy_bits & head_dpy_mask) != 0
+                    {
+                        return true;
+                    }
+                }
+                PERM_TYPE_MODESET => {
+                    let dpy_bits = u32_le_at(&a.payload, slot * 4);
+                    if dpy_bits != 0 && (head_dpy_mask == 0 || (dpy_bits & head_dpy_mask) != 0) {
+                        return true;
+                    }
+                }
+                PERM_TYPE_FLIPPING => {
+                    granted_layers |= a.payload[slot];
+                    if required_layers != 0 && (granted_layers & required_layers) == required_layers
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
             }
         }
         false
@@ -2155,6 +2239,44 @@ mod tests {
         assert!(!pt.has_permission(30, 0, PERM_TYPE_MODESET));
         // Invalid revoke mask rejected.
         assert_eq!(pt.revoke(10, 0, 0x100, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn permission_head_layer_scoping_and_multihead_dpy_revoke() {
+        let mut pt = PermissionTable::new();
+        let mut out_payload = [0u8; PERM_PAYLOAD_BYTES];
+
+        // 1. FLIPPING grant on (disp=0, head=0, layerMask=0x01) authorizes only that head/disp.
+        let mut flip = [0u8; PERM_PAYLOAD_BYTES];
+        flip[0] = 0x01;
+        assert_eq!(pt.grant(10, 2, 0, 40, PERM_TYPE_FLIPPING, &flip), Ok(()));
+        let (pt_f, tok_f) = pt.acquire(30, 3, 0, 40, &mut out_payload).unwrap();
+        assert_eq!(pt_f, PERM_TYPE_FLIPPING);
+        pt.commit_acquire(40, tok_f);
+
+        assert!(pt.has_head_layer_permission(30, 0, 0, 0, 0x01, 0x01));
+        assert!(!pt.has_head_layer_permission(30, 0, 0, 1, 0x01, 0x01));
+        assert!(!pt.has_head_layer_permission(30, 0, 1, 0, 0x01, 0x01));
+        assert!(!pt.has_head_layer_permission(30, 0, 0, 0, 0x01, 0x02));
+
+        // 2. MODESET grant on (disp=0, head=1, dpyIdList=0x02) + (disp=0, head=2, dpyIdList=0x08).
+        let mut ms = [0u8; PERM_PAYLOAD_BYTES];
+        ms[4] = 0x02; // disp 0, head 1
+        ms[8] = 0x08; // disp 0, head 2
+        assert_eq!(pt.grant(10, 2, 0, 41, PERM_TYPE_MODESET, &ms), Ok(()));
+        let (pt_m, tok_m) = pt.acquire(31, 4, 0, 41, &mut out_payload).unwrap();
+        assert_eq!(pt_m, PERM_TYPE_MODESET);
+        pt.commit_acquire(41, tok_m);
+
+        assert!(pt.has_head_layer_permission(31, 0, 0, 1, 0x02, 0x01));
+        assert!(!pt.has_head_layer_permission(31, 0, 0, 0, 0x02, 0x01));
+        assert!(!pt.has_head_layer_permission(31, 0, 0, 1, 0x04, 0x01));
+        assert!(pt.has_head_layer_permission(31, 0, 0, 2, 0x08, 0x01));
+
+        // Revoking dpy_mask=0x02 subtracts across all heads: head 1 is revoked while head 2 (0x08) survives.
+        assert_eq!(pt.revoke(10, 0, 1 << PERM_TYPE_MODESET, 0x02), Ok(()));
+        assert!(!pt.has_head_layer_permission(31, 0, 0, 1, 0x02, 0x01));
+        assert!(pt.has_head_layer_permission(31, 0, 0, 2, 0x08, 0x01));
     }
 
     #[test]
