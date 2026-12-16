@@ -7,6 +7,9 @@
 #
 # NV_CAPTURE_LIBRARY_PATH overrides the workload library path after CAPTURE_SUDO.
 # Use only trusted library directories, especially for privileged captures.
+# NV_CAPTURE_ROOT selects the artifact root for this invocation; it defaults to
+# captures/.  NV_CAPTURE_BUILD_DIR selects its private preload-library build
+# directory; it defaults to <artifact-root>/.build.
 # Needs the stock modules built for the running kernel (STOCK_SRC, default
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
@@ -17,7 +20,19 @@ set -u
 umask 077
 cd "$(dirname "$0")/../.." || exit 2
 STOCK_SRC=${STOCK_SRC:-$(pwd)/../nvidia-open-620.73.04/kernel-open}
-SHIM_DIR=captures/.build
+
+absolute_capture_path() { # relative paths are rooted at the repository
+    case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(pwd)" "$1" ;;
+    esac
+}
+
+# A caller can give one invocation its own artifact root and shim build
+# directory.  Replay uses that to keep concurrent runs from replacing each
+# other's transcript or preload library.
+CAPTURE_ROOT=$(absolute_capture_path "${NV_CAPTURE_ROOT:-captures}")
+SHIM_DIR=$(absolute_capture_path "${NV_CAPTURE_BUILD_DIR:-$CAPTURE_ROOT/.build}")
 
 secure_capture_file() { # restrict an existing capture artifact without changing its contents
     if [ -L "$1" ]; then
@@ -88,12 +103,12 @@ run)
         echo "invalid capture name: $name"; exit 2 ;;
     esac
     [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
-    mkdir -p captures "$SHIM_DIR"
+    mkdir -p "$CAPTURE_ROOT" "$SHIM_DIR"
     gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
-    out=captures/$name.jsonl
-    stdout=captures/$name.stdout
-    stderr=captures/$name.stderr
-    verdict=captures/$name.verdict
+    out=$CAPTURE_ROOT/$name.jsonl
+    stdout=$CAPTURE_ROOT/$name.stdout
+    stderr=$CAPTURE_ROOT/$name.stderr
+    verdict=$CAPTURE_ROOT/$name.verdict
     mkdir -p "$(dirname "$out")"
     # Tighten any existing artifacts without truncating them.  A preflight
     # refusal below must preserve the previous diagnostics.
@@ -129,7 +144,7 @@ run)
         # workload executable containing "=" as another assignment.
         set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$out" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "$stdout" 2> "$stderr"
     rc=$?
     records=$(wc -l < "$out" | tr -d '[:space:]')

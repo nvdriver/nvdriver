@@ -6,8 +6,18 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
 | Layer | Needs hardware | Command | Catches |
 |---|---|---|---|
 | Offline table check | no | `cd src/nvidia && cargo test --test stock_capture_controls` | a control the stock driver serves that our tables lack or size differently |
-| Live replay gate | yes (nvidia_rs loaded) | `sh tools/ioctl_capture/replay_live.sh` | any new divergence from the stock transcript: status, missing or extra steps |
+| Live replay gate | yes (nvidia_rs loaded) | `sh tools/ioctl_capture/replay_live.sh` | any new divergence from the unpinned device-zero stock transcript: status, missing or extra steps |
 | Re-record | yes, swaps drivers | `tools/ioctl_capture/capture_stock.sh swap / run / restore` | refreshes `captures/stock/` and the golden after a driver or firmware bump |
+
+`replay_live.sh` is deliberately limited to the unpinned device-zero workload
+whose committed golden and baseline it owns.  It rejects a nonempty
+`NV_CAPTURE_PCI_BUS_ID`; use the private stock/candidate workflow below for a
+PCI-pinned device, and compare that pair with the matching pinned stock
+reference rather than the ordinary golden or baseline.  Each live-replay
+invocation takes an exclusive checkout lock and writes its transcript,
+verdict, stdout, and stderr to one private run-specific directory.  Concurrent
+live replays are therefore serialized through comparison and any baseline
+update, and one invocation cannot consume another invocation's transcript.
 
 ## Compare saved recordings offline
 
@@ -76,8 +86,10 @@ legacy entries are not matched exactly as stored.
 Raw JSONL files contain unmasked RM payloads and machine-specific identifiers,
 including the GPU UUID.  `capture_stock.sh run` now applies `umask 077` and
 creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
-`0600`; this also tightens the mode of existing files.  `replay_live.sh` uses
-that helper for candidate captures.
+`0600`; this also tightens the mode of existing files.  `NV_CAPTURE_ROOT` lets
+one invocation use a private artifact root; its preload library then defaults
+to that root's `.build` directory, which `NV_CAPTURE_BUILD_DIR` can override.
+`replay_live.sh` uses those controls for its run-specific candidate captures.
 
 For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
 set `umask 077` **before** either workload starts, then direct both
@@ -256,37 +268,44 @@ if [ "$candidate_status" -ne 0 ] || [ "$candidate_mode_status" -ne 0 ] || \
 fi
 ```
 
-If `capture_stock.sh` or `replay_live.sh` created the conventional
-`captures/stock` and `captures/ours` files instead, the helper has already
-protected their creation.  Those recordings must still have been made on
-different drivers using the approved swap/restore procedure, with the active
-driver verified before each run, and with
-`NV_CAPTURE_PCI_BUS_ID=$NV_RS_CAPTURE_BDF` set for both helper runs.  The
-helper now preserves that selection through `CAPTURE_SUDO`.  The helper also
-writes a private workload-verdict file, and `replay_live.sh` now rejects a
-nonzero workload verdict before diffing while retaining stdout and stderr.
-Because this mode also changes the API call sequence, use a golden regenerated
-from the pinned stock capture rather than the committed golden.  After running the
-private-directory preparation above, stage the helper-created JSONL and
-diagnostic files in that directory and verify the recorded bus IDs:
+For helper-created pinned captures, do not stage shared `captures/stock` and
+`captures/ours` files after the fact: moving the transcript and its
+diagnostics separately can combine artifacts from different runs.  Instead,
+give the helper the private directory directly and use distinct names for the
+stock and candidate invocations.  Run the stock command only after the
+approved swap and driver verification, then restore and verify `nvidia_rs`
+before the candidate command:
 
 ```sh
-mv captures/stock/cuda-basic.jsonl "$raw_dir/cuda-basic.jsonl" || exit 1
-mv captures/stock/cuda-basic.stdout "$raw_dir/stock.stdout" || exit 1
-mv captures/stock/cuda-basic.stderr "$raw_dir/stock.stderr" || exit 1
-mv captures/stock/cuda-basic.verdict "$raw_dir/stock.verdict" || exit 1
-mv captures/ours/cuda-basic.jsonl "$raw_dir/ours.jsonl" || exit 1
-mv captures/ours/cuda-basic.stdout "$raw_dir/candidate.stdout" || exit 1
-mv captures/ours/cuda-basic.stderr "$raw_dir/candidate.stderr" || exit 1
-mv captures/ours/cuda-basic.verdict "$raw_dir/candidate.verdict" || exit 1
-chmod 600 "$raw_dir"/* || exit 1
-grep -q '^exit=0 ' "$raw_dir/stock.verdict" || exit 1
-grep -q '^exit=0 ' "$raw_dir/candidate.verdict" || exit 1
+export NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF"
+
+# The approved swap must already have put the stock driver in place.
+CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
+NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
+NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
+  sh tools/ioctl_capture/capture_stock.sh run cuda-basic -- \
+  python3 tools/ioctl_capture/cuda_basic.py || exit 1
+
+# Restore and verify nvidia_rs before this command.
+CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
+NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
+NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
+  sh tools/ioctl_capture/capture_stock.sh run ours -- \
+  python3 tools/ioctl_capture/cuda_basic.py || exit 1
+
+grep -q '^exit=0 ' "$raw_dir/cuda-basic.verdict" || exit 1
+grep -q '^exit=0 ' "$raw_dir/ours.verdict" || exit 1
 grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
-  "$raw_dir/stock.stdout" || exit 1
+  "$raw_dir/cuda-basic.stdout" || exit 1
 grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
-  "$raw_dir/candidate.stdout" || exit 1
+  "$raw_dir/ours.stdout" || exit 1
 ```
+
+The helper preserves `NV_CAPTURE_PCI_BUS_ID` through `CAPTURE_SUDO` and keeps
+its raw artifacts and verdict in the private root.  Because pinned mode
+changes the API call sequence, compare the pinned stock and candidate files
+with each other (or regenerate a pinned golden from the stock file), not with
+the committed device-zero golden or its ordinary baseline.
 
 Run the coverage check and diff commands below in the same shell so they use
 these private paths.  Neither the raw inputs nor a generated payload-bearing

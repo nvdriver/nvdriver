@@ -122,6 +122,25 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
                 self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
 
+            # A caller can isolate one invocation's artifacts and preload build.
+            private_root = tmp_root / "private-run"
+            isolated = subprocess.run(
+                ["sh", tmp_script, "run", "isolated", "--", "sh", "-c", "echo isolated"],
+                env={
+                    **os.environ,
+                    "NV_CAPTURE_ROOT": str(private_root),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(isolated.returncode, 0, isolated.stdout + isolated.stderr)
+            self.assertFalse((tmp_root / "captures" / "isolated.jsonl").exists())
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = private_root / f"isolated.{suffix}"
+                self.assertTrue(artifact.is_file(), artifact)
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
+            self.assertTrue((private_root / ".build" / "nv_ioctl_capture.so").is_file())
+
             # A refused rerun must preserve the previous capture diagnostics.
             for suffix in ("jsonl", "stdout", "stderr", "verdict"):
                 artifact = tmp_root / f"captures/sub/preflight_case.{suffix}"
@@ -218,6 +237,14 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 )
                 self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
 
+    def test_replay_live_uses_run_specific_artifacts_and_lock(self) -> None:
+        source = (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
+        self.assertIn('flock -n 9', source)
+        self.assertIn('mktemp -d "$PWD/captures/ours/replay.XXXXXX"', source)
+        self.assertIn('NV_CAPTURE_ROOT="$run_dir"', source)
+        self.assertIn('NV_CAPTURE_BUILD_DIR="$run_dir/.build"', source)
+        self.assertNotIn('captures/ours/$name.jsonl', source)
+
     def test_replay_live_arguments_without_golden(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -240,6 +267,20 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 result = run(*args)
                 self.assertEqual(result.returncode, 2, args)
                 self.assertIn("usage:", result.stderr)
+
+            pinned_env = {**os.environ, "NV_CAPTURE_PCI_BUS_ID": "0000:b3:00.0"}
+            for args in ((), ("--update",)):
+                result = subprocess.run(
+                    ["sh", script, *args],
+                    env=pinned_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 2, args)
+                self.assertIn("refusing PCI-pinned live replay", result.stderr)
+            self.assertFalse((root / "captures").exists())
+
             for args in ((), ("--update",)):
                 result = run(*args)
                 self.assertEqual(result.returncode, 2, args)
