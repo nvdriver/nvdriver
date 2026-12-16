@@ -6,7 +6,7 @@ Checked against upstream `master` at `ec072488` and the live GitHub issue/PR lis
 ## The short version
 
 **Kepler runtime support remains an open upstream request: issue #5, "Kepler
-support"** (opened by Rito95-bot, 38 comments, label `needs volunteer`).  The
+support"** (opened by Rito95-bot, label `needs volunteer`).  The
 analysis is no longer unstarted: #1238 and #1608 merged metadata-only recovery
 of the 470 class sets, chip tuples, HAL surface, V1 MMU geometry, and complete
 RM-control catalogue.  **No Kepler admission or runtime path exists.**
@@ -79,7 +79,7 @@ for Kepler.
 | Issue | Card | State |
 |---|---|---|
 | #1043 | GTX 750 (`GM107`, `10de:1381`) | stages 0–9, full 2 GiB VRAM, live hwmon/clocks, `nvidia-smi` OK; `cuInit=0` but `cuCtxCreate_v2` → 999 |
-| #245 | Tesla M10 (4x `GM107`) | binds after a product-table row; legacy stages 1–3 + `nvidia-smi` work; `cuInit` 100 at `CE_GET_ALL_CAPS` (control `0x20802a0a` → `0x56`); 47 comments, `needs volunteer` |
+| #245 | Tesla M10 (4x `GM107`) | binds after a product-table row; legacy stages 1–3 + `nvidia-smi` work; `cuInit` 100 at `CE_GET_ALL_CAPS` (control `0x20802a0a` → `0x56`); 47 comments at the 2026-12-16 snapshot, `needs volunteer` |
 | #84 | GTX 960 (`GM206`) | bring-up runs, two verified one-line fixes; enumeration walls: STATUS_CODE stub, GV100-only control bodies, missing FECS/GPCCS netlist boot |
 | #1183 | GM107 | GPC PLL transition accepts more entry states than #798's preflight |
 | #1201 / #1222 | GM107 / Tesla M10 | clock PLL entry state and board-profile evidence |
@@ -199,7 +199,7 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 
 | Item | State | Qualification |
 |---|---|---|
-| #5 | open, 38 comments, `needs volunteer` | Canonical coordination issue; no newer maintainer runtime approval |
+| #5 | open, `needs volunteer` | Canonical coordination issue; no newer maintainer runtime approval |
 | #1716 | open, `enhancement` | Tesla K80/GK210 hardware and validation lead; no implementation |
 | #1238 / #1608 | merged | Metadata-only 470 recovery and complete RM-control catalogue; no admission or runtime path |
 | #972 | open and conflicting | Independent GK208 identity/control-smoke implementation reference, not landed |
