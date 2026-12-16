@@ -3636,20 +3636,42 @@ fn gm200_write_segments_ls_slot(
         // can still proceed.
         return Ok((next_offset, None));
     }
-    let hdr_off = wpr_slot * 24;
-    let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(pl.lsb_offset as usize);
-    entry
-        .write_headers(&mut hdr_area[hdr_off..hdr_off + 24], &mut rest[0..240], true)
-        .map_err(|_| -22)?;
     let len = entry.image_bytes() as usize;
-    let decoded = gm200_unpack_direct(
+    let img_start = pl.image_offset as usize;
+    let img_end = img_start + len;
+    let Ok(decoded) = gm200_unpack_direct(
         pack,
         ucode_desc,
         &mut scratch.ws,
-        &mut scratch.wpr_blob[pl.image_offset as usize..pl.image_offset as usize + len],
-    )?;
+        &mut scratch.wpr_blob[img_start..img_end],
+    ) else {
+        for b in scratch.wpr_blob[img_start..img_end].iter_mut() {
+            *b = core::hint::black_box(0);
+        }
+        return Ok((next_offset, None));
+    };
     if decoded != len {
-        return Err(-22);
+        for b in scratch.wpr_blob[img_start..img_end].iter_mut() {
+            *b = core::hint::black_box(0);
+        }
+        return Ok((next_offset, None));
+    }
+    let hdr_off = wpr_slot * 24;
+    let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(pl.lsb_offset as usize);
+    if entry
+        .write_headers(&mut hdr_area[hdr_off..hdr_off + 24], &mut rest[0..240], true)
+        .is_err()
+    {
+        for b in hdr_area[hdr_off..hdr_off + 24].iter_mut() {
+            *b = core::hint::black_box(0);
+        }
+        for b in rest[0..240].iter_mut() {
+            *b = core::hint::black_box(0);
+        }
+        for b in scratch.wpr_blob[img_start..img_end].iter_mut() {
+            *b = core::hint::black_box(0);
+        }
+        return Ok((next_offset, None));
     }
     Ok((pl.next_offset, Some(wpr_start + u64::from(pl.image_offset))))
 }
