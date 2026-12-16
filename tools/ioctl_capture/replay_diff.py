@@ -420,7 +420,8 @@ def cmd_diff(a):
             print(f"error: cannot read companion verdict {verdict_path}: {exc}", file=sys.stderr)
             return 2
         verdict_match = re.fullmatch(
-            r"exit=0 records=([0-9]+) sha256=([0-9a-f]{64})", verdict_line
+            r"exit=0 records=([0-9]+) capture=complete sha256=([0-9a-f]{64})",
+            verdict_line,
         )
         if verdict_match is None:
             print(

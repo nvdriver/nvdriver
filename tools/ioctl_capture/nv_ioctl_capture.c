@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -23,6 +24,8 @@
 #include <unistd.h>
 
 static FILE *out;
+static const char *capture_status_path;
+static int capture_failed;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t ioctl_once = PTHREAD_ONCE_INIT;
 static pthread_once_t out_once = PTHREAD_ONCE_INIT;
@@ -35,8 +38,30 @@ static void resolve_real_ioctl(void) {
 
 static void open_capture_out(void) {
     const char *path = getenv("NV_CAPTURE_OUT");
+    capture_status_path = getenv("NV_CAPTURE_STATUS");
     out = fopen(path ? path : "/dev/stderr", "a");
     if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
+    else if (path) capture_failed = 1;
+}
+
+__attribute__((destructor)) static void close_capture_out(void) {
+    if (out) {
+        if (fflush(out) != 0 || ferror(out)) capture_failed = 1;
+        if (fclose(out) != 0) capture_failed = 1;
+        out = NULL;
+    }
+    const char *status_path = capture_status_path ? capture_status_path : getenv("NV_CAPTURE_STATUS");
+    if (!status_path) return;
+    int fd = open(status_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) return;
+    char line[64];
+    int length = snprintf(line, sizeof line, "complete=%d pid=%ld\n",
+                          capture_failed ? 0 : 1, (long)getpid());
+    if (length > 0) {
+        ssize_t written = write(fd, line, (size_t)length);
+        if (written != length) capture_failed = 1;
+    }
+    close(fd);
 }
 
 static size_t safe_read(const void *p, void *dst, size_t n) {
@@ -174,7 +199,7 @@ int ioctl(int fd, unsigned long req, ...) {
             fprintf(out, "\"");
         }
         fprintf(out, "}\n");
-        fflush(out);
+        if (fflush(out) != 0 || ferror(out)) capture_failed = 1;
         pthread_mutex_unlock(&lock);
     }
     errno = err;

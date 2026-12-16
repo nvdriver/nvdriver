@@ -705,7 +705,9 @@ The comparison does not validate GPU execution or memory contents.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   The preload library is built under the checkout's trusted `captures/.build` tree, never under the selected artifact root.
-  Its verdict records the SHA-256 digest of the completed transcript.
+  Its writer reports transcript completion separately in a `.status` sidecar;
+  the verdict records `capture=complete` only when every writer completed
+  successfully, plus the SHA-256 digest of the completed transcript.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
   `diff` aligns a candidate with it step by step, can require a digest-bound companion verdict, and gates on a baseline.

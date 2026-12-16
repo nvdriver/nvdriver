@@ -148,12 +148,16 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
             ok_verdict = (tmp_root / "captures/sub/ok_case.verdict").read_text()
-            self.assertTrue(ok_verdict.startswith("exit=0 records=0 sha256="))
+            self.assertTrue(ok_verdict.startswith("exit=0 records=0 capture=complete sha256="))
             self.assertEqual(
                 ok_verdict.split("sha256=", 1)[1].strip(),
                 hashlib.sha256(
                     (tmp_root / "captures/sub/ok_case.jsonl").read_bytes()
                 ).hexdigest(),
+            )
+            self.assertIn(
+                "complete=1 ",
+                (tmp_root / "captures/sub/ok_case.status").read_text(),
             )
             for suffix in ("jsonl", "stdout", "stderr", "verdict"):
                 mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
@@ -176,6 +180,32 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
             self.assertFalse((private_root / ".build").exists())
             self.assertEqual(list((tmp_root / "captures/.build").glob("run.*")), [])
+
+            # A writer-reported failure is distinct from workload exit status and
+            # makes the capture ineligible even when the workload itself exits 0.
+            writer_failed = subprocess.run(
+                [
+                    "sh",
+                    tmp_script,
+                    "run",
+                    "writer_failed",
+                    "--",
+                    "sh",
+                    "-c",
+                    'printf "complete=0 pid=%s\\n" "$$" > "$NV_CAPTURE_STATUS"',
+                ],
+                env=capture_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                writer_failed.returncode, 2,
+                writer_failed.stdout + writer_failed.stderr,
+            )
+            self.assertIn(
+                "capture writer did not report a complete transcript",
+                writer_failed.stderr,
+            )
 
             # Artifact-root names are ordinary file-system paths, not LD_PRELOAD
             # values.  Spaces, colons, dollar tokens, and a trailing newline are
@@ -246,7 +276,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertIn("exit=7", fail.stdout)
             self.assertTrue(
                 (tmp_root / "captures/sub/fail_case.verdict").read_text().startswith(
-                    "exit=7 records=0 sha256="
+                    "exit=7 records=0 capture=complete sha256="
                 )
             )
 
@@ -272,7 +302,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
             self.assertTrue(
                 (tmp_root / "captures/sub/allowed_fail.verdict").read_text().startswith(
-                    "exit=7 records=1 sha256="
+                    "exit=7 records=1 capture=complete sha256="
                 )
             )
 
@@ -310,7 +340,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(timed.returncode, 124, timed.stdout + timed.stderr)
             self.assertTrue(
                 (tmp_root / "captures/sub/timeout_case.verdict").read_text().startswith(
-                    "exit=124 records=0 sha256="
+                    "exit=124 records=0 capture=complete sha256="
                 )
             )
 
@@ -359,7 +389,10 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 status_preserved.returncode, 124,
                 status_preserved.stdout + status_preserved.stderr,
             )
-            self.assertIn("could not persist the capture verdict", status_preserved.stderr)
+            self.assertIn(
+                "could not persist a complete capture verdict",
+                status_preserved.stderr,
+            )
 
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
@@ -423,7 +456,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 : > "$capture_root/$name.stderr"
                 digest_line=$(sha256sum "$capture_root/$name.jsonl")
                 digest=${digest_line%% *}
-                printf 'exit=0 records=1 sha256=%s\\n' "$digest" > "$capture_root/$name.verdict"
+                printf 'complete=1 pid=%s\\n' "$$" > "$capture_root/$name.status"
+                printf 'exit=0 records=1 capture=complete sha256=%s\\n' "$digest" > "$capture_root/$name.verdict"
                 if [ -n "${FAKE_CAPTURE_RELEASE:-}" ]; then
                     trap '' HUP TERM INT
                     : > "$FAKE_CAPTURE_MARKER"

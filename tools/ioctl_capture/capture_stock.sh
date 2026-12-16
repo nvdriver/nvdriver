@@ -128,6 +128,7 @@ run)
     stdout=$CAPTURE_ROOT/$name.stdout
     stderr=$CAPTURE_ROOT/$name.stderr
     verdict=$CAPTURE_ROOT/$name.verdict
+    capture_status=$CAPTURE_ROOT/$name.status
     mkdir -p "$(dirname "$out")"
     # Tighten any existing artifacts without truncating them.  A preflight
     # refusal below must preserve the previous diagnostics.
@@ -135,6 +136,7 @@ run)
     secure_capture_file "$stdout"
     secure_capture_file "$stderr"
     secure_capture_file "$verdict"
+    secure_capture_file "$capture_status"
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
     if [ -n "${CAPTURE_SUDO:-}" ]; then
         if ! ${CAPTURE_SUDO} true; then
@@ -157,30 +159,38 @@ run)
     private_capture_file "$stdout"
     private_capture_file "$stderr"
     private_capture_file "$verdict"
+    private_capture_file "$capture_status"
     # Apply the explicit library path to the workload, not the timeout supervisor.
     if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
         # Pass the path as data and exec the exact argv; env would parse a
         # workload executable containing "=" as another assignment.
         set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
     fi
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$out" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
+    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$out" NV_CAPTURE_STATUS="$capture_status" NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "$stdout" 2> "$stderr"
     rc=$?
     records=$(wc -l < "$out" | tr -d '[:space:]')
     verdict_status=0
+    capture_result=failed
+    if [ -s "$capture_status" ] && ! grep -qv '^complete=1 ' "$capture_status"; then
+        capture_result=complete
+    else
+        verdict_status=2
+        echo "capture writer did not report a complete transcript" >&2
+    fi
     digest_line=$(sha256sum "$out" 2>/dev/null) || verdict_status=2
     if [ "$verdict_status" -eq 0 ]; then
         transcript_sha256=${digest_line%% *}
     else
         transcript_sha256=unavailable
     fi
-    printf 'exit=%s records=%s sha256=%s\n' \
-        "$rc" "$records" "$transcript_sha256" > "$verdict" || verdict_status=2
+    printf 'exit=%s records=%s capture=%s sha256=%s\n' \
+        "$rc" "$records" "$capture_result" "$transcript_sha256" > "$verdict" || verdict_status=2
     chmod 600 "$verdict" || verdict_status=2
     if [ "$verdict_status" -ne 0 ]; then
-        echo "could not persist the capture verdict" >&2
+        echo "could not persist a complete capture verdict" >&2
     fi
-    echo "exit=$rc records=$records sha256=$transcript_sha256"
+    echo "exit=$rc records=$records capture=$capture_result sha256=$transcript_sha256"
     # Keep launch failures (125/126/127), timeouts (124), and signal kills (>=128) fatal
     # even when NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits expected non-zero driver exits.
     # Propagate those statuses even if verdict persistence failed, so the caller

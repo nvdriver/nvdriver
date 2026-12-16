@@ -111,12 +111,16 @@ class ReplayDiffTests(unittest.TestCase):
             self.assertEqual(rd.main([*args, "--update-baseline"]), 2)
             self.assertFalse(baseline.exists())
 
-            verdict.write_text("exit=7 records=1 sha256=" + "0" * 64 + "\n")
+            verdict.write_text(
+                "exit=7 records=1 capture=failed sha256=" + "0" * 64 + "\n"
+            )
             self.assertEqual(rd.main([*args, "--update-baseline"]), 2)
             self.assertFalse(baseline.exists())
 
             digest = hashlib.sha256(ours.read_bytes()).hexdigest()
-            verdict.write_text(f"exit=0 records=1 sha256={digest}\n")
+            verdict.write_text(
+                f"exit=0 records=1 capture=complete sha256={digest}\n"
+            )
             self.assertEqual(rd.main([*args, "--update-baseline"]), 0)
             self.assertTrue(baseline.exists())
 
