@@ -4769,6 +4769,16 @@ impl LiveEngine {
                 for e in 0..4u64 {
                     self.note(0x4d58_0235 + e as u32, self.rd32(0x2640 + e * 8));
                 }
+                // Which slot holds this channel. The CCSR pair per chid is
+                // (instance block address, control/status); the slot whose instance word
+                // equals this channel's bind address is the slot it occupies, and its
+                // control word carries the runlist id in bits 19:16 plus the enable bit
+                // 0x400. Read past the channel count on purpose: the engine status named
+                // chid 8 while only chid 0..7 were bound here.
+                for chid in 0..12u64 {
+                    self.note(0x4d58_0240 + 2 * chid as u32, self.rd32(0x80_0000 + 8 * chid));
+                    self.note(0x4d58_0241 + 2 * chid as u32, self.rd32(0x80_0004 + 8 * chid));
+                }
                 // Runlist 0 (the client's) exactly as written: both buffers, first six entries.
                 self.note(0x4d58_00d2, u32::from(self.runlist_flip[0]));
                 self.note(0x4d58_00d3, self.runlist_write_pos);
