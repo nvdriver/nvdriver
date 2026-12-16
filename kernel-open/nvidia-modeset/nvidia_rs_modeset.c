@@ -8915,10 +8915,10 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 		if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) ||
 		    !kms_dev)
 			return -ENODEV;
-		mutex_lock(&nv_rs_kms_lock);
+		mutex_lock(&kms_dev->commit_lock);
 		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
 		    !kms_dev->cursor_ready[req[2]]) {
-			mutex_unlock(&nv_rs_kms_lock);
+			mutex_unlock(&kms_dev->commit_lock);
 			kms_close_device(kms_dev);
 			return -ENODEV;
 		}
@@ -8929,7 +8929,7 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			if (!kms_dev->core_pb.cpu_va ||
 			    !nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
 						 &kms_dev->core_put, 64U)) {
-				mutex_unlock(&nv_rs_kms_lock);
+				mutex_unlock(&kms_dev->commit_lock);
 				kms_close_device(kms_dev);
 				return -EBUSY;
 			}
@@ -8939,15 +8939,17 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
 					NVDISP_CORE_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+			mutex_lock(&nv_rs_kms_lock);
 			kms_dev->heads[req[2]].cursor_surface_handle = 0;
 			mutex_unlock(&nv_rs_kms_lock);
+			mutex_unlock(&kms_dev->commit_lock);
 			kms_close_device(kms_dev);
 			if (copy_to_user((u8 __user *)(uintptr_t)p->address + 48u, &zero,
 					 sizeof(zero)))
 				return -EFAULT;
 			return 0;
 		}
-		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&kms_dev->commit_lock);
 		kms_close_device(kms_dev);
 		return -ENODEV;
 	}
@@ -9065,15 +9067,15 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	}
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
 		return -ENODEV;
-	mutex_lock(&nv_rs_kms_lock);
+	mutex_lock(&kms_dev->commit_lock);
 	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready || !kms_dev->core_pb.cpu_va) {
-		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&kms_dev->commit_lock);
 		kms_close_device(kms_dev);
 		return -ENODEV;
 	}
 	if (in_en != 0 || out_en != 0 || in_surf != 0 || out_surf != 0) {
 		/* Active LUT surface DMA upload requires LUT ctxdma binding; do not report fake success. */
-		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&kms_dev->commit_lock);
 		kms_close_device(kms_dev);
 		return -ENODEV;
 	}
@@ -9082,16 +9084,18 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 
 		if (!nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
 					 &kms_dev->core_put, 8U)) {
-			mutex_unlock(&nv_rs_kms_lock);
+			mutex_unlock(&kms_dev->commit_lock);
 			kms_close_device(kms_dev);
 			return -EBUSY;
 		}
 		nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+		mutex_lock(&nv_rs_kms_lock);
 		kms_dev->heads[req[2]].lut_seq++;
+		mutex_unlock(&nv_rs_kms_lock);
 	}
-	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&kms_dev->commit_lock);
 	kms_close_device(kms_dev);
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 68u, &zero, sizeof(zero)))
 		return -EFAULT;
@@ -10656,11 +10660,16 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			mutex_unlock(&nv_rs_modeset_owner_lock);
 			return -ENODEV;
 		}
-		mutex_lock(&nv_rs_kms_lock);
+		/* Serialize DPMS ON/OFF + cancellation with kms_hw_commit_head()
+		 * pending power-off cleanups (lock order: owner -> f->lock -> commit_lock -> kms_lock). */
+		mutex_lock(&kms_dev->commit_lock);
 		rc = kms_set_monitor_power_gsp(kms_dev, req.dpy_id, req.value == 0);
-		if (rc == 0 && req.value == 0)
+		if (rc == 0 && req.value == 0) {
+			mutex_lock(&nv_rs_kms_lock);
 			kms_dp_cancel_pending_power_off_locked(kms_dev, req.dpy_id);
-		mutex_unlock(&nv_rs_kms_lock);
+			mutex_unlock(&nv_rs_kms_lock);
+		}
+		mutex_unlock(&kms_dev->commit_lock);
 		mutex_unlock(&f->lock);
 		if (rc) {
 			mutex_unlock(&nv_rs_modeset_owner_lock);
