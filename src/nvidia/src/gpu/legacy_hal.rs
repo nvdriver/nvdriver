@@ -1816,9 +1816,19 @@ pub mod fifo {
         (fields == 0).then_some(copy)
     }
 
-    /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
-    pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
-        [chid & 0x0fff, 0]
+    /// Encode an 8-byte Maxwell channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
+    ///
+    /// Word 1 is the channel's instance address, not zero: `gm107_runl_insert_chan`
+    /// (nvkm, and `gm200_fifo` binds `.runl = &gm107_runl`, so this covers GM204 too)
+    /// writes `chan->id` in word 0 and `chan->inst->addr >> 12` in word 1, so the
+    /// PBDMA loads the channel straight from the runlist record. A zero here makes
+    /// every record resolve instance 0, which never loads and never faults, so the
+    /// runlist is consumed and the channel silently never runs.
+    ///
+    /// `entry` is the `fifo::single_channel_runlist` tail: word 6 is
+    /// `instance_address | chid`, word 7 holds the address bits above 32.
+    pub const fn encode_runlist_channel_v1(entry: [u32; 4]) -> [u32; 2] {
+        [entry[2] & 0x0fff, (entry[2] >> 12) | ((entry[3] & 0xfff) << 20)]
     }
 
     /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).
@@ -2564,7 +2574,18 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gm107), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
-        assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
+        assert_eq!(
+            fifo::encode_runlist_channel_v1([0, 0, 0xdc81_7817, 0]),
+            [0x817, 0x000d_c817]
+        );
+        assert_eq!(
+            fifo::encode_runlist_channel_v1([0, 0, 0x0000_0abc, 1]),
+            [0xabc, 0x0010_0000]
+        );
+        assert_eq!(
+            fifo::encode_runlist_channel_v1([0, 0, 0x42, 0x1000]),
+            [0x42, 0]
+        );
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
         assert_eq!(
             fifo::encode_runlist_tsg_gm200(7, 4, 3, 8),

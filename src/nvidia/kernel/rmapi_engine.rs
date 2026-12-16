@@ -1127,6 +1127,63 @@ impl LiveEngine {
         self.pramin_write32(phys + 4, (val >> 32) as u32);
     }
 
+    /// One 64-bit VRAM read through the PRAMIN window, as two 32-bit reads.
+    fn pramin_peek64(&self, phys: u64) -> u64 {
+        let lo = u64::from(self.pramin_read32(phys));
+        lo | (u64::from(self.pramin_read32(phys + 4)) << 32)
+    }
+
+    /// Diagnostic: walk the page directory at `pdb_phys` for `va` with the MMU-v1 64 KiB
+    /// format and note the raw PDE, the raw small PTE and the decoded physical page.
+    ///
+    /// Read-only (PRAMIN's window register is saved and restored). Note ids, all offsets
+    /// from `id`: `+0/+1` raw PDE, `+2` packed `ap_big | ap_small<<4 | size<<8 |
+    /// vol_big<<12 | vol_small<<13`, `+3/+4` small PT physical address, `+5/+6` raw small
+    /// PTE, `+7` decoded PTE page low, `+8` decoded PTE page high, `+9` packed
+    /// `valid | aperture<<4 | kind<<8 | read_only<<16 | privilege<<17 | lock<<18`.
+    #[inline(never)]
+    fn note_va_walk(&self, id: u32, pdb_phys: u64, va: u64) {
+        let Ok(walk) = mmu_v1::walk_va(va, 16) else {
+            return;
+        };
+        let pde_addr = pdb_phys + 8 * u64::from(walk.pde_index);
+        let raw_pde = self.pramin_peek64(pde_addr);
+        let dec = mmu_v1::decode_pde_multi(raw_pde);
+        self.note(id, raw_pde as u32);
+        self.note(id + 1, (raw_pde >> 32) as u32);
+        self.note(
+            id + 2,
+            (dec.aperture_big as u32)
+                | ((dec.aperture_small as u32) << 4)
+                | ((dec.size as u32) << 8)
+                | ((dec.vol_big as u32) << 12)
+                | ((dec.vol_small as u32) << 13),
+        );
+        self.note(id + 3, dec.addr_small as u32);
+        self.note(id + 4, (dec.addr_small >> 32) as u32);
+        if dec.addr_small == 0 {
+            return;
+        }
+        let pte_addr = dec.addr_small + 8 * u64::from(walk.small_pte_index);
+        let raw_pte = self.pramin_peek64(pte_addr);
+        let pte = mmu_v1::decode_pte(raw_pte);
+        self.note(id + 5, raw_pte as u32);
+        self.note(id + 6, (raw_pte >> 32) as u32);
+        self.note(id + 7, pte.phys_addr as u32);
+        self.note(id + 8, (pte.phys_addr >> 32) as u32);
+        self.note(
+            id + 9,
+            (pte.valid as u32)
+                | ((pte.aperture as u32) << 4)
+                | ((pte.kind as u32) << 8)
+                | ((pte.read_only as u32) << 16)
+                | ((pte.privilege as u32) << 17)
+                | ((pte.lock as u32) << 18)
+                | ((pte.write_disable as u32) << 19)
+                | ((pte.read_disable as u32) << 20),
+        );
+    }
+
     /// Copies `bytes` (4-byte aligned) of VRAM from `src` to `dst` via the BAR0 PRAMIN
     /// window in 256-byte chunks to minimize window switches while keeping stack tiny.
     #[inline(never)]
@@ -4728,6 +4785,60 @@ impl LiveEngine {
                     self.note(0x4d58_00cd, self.pramin_read32(inst + 0xe8));
                     self.note(0x4d58_00ce, self.pramin_read32(inst + 0x00));
                     self.note(0x4d58_00cf, self.pramin_read32(inst + 0x14));
+                    // Walk the channel's own page directory for the GPFIFO VA the RAMFC
+                    // publishes (`+0x48` = byte address low, `+0x4c` = byte address
+                    // 39:32 | log2(entries) << 16). A bound channel whose GPFIFO VA is
+                    // unmapped fetches nothing at all: no PBDMA progress, no GP_PUT advance.
+                    let ramfc_lo = self.pramin_read32(inst + 0x48);
+                    let ramfc_hi = self.pramin_read32(inst + 0x4c);
+                    let gpfifo_va = u64::from(ramfc_lo) | (u64::from(ramfc_hi & 0xffff) << 32);
+                    let w200 = self.pramin_read32(inst + 0x200);
+                    let w204 = self.pramin_read32(inst + 0x204);
+                    let pdb_phys = u64::from(w200 & 0xffff_f000) | (u64::from(w204 & 0xff) << 32);
+                    self.note(0x4d58_02c0, pdb_phys as u32);
+                    self.note(0x4d58_02c1, (pdb_phys >> 32) as u32);
+                    self.note(0x4d58_02c2, gpfifo_va as u32);
+                    self.note(0x4d58_02c3, (gpfifo_va >> 32) as u32);
+                    self.note_va_walk(0x4d58_02c4, pdb_phys, gpfifo_va);
+                    // The measured small page carrying the pushbuffer (`0x2_02b0_0000` in the
+                    // ioctl trace) is in the same space: if either walk comes back
+                    // `aperture = Invalid`, the directory itself is the blocker.
+                    self.note_va_walk(0x4d58_02d4, pdb_phys, 0x2_02b0_0000);
+                    // PFIFO scheduling surface: the runlist block mask, the three gates a
+                    // submission needs (PFIFO enable, GR→PBDMA assignment), the runlist
+                    // interrupt status, and the PBDMA's own fault/pointer registers.
+                    self.note(0x4d58_0540, self.rd32(0x2284));
+                    self.note(0x4d58_0541, self.rd32(0x2630));
+                    self.note(0x4d58_0542, self.rd32(0x2200));
+                    self.note(0x4d58_0543, self.rd32(0x2208));
+                    self.note(0x4d58_0544, self.rd32(0x220c));
+                    self.note(0x4d58_0545, self.rd32(0x2210));
+                    self.note(0x4d58_0546, self.rd32(0x40100));
+                    self.note(0x4d58_0547, self.rd32(0x40120));
+                    self.note(0x4d58_0548, self.rd32(0x40104));
+                    self.note(0x4d58_0549, self.rd32(0x400c0));
+                    self.note(0x4d58_054a, self.rd32(0x400c4));
+                    self.note(0x4d58_054b, self.rd32(0x3080));
+                    self.note(0x4d58_054c, self.rd32(0x2640));
+                    self.note(0x4d58_054d, self.rd32(0x2100));
+                    self.note(0x4d58_054e, self.rd32(0x2a00));
+                    self.note(0x4d58_054f, self.rd32(0x2254));
+                    // Latched PFIFO error words and the top-level dispatch masks.  These
+                    // report bind/ctxsw/scheduling refusal independently of `0x2140`.
+                    self.note(0x4d58_0560, self.rd32(0x252c));
+                    self.note(0x4d58_0561, self.rd32(0x256c));
+                    self.note(0x4d58_0562, self.rd32(0x259c));
+                    self.note(0x4d58_0563, self.rd32(0x25a0));
+                    self.note(0x4d58_0564, self.rd32(0x25a4));
+                    self.note(0x4d58_0565, self.rd32(0x25a8));
+                    self.note(0x4d58_0566, self.rd32(0x2204));
+                    self.note(0x4d58_0567, self.rd32(0x2804));
+                    self.note(0x4d58_0568, self.rd32(0x2808));
+                    self.note(0x4d58_0569, self.rd32(0x280c));
+                    self.note(0x4d58_056a, self.rd32(0x2648));
+                    self.note(0x4d58_056b, self.rd32(0x2650));
+                    self.note(0x4d58_056c, self.rd32(0x200));
+                    self.note(0x4d58_056d, self.rd32(0x263c));
                 }
                 // CCSR status of every channel: bit 0 = bound, and the loaded-on-a-PBDMA
                 // bits stock reads back as 0x11000001.
@@ -5397,6 +5508,42 @@ impl Engine for LiveEngine {
                 let _ = self.rd32(0x2254);
             }
         }
+        // `NV_PFIFO_CTRL` (0x002200) bit 0 is `ENABLE` on GF100 through GK104 (envytools
+        // rnndb `fifo/gf100_pfifo.xml`, bit 0 `ENABLE` variants `GF100:GK104`), i.e. on
+        // GM107 too. `gf100_fifo_init` sets it at engine init; `gk104_fifo_init` omits it
+        // only because device init normally leaves it set. Here it reads 0, and a disabled
+        // PFIFO explains every observation without exception: a runlist commit is accepted
+        // (0x2274 reads back exactly as written) but the PENDING bit never asserts, the
+        // PBDMA never fetches, GP_GET never advances, and no bind/chsw/PBDMA fault is ever
+        // raised. Nothing in this tree ever wrote this register.
+        //
+        // The write to 0x2200 does not take: it reads back 0 on all 16 channel bring-ups.
+        // Writes to a disabled engine are dropped, and `NV_PMC_ENABLE` (0x00200) bit 8 is
+        // `PFIFO` with no variant restriction (envytools `bus/pmc.xml`, `nv_pmc_enable`).
+        // So enable the engine first, exactly as device init does, then set the enable bit.
+        {
+            self.note(0x4d58_0570, self.rd32(0x2200));
+            self.note(0x4d58_0571, self.rd32(0x2204));
+            self.note(0x4d58_0572, self.rd32(0x2628));
+            self.note(0x4d58_0573, self.rd32(0x2140));
+            self.note(0x4d58_0580, self.rd32(0x200));
+            let pmc = self.rd32(0x200);
+            if pmc & 0x100 == 0 {
+                self.wr32(0x200, pmc | 0x100);
+                let _ = self.rd32(0x200);
+            }
+            self.note(0x4d58_0581, self.rd32(0x200));
+            let ctrl = self.rd32(0x2200);
+            if ctrl & 1 == 0 {
+                self.wr32(0x2200, ctrl | 1);
+                let _ = self.rd32(0x2200);
+            }
+            self.note(0x4d58_0574, self.rd32(0x2200));
+            self.note(0x4d58_0575, self.rd32(0x2204));
+            self.note(0x4d58_0576, self.rd32(0x2628));
+            self.note(0x4d58_0577, self.rd32(0x2140));
+            self.note(0x4d58_0582, self.rd32(0x200));
+        }
         Ok(self.userd_prealloc)
     }
 
@@ -5409,6 +5556,13 @@ impl Engine for LiveEngine {
         // cannot distinguish from a dropped write.
         self.note(0x4d58_02a4, self.rd32(CCSR_BASE + 4 + 8 * u64::from(channel)));
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
+        // `0x252c` is the PFIFO bind-error register on gk104 (`gk104_fifo_intr_bind`,
+        // low byte = BIND_NOT_UNBOUND 1 / SNOOP_WITHOUT_BAR1 2 / UNBIND_WHILE_RUNNING 3 /
+        // INVALID_RUNLIST 5 / INVALID_CTX_TGT 6 / UNBIND_WHILE_PARKED 0xb) and `0x256c` the
+        // context-switch error word.  Both latch regardless of `0x2140`, so they answer
+        // "was this bind refused, and why" even with PFIFO interrupts masked.
+        self.note(0x4d58_00a0, self.rd32(0x252c));
+        self.note(0x4d58_00a1, self.rd32(0x256c));
         status::OK
     }
 
@@ -5443,6 +5597,8 @@ impl Engine for LiveEngine {
         // later; 0x1 means the write never took effect.
         self.note(0x4d58_02a2, self.rd32(reg));
         self.note(0x4d58_02a7, self.rd32(CCSR_BASE + 8 * u64::from(channel)));
+        self.note(0x4d58_00a2, self.rd32(0x252c));
+        self.note(0x4d58_00a3, self.rd32(0x256c));
         status::OK
     }
 
@@ -5649,15 +5805,17 @@ impl Engine for LiveEngine {
         if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
             // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
-            let chid = entry[2] & 0x0fff;
             let v1 = if self.arch_mode.is_pascal() {
                 let Some(words) = legacy_fifo::encode_pascal_runlist_channel(entry) else {
                     return status::INVALID_ARGUMENT;
                 };
                 words
             } else {
-                legacy_fifo::encode_runlist_channel_v1(chid)
+                // Maxwell (`gm107_runl_insert_chan`): the record carries the instance
+                // address so the PBDMA can load the channel without a separate lookup.
+                legacy_fifo::encode_runlist_channel_v1(entry)
             };
+            self.note(0x4d58_00b5, v1[1]);
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
             self.runlist_write_pos += 8;
@@ -5683,6 +5841,20 @@ impl Engine for LiveEngine {
         self.flush_bus();
         self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
         self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
+        // Did the submission latch?  `PENDING` (0x2284 bit 20) is the only observable that
+        // separates "the PBDMA consumed this runlist" from "the submit was ignored".  The
+        // wait below clears in every case, so it cannot answer that on its own.  `0x2200`
+        // gate, `0x2630` runlist block mask and `0x2208` GR→PBDMA assignment are the three
+        // writes that would make the hardware ignore a submission; `0x40100` is the PBDMA
+        // GPFIFO/pushbuffer fault register, which this tree has never read.
+        self.note(0x4d58_0530, self.rd32(RUNLIST_SUBMIT_REG));
+        self.note(0x4d58_0531, self.rd32(0x2284 + 8 * u64::from(runlist)));
+        self.note(0x4d58_0532, self.rd32(0x2a00));
+        self.note(0x4d58_0533, self.rd32(0x2630));
+        self.note(0x4d58_0534, self.rd32(0x2200));
+        self.note(0x4d58_0535, self.rd32(0x2208));
+        self.note(0x4d58_0536, self.rd32(0x40120));
+        self.note(0x4d58_0537, self.rd32(0x40100));
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
