@@ -2453,6 +2453,29 @@ pub(crate) unsafe fn channel_work_submit_token(client: u32, handle: u32) -> Opti
     }
 }
 
+/// BAR0 offset of the usermode doorbell for the channel's GPU
+/// (`kfifoGetUsermodeMapInfo`: `0xbb0000` base on GSP-RM GPUs, `0x810000`
+/// on Volta), plus the `0x90` doorbell register. Other arch modes keep
+/// the Volta offset the bridge published before.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_doorbell_offset(client: u32, handle: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let node = &*ptr;
+        let info = node.classes.channels.channel_info(client, handle)?;
+        let mode = (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(info.gpu)
+            .map(|e| e.arch_mode);
+        Some(match mode {
+            Some(crate::rmapi_engine::EngineArchMode::GspRm(_)) => 0xbb0090,
+            _ => 0x810090,
+        })
+    }
+}
+
 /// Pins the channel's instance block while nvidia-uvm retains the channel, so RM
 /// free does not hand it to another channel (decision in `channel::Table::uvm_pin`).
 #[cfg(not(nv_rs_edu_guest))]

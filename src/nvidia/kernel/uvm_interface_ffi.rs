@@ -2668,6 +2668,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     uuid_out: *mut u8,
     bar0_out: *mut u64,
     work_token_out: *mut *mut u32,
+    doorbell_offset_out: *mut u32,
 ) -> u32 {
     unsafe {
         if retained_out.is_null() {
@@ -2765,6 +2766,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     }
                     if !work_token_out.is_null() {
                         *work_token_out = token;
+                    }
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let doorbell_offset =
+                        crate::rmapi_node::channel_doorbell_offset(user_client, user_channel)
+                            .unwrap_or(0);
+                    #[cfg(nv_rs_edu_guest)]
+                    let doorbell_offset = 0;
+                    if !doorbell_offset_out.is_null() {
+                        *doorbell_offset_out = doorbell_offset;
                     }
                 }
                 if !uuid_out.is_null() {
