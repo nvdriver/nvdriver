@@ -3508,7 +3508,18 @@ pub(crate) fn post(
                 return;
             }
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
-            if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
+            if class == 0x50a0 {
+                if let Some((st, safe_to_drop)) =
+                    post_alloc_virtual_sparse(node, client, parent, object)
+                {
+                    if st != 0 {
+                        if safe_to_drop {
+                            node.drop_failed_alloc(os, owner, client, object);
+                        }
+                        wr(top, st_off, st);
+                    }
+                }
+            } else if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
                 if st != 0 {
                     node.drop_failed_alloc(os, owner, client, object);
                     wr(top, st_off, st);
@@ -3597,9 +3608,13 @@ pub(crate) fn post(
             }
             if rd(top, 8) == 2 && rd(top, 0x14) == 0 {
                 let (client, parent, h_mem) = (rd(top, 0), rd(top, 4), rd(top, 0x2c));
-                if let Some(st) = post_alloc_virtual_sparse(node, client, parent, h_mem) {
+                if let Some((st, safe_to_drop)) =
+                    post_alloc_virtual_sparse(node, client, parent, h_mem)
+                {
                     if st != 0 {
-                        node.drop_failed_alloc(os, owner, client, h_mem);
+                        if safe_to_drop {
+                            node.drop_failed_alloc(os, owner, client, h_mem);
+                        }
                         wr(top, 0x14, st);
                     }
                 }
@@ -5267,7 +5282,7 @@ fn post_alloc_virtual_sparse(
     client: u32,
     raw_parent: u32,
     handle: u32,
-) -> Option<u32> {
+) -> Option<(u32, bool)> {
     let mem = node.classes.memory.find(client, handle)?;
     let (explicit_space, range) = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Virtual {
@@ -5291,8 +5306,8 @@ fn post_alloc_virtual_sparse(
             let dev_space_id = node.classes.device_default_space_id(client, device);
             match objs::ensure_device_vas_kernel_side(g, client, device, dev_space_id) {
                 Ok((0, _)) => (device, Some(device)),
-                Ok((st, _)) => return Some(st),
-                Err(e) => return Some(status(Err(e))),
+                Ok((st, _)) => return Some((st, true)),
+                Err(e) => return Some((status(Err(e)), true)),
             }
         } else {
             (explicit_space, None)
@@ -5310,12 +5325,21 @@ fn post_alloc_virtual_sparse(
         );
     }
     let len = range.last.saturating_sub(range.base).saturating_add(1);
-    if g.mem.sparsify_range(root, range.base, len).is_err() {
-        return Some(ST_NO_MEMORY);
-    }
-    if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
-        let _ = g.mem.unsparsify_range(root, range.base, len);
-        return Some(ST_INVALID_STATE);
+    let fail_st = if g.mem.sparsify_range(root, range.base, len).is_err() {
+        Some(ST_NO_MEMORY)
+    } else if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+        Some(ST_INVALID_STATE)
+    } else {
+        None
+    };
+    if let Some(st) = fail_st {
+        // Only allow the caller to drop the VA reservation when every partial sparse
+        // entry has been cleared, flushed, and TLB-invalidated; otherwise keep the VA
+        // range reserved so it cannot be reused while stale sparse PTEs remain live.
+        let safe_to_drop = g.mem.unsparsify_range(root, range.base, len).is_ok()
+            && g.fb_flush().is_ok()
+            && g.mem.tlb_invalidate(root).is_ok();
+        return Some((st, safe_to_drop));
     }
     trace(
         b"sparse virtual alloc -> GA10x PT (handle, va_hi, pages, space)\0",
@@ -5324,7 +5348,7 @@ fn post_alloc_virtual_sparse(
         (len >> 12) as u32,
         space,
     );
-    Some(0)
+    Some((0, true))
 }
 
 /// Clears sparse PDE/PTE entries back to `0` (`INVALID`) before freeing a `FLAG_SPARSE`
@@ -5840,7 +5864,7 @@ fn post_alloc(
         }
         // NV50_MEMORY_VIRTUAL (`0x50a0`): host-side in Node; sparsify GA10x page tables
         // immediately when `NVOS32_ALLOC_FLAGS_SPARSE` (`0x0400_0000`) is set.
-        0x50a0 => post_alloc_virtual_sparse(node, client, parent, object),
+        0x50a0 => post_alloc_virtual_sparse(node, client, parent, object).map(|(st, _)| st),
         // NV_MEMORY_MAPPER (`0x00fe`): 100% host-side in 580.196.07 (`memmapperConstruct_IMPL`).
         0x00fe => post_alloc_mem_mapper(node, client, parent, object, params, owner),
         // NV01_CONTEXT_DMA (`0x0002`): 100% host-side in 580.196.07 (`ctxdmaConstruct_IMPL`);
