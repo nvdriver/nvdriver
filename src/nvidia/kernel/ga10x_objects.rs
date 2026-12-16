@@ -2198,8 +2198,8 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            let _ = g.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+            g.fb_flush()?;
+            g.mem.tlb_invalidate(root)?;
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {

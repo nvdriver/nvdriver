@@ -5312,8 +5312,10 @@ fn post_alloc_virtual_sparse(
     if g.mem.sparsify_range(root, range.base, len).is_err() {
         return Some(ST_NO_MEMORY);
     }
-    let _ = g.fb_flush();
-    let _ = g.mem.tlb_invalidate(root);
+    if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+        let _ = g.mem.unsparsify_range(root, range.base, len);
+        return Some(ST_INVALID_STATE);
+    }
     trace(
         b"sparse virtual alloc -> GA10x PT (handle, va_hi, pages, space)\0",
         handle,
@@ -7254,7 +7256,10 @@ fn disp_instmem_bind_raw(
         (client & 0x3fff) | ((u32::from(inst_32b_idx) << 14) & 0x01ff_c000) | (chn_num << 25);
     let ht_pa = g.disp_instmem_pa + u64::from(slot) * 8;
     g.mem.wr32_words(ht_pa, &[h_ctxdma, word1]);
-    let _ = g.fb_flush();
+    if g.fb_flush().is_err() {
+        g.mem.wr32_words(ht_pa, &[0, 0]);
+        return ST_INVALID_STATE;
+    }
     let iu = usize::from(inst_32b_idx);
     g.disp_inst_used[iu >> 6] |= 1u64 << (iu & 63);
     let hs = slot as usize;

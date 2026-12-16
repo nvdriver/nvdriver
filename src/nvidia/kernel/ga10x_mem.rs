@@ -369,7 +369,7 @@ impl Ga10xMem {
                     || crate::ga10x_gsp::busy_us(1),
                 )
             }
-            fw::SysmembarFlush::GspControl => return Err(95), // EOPNOTSUPP
+            fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
         };
         if ok { Ok(()) } else { Err(ETIMEDOUT) }
     }
