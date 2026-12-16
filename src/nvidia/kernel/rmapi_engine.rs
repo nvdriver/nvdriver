@@ -4725,12 +4725,22 @@ impl LiveEngine {
                 // and 5, and the first four PBDMA status words. Constants from
                 // `nv_rs_core::fifo::load`: SCHEDULING_DISABLE 0x2630, ENGINE_STATUS
                 // 0x2640 + 8*tag, PBDMA_STATUS 0x3080 + 4*pbdma.
-                self.note(0x4d58_00e0, self.rd32(0x2630));
-                self.note(0x4d58_00e1, self.rd32(0x2640));
-                self.note(0x4d58_00e2, self.rd32(0x2668));
-                for n in 0..4u64 {
-                    self.note(0x4d58_00e3 + n as u32, self.rd32(0x3080 + 4 * n));
+                // Maxwell addresses only (`legacy_hal::fifo`): `0x262c` is
+                // `NV_PFIFO_SCHED_DISABLE` (`_nv028126rm`, one bit per runlist), and a
+                // PBDMA owns `0x40000 + id * 0x2000`, its GP base at `+0x48`
+                // (`_nv027896rm`). A PBDMA that claimed this channel reports the
+                // channel's USERD base there; every one reading 0 means none did.
+                self.note(0x4d58_00e0, self.rd32(0x0000_262c));
+                for p in 0..4u64 {
+                    self.note(0x4d58_00e1 + p as u32, self.rd32(0x4_0000 + p * 0x2000));
                 }
+                for p in 0..4u64 {
+                    self.note(0x4d58_00e5 + p as u32, self.rd32(0x4_0048 + p * 0x2000));
+                }
+                for chid in 0..3u64 {
+                    self.note(0x4d58_00e9 + chid as u32, self.rd32(0x80_0004 + 8 * chid));
+                }
+                self.note(0x4d58_00ec, (self.userd_prealloc >> 12) as u32);
                 // Runlist 0 (the client's) exactly as written: both buffers, first six entries.
                 self.note(0x4d58_00d2, u32::from(self.runlist_flip[0]));
                 self.note(0x4d58_00d3, self.runlist_write_pos);
