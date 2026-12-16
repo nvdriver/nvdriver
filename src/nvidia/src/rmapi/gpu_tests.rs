@@ -2179,7 +2179,7 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     assert_eq!(b1[0], 0);
     b1[0] = 0xff;
     assert_eq!(ctrl(&mut node, CMD_PERF_GET_BYTE_353, &mut b1), 0);
-    assert_eq!(b1[0], 0);
+    assert_eq!(b1[0], 1);
     let mut f337 = std::vec![0xffu8; 4];
     assert_eq!(ctrl(&mut node, CMD_PERF_GET_FLAG_337, &mut f337), 0);
     assert_eq!(word(&f337, 0), 0);
@@ -4144,6 +4144,87 @@ fn lpwr_get_feature_a709_reports_the_preinit_value() {
         status::INVALID_PARAM_STRUCT
     );
     assert_eq!(short, [0xaau8; 7]);
+}
+
+/// `0x2080a02f` (`_nv058539rm`) and byte 9 of `0x20800a80` (`_nv058100rm`) both read
+/// `perf+0x353` (`SLI_GPU_BOOST_SYNC`), which `_nv005850rm` initializes to 1 across discrete
+/// Maxwell, Pascal, and GV100 chips and leaves 0 on Tegra/GSP-RM/unknown chips (#1383).
+#[test]
+fn perf_sli_gpu_boost_sync_matches_stock_across_chips() {
+    use super::ctrl_ext::{
+        internal_perf_get_8f1f0, perf_sli_gpu_boost_sync_default, CMD_INTERNAL_PERF_GET_8F1F0,
+    };
+
+    for (architecture, implementation, expected) in [
+        (0x110, 7, 1),   // GM107
+        (0x110, 8, 1),   // GM108
+        (0x120, 0, 1),   // GM200
+        (0x120, 4, 1),   // GM204
+        (0x120, 6, 1),   // GM206
+        (0x130, 0, 1),   // GP100
+        (0x130, 2, 1),   // GP102
+        (0x130, 4, 1),   // GP104
+        (0x130, 6, 1),   // GP106
+        (0x130, 7, 1),   // GP107
+        (0x130, 8, 1),   // GP108
+        (0x140, 0, 1),   // GV100
+        (0x140, 0xb, 0), // GV11B (Tegra)
+        (0x160, 2, 0),   // TU102 (GSP-RM)
+        (0x170, 2, 0),   // GA102 (GSP-RM)
+        (0, 0, 0),       // Unknown
+    ] {
+        assert_eq!(
+            perf_sli_gpu_boost_sync_default(architecture, implementation),
+            expected,
+            "arch=0x{architecture:x} impl=0x{implementation:x}"
+        );
+    }
+
+    let mut p = [0xaau8; 16];
+    assert_eq!(internal_perf_get_8f1f0(&mut p, 1), status::OK);
+    assert_eq!(&p[..9], &[0u8; 9]);
+    assert_eq!(p[9], 1);
+    assert_eq!(&p[10..], &[0xaau8; 6]);
+
+    // End-to-end subdevice dispatch on GV100 returns 1 in both controls.
+    // 0x20800a80 has flags 0xc0 (internal/kernel-only), so use KERNEL_MODESET_OWNER.
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut who = caller(0, false, 1);
+    who.owner = crate::rmapi::server::KERNEL_MODESET_OWNER;
+    let h_client = root(&mut node, &who);
+    let block = device_block(h_client);
+    let (res, h_dev) = alloc(&mut node, &who, h_client, CLASS_DEVICE, &block);
+    assert_eq!(res, 0);
+    let (res, h_sub) = alloc(&mut node, &who, h_dev, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let ctrl = |node: &mut Node, cmd: u32, buf: &mut [u8]| -> u32 {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&h_client.to_le_bytes());
+        req[4..8].copy_from_slice(&h_sub.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut vec = buf.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        buf.copy_from_slice(&vec);
+        word(&top, 28)
+    };
+    let mut b1 = [0xaa];
+    assert_eq!(ctrl(&mut node, CMD_PERF_GET_BYTE_353, &mut b1), 0);
+    assert_eq!(b1[0], 1);
+    let mut b16 = [0xaau8; 16];
+    assert_eq!(ctrl(&mut node, CMD_INTERNAL_PERF_GET_8F1F0, &mut b16), 0);
+    assert_eq!(&b16[..9], &[0u8; 9]);
+    assert_eq!(b16[9], 1);
+    assert_eq!(&b16[10..], &[0xaau8; 6]);
 }
 
 #[test]

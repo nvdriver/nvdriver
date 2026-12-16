@@ -14036,12 +14036,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 params[0] = 0;
                 status::OK
             }
-            // `_nv058539rm` (`0x2080a02f`, 1 byte): `params[0] = *(perf+0x353)` (0 on GV100).
+            // `_nv058539rm` (`0x2080a02f`, 1 byte): `params[0] = *(perf+0x353)`
+            // (`SLI_GPU_BOOST_SYNC`, set to 1 by `_nv005850rm` on discrete Maxwell/Pascal/GV100).
             CMD_PERF_GET_BYTE_353 => {
                 if params.is_empty() {
                     return NvStatus(0x3a);
                 }
-                params[0] = 0;
+                let [architecture, implementation, _] = gpu.arch();
+                params[0] = ctrl_ext::perf_sli_gpu_boost_sync_default(architecture, implementation);
                 status::OK
             }
             // `_nv058385rm` (`0x2080a030`, 4 bytes): `param[0] = (*(perf+0x337) != 0)`.
@@ -14257,6 +14259,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     return status::INVALID_PARAMETER;
                 }
                 status::OK
+            }
+            // `_nv058100rm` (`0x20800a80`, 16 bytes): `perf+0x8f1f0`, `perf+0x355`, `perf+0x353`.
+            ctrl_ext::CMD_INTERNAL_PERF_GET_8F1F0 => {
+                let [architecture, implementation, _] = gpu.arch();
+                ctrl_ext::internal_perf_get_8f1f0(
+                    params,
+                    ctrl_ext::perf_sli_gpu_boost_sync_default(architecture, implementation),
+                )
             }
             // `_nv058610rm` (`0x2080a709`, 8 bytes): GPU+0x6b40 as the HAL sets it at PreInit.
             ctrl_ext::CMD_LPWR_GET_FEATURE_A709 => {
