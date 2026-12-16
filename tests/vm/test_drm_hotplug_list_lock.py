@@ -25,7 +25,9 @@ struct nv_rs_drm_device {
     u32 gpu_id, num_heads;
     bool suspended, mode_config_inited, removing, evo_poll_valid;
     struct { u32 disp_class; } caps;
-    struct mutex evo_poll_lock;
+    struct mutex evo_poll_lock, suspend_lock;
+    int evo_resume_work;
+    u32 evo_resume_retries;
     nv_rs_drm_atomic_state_t *suspend_state;
     struct drm_device *dev;
     struct nv_rs_drm_crtc crtcs[2];
@@ -35,8 +37,9 @@ struct nv_rs_drm_device {
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define IS_ERR(p) ((p) == NULL)
 static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { (void)c; }
+static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *d) { (void)d; }
+static void cancel_delayed_work_sync(int *w) { (void)w; }
 static nv_rs_drm_atomic_state_t *drm_atomic_helper_suspend(struct drm_device *d) { (void)d; return NULL; }
-static int drm_atomic_helper_resume(struct drm_device *d, nv_rs_drm_atomic_state_t *s) { (void)d; (void)s; return 0; }
 static void nv_rs_drm_atomic_state_put(nv_rs_drm_atomic_state_t *s) { (void)s; }
 static struct drm_device drm[2];
 static struct nv_rs_drm_device devices[2] = {

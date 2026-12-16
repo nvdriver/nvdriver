@@ -3191,7 +3191,11 @@ int main(void) {{
         pending_fn = extract_function(
             source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
         )
-        query_fn = extract_function(source, "static int kms_query_connectors(")
+        query_fn = (
+            extract_function(source, "static int kms_query_connectors_impl(")
+            + "\n"
+            + extract_function(source, "static int kms_query_connectors(")
+        )
         harness = f"""
 #include <assert.h>
 #include <errno.h>
