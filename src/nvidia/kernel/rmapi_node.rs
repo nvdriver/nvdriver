@@ -4960,6 +4960,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     if (ready & 2) == 0 {
                         mask |= 1u32 << nv_rs_core::rmapi::providers::class_db::STUBBED_NVENC_SHIFT;
                     }
+                    // GM20x runtime only boots and programs NVENC0; mask NVENC1/NVENC2
+                    // independently of PTOP presence until their runtime support lands.
+                    mask |=
+                        1u32 << (nv_rs_core::rmapi::providers::class_db::STUBBED_NVENC_SHIFT + 1);
+                    mask |=
+                        1u32 << (nv_rs_core::rmapi::providers::class_db::STUBBED_NVENC_SHIFT + 2);
                 }
                 facts.absent_video_mask = mask;
             }
