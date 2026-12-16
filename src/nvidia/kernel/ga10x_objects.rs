@@ -2870,6 +2870,35 @@ pub(crate) fn set_error_notifier(
     )
 }
 
+/// The channel's work-submit token and runlist, encoded exactly as the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl computes them (engine topology projection
+/// plus `DoorbellPolicy` for this boot).
+fn chan_submit_token(g: &mut Ga10xGpu, c: usize) -> Option<(u32, u32)> {
+    let ch = g.objs.chan[c];
+    let engine_nv2080 = chan_engine_nv2080(g, c)?;
+    let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
+    let token = g
+        .engine_topology()
+        .work_submit_token(policy, engine_nv2080, ch.chid)?;
+    let runlist = g.engine_topology().observed_runlist(engine_nv2080)?;
+    Some((token, u32::from(runlist)))
+}
+
+/// Submission values for a retained GSP-hosted channel:
+/// `(token, runlist, chid, instance)`. The token is the value the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl returns for the channel; unlike the ctrl
+/// path this does not write the error-notifier record.
+pub(crate) fn retained_channel_token(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+) -> Option<(u32, u32, u32, u64)> {
+    let c = g.objs.live_chan(client, object)?;
+    let (token, runlist) = chan_submit_token(g, c)?;
+    let ch = g.objs.chan[c];
+    Some((token, runlist, ch.chid, ch.inst))
+}
+
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the
 /// channel's error notifier, `NvNotification` slot `token_notif_idx` (default 1 =
@@ -2890,14 +2919,7 @@ pub(crate) fn work_submit_token(
         };
     };
     let ch = g.objs.chan[c];
-    let Some(engine_nv2080) = chan_engine_nv2080(g, c) else {
-        return Ok(None);
-    };
-    let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
-    let Some(token) = g
-        .engine_topology()
-        .work_submit_token(policy, engine_nv2080, ch.chid)
-    else {
+    let Some((token, _runlist)) = chan_submit_token(g, c) else {
         return Ok(None);
     };
     let slot = u64::from(ch.notif_index.max(1));
