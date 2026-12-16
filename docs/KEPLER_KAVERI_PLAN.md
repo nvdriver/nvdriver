@@ -201,9 +201,10 @@ instead of 580.178.04. Evidence that this is tractable:
 Remaining work after the recovered RM-control catalogue, in the project's own
 style:
 
-1. **Artifacts committed; operator prerequisite remains.**  The 470 module and
-   recovered artifacts are in `analysis/closed-driver-470/`.  An operator must
-   still obtain the uncommitted proprietary module and create the local REA
+1. **Recovered evidence committed; operator prerequisite remains.**  The
+   recovered evidence is committed in `analysis/closed-driver-470/`.  The 470
+   module itself is an untracked proprietary artifact absent from a fresh
+   checkout, so an operator must obtain it separately and create the local REA
    project before reproducing the analysis.
 2. **RM-control catalogue complete; per-chip media mapping remains.**  The
    470 RM-control table and primary-role per-chip class DB are generated
