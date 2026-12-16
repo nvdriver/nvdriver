@@ -3589,6 +3589,10 @@ fn gm200_compose_wpr1(
     let pmu_pl = pmu_entry.place(cursor).map_err(|_| -22)?;
     let fecs_pl = fecs_entry.place(pmu_pl.next_offset).map_err(|_| -22)?;
     let gpccs_pl = gpccs_entry.place(fecs_pl.next_offset).map_err(|_| -22)?;
+    let mandatory_end = gpccs_pl.next_offset as usize;
+    if mandatory_end > scratch.wpr_blob.len() || mandatory_end > GM200_WPR1_BYTES as usize {
+        return Err(-12);
+    }
 
     for b in scratch.wpr_blob.iter_mut() {
         *b = core::hint::black_box(0);
@@ -4169,12 +4173,19 @@ fn gm200_start_ls_video_falcon(
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    let _ = guard.write(base + 0x110, (wpr_addr >> 8) as u32);
-    let _ = guard.write(base + 0x114, 0);
-    let _ = guard.write(base + 0x11c, 0);
-    let cpuctl = guard.read(base + 0x100).unwrap_or(0);
-    let start_reg = if cpuctl & 0x40 != 0 { 0x130 } else { 0x100 };
-    let started = dma_ready && guard.write(base + start_reg, 0x2).is_ok(); // STARTCPU
+    let dma_setup_ok = dma_ready
+        && guard.write(base + 0x110, (wpr_addr >> 8) as u32).is_ok()
+        && guard.write(base + 0x114, 0).is_ok()
+        && guard.write(base + 0x11c, 0).is_ok();
+    let cpuctl = guard.read(base + 0x100);
+    let started = dma_setup_ok
+        && match cpuctl {
+            Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => {
+                let start_reg = if v & 0x40 != 0 { 0x130 } else { 0x100 };
+                guard.write(base + start_reg, 0x2).is_ok() // STARTCPU
+            }
+            _ => false,
+        };
     if let Ok(pre_itfen) = guard.read(base + 0x048) {
         let _ = guard.write(base + 0x048, pre_itfen | 3);
     }

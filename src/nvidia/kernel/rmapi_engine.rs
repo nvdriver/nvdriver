@@ -557,6 +557,7 @@ struct LiveIrqContext {
     rearm_failed: AtomicBool,
     pgraph_fifo_enable_pending: AtomicBool,
     rearm_retry_budget: AtomicU32,
+    runtime_alive: AtomicBool,
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
@@ -576,6 +577,7 @@ impl LiveIrqContext {
             rearm_failed: AtomicBool::new(false),
             pgraph_fifo_enable_pending: AtomicBool::new(false),
             rearm_retry_budget: AtomicU32::new(4),
+            runtime_alive: AtomicBool::new(false),
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
@@ -614,6 +616,7 @@ impl LiveIrqContext {
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
         self.pci.store(pci, Ordering::Release);
+        self.runtime_alive.store(!pci.is_null(), Ordering::Release);
     }
 
     fn consume_rearm_retry_budget(&self) -> bool {
@@ -667,6 +670,7 @@ impl LiveIrqContext {
             if p0 == 0 && p1 == 0 {
                 return NONE;
             }
+            let mut mask_failed = false;
             if p1 != 0 {
                 let (mut got, mut stuck) = (0u32, 0u32);
                 for (bit, base, slot) in [
@@ -677,9 +681,13 @@ impl LiveIrqContext {
                     if (p1 & bit) != 0 {
                         let st = irq_io.read32(base + 0x908).unwrap_or(u32::MAX);
                         let en = irq_io.read32(base + 0x904).unwrap_or(u32::MAX);
-                        if !is_pri_fault_word(st) && !is_pri_fault_word(en) && (st & en & 0x2) != 0 {
-                            let _ = irq_io.write32(base + 0x908, 0x2);
-                            got |= 1u32 << slot;
+                        if !is_pri_fault_word(st) && !is_pri_fault_word(en) && (st & en & 0x2) != 0
+                        {
+                            if irq_io.write32(base + 0x908, 0x2).is_ok() {
+                                got |= 1u32 << slot;
+                            } else {
+                                stuck |= bit;
+                            }
                         } else {
                             stuck |= bit;
                         }
@@ -688,8 +696,11 @@ impl LiveIrqContext {
                 if (p1 & PMC_BIT_PGRAPH) != 0 {
                     let s = irq_io.read32(0x40_0120).unwrap_or(u32::MAX);
                     if s != 0 && !is_pri_fault_word(s) {
-                        let _ = irq_io.write32(0x40_0120, s);
-                        got |= 1u32 << NONSTALL_SLOT_GR0;
+                        if irq_io.write32(0x40_0120, s).is_ok() {
+                            got |= 1u32 << NONSTALL_SLOT_GR0;
+                        } else {
+                            stuck |= PMC_BIT_PGRAPH;
+                        }
                     } else {
                         stuck |= PMC_BIT_PGRAPH;
                     }
@@ -697,8 +708,11 @@ impl LiveIrqContext {
                 if (p1 & PMC_BIT_MAXWELL_NVDEC0) != 0 {
                     let s = irq_io.read32(0x08_4008).unwrap_or(u32::MAX);
                     if !is_pri_fault_word(s) && (s & 0x80) != 0 {
-                        let _ = irq_io.write32(0x08_4004, 0x80);
-                        got |= 1u32 << NONSTALL_SLOT_NVDEC0;
+                        if irq_io.write32(0x08_4004, 0x80).is_ok() {
+                            got |= 1u32 << NONSTALL_SLOT_NVDEC0;
+                        } else {
+                            stuck |= PMC_BIT_MAXWELL_NVDEC0;
+                        }
                     } else {
                         stuck |= PMC_BIT_MAXWELL_NVDEC0;
                     }
@@ -706,15 +720,20 @@ impl LiveIrqContext {
                 if (p1 & PMC_BIT_MAXWELL_NVENC0) != 0 {
                     let s = irq_io.read32(0x1c_8008).unwrap_or(u32::MAX);
                     if !is_pri_fault_word(s) && (s & 0x80) != 0 {
-                        let _ = irq_io.write32(0x1c_8004, 0x80);
-                        got |= 1u32 << NONSTALL_SLOT_NVENC0;
+                        if irq_io.write32(0x1c_8004, 0x80).is_ok() {
+                            got |= 1u32 << NONSTALL_SLOT_NVENC0;
+                        } else {
+                            stuck |= PMC_BIT_MAXWELL_NVENC0;
+                        }
                     } else {
                         stuck |= PMC_BIT_MAXWELL_NVENC0;
                     }
                 }
                 if stuck != 0 {
                     let next = self.nonstall_mask.fetch_and(!stuck, Ordering::AcqRel) & !stuck;
-                    let _ = irq_io.write32(0x644, next);
+                    if irq_io.write32(0x644, next).is_err() {
+                        mask_failed = true;
+                    }
                 }
                 if got != 0 {
                     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
@@ -731,9 +750,10 @@ impl LiveIrqContext {
                     let _ = got;
                 }
             }
-            if p0 == 0 && self.nonstall_pending.load(Ordering::Acquire) == 0 {
-                let _ = irq_io.write32(XVE_EOI, 0);
-                return HANDLED;
+            if p0 == 0 && !mask_failed && self.nonstall_pending.load(Ordering::Acquire) == 0 {
+                if irq_io.write32(XVE_EOI, 0).is_ok() {
+                    return HANDLED;
+                }
             }
             let _ = irq_io.write32(PMC_INTR_EN_0, 0);
             let _ = irq_io.write32(PMC_INTR_EN_1, 0);
@@ -1632,7 +1652,7 @@ unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn retry_maxwell_nonstall(mut post_now: impl FnMut(u32, u32)) {
     for ctx in LIVE_IRQ_CONTEXTS.iter() {
-        if !ctx.is_maxwell.load(Ordering::Acquire) || !ctx.armed.load(Ordering::Acquire) {
+        if !ctx.is_maxwell.load(Ordering::Acquire) || !ctx.runtime_alive.load(Ordering::Acquire) {
             continue;
         }
         let p = ctx.nonstall_pending.swap(0, Ordering::AcqRel);
@@ -3377,6 +3397,8 @@ impl LiveEngine {
             self.irq_servicer = irq_ctx.load_servicer();
             if self.irq_handle.is_null() {
                 self.irq_armed = irq_ctx.armed.swap(false, Ordering::AcqRel) || self.irq_armed;
+                irq_ctx.runtime_alive.store(false, Ordering::Release);
+                irq_ctx.nonstall_pending.store(0, Ordering::Release);
                 irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
             }
         }
@@ -17401,6 +17423,8 @@ impl LiveEnginePool {
                 engine.irq_owned = false;
                 if let Some(irq_ctx) = engine.live_irq_ctx() {
                     irq_ctx.armed.store(false, Ordering::Release);
+                    irq_ctx.runtime_alive.store(false, Ordering::Release);
+                    irq_ctx.nonstall_pending.store(0, Ordering::Release);
                     irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
                 }
                 engine.irq_armed = false;
@@ -17417,6 +17441,8 @@ impl LiveEnginePool {
             engine.bound_irq_gen = 0;
             if let Some(irq_ctx) = engine.live_irq_ctx() {
                 irq_ctx.armed.store(false, Ordering::Release);
+                irq_ctx.runtime_alive.store(false, Ordering::Release);
+                irq_ctx.nonstall_pending.store(0, Ordering::Release);
                 irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
             }
             engine.irq_armed = false;
@@ -30942,7 +30968,7 @@ mod tests {
         eng.vram_floor = 0x100_0000;
         eng.vram_cursor = 0x200_0000;
 
-        let pdb = eng.alloc_v1_128k().expect("pdb");
+        let pdb = eng.alloc_v1_128k_rollbackable().expect("pdb").0;
         eng.rm_default_pdb = pdb;
 
         // 1. Happy path: video_object_alloc maps the context block into `pdb`, and
@@ -30987,7 +31013,7 @@ mod tests {
         // 2. Failure path: if TLB invalidation fails during instance_free, the video ctx block
         //    must be quarantined out of `free_blocks` (preventing CWE-416) and must block
         //    `free_vaspace_page_dir` on a custom PDB until retry confirms invalidation.
-        let custom_pdb = eng.alloc_v1_128k().expect("custom_pdb");
+        let custom_pdb = eng.alloc_v1_128k_rollbackable().expect("custom_pdb").0;
         let ch2 = 6u32;
         let inst2 = eng.instance_alloc(0, ch2).expect("inst2");
         mock.with(|m| {
