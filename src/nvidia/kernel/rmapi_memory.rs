@@ -209,6 +209,12 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
             // A legacy engine has no runtime identity window: the PCI aperture itself is
             // the 1:1 window, and the bound MMU-v1 page table (when the bring-up created
             // one) serves everything above it.
+            // The shared USERD block: return the BAR1 VA published in `0x2254` for the
+            // whole block, so the client's GP_PUT writes land where the PBDMA snoops.
+            if let Some(va) = unsafe { super::legacy_userd_bar1_offset(gpu, offset, length) } {
+                unsafe { super::legacy_note(gpu, 0x4d58_008b, (va >> 12) as u32) };
+                return Ok(va);
+            }
             let aperture = unsafe { super::legacy_bar1_aperture(gpu) };
             unsafe { super::legacy_note(gpu, 0x4d58_0088, (aperture >> 12) as u32) };
             if aperture == 0 || offset.checked_add(length).is_none_or(|end| end <= aperture) {

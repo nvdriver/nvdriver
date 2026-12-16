@@ -1831,6 +1831,27 @@ pub(crate) unsafe fn legacy_bar1_map_window(gpu_id: u32, phys: u64, bytes: u64) 
     }
 }
 
+/// Legacy MMU-v1 BAR1 window for the shared USERD block: a client `map_video` request
+/// that falls inside the block must return the same BAR1 VA the `0x2254` base names,
+/// so the PBDMA's BAR1 snoop sees the GP_PUT writes at `base + chid * 0x200`.
+pub(crate) unsafe fn legacy_userd_bar1_offset(gpu_id: u32, offset: u64, length: u64) -> Option<u64> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .and_then(|eng| {
+                if eng.userd_bar1_va == 0 || eng.userd_prealloc == 0 {
+                    return None;
+                }
+                let end = offset.checked_add(length)?;
+                let block_end = eng.userd_prealloc.checked_add(eng.userd_bytes)?;
+                if offset < eng.userd_prealloc || end > block_end {
+                    return None;
+                }
+                Some(eng.userd_bar1_va + (offset - eng.userd_prealloc))
+            })
+    }
+}
+
 pub(crate) unsafe fn legacy_set_flush_page(gpu_id: u32, bus: u64) {
     unsafe {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {

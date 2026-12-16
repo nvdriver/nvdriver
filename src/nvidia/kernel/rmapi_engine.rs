@@ -500,6 +500,11 @@ pub struct LiveEngine {
     pub pramin_depth: u32,
     /// Base of the preallocated USERD block (0 until the first legacy channel).
     pub userd_prealloc: u64,
+    /// Size of the preallocated USERD block in bytes.
+    pub userd_bytes: u64,
+    /// BAR1 virtual address of the USERD block, as published in `0x2254` (0 when the
+    /// block could not be mapped through the legacy BAR1 page table).
+    pub userd_bar1_va: u64,
     /// Maxwell: `(va, phys, bytes)` of the golden run's global buffers for UVM spaces.
     pub legacy_globals: [(u64, u64, u64); 3],
     /// Maxwell: shared patch list page `(phys, entries)` (global buffer commit).
@@ -596,6 +601,8 @@ impl LiveEngine {
             saved_pramin: 0,
             pramin_depth: 0,
             userd_prealloc: 0,
+            userd_bytes: 0,
+            userd_bar1_va: 0,
             legacy_globals: [(0, 0, 0); 3],
             legacy_patch: (0, 0),
             ptop_runlists: None,
@@ -3510,6 +3517,8 @@ impl LiveEngine {
         self.attrib_cb_phys = 0;
         // Arena-owned addresses and cached topology do not outlive this owner.
         self.userd_prealloc = 0;
+        self.userd_bytes = 0;
+        self.userd_bar1_va = 0;
         self.legacy_globals = [(0, 0, 0); 3];
         self.legacy_patch = (0, 0);
         self.ptop_runlists = None;
@@ -5493,56 +5502,37 @@ impl Engine for LiveEngine {
             self.pramin_zero(base, bytes);
             self.flush_bus();
             self.userd_prealloc = base;
+            self.userd_bytes = bytes;
+            // `0x2254` holds a *BAR1* address (`gk104_fifo_init`: `0x10000000 |
+            // fifo->userd.bar1->addr >> 12`, a vma of the BAR1 VMM). On this GM204 the
+            // legacy BAR1 instance is bound with a 256 MiB aperture, so the block's
+            // framebuffer address (near the top of VRAM) is outside every address the
+            // BAR1 can translate and the PBDMA's USERD base never resolves. Map the
+            // block once through the BAR1 page table and publish that VA; the client's
+            // later `map_video` requests for the same range return the same VA (see
+            // `legacy_userd_bar1_offset`), so GP_PUT writes land where the snoop looks.
+            self.userd_bar1_va = self.legacy_bar1_map_vram(base, bytes, false).unwrap_or(0);
+            self.note(0x4d58_0583, (self.userd_bar1_va >> 12) as u32);
         }
         // KernelFifo PostLoad (`_nv040427rm` -> `_nv040417rm`): the host binds a
-        // channel only with the USERD area's BAR1 address in 0x2254 (else bind error
+        // channel only with the USERD area's BAR1 address in `0x2254` (else bind error
         // 2, SNOOP_WITHOUT_BAR1, M40 2026-12-05) and learns of GP_PUT writes by
-        // snooping BAR1 there. The legacy runtime leaves BAR1 unbound (0x1704 = 0),
-        // where a BAR1 offset is the framebuffer address (BAR1 32 GiB on the M40), so
-        // the base is the block's own address. Rewritten when another path (the
+        // snooping BAR1 there. Publish the BAR1 VA of the block mapped above; the
+        // raw framebuffer address is only a fallback for boards whose BAR1 aperture
+        // covers all of VRAM (the M40 with 32 GiB). Rewritten when another path (the
         // test channel teardown) put it back.
         {
-            let want = 0x1000_0000 | ((self.userd_prealloc >> 12) as u32 & 0x0fff_ffff);
+            let base_va = if self.userd_bar1_va != 0 {
+                self.userd_bar1_va
+            } else {
+                self.userd_prealloc
+            };
+            let want = 0x1000_0000 | ((base_va >> 12) as u32 & 0x0fff_ffff);
             if self.rd32(0x2254) != want {
                 self.wr32(0x2254, want);
                 let _ = self.rd32(0x2254);
             }
-        }
-        // `NV_PFIFO_CTRL` (0x002200) bit 0 is `ENABLE` on GF100 through GK104 (envytools
-        // rnndb `fifo/gf100_pfifo.xml`, bit 0 `ENABLE` variants `GF100:GK104`), i.e. on
-        // GM107 too. `gf100_fifo_init` sets it at engine init; `gk104_fifo_init` omits it
-        // only because device init normally leaves it set. Here it reads 0, and a disabled
-        // PFIFO explains every observation without exception: a runlist commit is accepted
-        // (0x2274 reads back exactly as written) but the PENDING bit never asserts, the
-        // PBDMA never fetches, GP_GET never advances, and no bind/chsw/PBDMA fault is ever
-        // raised. Nothing in this tree ever wrote this register.
-        //
-        // The write to 0x2200 does not take: it reads back 0 on all 16 channel bring-ups.
-        // Writes to a disabled engine are dropped, and `NV_PMC_ENABLE` (0x00200) bit 8 is
-        // `PFIFO` with no variant restriction (envytools `bus/pmc.xml`, `nv_pmc_enable`).
-        // So enable the engine first, exactly as device init does, then set the enable bit.
-        {
-            self.note(0x4d58_0570, self.rd32(0x2200));
-            self.note(0x4d58_0571, self.rd32(0x2204));
-            self.note(0x4d58_0572, self.rd32(0x2628));
-            self.note(0x4d58_0573, self.rd32(0x2140));
-            self.note(0x4d58_0580, self.rd32(0x200));
-            let pmc = self.rd32(0x200);
-            if pmc & 0x100 == 0 {
-                self.wr32(0x200, pmc | 0x100);
-                let _ = self.rd32(0x200);
-            }
-            self.note(0x4d58_0581, self.rd32(0x200));
-            let ctrl = self.rd32(0x2200);
-            if ctrl & 1 == 0 {
-                self.wr32(0x2200, ctrl | 1);
-                let _ = self.rd32(0x2200);
-            }
-            self.note(0x4d58_0574, self.rd32(0x2200));
-            self.note(0x4d58_0575, self.rd32(0x2204));
-            self.note(0x4d58_0576, self.rd32(0x2628));
-            self.note(0x4d58_0577, self.rd32(0x2140));
-            self.note(0x4d58_0582, self.rd32(0x200));
+            self.note(0x4d58_0584, self.rd32(0x2254));
         }
         Ok(self.userd_prealloc)
     }
