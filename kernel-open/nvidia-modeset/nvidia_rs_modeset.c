@@ -11186,19 +11186,25 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 		/* Active LUT surface DMA upload requires LUT ctxdma binding; do not report fake success. */
 		rc = -ENODEV;
 	} else {
-		void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
+		/* Recheck head/display authorization under commit_lock so a concurrent DRM
+		 * commit changing the head's display binding cannot race CORE_UPDATE. */
+		rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2],
+							      true, &kms_dev);
+		if (rc == 0) {
+			void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
 
-		if (!nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
-					 &kms_dev->core_put, 8U)) {
-			rc = -EBUSY;
-		} else {
-			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
-					NVDISP_CORE_UPDATE, 0x1U);
-			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
-			mutex_lock(&nv_rs_kms_lock);
-			kms_dev->heads[req[2]].lut_seq++;
-			mutex_unlock(&nv_rs_kms_lock);
-			rc = 0;
+			if (!nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
+						 &kms_dev->core_put, 8U)) {
+				rc = -EBUSY;
+			} else {
+				nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
+						NVDISP_CORE_UPDATE, 0x1U);
+				nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+				mutex_lock(&nv_rs_kms_lock);
+				kms_dev->heads[req[2]].lut_seq++;
+				mutex_unlock(&nv_rs_kms_lock);
+				rc = 0;
+			}
 		}
 	}
 	mutex_unlock(&kms_dev->commit_lock);
