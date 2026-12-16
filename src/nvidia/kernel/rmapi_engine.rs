@@ -17586,19 +17586,29 @@ impl Engine for LiveEngine {
         let mut word = start & !3;
         while word < end {
             let (lo, hi) = (start.max(word), end.min(word + 4));
-            let mut value = if lo == word && hi == word + 4 {
-                [0; 4]
+            let mut merged = if lo == word && hi == word + 4 {
+                0u32
             } else {
-                self.pramin_read32(word).to_le_bytes()
+                let Some(cur) = self.pramin_read32_checked(word) else {
+                    return status::INVALID_STATE;
+                };
+                cur
             };
+            // Merge bytes with explicit shifts so LLVM never lowers to `memcpy`.
             for at in lo..hi {
-                value[(at - word) as usize] = bytes[(at - start) as usize];
+                let shift = ((at - word) as usize) * 8;
+                merged = (merged & !(0xffu32 << shift))
+                    | (u32::from(bytes[(at - start) as usize]) << shift);
             }
-            self.pramin_write32(word, u32::from_le_bytes(value));
+            if let Err(st) = self.pramin_write32_checked(word, merged) {
+                return st;
+            }
             word += 4;
         }
-        self.flush_bus();
-        status::OK
+        match self.flush_bus_checked() {
+            Ok(()) => status::OK,
+            Err(st) => st,
+        }
     }
 
     fn video_notify_end(&mut self, _gpu: u32, _address: u64) {}

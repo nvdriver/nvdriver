@@ -2989,9 +2989,24 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     }
     gm200_pramin_write_bytes(guard, pmu_inst + 0x200, &inst_bytes)?;
 
-    // Flush MMU TLB for PMU PDB before binding; require valid BAR0 words with trigger clear
-    // and `PRI_FIFO_EMPTY`.
+    // Flush MMU TLB for PMU PDB before binding; poll PRI FIFO space first, then require
+    // valid BAR0 words with trigger clear and `PRI_FIFO_EMPTY`.
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let mut has_space = false;
+    for _ in 0..10_000 {
+        let ctrl = guard.read(0x10_0c80)?;
+        if is_pri_fault_word(ctrl) {
+            return Err(-5);
+        }
+        if nv_rs_core::gpu::legacy_hal::mmu_v1::invalidate_space(ctrl) {
+            has_space = true;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    if !has_space {
+        return Err(-110);
+    }
     guard.write(0x10_0cb8, mmu_invalidate_pdb_vidmem(pmu_pdb))?;
     guard.write(0x10_0cbc, 0x8000_0001)?;
     let mut inv_done = false;
