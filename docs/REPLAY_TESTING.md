@@ -70,13 +70,19 @@ the number of printed `NEW` lines with the header's `new` count. The default
 `--limit <count>` large enough to show every new difference. An update writes
 all current divergences, including those omitted from the printed list.
 
-After reviewing every new difference, replace the baseline explicitly:
+After reviewing every new difference, replace the baseline explicitly.  For a
+live replay, set `replay_candidate` to the exact candidate path in the run
+directory printed by `replay_live.sh`, and use that same path for both review
+and acceptance.  Do not substitute an older conventional
+`captures/ours/cuda-basic.jsonl` file:
 
 ```sh
+replay_candidate="$PWD/captures/ours/replay.REPLACE_WITH_RUN_ID/cuda-basic.jsonl"
+test -s "$replay_candidate" || exit 1
 mkdir -p captures/baseline
 python3 tools/ioctl_capture/replay_diff.py diff \
   captures/golden/stock-620.73.04.json cuda-basic \
-  captures/ours/cuda-basic.jsonl \
+  "$replay_candidate" \
   --baseline captures/baseline/cuda-basic.json --update-baseline
 ```
 
@@ -310,14 +316,15 @@ NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
   sh tools/ioctl_capture/capture_stock.sh run cuda-basic -- \
   python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
-if [ "$stock_status" -eq 124 ]; then
-  echo "stock capture timed out; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2
+if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then
+  echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2
 fi
 ```
 
-After the stock capture returns without a timeout, run the restore and
-candidate block immediately.  After a timeout, first confirm that the
-workload exited; only then run that block.  It restores and verifies
+After the stock capture returns without a timeout or signal termination, run
+the restore and candidate block immediately.  After status 124 or any
+signal-derived status (including 137), first confirm that the workload
+exited; only then run that block.  It restores and verifies
 `nvidia_rs` before the candidate capture and retains the private artifacts on
 failure:
 

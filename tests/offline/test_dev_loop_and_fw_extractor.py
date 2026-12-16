@@ -279,6 +279,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        CAPTURE_TIMEOUT="10", LD_LIBRARY_PATH="/inherited")
             env.pop("LD_PRELOAD", None)
             env.pop("NV_CAPTURE_ALLOW_WORKLOAD_FAIL", None)
+            env.pop("NV_CAPTURE_ROOT", None)
+            env.pop("NV_CAPTURE_BUILD_DIR", None)
             explicit = str(root / "versioned libs") + ":/another"
             for value, sudo, expected, status in (
                 (None, True, "", 0),
