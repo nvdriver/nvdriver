@@ -100,7 +100,11 @@ PCI error or removal closes admission on that endpoint for the rest
 of the module lifetime. Before provider teardown, removal clears the
 remaining peer PTEs on each requester, flushes BAR1 writes, requests a
 global system barrier and checks PCI transaction status. Only a confirmed
-drain permits DMA detach. Backing pins still require normal retirement.
+drain permits DMA detach. A failed rollback store leaves its page
+directory quarantined until destruction. Provider removal can withdraw
+that attachment after confirmed root detachment, a check for remaining
+RM root users and a fresh requester fence and PCI drain. Backing pins
+still require normal retirement.
 Removal waits only for inbound attachments and drops the driver locks
 between attempts. If a failed requester cannot confirm the fence, provider
 removal can remain blocked and require a power cycle.

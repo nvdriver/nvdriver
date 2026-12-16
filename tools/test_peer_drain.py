@@ -305,7 +305,8 @@ print('blocked peer trees park across bounded batches and retry on new evidence 
 
 # Provider removal touches only still-live runs of the removed owner. The
 # backing pin outlives DMA withdrawal, including when a channel stays open.
-withdraw = function('uvm_node.rs', 'fn clear_inbound_ptes(') + function('uvm_node.rs', 'fn withdraw_provider(')
+withdraw = ''.join(function('uvm_node.rs', 'fn ' + name + '(') for name in (
+    'clear_inbound_ptes', 'withdraw_provider', 'has_retired_leases', 'finish_tlb_recovery', 'ensure_tlb_clean'))
 check("""
 use std::sync::atomic::{AtomicUsize,Ordering::SeqCst};
 const PAGE_4K:u64=4096;
@@ -340,8 +341,21 @@ struct Win{bytes:u64}
 enum PeerLeaseState{Mapped,Retired,Prepared,Uncleared}
 struct Lease{state:PeerLeaseState,owner:usize,pin:Option<Pin>,requester_session:u64,
              window:Win,va:u64,retired:Vec<usize>}
-struct Tree{gpu_id:u32,vid_lost:bool,peer_mappings:Vec<Option<Lease>>,clears:Vec<(u64,u64)>}
+#[derive(PartialEq)]
+enum TreeHold{Normal,PendingInvalidation}
+static ROOT_USED:AtomicUsize=AtomicUsize::new(0);
+fn rm_root_in_use(space:u64,gpu:u32,root:u64,sysmem:bool)->bool{
+ assert_eq!((space,gpu,root,sysmem),(3,21,4096,true));
+ ROOT_USED.load(SeqCst)!=0
+}
+type NvStatus=u32;
+mod status{pub const INVALID_STATE:u32=1;}
+fn retry_peer_drain(){}
+struct Tree{gpu_id:u32,vid_lost:bool,peer_mappings:Vec<Option<Lease>>,clears:Vec<(u64,u64)>,
+ pdb_detached:bool,quarantine_unset_pending:bool,hold:TreeHold,rm_space_id:u64,root_phys:u64,tlb_rollback_pending:bool}
 impl Tree{
+ fn root_vid(&self)->bool{false}
+ fn flush_tlb_checked(&mut self)->Result<(),NvStatus>{self.finish_tlb_recovery();Ok(())}
  fn unmap_range(&mut self,va:u64,len:u64)->bool{
     assert_eq!(STAGE.load(SeqCst),0);
     self.clears.push((va/PAGE_4K,len/PAGE_4K));
@@ -356,7 +370,8 @@ fn main(){
     STAGE.store(0,SeqCst);
     let lease=|gpu,state,requester_session|Some(Lease{state,owner:gpu as usize,pin:Some(Pin{gpu}),
         requester_session,window:Win{bytes:67*PAGE_4K},va:PAGE_4K,retired:vec![2,1]});
-    let mut t=Tree{gpu_id:21,vid_lost:false,clears:vec![],peer_mappings:vec![
+    let mut t=Tree{gpu_id:21,vid_lost:false,clears:vec![],pdb_detached:false,quarantine_unset_pending:false,
+        hold:TreeHold::Normal,rm_space_id:3,root_phys:4096,tlb_rollback_pending:true,peer_mappings:vec![
         lease(28,Mapped,7),lease(29,Mapped,6),lease(29,Uncleared,7),lease(29,Mapped,7)]};
     t.withdraw_provider(29);
     let m=t.peer_mappings[3].as_ref().unwrap();
@@ -370,6 +385,27 @@ fn main(){
         t.withdraw_provider(29);
         assert!(t.clears.is_empty());
     }
+    t.peer_mappings=vec![lease(29,Uncleared,7)];
+    t.clears.clear();
+    STAGE.store(0,SeqCst);
+    t.pdb_detached=true;
+    t.quarantine_unset_pending=true;
+    t.withdraw_provider(29);
+    assert_eq!(STAGE.load(SeqCst),0);
+    t.quarantine_unset_pending=false;
+    ROOT_USED.store(1,SeqCst);
+    t.withdraw_provider(29);
+    assert_eq!(STAGE.load(SeqCst),0);
+    ROOT_USED.store(0,SeqCst);
+    t.withdraw_provider(29);
+    assert_eq!(STAGE.load(SeqCst),[5,5,1,2,2,3,5][failure]);
+    assert!(t.clears.is_empty());
+    let m=t.peer_mappings[0].as_ref().unwrap();
+    assert!(m.pin.is_some() && m.state==Uncleared);
+    assert_eq!(t.ensure_tlb_clean(),Err(status::INVALID_STATE));
+    assert!(t.tlb_rollback_pending);
+    t.peer_mappings.clear();
+    assert!(t.ensure_tlb_clean().is_ok());
  }
 }
 """)

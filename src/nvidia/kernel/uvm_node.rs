@@ -887,11 +887,18 @@ impl SysmemPageTree {
                 continue;
             }
             let cookie = m.owner;
+            let uncleared = m.state == PeerLeaseState::Uncleared;
             match m.state {
                 PeerLeaseState::Mapped => {
                     if !self.clear_inbound_ptes(index) { continue; }
                 }
                 PeerLeaseState::Retired => (),
+                // A failed rollback can leave live PTEs. Only a confirmed
+                // UNSET with no remaining RM root users makes them unreachable.
+                // Keep this root quarantined permanently, even after DMA detach.
+                PeerLeaseState::Uncleared if !self.quarantine_unset_pending
+                    && (self.pdb_detached || self.hold == TreeHold::PendingInvalidation)
+                    && !rm_root_in_use(self.rm_space_id, self.gpu_id, self.root_phys, !self.root_vid()) => (),
                 _ => continue,
             }
             // No new PTE can be published for this provider. Fence after
@@ -902,7 +909,7 @@ impl SysmemPageTree {
                 || !unsafe { nv_rs_peer_retire_begin(cookie) } {
                 continue;
             }
-            if unsafe { nv_rs_peer_withdraw_dma(cookie) } {
+            if unsafe { nv_rs_peer_withdraw_dma(cookie) } && !uncleared {
                 if let Some(m) = self.peer_mappings.as_mut_slice()[index].as_mut() {
                     m.state = PeerLeaseState::Retired;
                 }
@@ -1734,7 +1741,13 @@ impl SysmemPageTree {
     }
 
     fn finish_tlb_recovery(&mut self) {
-        if self.tlb_rollback_pending && self.has_retired_leases() {
+        if !self.tlb_rollback_pending { return; }
+        // A TLB flush cannot repair a failed store. Never rebind a page
+        // directory containing stale translations, including withdrawn DMA.
+        if self.peer_mappings.iter().flatten().any(|m| m.state == PeerLeaseState::Uncleared) {
+            return;
+        }
+        if self.has_retired_leases() {
             retry_peer_drain();
         }
         self.tlb_rollback_pending = false;
@@ -1744,7 +1757,9 @@ impl SysmemPageTree {
         if !self.tlb_rollback_pending {
             return Ok(());
         }
-        self.flush_tlb_checked()
+        self.flush_tlb_checked()?;
+        if self.tlb_rollback_pending { return Err(status::INVALID_STATE); }
+        Ok(())
     }
 
     fn ensure_ready(&mut self) -> Result<(), NvStatus> {
