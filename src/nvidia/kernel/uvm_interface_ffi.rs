@@ -3158,11 +3158,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
     pte_buf_bytes: u64,
     num_written_out: *mut u64,
     num_remaining_out: *mut u64,
+    l2_invalidate_at_unmap_out: *mut bool,
 ) -> u32 {
     unsafe {
-        if num_written_out.is_null() || num_remaining_out.is_null() {
+        if num_written_out.is_null()
+            || num_remaining_out.is_null()
+            || l2_invalidate_at_unmap_out.is_null()
+        {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        *l2_invalidate_at_unmap_out = false;
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         if let Err(st) = iface.get_external_alloc_ptes(va_space, duped_handle, offset, size) {
@@ -3229,6 +3234,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     } else {
                         u64::from(obj_kind)
                     };
+                    if !is_video && cached {
+                        if !crate::ga10x::prepare_cached_sysmem_map(vas_gpu_id) { // preflight-allow: in a cfg(not(nv_rs_edu_guest)) block
+                            return nv_rs_core::rmapi::status::TIMEOUT.0;
+                        }
+                        *l2_invalidate_at_unmap_out =
+                            crate::ga10x::uvm_l2_invalidate_at_unmap(vas_gpu_id); // preflight-allow: same cfg block
+                    }
                     if let Err(st) = write_external_pages(
                         pin,
                         is_video,

@@ -492,7 +492,9 @@ impl OsMemory for TestOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> bool {
+        true
+    }
     fn map_video(&mut self, _: u32, offset: u64, length: u64, _: i32) -> Result<u64, NvStatus> {
         self.video_maps.push((offset, length));
         Ok(0xd000_0000 + offset)
@@ -3578,8 +3580,8 @@ fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     let map_flat = flat(map);
     assert!(map_flat.contains("space, access_ro, .. } = *map;"));
     assert!(map_flat.contains(concat!(
-        "let eff_ro = read_only || shared || access_ro || ",
-        "node.classes.rusd.is_buffer(mem.gpu, pages);"
+        "let is_rusd = node.classes.rusd.is_buffer(mem.gpu, pages); ",
+        "let eff_ro = read_only || shared || access_ro || is_rusd;"
     )));
     assert!(map.contains("read_only || access_ro,"));
     for caller in ["exec_mm_map", "post_map_memory_dma"] {

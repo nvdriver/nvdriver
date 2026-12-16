@@ -69,6 +69,7 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
+void nv_rs_rmapi_stop_dev_dma_syncs(struct device *dev);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);

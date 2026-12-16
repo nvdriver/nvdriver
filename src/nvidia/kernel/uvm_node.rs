@@ -2188,6 +2188,16 @@ impl SysmemPageTree {
         };
         #[cfg(not(test))]
         let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
+        self.note_flush(res)
+    }
+
+    /// [`Self::flush_tlb_checked`] for an unmap that frees no page on it.
+    fn flush_tlb_for_release(&mut self) -> Result<(), NvStatus> {
+        let res = unsafe { rmapi_node::flush_gpu_tlb_for_release(self.gpu_id, self.root_phys) };
+        self.note_flush(res)
+    }
+
+    fn note_flush(&mut self, res: Result<(), NvStatus>) -> Result<(), NvStatus> {
         if res.is_ok() {
             self.clear_all_pending_splits();
             self.tlb_rollback_pending = false;
@@ -3009,8 +3019,9 @@ impl SemaphorePoolTable {
     }
 }
 
+/// Every caller keeps the pool, or the tree, on a failure.
 fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus> {
-    unsafe { rmapi_node::flush_gpu_tlb_checked(gpu_id, root_phys) }
+    unsafe { rmapi_node::flush_gpu_tlb_for_release(gpu_id, root_phys) }
 }
 
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
@@ -3687,6 +3698,10 @@ impl Backend for KernelUvmBackend {
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
+        #[cfg(not(nv_rs_edu_guest))]
+        if cached && !crate::ga10x::prepare_cached_sysmem_map(gpu_id) {
+            return Ok(nv_rs_core::rmapi::status::TIMEOUT);
+        }
         let result = map_external_sysmem_runs(
             tree,
             base,
@@ -3869,6 +3884,8 @@ impl Backend for KernelUvmBackend {
             // backing memory; if any VRAM write or PDE0 read was refused, latch rollback and report
             // `PostUnmapUnconfirmed` so the pin stays held and the VA space is quarantined.
             let unmapped = tree.unmap_range(base, length);
+            // Full limits for the FB flush and the invalidate: the caller keeps the memory's pin on a failure, and
+            // nothing can release it later. The L2 evict after them waits only 10 ms once one has timed out.
             let flushed = tree.flush_tlb_checked();
             if !unmapped {
                 tree.tlb_rollback_pending = true;
@@ -3967,6 +3984,11 @@ impl Backend for KernelUvmBackend {
             resource.descriptor & !(1u64 << 63),
             resource.descriptor >> 63 == 0,
         );
+        // `channel_resource_pte` maps system memory GPU-cached (VOL=0).
+        #[cfg(not(nv_rs_edu_guest))]
+        if !video && !crate::ga10x::prepare_cached_sysmem_map(tree.gpu_id) {
+            return Ok(nv_rs_core::rmapi::status::TIMEOUT);
+        }
         let pages = resource.size / PAGE_4K;
         for i in 0..pages {
             if !tree.write_pte_4k(
@@ -3997,6 +4019,12 @@ impl Backend for KernelUvmBackend {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
+            }
+            // As stock `uvm_va_range_destroy_channel` does. A failure closes the tree to new mappings. On a
+            // GSP GPU RM invalidates again, and checks it, before it frees the buffers (`retire_ctx_maps`);
+            // on a native one nothing does, as on master.
+            if tree.flush_tlb_for_release().is_err() {
+                tree.tlb_rollback_pending = true;
             }
         }
         Ok(())
@@ -4091,6 +4119,10 @@ impl Backend for KernelUvmBackend {
         let Some(mapping_slot) = tree.semaphore_pool_slot(pool_idx) else {
             return Ok(status::NO_MEMORY);
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        if cached && !crate::ga10x::prepare_cached_sysmem_map(tree.gpu_id) {
+            return Ok(nv_rs_core::rmapi::status::TIMEOUT);
+        }
         let pool = &mut table.pools.as_mut_slice()[pool_idx];
         let tpl = tree.sysmem_pte_template(protection, cached, mmu_v2::PTE_KIND_PITCH);
         let tree_v3 = tree.v3;
@@ -5760,6 +5792,67 @@ mod tests {
         assert_eq!(read_pte(&trees[0], base), 3);
         trees[0].destroy(&mut pools);
         pools.pools.clear_and_free();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn unmapping_a_channel_resource_invalidates_and_a_failure_closes_the_tree() {
+        use crate::ga10x::with_test_control_gpu;
+        use crate::ga10x_gsp::{now_ns, with_test_enodev_transport};
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck, with_regs};
+        const GPU: u32 = 0x0007_0021;
+        const TOKEN: u64 = 0x100_0000_0021;
+        let _trees = PageTreesTestGuard::lock();
+        with_regs(|| {
+            with_test_enodev_transport(false, |gsp| {
+                with_test_control_gpu(GPU, gsp, || {
+                    // The backend calls borrow `PAGE_TREES` too, so no borrow is held across one.
+                    fn trees() -> &'static mut KernelVec<SysmemPageTree> {
+                        unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }
+                    }
+                    fn tree() -> &'static mut SysmemPageTree {
+                        &mut trees().as_mut_slice()[0]
+                    }
+                    assert!(trees().is_empty());
+                    assert!(trees().push(SysmemPageTree::new()).is_some());
+                    {
+                        let tree = tree();
+                        (tree.active, tree.owner, tree.token, tree.gpu_id) = (true, 1, TOKEN, GPU);
+                        assert_eq!(tree.alloc_page(0), Some(0));
+                    }
+                    for (stuck, failed) in [(0, false), (nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE, true)] {
+                        assert!(tree().write_pte_4k(PAGE_4K, 1));
+                        set_stuck(stuck);
+                        KernelUvmBackend::default().unmap_channel_resource(TOKEN, PAGE_4K, PAGE_4K).unwrap();
+                        assert_eq!(read_pte(tree(), PAGE_4K), 0);
+                        assert_eq!(invalidates() == 1, !failed);
+                        assert_eq!(tree().tlb_rollback_pending, failed);
+                    }
+                    // the next releases do not wait the full limit each
+                    let start = now_ns();
+                    for _ in 0..4 {
+                        let mut backend = KernelUvmBackend::default();
+                        backend.unmap_channel_resource(TOKEN, PAGE_4K, PAGE_4K).unwrap();
+                        assert!(invalidate_semaphore_tlb(GPU, 0).is_err());
+                    }
+                    assert!(now_ns() - start < 200_000_000);
+                    // An external map's memory stays pinned for good after a failure, so its unmap waits in full.
+                    let start = now_ns();
+                    let st = KernelUvmBackend::default().unmap_external(TOKEN, PAGE_4K, PAGE_4K).unwrap();
+                    assert_ne!(st, status::OK);
+                    assert!(now_ns() - start >= 200_000_000);
+                    assert!(tree().tlb_rollback_pending);
+                    set_stuck(0);
+                    // the next resource tries again, and reopens the tree
+                    KernelUvmBackend::default().unmap_channel_resource(TOKEN, 0, PAGE_4K).unwrap();
+                    assert_eq!((invalidates(), tree().tlb_rollback_pending), (1, false));
+                    assert_eq!(tree().ensure_ready(), Ok(()));
+                    let mut pools = SemaphorePoolTable::new();
+                    tree().destroy(&mut pools);
+                    trees().clear_and_free();
+                })
+            })
+        });
     }
 
     #[test]

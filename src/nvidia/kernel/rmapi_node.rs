@@ -3751,6 +3751,21 @@ pub(crate) unsafe fn flush_gpu_tlb_checked(
     }
 }
 
+/// [`flush_gpu_tlb_checked`] for a caller that unmaps many ranges in a row and frees no page on it: a stuck GSP GPU
+/// costs the full limits once, except on GH100, GB100 and GB102 (`Ga10xGpu::flush_for_release`). A native GPU keeps its
+/// limits.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_gpu_tlb_for_release(
+    gpu_id: u32,
+    pdb_phys: u64,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    match crate::gsp_route::ga10x_flush_for_release(gpu_id) {
+        Some(true) => Ok(()),
+        Some(false) => Err(nv_rs_core::rmapi::status::TIMEOUT),
+        None => unsafe { flush_gpu_tlb_checked(gpu_id, pdb_phys) },
+    }
+}
+
 /// [`flush_gpu_tlb`] for a caller that must know the invalidate completed: `true` when it issued at least one
 /// invalidate and every one completed; `false` when one timed out or a register access failed
 /// (`gsp_route::ga10x_flush` gives `Some(false)`, `LiveEnginePool::flush_gpu_tlb_completed` `(true, false)`), or when

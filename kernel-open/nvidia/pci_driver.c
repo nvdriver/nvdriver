@@ -370,6 +370,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
                 nv_rs_rmapi_unmap_pci_dma(lease);
             nv_rs_pci_put(lease);
         }
+        nv_rs_rmapi_stop_dev_dma_syncs(&pdev->dev);
     }
 #endif
     nv_rs_gpu_owner_remove(owner);

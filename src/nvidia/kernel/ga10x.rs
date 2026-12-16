@@ -900,6 +900,12 @@ impl Ga10xGpu {
     ///   direct XAL UFLUSH ticket pair `0x10f800` / `0x10f804`.
     /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
     pub fn fb_flush(&mut self) -> Result<(), i32> {
+        self.fb_flush_within(false)
+    }
+
+    /// [`Self::fb_flush`]; `retry` as for `Ga10xMem::fb_flush_within`. It does not shorten the GSP
+    /// control, which has the limit of every RPC.
+    pub(crate) fn fb_flush_within(&mut self, retry: bool) -> Result<(), i32> {
         if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
             self.mem.drain_bar1_wc();
             let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
@@ -909,7 +915,7 @@ impl Ga10xGpu {
                 Err(e) => Err(e),
             };
         }
-        self.mem.fb_flush()
+        self.mem.fb_flush_within(retry)
     }
 
     pub fn rm_control(
@@ -2051,6 +2057,7 @@ impl Ga10xGpu {
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
+        self.mem.rm_downgrade_membar = fw::rm_downgrade_membar(self.boot_id());
         if self.mem.info.pma != Default::default() {
             self.mem.access_map = self.user_register_access_map()?;
         }
@@ -2590,6 +2597,56 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
             if !p.is_null() {
                 return Some(unsafe { &mut *p });
             }
+        }
+    }
+    None
+}
+
+/// Flushes dirty GPU L2 lines and invalidates clean L2 sysmem lines for published GA10x GPU
+/// `gpu_id`. The caller holds the RM API node mutex and no reference to the GPU or to its
+/// `scratch`: this takes the GPU by `&mut`, and the FB flush of GH100, GB100 and GB102 is an RPC
+/// whose reply overwrites `scratch`.
+/// Returns `true` when the flush completed (or no active GA10x slot owns `gpu_id`), `false` when
+/// it failed or `gpu_id`'s GSP-RM ended without a confirmed DMA stop ([`dma_quarantined`]): the
+/// device may still write back, so the caller must not free the pages. On MMU v3
+/// (Hopper and later) the L2 clean and sysmem-invalidate tickets are awaited (static evidence
+/// only; see `Ga10xMem::evict_l2_sysmem`).
+pub(crate) fn flush_l2_sysmem(gpu_id: u32) -> bool {
+    if dma_quarantined(gpu_id) || crate::gsp_bringup::native_dma_quarantined(gpu_id) {
+        return false;
+    }
+    get(gpu_id).is_none_or(|g| g.flush_l2_sysmem().is_ok())
+}
+
+/// [`Ga10xGpu::prepare_cached_sysmem_map`] for GPU `gpu_id`, before GPU-cached system-memory PTEs
+/// are written outside `gsp_route`. `false` (also on a quarantined GPU): do not install them. `true`
+/// on a GPU with no slot.
+/// Same precondition as [`flush_l2_sysmem`].
+pub(crate) fn prepare_cached_sysmem_map(gpu_id: u32) -> bool {
+    if dma_quarantined(gpu_id) || crate::gsp_bringup::native_dma_quarantined(gpu_id) {
+        return false;
+    }
+    get(gpu_id).is_none_or(|g| g.prepare_cached_sysmem_map().is_ok())
+}
+
+/// `bNeedL2InvalidateAtUnmap` of a GPU-cached system-memory mapping on `gpu_id` (580.178.04
+/// `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`, GA100 and later): UVM, which owns those PTEs,
+/// invalidates L2 itself when it unmaps them.
+pub(crate) fn uvm_l2_invalidate_at_unmap(gpu_id: u32) -> bool {
+    active_gpu(gpu_id).is_some_and(|g| {
+        g.boot_id().arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing)
+    })
+}
+
+/// The published GPU `gpu_id` by shared reference (caller holds the RM API node mutex).
+fn active_gpu(gpu_id: u32) -> Option<&'static Ga10xGpu> {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            let p = s.gpu.load(Ordering::Relaxed);
+            if !p.is_null() {
+                return Some(unsafe { &*p });
+            }
+            return None;
         }
     }
     None
@@ -3453,6 +3510,25 @@ pub(crate) fn reset_slots_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uvm_invalidates_l2_at_unmap_from_ga100_on() {
+        use nv_rs_core::gpu::chip_arch::BootId;
+        let gpu_id = 0x0007_0021u32;
+        assert!(!uvm_l2_invalidate_at_unmap(gpu_id)); // no GSP GPU: native path
+        for (boot_42, want) in [
+            (0x1620_00a1, false), // TU102
+            (0x1700_00a1, true),  // GA100
+            (0x1720_00a1, true),  // GA102
+            (0x1960_00a1, true),  // AD106
+        ] {
+            let got = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.boot_id = BootId::from_pmc_boot(boot_42, boot_42);
+                with_test_control_gpu(gpu_id, gsp, || uvm_l2_invalidate_at_unmap(gpu_id))
+            });
+            assert_eq!(got, want, "{boot_42:#x}");
+        }
+    }
     use crate::gsp_bringup::{
         nv_rs_gpu_pm_mark_suspend_teardown_skipped, nv_rs_gpu_pm_quarantine_state,
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
@@ -3566,6 +3642,10 @@ mod tests {
         SLOTS[0].state.store(QUARANTINED, Ordering::Release);
 
         assert!(dma_quarantined(gpu_a));
+        // no flush can stop its DMA: a cacheable release must keep the pages
+        assert!(!flush_l2_sysmem(gpu_a));
+        // and no GPU-cached PTEs are installed for it
+        assert!(!prepare_cached_sysmem_map(gpu_a));
         assert_eq!(quarantine_state(gpu_a), PM_QUARANTINE_PERMANENT);
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(gpu_a),
@@ -3576,8 +3656,13 @@ mod tests {
 
         // Unaffected GPU remains clean.
         assert!(!dma_quarantined(gpu_b));
+        assert!(flush_l2_sysmem(gpu_b));
         assert_eq!(nv_rs_gpu_pm_quarantine_state(gpu_b), PM_QUARANTINE_NONE);
         assert_eq!(end(gpu_b, false), Ok(()));
+
+        // A native GSP-RM that never confirmed its stop can still reach the pages too.
+        crate::gsp_bringup::mark_native_quarantine_for_test(gpu_b);
+        assert!(!flush_l2_sysmem(gpu_b));
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
