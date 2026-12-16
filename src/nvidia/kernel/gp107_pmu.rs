@@ -4659,7 +4659,11 @@ impl ClockHardware {
         // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt &
         //  reports/original-mmiotrace-p102-mclk-p0-summary.json).
         Self::write_pairs(io, &gp10x_mclk_p0::FBPA_CG_INIT)?;
-        Self::write_pairs(io, &gp10x_mclk_p0::FBIO_SHADOW_BANK_INIT)?;
+        for &(reg, val) in &gp10x_mclk_p0::FBIO_SHADOW_BANK_INIT {
+            if gp10x_mclk_p0::fbio_shadow_bank_entry_active(reg, u32::from(fbp_mask)) {
+                io.write_register(reg, val)?;
+            }
+        }
         // Phase B: training pattern RAM + initial P8 calibration.
         Self::write_fbpa_050_all(io, fbp_mask, false)?;
         Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;

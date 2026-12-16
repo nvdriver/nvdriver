@@ -80,6 +80,11 @@ sudo() {
         tee)
             local bdf; read -r bdf
             case "$2" in
+                /sys/bus/pci/drivers/nvidia_rs/*/prepare_remove)
+                    local dev_bdf=${2%/prepare_remove}
+                    dev_bdf=${dev_bdf##*/}
+                    printf 'prepare:%s:%s\n' "$dev_bdf" "$bdf" >> /work/events
+                    [ "$FAIL_PREPARE" != 1 ] && [ "$FAIL_PREPARE" != "$dev_bdf" ] ;;
                 /sys/bus/pci/drivers/nvidia_rs/unbind)
                     printf 'unbind:%s\n' "$bdf" >> /work/events
                     [ "$FAIL_UNBIND" != 1 ] && [ "$FAIL_UNBIND" != "$bdf" ] ;;
@@ -130,7 +135,8 @@ class UninstallUnbindOrder(unittest.TestCase):
                  fuser_stock_rm='0', stock_state='Live', stock_bound=True,
                  alias_case='none', check_placeholders=False, expected_rc=0,
                  fuser_match_node='', fuser_same_rdev=False,
-                 missing_private_source=False, custom_registry_name='zero'):
+                 missing_private_source=False, custom_registry_name='zero',
+                 prepare_remove=False, fail_prepare=''):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -151,6 +157,8 @@ class UninstallUnbindOrder(unittest.TestCase):
                 (params / 'compat_chardev_major').write_text(compat_chardev + '\n')
             for bdf in devices:
                 (driver / bdf).mkdir()
+                if prepare_remove:
+                    (driver / bdf / 'prepare_remove').touch()
             # Similar-looking names and a stale symlink must not be unbound.
             (driver / 'module').mkdir()
             (driver / 'unbind').touch()
@@ -199,7 +207,8 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--setenv', 'FUSER_LATE', fuser_late,
                        '--setenv', 'ALIAS_CASE', alias_case,
                        '--setenv', 'FUSER_MATCH_NODE', fuser_match_node,
-                       '--setenv', 'FUSER_SAME_RDEV', str(int(fuser_same_rdev))]
+                       '--setenv', 'FUSER_SAME_RDEV', str(int(fuser_same_rdev)),
+                       '--setenv', 'FAIL_PREPARE', fail_prepare]
             if fuser_match_node:
                 # Private fixture devices; never open a host GPU node.
                 command += ['--dev-bind', '/dev/zero', '/dev/nvidia0-backup',
@@ -250,9 +259,10 @@ class UninstallUnbindOrder(unittest.TestCase):
             alias_unmounts = [e for e in events if e.startswith('alias-umount:')]
             self.assertEqual(alias_unmounts,
                              ['alias-umount:/dev/nvidia0'] if alias_case in ('owned', 'owned-busy', 'owned-stack', 'owned-inspect-error-after') else [], events)
-            operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'rmmod:'))]
+            operations = [e for e in events if e.startswith(('prepare:', 'unbind:', 'bind:', 'rmmod:'))]
             if expected_rc:
-                self.assertEqual(operations, [], events)
+                if not fail_prepare:
+                    self.assertEqual(operations, [], events)
                 self.assertNotIn('== remove modules ==', proc.stdout)
                 self.assertNotIn('== remove host configuration ==', proc.stdout)
                 self.assertNotIn('nvdriver uninstalled', proc.stdout)
@@ -461,6 +471,24 @@ class UninstallUnbindOrder(unittest.TestCase):
     def test_dangling_device_entry_is_not_unbound(self):
         ops, _ = self.exercise(modules=[CORE], devices=('0000:01:00.0',), dangling=True)
         self.assertEqual(ops, ['unbind:0000:01:00.0', 'rmmod:nvidia_rs'])
+
+    def test_prepare_remove_runs_before_unbind_and_refusal_aborts_without_unbind(self):
+        ops, _ = self.exercise(modules=[CORE], prepare_remove=True)
+        self.assertEqual(
+            ops,
+            ['prepare:0000:01:00.0:1', 'unbind:0000:01:00.0',
+             'prepare:0000:02:00.0:1', 'unbind:0000:02:00.0',
+             'rmmod:nvidia_rs'],
+        )
+        ops, stderr = self.exercise(
+            modules=[CORE], prepare_remove=True, fail_prepare='0000:02:00.0', expected_rc=1,
+        )
+        self.assertEqual(
+            ops,
+            ['prepare:0000:01:00.0:1', 'unbind:0000:01:00.0',
+             'prepare:0000:02:00.0:1', 'bind:0000:01:00.0'],
+        )
+        self.assertIn('prepare_remove refused for 0000:02:00.0', stderr)
 
 if __name__ == '__main__':
     unittest.main()

@@ -3,13 +3,49 @@ set -e
 
 PKG_NAME="nvdriver-p102"
 PKG_VER="@PACKAGE_VERSION@"
+UPGRADE_MARKER="/run/nvdriver-p102/upgrade-in-progress"
+
+IS_UPGRADE=0
+if [ -e "${UPGRADE_MARKER}" ]; then
+  IS_UPGRADE=1
+  rm -f "${UPGRADE_MARKER}"
+  rmdir /run/nvdriver-p102 2>/dev/null || true
+fi
+
+restore_stock_on_failure() {
+  if [ "${IS_UPGRADE}" = "1" ] || [ -e /etc/modprobe.d/nvdriver-p102.conf ] || [ -e /etc/modules-load.d/nvdriver-p102.conf ]; then
+    echo "WARNING: restoring stock nvidia modprobe policy after failed nvdriver-p102 DKMS build." >&2
+    rm -f /etc/modprobe.d/nvdriver-p102.conf /etc/modules-load.d/nvdriver-p102.conf
+    if command -v update-initramfs >/dev/null 2>&1; then
+      update-initramfs -u >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+newest_boot_kernel() {
+  newest=""
+  for img in /boot/vmlinuz-*; do
+    [ -e "${img}" ] || continue
+    ver="${img#/boot/vmlinuz-}"
+    if [ -z "${newest}" ]; then
+      newest="${ver}"
+    else
+      newest="$(printf '%s\n%s\n' "${newest}" "${ver}" | sort -V | tail -n 1)"
+    fi
+  done
+  printf '%s' "${newest}"
+}
 
 if [ "$1" = "configure" ]; then
+  KVER_RUN="$(uname -r)"
+  KVER_BOOT="$(newest_boot_kernel)"
+  [ -n "${KVER_BOOT}" ] || KVER_BOOT="${KVER_RUN}"
+  BUILT_BOOT=0
+
   if command -v dkms >/dev/null 2>&1; then
     dkms add -m "${PKG_NAME}" -v "${PKG_VER}" >/dev/null 2>&1 || true
     # Build and install for every installed kernel that has headers present.
     # Always prioritize the currently running kernel first.
-    KVER_RUN="$(uname -r)"
     BUILT_RUN=0
     INSTALLED_COUNT=0
     for KDIR in "/lib/modules/${KVER_RUN}/build" /lib/modules/*/build; do
@@ -24,9 +60,13 @@ if [ "$1" = "configure" ]; then
          dkms install -m "${PKG_NAME}" -v "${PKG_VER}" -k "${KVER}" --force; then
         depmod -a "${KVER}" 2>/dev/null || true
         INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
+        if [ "${KVER}" = "${KVER_BOOT}" ]; then
+          BUILT_BOOT=1
+        fi
       else
         echo "WARNING: nvdriver-p102 DKMS build failed for kernel ${KVER}; see /var/lib/dkms/${PKG_NAME}/${PKG_VER}/build/make.log" >&2
-        if [ "${KVER}" = "${KVER_RUN}" ]; then
+        if [ "${KVER}" = "${KVER_RUN}" ] || [ "${KVER}" = "${KVER_BOOT}" ]; then
+          restore_stock_on_failure
           exit 1
         fi
       fi
@@ -34,18 +74,24 @@ if [ "$1" = "configure" ]; then
     done
     if [ "${INSTALLED_COUNT}" -eq 0 ]; then
       echo "ERROR: nvdriver-p102 failed to build/install for any installed kernel (check linux-headers and trusted Rust toolchain)." >&2
+      restore_stock_on_failure
       exit 1
     fi
   fi
 
-  # Install modprobe/modules-load config only after DKMS succeeded so a failed build
-  # never leaves stock nvidia blacklisted. Preserve existing admin-customized files.
-  mkdir -p /etc/modprobe.d /etc/modules-load.d
-  if [ ! -e /etc/modprobe.d/nvdriver-p102.conf ] && [ -r /usr/share/nvdriver-p102/nvdriver-p102.modprobe.conf ]; then
-    install -m 0644 /usr/share/nvdriver-p102/nvdriver-p102.modprobe.conf /etc/modprobe.d/nvdriver-p102.conf
-  fi
-  if [ ! -e /etc/modules-load.d/nvdriver-p102.conf ] && [ -r /usr/share/nvdriver-p102/nvdriver-p102.modules-load ]; then
-    install -m 0644 /usr/share/nvdriver-p102/nvdriver-p102.modules-load /etc/modules-load.d/nvdriver-p102.conf
+  # Install modprobe/modules-load config only after DKMS succeeded for the newest
+  # boot kernel so a failed or header-missing build never leaves stock nvidia blacklisted.
+  if [ "${BUILT_BOOT}" = "1" ]; then
+    mkdir -p /etc/modprobe.d /etc/modules-load.d
+    if [ ! -e /etc/modprobe.d/nvdriver-p102.conf ] && [ -r /usr/share/nvdriver-p102/nvdriver-p102.modprobe.conf ]; then
+      install -m 0644 /usr/share/nvdriver-p102/nvdriver-p102.modprobe.conf /etc/modprobe.d/nvdriver-p102.conf
+    fi
+    if [ ! -e /etc/modules-load.d/nvdriver-p102.conf ] && [ -r /usr/share/nvdriver-p102/nvdriver-p102.modules-load ]; then
+      install -m 0644 /usr/share/nvdriver-p102/nvdriver-p102.modules-load /etc/modules-load.d/nvdriver-p102.conf
+    fi
+  else
+    echo "WARNING: newest boot kernel ${KVER_BOOT} does not have nvidia_rs built (missing linux-headers-${KVER_BOOT}?); skipping stock nvidia blacklist activation." >&2
+    restore_stock_on_failure
   fi
 
   if command -v udevadm >/dev/null 2>&1; then

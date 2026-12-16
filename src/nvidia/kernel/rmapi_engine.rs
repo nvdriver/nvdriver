@@ -9857,8 +9857,7 @@ impl LiveEngine {
                     }
                 }
             }
-            let fstat = self.rd32(0x10_0e60);
-            if fstat != 0 && fstat != u32::MAX {
+            if self.read_pri_register(0x10_0e60).is_some_and(|f| f != 0) {
                 self.wr32(0x10_0e60, 0x8000_0000);
             }
         }
@@ -9965,7 +9964,7 @@ impl LiveEngine {
         self.wr32(MMU_INVALIDATE_PDB_REG, 0);
         self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
         if cancel_mmu_faults {
-            if self.rd32(0x10_0e60) != 0 {
+            if self.read_pri_register(0x10_0e60).is_some_and(|f| f != 0) {
                 self.wr32(0x10_0e60, 0x8000_0000);
             }
             // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
@@ -21702,8 +21701,17 @@ mod tests {
             client: u32,
             objects: &[(u32, u32, u32)],
         ) -> nv_rs_core::uvm::interface_dispatch::BridgeOwner {
+            Self::bridge_client_with_pid(node, client, 0, objects)
+        }
+
+        fn bridge_client_with_pid(
+            node: &mut crate::rmapi_node::Node,
+            client: u32,
+            pid: u32,
+            objects: &[(u32, u32, u32)],
+        ) -> nv_rs_core::uvm::interface_dispatch::BridgeOwner {
             use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
-            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let caller = Caller { owner: 1, pid, admin: true, gpu_access: 1, pinned: false };
             let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
             assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
             for &(parent, handle, class) in objects {
@@ -21711,9 +21719,9 @@ mod tests {
                 node.server.alloc_internal_resource(client, parent, &mut handle, class).unwrap();
             }
             nv_rs_core::uvm::interface_dispatch::BridgeOwner {
-                pid: 0,
+                pid,
                 admin: true,
-                client_pid: 0,
+                client_pid: pid,
                 object_id: 0,
             }
         }
@@ -21778,7 +21786,16 @@ mod tests {
             assert!(engine.record_channel(13));
         }
         let vas = fixture.create_vas(0, 0);
-        let retained = unsafe { test_iface_registry().retain_channel(vas, 1, 2).unwrap() };
+        let retained = unsafe {
+            test_iface_registry()
+                .retain_channel(
+                    vas,
+                    1,
+                    2,
+                    nv_rs_core::uvm::interface_dispatch::BridgeOwner::default(),
+                )
+                .unwrap()
+        };
 
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
         assert!(!unsafe { (*pool).deactivate_gpu(gpu) });
@@ -21821,7 +21838,16 @@ mod tests {
             assert!(engine.record_channel(13));
         }
         let (vas, dev, _) = fixture.create_vas_with_parents(0, 0);
-        let old = unsafe { test_iface_registry().retain_channel(vas, 1, 2).unwrap() };
+        let old = unsafe {
+            test_iface_registry()
+                .retain_channel(
+                    vas,
+                    1,
+                    2,
+                    nv_rs_core::uvm::interface_dispatch::BridgeOwner::default(),
+                )
+                .unwrap()
+        };
         let old_lifetime = unsafe { test_iface_registry().vas_hw_lifetime(vas) };
         assert_ne!(old_lifetime, 0);
 
@@ -21847,7 +21873,14 @@ mod tests {
             let registry = test_iface_registry();
             let (vas, _) = registry.address_space_create(dev, 0, 1 << 49, false).unwrap();
             registry.set_vas_hw_pdb(vas, 0, 0, lifetime);
-            registry.retain_channel(vas, 1, 3).unwrap()
+            registry
+                .retain_channel(
+                    vas,
+                    1,
+                    3,
+                    nv_rs_core::uvm::interface_dispatch::BridgeOwner::default(),
+                )
+                .unwrap()
         };
         assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(old, false) }, status::OK.0);
         assert!(unsafe { test_iface_registry().retained_channel_device_retired(old) });
@@ -23435,9 +23468,13 @@ mod tests {
                 .address;
             (pde3, pde0, bundle_phys, pagepool_phys, inst)
         };
-        let owner = UvmFfiFixture::bridge_client(
+        unsafe extern "C" {
+            fn nv_rs_os_tgid() -> u32;
+        }
+        let owner = UvmFfiFixture::bridge_client_with_pid(
             node,
             client,
+            unsafe { nv_rs_os_tgid() },
             &[
                 (client, dev, 0x80),
                 (dev, vas, 0x90f1),
@@ -23513,7 +23550,10 @@ mod tests {
         }
 
         use crate::uvm_interface_ffi::{nv_rs_uvm_iface_retain_channel, nv_rs_uvm_iface_stop_channel};
-        let (duplicated, _) = unsafe { test_iface_registry().dup_address_space(device, client, vas) }.unwrap();
+        let (duplicated, _) = unsafe {
+            test_iface_registry().dup_address_space(device, client, vas, owner)
+        }
+        .unwrap();
         assert_eq!(unsafe { test_iface_registry().vas_hw_lifetime(duplicated) }, 0);
         let mut native_retained = 0;
         let mut native_instance = 0;
@@ -26103,7 +26143,7 @@ mod tests {
         let mock = MockPraminGuard::install();
         let mut eng = active_pri_error_engine(&mock, &[0x10_0e60]);
 
-        eng.rc_clear_engine_faults(3);
+        let _ = eng.rc_clear_engine_faults(3, true, true, 0, &|_| false, None);
         mock.with(|m| {
             assert_eq!(
                 m.reg_writes.iter().filter(|&&(off, _)| off == 0x10_0e60).count(),

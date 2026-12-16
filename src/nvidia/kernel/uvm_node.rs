@@ -1204,6 +1204,12 @@ impl SysmemPageTree {
         let Some(p0) = self.find_or_alloc_child(p1, i1, 3) else {
             return false;
         };
+        if ptes
+            .iter()
+            .any(|&p| nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(p))
+        {
+            self.has_cached_sysmem = true;
+        }
 
         if let Some(table) = self.find_child(p0, i0) {
             if !self.pending_split_slot(p0, i0) {
@@ -1240,77 +1246,6 @@ impl SysmemPageTree {
                 return false;
             };
             return self.write64_batch(table, ((start_ip + 1) as u32) * 8, &ptes[1..]);
-        }
-        true
-    }
-
-    /// Writes `ptes` (already converted via `ga10x_kind` if applicable) into contiguous 4 KiB
-    /// PTE slots starting at `va`, all within the same 2 MiB PDE0 window.
-    ///
-    /// Fast paths batch all writes into ONE [`Self::write64_batch`] call:
-    /// - Existing 4 KiB table with no pending split invalidate.
-    /// - Empty PDE0 slot: allocates a fresh 4 KiB table, writes `ptes` before publishing the PDE.
-    ///
-    /// Slow path (valid 2 MiB PTE needing split, or pending split invalidate): delegates page 0 to
-    /// [`pde0_split::write_4k`] so split/invalidate/rollback invariants stay in one place, then
-    /// batches `ptes[1..]` into the resulting 4 KiB table. On failure returns `false` with 0 PTEs
-    /// of `ptes` published.
-    #[inline(never)]
-    fn write_pte_4k_batch_converted(&mut self, va: u64, ptes: &[u64]) -> bool {
-        if ptes.is_empty() {
-            return true;
-        }
-        if !self.active {
-            return false;
-        }
-        let (i3, i2, i1, i0, ip) = self.indices(va);
-        let start_ip = usize::from(ip);
-        if ptes.len() > 512 - start_ip {
-            return false;
-        }
-        let Some(p3) = self.pde3_or_alloc(va) else {
-            return false;
-        };
-        let Some(p2) = self.find_or_alloc_child(p3, i3, 1) else {
-            return false;
-        };
-        let Some(p1) = self.find_or_alloc_child(p2, i2, 2) else {
-            return false;
-        };
-        let Some(p0) = self.find_or_alloc_child(p1, i1, 3) else {
-            return false;
-        };
-
-        if let Some(table) = self.find_child(p0, i0) {
-            if !self.pending_split_slot(p0, i0) {
-                self.write64_batch(table, (start_ip as u32) * 8, ptes);
-                return true;
-            }
-        } else if (self.read64(p0, u32::from(i0) * 16) & mmu_v2::PTE_VALID_TRUE) == 0 {
-            if usize::from(i0) >= self.children(p0).len() {
-                return false;
-            }
-            let Some(table) = self.alloc_page(4) else {
-                return false;
-            };
-            self.write64_batch(table, (start_ip as u32) * 8, ptes);
-            let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
-            entry.write_pde(table);
-            return true;
-        }
-
-        let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Locked);
-        if !matches!(
-            pde0_split::write_4k(&mut entry, ip, ptes[0]),
-            Write4k::Written | Write4k::Split
-        ) {
-            return false;
-        }
-        if ptes.len() > 1 {
-            let Some(table) = self.find_child(p0, i0) else {
-                return false;
-            };
-            self.write64_batch(table, ((start_ip + 1) as u32) * 8, &ptes[1..]);
         }
         true
     }
@@ -3470,6 +3405,7 @@ impl Backend for KernelUvmBackend {
                 active: true,
                 pending_free: false,
                 owner,
+                closed_owner: 0,
                 base,
                 pages: allocated as u32,
                 cpu_pages: ptr_array,
@@ -5808,7 +5744,7 @@ mod tests {
         }
     }
 
-    /// `Some(true)`: [`Pde0Slot::invalidate`] completes without a GPU. `None`: the real flush.
+    // `Some(true)`: `Pde0Slot::invalidate` completes without a GPU. `None`: the real flush.
     std::thread_local! {
         pub(super) static SPLIT_TLB_OK: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
     }
@@ -6000,7 +5936,7 @@ mod tests {
 
         // Release flush times out. The worker's first flush does too, and asks to be run again.
         TLB_FLUSH_OK.with(|ok| ok.set(false));
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true, false);
         assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
         let kept = ranges.as_slice()[slot];
         assert!(kept.pending_free && kept.cpu_pages == cpu_pages);
@@ -6021,7 +5957,7 @@ mod tests {
         // A flush that keeps failing stops the worker after the bound. The page stays.
         TLB_FLUSH_OK.with(|ok| ok.set(false));
         let (stuck, stuck_pages) = push_managed_page(ranges, 1, 0x2_0000_1000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[stuck], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[stuck], true, false);
         for _ in 0..MANAGED_FLUSH_WORKER_TRIES {
             assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
         }
@@ -6033,7 +5969,7 @@ mod tests {
 
         // A later free arms the worker again. A confirmed flush then frees what was held.
         let (again, again_pages) = push_managed_page(ranges, 1, 0x2_0000_2000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[again], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[again], true, false);
         assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
         assert!(ranges.as_slice()[stuck].cpu_pages == stuck_pages);
         assert!(ranges.as_slice()[again].cpu_pages == again_pages);
@@ -6344,8 +6280,8 @@ mod tests {
         // Simulate `cuMemFreeHost` unmapping the full 2 MiB window.
         tree.unmap_range(va, PAGE_2M);
         assert!(tree.find_child(p0, slot).is_none());
-        assert_eq!(tree.read64(p0, u32::from(slot) * 16), 0);
-        assert_eq!(tree.read64(p0, u32::from(slot) * 16 + 8), 0);
+        assert_eq!(tree.read64(p0, u32::from(slot) * 16), Some(0));
+        assert_eq!(tree.read64(p0, u32::from(slot) * 16 + 8), Some(0));
         assert_eq!(tree.reclaim_4k.len(), 1);
         assert_eq!(tree.reclaim_ready, 0);
 
@@ -6687,10 +6623,18 @@ mod tests {
             assert_eq!(read_pte(&tree, peer_va + i * PAGE_4K), expected);
         }
 
-        // Full 2 MiB unmap clears all 512 entries of the 4 KiB table via zero64_batch.
+        // Full 2 MiB unmap clears all 512 entries of the 4 KiB table and detaches it for
+        // post-TLB-flush reclaim so the PDE0 slot can later hold a 2 MiB huge-page PTE.
         tree.unmap_range(peer_va, PAGE_2M);
-        for i in 0..70u64 {
-            assert_eq!(read_pte(&tree, peer_va + i * PAGE_4K), 0);
+        let peer_p0 = tree.find_dir0(peer_va).expect("peer pde0 dir");
+        let peer_slot = tree.indices(peer_va).3;
+        assert!(tree.find_child(peer_p0, peer_slot).is_none());
+        assert_eq!(tree.read64(peer_p0, u32::from(peer_slot) * 16), Some(0));
+        assert_eq!(tree.read64(peer_p0, u32::from(peer_slot) * 16 + 8), Some(0));
+        assert_eq!(tree.reclaim_4k.len(), 1);
+        let reclaimed_pt = tree.reclaim_4k.as_slice()[0] as usize;
+        for i in 0..70u32 {
+            assert_eq!(tree.read64(reclaimed_pt, i * 8), Some(0));
         }
 
         // 5. Partial unmap under a valid 2 MiB PTE still records unmapped pages (pde0_split contract),

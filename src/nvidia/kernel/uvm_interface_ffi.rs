@@ -5071,7 +5071,9 @@ fn retained_channel_bind_takes_node_lock_once() {
         let (session, _) = iface.session_create().unwrap();
         let device = iface.device_create(session, &uuid).unwrap();
         let (va_space, _) = iface.address_space_create(device, 0, 1 << 20, false).unwrap();
-        let channel = iface.retain_channel(va_space, 1, 2).unwrap();
+        let channel = iface
+            .retain_channel(va_space, 1, 2, BridgeOwner::default())
+            .unwrap();
         (session, device, va_space, channel)
     };
 
@@ -5084,10 +5086,10 @@ fn retained_channel_bind_takes_node_lock_once() {
         let iface = iface_mut();
         assert_eq!(iface.release_channel(channel), NvStatus::OK);
         assert_eq!(iface.address_space_destroy(va_space), NvStatus::OK);
-        iface.device_destroy(device);
-        iface.session_destroy(session);
+        iface.device_destroy(device, |_| {});
+        iface.session_destroy(session, |_| {});
     }
-    assert_eq!(st, status::INVALID_CHANNEL.0);
+    assert_eq!(st, status::OBJECT_NOT_FOUND.0);
     assert_eq!(test_node_lock_depth(), 0);
     assert_eq!(depth, Some(0));
 }

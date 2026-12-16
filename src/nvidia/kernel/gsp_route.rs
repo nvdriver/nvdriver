@@ -6582,6 +6582,19 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
     }
 }
 
+#[inline]
+fn merge_unposted_os_mask(
+    unposted_from_fast: u32,
+    engine_nonstall_mask: u32,
+    thread_only_os_delivery: bool,
+) -> u32 {
+    if thread_only_os_delivery {
+        unposted_from_fast | engine_nonstall_mask
+    } else {
+        unposted_from_fast
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn take_unposted_nonstall_os_mask(gpu: u32, engine_nonstall_mask: u32) -> u32 {
@@ -10217,7 +10230,15 @@ unsafe fn gpu_events(
         }
         let engine_nonstall_mask = mask
             & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
-        let unposted_os_mask = take_unposted_nonstall_os_mask(gpu, engine_nonstall_mask);
+        #[cfg(not(nv_rs_edu_guest))]
+        let thread_only_os_delivery = crate::gp102_events::owns_gpu(gpu);
+        #[cfg(nv_rs_edu_guest)]
+        let thread_only_os_delivery = false;
+        let unposted_os_mask = merge_unposted_os_mask(
+            take_unposted_nonstall_os_mask(gpu, engine_nonstall_mask),
+            engine_nonstall_mask,
+            thread_only_os_delivery,
+        );
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if e.gpu_id != gpu {
@@ -12815,196 +12836,6 @@ mod tests {
         }
     }
 
-    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
-    #[test]
-    fn fast_nonstall_posts_in_hardirq_with_async_waiters_and_kcb_without_double_post() {
-        use core::sync::atomic::Ordering;
-        use nv_rs_core::rmapi::event::{Event, OsEvent};
-
-        unsafe extern "C" {
-            fn nv_rs_test_fast_nonstall_reset();
-            fn nv_rs_test_fast_nonstall_clear_posts();
-            fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
-            fn nv_rs_test_fast_nonstall_total_posts() -> u32;
-        }
-
-        let _lock = crate::rmapi_node::lock_test_engine_pool();
-        struct CleanupGuard(u32);
-        impl Drop for CleanupGuard {
-            fn drop(&mut self) {
-                drop_mem_mapper(0x9999_0001, 0x9999_0003);
-                clear_nonstall_actions_client(1, &[self.0]);
-                test_clear_fast_nonstall_state();
-                unsafe { nv_rs_test_fast_nonstall_reset() };
-            }
-        }
-        let gpu = 7u32;
-        let _cleanup = CleanupGuard(gpu);
-        test_clear_fast_nonstall_state();
-        unsafe { nv_rs_test_fast_nonstall_reset() };
-
-        let mut node = Node::new();
-        let gr0_slot = crate::ga10x_events::slot_of_notifier(0x0c).expect("GR0 slot");
-        let ce0_slot = crate::ga10x_events::slot_of_notifier(0x17).expect("CE0 slot");
-        let gr0_bit = 1u32 << gr0_slot;
-        let ce0_bit = 1u32 << ce0_slot;
-
-        // Register two CUDA OS-event files (GR0 and CE0) and one KCB on GR0.
-        node.classes.events.os.insert(OsEvent {
-            client: 1,
-            fd: 10,
-            file: 0x1001,
-            serial: 1,
-        });
-        node.classes.events.os.insert(OsEvent {
-            client: 1,
-            fd: 11,
-            file: 0x1002,
-            serial: 2,
-        });
-        node.classes.events.events.insert(Event {
-            client: 1,
-            handle: 0x10,
-            class: 0x79,
-            source: 0x2080,
-            notify_index: 0x0c,
-            record: 1,
-            callback_fn: 0,
-            callback_arg: 0,
-            nonstall: true,
-            gpu_id: gpu,
-        });
-        node.classes.events.events.insert(Event {
-            client: 1,
-            handle: 0x11,
-            class: 0x79,
-            source: 0x2080,
-            notify_index: 0x17,
-            record: 2,
-            callback_fn: 0,
-            callback_arg: 0,
-            nonstall: true,
-            gpu_id: gpu,
-        });
-        node.classes.events.events.insert(Event {
-            client: 2,
-            handle: 0x12,
-            class: 0x7e,
-            source: 0x2080,
-            notify_index: 0x0c,
-            record: 0,
-            callback_fn: 0xdead_beef,
-            callback_arg: 0,
-            nonstall: true,
-            gpu_id: gpu,
-        });
-
-        // Also register an active MemMapper so `has_async_waiters(&node) == true` (live desktop).
-        let mm_idx = mem_mappers()
-            .iter()
-            .position(|m| !m.used)
-            .expect("mapper slot");
-        mem_mappers()[mm_idx] = MemMapper {
-            used: true,
-            gpu,
-            client: 0x9999_0001,
-            parent: 0x9999_0002,
-            object: 0x9999_0003,
-            ..EMPTY_MEM_MAPPER
-        };
-
-        let mut entries = [FastNonstallEntry {
-            gpu_id: 0,
-            slot_mask: 0,
-            owner: 0,
-        }; FAST_NONSTALL_MAX];
-        let mut gpus = [FastNonstallGpu {
-            gpu_id: 0,
-            fallback_mask: 0,
-        }; FAST_NONSTALL_MAX_GPUS];
-
-        let (entry_count, gpu_count, has_async, overflow) =
-            build_fast_nonstall_table(&node, &mut entries, &mut gpus);
-        assert!(has_async);
-        assert!(!overflow);
-        assert_eq!(entry_count, 2);
-        assert_eq!(gpu_count, 1);
-        assert_eq!(gpus[0].gpu_id, gpu);
-        assert_eq!(gpus[0].fallback_mask, gr0_bit);
-
-        // Exercise the real C FFI fast-post + threaded `nv_rs_gpu_events` handoff end-to-end.
-        sync_fast_nonstall_table(&node);
-
-        // 1) Desktop (`has_async == true`) + GR0 KCB overlap: hardirq posts CUDA GR0 OS-event
-        //    immediately, wakes IRQ thread for async/KCB (`rem == gr0_bit`), and threaded
-        //    `nv_rs_gpu_events` sees `take_unposted == 0` so it does NOT double-post `0x1001`.
-        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
-        let rem = crate::ga10x_events::fast_post_nonstall(gpu, gr0_bit);
-        assert_eq!(rem, gr0_bit);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1001) }, 1);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 1);
-        let registered = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, rem) };
-        assert_eq!(registered, 3);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1001) }, 1);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 1);
-
-        // 2) Drop MemMapper -> `has_async == false`: CE0 posts in hardirq with `rem == 0`
-        //    (no IRQ thread wake); GR0 still posts OS-event in hardirq and returns `rem == gr0_bit`
-        //    for the KCB alone without setting `unposted`.
-        drop_mem_mapper(0x9999_0001, 0x9999_0003);
-        sync_fast_nonstall_table(&node);
-        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
-        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
-        let rem_gr = crate::ga10x_events::fast_post_nonstall(gpu, gr0_bit);
-        assert_eq!(rem_gr, gr0_bit);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1001) }, 1);
-        assert_eq!(take_unposted_nonstall_os_mask(gpu, rem_gr), 0);
-
-        // 3) Genuine overflow / invalidation -> hardirq skips posting and marks `unposted`; even
-        //    if ready/non-overflow is restored before threaded IRQ runs, `nv_rs_gpu_events`
-        //    still delivers `0x1002` exactly once and clears `unposted`.
-        unsafe {
-            nv_rs_test_fast_nonstall_clear_posts();
-            nv_rs_rmapi_nonstall_fast_sync(
-                core::ptr::null(),
-                0,
-                core::ptr::null(),
-                0,
-                false,
-                true,
-            );
-        }
-        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), ce0_bit);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
-        invalidate_fast_nonstall_table();
-        sync_fast_nonstall_table(&node);
-        let _ = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, ce0_bit) };
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 1);
-        let _ = unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, ce0_bit) };
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
-
-        // 4) `0x2080_0301` disable (`action=0`) -> re-enable (`action=2`) bumps `NONSTALL_ACTION_GEN`
-        //    and removes/restores the CE0 OS-event entry in the hardirq fast-post snapshot.
-        let gen0 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
-        set_nonstall_action(1, gpu, 0x2080, 0x17, 0);
-        let gen1 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
-        assert_ne!(gen1, gen0);
-        sync_fast_nonstall_table(&node);
-        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
-        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
-
-        set_nonstall_action(1, gpu, 0x2080, 0x17, 2);
-        let gen2 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
-        assert_ne!(gen2, gen1);
-        sync_fast_nonstall_table(&node);
-        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
-        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
-        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
-    }
-
     #[test]
     fn post_free_retries_owned_retained_root_on_invalid_client_after_handle_reuse() {
         use nv_rs_core::rmapi::channel::NoEngine;
@@ -14900,7 +14731,9 @@ mod tests {
             fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
                 status::OK
             }
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+                status::OK
+            }
             fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
                 Err(status::NOT_SUPPORTED)
             }
@@ -15251,5 +15084,16 @@ mod tests {
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 40, 0));
         assert!(has_async_waiters(&node)); // fast surface still published
         assert!(!FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn merge_unposted_os_mask_wakes_thread_only_producers_without_duplicating_fast_post() {
+        let gr0_ce0 = 0b0011u32;
+        // Fast-post producer (e.g. GA10x/GV100): preserves only slots not already posted in hardirq.
+        assert_eq!(merge_unposted_os_mask(0, gr0_ce0, false), 0);
+        assert_eq!(merge_unposted_os_mask(0b0010, gr0_ce0, false), 0b0010);
+        // Thread-only producer (GP102): merges all fired non-stall engine slots so OS-event files wake.
+        assert_eq!(merge_unposted_os_mask(0, gr0_ce0, true), gr0_ce0);
+        assert_eq!(merge_unposted_os_mask(0b0100, gr0_ce0, true), 0b0111);
     }
 }

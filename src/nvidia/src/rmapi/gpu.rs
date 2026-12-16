@@ -7848,6 +7848,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .map_or(0, |e| e.default_space_id)
     }
 
+    /// Returns the monotonic default VA-space identity (`Entry::default_space_id`) for
+    /// `(client, gpu_id)`, if the client holds a `0x80` Device on `gpu_id` with an active
+    /// default VA space.
+    pub fn client_gpu_default_space_id(&self, client: u32, gpu_id: u32) -> Option<u64> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.kind == Kind::Device && e.gpu_id == gpu_id)
+            .map(|e| e.default_space_id)
+            .filter(|&id| id != 0)
+    }
+
     /// Resolves the monotonic VA-space identity (`space_id`) for `(client, va_space_handle, device_handle, virt_or_dma_handle)`.
     pub fn resolve_space_id(
         &self,

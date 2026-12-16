@@ -3,6 +3,12 @@ set -e
 
 PKG_NAME="nvdriver-p102"
 PKG_VER="@PACKAGE_VERSION@"
+UPGRADE_MARKER="/run/nvdriver-p102/upgrade-in-progress"
+
+if [ "$1" = "upgrade" ]; then
+  mkdir -p /run/nvdriver-p102
+  : > "${UPGRADE_MARKER}"
+fi
 
 if [ "$1" = "remove" ] || [ "$1" = "upgrade" ] || [ "$1" = "deconfigure" ]; then
   if command -v dkms >/dev/null 2>&1; then

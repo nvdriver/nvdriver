@@ -368,15 +368,17 @@ pub struct RearmState {
     pub on: bool,
     pub tripped: bool,
     pub lost: bool,
+    pub stall_off: bool,
 }
 
 /// Whether `rearm_stall` must clear owned enables again after writing `PMC_INTR_EN_SET_STALL`.
 pub const fn rearm_needs_clear(state: RearmState) -> bool {
-    !state.lost && (state.tripped || !state.on)
+    !state.lost && (state.tripped || !state.on || state.stall_off)
 }
 
 /// Re-enables a parked GR stall bit only once its PMC stall bit is clear, then re-checks the
-/// live state so a concurrent storm trip or `stop` cannot leave owned enables armed.
+/// live state so a concurrent storm trip, GR stall storm (`stall_off`), or `stop` cannot leave
+/// owned enables armed.
 /// Returns `true` when the bit is not left pending-parked.
 pub fn rearm_stall(
     io: &mut impl Bar0,
@@ -386,7 +388,7 @@ pub fn rearm_stall(
     mut mark_unparked: impl FnMut(),
 ) -> bool {
     let before = read_state();
-    if !before.on || before.tripped || before.lost || owned_stall == 0 {
+    if !before.on || before.tripped || before.lost || before.stall_off || owned_stall == 0 {
         return true;
     }
     let pending = io.rd(PMC_INTR_STALL);
@@ -396,8 +398,14 @@ pub fn rearm_stall(
     mark_unparked();
     io.wr(PMC_INTR_EN_SET_STALL, owned_stall);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    if rearm_needs_clear(read_state()) {
-        clear_owned(io, owned_nonstall, owned_stall);
+    let after = read_state();
+    if rearm_needs_clear(after) {
+        let clear_nonstall = if after.tripped || !after.on {
+            owned_nonstall
+        } else {
+            0
+        };
+        clear_owned(io, clear_nonstall, owned_stall);
     }
     true
 }

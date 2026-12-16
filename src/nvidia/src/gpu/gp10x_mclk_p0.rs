@@ -139,6 +139,33 @@ pub const FBIO_SHADOW_BANK_INIT: [(u32, u32); 72] = [
     (0x009a_0584, 0x0400_4000),
 ];
 
+/// Returns the FBP index (`0..6`) for a per-partition unicast FBIO delay register
+/// (`0x9006a0 + fbp * 0x4000` or `0x9006a4 + fbp * 0x4000`), or `None` for broadcast
+/// FBPA/FBIO registers.
+pub const fn fbio_delay_fbp(reg: u32) -> Option<u8> {
+    if reg < 0x0090_0000 || reg >= 0x0091_8000 {
+        return None;
+    }
+    let off = reg - 0x0090_0000;
+    let sub = off & 0x3fff;
+    if sub == 0x06a0 || sub == 0x06a4 {
+        Some((off >> 14) as u8)
+    } else {
+        None
+    }
+}
+
+/// True when `reg` in [`FBIO_SHADOW_BANK_INIT`] should be written for a board with
+/// `active_fbp_mask`: broadcast registers are always written, while unicast per-FBP
+/// FBIO delay registers (`0x9006a0/4 + fbp * 0x4000`) are written only when bit `fbp`
+/// is set in `active_fbp_mask` (avoiding PRI writes to floorswept FBPs on P102-100).
+pub const fn fbio_shadow_bank_entry_active(reg: u32, active_fbp_mask: u32) -> bool {
+    match fbio_delay_fbp(reg) {
+        Some(fbp) => (active_fbp_mask & (1u32 << fbp)) != 0,
+        None => true,
+    }
+}
+
 /// Evidence class: original-driver mmiotrace observation
 /// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:865636-866595`).
 pub const TRAINING_PATTERN_BYTES: [u8; PATTERN_ENTRIES] = [
@@ -4731,5 +4758,51 @@ mod tests {
             assert_eq!(g.sample(None, true, false, 0), ThermalAction::None);
             assert!(g.is_latched() && g.p0_denied());
         }
+    }
+
+    #[test]
+    fn fbio_shadow_bank_init_filters_floorswept_fbp_unicast_delays() {
+        assert_eq!(fbio_delay_fbp(0x0090_06a0), Some(0));
+        assert_eq!(fbio_delay_fbp(0x0090_06a4), Some(0));
+        assert_eq!(fbio_delay_fbp(0x0091_46a0), Some(5));
+        assert_eq!(fbio_delay_fbp(0x0091_46a4), Some(5));
+        assert_eq!(fbio_delay_fbp(0x0098_4d98), None);
+        assert_eq!(fbio_delay_fbp(0x009a_065c), None);
+
+        let full_count = FBIO_SHADOW_BANK_INIT
+            .iter()
+            .filter(|&&(reg, _)| fbio_shadow_bank_entry_active(reg, 0x3f))
+            .count();
+        assert_eq!(full_count, FBIO_SHADOW_BANK_INIT.len());
+
+        // P102-100 with FBP 5 floorswept (mask 0x1f): skips 0x9146a0/4 in both banks (4 writes).
+        let p102_0x1f_count = FBIO_SHADOW_BANK_INIT
+            .iter()
+            .filter(|&&(reg, _)| fbio_shadow_bank_entry_active(reg, 0x1f))
+            .count();
+        assert_eq!(p102_0x1f_count, 68);
+        assert!(FBIO_SHADOW_BANK_INIT
+            .iter()
+            .filter(|&&(reg, _)| fbio_shadow_bank_entry_active(reg, 0x1f))
+            .all(|&(reg, _)| reg != 0x0091_46a0 && reg != 0x0091_46a4));
+        assert!(FBIO_SHADOW_BANK_INIT
+            .iter()
+            .filter(|&&(reg, _)| fbio_shadow_bank_entry_active(reg, 0x1f))
+            .any(|&(reg, _)| reg == 0x0090_06a0));
+
+        // P102-100 with FBP 0 floorswept (mask 0x3e): skips 0x9006a0/4 in both banks (4 writes).
+        let p102_0x3e_count = FBIO_SHADOW_BANK_INIT
+            .iter()
+            .filter(|&&(reg, _)| fbio_shadow_bank_entry_active(reg, 0x3e))
+            .count();
+        assert_eq!(p102_0x3e_count, 68);
+        assert!(FBIO_SHADOW_BANK_INIT
+            .iter()
+            .filter(|&&(reg, _)| fbio_shadow_bank_entry_active(reg, 0x3e))
+            .all(|&(reg, _)| reg != 0x0090_06a0 && reg != 0x0090_06a4));
+        assert!(FBIO_SHADOW_BANK_INIT
+            .iter()
+            .filter(|&&(reg, _)| fbio_shadow_bank_entry_active(reg, 0x3e))
+            .any(|&(reg, _)| reg == 0x0091_46a0));
     }
 }

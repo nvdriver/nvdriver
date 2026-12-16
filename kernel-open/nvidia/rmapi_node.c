@@ -2094,18 +2094,6 @@ static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
 #endif
 
-#ifdef NV_RS_HAVE_SYSTEM_DFL_WQ
-#define NV_RS_SYSTEM_DFL_WQ system_dfl_wq
-#else
-#define NV_RS_SYSTEM_DFL_WQ system_unbound_wq
-#endif
-
-#ifdef NV_RS_HAVE_SYSTEM_PERCPU_WQ
-#define NV_RS_SYSTEM_PERCPU_WQ system_percpu_wq
-#else
-#define NV_RS_SYSTEM_PERCPU_WQ system_wq
-#endif
-
 enum nv_rs_pool_kind {
     NV_RS_POOL_NONE = 0,
     NV_RS_POOL_WB = 1,
@@ -2387,7 +2375,7 @@ static bool nv_rs_pat_run_contiguous(struct page **pages, u64 start, u32 span)
     u8 *base_addr;
     u32 k;
 
-    if (!head || PageHighMem(head))
+    if (!head || PageHighMem(head) || page_ref_count(head) != 1)
         return false;
     base_pfn = page_to_pfn(head);
     if (!IS_ALIGNED(base_pfn, span))
@@ -2398,6 +2386,8 @@ static bool nv_rs_pat_run_contiguous(struct page **pages, u64 start, u32 span)
     for (k = 1; k < span; k++) {
         struct page *p = pages[start + k];
         if (p != head + k)
+            return false;
+        if (page_ref_count(p) != 1)
             return false;
         if (page_to_pfn(p) != base_pfn + k)
             return false;
@@ -3753,9 +3743,27 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
          * back through this allocation's DMA addresses. Its DMA maps leave the registry still mapped, device
          * reference included, as nv_rs_rmapi_os_abandon_pages keeps them: unmapping them here would release IOMMU
          * IOVAs and SWIOTLB bounce slots the GPU may still write. The pages (or coherent buffer) stay allocated
-         * with them; only the record goes, and its charge remains in the admission footprint. */
+         * with them; only the record goes once no DMA retirement still references it, and its charge remains in
+         * the admission footprint. */
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         maps = nv_rs_rmapi_keep_dma_maps_locked(alloc);
+        if (alloc->dma_retirements) {
+            alloc->dma_release_pending = true;
+            alloc->retained_charge = charge;
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            nv_rs_rmapi_alloc_unmap(alloc);
+            pr_warn_ratelimited("nvidia_rs: leaking %llu pages and %llu DMA maps after GPU L2 eviction failure (awaiting %u DMA retirements)\n",
+                                alloc->count, maps, alloc->dma_retirements);
+            return;
+        }
+        if (alloc->dma_quarantined) {
+            alloc->retained_charge = charge;
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            nv_rs_rmapi_alloc_unmap(alloc);
+            pr_warn_ratelimited("nvidia_rs: leaking %llu pages and %llu DMA maps after GPU L2 eviction failure (quarantined)\n",
+                                alloc->count, maps);
+            return;
+        }
         sorted_charge = alloc->sorted_pfns_charge;
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         nv_rs_rmapi_alloc_unmap(alloc);

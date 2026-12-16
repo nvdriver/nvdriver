@@ -72,6 +72,8 @@ alias_mount_state() {
   fi
 }
 
+removal_unconfirmed=0
+
 if [ "$UNLOAD" = "1" ]; then
   echo "== unload =="
   if have_systemd; then
@@ -197,14 +199,31 @@ if [ "$UNLOAD" = "1" ]; then
           continue
         fi
         # GSP-RM and the runtime engines hold module references until the GPU
-        # is removed; unbinding runs that teardown (docs/GPU_BRINGUP_GUIDE.md).
+        # is removed; request prepare_remove first (when exposed) so live DMA
+        # and page-table quiescence is confirmed before unbinding (docs/GPU_BRINGUP_GUIDE.md).
         unbound=()
+        prepare_refused=0
         for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
           [ -e "$d" ] || continue
+          if [ -e "$d/prepare_remove" ]; then
+            if ! echo 1 | sudo tee "$d/prepare_remove" >/dev/null 2>&1; then
+              echo "ERROR: prepare_remove refused for ${d##*/}; leaving GPU bound and aborting uninstall." >&2
+              prepare_refused=1
+              continue
+            fi
+          fi
           if echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
             unbound+=("${d##*/}")
           fi
         done
+        if [ "$prepare_refused" -ne 0 ]; then
+          for bdf in ${unbound[@]+"${unbound[@]}"}; do
+            echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null ||
+              echo "WARN: $bdf has no driver; rebind it with: echo $bdf | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind" >&2
+          done
+          removal_unconfirmed=1
+          continue
+        fi
         # The check above and the unbind are separate steps, so a program can open a GPU node
         # between them; the unbind then removes that GPU under it. Name that loss.
         if [ ${#unbound[@]} -gt 0 ] && [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
@@ -223,6 +242,11 @@ if [ "$UNLOAD" = "1" ]; then
       sudo rmmod "$m" 2>/dev/null || echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
     fi
   done
+fi
+
+if [ "$removal_unconfirmed" -ne 0 ]; then
+  echo "ERROR: GPU quiescence was not confirmed by prepare_remove; driver modules and host configuration have not been removed." >&2
+  exit 1
 fi
 
 echo "== remove modules =="

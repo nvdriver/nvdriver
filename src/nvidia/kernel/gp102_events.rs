@@ -299,6 +299,7 @@ impl Entry {
             on: self.on.load(Ordering::Acquire),
             tripped: self.tripped.load(Ordering::Acquire),
             lost: self.lost.load(Ordering::Acquire),
+            stall_off: self.stall_off.load(Ordering::Acquire),
         }
     }
 
@@ -770,6 +771,22 @@ fn stopped(pci: *mut c_void) -> Option<&'static Entry> {
 /// Whether `release_stopped` has a slot to free for this GPU.
 pub(crate) fn awaits_release(pci: *mut c_void) -> bool {
     stopped(pci).is_some()
+}
+
+/// True when `gpu` has an active GP102 event slot. GP102 delivers non-stall slots solely
+/// from `gp102_thread` / `retry` via `nv_rs_rmapi_engine_events` (never via hard-IRQ
+/// `nv_rs_rmapi_nonstall_fast_post`), so `gpu_events` must treat its non-stall mask as
+/// unposted for OS-event file wakeups.
+pub(crate) fn owns_gpu(gpu: u32) -> bool {
+    if gpu == 0 {
+        return false;
+    }
+    GP102.0.iter().any(|cell| {
+        let e = unsafe { &*cell.get() };
+        !e.pci.load(Ordering::Acquire).is_null()
+            && !e.closed.load(Ordering::Acquire)
+            && e.gpu.load(Ordering::Acquire) == gpu
+    })
 }
 
 /// Rate-limited recheck of a parked GR stall source, called from the runtime kthread wake loop

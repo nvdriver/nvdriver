@@ -134,6 +134,7 @@ int main(void)
 SCATTER_FIXTURE = r"""
 #define NV_RS_RMAPI_MAX_GPUS 4
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1f
+#define NV_RS_STATUS_INVALID_STATE 0x40
 #define NV_RS_STATUS_STATE_IN_USE 0x19
 #define NV_RS_STATUS_NO_MEMORY 0x51
 struct nv_rs_extent { u64 base, last; };
@@ -183,23 +184,26 @@ int main(void)
 {
     struct nv_rs_extent extents[2] = { { 0, 4095 }, { 8192, 12287 } };
     u64 address = 0;
+    u64 owner = 0;
 
     /* GSP-era and Volta GPUs, and Pascal without the runtime: mapped as before */
     nv_rs_rmapi_gpu_nodes[1].pascal_userd_gpu = false;
     runtime_engines = true;
-    CHECK(nv_rs_rmapi_os_map_video_scatter(0x100, 0, extents, 2, 3, &address) == 0);
-    CHECK(address == 0xb0000000ULL && built == 1 && inserted == 1 && the_file.refs == 0);
+    CHECK(nv_rs_rmapi_os_map_video_scatter(0x100, 0, extents, 2, 3, &address, &owner) == 0);
+    CHECK(address == 0xb0000000ULL && owner == 7 && built == 1 && inserted == 1 && the_file.refs == 0);
     nv_rs_rmapi_gpu_nodes[1].pascal_userd_gpu = true;
     runtime_engines = false;
-    CHECK(nv_rs_rmapi_os_map_video_scatter(0x100, 0, extents, 2, 3, &address) == 0);
-    CHECK(built == 2 && inserted == 2 && the_file.refs == 0);
+    owner = 0;
+    CHECK(nv_rs_rmapi_os_map_video_scatter(0x100, 0, extents, 2, 3, &address, &owner) == 0);
+    CHECK(owner == 7 && built == 2 && inserted == 2 && the_file.refs == 0);
 
     /* a Pascal GPU in the legacy runtime: refused like the one-extent and dynamic paths, whether
      * or not the Rust side still has a live engine for it */
     runtime_engines = true;
     address = 0;
-    CHECK(nv_rs_rmapi_os_map_video_scatter(0x100, 0, extents, 2, 3, &address) == 0x56);
-    CHECK(address == 0 && built == 2 && inserted == 2 && the_file.refs == 0);
+    owner = 0;
+    CHECK(nv_rs_rmapi_os_map_video_scatter(0x100, 0, extents, 2, 3, &address, &owner) == 0x56);
+    CHECK(address == 0 && owner == 0 && built == 2 && inserted == 2 && the_file.refs == 0);
     return 0;
 }
 """

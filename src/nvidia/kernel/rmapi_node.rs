@@ -2325,6 +2325,22 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     nv_rs_core::rmapi::status::OK
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn va_space_identity_matches(
+    expected_identity: Option<u64>,
+    channel_identity: u64,
+    device_default_id: Option<u64>,
+) -> bool {
+    let Some(expected) = expected_identity else {
+        return false;
+    };
+    if channel_identity != 0 {
+        expected == channel_identity
+    } else {
+        device_default_id.is_some_and(|default_id| expected == default_id)
+    }
+}
+
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
 /// Returns channel identity, graphics classification, the MAIN context and
 /// the native engine lifetime, or an
@@ -2351,9 +2367,14 @@ pub(crate) unsafe fn lookup_channel(
         }
         // The bridge passes the original RM handles of a duplicated user VA
         // space. An internal UVM space has no user channel to retain.
-        if expected_va_space.and_then(|token| {
-            node.classes.va_space_identity((token >> 32) as u32, token as u32)
-        }) != Some(info.va_space_identity) {
+        let expected_id = expected_va_space.and_then(|token| {
+            node.classes
+                .va_space_identity((token >> 32) as u32, token as u32)
+        });
+        let device_default_id = node
+            .classes
+            .client_gpu_default_space_id(client, info.gpu);
+        if !va_space_identity_matches(expected_id, info.va_space_identity, device_default_id) {
             return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
         }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
@@ -2450,12 +2471,18 @@ pub(crate) unsafe fn channel_gpu_id(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
-        if (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(info.gpu)
+        if (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(info.gpu)
             .is_some_and(|engine| engine.has_gp107_graphics())
-            && va_space.is_some_and(|va_space|
-                node.classes.va_space_identity((va_space >> 32) as u32, va_space as u32)
-                    != Some(info.va_space_identity)
-            )
+            && va_space.is_some_and(|va_space| {
+                let expected_id = node
+                    .classes
+                    .va_space_identity((va_space >> 32) as u32, va_space as u32);
+                let device_default_id = node
+                    .classes
+                    .client_gpu_default_space_id(client, info.gpu);
+                !va_space_identity_matches(expected_id, info.va_space_identity, device_default_id)
+            })
         {
             return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
         }
@@ -3400,15 +3427,14 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = u;
             u
         };
+        let power_min_mw = if boost3_scope { 5_000 } else { 10_000 };
+        let valid_power = |mw: u32| (power_min_mw..=350_000).contains(&mw);
+        let hwmon_power_mw = hw_power_mw.filter(|&mw| valid_power(mw)).unwrap_or(0);
         let eff_power_mw =
             hw_power_mw.or_else(|| (cached.power_mw != 0).then_some(cached.power_mw));
-        if let Some(mw) = eff_power_mw.filter(|mw| ((if boost3_scope { 5_000 } else { 10_000 })..=350_000).contains(mw)) {
-            f.live_power_mw = mw;
-        } else {
-            f.live_power_mw = 0;
-        }
+        f.live_power_mw = eff_power_mw.filter(|&mw| valid_power(mw)).unwrap_or(0);
         #[cfg(test)]
-        let _ = (invalidate_hwmon_mem_clk, fan_pwm);
+        let _ = (invalidate_hwmon_mem_clk, fan_pwm, hwmon_power_mw);
         #[cfg(not(test))]
         {
             unsafe extern "C" {
@@ -3431,15 +3457,20 @@ pub(crate) unsafe fn update_live_telemetry(
             nv_rs_hwmon_update(
                 gpu_id,
                 f.temp_celsius.max(0) as u32,
-                f.live_power_mw,
+                hwmon_power_mw,
                 f.live_volt_uv,
                 published_gpc_mhz,
                 f.live_mclk_khz / 1000,
                 f.live_gpu_util_pct,
                 f.live_mem_util_pct,
             );
-            if boost3_scope {
-                nv_rs_hwmon_update_gp10x_telemetry(gpu_id, f.live_power_mw, f.live_volt_uv, f.live_gpc_khz / 1000);
+            if boost3_scope && hwmon_power_mw > 0 {
+                nv_rs_hwmon_update_gp10x_telemetry(
+                    gpu_id,
+                    hwmon_power_mw,
+                    f.live_volt_uv,
+                    published_gpc_mhz,
+                );
             }
             nv_rs_hwmon_update_pwm(gpu_id, fan_pwm.map_or(-1, i32::from));
         }
@@ -4465,6 +4496,7 @@ mod test_locks {
     /// The host has no contention: a try always takes the node mutex.
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
+        DEPTH.set(DEPTH.get() + 1);
         1
     }
 
@@ -9575,4 +9607,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
             node.classes.memory.release_video_scatter(backing);
         }
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[test]
+fn va_space_identity_matches_canonicalizes_default_space_and_rejects_missing_handles() {
+    // Explicit channel VA space identity must match exactly.
+    assert!(va_space_identity_matches(Some(11), 11, Some(7)));
+    assert!(!va_space_identity_matches(Some(7), 11, Some(7)));
+    assert!(!va_space_identity_matches(None, 11, Some(7)));
+
+    // Channel on device default VA space (identity == 0) matches only the device's default space id.
+    assert!(va_space_identity_matches(Some(7), 0, Some(7)));
+    assert!(!va_space_identity_matches(Some(11), 0, Some(7)));
+    assert!(!va_space_identity_matches(Some(7), 0, None));
+
+    // Invalid/deleted VA space handle (None) must NEVER match, even when channel_identity == 0.
+    assert!(!va_space_identity_matches(None, 0, Some(7)));
+    assert!(!va_space_identity_matches(None, 0, None));
 }
