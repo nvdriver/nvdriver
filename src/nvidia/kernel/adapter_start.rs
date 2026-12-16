@@ -3413,6 +3413,17 @@ fn gm200_write_segments_ls_slot(
     let Ok(segs) = Segments::parse(hdr_slice) else {
         return Ok((next_offset, None));
     };
+    let img_bytes = u64::from(img_rec.header.decoded_size);
+    let bl_code_ok = u64::from(segs.bootloader_code_size) <= u64::from(segs.ucode_size);
+    let total_ok = u64::from(segs.ucode_size)
+        .checked_add(u64::from(segs.data_size))
+        .is_some_and(|total| total <= img_bytes);
+    let bl_data_ok = u64::from(segs.bootloader_data_offset)
+        .checked_add(u64::from(segs.bootloader_data_size))
+        .is_some_and(|end| end <= img_bytes);
+    if !bl_code_ok || !total_ok || !bl_data_ok {
+        return Ok((next_offset, None));
+    }
     let policy = Policy {
         bootstrap_owner: BootstrapOwner::None,
         falcon_3a2: false,
