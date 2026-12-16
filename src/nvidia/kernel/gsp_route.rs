@@ -3599,6 +3599,7 @@ pub(crate) fn post(
                 let (client, parent, h_mem) = (rd(top, 0), rd(top, 4), rd(top, 0x2c));
                 if let Some(st) = post_alloc_virtual_sparse(node, client, parent, h_mem) {
                     if st != 0 {
+                        node.drop_failed_alloc(os, owner, client, h_mem);
                         wr(top, 0x14, st);
                     }
                 }
