@@ -33,7 +33,7 @@ unsafe extern "C" {
     fn nv_rs_peer_drainable(cookie: *mut c_void) -> bool;
     fn nv_rs_peer_retire_begin(cookie: *mut c_void) -> bool;
     fn nv_rs_peer_retire_end();
-    fn nv_rs_peer_reads_complete(cookie: *mut c_void) -> bool;
+    fn nv_rs_peer_read_status(cookie: *mut c_void) -> i32;
     fn nv_rs_uvm_peer_map(
         dev: *mut c_void,
         owner_gpu: u32,
@@ -372,6 +372,8 @@ struct SysmemPageTree {
     tlb_rollback_pending: bool,
     /// Last evidence event tried by the bounded detached-root worker.
     parked_peer_event: u64,
+    /// Set only for a pending transaction observed during this removal attempt.
+    peer_pci_pending: bool,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
     pdb_detached: bool,
@@ -384,15 +386,34 @@ struct SysmemPageTree {
     drain_flush_failed: bool,
 }
 
-// Ordered peer drain under RM + UVM locks after root detach or
-// a confirmed unmap of the retiring ranges. Never retry by skipping a failed prerequisite.
-fn peer_read_drain(mut step: impl FnMut(u8) -> bool) -> bool {
-    (0..6).all(|n| step(n))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerBlocker {
+    Evidence,
+    PciPending,
+}
+
+// The requester must be idle and fenced before testing transaction status.
+// A failed PCI read gives no evidence that transactions have completed.
+fn peer_read_drain(
+    mut step: impl FnMut(u8) -> bool,
+    read_status: impl FnOnce() -> i32,
+) -> Result<(), PeerBlocker> {
+    if !(0..4).all(&mut step) {
+        return Err(PeerBlocker::Evidence);
+    }
+    match read_status() {
+        0 if step(4) => Ok(()),
+        1 => Err(PeerBlocker::PciPending),
+        _ => Err(PeerBlocker::Evidence),
+    }
 }
 
 impl SysmemPageTree {
     fn destroy_detached(&mut self, pools: &mut SemaphorePoolTable) -> bool {
-        if !self.detached_drain() { return false; }
+        if let Err(blocker) = self.detached_drain() {
+            self.peer_pci_pending |= blocker == PeerBlocker::PciPending;
+            return false;
+        }
         let mut leases = self.peer_mappings.iter().flatten();
         if let Some(first) = leases.next() {
             if !unsafe { nv_rs_peer_retire_begin(first.owner) } {
@@ -421,17 +442,21 @@ impl SysmemPageTree {
     // cookie. A failed owner cannot veto a different owner's retirement.
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    fn drain_peer_batch(&self, retired_only: bool, mut passed: impl FnMut(usize)) -> bool {
+    fn drain_peer_batch(
+        &self,
+        retired_only: bool,
+        mut passed: impl FnMut(usize),
+    ) -> Result<(), PeerBlocker> {
         let session = crate::gsp_route::peer_session(self.gpu_id);
         let mut idle = None;
         let mut fenced = None;
         let mut owners = [None; 5];
-        let mut complete = true;
+        let mut result = Ok(());
         for (index, slot) in self.peer_mappings.iter().enumerate() {
             let Some(m) = slot else { continue };
             if retired_only && m.state != PeerLeaseState::Retired { continue; }
-            let good = peer_read_drain(|step| match step {
-                0 | 5 => unsafe { nv_rs_peer_drainable(m.owner) },
+            let drain = peer_read_drain(|step| match step {
+                0 | 4 => unsafe { nv_rs_peer_drainable(m.owner) },
                 1 => *idle.get_or_insert_with(||
                     crate::gsp_route::peer_space_idle(self.gpu_id, self.rm_space_id)),
                 2 => {
@@ -454,31 +479,37 @@ impl SysmemPageTree {
                     false
                 }
                 3 => *fenced.get_or_insert_with(|| crate::gsp_route::tu116_peer_revoke(self.gpu_id)),
-                4 => unsafe { nv_rs_peer_reads_complete(m.owner) },
                 _ => false,
-            });
-            if good {
-                passed(index);
-            } else {
-                complete = false;
-                if !retired_only { break; }
+            }, || unsafe { nv_rs_peer_read_status(m.owner) });
+            match drain {
+                Ok(()) => passed(index),
+                Err(blocker) if !retired_only => return Err(blocker),
+                // A stale lease must not suppress a timed retry for another owner.
+                Err(blocker) if result.is_ok() || blocker == PeerBlocker::PciPending => {
+                    result = Err(blocker);
+                }
+                Err(_) => (),
             }
         }
-        complete
+        result
     }
 
-    fn detached_drain(&self) -> bool {
+    fn detached_drain(&self) -> Result<(), PeerBlocker> {
         if !self.peer_mappings.iter().any(Option::is_some) {
             #[cfg(not(nv_rs_edu_guest))]
-            if !crate::gsp_route::peer_evidence_ready(self.gpu_id) { return false; }
-            return unsafe { rmapi_node::flush_one_gpu_tlb(self.gpu_id, self.root_phys) };
+            if !crate::gsp_route::peer_evidence_ready(self.gpu_id) {
+                return Err(PeerBlocker::Evidence);
+            }
+            return unsafe { rmapi_node::flush_one_gpu_tlb(self.gpu_id, self.root_phys) }
+                .then_some(()).ok_or(PeerBlocker::Evidence);
         }
         #[cfg(nv_rs_edu_guest)]
-        { false }
+        { Err(PeerBlocker::Evidence) }
         #[cfg(not(nv_rs_edu_guest))]
         { self.drain_peer_batch(false, |_| {}) }
     }
 
+    #[cfg(test)]
     const fn new() -> Self {
         Self {
             active: false,
@@ -505,6 +536,7 @@ impl SysmemPageTree {
             has_pending_splits: false,
             tlb_rollback_pending: false,
             parked_peer_event: 0,
+            peer_pci_pending: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
             closed_owner: 0,
@@ -700,6 +732,7 @@ impl SysmemPageTree {
         }
         self.pages.clear_and_free();
         self.parked_peer_event = 0;
+        self.peer_pci_pending = false;
         for mapping in self.peer_mappings.iter_mut().flatten() {
             mapping.release(dev);
         }
@@ -904,13 +937,13 @@ impl SysmemPageTree {
     /// same channel, global membar, PCI completion and gate checks as detach.
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    fn reclaim_retired(&mut self) {
+    fn reclaim_retired(&mut self) -> bool {
         if self.tlb_rollback_pending || !self.has_retired_leases() {
-            return;
+            return false;
         }
         // One bit per provider slot. Keep proof local to this locked pass.
         let mut ready = [0u64; 16];
-        self.drain_peer_batch(true, |index| {
+        let drain = self.drain_peer_batch(true, |index| {
             if let Some(word) = ready.get_mut(index / 64) {
                 *word |= 1 << (index % 64);
             }
@@ -926,6 +959,7 @@ impl SysmemPageTree {
                 unsafe { nv_rs_peer_retire_end() };
             }
         }
+        drain == Err(PeerBlocker::PciPending)
     }
 
     fn finish_installing_peer_leases(&mut self, state: PeerLeaseState) {
@@ -1076,13 +1110,14 @@ impl SysmemPageTree {
         pools: &mut SemaphorePoolTable,
         invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
     ) -> Result<(), NvStatus> {
+        self.peer_pci_pending = false;
         if gpu_dma_retained(self.gpu_id) {
             return Err(status::BUSY_RETRY);
         }
         // The root may be retained by a stale peer. Reclaim already
         // unmapped leases independently before the all-or-nothing teardown.
         #[cfg(not(nv_rs_edu_guest))]
-        self.reclaim_retired();
+        { self.peer_pci_pending = self.reclaim_retired(); }
         if self.peer_mappings.iter().any(Option::is_some) {
             return if self.destroy_detached(pools) { Ok(()) } else { Err(status::BUSY_RETRY) };
         }
@@ -4653,7 +4688,7 @@ unsafe fn release_file(file: *mut UvmFile) {
 }
 
 /// Drains deferred GPU TLB flushes and page frees. True when the deferred worker should run
-/// again: a page-tree removal is still pending, or a managed flush is unconfirmed and the worker
+/// again for pending PCI transactions, other timed removals, or a managed flush when the worker
 /// has not used its [`MANAGED_FLUSH_WORKER_TRIES`] reschedules.
 ///
 /// # Safety
@@ -4666,16 +4701,16 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
             // Tree removal has to run on this pass even when the flush asks for another one.
             let flush_retry = managed_flush_worker_retry();
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-            let mut pending_unset = false;
+            let mut timed_retry = false;
             for tree in trees.iter_mut() {
                 #[cfg(not(nv_rs_edu_guest))]
                 if tree.active && tree.hold == TreeHold::Normal {
-                    tree.reclaim_retired();
+                    timed_retry |= tree.reclaim_retired();
                 }
                 if !retry_live_quarantine_unset(tree, |client, handle, gsp_backed| {
                     rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed)
                 }) {
-                    pending_unset = true;
+                    timed_retry = true;
                 }
             }
             let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
@@ -4688,7 +4723,7 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
                 // the managed flush retry budget was exhausted on the first pass above.
                 drain_deferred_tlb_and_frees(true);
             }
-            removal_pending || pending_unset || flush_retry
+            removal_pending || timed_retry || flush_retry
         })
     }
 }
@@ -4768,6 +4803,7 @@ fn retry_pending_tree_removals(
         remaining -= 1;
         if retry(tree, pools).is_err() {
             if tree.hold == TreeHold::PendingInvalidation
+                && !tree.peer_pci_pending
                 && tree.peer_mappings.iter().any(Option::is_some) {
                 // Leave this tree discoverable, but do not spin through
                 // another batch until a channel or requester changes.

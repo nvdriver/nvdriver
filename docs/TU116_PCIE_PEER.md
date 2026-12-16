@@ -76,14 +76,18 @@ Unknown channel identities and unconfirmed invalidations delay reuse.
 An unrelated channel with a known, distinct address space can stay open.
 The worker retries blocked peer cleanup when channel records change,
 a retained firmware client is released or the requester recovers from
-a failed TLB invalidate. A new mapping also attempts reclamation.
+a failed TLB invalidate. When PCI reports a pending requester transaction,
+the worker retries on a timer because completion need not trigger an RM
+event. Every attempt rechecks the drain prerequisites. A new mapping also
+attempts reclamation.
 A stale owner does not prevent another owner's retired leases from
 draining on the same requester.
 
-If individual channel cleanup is incomplete but firmware explicitly
-acknowledges the bulk client FREE, the driver starts a new lease
-generation on that GPU. New requests can proceed if the remaining
-channel evidence is intact. Existing leases involving that GPU stay
+If individual channel cleanup is incomplete, a new lease generation
+requires both an explicit successful bulk client FREE acknowledgement
+and intact channel evidence on that GPU. With incomplete evidence the
+driver marks the GPU uncertain and leaves the generation unchanged.
+Existing leases involving that GPU stay
 pinned, including leases from other clients. Republishing firmware also
 starts a new generation. Neither event authorizes release of older
 backing. A reboot may be needed to recover those slots and memory.

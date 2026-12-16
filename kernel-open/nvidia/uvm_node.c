@@ -245,7 +245,7 @@ bool nv_rs_peer_valid(void *cookie);
 bool nv_rs_peer_drainable(void *cookie);
 bool nv_rs_peer_retire_begin(void *cookie);
 void nv_rs_peer_retire_end(void);
-bool nv_rs_peer_reads_complete(void *cookie);
+int nv_rs_peer_read_status(void *cookie);
 
 u32 nv_rs_native_mask(void) { return 0; }
 bool nv_rs_lab_read_enabled(void) { return false; }
@@ -262,7 +262,7 @@ bool nv_rs_peer_valid(void *cookie) { return false; }
 bool nv_rs_peer_drainable(void *cookie) { return false; }
 bool nv_rs_peer_retire_begin(void *cookie) { return false; }
 void nv_rs_peer_retire_end(void) {}
-bool nv_rs_peer_reads_complete(void *cookie) { return false; }
+int nv_rs_peer_read_status(void *cookie) { return -EOPNOTSUPP; }
 int nv_rs_uvm_peer_map(void *local_dev, u32 owner_gpu, u64 resource,
                        u64 bytes, u64 *dma_out, void **owner_out, void *incumbent)
 {
@@ -325,7 +325,7 @@ bool nv_rs_peer_valid(void *cookie);
 bool nv_rs_peer_drainable(void *cookie);
 bool nv_rs_peer_retire_begin(void *cookie);
 void nv_rs_peer_retire_end(void);
-bool nv_rs_peer_reads_complete(void *cookie);
+int nv_rs_peer_read_status(void *cookie);
 
 struct nv_peer_buf {
     struct device *owner, *requester;
@@ -539,16 +539,21 @@ void nv_rs_peer_retire_end(void)
     mutex_unlock(&nv_peer_gate);
 }
 
-/* Non-posted transactions only. Never use as a fence for posted writes. */
-bool nv_rs_peer_reads_complete(void *cookie)
+/* Non-posted transactions only. Never use as a fence for posted writes.
+ * Positive means PCI explicitly reports outstanding work. Only this
+ * result can clear without a channel or endpoint event. */
+int nv_rs_peer_read_status(void *cookie)
 {
     struct nv_peer_buf *p = cookie;
     u16 status;
     if (!nv_rs_peer_drainable(p) || !pci_is_pcie(to_pci_dev(p->requester)))
-        return false;
-    if (pcie_capability_read_word(to_pci_dev(p->requester), PCI_EXP_DEVSTA, &status))
-        return false;
-    return !(status & PCI_EXP_DEVSTA_TRPND) && nv_rs_peer_drainable(p);
+        return -ENODEV;
+    if (pcie_capability_read_word(to_pci_dev(p->requester), PCI_EXP_DEVSTA, &status)
+        || status == 0xffff)
+        return -EIO;
+    if (!nv_rs_peer_drainable(p))
+        return -ENODEV;
+    return !!(status & PCI_EXP_DEVSTA_TRPND);
 }
 
 /* Use the actual decoding windows on the requester's path. A firmware

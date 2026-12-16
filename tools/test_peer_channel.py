@@ -227,13 +227,13 @@ mod gsp_route {
  }
 """ + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + function(route,'fn rm_free_confirmed(') + r"""}
 unsafe fn nv_rs_peer_drainable(_:usize)->bool{true}
-unsafe fn nv_rs_peer_reads_complete(_:usize)->bool{true}
+unsafe fn nv_rs_peer_read_status(_:usize)->i32{0}
 mod rmapi_node {pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}}
 #[derive(PartialEq)] enum PeerLeaseState{Mapped,Retired}
 struct Pin{gpu:u32} struct Lease{state:PeerLeaseState,owner:usize,pin:Option<Pin>,requester_session:u64,owner_session:u64}
 struct Tree{gpu_id:u32,rm_space_id:u64,root_phys:u64,peer_mappings:Vec<Option<Lease>>}
-""" + function(objs,'fn stop_channel(') + function('uvm_node.rs','fn peer_read_drain(') + 'impl Tree {' + function('uvm_node.rs','fn drain_peer_batch(') + function('uvm_node.rs','fn detached_drain(') + r"""}
-fn drain(a:u32,b:Option<u32>)->bool{Tree{gpu_id:a,rm_space_id:1,root_phys:1,peer_mappings:b.map(|gpu|Some(Lease{state:PeerLeaseState::Mapped,owner:1,pin:Some(Pin{gpu}),requester_session:gsp_route::peer_session(a),owner_session:gsp_route::peer_session(gpu)})).into_iter().collect()}.detached_drain()}
+""" + function(objs,'fn stop_channel(') + '#[derive(Clone,Copy,Debug,Eq,PartialEq)]' + function('uvm_node.rs','enum PeerBlocker') + function('uvm_node.rs','fn peer_read_drain(') + 'impl Tree {' + function('uvm_node.rs','fn drain_peer_batch(') + function('uvm_node.rs','fn detached_drain(') + r"""}
+fn drain(a:u32,b:Option<u32>)->bool{Tree{gpu_id:a,rm_space_id:1,root_phys:1,peer_mappings:b.map(|gpu|Some(Lease{state:PeerLeaseState::Mapped,owner:1,pin:Some(Pin{gpu}),requester_session:gsp_route::peer_session(a),owner_session:gsp_route::peer_session(gpu)})).into_iter().collect()}.detached_drain().is_ok()}
 fn check(g:u32,good:bool){
  assert!(drain(101,Some(102)));
  assert_eq!(drain(g,Some(101)),good,"requester {g}");
@@ -314,20 +314,20 @@ fn check(g:u32,good:bool){
  let old=Tree{gpu_id:gpu,rm_space_id:1,root_phys:1,peer_mappings:vec![Some(Lease{
   state:PeerLeaseState::Mapped,owner:1,pin:Some(Pin{gpu:102}),requester_session:gsp_route::peer_session(gpu),owner_session:0})]};
  gsp_route::channel_uncertain(gpu);
- assert!(!old.detached_drain());
+ assert!(!old.detached_drain().is_ok());
  gsp_route::peer_session_published(gpu);
  assert!(drain(gpu,Some(102)));
- assert!(!old.detached_drain());
+ assert!(!old.detached_drain().is_ok());
 }
 #[test] fn confirmed_bulk_isolates_previous_work(){
  let gpu=0x2600;
  let old=Tree{gpu_id:101,rm_space_id:1,root_phys:1,peer_mappings:vec![Some(Lease{
   state:PeerLeaseState::Mapped,owner:1,pin:Some(Pin{gpu}),requester_session:0,owner_session:gsp_route::peer_session(gpu)})]};
- assert!(old.detached_drain());
+ assert!(old.detached_drain().is_ok());
  let channel=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu,class:0xc46f,used:true,free_reply_lost:false};
  gsp_route::table()[0]=channel;
  gsp_route::retire_client_mirrors(gpu,1,true,true);
- assert!(!old.detached_drain());
+ assert!(!old.detached_drain().is_ok());
  assert!(drain(101,Some(gpu)) && drain(gpu,Some(101)));
  // A prior lost reply survives an unrelated successful bulk FREE.
  gsp_route::table()[0]=gsp_route::Mirror{free_reply_lost:true,..channel};

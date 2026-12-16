@@ -35,13 +35,19 @@ fn main(){
 }
 """)
 print('full/partial retirement holds backing PASS')
-f=function('uvm_node.rs','fn peer_read_drain(')
+blocker='#[derive(Clone,Copy,Debug,Eq,PartialEq)]' + function('uvm_node.rs','enum PeerBlocker')
+f=blocker+function('uvm_node.rs','fn peer_read_drain(')
 check(f+"""
 fn main(){
- for fail in 0..=6 {
+ for fail in 0..=5 {
   let mut count=0;
-  let good=peer_read_drain(|step|{assert_eq!(step,count);count+=1;step!=fail});
-  assert_eq!(good,fail==6);assert_eq!(count,(fail+1).min(6));
+  let result=peer_read_drain(|step|{assert_eq!(step,count);count+=1;step!=fail},
+                             ||{assert!(fail>=4);0});
+  assert_eq!(result.is_ok(),fail==5);assert_eq!(count,(fail+1).min(5));
+ }
+ for status in [-19,-5,1,2] {
+  let result=peer_read_drain(|step|{assert!(step<4);true},||status);
+  assert_eq!(result,Err(if status==1 {PeerBlocker::PciPending}else{PeerBlocker::Evidence}));
  }
 }
 """)
@@ -54,7 +60,7 @@ static FAIL:AtomicU32=AtomicU32::new(0);
 static VALID:AtomicU32=AtomicU32::new(0);
 fn bad(n:u32)->bool{FAIL.load(Ordering::SeqCst)==n}
 unsafe fn nv_rs_peer_drainable(_:usize)->bool{!bad(if VALID.fetch_add(1,Ordering::SeqCst)==0 {1}else{6})}
-unsafe fn nv_rs_peer_reads_complete(_:usize)->bool{!bad(5)}
+unsafe fn nv_rs_peer_read_status(_:usize)->i32{i32::from(bad(5))}
 mod rmapi_node {pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{panic!("plain invalidate on peer path")}}
 mod gsp_route {pub fn peer_session(_:u32)->u64{1} pub fn tu116_peer_revoke(g:u32)->bool{assert_eq!(g,2);!super::bad(4)} pub fn peer_evidence_ready(g:u32)->bool{g==2 || !super::bad(g)} pub fn peer_space_idle(g:u32,_:u64)->bool{!super::bad(g)}}
 struct Pin {gpu:u32}
@@ -64,13 +70,15 @@ struct Tree {gpu_id:u32,rm_space_id:u64,root_phys:u64,peer_mappings:Vec<Option<L
 """+f+"impl Tree {"+drain+"""}
 fn main(){
  let mut t=Tree{gpu_id:2,rm_space_id:1,root_phys:4096,peer_mappings:vec![Some(Lease{state:PeerLeaseState::Retired,requester_session:1,owner_session:1,owner:1,pin:Some(Pin{gpu:3})})]};
- for fault in 0..=6 {FAIL.store(fault,Ordering::SeqCst);VALID.store(0,Ordering::SeqCst);assert_eq!(t.detached_drain(),fault==0);}
- FAIL.store(0,Ordering::SeqCst);t.peer_mappings[0].as_mut().unwrap().pin=None;assert!(!t.detached_drain());
+ for fault in 0..=6 {FAIL.store(fault,Ordering::SeqCst);VALID.store(0,Ordering::SeqCst);let result=t.detached_drain();
+ assert_eq!(result.is_ok(),fault==0);
+ assert_eq!(result==Err(PeerBlocker::PciPending),fault==5);}
+ FAIL.store(0,Ordering::SeqCst);t.peer_mappings[0].as_mut().unwrap().pin=None;assert_eq!(t.detached_drain(),Err(PeerBlocker::Evidence));
 }
 """)
 print('production drain: missing pin and six failure points PASS')
 destroy=function('uvm_node.rs','fn destroy_detached(')
-check("""
+check(blocker+"""
 use std::sync::atomic::{AtomicBool,Ordering};
 static NATIVE:AtomicBool=AtomicBool::new(false);
 fn native_bar1_enabled()->bool {NATIVE.load(Ordering::SeqCst)}
@@ -80,24 +88,24 @@ unsafe fn nv_rs_peer_drainable(owner:usize)->bool{assert!(LOCKED.load(Ordering::
 unsafe fn nv_rs_peer_retire_end(){assert!(LOCKED.swap(false,Ordering::SeqCst))}
 struct Lease{owner:usize}
 struct SemaphorePoolTable;
-struct Tree{peer_mappings:Vec<Option<Lease>>,drain:bool,destroyed:bool}
+struct Tree{peer_mappings:Vec<Option<Lease>>,drain:bool,destroyed:bool,peer_pci_pending:bool}
 impl Tree{
- fn detached_drain(&self)->bool{self.drain}
+ fn detached_drain(&self)->Result<(),PeerBlocker>{self.drain.then_some(()).ok_or(PeerBlocker::PciPending)}
  fn destroy(&mut self,_:&mut SemaphorePoolTable){assert!(LOCKED.load(Ordering::SeqCst));assert!(!self.destroyed);self.destroyed=true;}
 """+destroy+"""}
 fn main(){
  for (owners,ok) in [(vec![1,2,3,4,5],true),(vec![1,2,0],false),(vec![1,2,2],false),(vec![1,2,3,4,5,6,7,8,9,10],true),((1..=11).collect(),false)] {
- let mut t=Tree{peer_mappings:owners.into_iter().map(|owner|Some(Lease{owner})).collect(),drain:true,destroyed:false};
+ let mut t=Tree{peer_mappings:owners.into_iter().map(|owner|Some(Lease{owner})).collect(),drain:true,destroyed:false,peer_pci_pending:false};
  assert_eq!(t.destroy_detached(&mut SemaphorePoolTable),ok);assert_eq!(t.destroyed,ok);assert!(!LOCKED.load(Ordering::SeqCst));
  }
  NATIVE.store(true,Ordering::SeqCst);
  for n in [6,1024,1025] {
-    let mut t=Tree{peer_mappings:(1..=n).map(|owner|Some(Lease{owner})).collect(),drain:true,destroyed:false};
+    let mut t=Tree{peer_mappings:(1..=n).map(|owner|Some(Lease{owner})).collect(),drain:true,destroyed:false,peer_pci_pending:false};
     assert_eq!(t.destroy_detached(&mut SemaphorePoolTable),n<=1024);assert_eq!(t.destroyed,n<=1024);assert!(!LOCKED.load(Ordering::SeqCst));
  }
  for (drain,owner,extra,ok) in [(false,1,false,false),(true,0,false,false),(true,1,true,false),(true,1,false,true)] {
- let mut t=Tree{peer_mappings:vec![Some(Lease{owner}),extra.then_some(Lease{owner})],drain,destroyed:false};
- assert_eq!(t.destroy_detached(&mut SemaphorePoolTable),ok);assert_eq!(t.destroyed,ok);assert!(!LOCKED.load(Ordering::SeqCst));
+ let mut t=Tree{peer_mappings:vec![Some(Lease{owner}),extra.then_some(Lease{owner})],drain,destroyed:false,peer_pci_pending:false};
+ assert_eq!(t.destroy_detached(&mut SemaphorePoolTable),ok);assert_eq!(t.peer_pci_pending,!drain);assert_eq!(t.destroyed,ok);assert!(!LOCKED.load(Ordering::SeqCst));
  }
 }
 """)
@@ -124,7 +132,7 @@ static FENCES:AtomicUsize=AtomicUsize::new(0);
 static IDLE:AtomicBool=AtomicBool::new(true);
 static PENDING:AtomicUsize=AtomicUsize::new(0);
 unsafe fn nv_rs_peer_drainable(owner:usize)->bool{owner!=0}
-unsafe fn nv_rs_peer_reads_complete(owner:usize)->bool{PENDING.load(SeqCst)!=owner}
+unsafe fn nv_rs_peer_read_status(owner:usize)->i32{i32::from(PENDING.load(SeqCst)==owner)}
 mod gsp_route{
  use super::*;
  pub fn peer_session(_:u32)->u64{1}
@@ -180,12 +188,12 @@ fn main(){
  PENDING.store(4,SeqCst);
  BLOCK.store(5,SeqCst);
  FENCES.store(0,SeqCst);
- t.reclaim_retired();
+ assert!(t.reclaim_retired());
  assert_eq!(FENCES.load(SeqCst),1);
  assert_eq!(t.peer_mappings.iter().flatten().map(|m|m.owner).collect::<Vec<_>>(),[1,2,3,4,5]);
  PENDING.store(0,SeqCst);
  BLOCK.store(0,SeqCst);
- t.reclaim_retired();
+ assert!(!t.reclaim_retired());
  assert_eq!(t.peer_mappings.iter().flatten().map(|m|m.owner).collect::<Vec<_>>(),[1,2,3]);
 }
 """)
@@ -249,7 +257,7 @@ struct SemaphorePoolTable;
 #[derive(PartialEq)]
 enum TreeHold{PendingInvalidation}
 struct SysmemPageTree{
- active:bool,hold:TreeHold,peer_mappings:Vec<Option<usize>>,parked_peer_event:u64,tries:u32
+ active:bool,hold:TreeHold,peer_mappings:Vec<Option<usize>>,parked_peer_event:u64,peer_pci_pending:bool,tries:u32
 }
 impl SysmemPageTree{
  fn removal_pending(&self)->bool{true}
@@ -259,10 +267,23 @@ impl SysmemPageTree{
 fn main(){
  let mut trees:Vec<_>=(0..5).map(|i|SysmemPageTree{
     active:true,hold:TreeHold::PendingInvalidation,
-    peer_mappings:vec![Some(i)],parked_peer_event:0,tries:0
+    peer_mappings:vec![Some(i)],parked_peer_event:0,peer_pci_pending:false,tries:0
  }).collect();
  let mut cursor=0;
  let mut pools=SemaphorePoolTable;
+ // PCI completion needs no RM wakeup. Recheck once, then stop polling
+ // when evidence becomes the only remaining blocker.
+ let mut pci=[SysmemPageTree{active:true,hold:TreeHold::PendingInvalidation,
+    peer_mappings:vec![Some(5)],parked_peer_event:0,peer_pci_pending:false,tries:0}];
+ for ready in [false,true] {
+    assert_eq!(retry_pending_tree_removals(&mut pci,&mut pools,&mut cursor,|t,_|{
+        t.tries+=1;t.peer_pci_pending=!ready;
+        if ready{t.active=false;Ok(())}else{Err(1)}
+    }),!ready);
+ }
+ assert_eq!(pci[0].tries,2);
+ assert!(!pci[0].active);
+ assert_eq!(WAKEUPS.load(SeqCst),0);
  let mut pass=|trees:&mut [SysmemPageTree],ready:bool|{
     retry_pending_tree_removals(trees,&mut pools,&mut cursor,|t,_|{
         t.tries+=1;

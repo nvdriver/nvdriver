@@ -28,6 +28,12 @@ static int nv_rs_uvm_lock, rm_lock, retired;
 #define nv_rs_uvm_retire_gpu_page_trees(d) do { assert(rm_lock && nv_rs_uvm_lock); retired++; } while(0)
 #define dev_warn(...) ((void)0)
 typedef unsigned u32;
+typedef unsigned short u16;
+static u16 devsta;
+static int read_error;
+#define PCI_EXP_DEVSTA_TRPND 0x20
+#define pci_is_pcie(p) true
+#define pcie_capability_read_word(dev, reg, out) (*(out) = devsta, read_error)
 static unsigned tu116_native_mask = 1, force_p2p = 0x11;
 static bool peer_route_probe, peer_vmm_read, peer_vmm_relay;
 struct nv_peer_buf { struct pci_dev *owner, *requester; bool invalid; };
@@ -53,7 +59,7 @@ static unsigned long nv_peer_blocked;
 model += body((root / "kernel-open/nvidia/rmapi_node.c").read_text(), "bool nv_rs_native_policy_enabled(")
 for name in ("u32 nv_rs_native_mask(", "static int nv_peer_slot(", "static int nv_peer_lab_slot(", "static bool nv_peer_member(", "bool nv_rs_peer_block_endpoint(", "void nv_rs_peer_retire_requester("):
     model += "\n" + body(uvm, name)
-for name in ("static bool nv_peer_endpoint(", "bool nv_rs_peer_drainable(", "bool nv_rs_peer_valid(",
+for name in ("static bool nv_peer_endpoint(", "bool nv_rs_peer_drainable(", "int nv_rs_peer_read_status(", "bool nv_rs_peer_valid(",
              "static bool nv_peer_pair_suspended(", "bool nv_rs_peer_pm_busy(", "void nv_rs_peer_pm_done(", "int nv_rs_peer_provider_init("):
     model += "\n" + body(uvm, name)
 model += """
@@ -118,7 +124,18 @@ int main(void) {
     nv_peer_slots[9] = NULL;
     assert(nv_peer_lab_slot(9, &outbound) == 9);
     assert(nv_rs_peer_valid(&inbound) && nv_rs_peer_valid(&outbound));
+    assert(nv_rs_peer_read_status(&outbound) == 0);
+    devsta = PCI_EXP_DEVSTA_TRPND;
+    assert(nv_rs_peer_read_status(&outbound) == 1);
+    read_error = 1;
+    assert(nv_rs_peer_read_status(&outbound) == -EIO);
+    read_error = 0;
+    devsta = 0xffff;
+    assert(nv_rs_peer_read_status(&outbound) == -EIO);
+    devsta = 0;
+    assert(nv_rs_peer_read_status(&outbound) == 0);
     assert(nv_rs_peer_block_endpoint(&gpu));
+    assert(nv_rs_peer_read_status(&outbound) == -ENODEV);
     assert(!nv_rs_peer_valid(&inbound) && !nv_rs_peer_valid(&outbound));
     assert(nv_rs_peer_drainable(&inbound) && !nv_rs_peer_drainable(&outbound));
     nv_rs_peer_pm_done(&gpu);

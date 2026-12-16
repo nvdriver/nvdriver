@@ -494,9 +494,10 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 
 /* These host fixtures have no PCI provider or live native peer leases. */
 u32 nv_rs_native_mask(void) { return 0; }
+UNEXPECTED_KERNEL_CALL(void, nv_rs_probe_stage, u32, u32, u64)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_valid, void *)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_drainable, void *)
-UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_reads_complete, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_peer_read_status, void *)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_retire_begin, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_peer_retire_end, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_peer_unmap, void *, void *, u64, u64)
