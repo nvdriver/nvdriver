@@ -2477,18 +2477,21 @@ pub(crate) unsafe fn channel_doorbell_offset(client: u32, handle: u32) -> Option
 }
 
 /// Submission values for a GSP-hosted (`0xc96f`) channel, which has no
-/// RMAPI channel-table record: `(token, runlist, chid)` from the
+/// RMAPI channel-table record: `(token, runlist, chid, inst)` from the
 /// GSP object table, with the token encoded exactly as the
-/// `GET_WORK_SUBMIT_TOKEN` ctrl computes it. The caller holds the RM
-/// API node's lock, as `ga10x::get` requires.
+/// `GET_WORK_SUBMIT_TOKEN` ctrl computes it. Pinning `retained` defers
+/// the channel's instance/ChID recycling until the matching unpin, so
+/// the returned instance stays valid while retained. The caller holds
+/// the RM API node's lock, as `ga10x::get` requires.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gsp_channel_submission(
     gpu_id: u32,
+    retained: u64,
     client: u32,
     handle: u32,
-) -> Option<(u32, u32, u32)> {
+) -> Option<(u32, u32, u32, u64)> {
     let g = crate::ga10x::get(gpu_id)?;
-    crate::ga10x_objects::retained_channel_token(g, client, handle)
+    crate::ga10x_objects::pin_retained_channel(g, retained, gpu_id, client, handle)
 }
 
 /// Pins the channel's instance block while nvidia-uvm retains the channel, so RM
@@ -2521,6 +2524,10 @@ pub(crate) unsafe fn uvm_unpin_channel(retained: u64) {
                 .channels
                 .uvm_unpin_with_engine(engines, retained);
         }
+        // GSP-hosted retains pin through the GSP object table instead;
+        // dropping that pin here completes any deferred channel release.
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x_objects::unpin_gsp_retained(retained);
     }
 }
 

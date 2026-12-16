@@ -149,6 +149,13 @@ struct Chan {
     /// The `ProcessID` the channel was allocated with (`KernelChannel::ProcessID`) and that process's name then: the
     /// process its Xid lines name.
     process: ChannelProcess,
+    /// Live UVM retains of this channel (the GSP counterpart of the RMAPI
+    /// table's `uvm_pin`): while non-zero, `chan_release` defers freeing the
+    /// instance block and ChID so the address published to UVM cannot dangle.
+    uvm_retain_count: u32,
+    /// A free arrived while `uvm_retain_count` was non-zero; the release
+    /// completes when the last retain is unpinned.
+    free_deferred: bool,
     /// True once the host mirror was dropped after an unconfirmed GSP-RM free: firmware-owned
     /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
     /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
@@ -1269,6 +1276,14 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 // ---- channel groups, context shares, channels ----
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
+    if g.objs.chan[i].uvm_retain_count > 0 {
+        // UVM still retains this channel and holds its instance address:
+        // defer freeing the instance block and ChID until the last
+        // retained channel is released (`unpin_retained_channel`).
+        g.objs.chan[i].free_deferred = true;
+        g.objs.chan[i].host_retired = true;
+        return;
+    }
     let c = g.objs.chan[i];
     g.xid_channel_freed(c.chid, c.process);
     g.objs.chid_set(c.chid as usize, false);
@@ -1315,6 +1330,8 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.alloc_seq = 0;
     c.privileged = false;
     c.host_retired = false;
+    c.uvm_retain_count = 0;
+    c.free_deferred = false;
     c.userd_mem = 0;
     c.err_mem = 0;
     c.process = ChannelProcess::NONE;
@@ -1815,6 +1832,8 @@ pub(crate) fn channel_alloc(
         c.privileged = admin;
         c.process = process;
         c.host_retired = false;
+        c.uvm_retain_count = 0;
+        c.free_deferred = false;
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
     }
@@ -2884,22 +2903,76 @@ fn chan_submit_token(g: &mut Ga10xGpu, c: usize) -> Option<(u32, u32)> {
     Some((token, u32::from(runlist)))
 }
 
-/// Submission values for a retained GSP-hosted channel:
-/// `(token, runlist, chid)`. The token is the value the
+/// `(retained handle, gpu id, chan slot)` per live UVM retain of a
+/// GSP-hosted channel, keyed by the registry's retained handle so the
+/// deferred unpin path (which carries only the handle) can find the
+/// channel again. Accessed only under the RM API node's lock.
+static mut GSP_PINS: [(u64, u32, u32); nv_rs_core::uvm::interface_dispatch::MAX_UVM_RETAINED_CHANNELS] =
+    [(0, 0, 0); nv_rs_core::uvm::interface_dispatch::MAX_UVM_RETAINED_CHANNELS];
+
+/// Pins a retained GSP-hosted channel and returns its submission values:
+/// `(token, runlist, chid, instance)`. The token is the value the
 /// `GET_WORK_SUBMIT_TOKEN` ctrl returns for the channel; unlike the ctrl
-/// path this does not write the error-notifier record. The instance is
-/// deliberately not returned: GSP channels have no retain pin tracking
-/// yet (`chan_release` frees the instance immediately), so publishing it
-/// would hand UVM an address that can dangle.
-pub(crate) fn retained_channel_token(
+/// path this does not write the error-notifier record. Pinning defers the
+/// instance/ChID recycling in `chan_release` until the matching
+/// `unpin_gsp_retained`, so the published instance stays valid (and
+/// uniquely matchable by fault lookups) while retained.
+pub(crate) fn pin_retained_channel(
     g: &mut Ga10xGpu,
+    retained: u64,
+    gpu_id: u32,
     client: u32,
     object: u32,
-) -> Option<(u32, u32, u32)> {
+) -> Option<(u32, u32, u32, u64)> {
     let c = g.objs.live_chan(client, object)?;
     let (token, runlist) = chan_submit_token(g, c)?;
+    if retained == 0 {
+        return None;
+    }
     let ch = g.objs.chan[c];
-    Some((token, runlist, ch.chid))
+    unsafe {
+        let pins = &mut *core::ptr::addr_of_mut!(GSP_PINS);
+        if pins.iter().any(|e| e.0 == retained) {
+            return Some((token, runlist, ch.chid, ch.inst));
+        }
+        let slot = pins.iter_mut().find(|e| e.0 == 0)?;
+        *slot = (retained, gpu_id, c as u32);
+    }
+    g.objs.chan[c].uvm_retain_count = g.objs.chan[c].uvm_retain_count.saturating_add(1);
+    Some((token, runlist, ch.chid, ch.inst))
+}
+
+/// Drops one retain pin on chan slot `i`; when the last pin goes and a
+/// free was deferred, the release deferred in `chan_release` completes.
+fn unpin_retained_channel(g: &mut Ga10xGpu, i: usize) {
+    let (count, deferred) = {
+        let ch = &mut g.objs.chan[i];
+        ch.uvm_retain_count = ch.uvm_retain_count.saturating_sub(1);
+        (ch.uvm_retain_count, ch.free_deferred)
+    };
+    if count == 0 && deferred {
+        chan_release(g, i);
+    }
+}
+
+/// Drops the GSP pin recorded for `retained`, if any, completing a
+/// deferred channel release when it was the last retain.
+pub(crate) fn unpin_gsp_retained(retained: u64) {
+    let found = unsafe {
+        let pins = &mut *core::ptr::addr_of_mut!(GSP_PINS);
+        pins.iter_mut()
+            .find(|e| e.0 == retained && retained != 0)
+            .map(|e| {
+                let v = (e.1, e.2);
+                *e = (0, 0, 0);
+                v
+            })
+    };
+    if let Some((gpu_id, idx)) = found {
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            unpin_retained_channel(g, idx as usize);
+        }
+    }
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
