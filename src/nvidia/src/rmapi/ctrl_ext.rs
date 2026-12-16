@@ -501,6 +501,39 @@ pub fn perf_get_info_a034(
     status::OK
 }
 
+/// `0x0080028c` (`_nv022208rm` -> `_nv030737rm`, `NV0080_CTRL_CMD_GPU_GET_SPARSE_TEXTURE_COMPUTE_MODE`,
+/// 12 bytes = `defaultSetting`, `currentSetting`, `pendingSetting`):
+/// - `_nv005825rm` sets `gpu+0x92c = 1` for discrete Maxwell (`0x1f000000`: GM107/GM108,
+///   GM200/GM204/GM206) and `0` for all other chips.
+/// - `_nv040636rm` keeps `gpu+0x92c = 1` iff `max(ceil_mib(fb_bytes), 128) * 1024 > 0x3e87f`
+///   (i.e. `ceil_mib(fb_bytes) >= 251`, > 250 MiB).
+/// - When enabled with default `gpu+0x965 == 0` and no `RMOptimizeComputeOrSparseTex` override,
+///   `_nv030737rm` writes `[1, 1, 1]` (`COMPUTE`) and returns `OK`; otherwise returns
+///   `NOT_SUPPORTED` (`0x56`) without modifying `params`.
+#[inline(never)]
+pub fn dev_gpu_get_sparse_texture_compute_mode(
+    params: &mut [u8],
+    architecture: u32,
+    implementation: u32,
+    fb_size_bytes: u64,
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let is_maxwell = matches!(
+        (architecture, implementation),
+        (0x110, 7 | 8) | (0x120, 0 | 4 | 6)
+    );
+    let fb_mib = (fb_size_bytes.saturating_add(0xfffff) >> 20).max(0x80);
+    if !is_maxwell || fb_mib.saturating_mul(0x400) <= 0x3e87f {
+        return status::NOT_SUPPORTED;
+    }
+    put_u32(params, 0, 1);
+    put_u32(params, 4, 1);
+    put_u32(params, 8, 1);
+    status::OK
+}
+
 /// `0x2080a709` (`_nv058610rm`): `u64::from(*(u32*)(gpu+0x6b40))`, then `OK`.
 ///
 /// GPU+`0x6b40` is set once, by GPU HAL slot `0x688`, which the slot `0xb0` routine

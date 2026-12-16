@@ -14183,6 +14183,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 params[0] = 0;
                 status::OK
             }
+            // `_nv022208rm` -> `_nv030737rm` (`0x0080028c`, 12 bytes):
+            // `NV0080_CTRL_CMD_GPU_GET_SPARSE_TEXTURE_COMPUTE_MODE`.
+            ctrl_ext::CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH => {
+                let [architecture, implementation, _] = gpu.arch();
+                ctrl_ext::dev_gpu_get_sparse_texture_compute_mode(
+                    params,
+                    architecture,
+                    implementation,
+                    gpu.vram_total_bytes,
+                )
+            }
             // `_nv022162rm` (`0x0080180d`, 12 bytes): the OBJDMA flags `_nv005860rm` sets for
             // the chip index.
             ctrl_ext::CMD_DEV_DMA_GET_CAPS => ctrl_ext::dev_dma_get_caps(

@@ -4227,6 +4227,48 @@ fn perf_sli_gpu_boost_sync_matches_stock_across_chips() {
     assert_eq!(&b16[10..], &[0xaau8; 6]);
 }
 
+/// `0x0080028c` (`_nv022208rm` -> `_nv030737rm`) returns `[1, 1, 1]` on discrete Maxwell GPUs
+/// with > 250 MiB VRAM (`_nv005825rm` + `_nv040636rm`) and `NOT_SUPPORTED` elsewhere (#1383).
+#[test]
+fn dev_gpu_get_sparse_texture_compute_mode_matches_stock() {
+    use super::ctrl_ext::dev_gpu_get_sparse_texture_compute_mode;
+
+    // Maxwell with >= 251 MiB returns OK + [1, 1, 1].
+    for (arch, imp) in [(0x110, 7), (0x110, 8), (0x120, 0), (0x120, 4), (0x120, 6)] {
+        let mut p = [0xaau8; 12];
+        assert_eq!(
+            dev_gpu_get_sparse_texture_compute_mode(&mut p, arch, imp, 251 * 1024 * 1024),
+            status::OK
+        );
+        assert_eq!((word(&p, 0), word(&p, 4), word(&p, 8)), (1, 1, 1));
+    }
+
+    // Maxwell with <= 250 MiB returns NOT_SUPPORTED without modifying params.
+    let mut small = [0xaau8; 12];
+    assert_eq!(
+        dev_gpu_get_sparse_texture_compute_mode(&mut small, 0x110, 7, 250 * 1024 * 1024),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(small, [0xaau8; 12]);
+
+    // Pascal, Volta, Tegra, and GSP-RM return NOT_SUPPORTED even with large VRAM.
+    for (arch, imp) in [(0x130, 0), (0x130, 4), (0x140, 0), (0x160, 2), (0, 0)] {
+        let mut p = [0xaau8; 12];
+        assert_eq!(
+            dev_gpu_get_sparse_texture_compute_mode(&mut p, arch, imp, 16 * 1024 * 1024 * 1024),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(p, [0xaau8; 12]);
+    }
+
+    // Short buffer returns INVALID_PARAM_STRUCT.
+    let mut short = [0xaau8; 11];
+    assert_eq!(
+        dev_gpu_get_sparse_texture_compute_mode(&mut short, 0x110, 7, 2 * 1024 * 1024 * 1024),
+        status::INVALID_PARAM_STRUCT
+    );
+}
+
 #[test]
 fn ctrl_ext_rea_handlers_match_580_oracle() {
     use super::ctrl_ext;
