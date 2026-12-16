@@ -1343,6 +1343,7 @@ impl Ga10xGpu {
                 0x08,
                 0x00,
                 0x02,
+                0x03,
             ];
             let mut chosen = None;
             let mut saw_transient = false;
@@ -1806,6 +1807,7 @@ impl Ga10xGpu {
     fn class_list_580_boot(&mut self, pci: &PciInfo) -> Result<(), i32> {
         self.class_list_580 = false;
         self.gsp_lists_pmu_class = false;
+        self.mem.sec2_class = false;
         let id = self.boot_id();
         if self.gmc() || id.architecture != 0x190 || id.implementation != 6 || self.display_fused_off() {
             return Ok(());
@@ -1826,6 +1828,10 @@ impl Ga10xGpu {
         if !product.name.starts_with("NVIDIA GeForce") {
             return Ok(());
         }
+        // SEC2 is an exposed engine where the static 580 class database has a SEC2 class (AD106, GeForce, not the
+        // 615/GMC path: no evidence there). The query below decides only the PMU class, so its failure does not hide SEC2.
+        self.mem.sec2_class =
+            nv_rs_core::gpu::class_list_gmc::ad10x_580_has_sec2(id.implementation);
         // a stopped transport fails bring-up (boot_rm's error path tears GSP-RM down); other failures keep GSP-RM's list
         if let Some(found) = self.gsp_lists_pmu_class()? {
             self.gsp_lists_pmu_class = found;
@@ -1912,7 +1918,7 @@ impl Ga10xGpu {
         );
         Ok(())
     }
-    /// Turing, GA100 and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's
+    /// Turing, GA100, Ada and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's
     /// internal subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
     /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
     /// without a physical engine are not exposed. A refusal leaves every copy engine of `engineCaps` exposed.
@@ -2158,8 +2164,8 @@ impl Ga10xGpu {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
 
         // Probe 0x2080_a61f (NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET, 8 bytes)
-        // using semantic policy indices (0x08 = TGP limit on Ampere+, 0x01/0x00 = TGP/RTP fallback).
-        for idx in [0x08u8, 0x01u8, 0x00u8] {
+        // using semantic policy indices (0x08 = TGP limit on Ampere+, 0x01/0x00/0x03 = TGP/RTP fallback).
+        for idx in [0x08u8, 0x01u8, 0x00u8, 0x03u8] {
             let b = &mut p.get()[..8];
             fw::zero(b);
             b[0] = idx;

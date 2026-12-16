@@ -217,6 +217,7 @@ pub mod thermal_vbios_table;
 pub mod thread_timeout;
 pub mod timeout;
 pub mod timer;
+pub mod uvm_push;
 pub mod vbios_devinit;
 pub mod vbios_voltage_map;
 pub mod vbios_voltage_map_eval;
