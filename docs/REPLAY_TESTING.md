@@ -285,7 +285,8 @@ For helper-created pinned captures, do not stage shared `captures/stock` and
 `captures/ours` files after the fact: moving the transcript and its
 diagnostics separately can combine artifacts from different runs.  Instead,
 give the helper the private directory directly and use distinct names for the
-stock and candidate invocations.
+stock and candidate invocations.  Both helper commands pass the validated
+`capture_timeout_s` explicitly.
 
 Run the stock capture first.  An unexpected driver state is a refusal, not a
 reason to capture blindly: check whether the approved swap changed state and
@@ -304,6 +305,7 @@ if ! check_driver nvidia nvidia_rs; then
 fi
 stock_status=0
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
+CAPTURE_TIMEOUT="$capture_timeout_s" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
   sh tools/ioctl_capture/capture_stock.sh run cuda-basic -- \
@@ -329,6 +331,7 @@ fi
 check_driver nvidia_rs nvidia || exit 1
 candidate_status=0
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
+CAPTURE_TIMEOUT="$capture_timeout_s" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
   sh tools/ioctl_capture/capture_stock.sh run ours -- \
