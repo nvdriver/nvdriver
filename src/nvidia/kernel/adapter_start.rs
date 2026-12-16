@@ -2484,6 +2484,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // driver's bring-up or appears during it.
     unsafe {
         nv_rs_bringup_note(pci, 0x4c47_0190, guard.read(0x0000_0200).unwrap_or(0xdead_beef));
+        nv_rs_bringup_note(pci, 0x4c47_018e, guard.read(0x0000_0140).unwrap_or(0xdead_beef));
         nv_rs_bringup_note(pci, 0x4c47_0195, guard.read(0x0000_0000).unwrap_or(0xdead_beef));
         nv_rs_bringup_note(pci, 0x4c47_0196, guard.read(0x0000_0a00).unwrap_or(0xdead_beef));
     }
@@ -2495,6 +2496,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
     unsafe {
         nv_rs_bringup_note(pci, 0x4c47_0191, guard.read(0x0000_0200).unwrap_or(0xdead_beef));
+        nv_rs_bringup_note(pci, 0x4c47_018f, guard.read(0x0000_0140).unwrap_or(0xdead_beef));
     }
     // Stock 580.178.04 first-owner POST on every Maxwell chip (GM107/GM108 and
     // GM200/GM204/GM206 all dispatch OBJMC+0x130 to _nv043608rm) resets all engines
