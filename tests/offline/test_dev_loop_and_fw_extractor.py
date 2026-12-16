@@ -17,6 +17,21 @@ REPO = Path(__file__).resolve().parents[2]
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 
 
+def fake_capture_writer(root: Path) -> Path:
+    writer = root / "fake-capture-writer.sh"
+    writer.write_text(
+        "#!/bin/sh\n"
+        "pid=$$\n"
+        "printf 'started pid=%s\\n' \"$pid\" > "
+        "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
+        "printf 'complete=1 pid=%s\\n' \"$pid\" > "
+        "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+        "exec \"$@\"\n"
+    )
+    writer.chmod(0o755)
+    return writer
+
+
 class TestDevLoopScripts(unittest.TestCase):
     def test_shell_syntax_valid(self):
         for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh"):
@@ -276,6 +291,7 @@ class TestDevLoopScripts(unittest.TestCase):
             # Model sudo's environment filtering without gaining privileges.
             fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
             fake_sudo.chmod(0o755)
+            writer = fake_capture_writer(root)
             env = dict(os.environ, CAPTURE_SUDO=str(fake_sudo),
                        CAPTURE_TIMEOUT="10", LD_LIBRARY_PATH="/inherited")
             env.pop("LD_PRELOAD", None)
@@ -300,6 +316,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         run_env.pop("CAPTURE_SUDO")
                     proc = subprocess.run(
                         ["sh", str(tools / "capture_stock.sh"), "run", "library-path", "--",
+                         str(writer),
                          "sh", "-c", 'printf "%s\\n%s\\n" "${LD_LIBRARY_PATH:-}" "$1"; exit "$2"',
                          "_", "argument with spaces", str(status)],
                         env=run_env, capture_output=True, text=True, timeout=20,
@@ -321,6 +338,7 @@ class TestDevLoopScripts(unittest.TestCase):
             workload = root / "work=load"
             workload.write_text('#!/bin/sh\nprintf "%s\\n" "$LD_LIBRARY_PATH"\nprintf "<%s>\\n" "$@"\n')
             workload.chmod(0o755)
+            writer = fake_capture_writer(root)
             explicit = str(root / "versioned libs")
             env = {"PATH": os.environ["PATH"], "LC_ALL": "C",
                    "CAPTURE_SUDO": str(fake_sudo), "CAPTURE_TIMEOUT": "10",
@@ -329,7 +347,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 with self.subTest(args=args):
                     proc = subprocess.run(
                         ["sh", str(tools / "capture_stock.sh"), "run", "equals", "--",
-                         str(workload), *args], env=env, capture_output=True, text=True,
+                         str(writer), str(workload), *args], env=env, capture_output=True, text=True,
                         timeout=20,
                     )
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
