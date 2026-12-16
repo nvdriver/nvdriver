@@ -169,8 +169,9 @@ also do not explain the crash.
 
 The 470 line has now been analyzed in merged #1238/#1608: per-chip
 compute/graphics/channel/copy class sets, media-class identities, chip tuples,
-HAL surface and slots, exact GK104 dispatch bodies, GR binding,
-V1 MMU geometry, and the complete RM-control catalogue are committed.  The
+HAL surface and slots, exact GK104 dispatch-body names, addresses, sizes, and
+slot mappings, GR binding, V1 MMU geometry, and the complete RM-control
+catalogue are committed.  The
 module remains unstripped with 38,640 `_nv*rm` symbols, and the 470 `.run`
 ships the complete **UVM** source, including Kepler's page-table implementation
 and the `hwref/kepler/gk104/dev_mmu.h` bit layout.

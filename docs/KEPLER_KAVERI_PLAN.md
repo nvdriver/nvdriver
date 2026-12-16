@@ -198,21 +198,27 @@ instead of 580.178.04. Evidence that this is tractable:
   GSP-RM path, and it cannot reuse the 580 GSP-RM profile machinery
   (`src/nvidia/src/profile/v615_71_09`, `v620_85_02`, `v621_73_03`).
 
-Remaining work after the completed metadata slice, in the project's own style:
+Remaining work after the recovered RM-control catalogue, in the project's own
+style:
 
-1. **Metadata complete; operator prerequisite remains.**  The 470 module and
+1. **Artifacts committed; operator prerequisite remains.**  The 470 module and
    recovered artifacts are in `analysis/closed-driver-470/`.  An operator must
    still obtain the uncommitted proprietary module and create the local REA
    project before reproducing the analysis.
-2. **Metadata complete.**  Generate the 470 RM control table + per-chip class
-   DB, alongside the existing `tools/build_parity_ledger.py` flow.  The
-   470 oracle yields 216 resource rows, 108 internal class definitions, 49
-   exporting classes, and 1,633 exported methods in
+2. **RM-control catalogue complete; per-chip media mapping remains.**  The
+   470 RM-control table and primary-role per-chip class DB are generated
+   alongside the existing `tools/build_parity_ledger.py` flow.  The 470 oracle
+   yields 216 resource rows, 108 internal class definitions, 49 exporting
+   classes, and 1,633 exported methods in
    `analysis/closed-driver-470/evidence/Kepler470RmControlCatalogue.txt`.
-   This completion does not admit Kepler or authorize live hardware work.
+   The per-chip compute, graphics, channel, and copy sets are recovered for
+   tuple-table chips, but media-class per-chip mapping remains unfinished;
+   complete that mapping before relying on the per-chip class DB.  None of this
+   admits Kepler or authorizes live hardware work.
 3. Add a `v470_256_02` driver profile with an `Abi::R470` legacy-RM variant.
-4. Port the complete Kepler HAL required by that profile from the recovered 470
-   per-chip bodies; do not substitute the Maxwell HAL or a partial subset.
+4. Port the complete Kepler HAL required by that profile after REA of the 470
+   module's per-chip HAL bodies; do not substitute the Maxwell HAL or a partial
+   subset.
 5. Add the exact 470 Kepler admission path using the recovered supported-chip
    tuples. It must remain closed until the complete HAL from step 4 is present:
    there is no partial-admission bring-up path.  The recovered tuples explicitly
