@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -291,6 +292,53 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(
                 (tmp_root / "captures/sub/timeout_case.verdict").read_text(),
                 "exit=124 records=0\n")
+
+            # A verdict-persistence failure must not replace a timeout status:
+            # the caller still needs the timeout to gate module restoration.
+            fake_bin = tmp_root / "fake-bin"
+            fake_bin.mkdir()
+            real_chmod = shutil.which("chmod")
+            self.assertIsNotNone(real_chmod)
+            fake_chmod = fake_bin / "chmod"
+            fake_chmod.write_text(
+                "#!/bin/sh\n"
+                "if [ -n \"${FAKE_CHMOD_FAIL_MARKER:-}\" ] && "
+                "[ -e \"$FAKE_CHMOD_FAIL_MARKER\" ]; then\n"
+                "  for arg in \"$@\"; do\n"
+                "    case \"$arg\" in\n"
+                "    */status_verdict.verdict) exit 1 ;;\n"
+                "    esac\n"
+                "  done\n"
+                "fi\n"
+                f"exec {real_chmod} \"$@\"\n"
+            )
+            fake_chmod.chmod(0o755)
+            chmod_marker = tmp_root / "chmod-failure.enabled"
+            status_preserved = subprocess.run(
+                [
+                    "sh",
+                    tmp_script,
+                    "run",
+                    "sub/status_verdict",
+                    "--",
+                    "sh",
+                    "-c",
+                    'touch "$FAKE_CHMOD_FAIL_MARKER"; exec sleep 5',
+                ],
+                env=capture_env(
+                    PATH=f"{fake_bin}:{os.environ['PATH']}",
+                    CAPTURE_TIMEOUT="1",
+                    FAKE_CHMOD_FAIL_MARKER=str(chmod_marker),
+                    NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1",
+                ),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                status_preserved.returncode, 124,
+                status_preserved.stdout + status_preserved.stderr,
+            )
+            self.assertIn("could not persist the capture verdict", status_preserved.stderr)
 
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(

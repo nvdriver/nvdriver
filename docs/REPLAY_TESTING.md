@@ -23,6 +23,12 @@ invocation cannot consume another invocation's transcript.  If a capture times
 out, confirm that its surviving workload has exited before retrying; never
 remove or replace the lock file to force progress.
 
+Completed run directories are retained because they contain unmasked payloads
+and machine identifiers.  After payload coverage, review, and any baseline
+acceptance are complete and disposal is explicitly approved, the operator may
+remove a completed run directory individually.  Preserve failed runs and runs
+still under review.  Never remove `captures/ours/.replay.lock`.
+
 ## Compare saved recordings offline
 
 Run the comparator from the repository root with an existing candidate recording:
@@ -146,6 +152,17 @@ if printf '%s\n' "$capture_timeout_s" | grep -Eq '^0+$'; then
   echo "invalid CAPTURE_TIMEOUT=$capture_timeout_s (expected positive integer seconds)" >&2
   exit 2
 fi
+check_driver() { # expected-module unexpected-module
+  if ! grep -q "^$1 " /proc/modules; then
+    echo "expected driver module '$1' is not active" >&2
+    return 1
+  fi
+  if grep -q "^$2 " /proc/modules; then
+    echo "both '$1' and '$2' are active; refusing the capture" >&2
+    return 1
+  fi
+  return 0
+}
 if [ -n "${CAPTURE_SUDO:-}" ]; then
   ${CAPTURE_SUDO} true || {
     echo "CAPTURE_SUDO (${CAPTURE_SUDO}) failed; refusing the capture" >&2
@@ -205,18 +222,6 @@ has been verified.  The private recordings remain in `$raw_dir` for
 diagnosis.
 
 ```sh
-check_driver() { # expected-module unexpected-module
-  if ! grep -q "^$1 " /proc/modules; then
-    echo "expected driver module '$1' is not active" >&2
-    return 1
-  fi
-  if grep -q "^$2 " /proc/modules; then
-    echo "both '$1' and '$2' are active; refusing the capture" >&2
-    return 1
-  fi
-  return 0
-}
-
 run_cuda_capture() { # output stdout stderr workload...
   output=$1
   stdout=$2

@@ -155,14 +155,23 @@ run)
         > "$stdout" 2> "$stderr"
     rc=$?
     records=$(wc -l < "$out" | tr -d '[:space:]')
-    printf 'exit=%s records=%s\n' "$rc" "$records" > "$verdict" || exit 2
-    chmod 600 "$verdict" || exit 2
+    verdict_status=0
+    printf 'exit=%s records=%s\n' "$rc" "$records" > "$verdict" || verdict_status=2
+    chmod 600 "$verdict" || verdict_status=2
+    if [ "$verdict_status" -ne 0 ]; then
+        echo "could not persist the capture verdict" >&2
+    fi
     echo "exit=$rc records=$records"
     # Keep launch failures (125/126/127), timeouts (124), and signal kills (>=128) fatal
     # even when NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits expected non-zero driver exits.
+    # Propagate those statuses even if verdict persistence failed, so the caller
+    # knows that workload-exit verification is required before changing modules.
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 125 ] || [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || [ "$rc" -ge 128 ]; then
         echo "capture launch/timeout/signal failure (exit=$rc); refusing to accept result" >&2
         exit "$rc"
+    fi
+    if [ "$verdict_status" -ne 0 ]; then
+        exit "$verdict_status"
     fi
     if [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = "1" ]; then
         if [ "$rc" -ne 0 ] && [ "$records" -eq 0 ]; then
