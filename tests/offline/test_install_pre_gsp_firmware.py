@@ -475,6 +475,47 @@ stage.mkdir(parents=True, exist_ok=True)
                     good_installed,
                 )
 
+    def test_preserves_per_engine_video_capability_over_core_only_pack(self):
+        nvenc_descs = {0x114ac88, 0x114adc0, 0x114aee0}
+        nvdec_descs = {0x1147028, 0x1146ff8, 0x1147040, 0x1147010, 0x1147598}
+        core_plus_nvdec = build_gm20x_pack(
+            [r for r in GM20X_REQUIRED_RECORDS if r[0] not in nvenc_descs]
+        ) + b"installed-nvdec"
+        core_only = build_gm20x_pack(
+            [r for r in GM20X_REQUIRED_RECORDS if r[0] not in (nvenc_descs | nvdec_descs)]
+        ) + b"staged-core-only"
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            shutil.copyfile(ROOT / "install.sh", work / "install.sh")
+            (work / "hooks.sh").write_text(HOOKS)
+            (work / "sys/module/nvidia_rs").mkdir(parents=True)
+            (work / "sys/module/nvidia_rs/srcversion").write_text("fixture\n")
+            (work / "firmware" / FIRMWARE).mkdir(parents=True)
+            (work / "firmware" / FIRMWARE / "gm20x.fw").write_bytes(core_plus_nvdec)
+            (work / "src").mkdir()
+            (work / STAGED).mkdir(parents=True, exist_ok=True)
+            for name in PACKS:
+                (work / STAGED / name).write_bytes(staged_pack_bytes(name))
+            (work / STAGED / "gm20x.fw").write_bytes(core_only)
+            (work / "tools").mkdir()
+            (work / "tools/extract_gv100_firmware.py").write_text("import sys; sys.exit(1)\n")
+            proc = subprocess.run([
+                *self.sandbox, "--dev", "/dev", "--ro-bind", str(work / "sys"), "/sys",
+                "--ro-bind", str(work / "src"), "/usr/src",
+                "--bind", str(work / "firmware"), "/usr/lib/firmware",
+                "--bind", str(work), "/work", "--chdir", "/work", "--clearenv",
+                "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
+                "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
+                "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", "1",
+                "--setenv", "BIND_DEV_NODES", "0", "--setenv", "CONFIGURE_MODPROBE", "0",
+                "/bin/bash", "/work/install.sh",
+            ], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(
+                (work / "firmware" / FIRMWARE / "gm20x.fw").read_bytes(),
+                core_plus_nvdec,
+            )
+
     def test_extraction_opt_out_still_installs_staged_packs(self):
         args, installed, _, _, _ = self.exercise(["gv100.fw"], extract="0")
         self.assertEqual(args, [])

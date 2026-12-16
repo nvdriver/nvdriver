@@ -3446,15 +3446,14 @@ impl LiveEngine {
                 self.pci_write32_checked(0x40_0120, gr_ns)?;
             }
             for base in [0x10_4000u64, 0x10_5000, 0x10_6000] {
-                if let Ok(en) = self.pci_read32_checked(base + 0x904) {
-                    if !is_pri_fault_word(en) {
-                        let _ = self.pci_write32_checked(base + 0x908, 0x2);
-                        let _ = self.pci_write32_checked(base + 0x904, en | 0x2);
-                    }
+                let en = self.pci_read32_checked(base + 0x904)?;
+                if !is_pri_fault_word(en) {
+                    self.pci_write32_checked(base + 0x908, 0x2)?;
+                    self.pci_write32_checked(base + 0x904, en | 0x2)?;
                 }
             }
-            let _ = self.pci_write32_checked(0x08_4004, 0x80);
-            let _ = self.pci_write32_checked(0x1c_8004, 0x80);
+            self.pci_write32_checked(0x08_4004, 0x80)?;
+            self.pci_write32_checked(0x1c_8004, 0x80)?;
             irq_ctx
                 .nonstall_mask
                 .store(MAXWELL_NONSTALL_MASK, Ordering::Release);
@@ -3576,16 +3575,19 @@ impl LiveEngine {
         }
         let mut rearm_failed = false;
         let mut nonstall_dirty = false;
+        let mut nonstall_retry = 0u32;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
             rearm_failed = irq_ctx.rearm_failed.load(Ordering::Acquire);
             nonstall_dirty = irq_ctx.nonstall_mask_dirty.load(Ordering::Acquire);
+            nonstall_retry = irq_ctx.nonstall_retry_mask.load(Ordering::Acquire);
         }
         if only_if_stuck
             && self.irq_servicer.active_mask != 0
             && self.irq_servicer.stuck_mask == 0
             && !rearm_failed
             && !nonstall_dirty
+            && nonstall_retry == 0
         {
             return;
         }
@@ -16408,6 +16410,7 @@ impl Engine for LiveEngine {
                 false,
                 false,
                 true,
+                false,
                 |_| Ok(ctx_phys),
             );
             if st == status::OK || self.last_map_touched_ptes {
