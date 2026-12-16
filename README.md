@@ -41,7 +41,7 @@ On Tesla V100 (`GV100`), `nvdriver` also supports opt-in HBM2 overclocking to 11
 
 ### Single-GPU & 2-GPU NVLink Head-to-Head (Identical VFIO VMs, `0000:b2/b3:00.0`)
 
-| Benchmark | Proprietary `580.178.04` (`877.5 MHz` HBM2) | `nvdriver` Stock HBM2 (`877.5 MHz`) | **`nvdriver` Opt-in HBM2 (`v100_hbm_ndiv=82`, `1107 MHz`)** | Tuned vs. Proprietary |
+| Benchmark | Proprietary `580.178.04` (`877.5 MHz` HBM2) | `nvdriver` Stock HBM2 (`877.5 MHz`) | **`nvdriver` Opt-in Tuned** (`1107 MHz` HBM2 `v100_hbm_ndiv=82` + `1425`/`1380`/`1410 MHz` GPC/XBAR/SYS) | Tuned vs. Proprietary |
 |---|---:|---:|---:|---:|
 | **PyTorch STREAM Triad** (768 MiB) | `821.85 GB/s` | `831.78 GB/s` | **`1,040.75 GB/s`** | **+26.6% (>1 TB/s!)** |
 | **HBM2 D2D Copy** (512 MiB) | `819.01 GB/s` | `817.51 GB/s` | **`1,018.28 GB/s`** | **+24.3% (>1 TB/s!)** |
