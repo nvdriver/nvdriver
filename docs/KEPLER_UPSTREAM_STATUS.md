@@ -1,7 +1,7 @@
 # Kepler in nvdriver: upstream status, and what a Kepler target would actually require
 
 Date: 2026-12-16
-Checked against upstream `master` at `0bf821c5` and the live GitHub issue/PR list.
+Checked against upstream `master` at `03826fc6` and the live GitHub issue/PR list.
 
 ## The short version
 
@@ -39,14 +39,18 @@ decision.
 
 | PR / issue | Status | What it does |
 |---|---|---|
-| #1337 | open issue | Coordinates the current GM10x/GM20x Maxwell series that is outside `master` |
+| #1337 | open issue | Coordinates the current GM10x/GM20x Maxwell series; #1749 is one merged MMU slice |
 | #1493 | OPEN | Maxwell2 ACR/PMU/FECS/GPCCS, MMU-v1, golden context, and semsurf stack |
 | #1623 | OPEN | Maxwell MMU-v1 page tree and live CUDA work, stacked on #1493 |
 | #1633 | OPEN | Per-GPU Maxwell MMU page geometry (GM10x 128 KiB, GM20x 64 KiB) |
-| #1653 | OPEN | Read-only legacy hardware inventory for Maxwell/Pascal |
 | #643 / #645 | OPEN, idle | Older Maxwell MMU/FIFO and netlist/FECS/GPCCS proposals, superseded as the active landing path by the #1337 series |
 | #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only; not a stock oracle, page-tree-operation test, or hardware qualification |
+| #1653 | merged | Read-only legacy hardware inventory for Maxwell/Pascal |
+| #1588 | merged | Cold-POST path for a GP107 Quadro P400; Maxwell1 precedent, no Kepler arm |
 | #1732 | merged | Passes the live PCI device and BAR0 address for legacy Pascal/Maxwell UVM/RMAPI; no Kepler arm |
+| #1735 | merged | Passes legacy family and architecture into Pascal/Maxwell BAR0 timer offsets; no Kepler arm |
+| #1737 | merged | Stock-parity Maxwell sparse-texture/compute mode control; no Kepler arm |
+| #1749 | merged | Programs GM10x 128 KiB big-page mode in MMU_CTRL and LTC; no Kepler arm |
 | #1636 | merged | Stock-parity `GR_GET_CAPS` control for Maxwell/Pascal; no Kepler arm |
 | #611 | closed | `PRI_FIFO_EMPTY` wait polarity |
 | #617 / #1045 | merged | Maxwell per-FBPA VRAM sizing and GM107 copy-engine enable order |
@@ -215,10 +219,16 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 | #5 | open, `needs volunteer` | Canonical coordination issue; no newer maintainer runtime approval |
 | #1716 | open, `enhancement` | Tesla K80/GK210 hardware and validation lead; no implementation |
 | #1238 / #1608 | merged | Metadata-only 470 analysis and complete RM-control catalogue; media/per-chip and GK210 gaps remain, with no admission or runtime path |
+| #1719 | merged | Refreshed Kepler status documentation only |
 | #972 | open and conflicting | Independent GK208 identity/control-smoke implementation reference, not landed |
-| #1493 / #1623 / #1633 / #1653 | open | Current Maxwell/Pascal implementation and diagnostic series |
+| #1493 / #1623 / #1633 | open | Current Maxwell/Pascal implementation series |
 | #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only |
+| #1653 | merged | Read-only Maxwell/Pascal hardware inventory |
+| #1588 | merged | GP107 cold-POST precedent; no Kepler arm |
 | #1732 | merged | Legacy Pascal/Maxwell PCI-device/BAR0 plumbing; no Kepler arm |
+| #1735 | merged | Legacy Pascal/Maxwell BAR0 timer-offset family/architecture plumbing; no Kepler arm |
+| #1737 | merged | Maxwell sparse-texture/compute parity control; no Kepler arm |
+| #1749 | merged | GM10x 128 KiB big-page mode; no Kepler arm |
 | #1636 | merged | Maxwell/Pascal `GR_GET_CAPS`; no Kepler arm |
 
 No other Kepler runtime implementation was found in the surveyed forks, and
