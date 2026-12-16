@@ -10,7 +10,7 @@
 # NV_CAPTURE_ROOT selects the artifact root for this invocation; it defaults to
 # captures/.  NV_CAPTURE_BUILD_DIR selects its private preload-library build
 # directory; it defaults to <artifact-root>/.build and must contain no
-# whitespace or colon because LD_PRELOAD uses those as separators.
+# whitespace, colon, or dollar sign because LD_PRELOAD uses those specially.
 # Needs the stock modules built for the running kernel (STOCK_SRC, default
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
@@ -105,9 +105,9 @@ run)
     esac
     [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
     case "$SHIM_DIR" in
-    *:*|*[[:space:]]*)
+    *:*|*[[:space:]]*|*\$*)
         echo "loader-incompatible capture build path: $SHIM_DIR" >&2
-        echo "NV_CAPTURE_BUILD_DIR must contain no whitespace or colon" >&2
+        echo "NV_CAPTURE_BUILD_DIR must contain no whitespace, colon, or dollar sign" >&2
         exit 2 ;;
     esac
     mkdir -p "$CAPTURE_ROOT" "$SHIM_DIR"

@@ -168,10 +168,17 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o600)
             self.assertTrue((private_root / ".build" / "nv_ioctl_capture.so").is_file())
 
-            # LD_PRELOAD splits its value on whitespace and colons.  Reject an
-            # unsafe default build path, while allowing a spaced artifact root
-            # with an explicitly loader-compatible build directory.
-            for bad_root in (tmp_root / "private run", tmp_root / "private:root"):
+            # LD_PRELOAD splits its value on whitespace and colons and expands
+            # loader tokens.  Reject an unsafe default build path, while
+            # allowing a spaced artifact root with an explicitly
+            # loader-compatible build directory.
+            for bad_root in (
+                tmp_root / "private run",
+                tmp_root / "private:root",
+                tmp_root / "$ORIGIN",
+                tmp_root / "${LIB}",
+                tmp_root / "$PLATFORM",
+            ):
                 unsafe = subprocess.run(
                     ["sh", tmp_script, "run", "unsafe", "--", "true"],
                     env=capture_env(NV_CAPTURE_ROOT=str(bad_root)),
@@ -443,11 +450,22 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     first.terminate()
                     first.wait(timeout=5)
 
-            released = subprocess.run(
-                ["sh", str(script)], cwd=root,
-                env=capture_env(FAKE_DIFF_LOG=str(root / "released-diff.jsonl")),
-                capture_output=True, text=True, timeout=10)
-            self.assertEqual(released.returncode, 0, released.stdout + released.stderr)
+            deadline = time.monotonic() + 6
+            while True:
+                released = subprocess.run(
+                    ["sh", str(script)], cwd=root,
+                    env=capture_env(FAKE_DIFF_LOG=str(root / "released-diff.jsonl")),
+                    capture_output=True, text=True, timeout=10)
+                if released.returncode == 0:
+                    break
+                self.assertEqual(
+                    released.returncode, 2,
+                    released.stdout + released.stderr,
+                )
+                self.assertIn("another live replay", released.stderr)
+                if time.monotonic() >= deadline:
+                    self.fail("surviving capture child did not release the replay lock")
+                time.sleep(0.02)
 
     def test_replay_live_arguments_without_golden(self) -> None:
         with tempfile.TemporaryDirectory() as td:

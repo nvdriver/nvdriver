@@ -98,10 +98,11 @@ creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
 `0600`; this also tightens the mode of existing files.  `NV_CAPTURE_ROOT` lets
 one invocation use a private artifact root; its preload library then defaults
 to that root's `.build` directory, which `NV_CAPTURE_BUILD_DIR` can override.
-Because the loader splits `LD_PRELOAD` on whitespace and colons, the resolved
-build path must contain neither; an artifact root with either character needs
-an explicit loader-compatible build directory.  `replay_live.sh` uses those
-controls for its run-specific candidate captures.
+Because the loader splits `LD_PRELOAD` on whitespace and colons and expands
+loader tokens such as `$ORIGIN`, `$LIB`, and `$PLATFORM`, the resolved build
+path must contain no whitespace, colon, or dollar sign.  An artifact root with
+any of those characters needs an explicit token-free build directory.
+`replay_live.sh` uses those controls for its run-specific candidate captures.
 
 For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
 set `umask 077` **before** either workload starts, then direct both
@@ -286,7 +287,10 @@ diagnostics separately can combine artifacts from different runs.  Instead,
 give the helper the private directory directly and use distinct names for the
 stock and candidate invocations.  Run the stock command only after the
 approved swap and driver verification, then restore and verify `nvidia_rs`
-before the candidate command:
+before the candidate command.  The stock status is saved so an ordinary
+nonzero workload failure is reported only after restoration.  If the stock
+capture times out, first confirm that no workload process survived before
+executing the restore command; retain the private artifacts for diagnosis.
 
 ```sh
 export NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF"
@@ -294,20 +298,31 @@ export NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF"
 # check_driver is defined in the earlier block and must remain in this shell.
 # The approved swap must already have put the stock driver in place.
 check_driver nvidia nvidia_rs || exit 1
+stock_status=0
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
   sh tools/ioctl_capture/capture_stock.sh run cuda-basic -- \
-  python3 tools/ioctl_capture/cuda_basic.py || exit 1
+  python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
 
-# Restore and verify nvidia_rs before this command.
-sh tools/ioctl_capture/capture_stock.sh restore || exit 1
+# For stock_status=124, confirm that the workload stopped before restoring.
+restore_status=0
+sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
+if [ "$stock_status" -ne 0 ] || [ "$restore_status" -ne 0 ]; then
+  echo "stock capture or restore failed; retaining $raw_dir" >&2
+  exit 1
+fi
 check_driver nvidia_rs nvidia || exit 1
+candidate_status=0
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" NV_CAPTURE_BUILD_DIR="$raw_dir/.build" \
   sh tools/ioctl_capture/capture_stock.sh run ours -- \
-  python3 tools/ioctl_capture/cuda_basic.py || exit 1
+  python3 tools/ioctl_capture/cuda_basic.py || candidate_status=$?
+if [ "$candidate_status" -ne 0 ]; then
+  echo "candidate capture failed; retaining $raw_dir" >&2
+  exit 1
+fi
 
 grep -q '^exit=0 ' "$raw_dir/cuda-basic.verdict" || exit 1
 grep -q '^exit=0 ' "$raw_dir/ours.verdict" || exit 1
@@ -650,7 +665,7 @@ The comparison does not validate GPU execution or memory contents.
   memory. Nested pointers inside parameter buffers are not followed.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
-  `NV_CAPTURE_BUILD_DIR` defaults to `<artifact-root>/.build` and must contain no whitespace or colon.
+  `NV_CAPTURE_BUILD_DIR` defaults to `<artifact-root>/.build` and must contain no whitespace, colon, or dollar sign.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
   `diff` aligns a candidate with it step by step and gates on a baseline.
