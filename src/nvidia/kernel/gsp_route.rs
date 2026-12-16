@@ -3189,6 +3189,13 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
                             && is_gsp_channel_class(p.class)
                     })
             }
+            pi::PidQuery::MpsCompute => {
+                m.class == 0x2080
+                    && node.classes.entries().any(|e| {
+                        e.client == m.client
+                            && e.kind == nv_rs_core::rmapi::gpu::Kind::MpsCompute
+                    })
+            }
             pi::PidQuery::Nothing => false,
         };
         if holds {
