@@ -1992,8 +1992,8 @@ impl ClockHardware {
             strap: io.register(0x0010_1000)?,
             fbp_count: io.register(0x0002_2438)?,
             fuse_subp0: io.register(0x0002_1c00)?,
-            fuse_fbpa: io.register(0x0002_1c14)?,
-            fuse_fbp: io.register(0x0002_1d38)?,
+            fuse_fbpa: io.register(gp10x_mclk_p0::FUSE_OPT_FBPA)?,
+            fuse_fbp: io.register(gp10x_mclk_p0::FUSE_OPT_FBP)?,
         };
         match gp10x_mclk_p0::mclk_probe_scope(&probe) {
             Err(_) => {
@@ -2007,10 +2007,15 @@ impl ClockHardware {
                 // The refused identity, so a log shows which term of the guard said no.
                 io.note(0x4c47_01eb, probe.pci_id);
                 io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x3c) << 14));
-                // The full fuse words: any set bit of 0x21c14 / 0x21d38 refuses the board.
+                // The full fuse words the FBP layout was decoded from.
                 io.note(0x4c47_01ed, probe.fuse_subp0);
                 io.note(0x4c47_02a1, probe.fuse_fbpa);
                 io.note(0x4c47_02a2, probe.fuse_fbp);
+                // Which rule said no (`gp10x_mclk_p0::ScopeRefusal`): identity, unknown fuse
+                // bits, a device with no accept rule, or a layout its rule does not name.
+                if let Err(reason) = gp10x_mclk_p0::gp102_scope(&probe) {
+                    io.note(0x4c47_02a3, reason as u32);
+                }
                 Err(NvStatus::NOT_SUPPORTED)
             }
             Ok(Some(active_subp0)) => {

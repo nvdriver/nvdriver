@@ -1046,11 +1046,11 @@ pub struct ScopeProbe {
     pub fbp_count: u32,
     /// `0x021c00`; a set bit in 5:0 is an FBP whose subpartition 0 is fused off.
     pub fuse_subp0: u32,
-    /// `0x021c14`, FBPA fuse word (set bit = FBPA fused off). Our label, decoded on
-    /// GM20x/GV100, not on GP102.
+    /// [`FUSE_OPT_FBPA`] (`0x021c14`), FBPA fuse word (set bit = FBPA fused off). Our label,
+    /// decoded on GM20x/GV100, not on GP102.
     pub fuse_fbpa: u32,
-    /// `0x021d38`, FBP fuse word (set bit = FBP fused off). Our label, decoded on
-    /// GM20x/GV100, not on GP102.
+    /// [`FUSE_OPT_FBP`] (`0x021d38`), FBP fuse word (set bit = FBP fused off). Our label,
+    /// decoded on GM20x/GV100, not on GP102.
     pub fuse_fbp: u32,
 }
 
@@ -1093,8 +1093,86 @@ impl ScopeProbe {
     }
 }
 
-/// Scope guard of the MCLK switch: `Some(active_subp0)` only for a GTX 1080 Ti
-/// (`10de:1b06`, GP102, six FBPs) with RAM strap 0 and the traced subpartition layout.
+/// FBPA and FBP floorsweep fuse words. The addresses and their GM10x/GM20x fuse-HAL
+/// derivation (`_nv028950rm`, `_nv029002rm`) are in [`crate::mmu::vram`]; these are the
+/// same constants under the names the GP102 MCLK guard uses.
+pub use crate::mmu::vram::{
+    MAXWELL_FUSE_OPT_FBIO as FUSE_OPT_FBPA, MAXWELL_FUSE_OPT_FBP as FUSE_OPT_FBP,
+};
+
+/// The FBP layout a [`ScopeProbe`] reads, decoded from its three fuse words. The decode is
+/// shared by every board; which layouts a board may run the SEQ scripts on is a separate
+/// accept rule per device ID ([`FbpTopology::is_gtx1080ti_traced`]).
+///
+/// A set bit in `5:0` of a fuse word names one of the [`FBP_COUNT`] FBPs (FBPAs) and means it
+/// is fused off, so each mask is the inverse of its word within [`FBP_MASK`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbpTopology {
+    /// FBPs present: `!0x21d38 & FBP_MASK`.
+    pub active_fbp_mask: u8,
+    /// FBPAs present: `!0x21c14 & FBP_MASK`.
+    pub active_fbpa_mask: u8,
+    /// FBPs whose subpartition 0 is present: `!0x21c00 & FBP_MASK`.
+    pub active_subp0: u8,
+}
+
+impl FbpTopology {
+    /// Decodes the fuse words of a readable probe. `None` when `0x21c14` or `0x21d38` has a
+    /// set bit above 5: six FBPs give those bits no meaning, so the layout is unknown.
+    ///
+    /// Bits above 5 of `0x21c00` are not interpreted, as in the guard before the decode was
+    /// shared, so the accept rule of the traced GTX 1080 Ti is unchanged.
+    pub const fn decode(probe: &ScopeProbe) -> Option<Self> {
+        let high = !(FBP_MASK as u32);
+        if probe.fuse_fbpa & high != 0 || probe.fuse_fbp & high != 0 {
+            return None;
+        }
+        Some(Self {
+            active_fbp_mask: active_mask(probe.fuse_fbp),
+            active_fbpa_mask: active_mask(probe.fuse_fbpa),
+            active_subp0: active_mask(probe.fuse_subp0),
+        })
+    }
+
+    /// Accept rule of the GTX 1080 Ti (`10de:1b06`): all six FBPs and FBPAs present and the
+    /// traced subpartition layout (`TRACED_ACTIVE_SUBP0`). The `SEQ1..SEQ4` scripts were
+    /// observed on this layout alone. With [`Self::decode`] this is exactly "`0x21c14` and
+    /// `0x21d38` read 0 and `!0x21c00 & 0x3f == 0x3e`".
+    pub const fn is_gtx1080ti_traced(&self) -> bool {
+        self.active_fbp_mask == FBP_MASK
+            && self.active_fbpa_mask == FBP_MASK
+            && self.active_subp0 == TRACED_ACTIVE_SUBP0
+    }
+}
+
+/// Units present in a fuse word: the clear bits of `5:0` (a set bit is fused off).
+///
+/// Not `mmu::vram::maxwell_fbpa_enable_mask`: that one keeps bits `15:0` of the word as the
+/// stock GM10x/GM20x fuse query does and returns up to 64 FBPAs, while this guard sees every
+/// bit of the raw word ([`FbpTopology::decode`] refuses the ones above 5) and needs a `u8`.
+const fn active_mask(fuse: u32) -> u8 {
+    !(fuse as u8) & FBP_MASK
+}
+
+/// Why [`gp102_scope`] refused a probe. The value is logged as note `4c4702a3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ScopeRefusal {
+    /// A probe word is a failed BAR0 access ([`ScopeProbe::read_failed`]); not a layout.
+    ReadFailed = 0,
+    /// Not GP102 (`boot0`), RAM strap not 0, or the FBP count word is not six.
+    Identity = 1,
+    /// `0x21c14` or `0x21d38` has a set bit above 5 ([`FbpTopology::decode`]).
+    UnknownFuseBits = 2,
+    /// A device ID with no accept rule in this tree.
+    Device = 3,
+    /// An admitted device ID whose decoded layout is not one its accept rule names.
+    Layout = 4,
+}
+
+/// Scope guard of the MCLK switch: the decoded [`FbpTopology`] only for a GP102 with RAM
+/// strap 0 and six FBPs whose device ID has an accept rule that admits that layout. The one
+/// rule here is the GTX 1080 Ti's ([`FbpTopology::is_gtx1080ti_traced`]).
 ///
 /// The device ID is what excludes the other GP102 boards, among them the GDDR5 ones
 /// (Tesla P40 `10de:1b38`): the open sources give no memory-type register to test.
@@ -1104,36 +1182,37 @@ impl ScopeProbe {
 /// A failed BAR0 read of any probe word (`boot0`, `pci_id`, `strap`, `fbp_count`,
 /// `fuse_subp0`, `fuse_fbpa`, `fuse_fbp`: `0xbad0xxxx` or all ones) is not a layout
 /// (`read_failed`). [`mclk_probe_scope`] reports that as a register-access error so it
-/// is not cached. A readable fuse word is still refused when it gives any layout other
-/// than `TRACED_ACTIVE_SUBP0`: the scripts for another set of fused-off subpartitions
-/// were never observed. Its bits above 5 are not interpreted.
+/// is not cached. A readable layout outside every accept rule is refused: the scripts for
+/// another set of fused-off FBPs, FBPAs or subpartitions were never observed.
 ///
-/// The FBPA (`0x21c14`) and FBP (`0x21d38`) fuse words must both read 0: the scripts
-/// assume all six FBPs and FBPAs are present. `0x21c00` alone cannot tell the traced
-/// layout from a board with all of FBP0 fused off, since both read `1` there.
+/// `0x21c00` alone cannot tell the traced layout from a board with all of FBP0 fused off,
+/// since both read `1` there; the FBPA (`0x21c14`) and FBP (`0x21d38`) words can.
 /// Observed reads (stock driver, read-only BAR0, posted on PR #476 and issue #1186):
 /// GTX 1080 Ti `0`/`0`; P102-100 (`10de:1b07`, 320-bit) `1`/`1`, FBP0 fused off;
-/// Tesla P40 `0`/`0`, refused by its device ID. Any set bit in either word refuses.
-pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
+/// Tesla P40 `0`/`0`, refused by its device ID.
+pub fn gp102_scope(probe: &ScopeProbe) -> Result<FbpTopology, ScopeRefusal> {
     if probe.read_failed() {
-        return None;
+        return Err(ScopeRefusal::ReadFailed);
     }
     let chip = (probe.boot0 >> 20) & 0x1ff;
     let strap = (probe.strap & 0x3c) >> 2;
-    if chip != 0x132
-        || probe.pci_id != PCI_ID_GTX_1080_TI
-        || strap != 0
-        || probe.fbp_count != FBP_COUNT as u32
-        || probe.fuse_fbpa != 0
-        || probe.fuse_fbp != 0
-    {
-        return None;
+    if chip != 0x132 || strap != 0 || probe.fbp_count != FBP_COUNT as u32 {
+        return Err(ScopeRefusal::Identity);
     }
-    let active_subp0 = !(probe.fuse_subp0 as u8) & FBP_MASK;
-    if active_subp0 != TRACED_ACTIVE_SUBP0 {
-        return None;
+    let topology = FbpTopology::decode(probe).ok_or(ScopeRefusal::UnknownFuseBits)?;
+    match probe.pci_id {
+        PCI_ID_GTX_1080_TI if topology.is_gtx1080ti_traced() => Ok(topology),
+        PCI_ID_GTX_1080_TI => Err(ScopeRefusal::Layout),
+        _ => Err(ScopeRefusal::Device),
     }
-    Some(active_subp0)
+}
+
+/// [`gp102_scope`] as `Some(active_subp0)` for the SEQ script builders, `None` when refused.
+pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
+    match gp102_scope(probe) {
+        Ok(topology) => Some(topology.active_subp0),
+        Err(_) => None,
+    }
 }
 
 /// Latches the fail-closed MCLK state only for a failure that follows a hardware write.
@@ -2391,6 +2470,284 @@ mod tests {
             ..IN_SCOPE
         };
         assert_eq!(gp102_strap0_scope(&probe), Some(TRACED_ACTIVE_SUBP0));
+    }
+
+    /// P102-100 (`10de:1b07`) with FBP0 fused off, as read on Andy-Mask's three cards
+    /// (PR #476): `0x21c00 = 1`, `0x21c14 = 1`, `0x21d38 = 1`.
+    const P102_FBP0_OFF: ScopeProbe = ScopeProbe {
+        pci_id: 0x1b07_10de,
+        fuse_subp0: 1,
+        fuse_fbpa: 1,
+        fuse_fbp: 1,
+        ..IN_SCOPE
+    };
+
+    /// P102-100 with FBP5 fused off instead (skoroneos's card, PR #1580): all three words `0x20`.
+    const P102_FBP5_OFF: ScopeProbe = ScopeProbe {
+        fuse_subp0: 0x20,
+        fuse_fbpa: 0x20,
+        fuse_fbp: 0x20,
+        ..P102_FBP0_OFF
+    };
+
+    #[test]
+    fn topology_decode_gives_the_active_masks() {
+        assert_eq!(
+            FbpTopology::decode(&IN_SCOPE),
+            Some(FbpTopology {
+                active_fbp_mask: 0x3f,
+                active_fbpa_mask: 0x3f,
+                active_subp0: 0x3e,
+            })
+        );
+        assert_eq!(
+            FbpTopology::decode(&P102_FBP0_OFF),
+            Some(FbpTopology {
+                active_fbp_mask: 0x3e,
+                active_fbpa_mask: 0x3e,
+                active_subp0: 0x3e,
+            })
+        );
+        assert_eq!(
+            FbpTopology::decode(&P102_FBP5_OFF),
+            Some(FbpTopology {
+                active_fbp_mask: 0x1f,
+                active_fbpa_mask: 0x1f,
+                active_subp0: 0x1f,
+            })
+        );
+        // The decode does not depend on the device ID.
+        assert_eq!(
+            FbpTopology::decode(&ScopeProbe {
+                pci_id: PCI_ID_GTX_1080_TI,
+                ..P102_FBP0_OFF
+            }),
+            FbpTopology::decode(&P102_FBP0_OFF)
+        );
+        // A set bit above 5 of 0x21c14 or 0x21d38 is an unknown layout.
+        for (fuse_fbpa, fuse_fbp) in [
+            (0x40, 0),
+            (0, 0x40),
+            (0x8000, 0),
+            (0, 0x8000),
+            (0xffff, 0xffff),
+        ] {
+            let probe = ScopeProbe {
+                fuse_fbpa,
+                fuse_fbp,
+                ..IN_SCOPE
+            };
+            assert!(!probe.read_failed(), "{probe:x?}");
+            assert_eq!(FbpTopology::decode(&probe), None, "{probe:x?}");
+        }
+        // Bits above 5 of 0x21c00 are not interpreted (unchanged from the guard before).
+        assert_eq!(
+            FbpTopology::decode(&ScopeProbe {
+                fuse_subp0: 0x41,
+                ..IN_SCOPE
+            }),
+            FbpTopology::decode(&IN_SCOPE)
+        );
+    }
+
+    #[test]
+    fn scope_guard_accepts_the_gtx_1080_ti_layout_from_the_fuse_words() {
+        let topology = gp102_scope(&IN_SCOPE).unwrap();
+        assert_eq!(topology.active_fbp_mask, FBP_MASK);
+        assert_eq!(topology.active_fbpa_mask, FBP_MASK);
+        assert_eq!(topology.active_subp0, TRACED_ACTIVE_SUBP0);
+        assert!(topology.is_gtx1080ti_traced());
+        assert_eq!(gp102_strap0_scope(&IN_SCOPE), Some(TRACED_ACTIVE_SUBP0));
+        assert_eq!(mclk_probe_scope(&IN_SCOPE), Ok(Some(TRACED_ACTIVE_SUBP0)));
+    }
+
+    #[test]
+    fn scope_guard_refuses_p102_layouts_with_a_reason() {
+        for layout in [P102_FBP0_OFF, P102_FBP5_OFF] {
+            // Decodes, but this tree has no accept rule for 10de:1b07.
+            assert!(FbpTopology::decode(&layout).is_some(), "{layout:x?}");
+            assert_eq!(
+                gp102_scope(&layout),
+                Err(ScopeRefusal::Device),
+                "{layout:x?}"
+            );
+            assert_eq!(gp102_strap0_scope(&layout), None, "{layout:x?}");
+            assert_eq!(mclk_probe_scope(&layout), Ok(None), "{layout:x?}");
+            // The same layout under the GTX 1080 Ti ID is not the 1080 Ti layout.
+            let as_1080ti = ScopeProbe {
+                pci_id: PCI_ID_GTX_1080_TI,
+                ..layout
+            };
+            assert!(!FbpTopology::decode(&as_1080ti)
+                .unwrap()
+                .is_gtx1080ti_traced());
+            assert_eq!(
+                gp102_scope(&as_1080ti),
+                Err(ScopeRefusal::Layout),
+                "{layout:x?}"
+            );
+            assert_eq!(mclk_probe_scope(&as_1080ti), Ok(None), "{layout:x?}");
+        }
+    }
+
+    #[test]
+    fn scope_guard_refuses_unknown_fuse_values_with_a_reason() {
+        for pci_id in [PCI_ID_GTX_1080_TI, 0x1b07_10de] {
+            for (fuse_fbpa, fuse_fbp) in [(0x40, 0), (0, 0x8000), (0x41, 0x41), (0xffff, 0xffff)] {
+                let probe = ScopeProbe {
+                    pci_id,
+                    fuse_fbpa,
+                    fuse_fbp,
+                    ..IN_SCOPE
+                };
+                assert_eq!(
+                    gp102_scope(&probe),
+                    Err(ScopeRefusal::UnknownFuseBits),
+                    "{probe:x?}"
+                );
+                assert_eq!(mclk_probe_scope(&probe), Ok(None), "{probe:x?}");
+            }
+        }
+        // Readable but untraced on the GTX 1080 Ti: FBPA and FBP words that disagree, or any
+        // FBP or FBPA fused off.
+        for (fuse_fbpa, fuse_fbp) in [(1, 0), (0, 1), (0x20, 0), (0, 0x20), (0x3f, 0x3f)] {
+            let probe = ScopeProbe {
+                fuse_fbpa,
+                fuse_fbp,
+                ..IN_SCOPE
+            };
+            assert_eq!(gp102_scope(&probe), Err(ScopeRefusal::Layout), "{probe:x?}");
+        }
+        // The other refusal reasons.
+        for (probe, reason) in [
+            (
+                ScopeProbe {
+                    boot0: 0x1340_00a1,
+                    ..IN_SCOPE
+                },
+                ScopeRefusal::Identity,
+            ),
+            (
+                ScopeProbe {
+                    strap: 0x4,
+                    ..IN_SCOPE
+                },
+                ScopeRefusal::Identity,
+            ),
+            (
+                ScopeProbe {
+                    fbp_count: 5,
+                    ..IN_SCOPE
+                },
+                ScopeRefusal::Identity,
+            ),
+            (
+                ScopeProbe {
+                    pci_id: 0x1b38_10de,
+                    ..IN_SCOPE
+                },
+                ScopeRefusal::Device,
+            ),
+            (
+                ScopeProbe {
+                    fuse_fbp: 0xbadf_1100,
+                    ..IN_SCOPE
+                },
+                ScopeRefusal::ReadFailed,
+            ),
+        ] {
+            assert_eq!(gp102_scope(&probe), Err(reason), "{probe:x?}");
+        }
+        // The note values are fixed: they are read back from logs.
+        assert_eq!(
+            [
+                ScopeRefusal::ReadFailed as u32,
+                ScopeRefusal::Identity as u32,
+                ScopeRefusal::UnknownFuseBits as u32,
+                ScopeRefusal::Device as u32,
+                ScopeRefusal::Layout as u32,
+            ],
+            [0, 1, 2, 3, 4]
+        );
+    }
+
+    /// The guard of 408533716, before the decode was shared: kept here only as the reference
+    /// the shared decode plus the GTX 1080 Ti rule must match on every input.
+    fn guard_before_topology(probe: &ScopeProbe) -> Option<u8> {
+        if probe.read_failed() {
+            return None;
+        }
+        let chip = (probe.boot0 >> 20) & 0x1ff;
+        let strap = (probe.strap & 0x3c) >> 2;
+        if chip != 0x132
+            || probe.pci_id != PCI_ID_GTX_1080_TI
+            || strap != 0
+            || probe.fbp_count != FBP_COUNT as u32
+            || probe.fuse_fbpa != 0
+            || probe.fuse_fbp != 0
+        {
+            return None;
+        }
+        let active_subp0 = !(probe.fuse_subp0 as u8) & FBP_MASK;
+        if active_subp0 != TRACED_ACTIVE_SUBP0 {
+            return None;
+        }
+        Some(active_subp0)
+    }
+
+    #[test]
+    fn shared_decode_keeps_the_gtx_1080_ti_answer_on_every_input() {
+        let fuse_words = [
+            0u32,
+            1,
+            2,
+            0x1f,
+            0x20,
+            0x21,
+            0x3e,
+            0x3f,
+            0x40,
+            0x41,
+            0xff,
+            0x101,
+            0x8000,
+            0xffff,
+            0x0001_0000,
+            0x8000_0000,
+            0xbad0_0000,
+            0xbadf_1100,
+            0xffff_ffff,
+        ];
+        let mut accepted = 0;
+        for pci_id in [PCI_ID_GTX_1080_TI, 0x1b07_10de, 0x1b38_10de] {
+            for boot0 in [0x1320_00a1u32, 0x1340_00a1] {
+                for strap in [0u32, 0x4, 0xffff_ffc3, 0xbadf_1100] {
+                    for fbp_count in [6u32, 5, 0xffff_ffff] {
+                        for &fuse_subp0 in &fuse_words {
+                            for &fuse_fbpa in &fuse_words {
+                                for &fuse_fbp in &fuse_words {
+                                    let probe = ScopeProbe {
+                                        boot0,
+                                        pci_id,
+                                        strap,
+                                        fbp_count,
+                                        fuse_subp0,
+                                        fuse_fbpa,
+                                        fuse_fbp,
+                                    };
+                                    let before = guard_before_topology(&probe);
+                                    assert_eq!(gp102_strap0_scope(&probe), before, "{probe:x?}");
+                                    accepted += usize::from(before.is_some());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 1b06, GP102, strap 0 or 0xffff_ffc3, six FBPs, 0x21c14 = 0x21d38 = 0, and the
+        // 0x21c00 words whose bits 5:0 read 1 (1, 0x41, 0x101, 0xffff_ffff is a read error).
+        assert_eq!(accepted, 2 * 3);
     }
 
     #[test]
