@@ -1133,6 +1133,15 @@ fn find(client: u32, object: u32) -> Option<Mirror> {
     find_slot(client, object).map(|idx| table()[idx])
 }
 
+/// The mirror of `parent` that `object` may be made under in GSP-RM: the caller's own (`owner`) and on the GPU the RM
+/// server put `object` on. A mirror with the same handles that another file left (a retained mirror), or one on
+/// another GPU, is not it: forwarding there would make the object on that owner's GPU.
+fn find_parent(node: &Node, client: u32, parent: u32, object: u32, owner: u64) -> Option<Mirror> {
+    let par = find(client, parent)?;
+    let gpu = node.classes.find(client, object)?.gpu_id;
+    (par.owner == owner && par.gpu == gpu).then_some(par)
+}
+
 fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
     let i = find_root_slot(gpu, client)?;
     let r = active_roots()[i];
@@ -4146,12 +4155,19 @@ pub(crate) fn post(
                         wr(top, st_off, st);
                     }
                 }
-            } else if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
-                if st != 0 {
-                    node.drop_failed_alloc(os, owner, client, object);
-                    wr(top, st_off, st);
-                }
+            } else {
+                post_alloc_or_drop(node, os, top, st_off, (client, parent, object, class), params, owner);
             }
+        }
+        // NV_ESC_RM_ALLOC_OBJECT (NVOS05: hRoot, hParent, hNew, hClass, status at +0x10) allocates through the same
+        // server path as 0x2b, without parameters. NV2081_BINAPI and NV2082_BINAPI_PRIVILEGED take optional ones
+        // (`RS_OPTIONAL` in resource_list.h), so their GSP-RM object is made here as for 0x2b, with the same rollback.
+        0x28 if top.len() >= 0x14 => {
+            let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
+            if rd(top, 0x10) != 0 || !matches!(class, 0x2081 | 0x2082) {
+                return;
+            }
+            post_alloc_or_drop(node, os, top, 0x10, (client, parent, object, class), &mut [], owner);
         }
         0x29 if top.len() >= 16 => {
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
@@ -6068,7 +6084,7 @@ fn pre_free_virtual_sparse(
 
 /// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
 fn gsp_only(class: u32) -> bool {
-    matches!(class, 0xa06c | 0x9067 | 0x9072 | 0x2081 | 0x9096)
+    matches!(class, 0xa06c | 0x9067 | 0x9072 | 0x2081 | 0x2082 | 0x9096)
         || is_gsp_channel_class(class)
         || is_gsp_gr_class(class)
         || is_gsp_copy_class(class)
@@ -6076,6 +6092,25 @@ fn gsp_only(class: u32) -> bool {
         || is_gsp_display_class(class)
         || is_gsp_sync_export_class(class)
         || is_gsp_media_class(class)
+}
+
+/// [`post_alloc`] for an allocation the RM server has made: when GSP-RM refuses its object, the server's object is
+/// dropped again and GSP-RM's status replaces the escape's (`top[st_off..]`), as for 0x2b and 0x28.
+fn post_alloc_or_drop(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    top: &mut [u8],
+    st_off: usize,
+    (client, parent, object, class): (u32, u32, u32, u32),
+    params: &mut [u8],
+    owner: u64,
+) {
+    if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
+        if st != 0 {
+            node.drop_failed_alloc(os, owner, client, object);
+            wr(top, st_off, st);
+        }
+    }
 }
 
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
@@ -6512,12 +6547,31 @@ fn post_alloc(
         // managed directly in `Node` + `disp_instmem_pa` with zero GSP-RM round-trips.
         0x0002 => None,
         // pure GSP-side objects below a mirrored device / subdevice / display:
-        // NV2081_BINAPI, KEPLER_DEVICE_VGPU (0xa080, Open-IOV / VGX vGPU config),
+        // NV2081_BINAPI and NV2082_BINAPI_PRIVILEGED (both `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` in the 580.178.04 and
+        // 615.71.09 resource_list.h; the privileged one's administrator check, `RS_FLAGS_ALLOC_PRIVILEGED`, is done by
+        // the server's class flags before this), KEPLER_DEVICE_VGPU (0xa080, Open-IOV / VGX vGPU config),
         // Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
         // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),
         // and ZBC (0x9096).
-        c if c == 0x2081 || c == 0xa080 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
-            let par = find(client, parent)?;
+        c if c == 0x2081
+            || c == 0x2082
+            || c == 0xa080
+            || is_gsp_display_class(c)
+            || is_gsp_sync_export_class(c) =>
+        {
+            let Some(par) = find_parent(node, client, parent, object, owner) else {
+                // a binary-API object whose parent GSP-RM does not have for this caller on this GPU (e.g. a
+                // subdevice allocated through 0x28 without parameters): refuse it rather than leave a handle with no
+                // object, as for channels below
+                if matches!(class, 0x2081 | 0x2082) {
+                    return node
+                        .classes
+                        .find(client, object)
+                        .filter(|e| ga10x::is_ga10x(e.gpu_id))
+                        .map(|_| ST_INVALID_STATE);
+                }
+                return None;
+            };
             let g = ga10x::get(par.gpu)?;
             if !has_mirror_slots(1) {
                 return Some(ST_NO_MEMORY);
@@ -14016,7 +14070,35 @@ mod tests {
         }
         assert!(!has_mirror_slots(1));
 
+        // The RM server records the object on its parent device's GPU before post_alloc
+        // (`GpuClasses::child`, `Kind::BinaryApi`); post_alloc forwards only under that GPU's
+        // parent mirror of the same owner.
         let mut node = Node::new();
+        assert!(node
+            .classes
+            .insert_entry(nv_rs_core::rmapi::gpu::Entry {
+                client,
+                handle: vgpu_obj,
+                parent: device,
+                kind: nv_rs_core::rmapi::gpu::Kind::BinaryApi,
+                gpu_id: gpu,
+                instance: 0xa080,
+                cache_instance: None,
+                watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+                resource_locks: [0; 3],
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            })
+            .is_ok());
         let mut params = [0u8; 4];
         let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
