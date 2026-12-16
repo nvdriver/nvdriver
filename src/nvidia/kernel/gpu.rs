@@ -1104,14 +1104,17 @@ unsafe fn release(storage: *mut KernelGpu) {
 }
 unsafe fn finish_removed(storage: *mut KernelGpu) {
     unsafe {
-        let counter = &*ptr::addr_of!((*storage).lifetime);
-        let Ok(prev_state) = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-            if state & CLOSED == 0 && state & REMOVED != 0 && state & REFERENCES == 0 {
-                Some(state | CLOSED)
-            } else {
-                None
-            }
-        }) else {
+        let Ok(prev_state) = (&*ptr::addr_of!((*storage).lifetime)).try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |state| {
+                if state & CLOSED == 0 && state & REMOVED != 0 && state & REFERENCES == 0 {
+                    Some(state | CLOSED)
+                } else {
+                    None
+                }
+            },
+        ) else {
             return;
         };
         let managed = prev_state & MANAGED;
@@ -1125,7 +1128,8 @@ unsafe fn finish_removed(storage: *mut KernelGpu) {
             }
         } else {
             // Transfer a reference to the cleanup worker before scheduling it.
-            counter.store(managed | REMOVED | 1, Ordering::Release);
+            (&*ptr::addr_of!((*storage).lifetime))
+                .store(managed | REMOVED | 1, Ordering::Release);
             if let Some(c) = cleanup {
                 (c.retry)(c.owner);
             }
