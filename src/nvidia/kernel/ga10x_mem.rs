@@ -335,24 +335,33 @@ impl Ga10xMem {
     }
 
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
-    /// and pulses `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so Display FE and GPU engines observe
+    /// and pulses the architecture-appropriate sysmembar flush (`NV_XAL_EP_ZB_UFLUSH_FB_FLUSH`
+    /// `0x10f800`/`0x10f804` on Hopper+/Blackwell `v3` per `kbusSendSysmembarSingleWithXalUflush_GH100`,
+    /// or `NV_UFLUSH_FB_FLUSH` `0x70000` on Turing/Ampere/Ada) so Display FE and GPU engines observe
     /// updated instance memory and page tables immediately before `tlb_invalidate()`.
-    /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
+    /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set or the bus is lost.
     pub fn fb_flush(&self) -> Result<(), i32> {
         if self.pt_wc {
             let mut dummy = 0u64;
             let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
         }
-        self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
-        if fw::fb_flush_wait(
-            || self.regs.rd(fw::UFLUSH_FB_FLUSH),
-            crate::ga10x_gsp::now_ns,
-            || crate::ga10x_gsp::busy_us(1),
-        ) {
-            Ok(())
+        let ok = if self.v3 {
+            let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
+            fw::xal_fb_flush_wait(
+                start,
+                || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
+                crate::ga10x_gsp::now_ns,
+                || crate::ga10x_gsp::busy_us(1),
+            )
         } else {
-            Err(ETIMEDOUT)
-        }
+            self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
+            fw::fb_flush_wait(
+                || self.regs.rd(fw::UFLUSH_FB_FLUSH),
+                crate::ga10x_gsp::now_ns,
+                || crate::ga10x_gsp::busy_us(1),
+            )
+        };
+        if ok { Ok(()) } else { Err(ETIMEDOUT) }
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
