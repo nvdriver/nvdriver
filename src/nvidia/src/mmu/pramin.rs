@@ -1,6 +1,7 @@
 //! Selected580039507 framebuffer CPU-copy path through the real PRAMIN window.
 //! The caller owns the framebuffer range and serializes the complete operation
 //! against other window users. This protocol grants no allocation/readiness.
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_abi::NvStatus;
 const WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x700000;
@@ -13,6 +14,9 @@ pub trait Registers {
 pub enum Error {
     Address,
     Busy,
+    /// The window register read back a PRI fault (`0xbadf****`, `0xffffffff`) or did not hold
+    /// the base that was just written: the framebuffer behind it is not reachable.
+    Fault,
     Register(NvStatus),
 }
 #[derive(Default)]
@@ -36,6 +40,9 @@ impl Window {
     pub fn observe_window(&mut self, raw: u32) -> Result<(), Error> {
         if self.restore.is_some() {
             return Err(Error::Busy);
+        }
+        if is_pri_fault_word(raw) {
+            return Err(Error::Fault);
         }
         if raw & 0x03000000 != 0 {
             return Err(Error::Address);
@@ -61,21 +68,34 @@ impl Window {
     }
     fn current(&mut self, io: &mut impl Registers) -> Result<u64, Error> {
         if self.cached_base == 0 {
-            self.cached_base =
-                u64::from(io.read32(WINDOW).map_err(Error::Register)? & 0xffffff) << 16;
+            let raw = io.read32(WINDOW).map_err(Error::Register)?;
+            if is_pri_fault_word(raw) {
+                return Err(Error::Fault);
+            }
+            self.cached_base = u64::from(raw & 0xffffff) << 16;
         }
         Ok(self.cached_base)
     }
     /// Exact039556 two RMW stores: base24 bits, then VID_MEM target bits25:24.
+    ///
+    /// Both readbacks are checked: a PRI fault word, or a base that does not hold what was
+    /// just written, fails the select instead of letting the caller read a foreign window
+    /// (upstream `gm200_pramin_select_checked`).
     fn select(&mut self, io: &mut impl Registers, base: u64) -> Result<(), Error> {
         if base & 0xffff != 0 || base >> 16 > 0xffffff {
             return Err(Error::Address);
         }
         if self.current(io)? != base {
             let previous = io.read32(WINDOW).map_err(Error::Register)?;
+            if is_pri_fault_word(previous) {
+                return Err(Error::Fault);
+            }
             io.write32(WINDOW, (previous & 0xff000000) | ((base >> 16) as u32))
                 .map_err(Error::Register)?;
             let selected = io.read32(WINDOW).map_err(Error::Register)?;
+            if is_pri_fault_word(selected) || selected & 0xffffff != (base >> 16) as u32 {
+                return Err(Error::Fault);
+            }
             io.write32(WINDOW, selected & 0xfcffffff)
                 .map_err(Error::Register)?;
             self.cached_base = base;
