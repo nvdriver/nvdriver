@@ -4474,6 +4474,9 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
 		if (crtc_state->async_flip) {
+			bool is_phys_evo = nv_dev->has_physical_connectors &&
+					   nv_dev->caps.disp_class != 0U &&
+					   nv_dev->caps.disp_class < 0xc370U;
 			struct drm_plane_state *aps = crtc->primary ?
 				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
 
@@ -4481,6 +4484,8 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 			 * and nothing to flip to */
 			if (!kms)
 				return -ENODEV;
+			if (is_phys_evo)
+				return -EINVAL;
 			if (!aps && crtc->primary)
 				aps = crtc->primary->state;
 			if (!nv_rs_async_flip_fb_programmable(nv_dev, aps))
@@ -5055,7 +5060,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 			if (is_phys_evo && commit_rc != 0)
 				nv_rs_crtc_complete_failed_event_locked(crtc, crtc_state->event,
 									commit_rc);
-			else if (crtc_state->async_flip && commit_rc == 0)
+			else if (!is_phys_evo && crtc_state->async_flip && commit_rc == 0)
 				drm_crtc_send_vblank_event(crtc, crtc_state->event);
 			else if (drm_crtc_vblank_get(crtc) == 0)
 				drm_crtc_arm_vblank_event(crtc, crtc_state->event);
@@ -5401,6 +5406,12 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (!conns[i].is_virtual)
 			nv_dev->has_physical_connectors = true;
 	}
+	/* Physical EVO Core UPDATE does not program immediate tearing flips;
+	 * advertise async_page_flip only on NvDisplay and virtual heads. */
+	if (nv_dev->has_physical_connectors &&
+	    nv_dev->caps.disp_class != 0U &&
+	    nv_dev->caps.disp_class < 0xc370U)
+		dev->mode_config.async_page_flip = false;
 
 	/* The atomic helpers flush CRTCs in DRM index order. Register the
 	 * firmware head first, keeping the hardware arrays indexed by head. */
