@@ -4187,17 +4187,18 @@ fn gm200_start_ls_video_falcon(
     base: u32,
     wpr_addr: u64,
 ) -> (bool, u32) {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
     // `_nv028467rm` (`flcnEnable` 0x577892): write `NV_PMC_BOOT_0` to `FALCON_RM` (+0x84)
     // before starting the Falcon so LS ucode knows the chip identity (`0x1200_00a1` on GM200).
-    if let Ok(boot0) = guard.read(0x0) {
-        let _ = guard.write(base + 0x084, boot0);
-    }
-    let _ = guard.write(base + 0x010, 0xffd2); // IRQMSET
-    let _ = guard.write(base + 0x01c, 0xfff2); // IRQDEST
+    let rm_ok = guard
+        .read(0x0)
+        .is_ok_and(|boot0| !is_pri_fault_word(boot0) && guard.write(base + 0x084, boot0).is_ok());
+    let irq_cfg_ok = guard.write(base + 0x010, 0xffd2).is_ok() // IRQMSET
+        && guard.write(base + 0x01c, 0xfff2).is_ok(); // IRQDEST
     let mut dma_ready = false;
     for _ in 0..10_000 {
         let v = guard.read(base + 0x118).unwrap_or(u32::MAX);
-        if v == u32::MAX || (v >> 20) == 0xbad {
+        if is_pri_fault_word(v) {
             break;
         }
         if (v & 1) == 0 {
@@ -4206,38 +4207,57 @@ fn gm200_start_ls_video_falcon(
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    let dma_setup_ok = dma_ready
+    let dma_setup_ok = rm_ok
+        && irq_cfg_ok
+        && dma_ready
         && guard.write(base + 0x110, (wpr_addr >> 8) as u32).is_ok()
         && guard.write(base + 0x114, 0).is_ok()
         && guard.write(base + 0x11c, 0).is_ok();
     let cpuctl = guard.read(base + 0x100);
     let started = dma_setup_ok
         && match cpuctl {
-            Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => {
+            Ok(v) if !is_pri_fault_word(v) => {
                 let start_reg = if v & 0x40 != 0 { 0x130 } else { 0x100 };
                 guard.write(base + start_reg, 0x2).is_ok() // STARTCPU
             }
             _ => false,
         };
-    if let Ok(pre_itfen) = guard.read(base + 0x048) {
-        let _ = guard.write(base + 0x048, pre_itfen | 3);
-    }
+    let itfen_ok = guard
+        .read(base + 0x048)
+        .is_ok_and(|pre_itfen| !is_pri_fault_word(pre_itfen) && guard.write(base + 0x048, pre_itfen | 3).is_ok());
     unsafe { nv_rs_os_busy_us(50) };
-    let irqmask = guard.read(base + 0x018).unwrap_or(0);
-    let after_cpu = guard.read(base + 0x100).unwrap_or(0);
-    let itfen = guard.read(base + 0x048).unwrap_or(0);
-    let idle = guard.read(base + 0x04c).unwrap_or(0);
+    let irqstat = guard.read(base + 0x008).unwrap_or(u32::MAX);
+    let irqmask = guard.read(base + 0x018).unwrap_or(u32::MAX);
+    let after_cpu = guard.read(base + 0x100).unwrap_or(u32::MAX);
+    let dmactl = guard.read(base + 0x10c).unwrap_or(u32::MAX);
+    let sctl = guard.read(base + 0x240).unwrap_or(u32::MAX);
+    let itfen = guard.read(base + 0x048).unwrap_or(u32::MAX);
+    let idle = guard.read(base + 0x04c).unwrap_or(u32::MAX);
     let status = ((irqmask & 0xff) << 24)
         | ((idle & 0xff) << 16)
         | ((after_cpu & 0xff) << 8)
         | (itfen & 0xff);
-    // Live GM200 LS Falcons report `0xd200_5207`: `IRQMSET` active (`irqmask & 0xff != 0`),
-    // `CPUCTL.ALIAS_EN` (`0x40`) set with valid PRI readback, and `ITFEN` (`CTXEN | MTHDEN`).
-    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
-    let ready = started
-        && after_cpu != 0
-        && !is_pri_fault_word(after_cpu)
+    // Live GM200 LS video Falcons (`flags = 5`: `LOAD_CODE_AT_0 | DMACTL_REQ_CTX`) report
+    // `status = 0xd200_5207`: `SCTL.LSMODE` (`0x2`) active, `DMACTL` scrub complete (`& 0x6 == 0`)
+    // with `REQUIRE_CTX` (`0x1`) set, `CPUCTL = 0x52` (`ALIAS_EN | HALTED | STARTCPU`, because
+    // `DMACTL.REQUIRE_CTX` holds execution until PFIFO delivers the first `CTXSW`), no `HALT`
+    // fault interrupt (`IRQSTAT & 0x10 == 0`), `IRQMSET` active (`irqmask & 0xff != 0`), and
+    // `ITFEN` (`CTXEN | MTHDEN`). Reject any Falcon that halted without a pending `REQUIRE_CTX`
+    // `STARTCPU` latch or raised `IRQSTAT.HALT`.
+    let ls_mode_ok = !is_pri_fault_word(sctl) && (sctl & 0x2) != 0;
+    let dmactl_ok = !is_pri_fault_word(dmactl) && (dmactl & 0x6) == 0;
+    let req_ctx = dmactl_ok && (dmactl & 0x1) != 0;
+    let cpu_not_faulted = !is_pri_fault_word(after_cpu)
+        && !is_pri_fault_word(irqstat)
+        && (irqstat & 0x10) == 0
         && (after_cpu & 0x40) != 0
+        && ((after_cpu & 0x10) == 0 || (req_ctx && (after_cpu & 0x02) != 0));
+    let ready = started
+        && itfen_ok
+        && ls_mode_ok
+        && dmactl_ok
+        && cpu_not_faulted
+        && !is_pri_fault_word(idle)
         && !is_pri_fault_word(itfen)
         && (itfen & 3) == 3
         && !is_pri_fault_word(irqmask)
