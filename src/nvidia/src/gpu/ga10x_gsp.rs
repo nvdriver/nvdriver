@@ -63,20 +63,30 @@ pub fn gsp_debug_mode(
 
 /// Whether the GPU can have a display engine, so the driver may send display controls such as
 /// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM`. Stock `kdispStatePreInitLocked` returns
-/// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100 (and
-/// GH100) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE. The other families read
-/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`). GH100 is not changed here.
+/// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100, GH100,
+/// and GB100/GB102/GB110/GB112 (`Gb10x`) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE
+/// (`g_gpu_nvoc.c:2129-2151`, `_nv005980rm` in `nv-kernel.o_binary`). GB20B/GB20C (`Gb20y`) use
+/// `gpuFuseSupportsDisplay_e661f0` (constant NV_TRUE); the other families read
+/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`).
 pub const fn has_display(family: GspFirmwareChipFamily) -> bool {
-    !matches!(family, GspFirmwareChipFamily::Ga100)
+    !matches!(
+        family,
+        GspFirmwareChipFamily::Ga100 | GspFirmwareChipFamily::Gh100 | GspFirmwareChipFamily::Gb10x
+    )
 }
 
 /// Whether display is absent, so `kgspPopulateWprMeta_TU102` does not read
 /// NV_PDISP_VGA_WORKSPACE_BASE (0x625f04) and the VGA workspace is the last MiB of FB.
-/// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on Ampere and later; bit 0 set
-/// (and not a PRI error) is fused off. GA100 reads no fuse: stock `gpuFuseSupportsDisplay_d69453`.
+/// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on GA10x/AD10x/GB10B/GB20x; bit 0
+/// set (and not a PRI error) is fused off. GA100/GH100/GB10x read no fuse (constant fused-off:
+/// stock `gpuFuseSupportsDisplay_d69453`); GB20B/GB20C (`Gb20y`) read no fuse (constant present:
+/// stock `gpuFuseSupportsDisplay_e661f0`).
 pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32) -> u32) -> bool {
     if !has_display(family) {
         return true;
+    }
+    if matches!(family, GspFirmwareChipFamily::Gb20y) {
+        return false;
     }
     let reg = if is_turing(family) {
         crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY
@@ -3682,8 +3692,8 @@ mod tests {
             (Ga10x, true),
             (Ad10x, true),
             (Null, true),
-            (Gh100, true),
-            (Gb10x, true),
+            (Gh100, false),
+            (Gb10x, false),
             (Gb20x, true),
             (Gb10y, true),
             (Gb20y, true),
@@ -3695,8 +3705,15 @@ mod tests {
     #[test]
     fn display_fused_off_reads_no_fuse_on_ga100() {
         use GspFirmwareChipFamily::*;
-        // stock gpuFuseSupportsDisplay_d69453: GA100 reads no fuse and has no display
-        assert!(display_fused_off(Ga100, |r| panic!("GA100 read {r:#x}")));
+        // stock gpuFuseSupportsDisplay_d69453: GA100, GH100, GB10x read no fuse and have no display
+        for f in [Ga100, Gh100, Gb10x] {
+            assert!(
+                display_fused_off(f, |r| panic!("{f:?} read {r:#x}")),
+                "{f:?}"
+            );
+        }
+        // stock gpuFuseSupportsDisplay_e661f0: GB20B/GB20C (Gb20y) read no fuse and always have display
+        assert!(!display_fused_off(Gb20y, |r| panic!("Gb20y read {r:#x}")));
         let fuse = |reg: u32, v: u32| {
             move |r: u32| {
                 assert_eq!(r, reg);
@@ -3707,7 +3724,7 @@ mod tests {
         assert!(!display_fused_off(Tu10x, fuse(0x2_1c04, 0xbadf_1101)));
         assert!(display_fused_off(Tu10x, fuse(0x2_1c04, 1)));
         assert!(display_fused_off(Tu11x, fuse(0x2_1c04, 1)));
-        for f in [Ga10x, Ad10x, Gh100, Gb20x] {
+        for f in [Ga10x, Ad10x, Gb20x, Gb10y] {
             assert!(display_fused_off(f, fuse(0x82_0c04, 1)), "{f:?}");
             assert!(!display_fused_off(f, fuse(0x82_0c04, 0)), "{f:?}");
             // a PRI error with bit 0 set is not fused off
