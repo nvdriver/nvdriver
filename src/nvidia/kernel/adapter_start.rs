@@ -3196,19 +3196,21 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
             return Err(-5);
         }
         let mut nvdec_rc = 0xffu32;
+        let mut pmu_rpc_clean = true;
         if boot_nvdec {
-            if let Ok(rc) = gm200_pmu_fbq_rpc(
+            match gm200_pmu_fbq_rpc(
                 guard,
                 pmu_surface,
                 init.memory_offset,
                 4,
                 &pmu_fbq::bootstrap_request(nv_rs_core::gpu::wpr_blob::FALCON_NVDEC, false),
             ) {
-                nvdec_rc = u32::from(rc);
+                Ok(rc) => nvdec_rc = u32::from(rc),
+                Err(_) => pmu_rpc_clean = false,
             }
         }
         let mut nvenc_rc = 0xffu32;
-        if boot_nvenc {
+        if boot_nvenc && pmu_rpc_clean {
             if let Ok(rc) = gm200_pmu_fbq_rpc(
                 guard,
                 pmu_surface,
@@ -3328,8 +3330,9 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
         return Err(-5);
     }
     let mut nvdec_rc = 0xffu32;
+    let mut pmu_rpc_clean = true;
     if boot_nvdec {
-        if let Ok(rc) = gm200_pmu_dmem_rpc(
+        match gm200_pmu_dmem_rpc(
             guard,
             cmdq_off,
             cmdq_end,
@@ -3339,11 +3342,12 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
             4,
             &pmu_fbq::bootstrap_request(nv_rs_core::gpu::wpr_blob::FALCON_NVDEC, false),
         ) {
-            nvdec_rc = rc;
+            Ok(rc) => nvdec_rc = rc,
+            Err(_) => pmu_rpc_clean = false,
         }
     }
     let mut nvenc_rc = 0xffu32;
-    if boot_nvenc {
+    if boot_nvenc && pmu_rpc_clean {
         if let Ok(rc) = gm200_pmu_dmem_rpc(
             guard,
             cmdq_off,
@@ -3620,10 +3624,17 @@ fn gm200_write_segments_ls_slot(
         owner_513: false,
     };
     let mut entry = Entry::from_segments(sig, segs, img_rec.header.decoded_size, policy);
-    let pl = entry.place(next_offset).map_err(|_| -22)?;
-    let total_blob = (pl.next_offset.checked_add(0xfff).ok_or(-22)? & !0xfff) as usize;
+    let Ok(pl) = entry.place(next_offset) else {
+        return Ok((next_offset, None));
+    };
+    let Some(total_blob) = pl.next_offset.checked_add(0xfff).map(|n| (n & !0xfff) as usize) else {
+        return Ok((next_offset, None));
+    };
     if total_blob > scratch.wpr_blob.len() || total_blob > GM200_WPR1_BYTES as usize {
-        return Err(-12);
+        // Optional video image does not fit in WPR1: skip it cleanly without advancing
+        // the scratch cursor or slot index so mandatory GR boot and the other video engine
+        // can still proceed.
+        return Ok((next_offset, None));
     }
     let hdr_off = wpr_slot * 24;
     let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(pl.lsb_offset as usize);
@@ -4423,14 +4434,14 @@ fn gm200_start_ls_video_falcon(
         | (itfen & 0xff);
     // Live GM200 LS Falcons report `0xd200_5207`: `IRQMSET` active (`irqmask & 0xff != 0`),
     // `CPUCTL.ALIAS_EN` (`0x40`) set with valid PRI readback, and `ITFEN` (`CTXEN | MTHDEN`).
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
     let ready = started
         && after_cpu != 0
-        && after_cpu != u32::MAX
-        && (after_cpu >> 20) != 0xbad
+        && !is_pri_fault_word(after_cpu)
         && (after_cpu & 0x40) != 0
-        && itfen != u32::MAX
+        && !is_pri_fault_word(itfen)
         && (itfen & 3) == 3
-        && irqmask != u32::MAX
+        && !is_pri_fault_word(irqmask)
         && (irqmask & 0xff) != 0;
     (ready, status)
 }
