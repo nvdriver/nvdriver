@@ -4158,12 +4158,12 @@ impl LiveEngine {
         self.clear_vram_free();
         // GM20x with maxwell_wpr: allocate below this GPU's WPR region and PMU memory,
         // which must lie inside the internal window (never in the user heap).
-        if let Some(ceiling) = crate::maxwell_wpr::vram_ceiling(pci) {
-            if ceiling <= self.vram_floor {
-                self.pci = core::ptr::null_mut();
-                return Err(-28);
+        // A WPR block below the internal window (the bottom first fit) reserves nothing: the
+        // arena keeps its own floor above it. Only a block inside the window caps the arena.
+        if let Some(at) = crate::maxwell_wpr::vram_ceiling(pci) {
+            if at > self.vram_floor {
+                self.vram_cursor = self.vram_cursor.min(at);
             }
-            self.vram_cursor = self.vram_cursor.min(ceiling);
         }
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
@@ -5404,6 +5404,10 @@ impl Engine for LiveEngine {
         self.note(0x4d58_00b0, channel);
         self.note(0x4d58_00b1, word);
         self.record_channel(channel);
+        // The control word as the instance is written.  An enable issued while this is
+        // still 0 lands on an unbound slot, and that is the one combination the poll
+        // cannot distinguish from a dropped write.
+        self.note(0x4d58_02a4, self.rd32(CCSR_BASE + 4 + 8 * u64::from(channel)));
         self.wr32(CCSR_BASE + 8 * u64::from(channel), word);
         status::OK
     }
@@ -5418,6 +5422,7 @@ impl Engine for LiveEngine {
         // not writable yet), the hardware reports the applied state in another bit, or
         // something clears the slot after this call.  Record the word read, the word
         // written and the immediate readback to separate those three.
+        self.note(0x4d58_02a6, self.rd32(CCSR_BASE + 8 * u64::from(channel)));
         self.note(0x4d58_02a0, cur);
         self.note(0x4d58_02a1, cur | 0x400);
         if self.uses_mmu_v1() {
@@ -5437,6 +5442,7 @@ impl Engine for LiveEngine {
         // 0x401 read back here means the bit was accepted and something cleared it
         // later; 0x1 means the write never took effect.
         self.note(0x4d58_02a2, self.rd32(reg));
+        self.note(0x4d58_02a7, self.rd32(CCSR_BASE + 8 * u64::from(channel)));
         status::OK
     }
 

@@ -75,7 +75,7 @@ const TABLE: u64 = 0x1_0000;
 const SURFACE: u64 = 0x4_0000;
 /// `pmu_surface_size::super_surface(0x1a)` (`_nv052176rm`).
 const SURFACE_BYTES: u32 = 0x7_9500;
-const PMU_MEMORY_BYTES: u64 = 0xc_0000;
+pub(crate) const PMU_MEMORY_BYTES: u64 = 0xc_0000;
 const BIG_PAGE_SHIFT: u8 = 16;
 /// `pmu_bringup::REGION`: the ACR region request of the GV100 level.
 const ACR_REGION: (u32, u32) = (1, 0);

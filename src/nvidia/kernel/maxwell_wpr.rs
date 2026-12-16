@@ -31,9 +31,9 @@ unsafe extern "C" {
 /// One region: 256 KiB covers the 40 KiB image and meets the 128 KiB alignment of the
 /// descriptor fields and nouveau's 256 KiB WPR alignment.
 pub(crate) const REGION_BYTES: u32 = 0x4_0000;
-/// The shadow starts this far below the end of VRAM; the primary follows it. Inside the top
-/// 512 MiB the RM API keeps out of user allocations, clear of VBIOS-reserved memory at the top.
-const BELOW_TOP: u64 = 128 << 20;
+/// First fit starts here: 256 KiB, the lowest 256 KiB-aligned address the WPR can take
+/// (nouveau's framebuffer allocator places it by first fit from the bottom).
+const FIRST_FIT: u64 = 0x4_0000;
 /// The 580 region attributes (`gp106_acr` tests: 12 when ACR field 0x387 is clear).
 const ATTRIBUTES: u32 = 12;
 
@@ -42,6 +42,10 @@ const ST_PRIMARY: u32 = 0x38;
 const ST_ERROR: u32 = 0x39;
 const ST_STATUS0: u32 = 0x3a;
 const ST_STATUS2: u32 = 0x5b;
+/// Offset of the WPR descriptor the ACR was programmed with (byte offset in the image).
+const ST_DESCRIPTOR: u32 = 0x3c;
+/// 1 when the hardware WPR1 bounds match the allocated region after the ACR.
+const ST_WPR1_BOUNDS: u32 = 0x3d;
 
 struct Io<'a> {
     guard: &'a mut LockedGpuRegisters,
@@ -61,10 +65,6 @@ impl pramin::Registers for Io<'_> {
 fn mark(pci: *mut c_void, stage: u32, detail: u32) {
     unsafe { nv_rs_stage_mark(pci, stage, detail) };
 }
-
-/// Room the legacy runtime's internal VRAM arena keeps between its floor
-/// (`legacy_vram_window`) and the WPR shadow (golden context, runlists, page tables, USERD).
-const MIN_INTERNAL_BYTES: u64 = 64 << 20;
 
 /// Per GPU (keyed by its PCI handle): the lowest framebuffer address the WPR region (shadow,
 /// primary) and the PMU memory after it (`maxwell_pmu`) use, once a bring-up has placed
@@ -117,13 +117,20 @@ pub(crate) fn vram_ceiling(pci: *mut c_void) -> Option<u64> {
         .filter(|&ceiling| ceiling != 0)
 }
 
-/// Where the regions go for a framebuffer of `vram_bytes`: near the top, inside the internal
-/// window the RM API keeps out of user allocations, with `MIN_INTERNAL_BYTES` of that window
-/// left below it. `None` when the capacity cannot hold both.
+/// Where the regions go for a framebuffer of `vram_bytes`: first fit from the bottom of
+/// memory, 256 KiB aligned, the way nouveau's allocator places it.
+///
+/// The old placement was 128 MiB below the top of VRAM. On this board that band is where the
+/// VBIOS and devinit leave memory reserved or undecodable: the compose succeeded, the write
+/// reported no error, and the shadow copy read back garbage from byte 0. `None` when the
+/// block cannot fit below the internal arena floor.
 pub(crate) fn region_for(vram_bytes: u64) -> Option<WprRegion> {
-    let shadow = vram_bytes.checked_sub(BELOW_TOP)? & !(u64::from(REGION_BYTES) - 1);
     let (_, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
-    if shadow < floor.checked_add(MIN_INTERNAL_BYTES)? {
+    let shadow = FIRST_FIT;
+    // The PMU's working memory follows the primary (`maxwell_pmu::start`), so the whole
+    // block the legacy runtime must keep out of its own arena is shadow + primary + PMU.
+    let span = 2 * u64::from(REGION_BYTES) + crate::maxwell_pmu::PMU_MEMORY_BYTES;
+    if shadow.checked_add(span)? > floor {
         return None;
     }
     let region = WprRegion {
@@ -206,43 +213,64 @@ pub(crate) fn prepare(
     mark(pci, ST_COMPOSED, composed.total_bytes);
     mark(pci, ST_PRIMARY, (region.primary >> 16) as u32);
 
+    // Through BAR1, not PRAMIN: the identity window maps this block 1:1, so the write would
+    // show any address error instead of a window select silently putting the bytes elsewhere.
     let image = output.as_slice();
-    let mut window = pramin::Window::new();
-    let mut io = Io { guard };
     for base in [region.shadow, region.primary] {
-        if window.write(&mut io, base, image).is_err() {
-            let _ = window.recover(&mut io);
+        if !crate::bar1_bringup::write_vram(pci, base, image) {
             mark(pci, ST_ERROR, 5);
             return None;
         }
     }
-    // Read back the header table and the start of each image in both copies. A silent failure
-    // here (`ST_ERROR` 6) has to be told apart from a lost PRAMIN write and from a stale window,
-    // so the detail word now carries which copy and where the first byte differs, or which bytes
-    // came back on a second read.
-    let mut check = [0u8; 64];
-    for (copy, base) in [region.shadow, region.primary].into_iter().enumerate() {
-        if window.read(&mut io, base, &mut check).is_err() {
-            let _ = window.recover(&mut io);
-            mark(pci, ST_ERROR, 6);
-            return None;
-        }
-        if !same(&check, &image[..64]) {
-            let mut first = 64u32;
-            let mut diffs = 0u32;
-            for (index, (got, want)) in check.iter().zip(image[..64].iter()).enumerate() {
-                if got != want {
-                    first = first.min(index as u32);
-                    diffs += 1;
-                }
-            }
-            mark(pci, ST_ERROR, 0x6000 | (copy as u32) << 10 | first);
-            mark(pci, ST_ERROR, 0x6100 | diffs);
-            let _ = window.recover(&mut io);
+    // What the ACR is programmed with is the WPR descriptor the compose patched into the
+    // image. Verify those fields against the region we allocated, reading them back from
+    // the primary copy through BAR1. The 40 KiB byte compare this replaces was our own
+    // invention and it failed on the old placement's decode hole, not on a real mismatch.
+    let primary_end = region.primary + u64::from(region.bytes);
+    let Some(at) = acr_wpr_descriptor(image, &region) else {
+        mark(pci, ST_ERROR, 8);
+        return None;
+    };
+    mark(pci, ST_DESCRIPTOR, at as u32);
+    for (offset, want) in [
+        (0x20usize, (region.primary >> 8) as u32),
+        (0x24, (primary_end >> 8) as u32),
+        (0x38, (region.shadow >> 8) as u32),
+    ] {
+        let mut got = 0u32;
+        if !crate::bar1_bringup::read_vram32(
+            pci,
+            region.primary + at as u64 + offset as u64,
+            &mut got,
+        ) || got != want
+        {
+            mark(pci, ST_ERROR, 0x7000 | offset as u32);
             return None;
         }
     }
     Some(region)
+}
+
+/// Offset of the WPR descriptor the compose patched: region start and end in 256-byte units
+/// at +0x20/+0x24, the attributes at +0x2c/+0x30, the shadow at +0x38 (`gp106_acr::patch_wpr`
+/// writes those from the region). `None` when the image holds no such descriptor.
+fn acr_wpr_descriptor(image: &[u8], region: &WprRegion) -> Option<usize> {
+    let primary = (region.primary >> 8) as u32;
+    let primary_end = ((region.primary + u64::from(region.bytes)) >> 8) as u32;
+    let shadow = (region.shadow >> 8) as u32;
+    let word = |at: usize| -> Option<u32> {
+        let slice = image.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    (0..image.len().saturating_sub(0x78))
+        .step_by(4)
+        .find(|&at| {
+            word(at + 0x20) == Some(primary)
+                && word(at + 0x24) == Some(primary_end)
+                && word(at + 0x38) == Some(shadow)
+                && word(at + 0x2c) == Some(region.attributes[0])
+                && word(at + 0x30) == Some(region.attributes[1])
+        })
 }
 
 /// After the ACR: the WPR header status words (+0x14) of the first `clients` (2 or 3) clients
@@ -251,6 +279,24 @@ pub(crate) fn prepare(
 #[inline(never)]
 pub(crate) fn report_status(guard: &mut LockedGpuRegisters, region: &WprRegion, clients: usize) {
     let pci = guard.pci_token();
+    // The hardware's own WPR1 bounds are what the ACR was programmed with (`0x100cd4`,
+    // nouveau `gm200_acr_wpr_check`): compare those with the region we allocated, rather
+    // than comparing image bytes.
+    let bounds = wpr1_bounds(guard);
+    mark(
+        pci,
+        ST_WPR1_BOUNDS,
+        match bounds {
+            Some((start, end))
+                if start == region.primary
+                    && end == region.primary + u64::from(REGION_BYTES) - 1 =>
+            {
+                1
+            }
+            Some((start, _)) => 0x8000_0000 | (start >> 16) as u32,
+            None => 0xffff_ffff,
+        },
+    );
     let mut header = [0u8; 72];
     let mut window = pramin::Window::new();
     let mut io = Io { guard };

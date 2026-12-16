@@ -65,6 +65,51 @@ unsafe extern "C" {
     fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
 }
 
+/// Writes `bytes` to framebuffer offset `offset` through PCI BAR1.
+///
+/// The legacy identity window maps BAR1 offsets 1:1 onto framebuffer offsets up to the
+/// aperture, so a region placed near the bottom of memory needs neither an MMU-v1 window
+/// select nor a PRAMIN window: the write goes straight to the address the ACR will use.
+/// Both the offset and the length must be word aligned.
+pub(crate) fn write_vram(pci: *mut c_void, offset: u64, bytes: &[u8]) -> bool {
+    if pci.is_null() || (offset & 3) != 0 || (bytes.len() & 3) != 0 || bytes.is_empty() {
+        return false;
+    }
+    let Some(end) = offset.checked_add(bytes.len() as u64) else {
+        return false;
+    };
+    let start = offset & !0xfff;
+    let length = (end - start).next_multiple_of(0x1000);
+    if unsafe { nv_rs_pci_bar1_map(pci, start, length) } != 0 {
+        return false;
+    }
+    let mut ok = true;
+    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let at = offset - start + index as u64 * 4;
+        if unsafe { nv_rs_pci_bar1_write32(pci, at, word) } != 0 {
+            ok = false;
+            break;
+        }
+    }
+    unsafe { nv_rs_pci_bar1_unmap(pci) };
+    ok
+}
+
+/// Reads one framebuffer word through PCI BAR1 (the counterpart of `write_vram`).
+pub(crate) fn read_vram32(pci: *mut c_void, offset: u64, value: &mut u32) -> bool {
+    if pci.is_null() || (offset & 3) != 0 {
+        return false;
+    }
+    let start = offset & !0xfff;
+    if unsafe { nv_rs_pci_bar1_map(pci, start, 0x1000) } != 0 {
+        return false;
+    }
+    let status = unsafe { nv_rs_pci_bar1_read32(pci, offset - start, value) };
+    unsafe { nv_rs_pci_bar1_unmap(pci) };
+    status == 0
+}
+
 /// Note codes of this option. tools/run_hardware_first_open.py names them.
 /// Stage reached: `STAGE_*` in the high half, 1 in the low half on failure.
 pub(crate) const NOTE_STAGE: u32 = 0x4231_0001;
