@@ -2,6 +2,7 @@
 """Offline unit tests for capture_stock.sh, replay_live.sh, run_native_hello.py, and bringup_verdict.py."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -146,9 +147,14 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
+            ok_verdict = (tmp_root / "captures/sub/ok_case.verdict").read_text()
+            self.assertTrue(ok_verdict.startswith("exit=0 records=0 sha256="))
             self.assertEqual(
-                (tmp_root / "captures/sub/ok_case.verdict").read_text(),
-                "exit=0 records=0\n")
+                ok_verdict.split("sha256=", 1)[1].strip(),
+                hashlib.sha256(
+                    (tmp_root / "captures/sub/ok_case.jsonl").read_bytes()
+                ).hexdigest(),
+            )
             for suffix in ("jsonl", "stdout", "stderr", "verdict"):
                 mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
                 self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
@@ -238,9 +244,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             self.assertEqual(fail.returncode, 7, fail.stdout + fail.stderr)
             self.assertIn("exit=7", fail.stdout)
-            self.assertEqual(
-                (tmp_root / "captures/sub/fail_case.verdict").read_text(),
-                "exit=7 records=0\n")
+            self.assertTrue(
+                (tmp_root / "captures/sub/fail_case.verdict").read_text().startswith(
+                    "exit=7 records=0 sha256="
+                )
+            )
 
             # NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits ordinary non-zero workload exits when
             # ioctl records were captured, but keeps sudo failures, empty captures (0 records),
@@ -262,9 +270,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
-            self.assertEqual(
-                (tmp_root / "captures/sub/allowed_fail.verdict").read_text(),
-                "exit=7 records=1\n")
+            self.assertTrue(
+                (tmp_root / "captures/sub/allowed_fail.verdict").read_text().startswith(
+                    "exit=7 records=1 sha256="
+                )
+            )
 
             empty_fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/empty_fail", "--", "sh", "-c", "exit 7"],
@@ -298,9 +308,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(timed.returncode, 124, timed.stdout + timed.stderr)
-            self.assertEqual(
-                (tmp_root / "captures/sub/timeout_case.verdict").read_text(),
-                "exit=124 records=0\n")
+            self.assertTrue(
+                (tmp_root / "captures/sub/timeout_case.verdict").read_text().startswith(
+                    "exit=124 records=0 sha256="
+                )
+            )
 
             # A verdict-persistence failure must not replace a timeout status:
             # the caller still needs the timeout to gate module restoration.
@@ -409,7 +421,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 printf '{}\\n' > "$capture_root/$name.jsonl"
                 : > "$capture_root/$name.stdout"
                 : > "$capture_root/$name.stderr"
-                printf 'exit=0 records=1\\n' > "$capture_root/$name.verdict"
+                digest_line=$(sha256sum "$capture_root/$name.jsonl")
+                digest=${digest_line%% *}
+                printf 'exit=0 records=1 sha256=%s\\n' "$digest" > "$capture_root/$name.verdict"
                 if [ -n "${FAKE_CAPTURE_RELEASE:-}" ]; then
                     trap '' HUP TERM INT
                     : > "$FAKE_CAPTURE_MARKER"

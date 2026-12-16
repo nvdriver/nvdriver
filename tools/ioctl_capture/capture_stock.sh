@@ -168,12 +168,19 @@ run)
     rc=$?
     records=$(wc -l < "$out" | tr -d '[:space:]')
     verdict_status=0
-    printf 'exit=%s records=%s\n' "$rc" "$records" > "$verdict" || verdict_status=2
+    digest_line=$(sha256sum "$out" 2>/dev/null) || verdict_status=2
+    if [ "$verdict_status" -eq 0 ]; then
+        transcript_sha256=${digest_line%% *}
+    else
+        transcript_sha256=unavailable
+    fi
+    printf 'exit=%s records=%s sha256=%s\n' \
+        "$rc" "$records" "$transcript_sha256" > "$verdict" || verdict_status=2
     chmod 600 "$verdict" || verdict_status=2
     if [ "$verdict_status" -ne 0 ]; then
         echo "could not persist the capture verdict" >&2
     fi
-    echo "exit=$rc records=$records"
+    echo "exit=$rc records=$records sha256=$transcript_sha256"
     # Keep launch failures (125/126/127), timeouts (124), and signal kills (>=128) fatal
     # even when NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits expected non-zero driver exits.
     # Propagate those statuses even if verdict persistence failed, so the caller

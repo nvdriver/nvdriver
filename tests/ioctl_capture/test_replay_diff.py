@@ -2,6 +2,7 @@
 """Unit tests for tools/ioctl_capture/replay_diff.py and nv_ioctl_capture.c."""
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/ioctl_capture"))
@@ -109,13 +111,34 @@ class ReplayDiffTests(unittest.TestCase):
             self.assertEqual(rd.main([*args, "--update-baseline"]), 2)
             self.assertFalse(baseline.exists())
 
-            verdict.write_text("exit=7 records=1\n")
+            verdict.write_text("exit=7 records=1 sha256=" + "0" * 64 + "\n")
             self.assertEqual(rd.main([*args, "--update-baseline"]), 2)
             self.assertFalse(baseline.exists())
 
-            verdict.write_text("exit=0 records=1\n")
+            digest = hashlib.sha256(ours.read_bytes()).hexdigest()
+            verdict.write_text(f"exit=0 records=1 sha256={digest}\n")
             self.assertEqual(rd.main([*args, "--update-baseline"]), 0)
             self.assertTrue(baseline.exists())
+
+            # A concurrent recapture cannot reuse the predecessor's verdict.
+            ours.write_text(json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\xff\xff")))
+            self.assertEqual(rd.main([*args, "--update-baseline"]), 2)
+
+    def test_baseline_update_preserves_previous_file_on_replace_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gold, ours, baseline = (Path(td) / name for name in ("g", "o", "b"))
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            baseline.write_text('["accepted"]\n')
+            args = [
+                "diff", str(gold), "test", str(ours), "--gold-raw",
+                "--baseline", str(baseline), "--update-baseline",
+            ]
+            with mock.patch.object(rd.os, "replace", side_effect=OSError("no space")):
+                self.assertEqual(rd.main(args), 2)
+            self.assertEqual(baseline.read_text(), '["accepted"]\n')
+            self.assertEqual(list(Path(td).glob(".baseline.json.*")), [])
 
     def test_status_and_not_supported_metrics(self) -> None:
         s1 = rd.step_of(_rm_control_rec(0x20800102, 588, 0, b"\x00" * 16), keep_payload=True)

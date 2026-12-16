@@ -19,11 +19,13 @@ Opaque handles, addresses and pids are never compared unless explicitly inspecte
 import argparse
 import difflib
 from collections import Counter
+import hashlib
 import json
 import os
 import re
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 NODE = {
@@ -125,9 +127,41 @@ def key(step, use_inforom_object=False):
     return " ".join(k)
 
 
-def load_raw(path, *, keep_payload=False):
-    with open(path) as f:
-        return [step_of(json.loads(line), keep_payload=keep_payload) for line in f if line.strip()]
+def load_raw(path, *, keep_payload=False, expected_sha256=None):
+    raw = Path(path).read_bytes()
+    if expected_sha256 is not None:
+        actual_sha256 = hashlib.sha256(raw).hexdigest()
+        if actual_sha256 != expected_sha256:
+            raise ValueError(
+                f"candidate digest {actual_sha256} does not match verdict {expected_sha256}"
+            )
+    return [
+        step_of(json.loads(line), keep_payload=keep_payload)
+        for line in raw.splitlines()
+        if line.strip()
+    ]
+
+
+def atomic_write_json(path, data):
+    """Publish JSON atomically, preserving the old file if any write fails."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{target.name}.", dir=target.parent, text=True
+    )
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh, indent=0)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, target)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def cmd_golden(a):
@@ -372,6 +406,8 @@ def cmd_diff(a):
     if a.update_baseline and not a.baseline:
         print("error: --update-baseline requires --baseline", file=sys.stderr)
         return 2
+    expected_sha256 = None
+    expected_records = None
     if a.require_verdict:
         candidate_path = Path(a.candidate)
         verdict_path = candidate_path.with_suffix(".verdict")
@@ -383,12 +419,17 @@ def cmd_diff(a):
         except OSError as exc:
             print(f"error: cannot read companion verdict {verdict_path}: {exc}", file=sys.stderr)
             return 2
-        if not re.match(r"^exit=0(?:\s|$)", verdict_line):
+        verdict_match = re.fullmatch(
+            r"exit=0 records=([0-9]+) sha256=([0-9a-f]{64})", verdict_line
+        )
+        if verdict_match is None:
             print(
-                f"error: companion verdict {verdict_path} does not report exit=0",
+                f"error: companion verdict {verdict_path} does not report a successful digest-bound result",
                 file=sys.stderr,
             )
             return 2
+        expected_sha256 = verdict_match.group(2)
+        expected_records = int(verdict_match.group(1))
         if not candidate_path.is_file() or candidate_path.stat().st_size == 0:
             print(f"error: candidate capture is missing or empty: {candidate_path}", file=sys.stderr)
             return 2
@@ -406,7 +447,21 @@ def cmd_diff(a):
     name = a.workload
     has_gold_payload = any("pout" in s for s in gold)
     diff_payload = bool(a.diff_payload or (a.gold_raw and has_gold_payload))
-    cand = load_raw(a.candidate, keep_payload=diff_payload or has_gold_payload)
+    try:
+        cand = load_raw(
+            a.candidate,
+            keep_payload=diff_payload or has_gold_payload,
+            expected_sha256=expected_sha256,
+        )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        print(f"error: {a.candidate}: {exc}", file=sys.stderr)
+        return 2
+    if expected_records is not None and len(cand) != expected_records:
+        print(
+            f"error: {a.candidate}: contains {len(cand)} records, verdict reports {expected_records}",
+            file=sys.stderr,
+        )
+        return 2
     issues, metrics = analyze_workload(name, gold, cand, masks=masks, diff_payload=diff_payload)
 
     if a.baseline and not a.update_baseline and os.path.exists(a.baseline):
@@ -440,8 +495,11 @@ def cmd_diff(a):
         if Path(a.baseline).resolve() == mask_target:
             print(f"error: refusing to overwrite masks file {mask_target} with --baseline", file=sys.stderr)
             return 2
-        with open(a.baseline, "w") as fh:
-            json.dump(sorted(issues), fh, indent=0)
+        try:
+            atomic_write_json(a.baseline, sorted(issues))
+        except OSError as exc:
+            print(f"error: could not atomically replace baseline {a.baseline}: {exc}", file=sys.stderr)
+            return 2
         print("baseline written", a.baseline)
         return 0
     return 1 if new else 0

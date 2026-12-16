@@ -94,9 +94,11 @@ python3 tools/ioctl_capture/replay_diff.py diff \
 ```
 
 `--require-verdict` derives the companion `.verdict` path from the selected
-candidate and refuses a missing, empty, or failed verdict before comparison or
-baseline acceptance.  This keeps retained partial evidence ineligible for
-ordinary baseline approval.
+candidate and refuses a missing, empty, failed, or digest-mismatched verdict
+before comparison or baseline acceptance.  The comparator reads the candidate
+bytes once and verifies the digest recorded in that verdict, so a concurrent
+recapture cannot pair one run's verdict with another run's transcript.  This
+keeps retained partial evidence ineligible for ordinary baseline approval.
 
 Updating a baseline accepts the current differences and leaves the golden
 unchanged. The comparator checks the normalized ioctl sequence and statuses.
@@ -703,9 +705,10 @@ The comparison does not validate GPU execution or memory contents.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   The preload library is built under the checkout's trusted `captures/.build` tree, never under the selected artifact root.
+  Its verdict records the SHA-256 digest of the completed transcript.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
-  `diff` aligns a candidate with it step by step and gates on a baseline.
+  `diff` aligns a candidate with it step by step, can require a digest-bound companion verdict, and gates on a baseline.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.
 - `captures/golden/stock-620.73.04.json`, `controls.tsv`: normalised transcript and the control set.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
@@ -713,7 +716,8 @@ The comparison does not validate GPU execution or memory contents.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
   `replay_live.sh --update` or `replay_diff.py diff --update-baseline` (not committed).
   Ordinary comparisons report new and resolved divergences without rewriting the baseline;
-  an explicit update can add or remove accepted divergences.
+  an explicit update can add or remove accepted divergences.  Updates publish an
+  atomic replacement, so a failed write preserves the previous baseline.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.
