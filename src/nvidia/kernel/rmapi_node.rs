@@ -3350,11 +3350,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     }
                 }
             }
-            if profile.id.is_pascal() {
-                let ecc_ctl = rd(0x9a_050c);
-                if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
-                    facts.ecc_enabled = (ecc_ctl & 1) != 0;
-                }
+            // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
+            // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
+            let ecc_ctl = rd(0x9a_050c);
+            if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
+                facts.ecc_enabled = (ecc_ctl & 1) != 0;
             }
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                 use nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses;
