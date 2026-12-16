@@ -1556,16 +1556,20 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         }
         let mut irq_io = IrqTopIo(pci);
         if irq.is_maxwell.load(Ordering::Acquire) {
+            use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
             let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
             let ns_mask = irq.nonstall_mask.load(Ordering::Acquire);
             if let Ok(gr_ns) = irq_io.read32(0x40_0120) {
-                if gr_ns != 0 && gr_ns != u32::MAX {
+                if is_pri_fault_word(gr_ns) {
+                    return -5;
+                }
+                if gr_ns != 0 {
                     let _ = irq_io.write32(0x40_0120, gr_ns);
                 }
             }
             for base in [0x10_4000u32, 0x10_5000, 0x10_6000] {
                 if let Ok(st) = irq_io.read32(base + 0x908) {
-                    if st != u32::MAX && (st >> 20) != 0xbad && (st & 0x2) != 0 {
+                    if !is_pri_fault_word(st) && (st & 0x2) != 0 {
                         let _ = irq_io.write32(base + 0x908, 0x2);
                     }
                 }
@@ -1884,6 +1888,7 @@ struct PendingPromoteRollback {
     inst_addr: u64,
     prev_wfi: u64,
     prev_ramfc_ac: Option<u32>,
+    prev_eng_ctx: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2608,6 +2613,10 @@ pub struct LiveEngine {
     /// Original GR0 scheduler disable bit (`SCHED_DISABLE_REG & 1 != 0`) retained whenever a
     /// `gr_object_alloc` / `bind_gr_ctxsw_zcull` restore write fails so retries preserve it.
     pending_gr0_sched_restore: Option<bool>,
+    /// Bitmask of non-GR runlists whose `SCHED_DISABLE_REG` restore write failed and must be
+    /// retried, paired with their original pre-disable bits in `pending_non_gr_sched_restore_vals`.
+    pending_non_gr_sched_restore_mask: u32,
+    pending_non_gr_sched_restore_vals: u32,
     /// Previous ZCULL header `(ctx_vram, old_mode, old_va)` to restore before resuming GR0
     /// whenever a failed `bind_gr_ctxsw_zcull` could not immediately roll back the VRAM header.
     pending_zcull_rollback: Option<(u64, u32, u64)>,
@@ -2863,6 +2872,8 @@ impl LiveEngine {
             pending_v1_demote_clears: KernelVec::new(),
             pending_promote_rollbacks: KernelVec::new(),
             pending_gr0_sched_restore: None,
+            pending_non_gr_sched_restore_mask: 0,
+            pending_non_gr_sched_restore_vals: 0,
             pending_zcull_rollback: None,
             owned_pt_4k: KernelVec::new(),
             unresolved_pt_detaches: KernelVec::new(),
@@ -3025,6 +3036,8 @@ impl LiveEngine {
         self.pending_v1_demote_clears.clear_and_free();
         self.pending_promote_rollbacks.clear_and_free();
         self.pending_gr0_sched_restore = None;
+        self.pending_non_gr_sched_restore_mask = 0;
+        self.pending_non_gr_sched_restore_vals = 0;
         self.pending_zcull_rollback = None;
     }
 
@@ -3464,14 +3477,17 @@ impl LiveEngine {
             return;
         }
         let mut rearm_failed = false;
+        let mut nonstall_dirty = false;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
             rearm_failed = irq_ctx.rearm_failed.load(Ordering::Acquire);
+            nonstall_dirty = irq_ctx.nonstall_mask_dirty.load(Ordering::Acquire);
         }
         if only_if_stuck
             && self.irq_servicer.active_mask != 0
             && self.irq_servicer.stuck_mask == 0
             && !rearm_failed
+            && !nonstall_dirty
         {
             return;
         }
@@ -3479,6 +3495,7 @@ impl LiveEngine {
             if let Some(irq_ctx) = self.live_irq_ctx() {
                 batch.set_gpu_id(self.gpu_id);
                 let _ = self.pci_write32_checked(u64::from(PMC_INTR_EN_0), 0);
+                let _ = self.pci_write32_checked(u64::from(PMC_INTR_EN_1), 0);
                 irq_ctx.service_maxwell_thread(self.pci, batch);
                 self.irq_servicer = irq_ctx.load_servicer();
             }
@@ -12382,6 +12399,9 @@ impl LiveEngine {
                     self.golden_scratch_inst = 0;
                 }
             }
+            if self.pending_promote_rollbacks.is_empty() {
+                let _ = self.restore_non_gr_sched_mask(u32::MAX);
+            }
         }
         let pt_clean = self.unresolved_pt_detaches.is_empty()
             && self.prepared_map_links.is_empty()
@@ -12447,6 +12467,7 @@ impl LiveEngine {
             && !self.golden_scratch_unretired
             && self.pending_promote_rollbacks.is_empty()
             && self.pending_gr0_sched_restore.is_none()
+            && self.pending_non_gr_sched_restore_mask == 0
             && self.pending_zcull_rollback.is_none();
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
@@ -12470,6 +12491,7 @@ impl LiveEngine {
                         )
                         .saturating_add(self.pending_promote_rollbacks.len())
                         .saturating_add(usize::from(self.pending_gr0_sched_restore.is_some()))
+                        .saturating_add(usize::from(self.pending_non_gr_sched_restore_mask != 0))
                         .saturating_add(usize::from(!runlist_clean))
                         .saturating_add(usize::from(!gr_idle_clean))
                         .saturating_add(usize::from(!gv100_bar1_clean))
@@ -14571,7 +14593,47 @@ impl LiveEngine {
     }
 
     #[inline(never)]
+    fn record_non_gr_sched_orig(&mut self, rl_bit: u32, sched: u32) {
+        if (self.pending_non_gr_sched_restore_mask & rl_bit) == 0 {
+            self.pending_non_gr_sched_restore_mask |= rl_bit;
+            if (sched & rl_bit) != 0 {
+                self.pending_non_gr_sched_restore_vals |= rl_bit;
+            } else {
+                self.pending_non_gr_sched_restore_vals &= !rl_bit;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn restore_non_gr_sched_mask(&mut self, mask: u32) -> Result<(), NvStatus> {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        let todo = self.pending_non_gr_sched_restore_mask & mask;
+        if todo == 0 {
+            return Ok(());
+        }
+        let cur = match self.pci_read32_checked(SCHED_DISABLE_REG) {
+            Ok(v) if !is_pri_fault_word(v) => v,
+            Ok(_) => return Err(status::TIMEOUT),
+            Err(st) => return Err(st),
+        };
+        let held = self.hbm_sched_held();
+        let want_bits = (self.pending_non_gr_sched_restore_vals & todo) | (held & todo);
+        let target = (cur & !todo) | want_bits;
+        self.pci_write32_checked(SCHED_DISABLE_REG, target)?;
+        self.flush_bus_checked()?;
+        self.pending_non_gr_sched_restore_mask &= !todo;
+        self.pending_non_gr_sched_restore_vals &= !todo;
+        Ok(())
+    }
+
+    #[inline(never)]
     fn try_apply_promote_rollback(&self, rec: PendingPromoteRollback) -> bool {
+        let eng_ok = match rec.prev_eng_ctx {
+            Some((off, prev)) => self
+                .pramin_write64_checked(rec.inst_addr + off, prev)
+                .is_ok(),
+            None => true,
+        };
         let wfi_ok = self
             .pramin_write64_checked(rec.inst_addr + 0x210, rec.prev_wfi)
             .is_ok();
@@ -14581,18 +14643,33 @@ impl LiveEngine {
                 .is_ok(),
             None => true,
         };
-        wfi_ok && ramfc_ok && self.flush_bus_checked().is_ok()
+        eng_ok && wfi_ok && ramfc_ok && self.flush_bus_checked().is_ok()
     }
 
     #[inline(never)]
     fn rollback_promote_ctx(&mut self, inst_addr: u64, prev_wfi: u64, prev_ramfc_ac: Option<u32>) {
+        let _ = self.rollback_promote_ctx_with_eng(inst_addr, prev_wfi, prev_ramfc_ac, None);
+    }
+
+    #[inline(never)]
+    fn rollback_promote_ctx_with_eng(
+        &mut self,
+        inst_addr: u64,
+        prev_wfi: u64,
+        prev_ramfc_ac: Option<u32>,
+        prev_eng_ctx: Option<(u64, u64)>,
+    ) -> bool {
         let rec = PendingPromoteRollback {
             inst_addr,
             prev_wfi,
             prev_ramfc_ac,
+            prev_eng_ctx,
         };
-        if !self.try_apply_promote_rollback(rec) {
+        if self.try_apply_promote_rollback(rec) {
+            true
+        } else {
             let _ = self.pending_promote_rollbacks.push(rec);
+            false
         }
     }
 
@@ -15406,8 +15483,13 @@ impl Engine for LiveEngine {
     fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance) {
         self.pending_promote_rollbacks
             .retain_unordered(|r| r.inst_addr != instance.address);
-        if self.pending_promote_rollbacks.is_empty() && self.pending_gr0_sched_restore.is_some() {
-            let _ = self.resolve_pending_gr0_sched_restore();
+        if self.pending_promote_rollbacks.is_empty() {
+            if self.pending_gr0_sched_restore.is_some() {
+                let _ = self.resolve_pending_gr0_sched_restore();
+            }
+            if self.pending_non_gr_sched_restore_mask != 0 {
+                let _ = self.restore_non_gr_sched_mask(u32::MAX);
+            }
         }
         self.drain_quarantined_video_ctx_blocks(None, 4);
         let mut i = 0usize;
@@ -15915,13 +15997,15 @@ impl Engine for LiveEngine {
                 rl_u8,
                 copy_runlist_mask,
             ) {
+                use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = match self.pci_read32_checked(SCHED_DISABLE_REG) {
-                    Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => v,
+                    Ok(v) if !is_pri_fault_word(v) => v,
                     Ok(_) => return status::TIMEOUT,
                     Err(st) => return st,
                 };
+                self.record_non_gr_sched_orig(rl_bit, sched);
                 if let Err(st) = self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit) {
                     return st;
                 }
@@ -15941,7 +16025,7 @@ impl Engine for LiveEngine {
                         let mut preempted = false;
                         for _ in 0..limit {
                             match self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
-                                Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => {
+                                Ok(v) if !is_pri_fault_word(v) => {
                                     if (v & rl_bit) == 0 {
                                         preempted = true;
                                         break;
@@ -15964,10 +16048,11 @@ impl Engine for LiveEngine {
                     }
                 }
                 self.clear_pfifo_pbdma_intrs_inner(false);
-                let clear = rl_bit & !self.hbm_sched_held();
-                let _ = self.pci_write32_checked(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
-                let _ = self.flush_bus_checked();
-                return st;
+                let restore_res = self.restore_non_gr_sched_mask(rl_bit);
+                if st != status::OK {
+                    return st;
+                }
+                return restore_res.err().unwrap_or(status::OK);
             }
         }
         if let Err(st) = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff)) {
@@ -16045,8 +16130,17 @@ impl Engine for LiveEngine {
         instance: Instance,
         class: u32,
     ) -> NvStatus {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
         if !self.active || self.pci.is_null() {
             return status::OK;
+        }
+        self.drain_pending_promote_rollbacks();
+        if self
+            .pending_promote_rollbacks
+            .iter()
+            .any(|r| r.inst_addr == instance.address)
+        {
+            return status::INVALID_STATE;
         }
         // `_nv028382rm` -> `_nv019334rm` -> `_nv028292rm`:
         // 1. Disable & preempt the channel's runlist BEFORE allocating VRAM or modifying
@@ -16054,16 +16148,25 @@ impl Engine for LiveEngine {
         //    (0xac |= 0x1_0000), so a bus-loss or preemption timeout never leaks `ctx_phys`
         //    or leaves orphaned page-table entries.
         let rl_bit = 1u32 << (runlist & 31);
-        let sched = self.rd32(SCHED_DISABLE_REG);
-        if sched == u32::MAX {
-            return NvStatus(0x65); // NV_ERR_TIMEOUT
+        let sched = match self.pci_read32_checked(SCHED_DISABLE_REG) {
+            Ok(v) if !is_pri_fault_word(v) => v,
+            Ok(_) => return status::TIMEOUT,
+            Err(st) => return st,
+        };
+        self.record_non_gr_sched_orig(rl_bit, sched);
+        if let Err(st) = self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit) {
+            return st;
         }
-        self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
+        if let Err(st) = self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit) {
+            let _ = self.restore_non_gr_sched_mask(rl_bit);
+            return st;
+        }
         let mut preempted = false;
         for _ in 0..50_000 {
-            let v = self.rd32(RUNLIST_PREEMPT_REG);
-            if v == u32::MAX {
+            let Ok(v) = self.pci_read32_checked(RUNLIST_PREEMPT_REG) else {
+                break;
+            };
+            if is_pri_fault_word(v) {
                 break;
             }
             if (v & rl_bit) == 0 {
@@ -16073,13 +16176,8 @@ impl Engine for LiveEngine {
             unsafe { nv_rs_os_busy_us(1) };
         }
         if !preempted {
-            let cur_sched = self.rd32(SCHED_DISABLE_REG);
-            if cur_sched != u32::MAX {
-                let clear = rl_bit & !self.hbm_sched_held();
-                self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
-                self.flush_bus();
-            }
-            return NvStatus(0x65); // NV_ERR_TIMEOUT
+            let _ = self.restore_non_gr_sched_mask(rl_bit);
+            return status::TIMEOUT;
         }
         // 2. Reuse or allocate a 4 KiB zeroed Falcon engine context buffer from the reusable
         //    block pool (unmapped & reclaimed in `instance_free` after channel unbind) and map
@@ -16094,21 +16192,11 @@ impl Engine for LiveEngine {
             (idx, self.video_ctx_blocks.as_slice()[idx].phys, false)
         } else {
             if !self.video_ctx_blocks.reserve_one() {
-                let cur_sched = self.rd32(SCHED_DISABLE_REG);
-                if cur_sched != u32::MAX {
-                    let clear = rl_bit & !self.hbm_sched_held();
-                    self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
-                    self.flush_bus();
-                }
+                let _ = self.restore_non_gr_sched_mask(rl_bit);
                 return status::NO_MEMORY;
             }
             let Some(pa) = self.alloc_block() else {
-                let cur_sched = self.rd32(SCHED_DISABLE_REG);
-                if cur_sched != u32::MAX {
-                    let clear = rl_bit & !self.hbm_sched_held();
-                    self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
-                    self.flush_bus();
-                }
+                let _ = self.restore_non_gr_sched_mask(rl_bit);
                 return status::NO_MEMORY;
             };
             let idx = self.video_ctx_blocks.len();
@@ -16122,10 +16210,21 @@ impl Engine for LiveEngine {
             (idx, pa, true)
         };
         if is_new_block {
-            self.pramin_zero(ctx_phys, 0x1000);
+            if let Err(st) = self.pramin_zero_checked(ctx_phys, 0x1000) {
+                let _ = self.try_retire_video_ctx_block_at(ctx_idx);
+                let _ = self.restore_non_gr_sched_mask(rl_bit);
+                return st;
+            }
         }
-        let pdb_lo = self.pramin_read32(instance.address + 0x200);
-        let pdb_hi = self.pramin_read32(instance.address + 0x204);
+        let Ok(pdb_raw) = self.pramin_read64_checked(instance.address + 0x200) else {
+            if is_new_block {
+                let _ = self.try_retire_video_ctx_block_at(ctx_idx);
+            }
+            let _ = self.restore_non_gr_sched_mask(rl_bit);
+            return status::INVALID_STATE;
+        };
+        let pdb_lo = pdb_raw as u32;
+        let pdb_hi = (pdb_raw >> 32) as u32;
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
         let target_va = if self.arch_mode.is_maxwell() {
             MAXWELL_VIDEO_CTX_VA_BASE + u64::from(channel & 0xfff) * 0x1000
@@ -16222,8 +16321,8 @@ impl Engine for LiveEngine {
         // each video engine has its own instance-block context pointer slot (`0x270`/`0x274`
         // for NVDEC, `0x290`/`0x294` for NVENC0) in addition to `NV_RAMIN_ENGINE_WFI_PTR`
         // (`0x210`/`0x214`, mirrored when `FIFO+0x7c0` is set). Volta+ uses unified `0x210`/`0x214`.
-        if self.arch_mode.is_legacy_8b_runlist() {
-            let eng_ctx_off = match class {
+        let eng_ctx_off = if self.arch_mode.is_legacy_8b_runlist() {
+            match class {
                 nv_rs_core::rmapi::channel::CLASS_NVDEC_GM107
                 | nv_rs_core::rmapi::channel::CLASS_NVDEC_GM200
                 | nv_rs_core::rmapi::channel::CLASS_NVDEC_GM206
@@ -16232,12 +16331,61 @@ impl Engine for LiveEngine {
                 | nv_rs_core::rmapi::channel::CLASS_NVENC_GM200
                 | nv_rs_core::rmapi::channel::CLASS_NVENC_GP104 => Some(0x290u64),
                 _ => None,
-            };
-            if let Some(off) = eng_ctx_off {
-                self.pramin_write32(instance.address + off, wfi_lo);
-                self.pramin_write32(instance.address + off + 4, wfi_hi);
             }
-            if self.arch_mode.is_maxwell() {
+        } else {
+            None
+        };
+        // Pre-read previous pointer values and reserve a rollback slot BEFORE mutating the
+        // instance block so any partial failure can cleanly restore or retain recovery state.
+        let prev_eng_ctx = if let Some(off) = eng_ctx_off {
+            match self.pramin_read64_checked(instance.address + off) {
+                Ok(v) => Some((off, v)),
+                Err(st) => {
+                    let _ = self.restore_non_gr_sched_mask(rl_bit);
+                    return st;
+                }
+            }
+        } else {
+            None
+        };
+        let prev_wfi = match self.pramin_read64_checked(instance.address + 0x210) {
+            Ok(v) => v,
+            Err(st) => {
+                let _ = self.restore_non_gr_sched_mask(rl_bit);
+                return st;
+            }
+        };
+        let prev_ramfc_ac = if !self.arch_mode.is_maxwell() {
+            match self.pramin_read64_checked(instance.address + 0xa8) {
+                Ok(v) => Some((v >> 32) as u32),
+                Err(st) => {
+                    let _ = self.restore_non_gr_sched_mask(rl_bit);
+                    return st;
+                }
+            }
+        } else {
+            None
+        };
+        if !self.pending_promote_rollbacks.reserve_one() {
+            let _ = self.restore_non_gr_sched_mask(rl_bit);
+            return status::NO_MEMORY;
+        }
+
+        let want_wfi = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
+        let mut touched_eng = false;
+        let mut touched_wfi = false;
+        let mut touched_ramfc = false;
+        let publish_res: Result<(), NvStatus> = (|| {
+            if let Some((off, _)) = prev_eng_ctx {
+                if let Err((st, may_have_stored)) =
+                    self.pramin_write64_checked(instance.address + off, want_wfi)
+                {
+                    touched_eng = may_have_stored;
+                    return Err(st);
+                }
+                touched_eng = true;
+            }
+            if self.arch_mode.is_legacy_8b_runlist() && self.arch_mode.is_maxwell() {
                 let fbase = match class {
                     nv_rs_core::rmapi::channel::CLASS_NVDEC_GM107
                     | nv_rs_core::rmapi::channel::CLASS_NVDEC_GM200
@@ -16247,27 +16395,51 @@ impl Engine for LiveEngine {
                     _ => None,
                 };
                 if let Some(base) = fbase {
-                    let pre_itfen = self.rd32(base + 0x048);
-                    if pre_itfen != u32::MAX && (pre_itfen & 3) != 3 {
-                        self.wr32(base + 0x048, pre_itfen | 3);
+                    let pre_itfen = self.pci_read32_checked(base + 0x048)?;
+                    if is_pri_fault_word(pre_itfen) {
+                        return Err(status::INVALID_STATE);
+                    }
+                    if (pre_itfen & 3) != 3 {
+                        self.pci_write32_checked(base + 0x048, pre_itfen | 3)?;
                     }
                 }
             }
+            if let Err((st, may_have_stored)) =
+                self.pramin_write64_checked(instance.address + 0x210, want_wfi)
+            {
+                touched_wfi = may_have_stored;
+                return Err(st);
+            }
+            touched_wfi = true;
+            if let Some(ramfc_ac) = prev_ramfc_ac {
+                touched_ramfc = true;
+                self.pramin_write32_checked(instance.address + 0xac, ramfc_ac | 0x1_0000)?;
+            }
+            self.flush_bus_checked()?;
+            Ok(())
+        })();
+
+        if let Err(st) = publish_res {
+            let mut rolled_back = true;
+            if touched_eng || touched_wfi || touched_ramfc {
+                rolled_back = self.rollback_promote_ctx_with_eng(
+                    instance.address,
+                    prev_wfi,
+                    if touched_ramfc { prev_ramfc_ac } else { None },
+                    if touched_eng { prev_eng_ctx } else { None },
+                );
+            }
+            if rolled_back {
+                let _ = self.restore_non_gr_sched_mask(rl_bit);
+            }
+            return st;
         }
-        self.pramin_write32(instance.address + 0x210, wfi_lo);
-        self.pramin_write32(instance.address + 0x214, wfi_hi);
-        if !self.arch_mode.is_maxwell() {
-            let ramfc_ac = self.pramin_read32(instance.address + 0xac);
-            self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
-        }
-        self.flush_bus();
-        let clear = rl_bit & !self.hbm_sched_held();
-        self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
-        self.flush_bus();
         if self.arch_mode.is_maxwell() && matches!(runlist, 1 | 2) {
             self.maxwell_video_live_runlists |= 1u8 << runlist;
         }
-        status::OK
+        self.restore_non_gr_sched_mask(rl_bit)
+            .err()
+            .unwrap_or(status::OK)
     }
 
     #[inline(never)]
