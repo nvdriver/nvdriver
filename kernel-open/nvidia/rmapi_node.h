@@ -61,6 +61,10 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0);
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
                                 int (*read32)(void *cookie, u64 offset, u32 *value),
                                 void (*release)(void *cookie), void *cookie);
+int nv_rs_rmapi_node_gpu_writer(struct pci_dev *pdev,
+                                int (*write32)(void *cookie, u64 offset, u32 value));
+int nv_rs_rmapi_node_gpu_writer_by_bdf(u32 domain, u8 bus, u8 slot,
+                                       int (*write32)(void *cookie, u64 offset, u32 value));
 int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc);
 int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
                                        int (*read32)(void *cookie, u64 offset, u32 *value),
@@ -77,6 +81,10 @@ bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
+bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev);
+#ifdef NV_RS_PCI_TEST_EDU
+int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id);
+#endif
 void nv_rs_rmapi_file_post(u64 owner);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);

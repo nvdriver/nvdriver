@@ -101,6 +101,9 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // GP100 runtime fallback reasons already warned about on this bind
+    // (`nv_rs_core::gpu::gp100_fallback::Fallback::bit`).
+    gp100_fallback_warned: AtomicU32,
     // Monotonic owner generation & verified 128-bit silicon fuse UUID for GV100
     // cross-rebind P0/VOLT recovery authority.
     gv100_owner_gen: u64,
@@ -594,6 +597,16 @@ impl GpuLease {
             }
         }
     }
+    /// Marks `bit` (a GP100 runtime fallback reason) as warned on this bind; true the first
+    /// time only, so each reason logs one warning per device and bind.
+    pub(crate) fn first_gp100_fallback_warning(&self, bit: u32) -> bool {
+        let previous = unsafe {
+            (*self.raw.as_ptr())
+                .gp100_fallback_warned
+                .fetch_or(bit, Ordering::AcqRel)
+        };
+        previous & bit == 0
+    }
     /// Clears the retained GP100 HBMPLL baseline once hardware restore has been verified.
     pub(crate) fn clear_gp100_hbm_baseline(&self) {
         unsafe {
@@ -806,6 +819,10 @@ impl LockedGpuRegisters {
     }
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
+    }
+    /// A new lease on this owner (for a registration that outlives the lock, such as a timer).
+    pub(crate) fn lease(&self) -> Result<GpuLease, i32> {
+        self.registers.gpu.try_clone()
     }
     pub(crate) fn devinit_progress(&self) -> &Cell<DevinitProgress> {
         unsafe { &(*self.registers.gpu.raw.as_ptr()).devinit_progress }
@@ -1195,6 +1212,7 @@ impl KernelGpu {
                 pci_dsn: 0,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                gp100_fallback_warned: AtomicU32::new(0),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),
@@ -1328,6 +1346,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp100_fallback_warned),
+                self.gp100_fallback_warned,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).gv100_owner_gen),

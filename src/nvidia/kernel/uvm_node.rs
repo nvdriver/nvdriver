@@ -75,6 +75,7 @@ unsafe extern "C" {
         first_offset: u32,
         count: u32,
     );
+    fn nv_rs_uvm_read64(cpu_ptr: *mut c_void, offset: u32) -> u64;
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
@@ -89,6 +90,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_uvm_pt_location_vid() -> bool;
     fn nv_rs_uvm_eager_budget_bytes() -> u64;
+    fn nv_rs_uvm_pt_vidmem() -> u32;
     fn nv_rs_rmapi_os_page_dma_peek_batch(
         gpu_id: u32,
         token: u64,
@@ -146,6 +148,13 @@ struct PtPage {
     /// pay zero extra allocation and `find_big_child` is a single null check.
     big_children: *mut u32,
     level: u8,
+    /// `uvm_pt_vidmem`: the video-memory page the GPU walks instead of `phys` (0: none, the
+    /// tree is in system memory). The CPU page stays the copy the driver reads and writes.
+    vram: u64,
+    /// `uvm_pt_vidmem`: 8-byte entries `[dirty_lo, dirty_hi)` changed in the CPU page and not
+    /// yet written to `vram` (empty when `dirty_lo >= dirty_hi`).
+    dirty_lo: u16,
+    dirty_hi: u16,
     coherent: bool,
     /// Not 0: in the GPU's kernel-side video memory (`phys` is its FB address, `cpu` null), stock's default page-table
     /// location ([`mmu_v2::uvm_pt_in_vidmem`]), and the generation of the allocator it came from.
@@ -299,6 +308,9 @@ fn pt_write_failed(gpu_id: u32, phys: u64, offset: u32) {
     let _ = (gpu_id, phys, offset, failures);
 }
 
+/// Entries of one 4 KiB table page.
+const PT_ENTRIES: u16 = 512;
+
 /// Frees a directory's child array ([`PtPage::children`]); null is a no-op.
 fn free_children(children: *mut u32) {
     if !children.is_null() {
@@ -327,6 +339,9 @@ struct SysmemPageTree {
     v3: bool,
     gsp_backed: bool,
     globals_mapped: bool,
+    /// True once system-memory pages have been cached into this tree's page tables, so a
+    /// later eviction or teardown knows there is cached sysmem state to invalidate.
+    has_cached_sysmem: bool,
     hold: TreeHold,
     token: u64,
     rm_space_id: u64,
@@ -342,6 +357,15 @@ struct SysmemPageTree {
     vid_lost: bool,
     dev: *mut c_void,
     root_phys: u64,
+    /// `uvm_pt_vidmem` mode of this whole tree, fixed at `init`: 0 = system memory (as before),
+    /// 1 = video memory with PDE VOL clear, 2 = video memory with PDE VOL set.
+    vidmem: u8,
+    /// The engine activation the tree's video-memory pages belong to (`LiveEngine::uvm_pt_epoch`).
+    epoch: u32,
+    /// `uvm_pt_vidmem`: the root's video-memory page (the instance-block PDB), 0 otherwise.
+    root_gpu: u64,
+    /// `uvm_pt_vidmem`: some page has entries not yet written to video memory.
+    dirty: bool,
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
@@ -383,6 +407,7 @@ impl SysmemPageTree {
             v3: false,
             gsp_backed: false,
             globals_mapped: false,
+            has_cached_sysmem: false,
             hold: TreeHold::Normal,
             token: 0,
             rm_space_id: 0,
@@ -393,6 +418,10 @@ impl SysmemPageTree {
             vid_lost: false,
             dev: ptr::null_mut(),
             root_phys: 0,
+            vidmem: 0,
+            epoch: 0,
+            root_gpu: 0,
+            dirty: false,
             pages: KernelVec::new(),
             reserved_pages: [const { KernelVec::new() }; 6],
             deferred_external_pins: KernelVec::new(),
@@ -474,6 +503,9 @@ impl SysmemPageTree {
             pending_split,
             big_children: ptr::null_mut(),
             level,
+            vram: 0,
+            dirty_lo: 0,
+            dirty_hi: 0,
             coherent: false,
             vid_gen: 0,
         };
@@ -708,11 +740,157 @@ impl SysmemPageTree {
         }
     }
 
+    /// One 8-byte store into table `idx` at byte `off`: the CPU page (the copy the driver
+    /// reads), and with `uvm_pt_vidmem` the entry is marked for [`Self::sync_vram`].
+    fn store(&mut self, idx: usize, off: u32, val: u64) {
+        let vidmem = self.vidmem != 0;
+        let Some(page) = self.pages.as_mut_slice().get_mut(idx) else {
+            return;
+        };
+        unsafe {
+            nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, page.coherent, off, val)
+        };
+        if vidmem && page.vram != 0 {
+            let entry = (off / 8) as u16;
+            if page.dirty_lo >= page.dirty_hi {
+                page.dirty_lo = entry;
+                page.dirty_hi = entry + 1;
+            } else {
+                page.dirty_lo = page.dirty_lo.min(entry);
+                page.dirty_hi = page.dirty_hi.max(entry + 1);
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// The PDB the GPU uses for this tree: the video-memory root with `uvm_pt_vidmem`.
+    fn gpu_root(&self) -> u64 {
+        if self.vidmem != 0 { self.root_gpu } else { self.root_phys }
+    }
+
+    /// The entry the GPU sees at 8-byte index `entry` of table `idx`: a leaf entry as the CPU
+    /// page holds it, a directory entry with a child re-pointed at the child's video-memory
+    /// page (video aperture, VOL per mode). The CPU page keeps the system-memory PDE.
+    fn gpu_entry(&self, idx: usize, entry: usize) -> u64 {
+        let tables = self.pages.as_slice();
+        let page = tables[idx];
+        let cpu = unsafe { ptr::read_volatile(page.cpu.cast::<u64>().add(entry)) };
+        let slot = match page.level {
+            4 => return cpu,
+            // PDE0: 16-byte dual entries; only the upper (small, 4K) half points at a table,
+            // the lower half is 0 or a 2 MiB PTE
+            3 if entry & 1 == 0 => return cpu,
+            3 => entry / 2,
+            _ => entry,
+        };
+        match mmu_v2::dir_child(self.children(idx), slot as u16, tables.len()) {
+            Some(child) => mmu_v2::make_video_pde(tables[child].vram, self.vidmem == 2),
+            None => cpu,
+        }
+    }
+
+    /// `uvm_pt_vidmem`: writes every changed entry to video memory, the deepest tables first
+    /// (a child always has a higher index than its parent, so a table is complete in video
+    /// memory before the PDE pointing at it is written), then flushes FB. Caller holds the
+    /// RM API lock. False when a PRAMIN write or the flush failed; the entries stay marked.
+    fn sync_vram(&mut self) -> bool {
+        if self.vidmem == 0 || !self.active {
+            return true;
+        }
+        if !self.dirty {
+            return true;
+        }
+        if !unsafe { RM_LOCKED } {
+            // PRAMIN only under the RM API lock; the entries stay marked for a later sync
+            return false;
+        }
+        let mut wrote = false;
+        for idx in (0..self.pages.len()).rev() {
+            let page = self.pages.as_slice()[idx];
+            if page.dirty_lo >= page.dirty_hi || page.vram == 0 {
+                continue;
+            }
+            let lo = usize::from(page.dirty_lo);
+            let hi = usize::from(page.dirty_hi).min(usize::from(PT_ENTRIES));
+            let mut cached = (usize::MAX, 0u64);
+            let mut word = |w: usize| -> u32 {
+                let entry = lo + w / 2;
+                if cached.0 != entry {
+                    cached = (entry, self.gpu_entry(idx, entry));
+                }
+                if w & 1 == 0 { cached.1 as u32 } else { (cached.1 >> 32) as u32 }
+            };
+            let phys = page.vram + lo as u64 * 8;
+            let result =
+                unsafe { rmapi_node::uvm_pt_write(self.gpu_id, phys, (hi - lo) * 2, &mut word) };
+            if let Err(error) = result {
+                unsafe { rmapi_node::uvm_pt_note(self.gpu_id, NOTE_PT_WRITE_FAILED, error as u32) };
+                return false;
+            }
+            let page = &mut self.pages.as_mut_slice()[idx];
+            page.dirty_lo = 0;
+            page.dirty_hi = 0;
+            wrote = true;
+        }
+        if wrote {
+            if let Err(error) = unsafe { rmapi_node::uvm_pt_flush(self.gpu_id) } {
+                unsafe { rmapi_node::uvm_pt_note(self.gpu_id, NOTE_PT_FLUSH_FAILED, error as u32) };
+                return false;
+            }
+        }
+        self.dirty = false;
+        refill_pt_vram(self.gpu_id, self.epoch);
+        true
+    }
+
+    /// Makes the tree's changes visible and invalidates the GPU TLB for it. Caller holds the
+    /// RM API lock. False when `uvm_pt_vidmem` could not write the changes to video memory
+    /// (the invalidate is issued anyway).
+    fn flush(&mut self) -> bool {
+        let synced = self.sync_vram();
+        unsafe { rmapi_node::flush_gpu_tlb(self.gpu_id, self.gpu_root()) };
+        synced
+    }
+
+    /// [`Self::flush`] as a status for the end of a mapping call.
+    fn flush_status(&mut self) -> NvStatus {
+        if self.flush() { status::OK } else { status::INVALID_STATE }
+    }
+
+    /// [`Self::flush`] for paths that hold only the UVM lock (`.mmap`, `vm_ops->close`): the
+    /// RM API lock is only tried. False when it was busy (or the video-memory write failed):
+    /// the caller keeps its deferred-flush bookkeeping, and with `uvm_pt_vidmem` a drain is
+    /// scheduled so the changes reach video memory soon.
+    fn flush_trylock(&mut self) -> bool {
+        if self.vidmem == 0 {
+            return unsafe { rmapi_node::flush_gpu_tlb_trylock(self.gpu_id, self.root_phys) };
+        }
+        if unsafe { RM_LOCKED } {
+            return self.flush();
+        }
+        if unsafe { nv_rs_rmapi_node_trylock() } == 0 {
+            unsafe { nv_rs_uvm_schedule_deferred_drain() };
+            return false;
+        }
+        let flushed = {
+            let _locked = RmLocked::enter();
+            self.flush()
+        };
+        unsafe { nv_rs_rmapi_node_unlock() };
+        if !flushed {
+            unsafe { nv_rs_uvm_schedule_deferred_drain() };
+        }
+        flushed
+    }
+
     fn root_vid(&self) -> bool {
         self.pages.as_slice().first().is_some_and(PtPage::vid)
     }
 
     fn init(&mut self, token: u64, gpu_id: u32, rm_space_id: u64) -> bool {
+        if self.active && self.token == token {
+            return true;
+        }
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
         self.gpu_id = gpu_id;
@@ -725,7 +903,13 @@ impl SysmemPageTree {
             self.gsp_backed = crate::ga10x::is_ga10x(gpu_id);
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.root_phys = self.pages.as_slice()[root].phys;
+            self.root_gpu = self.pages.as_slice()[root].vram;
             self.active = true;
+            if self.vidmem != 0 {
+                unsafe {
+                    rmapi_node::uvm_pt_note(gpu_id, NOTE_PT_VIDMEM_TREE, (self.root_gpu >> 12) as u32)
+                };
+            }
             true
         } else {
             if !self.dev.is_null() {
@@ -857,8 +1041,13 @@ impl SysmemPageTree {
         self.vid = None;
         self.vid_lost = false;
         self.root_phys = 0;
+        self.vidmem = 0;
+        self.epoch = 0;
+        self.root_gpu = 0;
+        self.dirty = false;
         self.active = false;
         self.globals_mapped = false;
+        self.has_cached_sysmem = false;
         self.hold = TreeHold::Normal;
     }
 
@@ -1454,6 +1643,9 @@ impl SysmemPageTree {
         }
         #[cfg(not(nv_rs_edu_guest))]
         let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
+        if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(pte) {
+            self.has_cached_sysmem = true;
+        }
         let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
         match pde0_split::write_2m(&mut entry, pte) {
             Write2m::HasTable => HugeMapResult::HasSubtable,
@@ -1503,6 +1695,9 @@ impl SysmemPageTree {
         }
         #[cfg(not(nv_rs_edu_guest))]
         let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
+        if nv_rs_core::mmu::l2_flush::is_cached_sysmem_pte(pte) {
+            self.has_cached_sysmem = true;
+        }
         self.write_pte_4k_in(va, pte, SplitTlb::Locked)
     }
 
@@ -2441,6 +2636,157 @@ static mut PT_DMA_SCRATCH: [u64; 512] = [0; 512];
 static mut PENDING_TREE_RETRY_CURSOR: usize = 0;
 const PENDING_TREE_RETRY_BATCH: usize = 8;
 
+/// True while this thread's entry point holds the RM API lock (`nv_rs_rmapi_node_lock`) as
+/// well as the UVM lock: ioctl, file release, the deferred drain, the fault worker, unload,
+/// and [`SysmemPageTree::flush_trylock`] after a successful try. `uvm_pt_vidmem` touches
+/// the engine (VRAM allocator, PRAMIN window) only then. Guarded by the UVM lock.
+static mut RM_LOCKED: bool = false;
+
+/// Sets [`RM_LOCKED`] for a scope and puts the previous value back.
+struct RmLocked(bool);
+
+impl RmLocked {
+    fn enter() -> Self {
+        let previous = unsafe { RM_LOCKED };
+        unsafe { RM_LOCKED = true };
+        Self(previous)
+    }
+}
+
+impl Drop for RmLocked {
+    fn drop(&mut self) {
+        unsafe { RM_LOCKED = self.0 };
+    }
+}
+
+/// `uvm_pt_vidmem` bringup notes (`bringup note 5554000n value`).
+/// 1: a tree in video memory, value = root page >> 12 (once per GPU VA space).
+const NOTE_PT_VIDMEM_TREE: u32 = 0x5554_0001;
+/// 2: no video-memory page for a table (mapping failed), value = tables in the tree.
+const NOTE_PT_NO_VRAM: u32 = 0x5554_0002;
+/// 3: a PRAMIN page-table write failed, value = error.
+const NOTE_PT_WRITE_FAILED: u32 = 0x5554_0003;
+/// 4: the FB flush after page-table writes failed, value = error.
+const NOTE_PT_FLUSH_FAILED: u32 = 0x5554_0004;
+/// 5: the parameter is set but this tree stays in system memory (not a live Pascal engine,
+/// MMU format 3, or no RM API lock), value = the parameter.
+const NOTE_PT_SYSMEM_TREE: u32 = 0x5554_0005;
+
+/// One video-memory page made for `uvm_pt_vidmem` tables. Pages are never given back to the
+/// engine's allocator (it cannot free); a destroyed tree's pages come back here for the next
+/// tree of the same GPU and engine activation. `gpu_id == 0` marks a dead entry.
+#[derive(Clone, Copy)]
+struct PtVram {
+    gpu_id: u32,
+    epoch: u32,
+    vram: u64,
+    free: bool,
+}
+
+static mut PT_VRAM_POOL: KernelVec<PtVram> = KernelVec::new();
+
+/// Free pages kept ready for trees that grow on paths without the RM API lock (`.mmap`).
+const PT_VRAM_RESERVE: usize = 16;
+
+/// Records `vram` in the pool (in a dead entry if there is one).
+fn register_pt_vram(entry: PtVram) -> bool {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(PT_VRAM_POOL) };
+    if let Some(slot) = pool.iter_mut().find(|p| p.gpu_id == 0) {
+        *slot = entry;
+        return true;
+    }
+    pool.push(entry).is_some()
+}
+
+/// A page for a table of GPU `gpu_id` in activation `epoch`: a free pooled one, else (only
+/// with the RM API lock held) a fresh one from the engine. Entries of an older activation of
+/// the GPU are dropped on the way, never handed out.
+fn take_pt_vram(gpu_id: u32, epoch: u32) -> Option<u64> {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(PT_VRAM_POOL) };
+    for slot in pool.iter_mut() {
+        if slot.gpu_id == gpu_id && slot.epoch != epoch {
+            slot.gpu_id = 0;
+            slot.free = false;
+        }
+    }
+    if let Some(slot) = pool
+        .iter_mut()
+        .find(|p| p.gpu_id == gpu_id && p.epoch == epoch && p.free)
+    {
+        slot.free = false;
+        return Some(slot.vram);
+    }
+    if !unsafe { RM_LOCKED } {
+        return None;
+    }
+    let vram = unsafe { rmapi_node::uvm_pt_alloc_vram(gpu_id) }?;
+    // unrecorded, the page still serves this table; it is recorded when the tree goes
+    let _ = register_pt_vram(PtVram {
+        gpu_id,
+        epoch,
+        vram,
+        free: false,
+    });
+    Some(vram)
+}
+
+/// Returns a page of a destroyed tree to the pool.
+fn release_pt_vram(gpu_id: u32, epoch: u32, vram: u64) {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(PT_VRAM_POOL) };
+    if let Some(slot) = pool
+        .iter_mut()
+        .find(|p| p.gpu_id == gpu_id && p.epoch == epoch && p.vram == vram)
+    {
+        slot.free = true;
+        return;
+    }
+    // not recorded (the pool could not grow at allocation): one more try, else it is lost
+    let _ = register_pt_vram(PtVram {
+        gpu_id,
+        epoch,
+        vram,
+        free: true,
+    });
+}
+
+/// Tops the free pages of `gpu_id` / `epoch` up to [`PT_VRAM_RESERVE`]. RM API lock held.
+fn refill_pt_vram(gpu_id: u32, epoch: u32) {
+    if !unsafe { RM_LOCKED } {
+        return;
+    }
+    let pool = unsafe { &*ptr::addr_of!(PT_VRAM_POOL) };
+    let free = pool
+        .iter()
+        .filter(|p| p.gpu_id == gpu_id && p.epoch == epoch && p.free)
+        .count();
+    for _ in free..PT_VRAM_RESERVE {
+        let Some(vram) = (unsafe { rmapi_node::uvm_pt_alloc_vram(gpu_id) }) else {
+            return;
+        };
+        if !register_pt_vram(PtVram {
+            gpu_id,
+            epoch,
+            vram,
+            free: true,
+        }) {
+            return;
+        }
+    }
+}
+
+/// Writes every tree's pending `uvm_pt_vidmem` changes to video memory and invalidates its
+/// TLB: the end of each entry point that holds the RM API lock, for changes made where the
+/// lock was busy (`.mmap`, `vm_ops->close`). Only `uvm_pt_vidmem` trees are ever dirty.
+/// RM API lock held.
+fn sync_all_trees() {
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    for tree in trees.iter_mut() {
+        if tree.active && tree.dirty {
+            let _ = tree.flush();
+        }
+    }
+}
+
 /// Owner of a kept page tree or semaphore pool once its file is gone (`nv_rs_uvm_file_release`): no file has this
 /// address, so nothing a later file does finds or reuses them.
 const KEPT_OWNER: usize = usize::MAX;
@@ -3011,6 +3357,23 @@ impl SemaphorePoolTable {
             pool.owner = KEPT_OWNER;
             pool.free_if_unmapped();
         }
+    }
+
+    fn destroy_all(&mut self, free_pages: bool) {
+        // Pages live in each pool (`SemPool::pages`), not in a central table: free every
+        // pool's CPU pages when the L2 eviction succeeded, otherwise retain (leak) them so a
+        // failed eviction never returns a page the GPU may still be walking.
+        if free_pages {
+            for pool in self.pools.iter_mut() {
+                for &cpu in pool.pages.iter() {
+                    if !cpu.is_null() {
+                        unsafe { nv_rs_uvm_free_pt_page(cpu) };
+                    }
+                }
+                pool.pages.clear_and_free();
+            }
+        }
+        self.pools.clear_and_free();
     }
 }
 
@@ -3933,7 +4296,7 @@ impl Backend for KernelUvmBackend {
         if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
             return Ok(status::OK);
         }
-        let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
+        let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
                 Ok(found) => found,
                 Err(st) => return Ok(st),
@@ -3943,7 +4306,7 @@ impl Backend for KernelUvmBackend {
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
-        if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+        if graphics && ctx_vram != 0 && ctx_size != 0 {
             out.resources[0] = ChannelResource {
                 id: 0,
                 descriptor: ctx_vram,
@@ -3989,7 +4352,7 @@ impl Backend for KernelUvmBackend {
                     for j in 0..i {
                         tree.unmap_page_4k(va + j * PAGE_4K);
                     }
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    let _ = tree.flush();
                 }
                 return Ok(status::NO_MEMORY);
             }
@@ -4044,7 +4407,7 @@ impl Backend for KernelUvmBackend {
             if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
                 if !map_global_ctx_buffers(tree, &globals) {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    let _ = tree.flush();
                     return Ok(status::NO_MEMORY);
                 }
                 tree.globals_mapped = true;
@@ -4052,7 +4415,7 @@ impl Backend for KernelUvmBackend {
         }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            let _ = tree.flush();
         }
         Ok(st)
     }
@@ -4249,7 +4612,7 @@ impl Backend for KernelUvmBackend {
             for i in 0..(length / PAGE_4K) {
                 tree.unmap_page_4k(base + i * PAGE_4K);
             }
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            let _ = tree.flush();
         }
         Ok(())
     }
@@ -4354,11 +4717,9 @@ impl Backend for KernelUvmBackend {
             }
             unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
             if !on_demand {
-                for tree in trees.iter() {
+                for tree in trees.iter_mut() {
                     if takes_owner_mappings(tree, owner) {
-                        if !unsafe {
-                            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
-                        } {
+                        if !tree.flush_trylock() {
                             TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
                         }
                     }
@@ -4367,9 +4728,9 @@ impl Backend for KernelUvmBackend {
             return Ok(status::NO_MEMORY);
         }
         if !on_demand {
-            for tree in trees.iter() {
+            for tree in trees.iter_mut() {
                 if takes_owner_mappings(tree, owner) {
-                    if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                    if !tree.flush_trylock() {
                         TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
                     }
                 }
@@ -4508,7 +4869,7 @@ impl Backend for KernelUvmBackend {
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
             if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
                 if i > 0 {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    let _ = tree.flush();
                 }
                 return Ok(status::NO_MEMORY);
             }
@@ -4952,7 +5313,7 @@ impl FaultPageMapper for ManagedFaultMapper {
                                     if is_faulting {
                                         mapped_faulting = true;
                                     }
-                                    target_pdb = tree.root_phys;
+                                    target_pdb = tree.gpu_root();
                                     continue;
                                 }
                             }
@@ -4973,7 +5334,7 @@ impl FaultPageMapper for ManagedFaultMapper {
                     if is_faulting {
                         mapped_faulting = true;
                     }
-                    target_pdb = tree.root_phys;
+                    target_pdb = tree.gpu_root();
                 }
             }
         }
@@ -4984,6 +5345,12 @@ impl FaultPageMapper for ManagedFaultMapper {
         };
         if !ok {
             return FaultMapResult::Cancel;
+        }
+        // `uvm_pt_vidmem`: the new entries reach video memory before the replay's invalidate
+        for tree in trees.iter_mut() {
+            if tree.active && tree.vidmem != 0 && !tree.sync_vram() {
+                return FaultMapResult::Cancel;
+            }
         }
         let pdb_phys = if active_trees == 1 { target_pdb } else { 0 };
         FaultMapResult::Mapped { pdb_phys }
@@ -5013,6 +5380,7 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
         if !cancelled_va_out.is_null() {
             ptr::write(cancelled_va_out, 0);
         }
+        let _locked = RmLocked::enter();
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
         let serviced = with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper));
         if let Some((summary, cancelled_gpu_id)) = serviced {
@@ -5187,6 +5555,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
         }
+        let _locked = RmLocked::enter();
         drain_deferred_tlb_and_frees(rm_lock_held);
         let slice = if length == 0 {
             &mut []
@@ -5446,6 +5815,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
 /// [`nv_rs_uvm_file_release`] under [`with_rmapi_lock`].
 unsafe fn release_file(file: *mut UvmFile) {
     unsafe {
+        let _locked = RmLocked::enter();
         let owner = file as usize;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
         let mut backend = KernelUvmBackend {
@@ -5485,6 +5855,7 @@ unsafe fn release_file(file: *mut UvmFile) {
         #[cfg(feature = "host")]
         let _ = pending;
         drain_deferred_tlb_and_frees(true);
+        sync_all_trees();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
 }
@@ -5667,6 +6038,12 @@ unsafe fn cleanup() {
 
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        // Evict GPU-cacheable sysmem lines from L2 before the backing pages go away.
+        for tree in trees.iter_mut() {
+            if tree.active && tree.has_cached_sysmem {
+                let _ = rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id);
+            }
+        }
         retire_page_trees(trees.as_mut_slice(), pools, |_| true);
         for pool in pools.pools.iter_mut() {
             pool.free_pages();
@@ -7808,6 +8185,7 @@ mod tests {
 
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
+        (&mut *ptr::addr_of_mut!(PT_VRAM_POOL)).clear_and_free();
     }
 
     fn expected_sysmem_pte(phys: u64, v3: bool) -> u64 {

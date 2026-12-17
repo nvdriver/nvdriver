@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw")
+PACKS = ("gv100.fw", "gm20x.fw", "gp100.fw", "gp10x.fw", "gp107-acr.fw", "gp107-pmu.fw")
 FIRMWARE = Path("nvidia-rs/580.178.04")
 STAGED = Path("target/firmware") / FIRMWARE
 RM_OBJECT = Path("nvidia-580.178.04/nvidia/nv-kernel.o_binary")
@@ -87,13 +87,17 @@ class InstallPreGspFirmware(unittest.TestCase):
             for name in staged:
                 (work / STAGED / name).write_bytes(b"staged")
             (work / "tools").mkdir()
+            # install.sh sources tools/stage_ad102_firmware.sh under EXTRACT_FIRMWARE=1;
+            # provide the real script (it is a no-op when no Ada GPU is present).
+            shutil.copyfile(ROOT / "tools" / "stage_ad102_firmware.sh",
+                            work / "tools" / "stage_ad102_firmware.sh")
             (work / "tools/extract_gv100_firmware.py").write_text(f"""
 from pathlib import Path
 import sys
 
 with Path("extract-args").open("a") as log:
     print(*sys.argv[1:], file=log)
-family = sys.argv[-1]
+family = sys.argv[-1].lstrip("-")
 stage = Path({str(STAGED)!r})
 stage.mkdir(parents=True, exist_ok=True)
 for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
@@ -138,7 +142,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def assert_extracts_missing_packs(self, staged, families):
         args, installed, _, _, _ = self.exercise(staged)
         self.assertEqual(args, [
-            f"--rm-object /usr/src/{RM_OBJECT} --family {family}" for family in families
+            f"--rm-object /usr/src/{RM_OBJECT} --{family}" if family.startswith("gp107-")
+            else f"--rm-object /usr/src/{RM_OBJECT} --family {family}"
+            for family in families
         ])
         self.assertEqual(installed, {
             name: b"staged" if name in staged else b"extracted" for name in PACKS
@@ -152,7 +158,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 )
 
     def test_extracts_maxwell_and_pascal_when_only_volta_is_staged(self):
-        self.assert_extracts_missing_packs(["gv100.fw"], ["gm20x", "gp100", "gp10x"])
+        self.assert_extracts_missing_packs(
+            ["gv100.fw"],
+            ["gm20x", "gp100", "gp10x", "gp107-acr", "gp107-pmu"],
+        )
 
     def test_extracts_with_no_staging_directory(self):
         self.assert_extracts_missing_packs([], ["all"])

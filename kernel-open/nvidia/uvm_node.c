@@ -5,6 +5,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -34,6 +35,12 @@ struct nv_rs_external_map_diagnostic {
 };
 
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
+
+static unsigned int uvm_pt_vidmem;
+module_param(uvm_pt_vidmem, uint, 0400);
+MODULE_PARM_DESC(uvm_pt_vidmem, "Pascal only: 1 = every page-table page of a UVM client address space (root and all lower levels) in video memory, PDEs with the video aperture and VOL clear, instance-block PDB targeting video memory with VOL clear; 2 = the same with VOL set in the PDEs (as NVIDIA's public UVM source writes them); 0 = page tables in system memory as before; other values are taken as 0 (default: 0)");
+unsigned int nv_rs_uvm_pt_vidmem(void);
+unsigned int nv_rs_uvm_pt_vidmem(void) { return uvm_pt_vidmem; }
 
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
@@ -68,6 +75,8 @@ static DEFINE_MUTEX(nv_rs_uvm_lock);
 void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
+/* rmapi_node.c: bringup note 0x4c4703f8 when the release below held the locks 500 ms or more. */
+void nv_rs_uvm_hold_note(u64 ns);
 
 bool nv_rs_uvm_drain_deferred_work(void);
 extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
@@ -127,6 +136,7 @@ void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                      const u64 *vals, u32 count);
 void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent, u32 first_offset, u32 count);
+u64 nv_rs_uvm_read64(void *cpu_ptr, u32 offset);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
@@ -381,26 +391,34 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (!dev)
         return (u64)PFN_PHYS(page_to_pfn(page));
-    /* Hold a page reference across the lifetime of the DMA mapping so concurrent
-     * page release cannot reuse the page before dma_unmap_page() completes. */
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    if (!nv_rs_rmapi_gpu_device_live(gpu_id, dev))
+        goto put_dev;
+    /* Hold a page reference until DMA is unmapped or the backing is retained. */
     get_page(page);
     dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
-    if (dma_mapping_error(dev, dma)) {
-        put_page(page);
-        put_device(dev);
-        return 0;
+    if (!dma_mapping_error(dev, dma)) {
+        rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
+        if (rc == 0) {
+            mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+            return (u64)dma;
+        }
+        if (rc != 1)
+            existing = 0;
+        dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
     }
-
-    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
-    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-    if (rc == 0)
-        return (u64)dma;
-
-    dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
     put_page(page);
+put_dev:
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     put_device(dev);
-    return rc == 1 ? existing : 0;
+    return existing;
+}
+
+static void nv_rs_uvm_unmap_dma_record(const struct nv_rs_uvm_cpu_dma_record *rec)
+{
+    dma_unmap_page(rec->dev, (dma_addr_t)rec->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+    put_page(rec->page);
+    put_device(rec->dev);
 }
 
 /* Read-only batch of already mapped pages, never creates a DMA mapping.
@@ -424,27 +442,17 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
 
     if (!cpu_ptr)
         return;
-    for (;;) {
-        bool found;
-
-        mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_cpu(cpu_ptr, &rec);
-        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-        if (!found)
-            break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
-    }
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    while (nv_rs_uvm_dma_pop_cpu(cpu_ptr, &rec))
+        nv_rs_uvm_unmap_dma_record(&rec);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
 }
 
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
 {
     struct nv_rs_uvm_cpu_dma_record records[16] = {};
     u32 dead_head;
 
-    if (!dev)
-        return;
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
     dead_head = nv_rs_uvm_dma_detach_dev(dev);
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
@@ -457,12 +465,22 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
         if (!count)
             break;
         for (i = 0; i < count; i++) {
-            dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
-                           PAGE_SIZE, DMA_BIDIRECTIONAL);
-            put_page(records[i].page);
-            put_device(records[i].dev);
+            /* An unfenced GPU may still use this page. Keep its reference. */
+            if (dma_quiesced) {
+                dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
+                               PAGE_SIZE, DMA_BIDIRECTIONAL);
+                put_page(records[i].page);
+                put_device(records[i].dev);
+            }
         }
     }
+}
+
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    if (!dev)
+        return;
+    nv_rs_uvm_retire_gpu_dma(dev, true);
 }
 
 void nv_rs_uvm_retire_pci_dma(struct device *dev)
@@ -626,6 +644,13 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     first_offset, NULL, count);
 }
 
+u64 nv_rs_uvm_read64(void *cpu_ptr, u32 offset)
+{
+    if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64))
+        return READ_ONCE(*(u64 *)((u8 *)cpu_ptr + offset));
+    return 0;
+}
+
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 {
     struct vm_area_struct *vma = vma_ptr;
@@ -684,14 +709,17 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 static int nv_rs_uvm_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
+    u64 t_locked;
     (void)inode;
     if (!handle)
         return 0;
     nv_rs_rmapi_node_lock();
+    t_locked = ktime_get_ns();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    nv_rs_uvm_hold_note(ktime_get_ns() - t_locked);
     kvfree(handle->state);
     kfree(handle);
     return 0;

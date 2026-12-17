@@ -136,6 +136,23 @@ impl Gp100InfoRom {
         out[0] != 0
     }
 
+    /// Step code for the bring-up note: 0 everything read; 2 no area (or a failed read,
+    /// which leaves the record cleared); 3 no object header read; 4 IMG incomplete; 5 OBD
+    /// incomplete. (1 is used by the caller: no slot.)
+    pub fn step_code(&self) -> u32 {
+        if !self.found {
+            2
+        } else if self.version_count == 0 {
+            3
+        } else if !self.img_valid {
+            4
+        } else if !self.obd_valid {
+            5
+        } else {
+            0
+        }
+    }
+
     /// Clears every field in place, without a bulk copy.
     #[inline(never)]
     pub fn clear(&mut self) {

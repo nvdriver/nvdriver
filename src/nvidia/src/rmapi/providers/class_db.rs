@@ -25,6 +25,7 @@
 //!   from the list (0xc3b5 stays through the other engines) but it changes the engine table.
 //!
 //! Not modelled: the registry key `SuppressClassList` (absent).
+use super::class_db_gp100::DESCRIPTORS as GP100_DESCRIPTORS;
 use super::class_db_gv100::DESCRIPTORS;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -130,9 +131,12 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     }
 }
 
-/// Raw engine ownership in attach order, after the stage's engine deletions.
+/// Raw engine ownership in attach order, after the stage's engine deletions. GP100 and GP104
+/// have tables of their own; every other chip takes the GV100 table.
 pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    let descriptors = if matches!(arch, [0x130, 4, _]) {
+    let descriptors: &'static [(u32, u32)] = if is_gp100(arch) {
+        &GP100_DESCRIPTORS
+    } else if matches!(arch, [0x130, 4, _]) {
         super::class_db_gp104::DESCRIPTORS
     } else {
         &DESCRIPTORS
@@ -147,16 +151,32 @@ pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item 
     })
 }
 
+/// GP100 (`arch[0] == 0x130 && arch[1] == 0`) has a class list of its own
+/// (`class_db_gp100`), in NVIDIA's order and with the Pascal class numbers already in it.
+const fn is_gp100(arch: [u32; 3]) -> bool {
+    arch[0] == 0x130 && arch[1] == 0
+}
+
 /// The database records in order: `_nv030181rm`, then the deletions of the stage.
 pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     stage_records([0x140, 0, 0], stage)
 }
 
+/// Architecture-aware class database records (Maxwell, Pascal, Volta).
+///
+/// Pascal GP102..GP108 (`arch[0] == 0x130 && arch[1] != 0`) expose both `PASCAL_DMA_COPY_B`
+/// (`0xc1b5`) and `PASCAL_DMA_COPY_A` (`0xc0b5`) on active copy engines (Nouveau `ce/gp102.c`,
+/// stock GP102 `#371`/`#424`). Appending `(0xc0b5, engine)` contiguously lets adjacent-dedup
+/// class lists emit it once while `engine_object` accepts `0xc0b5` on any non-stubbed CE.
 /// The original GP104 table already includes both copy classes with their own engine sets.
+///
+/// GP100 and GP104 take their records from their own tables as they are; every other chip
+/// maps the GV100 records.
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
     let gp104 = matches!(arch, [0x130, 4, _]);
+    let own_table = gp104 || is_gp100(arch);
     let base = stage_records(arch, stage).filter_map(move |(class, engine)| {
-        let mapped = if gp104 {
+        let mapped = if own_table {
             class
         } else {
             map_class_for_arch(arch, class)?
@@ -238,6 +258,127 @@ mod tests {
             gone,
             [0x73, 0xc370, 0xc371, 0xc372, 0xc373, 0xc37a, 0xc37b, 0xc37d, 0xc37e]
         );
+    }
+
+    /// NVIDIA's 580.178.04 answer to 0x00800292 on both Tesla P100s (97 classes, display
+    /// fused off), in order.
+    const GP100_STOCK_CLASSES: [u32; 97] = [
+        0xf, 0x906f, 0x90cc, 0x93, 0x83de, 0x90, 0x100, 0x101, 0xb1cc, 0xb2cc, 0x900e, 0x20, 0x92,
+        0x2, 0x80, 0x5, 0x78, 0x7e, 0x79, 0x90ce, 0x76, 0xb1, 0x82, 0x83, 0x81, 0xc2, 0x3f, 0x3e,
+        0x71, 0x0, 0x41, 0x1, 0x4, 0x2081, 0x2082, 0x2080, 0x208f, 0x30f1, 0xdb, 0x402c, 0x9010,
+        0xa0bc, 0xa0bd, 0x50, 0x90cd, 0xc1, 0xe0, 0xfe, 0x90e8, 0xda, 0xb297, 0x91, 0x83df, 0xc574,
+        0x90e0, 0x9067, 0x902d, 0x90f1, 0x844c, 0x9072, 0x90ec, 0x907f, 0x90e1, 0x90e7, 0x90e6,
+        0x9074, 0x9096, 0xa0e1, 0xa0e0, 0xc0e1, 0xc0e0, 0xc076, 0x85b6, 0xa06c, 0xa080, 0xa140,
+        0xb069, 0x60, 0x40, 0x70, 0x7d, 0x5080, 0x50a0, 0x503b, 0x503c, 0x95a1, 0xa081, 0xa082,
+        0xa084, 0xc1b0, 0xc1b7, 0xc097, 0xc06f, 0xc0c0, 0xc0b5, 0xc572, 0xde,
+    ];
+
+    fn listed(arch: [u32; 3], stage: Stage) -> Vec<u32> {
+        let mut list = [0u8; 800];
+        let count = class_list_for_arch(arch, stage, CLASS_LIST_CAPACITY, &mut list).unwrap();
+        (0..count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect()
+    }
+
+    /// The records every chip got before GP100 had a list of its own: GV100's, mapped.
+    fn mapped_gv100_records(arch: [u32; 3], stage: Stage) -> Vec<(u32, u32)> {
+        // GM107 has a single NVENC; the GV100 list has three. The baseline must drop the same
+        // two encoders `stage_records` drops for GM107, or the "other chips keep the GV100
+        // records" comparison would flag master's stock-GTX-850M media fix as a regression.
+        let gm107 = matches!(arch, [0x110, 7, _]);
+        let mut out: Vec<(u32, u32)> = records(stage)
+            .filter(|(_, engine)| !(gm107 && matches!(engine, 0xe97b_6c01 | 0xe97b_6c02)))
+            .filter_map(|(class, engine)| {
+                map_class_for_arch(arch, class).map(|mapped| (mapped, engine))
+            })
+            .collect();
+        if arch[0] == 0x130 && arch[1] != 0 {
+            out.extend(
+                records(stage)
+                    .filter(|(class, _)| *class == 0xc3b5)
+                    .map(|(_, engine)| (0xc0b5, engine)),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn gp100_class_list_is_nvidias() {
+        let gp100 = [0x130, 0, 0xa1];
+        // After the sweep, and after the copy-engine update with CE3..CE8 stubbed (P100 PCIe).
+        for stage in [Stage::Swept(ABSENT), Stage::Loaded(ABSENT, 0x1f8)] {
+            assert_eq!(listed(gp100, stage), GP100_STOCK_CLASSES);
+        }
+        // The Pascal media classes are listed on their GV100 engines.
+        let records: Vec<(u32, u32)> = records_for_arch(gp100, Stage::Swept(ABSENT)).collect();
+        assert!(records.contains(&(0xc1b0, 0x8f99_e100)));
+        for nvenc in 0..3 {
+            assert!(records.contains(&(0xc1b7, 0xe97b_6c00 + nvenc)));
+        }
+        for gone in [0xc365, 0xb6b9, 0xa083, 0xc3b0, 0xc3b7, 0xc3e0, 0xc3e1] {
+            assert!(records.iter().all(|(class, _)| *class != gone), "{gone:#x}");
+        }
+    }
+
+    #[test]
+    fn gp100_keeps_the_records_of_the_classes_it_had() {
+        // Every class GP100 listed before keeps exactly its engine descriptors (the channel,
+        // compute and copy objects are admitted by them), and with display present the
+        // display classes are still there.
+        let gp100 = [0x130, 0, 0xa1];
+        for stage in [
+            Stage::Constructed,
+            Stage::Swept(ABSENT),
+            Stage::Swept(PRESENT),
+            Stage::Loaded(ABSENT, 0x1f8),
+        ] {
+            let old = mapped_gv100_records(gp100, stage);
+            let new: Vec<(u32, u32)> = records_for_arch(gp100, stage).collect();
+            for (class, _) in &new {
+                if old.iter().any(|(c, _)| c == class) {
+                    let a: Vec<_> = old.iter().filter(|(c, _)| c == class).collect();
+                    let b: Vec<_> = new.iter().filter(|(c, _)| c == class).collect();
+                    assert_eq!(a, b, "{class:#x} in {stage:?}");
+                }
+            }
+            let new_classes = [0xa0e0, 0xa0e1, 0xc0e0, 0xc0e1, 0xc1b0, 0xc1b7];
+            for (class, _) in &old {
+                let dropped = [0xc365, 0xb6b9, 0xa083, 0xc3b0, 0xc3b7, 0xc3e0, 0xc3e1];
+                assert!(
+                    dropped.contains(class) || new.iter().any(|(c, _)| c == class),
+                    "{class:#x} lost in {stage:?}"
+                );
+            }
+            for (class, _) in &new {
+                assert!(
+                    new_classes.contains(class) || old.iter().any(|(c, _)| c == class),
+                    "{class:#x} added in {stage:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn other_chips_keep_the_mapped_gv100_records() {
+        for arch in [
+            [0x110, 7, 0xa1],
+            [0x120, 4, 0xa1],
+            [0x130, 2, 0xa1],
+            [0x130, 7, 0xa1],
+            [0x140, 0, 0xa1],
+            [0x160, 2, 0xa1],
+            [0x170, 2, 0xa1],
+        ] {
+            for stage in [
+                Stage::Constructed,
+                Stage::Swept(ABSENT),
+                Stage::Loaded(PRESENT, 0x1f0),
+            ] {
+                let new: Vec<(u32, u32)> = records_for_arch(arch, stage).collect();
+                assert_eq!(new, mapped_gv100_records(arch, stage), "{arch:#x?}");
+            }
+        }
     }
 
     #[test]

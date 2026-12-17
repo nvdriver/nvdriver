@@ -130,6 +130,19 @@ pub const fn make_single_pde(phys: u64, is_video: bool) -> u64 {
     addr_bits | aperture | PDE_VOL_TRUE
 }
 
+/// A version-2 PDE (PDE3..PDE1, or the small half of PDE0) to a table in video memory with
+/// VOL as given: [`make_single_pde`] with the video aperture, VOL cleared unless `volatile`.
+/// Used by nvidia_rs's `uvm_pt_vidmem` mode, which keeps client page tables in video memory.
+#[inline]
+pub const fn make_video_pde(phys: u64, volatile: bool) -> u64 {
+    let pde = make_single_pde(phys, true);
+    if volatile {
+        pde
+    } else {
+        pde & !PDE_VOL_TRUE
+    }
+}
+
 /// Exact `big_half_pde_pascal` / `big_half_pde_volta` (580.178.04 `uvm_pascal_mmu.c:91-119`,
 /// `uvm_volta_mmu.c:95-123`, `src/common/inc/swref/published/pascal/gp100/dev_mmu.h:98-104`),
 /// lower 64 bits of the 128-bit PDE0 dual entry pointing to a 64 KiB page table (`32` entries
@@ -411,6 +424,50 @@ pub const fn external_mapping_attributes(
     Ok((prot, cached))
 }
 
+/// Maps `UvmGpuMappingAttributes` (`mapping_type`, `caching_type`) to `(Protection, cached)`
+/// matching `uvm_mem_translate_gpu_attributes` / `uvm_map_external_allocation_on_gpu`.
+/// When `caching_type == 0` (`Default`), honors the RM memory object's `default_cached`
+/// (`NVOS32_ATTR2_GPU_CACHEABLE` / `NVOS02_FLAGS_GPU_CACHEABLE`): vidmem defaults to cached,
+/// sysmem defaults to uncached unless allocated with `GPU_CACHEABLE_YES`.
+#[inline]
+pub const fn decode_external_attrs(
+    mapping_type: u32,
+    caching_type: u32,
+    default_cached: bool,
+) -> (Protection, bool) {
+    let prot = match mapping_type {
+        3 => Protection::ReadOnly,
+        2 => Protection::ReadWrite,
+        // 0 = Default, 1 = ReadWriteAtomic
+        _ => Protection::ReadWriteAtomic,
+    };
+    let cached = match caching_type {
+        1 => false, // ForceUncached
+        2 => true,  // ForceCached
+        _ => default_cached,
+    };
+    (prot, cached)
+}
+
+/// Upper bound of the page-table pages (4 KiB each; a PDE0 table counted as one page) that
+/// mapping `bytes` at any 4 KiB-aligned VA can add below an existing PDE3: per level, the
+/// aligned regions a range of `bytes` can touch, `ceil(bytes / span) + 1`: PTE tables (2 MiB
+/// each), PDE0 tables (512 MiB), PDE1 tables (256 GiB), PDE2 tables (128 TiB). 0 bytes needs
+/// nothing. Lets a caller refuse a mapping up front instead of failing halfway through it.
+pub const fn table_pages_worst_case(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    const SPANS: [u64; 4] = [1 << 21, 1 << 29, 1 << 38, 1 << 47];
+    let mut pages = 0u64;
+    let mut level = 0;
+    while level < SPANS.len() {
+        pages = pages.saturating_add(bytes.div_ceil(SPANS[level]).saturating_add(1));
+        level += 1;
+    }
+    pages
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -447,6 +504,49 @@ mod tests {
         ] {
             assert!(body.contains("external_mapping_attributes("));
             assert!(body.contains("backing.device_read_only"));
+        }
+    }
+
+    #[test]
+    fn table_pages_worst_case_bounds_every_alignment() {
+        assert_eq!(table_pages_worst_case(0), 0);
+        // One page: one table per level at most.
+        assert_eq!(table_pages_worst_case(PAGE_4K), 8);
+        // 2 MiB can straddle two PTE tables.
+        assert_eq!(table_pages_worst_case(PAGE_2M), 2 + 2 + 2 + 2);
+        assert_eq!(table_pages_worst_case(PAGE_2M + PAGE_4K), 3 + 2 + 2 + 2);
+        // 600 MiB: 300 + 1 PTE tables, 2 + 1 PDE0 tables, 2 + 2.
+        assert_eq!(table_pages_worst_case(600 << 20), 301 + 3 + 2 + 2);
+        // No overflow at the extreme.
+        assert!(table_pages_worst_case(u64::MAX) > u64::MAX >> 22);
+        // The bound holds for ranges that start anywhere: count the distinct tables a range
+        // really touches at each level and compare.
+        let touched = |va: u64, bytes: u64| -> u64 {
+            let last = va + bytes - 1;
+            [21u32, 29, 38, 47]
+                .iter()
+                .map(|shift| (last >> shift) - (va >> shift) + 1)
+                .sum()
+        };
+        for bytes in [
+            PAGE_4K,
+            0x3000,
+            PAGE_2M - PAGE_4K,
+            PAGE_2M,
+            PAGE_2M + PAGE_4K,
+            0x61_0000,
+        ] {
+            for va in [
+                0x1_0000_0000u64,
+                0x1_001f_f000,
+                0x1_1fff_f000,
+                0x3f_ffff_f000,
+            ] {
+                assert!(
+                    touched(va, bytes) <= table_pages_worst_case(bytes),
+                    "{va:x} {bytes:x}"
+                );
+            }
         }
     }
 
@@ -501,6 +601,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn video_pde_encodings() {
+        // video aperture (2:1 = 1), address 0x201000 >> 12 at bits 8.., VOL bit 3 as asked
+        assert_eq!(make_video_pde(0x20_1000, false), 0x2_0102);
+        assert_eq!(make_video_pde(0x20_1000, true), 0x2_010a);
+        assert_eq!(make_video_pde(0x3_fdb8_6000, false), (0x3f_db86 << 8) | 2);
+        assert_eq!(
+            make_video_pde(0x20_1000, true),
+            make_single_pde(0x20_1000, true)
+        );
     }
 
     #[test]
@@ -1004,5 +1116,23 @@ mod tests {
     fn rate_limited_note_prints_the_first_four_then_powers_of_two() {
         let printed: std::vec::Vec<u32> = (1..=100).filter(|&n| rate_limited_note(n)).collect();
         assert_eq!(printed, [1, 2, 3, 4, 8, 16, 32, 64]);
+    }
+
+    #[test]
+    fn decode_external_attrs_honors_default_cached_and_overrides() {
+        // Default caching (0) follows the RM object's gpu_cacheable attribute.
+        let (prot, cached) = decode_external_attrs(1, 0, true);
+        assert_eq!((prot, cached), (Protection::ReadWriteAtomic, true));
+        // GPU_CACHEABLE_YES coherent sysmem -> VOL=0 (0x05), allowing L2 semaphore hits.
+        assert_eq!(make_pte_4k(0x1_2345_6000, false, prot, cached), 0x1234_5605);
+
+        let (prot, cached) = decode_external_attrs(1, 0, false);
+        assert_eq!((prot, cached), (Protection::ReadWriteAtomic, false));
+        // Default sysmem (GPU_CACHEABLE_NO) -> VOL=1 (0x0d).
+        assert_eq!(make_pte_4k(0x1_2345_6000, false, prot, cached), 0x1234_560d);
+
+        // Explicit ForceUncached (1) and ForceCached (2) override default_cached.
+        assert!(!decode_external_attrs(0, 1, true).1);
+        assert!(decode_external_attrs(0, 2, false).1);
     }
 }

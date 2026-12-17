@@ -22,6 +22,7 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/lockdep.h>
 #include <linux/miscdevice.h>
@@ -771,8 +772,9 @@ struct nv_rs_rmapi_gpu_node {
     bool dyn_bar1_runtime_live;
     bool dyn_bar1_pm_lost;
     unsigned int generation;
-    /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader); NULL without one. */
+    /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader/writer); NULL without one. */
     int (*read32)(void *cookie, u64 offset, u32 *value);
+    int (*write32)(void *cookie, u64 offset, u32 value);
     void (*release)(void *cookie);
     void *cookie;
     struct nv_rs_gpu_owner *owner;
@@ -813,6 +815,86 @@ static unsigned long nv_rs_rmapi_userd_last_pgoff;
 static const struct file_operations nv_rs_rmapi_operations;
 static const struct file_operations nv_rs_rmapi_gpu_operations;
 static const struct file_operations nv_rs_rmapi_gpu_cdev_operations;
+
+/* Report 88 (diagnostic): long holds of nv_rs_rmapi_lock at file release and long waits for it
+ * in an ioctl, noted only above 500 ms. Value: bits 23:0 milliseconds (saturating), bits 31:24
+ * where (3f7: 1 control file, 2 device file, 3 page pool trim after the unlock; 3f9: the
+ * escape). 3fa follows a 3f7 of 1 or 2 with the clients that release freed. 3f9 notes the
+ * first 64 of a module load. Printed through the GPU's device when the file has one. */
+#define NV_RS_NOTE_RELEASE_HOLD 0x4c4703f7u
+#define NV_RS_NOTE_UVM_HOLD 0x4c4703f8u
+#define NV_RS_NOTE_LOCK_WAIT 0x4c4703f9u
+#define NV_RS_NOTE_RELEASE_FREED 0x4c4703fau
+#define NV_RS_HOLD_NOTE_MIN_MS 500
+#define NV_RS_LOCK_WAIT_NOTE_CAP 64
+static atomic_t nv_rs_lock_wait_notes = ATOMIC_INIT(0);
+
+static void nv_rs_hold_note_print(int minor, u32 code, u32 value)
+{
+    struct device *dev = NULL;
+    unsigned long flags;
+
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        if (nv_rs_rmapi_gpu_nodes[minor].live && nv_rs_rmapi_gpu_nodes[minor].dev)
+            dev = get_device(nv_rs_rmapi_gpu_nodes[minor].dev);
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    }
+    if (dev) {
+        dev_info(dev, "bringup note %08x %08x\n", code, value);
+        put_device(dev);
+    } else {
+        pr_info("nvidia_rs: bringup note %08x %08x\n", code, value);
+    }
+}
+
+/* True when the note was printed (ns at or above 500 ms). */
+static bool nv_rs_hold_note(int minor, u32 code, u32 where, u64 ns)
+{
+    u64 ms = div_u64(ns, NSEC_PER_MSEC);
+
+    if (ms < NV_RS_HOLD_NOTE_MIN_MS)
+        return false;
+    nv_rs_hold_note_print(minor, code, (where << 24) | (u32)min_t(u64, ms, 0xffffffu));
+    return true;
+}
+
+/* Report 89 (diagnostic): a client free at file release that took 200 ms or more is split
+ * into notes 3fb (step milliseconds), 3fc (counts) and 3fd (classes), id in bits 31:24.
+ * Steps 1..5 come from nv_rs_rmapi_close (rmapi_node.rs), step 6 is the rest of the hold
+ * after it. Printed as the control file's notes (no device). */
+#define NV_RS_NOTE_CLOSE_STEP_MS 0x4c4703fbu
+#define NV_RS_CLOSE_TAIL_NOTE_MIN_MS 200
+#define NV_RS_CLOSE_TAIL_NOTE_CAP 16
+static atomic_t nv_rs_close_tail_notes = ATOMIC_INIT(0);
+void nv_rs_rmapi_close_note(u32 code, u32 value);
+void nv_rs_rmapi_close_note(u32 code, u32 value)
+{
+    nv_rs_hold_note_print(-1, code, value);
+}
+
+/* uvm_node.c: nv_rs_uvm_release held the RM API and UVM locks for ns. */
+void nv_rs_uvm_hold_note(u64 ns);
+void nv_rs_uvm_hold_note(u64 ns)
+{
+    nv_rs_hold_note(-1, NV_RS_NOTE_UVM_HOLD, 0, ns);
+}
+
+/* mutex_lock_interruptible(&nv_rs_rmapi_lock) for an ioctl of the file on minor (-1: control). */
+static int nv_rs_rmapi_lock_ioctl(int minor, u32 escape)
+{
+    u64 start = ktime_get_ns();
+    u64 ms;
+
+    if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+        return -ERESTARTSYS;
+    ms = div_u64(ktime_get_ns() - start, NSEC_PER_MSEC);
+    if (ms >= NV_RS_HOLD_NOTE_MIN_MS &&
+        atomic_add_unless(&nv_rs_lock_wait_notes, 1, NV_RS_LOCK_WAIT_NOTE_CAP))
+        nv_rs_hold_note_print(minor, NV_RS_NOTE_LOCK_WAIT,
+                              ((escape & 0xffu) << 24) | (u32)min_t(u64, ms, 0xffffffu));
+    return 0;
+}
 
 #define NV_RS_NV_MAJOR 195
 #define NV_RS_NV_CTL_MINOR 255
@@ -985,6 +1067,9 @@ void nv_rs_dma_reg_for_each_alloc(void *alloc_ptr, void (*cb)(void *dm_ptr, void
 struct nv_rs_rmapi_dma_map {
     struct device *dev;
     enum dma_data_direction dir; /* Direction used to map, sync, and unmap this record. */
+    /* The record this map belongs to, read only with nv_rs_rmapi_alloc_lock held while the map is still in the DMA
+     * registry: device removal marks the record of a map it cannot unmap (nv_rs_rmapi_allocs_retire_dev). */
+    struct nv_rs_rmapi_alloc *alloc;
     /* The token of the record this map belongs to: it is how the part of `charge` the record had reserved for this map
      * finds its way back when the map goes before using it (nv_rs_alloc_reg_return_map_charge). A token rather than
      * the record's address, because the map outlives the lock that created it: the record can be freed, and its
@@ -1068,6 +1153,7 @@ struct nv_rs_rmapi_alloc {
      * GPU DMA lookups read `external_dma_addrs[]` directly and final teardown defers
      * `external_rel_work` onto `nv_rs_ext_release_wq` outside `nv_rs_rmapi_lock`. */
     bool external_dma;
+    bool dma_quarantined;
     /* `cache` is uncached or write-combined and the kernel mapping of the pages was made uncached
      * (nv_rs_sysmem_make_uncached): user mappings carry `cache`, the kernel mapping (vmap) is uncached as the
      * original's for either type, and the pages get their write-back attribute back before they are freed or
@@ -1075,6 +1161,9 @@ struct nv_rs_rmapi_alloc {
      * a user mapping of such allocations, all of one type, which is `cache`; kernel and user mappings follow it and
      * the pages' attribute stays their allocation's. */
     bool kernel_uc;
+    /* GPU L2 sysmem eviction failed on release: pages may still have dirty GPU cache lines and
+     * must be leaked (never pooled or returned to the page allocator). */
+    bool l2_evict_failed;
     /* Pinned user pages: the allocations of this node whose user mappings the range was pinned through, each once
      * however many areas of the range map it and holding one use until this record is destroyed, so none restores
      * write-back, pools or frees its pages while this record still pins and maps them. Never another pinned record
@@ -1128,6 +1217,14 @@ static inline void nv_rs_rmapi_fast_nonstall_reset(void) {}
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
+static unsigned long nv_rs_rmapi_gpu_cache_flush_errors;
+static unsigned long nv_rs_rmapi_gpu_cache_flush_skips;
+module_param_named(gpu_cache_flushes, nv_rs_rmapi_gpu_cache_flushes, ulong, 0444);
+MODULE_PARM_DESC(gpu_cache_flushes, "Count of completed GPU L2 cache flush/evict requests (every requested register polled clear on at least one GPU, none failed)");
+module_param_named(gpu_cache_flush_skips, nv_rs_rmapi_gpu_cache_flush_skips, ulong, 0444);
+MODULE_PARM_DESC(gpu_cache_flush_skips, "Count of GPU L2 cache flush/evict requests that touched no register (empty mask, or no matching live GPU)");
+module_param_named(gpu_cache_flush_errors, nv_rs_rmapi_gpu_cache_flush_errors, ulong, 0444);
+MODULE_PARM_DESC(gpu_cache_flush_errors, "Count of failed or timed-out GPU L2 cache flush/evict requests");
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
 /*
@@ -2254,7 +2351,6 @@ static bool nv_rs_pat_pool_can_reuse(u64 count, u64 claimed)
         count < (1ULL << NV_RS_PAT_MIN_ORDER) ||
         (count & ((1ULL << NV_RS_PAT_MIN_ORDER) - 1)) != 0)
         return false;
-
     spin_lock(&nv_rs_pat_pool_lock);
     total_avail = nv_rs_pat_pool.pages > nv_rs_pat_pool.in_scrub_pages
                       ? nv_rs_pat_pool.pages - nv_rs_pat_pool.in_scrub_pages
@@ -3138,6 +3234,7 @@ void nv_rs_rmapi_kvfree(void *ptr)
 
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token);
 void nv_rs_rmapi_os_free_pages(u64 token);
+void nv_rs_rmapi_os_retain_unevicted_pages(u64 token);
 u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_out);
 u32 nv_rs_rmapi_os_retain_pages(u64 token);
 void nv_rs_rmapi_os_release_retained(u64 token);
@@ -3198,7 +3295,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
 u32 nv_rs_rmapi_os_page_dma_peek_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
-void nv_rs_rmapi_os_flush_gpu_cache(void);
+int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
 {
@@ -3219,7 +3316,7 @@ struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
     return dev;
 }
 
-static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
+bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
 {
     unsigned long flags;
     bool live = false;
@@ -3796,6 +3893,27 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
             nv_rs_rmapi_dma_map_free_unmapped(dm);
         }
     }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+
+/* Detach every record before PCI removes its DMA context. If bus mastering
+ * could not be stopped, retain the allocation and DMA backing for reboot
+ * instead: the records are taken out of the registry and their allocations
+ * marked quarantined, with nothing unmapped. */
+static void nv_rs_rmapi_allocs_retire_dev(struct device *dev, bool dma_quiesced)
+{
+    struct nv_rs_rmapi_dma_map *dm;
+
+    if (!dev)
+        return;
+    if (dma_quiesced) {
+        nv_rs_rmapi_allocs_unmap_dev(dev);
+        return;
+    }
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    while ((dm = nv_rs_dma_reg_pop_for_dev(dev)))
+        dm->alloc->dma_quarantined = true;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
@@ -3891,6 +4009,11 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
      * DMA overlap check can no longer lazily build `sorted_pfns` and charge the budget. */
     sorted_charge = alloc->sorted_pfns_charge;
     nv_rs_rmapi_alloc_unmap(alloc);
+    if (alloc->dma_quarantined) {
+        /* The pinned pages and their source allocations stay live; the charge goes, as for leaked pages below. */
+        nv_rs_rmapi_release_charge(charge, user_pinned);
+        return;
+    }
     if (alloc->coherent_cpu) {
         dma_free_coherent(alloc->coherent_dev, alloc->coherent_bytes,
                           alloc->coherent_cpu, alloc->coherent_dma);
@@ -5073,6 +5196,26 @@ void nv_rs_rmapi_os_free_pages(u64 token)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ptr)
         return;
+    if (destroy)
+        nv_rs_rmapi_alloc_destroy(ptr, charge);
+}
+
+/* Releases the RM object's hold on a GPU-cacheable sysmem allocation whose L2 eviction
+ * failed: marks the record so final teardown leaks the backing pages instead of returning
+ * them to the pool or page allocator. */
+void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
+{
+    void *ptr = NULL;
+    u64 charge = 0;
+    bool destroy;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr, &charge);
+    if (ptr)
+        ((struct nv_rs_rmapi_alloc *)ptr)->l2_evict_failed = true;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!ptr)
+        return;
+    nv_rs_rmapi_alloc_unmap(ptr);
     if (destroy)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
@@ -8653,6 +8796,59 @@ retry_lookup:
     return rc;
 }
 
+#ifdef NV_RS_PCI_TEST_EDU
+/* Simulate an unverified DMA fence on an idle test-only allocation. The EDU
+ * device is never given the DMA address, so the fixture can reclaim it. */
+int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id)
+{
+    struct nv_rs_rmapi_dma_map *dm;
+    struct nv_rs_rmapi_alloc *alloc;
+    struct page *page;
+    u64 token, dma;
+    int refs, error = 0;
+
+    if (nv_rs_rmapi_os_alloc_pages(1, PAGE_SIZE, false, 0, &token))
+        return -ENOMEM;
+    if (nv_rs_rmapi_os_page_dma(gpu_id, token, 0, &dma)) {
+        nv_rs_rmapi_os_free_pages(token);
+        return -EIO;
+    }
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!dm) {
+        nv_rs_rmapi_os_free_pages(token);
+        return -ENOENT;
+    }
+
+    nv_rs_rmapi_allocs_retire_dev(dev, false);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (nv_rs_dma_reg_find(alloc, gpu_id, dev) || !alloc->dma_quarantined)
+        error = -EIO;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (error)
+        return error;
+
+    page = alloc->pages[0];
+    get_page(page);
+    refs = page_ref_count(page);
+    nv_rs_rmapi_os_free_pages(token);
+    if (page_ref_count(page) != refs)
+        error = -EIO;
+    /* Drain the synthetic quarantine while the test device is still bound. */
+    nv_rs_rmapi_dma_map_unmap_hw(dm, 0);
+    nv_rs_rmapi_dma_map_free_unmapped(dm);
+    if (!error) {
+        alloc->dma_quarantined = false;
+        /* The charge went when the quarantined record was released above. */
+        nv_rs_rmapi_alloc_destroy(alloc, 0);
+    }
+    put_page(page);
+    return error;
+}
+#endif
+
 /* Batch variant of nv_rs_rmapi_os_page_dma (allows count == 0). */
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out)
 {
@@ -9721,12 +9917,111 @@ void nv_rs_current_comm(u8 *out, size_t len)
     rcu_read_unlock();
 }
 
-/* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
- * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
- * mapping, which these nodes do not have. Counted, nothing else. */
-void nv_rs_rmapi_os_flush_gpu_cache(void)
+/* Hardware L2 cache flush / sysmem eviction via BAR0 NV_UFLUSH_* registers
+ * (0x70000 FB_FLUSH, 0x70010 L2_FLUSH_DIRTY, 0x70004 L2_SYSMEM_INVALIDATE,
+ * 0x70008 L2_PEERMEM_INVALIDATE, 0x7000c L2_CLEAN_COMPTAGS).
+ * Caller holds nv_rs_rmapi_lock. Returns 1 when every requested register was
+ * written and polled clear, 0 if the node is not live (nothing done),
+ * -ENODEV on bus/I/O loss (0xffffffff or error) or a live node without BAR0
+ * accessors, -ETIMEDOUT on bounded poll timeout (~100 ms per register). */
+static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_mask)
 {
-    nv_rs_rmapi_gpu_cache_flushes++;
+    static const struct {
+        u32 bit;
+        u32 reg;
+    } steps[] = {
+        { 1u << 0, 0x00070000u }, /* NV_UFLUSH_FB_FLUSH */
+        { 1u << 1, 0x00070010u }, /* NV_UFLUSH_L2_FLUSH_DIRTY */
+        { 1u << 2, 0x00070004u }, /* NV_UFLUSH_L2_SYSMEM_INVALIDATE */
+        { 1u << 3, 0x00070008u }, /* NV_UFLUSH_L2_PEERMEM_INVALIDATE */
+        { 1u << 4, 0x0007000cu }, /* NV_UFLUSH_L2_CLEAN_COMPTAGS */
+    };
+    size_t s;
+
+    if (!node->live)
+        return 0;
+    /* A live GPU we cannot reach cannot be evicted: report it, never success. */
+    if (!node->read32 || !node->write32) {
+        pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush requested but BAR0 access is not attached\n",
+                           node->gpu_id);
+        return -ENODEV;
+    }
+
+    for (s = 0; s < ARRAY_SIZE(steps); s++) {
+        u32 val = 1;
+        unsigned int poll;
+        bool done = false;
+        int err;
+
+        if (!(op_mask & steps[s].bit))
+            continue;
+        err = node->write32(node->cookie, steps[s].reg, 1u);
+        if (err) {
+            pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush write BAR0 0x%x failed (%d)\n",
+                               node->gpu_id, steps[s].reg, err);
+            return -ENODEV;
+        }
+        /* Fast spin first (~6 us typical on silicon), then 1 us paced up to ~100 ms. */
+        for (poll = 0; poll < 101000u; poll++) {
+            err = node->read32(node->cookie, steps[s].reg, &val);
+            if (err || val == U32_MAX) {
+                pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush lost on BAR0 0x%x (err=%d val=0x%x)\n",
+                                   node->gpu_id, steps[s].reg, err, val);
+                return -ENODEV;
+            }
+            if ((val & 0x3u) == 0) {
+                done = true;
+                break;
+            }
+            if (poll < 1000u)
+                cpu_relax();
+            else
+                udelay(1);
+        }
+        if (!done) {
+            pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush timed out on BAR0 0x%x (last=0x%x)\n",
+                               node->gpu_id, steps[s].reg, val);
+            return -ETIMEDOUT;
+        }
+    }
+    return 1;
+}
+
+int nv_rs_rmapi_os_flush_gpu_cache(u32 gpu_id, u32 op_mask)
+{
+    int i, first_err = 0;
+    bool completed = false;
+
+    if (!(op_mask & 0x1fu)) {
+        nv_rs_rmapi_gpu_cache_flush_skips++;
+        return 0;
+    }
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+        int err;
+
+        if (!node->live)
+            continue;
+        if (gpu_id != 0 && node->gpu_id != gpu_id)
+            continue;
+        err = nv_rs_rmapi_flush_one_gpu(node, op_mask);
+        if (err > 0)
+            completed = true;
+        else if (err < 0 && !first_err)
+            first_err = err;
+        if (gpu_id != 0)
+            break;
+    }
+    if (first_err) {
+        /* One failed request counts once, however many GPUs it failed on. */
+        nv_rs_rmapi_gpu_cache_flush_errors++;
+        return first_err;
+    }
+    if (completed)
+        nv_rs_rmapi_gpu_cache_flushes++;
+    else
+        nv_rs_rmapi_gpu_cache_flush_skips++;
+    return 0;
 }
 
 /* Resolves a POSIX fd belonging to the calling process to the `owner` token of the
@@ -9968,6 +10263,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
     bool had_map;
+    int gpu = context->gpu;
+    int freed;
+    u64 t_locked, t_closed, t_unlocked;
     (void)inode;
     nv_rs_rmapi_lock_acquire();
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
@@ -10015,6 +10313,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     /* Return pooled system pages to the OS after client teardown (both control-fd
      * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
     nv_rs_rmapi_trim_page_pools_on_client_close();
+    nv_rs_hold_note(gpu, NV_RS_NOTE_RELEASE_HOLD, 3, ktime_get_ns() - t_unlocked);
     return 0;
 }
 
@@ -12375,7 +12674,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic_set(&node->gcx_support, 0);
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
-                                (desc->boot0 >> 20 & 0x1ff) == 0x134;
+                                (desc->boot0 >> 20 & 0x1ff) == 0x134 ||
+                                (desc->boot0 >> 20 & 0x1ff) == 0x137;
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;
         node->dyn_bar1_runtime_live = false;
@@ -12569,6 +12869,33 @@ int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
                                               read32, release, cookie);
 }
 
+int nv_rs_rmapi_node_gpu_writer_by_bdf(u32 domain, u8 bus, u8 slot,
+                                       int (*write32)(void *cookie, u64 offset, u32 value))
+{
+    int minor;
+    if (!nv_rs_rmapi_state)
+        return -ENODEV;
+    mutex_lock(&nv_rs_rmapi_lock);
+    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+        nv_rs_rmapi_gpu_nodes[minor].write32 = write32;
+        minor = 0;
+    } else {
+        minor = -ENOENT;
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return minor;
+}
+
+int nv_rs_rmapi_node_gpu_writer(struct pci_dev *pdev,
+                                int (*write32)(void *cookie, u64 offset, u32 value))
+{
+    return nv_rs_rmapi_node_gpu_writer_by_bdf(pci_domain_nr(pdev->bus),
+                                              pdev->bus->number,
+                                              PCI_SLOT(pdev->devfn),
+                                              write32);
+}
+
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
     int minor;
@@ -12616,6 +12943,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifdef CONFIG_PROC_FS
     struct proc_dir_entry *caps_dir = NULL;
 #endif
+    bool retired, dma_quiesced = false;
     int minor;
     int stop_err = 0;
     if (!nv_rs_rmapi_state)
@@ -12650,6 +12978,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         release = nv_rs_rmapi_gpu_nodes[minor].release;
         cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
         nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
+        nv_rs_rmapi_gpu_nodes[minor].write32 = NULL;
         nv_rs_rmapi_gpu_nodes[minor].release = NULL;
         nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
 #ifdef CONFIG_PROC_FS
@@ -12665,6 +12994,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
             release = nv_rs_rmapi_gpu_nodes[minor].release;
             cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
             nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
+            nv_rs_rmapi_gpu_nodes[minor].write32 = NULL;
             nv_rs_rmapi_gpu_nodes[minor].release = NULL;
             nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
         }
@@ -13872,6 +14202,7 @@ void nv_rs_rmapi_node_exit(void)
                 if (nv_rs_rmapi_gpu_nodes[gpu].release)
                     nv_rs_rmapi_gpu_nodes[gpu].release(nv_rs_rmapi_gpu_nodes[gpu].cookie);
                 nv_rs_rmapi_gpu_nodes[gpu].read32 = NULL;
+                nv_rs_rmapi_gpu_nodes[gpu].write32 = NULL;
                 nv_rs_rmapi_gpu_nodes[gpu].release = NULL;
             }
         }

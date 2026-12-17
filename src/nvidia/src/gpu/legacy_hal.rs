@@ -207,6 +207,14 @@ pub mod chip {
         pub const fn is_pascal(self) -> bool {
             !self.is_maxwell()
         }
+
+        /// GP100 brings up no video engine: no NVDEC (engine type `0x13`) or NVENC
+        /// (`0x1b..=0x1d`) firmware is loaded and no video context is set up. Its PTOP lists
+        /// those engines on runlists 1, 2, 4 and 5, so an engine bind would put a channel on a
+        /// runlist whose engine never runs it; `engine_runlist` refuses them instead.
+        pub const fn rejects_video_engine(self, engine: u32) -> bool {
+            matches!(self, Self::Gp100) && matches!(engine, 0x13 | 0x1b..=0x1d)
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2149,6 +2157,61 @@ mod tests {
         assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));
         assert!(!fifo::skips_tsg_preempt(true, false, 4, mask));
         assert!(fifo::skips_tsg_preempt(false, false, 4, 1 << 4));
+    }
+
+    #[test]
+    fn gp100_rejects_every_video_engine() {
+        use super::chip::ChipId;
+        for engine in [0x13, 0x1b, 0x1c, 0x1d] {
+            assert!(
+                ChipId::Gp100.rejects_video_engine(engine),
+                "engine {engine:#x}"
+            );
+        }
+        // GR, the copy engines and SEC2 keep their runlists.
+        for engine in [0x01, 0x09, 0x0a, 0x0b, 0x11, 0x14, 0x1a, 0x1e, 0x26] {
+            assert!(
+                !ChipId::Gp100.rejects_video_engine(engine),
+                "engine {engine:#x}"
+            );
+        }
+        // Other chips are unchanged by this guard (GP107 has its own NVENC arm).
+        for chip in [
+            ChipId::Gm200,
+            ChipId::Gp102,
+            ChipId::Gp104,
+            ChipId::Gp106,
+            ChipId::Gp107,
+        ] {
+            for engine in [0x13, 0x1b, 0x1c, 0x1d] {
+                assert!(!chip.rejects_video_engine(engine), "{chip:?} {engine:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn pascal_copy_runlists_match_gp107() {
+        // PTOP device-info records from a Quadro P2000 Mobile.
+        let words = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(words),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None
+            ])
+        );
     }
 
     #[test]
