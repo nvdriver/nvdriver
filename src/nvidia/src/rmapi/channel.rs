@@ -1094,11 +1094,14 @@ pub trait RunlistOwner {
         true
     }
     /// Returns `true` when the live, non-retiring channel occupying `(gpu, chid, instance_addr)`
-    /// still owns at least one live RM-managed GR object, so recovery must restore its GR WFI
-    /// context binding before re-enabling the channel instead of clearing WFI to `0x4/0`.
-    fn channel_instance_has_live_rm_gr_object(
+    /// belongs to a live RM-managed GR context (either owning a live RM GR object directly or
+    /// as a live member of `group_id` while that group still owns a live RM GR object), so
+    /// recovery must restore its GR WFI context binding before re-enabling the channel instead
+    /// of clearing WFI to `0x4/0`.
+    fn channel_instance_needs_rm_gr_binding(
         &self,
         _gpu: u32,
+        _group_id: u32,
         _chid: u32,
         _instance_addr: u64,
     ) -> bool {
@@ -6241,9 +6244,10 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
                 && ch.disables == 0
         })
     }
-    fn channel_instance_has_live_rm_gr_object(
+    fn channel_instance_needs_rm_gr_binding(
         &self,
         gpu: u32,
+        group_id: u32,
         chid: u32,
         instance_addr: u64,
     ) -> bool {
@@ -6252,9 +6256,11 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
                 && ch.gpu == gpu
                 && ch.id == chid
                 && ch.instance.address == instance_addr
-                && self.objects.iter().flatten().any(|obj| {
+                && (self.objects.iter().flatten().any(|obj| {
                     obj.client == ch.client && obj.channel == ch.handle && obj.rm_managed_gr
-                })
+                }) || (ch.group != 0
+                    && ch.group_id == group_id
+                    && self.has_group_rm_gr_object(ch.client, ch.group)))
         })
     }
 }

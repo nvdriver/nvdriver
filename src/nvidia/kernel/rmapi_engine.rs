@@ -8401,7 +8401,12 @@ impl LiveEngine {
                 && owner.is_channel_instance_enabled(gpu_id, b.channel, b.instance_addr)
         };
         let has_surviving_gr = |b: &BoundGrInstance, gpu_id: u32| -> bool {
-            owner.channel_instance_has_live_rm_gr_object(gpu_id, b.channel, b.instance_addr)
+            owner.channel_instance_needs_rm_gr_binding(
+                gpu_id,
+                b.group_id,
+                b.channel,
+                b.instance_addr,
+            )
         };
         let is_wfi_done = |b: &BoundGrInstance, gpu_id: u32| -> bool {
             if has_surviving_gr(b, gpu_id) {
@@ -27580,7 +27585,13 @@ mod tests {
                 fn is_channel_instance_enabled(&self, _: u32, _: u32, _: u64) -> bool {
                     true
                 }
-                fn channel_instance_has_live_rm_gr_object(&self, _: u32, _: u32, _: u64) -> bool {
+                fn channel_instance_needs_rm_gr_binding(
+                    &self,
+                    _: u32,
+                    _: u32,
+                    _: u32,
+                    _: u64,
+                ) -> bool {
                     true
                 }
             }
@@ -27633,6 +27644,106 @@ mod tests {
             }));
             // Freeing `O1` cleans up the restored binding and releases group 4 cleanly.
             eng.gr_object_free(gpu_id, &obj_en);
+            assert!(eng.bound_gr_instances.is_empty());
+            assert!(eng.group_id_available(gpu_id, 4));
+
+            // (10b) Round-12 check: sibling channel B (`ch11`, `inst_sib`) has NO GR object of
+            //       its own (bound solely via A's first RM GR object in group 4). A failed GR
+            //       object install on B that tears B's WFI must restore B's shared GR WFI binding
+            //       and re-enable B while A's object lives, and clear B's WFI once group 4 no
+            //       longer has a live RM GR object.
+            let inst_sib = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            eng.pramin_write32(inst_sib + 0x200, (pde3 as u32) | 0xc00);
+            eng.pramin_write32(inst_sib + 0x204, (pde3 >> 32) as u32);
+            let obj_sib = GrObject {
+                group: 4,
+                channel: 11,
+                instance: Instance {
+                    address: inst_sib,
+                    aperture: nv_rs_core::mmu::ramin::Aperture::Video,
+                },
+                first_in_group: false,
+                unbind_instance: true,
+                release_rm_ctx: false,
+                restore_enable: true,
+                ..obj_en
+            };
+            let ccsr_ch11 = CCSR_BASE + 4 + 8 * u64::from(obj_sib.channel);
+            assert_eq!(eng.gr_object_alloc(gpu_id, &obj_en), status::OK);
+            assert_eq!(eng.gr_object_alloc(gpu_id, &obj_sib), status::OK);
+            let _ = eng.enable(gpu_id, obj_en.channel, obj_en.instance);
+            let _ = eng.enable(gpu_id, obj_sib.channel, obj_sib.instance);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch11)), Ok(1));
+
+            // Simulate sibling B requesting its first GR object, missing the fast path, and
+            // suffering torn WFI install + failed restore while A's GR object stays live.
+            eng.pramin_write32(inst_sib + 0xac, 0);
+            mock.with(|m| {
+                m.fail_write_phys = Some(inst_sib + 0x210);
+                m.fail_write_remaining = Some(2);
+            });
+            assert_ne!(eng.gr_object_alloc(gpu_id, &obj_sib), status::OK);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch11)), Ok(0));
+            mock.with(|m| {
+                m.fail_write_phys = None;
+                m.fail_write_remaining = None;
+            });
+            struct SiblingGroupOwner {
+                group_live: bool,
+                sib_addr: u64,
+            }
+            impl RunlistOwner for SiblingGroupOwner {
+                fn submit_runlist(
+                    &self,
+                    _: &mut dyn Engine,
+                    _: u32,
+                    _: u32,
+                ) -> nv_rs_abi::NvStatus {
+                    status::OK
+                }
+                fn is_channel_instance_enabled(&self, _: u32, _: u32, _: u64) -> bool {
+                    true
+                }
+                fn channel_instance_needs_rm_gr_binding(
+                    &self,
+                    _: u32,
+                    group_id: u32,
+                    chid: u32,
+                    instance_addr: u64,
+                ) -> bool {
+                    self.group_live && group_id == 4 && chid == 11 && instance_addr == self.sib_addr
+                }
+            }
+            eng.retry_retained_rm_gr_ctxs(
+                gpu_id,
+                &SiblingGroupOwner {
+                    group_live: true,
+                    sib_addr: inst_sib,
+                },
+            );
+            assert_eq!(
+                eng.pramin_read32(inst_sib + 0x210),
+                ((ctx_va as u32) & !0xfff) | 0x4,
+                "sibling recovery cleared WFI instead of restoring shared TSG GR context VA"
+            );
+            assert_eq!(
+                eng.pramin_read32(inst_sib + 0x214),
+                ((ctx_va >> 32) as u32) & 0xff
+            );
+            assert_ne!(eng.pramin_read32(inst_sib + 0xac) & 0x1_0000, 0);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch11)), Ok(1));
+            assert!(eng.bound_gr_instances.iter().any(|b| {
+                b.channel == obj_sib.channel
+                    && b.instance_addr == inst_sib
+                    && !b.evict_pending
+                    && !b.wfi_may_be_torn
+            }));
+            // Freeing A's last GR object evicts both sibling B and primary A to `0x4/0` and
+            // releases group 4 cleanly.
+            eng.gr_object_free(gpu_id, &obj_sib);
+            eng.gr_object_free(gpu_id, &obj_en);
+            assert_eq!(eng.pramin_read32(inst_sib + 0x210), 0x4);
+            assert_eq!(eng.pramin_read32(inst_sib + 0x214), 0);
             assert!(eng.bound_gr_instances.is_empty());
             assert!(eng.group_id_available(gpu_id, 4));
         }

@@ -7919,3 +7919,109 @@ fn retiring_sibling_holds_rm_gr_ctx_until_runlist_recovery() {
     assert!(world.engine.rm_bound_channels.is_empty());
     assert!(!world.engine.rm_active_groups.contains(&gid));
 }
+
+#[test]
+fn sibling_without_own_gr_object_retains_shared_rm_gr_binding_until_group_or_channel_retires() {
+    use crate::rmapi::channel::RunlistOwner;
+
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    let dev2 = 0x5c00_0401;
+    let tsg = 0x5c00_0402;
+    let ch_a = 0x5c00_0403;
+    let ch_b = 0x5c00_0404;
+    let ch_c = 0x5c00_0405;
+    let obj_a = 0x5c00_0406;
+    let client2 = world.root(0x4444);
+    world.client = client2;
+    world.who.owner = 0x4444;
+    let mut dev_params = [0u8; 56];
+    put(&mut dev_params, 4, client2);
+    assert_eq!(world.alloc(client2, dev2, 0x80, &dev_params).0, 0);
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client2);
+    assert_eq!(world.alloc(dev2, USERD, memory::CLASS_VIDEO, &video).0, 0);
+    assert_eq!(
+        world
+            .alloc(dev2, tsg, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg, ch_a, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg, ch_b, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg, ch_c, &ChannelParams::workload(2, 0, 0))
+            .0,
+        0
+    );
+    // Only ch_a owns a GR object; siblings ch_b and ch_c receive the shared RM GR binding.
+    assert_eq!(world.alloc(ch_a, obj_a, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    assert_eq!(world.control(tsg, 0xa06c_0101, &[1, 0, 0]).0, 0);
+
+    let gid = world.node.classes.channels.group(client2, tsg).unwrap().id;
+    let info_a = world.node.classes.channels.channel(client2, ch_a).unwrap();
+    let info_b = world.node.classes.channels.channel(client2, ch_b).unwrap();
+    let info_c = world.node.classes.channels.channel(client2, ch_c).unwrap();
+
+    // Live sibling ch_b has no GR object of its own, yet still needs the shared TSG GR binding.
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel_instance_needs_rm_gr_binding(GPU, gid, info_a.id, info_a.instance.address));
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel_instance_needs_rm_gr_binding(GPU, gid, info_b.id, info_b.instance.address));
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel_instance_needs_rm_gr_binding(GPU, gid, info_c.id, info_c.instance.address));
+    // Mismatched group ID must NOT claim sibling binding retention.
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .channel_instance_needs_rm_gr_binding(GPU, gid + 1, info_b.id, info_b.instance.address));
+
+    // Retiring sibling ch_c (`retire_pending`) must clear WFI, not restore it, even while obj_a lives.
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(ch_c), 0);
+    world.engine.fail = None;
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .channel_instance_needs_rm_gr_binding(GPU, gid, info_c.id, info_c.instance.address));
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel_instance_needs_rm_gr_binding(GPU, gid, info_b.id, info_b.instance.address));
+
+    // Once ch_a frees the last RM GR object in the group, neither ch_a nor ch_b needs restoration.
+    assert_eq!(world.free(obj_a), 0);
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .channel_instance_needs_rm_gr_binding(GPU, gid, info_a.id, info_a.instance.address));
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .channel_instance_needs_rm_gr_binding(GPU, gid, info_b.id, info_b.instance.address));
+}
