@@ -178,7 +178,7 @@ class VerifyDesktopAcceptanceTests(unittest.TestCase):
         self.assertNotIn("timeout 15 ", text)
         self.assertIn("timeout -k 2 15 vulkaninfo", text)
         self.assertIn("timeout -k 2 15 vainfo", text)
-        self.assertIn('[ "${vaapi_rc}" -eq 137 ]', text)
+        self.assertIn('(( vaapi_rc == 137 ))', text)
 
 
 if __name__ == "__main__":
