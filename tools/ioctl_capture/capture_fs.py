@@ -2,11 +2,17 @@
 """Open capture run files and publish snapshots through validated directories."""
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import secrets
+import signal
 import stat
 import sys
+
+
+class InstalledDurabilityUnconfirmed(Exception):
+    """The destination was renamed, but its directory entry was not synced."""
 
 
 def _validated_directory(path: str, uid: int) -> Path:
@@ -38,15 +44,17 @@ def _open_channel(directory_fd: int, name: str, uid: int) -> int:
         os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
         dir_fd=directory_fd,
     )
-    metadata = os.fstat(fd)
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise ValueError(f"capture channel is not a regular singly linked file: {name}")
+        if metadata.st_uid not in (0, uid):
+            raise PermissionError(f"capture channel has the wrong owner: {name}")
+        os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
         os.close(fd)
-        raise ValueError(f"capture channel is not a regular singly linked file: {name}")
-    if metadata.st_uid not in (0, uid):
-        os.close(fd)
-        raise PermissionError(f"capture channel has the wrong owner: {name}")
-    os.fchmod(fd, 0o600)
-    return fd
+        raise
 
 
 def _close_inherited_lock(lock_path: str) -> None:
@@ -64,12 +72,14 @@ def _close_inherited_lock(lock_path: str) -> None:
 
 
 def launch(args: list[str]) -> int:
-    if len(args) < 9:
+    if len(args) < 11:
         raise ValueError("launch requires run, channel, environment, and command arguments")
     run_dir = args[0]
     uid = int(args[1])
     lock_path, shim, transcript, status, pci_bus_id, library_path = args[2:8]
-    command = args[8:]
+    run_id = args[8]
+    sigpipe_disposition = args[9]
+    command = args[10:]
     if not command:
         raise ValueError("launch requires a command")
     _validated_directory(run_dir, uid)
@@ -77,13 +87,11 @@ def launch(args: list[str]) -> int:
         run_dir,
         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
     )
+    failure_fd = -1
+    fork_fd = -1
     try:
         failure_fd = _open_channel(directory_fd, "failure", uid)
-        try:
-            fork_fd = _open_channel(directory_fd, "forks", uid)
-        except BaseException:
-            os.close(failure_fd)
-            raise
+        fork_fd = _open_channel(directory_fd, "forks", uid)
         os.set_inheritable(failure_fd, True)
         os.set_inheritable(fork_fd, True)
         _close_inherited_lock(lock_path)
@@ -91,17 +99,37 @@ def launch(args: list[str]) -> int:
         environment["LD_PRELOAD"] = shim
         environment["NV_CAPTURE_OUT"] = transcript
         environment["NV_CAPTURE_STATUS"] = status
+        environment["NV_CAPTURE_RUN_ID"] = run_id
         environment["NV_CAPTURE_PCI_BUS_ID"] = pci_bus_id
         environment["NV_CAPTURE_FAILURE_FD"] = str(failure_fd)
         environment["NV_CAPTURE_FORK_FD"] = str(fork_fd)
         if library_path:
             environment["LD_LIBRARY_PATH"] = library_path
-        os.execvpe(command[0], command, environment)
+        signal.signal(
+            signal.SIGPIPE,
+            signal.SIG_IGN if sigpipe_disposition == "ignore" else signal.SIG_DFL,
+        )
+        try:
+            os.execvpe(command[0], command, environment)
+        except OSError as exc:
+            if exc.errno != errno.ENOEXEC:
+                raise
+            os.execve(
+                "/bin/sh",
+                ["/bin/sh", command[0], *command[1:]],
+                environment,
+            )
     except BaseException as exc:
         print(f"could not launch capture workload: {exc}", file=sys.stderr)
         if isinstance(exc, FileNotFoundError):
             return 127
         return 126
+    finally:
+        if failure_fd >= 0:
+            os.close(failure_fd)
+        if fork_fd >= 0:
+            os.close(fork_fd)
+        os.close(directory_fd)
 
 
 def publish(args: list[str]) -> int:
@@ -118,10 +146,14 @@ def publish(args: list[str]) -> int:
         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
     )
     temporary_name = f".nv-capture.{os.getpid()}.{secrets.token_hex(6)}"
-    source_fd = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    source_fd = -1
     temporary_fd = -1
     temporary_exists = False
     try:
+        source_fd = os.open(
+            source_path,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
         temporary_fd = os.open(
             temporary_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -151,7 +183,12 @@ def publish(args: list[str]) -> int:
             dst_dir_fd=parent_fd,
         )
         temporary_exists = False
-        os.fsync(parent_fd)
+        try:
+            os.fsync(parent_fd)
+        except OSError as exc:
+            raise InstalledDurabilityUnconfirmed(
+                "capture output was installed but directory durability is unconfirmed"
+            ) from exc
     finally:
         if temporary_fd >= 0:
             os.close(temporary_fd)
@@ -160,15 +197,23 @@ def publish(args: list[str]) -> int:
                 os.unlink(temporary_name, dir_fd=parent_fd)
             except FileNotFoundError:
                 pass
-        os.close(source_fd)
+        if source_fd >= 0:
+            os.close(source_fd)
         os.close(parent_fd)
+    return 0
+
+
+def validate_root(args: list[str]) -> int:
+    if len(args) != 2:
+        raise ValueError("validate-root requires a path and invoking uid")
+    _validated_directory(args[0], int(args[1]))
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if not arguments:
-        print("usage: capture_fs.py launch|publish ...", file=sys.stderr)
+        print("usage: capture_fs.py launch|publish|validate-root ...", file=sys.stderr)
         return 2
     command = arguments.pop(0)
     try:
@@ -176,7 +221,12 @@ def main(argv: list[str] | None = None) -> int:
             return launch(arguments)
         if command == "publish":
             return publish(arguments)
+        if command == "validate-root":
+            return validate_root(arguments)
         raise ValueError(f"unknown capture filesystem command: {command}")
+    except InstalledDurabilityUnconfirmed as exc:
+        print(f"capture filesystem operation completed with uncertainty: {exc}", file=sys.stderr)
+        return 3
     except (OSError, ValueError) as exc:
         print(f"capture filesystem operation failed: {exc}", file=sys.stderr)
         return 2

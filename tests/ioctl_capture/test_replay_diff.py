@@ -470,7 +470,10 @@ int ioctl(int fd, unsigned long request, ...) {
                 close(marker_fd);
             }
         }
-        sleep(2);
+        for (;;) {
+            int paused = pause();
+            (void)paused;
+        }
     }
     errno = 42;
     return 123;
@@ -510,7 +513,7 @@ ssize_t readlink(const char *path, char *buffer, size_t size) {
 
 static void *capture_in_thread(void *argument) {
     int fd = *(int *)argument;
-    if (ioctl(fd, 0UL) < 0) { }
+    if (ioctl(fd, 0UL, (void *)NULL) < 0) { }
     return NULL;
 }
 
@@ -525,7 +528,7 @@ int main(int argc, char **argv) {
         struct rlimit limit = {0, 0};
         if (setrlimit(RLIMIT_NOFILE, &limit) != 0) return 2;
         errno = 0;
-        int result = ioctl(fd, 0UL);
+        int result = ioctl(fd, 0UL, (void *)NULL);
         if (result != 123 || errno != 42) return 3;
         return 0;
     }
@@ -544,14 +547,16 @@ int main(int argc, char **argv) {
         }
         if (marker && access(marker, F_OK) != 0) return 4;
         pthread_cancel(thread);
-        pthread_join(thread, NULL);
+        void *thread_status = NULL;
+        pthread_join(thread, &thread_status);
         free(thread_fd);
+        if (thread_status != PTHREAD_CANCELED) return 5;
         return 0;
     }
     if (strcmp(argv[1], "afterexecfinal") == 0) {
         return 0;
     }
-    if (ioctl(fd, 0UL) < 0) { }
+    if (ioctl(fd, 0UL, (void *)NULL) < 0) { }
     if (strcmp(argv[1], "exec") == 0) {
         execl(argv[0], argv[0], "afterexec", (char *)NULL);
         return 4;
@@ -567,7 +572,7 @@ int main(int argc, char **argv) {
     if (child < 0) return 2;
     if (child == 0) {
         if (strcmp(argv[1], "unset") == 0) unsetenv("NV_CAPTURE_OUT");
-        if (ioctl(fd, 0UL) < 0) { }
+        if (ioctl(fd, 0UL, (void *)NULL) < 0) { }
         if (strcmp(argv[1], "_exit") == 0 || strcmp(argv[1], "unset") == 0) _exit(0);
         return 0;
     }

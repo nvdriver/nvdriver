@@ -50,8 +50,16 @@ private_capture_file() { # create/truncate one capture artifact and restrict its
     secure_capture_file "$1"
 }
 
-capture_failure_present() { # true when any writer recorded a run-level failure
-    [ -s "$failure_log" ] || grep -q '^capture failure phase=' "$staged_stderr"
+capture_failure_present() { # 0=present, 1=absent, 2=unreadable
+    if [ ! -r "$failure_log" ] || [ ! -r "$staged_stderr" ]; then
+        return 2
+    fi
+    [ -s "$failure_log" ] && return 0
+    grep -q '^capture failure phase=' "$staged_stderr"
+    status=$?
+    [ "$status" -eq 1 ] && return 1
+    [ "$status" -eq 0 ] && return 0
+    return 2
 }
 
 publish_capture_file() { # copy one staged artifact through a validated directory fd
@@ -79,10 +87,21 @@ record_count() { # validate wc output before trimming its formatting
     printf '%s' "$count_raw" | tr -d ' '
 }
 
+validate_fork_log() { # 0=malformed, 1=valid, 2=unreadable
+    if [ ! -r "$fork_log" ]; then
+        return 2
+    fi
+    grep -Ev '^(fork pid=[0-9][0-9]*|fork pending parent=[0-9][0-9]*|fork complete parent=[0-9][0-9]*|fork failed parent=[0-9][0-9]*)$' "$fork_log" >/dev/null 2>&1
+    status=$?
+    [ "$status" -eq 0 ] && return 0
+    [ "$status" -eq 1 ] && return 1
+    return 2
+}
+
 refresh_fork_pids() { # add every fork record currently visible to the tracked set
     fork_pending_count=$(grep -Ec '^fork pending parent=[0-9][0-9]*$' "$fork_log" || true)
-    fork_complete_count=$(grep -Ec '^fork complete parent=[0-9][0-9]*$' "$fork_log" || true)
     fork_child_count=$(grep -Ec '^fork pid=[0-9][0-9]*$' "$fork_log" || true)
+    fork_failed_count=$(grep -Ec '^fork failed parent=[0-9][0-9]*$' "$fork_log" || true)
     latest_fork_pids=$(sed -n 's/^fork pid=\([0-9][0-9]*\)$/\1/p' "$fork_log")
     for fork_pid in $latest_fork_pids; do
         case " $tracked_fork_pids " in
@@ -159,6 +178,9 @@ run)
     esac
     [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
     mkdir -p "$CAPTURE_ROOT" "$BUILD_ROOT"
+    capture_uid=$(id -u) || exit 2
+    python3 tools/ioctl_capture/capture_fs.py validate-root \
+        "$CAPTURE_ROOT" "$capture_uid" || exit 2
     SHIM_DIR=$(mktemp -d "$BUILD_ROOT/run.XXXXXX") || {
         echo "could not create a private preload build directory" >&2
         exit 2
@@ -224,19 +246,15 @@ run)
             exit 2
         }
     done
-    # Use a user-private lock directory shared by every checkout.  The digest
-    # names the canonical destination, so two checkouts cannot publish the same
-    # transcript concurrently.
-    capture_uid=$(id -u) || exit 2
-    if [ -z "${HOME:-}" ]; then
-        echo "HOME must name the capture user's private state directory" >&2
-        exit 2
+    # Use one destination lock namespace per invoking user, independent of the
+    # caller's HOME and shared by every checkout.  The digest names the
+    # canonical destination, so two checkouts cannot publish it concurrently.
+    lock_runtime=/run/user/$capture_uid
+    if [ ! -d "$lock_runtime" ]; then
+        lock_runtime=/tmp
     fi
-    case "$HOME" in
-    /*) ;;
-    *) echo "HOME must be an absolute path" >&2; exit 2 ;;
-    esac
-    lock_digest=$(python3 - "$out" "$capture_uid" "$HOME" <<'PY' || exit 2
+    lock_dir=$lock_runtime/nvdriver-capture-locks-$capture_uid
+    lock_digest=$(python3 - "$out" "$capture_uid" "$lock_dir" <<'PY' || exit 2
 import hashlib
 import os
 from pathlib import Path
@@ -245,11 +263,8 @@ import sys
 
 destination = sys.argv[1]
 uid = int(sys.argv[2])
-home = Path(sys.argv[3])
-if not home.is_absolute():
-    raise SystemExit("HOME must be an absolute path")
-lock_dir = home / ".cache" / "nvdriver" / "capture-locks"
-lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+lock_dir = Path(sys.argv[3])
+lock_dir.mkdir(exist_ok=True, mode=0o700)
 metadata = lock_dir.lstat()
 if not stat.S_ISDIR(metadata.st_mode):
     raise SystemExit(f"capture lock path is not a directory: {lock_dir}")
@@ -263,7 +278,6 @@ canonical = os.path.realpath(destination)
 print(hashlib.sha256(os.fsencode(canonical)).hexdigest())
 PY
 )
-    lock_dir=$HOME/.cache/nvdriver/capture-locks
     lock_path=$lock_dir/$lock_digest.lock
     exec 8>>"$lock_path" || exit 2
     flock -n 8 || {
@@ -288,6 +302,7 @@ PY
         run_dir=$run_base.$run_counter
     done
     chmod 700 "$run_dir" || exit 2
+    run_id=$(python3 -c 'import secrets; print(secrets.token_hex(16))') || exit 2
     staged_out=$run_dir/transcript.jsonl
     staged_stdout=$run_dir/stdout
     staged_stderr=$run_dir/stderr
@@ -305,25 +320,42 @@ PY
     # Open the run-level failure and fork channels inside the optional elevated
     # context through a validated run-directory descriptor, then exec the exact
     # workload argv.  The timeout supervisor and launcher never load the shim.
+    sigpipe_disposition=default
+    sigpipe_trap=$(trap -p SIGPIPE 2>/dev/null || true)
+    case "$sigpipe_trap" in
+    *"''"*) sigpipe_disposition=ignore ;;
+    esac
     set -- python3 tools/ioctl_capture/capture_fs.py launch \
         "$run_dir" "$capture_uid" "$lock_path" "$SHIM_DIR/nv_ioctl_capture.so" \
         "$staged_out" "$capture_status" "${NV_CAPTURE_PCI_BUS_ID:-}" \
-        "${NV_CAPTURE_LIBRARY_PATH:-}" "$@"
+        "${NV_CAPTURE_LIBRARY_PATH:-}" "$run_id" "$sigpipe_disposition" "$@"
     # shellcheck disable=SC2086
     ${CAPTURE_SUDO:-} timeout -k 5 -- "$timeout_s" "$@" \
         > "$staged_stdout" 2> "$staged_stderr"
     rc=$?
     verdict_status=0
     capture_result=complete
-    if capture_failure_present; then
+    capture_failure_present
+    failure_status=$?
+    if [ "$failure_status" -eq 0 ]; then
         verdict_status=2
         capture_result=failed
         echo "capture writer reported an internal failure" >&2
+    elif [ "$failure_status" -eq 2 ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture failure channel could not be read" >&2
     fi
-    if grep -Ev '^(fork pid=[0-9][0-9]*|fork pending parent=[0-9][0-9]*|fork complete parent=[0-9][0-9]*)$' "$fork_log" >/dev/null 2>&1; then
+    validate_fork_log
+    fork_log_status=$?
+    if [ "$fork_log_status" -eq 0 ]; then
         verdict_status=2
         capture_result=failed
         echo "capture fork log is malformed" >&2
+    elif [ "$fork_log_status" -eq 2 ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture fork log could not be read" >&2
     fi
     # A forked child is registered in the fork channel before it can write.
     # Require every such child to exit before certifying the staged snapshot.
@@ -333,8 +365,7 @@ PY
     while [ "$fork_needs_wait" -eq 1 ] && [ "$fork_wait" -lt 20 ]; do
         refresh_fork_pids
         fork_needs_wait=0
-        if [ "$fork_pending_count" -ne "$fork_complete_count" ] || \
-           [ "$fork_child_count" -lt "$fork_pending_count" ]; then
+        if [ $((fork_child_count + fork_failed_count)) -lt "$fork_pending_count" ]; then
             fork_needs_wait=1
         fi
         for child_pid in $tracked_fork_pids; do
@@ -349,13 +380,18 @@ PY
     done
     # Refresh once more so a descendant registered during the wait is included.
     refresh_fork_pids
-    if grep -Ev '^(fork pid=[0-9][0-9]*|fork pending parent=[0-9][0-9]*|fork complete parent=[0-9][0-9]*)$' "$fork_log" >/dev/null 2>&1; then
+    validate_fork_log
+    fork_log_status=$?
+    if [ "$fork_log_status" -eq 0 ]; then
         verdict_status=2
         capture_result=failed
         echo "capture fork log is malformed" >&2
+    elif [ "$fork_log_status" -eq 2 ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture fork log could not be read" >&2
     fi
-    if [ "$fork_pending_count" -ne "$fork_complete_count" ] || \
-       [ "$fork_child_count" -lt "$fork_pending_count" ]; then
+    if [ $((fork_child_count + fork_failed_count)) -lt "$fork_pending_count" ]; then
         verdict_status=2
         capture_result=failed
         echo "capture could not prove that every forked writer registered" >&2
@@ -381,10 +417,16 @@ PY
     fi
     # A descendant can report an internal failure while it is quiescing, so
     # check the run-level channel again before accepting any writer set.
-    if capture_failure_present; then
+    capture_failure_present
+    failure_status=$?
+    if [ "$failure_status" -eq 0 ]; then
         verdict_status=2
         capture_result=failed
         echo "capture writer reported an internal failure" >&2
+    elif [ "$failure_status" -eq 2 ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture failure channel could not be read" >&2
     fi
     started_count=0
     done_count=0
@@ -446,8 +488,28 @@ PY
         capture_result=failed
         echo "could not validate the staged capture record count" >&2
     }
-    staged_digest_line=$(sha256sum < "$staged_out" 2>/dev/null) || verdict_status=2
-    staged_digest=${staged_digest_line%% *}
+    staged_digest=
+    if staged_digest_line=$(sha256sum < "$staged_out" 2>/dev/null); then
+        staged_digest=${staged_digest_line%% *}
+        case "$staged_digest" in
+        ""|*[!0-9a-f]*)
+            staged_digest=
+            verdict_status=2
+            capture_result=failed
+            echo "could not validate the staged capture digest" >&2
+            ;;
+        esac
+        [ "${#staged_digest}" -eq 64 ] || {
+            staged_digest=
+            verdict_status=2
+            capture_result=failed
+            echo "could not validate the staged capture digest" >&2
+        }
+    else
+        verdict_status=2
+        capture_result=failed
+        echo "could not hash the staged capture transcript" >&2
+    fi
     # Invalidate any previous success verdict before replacing its transcript.
     # If publication is interrupted, readers see capture=failed rather than
     # pairing new bytes with an older successful attempt.
@@ -492,9 +554,18 @@ PY
             capture_result=failed
             echo "could not validate the published capture record count" >&2
         }
-        published_digest_line=$(sha256sum < "$out" 2>/dev/null) || published_digest_line=
-        transcript_sha256=${published_digest_line%% *}
-        if [ "$published_records" != "$staged_records" ] || \
+        transcript_sha256=
+        if published_digest_line=$(sha256sum < "$out" 2>/dev/null); then
+            transcript_sha256=${published_digest_line%% *}
+            case "$transcript_sha256" in
+            ""|*[!0-9a-f]*) transcript_sha256= ;;
+            esac
+            if [ "${#transcript_sha256}" -ne 64 ]; then
+                transcript_sha256=
+            fi
+        fi
+        if [ -z "$transcript_sha256" ] || \
+           [ "$published_records" != "$staged_records" ] || \
            [ "$transcript_sha256" != "$staged_digest" ]; then
             verdict_status=2
             capture_result=failed

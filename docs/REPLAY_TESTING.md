@@ -128,10 +128,14 @@ also tightens the mode of existing final artifacts.  `NV_CAPTURE_ROOT` lets one
 invocation use a private artifact root.  Each direct capture first writes to a
 unique mode-`0700` `.capture-run.*` directory under that root and publishes a
 copy of the staged snapshot; a late descendant can therefore modify only its
-private staged evidence, not a successor's final transcript.  Before replacing
-a transcript, the wrapper replaces any previous success verdict with a
-`capture=failed` verdict, so interruption cannot pair new bytes with an older
-successful attempt.  The private run
+private staged evidence, not a successor's final transcript.  Shim records carry
+a random run identifier, so the transcript digest binds the verdict to one
+capture attempt rather than merely to repeatable bytes.  Run-owned outstanding
+markers survive `exec` and prevent a successor from acknowledging a writer
+whose ioctl was admitted but not recorded.  Before replacing a transcript, the
+wrapper replaces any previous success verdict with a `capture=failed` verdict,
+so interruption cannot pair new bytes with an older successful attempt.  The
+private run
 directory contains the per-writer status records, failure channel, and fork
 records and is retained with the raw evidence.  The preload library is always
 compiled into a separate unique mode-`0700` directory under this checkout's
@@ -145,7 +149,11 @@ captures.
 
 Direct captures use a canonical-destination lock in a user-private common
 runtime directory, so two checkouts cannot publish the same final transcript
-concurrently.  The lock covers staging, workload execution, snapshot
+concurrently.  The capture root and its directory chain are validated before
+artifact modes or staged files are changed: the chain must not contain
+symlinks, each directory must be owned by the invoking user or root, and it
+must not be group/world-writable (a root-owned sticky directory such as
+`/tmp` is allowed).  The lock covers staging, workload execution, snapshot
 verification, and final publication.  The workload launcher exports the actual
 run-level failure and fork descriptor numbers as `NV_CAPTURE_FAILURE_FD` and
 `NV_CAPTURE_FORK_FD`; a captured workload must not close or reuse those
@@ -362,9 +370,9 @@ NV_CAPTURE_ROOT="$raw_dir" \
   python3 tools/ioctl_capture/cuda_basic.py \
   2>"$stock_wrapper_log" || stock_status=$?
 stock_run_dir=$(sed -n 's/^capture run evidence: //p' "$stock_wrapper_log" | tail -n 1)
-if grep -Fq "capture workload left a descendant running" "$stock_wrapper_log"; then
+if grep -Eq "capture workload left a descendant running|capture could not prove that a recorded descendant exited|capture could not prove that every forked writer registered" "$stock_wrapper_log"; then
   stock_descendant=1
-  echo "stock capture left a descendant running; do not restore yet. Recorded PIDs are in $stock_run_dir/forks. Confirm that they exited, then set stock_descendant=0 and run the restore block below." >&2
+  echo "stock capture descendant state is unresolved; do not restore yet. Recorded PIDs are in $stock_run_dir/forks, but that file may not list every child. Confirm that the entire workload stopped, then set stock_descendant=0 and run the restore block below." >&2
 fi
 if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then
   echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2

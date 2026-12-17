@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -329,6 +330,38 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             self.assertTrue((tmp_root / "captures" / f"{long_name}.jsonl").is_file())
 
+            text_workload = tmp_root / "executable-text-workload"
+            text_workload.write_text(
+                "pid=$$\n"
+                "printf 'started pid=%s instance=text\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid.text\"\n"
+                "printf 'complete=1 pid=%s instance=text\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid.text\"\n"
+                "printf 'text workload\\n'\n"
+            )
+            text_workload.chmod(0o755)
+            text_capture = subprocess.run(
+                [
+                    "sh",
+                    tmp_script,
+                    "run",
+                    "text_workload",
+                    "--",
+                    str(text_workload),
+                ],
+                env=capture_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                text_capture.returncode, 0,
+                text_capture.stdout + text_capture.stderr,
+            )
+            self.assertEqual(
+                (tmp_root / "captures/text_workload.stdout").read_text(),
+                "text workload\n",
+            )
+
             # Direct captures to one destination are serialized for the full
             # truncation/workload/verdict span.
             overlap_marker = tmp_root / "overlap.started"
@@ -520,7 +553,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 "    ;;\n"
                 "  esac\n"
                 "fi\n"
-                f"exec {real_python} \"$@\"\n"
+                f"exec {shlex.quote(real_python)} \"$@\"\n"
             )
             fake_python.chmod(0o755)
             move_marker = tmp_root / "publish-failure.enabled"
@@ -797,11 +830,12 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                         str(writer),
                         "sh",
                         "-c",
-                        '(printf "%s\\n" "$$" > "$CHILD_PID"; '
-                        'printf "ready\\n" > "$CHILD_READY"; '
+                        '(printf "ready\\n" > "$CHILD_READY"; '
                         'read release < "$RELEASE_LATE_WRITER"; '
                         'printf "late\\n" >> "$NV_CAPTURE_OUT"; '
                         'touch "$LATE_WRITER_DONE") & '
+                        'writer_pid=$!; '
+                        'printf "%s\\n" "$writer_pid" > "$CHILD_PID"; '
                         'read ready < "$CHILD_READY"',
                     ],
                     env=capture_env(

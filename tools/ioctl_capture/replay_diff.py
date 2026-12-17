@@ -227,6 +227,35 @@ def _paths_alias(first, second):
         ) from exc
 
 
+def _directory_is_case_insensitive(dir_fd):
+    lower_name = f".nv-case-{secrets.token_hex(8)}"
+    upper_name = lower_name.upper()
+    try:
+        fd = os.open(
+            lower_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+    except OSError:
+        return False
+    os.close(fd)
+    try:
+        lower_metadata = os.stat(lower_name, dir_fd=dir_fd, follow_symlinks=False)
+        upper_metadata = os.stat(upper_name, dir_fd=dir_fd, follow_symlinks=False)
+        return (
+            lower_metadata.st_dev == upper_metadata.st_dev
+            and lower_metadata.st_ino == upper_metadata.st_ino
+        )
+    except OSError:
+        return False
+    finally:
+        try:
+            os.unlink(lower_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+
+
 def _path_identity(path):
     try:
         fd = os.open(
@@ -310,16 +339,19 @@ def _acl_has_named_writer(acl):
     )
 
 
+def _clear_access_acl(fd):
+    try:
+        os.removexattr(fd, "system.posix_acl_access")
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+
+
 def _copy_access_acl(old_fd, new_fd):
     acl = _access_acl(old_fd)
-    if acl is None:
-        try:
-            os.removexattr(new_fd, "system.posix_acl_access")
-        except OSError as exc:
-            if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
-                raise
-        return
-    os.setxattr(new_fd, "system.posix_acl_access", acl)
+    _clear_access_acl(new_fd)
+    if acl is not None:
+        os.setxattr(new_fd, "system.posix_acl_access", acl)
 
 
 def _write_all(fd, payload):
@@ -357,9 +389,12 @@ def _prepare_temporary(
         else:
             # fchown can clear set-id bits, so restore the exact mode afterwards.
             os.fchown(fd, old_metadata.st_uid, old_metadata.st_gid)
-            os.fchmod(fd, stat.S_IMODE(old_metadata.st_mode))
             if reject_other_writers and _acl_has_named_writer(_access_acl(old_fd)):
                 raise PermissionError("refusing baseline with a named ACL writer")
+            # Clear an inherited default ACL while the staging inode is still
+            # mode 0600, then restore the intended mode and access ACL.
+            _clear_access_acl(fd)
+            os.fchmod(fd, stat.S_IMODE(old_metadata.st_mode))
             _copy_access_acl(old_fd, fd)
         os.fsync(fd)
         close_fd = fd
@@ -392,24 +427,52 @@ def _same_published_inode(metadata, expected):
     )
 
 
+def _stable_directory_entry_path(dir_fd, name, expected=None):
+    try:
+        directory = os.readlink(f"/proc/self/fd/{dir_fd}")
+    except OSError:
+        return None
+    candidate = os.path.join(directory, name)
+    try:
+        metadata = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if expected is not None and (
+            metadata.st_dev != expected[0] or metadata.st_ino != expected[1]
+        ):
+            return None
+        flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_PATH", 0)
+        candidate_fd = os.open(candidate, flags)
+        try:
+            candidate_metadata = os.fstat(candidate_fd)
+            if (
+                candidate_metadata.st_dev != metadata.st_dev
+                or candidate_metadata.st_ino != metadata.st_ino
+            ):
+                return None
+        finally:
+            os.close(candidate_fd)
+    except OSError:
+        return None
+    return candidate
+
+
 def _publish_temporary(
     dir_fd,
     name,
     temporary_name,
     old_metadata,
-    *,
-    recovery_directory=None,
 ):
-    recovery_path = (
-        os.path.join(recovery_directory, temporary_name)
-        if recovery_directory
-        else None
-    )
-    recovery_text = (
-        f"at {recovery_path}"
-        if recovery_path
-        else "but no stable recovery path is available"
-    )
+    def recovery_text(expected=None):
+        recovery_path = _stable_directory_entry_path(
+            dir_fd,
+            temporary_name,
+            expected,
+        )
+        if recovery_path:
+            return f"at {recovery_path}"
+        return (
+            f"as basename {temporary_name}; no stable directory path is available"
+        )
     if old_metadata is None:
         _renameat2(
             dir_fd,
@@ -418,7 +481,8 @@ def _publish_temporary(
             name,
             RENAME_NOREPLACE,
         )
-        return
+        published = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return published.st_dev, published.st_ino
     staged_metadata = os.stat(
         temporary_name,
         dir_fd=dir_fd,
@@ -440,12 +504,13 @@ def _publish_temporary(
     except OSError as exc:
         raise _OutputIdentityError(
             f"output {name} changed during publication; displaced baseline retained "
-            f"{recovery_text}",
+            f"{recovery_text((displaced.st_dev, displaced.st_ino))}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
     if _same_published_inode(displaced, old_metadata):
         os.unlink(temporary_name, dir_fd=dir_fd)
-        return
+        published = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        return published.st_dev, published.st_ino
 
     # The destination changed after it was inspected. Exchange the displaced
     # version back, then inspect what was at the destination. If that was the
@@ -463,7 +528,7 @@ def _publish_temporary(
     except OSError as exc:
         raise _OutputIdentityError(
             f"output {name} changed during publication; displaced baseline retained "
-            f"{recovery_text}",
+            f"{recovery_text((displaced.st_dev, displaced.st_ino))}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
     try:
@@ -485,7 +550,7 @@ def _publish_temporary(
             pass
         raise _OutputIdentityError(
             f"output {name} changed during publication; displaced baseline retained "
-            f"{recovery_text}",
+            f"{recovery_text((displaced.st_dev, displaced.st_ino))}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
     if _same_published_inode(prior_destination, staged_metadata):
@@ -507,7 +572,7 @@ def _publish_temporary(
         ) from exc
     raise _OutputIdentityError(
         f"output {name} changed during publication; displaced baseline retained "
-        f"{recovery_text}",
+        f"{recovery_text((displaced.st_dev, displaced.st_ino))}",
         preserved_temporary=(dir_fd, temporary_name),
     )
 
@@ -541,6 +606,7 @@ def atomic_write_json_outputs(
     destinations = []
     snapshots = []
     temporary_names = []
+    published_identities = []
     try:
         by_identity = {}
         recovery_directories = {}
@@ -598,6 +664,31 @@ def atomic_write_json_outputs(
                 )
             pinned_entries.add(entry)
 
+        case_sensitive = {}
+        for path, dir_fd, name, _, _ in destinations:
+            metadata = os.fstat(dir_fd)
+            directory_identity = metadata.st_dev, metadata.st_ino
+            if directory_identity not in case_sensitive:
+                case_sensitive[directory_identity] = (
+                    not _directory_is_case_insensitive(dir_fd)
+                )
+        for index, (path, dir_fd, name, _, _) in enumerate(destinations):
+            metadata = os.fstat(dir_fd)
+            directory_identity = metadata.st_dev, metadata.st_ino
+            if not case_sensitive[directory_identity]:
+                continue
+            for other_path, other_dir_fd, other_name, _, _ in destinations[index + 1:]:
+                other_metadata = os.fstat(other_dir_fd)
+                other_identity = other_metadata.st_dev, other_metadata.st_ino
+                if (
+                    other_identity == directory_identity
+                    and other_name.casefold() == name.casefold()
+                ):
+                    raise ValueError(
+                        "output paths alias on a case-insensitive filesystem: "
+                        f"{path} and {other_path}"
+                    )
+
         for path, dir_fd, name, strict_output, _ in destinations:
             old_fd, old_metadata = _snapshot_output(
                 dir_fd,
@@ -639,30 +730,34 @@ def atomic_write_json_outputs(
                 )
             )
         for index, (
-            (path, dir_fd, name, _, recovery_directory),
+            (path, dir_fd, name, _, _),
             (_, old_metadata),
         ) in enumerate(zip(destinations, snapshots)):
             temporary_name = temporary_names[index][1]
-            _publish_temporary(
-                dir_fd,
-                name,
-                temporary_name,
-                old_metadata,
-                recovery_directory=recovery_directory,
+            published_identities.append(
+                _publish_temporary(
+                    dir_fd,
+                    name,
+                    temporary_name,
+                    old_metadata,
+                )
             )
         for dir_fd in directory_fds:
             try:
                 os.fsync(dir_fd)
             except OSError:
                 pass
-        return {
-            path: (
-                os.path.join(recovery_directory, name)
-                if recovery_directory
-                else None
+        locations = {}
+        for (path, dir_fd, name, _, _), identity in zip(
+            destinations,
+            published_identities,
+        ):
+            locations[path] = _stable_directory_entry_path(
+                dir_fd,
+                name,
+                identity,
             )
-            for path, _, name, _, recovery_directory in destinations
-        }
+        return locations
     except BaseException as exc:
         preserved = getattr(exc, "preserved_temporary", None)
         for dir_fd, temporary_name in temporary_names:
@@ -939,6 +1034,43 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
     return issues + payload_issues, metrics
 
 
+def _load_baseline(path):
+    baseline_path = Path(path)
+    parent_fd = os.open(
+        baseline_path.parent,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+    )
+    try:
+        fcntl.flock(parent_fd, fcntl.LOCK_SH)
+        try:
+            baseline_fd = os.open(
+                baseline_path,
+                os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except FileNotFoundError:
+            return set()
+        try:
+            with os.fdopen(baseline_fd, "r") as handle:
+                entries = json.load(handle)
+        finally:
+            try:
+                os.close(baseline_fd)
+            except OSError:
+                pass
+        return {
+            item.split(": payload mismatch at +", 1)[0] + ": payload mismatch"
+            if ": payload mismatch at +" in item
+            else item
+            for item in entries
+        }
+    finally:
+        try:
+            fcntl.flock(parent_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(parent_fd)
+
+
 def cmd_diff(a):
     if a.update_baseline and not a.baseline:
         print("error: --update-baseline requires --baseline", file=sys.stderr)
@@ -1025,10 +1157,12 @@ def cmd_diff(a):
         return 2
     issues, metrics = analyze_workload(name, gold, cand, masks=masks, diff_payload=diff_payload)
 
-    if a.baseline and not a.update_baseline and os.path.exists(a.baseline):
-        with open(a.baseline) as fh:
-            baseline = {i.split(": payload mismatch at +", 1)[0] + ": payload mismatch"
-                        if ": payload mismatch at +" in i else i for i in json.load(fh)}
+    if a.baseline and not a.update_baseline:
+        try:
+            baseline = _load_baseline(a.baseline)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"error: cannot read baseline {a.baseline}: {exc}", file=sys.stderr)
+            return 2
     else:
         baseline = set()
     new = [i for i in issues if i not in baseline]
