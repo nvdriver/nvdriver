@@ -84,6 +84,14 @@
   },
   {
    "section": "data",
+   "id": "data:uvm_faults.prefetch_fatal",
+   "text": "`uvm_faults.prefetch_fatal`: True -> False",
+   "blocking": false,
+   "detail": "",
+   "evidence": "120edf925b058cd2"
+  },
+  {
+   "section": "data",
    "id": "identity:build_version",
    "text": "identity `build_version`: 'rel/gpu_drv/r615/r616_69-202' -> 'rel/gpu_drv/r620/r621_44-217'",
    "blocking": false,

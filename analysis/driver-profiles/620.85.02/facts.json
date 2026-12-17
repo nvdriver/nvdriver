@@ -272,6 +272,7 @@
   "rusd.poll_interval_default_ms": 250,
   "rusd.poll_interval_min_ms": 100,
   "rusd.poll_interval_tesla_ms": 100,
-  "rusd.shared_data_bytes": 3184
+  "rusd.shared_data_bytes": 3184,
+  "uvm_faults.prefetch_fatal": false
  }
 }

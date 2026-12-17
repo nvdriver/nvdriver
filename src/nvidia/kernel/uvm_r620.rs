@@ -365,7 +365,10 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
         }
     }
     let svc = svc.into_raw();
-    let ctx = rs::decode_ctx(0, 0, 48);
+    let mut ctx = rs::decode_ctx(0, 0, 48);
+    // the release's `is_fatal` rule; without a driver profile (580.178.04) it is 615's: a fatal type is fatal on a
+    // prefetch too (580 uvm_gpu_replayable_faults.c:922)
+    ctx.prefetch_fatal = nv_rs_core::profile::active().is_none_or(|p| p.uvm_faults.prefetch_fatal);
     unsafe { (*svc).st = ServiceState::new(geo.max_faults, ctx) };
     let r = &mut g.uvm_r620;
     r.gsp_holds = true;

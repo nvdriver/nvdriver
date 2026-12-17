@@ -847,6 +847,7 @@ impl ServiceState {
             utlb_per_gpc: 0,
             utlb_count: 0,
             cpu_va_bits: 48,
+            prefetch_fatal: false,
         },
     );
 }
@@ -872,6 +873,7 @@ pub const fn decode_ctx(max_gpc: u32, max_tpc_per_gpc: u32, cpu_va_bits: u32) ->
         } else {
             cpu_va_bits as u8
         },
+        prefetch_fatal: false,
     }
 }
 
@@ -1871,6 +1873,7 @@ mod r13_tests {
             utlb_per_gpc: 2,
             utlb_count: 8,
             cpu_va_bits: 48,
+            prefetch_fatal: false,
         };
 
         // Two distinct 2 MiB windows in one batch: both blocks run in Stage 1, then FinishBatch(false),

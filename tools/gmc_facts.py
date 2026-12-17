@@ -358,6 +358,18 @@ PROFILE_SOURCE_EXPR = {
                                          r"NvU32 maxStaticInfoDataSize = 48 \* 1024;", "48 * 1024"),
 }
 
+# Behaviour a release has in one of a few known code shapes: profile field -> (file, [(regex, value), ...]). Exactly
+# one of the regexes must match, exactly once; anything else is missing (the code changed and needs a new look).
+PROFILE_SOURCE_CHOICE = {
+    # `is_fatal` of a fetched replayable fault (`fetch_fault_buffer_entries`): 615 makes every fatal type fatal,
+    # 620 and later never a prefetch (uvm_gpu_replayable_faults.c, 615:900, 620:905-906)
+    "uvm_faults.prefetch_fatal": (
+        "kernel-open/nvidia-uvm/uvm_gpu_replayable_faults.c",
+        [(r"current_entry->is_fatal\s*=\s*\(current_entry->fault_type\s*>=\s*UVM_FAULT_TYPE_FATAL\);", True),
+         (r"current_entry->is_fatal\s*=\s*\(current_entry->fault_type\s*>=\s*UVM_FAULT_TYPE_FATAL\)\s*&&\s*"
+          r"\(current_entry->fault_access_type\s*!=\s*UVM_FAULT_ACCESS_TYPE_PREFETCH\);", False)]),
+}
+
 
 def _live_source(path: Path) -> str:
     """The file without its C comments, so a commented-out assignment is not taken for the live one."""
@@ -401,6 +413,15 @@ def profile_values(root: Path, facts: dict) -> tuple:
             values[field] = int(found[0], base)
         else:
             missing[field] = f"{rel}: /{pattern}/ matches {len(found)} times ({found}), used in {use_rel}"
+    for field, (rel, choices) in PROFILE_SOURCE_CHOICE.items():
+        path = root / rel
+        live = _live_source(path) if path.is_file() else ""
+        hits = [(value, len(re.findall(pattern, live))) for pattern, value in choices]
+        found = [value for value, n in hits if n == 1]
+        if len(found) == 1 and sum(n for _, n in hits) == 1:
+            values[field] = found[0]
+        else:
+            missing[field] = f"{rel}: {[n for _, n in hits]} matches of the known shapes: none or ambiguous"
     for field, (rel, pattern, expr) in PROFILE_SOURCE_EXPR.items():
         path = root / rel
         n = len(re.findall(pattern, _live_source(path))) if path.is_file() else 0

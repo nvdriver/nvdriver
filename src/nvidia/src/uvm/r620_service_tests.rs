@@ -414,6 +414,7 @@ const CTX: DecodeCtx = DecodeCtx {
     utlb_per_gpc: 13,
     utlb_count: 12 * 13,
     cpu_va_bits: 48,
+    prefetch_fatal: false,
 };
 
 /// `NV_PFAULT_ACCESS_TYPE_VIRT_*` (hwref/turing/tu102/dev_fault.h:378-392).
