@@ -154,3 +154,50 @@ Recorded next REA task: the 580's own WPR-image composer for the RTOS path
 whole") and the ACR binary's `0xb` producer. The M40 never exercised this
 path to completion on hardware (the M40 wpr=2 runs stopped at the golden
 KEYS gate), so there is no known-good GM200 mailbox0=0 trace to diff.
+
+## Phase 2b REA — stock GM204 has NO FECS/GPCCS light-secure records (2026-12-18)
+
+The ACR mailbox0=0xb blocker dissolved into a stock-parity finding: on GM204 the 580
+driver never light-secures FECS/GPCCS at all, so our WPR/ACR/LS construct (wpr=1 or 2)
+builds something stock never builds on this chip.
+
+Hardware record for this section (module 2a32f1b6 = 862b2fa1 + the cold-load revert,
+VM-cycle-reset GPU, wpr=1):
+- probe: direct compose S55=0x9000, ACR failed **mailbox0=0xb** (S33=0x0b, S36=0x0b,
+  FECS/GPCCS WPR-header statuses LAZY-shaped 0x…02) → probe bring-up returned Err(-5);
+- the open path still armed the golden (**S73=1**) and `golden_run_gm200::run`
+  **passed STEP_PREPARE** — the phase-2 topology work works: status 0x65
+  (NV_ERR_NOT_SUPPORTED) at **step 3** (474f0001=0x65, 474f0002=3, fecs_mailbox0=0,
+  gr_status=0x400081);
+- so the golden's own failure (step 3) is masked behind the same ACR 0xb that also
+  killed the wpr=2 runs; both were symptoms of the LS image being wrong for the chip.
+
+The REA (nv-kernel.o_binary 580.178.04, disasm cache /tmp/opencode/nvk-full.asm):
+- `_nv006035rm` (PMU HAL setter, 0xc89b50): the +0x318 PMU-LS bundle getter installs
+  only for HAL chip words 0x1a/0x1b/0x1c (c8a46e → `_nv052096rm`); GM204's path
+  (c8ab08) installs `_nv052093rm` = `xor eax,eax; ret` (NULL); the +0x378 signature
+  getter is guarded by bits 26,27 only (c8a52f). Stock: **no PMU LS RTOS on GM204**.
+- `_nv005875rm` (FECS LS setter, 0xc19dd0): GM204 (0x19) takes the bt{24,25} branch
+  (c19e08 → c1a040) and installs `+0xb8 = _nv027449rm`, `+0xc0 = _nv027439rm` — both
+  `xor eax,eax; ret` (NULL; verified in the object at 0xc1c0e0/0xc1c0f0); GM200 (0x1a)
+  instead gets `+0xb8 = _nv027445rm`, `+0xc0 = _nv027459rm` (real record getters,
+  0x11040/0x110c0). Stock: **no FECS LS records on GM204**.
+- Consequence: stock GM204 loads FECS/GPCCS **non-secure** — the falcons run unlocked,
+  the driver DMAs their ucode directly (no ACR bootstrap, no WPR, no signatures), the
+  same model nouveau uses for GM204. `maxwell_wpr` must be 0 on GM204 for stock parity.
+
+Correct GM204 stock-parity path (next implementation):
+1. `maxwell_devinit=2` (VBIOS POST) — already works.
+2. Direct (non-LS) FECS/GPCCS load: the ucode comes from the GM204 netlist
+   (`Images::from_selected` slot 1: regions 0/1 FECS data/inst, 2/3 GPCCS) — reset the
+   falcon, DMA the IMEM segments with tags and DMEM data through the falcon ports,
+   BOOTVEC = entry, start. Needs the stock loader REA'd (which 580 function loads
+   FECS on GM204 — trace from `_nv033196rm`'s family or the GR init).
+3. GR setup + golden via FECS methods (the phase-2 flow: per-chip netlist, generic
+   tile map, STEP_PREPARE passes) with the golden context in plain VRAM.
+4. GR channels then load (the original cuCtxCreate hang's root cause was GR loading
+   no channel without its golden — ENGINE_CHANNEL_INST(0)=0).
+
+The wpr/ACR experiments on GM204 (wpr=1 and 2, compose verified byte-exact, ACR
+0xb on both) are documented above and remain valid as *GM200-path* verification; on
+GM204 they should be off (`maxwell_wpr=0`) for stock parity.
