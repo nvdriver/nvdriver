@@ -691,6 +691,46 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("internal failure", result.stderr)
 
+    def test_posix_spawn_descendant_cannot_escape_quiescence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools/ioctl_capture"
+            tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
+                (tools / name).write_text(
+                    (ROOT / "tools/ioctl_capture" / name).read_text()
+                )
+            workload = root / "posix-spawn-workload.py"
+            workload.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os\n"
+                "pid = os.getpid()\n"
+                "status = os.environ['NV_CAPTURE_STATUS']\n"
+                "with open(f'{status}.started.{pid}.fake', 'w') as handle:\n"
+                "    handle.write(f'started pid={pid} instance=fake\\n')\n"
+                "with open(f'{status}.done.{pid}.fake', 'w') as handle:\n"
+                "    handle.write(f'complete=1 pid={pid} instance=fake\\n')\n"
+                "os.posix_spawn('/bin/sh', ['sh', '-c', 'sleep 2'], {})\n"
+                "os._exit(0)\n"
+            )
+            workload.chmod(0o755)
+            result = subprocess.run(
+                [
+                    "sh",
+                    str(tools / "capture_stock.sh"),
+                    "run",
+                    "posix_spawn",
+                    "--",
+                    str(workload),
+                ],
+                env=capture_env(),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("process group is still running", result.stderr)
+
     def test_direct_capture_lock_is_global_across_checkouts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

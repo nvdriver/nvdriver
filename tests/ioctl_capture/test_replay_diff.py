@@ -723,6 +723,25 @@ int main(int argc, char **argv) {
             self.assertEqual(len(list(root.glob(f"{status.name}.done.*"))), 1)
             self.assertEqual(len(transcript.read_text().splitlines()), 1)
 
+            standalone_transcript = root / "standalone-transcript.jsonl"
+            env = dict(os.environ)
+            env.update({
+                "LD_PRELOAD": f"{shim_so}:{fake_so}",
+                "NV_CAPTURE_OUT": str(standalone_transcript),
+            })
+            env.pop("NV_CAPTURE_STATUS", None)
+            env.pop("NV_CAPTURE_FAILURE_FD", None)
+            env.pop("NV_CAPTURE_FORK_FD", None)
+            result = subprocess.run(
+                [str(probe), "afterexec"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(standalone_transcript.read_text().splitlines()), 1)
+
             transcript = root / "cancel-transcript.jsonl"
             cancel_marker = root / "cancel-entered"
             status = root / "cancel-status"

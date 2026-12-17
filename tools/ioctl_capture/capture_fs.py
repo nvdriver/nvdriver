@@ -57,6 +57,23 @@ def _open_channel(directory_fd: int, name: str, uid: int) -> int:
         raise
 
 
+def _write_run_file(directory_fd: int, name: str, contents: str) -> None:
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=directory_fd,
+    )
+    try:
+        payload = contents.encode("ascii")
+        written = 0
+        while written < len(payload):
+            written += os.write(fd, payload[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _close_inherited_lock(lock_path: str) -> None:
     inherited = "/proc/self/fd/8"
     if not os.path.exists(inherited):
@@ -90,6 +107,12 @@ def launch(args: list[str]) -> int:
     failure_fd = -1
     fork_fd = -1
     try:
+        try:
+            os.setpgid(0, 0)
+        except OSError:
+            if os.getpgrp() != os.getpid():
+                raise
+        _write_run_file(directory_fd, "process-group", str(os.getpgrp()))
         failure_fd = _open_channel(directory_fd, "failure", uid)
         fork_fd = _open_channel(directory_fd, "forks", uid)
         os.set_inheritable(failure_fd, True)

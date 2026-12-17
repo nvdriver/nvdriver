@@ -111,6 +111,21 @@ refresh_fork_pids() { # add every fork record currently visible to the tracked s
     done
 }
 
+process_group_state() { # set group_state to alive, exited, or unknown for one PGID
+    group_state=unknown
+    [ -n "$process_group" ] || { group_state=exited; return 1; }
+    group_output=$(kill -0 -"$process_group" 2>&1)
+    group_status=$?
+    if [ "$group_status" -eq 0 ]; then
+        group_state=alive
+        return 0
+    fi
+    case "$group_output" in
+    *"No such process"*|*"no such process"*) group_state=exited; return 1 ;;
+    esac
+    return 2
+}
+
 pid_is_running() { # set pid_state to running, exited, or unknown for one PID
     pid=$1
     pid_state=unknown
@@ -217,6 +232,8 @@ run)
         echo "cannot create capture artifact directory '$out_dir'" >&2
         exit 2
     }
+    python3 tools/ioctl_capture/capture_fs.py validate-root \
+        "$out_dir" "$capture_uid" || exit 2
     # Tighten any existing artifacts without truncating them.  A preflight
     # refusal below must preserve the previous diagnostics.
     secure_capture_file "$out"
@@ -335,6 +352,17 @@ PY
     rc=$?
     verdict_status=0
     capture_result=complete
+    process_group=
+    if [ -r "$run_dir/process-group" ]; then
+        IFS= read -r process_group < "$run_dir/process-group" || true
+    fi
+    case "$process_group" in
+    ""|*[!0-9]*)
+        verdict_status=2
+        capture_result=failed
+        echo "capture could not identify the workload process group" >&2
+        ;;
+    esac
     capture_failure_present
     failure_status=$?
     if [ "$failure_status" -eq 0 ]; then
@@ -368,6 +396,11 @@ PY
         if [ $((fork_child_count + fork_failed_count)) -lt "$fork_pending_count" ]; then
             fork_needs_wait=1
         fi
+        process_group_state
+        group_status=$?
+        if [ "$group_status" -ne 1 ]; then
+            fork_needs_wait=1
+        fi
         for child_pid in $tracked_fork_pids; do
             pid_is_running "$child_pid"
             case "$pid_state" in
@@ -396,6 +429,17 @@ PY
         capture_result=failed
         echo "capture could not prove that every forked writer registered" >&2
     fi
+    process_group_state
+    group_status=$?
+    if [ "$group_status" -eq 0 ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture workload process group is still running" >&2
+    elif [ "$group_status" -eq 2 ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture could not prove that the workload process group exited" >&2
+    fi
     remaining_fork_pids=
     unknown_fork_pids=
     for child_pid in $tracked_fork_pids; do
@@ -415,6 +459,13 @@ PY
         capture_result=failed
         echo "capture could not prove that a recorded descendant exited" >&2
     fi
+    for outstanding_marker in "$run_dir"/.outstanding.*; do
+        [ -e "$outstanding_marker" ] || continue
+        verdict_status=2
+        capture_result=failed
+        echo "capture left an outstanding ioctl marker" >&2
+        break
+    done
     # A descendant can report an internal failure while it is quiescing, so
     # check the run-level channel again before accepting any writer set.
     capture_failure_present

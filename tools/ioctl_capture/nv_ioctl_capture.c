@@ -52,6 +52,7 @@ static pthread_once_t fork_once = PTHREAD_ONCE_INIT;
 static unsigned long seq;
 static unsigned long admission_counter;
 static __thread char outstanding_marker[PATH_MAX];
+static __thread int fork_cancel_state;
 static int (*real_ioctl)(int, unsigned long, ...);
 static pid_t (*real_fork)(void);
 
@@ -208,15 +209,17 @@ static void remove_outstanding_marker(void) {
     }
 }
 
-static int has_outstanding_markers(void) {
+static int has_outstanding_markers(pid_t pid) {
     char directory[PATH_MAX];
     if (status_directory(directory) != 0) return 0;
     DIR *stream = opendir(directory);
     if (!stream) return -1;
+    char prefix[64];
+    int prefix_length = snprintf(prefix, sizeof prefix, ".outstanding.%ld.", (long)pid);
     int found = 0;
     struct dirent *entry;
-    while ((entry = readdir(stream)) != NULL) {
-        if (strncmp(entry->d_name, ".outstanding.", 12) == 0) {
+    while (prefix_length > 0 && (entry = readdir(stream)) != NULL) {
+        if (strncmp(entry->d_name, prefix, (size_t)prefix_length) == 0) {
             found = 1;
             break;
         }
@@ -354,6 +357,7 @@ static int publish_status(const char *kind, int complete, const char *instance) 
 }
 
 static int output_fd_owned(void) {
+    if (!capture_status_path && out_fd == STDERR_FILENO) return 1;
     if (!out_owned || out_fd < 0) return 0;
     struct stat metadata;
     int flags = fcntl(out_fd, F_GETFL);
@@ -438,10 +442,15 @@ static int ensure_writer(void) {
             }
         }
     }
+    if (completion_published) {
+        capture_failed = 1;
+        if (publish_status("done", 0, instance_id) != 0)
+            report_failure("writer-late-admission");
+    }
     ready = writer_pid == pid && output_fd_owned() && !writer_registration_failed;
     if (ready) {
         outstanding_ioctls++;
-        if (create_outstanding_marker() != 0) {
+        if (capture_status_path && create_outstanding_marker() != 0) {
             outstanding_ioctls--;
             ready = 0;
             capture_failed = 1;
@@ -454,27 +463,20 @@ static int ensure_writer(void) {
 }
 
 static void prepare_fork(void) {
-    int old_cancel_state;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &fork_cancel_state);
     pthread_mutex_lock(&lock);
     if (capture_status_path)
         report_fork_event("pending", "parent", (long)getpid());
-    pthread_mutex_unlock(&lock);
-    pthread_setcancelstate(old_cancel_state, NULL);
 }
 
 static void parent_fork(void) {
-    int old_cancel_state;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
     if (capture_status_path)
         report_fork_event("complete", "parent", (long)getpid());
     pthread_mutex_unlock(&lock);
-    pthread_setcancelstate(old_cancel_state, NULL);
+    pthread_setcancelstate(fork_cancel_state, NULL);
 }
 
 static void child_fork(void) {
-    int old_cancel_state;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
     pthread_mutex_unlock(&lock);
     close_owned_output_fd();
     out_fd = -1;
@@ -490,7 +492,7 @@ static void child_fork(void) {
     ioctl_once = (pthread_once_t)PTHREAD_ONCE_INIT;
     real_ioctl = NULL;
     if (capture_status_path) report_fork();
-    pthread_setcancelstate(old_cancel_state, NULL);
+    pthread_setcancelstate(fork_cancel_state, NULL);
 }
 
 static int parse_channel_fd(const char *text) {
@@ -548,7 +550,7 @@ __attribute__((destructor)) static void finish_capture_out(void) {
         capture_failed = 1;
         report_failure("outstanding-ioctls");
     }
-    int marker_state = has_outstanding_markers();
+    int marker_state = has_outstanding_markers(pid);
     if (marker_state != 0) {
         capture_failed = 1;
         report_failure("outstanding-ioctl-marker");
@@ -557,7 +559,7 @@ __attribute__((destructor)) static void finish_capture_out(void) {
         if (out_owned && !output_fd_owned()) {
             capture_failed = 1;
             report_failure("transcript-descriptor");
-        } else if (out_owned && fsync(out_fd) != 0) {
+        } else if (capture_status_path && out_owned && fsync(out_fd) != 0) {
             capture_failed = 1;
             report_failure("transcript-flush");
         }
@@ -820,7 +822,7 @@ int ioctl(int fd, unsigned long req, ...) {
         } else if (write_all_fd(out_fd, record.data, record.length) != 0) {
             capture_failed = 1;
             report_failure("transcript-write");
-        } else if (fsync(out_fd) != 0) {
+        } else if (capture_status_path && fsync(out_fd) != 0) {
             capture_failed = 1;
             report_failure("transcript-writeback");
         }

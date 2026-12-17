@@ -504,7 +504,7 @@ def _publish_temporary(
     except OSError as exc:
         raise _OutputIdentityError(
             f"output {name} changed during publication; displaced baseline retained "
-            f"{recovery_text((displaced.st_dev, displaced.st_ino))}",
+            f"{recovery_text()}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
     if _same_published_inode(displaced, old_metadata):
@@ -675,7 +675,7 @@ def atomic_write_json_outputs(
         for index, (path, dir_fd, name, _, _) in enumerate(destinations):
             metadata = os.fstat(dir_fd)
             directory_identity = metadata.st_dev, metadata.st_ino
-            if not case_sensitive[directory_identity]:
+            if case_sensitive[directory_identity]:
                 continue
             for other_path, other_dir_fd, other_name, _, _ in destinations[index + 1:]:
                 other_metadata = os.fstat(other_dir_fd)
@@ -1036,16 +1036,20 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
 
 def _load_baseline(path):
     baseline_path = Path(path)
-    parent_fd = os.open(
-        baseline_path.parent,
-        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
-    )
+    try:
+        parent_fd = os.open(
+            baseline_path.parent,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+        )
+    except FileNotFoundError:
+        return set()
     try:
         fcntl.flock(parent_fd, fcntl.LOCK_SH)
         try:
             baseline_fd = os.open(
-                baseline_path,
+                baseline_path.name,
                 os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent_fd,
             )
         except FileNotFoundError:
             return set()
