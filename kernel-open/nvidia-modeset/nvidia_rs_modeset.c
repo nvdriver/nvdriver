@@ -8960,6 +8960,8 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
 			mutex_lock(&nv_rs_kms_lock);
 			kms_dev->heads[req[2]].cursor_surface_handle = 0;
+			kms_dev->heads[req[2]].hw_cursor_handle_id = 0;
+			kms_dev->heads[req[2]].hw_cursor_w = 0;
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&kms_dev->commit_lock);
 			kms_close_device(kms_dev);
