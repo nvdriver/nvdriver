@@ -77,7 +77,7 @@ if [[ "$CONFIGURE_MODPROBE" == "1" && "$BIND_DEV_NODES" == "1" && "$UNLOAD_STOCK
 fi
 
 if [[ -n ${MODPROBE_ARGS:-} ]]; then
-  read -ra TEMP_MODPROBE <<< "$MODPROBE_ARGS"
+  mapfile -t TEMP_MODPROBE <<< "$MODPROBE_ARGS"
   MODPROBE_ARG_ARRAY+=( "${TEMP_MODPROBE[@]}" )
   unset TEMP_MODPROBE
 else
