@@ -567,6 +567,14 @@ pub(crate) fn recover_falcons(
         return Ok(());
     }
     if cpuctl == u32::MAX || cpuctl & 0x10 != 0 {
+        // Bring-up notes (0x4c47_01b0..): why did the RTOS/Falcons halt? EXCI
+        // (falcon +0x0d0, the register the ACR check reads) nonzero names an
+        // exception; a clean EXCI with CPUCTL bit 4 set is an idle halt the
+        // recovery path must learn to restart.
+        unsafe {
+            nv_rs_stage_mark(pci, 0x6d, guard.read(0x010a_00d0).unwrap_or(u32::MAX));
+            nv_rs_stage_mark(pci, 0x6e, guard.read(0x0409_00d0).unwrap_or(u32::MAX));
+        }
         return fail(pci, 0x16, cpuctl & 0xff);
     }
     // The pool and the sequence cookies are rebuilt from zero below: first make sure no
