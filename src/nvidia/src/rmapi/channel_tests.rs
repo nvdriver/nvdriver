@@ -351,7 +351,7 @@ impl Engine for RecordingEngine {
         self.log.push(format!("bind ch={channel:x} {word:x}"));
         self.result("bind")
     }
-    fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, channel: u32, _: Instance) -> NvStatus {
         self.log.push(format!("enable ch={channel:x}"));
         self.result("enable")
     }

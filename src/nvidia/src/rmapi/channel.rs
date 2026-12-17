@@ -433,7 +433,7 @@ pub trait Engine {
     /// read of OBJFIFO+0x390 `_nv027717rm` (R the same register). The disable count of the
     /// physical channel is kept by the caller: this is only called when it is zero.
     /// Level 6.
-    fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus;
+    fn enable(&mut self, gpu: u32, channel: u32, instance: Instance) -> NvStatus;
 
     /// `_nv027688rm` -> KernelFifo+0x2c8 `_nv040204rm`: R `0x800004 + 8 * channel`,
     /// W the value `| 0x800`. Every call writes, also for a channel that is already
@@ -1659,7 +1659,7 @@ impl Engine for NoEngine {
     fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, _: u32, _: Instance) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn disable(&mut self, _: u32, _: u32) -> NvStatus {
@@ -3334,7 +3334,7 @@ impl<A: RmAlloc> Table<A> {
             }
             return result;
         }
-        let result = engine.enable(channel.gpu, channel.id);
+        let result = engine.enable(channel.gpu, channel.id, channel.instance);
         if result != status::OK {
             if let Some(gr_obj) = joined_gr.as_ref() {
                 engine.gr_object_free(channel.gpu, gr_obj);
@@ -4444,7 +4444,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 channel.disables = channel.disables.saturating_sub(1);
                 if channel.disables == 0 {
-                    let result = engine.enable(channel.gpu, channel.id);
+                    let result = engine.enable(channel.gpu, channel.id, channel.instance);
                     if result != status::OK {
                         touched += 1;
                         bind_err = Some(result);
@@ -4748,7 +4748,7 @@ impl<A: RmAlloc> Table<A> {
         let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
         for member in self.members(client, handle).take(count) {
             if member.enabled {
-                let _ = engine.enable(group.gpu, member.id);
+                let _ = engine.enable(group.gpu, member.id, member.instance);
             }
         }
         result
@@ -5717,7 +5717,7 @@ impl<A: RmAlloc> Table<A> {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
                 if member.enabled && member.id != id {
-                    let _ = engine.enable(gpu, member.id);
+                    let _ = engine.enable(gpu, member.id, member.instance);
                 }
             });
             if let Some(group_id) = group_id {
@@ -6258,7 +6258,7 @@ mod unit_tests {
         fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
             status::OK
         }
-        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn enable(&mut self, _: u32, _: u32, _: Instance) -> NvStatus {
             status::OK
         }
         fn disable(&mut self, _: u32, _: u32) -> NvStatus {
@@ -6581,7 +6581,7 @@ mod unit_tests {
             self.binds += 1;
             status::OK
         }
-        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn enable(&mut self, _: u32, _: u32, _: Instance) -> NvStatus {
             self.enables += 1;
             status::OK
         }
@@ -7056,8 +7056,8 @@ mod unit_tests {
             fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
                 self.inner.bind(g, c, w)
             }
-            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
-                self.inner.enable(g, c)
+            fn enable(&mut self, g: u32, c: u32, i: Instance) -> NvStatus {
+                self.inner.enable(g, c, i)
             }
             fn disable(&mut self, g: u32, c: u32) -> NvStatus {
                 self.inner.disable(g, c)
@@ -7290,8 +7290,8 @@ mod unit_tests {
             fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
                 self.inner.bind(g, c, w)
             }
-            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
-                self.inner.enable(g, c)
+            fn enable(&mut self, g: u32, c: u32, i: Instance) -> NvStatus {
+                self.inner.enable(g, c, i)
             }
             fn disable(&mut self, g: u32, c: u32) -> NvStatus {
                 self.inner.disable(g, c)
@@ -7666,8 +7666,8 @@ mod unit_tests {
             fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
                 self.inner.bind(g, c, w)
             }
-            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
-                self.inner.enable(g, c)
+            fn enable(&mut self, g: u32, c: u32, i: Instance) -> NvStatus {
+                self.inner.enable(g, c, i)
             }
             fn disable(&mut self, g: u32, c: u32) -> NvStatus {
                 self.inner.disable(g, c)

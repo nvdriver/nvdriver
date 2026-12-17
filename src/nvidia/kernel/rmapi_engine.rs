@@ -1308,6 +1308,7 @@ pub struct BoundGrInstance {
     pub group_id: u32,
     pub channel: u32,
     pub instance_addr: u64,
+    pub instance_aperture: Aperture,
     pub evict_pending: bool,
     pub wfi_cleared: bool,
     pub wfi_may_be_torn: bool,
@@ -1773,9 +1774,11 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     }
     fn defer_sched_enable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
+            || (runlist == 0 && self.engine.torn_wfi_sched_held() != 0)
     }
     fn hbm_owns_sched_disable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_pause_owned() >> (runlist & 31)) & 1) != 0
+            || ((self.engine.pending_runlist_reenable_mask >> (runlist & 31)) & 1) != 0
     }
     fn busy_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
@@ -7553,7 +7556,14 @@ impl LiveEngine {
         };
         let gpu_id = self.gpu_id;
         let _ = self.bind(gpu_id, u32::from(SCRUB_CHID), bind_word);
-        let _ = self.enable(gpu_id, u32::from(SCRUB_CHID));
+        let _ = self.enable(
+            gpu_id,
+            u32::from(SCRUB_CHID),
+            Instance {
+                address: inst_vram,
+                aperture: Aperture::Video,
+            },
+        );
 
         self.scrub_ce.pde3 = pde3;
         self.scrub_ce.pde0 = pde0;
@@ -8040,6 +8050,19 @@ impl LiveEngine {
         self.gr_context_buffer_for_group_inner(group_id, Some(runlists))
     }
 
+    #[inline]
+    pub fn torn_wfi_sched_held(&self) -> u32 {
+        if self
+            .bound_gr_instances
+            .iter()
+            .any(|b| b.evict_pending && b.wfi_may_be_torn && !b.disable_confirmed)
+        {
+            1
+        } else {
+            0
+        }
+    }
+
     pub fn other_ops_sched_held_mask(&self) -> u32 {
         let mut mask = self.scrub_ce.pending_sched_restore_mask
             | self.ce_topo_async_sched_restore_mask
@@ -8048,12 +8071,7 @@ impl LiveEngine {
             // Async CE runlists 6..=12 (`GV100_ASYNC_CE_RUNLIST_MASK`).
             mask |= 0x1fc0;
         }
-        if self.ce_topo_gr0_sched_restore.is_some()
-            || self
-                .bound_gr_instances
-                .iter()
-                .any(|b| b.evict_pending && b.wfi_may_be_torn && !b.disable_confirmed)
-        {
+        if self.ce_topo_gr0_sched_restore.is_some() || self.torn_wfi_sched_held() != 0 {
             mask |= 1;
         }
         mask
@@ -8755,6 +8773,44 @@ impl LiveEngine {
             }
             scan += 1;
         }
+        if let Some(orig_gr0_disabled) = self.ce_topo_gr0_sched_restore {
+            if ((self.scrub_ce.pending_sched_restore_mask
+                | self.hbm_sched_held()
+                | self.torn_wfi_sched_held())
+                & 1)
+                == 0
+            {
+                if LiveEnginePool::restore_sched_disable_bit(self, 1, orig_gr0_disabled) {
+                    LiveEnginePool::finish_gr0_sched_restore(self, orig_gr0_disabled);
+                } else {
+                    pending = true;
+                }
+            } else {
+                pending = true;
+            }
+        }
+        if (self.ce_topo_resubmit_mask & 1) != 0 {
+            if ((self.scrub_ce.pending_sched_restore_mask
+                | self.hbm_sched_held()
+                | self.torn_wfi_sched_held())
+                & 1)
+                == 0
+                && self.ce_topo_gr0_sched_restore.is_none()
+            {
+                if let Some(owner) = channels {
+                    let gpu_id = self.gpu_id;
+                    if owner.submit_runlist(self, gpu_id, 0) == status::OK {
+                        self.ce_topo_resubmit_mask &= !1;
+                    } else {
+                        pending = true;
+                    }
+                } else {
+                    pending = true;
+                }
+            } else {
+                pending = true;
+            }
+        }
         if self.retry_pending_runlist_reenables() {
             pending = true;
         }
@@ -8874,6 +8930,7 @@ impl LiveEngine {
                     for b in self.bound_gr_instances.iter_mut() {
                         if b.channel == object.channel
                             && b.instance_addr == object.instance.address
+                            && b.instance_aperture == object.instance.aperture
                         {
                             b.group_id = object.group;
                             b.evict_pending = true;
@@ -8887,6 +8944,7 @@ impl LiveEngine {
                         group_id: object.group,
                         channel: object.channel,
                         instance_addr: object.instance.address,
+                        instance_aperture: object.instance.aperture,
                         evict_pending: true,
                         wfi_cleared: false,
                         wfi_may_be_torn: true,
@@ -8900,7 +8958,10 @@ impl LiveEngine {
         self.upsert_tsg_gr_mapping(object.group, pde3, ctx_va, main_sz, true);
         if already_bound {
             for b in self.bound_gr_instances.iter_mut() {
-                if b.channel == object.channel && b.instance_addr == object.instance.address {
+                if b.channel == object.channel
+                    && b.instance_addr == object.instance.address
+                    && b.instance_aperture == object.instance.aperture
+                {
                     b.group_id = object.group;
                     b.evict_pending = false;
                     b.wfi_cleared = false;
@@ -8913,6 +8974,7 @@ impl LiveEngine {
                 group_id: object.group,
                 channel: object.channel,
                 instance_addr: object.instance.address,
+                instance_aperture: object.instance.aperture,
                 evict_pending: false,
                 wfi_cleared: false,
                 wfi_may_be_torn: false,
@@ -10505,6 +10567,16 @@ impl LiveEngine {
         if sched == u32::MAX {
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
+        let pre_disabled_intentionally = (rl_bit == 1
+            && self.ce_topo_gr0_sched_restore == Some(true))
+            || ((self.scrub_ce.pending_sched_restore_mask & rl_bit) != 0
+                && (self.scrub_ce.pending_sched_orig_mask & rl_bit) != 0);
+        let rc_should_restore = !pre_disabled_intentionally
+            && ((sched & rl_bit) == 0
+                || (self.pending_runlist_reenable_mask & rl_bit) != 0
+                || (self.torn_wfi_sched_held() & rl_bit) != 0
+                || ((self.scrub_ce.pending_sched_restore_mask & rl_bit) != 0
+                    && (self.scrub_ce.pending_sched_orig_mask & rl_bit) == 0));
         self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
 
         // 2. For MMU-fault recovery (`cancel_mmu_faults == true`), cancel any remaining
@@ -10553,11 +10625,7 @@ impl LiveEngine {
         let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
         let saved_intr_en = self.rd32(0x2140);
         if saved_intr_en == u32::MAX {
-            let cur_sched = self.rd32(SCHED_DISABLE_REG);
-            if cur_sched != u32::MAX {
-                let clear = rl_bit & !self.hbm_sched_held();
-                self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
-            }
+            self.reenable_runlist(runlist, rc_should_restore);
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
@@ -10672,11 +10740,7 @@ impl LiveEngine {
                 unsafe { nv_rs_os_busy_us(1) };
             }
         }
-        let sched = self.rd32(SCHED_DISABLE_REG);
-        if sched != u32::MAX {
-            let clear = rl_bit & !self.hbm_sched_held();
-            self.wr32(SCHED_DISABLE_REG, sched & !clear);
-        }
+        self.reenable_runlist(runlist, rc_should_restore);
 
         // 7. Acknowledge PFIFO runlist and top-level PFIFO interrupts.
         let rl_evt = self.rd32(0x2a00);
@@ -11800,12 +11864,14 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        if self
-            .bound_gr_instances
-            .iter()
-            .any(|b| b.channel == channel && b.evict_pending && b.wfi_may_be_torn)
-        {
+    fn enable(&mut self, _gpu: u32, channel: u32, instance: Instance) -> NvStatus {
+        if self.bound_gr_instances.iter().any(|b| {
+            b.channel == channel
+                && b.instance_addr == instance.address
+                && b.instance_aperture == instance.aperture
+                && b.evict_pending
+                && b.wfi_may_be_torn
+        }) {
             return status::STATE_IN_USE;
         }
         self.record_channel(channel);
@@ -12080,7 +12146,11 @@ impl Engine for LiveEngine {
                 let sched = self.rd32(SCHED_DISABLE_REG);
                 self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
                 self.clear_pfifo_pbdma_intrs();
-                let clear = rl_bit & !self.hbm_sched_held();
+                let held = self.hbm_sched_held() | self.torn_wfi_sched_held();
+                if (sched & rl_bit) == 0 && (self.torn_wfi_sched_held() & rl_bit) != 0 {
+                    self.pending_runlist_reenable_mask |= rl_bit;
+                }
+                let clear = rl_bit & !held;
                 self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
                 self.flush_bus();
                 return status::OK;
@@ -12250,6 +12320,7 @@ impl Engine for LiveEngine {
         if self.bound_gr_instances.iter().any(|b| {
             b.channel == object.channel
                 && b.instance_addr == object.instance.address
+                && b.instance_aperture == object.instance.aperture
                 && b.evict_pending
         }) {
             return status::STATE_IN_USE;
@@ -13577,7 +13648,7 @@ impl LiveEnginePool {
     }
 
     fn restore_sched_disable_bit(eng: &LiveEngine, bit: u32, disabled: bool) -> bool {
-        if !disabled && (eng.hbm_sched_held() & bit) != 0 {
+        if !disabled && ((eng.hbm_sched_held() | eng.torn_wfi_sched_held()) & bit) != 0 {
             return false;
         }
         let Some(sched_now) = Self::read_bar0_valid(eng, SCHED_DISABLE_REG) else {
@@ -13817,10 +13888,11 @@ impl LiveEnginePool {
                                     .is_ok()
                                 };
                                 if switched {
-                                    // Honor any outstanding channel RC scheduler-disable holds:
-                                    // never clear a bit still owned by RC recovery.
-                                    let rc_held =
-                                        eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
+                                    // Honor any outstanding channel RC or torn-WFI scheduler-disable
+                                    // holds: never clear a bit still owned by RC/WFI recovery.
+                                    let rc_held = eng.scrub_ce.pending_sched_restore_mask
+                                        | eng.hbm_sched_held()
+                                        | eng.torn_wfi_sched_held();
                                     let confirmed_async = exposed_async & !rc_held;
                                     let gr0_restore = if (rc_held & 1) == 0 {
                                         eng.ce_topo_gr0_sched_restore
@@ -13904,9 +13976,10 @@ impl LiveEnginePool {
                                 {
                                     // Unconfirmed reset: keep `ce_topo_hw_dirty` and
                                     // `ce_topo_switch_pending` set with CE runlists stopped;
-                                    // restore GR0 only when not held by channel RC recovery.
+                                    // restore GR0 only when not held by channel RC or torn-WFI recovery.
                                     if ((eng.scrub_ce.pending_sched_restore_mask
-                                        | eng.hbm_sched_held())
+                                        | eng.hbm_sched_held()
+                                        | eng.torn_wfi_sched_held())
                                         & 1)
                                         == 0
                                         && Self::restore_sched_disable_bit(
@@ -13920,9 +13993,11 @@ impl LiveEnginePool {
                                 }
                             } else if let Some(sched0) = sched0_opt {
                                 // Preempt or disable confirmation failed: restore prior scheduling
-                                // bits not currently held by channel RC recovery and verify before
-                                // treating hardware as clean.
-                                let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
+                                // bits not currently held by channel RC or torn-WFI recovery and verify
+                                // before treating hardware as clean.
+                                let rc_held = eng.scrub_ce.pending_sched_restore_mask
+                                    | eng.hbm_sched_held()
+                                    | eng.torn_wfi_sched_held();
                                 let restore_target = sched0 | rc_held;
                                 let verify_mask = disable_mask & !rc_held;
                                 let restore_after = if eng
@@ -13972,7 +14047,11 @@ impl LiveEnginePool {
                 // topology switch. GR0 is restored and resubmitted even while CE hardware is
                 // dirty so a failed CE reset does not leave graphics stalled.
                 if let Some(orig_gr0_disabled) = eng.ce_topo_gr0_sched_restore {
-                    if ((eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held()) & 1) == 0
+                    if ((eng.scrub_ce.pending_sched_restore_mask
+                        | eng.hbm_sched_held()
+                        | eng.torn_wfi_sched_held())
+                        & 1)
+                        == 0
                         && Self::restore_sched_disable_bit(eng, 1, orig_gr0_disabled)
                     {
                         Self::finish_gr0_sched_restore(eng, orig_gr0_disabled);
@@ -13981,7 +14060,9 @@ impl LiveEnginePool {
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_async_sched_restore_mask != 0 {
                     // Do not prune deferred masks against an uncommitted target topology:
                     // obsolete obligations are discarded only when a new topology commits.
-                    let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
+                    let rc_held = eng.scrub_ce.pending_sched_restore_mask
+                        | eng.hbm_sched_held()
+                        | eng.torn_wfi_sched_held();
                     let ready = eng.ce_topo_async_sched_restore_mask & !rc_held;
                     if ready != 0 {
                         if let Some(sched_now) = Self::read_bar0_valid(eng, SCHED_DISABLE_REG) {
@@ -14001,7 +14082,9 @@ impl LiveEnginePool {
                     }
                 }
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_deferred_resubmit_mask != 0 {
-                    let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
+                    let rc_held = eng.scrub_ce.pending_sched_restore_mask
+                        | eng.hbm_sched_held()
+                        | eng.torn_wfi_sched_held();
                     let gr0_mask = if eng.ce_topo_gr0_sched_restore.is_some() {
                         !1u32
                     } else {
@@ -14017,7 +14100,9 @@ impl LiveEnginePool {
                     }
                 }
                 if eng.ce_topo_resubmit_mask != 0 {
-                    let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
+                    let rc_held = eng.scrub_ce.pending_sched_restore_mask
+                        | eng.hbm_sched_held()
+                        | eng.torn_wfi_sched_held();
                     let mut remaining = 0u32;
                     for rl in 0..13u32 {
                         let bit = 1u32 << rl;
@@ -14649,9 +14734,9 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus {
+    fn enable(&mut self, gpu: u32, channel: u32, instance: Instance) -> NvStatus {
         match self.by_gpu_mut(gpu) {
-            Some(e) => e.enable(gpu, channel),
+            Some(e) => e.enable(gpu, channel, instance),
             None => status::INVALID_STATE,
         }
     }
@@ -26349,7 +26434,7 @@ mod tests {
             let mut mixed_rm_obj = enabled_obj;
             mixed_rm_obj.release_rm_ctx = false;
             assert_eq!(eng.gr_object_alloc(gpu_id, &mixed_rm_obj), status::OK);
-            let _ = eng.enable(gpu_id, mixed_rm_obj.channel);
+            let _ = eng.enable(gpu_id, mixed_rm_obj.channel, mixed_rm_obj.instance);
             let queued_before_evict =
                 crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get());
             mock.with(|m| m.tsg_preempt_read = Ok(u32::MAX));
@@ -26941,7 +27026,7 @@ mod tests {
             let mut obj_en = obj1;
             obj_en.restore_enable = true;
             assert_eq!(eng.gr_object_alloc(gpu_id, &obj_en), status::OK);
-            let _ = eng.enable(gpu_id, obj_en.channel);
+            let _ = eng.enable(gpu_id, obj_en.channel, obj_en.instance);
             let ccsr_ch10 = CCSR_BASE + 4 + 8 * u64::from(obj_en.channel);
             assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(1));
             mock.with(|m| {
@@ -27007,7 +27092,7 @@ mod tests {
             //         channel cannot execute with an unconfirmed WFI pointer until retry succeeds;
             //     (c) `try_evict_pending_gr_instances` likewise retains the runlist-0 `SCHED_DISABLE`
             //         hold if per-channel CCSR disable AND WFI clear both fail.
-            let _ = eng.enable(gpu_id, obj_en.channel);
+            let _ = eng.enable(gpu_id, obj_en.channel, obj_en.instance);
             assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(1));
             mock.with(|m| {
                 // `install_rm_gr_instance_binding` writes `0x214` first, then `0x210`:
@@ -27022,9 +27107,33 @@ mod tests {
                 "torn WFI install left enabled channel active in CCSR"
             );
             assert_eq!(
-                eng.enable(gpu_id, obj_en.channel),
+                eng.enable(gpu_id, obj_en.channel, obj_en.instance),
                 status::STATE_IN_USE,
                 "LiveEngine::enable allowed enabling a channel with torn WFI"
+            );
+            // A successor channel reusing CHID 10 with a distinct instance block (`inst2`) is NOT
+            // blocked while `inst1`'s torn-WFI record remains tracked for repair!
+            assert_eq!(
+                eng.enable(
+                    gpu_id,
+                    obj_en.channel,
+                    Instance {
+                        address: inst1 + 0x1000,
+                        aperture: Aperture::Video,
+                    },
+                ),
+                status::OK,
+                "stale torn-WFI record on old instance blocked a successor instance on reused CHID"
+            );
+            assert_eq!(
+                eng.disable(gpu_id, obj_en.channel),
+                status::OK
+            );
+            assert!(
+                eng.bound_gr_instances
+                    .iter()
+                    .any(|b| b.instance_addr == inst1 && b.evict_pending && b.wfi_may_be_torn),
+                "successor enable must keep old instance's torn-WFI record tracked until repair"
             );
             mock.with(|m| {
                 m.fail_write_phys = None;
@@ -27070,6 +27179,58 @@ mod tests {
             assert_eq!(mock.with(|m| m.sched_disabled), 0);
             assert_eq!(eng.pending_runlist_reenable_mask, 0);
             assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(1));
+            assert!(eng.group_id_available(gpu_id, 4));
+
+            // (9) Round-10 checks:
+            //     (a) `rc_clear_engine_faults(0, ...)` while a torn-WFI hold is active must NOT
+            //         clear bit 0 of `SCHED_DISABLE_REG`, and must record `pending_runlist_reenable_mask |= 1`
+            //         so bit 0 is restored once the hold clears;
+            //     (b) CE topology GR0 scheduler restore (`ce_topo_gr0_sched_restore = Some(false)`)
+            //         must stay pending and keep bit 0 disabled while a torn-WFI hold is active,
+            //         completing cleanly once the torn WFI is repaired.
+            mock.with(|m| {
+                m.fail_write_phys = Some(inst1 + 0x210);
+                m.fail_write_remaining = Some(2);
+                m.fail_ccsr_disable_write = Some(ccsr_ch10);
+            });
+            assert_ne!(eng.gr_object_alloc(gpu_id, &obj_en), status::OK);
+            assert_eq!(eng.torn_wfi_sched_held(), 1);
+            // Clear `pending_runlist_reenable_mask` and simulate `rc_clear_engine_faults(0, ...)`
+            // entering with runlist 0 enabled or disabled under the torn-WFI hold:
+            eng.pending_runlist_reenable_mask = 0;
+            mock.with(|m| m.sched_disabled = 0);
+            let _ = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, None);
+            assert_eq!(
+                mock.with(|m| m.sched_disabled & 1),
+                1,
+                "rc_clear_engine_faults cleared runlist 0 while torn WFI hold was active"
+            );
+            assert_eq!(
+                eng.pending_runlist_reenable_mask & 1,
+                1,
+                "rc_clear_engine_faults failed to record pending runlist-0 restore obligation"
+            );
+
+            // Also verify `ce_topo_gr0_sched_restore = Some(false)` stays pending while the
+            // torn-WFI hold is active and does not clear bit 0!
+            eng.ce_topo_gr0_sched_restore = Some(false);
+            assert!(
+                !LiveEnginePool::restore_sched_disable_bit(&eng, 1, false),
+                "restore_sched_disable_bit cleared runlist 0 while torn WFI hold was active"
+            );
+            assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+
+            // Repairing the torn WFI clears both `ce_topo_gr0_sched_restore` and
+            // `pending_runlist_reenable_mask`, restoring runlist 0 (`sched_disabled == 0`)!
+            mock.with(|m| {
+                m.fail_write_phys = None;
+                m.fail_write_remaining = None;
+            });
+            assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledOwner)));
+            assert_eq!(eng.torn_wfi_sched_held(), 0);
+            assert_eq!(eng.ce_topo_gr0_sched_restore, None);
+            assert_eq!(eng.pending_runlist_reenable_mask, 0);
+            assert_eq!(mock.with(|m| m.sched_disabled), 0);
             assert!(eng.group_id_available(gpu_id, 4));
         }
     }
