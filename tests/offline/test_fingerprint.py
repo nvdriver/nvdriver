@@ -84,6 +84,12 @@ class Sanitize(unittest.TestCase):
                              ('"GITHUB_TOKEN":"abc123"', "abc123")):
             self.assertNotIn(secret, fp.sanitize(line), line)
 
+    def test_escaped_quotes_inside_a_quoted_value_are_consumed(self):
+        for line, rest in (('password="abc\\"restsecret"', "restsecret"),
+                           ("token='abc\\'restsecret' end", "restsecret"),
+                           ('{"api_key": "x\\"restsecret y"}', "restsecret")):
+            self.assertNotIn(rest, fp.sanitize(line), line)
+
     def test_title_fallback_ignores_blank_timestamped_lines(self):
         log = ("lint\tstep\tbad input A\nlint\tstep\t2026-12-17T10:00:00.1Z \n"
                "lint\tstep\t##[error]Process completed with exit code 1.\n")

@@ -45,7 +45,7 @@ SECRETS = [
     re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
     # key = value, key: value and JSON "key": "value" (a quoted value may hold spaces)
-    re.compile(r"""(?i)(\w*(?:token|secret|passw(?:or)?d|api[_-]?key|authorization))(["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|\S+)"""),
+    re.compile(r"""(?i)(\w*(?:token|secret|passw(?:or)?d|api[_-]?key|authorization))(["']?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)"""),
     re.compile(r"[A-Za-z0-9+/_=-]{40,}"),  # any long opaque blob, hashes included
 ]
 
