@@ -83,5 +83,20 @@ class Plan(unittest.TestCase):
         self.assertEqual((add, rem), ({"size/XS"}, set()))
 
 
+class Completeness(unittest.TestCase):
+    def test_short_list_is_refused(self):
+        with self.assertRaises(pl.IncompleteFileList):
+            pl.check_complete([f("a")] * 2999, 3001)
+
+    def test_complete_list_passes(self):
+        pl.check_complete([f("a")] * 3, 3)
+        pl.check_complete([], 0)
+
+
+class LabelNameEncoding(unittest.TestCase):
+    def test_slash_is_one_path_segment(self):
+        self.assertEqual(pl.quote("size/XS", safe=""), "size%2FXS")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ import argparse
 import json
 import subprocess
 import sys
+from urllib.parse import quote
 
 # Upper bounds (inclusive) of changed lines per size label; above the last is XL.
 SIZE_STEPS = (("size/XS", 10), ("size/S", 50), ("size/M", 200), ("size/L", 500))
@@ -85,6 +86,10 @@ def plan(current: set[str], wanted: set[str]) -> tuple[set[str], set[str]]:
     return wanted - have, have - wanted
 
 
+class IncompleteFileList(Exception):
+    pass
+
+
 def _gh(args: list[str]) -> str:
     return subprocess.run(
         ["gh", *args], check=True, capture_output=True, text=True, timeout=120
@@ -96,10 +101,20 @@ def _gh_lines(args: list[str]) -> list[dict]:
 
 
 def fetch_files(repo: str, pr: int) -> list[dict]:
-    return _gh_lines(
+    """File list of a PR. The files endpoint stops at 3000 entries without an
+    error, so a list shorter than `changed_files` is refused, not trusted."""
+    files = _gh_lines(
         ["api", "--paginate", f"repos/{repo}/pulls/{pr}/files",
          "--jq", ".[] | {filename, additions, deletions}"]
     )
+    total = int(_gh(["api", f"repos/{repo}/pulls/{pr}", "--jq", ".changed_files"]))
+    check_complete(files, total)
+    return files
+
+
+def check_complete(files: list[dict], changed_files: int) -> None:
+    if len(files) < changed_files:
+        raise IncompleteFileList(f"got {len(files)} of {changed_files} files")
 
 
 def fetch_labels(repo: str, pr: int) -> set[str]:
@@ -113,8 +128,9 @@ def repo_labels(repo: str) -> set[str]:
 
 
 def open_prs(repo: str) -> list[int]:
-    out = _gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "1000",
-               "--json", "number", "-q", ".[].number"])
+    # paginated API: `gh pr list --limit` would cap the total
+    out = _gh(["api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100",
+               "--jq", ".[].number"])
     return [int(x) for x in out.split()]
 
 
@@ -140,14 +156,17 @@ def main(argv: list[str] | None = None) -> int:
             add &= existing
             print(f"#{pr} lines={lines} {size} {sorted(areas)} +{sorted(add)} -{sorted(rem)}")
             if a.apply:
-                for name in sorted(rem):
-                    _gh(["api", "-X", "DELETE", f"repos/{a.repo}/issues/{pr}/labels/{name}"])
+                # add first: an interrupted run then leaves a PR with an extra
+                # label rather than a missing one
                 if add:
                     cmd = ["api", f"repos/{a.repo}/issues/{pr}/labels"]
                     for name in sorted(add):
                         cmd += ["-f", f"labels[]={name}"]
                     _gh(cmd)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                for name in sorted(rem):  # names hold "/": encode as one segment
+                    _gh(["api", "-X", "DELETE",
+                         f"repos/{a.repo}/issues/{pr}/labels/{quote(name, safe='')}"])
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, IncompleteFileList) as e:
             print(f"#{pr} failed: {getattr(e, 'stderr', e)}", file=sys.stderr)
             rc = 1
     return rc
