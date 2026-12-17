@@ -17,7 +17,7 @@ typedef uint32_t u32;
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
-struct drm_device { int refs, sections; bool unplugged; };
+struct drm_device { int refs, sections; bool unplugged; struct { bool poll_enabled; } mode_config; };
 struct drm_crtc { int vblanks; };
 struct nv_rs_drm_crtc { struct drm_crtc base; };
 typedef void nv_rs_drm_atomic_state_t;
@@ -44,7 +44,7 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *d) { (v
 static void cancel_delayed_work_sync(int *w) { (void)w; }
 static nv_rs_drm_atomic_state_t *drm_atomic_helper_suspend(struct drm_device *d) { (void)d; return NULL; }
 static void nv_rs_drm_atomic_state_put(nv_rs_drm_atomic_state_t *s) { (void)s; }
-static struct drm_device drm[2];
+static struct drm_device drm[2] = { { .mode_config.poll_enabled = true }, { .mode_config.poll_enabled = true } };
 static struct nv_rs_drm_device devices[2] = {
     { .gpu_id = 0x100, .num_heads = 2, .dev = &drm[0] }, { .gpu_id = 0x200, .num_heads = 2, .dev = &drm[1] } };
 static int nv_rs_drm_devices;
