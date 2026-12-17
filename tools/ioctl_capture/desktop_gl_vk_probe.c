@@ -699,12 +699,14 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     p_eglDestroyContext(dpy, ctx);
     p_eglDestroySurface(dpy, surf);
 
+    if (matched_px != 4096) {
+        fprintf(stderr, "gl pixel mismatch: center=%u,%u,%u,%u matched=%u/4096\n",
+                center[0], center[1], center[2], center[3], matched_px);
+    }
     if (expect_renderer &&
         (!*have_renderer || strstr(renderer_str, expect_renderer) == NULL)) {
         rc = 8;
     } else if (matched_px != 4096) {
-        fprintf(stderr, "gl pixel mismatch: center=%u,%u,%u,%u matched=%u/4096\n",
-                center[0], center[1], center[2], center[3], matched_px);
         rc = 7;
     }
 
