@@ -648,12 +648,7 @@ pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings
     Vram::write32(e, work + GPFIFO_OFFSET, entry[0]);
     Vram::write32(e, work + GPFIFO_OFFSET + 4, entry[1]);
     let tsg = const { tsg_header(TSG_ID, 1) };
-    let rl = lfifo::encode_runlist_channel_v1([
-        0,
-        0,
-        (inst as u32) | chid,
-        (inst >> 32) as u32,
-    ]);
+    let rl = lfifo::encode_runlist_channel_v1([0, 0, (inst as u32) | chid, (inst >> 32) as u32]);
     for (i, w) in [tsg[0], tsg[1], rl[0], rl[1]].into_iter().enumerate() {
         Vram::write32(e, runlist + 4 * i as u64, w);
     }

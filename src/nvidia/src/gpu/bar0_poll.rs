@@ -40,7 +40,10 @@ mod tests {
             0xdead_beef,
             0xffff_fffe,
         ] {
-            assert!(!is_pri_fault_word(valid), "expected non-fault for {valid:#010x}");
+            assert!(
+                !is_pri_fault_word(valid),
+                "expected non-fault for {valid:#010x}"
+            );
         }
     }
 }
