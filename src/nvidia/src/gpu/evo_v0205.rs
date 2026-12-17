@@ -969,6 +969,15 @@ impl PreGspDisplayTopology {
                 let Some((_, out)) = self.board.output_for_dpy_id(display_id) else {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 };
+                // Only Maxwell2 (GM200 EVO v0205) TMDS outputs currently pair SOR power-down
+                // with lane/SOR power-up in `program_sor_tmds()`. Refuse Pascal (and non-TMDS
+                // SOR outputs such as firmware/GOP-driven DP links without DP link training)
+                // so SET_MONITOR_POWER cannot strand an output dark.
+                if self.family != ArchFamily::Maxwell2
+                    || (!out.is_tmds() && !out.is_crt() && !out.is_wfd())
+                {
+                    return Some(NV_ERR_NOT_SUPPORTED);
+                }
                 let Some(io) = regs else {
                     return Some(NV_ERR_NOT_SUPPORTED);
                 };
@@ -3319,9 +3328,15 @@ mod tests {
             Some(NV_OK)
         );
         assert!(io0.writes.is_empty());
-        // Inactive DFP power-off must not touch SOR 0 either.
+        // Inactive TMDS DFP power-off must not touch SOR 0 either.
+        let inactive_tmds_dpy = (1..dcb40_topo.board.outputs.output_count())
+            .find_map(|i| {
+                let o = dcb40_topo.board.outputs.get(i)?;
+                o.is_tmds().then_some(1u32 << i)
+            })
+            .expect("GM200 980 Ti DCB includes additional TMDS outputs");
         let mut inactive_params = [0u8; 20];
-        idx::put_u32(&mut inactive_params, 4, 0x0000_0004);
+        idx::put_u32(&mut inactive_params, 4, inactive_tmds_dpy);
         idx::put_u32(&mut inactive_params, 8, 0);
         assert_eq!(
             dcb40_topo.handle_nv0073_ctrl(
@@ -3333,5 +3348,49 @@ mod tests {
             Some(NV_OK)
         );
         assert!(io0.writes.is_empty());
+
+        // 8. Pascal family is refused without touching the SOR (until Pascal wake/DP guards exist).
+        let mut pascal_topo = PreGspDisplayTopology::empty();
+        pascal_topo.board.outputs =
+            BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM200 DCB");
+        pascal_topo.finalize_init(0x0000_0800, ArchFamily::Pascal, 4);
+        pascal_topo.sor_assign[1] = 0x0000_0001;
+        pascal_topo.set_head_active(0, 0x0000_0001, true);
+        let mut pascal_io = MockSorPowerIo::new(1);
+        assert_eq!(
+            pascal_topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut params,
+                Some(&mut pascal_io),
+                &mut delay,
+            ),
+            Some(NV_ERR_NOT_SUPPORTED)
+        );
+        assert!(pascal_io.writes.is_empty());
+
+        // 9. Non-TMDS SOR outputs (e.g., DP) are refused on Maxwell2 so firmware/GOP DP links
+        //    cannot be powered down without a DP link-retraining path.
+        let dp_dpy_id = (0..topo.board.outputs.output_count())
+            .find_map(|i| {
+                let o = topo.board.outputs.get(i)?;
+                (!o.is_tmds() && !o.is_crt() && !o.is_wfd()).then_some(1u32 << i)
+            })
+            .expect("GM200 980 Ti DCB includes DP outputs");
+        topo.sor_assign[2] = dp_dpy_id;
+        topo.set_head_active(1, dp_dpy_id, true);
+        let mut dp_io = MockSorPowerIo::new(2);
+        let mut dp_params = [0u8; 20];
+        idx::put_u32(&mut dp_params, 4, dp_dpy_id);
+        idx::put_u32(&mut dp_params, 8, 0);
+        assert_eq!(
+            topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut dp_params,
+                Some(&mut dp_io),
+                &mut delay,
+            ),
+            Some(NV_ERR_NOT_SUPPORTED)
+        );
+        assert!(dp_io.writes.is_empty());
     }
 }
