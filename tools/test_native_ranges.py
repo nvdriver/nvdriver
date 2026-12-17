@@ -55,7 +55,7 @@ const DMA:u64=0x20_0000_0000;
 const OFFSET:u64=3*PAGE_4K;
 #[derive(Default)]
 struct State{
-    fail_publish:bool,fail_revoke:bool,fail_clear:bool,
+    fail_publish:bool,fail_revoke:bool,fail_clear:bool,drains:usize,
     extents:Vec<(u64,u64,u64)>,aperture:u64,pins:usize,maps:usize,calls:usize,attempts:usize,
     alloc:usize,blocks:usize,fail_alloc:usize,fail_pin:usize,bad_phys:usize,fail_map:usize,stage:u32,map_errno:i32,incumbent:usize,
 }
@@ -110,7 +110,7 @@ unsafe fn nv_rs_uvm_peer_map(_: *mut c_void, _:u32,resource:u64,n:u64,dma:*mut u
         0
     })
 }
-unsafe fn nv_rs_uvm_schedule_deferred_drain(){}
+unsafe fn nv_rs_uvm_schedule_deferred_drain(){cfg(|x|x.drains+=1)}
 unsafe fn nv_rs_peer_retire_begin(_:*mut c_void)->bool{true}
 unsafe fn nv_rs_peer_retire_end(){}
 unsafe fn nv_rs_peer_valid(owner:*mut c_void)->bool{!owner.is_null()}
@@ -136,10 +136,11 @@ impl SysmemPageTree{
     self.ptes.push((va,pte,PAGE_4K)); true
  }
  fn unmap_range(&mut self,base:u64,len:u64)->bool{
+    if cfg(|x|x.fail_clear){return false}
     let before:u64=self.ptes.iter().map(|p|p.2).sum();
     self.ptes.retain(|p|p.0<base || p.0>=base+len);
     assert_eq!(before-self.ptes.iter().map(|p|p.2).sum::<u64>(),len);
-    cfg(|x|!x.fail_clear)
+    true
  }
 }
 """ + "\n".join(body(name) for name in [
@@ -152,6 +153,7 @@ fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
  let count=cfg(|x| x.calls);
  let mut used=false;
  let mut mapped=0u64;
+ let mut installing=Vec::new();
  if result.is_ok(){
     assert_eq!(cfg(|x|(x.maps,x.pins)),(count,count));
     for (delta,p,n) in cfg(|x|x.extents.clone()){
@@ -174,18 +176,28 @@ fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
     }else{
         assert_eq!(VA+mapped,fail);
     }
+    let prefix=t.ptes.clone();
+    installing.extend(t.peer_mappings.iter().flatten()
+        .filter(|m|m.state==PeerLeaseState::Installing).map(|m|m.owner));
     let st=t.finish_peer_map(VA,mapped,result);
     if cfg(|x|x.fail_publish){
         assert_eq!(st,status::INVALID_STATE);
         assert_eq!(t.tlb_rollback_pending,cfg(|x|x.fail_clear||x.fail_revoke));
         result=Err(st);
     }else{assert_eq!(st,result.err().unwrap_or(status::OK));}
-    if result.is_err(){assert!(t.ptes.is_empty());}
+    assert_eq!(cfg(|x|x.drains),usize::from(result.is_err()));
+    if result.is_err(){
+        if cfg(|x|x.fail_clear){assert!(!prefix.is_empty());assert_eq!(t.ptes,prefix);}
+        else{assert!(t.ptes.is_empty());}
+    }
     let expected=if cfg(|x|x.fail_clear){PeerLeaseState::Uncleared}else if result.is_err(){PeerLeaseState::Retired}else{PeerLeaseState::Mapped};
-    assert!(t.peer_mappings.iter().flatten().all(|l|
-        l.state==expected || (result.is_err() && l.state==PeerLeaseState::Prepared)));
+    for l in t.peer_mappings.iter().flatten(){
+        if installing.contains(&l.owner){assert!(l.state==expected);}
+        else{assert!(result.is_err() && l.state==PeerLeaseState::Prepared);}
+    }
  }
  t.release_prepared();
+ assert_eq!(t.peer_mappings.iter().flatten().map(|m|m.owner).collect::<Vec<_>>(),installing);
  let held=t.peer_mappings.iter().flatten().count();
  assert_eq!(cfg(|x|(x.maps,x.pins)),(held,held));
  if !used {assert_eq!(held,0);} else {assert!(held>0);}
@@ -348,8 +360,19 @@ with tempfile.TemporaryDirectory() as d:
     # Optionally compile with the host's actual three-argument iterator.
     if header := os.environ.get("NV_RS_PCI_HEADER"):
         text=Path(header).read_text()
-        start=text.index("#define __pci_bus_for_each_res1(")
-        macro=text[start:text.index("\n\n",start)].replace("__pci_bus_for_each_res1(","pci_bus_for_each_resource(")
+        import re
+        for name in ("__pci_bus_for_each_res1", "pci_bus_for_each_resource"):
+            definition = re.search(r"^#[ \t]*define[ \t]+" + name + r"\([^,\n]+,[^,\n]+,[\w \t]+\)", text, re.M)
+            if definition:
+                break
+        else:
+            raise ValueError(f"No three-argument PCI resource iterator in {header}")
+        lines = []
+        for line in text[definition.start():].splitlines():
+            lines.append(line)
+            if not line.endswith("\\"):
+                break
+        macro = "\n".join(lines).replace(name + "(", "pci_bus_for_each_resource(", 1)
         c=c[:c.index("#define pci_bus_for_each_resource(")] + macro + "\n" + c[c.index("static void pcibios_resource_to_bus"):]
         print("Using installed PCI iterator",header)
     subprocess.run(["cc","-O2","-fsanitize=undefined","-fno-sanitize-recover=all","-Wall","-Wextra","-Werror","-x","c","-","-o",d/"bus"],text=True,input=c,check=True)
