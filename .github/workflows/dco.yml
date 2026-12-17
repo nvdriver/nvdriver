@@ -33,7 +33,7 @@ jobs:
           bad=0
           for sha in $(gh api "repos/$REPO/pulls/$PR/commits" --paginate -q '.[].sha'); do
             msg=$(gh api "repos/$REPO/commits/$sha" -q .commit.message)
-            if ! printf '%s\n' "$msg" | grep -qiE '^Signed-off-by: .+ <.+>'; then
+            if ! grep -qiE '^Signed-off-by: .+ <.+>' <<<"$msg"; then
               echo "::warning::no Signed-off-by line: $sha"
               bad=1
             fi
