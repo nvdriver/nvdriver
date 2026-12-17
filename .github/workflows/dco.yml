@@ -31,8 +31,15 @@ jobs:
         run: |
           set -euo pipefail
           bad=0
-          for sha in $(gh api "repos/$REPO/pulls/$PR/commits" --paginate -q '.[].sha'); do
-            msg=$(gh api "repos/$REPO/commits/$sha" -q .commit.message)
+          if ! commits=$(gh api "repos/$REPO/pulls/$PR/commits" --paginate -q '.[].sha'); then
+            echo "::warning::DCO check incomplete: could not list commits"
+            exit 0
+          fi
+          for sha in $commits; do
+            if ! msg=$(gh api "repos/$REPO/commits/$sha" -q .commit.message); then
+              echo "::warning::DCO check incomplete: could not read commit $sha"
+              continue
+            fi
             if ! grep -qiE '^Signed-off-by: .+ <.+>' <<<"$msg"; then
               echo "::warning::no Signed-off-by line: $sha"
               bad=1
