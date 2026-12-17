@@ -42,7 +42,8 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
 }
 
-const NOTE_EVO_SOR_DPMS_ERR: u32 = 0x4556_0001;
+// Distinct from PR #1637's `0x4556_0001..=0x4556_001f` pre-GSP bringup note range.
+const NOTE_EVO_SOR_DPMS_ERR: u32 = 0x4556_0080;
 
 static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [
     EvoGpuSlot::empty(),
@@ -2489,7 +2490,7 @@ pub(crate) unsafe fn service_supervisor(
                         h += 1;
                     }
                 }
-                if !sor_still_in_use {
+                if !sor_still_in_use && slot.topo.family == ArchFamily::Maxwell2 {
                     let mut io = EvoPciBar0 { pci };
                     let mut delay = |us: u32| delay_us(us);
                     if let Err(st) = evo_sor_set_power(&mut io, &mut delay, sor, false) {
