@@ -421,7 +421,7 @@ if [[ "$STAGE" == "stage1" ]]; then
     else
         chmod 0666 /dev/nvidia-modeset
     fi
-    insmod "$(stock_module nvidia-drm)" modeset=1
+    insmod "$STOCK_DRM" modeset=1
 elif [[ "$STAGE" == "stage2" ]]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset.ko"
     if [[ -e /dev/nvidia-rs-modeset && ! -e /dev/nvidia-modeset ]]; then
@@ -446,7 +446,7 @@ if [[ "${INIT_SYSTEM}" == runit ]]; then
     # is reported on the console, and this boot then has no NVIDIA driver (the stock modules are blacklisted).
     cat > "${NV_RS_RUNIT_HOOK}" <<'EOF'
 # nvidia-rs-boot (tools/install_desktop_boot.sh): sourced by runit stage 1 (/etc/runit/1).
-if [ -x /usr/local/sbin/nvidia-rs-boot.sh ]; then
+if [[ -x /usr/local/sbin/nvidia-rs-boot.sh ]]; then
     /usr/local/sbin/nvidia-rs-boot.sh ||
         echo "nvidia-rs-boot: failed (status $?); no NVIDIA driver in this boot, start the stock entry" >&2
 fi
@@ -529,7 +529,7 @@ menuentry 'Ubuntu — nvidia_rs Desktop (Stage $1)' --class ubuntu --class gnu-l
 	load_video
 	set gfxpayload=\$linux_gfx_mode
 	insmod gzio
-	if [ "\$grub_platform" == 'xen' ]; then insmod xzio; insmod lzopio; fi
+	if [[ "\$grub_platform" == 'xen' ]]; then insmod xzio; insmod lzopio; fi
 	insmod part_gpt
 	insmod ext2
 	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
