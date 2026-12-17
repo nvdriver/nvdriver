@@ -2075,6 +2075,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// OBJSYS+0x180 `currentChannelUniqueId`: pre-incremented for every channel (`cid`)
     /// and every group (`tsgUniqueId`).
     pub unique: u32,
+    next_native_pin_id: u32,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
     roots: Slab<DynVec<(u64, bool), A>, 0, A>,
@@ -2090,6 +2091,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmPin {
     pub retained: u64,
+    pub client: u32,
+    pub handle: u32,
     pub gpu: u32,
     pub address: u64,
 }
@@ -2210,6 +2213,7 @@ impl<A: RmAlloc> Table<A> {
             channels: Slab::new(),
             objects: Slab::new(),
             unique: 0,
+            next_native_pin_id: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
             roots: Slab::new(),
@@ -2245,6 +2249,8 @@ impl<A: RmAlloc> Table<A> {
         };
         let pin = UvmPin {
             retained,
+            client,
+            handle,
             gpu: ch.gpu,
             address: ch.instance.address,
         };
@@ -2257,6 +2263,45 @@ impl<A: RmAlloc> Table<A> {
                 status::NO_MEMORY
             }
         }
+    }
+
+    /// Allocates a collision-free `(pin_id << 32)` lifetime pin token (low 32 bits `0`,
+    /// distinct from every `(client << 32) | object` handle pair where `object != 0` and
+    /// from `uvm_bridge` retain handles) and pins `(client, handle)` in `uvm_pins`.
+    pub fn uvm_pin_native(&mut self, client: u32, handle: u32) -> Result<u64, NvStatus> {
+        if self.channel(client, handle).is_none() {
+            return Err(status::INVALID_CHANNEL);
+        }
+        let max_probes = self.uvm_pins.len().saturating_add(4);
+        let mut candidate = 0u64;
+        for _ in 0..max_probes {
+            self.next_native_pin_id = self.next_native_pin_id.wrapping_add(1);
+            if self.next_native_pin_id == 0 {
+                self.next_native_pin_id = 1;
+            }
+            let tok = u64::from(self.next_native_pin_id) << 32;
+            if !self.uvm_pins.iter().flatten().any(|p| p.retained == tok) {
+                candidate = tok;
+                break;
+            }
+        }
+        if candidate == 0 {
+            return Err(status::NO_MEMORY);
+        }
+        let st = self.uvm_pin(candidate, client, handle);
+        if st == status::OK {
+            Ok(candidate)
+        } else {
+            Err(st)
+        }
+    }
+
+    pub fn uvm_pin_info(&self, retained: u64) -> Option<UvmPin> {
+        self.uvm_pins
+            .iter()
+            .flatten()
+            .copied()
+            .find(|p| p.retained == retained)
     }
 
     /// Drops the pin of UVM retain `retained` and returns any retired instance block
@@ -6062,37 +6107,43 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
-    /// Resolves `(client, handle, gpu)` for a live (`!retire_pending`) channel with unique `cid`.
-    pub fn live_channel_handles_by_cid(&self, cid: u32) -> Option<(u32, u32, u32)> {
+    /// Resolves `(client, handle, gpu)` strictly for the live (`!retire_pending`) channel
+    /// authorized by UVM retain `retained` (`(client, handle, gpu, instance.address)`), so
+    /// wrapping `cid` reuse or handle reallocation can never redirect bind/stop to another
+    /// channel.
+    pub fn live_channel_handles_by_uvm_pin(&self, retained: u64) -> Option<(u32, u32, u32)> {
+        let pin = self.uvm_pin_info(retained)?;
         self.channels
             .iter()
             .flatten()
-            .find(|ch| !ch.retire_pending && ch.cid == cid)
+            .find(|ch| {
+                !ch.retire_pending
+                    && ch.client == pin.client
+                    && ch.handle == pin.handle
+                    && ch.gpu == pin.gpu
+                    && ch.instance.address == pin.address
+            })
             .map(|ch| (ch.client, ch.handle, ch.gpu))
     }
 
     /// Resolves `(gpu, runlist, group_id, chid, instance)` for an unconfirmed `retire_pending`
-    /// channel record with unique `cid` whose `client`/`handle` were cleared on RM free.
-    pub fn retiring_channel_by_cid(&self, cid: u32) -> Option<(u32, u32, u32, u32, Instance)> {
+    /// channel record pinned by UVM retain `retained`.
+    pub fn retiring_channel_by_uvm_pin_full(
+        &self,
+        retained: u64,
+    ) -> Option<(u32, u32, u32, u32, Instance)> {
+        let pin = self.uvm_pin_info(retained)?;
         self.channels
             .iter()
             .flatten()
-            .find(|ch| ch.retire_pending && ch.cid == cid)
+            .find(|ch| ch.retire_pending && ch.gpu == pin.gpu && ch.instance.address == pin.address)
             .map(|ch| (ch.gpu, ch.runlist, ch.group_id, ch.id, ch.instance))
     }
 
     /// Resolves `(gpu, runlist)` for any `retire_pending` channel record pinned by UVM retain `retained`.
     pub fn retiring_channel_by_uvm_pin(&self, retained: u64) -> Option<(u32, u32)> {
-        let pin = self
-            .uvm_pins
-            .iter()
-            .flatten()
-            .find(|p| p.retained == retained)?;
-        self.channels
-            .iter()
-            .flatten()
-            .find(|ch| ch.retire_pending && ch.gpu == pin.gpu && ch.instance.address == pin.address)
-            .map(|ch| (ch.gpu, ch.runlist))
+        self.retiring_channel_by_uvm_pin_full(retained)
+            .map(|(gpu, runlist, _, _, _)| (gpu, runlist))
     }
 }
 

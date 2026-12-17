@@ -2458,27 +2458,26 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     }
 }
 
-/// Returns the system-wide unique `cid` of `(client, handle)` when live in `Table`.
+/// Allocates a lifetime-pinned native-UVM channel retain token for `(client, handle)`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn channel_cid(client: u32, handle: u32) -> Option<u32> {
+pub(crate) unsafe fn uvm_pin_native_channel(
+    client: u32,
+    handle: u32,
+) -> Result<u64, nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return None;
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
         }
-        (&*ptr)
-            .classes
-            .channels
-            .channel_info(client, handle)
-            .map(|info| info.cid)
-            .filter(|&cid| cid != 0)
+        (&mut *ptr).classes.channels.uvm_pin_native(client, handle)
     }
 }
 
-/// Resolves `(client, handle, gpu_id)` for a live (`!retire_pending`) channel with unique `cid`.
+/// Resolves `(client, handle, gpu_id)` strictly for the live (`!retire_pending`) channel
+/// authorized by native-UVM retain `retained`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn channel_handles_by_cid(
-    cid: u32,
+pub(crate) unsafe fn channel_handles_by_uvm_pin(
+    retained: u64,
 ) -> Result<(u32, u32, u32), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
@@ -2488,7 +2487,7 @@ pub(crate) unsafe fn channel_handles_by_cid(
         (&*ptr)
             .classes
             .channels
-            .live_channel_handles_by_cid(cid)
+            .live_channel_handles_by_uvm_pin(retained)
             .ok_or(nv_rs_core::rmapi::status::INVALID_CHANNEL)
     }
 }
@@ -2602,14 +2601,14 @@ pub(crate) unsafe fn stop_channel_context(
     }
 }
 
-/// Stops a retained pre-GSP / GV100 channel keyed by its retirement-surviving `cid`
-/// (`OBJSYS+0x180 currentChannelUniqueId`). When `channel_free_internal` has already moved
-/// the channel to `retire_pending` and cleared `client`/`handle`, attempts to reap the
-/// retiring runlist entry and reports `ChannelStop::Unconfirmed` while the record remains
-/// unretired so UVM holds its VA mappings instead of detaching a channel that may still run.
+/// Stops a retained pre-GSP / GV100 channel bound to its lifetime-pinned `UvmPin`
+/// (`retained`) rather than a wrapping `cid`, so `cid` or handle reuse can never redirect
+/// the stop to another channel. Reports `ChannelStop::Unconfirmed` while a `retire_pending`
+/// runlist entry or deferred `BoundGrInstance` WFI eviction for the pinned instance remains
+/// unconfirmed.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn stop_channel_context_by_cid(
-    cid: u32,
+pub(crate) unsafe fn stop_channel_context_by_uvm_pin(
+    retained: u64,
     immediate: bool,
 ) -> nv_rs_core::uvm::channel_stop::ChannelStop {
     use nv_rs_core::uvm::channel_stop::ChannelStop;
@@ -2619,17 +2618,24 @@ pub(crate) unsafe fn stop_channel_context_by_cid(
             return ChannelStop::Stopped;
         }
         let node = &mut *ptr;
-        if let Some((client, handle, _)) = node.classes.channels.live_channel_handles_by_cid(cid) {
+        let Some(pin) = node.classes.channels.uvm_pin_info(retained) else {
+            return ChannelStop::Stopped;
+        };
+        if let Some((client, handle, _)) =
+            node.classes.channels.live_channel_handles_by_uvm_pin(retained)
+        {
             return stop_channel_context(client, handle, immediate);
         }
-        if let Some((gpu, runlist, _, _, _)) = node.classes.channels.retiring_channel_by_cid(cid) {
+        if let Some((gpu, runlist, _, _, _)) =
+            node.classes.channels.retiring_channel_by_uvm_pin_full(retained)
+        {
             node.classes.channels.reap_retired_channels(
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 gpu,
                 runlist,
             );
             if let Some((gpu, _, group_id, chid, instance)) =
-                node.classes.channels.retiring_channel_by_cid(cid)
+                node.classes.channels.retiring_channel_by_uvm_pin_full(retained)
             {
                 if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu) {
                     if eng.active {
@@ -2638,6 +2644,14 @@ pub(crate) unsafe fn stop_channel_context_by_cid(
                     }
                 }
                 return ChannelStop::Unconfirmed;
+            }
+        }
+        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(pin.gpu) {
+            if eng.active && eng.has_pending_gr_evict_for_instance(pin.address) {
+                let _ = eng.retry_quarantined_tsg_gr_ctxs(Some(&node.classes.channels));
+                if eng.has_pending_gr_evict_for_instance(pin.address) {
+                    return ChannelStop::Unconfirmed;
+                }
             }
         }
         ChannelStop::Stopped

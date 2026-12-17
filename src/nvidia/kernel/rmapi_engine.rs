@@ -8051,6 +8051,13 @@ impl LiveEngine {
     }
 
     #[inline]
+    pub fn has_pending_gr_evict_for_instance(&self, instance_addr: u64) -> bool {
+        self.bound_gr_instances
+            .iter()
+            .any(|b| b.instance_addr == instance_addr && b.evict_pending)
+    }
+
+    #[inline]
     pub fn torn_wfi_sched_held(&self) -> u32 {
         if self
             .bound_gr_instances
@@ -26600,8 +26607,11 @@ mod tests {
         };
 
         // End `eng` and `node` borrows from `LIVE_ENGINES` / `RMAPI_NODE` before invoking
-        // `channel_cid`, `stop_channel_context`, and `stop_channel_context_by_cid`.
-        let cid = unsafe { crate::rmapi_node::channel_cid(client, ch).expect("live channel cid") };
+        // `uvm_pin_native_channel`, `stop_channel_context`, and `stop_channel_context_by_uvm_pin`.
+        let orig_cid = unsafe { (*rm.node).classes.channels.channel_info(client, ch).unwrap().cid };
+        let retained = unsafe {
+            crate::rmapi_node::uvm_pin_native_channel(client, ch).expect("pin native channel")
+        };
         mock.with(|m| m.tsg_preempt_read = Ok(u32::MAX));
         assert_eq!(
             unsafe { crate::rmapi_node::stop_channel_context(client, ch, true) },
@@ -26632,6 +26642,8 @@ mod tests {
                 None
             }
         }
+        let (client2, dev2, vas2, group2, share2, ch2, userd2) =
+            (21u32, 22u32, 23u32, 25u32, 26u32, 27u32, 28u32);
         unsafe {
             let node = &mut *rm.node;
             let eng = &mut (*fixture.pool).engines[0];
@@ -26645,24 +26657,163 @@ mod tests {
                 ),
                 status::OK
             );
-            mock.with(|m| {
-                m.runlist_status = u32::MAX;
-            });
+
+            // Simulate `Table.unique` wrapping around and assigning the exact same `orig_cid`
+            // to an unrelated client's live, enabled channel `ch2`!
+            let userd2_address = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            node.classes
+                .memory
+                .insert(memory::Object {
+                    client: client2,
+                    handle: userd2,
+                    gpu: gpu_id,
+                    size: 0x1000,
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                    backing: memory::Backing::Video {
+                        offset: userd2_address,
+                        bytes: 0x1000,
+                        page: 0x1000,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                })
+                .unwrap();
+            {
+                let mut bound2 = Bound {
+                    classes: &mut node.classes,
+                    gpus: &mut node.gpus,
+                    os: &mut NoOs,
+                    engine: eng,
+                    nested: &mut [],
+                };
+                let caller2 = Caller {
+                    owner: 2,
+                    pid: 0,
+                    admin: true,
+                    gpu_access: 1,
+                    pinned: false,
+                };
+                let scope2 = Scope {
+                    caller: &caller2,
+                    owner_of: &|_| Some(2),
+                    isolation_of: &|_| Some(2),
+                    internal: &|_, class| Some(0x100 + class),
+                };
+                {
+                    let mut construct2 = |parent, handle, class, params: &mut [u8]| {
+                        let object = ObjectRef {
+                            client: client2,
+                            handle,
+                            parent,
+                            class,
+                            internal_class: class,
+                        };
+                        assert_eq!(
+                            bound2.construct(
+                                &object,
+                                nv_rs_core::resources::lookup(class).unwrap(),
+                                params,
+                                &scope2,
+                            ),
+                            status::OK
+                        );
+                    };
+                    construct2(client2, dev2, 0x80, &mut [0; 0x38]);
+                    construct2(dev2, vas2, 0x90f1, &mut [0; 0x38]);
+                    let mut group2_params = [0u8; channel::GROUP_PARAMS];
+                    nv_rs_core::le::idx::put_u32(&mut group2_params, 12, 1);
+                    construct2(dev2, group2, channel::CLASS_GROUP, &mut group2_params);
+                    let mut share2_params = [0u8; channel::SHARE_PARAMS];
+                    nv_rs_core::le::idx::put_u32(&mut share2_params, 0, vas2);
+                    construct2(group2, share2, channel::CLASS_SHARE, &mut share2_params);
+                }
+                let mut ch2_params = [0u8; channel::CHANNEL_PARAMS];
+                nv_rs_core::le::idx::put_u64(&mut ch2_params, 8, 0x20_0000);
+                nv_rs_core::le::idx::put_u32(&mut ch2_params, 0x10, 1024);
+                nv_rs_core::le::idx::put_u32(&mut ch2_params, 0x18, share2);
+                nv_rs_core::le::idx::put_u32(&mut ch2_params, 0x20, userd2);
+                bound2.classes.channels.unique = orig_cid.wrapping_sub(1);
+                let ch2_obj = ObjectRef {
+                    client: client2,
+                    handle: ch2,
+                    parent: group2,
+                    class: channel::CLASS_CHANNEL,
+                    internal_class: channel::CLASS_CHANNEL,
+                };
+                assert_eq!(
+                    bound2.construct(
+                        &ch2_obj,
+                        nv_rs_core::resources::lookup(channel::CLASS_CHANNEL).unwrap(),
+                        &mut ch2_params,
+                        &scope2,
+                    ),
+                    status::OK
+                );
+            }
+            assert_eq!(
+                node.classes.channels.channel_info(client2, ch2).unwrap().cid,
+                orig_cid
+            );
+            assert_eq!(
+                node.classes.channels.schedule(
+                    eng,
+                    &NoExtResolver(vas2, pde3),
+                    client2,
+                    group2,
+                    &[1u8, 0, 0],
+                ),
+                status::OK
+            );
+            // Even while both `ch` and `ch2` are live and share `orig_cid`, `retained` resolves
+            // strictly to `(client, ch, gpu_id)`.
+            assert_eq!(
+                node.classes.channels.live_channel_handles_by_uvm_pin(retained),
+                Some((client, ch, gpu_id))
+            );
+            mock.with(|m| m.runlist_status = u32::MAX);
             node.classes.channels.channel_free(eng, client, ch);
             assert!(node.classes.channels.channel_info(client, ch).is_none());
         }
+        // `stop_channel_context_by_uvm_pin` must target `ch`'s retiring pin (`Unconfirmed`),
+        // NEVER redirecting to or disabling `client2`'s live `ch2` that reused `orig_cid`!
         assert_eq!(
-            unsafe { crate::rmapi_node::stop_channel_context_by_cid(cid, true) },
+            unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained, true) },
             ChannelStop::Unconfirmed
         );
-        // Clear runlist busy: `stop_channel_context_by_cid` reaps the retiring record and reports `Stopped`.
+        assert_eq!(
+            unsafe { crate::rmapi_node::channel_handles_by_uvm_pin(retained) },
+            Err(status::INVALID_CHANNEL)
+        );
+        assert!(unsafe {
+            (*rm.node)
+                .classes
+                .channels
+                .channels
+                .iter()
+                .flatten()
+                .any(|c| c.client == client2 && c.handle == ch2 && c.enabled)
+        });
+        // Clear runlist busy: `stop_channel_context_by_uvm_pin` reaps the retiring record and reports `Stopped`,
+        // while `client2`'s `ch2` remains enabled and untouched!
         mock.with(|m| {
             m.runlist_status = 0;
         });
         assert_eq!(
-            unsafe { crate::rmapi_node::stop_channel_context_by_cid(cid, true) },
+            unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained, true) },
             ChannelStop::Stopped
         );
+        assert!(unsafe {
+            (*rm.node)
+                .classes
+                .channels
+                .channels
+                .iter()
+                .flatten()
+                .any(|c| c.client == client2 && c.handle == ch2 && c.enabled)
+        });
+        unsafe { crate::rmapi_node::uvm_unpin_channel(retained) };
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
