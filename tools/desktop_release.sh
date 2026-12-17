@@ -26,7 +26,7 @@ nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
     for dir in nvidia-580-open nvidia-580srv-open nvidia-580 nvidia-580srv; do
         base="/lib/modules/$1/kernel/${dir}/$2.ko"
         for path in "$base"{,.zst,.xz,.gz}; do
-            if [ -f "$path" ]; then
+            if [[ -f "$path" ]]; then
                 printf '%s\n' "$path"
                 return
             fi
@@ -43,15 +43,21 @@ nv_rs_stock_580_pair_ko() { # nv_rs_stock_580_pair_ko KVER MODULE
         modeset_ok=0
         drm_ok=0
         for path in "/lib/modules/$1/kernel/${dir}/nvidia-modeset.ko"{,.zst,.xz,.gz}; do
-            if [ -f "$path" ]; then modeset_ok=1; break; fi
+            if [[ -f "$path" ]]; then
+                modeset_ok=1
+                break
+            fi
         done
         for path in "/lib/modules/$1/kernel/${dir}/nvidia-drm.ko"{,.zst,.xz,.gz}; do
-            if [ -f "$path" ]; then drm_ok=1; break; fi
+            if [[ -f "$path" ]]; then
+                drm_ok=1
+                break
+            fi
         done
-        if [ "${modeset_ok}" = 1 ] && [ "${drm_ok}" = 1 ]; then
+        if (( modeset_ok == 1 && drm_ok == 1 )); then
             base="/lib/modules/$1/kernel/${dir}/$2.ko"
             for path in "$base"{,.zst,.xz,.gz}; do
-                if [ -f "$path" ]; then
+                if [[ -f "$path" ]]; then
                     printf '%s\n' "$path"
                     return
                 fi
@@ -72,12 +78,12 @@ nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
 nv_rs_desktop_release() { # nv_rs_desktop_release KVER
     local ko
     NV_RS_RELEASE="${NV_RS_DRIVER_VERSION:-}"
-    if [ -z "${NV_RS_RELEASE}" ]; then
+    if [[ -z "${NV_RS_RELEASE}" ]]; then
         ko="$(nv_rs_stock_ko "$1" nvidia-modeset)" || ko=""
-        if [ -n "${ko}" ]; then
+        if [[ -n "${ko}" ]]; then
             NV_RS_RELEASE="$(modinfo -F version "${ko}" 2>/dev/null)" || NV_RS_RELEASE=""
         fi
-        if [ -z "${NV_RS_RELEASE}" ]; then
+        if [[ -z "${NV_RS_RELEASE}" ]]; then
             echo "note: no stock nvidia-modeset.ko found for ${1}; assuming ${NV_RS_RELEASE_DEFAULT}" >&2
             NV_RS_RELEASE="${NV_RS_RELEASE_DEFAULT}"
         fi
@@ -112,7 +118,7 @@ nv_rs_release_args() { # nv_rs_release_args FORM DRIVER_VERSION
 nv_rs_check_release() { # nv_rs_check_release KO RELEASE
     local v
     v="$(modinfo -F version "$1" 2>/dev/null)" || v=""
-    if [ "${v}" = "$2" ]; then
+    if [[ "${v}" == "$2" ]]; then
         return 0
     fi
     echo "error: $1 is version '${v:-<none>}', not $2" >&2
@@ -135,7 +141,7 @@ nv_rs_stock_deps() { # nv_rs_stock_deps PATH (the stock nvidia-modeset.ko or nvi
         /*) ;;
         *) echo "error: nv_rs_stock_deps needs the module's absolute path, not '$1'" >&2; return 1 ;;
     esac
-    if [ ! -f "$1" ] || ! deps="$(modinfo -F depends "$1" 2>/dev/null)"; then
+    if [[ ! -f "$1" ]] || ! deps="$(modinfo -F depends "$1" 2>/dev/null)"; then
         echo "error: $1 cannot be read: its dependencies are read from there" >&2
         return 1
     fi
@@ -162,14 +168,14 @@ nv_rs_stock_deps_installed() { # nv_rs_stock_deps_installed KVER PATH
                     "insmod "*)
                         ko="${line#insmod }"
                         ko="${ko%% *}"
-                        [ -r "${ko}" ] || found=0
+                        [[ -r "${ko}" ]] || found=0
                         ;;
                     "builtin "*) ;;
                 esac
             done <<< "${plan}"
-            [ -n "${plan}" ] || found=0
+            [[ -n "${plan}" ]] || found=0
         fi
-        if [ "${found}" = 0 ]; then
+        if (( found == 0 )); then
             echo "error: ${dep}, a dependency of $2, cannot be loaded on $1 (modprobe --show-depends" \
                 "--set-version=$1 ${dep}: not found, or a module file it names is missing); Stage 1 would stop" \
                 "before loading nvidia_rs" >&2
@@ -198,18 +204,21 @@ nv_rs_load_stock_deps() { # nv_rs_load_stock_deps PATH (as nv_rs_stock_deps)
 # NV_RS_KERNEL_CONFIG names the configuration for the offline tests.
 nv_rs_fw_suffixes() { # nv_rs_fw_suffixes KVER
     local config="" candidate text major minor word
-    if [ "${NV_RS_FW_COMPRESSION+set}" = set ]; then
+    if [[ "${NV_RS_FW_COMPRESSION+set}" == set ]]; then
         for word in ${NV_RS_FW_COMPRESSION}; do
             case "${word#.}" in zst | xz) printf '.%s\n' "${word#.}" ;; esac
         done
         return 0
     fi
     for candidate in "${NV_RS_KERNEL_CONFIG:-}" "/boot/config-$1" "/lib/modules/$1/build/.config" "/lib/modules/$1/config"; do
-        if [ -n "${candidate}" ] && [ -r "${candidate}" ]; then config="${candidate}"; break; fi
+        if [[ -n "${candidate}" && -r "${candidate}" ]]; then
+            config="${candidate}"
+            break
+        fi
     done
-    if [ -n "${config}" ]; then
+    if [[ -n "${config}" ]]; then
         text=$'\n'"$(cat "${config}" 2>/dev/null)" || return 1
-    elif [ "$1" = "$(uname -r)" ] && [ -r /proc/config.gz ]; then
+    elif [[ "$1" == "$(uname -r)" && -r /proc/config.gz ]]; then
         text=$'\n'"$(gzip -dc /proc/config.gz 2>/dev/null)" || return 1
     else
         return 1
@@ -219,8 +228,8 @@ nv_rs_fw_suffixes() { # nv_rs_fw_suffixes KVER
         echo .xz
     elif [[ "${text}" == *$'\n'CONFIG_FW_LOADER_COMPRESS=y* ]]; then
         major="${1%%.*}" minor="${1#*.}" minor="${minor%%[!0-9]*}"
-        if [[ "${major}" =~ ^[0-9]+$ ]] && [[ "${minor}" =~ ^[0-9]+$ ]] &&
-           { [ "${major}" -lt 5 ] || { [ "${major}" = 5 ] && [ "${minor}" -lt 19 ]; }; }; then
+        if [[ "${major}" =~ ^[0-9]+$ && "${minor}" =~ ^[0-9]+$ ]] &&
+           (( ( major < 5 ) || ( major == 5 && minor < 19 ) )); then
             echo .xz
         fi
     fi
@@ -235,7 +244,7 @@ nv_rs_fw_suffixes() { # nv_rs_fw_suffixes KVER
 fw_file_exists() { # fw_file_exists KVER RELATIVE_PATH
     local dir suffix custom="" root="${NV_RS_FIRMWARE_DIR:-/lib/firmware}" suffixes
     # the installer sets NV_RS_FW_CLASS_PATH (empty: none) for the kernel it installs for; otherwise the running one's
-    if [ "${NV_RS_FW_CLASS_PATH+set}" = set ]; then
+    if [[ "${NV_RS_FW_CLASS_PATH+set}" == set ]]; then
         custom="${NV_RS_FW_CLASS_PATH}"
     else
         custom="$(cat "${NV_RS_FW_PATH_PARAM:-/sys/module/firmware_class/parameters/path}" 2>/dev/null || true)"
@@ -247,19 +256,19 @@ fw_file_exists() { # fw_file_exists KVER RELATIVE_PATH
     mapfile -t suffixes <<< "${text}"
     for dir in ${custom:+"${custom}"} "${root}/updates/$1" "${root}/updates" "${root}/$1" "${root}"; do
         for suffix in "" "${suffixes[@]}"; do
-            if [ -r "${dir}/$2${suffix}" ]; then
+            if [[ -r "${dir}/$2${suffix}" ]]; then
                 return 0
             fi
         done
     done
     # Only a compressed file, and whether KVER decompresses it is unknown: not "missing". Said so, and refused (2),
     # so the operator checks the kernel instead of the firmware.
-    if [ "${known}" = 0 ]; then
+    if (( known == 0 )); then
         for dir in ${custom:+"${custom}"} "${root}/updates/$1" "${root}/updates" "${root}/$1" "${root}"; do
             for suffix in .zst .xz; do
-                if [ -r "${dir}/$2${suffix}" ]; then
+                if [[ -r "${dir}/$2${suffix}" ]]; then
                     local option=XZ
-                    [ "${suffix}" = .zst ] && option=ZSTD
+                    [[ "${suffix}" == .zst ]] && option=ZSTD
                     echo "note: ${dir}/$2${suffix} is compressed, and whether kernel $1 decompresses ${suffix#.}" \
                         "firmware is unknown (no /boot/config-$1); install that configuration, or state it with" \
                         "NV_RS_FW_COMPRESSION=${suffix#.} if the kernel has CONFIG_FW_LOADER_COMPRESS_${option}=y" >&2
@@ -276,7 +285,7 @@ fw_file_exists() { # fw_file_exists KVER RELATIVE_PATH
 # RmFetchGspRmImages), installed by the 615 driver itself.
 nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE
     local fw
-    [ "$2" = 615 ] || return 0
+    [[ "$2" == 615 ]] || return 0
     for fw in gsp_ga10x.bin ucodes_ga10x.bin; do
         nv_rs_fw_problem "$1" "nvidia/$3/${fw}" "nvidia/$3/${fw}"
     done
@@ -296,7 +305,7 @@ nv_rs_fw_problem() { # nv_rs_fw_problem KVER RELATIVE... LABEL
             2) unknown=1 ;;
         esac
     done
-    if [ "${unknown}" = 1 ]; then
+    if (( unknown == 1 )); then
         printf ' %s (only compressed; whether %s decompresses it is unknown)' "${label}" "${kver}"
     else
         printf ' %s (missing)' "${label}"
@@ -309,33 +318,33 @@ nv_rs_fw_problem() { # nv_rs_fw_problem KVER RELATIVE... LABEL
 # NV_RS_PCI_SYSFS overrides the PCI device directory (the offline tests).
 nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT WHAT
     local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex dev chip kind what missing="" fw hint
-    [ -r "${dev_file}" ] || return 0
+    [[ -r "${dev_file}" ]] || return 0
     dev_hex="$(cat "${dev_file}" 2>/dev/null || echo 0)"
-    dev=$((dev_hex))
-    if [ "${dev}" -ge $((0x2680)) ] && [ "${dev}" -le $((0x28ff)) ]; then
+    (( dev = 16#${dev_hex#0x} )) || true
+    if (( dev >= 0x2680 && dev <= 0x28ff )); then
         chip=ad102 kind="Ada Lovelace" what="GSP boot/scrubber"
         for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin; do
             missing+="$(nv_rs_fw_problem "$1" "nvidia/ad102/gsp/${fw}" "${fw}")"
         done
         missing+="$(nv_rs_fw_problem "$1" nvidia/ad102/gsp/scrubber-580.bin nvidia/ad102/sec2/scrubber-580.bin \
             scrubber-580.bin)"
-    elif { [ "${dev}" -ge $((0x2b80)) ] && [ "${dev}" -le $((0x2dff)) ]; } ||
-         { [ "${dev}" -ge $((0x2f00)) ] && [ "${dev}" -le $((0x2fff)) ]; }; then
+    elif (( dev >= 0x2b80 && dev <= 0x2dff )) ||
+         (( dev >= 0x2f00 && dev <= 0x2fff )); then
         chip=gb202 kind="Blackwell" what="GSP-FMC"
         for fw in bootloader-580.bin fmc-580.bin; do
             missing+="$(nv_rs_fw_problem "$1" "nvidia/gb202/gsp/${fw}" "${fw}")"
         done
     fi
-    [ -n "${missing}" ] || return 0
+    [[ -n "${missing}" ]] || return 0
     hint="/usr/src/nvidia-$3/nvidia/nv-kernel.o_binary"
-    if [ "${3#580}" = "$3" ] || [ ! -r "${hint}" ]; then
+    if [[ "${3#580}" == "$3" || ! -r "${hint}" ]]; then
         hint="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
-        [ -n "${hint}" ] || hint="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
+        [[ -n "${hint}" ]] || hint="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
     fi
     echo "error: ${kind} GPU ($2, dev=${dev_hex}) cannot use its cold-boot ucode in /lib/firmware/nvidia/${chip}/:${missing}" >&2
     echo "       Extract the 580 ${kind} ${what} ucode before $5:" >&2
     echo "         sudo python3 $4/tools/extract_gsp_boot_ucode.py --rm-object \"${hint}\" --chip ${chip} --out-dir /lib/firmware/nvidia" >&2
-    if [ "${NV_RS_ALLOW_MISSING_FW:-0}" = 1 ]; then
+    if [[ "${NV_RS_ALLOW_MISSING_FW:-0}" == 1 ]]; then
         echo "       NV_RS_ALLOW_MISSING_FW=1: going on without it" >&2
         return 0
     fi
@@ -371,10 +380,10 @@ NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
 # and, for 615, DRIVER_VER=); the hook is never executed. A hook without FORM= was written by the 580-only scripts.
 nv_rs_hook_release() {
     local form ver=""
-    [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
+    [[ -f "${NV_RS_BOOT_HOOK}" ]] || return 0
     form="$(sed -n 's/^FORM=\([0-9][0-9]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
     form="${form:-580}"
-    if [ "${form}" = 615 ]; then
+    if [[ "${form}" == 615 ]]; then
         ver="$(sed -n 's/^DRIVER_VER=\([0-9][0-9.]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
     fi
     printf '%s %s\n' "${form}" "${ver}"
@@ -382,13 +391,13 @@ nv_rs_hook_release() {
 
 # Prints the kernel release the installed boot hook was written for (its INSTALL_KVER=), nothing without one.
 nv_rs_hook_kernel() {
-    [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
+    [[ -f "${NV_RS_BOOT_HOOK}" ]] || return 0
     sed -n 's/^INSTALL_KVER=\(.*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1
 }
 
 # Prints the GPU the installed boot hook binds (its PCI_BDF=), nothing without one.
 nv_rs_hook_target() {
-    [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
+    [[ -f "${NV_RS_BOOT_HOOK}" ]] || return 0
     sed -n 's/^PCI_BDF=\(.*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1
 }
 
@@ -396,16 +405,16 @@ nv_rs_hook_target() {
 # refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
 nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
     read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
-    [ -n "${HOOK_FORM}" ] || return 1
-    [ "${HOOK_FORM}" != "$1" ] || { [ "$1" = 615 ] && [ "${HOOK_VER}" != "$2" ]; }
+    [[ -n "${HOOK_FORM}" ]] || return 1
+    [[ "${HOOK_FORM}" != "$1" ]] || { [[ "$1" == 615 && "${HOOK_VER}" != "$2" ]]; }
 }
 
 # 0 when an installed 580 boot hook does not know how to resolve stock modules under STOCK_DIR
 # (e.g. an older hook that only searches kernel/nvidia-580-open on a host using nvidia-580srv-open
 # or proprietary nvidia-580). Matches complete directory tokens so nvidia-580 never matches nvidia-580-open.
 nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
-    [ -f "${NV_RS_BOOT_HOOK}" ] || return 1
-    [ "$1" = "nvidia-580-open" ] && return 1
+    [[ -f "${NV_RS_BOOT_HOOK}" ]] || return 1
+    [[ "$1" == "nvidia-580-open" ]] && return 1
     ! grep -Eq -- "(^|[[:space:]/\"'])$1([[:space:]/\"';]|$)" "${NV_RS_BOOT_HOOK}"
 }
 
@@ -416,30 +425,31 @@ nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
 # (`580.196.07` for 580.196.07 except GA100 whose bundled Booters are 580.178.04-only, and
 # `580.178.04` for all other 580.x releases; see ga10x_gsp.rs and gsp_ucode.rs).
 nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
-    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 name rc unknown=0
+    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 dev_id_hex=0 name rc unknown=0
     local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/${bdf}/device"
     local names=(gsp_ga10x.bin gsp_tu10x.bin)
     case "${ver}" in
         580.196.07) fw_ver="580.196.07" ;;
         580.*)      fw_ver="580.178.04" ;;
     esac
-    if [ -r "${dev_file}" ]; then
-        dev_id=$(( $(cat "${dev_file}" 2>/dev/null || echo 0) ))
-        if [ "${dev_id}" -ge $((0x2080)) ] && [ "${dev_id}" -le $((0x20ff)) ]; then
+    if [[ -r "${dev_file}" ]]; then
+        dev_id_hex="$(cat "${dev_file}" 2>/dev/null || echo 0)"
+        (( dev_id = 16#${dev_id_hex#0x} )) || true
+        if (( dev_id >= 0x2080 && dev_id <= 0x20ff )); then
             names=(gsp_tu10x.bin)
-            [ "${fw_ver}" = "580.196.07" ] && fw_ver="580.178.04"
-        elif [ "${dev_id}" -ge $((0x1e00)) ] && [ "${dev_id}" -le $((0x21ff)) ]; then
+            [[ "${fw_ver}" == "580.196.07" ]] && fw_ver="580.178.04"
+        elif (( dev_id >= 0x1e00 && dev_id <= 0x21ff )); then
             names=(gsp_tu10x.bin)
-        elif [ "${dev_id}" -ge $((0x2200)) ]; then
+        elif (( dev_id >= 0x2200 )); then
             names=(gsp_ga10x.bin)
         fi
     fi
     for name in "${names[@]}"; do
         rc=0
         fw_file_exists "${kver}" "nvidia/${fw_ver}/${name}" || rc=$?
-        if [ "${rc}" -eq 0 ]; then
+        if (( rc == 0 )); then
             return 0
-        elif [ "${rc}" -eq 2 ]; then
+        elif (( rc == 2 )); then
             # Stock path exists compressed with unknown kernel decompression;
             # match firmware_store.h (only falls back to nvdriver/ on -ENOENT).
             unknown=1
@@ -452,7 +462,7 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
             2) unknown=1 ;;
         esac
     done
-    [ "${unknown}" = 1 ] && return 2
+    (( unknown == 1 )) && return 2
     return 1
 }
 
@@ -468,20 +478,20 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
 nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF
     HOOK_KVER="$(nv_rs_hook_kernel)"
     HOOK_TARGET="$(nv_rs_hook_target)"
-    if nv_rs_hook_differs "$1" "$2" || [ ! -f "${NV_RS_BOOT_HOOK}" ]; then
+    if nv_rs_hook_differs "$1" "$2" || [[ ! -f "${NV_RS_BOOT_HOOK}" ]]; then
         return 0
     fi
-    if [ "$1" = 580 ]; then
-        [ "${HOOK_TARGET}" != "$4" ]
+    if [[ "$1" == 580 ]]; then
+        [[ "${HOOK_TARGET}" != "$4" ]]
     else
-        [ "${HOOK_KVER}" != "$3" ] || [ "${HOOK_TARGET}" != "$4" ]
+        [[ "${HOOK_KVER}" != "$3" || "${HOOK_TARGET}" != "$4" ]]
     fi
 }
 
 nv_rs_init_system() { # prints systemd or runit
-    if [ -d /run/systemd/system ]; then
+    if [[ -d /run/systemd/system ]]; then
         echo systemd
-    elif [ -d /run/runit ] || [ "$(readlink /sbin/init 2>/dev/null)" = runit-init ]; then
+    elif [[ -d /run/runit || "$(readlink /sbin/init 2>/dev/null)" == runit-init ]]; then
         echo runit
     else
         echo "error: neither systemd nor runit runs this machine" >&2
@@ -496,7 +506,7 @@ nv_rs_dm_service() { # nv_rs_dm_service INIT
         systemd) echo gdm3 ;;
         runit)
             for dm in sddm gdm lightdm lxdm greetd ly; do
-                if [ -e "/var/service/${dm}" ]; then
+                if [[ -e "/var/service/${dm}" ]]; then
                     echo "${dm}"
                     return 0
                 fi
@@ -524,17 +534,21 @@ nv_rs_dm() { # nv_rs_dm INIT is-active|stop|start SERVICE
 # securityfs cannot be read at all.
 nv_rs_lockdown_state() {
     local mnt
-    if [ -r /sys/kernel/security/lockdown ]; then
+    if [[ -r /sys/kernel/security/lockdown ]]; then
         cat /sys/kernel/security/lockdown
         return 0
     fi
-    if [ -d /sys/kernel/security ] && grep -qs ' /sys/kernel/security securityfs ' /proc/mounts; then
+    if [[ -d /sys/kernel/security ]] && grep -qs ' /sys/kernel/security securityfs ' /proc/mounts; then
         echo absent
         return 0
     fi
     mnt="$(mktemp -d /run/nvidia-rs-securityfs.XXXXXX 2>/dev/null)" || return 0
     if mount -t securityfs securityfs "${mnt}" 2>/dev/null; then
-        if [ -r "${mnt}/lockdown" ]; then cat "${mnt}/lockdown"; else echo absent; fi
+        if [[ -r "${mnt}/lockdown" ]]; then
+            cat "${mnt}/lockdown"
+        else
+            echo absent
+        fi
         umount "${mnt}" 2>/dev/null || true
     fi
     rmdir "${mnt}" 2>/dev/null || true
@@ -545,7 +559,7 @@ nv_rs_lockdown_state() {
 # read (securityfs neither mounted nor mountable), or Secure Boot.
 nv_rs_signature_required() {
     local sb
-    if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
+    if [[ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" == Y ]]; then
         return 0
     fi
     case "$(nv_rs_lockdown_state)" in
@@ -561,7 +575,7 @@ nv_rs_signature_required() {
     fi
     sb="$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c \
         2>/dev/null | tr -d ' ')"
-    [ "${sb}" = 1 ]
+    [[ "${sb}" == 1 ]]
 }
 
 # The words GRUB's `linux` command receives from its argument text TEXT, in NV_RS_GRUB_WORDS, as GRUB evaluates them
@@ -580,69 +594,93 @@ nv_rs_grub_words() { # nv_rs_grub_words TEXT
     NV_RS_GRUB_WORDS=()
     NV_RS_GRUB_WHY=""
     while :; do
-        while [ "${i}" -lt "${n}" ] && [[ "${s:i:1}" == [$' \t'] ]]; do i=$((i + 1)); done
-        if [ "${i}" -ge "${n}" ] || [ "${s:i:1}" = "#" ]; then return 0; fi
+        while (( i < n )) && [[ "${s:i:1}" == [$' \t'] ]]; do
+            (( i++ )) || true
+        done
+        if (( i >= n )) || [[ "${s:i:1}" == "#" ]]; then
+            return 0
+        fi
         e=""
-        while [ "${i}" -lt "${n}" ]; do
+        while (( i < n )); do
             c="${s:i:1}"
             q=""
             case "${c}" in
                 ' ' | $'\t') break ;;
                 \\)
-                    if [ $((i + 1)) -ge "${n}" ] || [ "${s:i+1:1}" = $'\n' ]; then
+                    if (( (i + 1) >= n )) || [[ "${s:i+1:1}" == $'\n' ]]; then
                         NV_RS_GRUB_WHY="a trailing backslash"
                         return 2
                     fi
                     e+="${s:i:2}"
-                    i=$((i + 2))
+                    (( i += 2 )) || true
                     continue
                     ;;
                 "'")
-                    j=$((i + 1))
-                    while [ "${j}" -lt "${n}" ] && [ "${s:j:1}" != "'" ]; do q+="${s:j:1}"; j=$((j + 1)); done
-                    if [ "${j}" -ge "${n}" ]; then NV_RS_GRUB_WHY="an unterminated quote"; return 2; fi
-                    i=$((j + 1))
+                    (( j = i + 1 )) || true
+                    while (( j < n )) && [[ "${s:j:1}" != "'" ]]; do
+                        q+="${s:j:1}"
+                        (( j++ )) || true
+                    done
+                    if (( j >= n )); then
+                        NV_RS_GRUB_WHY="an unterminated quote"
+                        return 2
+                    fi
+                    (( i = j + 1 )) || true
                     ;;
                 '"')
-                    j=$((i + 1))
+                    (( j = i + 1 )) || true
                     while :; do
-                        if [ "${j}" -ge "${n}" ]; then NV_RS_GRUB_WHY="an unterminated quote"; return 2; fi
+                        if (( j >= n )); then
+                            NV_RS_GRUB_WHY="an unterminated quote"
+                            return 2
+                        fi
                         c="${s:j:1}"
                         case "${c}" in
                             '"') break ;;
-                            '$') NV_RS_GRUB_WHY="a GRUB variable"; return 2 ;;
+                            '$')
+                                NV_RS_GRUB_WHY="a GRUB variable"
+                                return 2 ;;
                             \\)
                                 case "${s:j+1:1}" in
-                                    '$' | '"' | \\) q+="${s:j+1:1}"; j=$((j + 2)); continue ;;
-                                    $'\n') j=$((j + 2)); continue ;;
+                                    '$' | '"' | \\)
+                                        q+="${s:j+1:1}"
+                                        (( j += 2 )) || true
+                                        continue ;;
+                                    $'\n')
+                                        (( j += 2 )) || true
+                                        continue ;;
                                 esac
                                 ;;
                         esac
                         q+="${c}"
-                        j=$((j + 1))
+                        (( j++ )) || true
                     done
-                    i=$((j + 1))
+                    (( i = j + 1 )) || true
                     ;;
-                '$') NV_RS_GRUB_WHY="a GRUB variable"; return 2 ;;
-                '|' | '&' | ';' | '<' | '>' | '{' | '}' | $'\n') NV_RS_GRUB_WHY="GRUB syntax (${c@Q})"; return 2 ;;
+                '$')
+                    NV_RS_GRUB_WHY="a GRUB variable"
+                    return 2 ;;
+                '|' | '&' | ';' | '<' | '>' | '{' | '}' | $'\n')
+                    NV_RS_GRUB_WHY="GRUB syntax (${c@Q})"
+                    return 2 ;;
                 *)
                     e+="${c}"
-                    i=$((i + 1))
+                    (( i++ )) || true
                     continue
                     ;;
             esac
             # wildcard_escape: \ * ? escaped, \xHH kept
             j=0
-            while [ "${j}" -lt "${#q}" ]; do
+            while (( j < "${#q}" )); do
                 c="${q:j:1}"
-                if [ "${c}" = \\ ] && [[ "${q:j+1:3}" == x[0-9a-fA-F][0-9a-fA-F] ]]; then
+                if [[ "${c}" == \\ && "${q:j+1:3}" == x[0-9a-fA-F][0-9a-fA-F] ]]; then
                     e+="${q:j:4}"
-                    j=$((j + 4))
+                    (( j += 4 )) || true
                     continue
                 fi
                 case "${c}" in \\ | '*' | '?') e+=\\ ;; esac
                 e+="${c}"
-                j=$((j + 1))
+                (( j++ )) || true
             done
         done
         if [[ "${e}" == [/\(*]* && "${e}" == *[\\*?]* ]]; then
@@ -652,19 +690,19 @@ nv_rs_grub_words() { # nv_rs_grub_words TEXT
         # wildcard_unescape: \c is c, \xHH stays
         w=""
         j=0
-        while [ "${j}" -lt "${#e}" ]; do
+        while (( j < "${#e}" )); do
             c="${e:j:1}"
-            if [ "${c}" = \\ ]; then
+            if [[ "${c}" == \\ ]]; then
                 if [[ "${e:j+1:3}" == x[0-9a-fA-F][0-9a-fA-F] ]]; then
                     w+="${e:j:4}"
-                    j=$((j + 4))
+                    (( j += 4 )) || true
                     continue
                 fi
-                j=$((j + 1))
+                (( j++ )) || true
                 c="${e:j:1}"
             fi
             w+="${c}"
-            j=$((j + 1))
+            (( j++ )) || true
         done
         NV_RS_GRUB_WORDS+=("${w}")
     done
@@ -678,16 +716,16 @@ nv_rs_grub_loader_cmdline() { # nv_rs_grub_loader_cmdline WORD...
     for w in "$@"; do
         x=""
         j=0
-        while [ "${j}" -lt "${#w}" ]; do
+        while (( j < "${#w}" )); do
             c="${w:j:1}"
-            if [ "${c}" = \\ ] && [[ "${w:j+1:3}" == x[0-9a-fA-F][0-9a-fA-F] ]]; then
+            if [[ "${c}" == \\ && "${w:j+1:3}" == x[0-9a-fA-F][0-9a-fA-F] ]]; then
                 x+="${w:j:4}"
-                j=$((j + 4))
+                (( j += 4 )) || true
                 continue
             fi
             case "${c}" in \\ | "'" | '"') x+=\\ ;; esac
             x+="${c}"
-            j=$((j + 1))
+            (( j++ )) || true
         done
         case "${w}" in *' '*) x="\"${x}\"" ;; esac
         out+="${sep}${x}"
@@ -708,47 +746,61 @@ nv_rs_kernel_params() { # nv_rs_kernel_params CMDLINE
     NV_RS_KERNEL_PARAM_HAS_VALUE=()
     n=${#s}
     while :; do
-        while [ "${p}" -lt "${n}" ] && [[ "${sp}" == *"${s:p:1}"* ]]; do p=$((p + 1)); done
-        [ "${p}" -lt "${n}" ] || return 0
+        while (( p < n )) && [[ "${sp}" == *"${s:p:1}"* ]]; do
+            (( p++ )) || true
+        done
+        (( p < n )) || return 0
         quoted=0
         inq=0
-        if [ "${s:p:1}" = '"' ]; then
-            p=$((p + 1))
+        if [[ "${s:p:1}" == '"' ]]; then
+            (( p++ )) || true
             quoted=1
             inq=1
         fi
         start=${p}
         i=0
         equals=0
-        while [ $((start + i)) -lt "${n}" ]; do
+        while (( (start + i) < n )); do
             c="${s:start+i:1}"
-            if [ "${inq}" = 0 ] && [[ "${sp}" == *"${c}"* ]]; then break; fi
-            if [ "${equals}" = 0 ] && [ "${c}" = = ]; then equals=${i}; fi
-            if [ "${c}" = '"' ]; then inq=$((1 - inq)); fi
-            i=$((i + 1))
+            if (( inq == 0 )) && [[ "${sp}" == *"${c}"* ]]; then
+                break
+            fi
+            if (( equals == 0 )) && [[ "${c}" == '=' ]]; then
+                equals=${i}
+            fi
+            if [[ "${c}" == '"' ]]; then
+                (( inq = 1 - inq )) || true
+            fi
+            (( i++ )) || true
         done
         arg="${s:start:i}"
-        p=$((start + i + 1))
+        (( p = start + i + 1 )) || true
         cut=${i}
-        if [ "${equals}" = 0 ]; then
+        if (( equals == 0 )); then
             has_value=0
         else
             has_value=1
-            vs=$((equals + 1))
-            if [ "${arg:vs:1}" = '"' ]; then
-                vs=$((vs + 1))
-                if [ "${arg:i-1:1}" = '"' ]; then cut=$((i - 1)); fi
+            (( vs = equals + 1 )) || true
+            if [[ "${arg:vs:1}" == '"' ]]; then
+                (( vs++ )) || true
+                if [[ "${arg:i-1:1}" == '"' ]]; then
+                    (( cut = i - 1 )) || true
+                fi
             fi
         fi
-        if [ "${quoted}" = 1 ] && [ "${i}" -gt 0 ] && [ "${arg:i-1:1}" = '"' ]; then cut=$((i - 1)); fi
-        if [ "${has_value}" = 0 ]; then
+        if (( quoted == 1 && i > 0 )) && [[ "${arg:i-1:1}" == '"' ]]; then
+            (( cut = i - 1 )) || true
+        fi
+        if (( has_value == 0 )); then
             param="${arg:0:cut}"
-            [ "${param}" != "--" ] || return 0
+            [[ "${param}" != "--" ]] || return 0
             value=""
         else
             param="${arg:0:equals}"
             value=""
-            if [ "${cut}" -gt "${vs}" ]; then value="${arg:vs:cut-vs}"; fi
+            if (( cut > vs )); then
+                value="${arg:vs:cut-vs}"
+            fi
         fi
         NV_RS_KERNEL_PARAM_NAMES+=("${param}")
         NV_RS_KERNEL_PARAM_VALUES+=("${value}")
@@ -772,17 +824,21 @@ nv_rs_kernel_cmdline_enforces_signatures() { # nv_rs_kernel_cmdline_enforces_sig
         has_value="${NV_RS_KERNEL_PARAM_HAS_VALUE[k]}"
         case "${param//-/_}" in
             module.sig_enforce)
-                if [ "${has_value}" = 1 ]; then
+                if (( has_value == 1 )); then
                     case "${value}" in [eEyYtT1]* | [oO][nN]*) ;; *) continue ;; esac
                 fi
                 ;;
             lockdown)
-                [ "${has_value}" = 1 ] || continue
+                (( has_value == 1 )) || continue
                 case "${value}" in integrity | confidentiality) ;; *) continue ;; esac
                 ;;
             *) continue ;;
         esac
-        if [ "${has_value}" = 1 ]; then printf '%s=%s\n' "${param}" "${value}"; else printf '%s\n' "${param}"; fi
+        if (( has_value == 1 )); then
+            printf '%s=%s\n' "${param}" "${value}"
+        else
+            printf '%s\n' "${param}"
+        fi
         return 0
     done
     return 1
@@ -816,9 +872,9 @@ nv_rs_cmdline_firmware_path() { # nv_rs_cmdline_firmware_path TEXT
     nv_rs_grub_words "$1" || return 2
     nv_rs_kernel_params "$(nv_rs_grub_loader_cmdline "${NV_RS_GRUB_WORDS[@]}")"
     for k in "${!NV_RS_KERNEL_PARAM_NAMES[@]}"; do
-        if [ "${NV_RS_KERNEL_PARAM_NAMES[k]//-/_}" = firmware_class.path ] && [ "${NV_RS_KERNEL_PARAM_HAS_VALUE[k]}" = 1 ]; then
+        if [[ "${NV_RS_KERNEL_PARAM_NAMES[k]//-/_}" == firmware_class.path && "${NV_RS_KERNEL_PARAM_HAS_VALUE[k]}" == 1 ]]; then
             value="${NV_RS_KERNEL_PARAM_VALUES[k]}"
-            if [ "$(LC_ALL=C; printf '%s' "${#value}")" -lt 256 ]; then
+            if (( "$(LC_ALL=C; printf '%s' "${#value}")" < 256 )); then
                 path="${value}"
             fi
         fi
@@ -839,7 +895,9 @@ nv_rs_cmdline_firmware_path() { # nv_rs_cmdline_firmware_path TEXT
 nv_rs_add_published_cmdlines() {
     local file
     for file in "${NV_RS_GRUB_CFG:-}" /boot/grub/grub.cfg /boot/grub2/grub.cfg /etc/grub.d/42_nvidia_rs; do
-        if [ -z "${file}" ] || [ ! -f "${file}" ]; then continue; fi
+        if [[ -z "${file}" || ! -f "${file}" ]]; then
+            continue
+        fi
         if ! nv_rs_add_published_from "${file}" 2>/dev/null; then
             echo "error: cannot read ${file}, whose boot entries may load these modules" >&2
             return 1
@@ -851,8 +909,8 @@ nv_rs_add_published_cmdlines() {
 nv_rs_add_published_from() { # nv_rs_add_published_from FILE
     local line cmd="" more=0 trail
     {
-        while IFS= read -r line || [ -n "${line}" ]; do
-            if [ "${more}" = 1 ]; then
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            if (( more == 1 )); then
                 cmd+=$'\n'"${line}"
             else
                 cmd="${line}"
@@ -861,7 +919,7 @@ nv_rs_add_published_from() { # nv_rs_add_published_from FILE
                 fi
             fi
             trail="${line##*[!\\]}"
-            if [ $((${#trail} % 2)) = 1 ]; then
+            if (( (${#trail} % 2) == 1 )); then
                 more=1
                 continue
             fi
@@ -869,7 +927,9 @@ nv_rs_add_published_from() { # nv_rs_add_published_from FILE
             nv_rs_add_published_command "${cmd}"
         done
         # a command whose last line ends in a backslash still counts
-        if [ "${more}" = 1 ]; then nv_rs_add_published_command "${cmd}"; fi
+        if (( more == 1 )); then
+            nv_rs_add_published_command "${cmd}"
+        fi
     } < "${file}"
 }
 
@@ -898,7 +958,7 @@ NV_RS_ENTRY_CMDLINES=()
 # why and fails when unsigned modules are not allowed; the callers stop then, before anything is replaced.
 nv_rs_unsigned_allowed() {
     local cmdline enforcing rc
-    [ "${NV_RS_ALLOW_UNSIGNED:-0}" = 1 ] || return 1
+    [[ "${NV_RS_ALLOW_UNSIGNED:-0}" == 1 ]] || return 1
     if nv_rs_signature_required; then
         echo "error: NV_RS_ALLOW_UNSIGNED=1, but the running kernel loads only signed modules" \
             "(module.sig_enforce, lockdown or Secure Boot)" >&2
@@ -907,12 +967,12 @@ nv_rs_unsigned_allowed() {
     for cmdline in "${NV_RS_ENTRY_CMDLINES[@]}"; do
         rc=0
         enforcing="$(nv_rs_cmdline_enforces_signatures "${cmdline}")" || rc=$?
-        if [ "${rc}" = 0 ]; then
+        if (( rc == 0 )); then
             echo "error: NV_RS_ALLOW_UNSIGNED=1, but a boot entry that loads these modules enforces signatures" \
                 "(${enforcing} on its kernel command line): sign the modules (MOK_KEY/MOK_CERT) and run without" \
                 "NV_RS_ALLOW_UNSIGNED, or remove it from GRUB_CMDLINE_LINUX* and regenerate the menu" >&2
             return 1
-        elif [ "${rc}" != 1 ]; then
+        elif (( rc != 1 )); then
             echo "error: NV_RS_ALLOW_UNSIGNED=1, but whether a boot entry that loads these modules enforces" \
                 "signatures depends on how GRUB evaluates its linux line (${enforcing}): sign the modules" \
                 "(MOK_KEY/MOK_CERT) and run without NV_RS_ALLOW_UNSIGNED" >&2
@@ -941,16 +1001,18 @@ nv_rs_grub_select() {
             break
         fi
     done
-    if [ -z "${NV_RS_GRUB_MKCONFIG}" ]; then
+    if [[ -z "${NV_RS_GRUB_MKCONFIG}" ]]; then
         echo "error: no update-grub, and no grub-mkconfig/grub2-mkconfig" >&2
         return 1
     fi
     for cfg in /boot/grub/grub.cfg /boot/grub2/grub.cfg; do
-        if [ -f "${cfg}" ]; then menus+=("${cfg}"); fi
+        if [[ -f "${cfg}" ]]; then
+            menus+=("${cfg}")
+        fi
     done
-    if [ -n "${NV_RS_GRUB_MENU:-}" ]; then
+    if [[ -n "${NV_RS_GRUB_MENU:-}" ]]; then
         for cfg in "${menus[@]}"; do
-            if [ "${cfg}" = "${NV_RS_GRUB_MENU}" ]; then
+            if [[ "${cfg}" == "${NV_RS_GRUB_MENU}" ]]; then
                 NV_RS_GRUB_CFG="${cfg}"
                 return 0
             fi
@@ -974,7 +1036,7 @@ nv_rs_grub_select() {
 
 # Regenerates the GRUB menu the way nv_rs_grub_select chose.
 nv_rs_grub_update() {
-    if [ -z "${NV_RS_GRUB_MKCONFIG}" ]; then
+    if [[ -z "${NV_RS_GRUB_MKCONFIG}" ]]; then
         update-grub
     else
         "${NV_RS_GRUB_MKCONFIG}" -o "${NV_RS_GRUB_CFG}"
