@@ -123,8 +123,6 @@ def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None
     for p in prs:
         if not p["isDraft"] or EXEMPT in p["labels"]:
             continue
-        if LABEL not in p["labels"] and now - parse_time(p["updatedAt"]) < timedelta(days=days):
-            continue
         cs = fetch_comments(repo, p["number"])
         pending = [c for c in cs if c["user"] == "github-actions[bot]" and MARKER in c["body"] and PENDING in c["body"]]
         if not pending or answered(cs, p["author"]):

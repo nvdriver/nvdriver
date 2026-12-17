@@ -73,7 +73,7 @@ class Nudge(unittest.TestCase):
     def test_pending_comment_recovers_missing_label_without_duplicate(self):
         c = [{"id": 123, "user": "github-actions[bot]", "created_at": "2027-01-02T00:00:00Z",
               "body": dn.MARKER + "\n" + dn.PENDING}]
-        f = Fake([pr(1)], {1: c})
+        f = Fake([pr(1, "2027-01-31T00:00:00Z")], {1: c})
         f.run()
         self.assertEqual((f.labeled, f.finished, f.posted), ([1], [123], []))
 
