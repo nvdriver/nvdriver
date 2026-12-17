@@ -21,7 +21,7 @@ sudo() {
     case "$1:${!#}" in
         install:/lib/firmware/*) "$@" ;;
         modprobe:*)
-            if [ "$2" = nvidia_rs ]; then
+            if [[ "$2" == nvidia_rs ]]; then
                 shift 2
                 printf '%s\n' "$@" > /work/modprobe-args
             fi ;;
@@ -42,7 +42,14 @@ sudo() {
             printf '%s\n' "mv $2 $3" >> /work/order.log
             "$@" ;;
         tee:/etc/systemd/system/nvdriver-devnodes.service) mkdir -p /etc/systemd/system && cat > /etc/systemd/system/nvdriver-devnodes.service ;;
-        mkdir:*|rm:*)
+        mkdir:/work|mkdir:/work/policy.lock)
+            printf '%s\n' "$1 ${!#}" >> /work/order.log
+            "$@" ;;
+        rm:/work/policy.lock)
+            printf '%s\n' "$1 ${!#}" >> /work/order.log
+            "$@" ;;
+        rm:/etc/modules-load.d/*)
+            [[ $# == 3 && "$2" == "-f" && "$3" == /etc/modules-load.d/tmp.* ]] || return 98
             printf '%s\n' "$1 ${!#}" >> /work/order.log
             "$@" ;;
         systemctl:*) printf '%s\n' "$*" >>/work/systemctl.log; return 0 ;;
@@ -108,7 +115,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     (stage / name).write_bytes(b"extracted")
 """)
             options = []
-            for name, value in {"BIND_DEV_NODES": "0", "CONFIGURE_MODPROBE": "0", **settings}.items():
+            for name, value in {
+                "BIND_DEV_NODES": "0", "CONFIGURE_MODPROBE": "0",
+                "NVDRIVER_POLICY_LOCK": "/work/policy.lock", **settings,
+            }.items():
                 if value is not None:
                     options.extend(["--setenv", name, value])
             proc = subprocess.run([
@@ -120,7 +130,6 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
                 "--setenv", "BUILD_BRIDGES", "0", "--setenv", "CONFIGURE_UDEV", "0",
                 "--setenv", "SKIP_VOLTA_FOREVER", "1", "--setenv", "EXTRACT_FIRMWARE", extract,
-                "--setenv", "NVDRIVER_POLICY_LOCK", "/work/policy.lock",
                 *options,
                 "/bin/bash", "/work/install.sh",
             ], capture_output=True, text=True, timeout=15)
@@ -182,8 +191,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
             ("without node binding", "0", "1", {}, []),
             ("without modprobe configuration", "1", "0", {}, []),
             ("keep stock loaded", "1", "1", {"UNLOAD_STOCK": "0"}, []),
-            ("explicit override", "1", "1", {"MODPROBE_ARGS": "runtime_engines=1 uvm_sysfs_compat=0"},
-             ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"]),
+            ("explicit override", "1", "1", {
+                "MODPROBE_ARGS": "runtime_engines=1 uvm_sysfs_compat=0",
+                "NVDRIVER_POLICY_LOCK": "/work/policy.lock",
+            }, ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"]),
         )
         for name, bind_nodes, configure_modprobe, settings, expected in cases:
             with self.subTest(name=name):
@@ -191,6 +202,10 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                     PACKS, BIND_DEV_NODES=bind_nodes, CONFIGURE_MODPROBE=configure_modprobe, **settings,
                 )
                 self.assertEqual([arg for arg in loaded if arg.startswith("uvm_sysfs_compat=")], expected)
+                if name == "explicit override":
+                    self.assertIn("mkdir /work/policy.lock", self.last_order)
+                    self.assertIn("rm /work/policy.lock", self.last_order)
+                    self.assertFalse(self.last_policy_lock_left)
                 if configure_modprobe == "0":
                     self.assertIsNone(config)
                 else:
