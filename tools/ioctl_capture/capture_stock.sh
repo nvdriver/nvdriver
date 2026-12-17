@@ -54,6 +54,8 @@ capture_failure_present() { # true when any writer recorded a run-level failure
     [ -s "$failure_log" ] || grep -q '^capture failure phase=' "$staged_stderr"
 }
 
+publish_counter=0
+
 publish_capture_file() { # copy one staged artifact into place with a mode-0600 rename
     src=$1
     dest=$2
@@ -64,13 +66,11 @@ publish_capture_file() { # copy one staged artifact into place with a mode-0600 
         ;;
     *) dest_dir=. ;;
     esac
-    dest_name=${dest##*/}
     mkdir -p "$dest_dir" || return 1
-    counter=0
-    temp=$dest_dir/.$dest_name.tmp.$$
-    while [ -e "$temp" ]; do
-        counter=$((counter + 1))
-        temp=$dest_dir/.$dest_name.tmp.$$.$counter
+    while :; do
+        publish_counter=$((publish_counter + 1))
+        temp=$dest_dir/.nv-capture.$$.$publish_counter
+        [ ! -e "$temp" ] && break
     done
     if ! (umask 077; set -C; : > "$temp") 2>/dev/null; then
         echo "cannot create temporary capture file '$temp'" >&2
@@ -428,15 +428,23 @@ exec -- "$@"
     # Invalidate any previous success verdict before replacing its transcript.
     # If publication is interrupted, readers see capture=failed rather than
     # pairing new bytes with an older successful attempt.
-    printf 'exit=%s records=%s capture=failed sha256=%s\n' \
-        "$rc" "$staged_records" "$staged_digest" > "$staged_verdict" || verdict_status=2
-    chmod 600 "$staged_verdict" || verdict_status=2
-    verdict_invalidated=0
-    if publish_capture_file "$staged_verdict" "$verdict"; then
-        verdict_invalidated=1
+    verdict_staged=0
+    if printf 'exit=%s records=%s capture=failed sha256=%s\n' \
+        "$rc" "$staged_records" "$staged_digest" > "$staged_verdict" && \
+       chmod 600 "$staged_verdict"; then
+        verdict_staged=1
     else
         verdict_status=2
         capture_result=failed
+    fi
+    verdict_invalidated=0
+    if [ "$verdict_staged" -eq 1 ]; then
+        if publish_capture_file "$staged_verdict" "$verdict"; then
+            verdict_invalidated=1
+        else
+            verdict_status=2
+            capture_result=failed
+        fi
     fi
     if [ "$verdict_invalidated" -eq 1 ]; then
         publish_capture_file "$staged_out" "$out" || {
@@ -468,14 +476,21 @@ exec -- "$@"
         verdict_status=2
         capture_result=failed
     fi
-    printf 'exit=%s records=%s capture=%s sha256=%s\n' \
+    final_verdict_staged=0
+    if printf 'exit=%s records=%s capture=%s sha256=%s\n' \
         "$rc" "$published_records" "$capture_result" "$transcript_sha256" \
-        > "$staged_verdict" || verdict_status=2
-    chmod 600 "$staged_verdict" || verdict_status=2
-    publish_capture_file "$staged_verdict" "$verdict" || {
+        > "$staged_verdict" && chmod 600 "$staged_verdict"; then
+        final_verdict_staged=1
+    else
         verdict_status=2
         capture_result=failed
-    }
+    fi
+    if [ "$final_verdict_staged" -eq 1 ]; then
+        publish_capture_file "$staged_verdict" "$verdict" || {
+            verdict_status=2
+            capture_result=failed
+        }
+    fi
     if [ "$capture_result" != complete ]; then
         verdict_status=2
     fi

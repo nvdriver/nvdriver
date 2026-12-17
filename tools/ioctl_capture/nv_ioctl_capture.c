@@ -31,6 +31,10 @@ static int out_owned;
 static const char *capture_status_path;
 static const char *capture_out_path;
 static char instance_id[17];
+static char exec_pending_instances[1024];
+static unsigned long exec_outstanding_ioctls;
+static size_t outstanding_ioctls;
+static int writer_registration_failed;
 static int failure_fd = -1;
 static int fork_fd = -1;
 static pid_t output_pid;
@@ -120,6 +124,63 @@ static int make_instance_id(char output[17]) {
     return 0;
 }
 
+static int pending_contains(const char *list, const char *instance) {
+    size_t instance_length = strlen(instance);
+    const char *cursor = list;
+    while (*cursor) {
+        const char *end = strchr(cursor, ',');
+        size_t length = end ? (size_t)(end - cursor) : strlen(cursor);
+        if (length == instance_length && memcmp(cursor, instance, length) == 0)
+            return 1;
+        if (!end) break;
+        cursor = end + 1;
+    }
+    return 0;
+}
+
+static int append_pending_instance(const char *instance) {
+    char current[1024];
+    current[0] = 0;
+    const char *environment = getenv("NV_CAPTURE_PENDING");
+    if (environment) {
+        const char *separator = strchr(environment, ':');
+        if (separator) {
+            char owner[32];
+            size_t owner_length = (size_t)(separator - environment);
+            if (owner_length < sizeof owner) {
+                memcpy(owner, environment, owner_length);
+                owner[owner_length] = 0;
+                if (strtol(owner, NULL, 10) == (long)getpid()) {
+                    const char *instances = separator + 1;
+                    if (strlen(instances) >= sizeof current) return -1;
+                    memcpy(current, instances, strlen(instances) + 1);
+                }
+            }
+        }
+    }
+    if (pending_contains(current, instance)) return 0;
+    size_t current_length = strlen(current);
+    size_t instance_length = strlen(instance);
+    if (current_length) {
+        if (current_length + 1 >= sizeof current) return -1;
+        current[current_length++] = ',';
+    }
+    if (current_length + instance_length >= sizeof current) return -1;
+    memcpy(current + current_length, instance, instance_length + 1);
+    char value[1100];
+    int length = snprintf(value, sizeof value, "%ld:%s", (long)getpid(), current);
+    if (length < 0 || length >= (int)sizeof value) return -1;
+    return setenv("NV_CAPTURE_PENDING", value, 1);
+}
+
+static int update_outstanding_environment(void) {
+    char value[64];
+    int length = snprintf(value, sizeof value, "%ld:%zu",
+                          (long)getpid(), outstanding_ioctls);
+    if (length < 0 || length >= (int)sizeof value) return -1;
+    return setenv("NV_CAPTURE_OUTSTANDING", value, 1);
+}
+
 static int publish_status(const char *kind, int complete, const char *instance) {
     if (!capture_status_path) return 0;
     char final_path[PATH_MAX], temporary_path[PATH_MAX], line[96];
@@ -199,26 +260,42 @@ static void open_capture_out_locked(void) {
 static int ensure_writer(void) {
     pid_t pid = getpid();
     int ready = 0;
+    int old_cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
     pthread_mutex_lock(&lock);
     if (output_pid != pid) {
         if (out_owned && out_fd >= 0) close(out_fd);
         open_capture_out_locked();
     }
     if (writer_pid != pid) {
+        writer_registration_failed = 0;
         if (make_instance_id(instance_id) != 0) {
             capture_failed = 1;
             report_failure("writer-instance");
             pthread_mutex_unlock(&lock);
+            pthread_setcancelstate(old_cancel_state, NULL);
             return -1;
         }
         writer_pid = pid;
         if (publish_status("started", 0, instance_id) != 0) {
             capture_failed = 1;
+            writer_registration_failed = 1;
             report_failure("writer-registration");
+        } else if (capture_status_path && append_pending_instance(instance_id) != 0) {
+            capture_failed = 1;
+            report_failure("writer-instance-environment");
         }
     }
-    ready = writer_pid == pid && out_fd >= 0;
+    ready = writer_pid == pid && out_fd >= 0 && !writer_registration_failed;
+    if (ready) {
+        outstanding_ioctls++;
+        if (capture_status_path && update_outstanding_environment() != 0) {
+            capture_failed = 1;
+            report_failure("writer-outstanding-environment");
+        }
+    }
     pthread_mutex_unlock(&lock);
+    pthread_setcancelstate(old_cancel_state, NULL);
     return ready ? 0 : -1;
 }
 
@@ -237,12 +314,16 @@ static void child_fork(void) {
     out_owned = 0;
     output_pid = 0;
     writer_pid = 0;
+    writer_registration_failed = 0;
     instance_id[0] = 0;
+    exec_pending_instances[0] = 0;
+    exec_outstanding_ioctls = 0;
+    outstanding_ioctls = 0;
     capture_failed = 0;
     completion_published = 0;
     ioctl_once = (pthread_once_t)PTHREAD_ONCE_INIT;
     real_ioctl = NULL;
-    report_fork();
+    if (capture_status_path) report_fork();
 }
 
 static int parse_channel_fd(const char *text) {
@@ -258,11 +339,58 @@ static int parse_channel_fd(const char *text) {
 __attribute__((constructor)) static void init_capture(void) {
     capture_status_path = getenv("NV_CAPTURE_STATUS");
     capture_out_path = getenv("NV_CAPTURE_OUT");
+    exec_pending_instances[0] = 0;
+    exec_outstanding_ioctls = 0;
     if (capture_status_path) {
         failure_fd = parse_channel_fd(getenv("NV_CAPTURE_FAILURE_FD"));
         fork_fd = parse_channel_fd(getenv("NV_CAPTURE_FORK_FD"));
         if (failure_fd < 0) report_failure("failure-channel");
         if (fork_fd < 0) report_failure("fork-channel");
+        const char *pending = getenv("NV_CAPTURE_PENDING");
+        if (pending) {
+            const char *separator = strchr(pending, ':');
+            if (separator) {
+                char owner[32];
+                size_t owner_length = (size_t)(separator - pending);
+                if (owner_length < sizeof owner) {
+                    memcpy(owner, pending, owner_length);
+                    owner[owner_length] = 0;
+                    if (strtol(owner, NULL, 10) == (long)getpid()) {
+                        const char *instances = separator + 1;
+                        if (strlen(instances) >= sizeof exec_pending_instances) {
+                            report_failure("pending-instance-environment");
+                        } else {
+                            memcpy(exec_pending_instances, instances, strlen(instances) + 1);
+                        }
+                    }
+                }
+            }
+        }
+        const char *outstanding = getenv("NV_CAPTURE_OUTSTANDING");
+        if (outstanding && *outstanding) {
+            const char *separator = strchr(outstanding, ':');
+            if (!separator) {
+                report_failure("outstanding-instance-environment");
+            } else {
+                char owner[32];
+                size_t owner_length = (size_t)(separator - outstanding);
+                if (owner_length >= sizeof owner) {
+                    report_failure("outstanding-instance-environment");
+                } else {
+                    memcpy(owner, outstanding, owner_length);
+                    owner[owner_length] = 0;
+                    char *end = NULL;
+                    errno = 0;
+                    unsigned long value = strtoul(separator + 1, &end, 10);
+                    if (errno || end == separator + 1 || *end) {
+                        report_failure("outstanding-instance-environment");
+                    } else if (strtol(owner, NULL, 10) == (long)getpid()) {
+                        exec_outstanding_ioctls = value;
+                        if (value) report_failure("exec-outstanding-ioctls");
+                    }
+                }
+            }
+        }
     }
     if (pthread_atfork(prepare_fork, parent_fork, child_fork) != 0 &&
         capture_status_path)
@@ -271,21 +399,42 @@ __attribute__((constructor)) static void init_capture(void) {
 
 __attribute__((destructor)) static void finish_capture_out(void) {
     pid_t pid = getpid();
+    int old_cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
     pthread_mutex_lock(&lock);
-    if (writer_pid != pid) {
-        pthread_mutex_unlock(&lock);
-        return;
-    }
-    if (out_owned && out_fd >= 0 && fsync(out_fd) != 0) {
+    if (outstanding_ioctls) {
         capture_failed = 1;
-        report_failure("transcript-flush");
+        report_failure("outstanding-ioctls");
     }
-    completion_published = 1;
-    if (publish_status("done", capture_failed ? 0 : 1, instance_id) != 0) {
-        capture_failed = 1;
-        report_failure("writer-completion");
+    if (exec_outstanding_ioctls) capture_failed = 1;
+    if (writer_pid == pid) {
+        if (out_owned && out_fd >= 0 && fsync(out_fd) != 0) {
+            capture_failed = 1;
+            report_failure("transcript-flush");
+        }
+        completion_published = 1;
+        if (publish_status("done", capture_failed ? 0 : 1, instance_id) != 0) {
+            capture_failed = 1;
+            report_failure("writer-completion");
+        }
+    }
+    if (exec_pending_instances[0]) {
+        char pending_copy[sizeof exec_pending_instances];
+        memcpy(pending_copy, exec_pending_instances, sizeof pending_copy);
+        char *cursor = pending_copy;
+        while (cursor && *cursor) {
+            char *separator = strchr(cursor, ',');
+            if (separator) *separator = 0;
+            if (*cursor &&
+                publish_status("done", capture_failed ? 0 : 1, cursor) != 0) {
+                capture_failed = 1;
+                report_failure("writer-completion");
+            }
+            cursor = separator ? separator + 1 : NULL;
+        }
     }
     pthread_mutex_unlock(&lock);
+    pthread_setcancelstate(old_cancel_state, NULL);
 }
 
 static size_t safe_read(const void *p, void *dst, size_t n) {
@@ -484,6 +633,8 @@ int ioctl(int fd, unsigned long req, ...) {
     if (writer_ready == 0) {
         size_t top_out_n = safe_read(arg, top_out, cap);
         size_t pout_n = plen ? safe_read((void *)(uintptr_t)pptr, pout, plen) : 0;
+        int old_cancel_state;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
         pthread_mutex_lock(&lock);
         struct capture_buffer record = {0};
         int build_failed =
@@ -513,6 +664,11 @@ int ioctl(int fd, unsigned long req, ...) {
             report_failure("transcript-write");
         }
         buffer_free(&record);
+        if (outstanding_ioctls) outstanding_ioctls--;
+        if (capture_status_path && update_outstanding_environment() != 0) {
+            capture_failed = 1;
+            report_failure("writer-outstanding-environment");
+        }
         if (completion_published) {
             capture_failed = 1;
             if (publish_status("done", 0, instance_id) != 0) {
@@ -521,6 +677,7 @@ int ioctl(int fd, unsigned long req, ...) {
             }
         }
         pthread_mutex_unlock(&lock);
+        pthread_setcancelstate(old_cancel_state, NULL);
     }
     errno = err;
     return rc;

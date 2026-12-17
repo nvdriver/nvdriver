@@ -354,14 +354,20 @@ def _prepare_temporary(
                 raise PermissionError("refusing baseline with a named ACL writer")
             _copy_access_acl(old_fd, fd)
         os.fsync(fd)
+        close_fd = fd
+        fd = -1
+        os.close(close_fd)
     except BaseException:
-        os.close(fd)
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(temporary_name, dir_fd=dir_fd)
         except FileNotFoundError:
             pass
         raise
-    os.close(fd)
     return temporary_name
 
 
@@ -534,6 +540,16 @@ def atomic_write_json_outputs(
                 stat.S_IWGRP | stat.S_IWOTH
             ):
                 raise PermissionError("output directory trust changed during locking")
+
+        pinned_entries = set()
+        for path, dir_fd, name in destinations:
+            metadata = os.fstat(dir_fd)
+            entry = metadata.st_dev, metadata.st_ino, name
+            if entry in pinned_entries:
+                raise ValueError(
+                    f"output paths share one directory entry: {path}"
+                )
+            pinned_entries.add(entry)
 
         for path, dir_fd, name in destinations:
             reject_other_writers = os.path.realpath(path) in strict_writer_paths

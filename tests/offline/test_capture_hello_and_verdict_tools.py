@@ -316,9 +316,24 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     hashlib.sha256(transcript.read_bytes()).hexdigest(),
                 )
 
+            long_name = "l" * 240
+            long_capture = subprocess.run(
+                ["sh", tmp_script, "run", long_name, "--", str(fake_writer), "true"],
+                env=capture_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                long_capture.returncode, 0,
+                long_capture.stdout + long_capture.stderr,
+            )
+            self.assertTrue((tmp_root / "captures" / f"{long_name}.jsonl").is_file())
+
             # Direct captures to one destination are serialized for the full
             # truncation/workload/verdict span.
             overlap_marker = tmp_root / "overlap.started"
+            overlap_release = tmp_root / "overlap.release.fifo"
+            os.mkfifo(overlap_release)
             first = subprocess.Popen(
                 [
                     "sh",
@@ -329,9 +344,12 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     str(fake_writer),
                     "sh",
                     "-c",
-                    'touch "$OVERLAP_MARKER"; sleep 2',
+                    'touch "$OVERLAP_MARKER"; read release < "$OVERLAP_RELEASE"',
                 ],
-                env=capture_env(OVERLAP_MARKER=str(overlap_marker)),
+                env=capture_env(
+                    OVERLAP_MARKER=str(overlap_marker),
+                    OVERLAP_RELEASE=str(overlap_release),
+                ),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -350,9 +368,22 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 self.assertEqual(overlap.returncode, 2, overlap.stdout + overlap.stderr)
                 self.assertIn("another capture is already using", overlap.stderr)
             finally:
+                release_fd = None
+                deadline = time.monotonic() + 5
+                while release_fd is None and time.monotonic() < deadline:
+                    try:
+                        release_fd = os.open(
+                            overlap_release,
+                            os.O_WRONLY | os.O_NONBLOCK,
+                        )
+                    except OSError:
+                        time.sleep(0.02)
+                if release_fd is not None:
+                    os.write(release_fd, b"release\n")
+                    os.close(release_fd)
+                first.wait(timeout=5)
                 first.stdout.close()
                 first.stderr.close()
-                first.wait(timeout=5)
 
             # The checkout's build path is the LD_PRELOAD value, so it remains
             # subject to loader delimiter and token restrictions.
@@ -494,6 +525,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             fake_mv.chmod(0o755)
             move_marker = tmp_root / "move-failure.enabled"
+            previous_verdict = tmp_root / "captures/sub/status_verdict.verdict"
+            previous_verdict.write_text("previous verdict\n")
             status_preserved = subprocess.run(
                 [
                     "sh",
@@ -525,7 +558,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 status_preserved.stderr,
             )
             self.assertTrue(move_marker.exists(), "verdict move failure was not injected")
-            self.assertFalse((tmp_root / "captures/sub/status_verdict.verdict").exists())
+            self.assertEqual(previous_verdict.read_text(), "previous verdict\n")
 
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(

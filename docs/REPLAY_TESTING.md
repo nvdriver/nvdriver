@@ -734,8 +734,10 @@ The comparison does not validate GPU execution or memory contents.
   Each invocation stages into a unique private run directory.  Actual capture
   writers atomically publish per-instance `status.started.PID.INSTANCE` and
   `status.done.PID.INSTANCE` records there; forked or exec-replaced writers
-  register a distinct instance before their first transcript write.  The
-  timeout supervisor does not load the shim.  The
+  register a distinct instance before their first transcript write.  An exec
+  handoff carries the pending instance and outstanding-ioctl count, so a
+  normal final exit can acknowledge only an instance whose records were
+  already flushed.  The timeout supervisor does not load the shim.  The
   run-level failure and fork channels are opened inside the optional elevated
   context.  The verdict records `capture=complete` only when every registered
   writer completed, every forked descendant exited, the failure channel is

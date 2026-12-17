@@ -459,6 +459,7 @@ class ReplayDiffTests(unittest.TestCase):
 int ioctl(int fd, unsigned long request, ...) {
     (void)fd;
     (void)request;
+    if (getenv("FAKE_IOCTL_BLOCK")) sleep(2);
     errno = 42;
     return 123;
 }
@@ -485,13 +486,21 @@ ssize_t readlink(const char *path, char *buffer, size_t size) {
         probe_source = r'''
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+static void *capture_in_thread(void *argument) {
+    int fd = *(int *)argument;
+    if (ioctl(fd, 0UL) < 0) { }
+    return NULL;
+}
 
 int main(int argc, char **argv) {
     int fd = open("/dev/null", O_RDONLY);
@@ -508,9 +517,29 @@ int main(int argc, char **argv) {
         if (result != 123 || errno != 42) return 3;
         return 0;
     }
+    if (strcmp(argv[1], "cancel") == 0) {
+        pthread_t thread;
+        int *thread_fd = malloc(sizeof *thread_fd);
+        if (!thread_fd) return 2;
+        *thread_fd = fd;
+        if (pthread_create(&thread, NULL, capture_in_thread, thread_fd) != 0) return 2;
+        struct timespec delay = {0, 100000000};
+        nanosleep(&delay, NULL);
+        pthread_cancel(thread);
+        pthread_join(thread, NULL);
+        free(thread_fd);
+        return 0;
+    }
+    if (strcmp(argv[1], "afterexecfinal") == 0) {
+        return 0;
+    }
     if (ioctl(fd, 0UL) < 0) { }
     if (strcmp(argv[1], "exec") == 0) {
         execl(argv[0], argv[0], "afterexec", (char *)NULL);
+        return 4;
+    }
+    if (strcmp(argv[1], "execfinal") == 0) {
+        execl(argv[0], argv[0], "afterexecfinal", (char *)NULL);
         return 4;
     }
     if (strcmp(argv[1], "afterexec") == 0) {
@@ -549,7 +578,7 @@ int main(int argc, char **argv) {
                     str(ROOT / "tools/ioctl_capture/nv_ioctl_capture.c"), "-ldl",
                 ],
                 [
-                    "gcc", "-O1", "-Wall", "-Wextra", "-Werror", "-o", str(probe),
+                    "gcc", "-O1", "-pthread", "-Wall", "-Wextra", "-Werror", "-o", str(probe),
                     str(probe_c),
                 ],
             ):
@@ -634,9 +663,71 @@ int main(int argc, char **argv) {
             started = sorted(root.glob(f"{status.name}.started.*"))
             done = sorted(root.glob(f"{status.name}.done.*"))
             self.assertEqual(len(started), 2)
-            self.assertEqual(len(done), 1)
+            self.assertEqual(len(done), 2)
             self.assertNotEqual(started[0].name, started[1].name)
             self.assertEqual(len(transcript.read_text().splitlines()), 2)
+
+            transcript = root / "execfinal-transcript.jsonl"
+            status = root / "execfinal-status"
+            failure = root / "execfinal-failure"
+            forks = root / "execfinal-forks"
+            with failure.open("w+") as failure_file, forks.open("w+") as fork_file:
+                env = dict(os.environ)
+                env.update({
+                    "LD_PRELOAD": f"{shim_so}:{fake_so}",
+                    "NV_CAPTURE_OUT": str(transcript),
+                    "NV_CAPTURE_STATUS": str(status),
+                    "NV_CAPTURE_FAILURE_FD": str(failure_file.fileno()),
+                    "NV_CAPTURE_FORK_FD": str(fork_file.fileno()),
+                })
+                result = subprocess.run(
+                    [str(probe), "execfinal"],
+                    env=env,
+                    pass_fds=(failure_file.fileno(), fork_file.fileno()),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                failure_file.seek(0)
+                fork_file.seek(0)
+                self.assertEqual(failure_file.read(), "")
+                self.assertEqual(fork_file.read(), "")
+            self.assertEqual(len(list(root.glob(f"{status.name}.started.*"))), 1)
+            self.assertEqual(len(list(root.glob(f"{status.name}.done.*"))), 1)
+            self.assertEqual(len(transcript.read_text().splitlines()), 1)
+
+            transcript = root / "cancel-transcript.jsonl"
+            status = root / "cancel-status"
+            failure = root / "cancel-failure"
+            forks = root / "cancel-forks"
+            with failure.open("w+") as failure_file, forks.open("w+") as fork_file:
+                env = dict(os.environ)
+                env.update({
+                    "LD_PRELOAD": f"{shim_so}:{fake_so}",
+                    "FAKE_IOCTL_BLOCK": "1",
+                    "NV_CAPTURE_OUT": str(transcript),
+                    "NV_CAPTURE_STATUS": str(status),
+                    "NV_CAPTURE_FAILURE_FD": str(failure_file.fileno()),
+                    "NV_CAPTURE_FORK_FD": str(fork_file.fileno()),
+                })
+                result = subprocess.run(
+                    [str(probe), "cancel"],
+                    env=env,
+                    pass_fds=(failure_file.fileno(), fork_file.fileno()),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                failure_file.seek(0)
+                fork_file.seek(0)
+                failure_records = failure_file.read()
+                self.assertEqual(fork_file.read(), "")
+            self.assertIn("phase=outstanding-ioctls", failure_records)
+            done = list(root.glob(f"{status.name}.done.*"))
+            self.assertEqual(len(done), 1)
+            self.assertIn("complete=0", done[0].read_text())
 
             transcript = root / "nofile-transcript.jsonl"
             status = root / "nofile-status"
