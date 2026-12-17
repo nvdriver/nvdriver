@@ -1738,7 +1738,9 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
             // and budget store (when budget was 0) still returns an error for bounded retry.
             if !irq.armed.load(Ordering::SeqCst) || irq.rearm_failed.load(Ordering::SeqCst) {
                 let _ = irq_io.write32(PMC_INTR_EN_0, 0);
+                let _ = irq_io.write32(PMC_INTR_EN_1, 0);
                 let _ = irq_io.write32(0x640, 0);
+                let _ = irq_io.write32(0x644, 0);
                 irq.armed.store(false, Ordering::SeqCst);
                 irq.rearm_failed.store(true, Ordering::SeqCst);
                 return -5;
