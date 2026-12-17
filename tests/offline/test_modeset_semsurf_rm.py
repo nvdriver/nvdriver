@@ -99,7 +99,8 @@ static void *kzalloc(size_t sz, int gfp) { (void)gfp; live_allocs++; return call
 static void kfree(void *p) { if (p) { live_allocs--; free(p); } }
 static void kvfree(void *p) { free(p); }
 
-struct nv_rs_kms_device { int dummy; };
+struct nv_rs_kms_device { int dummy; bool gpu_removed; };
+#define READ_ONCE(x) (x)
 struct nv_rs_rm_kernel_cb_ex {
     void (*func)(void *arg, void *data, u32 h_event, u32 data_val, u32 status);
     void *arg;

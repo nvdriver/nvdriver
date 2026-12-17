@@ -2048,7 +2048,9 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
-                extract_function(source, "static void kms_release_entry_rm_handles("),
+                extract_function(source, "static bool kms_release_entry_rm_handles("),
+                extract_function(source, "static void kms_release_sysmem_pages("),
+                extract_function(source, "static void kms_release_sysmem_dma("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
@@ -2151,6 +2153,14 @@ static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
 
+struct device;
+struct sg_table;
+#define DMA_TO_DEVICE 1
+#define dma_unmap_sgtable(d, t, dir, a) ((void)(d), (void)(t))
+#define sg_free_table(t) ((void)(t))
+#define put_device(d) ((void)(d))
+#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
@@ -2177,11 +2187,14 @@ struct nv_rs_kms_mem_entry {
     u32 fb_slot;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
+    struct sg_table *sysmem_dma_sgt; /* never set by an import */
+    struct device *sysmem_dma_dev;
     bool exported;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_disp_ready; bool hw_channels_ready;
+    int retained_mem_lock; struct list_head retained_mem_list;
+    bool gpu_removed; bool rm_disp_ready; bool hw_channels_ready;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -2308,6 +2321,12 @@ int run_tests(void) {
     /* NULL dev/mem -> -EINVAL */
     if (kms_prepare_scanout(NULL, mems[1]) != -EINVAL) return 6;
     if (kms_prepare_scanout(&dev, NULL) != -EINVAL) return 7;
+
+    /* Removed GPU -> -ENODEV before any RM call */
+    dev.gpu_removed = true;
+    rc = kms_prepare_scanout(&dev, mems[1]);
+    dev.gpu_removed = false;
+    if (rc != -ENODEV || alloc_ctx_calls != 1 || mems[1]->rm_ctxdma_handle != 0U) return 60;
 
     /* alloc_ctxdma failure -> -ENOMEM, zero leaked ctx handles */
     fail_alloc_ctx = 1;
