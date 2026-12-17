@@ -223,6 +223,8 @@ if [[ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]]; then
                 exit 1
             fi
         fi
+    fi
+fi
 # The chip's cold-boot ucodes (nv_rs_boot_ucode_ok), before GDM stops and stock nvidia is unbound.
 nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${DRIVER_VER}" "${REPO_ROOT}" "cutting over the live desktop" || exit 1
 MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${DRIVER_VER}")"
