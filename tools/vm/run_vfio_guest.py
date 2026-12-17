@@ -812,11 +812,16 @@ def ensure_all_vfio_bound(
                     # which case the explicit bind returns EBUSY even though the device is where we
                     # want it. Only re-raise if it really did not end up on vfio-pci.
                     if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
+                        # Do not write to sysfs if the failed bind itself oopsed the kernel.
+                        if taint_file is not None:
+                            check_oops_taint(taint_file, f"clearing driver_override of {dev}", record)
                         # Best-effort clear of the dangling driver_override so a later probe does not
-                        # unexpectedly bind vfio-pci; report the clearing command either way.
+                        # unexpectedly bind vfio-pci; never swallow HostStepStuck so stuck PIDs stay reported.
                         clear_cmd = f'echo "" > /sys/bus/pci/devices/{dev}/driver_override'
                         try:
                             sh(clear_cmd)
+                        except HostStepStuck:
+                            raise
                         except Exception:
                             pass
                         raise RuntimeError(
