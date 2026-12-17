@@ -2222,6 +2222,7 @@ struct PendingV1PtPublish {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PendingPromoteRollback {
     inst_addr: u64,
+    runlist: u8,
     prev_wfi: u64,
     prev_ramfc_ac: Option<u32>,
     prev_eng_ctx: Option<(u64, u64)>,
@@ -3282,14 +3283,14 @@ impl LiveEngine {
         }
     }
 
-    fn record_tsg(&mut self, tsg_id: u32, runlist: u8) {
+    fn record_tsg(&mut self, tsg_id: u32, runlist: u8) -> bool {
         for slot in self.tracked_tsgs.iter_mut() {
             if slot.tsg_id == tsg_id {
                 slot.runlist = runlist;
-                return;
+                return true;
             }
         }
-        let _ = self.tracked_tsgs.push(TsgTrack { tsg_id, runlist });
+        self.tracked_tsgs.push(TsgTrack { tsg_id, runlist }).is_some()
     }
 
     fn tsg_runlist_of(&self, tsg_id: u32) -> Option<u8> {
@@ -10693,7 +10694,7 @@ impl LiveEngine {
             } else {
                 self.pending_promote_rollbacks
                     .retain_unordered(|r| r.inst_addr != instance.address);
-                if self.pending_promote_rollbacks.is_empty()
+                if !self.has_pending_gr0_promote_rollback()
                     && self.pending_gr0_sched_restore.is_some()
                     && (self.resolve_pending_gr0_sched_restore().is_err()
                         || self.pending_gr0_sched_restore.is_some())
@@ -10703,6 +10704,7 @@ impl LiveEngine {
                         unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
                     }
                 }
+                self.restore_unblocked_non_gr_sched(0);
             }
         }
         if disabled != status::OK { disabled } else { preempted }
@@ -15859,7 +15861,7 @@ impl LiveEngine {
     #[inline(never)]
     fn resolve_pending_gr0_sched_restore(&mut self) -> Result<(), NvStatus> {
         self.drain_pending_promote_rollbacks();
-        if !self.pending_promote_rollbacks.is_empty() {
+        if self.has_pending_gr0_promote_rollback() {
             return Err(status::INVALID_STATE);
         }
         if let Some((ctx_vram, old_mode, old_va)) = self.pending_zcull_rollback {
@@ -15932,7 +15934,7 @@ impl LiveEngine {
         match self.disable_and_preempt_gr0_raw() {
             Ok(was_disabled) => Ok(was_disabled),
             Err(st) => {
-                if self.pending_zcull_rollback.is_none() && self.pending_promote_rollbacks.is_empty()
+                if self.pending_zcull_rollback.is_none() && !self.has_pending_gr0_promote_rollback()
                 {
                     if let Some(was_disabled) = self.pending_gr0_sched_restore {
                         if self.write_gr0_sched_bit_direct(was_disabled).is_err()
@@ -16010,21 +16012,44 @@ impl LiveEngine {
         eng_ok && wfi_ok && ramfc_ok && self.flush_bus_checked().is_ok()
     }
 
+    fn has_pending_gr0_promote_rollback(&self) -> bool {
+        self.pending_promote_rollbacks.iter().any(|r| r.runlist == 0)
+    }
+
+    #[inline(never)]
+    fn restore_unblocked_non_gr_sched(&mut self, exclude_sched_mask: u32) {
+        if self.pending_non_gr_sched_restore_mask == 0 {
+            return;
+        }
+        let mut blocked = exclude_sched_mask;
+        for rec in self.pending_promote_rollbacks.as_slice() {
+            if rec.runlist != 0 && rec.runlist < 32 {
+                blocked |= 1u32 << rec.runlist;
+            }
+        }
+        let ready = self.pending_non_gr_sched_restore_mask & !blocked;
+        if ready != 0 {
+            let _ = self.restore_non_gr_sched_mask(ready);
+        }
+    }
+
     #[inline(never)]
     fn rollback_promote_ctx(&mut self, inst_addr: u64, prev_wfi: u64, prev_ramfc_ac: Option<u32>) {
-        let _ = self.rollback_promote_ctx_with_eng(inst_addr, prev_wfi, prev_ramfc_ac, None);
+        let _ = self.rollback_promote_ctx_with_eng(inst_addr, 0, prev_wfi, prev_ramfc_ac, None);
     }
 
     #[inline(never)]
     fn rollback_promote_ctx_with_eng(
         &mut self,
         inst_addr: u64,
+        runlist: u8,
         prev_wfi: u64,
         prev_ramfc_ac: Option<u32>,
         prev_eng_ctx: Option<(u64, u64)>,
     ) -> bool {
         let rec = PendingPromoteRollback {
             inst_addr,
+            runlist,
             prev_wfi,
             prev_ramfc_ac,
             prev_eng_ctx,
@@ -16039,12 +16064,12 @@ impl LiveEngine {
 
     #[inline(never)]
     fn drain_pending_promote_rollbacks(&mut self) {
-        if !self.active || self.pci.is_null() || self.pending_promote_rollbacks.is_empty() {
-            return;
-        }
-        // Confirm GR0 is paused and preempted before replaying any pending WFI/RAMFC
-        // rollback so an active channel cannot observe torn instance-block writes.
-        if self.disable_and_preempt_gr0_raw().is_err() {
+        self.drain_pending_promote_rollbacks_excluding(0);
+    }
+
+    #[inline(never)]
+    fn drain_pending_promote_rollbacks_excluding(&mut self, exclude_sched_mask: u32) {
+        if !self.active || self.pci.is_null() {
             return;
         }
         let mut i = 0usize;
@@ -16058,11 +16083,7 @@ impl LiveEngine {
                 i += 1;
             }
         }
-        if self.pending_promote_rollbacks.is_empty() && self.pending_zcull_rollback.is_none() {
-            if let Some(was_disabled) = self.pending_gr0_sched_restore {
-                let _ = self.write_gr0_sched_bit_direct(was_disabled);
-            }
-        }
+        self.restore_unblocked_non_gr_sched(exclude_sched_mask);
     }
 
     fn has_quarantined_video_ctx_blocks(&self) -> bool {
@@ -16840,7 +16861,7 @@ impl Engine for LiveEngine {
         if discarded_zcull_rollback
             && self.pending_gr0_sched_restore.is_some()
             && self.pending_zcull_rollback.is_none()
-            && self.pending_promote_rollbacks.is_empty()
+            && !self.has_pending_gr0_promote_rollback()
             && self.resolve_pending_gr0_sched_restore().is_err()
         {
             #[cfg(not(nv_rs_edu_guest))]
@@ -16909,24 +16930,16 @@ impl Engine for LiveEngine {
         }
         self.pending_promote_rollbacks
             .retain_unordered(|r| r.inst_addr != instance.address);
-        if self.pending_promote_rollbacks.is_empty() {
-            if self.pending_gr0_sched_restore.is_some()
-                && self.resolve_pending_gr0_sched_restore().is_err()
-            {
-                #[cfg(not(nv_rs_edu_guest))]
-                if self.gpu_id != 0 {
-                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
-                }
-            }
-            if self.pending_non_gr_sched_restore_mask != 0
-                && self.restore_non_gr_sched_mask(u32::MAX).is_err()
-            {
-                #[cfg(not(nv_rs_edu_guest))]
-                if self.gpu_id != 0 {
-                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
-                }
+        if !self.has_pending_gr0_promote_rollback()
+            && self.pending_gr0_sched_restore.is_some()
+            && self.resolve_pending_gr0_sched_restore().is_err()
+        {
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0 {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
             }
         }
+        self.restore_unblocked_non_gr_sched(0);
         self.drain_quarantined_video_ctx_blocks(None, 4);
         let mut i = 0usize;
         while i < self.video_ctx_blocks.len() {
@@ -17317,8 +17330,11 @@ impl Engine for LiveEngine {
     fn runlist_group(&mut self, _gpu: u32, header: [u32; 4]) -> NvStatus {
         let tsg_id = header[2] & 0xfff;
         if self.arch_mode.is_maxwell() && matches!(self.runlist_active, 1 | 2) {
-            self.record_tsg(tsg_id, self.runlist_active as u8);
-            return status::OK;
+            return if self.record_tsg(tsg_id, self.runlist_active as u8) {
+                status::OK
+            } else {
+                status::NO_MEMORY
+            };
         }
         let st = if self.arch_mode.is_legacy_8b_runlist() {
             let tsg_len = (header[1] & 0xff) as u8;
@@ -17682,8 +17698,9 @@ impl Engine for LiveEngine {
             return status::TIMEOUT;
         }
         // Resolve any earlier failed pointer rollback for this instance while the runlist
-        // is paused & preempted before installing or reusing a video context block.
-        self.drain_pending_promote_rollbacks();
+        // is paused & preempted before installing or reusing a video context block, keeping
+        // the caller's actively held `rl_bit` pause excluded from scheduler restoration.
+        self.drain_pending_promote_rollbacks_excluding(rl_bit);
         if self
             .pending_promote_rollbacks
             .iter()
@@ -17938,6 +17955,7 @@ impl Engine for LiveEngine {
             if touched_eng || touched_wfi || touched_ramfc {
                 rolled_back = self.rollback_promote_ctx_with_eng(
                     instance.address,
+                    runlist as u8,
                     prev_wfi,
                     if touched_ramfc { prev_ramfc_ac } else { None },
                     if touched_eng { prev_eng_ctx } else { None },
@@ -17973,6 +17991,7 @@ impl Engine for LiveEngine {
             let rolled_back = if paused_again {
                 self.rollback_promote_ctx_with_eng(
                     instance.address,
+                    runlist as u8,
                     prev_wfi,
                     if touched_ramfc { prev_ramfc_ac } else { None },
                     if touched_eng { prev_eng_ctx } else { None },
@@ -17980,6 +17999,7 @@ impl Engine for LiveEngine {
             } else {
                 let _ = self.pending_promote_rollbacks.push(PendingPromoteRollback {
                     inst_addr: instance.address,
+                    runlist: runlist as u8,
                     prev_wfi,
                     prev_ramfc_ac: if touched_ramfc { prev_ramfc_ac } else { None },
                     prev_eng_ctx: if touched_eng { prev_eng_ctx } else { None },
@@ -19818,11 +19838,16 @@ impl LiveEnginePool {
             // Async CE runlists 6..=12 (`GV100_ASYNC_CE_RUNLIST_MASK`).
             mask |= 0x1fc0;
         }
+        mask |= eng.pending_non_gr_sched_restore_mask & eng.pending_non_gr_sched_restore_vals;
+        for rec in eng.pending_promote_rollbacks.as_slice() {
+            if rec.runlist < 32 {
+                mask |= 1u32 << rec.runlist;
+            }
+        }
         if eng.ce_topo_gr0_sched_restore.is_some()
             || is_gr_reset_in_flight(eng.pci)
             || eng.pending_zcull_rollback.is_some()
             || eng.pending_gr0_sched_restore == Some(true)
-            || !eng.pending_promote_rollbacks.is_empty()
         {
             mask |= 1;
         }
