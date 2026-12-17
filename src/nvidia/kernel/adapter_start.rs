@@ -81,6 +81,30 @@ unsafe extern "C" {
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
 
+/// The chips the stock installs a PMU LS RTOS for: `_nv006035rm` (0xc89b50) installs
+/// the +0x318 bundle getter for HAL chip words 0x1a/0x1b/0x1c (c8a46e — GM200, GM206,
+/// GP100) while GM204's path (c8ab08) installs `_nv052093rm`, which returns 0/NULL,
+/// and the +0x378 signature getter is guarded by bits 26,27 only (c8a52f). `wpr=2`
+/// selects the 580's PMU-RTOS WPR image; on GM204 stock never builds one, so the
+/// direct image plus an armed golden is the only wpr!=0 path there.
+fn pmu_rtos_chip(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    matches!(chip, ChipId::Gm200 | ChipId::Gm206 | ChipId::Gp100)
+}
+
+/// Whether the GR golden arms on this chip/wpr combination. GM200/GM206/GP100 via the
+/// PMU LS RTOS image (wpr=2: the ACR bootstraps the PMU, which loads FECS/GPCCS
+/// lazily); GM204 at any wpr != 0 via the direct image (the ACR bootstraps FECS/GPCCS
+/// itself and the golden talks to them directly).
+fn golden_chip(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId, wpr: u32) -> bool {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    match chip {
+        ChipId::Gm204 => wpr != 0,
+        ChipId::Gm200 | ChipId::Gm206 | ChipId::Gp100 => wpr == 2,
+        _ => false,
+    }
+}
+
 struct ApiGuard;
 
 impl ApiGuard {
@@ -2811,7 +2835,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 // Nothing to pick up (INIT consumed by an earlier open):
                                 // check FECS answers, restart it through the PMU if not
                                 // (`maxwell_pmu::recover_falcons`, stages 0x5e/0x5f).
-                                if unsafe { nv_rs_maxwell_wpr() } == 2 {
+                                // GM204 has no stock PMU LS (`pmu_rtos_chip`): nothing
+                                // to resume, FECS/GPCCS boot directly from the image.
+                                if unsafe { nv_rs_maxwell_wpr() } == 2
+                                    && pmu_rtos_chip(profile.id)
+                                {
                                     let resumed = crate::maxwell_pmu::resume(&mut guard);
                                     // GM200/GM204: the netlist's non-context list, so
                                     // recovery loads GR before FECS/GPCCS start (mark
@@ -2843,12 +2871,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 }
                                 None
                             } else {
-                                // GM200 cold open: load GR (netlist non-context list)
-                                // before the ACR starts FECS (declared deviation, as
-                                // `recover_falcons` on later opens).
-                                if unsafe { nv_rs_maxwell_wpr() } == 2
-                                    && profile.id.is_maxwell_gen2()
-                                {
+                                // Cold open: load GR (netlist non-context list)
+                                // before FECS starts — before the PMU RTOS loads it
+                                // (the RTOS path) or before the ACR bootstraps it
+                                // directly (GM204's direct image).
+                                if golden_chip(profile.id, unsafe { nv_rs_maxwell_wpr() }) {
                                     let netlist = netlist_descriptor_for(profile.id)
                                         .and_then(|d| gm200_netlist(&pack, d));
                                     if let Some(list) = netlist.as_ref().and_then(|n| {
@@ -2857,10 +2884,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                         crate::maxwell_pmu::cold_gr_load(&mut guard, list);
                                     }
                                 }
-                                // maxwell_wpr=2: the 580 image with the PMU LS RTOS.
-                                // A failed HWCFG read stops here rather than composing a
-                                // descriptor from it; direct WPR (mode 1) does not read it.
-                                let rtos = if unsafe { nv_rs_maxwell_wpr() } == 2 {
+                                // maxwell_wpr=2 on a chip whose stock driver installs
+                                // the PMU LS (`pmu_rtos_chip`): the 580 image with the
+                                // PMU LS RTOS. A failed HWCFG read stops here rather
+                                // than composing a descriptor from it; the direct image
+                                // (GM204 at any wpr!=0, mode 1 elsewhere) does not read
+                                // it — stock installs no PMU LS getter on GM204
+                                // (`_nv006035rm` c8ab08 → `_nv052093rm` returns 0).
+                                let rtos = if unsafe { nv_rs_maxwell_wpr() } == 2
+                                    && pmu_rtos_chip(profile.id)
+                                {
                                     match guard.read(0x0010_a108) {
                                         Ok(hwcfg)
                                             if hwcfg != u32::MAX
@@ -2917,7 +2950,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             // Stage 0x3d: Falcon EXCI (exception cause/PC) after the ACR halts.
                             let exci = guard.read(plan.falcon_base + 0xd0).unwrap_or(u32::MAX);
                             unsafe { nv_rs_stage_mark(pci, 0x3d, exci); }
-                            let rtos = unsafe { nv_rs_maxwell_wpr() } == 2;
+                            let rtos =
+                                unsafe { nv_rs_maxwell_wpr() } == 2 && pmu_rtos_chip(profile.id);
                             crate::maxwell_wpr::report_status(&mut guard, region, if rtos { 3 } else { 2 });
                         }
                         if let Ok(Some(acr)) = acr_run {
@@ -2934,7 +2968,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             // maxwell_wpr=2: start the PMU LS RTOS the ACR loaded and have it
                             // bootstrap FECS and GPCCS (`maxwell_pmu`, stage marks 0x60..0x6f).
                             if let Some(region) = &wpr {
-                                if unsafe { nv_rs_maxwell_wpr() } == 2 {
+                                if unsafe { nv_rs_maxwell_wpr() } == 2 && pmu_rtos_chip(profile.id) {
                                     if crate::maxwell_pmu::start(&mut guard, &pack, region).is_err() {
                                         crate::maxwell_wpr::report_status(&mut guard, region, 3);
                                         return Err(-5);
@@ -2977,7 +3011,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // maxwell_wpr=2 on GM20x: FECS was started by the PMU RTOS; ask it through the
         // 0x409800 mailbox route with the wait (`maxwell_pmu::fecs_image_size`, 0x6c/0x6d).
         // No golden save here: 580 sends none at this point and no context is bound.
-        let main_ctx_size = if profile.id.is_maxwell_gen2() && unsafe { nv_rs_maxwell_wpr() } == 2 {
+        let main_ctx_size = if golden_chip(profile.id, unsafe { nv_rs_maxwell_wpr() }) {
             let sizes = crate::maxwell_pmu::fecs_context_sizes(&mut guard);
             unsafe { nv_rs_stage_mark(pci, 51, sizes.main.unwrap_or(0)); }
             match sizes.main {
@@ -3048,18 +3082,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let _api = ApiGuard::acquire();
             nv_rs_stage_mark(pci, 70, 0);
             // GM200 with the PMU RTOS: golden context creation (fail closed).
-            // Run-11 evidence: enabling the golden under wpr=1 fails by design on GM204 —
-            // the GM200 golden path (KEYS tpc_per_gpc=4/pes_per_gpc=2 and netlist
-            // descriptor 0x114_82b8) refuses the GM204 topology at STEP_PREPARE with
-            // NOT_SUPPORTED (0x474f0001=0x56, step 0), deactivate() runs and cuInit fails
-            // with 101. GR therefore stays without a golden image on this config, which
-            // leaves GR unable to load channels (run-10: ENGINE_CHANNEL_INST(0)=0 while
-            // CE0/CE1 load, method pipeline BLOCKED 'crossbar not accepting'). The
-            // per-chip netlist descriptor (GM204 0x114_7fb8) is now selected; the golden
-            // topology KEYS are still the GM200 ones — porting them is the recorded
-            // Phase-2 REA task.
-            let gm200_golden = profile.id.is_maxwell_gen2()
-                && nv_rs_maxwell_wpr() == 2;
+            // The golden arms per chip (`golden_chip`): GM200/GM206/GP100 through the
+            // PMU LS RTOS (wpr=2), GM204 through the direct image at any wpr != 0.
+            // The run-11 refusal (NOT_SUPPORTED at STEP_PREPARE, wpr=1, GM204) was the
+            // OLD port's fixed tile-map tables + GM200 netlist descriptor, both since
+            // replaced (the generic `_nv033211rm` builder + the GM204 netlist
+            // 0x114_7fb8); the GM204 golden now arms at wpr=1 too.
+            let gm200_golden = golden_chip(profile.id, nv_rs_maxwell_wpr());
             let mut netlist = if gm200_golden {
                 crate::devinit_bringup::HeapBuf::alloc(
                     nv_rs_core::gpu::golden_run_gm200::NETLIST_BYTES,
