@@ -26,17 +26,16 @@ implementation or runtime-support claim.
 PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`, and
 PR #1719 was merged as `d4ef35097b564f43fe910bef0520f979ee56fde8`.
 Upstream `master` is now
-`9dae93834f3584ee1325aa02c347e6bc1233e898`, 129 commits after the
-`ac1dd0bb` snapshot above and 12 commits after `03826fc6`.  The relevant
-additions remain metadata, tests, and Maxwell/Pascal work: #1668 adds a
-Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture; #1636 adds the
-stock-parity `GR_GET_CAPS` control; #1732 adds live PCI-device/BAR0 plumbing;
-#1653 adds read-only legacy inventory; #1588 cold-POSTs a GP107 Quadro P400;
-#1735 passes legacy family/architecture into BAR0 timer offsets; #1737 adds
-Maxwell sparse-texture/compute parity; #1749 programs GM10x 128 KiB big-page
-mode; #1774 corrects the Maxwell/Pascal VGX branding-fuse `GR_GET_CAPS` bit;
-and #758 composes and places the GP104/Pascal WPR image.  None adds Kepler
-admission, a Kepler HAL, or a Kepler runtime path.
+`297b1eeaac9d2ad39a59b4c6315a3a4c2221cfd9`, 143 commits after the
+`ac1dd0bb` snapshot above and 26 commits after `03826fc6`. Four of the 14
+commits since `9dae9383` add legacy precedents: #1521 exposes stock
+`Model`/`Video BIOS` and `BIOS_GET_INFO_V2` on the native Maxwell/Pascal/GV100
+path; #1679 adds P106-090 VBIOS power-limit, SKU/brand, and thermal telemetry;
+#1787 adds GP106 live memory-clock readback; and #1791 adds GM200 BLCG/SLCG
+tables and a stock oracle, test-only. #1773 is the documentation merge, and
+the remaining nine commits are #1775/#1776, #1795/#1796/#1799/#1800, and
+#1797/#1798/#1801—ARM64/Blackwell, desktop/VM/tooling, and generic display
+fixes. None adds Kepler admission, a Kepler HAL, or a Kepler runtime path.
 
 The independent #972 Kepler branch remains open and conflicting with current
 `master`; it is still an implementation reference rather than landed work.
