@@ -131,7 +131,8 @@ case "$MODE" in
             src=$(alias_source "$alias") || continue
             [[ -e "$dst" || -L "$dst" ]] || continue
             if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
-                if [[ -L "$dst" || -L "$src" || ! -c "$src" || ! "$dst" -ef "$src" ]]; then
+                if [[ -L "$dst" || -L "$src" || ! -c "$src" || ! "$dst" -ef "$src" ]] &&
+                    ! stale_alias_mount "$dst" "$src"; then
                     echo "refusing unrelated mount at $dst" >&2
                     exit 1
                 fi
