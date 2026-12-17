@@ -1213,7 +1213,7 @@ fn add(m: Mirror) -> bool {
 }
 
 #[inline]
-fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
+pub(crate) fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
     matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND))
 }
 

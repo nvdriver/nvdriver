@@ -62,7 +62,8 @@ mod fw {
  pub fn wr32(b:&mut [u8],i:usize,v:u32)->Result<(),()>{crate::ioctl::put32(b,i,v);Ok(())}
  pub fn rd32(b:&[u8],i:usize)->Result<u32,()>{Ok(u32::from_le_bytes(b.get(i..i+4).ok_or(())?.try_into().unwrap()))}
 }
-#[derive(Copy,Clone)] struct Chan{client:u32,peer_space_id:u64,handle:u32,tsg:u32,engine:u32}
+#[derive(Copy,Clone)] struct Chan{lost_handle:u32,client:u32,peer_space_id:u64,handle:u32,tsg:u32,engine:u32}
+impl Chan {""" + function(objs,'fn occupied(') + r"""}
 struct Objects{chan:[Chan;1],tsg:[Chan;1]}
 impl Objects {
  fn chan(&self,_:u32,h:u32)->Option<usize>{(self.chan[0].handle==h).then_some(0)}
@@ -83,7 +84,7 @@ mod ga10x {
  use super::*;
  pub static HELD:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
  pub fn get(gpu_id:u32)->Option<Box<Ga10xGpu>>{
- let c=Chan{client:0,peer_space_id:0,handle:0,tsg:0,engine:1};
+ let c=Chan{lost_handle:0,client:0,peer_space_id:0,handle:0,tsg:0,engine:1};
  Some(Box::new(Ga10xGpu{golden_held:Golden{held:HELD.load(std::sync::atomic::Ordering::SeqCst)},gpu_id,objs:Objects{chan:[c],tsg:[c]},scratch:std::ptr::null_mut(),rpc:Ok((0,16)),status:0,published:true,pci:0,stop:Ok(0),evict:Ok(0)}))}
 }
 mod objs {use super::*;pub const ST_OBJECT_NOT_FOUND:u32=0x57;pub fn obj_free(g:&mut Ga10xGpu,_:u32,_:u32){g.objs.chan[0].handle=0;}}
@@ -225,7 +226,7 @@ mod gsp_route {
  pub fn endpoint(on:bool,gpu:u32)->bool {
    native_endpoint(&nv_rs_core::rmapi::system::GpuTable(on),gpu)
  }
-""" + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + function(route,'fn rm_free_confirmed(') + r"""}
+""" + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + 'pub ' + function(route,'fn rm_free_confirmed(') + r"""}
 unsafe fn nv_rs_peer_drainable(_:usize)->bool{true}
 unsafe fn nv_rs_peer_read_status(_:usize)->i32{0}
 mod rmapi_node {pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}}
@@ -337,6 +338,9 @@ fn check(g:u32,good:bool){
  check(gpu,false);
 }
 #[test] fn golden_retry(){
+ assert!(gsp_route::rm_free_confirmed(Ok(0x57)));
+ assert!(!gsp_route::rm_free_confirmed(Err(-5)));
+ assert!(!gsp_route::rm_free_confirmed(Ok(0x22)));
  use std::sync::atomic::Ordering::SeqCst;
  ga10x::HELD.store(true,SeqCst);
  assert!(!gsp_route::peer_evidence_ready(88));
