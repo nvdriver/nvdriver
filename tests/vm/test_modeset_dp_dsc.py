@@ -1779,6 +1779,8 @@ typedef uint64_t u64;
 
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
+#define NV_RS_KMS_CONN_DP   1U
+#define NV_RS_KMS_CONN_HDMI 2U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
 struct nv_rs_kms_mode_timings { u32 dummy; };
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled; };
@@ -1794,6 +1796,7 @@ struct nv_rs_kms_head_state {
     u64  hw_cursor_handle_id;
     u32  hw_cursor_w;
     u32  hw_fb_format;
+    bool hw_output_10bpc;
     struct nv_rs_kms_mode_timings hw_mode;
     bool crc_notifier_ready;
 };
@@ -1815,6 +1818,7 @@ struct nv_rs_kms_head_commit {
     u32 head;
     u32 enable;
     u32 dpy_id;
+    u32 connector_type;
     u32 fb_format;
     struct nv_rs_kms_mode_timings mode;
 };
@@ -2112,7 +2116,7 @@ fn main() {{
         needs_modeset_stmt = extract_block(
             commit_fn,
             "\tneeds_modeset = !hs->hw_active ||",
-            "nvdisp_fourcc_is_10bpc(hs->hw_fb_format));",
+            "(want_10bpc != hs->hw_output_10bpc);",
         )
         harness = f"""
 {DISABLE_ORDER_HEADER}
@@ -2137,6 +2141,8 @@ static int run_disable(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state
 }}
 static bool eval_needs_modeset(const struct nv_rs_kms_head_state *hs,
                                const struct nv_rs_kms_head_commit *commit) {{
+    bool want_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format) &&
+                      (commit->connector_type != NV_RS_KMS_CONN_HDMI);
     bool needs_modeset;
 {needs_modeset_stmt}
     return needs_modeset;
@@ -2146,7 +2152,8 @@ int main(void) {{
     u32 dummy_bar0 = 0, dummy_pb = 0;
     struct nv_rs_kms_head_commit dis_commit = {{ .head = 0U, .enable = 0 }};
     struct nv_rs_kms_head_commit re_commit = {{
-        .head = 0U, .enable = 1, .dpy_id = 0x2000U, .fb_format = 10U, .mode = {{ .dummy = 42U }}
+        .head = 0U, .enable = 1, .dpy_id = 0x2000U, .connector_type = NV_RS_KMS_CONN_DP,
+        .fb_format = 10U, .mode = {{ .dummy = 42U }}
     }};
     memset(&dev, 0, sizeof(dev));
     dev.hw_channels_ready = true;
@@ -2156,6 +2163,7 @@ int main(void) {{
     dev.heads[0].hw_active = true;
     dev.heads[0].hw_dpy_id = 0x2000U;
     dev.heads[0].hw_fb_format = 10U;
+    dev.heads[0].hw_output_10bpc = true;
     dev.heads[0].hw_mode.dummy = 42U;
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dsc_plan.dsc_enabled = 1U;
@@ -3595,8 +3603,8 @@ typedef int32_t s32;
 
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
+#define NV_RS_KMS_CONN_DP   1U
 #define NV_RS_KMS_CONN_HDMI 2U
-#define NV_RS_KMS_CONN_DP   3U
 #define NV_RS_KMS_CONN_EDP  4U
 #define NVDISP_SOR_PROTO_HDMI_FRL 5U
 #define NVDISP_SOR_PROTO_DP_A 8U
@@ -3668,6 +3676,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_output_10bpc;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;

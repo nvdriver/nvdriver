@@ -1983,7 +1983,7 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
  * off, so those masks move to the retained-DSC table where the next device on this GPU adopts them
  * and retries the link work.  The caller has already marked the record retiring and linked it into
  * the retiring list, so a concurrent open cannot pick the same record. */
-static void kms_release_retained_mem_list(struct list_head *list);
+static void kms_release_retained_mem_list(u32 gpu_id, struct list_head *list);
 
 static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 {
@@ -2008,7 +2008,7 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 		if (s->win_pb[i].os_handle)
 			nv_rs_modeset_dma_free(&s->win_pb[i]);
 	}
-	kms_release_retained_mem_list(&s->retained_mem_list);
+	kms_release_retained_mem_list(s->gpu_id, &s->retained_mem_list);
 	/* One free covers the whole client, so any buffer the core module still holds
 	 * for it is free too: a second free of the same handle would only come back
 	 * invalid and leave those buffers parked. */
@@ -2571,12 +2571,38 @@ static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *entry)
 	}
 }
 
-static void kms_release_retained_mem_list(struct list_head *list)
+static void kms_release_retained_mem_list(u32 gpu_id, struct list_head *list)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 
 	list_for_each_entry_safe(entry, tmp, list, link) {
 		list_del_init(&entry->link);
+		if (entry->mem.is_vidmem) {
+			void __iomem *kmap_io = NULL;
+
+			if (entry->mem.bar1_phys)
+				kms_zap_mem_bar1_revokers(&entry->mem);
+			mutex_lock(&entry->mem.bar1_lock);
+			if (entry->mem.kmap_addr) {
+				kmap_io = (void __iomem __force *)entry->mem.kmap_addr;
+				entry->mem.kmap_addr = NULL;
+			}
+			mutex_unlock(&entry->mem.bar1_lock);
+			if (kmap_io)
+				iounmap(kmap_io);
+			if (entry->mem.bar1_cookie) {
+				nv_rs_modeset_bar1_unmap(gpu_id, entry->mem.bar1_cookie);
+				entry->mem.bar1_cookie = 0;
+				entry->mem.bar1_phys = 0;
+			}
+			if (entry->mem.vram_token) {
+				nv_rs_modeset_vram_free(gpu_id, entry->mem.vram_token);
+				entry->mem.vram_token = 0;
+			}
+			kms_destroy_mem_entry_sync(entry);
+			kfree(entry);
+			continue;
+		}
 		kms_release_sysmem_dma(entry);
 		kms_release_sysmem_pages(entry);
 		kms_destroy_mem_entry_sync(entry);
@@ -2697,13 +2723,6 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
 
-	mutex_lock(&nv_rs_kms_lock);
-	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
-		list_del(&entry->link);
-		kms_free_memory_entry(dev, entry);
-	}
-	mutex_unlock(&nv_rs_kms_lock);
-
 	/* Quiesce the display engine before the DMA-backed push buffers are
 	 * freed.  A ring left with in-flight methods keeps the display PBDMA
 	 * reading memory that we are about to hand back to the allocator; the
@@ -2816,6 +2835,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	}
 	{
 		u32 unquiesced_mask = 0U;
+		bool any_head_unquiesced = false;
 		u32 h_client = dev->h_client;
 		bool root_freed = true;
 
@@ -2830,9 +2850,11 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
-					} else if (dev->heads[i].hw_dsc_enabled &&
-						   dev->heads[i].hw_dpy_id != 0) {
-						unquiesced_mask |= dev->heads[i].hw_dpy_id;
+					} else {
+						any_head_unquiesced = true;
+						if (dev->heads[i].hw_dsc_enabled &&
+						    dev->heads[i].hw_dpy_id != 0)
+							unquiesced_mask |= dev->heads[i].hw_dpy_id;
 					}
 				}
 				if (dev->heads[i].hw_dsc_enabled && dev->heads[i].hw_dpy_id != 0) {
@@ -2911,6 +2933,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				if (disp_st == 0U || disp_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
 					dev->hw_channels_ready = false;
 					unquiesced_mask = 0U;
+					any_head_unquiesced = false;
 				}
 			}
 			pending_mask &= ~unquiesced_mask;
@@ -2953,16 +2976,40 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					root_st, tries);
 				root_freed = (root_st == 0U ||
 					      root_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */);
-				if (root_freed)
+				if (root_freed) {
 					unquiesced_mask = 0U;
+					any_head_unquiesced = false;
+					dev->h_client = 0;
+				}
 				client_freed = root_freed;
 				client_h = h_client;
 			}
-			dev->h_client = 0;
 		} else if (dev->disp_bar0) {
 			iounmap(dev->disp_bar0);
 			dev->disp_bar0 = NULL;
 		}
+		/* Free the KMS memory list (including staging VRAM orphaned by an
+		 * unconfirmed detach) only after the heads have been detached or RM
+		 * confirmed channel/client teardown. If a head may still be scanning
+		 * out on a live client, retain VRAM entries until client teardown is
+		 * confirmed in kms_retire_retained_sessions(). */
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
+			list_del(&entry->link);
+			if (entry->mem.is_vidmem && h_client != 0U && !root_freed &&
+			    dev->hw_channels_ready && any_head_unquiesced) {
+				unsigned long flags;
+
+				INIT_LIST_HEAD(&entry->link);
+				spin_lock_irqsave(&dev->retained_mem_lock, flags);
+				list_add_tail(&entry->link, &dev->retained_mem_list);
+				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+				continue;
+			}
+			kms_free_memory_entry(dev, entry);
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		dev->h_client = 0;
 		/* Already-quiesced displays remain eligible for successor adoption; any
 		 * displays still unquiesced after a failed root FREE stay gated until RM
 		 * confirms teardown of h_client. */
@@ -2985,7 +3032,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			spin_lock_irqsave(&dev->retained_mem_lock, flags);
 			list_splice_init(&dev->retained_mem_list, &retained_mem);
 			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
-			kms_release_retained_mem_list(&retained_mem);
+			kms_release_retained_mem_list(dev->gpu_id, &retained_mem);
 		} else {
 			LIST_HEAD(retained_mem);
 			unsigned long flags;
@@ -7267,7 +7314,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
 		/* For immediate tearing flips, defer the window-channel idle wait until
 		 * after dev->commit_lock is released so a slow flip on one head does not
-		 * block commits on other heads (#1650). */
+		 * block commits on other heads (#1650). Non-tearing flips are waited on
+		 * by DRM via wait_win_idle() after wait_for_flip_done(), outside
+		 * cursor_lock and without delaying drm_crtc_arm_vblank_event(). */
 		if (commit->tearing && out_wait_win_ctrl && out_wait_win_put) {
 			*out_wait_win_ctrl = win_ctrl;
 			*out_wait_win_put = dev->win_put[head];
@@ -7974,6 +8023,24 @@ static void kms_release_issuer_permissions(u64 issuer_id)
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 }
 
+static bool kms_wait_win_idle(struct nv_rs_kms_device *dev, u32 head)
+{
+	void __iomem *win_ctrl;
+	u32 target_put;
+
+	if (!dev || head >= dev->num_heads)
+		return true;
+	mutex_lock(&dev->commit_lock);
+	if (!dev->disp_bar0 || !dev->win_ready[head]) {
+		mutex_unlock(&dev->commit_lock);
+		return true;
+	}
+	win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	target_put = dev->win_put[head];
+	mutex_unlock(&dev->commit_lock);
+	return nvdisp_pb_wait_idle(win_ctrl, target_put);
+}
+
 static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
 {
 	nv_rs_gpu_nice_set_drm_master(gpu_id, pid, start_time);
@@ -8024,6 +8091,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
 	out_ops->prepare_scanout         = kms_prepare_scanout;
 	out_ops->set_drm_master          = kms_set_drm_master;
+	out_ops->wait_win_idle           = kms_wait_win_idle;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);
