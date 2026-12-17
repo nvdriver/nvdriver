@@ -556,6 +556,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_PLANAR_STRG0    0x0230U
 #define NVDISP_WIN_SET_CTX_DMA_ISO0    0x0240U
 #define NVDISP_WIN_SET_OFFSET_ISO0     0x0260U
+#define NVDISP_WIN_SET_POINT_IN0       0x0290U /* NVC37E..NVCC7E_SET_POINT_IN(0): (y << 16) | x */
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
@@ -6346,6 +6347,26 @@ static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x
 	}
 }
 
+static int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *commit,
+				       u32 *out_point_in, u32 *out_crop_wh)
+{
+	u32 src_x = commit->src_x;
+	u32 src_y = commit->src_y;
+	u32 src_w = commit->src_w ? commit->src_w : commit->fb_width;
+	u32 src_h = commit->src_h ? commit->src_h : commit->fb_height;
+
+	if (src_w == 0U || src_h == 0U ||
+	    src_x >= commit->fb_width || src_y >= commit->fb_height ||
+	    src_w > commit->fb_width - src_x || src_h > commit->fb_height - src_y ||
+	    src_x > 0xffffU || src_y > 0xffffU ||
+	    src_w > 0x7fffU || src_h > 0x7fffU)
+		return -EINVAL;
+
+	*out_point_in = ((src_y & 0xffffU) << 16) | (src_x & 0xffffU);
+	*out_crop_wh = ((src_h & 0x7fffU) << 16) | (src_w & 0x7fffU);
+	return 0;
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit,
 			      void __iomem **out_wait_win_ctrl,
@@ -6359,6 +6380,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
+	u32 crop_xy = 0U, crop_wh = 0U;
 	bool needs_modeset, cursor_changed, will_flip, have_surface;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
@@ -6478,6 +6500,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 (hs->hw_cursor_w != commit->cursor_w);
 	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
 		       commit->fb_width > 0 && commit->fb_height > 0;
+	if (have_surface && nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh))
+		return -EINVAL;
 	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
 		    have_surface;
 	/* A commit that carries a scanout surface has to go through the head's
@@ -6876,9 +6900,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					(u32)(commit->fb_offset >> 8));
 		}
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_CROPPED_SIZE_IN, wh);
+				NVDISP_WIN_SET_POINT_IN0, crop_xy);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_SIZE_OUT, wh);
+				NVDISP_WIN_SET_CROPPED_SIZE_IN, crop_wh);
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_SIZE_OUT, crop_wh);
 		/* Program NVC37E..NVC97E_SET_PRESENT_CONTROL (0x0308, EvoFlipC3Common):
 		 * - async/tearing flip: BEGIN_MODE=IMMEDIATE (1<<4), MIN_PRESENT_INTERVAL=0
 		 * - vsync flip:         BEGIN_MODE=NON_TEARING (0),  MIN_PRESENT_INTERVAL=1
