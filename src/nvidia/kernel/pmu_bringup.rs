@@ -1457,7 +1457,9 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
     fn halted(&mut self) -> Result<(), NvStatus> {
         let exci = self.registers.read32(0x0010_a0d0).unwrap_or(0);
         let dbg = self.registers.read32(0x0010_a094).unwrap_or(0);
-        let _ = self.registers.write32(0x0010_a200, 0x0000_0e08);
+        // ICD register index 0x15 is Falcon PC (`(0x15 << 8) | 8 = 0x1508`), matching
+        // `pmu_log_halt_icd`; `0x0e08` previously read `r14`.
+        let _ = self.registers.write32(0x0010_a200, 0x0000_1508);
         let pc = self.registers.read32(0x0010_a20c).unwrap_or(0);
         self.parts.notes.note(NOTE_DUMP, 0x200);
         self.parts.notes.note(NOTE_DUMP + 1, exci);
@@ -3567,6 +3569,14 @@ fn run_runtime_engines(
                                         }
                                     }
                                     }
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    clear_pmu_volt_if_transport_failed(
+                                        parts_ptr,
+                                        &mut p0_state.pmu_volt_loaded,
+                                        &mut tick_aux.pending_idle_volt_uv,
+                                        &mut tick_aux.pending_idle_volt_ndiv,
+                                        &mut tick_aux.pending_volt_drop_uv,
+                                    );
                                     // Built-in headless idle P-state governor (#169/#397): step
                                     // GPC (and LOGIC rail when PMU VOLT is active) down to P8
                                     // low-power idle (`300 MHz / 650 mV` w/ V/F, or `555 MHz`
@@ -4134,6 +4144,14 @@ fn run_runtime_engines(
                                             #[cfg(nv_rs_edu_guest)]
                                             None
                                         });
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    clear_pmu_volt_if_transport_failed(
+                                        parts_ptr,
+                                        &mut p0_state.pmu_volt_loaded,
+                                        &mut tick_aux.pending_idle_volt_uv,
+                                        &mut tick_aux.pending_idle_volt_ndiv,
+                                        &mut tick_aux.pending_volt_drop_uv,
+                                    );
                                     // Live `nvidia-smi -pl` & default VBIOS TDP power-limit
                                     // enforcement (#136): closed-loop GPC NAFLL stepping with
                                     // INA3221/PMU power, or proportional open-loop GPC cap when
@@ -6170,6 +6188,9 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         *field!(io, status_shape) = None;
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         unsafe { nv_rs_pmu_power_log(gpu_id, 8, st, cpuctl, 0) };
+        if cpuctl != u32::MAX && (cpuctl & 0x10) != 0 {
+            pmu_handle_if_halted(io, gpu_id);
+        }
     }
     record.map(|(mw, _)| mw)
 }
@@ -6227,8 +6248,8 @@ fn pmu_upload_groups_sequence(
         // Stage 4: (command number attempted, status, CPUCTL).
         log(4, k + 1, st, cpuctl);
         if st != 0 || cpuctl & 0x10 != 0 {
-            if cpuctl & 0x10 != 0 {
-                pmu_log_halt_icd(io, gpu_id);
+            if cpuctl != u32::MAX && cpuctl & 0x10 != 0 {
+                pmu_handle_if_halted(io, gpu_id);
             }
             log(7, k, 0, 0);
             return None;
@@ -6300,8 +6321,8 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
         let (st, cpuctl) = pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD);
         log(4, k + 1, st, cpuctl);
         if st != 0 || cpuctl & 0x10 != 0 {
-            if cpuctl & 0x10 != 0 {
-                pmu_log_halt_icd(io, gpu_id);
+            if cpuctl != u32::MAX && cpuctl & 0x10 != 0 {
+                pmu_handle_if_halted(io, gpu_id);
             }
             completed_all = false;
             break;
@@ -6412,6 +6433,49 @@ fn pmu_log_halt_icd(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
     unsafe { nv_rs_pmu_power_log(gpu_id, 6, pc, sp, r14) };
 }
 
+/// Checks whether the PMU Falcon is halted (`NV_PPWR_FALCON_CPUCTL` bit 4).
+///
+/// On the first halt observation, logs ICD `(PC, SP, r14)` once, marks the FBQ transport
+/// permanently failed, and disables PMU power polling so subsequent 1 Hz ticks never publish
+/// commands to or spam logs for a dead PMU.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_handle_if_halted(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> bool {
+    let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0);
+    if cpuctl == u32::MAX || (cpuctl & 0x10) == 0 {
+        return false;
+    }
+    if !field!(io, transport).has_failed() {
+        pmu_log_halt_icd(io, gpu_id);
+        field!(io, transport).mark_failed();
+    }
+    *field!(io, status_shape) = None;
+    true
+}
+
+/// Disables runtime PMU VOLT scaling and clears deferred voltage-drop retries once the PMU
+/// FBQ transport has failed (e.g. after a PMU Falcon halt) so the clock governor immediately
+/// falls back to the hardware PWM rail ceiling instead of retrying a dead PMU every second.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn clear_pmu_volt_if_transport_failed(
+    parts_ptr: *mut Parts<'_>,
+    pmu_volt_loaded: &mut bool,
+    pending_idle_volt_uv: &mut u32,
+    pending_idle_volt_ndiv: &mut u16,
+    pending_volt_drop_uv: &mut Option<u32>,
+) {
+    // SAFETY: `parts_ptr` points to the live `Parts` owned by the enclosing runtime tick frame,
+    // and its `persist` `NonNull<Persist>` stays initialized for the full session lifetime.
+    let failed = unsafe { (*parts_ptr).persist.as_ref().transport.has_failed() };
+    if failed {
+        *pmu_volt_loaded = false;
+        *pending_idle_volt_uv = 0;
+        *pending_idle_volt_ndiv = 0;
+        *pending_volt_drop_uv = None;
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_stage_volt_group(
@@ -6458,8 +6522,8 @@ fn pmu_exec_unit_grp_rpc(
         Ok(st) => (st.0 & 0x7f).max(1),
         Err(st) => 0x80 | (st.0 & 0x7f),
     };
-    if st != 0 && io.registers.read32(0x0010_a100).unwrap_or(0) & 0x10 != 0 {
-        pmu_log_halt_icd(io, gpu_id);
+    if st != 0 {
+        pmu_handle_if_halted(io, gpu_id);
     }
     st
 }
@@ -6611,6 +6675,9 @@ fn runtime_pmu_volt_rail_status(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_get_live_uv(io: &mut PmuIo<'_, '_>) -> Option<u32> {
+    if field!(io, transport).has_failed() {
+        return None;
+    }
     let mut get_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
     if {
         let transport = field!(io, transport);
@@ -6619,6 +6686,10 @@ fn runtime_pmu_volt_get_live_uv(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&get_rpc);
         (500_000..=1_200_000).contains(&uv).then_some(uv)
     } else {
+        // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
+        // duration of this locked runtime call.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        pmu_handle_if_halted(io, gpu_id);
         None
     }
 }
@@ -6690,6 +6761,12 @@ fn runtime_pmu_volt_step_live(
     cur_uv: Option<u32>,
     target_uv: u32,
 ) -> Option<u32> {
+    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
+    // duration of this locked runtime call.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    if field!(io, transport).has_failed() || pmu_handle_if_halted(io, gpu_id) {
+        return None;
+    }
     let clamped = pmu_volt::clamp_safe_volt_uv(target_uv);
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
@@ -6703,11 +6780,14 @@ fn runtime_pmu_volt_step_live(
             }
         },
     };
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
     let Some(max_limit_uv) = rail_status.map(|s| s.max_limit_uv) else {
         *field!(io, budget) = saved_budget;
-        return Some(cur_uv);
+        return if field!(io, transport).has_failed() {
+            None
+        } else {
+            Some(cur_uv)
+        };
     };
     let mut steps = 0u32;
     let mut result = Some(cur_uv);
@@ -6734,6 +6814,10 @@ fn runtime_pmu_volt_step_live(
             matches!(transport.execute(io, rpc), Ok(NvStatus::OK))
         };
         if !ok {
+            if pmu_handle_if_halted(io, gpu_id) {
+                result = None;
+                break;
+            }
             // Reconcile the live rail after an ambiguous SET reply so a downward SET that
             // executed without a reply cannot leave a stale higher voltage estimate.
             result = runtime_pmu_volt_get_live_uv(io);
@@ -6867,8 +6951,8 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
         Ok(st) => (st.0 & 0x7f).max(1),
         Err(st) => 0x80 | (st.0 & 0x7f),
     };
-    if load_st != 0 && io.registers.read32(0x0010_a100).unwrap_or(0) & 0x10 != 0 {
-        pmu_log_halt_icd(io, gpu_id);
+    if load_st != 0 {
+        pmu_handle_if_halted(io, gpu_id);
     }
     (load_st, load_st)
 }
@@ -6983,9 +7067,7 @@ fn runtime_pmu_volt_init_and_scale(
                     Err(st) => st.0,
                 };
                 if set_st != 0 {
-                    if io.registers.read32(0x0010_a100).unwrap_or(0) & 0x10 != 0 {
-                        pmu_log_halt_icd(io, gpu_id);
-                    }
+                    pmu_handle_if_halted(io, gpu_id);
                     break;
                 }
                 cur_uv = next_uv;
@@ -7039,6 +7121,12 @@ fn runtime_pmu_volt_restore_to(
     target_uv: u32,
     pmu_volt_loaded: bool,
 ) -> Result<(), u32> {
+    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
+    // duration of this locked runtime call.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    if field!(io, transport).has_failed() || pmu_handle_if_halted(io, gpu_id) {
+        return Err(pending_cur_uv);
+    }
     let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
     let saved_budget = *field!(io, budget);
     *field!(io, budget) = None;
