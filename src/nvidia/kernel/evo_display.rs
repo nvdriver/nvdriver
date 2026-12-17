@@ -39,7 +39,10 @@ unsafe extern "C" {
     fn nv_rs_pci_get(pci: *mut c_void) -> bool;
     fn nv_rs_pci_put(pci: *mut c_void);
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
 }
+
+const NOTE_EVO_SOR_DPMS_ERR: u32 = 0x4556_0001;
 
 static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [const { EvoGpuSlot::empty() }; MAX_EVO_GPUS];
 static mut EVO_DISP_OBJS: [EvoDispObj; MAX_EVO_DISP_OBJS] = [EvoDispObj::empty(); MAX_EVO_DISP_OBJS];
@@ -2464,7 +2467,9 @@ pub(crate) unsafe fn service_supervisor(
                         let dpy = slot.topo.head_dpy[h] | slot.topo.head_pending_detach_dpy[h];
                         if dpy != 0 {
                             if let Some((_, out)) = slot.topo.board.output_for_dpy_id(dpy) {
-                                if out.entry.or_mask != 0
+                                if !out.is_crt()
+                                    && !out.is_wfd()
+                                    && out.entry.or_mask != 0
                                     && out.entry.or_mask.trailing_zeros() == sor
                                 {
                                     sor_still_in_use = true;
@@ -2478,7 +2483,13 @@ pub(crate) unsafe fn service_supervisor(
                 if !sor_still_in_use {
                     let mut io = EvoPciBar0 { pci };
                     let mut delay = |us: u32| delay_us(us);
-                    let _ = evo_sor_set_power(&mut io, &mut delay, sor, false);
+                    if let Err(st) = evo_sor_set_power(&mut io, &mut delay, sor, false) {
+                        nv_rs_bringup_note(
+                            pci,
+                            NOTE_EVO_SOR_DPMS_ERR,
+                            (sor << 24) | (st & 0x00ff_ffff),
+                        );
+                    }
                 }
             }
         } else if enable_mode == 1 {
