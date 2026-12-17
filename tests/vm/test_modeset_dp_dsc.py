@@ -5677,6 +5677,7 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_SURF_HI_ISO0 0x0110U
 #define NVDISP_WIN_SET_SURF_LO_ISO0 0x0114U
 #define NVDISP_WIN_SET_CTX_DMA_ISO0 0x0118U
+#define NVDISP_WIN_SET_POINT_IN0 0x0118U
 #define NVDISP_WIN_SET_OFFSET_ISO0 0x011cU
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
@@ -5788,6 +5789,9 @@ static int nv_rs_nvkms_surface_exists(u64 f, u32 d, u32 s) {{ (void)f; (void)d; 
 static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor,
                                     const struct nv_rs_kms_mode_timings *m, u32 fmt) {{
     (void)d; (void)dpy; (void)ct; (void)sor; (void)m; (void)fmt; return 0;
+}}
+static bool nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *c, u32 *xy, u32 *wh) {{
+    (void)c; (void)xy; (void)wh; return false;
 }}
 static bool nvdisp_fourcc_is_10bpc(u32 f) {{ (void)f; return false; }}
 static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
