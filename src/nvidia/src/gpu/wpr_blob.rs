@@ -713,12 +713,64 @@ pub mod gm200 {
     pub const NETLIST_SLOT: u32 = 2;
 }
 
+/// GM204 (HAL chip `0x19`) records in `gm20x.fw`; see `legacy_hal::pre_gsp_boot::gm204_gr_ls`.
+/// The PMU records are shared with GM200 (`gm200_pmu_ls` is selected for HAL chips 0x19 and
+/// 0x1a alike), and the PMU argument-block size is core-dependent, not chip-dependent.
+pub mod gm204 {
+    pub use super::gm200::PMU_ARGUMENT_BYTES;
+    pub use crate::gpu::legacy_hal::pre_gsp_boot::gm200_pmu_ls::{
+        DESCRIPTOR as PMU_DESCRIPTOR, IMAGE as PMU_IMAGE, SIGNATURE as PMU_SIGNATURE,
+    };
+    pub use crate::gpu::legacy_hal::pre_gsp_boot::gm204_gr_ls::*;
+    /// The netlist slot the graphics engine selects on GM204 (`_nv005889rm` slot table at
+    /// `+0x12a8`, HAL chip `0x19` → `_nv032805rm` → `0x1147fb8`).
+    pub const NETLIST_SLOT: u32 = 1;
+}
+
+/// The pack records that differ between the two gm20x GR chips: the netlist descriptor and
+/// the slot its regions are read from. Everything else (signatures, bootloaders, metadata,
+/// the PMU) is shared, so the composer is parameterised by this selection only.
+#[derive(Clone, Copy)]
+pub struct NetlistSelection {
+    /// `Pack::descriptor` key of the compressed GR netlist record.
+    pub descriptor: u32,
+    /// Netlist slot `Images::from_selected` reads the FECS/GPCCS regions from.
+    pub slot: u32,
+}
+
+/// GM200: netlist `0x11482b8` (`_nv032818rm`), slot 2.
+pub const GM200_NETLIST: NetlistSelection = NetlistSelection {
+    descriptor: gm200::NETLIST,
+    slot: gm200::NETLIST_SLOT,
+};
+
+/// GM204: netlist `0x1147fb8` (`_nv032805rm`), slot 1 (verified: decoded 0x117a8,
+/// sha256 85b312fc…, against the corrected handoff's [E] numbers).
+pub const GM204_NETLIST: NetlistSelection = NetlistSelection {
+    descriptor: gm204::NETLIST,
+    slot: gm204::NETLIST_SLOT,
+};
+
+/// The GR netlist a chip selects, or `None` when this bring-up path does not run on it.
+/// GM206 is deliberately not listed: its getter (`_nv032829rm`) and record have not been
+/// verified in this pack, so selecting a slot for it would be a guess.
+pub const fn netlist_selection(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+) -> Option<NetlistSelection> {
+    match chip {
+        crate::gpu::legacy_hal::chip::ChipId::Gm200 => Some(GM200_NETLIST),
+        crate::gpu::legacy_hal::chip::ChipId::Gm204 => Some(GM204_NETLIST),
+        _ => None,
+    }
+}
+
 /// Scratch bytes `compose_gm200_into` needs: the decoded netlist and both bootloaders.
-/// `compose_gm200_rtos_into` also decodes the PMU descriptor there.
-pub fn gm200_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
+/// `compose_gm200_rtos_into` also decodes the PMU descriptor there. The GR netlist record
+/// depends on the chip (`netlist_selection`); the other records are shared.
+pub fn gm200_scratch_bytes(pack: &Pack<'_>, selection: NetlistSelection) -> Result<usize, Error> {
     let mut total = 0usize;
     for descriptor in [
-        gm200::NETLIST,
+        selection.descriptor,
         gm200::FECS_BOOT_LOADER,
         gm200::GPCCS_BOOT_LOADER,
     ] {
@@ -755,8 +807,10 @@ const GM200_LAZY: Policy = Policy {
 /// `region_base` is the framebuffer address the image is written to (it enters the boot
 /// descriptors). `debug_mode` is bit 20 of the PMU register `0x10ac08`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub fn compose_gm200_into(
     pack: &Pack<'_>,
+    selection: NetlistSelection,
     region_base: u64,
     debug_mode: bool,
     workspace: &mut Workspace,
@@ -766,6 +820,7 @@ pub fn compose_gm200_into(
 ) -> Result<(), Error> {
     compose_gm200_with(
         pack,
+        selection,
         region_base,
         debug_mode,
         None,
@@ -784,6 +839,7 @@ pub fn compose_gm200_into(
 #[allow(clippy::too_many_arguments)]
 pub fn compose_gm200_rtos_into(
     pack: &Pack<'_>,
+    selection: NetlistSelection,
     region_base: u64,
     debug_mode: bool,
     pmu_hwcfg: u32,
@@ -794,6 +850,7 @@ pub fn compose_gm200_rtos_into(
 ) -> Result<(), Error> {
     compose_gm200_with(
         pack,
+        selection,
         region_base,
         debug_mode,
         Some(pmu_hwcfg),
@@ -808,6 +865,7 @@ pub fn compose_gm200_rtos_into(
 #[inline(never)]
 fn compose_gm200_with(
     pack: &Pack<'_>,
+    selection: NetlistSelection,
     region_base: u64,
     debug_mode: bool,
     pmu_hwcfg: Option<u32>,
@@ -816,10 +874,10 @@ fn compose_gm200_with(
     output: &mut [u8],
     composed: &mut Composed,
 ) -> Result<(), Error> {
-    if scratch.len() < gm200_scratch_bytes(pack)? {
+    if scratch.len() < gm200_scratch_bytes(pack, selection)? {
         return Err(Error::Scratch);
     }
-    let netlist_record = record(pack, gm200::NETLIST)?;
+    let netlist_record = record(pack, selection.descriptor)?;
     let fecs_record = record(pack, gm200::FECS_BOOT_LOADER)?;
     let gpccs_record = record(pack, gm200::GPCCS_BOOT_LOADER)?;
     let (netlist_bytes, rest) = scratch.split_at_mut(netlist_record.header.decoded_size as usize);
@@ -841,7 +899,7 @@ fn compose_gm200_with(
         },
     )
     .map_err(Error::Netlist)?;
-    let images = Images::from_selected(&netlist, gm200::NETLIST_SLOT, Architecture::Falcon)
+    let images = Images::from_selected(&netlist, selection.slot, Architecture::Falcon)
         .map_err(Error::Images)?;
     let fecs = Plan::selected_gm200(
         &images,

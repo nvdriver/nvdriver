@@ -2813,10 +2813,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 // (`maxwell_pmu::recover_falcons`, stages 0x5e/0x5f).
                                 if unsafe { nv_rs_maxwell_wpr() } == 2 {
                                     let resumed = crate::maxwell_pmu::resume(&mut guard);
-                                    // GM200: the netlist's non-context list, so recovery
-                                    // loads GR before FECS/GPCCS start (mark 0x5e = 0xb...).
+                                    // GM200/GM204: the netlist's non-context list, so
+                                    // recovery loads GR before FECS/GPCCS start (mark
+                                    // 0x5e = 0xb...).
                                     let netlist = if profile.id.is_maxwell_gen2() {
-                                        gm200_netlist(&pack)
+                                        netlist_descriptor_for(profile.id)
+                                            .and_then(|d| gm200_netlist(&pack, d))
                                     } else {
                                         None
                                     };
@@ -2847,7 +2849,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if unsafe { nv_rs_maxwell_wpr() } == 2
                                     && profile.id.is_maxwell_gen2()
                                 {
-                                    let netlist = gm200_netlist(&pack);
+                                    let netlist = netlist_descriptor_for(profile.id)
+                                        .and_then(|d| gm200_netlist(&pack, d));
                                     if let Some(list) = netlist.as_ref().and_then(|n| {
                                         nv_rs_core::gpu::golden_run_gm200::non_ctx_load(n.as_slice())
                                     }) {
@@ -2873,7 +2876,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 } else {
                                     None
                                 };
-                                crate::maxwell_wpr::prepare(&mut guard, &pack, vram_bytes, debug, rtos)
+                                crate::maxwell_wpr::prepare(&mut guard, &pack, profile.id, vram_bytes, debug, rtos)
                             }
                         } else {
                             None
@@ -3037,6 +3040,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let _api = ApiGuard::acquire();
             nv_rs_stage_mark(pci, 70, 0);
             // GM200 with the PMU RTOS: golden context creation (fail closed).
+            // Run-11 evidence: enabling the golden under wpr=1 fails by design on GM204 —
+            // the GM200 golden path (KEYS tpc_per_gpc=4/pes_per_gpc=2 and netlist
+            // descriptor 0x114_82b8) refuses the GM204 topology at STEP_PREPARE with
+            // NOT_SUPPORTED (0x474f0001=0x56, step 0), deactivate() runs and cuInit fails
+            // with 101. GR therefore stays without a golden image on this config, which
+            // leaves GR unable to load channels (run-10: ENGINE_CHANNEL_INST(0)=0 while
+            // CE0/CE1 load, method pipeline BLOCKED 'crossbar not accepting'). The
+            // per-chip netlist descriptor (GM204 0x114_7fb8) is now selected; the golden
+            // topology KEYS are still the GM200 ones — porting them is the recorded
+            // Phase-2 REA task.
             let gm200_golden = profile.id.is_maxwell_gen2()
                 && nv_rs_maxwell_wpr() == 2;
             let mut netlist = if gm200_golden {
@@ -3049,7 +3062,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let golden = if gm200_golden {
                 let pack = legacy_fw.as_ref().ok().and_then(|l| l.pack().ok());
                 let lists = match (pack, netlist.as_mut()) {
-                    (Some(pack), Some(buf)) => gm200_netlist_lists(&pack, buf.as_mut_slice()),
+                    (Some(pack), Some(buf)) => netlist_descriptor_for(profile.id)
+                        .and_then(|d| gm200_netlist_lists(&pack, buf.as_mut_slice(), d)),
                     _ => None,
                 };
                 nv_rs_stage_mark(pci, 73, u32::from(lists.is_some()));
@@ -3725,31 +3739,48 @@ mod pm_verify_tests {
     }
 }
 
+/// The GR netlist descriptor the chip's getters select: GM200 `0x114_82b8`
+/// (`_nv032818rm`), GM204 `0x114_7fb8` (`_nv032805rm`). `None` where the golden/netlist
+/// path is not implemented: GM206's getter (`_nv032829rm`) is unverified in this pack.
+fn netlist_descriptor_for(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> Option<u32> {
+    use nv_rs_core::gpu::golden_run_gm200::{NETLIST_DESCRIPTOR, NETLIST_DESCRIPTOR_GM204};
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    match chip {
+        ChipId::Gm200 => Some(NETLIST_DESCRIPTOR),
+        ChipId::Gm204 => Some(NETLIST_DESCRIPTOR_GM204),
+        _ => None,
+    }
+}
+
 /// The EDU guest build has no GM200 firmware: no netlist.
 #[cfg(nv_rs_edu_guest)]
-fn gm200_netlist<T>(_pack: &T) -> Option<crate::devinit_bringup::HeapBuf> {
+fn gm200_netlist<T>(_pack: &T, _descriptor: u32) -> Option<crate::devinit_bringup::HeapBuf> {
     None
 }
 
-/// The decoded GM200 GR netlist in a heap buffer of its exact size.
+/// The decoded GR netlist in a heap buffer of its exact size.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn gm200_netlist(pack: &firmware_pack_core::Pack<'_>) -> Option<crate::devinit_bringup::HeapBuf> {
-    let record = pack.descriptor(nv_rs_core::gpu::golden_run_gm200::NETLIST_DESCRIPTOR)?;
+fn gm200_netlist(
+    pack: &firmware_pack_core::Pack<'_>,
+    descriptor: u32,
+) -> Option<crate::devinit_bringup::HeapBuf> {
+    let record = pack.descriptor(descriptor)?;
     let bytes = record.header.decoded_size as usize;
     let mut buf = crate::devinit_bringup::HeapBuf::alloc(bytes)?;
-    gm200_netlist_decode(pack, buf.as_mut_slice())?;
+    gm200_netlist_decode(pack, buf.as_mut_slice(), descriptor)?;
     Some(buf)
 }
 
-/// Decodes the GM200 GR netlist into `out` (at least its decoded size).
+/// Decodes the GR netlist into `out` (at least its decoded size).
 #[cfg(not(nv_rs_edu_guest))]
 fn gm200_netlist_decode<'a>(
     pack: &firmware_pack_core::Pack<'_>,
     out: &'a mut [u8],
+    descriptor: u32,
 ) -> Option<&'a [u8]> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits, Workspace};
-    let record = pack.descriptor(nv_rs_core::gpu::golden_run_gm200::NETLIST_DESCRIPTOR)?;
+    let record = pack.descriptor(descriptor)?;
     let bytes = record.header.decoded_size as usize;
     let mut ws = crate::devinit_bringup::HeapBuf::alloc(core::mem::size_of::<Workspace>() + 16)?;
     let workspace = crate::maxwell_wpr::heap_zeroed::<Workspace>(&mut ws)?;
@@ -3769,13 +3800,14 @@ fn gm200_netlist_decode<'a>(
     Some(output)
 }
 
-/// Decodes the GM200 GR netlist (580 descriptor `0x11482b8`, in gm20x.fw) into `out`
-/// and picks the lists the golden replay needs.
+/// Decodes the chip's GR netlist (580 descriptor from `netlist_descriptor_for`, in
+/// gm20x.fw) into `out` and picks the lists the golden replay needs.
 #[cfg(not(nv_rs_edu_guest))]
 fn gm200_netlist_lists<'a>(
     pack: &firmware_pack_core::Pack<'_>,
     out: &'a mut [u8],
+    descriptor: u32,
 ) -> Option<nv_rs_core::gpu::golden_run_gm200::Lists<'a>> {
-    let output: &'a [u8] = gm200_netlist_decode(pack, out)?;
+    let output: &'a [u8] = gm200_netlist_decode(pack, out, descriptor)?;
     nv_rs_core::gpu::golden_run_gm200::lists(output)
 }

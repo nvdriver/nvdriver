@@ -37,6 +37,11 @@ pub const PTOP_SCAL_NUM_GPCS: u32 = 0x2_2430;
 pub const BIG_PAGE_SHIFT: u8 = 16;
 /// The 580 netlist descriptor GM200 selects (`_nv005889rm` slot 0x12b0).
 pub const NETLIST_DESCRIPTOR: u32 = 0x114_82b8;
+/// The 580 netlist descriptor GM204 selects (`_nv005889rm` slot table at `+0x12a8`,
+/// HAL chip 0x19 → `_nv032805rm` → `0x1147fb8`; verified in the rebuilt pack:
+/// decoded 0x117a8, sha256 85b312fc…). The golden KEYS below are still the GM200
+/// topology — a GM204 golden run is Phase 2, not covered by this constant.
+pub const NETLIST_DESCRIPTOR_GM204: u32 = 0x114_7fb8;
 /// Room for the decoded GM200 netlist (74,120 bytes in 580.178.04).
 pub const NETLIST_BYTES: usize = 0x2_0000;
 pub const MMU_INVALIDATE_PDB: u32 = 0x10_0cb8;

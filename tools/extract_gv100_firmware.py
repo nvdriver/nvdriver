@@ -88,6 +88,10 @@ MINION_BUNDLES = (0x1143968,)
 # Maxwell & Pascal pre-GSP firmware bundles recovered via REA from 580.178.04 nv-kernel.o_binary:
 #   GM20x (gm20x.fw): _nv016827rm (0x11432b8 ACR HS), _nv016823rm/_nv016824rm (0x1143200/0x1143248 ACR sigs),
 #                     _nv052064rm (0x1143330 PMU HS bl), _nv052095rm/_nv052096rm (0x11437b8/0x1143790 PMU LS)
+#   GM20x direct also carries the per-chip GR netlists (_nv005889rm slot table, 8-byte stride
+#   at +0x12a8): HAL 0x19 (GM204) -> _nv032805rm -> 0x1147fb8 (slot 1), HAL 0x1a (GM200) ->
+#   _nv032818rm -> 0x11482b8 (slot 2). The FECS/GPCCS/PMU/ACR descriptors are shared: the
+#   stock object holds exactly one per asset (one relocation each).
 #   GP100 (gp100.fw): _nv016828rm (0x1143290 ACR HS), _nv016825rm (0x11431b8 ACR sigs),
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
@@ -112,8 +116,9 @@ LEGACY_FAMILY_BUNDLES = {
 #   PMU LS signature (192 B, falcon id 0; GM200 and GM204, GM206 uses _nv052122rm)
 # Appended after the bundle records so existing record indices do not move.
 LEGACY_FAMILY_DIRECT = {
+    # 0x1147fb8 (GM204 GR netlist) is appended last so every earlier record keeps its index.
     "gm20x": (0x11482b8, 0x1148ac8, 0x11492f0, 0x11493f8, 0x1149c80, 0x114a478, 0x114a568,
-              0x114b0d8),
+              0x114b0d8, 0x1147fb8),
 }
 
 

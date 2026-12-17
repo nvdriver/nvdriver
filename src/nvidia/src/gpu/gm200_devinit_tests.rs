@@ -437,13 +437,15 @@ fn gm200_wpr_composes_from_pack_if_available() {
     };
     let bytes = std::fs::read(path).expect("read gm20x.fw");
     let pack = Pack::parse(&bytes).expect("parse gm20x.fw");
-    let mut scratch = std::vec![0u8; wpr_blob::gm200_scratch_bytes(&pack).unwrap()];
+    let mut scratch =
+        std::vec![0u8; wpr_blob::gm200_scratch_bytes(&pack, wpr_blob::GM200_NETLIST).unwrap()];
     let mut output = std::vec![0u8; 256 * 1024];
     let mut workspace = std::boxed::Box::new(Workspace::new());
     let mut composed = Composed::EMPTY;
     let base = 0x5_8000_0000u64;
     wpr_blob::compose_gm200_into(
         &pack,
+        wpr_blob::GM200_NETLIST,
         base,
         false,
         &mut workspace,
@@ -506,7 +508,8 @@ fn gm200_rtos_wpr_composes_from_pack_if_available() {
     };
     let bytes = std::fs::read(path).expect("read gm20x.fw");
     let pack = Pack::parse(&bytes).expect("parse gm20x.fw");
-    let mut scratch = std::vec![0u8; wpr_blob::gm200_scratch_bytes(&pack).unwrap()];
+    let mut scratch =
+        std::vec![0u8; wpr_blob::gm200_scratch_bytes(&pack, wpr_blob::GM200_NETLIST).unwrap()];
     let mut output = std::vec![0u8; 256 * 1024];
     let mut workspace = std::boxed::Box::new(Workspace::new());
     let mut composed = Composed::EMPTY;
@@ -514,6 +517,7 @@ fn gm200_rtos_wpr_composes_from_pack_if_available() {
     const HWCFG: u32 = 0x400d_40c0;
     wpr_blob::compose_gm200_rtos_into(
         &pack,
+        wpr_blob::GM200_NETLIST,
         base,
         false,
         HWCFG,
@@ -586,6 +590,156 @@ fn gm200_rtos_wpr_composes_from_pack_if_available() {
     }
     std::eprintln!("total {:#x}", composed.total_bytes);
     if let Ok(out) = std::env::var("NV_RS_GM200_RTOS_WPR_OUT") {
+        std::fs::write(out, &output[..composed.total_bytes as usize]).unwrap();
+    }
+}
+
+/// The GR netlist a chip selects (`wpr_blob::netlist_selection`): GM204 slot 1
+/// (`0x114_7fb8`), GM200 slot 2 (`0x114_82b8`), and nothing for GM206 whose getter
+/// (`_nv032829rm`) is unverified in this pack.
+#[test]
+fn netlist_selection_follows_the_chip() {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    use crate::gpu::wpr_blob::{netlist_selection, GM200_NETLIST, GM204_NETLIST};
+    let gm204 = netlist_selection(ChipId::Gm204).expect("GM204 selection");
+    assert_eq!(gm204.descriptor, GM204_NETLIST.descriptor);
+    assert_eq!(gm204.descriptor, 0x0114_7fb8);
+    assert_eq!(gm204.slot, 1);
+    let gm200 = netlist_selection(ChipId::Gm200).expect("GM200 selection");
+    assert_eq!(gm200.descriptor, GM200_NETLIST.descriptor);
+    assert_eq!(gm200.descriptor, 0x0114_82b8);
+    assert_eq!(gm200.slot, 2);
+    assert!(
+        netlist_selection(ChipId::Gm206).is_none(),
+        "GM206 unverified"
+    );
+    assert!(netlist_selection(ChipId::Gm107).is_none());
+}
+
+/// Checks an extracted `gm20x.fw` (`NV_RS_GM20X_FW`) carries the GM204 GR netlist
+/// (`0x114_7fb8`, HAL chip 0x19 → `_nv032805rm`, slot 1) and that its regions select from
+/// slot 1 with the shared FECS/GPCCS region ids. Verified against the corrected handoff's
+/// [E] numbers: decoded 0x117a8, sha256 85b312fc….
+#[test]
+fn gm20x_pack_has_gm204_gr_netlist_if_available() {
+    use crate::gpu::{
+        firmware_pack::Pack,
+        firmware_unpack::{self, Limits, Workspace},
+        gr_images::{Architecture, Images},
+        gr_netlist::{self, Netlist},
+        wpr_blob::GM204_NETLIST,
+    };
+    let Ok(path) = std::env::var("NV_RS_GM20X_FW") else {
+        return;
+    };
+    let bytes = std::fs::read(path).expect("read gm20x.fw");
+    let pack = Pack::parse(&bytes).expect("parse gm20x.fw");
+    let rec = pack
+        .descriptor(GM204_NETLIST.descriptor)
+        .expect("GM204 netlist descriptor");
+    let n = rec.header.decoded_size as usize;
+    assert_eq!(n, 0x117a8, "decoded size (handoff [E])");
+    // Pins the record bytes: SHA-256 of the stored (LZ-compressed) payload, verified
+    // against the rebuilt pack; the decoded payload hashes to 85b312fc… (handoff [E]).
+    assert_eq!(
+        rec.stored_sha256[..],
+        [
+            0xf8, 0xc2, 0x62, 0x7a, 0x96, 0x2a, 0x4a, 0x02, 0xb6, 0xbb, 0xe8, 0xa8, 0x95, 0xe4,
+            0x39, 0x7d, 0xad, 0x1b, 0x9d, 0xfe, 0xb1, 0x66, 0xb9, 0xa1, 0x7e, 0x8e, 0x48, 0x8d,
+            0x5e, 0x55, 0x9e, 0x5a,
+        ][..],
+        "GM204 netlist stored bytes"
+    );
+    let mut out = std::vec![0u8; n];
+    let mut ws = std::boxed::Box::new(Workspace::new());
+    firmware_unpack::unpack(
+        rec.header,
+        rec.stored,
+        &mut out,
+        &mut ws,
+        Limits {
+            max_output: n,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .expect("unpack GM204 netlist");
+    let netlist = Netlist::parse(
+        &out,
+        gr_netlist::Limits {
+            max_bytes: n,
+            max_regions: 4096,
+        },
+    )
+    .expect("parse GM204 netlist");
+    let images = Images::from_selected(&netlist, GM204_NETLIST.slot, Architecture::Falcon)
+        .expect("slot 1 images");
+    assert_eq!(images.fecs.instructions.region.id, 1, "FECS code region");
+    assert_eq!(images.fecs.data.region.id, 0, "FECS data region");
+    assert_eq!(images.gpccs.instructions.region.id, 3, "GPCCS code region");
+    assert_eq!(images.gpccs.data.region.id, 2, "GPCCS data region");
+}
+
+/// Composes the GM204 WPR image (the GTX 970's chip) from an extracted `gm20x.fw`
+/// (`NV_RS_GM20X_FW`) with the shared PMU-less policy (`maxwell_wpr=1`): same header
+/// table shape as the GM200 compose, from the GM204 netlist. Writes the image to
+/// `NV_RS_GM204_WPR_OUT` if set.
+#[test]
+fn gm204_wpr_composes_from_pack_if_available() {
+    use crate::gpu::{
+        firmware_pack::Pack,
+        firmware_unpack::Workspace,
+        wpr_blob::{self, Composed},
+    };
+    let Ok(path) = std::env::var("NV_RS_GM20X_FW") else {
+        return;
+    };
+    let bytes = std::fs::read(path).expect("read gm20x.fw");
+    let pack = Pack::parse(&bytes).expect("parse gm20x.fw");
+    let mut scratch =
+        std::vec![0u8; wpr_blob::gm200_scratch_bytes(&pack, wpr_blob::GM204_NETLIST).unwrap()];
+    let mut output = std::vec![0u8; 256 * 1024];
+    let mut workspace = std::boxed::Box::new(Workspace::new());
+    let mut composed = Composed::EMPTY;
+    let base = 0x5_8000_0000u64;
+    wpr_blob::compose_gm200_into(
+        &pack,
+        wpr_blob::GM204_NETLIST,
+        base,
+        false,
+        &mut workspace,
+        &mut scratch,
+        &mut output,
+        &mut composed,
+    )
+    .expect("compose");
+    assert_eq!(composed.count, 2);
+    assert!(composed.total_bytes > 0);
+    assert_eq!(composed.total_bytes % 4096, 0);
+    let w = |o: usize| u32::from_le_bytes(output[o..o + 4].try_into().unwrap());
+    let mut ids = std::vec::Vec::new();
+    for slot in 0..2 {
+        let h = slot * 24;
+        ids.push(w(h));
+        assert_eq!(w(h + 8), 0, "bootstrap owner must be the PMU");
+        assert_eq!(w(h + 12), 0, "nothing is lazy without a PMU RTOS");
+        assert_eq!(w(h + 20), 1, "status COPY");
+        let lsb = w(h + 4) as usize;
+        assert_eq!(w(lsb + 72), w(h), "LSB signature falcon id");
+    }
+    assert_eq!(ids, [3, 2], "GPCCS then FECS");
+    for placed in composed.clients.iter().flatten() {
+        assert!(placed.boot_descriptor);
+        std::eprintln!(
+            "falcon {} image {:#x} bytes {:#x} lsb {:#x}",
+            placed.falcon_id,
+            placed.placement.image_offset,
+            placed.image_bytes,
+            placed.placement.lsb_offset
+        );
+    }
+    std::eprintln!("total {:#x}", composed.total_bytes);
+    if let Ok(out) = std::env::var("NV_RS_GM204_WPR_OUT") {
         std::fs::write(out, &output[..composed.total_bytes as usize]).unwrap();
     }
 }

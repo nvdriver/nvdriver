@@ -18,6 +18,7 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::Workspace,
     gp106_acr::WprRegion,
+    legacy_hal::chip::ChipId,
     wpr_blob::{self, Composed},
 };
 use nv_rs_core::mmu::pramin;
@@ -148,11 +149,15 @@ pub(crate) fn region_for(vram_bytes: u64) -> Option<WprRegion> {
 
 /// Composes and writes the WPR image. `debug_mode` is bit 20 of `0x10ac08`. With
 /// `rtos_hwcfg` (PMU HWCFG `0x10a108`, `maxwell_wpr=2`) the 580 image with the PMU LS RTOS
-/// is composed (`compose_gm200_rtos_into`: FECS/GPCCS lazy, the PMU bootstraps them).
+/// is composed (`compose_gm200_rtos_into`: FECS/GPCCS lazy, the PMU bootstraps them). The
+/// GR netlist record and slot follow the chip (`wpr_blob::netlist_selection`); a chip whose
+/// selection is unverified (GM206) refuses here rather than decoding another chip's records.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     guard: &mut LockedGpuRegisters,
     pack: &Pack<'_>,
+    chip: ChipId,
     vram_bytes: u64,
     debug_mode: bool,
     rtos_hwcfg: Option<u32>,
@@ -162,7 +167,11 @@ pub(crate) fn prepare(
         mark(pci, ST_ERROR, 1);
         return None;
     };
-    let Ok(scratch_bytes) = wpr_blob::gm200_scratch_bytes(pack) else {
+    let Some(selection) = wpr_blob::netlist_selection(chip) else {
+        mark(pci, ST_ERROR, 6);
+        return None;
+    };
+    let Ok(scratch_bytes) = wpr_blob::gm200_scratch_bytes(pack, selection) else {
         mark(pci, ST_ERROR, 2);
         return None;
     };
@@ -188,6 +197,7 @@ pub(crate) fn prepare(
     let result = match rtos_hwcfg {
         Some(hwcfg) => wpr_blob::compose_gm200_rtos_into(
             pack,
+            selection,
             region.primary,
             debug_mode,
             hwcfg,
@@ -198,6 +208,7 @@ pub(crate) fn prepare(
         ),
         None => wpr_blob::compose_gm200_into(
             pack,
+            selection,
             region.primary,
             debug_mode,
             workspace,

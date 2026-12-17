@@ -1355,6 +1355,22 @@ pub mod pre_gsp_boot {
         pub const SIGNATURE_FALCON_ID_OFFSET: usize = 72;
     }
 
+    /// GM204 (HAL chip `0x19`) GR light-secure inputs in `gm20x.fw`. The original netlist
+    /// getter table (`_nv005889rm`, 8-byte stride at `+0x12a8`) maps HAL chip `0x19` to
+    /// `_nv032805rm` → pack record `0x1147fb8` (slot 1; verified in the rebuilt pack:
+    /// decoded 0x117a8, sha256 85b312fc…), versus `0x1a` → `_nv032818rm` → `0x11482b8`
+    /// (slot 2). The FECS/GPCCS signature, boot-loader and metadata getters are shared
+    /// by both chips (same slots `0xb8`/`0x130`/`0x138`/`0xc8`), so this module only
+    /// carries the divergent descriptor and re-exports the shared inputs.
+    pub mod gm204_gr_ls {
+        /// GR netlist; regions 0/1 FECS data/inst, 2/3 GPCCS data/inst (same layout).
+        pub const NETLIST: u32 = 0x0114_7fb8;
+        pub use super::gm200_gr_ls::{
+            FECS_BOOT_LOADER, FECS_METADATA, FECS_SIGNATURE, GPCCS_BOOT_LOADER, GPCCS_METADATA,
+            GPCCS_SIGNATURE, SIGNATURE_BYTES, SIGNATURE_FALCON_ID_OFFSET,
+        };
+    }
+
     /// GM200 PMU light-secure RTOS, selected by the PMU HAL setter `_nv006035rm` for HAL chip
     /// 0x1a (and 0x1b): slot 0x318 `_nv052096rm` returns bundle 0x1143790 (tag 0x23 image,
     /// tag 0x12 descriptor in the 0x290 layout `lsf_entry::Loader` reads), slot 0x378
@@ -1828,7 +1844,10 @@ pub mod fifo {
     /// `entry` is the `fifo::single_channel_runlist` tail: word 6 is
     /// `instance_address | chid`, word 7 holds the address bits above 32.
     pub const fn encode_runlist_channel_v1(entry: [u32; 4]) -> [u32; 2] {
-        [entry[2] & 0x0fff, (entry[2] >> 12) | ((entry[3] & 0xfff) << 20)]
+        [
+            entry[2] & 0x0fff,
+            (entry[2] >> 12) | ((entry[3] & 0xfff) << 20),
+        ]
     }
 
     /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).

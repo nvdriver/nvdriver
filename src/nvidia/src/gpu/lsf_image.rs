@@ -114,15 +114,16 @@ impl<'a> Plan<'a> {
         Self::selected_falcon(images, kind, assets)
     }
     /// GM200 (HAL chip `0x1a`): the GR setter `_nv005889rm` installs the netlist getter in
-    /// slot 2 (`_nv032818rm`). FECS/GPCCS signatures, bootloaders and metadata come from the
-    /// chip's own setter slots (`legacy_hal::pre_gsp_boot::gm200_gr_ls`). The image layout is
-    /// the same Falcon bootloader + code + data assembly as GV100.
+    /// slot 2 (`_nv032818rm`); GM204 (HAL chip `0x19`) in slot 1 (`_nv032805rm` — the
+    /// getter table at `+0x12a8`). FECS/GPCCS signatures, bootloaders and metadata come
+    /// from the shared setter slots (`legacy_hal::pre_gsp_boot::gm200_gr_ls`/`gm204_gr_ls`).
+    /// The image layout is the same Falcon bootloader + code + data assembly as GV100.
     pub fn selected_gm200(
         images: &Images<'a>,
         kind: Kind,
         assets: Assets<'a>,
     ) -> Result<Self, Error> {
-        if images.netlist_slot != 2 {
+        if images.netlist_slot != 1 && images.netlist_slot != 2 {
             return Err(Error::Variant);
         }
         Self::selected_falcon(images, kind, assets)
