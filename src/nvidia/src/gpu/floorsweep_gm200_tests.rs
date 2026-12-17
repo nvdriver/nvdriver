@@ -102,6 +102,8 @@ fn skip_masks_drop_lowest_bits_above_the_limit() {
 #[test]
 fn m40_tile_registers() {
     let mut io = fake(6);
+    // The M40 (GM200) takes `_nv033212rm`'s fixed T6 table: the full 4-TPC
+    // layout on 6 GPCs (the c0925e installation for chip words 0x1a..0x1c).
     let (map, off) = tile_map(&topo(6), &KEYS).unwrap();
     write_tile_map(&mut io, &map, off, 24);
     let w = &io.writes;
@@ -120,24 +122,74 @@ fn m40_tile_registers() {
 #[test]
 fn two_gpc_tile_config_is_normalised() {
     let mut io = fake(2);
+    // Full 2-GPC layout: `_nv033212rm`'s fixed T2 table, offset 1.
     let (map, off) = tile_map(&topo(2), &KEYS).unwrap();
+    assert_eq!(off, 1);
+    assert_eq!(map[..8], [0u8, 1, 1, 0, 0, 1, 1, 0]);
     write_tile_map(&mut io, &map, off, 8);
     assert_eq!(get(&io.writes, WWDX_MAP_TABLE_CFG), 0x0030_0801);
     assert_eq!(get(&io.writes, WWDX_MAP_TABLE_CFG2), 0);
 }
 
 #[test]
-fn partial_layouts_are_refused_before_any_write() {
+fn generic_builder_runs_on_a_partial_layout() {
+    // GM204 never sees the fixed tables, and `_nv033212rm` falls back to the
+    // generic builder for a full layout it has no table for: the deal with
+    // period = max(count) (4) on counts [4,3,3,3].
+    let mut t = topo(4);
+    t.tpc_count = [4, 3, 3, 3, 0, 0, 0, 0];
+    t.pes_mask[0] = [3, 0xc, 0, 0];
+    for mask in t.pes_mask.iter_mut().take(4).skip(1) {
+        *mask = [3, 4, 0, 0];
+    }
+    let (map, off) = tile_map(&t, &KEYS).unwrap();
+    assert_eq!(off, 2, "T = 13 takes the special offset 2");
+    // First 13 entries: each GPC dealt exactly its TPC count (0×4, 1..3×3);
+    // here the deal reaches T exactly at a round end, so no overshoot.
+    assert_eq!(map[..13], [0u8, 1, 2, 3, 0, 2, 3, 0, 1, 3, 0, 1, 2]);
+    assert_eq!(map[13], 0x1f, "entries beyond tpc_total stay invalid");
+}
+
+#[test]
+fn gtx_970_topology_passes_checked_topology_shape() {
+    // The shape checks of `checked_topology` on the 970's floorswept GM204:
+    // no PES above the 2-TPC limit, masks name TPCs 0..n-1, and the generic
+    // tile map + SM order accept the layout.
+    let mut t = topo(4);
+    t.tpc_count = [4, 3, 3, 3, 0, 0, 0, 0];
+    t.pes_mask[0] = [3, 0xc, 0, 0];
+    for mask in t.pes_mask.iter_mut().take(4).skip(1) {
+        *mask = [3, 4, 0, 0];
+    }
+    assert!(t
+        .pes_mask
+        .iter()
+        .flatten()
+        .all(|m| m.count_ones() <= u32::from(KEYS.tpc_per_pes_limit)));
+    for (row, &tpcs) in t.pes_mask.iter().take(4).zip(t.tpc_count.iter()) {
+        let union = row.iter().fold(0u32, |acc, &m| acc | u32::from(m));
+        assert_eq!(union, (1u32 << u32::from(tpcs).min(31)) - 1);
+    }
+    tile_map(&t, &KEYS).unwrap();
+    let mut table = SmTable::new();
+    sm_order(&t, &mut table).unwrap();
+    assert_eq!(usize::from(table.len), 13);
+}
+
+#[test]
+fn partial_layouts_build_with_the_generic_tile_map() {
+    // `_nv033211rm` (the builder Maxwell actually installs) has no full-layout
+    // restriction, so the earlier table-driven refusal is gone: a floorswept
+    // GPC (3 TPCs) and a 5-GPC layout both program.
     let mut t = topo(6);
     t.tpc_count[3] = 3;
     t.pes_mask[3][1] = 0x4;
     let mut io = fake(6);
-    assert_eq!(floorsweep(&mut io, &t, &KEYS), NvStatus::NOT_SUPPORTED);
-    assert_eq!(
-        floorsweep(&mut io, &topo(5), &KEYS),
-        NvStatus::NOT_SUPPORTED
-    );
-    assert!(io.writes.is_empty());
+    assert_eq!(floorsweep(&mut io, &t, &KEYS), NvStatus::OK);
+    // PD_NUM_TPC_PER_GPC word 0 packs one nibble per GPC: 4,4,4,3,4,4.
+    assert_eq!(get(&io.writes, PD_NUM_TPC_PER_GPC), 0x443_444);
+    let mut io5 = fake(5);
+    assert_eq!(floorsweep(&mut io5, &topo(5), &KEYS), NvStatus::OK);
 }
 
 #[test]

@@ -182,7 +182,10 @@ fn pes_with_three_tpcs_is_refused() {
 }
 
 #[test]
-fn partial_chip_is_refused() {
+fn full_five_gpc_layout_builds_through_the_generic_fallback() {
+    // A full 5-GPC chip (all GPCs 4 TPCs) has no fixed table in
+    // `_nv033212rm` (G ∉ {2, 4, 6}), so stock falls back to the generic
+    // `_nv033211rm` deal (641c38 → 641c03) and the golden builds.
     let mut f = Fake::new();
     f.gpcs = 5;
     assert_eq!(
@@ -194,9 +197,8 @@ fn partial_chip_is_refused() {
             &mut Backings::default()
         )
         .status,
-        NvStatus::NOT_SUPPORTED
+        NvStatus::OK
     );
-    assert!(no_gr_writes(&f));
 }
 
 #[test]

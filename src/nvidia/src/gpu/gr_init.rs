@@ -31,6 +31,10 @@ pub const INVALID_ARGUMENT: NvStatus = NvStatus(0x1f);
 /// The identifier `_nv018499rm` passes to the fuse object's +118 function.
 pub const FUSE_GPC_MASK: u32 = 0xff00_0034;
 /// The divisor candidates at `.rodata`+0x4ce8a88 that `_nv033211rm` tries after 3.
+/// The generic builder now lives in `floorsweep_gm200::tile_map_generic` (which
+/// carries 3 plus this list); the table stays as a test constant because the
+/// original exposes it in the oracle's `K` record that `gr_init_tests` replays.
+#[cfg(test)]
 const PRIMES: [u32; 16] = [5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61];
 
 /// Constants of the GV100 objects: what the GPU object's function at +420
@@ -251,77 +255,15 @@ fn gpc_mask<I: Io>(io: &mut I, bus: &Bus) -> Step<Result<u32, NvStatus>, I> {
 }
 
 /// `_nv033211rm` on a new object: the row offset and the map.
-fn tile_map(counts: &[u32], total: u32, map: &mut [u8; TILE_CAPACITY]) -> u32 {
-    let row_offset = if total == 3 {
-        2
-    } else {
-        let mut value = if total < 3 {
-            1
-        } else {
-            let mut candidate = 3;
-            let mut rest = PRIMES.iter();
-            loop {
-                if !total.is_multiple_of(candidate) {
-                    break candidate;
-                }
-                match rest.next() {
-                    Some(&next) => candidate = next,
-                    None => break 3,
-                }
-            }
-        };
-        match total {
-            11 => value = 7,
-            5 | 7 => value = 1,
-            10 | 15 => value = 6,
-            14 => value = 5,
-            13 => value = 2,
-            _ => (),
-        }
-        value
-    };
-    let gpcs = counts.len();
-    let mut sorted = [(0u32, 0u8); MAX_GPCS];
-    for (index, &count) in counts.iter().enumerate() {
-        sorted[index] = (count, index as u8);
-    }
-    // The original's exchange sort: descending, equal counts keep their order.
-    for end in (1..gpcs).rev() {
-        for index in 0..end {
-            if sorted[index + 1].0 > sorted[index].0 {
-                sorted.swap(index, index + 1);
-            }
-        }
-    }
-    let largest = counts.iter().copied().max().unwrap_or(0) as i32; // _nv032979rm
-    let gpc_count = gpcs as i32;
-    let factor = (gpc_count.wrapping_mul(largest) & 1) + 1;
-    let denominator = gpc_count.wrapping_mul(largest).wrapping_mul(factor);
-    let mut error = -(denominator / 2);
-    let mut fraction = [0i32; MAX_GPCS];
-    let mut running = [0i32; MAX_GPCS];
-    for index in 0..gpcs {
-        let count = sorted[index].0 as i32;
-        fraction[index] = gpc_count.wrapping_mul(factor).wrapping_mul(count);
-        let start = if count == 0 { 0 } else { error };
-        error = error.wrapping_add(factor.wrapping_mul(largest));
-        running[index] = start.wrapping_add(fraction[index]);
-    }
-    let mut tile = 0usize;
-    while (tile as u32) < total {
-        for index in 0..gpcs {
-            if running[index].wrapping_mul(2) >= denominator {
-                map[tile] = sorted[index].1;
-                tile += 1;
-                running[index] = running[index]
-                    .wrapping_add(fraction[index])
-                    .wrapping_sub(denominator);
-            } else {
-                running[index] = running[index].wrapping_add(fraction[index]);
-            }
-        }
-    }
-    row_offset
+/// `_nv033211rm` on a new object: the row offset and the map. The generic
+/// builder is shared with the Maxwell floorsweep (`floorsweep_gm200::tile_map_generic`,
+/// one REA, one implementation). On the chips this module serves the fixed
+/// tables of `_nv033212rm` (the full 4-TPC layout) are refused upstream, so
+/// only the generic arm runs here; the core's refusal cases (no GPCs, no
+/// TPCs, capacity) surface as [`Error::Unsupported`].
+fn tile_map<E>(counts: &[u32], total: u32, map: &mut [u8; TILE_CAPACITY]) -> Result<u32, Error<E>> {
+    super::floorsweep_gm200::tile_map_generic(counts, total, map)
+        .map_err(|_| Error::Unsupported("_nv033211rm refused the inputs"))
 }
 
 /// `_nv032936rm(gpu, graphics, gpc, unit)`: the TPC mask of a PPC unit.
@@ -610,7 +552,7 @@ pub fn init_locked_into<I: Io>(
     for (count, record) in counts.iter_mut().zip(&geometry.records) {
         *count = record.gpc.graphics_tpc_count;
     }
-    geometry.grinfo_544 = tile_map(&counts[..gpcs], geometry.grinfo_554, &mut geometry.tile_map);
+    geometry.grinfo_544 = tile_map(&counts[..gpcs], geometry.grinfo_554, &mut geometry.tile_map)?;
     io.write(0x400100, 0xffff_ffff)
         .map_err(Error::Unavailable)?;
     // Graphics+ce8 _nv033232rm -> _nv033231rm (0x1070 through _nv030643rm,

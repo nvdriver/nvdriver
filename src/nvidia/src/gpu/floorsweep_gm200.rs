@@ -280,28 +280,177 @@ pub fn sm_order(topo: &Topology, table: &mut SmTable) -> Result<(), NvStatus> {
     Ok(())
 }
 
-/// The `_nv033212rm` screen-tile table and its row offset (info+0x544).
-pub fn tile_map(topo: &Topology, keys: &Keys) -> Result<([u8; MAX_SM], u8), NvStatus> {
-    const T6: [u8; 24] = [
-        0, 1, 2, 3, 4, 5, 3, 4, 5, 0, 1, 2, 0, 1, 2, 3, 4, 5, 3, 4, 5, 0, 1, 2,
-    ];
-    const T4: [u8; 16] = [0, 1, 2, 3, 2, 3, 0, 1, 3, 0, 1, 2, 1, 2, 3, 0];
-    const T2: [u8; 8] = [0, 1, 1, 0, 0, 1, 1, 0];
-    let full = keys.tpc_per_gpc == 4
-        && topo.tpc_count.iter().take(topo.gpcs()).all(|&c| c == 4)
-        && topo.tpc_total() == 4 * u32::from(topo.gpc_count);
-    let (src, offset): (&[u8], u8) = match topo.gpc_count {
-        6 if full => (&T6, 5),
-        4 if full => (&T4, 4),
-        2 if full => (&T2, 1),
-        _ => return Err(NvStatus::NOT_SUPPORTED),
-    };
-    let mut map = [0u8; MAX_SM];
-    // Element by element through `black_box`: no `memset`/`memcpy` (kernel gate).
-    for (i, dst) in map.iter_mut().enumerate() {
-        *dst = core::hint::black_box(src.get(i).copied().unwrap_or(0x1f));
+/// The generic screen-tile builder `_nv033211rm` (580.178.04, 0x63c7a0), shared by
+/// [`tile_map`] (Maxwell floorsweep) and `gr_init` (GV100 StateLoad): fills `map` with
+/// 0x1f (invalid) and deals `total` entries, returning the row offset (map-object
+/// field +0x544).
+///
+/// The algorithm: sort the GPCs by descending TPC count (stable, counts and
+/// indices swapped in tandem, 63ce90), then deal entries round-robin over that order
+/// with a Bresenham phase whose period steps by `_nv032979rm` — the MAXIMUM per-GPC
+/// count (61d3ae `cmp %eax,%r15d; cmovb %eax,%r15d` from an initial 0) — so each GPC
+/// receives exactly its TPC count of tiles. The row offset depends on T alone: 1 for
+/// T ≤ 2, 2 for 3 and 13, 1 for 5 and 7, 6 for 10 and 15, 7 for 11, 5 for 14, else
+/// the first divisor of {3, 5, 7, 11, 13, …, 61} that does not divide T (divisor
+/// table `.rodata+0x4ce8a88`; the all-divide default 3 is unreachable for T ≤ 32).
+///
+/// The deal's final round may overshoot `total` (stock writes past T into the 0x1f
+/// padding of its L≪5-byte table; the hardware bounds reads by T in the cfg), so
+/// `map` must hold at least `total` entries and writes past its length are dropped.
+pub fn tile_map_generic(counts: &[u32], total: u32, map: &mut [u8]) -> Result<u32, NvStatus> {
+    let gpcs = counts.len();
+    if gpcs == 0 || total == 0 || gpcs > MAX_GPC || total as usize > map.len() {
+        return Err(NvStatus::NOT_SUPPORTED);
     }
-    Ok((map, offset))
+    let offset: u32 = match total {
+        0..=2 | 5 | 7 => 1,
+        3 | 0xd => 2,
+        0xa | 0xf => 6,
+        0xb => 7,
+        0xe => 5,
+        t => {
+            const DIVISORS: [u32; 17] = [
+                3, 5, 7, 0xb, 0xd, 0x11, 0x13, 0x17, 0x1d, 0x1f, 0x25, 0x29, 0x2b, 0x2f, 0x35,
+                0x3b, 0x3d,
+            ];
+            let mut first_nondividing = 3;
+            for &d in DIVISORS.iter() {
+                if t % d != 0 {
+                    first_nondividing = d;
+                    break;
+                }
+            }
+            first_nondividing
+        }
+    };
+    // 63ce90: descending TPC count, ties in GPC order.
+    let mut sorted = [(0u32, 0u8); MAX_GPC];
+    for (index, &count) in counts.iter().enumerate() {
+        sorted[index] = (count, index as u8);
+    }
+    let mut swapped = true;
+    while swapped {
+        swapped = false;
+        for index in 0..gpcs - 1 {
+            if sorted[index + 1].0 > sorted[index].0 {
+                sorted.swap(index, index + 1);
+                swapped = true;
+            }
+        }
+    }
+    // 63cf42: A = G·e·m, B = G·m, C = e·m with m = 1 + (G·e & 1); the phase
+    // starts at −A/2 (round toward zero) and advances by C per GPC.
+    let largest = counts.iter().copied().max().unwrap_or(0) as i32; // _nv032979rm
+    let gpc_count = gpcs as i32;
+    let m = (gpc_count.wrapping_mul(largest) & 1) + 1;
+    let a = gpc_count.wrapping_mul(largest).wrapping_mul(m);
+    let b = gpc_count.wrapping_mul(m);
+    let c = largest.wrapping_mul(m);
+    let mut running = -(a / 2);
+    let mut end = [0i32; MAX_GPC];
+    let mut weight = [0i32; MAX_GPC];
+    for d in 0..gpcs {
+        weight[d] = b * sorted[d].0 as i32;
+        // 63cf9f: a GPC without TPCs keeps end 0 but still advances the phase.
+        end[d] = if sorted[d].0 != 0 {
+            running + weight[d]
+        } else {
+            0
+        };
+        running += c;
+    }
+    // Element by element through `black_box`: no `memset`/`memcpy` (kernel gate).
+    for dst in map.iter_mut() {
+        *dst = core::hint::black_box(0x1f);
+    }
+    // 63cff0: deal entries in sorted-GPC rounds; a GPC whose phase has passed
+    // half the period emits and rewinds by (period − weight), otherwise it
+    // advances by its weight. The round-end check `dealt < total` closes the
+    // loop, so the last round overshoots into the padding exactly as stock.
+    // Stock has no round bound — the deal provably emits at least one entry
+    // per `a + 2` rounds while any weight is positive — so the cap only guards
+    // a kernel against a state stock never reaches.
+    let mut dealt = 0usize;
+    let rounds = total as usize * (a as usize + 2) + 2;
+    for _round in 0..rounds {
+        if dealt >= total as usize {
+            break;
+        }
+        for d in 0..gpcs {
+            if 2 * end[d] >= a {
+                if dealt < map.len() {
+                    map[dealt] = sorted[d].1;
+                }
+                dealt += 1;
+                end[d] += weight[d] - a;
+            } else {
+                end[d] += weight[d];
+            }
+        }
+    }
+    if dealt < total as usize {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    Ok(offset)
+}
+
+/// The screen-tile map and its row offset for a Maxwell floorsweep: the
+/// `_nv005888rm` map-object constructor selects the +0xe90 builder by the
+/// 16-bit chip word at info+0x10. GM204 (0x19) falls through the bit-24/25
+/// test at c08605 to c08645 — always the generic [`tile_map_generic`] — while
+/// GM200/GM206/GP100 (0x1a/0x1b/0x1c) take the `jae c09240` arm that installs
+/// `_nv033212rm` (c0925e). `_nv033212rm` serves its hard-coded T2/T4/T6
+/// tables (offsets 1/4/5) only when the layout is full — TPCs per GPC 4 (the
+/// `_nv034000rm` litter value, our key 0x17) and `tpc_total == 4·gpc_count`,
+/// with a GPC count the tables cover (2, 4 or 6) — and otherwise falls back
+/// to the same generic builder (tail jump 641c16). The M40 (GM200, full
+/// 6-GPC) therefore takes the T6 table and the GTX 970 (GM204, 4/3/3/3) the
+/// generic deal. Stock's state machine (a once-computed offset and an
+/// existing map buffer skip the fixed tables) is not modelled: this port is
+/// called once per floorsweep with a fresh map.
+pub fn tile_map(topo: &Topology, keys: &Keys) -> Result<([u8; MAX_SM], u8), NvStatus> {
+    let gpcs = topo.gpcs();
+    let total = topo.tpc_total();
+    if keys.tpc_per_gpc == 4 && total == 4 * u32::from(topo.gpc_count) {
+        const T6: [u8; 24] = [
+            0, 1, 2, 3, 4, 5, 3, 4, 5, 0, 1, 2, 0, 1, 2, 3, 4, 5, 3, 4, 5, 0, 1, 2,
+        ];
+        const T4: [u8; 16] = [0, 1, 2, 3, 2, 3, 0, 1, 3, 0, 1, 2, 1, 2, 3, 0];
+        const T2: [u8; 8] = [0, 1, 1, 0, 0, 1, 1, 0];
+        let (src, offset): (&[u8], u8) = match topo.gpc_count {
+            6 => (&T6, 5),
+            4 => (&T4, 4),
+            2 => (&T2, 1),
+            // Full but no table for this GPC count: `_nv033212rm` falls back
+            // to the generic builder (641c38 jne 641c03).
+            _ => {
+                return generic_tile_map(topo, gpcs, total);
+            }
+        };
+        let mut map = [0u8; MAX_SM];
+        // Element by element through `black_box`: no `memset`/`memcpy` (kernel gate).
+        for (i, dst) in map.iter_mut().enumerate() {
+            *dst = core::hint::black_box(src.get(i).copied().unwrap_or(0x1f));
+        }
+        return Ok((map, offset));
+    }
+    generic_tile_map(topo, gpcs, total)
+}
+
+/// [`tile_map`]'s generic arm: the per-GPC TPC counts through
+/// [`tile_map_generic`].
+fn generic_tile_map(
+    topo: &Topology,
+    gpcs: usize,
+    total: u32,
+) -> Result<([u8; MAX_SM], u8), NvStatus> {
+    let mut counts = [0u32; MAX_GPC];
+    for (count, &tpcs) in counts.iter_mut().zip(topo.tpc_count.iter()) {
+        *count = u32::from(tpcs);
+    }
+    let mut map = [0u8; MAX_SM];
+    let offset = tile_map_generic(&counts[..gpcs], total, &mut map)?;
+    Ok((map, offset as u8))
 }
 
 /// The six 3-bit packed words of the tile map, six entries a word.
