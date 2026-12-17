@@ -1231,12 +1231,18 @@ impl SysmemPageTree {
         }
     }
 
-    /// The PTEs are clear and this requester's TLB invalidate completed.
-    fn retire_peer_range(&mut self, base: u64, end: u64) {
+    /// Record the PTE clear separately from the requester invalidate. A later
+    /// flush can recover a failed invalidate, but cannot repair a refused store.
+    fn finish_peer_unmap(&mut self, base: u64, end: u64, unmapped: bool, revoked: bool) -> bool {
         for slot in self.peer_mappings.iter_mut() {
             let Some(m) = slot.as_mut() else { continue };
             let overlap = m.overlap(base, end);
             if m.state != PeerLeaseState::Mapped || overlap.is_empty() {
+                continue;
+            }
+            if !unmapped {
+                // The failed store may be anywhere in the requested interval.
+                m.state = PeerLeaseState::Uncleared;
                 continue;
             }
             if overlap.start != m.va || overlap.end != m.va + m.window.bytes {
@@ -1250,6 +1256,11 @@ impl SysmemPageTree {
             // TLB completion is not a DMA fence. Keep both references until the ordered drain.
             m.state = PeerLeaseState::Retired;
         }
+        if !unmapped || !revoked {
+            self.tlb_rollback_pending = true;
+            return false;
+        }
+        true
     }
 
     fn take_prepared_peer_dma(&mut self, va: u64, resource: u64, bytes: u64) -> Result<u64, NvStatus> {
@@ -4847,11 +4858,9 @@ impl Backend for KernelUvmBackend {
                 let revoked = false;
                 #[cfg(not(nv_rs_edu_guest))]
                 let revoked = crate::gsp_route::tu116_peer_revoke(tree.gpu_id);
-                if !unmapped || !revoked {
-                    tree.tlb_rollback_pending = true;
+                if !tree.finish_peer_unmap(base, end, unmapped, revoked) {
                     return Ok(UnmapOutcome::PostUnmapUnconfirmed(nv_rs_core::rmapi::status::TIMEOUT));
                 }
-                tree.retire_peer_range(base, end);
                 #[cfg(not(nv_rs_edu_guest))]
                 {
                     tree.reclaim_retired();

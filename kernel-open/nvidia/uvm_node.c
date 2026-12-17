@@ -467,7 +467,12 @@ static const struct dma_buf_ops nv_peer_ops = {
     .unmap_dma_buf = nv_peer_unmap, .release = nv_peer_release,
 };
 static const struct dma_buf_attach_ops nv_peer_import = {
-    .allow_peer2peer = true, .move_notify = nv_peer_moved,
+    .allow_peer2peer = true,
+#ifdef NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS
+    .invalidate_mappings = nv_peer_moved,
+#else
+    .move_notify = nv_peer_moved,
+#endif
 };
 
 static bool nv_peer_member(struct pci_dev *d)

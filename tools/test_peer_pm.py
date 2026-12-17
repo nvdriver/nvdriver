@@ -362,6 +362,8 @@ print("PASS busy PM refusal preserves leases, fatal transitions remain terminal"
 # Exercise the driver's feature selection and stubs without any provider API.
 gate = uvm[uvm.index("#if __has_include(<linux/dma-buf-mapping.h>)"):]
 gate = gate[:gate.index("#endif")+len("#endif")]
+start = uvm.index("static const struct dma_buf_attach_ops nv_peer_import =")
+ops = uvm[start:uvm.index("};", start)+2]
 stubs = uvm.split("#if !NV_RS_HAS_PEER_DMA", 1)[1].split("#else", 1)[0]
 with tempfile.TemporaryDirectory() as t:
     inc = Path(t)/"linux"
@@ -371,22 +373,46 @@ with tempfile.TemporaryDirectory() as t:
     src = """
 #include <stdbool.h>
 #include <errno.h>
-#define IS_ENABLED(config) 0
+#define IS_ENABLED(config) (config)
 typedef unsigned int u32;
 typedef unsigned long long u64;
 struct pci_dev;
 struct nv_rs_pci;
-""" + gate + "\n#if !NV_RS_HAS_PEER_DMA\n" + stubs + """
+""" + gate + """
+#if NV_RS_HAS_PEER_DMA != EXPECT_PEER_DMA
+#error wrong provider selection
 #endif
+#if !NV_RS_HAS_PEER_DMA
+""" + stubs + """
 int main(void) {
     return nv_rs_peer_provider_init(0) || nv_rs_native_mask() || nv_rs_peer_pm_busy(0) || nv_rs_peer_dma_drainable(0);
 }
+#else
+struct dma_buf_attachment;
+struct dma_buf_attach_ops {
+    bool allow_peer2peer;
+    void (*CALLBACK)(struct dma_buf_attachment *);
+};
+static void nv_peer_moved(struct dma_buf_attachment *att) {}
+""" + ops + """
+int main(void) {
+    return !nv_peer_import.allow_peer2peer || nv_peer_import.CALLBACK != nv_peer_moved;
+}
+#endif
 """
-    exe = Path(t)/"no-provider"
+    exe = Path(t)/"provider"
     for has_header in (True, False):
         if not has_header:
             (inc/"dma-buf-mapping.h").unlink()
-        subprocess.run(["cc", "-Wall", "-Werror", "-I", t, "-x", "c", "-", "-o", exe],
-                       input=src, text=True, check=True)
-        subprocess.run([exe], check=True)
-print("PASS provider-disabled and older-kernel stubs permit normal GPU probe")
+        for enabled in (0, 1):
+            active = has_header and enabled
+            callbacks = ("move_notify", "invalidate_mappings") if active else ("move_notify",)
+            for callback in callbacks:
+                flags = [f"-DCONFIG_PCI_P2PDMA={enabled}", f"-DEXPECT_PEER_DMA={int(active)}",
+                         f"-DCALLBACK={callback}"]
+                if callback == "invalidate_mappings":
+                    flags.append("-DNV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS")
+                subprocess.run(["cc", "-Wall", "-Werror", "-Wundef", *flags, "-I", t,
+                                "-x", "c", "-", "-o", exe], input=src, text=True, check=True)
+                subprocess.run([exe], check=True)
+print("PASS provider feature selection, disabled stubs and both DMA-BUF importer layouts")

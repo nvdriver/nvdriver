@@ -8,10 +8,11 @@ def check(body):
         subprocess.run(['rustc','-Adead_code','--edition=2021',str(f),'-o',d+'/check'],check=True)
         subprocess.run([d+'/check'],check=True)
 
-retire=function('uvm_node.rs','fn retire_peer_range(')
+retire='\n'.join(function('uvm_node.rs', 'fn '+name+'(') for name in
+                 ('finish_peer_unmap', 'finish_tlb_recovery', 'has_retired_leases'))
 check("""
 #[derive(PartialEq,Eq,Clone,Copy,Debug)]
-enum PeerLeaseState {Prepared,Mapped,Retired}
+enum PeerLeaseState {Prepared,Mapped,Retired,Uncleared}
 struct Win {bytes:u64}
 struct Mapping {va:u64,window:Win,state:PeerLeaseState,remaining:usize,retired:Vec<usize>}
 impl Mapping {
@@ -22,19 +23,48 @@ const PAGE_4K:u64=4096;
 fn retire_peer_pages(words:&mut[usize],pages:std::ops::Range<usize>)->usize{
  let before=words[0].count_ones();for i in pages{words[0]|=1<<i;}(words[0].count_ones()-before) as usize
 }
-struct Tree{peer_mappings:Vec<Option<Mapping>>,dev:usize}
+struct Tree{peer_mappings:Vec<Option<Mapping>>,tlb_rollback_pending:bool}
 impl Tree {"""+retire+"""}
+fn retry_peer_drain() {}
+fn mapping(va:u64)->Option<Mapping>{
+ Some(Mapping{va,window:Win{bytes:8192},state:PeerLeaseState::Mapped,remaining:2,retired:vec![0]})
+}
 fn main(){
  for partial in [false,true] {
- let mut t=Tree{peer_mappings:vec![Some(Mapping{va:4096,window:Win{bytes:8192},state:PeerLeaseState::Mapped,remaining:2,retired:vec![0]})],dev:1};
- if partial {t.retire_peer_range(4096,8192);t.retire_peer_range(4096,8192);
- assert_eq!(t.peer_mappings[0].as_ref().unwrap().remaining,1);t.retire_peer_range(8192,12288);}
- else {t.retire_peer_range(4096,12288);}
- assert_eq!(t.peer_mappings[0].as_ref().unwrap().state,PeerLeaseState::Retired);
+  let mut t=Tree{peer_mappings:vec![mapping(4096)],tlb_rollback_pending:false};
+  if partial {
+   assert!(t.finish_peer_unmap(4096,8192,true,true));
+   assert!(t.finish_peer_unmap(4096,8192,true,true));
+   assert_eq!(t.peer_mappings[0].as_ref().unwrap().remaining,1);
+   assert!(t.finish_peer_unmap(8192,12288,true,true));
+  } else {assert!(t.finish_peer_unmap(4096,12288,true,true));}
+  assert_eq!(t.peer_mappings[0].as_ref().unwrap().state,PeerLeaseState::Retired);
+  assert!(!t.tlb_rollback_pending);
  }
+ for revoked in [false,true] {
+  let mut t=Tree{peer_mappings:vec![mapping(4096),mapping(12288),mapping(20480)],tlb_rollback_pending:false};
+  assert!(!t.finish_peer_unmap(8192,20480,false,revoked));
+  assert!(t.tlb_rollback_pending);
+  t.finish_tlb_recovery();
+  assert!(t.tlb_rollback_pending);
+  for i in [0,1] {
+   let m=t.peer_mappings[i].as_ref().unwrap();
+   assert_eq!(m.state,PeerLeaseState::Uncleared);
+   assert_eq!(m.remaining,2);
+  }
+  assert_eq!(t.peer_mappings[2].as_ref().unwrap().state,PeerLeaseState::Mapped);
+ }
+ let mut t=Tree{peer_mappings:vec![mapping(4096),mapping(12288)],tlb_rollback_pending:false};
+ assert!(!t.finish_peer_unmap(8192,20480,true,false));
+ assert!(t.tlb_rollback_pending);
+ t.finish_tlb_recovery();
+ assert!(!t.tlb_rollback_pending);
+ assert_eq!(t.peer_mappings[0].as_ref().unwrap().remaining,1);
+ assert_eq!(t.peer_mappings[0].as_ref().unwrap().state,PeerLeaseState::Mapped);
+ assert_eq!(t.peer_mappings[1].as_ref().unwrap().state,PeerLeaseState::Retired);
 }
 """)
-print('full/partial retirement holds backing PASS')
+print('full/partial retirement, failed PTE store quarantine and revoke recovery PASS')
 blocker='#[derive(Clone,Copy,Debug,Eq,PartialEq)]' + function('uvm_node.rs','enum PeerBlocker')
 f=blocker+function('uvm_node.rs','fn peer_read_drain(')
 check(f+"""
