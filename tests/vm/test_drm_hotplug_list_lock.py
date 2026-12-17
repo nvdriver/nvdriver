@@ -23,7 +23,7 @@ struct nv_rs_drm_crtc { struct drm_crtc base; };
 typedef void nv_rs_drm_atomic_state_t;
 struct nv_rs_drm_device {
     u32 gpu_id, num_heads;
-    bool suspended, mode_config_inited, removing, evo_poll_valid;
+    bool suspended, mode_config_inited, removing, evo_poll_valid, poll_torn_down;
     struct { u32 disp_class; } caps;
     struct mutex evo_poll_lock, suspend_lock;
     int evo_resume_work;

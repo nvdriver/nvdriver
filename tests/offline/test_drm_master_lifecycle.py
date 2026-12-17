@@ -212,6 +212,7 @@ struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     bool is_placeholder;
     bool removing;
+    bool poll_torn_down;
     bool mode_config_inited;
     struct mutex gem_lock;
     struct list_head gem_list;
