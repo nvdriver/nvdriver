@@ -33,6 +33,14 @@ sudo() {
             mkdir -p /etc/modules-load.d
             printf '%s\n' "write-autoload" >> /work/order.log
             tee /work/modules-load.conf /etc/modules-load.d/nvdriver.conf > /dev/null ;;
+        mktemp:*) "$@" ;;
+        tee:/etc/modules-load.d/*)
+            mkdir -p /etc/modules-load.d
+            printf '%s\n' "write-autoload-replacement" >> /work/order.log
+            tee "$@" > /dev/null ;;
+        mv:/etc/modules-load.d/nvdriver.conf)
+            printf '%s\n' "mv $2 $3" >> /work/order.log
+            "$@" ;;
         tee:/etc/systemd/system/nvdriver-devnodes.service) mkdir -p /etc/systemd/system && cat > /etc/systemd/system/nvdriver-devnodes.service ;;
         mkdir:*|rm:*)
             printf '%s\n' "$1 ${!#}" >> /work/order.log
@@ -232,9 +240,11 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         # leave nvidia_rs_drm (fbdev=0) able to claim the display ahead of the stock
         # driver that trial mode is supposed to bring back.
         self.exercise(PACKS, CONFIGURE_MODPROBE="1", BIND_DEV_NODES="0", stale_autoload=True)
-        self.assertNotIn("modules-load.d/nvdriver.conf", self.last_etc)
+        modules_load = self.last_etc["modules-load.d/nvdriver.conf"]
+        self.assertIn("AUTOLOAD=0: no boot-time module autoload", modules_load)
+        self.assertNotIn("\nnvidia_rs\n", f"\n{modules_load}\n")
         self.assertNotIn("blacklist", self.last_etc["modprobe.d/nvdriver.conf"])
-        self.assertLess(self.last_order.index("rm /etc/modules-load.d/nvdriver.conf"),
+        self.assertLess(next(i for i, item in enumerate(self.last_order) if item.startswith("mv ")),
                         self.last_order.index("write-modprobe"))
 
         # An all-off rerun writes no configuration file, but the binder reconcile still
