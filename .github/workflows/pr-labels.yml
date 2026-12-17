@@ -19,10 +19,10 @@ on:
 permissions: {}
 
 concurrency:
-  # One group per PR (fork PRs have no pull_requests entry: their branch name),
+  # One group per PR (fork PRs have no pull_requests entry: fork repo and branch name),
   # so an older label job never runs next to a newer one. Not cancelled: the
   # running job finishes, the newest waiting run replaces older waiting ones.
-  group: pr-labels-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_branch }}
+  group: pr-labels-${{ github.event.workflow_run.pull_requests[0].number || format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
   cancel-in-progress: false
 
 jobs:
