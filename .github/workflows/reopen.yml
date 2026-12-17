@@ -34,14 +34,25 @@ jobs:
           BODY: ${{ github.event.comment.body }}
         run: |
           set -euo pipefail
-          body=$(printf '%s' "$BODY" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-          if [ "$body" != "/reopen" ]; then
+          if [ "$BODY" != "/reopen" ]; then
             echo "not exactly /reopen: ignored"
             exit 0
           fi
-          read -r head_repo head_ref < <(gh api "repos/$REPO/pulls/$PR" \
-            -q '[(.head.repo.full_name // ""), .head.ref] | @tsv')
-          if [ -z "$head_repo" ] || ! gh api "repos/$head_repo/git/ref/heads/$head_ref" >/dev/null 2>&1; then
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr")
+          head_ref=$(jq -r '.head.ref | @uri' <<<"$pr")
+          missing=false
+          if [ -z "$head_repo" ]; then
+            missing=true
+          elif ! response=$(gh api -i "repos/$head_repo/git/ref/heads/$head_ref" 2>&1); then
+            if grep -qE '^HTTP/[^ ]+ 404 ' <<<"$response"; then
+              missing=true
+            else
+              echo "::error::Could not verify the head branch"
+              exit 1
+            fi
+          fi
+          if [ "$missing" = true ]; then
             gh pr comment "$PR" -R "$REPO" --body "The head branch no longer exists, so this PR cannot be reopened. Please push your work to a new branch and open a new PR. Thank you for the contribution."
             exit 0
           fi
