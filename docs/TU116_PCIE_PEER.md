@@ -94,7 +94,11 @@ a failed TLB invalidate. When PCI reports a pending requester transaction,
 the worker retries on a timer because completion need not trigger an RM
 event. A failed PCI read on a live requester allows up to three more
 timed polls. Every attempt rechecks the drain prerequisites. A successful
-read resets this budget. A new mapping also attempts reclamation.
+read resets this budget. If the requester fence fails before writing the
+trigger, the worker allows up to three timed retries per tree. A completed
+fence resets this separate budget. A lost acknowledgement after submission
+blocks further peer invalidates until firmware replacement. A new mapping
+also attempts reclamation.
 A stale owner does not prevent another owner's retired leases from
 draining on the same requester.
 
@@ -119,7 +123,10 @@ drain permits DMA detach. A failed rollback store leaves its page
 directory quarantined until destruction. Provider removal can withdraw
 that attachment after confirmed root detachment, a check for remaining
 RM root users and a fresh requester fence and PCI drain. Backing pins
-still require normal retirement.
+still require normal retirement. A bulk client FREE can advance the lease
+generation while the requester stays online. That same requester can
+still withdraw earlier DMA attachments. A replacement firmware instance
+cannot fence attachments from its predecessor.
 Removal waits only for inbound attachments and drops the driver locks
 between attempts. If a failed requester cannot confirm the fence, provider
 removal can remain blocked and require a power cycle.

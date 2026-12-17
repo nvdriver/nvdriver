@@ -89,7 +89,29 @@ mod ga10x {
 }
 mod objs {use super::*;pub const ST_OBJECT_NOT_FOUND:u32=0x57;pub fn obj_free(g:&mut Ga10xGpu,_:u32,_:u32){g.objs.chan[0].handle=0;}}
 mod gsp_route {
- pub fn tu116_peer_revoke(_:u32)->bool{true}
+""" + "#[derive(Clone, Copy, Debug, PartialEq, Eq)]" + function("gsp_route.rs", "pub(crate) enum PeerRevoke") + r"""
+ pub fn tu116_peer_revoke_status(_:u32)->PeerRevoke{PeerRevoke::Complete}
+ mod device {
+    use super::{PeerRevoke,peer_session_slot,Ordering,channel_uncertain};
+    static CALLS:super::AtomicU64=super::AtomicU64::new(0);
+    struct Mem{v3:bool}
+    struct Gpu{gpu_id:u32,mem:Mem}
+    mod ga10x{use super::*;pub fn get(gpu_id:u32)->Option<Gpu>{Some(Gpu{gpu_id,mem:Mem{v3:false}})}}
+    impl Mem{fn tu116_peer_revoke(&self)->Result<(),(i32,bool)>{
+        match CALLS.fetch_add(1,Ordering::SeqCst){0=>Err((-5,false)),1=>Err((-5,true)),_=>Ok(())}
+    }}
+""" + function(route,'pub(crate) fn tu116_peer_revoke_status(') + r"""
+    #[test] fn submitted_revoke_is_never_replayed(){
+        let gpu=0x2100;
+        super::peer_session_published(gpu);
+        assert_eq!(tu116_peer_revoke_status(gpu),PeerRevoke::BeforeSubmit);
+        assert_eq!(tu116_peer_revoke_status(gpu),PeerRevoke::Blocked);
+        assert_eq!(tu116_peer_revoke_status(gpu),PeerRevoke::Blocked);
+        assert_eq!(CALLS.load(Ordering::SeqCst),2);
+        super::peer_session_published(gpu);
+        assert_eq!(tu116_peer_revoke_status(gpu),PeerRevoke::Complete);
+    }
+ }
 
 
  use super::*;
@@ -229,12 +251,12 @@ mod gsp_route {
 """ + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + 'pub ' + function(route,'fn rm_free_confirmed(') + r"""}
 unsafe fn nv_rs_peer_drainable(_:usize)->bool{true}
 unsafe fn nv_rs_peer_read_status(_:usize)->i32{0}
-mod rmapi_node {pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}}
+mod rmapi_node {pub fn tu116_pair(_:u32,_:u32)->bool{true} pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}}
 #[derive(PartialEq)] enum PeerLeaseState{Mapped,Retired}
 struct Pin{gpu:u32} struct Lease{state:PeerLeaseState,owner:usize,pin:Option<Pin>,requester_session:u64,owner_session:u64}
-struct Tree{gpu_id:u32,rm_space_id:u64,root_phys:u64,peer_mappings:Vec<Option<Lease>>}
+struct Tree{peer_fence_retries:u8,gpu_id:u32,rm_space_id:u64,root_phys:u64,peer_mappings:Vec<Option<Lease>>}
 """ + function(objs,'fn stop_channel(') + '#[derive(Clone,Copy,Debug,Eq,PartialEq)]' + function('uvm_node.rs','enum PeerBlocker') + function('uvm_node.rs','fn peer_read_drain(') + 'impl Tree {' + function('uvm_node.rs','fn drain_peer_batch(') + function('uvm_node.rs','fn detached_drain(') + r"""}
-fn drain(a:u32,b:Option<u32>)->bool{Tree{gpu_id:a,rm_space_id:1,root_phys:1,peer_mappings:b.map(|gpu|Some(Lease{state:PeerLeaseState::Mapped,owner:1,pin:Some(Pin{gpu}),requester_session:gsp_route::peer_session(a),owner_session:gsp_route::peer_session(gpu)})).into_iter().collect()}.detached_drain().is_ok()}
+fn drain(a:u32,b:Option<u32>)->bool{Tree{peer_fence_retries:0,gpu_id:a,rm_space_id:1,root_phys:1,peer_mappings:b.map(|gpu|Some(Lease{state:PeerLeaseState::Mapped,owner:1,pin:Some(Pin{gpu}),requester_session:gsp_route::peer_session(a),owner_session:gsp_route::peer_session(gpu)})).into_iter().collect()}.detached_drain().is_ok()}
 fn check(g:u32,good:bool){
  assert!(drain(101,Some(102)));
  assert_eq!(drain(g,Some(101)),good,"requester {g}");
@@ -314,7 +336,7 @@ fn check(g:u32,good:bool){
 }
 #[test] fn successor_does_not_authorize_old_dma(){
  let gpu=0x2500;
- let old=Tree{gpu_id:gpu,rm_space_id:1,root_phys:1,peer_mappings:vec![Some(Lease{
+ let mut old=Tree{peer_fence_retries:0,gpu_id:gpu,rm_space_id:1,root_phys:1,peer_mappings:vec![Some(Lease{
   state:PeerLeaseState::Mapped,owner:1,pin:Some(Pin{gpu:102}),requester_session:gsp_route::peer_session(gpu),owner_session:0})]};
  gsp_route::channel_uncertain(gpu);
  assert!(!old.detached_drain().is_ok());
@@ -324,7 +346,10 @@ fn check(g:u32,good:bool){
 }
 #[test] fn confirmed_bulk_isolates_previous_work(){
  let gpu=0x2600;
- let old=Tree{gpu_id:101,rm_space_id:1,root_phys:1,peer_mappings:vec![Some(Lease{
+ gsp_route::peer_session_published(gpu);
+ let original=gsp_route::peer_session(gpu);
+ assert!(!gsp_route::peer_requester_matches(gpu,0));
+ let mut old=Tree{peer_fence_retries:0,gpu_id:101,rm_space_id:1,root_phys:1,peer_mappings:vec![Some(Lease{
   state:PeerLeaseState::Mapped,owner:1,pin:Some(Pin{gpu}),requester_session:0,owner_session:gsp_route::peer_session(gpu)})]};
  assert!(old.detached_drain().is_ok());
  let channel=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu,class:0xc46f,used:true,free_reply_lost:false};
@@ -332,6 +357,13 @@ fn check(g:u32,good:bool){
  gsp_route::retire_client_mirrors(gpu,1,true,true);
  assert!(!old.detached_drain().is_ok());
  assert!(drain(101,Some(gpu)) && drain(gpu,Some(101)));
+ assert!(gsp_route::peer_requester_matches(gpu,original));
+ let next=gsp_route::peer_session(gpu);
+ assert!(next>original && gsp_route::peer_requester_matches(gpu,next));
+ assert!(!gsp_route::peer_requester_matches(gpu,next+1));
+ gsp_route::peer_session_published(gpu);
+ assert!(!gsp_route::peer_requester_matches(gpu,original));
+ assert!(!gsp_route::peer_requester_matches(gpu,next));
  // A prior lost reply survives an unrelated successful bulk FREE.
  gsp_route::table()[0]=gsp_route::Mirror{free_reply_lost:true,..channel};
  gsp_route::retire_client_mirrors(gpu,1,true,true);

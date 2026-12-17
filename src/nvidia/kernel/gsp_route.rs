@@ -11817,16 +11817,37 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static UNCERTAIN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 static OVERFLOW: AtomicBool = AtomicBool::new(false);
 
-static PEER_SESSIONS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+struct PeerSession {
+    generation: AtomicU64,
+    // First generation published by this firmware instance. Bulk client
+    // cleanup advances generation, but never changes the requester.
+    first: AtomicU64,
+    revoke_lost: AtomicBool,
+}
 
-fn peer_session_slot(gpu: u32) -> Option<&'static AtomicU64> {
+static PEER_SESSIONS: [PeerSession; 6] = [const { PeerSession {
+    generation: AtomicU64::new(0),
+    first: AtomicU64::new(0),
+    revoke_lost: AtomicBool::new(false),
+} }; 6];
+
+fn peer_session_slot(gpu: u32) -> Option<&'static PeerSession> {
     let index = [0x2100, 0x2500, 0x2600, 0x2700, 0x2800, 0x2900]
         .iter().position(|&id| id == gpu)?;
     Some(&PEER_SESSIONS[index])
 }
 
 pub(crate) fn peer_session(gpu: u32) -> u64 {
-    peer_session_slot(gpu).map_or(0, |s| s.load(Ordering::SeqCst))
+    peer_session_slot(gpu).map_or(0, |s| s.generation.load(Ordering::SeqCst))
+}
+
+/// Under the RM lock, only for provider withdrawal. Backing release
+/// still requires exact lease generations at both endpoints.
+pub(crate) fn peer_requester_matches(gpu: u32, generation: u64) -> bool {
+    let Some(session) = peer_session_slot(gpu) else { return false };
+    let first = session.first.load(Ordering::SeqCst);
+    first != 0 && !OVERFLOW.load(Ordering::SeqCst)
+        && first <= generation && generation <= session.generation.load(Ordering::SeqCst)
 }
 
 // Advance the lease generation without clearing any uncertainty latch.
@@ -11834,18 +11855,20 @@ pub(crate) fn peer_session(gpu: u32) -> u64 {
 // cannot establish the individual channel acknowledgements for old DMA.
 fn advance_peer_generation(gpu: u32) {
     let Some(session) = peer_session_slot(gpu) else { return };
-    let Some(next) = session.load(Ordering::SeqCst).checked_add(1) else {
+    let Some(next) = session.generation.load(Ordering::SeqCst).checked_add(1) else {
         OVERFLOW.store(true, Ordering::SeqCst);
         return;
     };
-    session.store(next, Ordering::SeqCst);
+    session.generation.store(next, Ordering::SeqCst);
     retry_native_drain();
 }
 
 /// Only successful firmware publication can clear a terminal error.
 pub(crate) fn peer_session_published(gpu: u32) {
-    if peer_session_slot(gpu).is_none() { return; }
+    let Some(session) = peer_session_slot(gpu) else { return };
     advance_peer_generation(gpu);
+    session.first.store(session.generation.load(Ordering::SeqCst), Ordering::SeqCst);
+    session.revoke_lost.store(false, Ordering::SeqCst);
     for slot in &UNCERTAIN {
         let _ = slot.compare_exchange(u64::from(gpu) + 1, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
@@ -12115,20 +12138,35 @@ pub(crate) fn scrub_retire(gpu: u32) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerRevoke {
+    Complete,
+    BeforeSubmit,
+    Blocked,
+}
+
 /// Fence the requester before any normal release of peer backing.
 /// No generic invalidate fallback: that would drop the system barrier.
 pub(crate) fn tu116_peer_revoke(gpu: u32) -> bool {
-    if peer_session_slot(gpu).is_none() || !crate::rmapi_node::tu116_pair(gpu, gpu) {
-        return false;
+    tu116_peer_revoke_status(gpu) == PeerRevoke::Complete
+}
+
+pub(crate) fn tu116_peer_revoke_status(gpu: u32) -> PeerRevoke {
+    let Some(session) = peer_session_slot(gpu) else { return PeerRevoke::Blocked };
+    if session.revoke_lost.load(Ordering::SeqCst) || !crate::rmapi_node::tu116_pair(gpu, gpu) {
+        return PeerRevoke::Blocked;
     }
-    let Some(g) = ga10x::get(gpu) else { return false };
-    if g.gpu_id != gpu || g.mem.v3 { return false; }
+    let Some(g) = ga10x::get(gpu) else { return PeerRevoke::Blocked };
+    if g.gpu_id != gpu || g.mem.v3 { return PeerRevoke::Blocked; }
     match g.mem.tu116_peer_revoke() {
-        Ok(()) => true,
-        Err((_, false)) => false,
+        Ok(()) => PeerRevoke::Complete,
+        Err((_, false)) => PeerRevoke::BeforeSubmit,
         Err((_, true)) => {
+            // Provider withdrawal can also reach this path without a
+            // channel-idle check. Never resubmit after losing the ACK.
+            session.revoke_lost.store(true, Ordering::SeqCst);
             channel_uncertain(gpu);
-            false
+            PeerRevoke::Blocked
         }
     }
 }
