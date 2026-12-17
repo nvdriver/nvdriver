@@ -396,6 +396,9 @@ impl GpuProfile {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfileStore {
     pub schema_version: u32,
+    /// Monotonic counter bumped on every `reset` so deferred pre-reset fault retries cannot
+    /// recreate a deleted profile after `reset` cleared it.
+    pub reset_gen: u64,
     pub profiles: BTreeMap<String, GpuProfile>,
     /// Durable reset intents `(family, canonical_bdf)` whose live sysfs entries still need to be
     /// cleared after a `reset` committed profile deletion before live cleanup completed.
@@ -433,6 +436,7 @@ impl ProfileStore {
     pub fn new() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            reset_gen: 0,
             profiles: BTreeMap::new(),
             pending_reset_bdfs: Vec::new(),
         }
@@ -535,6 +539,12 @@ impl ProfileStore {
                     }
                     store.schema_version = ver;
                     saw_schema = true;
+                    continue;
+                }
+                if key == "reset_gen" {
+                    store.reset_gen = val
+                        .parse::<u64>()
+                        .map_err(|_| parse_err(line_no, format!("invalid reset_gen: {val:?}")))?;
                     continue;
                 }
                 if key == "pending_reset_bdfs" {
@@ -738,6 +748,9 @@ impl ProfileStore {
         let mut out = String::new();
         out.push_str("# Managed by nvdriver-tune (per-GPU silicon capability store)\n");
         out.push_str(&format!("schema_version = {}\n", SCHEMA_VERSION));
+        if self.reset_gen > 0 {
+            out.push_str(&format!("reset_gen = {}\n", self.reset_gen));
+        }
         if !self.pending_reset_bdfs.is_empty() {
             let formatted: Vec<String> = self
                 .pending_reset_bdfs
