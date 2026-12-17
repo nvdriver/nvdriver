@@ -143,7 +143,7 @@ driver_health_ok() {
     local taint stuck
     taint="$(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0)"
     # Bit 7 (128): TAINT_DIE (oops); bit 9 (512): TAINT_WARN (kernel warning).
-    if (( (taint & (128 | 512) != 0 )); then
+    if (( (taint & (128 | 512)) != 0 )); then
         return 1
     fi
     stuck="$(ps -eLo stat,comm,wchan:32 2>/dev/null | awk '$1 ~ /^D/ && ($2 ~ /nv_open_q|nvidia/) && !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait")')"
