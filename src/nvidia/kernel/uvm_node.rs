@@ -1185,11 +1185,12 @@ impl SysmemPageTree {
     /// leave the cookie and pin for the regular idle-only retirement path.
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    fn withdraw_provider(&mut self, provider: u32) {
+    fn withdraw_provider(&mut self, endpoint: u32) {
         if self.vid_lost || gpu_dma_retained(self.gpu_id) { return; }
         for index in 0..self.peer_mappings.len() {
             let Some(m) = &self.peer_mappings.as_slice()[index] else { continue };
-            if m.pin.as_ref().map(|p| p.gpu) != Some(provider)
+            let Some(pin) = &m.pin else { continue };
+            if (self.gpu_id != endpoint && pin.gpu != endpoint)
                 || !crate::gsp_route::peer_requester_matches(self.gpu_id, m.requester_session)
                 || !unsafe { nv_rs_peer_drainable(m.owner) } {
                 continue;
@@ -1209,7 +1210,7 @@ impl SysmemPageTree {
                     && !rm_root_in_use(self.rm_space_id, self.gpu_id, self.root_phys, !self.root_vid()) => (),
                 _ => continue,
             }
-            // No new PTE can be published for this provider. Fence after
+            // Neither endpoint can publish a new PTE for this pair. Fence after
             // the last clear, even for an already retired lease. Never use
             // PCI status alone, or a fence from a replacement requester.
             if !crate::gsp_route::tu116_peer_revoke(self.gpu_id)
@@ -6594,17 +6595,16 @@ fn retry_pending_tree_removals(
     pending
 }
 
-/// # Safety
-/// Withdraw every import before PCI releases the BAR1 provider.
+/// Withdraw imports in both directions while the requester can still fence.
 ///
 /// # Safety
-/// Caller holds RM then UVM, with provider admission closed.
+/// Caller holds RM then UVM, with endpoint admission closed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_withdraw_provider(gpu: u32) {
     #[cfg(not(nv_rs_edu_guest))]
     {
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        for tree in trees.iter_mut().filter(|t| t.active && t.gpu_id != gpu) {
+        for tree in trees.iter_mut().filter(|t| t.active) {
             tree.withdraw_provider(gpu);
         }
         unsafe { nv_rs_uvm_schedule_deferred_drain() };

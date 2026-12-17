@@ -71,7 +71,7 @@ static unsigned unmaps, detaches, wakes, attempts;
 #define dev_warn_ratelimited(...) ((void)0)
 #define wait_event_timeout(q,condition,t) (assert(!rm_lock && !nv_rs_uvm_lock && !nv_peer_gate), (condition))
 static void nv_rs_uvm_withdraw_provider(unsigned gpu);
-static unsigned long nv_peer_blocked;
+static unsigned long nv_peer_blocked, nv_peer_draining;
 #define mutex_lock(p) assert(!(*(p))++)
 #define mutex_unlock(p) assert((*(p))-- == 1)
 #define atomic_read(p) (*(p))
@@ -79,7 +79,7 @@ static unsigned long nv_peer_blocked;
 """
 model += uvm[uvm.index("#define NV_PEER_PAIRS"):uvm.index("static int nv_peer_slot(")]
 model += body((root / "kernel-open/nvidia/rmapi_node.c").read_text(), "bool nv_rs_native_policy_enabled(")
-for name in ("u32 nv_rs_native_mask(", "static int nv_peer_slot(", "static int nv_peer_lab_slot(", "static bool nv_peer_member(", "bool nv_rs_peer_block_endpoint(", "void nv_rs_peer_retire_requester("):
+for name in ("u32 nv_rs_native_mask(", "static int nv_peer_slot(", "static int nv_peer_lab_slot(", "static bool nv_peer_member(", "static bool nv_peer_close_endpoint(", "bool nv_rs_peer_block_endpoint(", "static bool nv_peer_requester_available(", "static bool nv_peer_withdraw_pending(", "void nv_rs_peer_retire_requester("):
     model += "\n" + body(uvm, name)
 for name in ("static bool nv_peer_registered(", "bool nv_rs_peer_endpoints_open(", "static bool nv_peer_endpoint(", "bool nv_rs_peer_drainable(", "int nv_rs_peer_read_status(", "bool nv_rs_peer_valid(",
              "static bool nv_peer_pair_suspended(", "bool nv_rs_peer_pm_busy(", "void nv_rs_peer_pm_done(", "int nv_rs_peer_provider_init(",
@@ -92,12 +92,18 @@ static int asleep, runtime;
 #define nv_rs_gpu_pm_is_runtime_suspended(gpu) runtime
 """ + body(pci, "static void nv_rs_pm_reopen_peer_if_active(")
 model += r"""
+static struct nv_peer_buf *removing;
 static void nv_rs_uvm_withdraw_provider(unsigned gpu)
 {
     assert(rm_lock && nv_rs_uvm_lock && !nv_peer_gate && gpu == 0x2100);
+    if (removing) {
+        assert(!nv_rs_peer_valid(removing) && nv_rs_peer_drainable(removing));
+        assert(!nv_rs_peer_endpoints_open(0x2100, 0x2900));
+        assert(nv_rs_peer_read_status(removing) == 0);
+    }
     if (++attempts == 1) return;
     mutex_lock(&nv_peer_gate);
-    assert(nv_rs_peer_withdraw_dma(nv_peer_slots[0]));
+    assert(nv_rs_peer_withdraw_dma(removing ? removing : nv_peer_slots[0]));
     mutex_unlock(&nv_peer_gate);
 }
 static void publish(struct nv_peer_buf *p, struct pci_dev *requester, struct pci_dev *owner)
@@ -255,6 +261,22 @@ int main(void) {
     nv_peer_slots[9] = nv_peer_slots[19] = NULL;
     peer_vmm_read = false;
     mutex_lock(&nv_peer_gate);
+    /* Remove a live requester first. Its provider must no longer wait for
+     * an attachment once that requester is gone. Retain the backing pin. */
+    struct nv_peer_buf one_way = {0};
+    publish(&one_way, &gpu, &second);
+    mutex_unlock(&nv_peer_gate);
+    removing = &one_way;
+    nv_rs_peer_withdraw_provider(&gpu, 0x2100);
+    assert(attempts == 2 && !nv_peer_draining && !nv_rs_peer_drainable(removing));
+    assert(!nv_peer_outbound[0] && !nv_peer_inbound[8] && !one_way.sgt);
+    assert(nv_peer_refs[0] && nv_peer_refs[8]);
+    nv_rs_peer_withdraw_provider(&second, 0x2900);
+    assert(attempts == 2 && nv_peer_blocked == (BIT(0) | BIT(8)));
+    nv_rs_uvm_peer_unmap(&gpu, &one_way, 0, 0);
+    removing = NULL;
+    nv_peer_blocked = attempts = detaches = wakes = unmaps = 0;
+    mutex_lock(&nv_peer_gate);
     publish(&inbound, &second, &gpu);
     publish(&outbound, &gpu, &second);
     mutex_unlock(&nv_peer_gate);
@@ -277,7 +299,11 @@ int main(void) {
     assert(!nv_rs_peer_withdraw_dma(&inbound));
     mutex_unlock(&nv_peer_gate);
     assert(nv_rs_peer_endpoints_open(0x2100, 0x2900));
+    assert(nv_peer_close_endpoint(&gpu, true));
+    assert(nv_peer_draining && !nv_rs_peer_valid(&outbound) && nv_rs_peer_drainable(&outbound));
+    /* AER during withdrawal must win permanently. */
     assert(nv_rs_peer_block_endpoint(&gpu));
+    assert(!nv_peer_draining);
     assert(!nv_rs_peer_endpoints_open(0x2100, 0x2900));
     assert(!nv_rs_peer_endpoints_open(0x2900, 0x2100));
     assert(nv_rs_peer_endpoints_open(0x2800, 0x2900));
@@ -320,7 +346,7 @@ with tempfile.TemporaryDirectory() as t:
                    input=model, text=True, check=True)
     subprocess.run([exe], check=True)
 remove = body(pci, "static void nv_rs_remove(")
-assert remove.index("nv_rs_peer_block_endpoint(") < remove.index("nv_rs_peer_withdraw_provider(") < remove.index("nv_rs_rmapi_node_gpu_remove(")
+assert remove.index("nv_rs_peer_withdraw_provider(") < remove.index("nv_rs_rmapi_node_gpu_remove(")
 assert "nv_peer_pair_suspended(" in body(uvm, "static int nv_peer_map_locked(")
 for name in ("nv_rs_pm_do_suspend", "nv_rs_pmops_runtime_suspend"):
     assert "nv_rs_peer_pm_busy(pdev)" in body(pci, "static int " + name + "(")

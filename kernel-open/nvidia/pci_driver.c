@@ -324,10 +324,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
         }
     }
 #endif
-    /* Close admission before draining inbound BAR1 mappings. Outbound
-     * references are separate and must not block requester teardown. */
-    if (nv_rs_peer_block_endpoint(pdev))
-        nv_rs_peer_withdraw_provider(pdev, nv_rs_pdev_gpu_id(pdev));
+    /* Close admission and fence both directions before losing the requester. */
+    nv_rs_peer_withdraw_provider(pdev, nv_rs_pdev_gpu_id(pdev));
     nv_rs_open_trace("remove-enter");
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);

@@ -127,8 +127,10 @@ still require normal retirement. A bulk client FREE can advance the lease
 generation while the requester stays online. That same requester can
 still withdraw earlier DMA attachments. A replacement firmware instance
 cannot fence attachments from its predecessor.
-Removal waits only for inbound attachments and drops the driver locks
-between attempts. If a failed requester cannot confirm the fence, provider
+Orderly removal closes admission first and drains both inbound and
+outbound attachments while the requester can still fence. The driver
+drops its locks between attempts. PCI error handling permanently
+disables requester fencing, even during orderly removal. If a failed requester cannot confirm the fence, provider
 removal can remain blocked and require a power cycle.
 
 Removal stops the runtime before attempting requester retirement. PCI transaction status alone cannot confirm

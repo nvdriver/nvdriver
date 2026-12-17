@@ -402,6 +402,15 @@ fn main(){
         t.withdraw_provider(29);
         assert!(t.clears.is_empty());
     }
+    // Requester-first removal reaches the same checked withdrawal path.
+    t.peer_mappings=vec![lease(29,Mapped,7)];
+    t.clears.clear();
+    STAGE.store(0,SeqCst);
+    t.withdraw_provider(21);
+    assert_eq!(STAGE.load(SeqCst),[5,0,1,2,2,3,5][failure]);
+    let outbound=t.peer_mappings[0].as_ref().unwrap();
+    assert!(outbound.pin.is_some());
+    assert_eq!(outbound.state,if failure==0{Retired}else{Mapped});
     t.peer_mappings=vec![lease(29,Uncleared,7)];
     t.clears.clear();
     STAGE.store(0,SeqCst);
