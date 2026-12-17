@@ -1325,7 +1325,10 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     let c = &mut g.objs.chan[i];
     c.handle = 0;
     c.lost_handle = 0;
-    c.inst = 0;
+    // Keep the instance reset separate so LLVM cannot coalesce the
+    // adjacent field clears into a kernel-forbidden memset call.
+    // SAFETY: the RM lock gives exclusive access to this aligned field.
+    unsafe { core::ptr::write_volatile(&mut c.inst, 0) };
     c.client = 0;
     c.parent = 0;
     c.tsg = 0;
