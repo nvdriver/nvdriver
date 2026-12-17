@@ -681,6 +681,7 @@ if command -v systemctl >/dev/null 2>&1 && [[ -e /etc/systemd/system/nvdriver-de
       else
         echo "note: nvdriver-devnodes.service is installed but not enabled (AUTOLOAD=0: nvidia_rs does not autoload at boot)"
       fi
+    fi
   fi
 fi
 
