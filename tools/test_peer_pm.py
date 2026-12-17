@@ -81,7 +81,7 @@ model += uvm[uvm.index("#define NV_PEER_PAIRS"):uvm.index("static int nv_peer_sl
 model += body((root / "kernel-open/nvidia/rmapi_node.c").read_text(), "bool nv_rs_native_policy_enabled(")
 for name in ("u32 nv_rs_native_mask(", "static int nv_peer_slot(", "static int nv_peer_lab_slot(", "static bool nv_peer_member(", "static bool nv_peer_close_endpoint(", "bool nv_rs_peer_block_endpoint(", "static bool nv_peer_requester_available(", "static bool nv_peer_withdraw_pending(", "void nv_rs_peer_retire_requester("):
     model += "\n" + body(uvm, name)
-for name in ("static bool nv_peer_registered(", "bool nv_rs_peer_endpoints_open(", "static bool nv_peer_endpoint(", "bool nv_rs_peer_drainable(", "int nv_rs_peer_read_status(", "bool nv_rs_peer_valid(",
+for name in ("static bool nv_peer_registered(", "bool nv_rs_peer_endpoints_open(", "static bool nv_peer_endpoint(", "bool nv_rs_peer_drainable(", "bool nv_rs_peer_dma_drainable(", "int nv_rs_peer_read_status(", "bool nv_rs_peer_valid(",
              "static bool nv_peer_pair_suspended(", "bool nv_rs_peer_pm_busy(", "void nv_rs_peer_pm_done(", "int nv_rs_peer_provider_init(",
              "static int nv_peer_native_slot(", "static void nv_peer_register_slot(", "static void nv_peer_detach_dma(",
              "void nv_rs_uvm_peer_unmap(", "bool nv_rs_peer_withdraw_dma(", "void nv_rs_peer_withdraw_provider("):
@@ -166,7 +166,9 @@ static void capacity(void)
     assert(nv_rs_peer_block_endpoint(gpu));
     mutex_lock(&nv_peer_gate);
     assert(nv_peer_native_slot(1, 31) < 0);
+    assert(nv_rs_peer_dma_drainable(cookies));
     assert(nv_rs_peer_withdraw_dma(cookies) && nv_rs_peer_withdraw_dma(cookies));
+    assert(!nv_rs_peer_dma_drainable(cookies));
     assert(nv_rs_peer_drainable(cookies) && !nv_rs_peer_valid(cookies));
     assert(nv_peer_attached[0] == 879 && nv_peer_refs[0] == 896);
     publish(&cookies[used++], hub, &gpu[1]);
@@ -377,7 +379,7 @@ struct nv_rs_pci;
 """ + gate + "\n#if !NV_RS_HAS_PEER_DMA\n" + stubs + """
 #endif
 int main(void) {
-    return nv_rs_peer_provider_init(0) || nv_rs_native_mask() || nv_rs_peer_pm_busy(0);
+    return nv_rs_peer_provider_init(0) || nv_rs_native_mask() || nv_rs_peer_pm_busy(0) || nv_rs_peer_dma_drainable(0);
 }
 """
     exe = Path(t)/"no-provider"

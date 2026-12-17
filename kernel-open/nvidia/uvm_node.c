@@ -67,6 +67,7 @@ extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_withdraw_provider(u32 gpu);
+bool nv_rs_peer_dma_drainable(void *cookie);
 bool nv_rs_peer_withdraw_dma(void *cookie);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
@@ -270,6 +271,7 @@ int nv_rs_peer_probe_once(void *dev, u32 owner, u64 resource) { return -EOPNOTSU
 void nv_rs_peer_retire_requester(struct pci_dev *d, struct nv_rs_pci *pci) {}
 bool nv_rs_peer_block_endpoint(struct pci_dev *d) { return false; }
 void nv_rs_peer_withdraw_provider(struct pci_dev *d, unsigned int gpu) {}
+bool nv_rs_peer_dma_drainable(void *cookie) { return false; }
 bool nv_rs_peer_withdraw_dma(void *cookie) { return false; }
 bool nv_rs_peer_pm_busy(struct pci_dev *d) { return false; }
 void nv_rs_peer_pm_done(struct pci_dev *d) {}
@@ -619,10 +621,18 @@ bool nv_rs_peer_drainable(void *cookie)
            nv_peer_requester_available(to_pci_dev(p->requester));
 }
 
+/* RM and UVM serialize detach. A withdrawn cookie can still be drained
+ * for backing retirement, but has no DMA attachment left to fence. */
+bool nv_rs_peer_dma_drainable(void *cookie)
+{
+    struct nv_peer_buf *p = cookie;
+    return nv_rs_peer_drainable(p) && p->sgt;
+}
+
 bool nv_rs_peer_valid(void *cookie)
 {
     struct nv_peer_buf *p = cookie;
-    return nv_rs_peer_drainable(p) && p->sgt &&
+    return nv_rs_peer_dma_drainable(p) &&
            nv_peer_endpoint(to_pci_dev(p->requester)) && nv_peer_endpoint(to_pci_dev(p->owner));
 }
 

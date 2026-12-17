@@ -36,6 +36,8 @@ unsafe extern "C" {
     fn nv_rs_peer_retire_end();
     fn nv_rs_peer_read_status(cookie: *mut c_void) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_peer_dma_drainable(cookie: *mut c_void) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_peer_withdraw_dma(cookie: *mut c_void) -> bool;
     fn nv_rs_uvm_peer_map(
         dev: *mut c_void,
@@ -1192,7 +1194,9 @@ impl SysmemPageTree {
             let Some(pin) = &m.pin else { continue };
             if (self.gpu_id != endpoint && pin.gpu != endpoint)
                 || !crate::gsp_route::peer_requester_matches(self.gpu_id, m.requester_session)
-                || !unsafe { nv_rs_peer_drainable(m.owner) } {
+                // SAFETY: this lease owns the cookie. RM and UVM exclude
+                // concurrent detach and release until withdrawal finishes.
+                || !unsafe { nv_rs_peer_dma_drainable(m.owner) } {
                 continue;
             }
             let cookie = m.owner;

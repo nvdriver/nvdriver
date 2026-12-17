@@ -338,7 +338,12 @@ mod gsp_route {
     FAIL.load(SeqCst)!=2
  }
 }
-unsafe fn nv_rs_peer_drainable(cookie:usize)->bool{assert_eq!(cookie,29);true}
+// A withdrawn cookie remains registered and drainable for backing retirement.
+static DETACHED:AtomicUsize=AtomicUsize::new(0);
+unsafe fn nv_rs_peer_dma_drainable(cookie:usize)->bool{
+ assert!(matches!(cookie,29|30));
+ DETACHED.load(SeqCst) & (1<<cookie)==0
+}
 unsafe fn nv_rs_peer_read_status(_:usize)->i32{
  assert_eq!(STAGE.swap(2,SeqCst),1);
  match FAIL.load(SeqCst){3=>1,4=>-5,_=>0}
@@ -347,9 +352,11 @@ unsafe fn nv_rs_peer_retire_begin(_:usize)->bool{
  assert_eq!(STAGE.swap(3,SeqCst),2);
  FAIL.load(SeqCst)!=5
 }
-unsafe fn nv_rs_peer_withdraw_dma(_:usize)->bool{
+unsafe fn nv_rs_peer_withdraw_dma(cookie:usize)->bool{
  assert_eq!(STAGE.swap(4,SeqCst),3);
- FAIL.load(SeqCst)!=6
+ if FAIL.load(SeqCst)==6{return false}
+ DETACHED.fetch_or(1<<cookie,SeqCst);
+ true
 }
 unsafe fn nv_rs_peer_retire_end(){assert_eq!(STAGE.swap(5,SeqCst),4)}
 struct Pin{gpu:u32}
@@ -385,6 +392,7 @@ fn main(){
  for failure in 0..=6{
     FAIL.store(failure,SeqCst);
     STAGE.store(0,SeqCst);
+    DETACHED.store(0,SeqCst);
     let lease=|gpu,state,requester_session|Some(Lease{state,owner:gpu as usize,pin:Some(Pin{gpu}),
         requester_session,window:Win{bytes:67*PAGE_4K},va:PAGE_4K,retired:vec![2,1]});
     let mut t=Tree{gpu_id:21,vid_lost:false,clears:vec![],pdb_detached:false,quarantine_unset_pending:false,
@@ -401,7 +409,20 @@ fn main(){
         STAGE.store(0,SeqCst);
         t.withdraw_provider(29);
         assert!(t.clears.is_empty());
+        assert_eq!(STAGE.load(SeqCst),0);
+        // A second cookie still needs a fence. The first must not consume
+        // that fence or repeat its PCI status read, even on a later pass.
+        let mut next=lease(29,Retired,7);
+        next.as_mut().unwrap().owner=30;
+        t.peer_mappings.push(next);
+        t.withdraw_provider(29);
+        assert_eq!(STAGE.load(SeqCst),5);
+        assert_eq!(DETACHED.load(SeqCst),(1<<29)|(1<<30));
+        STAGE.store(0,SeqCst);
+        t.withdraw_provider(29);
+        assert_eq!(STAGE.load(SeqCst),0);
     }
+    DETACHED.store(0,SeqCst);
     // Requester-first removal reaches the same checked withdrawal path.
     t.peer_mappings=vec![lease(29,Mapped,7)];
     t.clears.clear();
@@ -411,6 +432,7 @@ fn main(){
     let outbound=t.peer_mappings[0].as_ref().unwrap();
     assert!(outbound.pin.is_some());
     assert_eq!(outbound.state,if failure==0{Retired}else{Mapped});
+    DETACHED.store(0,SeqCst);
     t.peer_mappings=vec![lease(29,Uncleared,7)];
     t.clears.clear();
     STAGE.store(0,SeqCst);
@@ -428,6 +450,11 @@ fn main(){
     assert!(t.clears.is_empty());
     let m=t.peer_mappings[0].as_ref().unwrap();
     assert!(m.pin.is_some() && m.state==Uncleared);
+    if failure==0 || failure==1 {
+        STAGE.store(0,SeqCst);
+        t.withdraw_provider(29);
+        assert_eq!(STAGE.load(SeqCst),0);
+    }
     assert_eq!(t.ensure_tlb_clean(),Err(status::INVALID_STATE));
     assert!(t.tlb_rollback_pending);
     t.peer_mappings.clear();
