@@ -207,7 +207,7 @@ if [[ "$UNLOAD" == "1" ]]; then
         unbound_plat=()
         for d in /sys/bus/platform/drivers/nvidia_rs_gv11b/*; do
           [[ -e "$d" && -L "$d" ]] || continue
-          [[ "${d##*/}" != "module" ]]] || continue
+          [[ "${d##*/}" != "module" ]] || continue
           if echo "${d##*/}" | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/unbind >/dev/null; then
             unbound_plat+=("${d##*/}")
           fi
