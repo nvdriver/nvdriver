@@ -26,13 +26,16 @@
 #include <unistd.h>
 
 static FILE *out;
+static int out_fd = -1;
 static const char *capture_status_path;
+static int failure_fd = -1;
+static int fork_fd = -1;
+static pid_t output_pid;
+static pid_t writer_pid;
 static int capture_failed;
-static int capture_writer;
 static int completion_published;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t ioctl_once = PTHREAD_ONCE_INIT;
-static pthread_once_t out_once = PTHREAD_ONCE_INIT;
 static unsigned long seq;
 static int (*real_ioctl)(int, unsigned long, ...);
 
@@ -40,8 +43,63 @@ static void resolve_real_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
 }
 
+static int write_all_fd(int fd, const char *buffer, size_t length) {
+    size_t written = 0;
+    while (written < length) {
+        ssize_t count = write(fd, buffer + written, length - written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return -1;
+        written += (size_t)count;
+    }
+    return 0;
+}
+
+static size_t append_text(char *buffer, size_t capacity, size_t offset, const char *text) {
+    while (*text && offset < capacity) buffer[offset++] = *text++;
+    return offset;
+}
+
+static size_t append_pid(char *buffer, size_t capacity, size_t offset, long pid) {
+    char digits[24];
+    size_t count = 0;
+    unsigned long value = pid < 0 ? 0 : (unsigned long)pid;
+    do {
+        digits[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value && count < sizeof digits);
+    while (count && offset < capacity) buffer[offset++] = digits[--count];
+    return offset;
+}
+
+static void report_failure(const char *phase) {
+    int saved_errno = errno;
+    char line[256];
+    size_t offset = 0;
+    offset = append_text(line, sizeof line, offset, "capture failure phase=");
+    offset = append_text(line, sizeof line, offset, phase);
+    offset = append_text(line, sizeof line, offset, " pid=");
+    offset = append_pid(line, sizeof line, offset, (long)getpid());
+    if (offset < sizeof line) line[offset++] = '\n';
+    if (failure_fd < 0 || write_all_fd(failure_fd, line, offset) != 0)
+        (void)write_all_fd(STDERR_FILENO, line, offset);
+    errno = saved_errno;
+}
+
+static void report_fork(void) {
+    if (fork_fd < 0) {
+        report_failure("fork-channel");
+        return;
+    }
+    char line[64];
+    size_t offset = 0;
+    offset = append_text(line, sizeof line, offset, "fork pid=");
+    offset = append_pid(line, sizeof line, offset, (long)getpid());
+    if (offset < sizeof line) line[offset++] = '\n';
+    if (write_all_fd(fork_fd, line, offset) != 0) report_failure("fork-record");
+}
+
 static int publish_status(const char *kind, int complete) {
-    if (!capture_status_path) return -1;
+    if (!capture_status_path) return 0;
     char final_path[PATH_MAX], temporary_path[PATH_MAX], line[64];
     long pid = (long)getpid();
     int final_length = snprintf(final_path, sizeof final_path, "%s.%s.%ld",
@@ -88,26 +146,118 @@ static int publish_status(const char *kind, int complete) {
     return 0;
 }
 
-static void open_capture_out(void) {
+static void open_capture_out_locked(void) {
     const char *path = getenv("NV_CAPTURE_OUT");
+    output_pid = getpid();
+    writer_pid = 0;
+    completion_published = 0;
+    capture_failed = 0;
+    if (path) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            out = fdopen(fd, "a");
+            if (out) {
+                out_fd = fd;
+                setvbuf(out, NULL, _IOFBF, 1 << 16);
+            } else {
+                close(fd);
+            }
+        }
+        if (!out) {
+            capture_failed = 1;
+            report_failure("transcript-open");
+        }
+    } else {
+        out = fopen("/dev/stderr", "a");
+        if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
+    }
+}
+
+static void ensure_writer(void) {
+    pid_t pid = getpid();
+    pthread_mutex_lock(&lock);
+    if (output_pid != pid) {
+        /* A forked child must not flush or reuse the parent's copied stdio state. */
+        out_fd = -1;
+        out = NULL;
+        open_capture_out_locked();
+    }
+    if (writer_pid != pid) {
+        writer_pid = pid;
+        if (publish_status("started", 0) != 0) {
+            capture_failed = 1;
+            report_failure("writer-registration");
+        }
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+static void prepare_fork(void) {
+    pthread_mutex_lock(&lock);
+    if (out && (fflush(out) != 0 || ferror(out))) {
+        capture_failed = 1;
+        report_failure("fork-prepare-flush");
+    }
+}
+
+static void parent_fork(void) {
+    pthread_mutex_unlock(&lock);
+}
+
+static void child_fork(void) {
+    pthread_mutex_unlock(&lock);
+    /* The prepare hook flushed the copied stdio buffer.  Leave its FILE
+     * object registered for process-exit cleanup, but stop using it here. */
+    out_fd = -1;
+    out = NULL;
+    output_pid = 0;
+    writer_pid = 0;
+    capture_failed = 0;
+    completion_published = 0;
+    ioctl_once = (pthread_once_t)PTHREAD_ONCE_INIT;
+    real_ioctl = NULL;
+    report_fork();
+}
+
+static int parse_channel_fd(const char *text) {
+    if (!text || !*text) return -1;
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    if (errno || end == text || *end || value < 3 || value > INT_MAX) return -1;
+    if (fcntl((int)value, F_GETFD) < 0) return -1;
+    return (int)value;
+}
+
+__attribute__((constructor)) static void init_capture(void) {
     capture_status_path = getenv("NV_CAPTURE_STATUS");
-    capture_writer = 1;
-    if (publish_status("started", 0) != 0) capture_failed = 1;
-    out = fopen(path ? path : "/dev/stderr", "a");
-    if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
-    else if (path) capture_failed = 1;
+    if (capture_status_path) {
+        failure_fd = parse_channel_fd(getenv("NV_CAPTURE_FAILURE_FD"));
+        fork_fd = parse_channel_fd(getenv("NV_CAPTURE_FORK_FD"));
+        if (failure_fd < 0) report_failure("failure-channel");
+        if (fork_fd < 0) report_failure("fork-channel");
+    }
+    if (pthread_atfork(prepare_fork, parent_fork, child_fork) != 0 &&
+        capture_status_path)
+        report_failure("fork-handler");
 }
 
 __attribute__((destructor)) static void finish_capture_out(void) {
-    /* Keep the stream open for later library finalizers; process exit closes it. */
-    if (!capture_writer) return;
+    pid_t pid = getpid();
     pthread_mutex_lock(&lock);
-    if (out) {
-        if (fflush(out) != 0 || ferror(out) || fsync(fileno(out)) != 0)
-            capture_failed = 1;
+    if (writer_pid != pid) {
+        pthread_mutex_unlock(&lock);
+        return;
+    }
+    if (out && (fflush(out) != 0 || ferror(out) || fsync(fileno(out)) != 0)) {
+        capture_failed = 1;
+        report_failure("transcript-flush");
     }
     completion_published = 1;
-    if (publish_status("done", capture_failed ? 0 : 1) != 0) capture_failed = 1;
+    if (publish_status("done", capture_failed ? 0 : 1) != 0) {
+        capture_failed = 1;
+        report_failure("writer-completion");
+    }
     pthread_mutex_unlock(&lock);
 }
 
@@ -171,7 +321,7 @@ int ioctl(int fd, unsigned long req, ...) {
         return real_ioctl(fd, req, arg);
     }
 
-    pthread_once(&out_once, open_capture_out);
+    ensure_writer();
     unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
     size_t size = (req >> 16) & 0x3fff;
     int is_rm = type == 'F';
@@ -246,10 +396,16 @@ int ioctl(int fd, unsigned long req, ...) {
             fprintf(out, "\"");
         }
         fprintf(out, "}\n");
-        if (fflush(out) != 0 || ferror(out)) capture_failed = 1;
+        if (fflush(out) != 0 || ferror(out)) {
+            capture_failed = 1;
+            report_failure("transcript-write");
+        }
         if (completion_published) {
             capture_failed = 1;
-            if (publish_status("done", 0) != 0) capture_failed = 1;
+            if (publish_status("done", 0) != 0) {
+                capture_failed = 1;
+                report_failure("writer-late-write");
+            }
         }
         pthread_mutex_unlock(&lock);
     }

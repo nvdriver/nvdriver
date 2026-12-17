@@ -19,6 +19,7 @@ set -u
 # newly created capture artifacts private even when the caller's umask is
 # permissive.
 umask 077
+unset LD_PRELOAD
 cd "$(dirname "$0")/../.." || exit 2
 repo_root=$(pwd)
 STOCK_SRC=${STOCK_SRC:-$repo_root/../nvidia-open-620.73.04/kernel-open}
@@ -39,6 +40,7 @@ secure_capture_file() { # restrict an existing capture artifact without changing
         exit 2
     fi
     [ -e "$1" ] || return 0
+    [ -f "$1" ] || { echo "refusing non-regular capture file '$1'" >&2; exit 2; }
     chmod 600 "$1" || { echo "cannot secure capture file '$1'" >&2; exit 2; }
 }
 
@@ -46,6 +48,41 @@ private_capture_file() { # create/truncate one capture artifact and restrict its
     secure_capture_file "$1"
     : > "$1" || { echo "cannot create capture file '$1'" >&2; exit 2; }
     secure_capture_file "$1"
+}
+
+publish_capture_file() { # copy one staged artifact into place with a mode-0600 rename
+    src=$1
+    dest=$2
+    case "$dest" in
+    */*)
+        dest_dir=${dest%/*}
+        [ -n "$dest_dir" ] || dest_dir=/
+        ;;
+    *) dest_dir=. ;;
+    esac
+    dest_name=${dest##*/}
+    mkdir -p "$dest_dir" || return 1
+    counter=0
+    temp=$dest_dir/.$dest_name.tmp.$$
+    while [ -e "$temp" ]; do
+        counter=$((counter + 1))
+        temp=$dest_dir/.$dest_name.tmp.$$.$counter
+    done
+    if ! (umask 077; set -C; : > "$temp") 2>/dev/null; then
+        echo "cannot create temporary capture file '$temp'" >&2
+        return 1
+    fi
+    if ! cat "$src" > "$temp"; then
+        rm -f "$temp"
+        echo "cannot copy staged capture file '$src'" >&2
+        return 1
+    fi
+    chmod 600 "$temp" || { rm -f "$temp"; return 1; }
+    if ! mv -f "$temp" "$dest"; then
+        rm -f "$temp"
+        echo "cannot publish capture file '$dest'" >&2
+        return 1
+    fi
 }
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
@@ -59,6 +96,20 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
         return 1
     fi
     wait "$pid"
+}
+
+pid_is_running() { # true for a live descendant, but not for an exited zombie
+    pid=$1
+    if [ -r "/proc/$pid/stat" ]; then
+        IFS= read -r proc_stat < "/proc/$pid/stat" || return 1
+        proc_state=${proc_stat##*) }
+        proc_state=${proc_state%% *}
+        case "$proc_state" in
+        Z|X) return 1 ;;
+        *) return 0 ;;
+        esac
+    fi
+    kill -0 "$pid" 2>/dev/null
 }
 
 case "${1:-}" in
@@ -128,8 +179,17 @@ run)
     stdout=$CAPTURE_ROOT/$name.stdout
     stderr=$CAPTURE_ROOT/$name.stderr
     verdict=$CAPTURE_ROOT/$name.verdict
-    capture_status=$CAPTURE_ROOT/$name.status
-    mkdir -p "$(dirname "$out")"
+    case "$out" in
+    */*)
+        out_dir=${out%/*}
+        [ -n "$out_dir" ] || out_dir=/
+        ;;
+    *) out_dir=. ;;
+    esac
+    mkdir -p "$out_dir" || {
+        echo "cannot create capture artifact directory '$out_dir'" >&2
+        exit 2
+    }
     # Tighten any existing artifacts without truncating them.  A preflight
     # refusal below must preserve the previous diagnostics.
     secure_capture_file "$out"
@@ -153,46 +213,150 @@ run)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2
     fi
-    command -v flock >/dev/null 2>&1 || {
-        echo "flock is required to serialize captures for one destination" >&2
-        exit 2
-    }
-    lock_digest=$(python3 - "$out" <<'PY' || exit 2
+    for required_command in bash cat cmp flock grep mv sed sha256sum timeout tr wc; do
+        command -v "$required_command" >/dev/null 2>&1 || {
+            echo "$required_command is required for a digest-bound capture" >&2
+            exit 2
+        }
+    done
+    # Use a user-private lock directory shared by every checkout.  The digest
+    # names the canonical destination, so two checkouts cannot publish the same
+    # transcript concurrently.
+    capture_uid=$(id -u) || exit 2
+    lock_digest=$(python3 - "$out" "$capture_uid" <<'PY' || exit 2
 import hashlib
 import os
+from pathlib import Path
+import stat
 import sys
 
-print(hashlib.sha256(os.fsencode(os.path.realpath(sys.argv[1]))).hexdigest())
+destination = sys.argv[1]
+uid = int(sys.argv[2])
+lock_dir = Path("/tmp") / f"nvdriver-capture-locks-{uid}"
+try:
+    metadata = lock_dir.lstat()
+except FileNotFoundError:
+    try:
+        os.mkdir(lock_dir, 0o700)
+    except FileExistsError:
+        pass
+    metadata = lock_dir.lstat()
+if not stat.S_ISDIR(metadata.st_mode):
+    raise SystemExit(f"capture lock path is not a directory: {lock_dir}")
+if metadata.st_uid != uid:
+    raise SystemExit(f"capture lock directory has the wrong owner: {lock_dir}")
+if stat.S_IMODE(metadata.st_mode) & 0o077:
+    raise SystemExit(f"capture lock directory is not private: {lock_dir}")
+if not metadata.st_mode & stat.S_IWUSR:
+    raise SystemExit(f"capture lock directory is not writable: {lock_dir}")
+canonical = os.path.realpath(destination)
+print(hashlib.sha256(os.fsencode(canonical)).hexdigest())
 PY
 )
-    lock_dir=$repo_root/captures/ours/.locks
-    mkdir -p "$lock_dir" || exit 2
-    exec 8>>"$lock_dir/$lock_digest.lock" || exit 2
+    lock_dir=/tmp/nvdriver-capture-locks-$capture_uid
+    lock_path=$lock_dir/$lock_digest.lock
+    exec 8>>"$lock_path" || exit 2
     flock -n 8 || {
         echo "another capture is already using this destination; refusing to overlap" >&2
         exit 2
     }
-    rm -f "$capture_status".started.* "$capture_status".done.* "$capture_status".tmp.*
-    # Do not destroy any previous diagnostics until all preflight checks pass.
-    private_capture_file "$out"
-    private_capture_file "$stdout"
-    private_capture_file "$stderr"
-    private_capture_file "$verdict"
-    # Apply the explicit library path to the workload, not the timeout supervisor.
-    if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
-        # Pass the path as data and exec the exact argv; env would parse a
-        # workload executable containing "=" as another assignment.
-        set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
-    fi
-    ${CAPTURE_SUDO:-} timeout -k 5 -- "$timeout_s" env \
-        NV_CAPTURE_OUT="$out" NV_CAPTURE_STATUS="$capture_status" \
-        NV_CAPTURE_PCI_BUS_ID="${NV_CAPTURE_PCI_BUS_ID:-}" \
-        LD_PRELOAD="$SHIM_DIR/nv_ioctl_capture.so" "$@" \
-        > "$stdout" 2> "$stderr"
+    [ "/proc/$$/fd/8" -ef "$lock_path" ] || {
+        echo "capture lock file was replaced; refusing a split lock" >&2
+        exit 2
+    }
+    # Every invocation stages into a unique private directory.  Late writers
+    # can only mutate that staged inode; publication copies a stable snapshot.
+    run_base=$CAPTURE_ROOT/.capture-run.$$
+    run_dir=$run_base
+    run_counter=0
+    while ! mkdir "$run_dir" 2>/dev/null; do
+        run_counter=$((run_counter + 1))
+        [ "$run_counter" -le 100 ] || {
+            echo "could not create a unique private capture run directory" >&2
+            exit 2
+        }
+        run_dir=$run_base.$run_counter
+    done
+    chmod 700 "$run_dir" || exit 2
+    staged_out=$run_dir/transcript.jsonl
+    staged_stdout=$run_dir/stdout
+    staged_stderr=$run_dir/stderr
+    staged_verdict=$run_dir/verdict
+    capture_status=$run_dir/status
+    failure_log=$run_dir/failure
+    fork_log=$run_dir/forks
+    private_capture_file "$staged_out"
+    private_capture_file "$staged_stdout"
+    private_capture_file "$staged_stderr"
+    private_capture_file "$staged_verdict"
+    private_capture_file "$failure_log"
+    private_capture_file "$fork_log"
+    echo "capture run evidence: $run_dir" >&2
+    # Open the run-level failure and fork channels inside the optional elevated
+    # context, then exec the exact workload argv.  The timeout supervisor and
+    # this launcher never load the capture shim.
+    launcher='
+failure_file=$1
+fork_file=$2
+shim=$3
+capture_out=$4
+capture_status=$5
+pci_bus_id=$6
+library_path=$7
+shift 7
+exec 19>>"$failure_file" || { echo "could not open capture failure channel" >&2; exit 126; }
+exec 20>>"$fork_file" || { echo "could not open capture fork channel" >&2; exit 126; }
+export LD_PRELOAD="$shim"
+export NV_CAPTURE_OUT="$capture_out"
+export NV_CAPTURE_STATUS="$capture_status"
+export NV_CAPTURE_PCI_BUS_ID="$pci_bus_id"
+export NV_CAPTURE_FAILURE_FD=19
+export NV_CAPTURE_FORK_FD=20
+if [ -n "$library_path" ]; then export LD_LIBRARY_PATH="$library_path"; fi
+exec -- "$@"
+'
+    set -- bash -p -c "$launcher" _ \
+        "$failure_log" "$fork_log" "$SHIM_DIR/nv_ioctl_capture.so" \
+        "$staged_out" "$capture_status" "${NV_CAPTURE_PCI_BUS_ID:-}" \
+        "${NV_CAPTURE_LIBRARY_PATH:-}" "$@"
+    # shellcheck disable=SC2086
+    ${CAPTURE_SUDO:-} timeout -k 5 -- "$timeout_s" "$@" \
+        > "$staged_stdout" 2> "$staged_stderr"
     rc=$?
-    records=$(wc -l < "$out" | tr -d '[:space:]')
     verdict_status=0
     capture_result=complete
+    if [ -s "$failure_log" ] || grep -q '^capture failure phase=' "$staged_stderr"; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture writer reported an internal failure" >&2
+    fi
+    if grep -Ev '^fork pid=[0-9][0-9]*$' "$fork_log" >/dev/null 2>&1; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture fork log is malformed" >&2
+    fi
+    # A forked child is registered in the fork channel before it can write.
+    # Require every such child to exit before certifying the staged snapshot.
+    fork_pids=$(sed -n 's/^fork pid=\([0-9][0-9]*\)$/\1/p' "$fork_log")
+    remaining_fork_pids=$fork_pids
+    fork_wait=0
+    while [ -n "$remaining_fork_pids" ] && [ "$fork_wait" -lt 20 ]; do
+        still_alive=
+        for child_pid in $remaining_fork_pids; do
+            if pid_is_running "$child_pid"; then
+                still_alive="$still_alive $child_pid"
+            fi
+        done
+        remaining_fork_pids=$still_alive
+        [ -n "$remaining_fork_pids" ] || break
+        sleep 0.05
+        fork_wait=$((fork_wait + 1))
+    done
+    if [ -n "$remaining_fork_pids" ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture workload left a descendant running" >&2
+    fi
     started_count=0
     done_count=0
     for started in "$capture_status".started.*; do
@@ -200,13 +364,19 @@ PY
         started_count=$((started_count + 1))
         writer_pid=${started##*.}
         done_file=$capture_status.done.$writer_pid
-        if ! grep -Eq "^started pid=$writer_pid$" "$started" || \
-           ! grep -Eq "^complete=1 pid=$writer_pid$" "$done_file" || \
-           [ "$(tail -c 1 "$done_file" 2>/dev/null | od -An -t x1 | tr -d ' \n')" != "0a" ]; then
+        case "$writer_pid" in
+        ""|*[!0-9]*)
+            verdict_status=2
+            capture_result=failed
+            echo "capture writer registration has an invalid PID" >&2
+            continue
+            ;;
+        esac
+        if ! printf 'started pid=%s\n' "$writer_pid" | cmp -s - "$started" || \
+           ! printf 'complete=1 pid=%s\n' "$writer_pid" | cmp -s - "$done_file"; then
             verdict_status=2
             capture_result=failed
             echo "capture writer $writer_pid did not complete its transcript" >&2
-            continue
         fi
     done
     for done_file in "$capture_status".done.*; do
@@ -222,19 +392,52 @@ PY
         capture_result=failed
         echo "capture writer completion records do not match" >&2
     fi
-    digest_line=$(sha256sum < "$out" 2>/dev/null) || verdict_status=2
-    if [ "$verdict_status" -eq 0 ]; then
-        transcript_sha256=${digest_line%% *}
+    staged_records=$(wc -l < "$staged_out" | tr -d '[:space:]')
+    staged_digest_line=$(sha256sum < "$staged_out" 2>/dev/null) || verdict_status=2
+    staged_digest=${staged_digest_line%% *}
+    publish_capture_file "$staged_out" "$out" || {
+        verdict_status=2
+        capture_result=failed
+    }
+    publish_capture_file "$staged_stdout" "$stdout" || {
+        verdict_status=2
+        capture_result=failed
+    }
+    publish_capture_file "$staged_stderr" "$stderr" || {
+        verdict_status=2
+        capture_result=failed
+    }
+    published_records=0
+    transcript_sha256=unavailable
+    if [ -f "$out" ]; then
+        published_records=$(wc -l < "$out" | tr -d '[:space:]')
+        published_digest_line=$(sha256sum < "$out" 2>/dev/null) || published_digest_line=
+        transcript_sha256=${published_digest_line%% *}
+        if [ "$published_records" != "$staged_records" ] || \
+           [ "$transcript_sha256" != "$staged_digest" ]; then
+            verdict_status=2
+            capture_result=failed
+            echo "published capture transcript differs from its staged snapshot" >&2
+        fi
     else
-        transcript_sha256=unavailable
+        verdict_status=2
+        capture_result=failed
     fi
     printf 'exit=%s records=%s capture=%s sha256=%s\n' \
-        "$rc" "$records" "$capture_result" "$transcript_sha256" > "$verdict" || verdict_status=2
-    chmod 600 "$verdict" || verdict_status=2
+        "$rc" "$published_records" "$capture_result" "$transcript_sha256" \
+        > "$staged_verdict" || verdict_status=2
+    chmod 600 "$staged_verdict" || verdict_status=2
+    publish_capture_file "$staged_verdict" "$verdict" || {
+        verdict_status=2
+        capture_result=failed
+    }
+    if [ "$capture_result" != complete ]; then
+        verdict_status=2
+    fi
     if [ "$verdict_status" -ne 0 ]; then
         echo "could not persist a complete capture verdict" >&2
     fi
-    echo "exit=$rc records=$records capture=$capture_result sha256=$transcript_sha256"
+    echo "exit=$rc records=$published_records capture=$capture_result sha256=$transcript_sha256"
     # Keep launch failures (125/126/127), timeouts (124), and signal kills (>=128) fatal
     # even when NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits expected non-zero driver exits.
     # Propagate those statuses even if verdict persistence failed, so the caller
@@ -247,7 +450,7 @@ PY
         exit "$verdict_status"
     fi
     if [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = "1" ]; then
-        if [ "$rc" -ne 0 ] && [ "$records" -eq 0 ]; then
+        if [ "$rc" -ne 0 ] && [ "$published_records" -eq 0 ]; then
             echo "capture exited non-zero ($rc) with 0 ioctl records; refusing to accept empty capture" >&2
             exit "$rc"
         fi

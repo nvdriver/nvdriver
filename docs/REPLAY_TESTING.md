@@ -24,10 +24,12 @@ out, confirm that its surviving workload has exited before retrying; never
 remove or replace the lock file to force progress.
 
 Completed run directories are retained because they contain unmasked payloads
-and machine identifiers.  After payload coverage, review, and any baseline
-acceptance are complete and disposal is explicitly approved, the operator may
-remove a completed run directory individually.  Preserve failed runs and runs
-still under review.  Never remove `captures/ours/.replay.lock`.
+and machine identifiers.  Live replay prints its `replay.XXXXXX` directory;
+direct captures print their private `.capture-run.*` evidence directory.  After
+payload coverage, review, and any baseline acceptance are complete and disposal
+is explicitly approved, the operator may remove a completed run directory
+individually.  Preserve failed runs and runs still under review.  Never remove
+`captures/ours/.replay.lock` or the user-private destination-lock directory.
 
 ## Compare saved recordings offline
 
@@ -113,11 +115,16 @@ legacy entries are not matched exactly as stored.
 ## Protect raw captures
 
 Raw JSONL files contain unmasked RM payloads and machine-specific identifiers,
-including the GPU UUID.  `capture_stock.sh run` now applies `umask 077` and
-creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
-`0600`; this also tightens the mode of existing files.  `NV_CAPTURE_ROOT`
-lets one invocation use a private artifact root.  The preload library is
-always compiled into a unique mode-`0700` run directory under this checkout's
+including the GPU UUID.  `capture_stock.sh run` applies `umask 077` and
+publishes its raw JSONL, stdout, stderr, and verdict as mode-`0600` files; it
+also tightens the mode of existing final artifacts.  `NV_CAPTURE_ROOT` lets one
+invocation use a private artifact root.  Each direct capture first writes to a
+unique mode-`0700` `.capture-run.*` directory under that root and publishes a
+copy of the staged snapshot; a late descendant can therefore modify only its
+private staged evidence, not a successor's final transcript.  The private run
+directory contains the per-writer status records, failure channel, and fork
+records and is retained with the raw evidence.  The preload library is always
+compiled into a separate unique mode-`0700` directory under this checkout's
 trusted `captures/.build` tree and removed after the capture; it is never built
 under the operator-selected artifact root.  Consequently an artifact root may
 contain whitespace, colons, or dollar signs.  The checkout's own build path
@@ -125,6 +132,15 @@ must still contain none of those because `LD_PRELOAD` splits on whitespace and
 colons and expands loader tokens such as `$ORIGIN`, `$LIB`, and `$PLATFORM`.
 `replay_live.sh` uses the artifact-root control for its run-specific candidate
 captures.
+
+Direct captures use a canonical-destination lock in a user-private common
+runtime directory, so two checkouts cannot publish the same final transcript
+concurrently.  The lock covers staging, workload execution, snapshot
+verification, and final publication.  The workload launcher reserves file
+descriptors 19 and 20 for the run-level failure and fork channels; do not close
+or reuse them in a captured workload.  Any failure-channel record, missing or
+mismatched writer completion, surviving descendant, or published-digest
+mismatch makes `capture=complete` ineligible.
 
 For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
 set `umask 077` **before** either workload starts, then direct both
@@ -705,12 +721,17 @@ The comparison does not validate GPU execution or memory contents.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   The preload library is built under the checkout's trusted `captures/.build` tree, never under the selected artifact root.
-  Each actual capture writer atomically publishes `.status.started.PID` and
-  `.status.done.PID` records; the timeout supervisor does not load the shim.
-  The verdict records `capture=complete` only when every registered writer
-  completed successfully, plus the SHA-256 digest and record count of the
-  completed transcript.  Direct captures to one destination are serialized
-  across truncation, workload execution, and verdict publication.
+  Each invocation stages into a unique private run directory.  Actual capture
+  writers atomically publish per-PID `status.started.PID` and
+  `status.done.PID` records there; forked writers register before their first
+  transcript write.  The timeout supervisor does not load the shim.  The
+  run-level failure and fork channels are opened inside the optional elevated
+  context.  The verdict records `capture=complete` only when every registered
+  writer completed, every forked descendant exited, the failure channel is
+  empty, and the published copy matches the staged SHA-256 digest and record
+  count.  Direct captures to one destination are serialized across the whole
+  staging, workload, verification, and publication span, including across
+  separate checkouts.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
   `diff` aligns a candidate with it step by step, can require a digest-bound companion verdict, and gates on a baseline.
@@ -722,11 +743,13 @@ The comparison does not validate GPU execution or memory contents.
   `replay_live.sh --update` or `replay_diff.py diff --update-baseline` (not committed).
   Ordinary comparisons report new and resolved divergences without rewriting the baseline;
   an explicit update can add or remove accepted divergences.  Updates publish an
-  atomic replacement, so a failed write preserves the previous baseline and an
-  existing mode is retained.  A baseline must be a regular, singly linked file
-  owned by the updater; symlinks, hard links, and a JSON report aliasing the
-  baseline are rejected.  Atomic publication therefore requires authority to
-  replace entries in the baseline directory.
+  atomic replacement, so a failed write preserves the previous baseline.  The
+  destination directory must be owned by the updater and must not be group- or
+  world-writable.  A baseline must be a regular, singly linked file owned by
+  the updater; symlinks and hard links are rejected.  Publication retains the
+  existing owner, group, and mode, then verifies the exact inode exchanged at
+  the destination.  A JSON report that aliases the baseline is rejected before
+  either output is written.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.

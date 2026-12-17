@@ -17,16 +17,19 @@ and params size, RM_FREE, and every other ioctl keyed by node kind and request n
 Opaque handles, addresses and pids are never compared unless explicitly inspected via pout masks.
 """
 import argparse
-import difflib
+import ctypes
 from collections import Counter
+import difflib
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import struct
 import sys
-import tempfile
 from pathlib import Path
 
 NODE = {
@@ -143,39 +146,326 @@ def load_raw(path, *, keep_payload=False, expected_sha256=None):
     ]
 
 
-def atomic_write_json(path, data, *, preserve_identity=False):
-    """Publish JSON atomically, preserving the old file if any write fails."""
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+RENAME_EXCHANGE = 2
+
+
+class _OutputIdentityError(OSError):
+    """An output path changed identity while it was being published."""
+
+    def __init__(self, message, preserved_temporary=None):
+        super().__init__(message)
+        self.preserved_temporary = preserved_temporary
+
+
+def _renameat2(old_dir_fd, old_name, new_dir_fd, new_name, flags):
+    """Call Linux renameat2 without silently weakening the publication policy."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = libc.renameat2
+    except (AttributeError, OSError) as exc:
+        raise OSError(errno.ENOSYS, "renameat2 is required for atomic output publication") from exc
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        old_dir_fd,
+        os.fsencode(old_name),
+        new_dir_fd,
+        os.fsencode(new_name),
+        flags,
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), old_name)
+
+
+def _open_parent_directory(path):
     target = Path(path)
-    mode = 0o600
-    if target.exists() or target.is_symlink():
-        if target.is_symlink():
-            raise ValueError(f"refusing to replace symlink {target}")
-        metadata = target.stat()
-        if not stat.S_ISREG(metadata.st_mode):
-            raise ValueError(f"refusing to replace non-regular file {target}")
-        if preserve_identity:
-            if metadata.st_nlink != 1:
-                raise ValueError(f"refusing to replace multiply-linked file {target}")
-            if metadata.st_uid != os.geteuid():
-                raise PermissionError(f"refusing to replace file owned by another user: {target}")
-        mode = stat.S_IMODE(metadata.st_mode)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(
-        prefix=f".{target.name}.", dir=target.parent, text=True
+    name = target.name
+    if name in ("", ".", ".."):
+        raise ValueError(f"invalid output filename: {path}")
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    metadata = os.fstat(fd)
+    if metadata.st_uid != os.geteuid():
+        os.close(fd)
+        raise PermissionError(
+            f"refusing output directory not owned by the updater: {parent}"
+        )
+    if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        os.close(fd)
+        raise PermissionError(
+            f"refusing group/world-writable output directory: {parent}"
+        )
+    return fd, name
+
+
+def _paths_alias(first, second):
+    """Return whether two paths name one file, failing closed on stat errors."""
+    first_path = Path(first)
+    second_path = Path(second)
+    if os.path.realpath(first_path) == os.path.realpath(second_path):
+        return True
+    try:
+        return os.path.samefile(first_path, second_path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise OSError(
+            f"cannot compare output paths {first_path} and {second_path}: {exc}"
+        ) from exc
+
+
+def _path_identity(path):
+    try:
+        fd = os.open(
+            path,
+            os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_PATH", 0),
+        )
+    except FileNotFoundError:
+        return None
+    try:
+        metadata = os.fstat(fd)
+        return metadata.st_dev, metadata.st_ino
+    finally:
+        os.close(fd)
+
+
+def _snapshot_output(dir_fd, name):
+    """Pin an existing output entry without following its final symlink."""
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY
+            | os.O_CLOEXEC
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_PATH", 0),
+            dir_fd=dir_fd,
+        )
+    except FileNotFoundError:
+        return None, None
+    metadata = os.fstat(fd)
+    if not stat.S_ISREG(metadata.st_mode):
+        os.close(fd)
+        raise ValueError(f"refusing to replace non-regular output {name}")
+    if metadata.st_nlink != 1:
+        os.close(fd)
+        raise ValueError(f"refusing to replace multiply-linked output {name}")
+    if metadata.st_uid != os.geteuid():
+        os.close(fd)
+        raise PermissionError(
+            f"refusing to replace output owned by another user: {name}"
+        )
+    return fd, metadata
+
+
+def _write_all(fd, payload):
+    written = 0
+    while written < len(payload):
+        try:
+            count = os.write(fd, payload[written:])
+        except InterruptedError:
+            continue
+        if count <= 0:
+            raise OSError("short write while publishing JSON output")
+        written += count
+
+
+def _prepare_temporary(dir_fd, name, data, old_metadata):
+    temporary_name = f".{name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+    fd = os.open(
+        temporary_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+        0o600,
+        dir_fd=dir_fd,
     )
     try:
-        with os.fdopen(fd, "w") as fh:
-            json.dump(data, fh, indent=0)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(temporary, mode)
-        os.replace(temporary, target)
+        payload = json.dumps(data, indent=0).encode("utf-8")
+        _write_all(fd, payload)
+        if old_metadata is None:
+            os.fchmod(fd, 0o600)
+        else:
+            # fchown can clear set-id bits, so restore the exact mode afterwards.
+            os.fchown(fd, old_metadata.st_uid, old_metadata.st_gid)
+            os.fchmod(fd, stat.S_IMODE(old_metadata.st_mode))
+        os.fsync(fd)
     except BaseException:
+        os.close(fd)
         try:
-            os.unlink(temporary)
+            os.unlink(temporary_name, dir_fd=dir_fd)
         except FileNotFoundError:
             pass
         raise
+    os.close(fd)
+    return temporary_name
+
+
+def _same_published_inode(metadata, expected):
+    return (
+        metadata.st_dev == expected.st_dev
+        and metadata.st_ino == expected.st_ino
+        and metadata.st_mode == expected.st_mode
+        and metadata.st_nlink == expected.st_nlink
+        and metadata.st_uid == expected.st_uid
+        and metadata.st_gid == expected.st_gid
+        and metadata.st_size == expected.st_size
+        and metadata.st_mtime_ns == expected.st_mtime_ns
+    )
+
+
+def _publish_temporary(dir_fd, name, temporary_name, old_metadata):
+    if old_metadata is None:
+        _renameat2(
+            dir_fd,
+            temporary_name,
+            dir_fd,
+            name,
+            RENAME_NOREPLACE,
+        )
+        return
+    _renameat2(
+        dir_fd,
+        temporary_name,
+        dir_fd,
+        name,
+        RENAME_EXCHANGE,
+    )
+    displaced = os.stat(temporary_name, dir_fd=dir_fd, follow_symlinks=False)
+    if _same_published_inode(displaced, old_metadata):
+        os.unlink(temporary_name, dir_fd=dir_fd)
+        return
+    # The path changed after it was inspected. Restore the successor that the
+    # exchange displaced and refuse to install the new policy.
+    try:
+        os.replace(temporary_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except OSError as exc:
+        raise _OutputIdentityError(
+            f"output {name} changed during publication and could not be restored",
+            preserved_temporary=(dir_fd, temporary_name),
+        ) from exc
+    raise _OutputIdentityError(f"output {name} changed during publication")
+
+
+def atomic_write_json_outputs(outputs, *, forbidden_paths=()):
+    """Publish one or more JSON outputs under pinned, locked destinations."""
+    outputs = list(outputs)
+    if not outputs:
+        return
+    for index, (path, _) in enumerate(outputs):
+        for other_path, _ in outputs[index + 1:]:
+            if _paths_alias(path, other_path):
+                raise ValueError(
+                    f"output paths must name different files: {path} and {other_path}"
+                )
+        for forbidden in forbidden_paths:
+            if _paths_alias(path, forbidden):
+                raise ValueError(
+                    f"refusing output path {path} because it aliases {forbidden}"
+                )
+
+    directory_fds = []
+    destinations = []
+    snapshots = []
+    temporary_names = []
+    try:
+        by_identity = {}
+        for path, _ in outputs:
+            dir_fd, name = _open_parent_directory(path)
+            metadata = os.fstat(dir_fd)
+            identity = metadata.st_dev, metadata.st_ino
+            if identity not in by_identity:
+                by_identity[identity] = dir_fd
+                directory_fds.append(dir_fd)
+            else:
+                os.close(dir_fd)
+                dir_fd = by_identity[identity]
+            destinations.append((path, dir_fd, name))
+        for _, dir_fd in sorted(
+            ((os.fstat(fd).st_dev, os.fstat(fd).st_ino), fd)
+            for fd in directory_fds
+        ):
+            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        for dir_fd in directory_fds:
+            metadata = os.fstat(dir_fd)
+            if metadata.st_uid != os.geteuid() or metadata.st_mode & (
+                stat.S_IWGRP | stat.S_IWOTH
+            ):
+                raise PermissionError("output directory trust changed during locking")
+
+        for path, dir_fd, name in destinations:
+            old_fd, old_metadata = _snapshot_output(dir_fd, name)
+            snapshots.append((old_fd, old_metadata))
+            if old_metadata is not None:
+                identity = old_metadata.st_dev, old_metadata.st_ino
+                for other_fd, other_metadata in snapshots[:-1]:
+                    if other_metadata is not None and (
+                        other_metadata.st_dev,
+                        other_metadata.st_ino,
+                    ) == identity:
+                        raise ValueError(
+                            f"output paths must name different files: {path}"
+                        )
+                for forbidden in forbidden_paths:
+                    forbidden_identity = _path_identity(forbidden)
+                    if forbidden_identity == identity:
+                        raise ValueError(
+                            f"refusing output path {path} because it aliases {forbidden}"
+                        )
+
+        for index, ((path, dir_fd, name), (_, old_metadata)) in enumerate(
+            zip(destinations, snapshots)
+        ):
+            temporary_names.append(
+                (
+                    dir_fd,
+                    _prepare_temporary(dir_fd, name, outputs[index][1], old_metadata),
+                )
+            )
+        for index, ((path, dir_fd, name), (_, old_metadata)) in enumerate(
+            zip(destinations, snapshots)
+        ):
+            temporary_name = temporary_names[index][1]
+            _publish_temporary(dir_fd, name, temporary_name, old_metadata)
+        for dir_fd in directory_fds:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+    except BaseException as exc:
+        preserved = getattr(exc, "preserved_temporary", None)
+        for dir_fd, temporary_name in temporary_names:
+            if preserved == (dir_fd, temporary_name):
+                continue
+            try:
+                os.unlink(temporary_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+        raise
+    finally:
+        for old_fd, _ in snapshots:
+            if old_fd is not None:
+                os.close(old_fd)
+        for dir_fd in directory_fds:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(dir_fd)
+
+
+def atomic_write_json(path, data, *, preserve_identity=True):
+    """Publish JSON atomically, preserving the old file if any write fails."""
+    if not preserve_identity:
+        raise ValueError("strict output identity is required")
+    atomic_write_json_outputs([(path, data)])
 
 
 def cmd_golden(a):
@@ -420,18 +710,22 @@ def cmd_diff(a):
     if a.update_baseline and not a.baseline:
         print("error: --update-baseline requires --baseline", file=sys.stderr)
         return 2
-    if a.baseline and a.json_report:
-        baseline_path = Path(a.baseline)
-        report_path = Path(a.json_report)
-        same_file = baseline_path.resolve() == report_path.resolve()
-        if not same_file and baseline_path.exists() and report_path.exists():
-            try:
-                same_file = os.path.samefile(baseline_path, report_path)
-            except OSError:
-                same_file = False
-        if same_file:
+    mask_target = DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)
+    output_paths = [Path(path) for path in (a.json_report, a.baseline) if path]
+    try:
+        for path in output_paths:
+            if _paths_alias(path, mask_target):
+                print(
+                    f"error: refusing output path {path} because it aliases masks file {mask_target}",
+                    file=sys.stderr,
+                )
+                return 2
+        if a.baseline and a.json_report and _paths_alias(a.baseline, a.json_report):
             print("error: --json-report and --baseline must name different files", file=sys.stderr)
             return 2
+    except OSError as exc:
+        print(f"error: cannot validate output destinations: {exc}", file=sys.stderr)
+        return 2
     expected_sha256 = None
     expected_records = None
     if a.require_verdict:
@@ -509,27 +803,19 @@ def cmd_diff(a):
           f"divergences {len(issues)} (new {len(new)}, fixed {len(fixed)})")
     for i in new[: a.limit]:
         print("  NEW", i)
+    outputs = []
     if a.json_report:
-        mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
-        if Path(a.json_report).resolve() == mask_target:
-            print(f"error: refusing to overwrite masks file {mask_target} with --json-report", file=sys.stderr)
-            return 2
         report = {"metrics": metrics, "divergences": issues, "new": new, "fixed": sorted(fixed)}
+        outputs.append((a.json_report, report))
+    if a.update_baseline:
+        outputs.append((a.baseline, sorted(issues)))
+    if outputs:
         try:
-            atomic_write_json(a.json_report, report)
+            atomic_write_json_outputs(outputs, forbidden_paths=[mask_target])
         except (OSError, ValueError) as exc:
-            print(f"error: could not atomically replace report {a.json_report}: {exc}", file=sys.stderr)
+            print(f"error: could not atomically publish output: {exc}", file=sys.stderr)
             return 2
     if a.update_baseline:
-        mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
-        if Path(a.baseline).resolve() == mask_target:
-            print(f"error: refusing to overwrite masks file {mask_target} with --baseline", file=sys.stderr)
-            return 2
-        try:
-            atomic_write_json(a.baseline, sorted(issues), preserve_identity=True)
-        except (OSError, ValueError) as exc:
-            print(f"error: could not atomically replace baseline {a.baseline}: {exc}", file=sys.stderr)
-            return 2
         print("baseline written", a.baseline)
         return 0
     return 1 if new else 0

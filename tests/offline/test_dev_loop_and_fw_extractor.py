@@ -336,9 +336,17 @@ class TestDevLoopScripts(unittest.TestCase):
             fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
             fake_sudo.chmod(0o755)
             workload = root / "work=load"
-            workload.write_text('#!/bin/sh\nprintf "%s\\n" "$LD_LIBRARY_PATH"\nprintf "<%s>\\n" "$@"\n')
+            workload.write_text(
+                "#!/bin/sh\n"
+                "pid=$$\n"
+                "printf 'started pid=%s\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
+                "printf 'complete=1 pid=%s\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "printf \"%s\\n\" \"$LD_LIBRARY_PATH\"\n"
+                "printf \"<%s>\\n\" \"$@\"\n"
+            )
             workload.chmod(0o755)
-            writer = fake_capture_writer(root)
             explicit = str(root / "versioned libs")
             env = {"PATH": os.environ["PATH"], "LC_ALL": "C",
                    "CAPTURE_SUDO": str(fake_sudo), "CAPTURE_TIMEOUT": "10",
@@ -347,7 +355,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 with self.subTest(args=args):
                     proc = subprocess.run(
                         ["sh", str(tools / "capture_stock.sh"), "run", "equals", "--",
-                         str(writer), str(workload), *args], env=env, capture_output=True, text=True,
+                         str(workload), *args], env=env, capture_output=True, text=True,
                         timeout=20,
                     )
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

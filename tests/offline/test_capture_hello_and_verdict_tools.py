@@ -147,6 +147,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
                 "  fi\n"
                 "fi\n"
+                "if [ \"${FAKE_FAILURE:-0}\" = 1 ]; then\n"
+                "  printf 'capture failure phase=fake pid=%s\\n' \"$$\" >&19\n"
+                "fi\n"
                 "exec \"$@\"\n"
             )
             fake_writer.chmod(0o755)
@@ -156,6 +159,12 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact = tmp_root / f"captures/sub/ok_case.{suffix}"
                 artifact.write_text("old private data\n")
                 artifact.chmod(0o644)
+            victim_artifacts = []
+            for suffix in ("jsonl", "stdout", "stderr", "verdict"):
+                artifact = tmp_root / f"captures/sub/ok_case.status.started.victim.{suffix}"
+                artifact.write_text(f"victim {suffix}\n")
+                artifact.chmod(0o600)
+                victim_artifacts.append((artifact, f"victim {suffix}\n"))
             ok = subprocess.run(
                 ["sh", tmp_script, "run", "sub/ok_case", "--", str(fake_writer),
                  "sh", "-c", "echo hi"],
@@ -174,15 +183,19 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     (tmp_root / "captures/sub/ok_case.jsonl").read_bytes()
                 ).hexdigest(),
             )
+            run_dirs = list((tmp_root / "captures").glob(".capture-run.*"))
+            self.assertEqual(len(run_dirs), 1)
             self.assertEqual(
-                len(list((tmp_root / "captures/sub").glob("ok_case.status.started.*"))), 1
+                len(list(run_dirs[0].glob("status.started.*"))), 1
             )
             self.assertEqual(
-                len(list((tmp_root / "captures/sub").glob("ok_case.status.done.*"))), 1
+                len(list(run_dirs[0].glob("status.done.*"))), 1
             )
             for suffix in ("jsonl", "stdout", "stderr", "verdict"):
                 mode = (tmp_root / f"captures/sub/ok_case.{suffix}").stat().st_mode & 0o777
                 self.assertEqual(mode, 0o600, f"ok_case.{suffix} mode={mode:o}")
+            for artifact, contents in victim_artifacts:
+                self.assertEqual(artifact.read_text(), contents)
 
             # A caller can isolate one invocation's artifacts.  The preload
             # library stays under the trusted checkout and is removed afterward.
@@ -247,6 +260,31 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 partial_writer.stdout + partial_writer.stderr,
             )
             self.assertIn("capture writer", partial_writer.stderr)
+
+            failure_channel = subprocess.run(
+                [
+                    "sh",
+                    tmp_script,
+                    "run",
+                    "failure_channel",
+                    "--",
+                    str(fake_writer),
+                    "true",
+                ],
+                env=capture_env(FAKE_FAILURE="1"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                failure_channel.returncode, 2,
+                failure_channel.stdout + failure_channel.stderr,
+            )
+            self.assertIn("internal failure", failure_channel.stderr)
+            self.assertTrue(
+                (tmp_root / "captures/failure_channel.verdict").read_text().startswith(
+                    "exit=0 records=0 capture=failed sha256="
+                )
+            )
 
             # Artifact-root names are ordinary file-system paths, not LD_PRELOAD
             # values.  Spaces, colons, dollar tokens, and a trailing newline are
@@ -492,6 +530,176 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
+
+    def test_direct_capture_lock_is_global_across_checkouts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shared_root = root / "shared-captures"
+            shared_root.mkdir()
+            checkouts = []
+            for index in range(2):
+                checkout = root / f"checkout-{index}"
+                tools = checkout / "tools/ioctl_capture"
+                tools.mkdir(parents=True)
+                for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                    (tools / name).write_text(
+                        (ROOT / "tools/ioctl_capture" / name).read_text()
+                    )
+                checkouts.append(checkout)
+            writer = root / "fake-writer.sh"
+            writer.write_text(
+                "#!/bin/sh\n"
+                "pid=$$\n"
+                "printf 'started pid=%s\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
+                "printf 'complete=1 pid=%s\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "exec \"$@\"\n"
+            )
+            writer.chmod(0o755)
+            started = root / "first.started"
+            release = root / "first.release.fifo"
+            os.mkfifo(release)
+            second_started = root / "second.started"
+            first = subprocess.Popen(
+                [
+                    "sh",
+                    str(checkouts[0] / "tools/ioctl_capture/capture_stock.sh"),
+                    "run",
+                    "shared",
+                    "--",
+                    str(writer),
+                    "sh",
+                    "-c",
+                    'touch "$FIRST_MARKER"; read release < "$RELEASE_MARKER"',
+                ],
+                env=capture_env(
+                    NV_CAPTURE_ROOT=str(shared_root),
+                    FIRST_MARKER=str(started),
+                    RELEASE_MARKER=str(release),
+                ),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(started.exists(), "first capture did not start")
+                second = subprocess.run(
+                    [
+                        "sh",
+                        str(checkouts[1] / "tools/ioctl_capture/capture_stock.sh"),
+                        "run",
+                        "shared",
+                        "--",
+                        str(writer),
+                        "sh",
+                        "-c",
+                        'touch "$SECOND_MARKER"',
+                    ],
+                    env=capture_env(
+                        NV_CAPTURE_ROOT=str(shared_root),
+                        SECOND_MARKER=str(second_started),
+                    ),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
+                self.assertIn("another capture is already using", second.stderr)
+                self.assertFalse(second_started.exists())
+            finally:
+                release_fd = None
+                deadline = time.monotonic() + 5
+                while release_fd is None and time.monotonic() < deadline:
+                    try:
+                        release_fd = os.open(release, os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError:
+                        time.sleep(0.02)
+                if release_fd is not None:
+                    os.write(release_fd, b"release\n")
+                    os.close(release_fd)
+                first.wait(timeout=5)
+                first.stdout.close()
+                first.stderr.close()
+            self.assertEqual(first.returncode, 0)
+            verdict = (shared_root / "shared.verdict").read_text()
+            digest = hashlib.sha256((shared_root / "shared.jsonl").read_bytes()).hexdigest()
+            self.assertTrue(verdict.startswith("exit=0 records=0 capture=complete "))
+            self.assertIn(f"sha256={digest}", verdict)
+
+    def test_late_writer_cannot_contaminate_a_successor_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools/ioctl_capture"
+            tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                (tools / name).write_text(
+                    (ROOT / "tools/ioctl_capture" / name).read_text()
+                )
+            script = str(tools / "capture_stock.sh")
+            writer = root / "fake-writer.sh"
+            writer.write_text(
+                "#!/bin/sh\n"
+                "pid=$$\n"
+                "printf 'started pid=%s\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
+                "printf 'complete=1 pid=%s\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "exec \"$@\"\n"
+            )
+            writer.chmod(0o755)
+            first = subprocess.run(
+                [
+                    "sh",
+                    script,
+                    "run",
+                    "shared",
+                    "--",
+                    str(writer),
+                    "sh",
+                    "-c",
+                    '(exec 8>&-; sleep 2; printf "late\\n" >> "$NV_CAPTURE_OUT") & exit 0',
+                ],
+                env=capture_env(),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+            first_run_dirs = list((root / "captures").glob(".capture-run.*"))
+            self.assertEqual(len(first_run_dirs), 1)
+
+            second = subprocess.run(
+                [
+                    "sh",
+                    script,
+                    "run",
+                    "shared",
+                    "--",
+                    str(writer),
+                    "sh",
+                    "-c",
+                    'printf "successor\\n" >> "$NV_CAPTURE_OUT"',
+                ],
+                env=capture_env(),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            expected = b"successor\n"
+            self.assertEqual((root / "captures/shared.jsonl").read_bytes(), expected)
+            verdict = (root / "captures/shared.verdict").read_text()
+            self.assertIn(
+                f"sha256={hashlib.sha256(expected).hexdigest()}",
+                verdict,
+            )
+            time.sleep(1.5)
+            staged = (first_run_dirs[0] / "transcript.jsonl").read_bytes()
+            self.assertIn(b"late\n", staged)
+            self.assertEqual((root / "captures/shared.jsonl").read_bytes(), expected)
 
     def test_capture_signal_traps_preserve_signal_status(self) -> None:
         source = (ROOT / "tools/ioctl_capture/capture_stock.sh").read_text()
