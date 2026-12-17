@@ -1,0 +1,485 @@
+//! The replayable fault buffer of a GA10x/AD10x GPU run by GSP-RM, registered and serviced through master's pure
+//! `nv_rs_core::uvm::r620_service` (managed plan stage S3 step b, cancel-only): the kernel side supplies the memory,
+//! the GET/PUT registers and packets, the pushes on the UVM kernel channel (`uvm_kchan`) and the lock.
+//!
+//! Stock (615.71.09 and 620.85.02): CPU-RM's `kgmmuFaultBufferReplayableAllocate_IMPL` / `..Destroy_IMPL`
+//! (kern_gmmu.c), reached from the MMU_FAULT_BUFFER object UVM allocates (`nvGpuOpsInitFaultInfo`); UVM's bottom
+//! half `uvm_parent_gpu_service_replayable_faults` (uvm_gpu_replayable_faults.c) with its replays and cancels pushed
+//! on a MEMOPS channel (`uvm_hal_turing_replay_faults` / `cancel_faults_global` / `cancel_faults_va`,
+//! uvm_turing_host.c). The model's own deviations are its own (`r620_service`).
+//!
+//! Where this differs from stock, on purpose:
+//! - The buffer is registered once GSP-RM is up and the UVM kernel channel is ready, not when a UVM client first
+//!   retains the GPU; it goes before GSP-RM does.
+//! - The service lock is the RM API node lock: the pass runs from the fault poll worker (`uvm_node.c`), which holds it,
+//!   as every other caller here does. Faults are polled, not taken from the replayable-fault interrupt.
+//! - No channel is entered in the instance table yet: every fault finds no VA space and is cancelled globally by its
+//!   instance block, as stock does for a fault of a channel it does not know (`push_cancel_on_gpu_global`).
+//!
+//! Off by default (`uvm_r620_faults=0`); 2 registers and services; 1 and 3 are not implemented here (1 is treated as
+//! 0, 3 as 2, both noted). Needs `uvm_kchan=1`.
+
+use core::ptr;
+use core::sync::atomic::{fence, Ordering};
+
+use crate::ga10x::Ga10xGpu;
+use crate::ga10x_gsp::{self, Heap, ENOMEM};
+use crate::ga10x_kchan::{
+    nv_rs_rmapi_os_alloc_pages, nv_rs_rmapi_os_free_pages, nv_rs_rmapi_os_kernel_address,
+    nv_rs_rmapi_os_kernel_map, nv_rs_rmapi_os_page_dma,
+};
+use nv_rs_core::gpu::kchan::MEMORY_CACHED;
+use nv_rs_core::gpu::uvm_push;
+use nv_rs_core::uvm::r620_faults::{
+    self as rf, FaultHw, GmmuStaticInfo, ENTRY_BYTES, VF_FAULT_BUFFER_GET, VF_FAULT_BUFFER_PUT,
+    VF_PAGE_FAULT_CTRL,
+};
+use nv_rs_core::uvm::r620_service::{
+    self as rs, BufferIo, CancelVaMode, Event, Lock, Phys, PhysAperture, RegisterFail, Replay,
+    ServiceIo, ServiceLock, ServiceState, Unregistered, Work,
+};
+
+unsafe extern "C" {
+    fn nv_rs_uvm_r620_faults_param() -> u32;
+}
+
+/// The servicer's state and its batch, on the heap (both are large). Valid all-zero.
+pub(crate) struct Service {
+    st: ServiceState,
+    work: Work,
+}
+
+/// One GPU's buffer. Valid all-zero (none).
+pub(crate) struct UvmR620 {
+    /// GSP-RM may write into the buffer: registered, or the UNREGISTER was not confirmed.
+    gsp_holds: bool,
+    /// A registration failed in this GSP-RM session: not tried again.
+    failed: bool,
+    /// The pages (`nv_rs_rmapi_os_*` token), their CPU mapping and size.
+    token: u64,
+    cpu: *mut u32,
+    bytes: u32,
+    svc: *mut Service,
+}
+
+/// `BufferIo` on a GPU: its internal controls and the buffer's pages.
+struct Buffer<'a> {
+    g: &'a mut Ga10xGpu,
+}
+
+impl BufferIo for Buffer<'_> {
+    fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32> {
+        self.g.internal_control_status(cmd, params)
+    }
+
+    fn alloc_pages(&mut self, pages: u32) -> Result<(), i32> {
+        let r = &mut self.g.uvm_r620;
+        let mut token = 0u64;
+        let bytes = u64::from(pages) << 12;
+        if unsafe {
+            nv_rs_rmapi_os_alloc_pages(u64::from(pages), 0x1000, false, MEMORY_CACHED, &mut token)
+        } != 0
+        {
+            return Err(ENOMEM);
+        }
+        r.token = token;
+        let cpu = if unsafe { nv_rs_rmapi_os_kernel_map(token, bytes) } == 0 {
+            (unsafe { nv_rs_rmapi_os_kernel_address(token) }) as *mut u32
+        } else {
+            ptr::null_mut()
+        };
+        if cpu.is_null() {
+            self.free_pages();
+            return Err(ENOMEM);
+        }
+        // `kgmmuFaultBufferAlloc` zeroes the buffer: no entry is valid before the GPU writes one
+        for i in 0..(bytes / 4) as usize {
+            unsafe { ptr::write_volatile(cpu.add(i), 0) };
+        }
+        let r = &mut self.g.uvm_r620;
+        r.cpu = cpu;
+        r.bytes = bytes as u32;
+        Ok(())
+    }
+
+    fn page_dma(&mut self, index: u32) -> Option<u64> {
+        let mut dma = 0u64;
+        let st = unsafe {
+            nv_rs_rmapi_os_page_dma(
+                self.g.gpu_id,
+                self.g.uvm_r620.token,
+                u64::from(index),
+                &mut dma,
+            )
+        };
+        (st == 0).then_some(dma)
+    }
+
+    fn free_pages(&mut self) {
+        let r = &mut self.g.uvm_r620;
+        if r.token != 0 {
+            unsafe { nv_rs_rmapi_os_free_pages(r.token) };
+        }
+        (r.token, r.cpu, r.bytes) = (0, ptr::null_mut(), 0);
+    }
+}
+
+/// The servicer's view of a GPU: GET/PUT through the VF window, the packets in the CPU mapping, the pushes on the UVM
+/// kernel channel.
+struct Hw<'a> {
+    g: &'a mut Ga10xGpu,
+    /// `relax` steps left in this pass.
+    spins: u32,
+}
+
+/// How many `relax` steps (1 µs each) one pass may spend waiting for an entry's VALID bit.
+const SPIN_BUDGET: u32 = 1000;
+
+impl Hw<'_> {
+    fn word(&self, index: u32, w: u32) -> *mut u32 {
+        let r = &self.g.uvm_r620;
+        let at = (index * (ENTRY_BYTES / 4) + w) as usize;
+        if r.cpu.is_null() || (at + 1) * 4 > r.bytes as usize {
+            return ptr::null_mut();
+        }
+        unsafe { r.cpu.add(at) }
+    }
+
+    fn push(
+        &mut self,
+        f: impl FnOnce(&mut uvm_push::Push<crate::uvm_kchan::Slot<'_>>) -> uvm_push::Result<()>,
+    ) -> Result<(), i32> {
+        crate::uvm_kchan::push_wait(self.g, f)
+    }
+}
+
+const fn push_phys(p: Phys) -> uvm_push::Phys {
+    uvm_push::Phys {
+        address: p.address,
+        aperture: match p.aperture {
+            PhysAperture::Vid => uvm_push::Aperture::Vid,
+            PhysAperture::Sys => uvm_push::Aperture::Sys,
+        },
+    }
+}
+
+impl FaultHw for Hw<'_> {
+    fn read_put(&mut self) -> u32 {
+        self.g.mem.regs.rd(VF_FAULT_BUFFER_PUT)
+    }
+
+    fn read_get(&mut self) -> u32 {
+        self.g.mem.regs.rd(VF_FAULT_BUFFER_GET)
+    }
+
+    fn write_get(&mut self, raw: u32) {
+        self.g.mem.regs.wr(VF_FAULT_BUFFER_GET, raw);
+    }
+
+    fn entry_is_valid(&mut self, index: u32) -> bool {
+        let p = self.word(index, 7);
+        let valid = !p.is_null() && unsafe { ptr::read_volatile(p) } & (1 << 31) != 0;
+        // `smp_mb__after_atomic`: the packet is read after its VALID bit
+        fence(Ordering::Acquire);
+        valid
+    }
+
+    fn read_entry(&mut self, index: u32) -> [u32; 8] {
+        let mut w = [0u32; 8];
+        for (i, v) in w.iter_mut().enumerate() {
+            let p = self.word(index, i as u32);
+            if !p.is_null() {
+                *v = unsafe { ptr::read_volatile(p) };
+            }
+        }
+        w
+    }
+
+    fn clear_valid(&mut self, index: u32) {
+        let p = self.word(index, 7);
+        if !p.is_null() {
+            unsafe { ptr::write_volatile(p, ptr::read_volatile(p) & !(1 << 31)) };
+        }
+    }
+
+    fn relax(&mut self) -> bool {
+        if self.spins == 0 {
+            return false;
+        }
+        self.spins -= 1;
+        ga10x_gsp::busy_us(1);
+        true
+    }
+}
+
+impl ServiceIo for Hw<'_> {
+    // the pass runs under the RM API node lock taken by the poll worker; inside it takes nothing else
+    const TAKES: &'static [Lock] = &[];
+
+    fn cancel_global(&mut self, instance: Phys) -> Result<(), i32> {
+        self.push(|p| p.cancel_faults_global(push_phys(instance)))
+    }
+
+    fn cancel_va(
+        &mut self,
+        pdb: Phys,
+        fault_address: u64,
+        mmu_engine_id: u32,
+        mode: CancelVaMode,
+    ) -> Result<(), i32> {
+        let mode = match mode {
+            CancelVaMode::All => uvm_push::CancelVaMode::All,
+            CancelVaMode::WriteAndAtomic => uvm_push::CancelVaMode::WriteAndAtomic,
+        };
+        self.push(|p| p.cancel_faults_va(push_phys(pdb), fault_address, mmu_engine_id, mode))
+    }
+
+    fn replay(&mut self, replay: Replay) -> Result<(), i32> {
+        let replay = match replay {
+            Replay::Start => uvm_push::Replay::Start,
+            Replay::StartAckAll => uvm_push::Replay::StartAckAll,
+        };
+        self.push(|p| p.replay_faults(replay))
+    }
+
+    fn read_prefetch_ctrl(&mut self) -> Option<u32> {
+        self.g.mem.regs.try_rd(VF_PAGE_FAULT_CTRL).ok()
+    }
+
+    fn write_prefetch_ctrl(&mut self, value: u32) -> bool {
+        self.g.mem.regs.try_wr(VF_PAGE_FAULT_CTRL, value).is_ok()
+    }
+
+    fn now_ns(&mut self) -> u64 {
+        ga10x_gsp::now_ns()
+    }
+
+    fn event(&mut self, e: Event<'_>) {
+        if let Event::Cancelled(f, how) = e {
+            let (kind, at) = match how {
+                rs::Cancel::Global(_) => (0, f.inst_ptr),
+                rs::Cancel::Va(pdb) => (1, pdb),
+            };
+            ga10x_gsp::note(
+                self.g.pci,
+                b"uvm r620: fault cancelled (va, kind 0 global 1 va, instance or pdb, type)\0",
+                f.fault_address,
+                kind,
+                at,
+                f.fault_type as u64,
+            );
+        }
+    }
+}
+
+fn mode() -> u32 {
+    rf::faults_mode(unsafe { nv_rs_uvm_r620_faults_param() })
+}
+
+/// Registers the GPU's replayable buffer once GSP-RM is up and the UVM kernel channel is ready
+/// (`uvm_r620_faults=2`), then starts the poll worker. Failures are logged; the GPU then services no fault.
+#[inline(never)]
+pub(crate) fn link(g: &mut Ga10xGpu) {
+    let m = mode();
+    if m < 2 {
+        return;
+    }
+    let r = &g.uvm_r620;
+    if r.gsp_holds || r.failed {
+        return;
+    }
+    if !crate::uvm_kchan::ready(g) {
+        g.uvm_r620.failed = true;
+        ga10x_gsp::note(
+            g.pci,
+            b"uvm r620: no UVM kernel channel (uvm_kchan=1 needed): not registered\0",
+            0,
+            0,
+            0,
+            0,
+        );
+        return;
+    }
+    if m == 3 {
+        ga10x_gsp::note(
+            g.pci,
+            b"uvm r620: mode 3 not implemented, running cancel-only (mode 2)\0",
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+    let mut info = [0u8; rf::GMMU_GET_STATIC_INFO_PARAMS];
+    let geo = match g.internal_control_status(rf::GMMU_GET_STATIC_INFO_CMD, &mut info) {
+        Ok(0) => GmmuStaticInfo::decode(&info).map(|i| i.replayable()),
+        _ => None,
+    };
+    let Some(Ok(geo)) = geo else {
+        g.uvm_r620.failed = true;
+        ga10x_gsp::error(
+            g.pci,
+            b"uvm r620: no registrable fault buffer size (bytes)\0",
+            u64::from(GmmuStaticInfo::decode(&info).map_or(0, |i| i.replayable_size)),
+            0,
+            0,
+            0,
+        );
+        return;
+    };
+    // Safety: ServiceState and Work are valid all-zero (r620_service).
+    let Some(svc) = (unsafe { Heap::<Service>::zeroed() }) else {
+        g.uvm_r620.failed = true;
+        return;
+    };
+    let Ok(mut params) = ga10x_gsp::Bytes::zeroed(rf::GMMU_REGISTER_FAULT_BUFFER_PARAMS) else {
+        g.uvm_r620.failed = true;
+        return;
+    };
+    let r = rs::register(&mut Buffer { g }, &geo, params.get());
+    match r {
+        Ok(()) => {}
+        Err(e) => {
+            let (code, v) = match e {
+                RegisterFail::Alloc(e) => (1, e as u64),
+                RegisterFail::TooManyPages(n) => (2, u64::from(n)),
+                RegisterFail::Dma(i) => (3, u64::from(i)),
+                RegisterFail::Params => (4, 0),
+                RegisterFail::Status(s) => (5, u64::from(s)),
+                // no answer: GSP-RM may hold the pages, they stay until it is stopped
+                RegisterFail::NoAnswer(e) => {
+                    g.uvm_r620.gsp_holds = true;
+                    (6, e as u64)
+                }
+            };
+            g.uvm_r620.failed = true;
+            ga10x_gsp::error(
+                g.pci,
+                b"uvm r620: REGISTER_FAULT_BUFFER failed (kind, value)\0",
+                code,
+                v,
+                0,
+                0,
+            );
+            return;
+        }
+    }
+    let svc = svc.into_raw();
+    let ctx = rs::decode_ctx(0, 0, 48);
+    unsafe { (*svc).st = ServiceState::new(geo.max_faults, ctx) };
+    let r = &mut g.uvm_r620;
+    r.gsp_holds = true;
+    r.svc = svc;
+    let lock = ServiceLock::taken();
+    let started = rs::start(
+        &mut Hw {
+            g,
+            spins: SPIN_BUDGET,
+        },
+        &lock,
+        unsafe { &mut (*svc).st },
+    );
+    ga10x_gsp::note(
+        g.pci,
+        b"uvm r620: replayable buffer registered (bytes, faults, prefetch on)\0",
+        u64::from(geo.size),
+        u64::from(geo.max_faults),
+        u64::from(started),
+        0,
+    );
+    crate::uvm_node::fault_poll_start();
+}
+
+/// One pass on every GPU with a registered buffer; the fault poll worker calls it under the RM API node lock. Returns
+/// the entries fetched.
+#[inline(never)]
+pub(crate) fn poll_all() -> u32 {
+    let mut fetched = 0u32;
+    crate::ga10x::each_active(|g| {
+        let svc = g.uvm_r620.svc;
+        if svc.is_null() || !g.uvm_r620.gsp_holds || !crate::uvm_kchan::ready(g) {
+            return;
+        }
+        let lock = ServiceLock::taken();
+        let svc = unsafe { &mut *svc };
+        let pass = rs::service_pass(
+            &mut Hw {
+                g,
+                spins: SPIN_BUDGET,
+            },
+            &lock,
+            &mut svc.st,
+            &mut svc.work,
+            &[],
+        );
+        fetched = fetched.saturating_add(pass.fetched);
+        if let Err(e) = pass.result {
+            let (kind, v) = match e {
+                rs::ServiceError::Push(errno) => (1, errno as u64),
+                rs::ServiceError::SpinGaveUp => (2, 0),
+            };
+            ga10x_gsp::error(
+                g.pci,
+                b"uvm r620: service pass ended early (kind 1 push 2 spin, errno)\0",
+                kind,
+                v,
+                0,
+                0,
+            );
+        }
+    });
+    fetched
+}
+
+/// At teardown, before the UVM kernel channel and GSP-RM go: prefetch faults enabled again, UNREGISTER, and the pages
+/// freed once GSP-RM confirmed it; otherwise they stay (GSP-RM may still write them) until GSP-RM is stopped.
+#[inline(never)]
+pub(crate) fn unlink(g: &mut Ga10xGpu) {
+    let svc = g.uvm_r620.svc;
+    if !svc.is_null() {
+        let lock = ServiceLock::taken();
+        let _ = rs::stop(
+            &mut Hw {
+                g,
+                spins: SPIN_BUDGET,
+            },
+            &lock,
+            unsafe { &mut (*svc).st },
+        );
+    }
+    if g.uvm_r620.gsp_holds {
+        match rs::unregister(&mut Buffer { g }) {
+            Unregistered::Freed => g.uvm_r620.gsp_holds = false,
+            Unregistered::Refused(st) => ga10x_gsp::error(
+                g.pci,
+                b"uvm r620: UNREGISTER refused (status)\0",
+                u64::from(st),
+                0,
+                0,
+                0,
+            ),
+            Unregistered::NoAnswer(e) => ga10x_gsp::error(
+                g.pci,
+                b"uvm r620: UNREGISTER not answered (errno)\0",
+                e as u64,
+                0,
+                0,
+                0,
+            ),
+        }
+    }
+    let r = &mut g.uvm_r620;
+    r.svc = ptr::null_mut();
+    r.failed = false;
+    if !svc.is_null() {
+        drop(unsafe { Heap::from_raw(svc) });
+    }
+}
+
+/// Once GSP-RM is confirmed stopped: pages it may still have held go too.
+pub(crate) fn after_gsp_stop(g: &mut Ga10xGpu) {
+    if g.uvm_r620.gsp_holds {
+        Buffer { g }.free_pages();
+        g.uvm_r620.gsp_holds = false;
+    }
+}

@@ -5174,6 +5174,11 @@ impl FaultPageMapper for ManagedFaultMapper {
 ///
 /// # Safety
 /// Caller holds `nv_rs_uvm_lock`; `pages_mapped_out` and `replays_out` are optional writable pointers.
+/// Starts the fault poll worker (`uvm_node.c`), for a fault buffer registered elsewhere (`uvm_r620`).
+pub(crate) fn fault_poll_start() {
+    unsafe { nv_rs_uvm_fault_poll_start() };
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     pages_mapped_out: *mut u32,
@@ -5194,6 +5199,8 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
         }
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
         let serviced = with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper));
+        // GA10x/AD10x under GSP-RM: the replayable buffers `uvm_r620` registered (none unless uvm_r620_faults=2)
+        let r620 = with_rmapi_lock(r620_poll);
         if let Some((summary, cancelled_gpu_id)) = serviced {
             if !pages_mapped_out.is_null() {
                 ptr::write(pages_mapped_out, summary.pages_mapped);
@@ -5218,11 +5225,21 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
                     ptr::write(cancelled_va_out, fatal.page_va);
                 }
             }
-            summary.raw_fetched
+            summary.raw_fetched.saturating_add(r620)
         } else {
-            0
+            r620
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_poll() -> u32 {
+    crate::uvm_r620::poll_all()
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn r620_poll() -> u32 {
+    0
 }
 
 #[unsafe(no_mangle)]

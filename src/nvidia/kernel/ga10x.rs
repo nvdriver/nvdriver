@@ -879,6 +879,8 @@ pub(crate) struct Ga10xGpu {
     pub scrub: crate::ga10x_scrub::CeScrubber,
     /// The UVM kernel channel (`uvm_kchan`): replays and cancels of the replayable fault servicer.
     pub uvm_kchan: crate::uvm_kchan::UvmKchan,
+    /// The replayable fault buffer serviced on that channel (`uvm_r620`).
+    pub uvm_r620: crate::uvm_r620::UvmR620,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
@@ -5009,6 +5011,7 @@ impl Ga10xGpu {
         self.hwmon_i2c_skip = 0;
         self.hwmon_i2c_free_pending = false;
         self.hwmon_i2c_alloc_uncertain = false;
+        crate::uvm_r620::unlink(self);
         crate::uvm_kchan::tear_down(self);
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
@@ -5032,6 +5035,7 @@ impl Ga10xGpu {
             let fini = unsafe { &mut *gsp_ptr }.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
+                crate::uvm_r620::after_gsp_stop(self);
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
                 crate::uvm_kchan::free_after_gsp_stop(self);
                 dma_leaked = !self.sys.close();
@@ -5751,6 +5755,7 @@ fn publish_facts(gpu_id: u32) {
     let mut tgp_outcome = LaptopTgpSyncOutcome::Settled;
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
+        crate::uvm_r620::link(g);
         clk_sync_ok = g.sync_clock_overrides_locked();
         tgp_outcome = g.sync_laptop_tgp_override_locked(None);
         g.poll_telemetry_locked(true);
