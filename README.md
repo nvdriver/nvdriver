@@ -41,18 +41,18 @@ On Tesla V100 (`GV100`), `nvdriver` also supports opt-in HBM2 overclocking to 11
 
 ### Single-GPU & 2-GPU NVLink Head-to-Head (Identical VFIO VMs, `0000:b2/b3:00.0`)
 
-| Benchmark | Proprietary `580.178.04` | **`nvdriver` (`1107 MHz` HBM2)** | Delta |
-|---|---:|---:|---:|
-| **PyTorch STREAM Triad** (768 MiB) | `821.85 GB/s` | **`1,041.72 GB/s`** | **+26.8%** |
-| **HBM2 D2D Copy** (512 MiB) | `819.01 GB/s` | **`1,013.65 GB/s`** | **+23.8%** |
-| **FP16 Tensor Core GEMM** (8192³) | `97.69 TFLOPS` | **`107.17 TFLOPS`** | **+9.7%** |
-| **FP32 GEMM** (8192³) | `14.18 TFLOPS` | **`14.37 TFLOPS`** | **+1.3%** |
-| **Memory-Bound LayerNorm + GELU** | `2.612 ms` | **`2.126 ms`** | **1.23x faster** |
-| **`llama.cpp` Prompt Eval (`pp512`)** | `31,067 tok/s` | **`34,884 tok/s`** | **+12.3%** |
-| **Transformer Layer Fwd + Bwd** | `13.245 ms` | **`12.885 ms`** | **+2.7% faster** |
-| **CUDA Graph 50-op Replay** | `76.17 µs` | **`80.20 µs`** | **95.0% parity** |
-| **PCIe Pinned H2D / D2H** (256 MiB) | `12.39 / 13.16 GB/s` | **`12.40 / 13.16 GB/s`** | **100% parity** |
-| **2-GPU NVLink 2.0 `NV2` Bidir / Unidir** | `94.0 / 48.1 GB/s` | **`96.98 / 48.49 GB/s`** | **+3.2% (25.781 Gbps)** |
+| Benchmark | Proprietary `580.178.04` (`877.5 MHz` HBM2) | `nvdriver` Stock HBM2 (`877.5 MHz`) | **`nvdriver` Opt-in Tuned** (`1107 MHz` HBM2 `v100_hbm_ndiv=82` + `1425`/`1380`/`1410 MHz` GPC/XBAR/SYS) | Tuned vs. Proprietary |
+|---|---:|---:|---:|---:|
+| **PyTorch STREAM Triad** (768 MiB) | `821.85 GB/s` | `831.78 GB/s` | **`1,040.75 GB/s`** | **+26.6% (>1 TB/s!)** |
+| **HBM2 D2D Copy** (512 MiB) | `819.01 GB/s` | `817.51 GB/s` | **`1,018.28 GB/s`** | **+24.3% (>1 TB/s!)** |
+| **FP16 Tensor Core GEMM** (8192³) | `97.69 TFLOPS` | `103.39 TFLOPS` | **`107.17 TFLOPS`** | **+9.7%** |
+| **FP32 GEMM** (8192³) | `14.18 TFLOPS` | `13.91 TFLOPS` | **`14.37 TFLOPS`** | **+1.3%** |
+| **Memory-Bound LayerNorm + GELU** | `2.612 ms` | `2.636 ms` | **`2.126 ms`** | **1.23x faster** |
+| **`llama.cpp` Prompt Eval (`pp512`)** | `31,067 tok/s` | `32,886 tok/s` | **`34,884 tok/s`** | **+12.3%** |
+| **Transformer Layer Fwd + Bwd** | `13.245 ms` | `14.174 ms` | **`12.885 ms`** | **+2.7% faster** |
+| **CUDA Graph 50-op Replay** | `76.17 µs` | `80.20 µs` | **`80.20 µs`** | **95.0% parity** |
+| **PCIe Pinned H2D / D2H** (256 MiB) | `12.39 / 13.16 GB/s` | `12.37 / 13.16 GB/s` | **`12.40 / 13.16 GB/s`** | **100% parity** |
+| **2-GPU NVLink 2.0 `NV2` Bidir / Unidir** | `94.0 / 48.1 GB/s` | `96.98 / 48.49 GB/s` | **`96.98 / 48.49 GB/s`** | **+3.2% (25.781 Gbps)** |
 
 ### Bare-Metal 8x Tesla V100-SXM2-32GB (`geodd03`, 256 GiB VRAM)
 
@@ -213,7 +213,7 @@ These results were reported by contributors on the tested PR builds.
 | Tesla M40 24 GB (`GM200`, `10de:17fd`) | Opt-in cold POST, CUDA kernel launches, and copies under R580 userspace. Memory ran at the boot clock. | [#858](https://github.com/nvdriver/nvdriver/pull/858) |
 | GTX 750 (`GM107`, `10de:1381`) and GeForce 940MX (`GM108`, `10de:134d`) | GTX 750 reached GR firmware and golden-context initialization. GeForce 940MX completed cold POST and reported 2 GiB VRAM. The GM108 CUDA context is still incomplete. | [#643](https://github.com/nvdriver/nvdriver/pull/643), [#645](https://github.com/nvdriver/nvdriver/pull/645), [#693](https://github.com/nvdriver/nvdriver/pull/693), draft [#856](https://github.com/nvdriver/nvdriver/pull/856) |
 | GTX 750 Ti (`GM107`, `10de:1380`) | After stock R580.178.04 prepared the card, the first `nvidia_rs` load passed a 64-word CUDA smoke test. llama.cpp ran MiniCPM5-1B Q4_K_M with all 25 layers on CUDA at 104.25 tokens/s prompt and 9.79 tokens/s generation in one run. The build combined SAFry76's Tesla M10 series, Dino Vitale's #611 TLB fixes, Scottcjn's #617 VRAM sizing and h4rm0n1c's #1045 copy-engine order. gdevenyi's #643 and #645 carry the equivalent FIFO, MMU and GR work upstream. Separate native-POST builds without stock preparation complete POST, then stall in CUDA context creation. | [Tested commit](https://github.com/h4rm0n1c/nvdriver/commit/7a1e1a4acb3947fc6eb03ab0b06fcfa8d61ac45a), [M10 series](https://github.com/SAFry76/nvdriver/commit/f74c58a9841043fe25c12a8183dcfca23b0c12b9), [#611](https://github.com/nvdriver/nvdriver/pull/611), [#617](https://github.com/nvdriver/nvdriver/pull/617), [#1045](https://github.com/nvdriver/nvdriver/pull/1045), [#643](https://github.com/nvdriver/nvdriver/pull/643), [#645](https://github.com/nvdriver/nvdriver/pull/645), [native POST report](https://github.com/nvdriver/nvdriver/issues/245#issuecomment-7541495746) |
-| Tesla M10 (`GM107`, `10de:13bd`, 4× 8 GiB dies) | On stock-prepared die 3 (`0000:08:00.0`), development branch `m10-gm107-cuda-31338120` (`5540d3c3`) ran CUDA smoke tests, kernels, and a 139-cell sparse-read sweep (`128 KiB` big pages). `llama.cpp` output matched stock R580.178.04 byte for byte (94%/98% pp/tg with userspace clocks). #245 reports a VRAM read of 4096 MiB versus 8192 MiB on stock for this die; GM107 CUDA is being split into single-topic PRs under #1337. | [#245](https://github.com/nvdriver/nvdriver/issues/245), [#1337](https://github.com/nvdriver/nvdriver/issues/1337), [#1381](https://github.com/nvdriver/nvdriver/issues/1381), [`5540d3c3`](https://github.com/SAFry76/nvdriver/commit/5540d3c3) |
+| Tesla M10 (`GM107`, `10de:13bd`, 4× 8 GiB dies) | On stock-prepared die 3 (`0000:08:00.0`), development branch `m10-gm107-cuda-31338120` (`5540d3c3`) ran CUDA smoke tests, kernels, and a 139-cell sparse-read sweep (`128 KiB` big pages). `llama.cpp` output matched stock R580.178.04 byte for byte (94%/98% pp/tg with userspace clocks). On `master` (`0bf821c5`, post-#617), `nvidia-smi` matches stock at 8192 MiB and `cuDeviceTotalMem` reports 7680 MiB versus 8120 MiB on stock; GM107 CUDA is being split into single-topic PRs under #1337. | [#245](https://github.com/nvdriver/nvdriver/issues/245), [#617](https://github.com/nvdriver/nvdriver/pull/617), [#1337](https://github.com/nvdriver/nvdriver/issues/1337), [#1381](https://github.com/nvdriver/nvdriver/issues/1381), [`5540d3c3`](https://github.com/SAFry76/nvdriver/commit/5540d3c3) |
 
 The Pascal desktop, workstation, and mining CUDA cells include development-branch tests. On `master` (`2294243b`), a GTX 1060 3GB (`GP106`, `10de:1c02`) reaches `nvidia-smi`, but CUDA context creation fails with error 999 ([#1593](https://github.com/nvdriver/nvdriver/issues/1593), [#1616](https://github.com/nvdriver/nvdriver/issues/1616)). Quadro P2000 Mobile, GTX 1080 Ti, GTX 1070, and P106-100 reports describe their specific branches and workloads. [#332](https://github.com/nvdriver/nvdriver/pull/332), [#545](https://github.com/nvdriver/nvdriver/pull/545), [#628](https://github.com/nvdriver/nvdriver/issues/628), [#358](https://github.com/nvdriver/nvdriver/pull/358)
 
@@ -221,7 +221,7 @@ The Pascal desktop, workstation, and mining CUDA cells include development-branc
 
 ## Quick Start
 
-For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, troubleshooting, and rollback), see [docs/INSTALL.md](docs/INSTALL.md).
+For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, upgrading, troubleshooting, and rollback), see [docs/INSTALL.md](docs/INSTALL.md).
 
 ### Prerequisites
 - Linux `x86_64` or `arm64` (`aarch64`) with kernel headers (`/lib/modules/$(uname -r)/build`)
@@ -244,6 +244,8 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 
 ### Install & Module Options
 Run `./install.sh` to install with `runtime_engines=1`, `pci_target=*`, and `BIND_DEV_NODES=1`. It extracts pre-GSP firmware packs, copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, handles Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility (pass `SKIP_VOLTA_FOREVER=1` to skip). Any `MODPROBE_ARGS` you pass are saved to `/etc/modprobe.d/nvdriver.conf` so they persist across reboots. `./uninstall.sh` unloads the modules and removes the files the installer wrote (`REMOVE_FIRMWARE=1` also deletes `/lib/firmware/nvidia-rs`). If the stock `nvidia` module is loaded, the uninstaller leaves `nvidia-persistenced` running.
+
+For a targeted Ada GPU using the native GSP path, the installer stages missing R580 boot firmware before unloading drivers. If the 580.178.04 open-kernel object is outside the distro source tree, set `GSP_RM_OBJECT=/path/to/kernel-open/nvidia/nv-kernel.o_binary`. Set `EXTRACT_FIRMWARE=0` to manage extracted firmware yourself.
 
 Or set options directly in `/etc/modprobe.d/nvdriver.conf`:
 
@@ -269,9 +271,10 @@ Key module parameters:
 - `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write (`0x211` adds PCIe P2P Atomics).
 - `force_pcie_gen=0` *(opt-in, runtime-writable `0644`; plus `force_pcie_gen_map`)*: Overrides target PCIe link generation, clamped to upstream bridge `LNKCAP`.
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
+- `v100_internal_vram_mb=512` *(default, read-only `0444`, requires module reload)*: GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks, runlists, and GR contexts, in MiB (`0` = default `512`, clamped to `192..1024`, rounded up to an even MiB; e.g. `256` returns +256 MiB per V100 to CUDA; ignored when `vram_limit_mb` clamps below 1 GiB). Bring-up notes `0x4957_0001` / `0x4957_0002` log the allocator window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `464 MiB` at default `512`, `208 MiB` at `256`) and bump-cursor usage in KiB at activate/deactivate.
 - `idle_pstate=0` *(opt-in, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Activity-wake idle clock governor.
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
-- `gsp_abi=620` *(default)*: Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat).
+- `gsp_abi=620` *(default)*: Selects R620 MCTP+NVDM framing (`580` for `580.178.04` compat). In auto mode the separate GSP path reports `620.85.02` to userspace and probes compatible `620.70.06`, `620.73.04`, or `620.85.02` firmware in that order; the default GA10x path uses R580 firmware. See [GSP firmware](docs/GSP_FIRMWARE.md).
 - With `driver_version=auto` and `strict_version_check=0` *(defaults)*, each open file keeps the version it negotiates. Files that skip negotiation use a shared fallback that tracks the most recently negotiated version.
   On hosts with mixed userspace versions, running a 620-series `nvidia-smi` can therefore change the version seen by a later 580-series CUDA process and cause `cuInit` to fail with error 803 ([#1581](https://github.com/nvdriver/nvdriver/issues/1581)).
   Set `driver_version=<ver>` to pin the fallback. The separate `strict_version_check=1` option restores strict stock version matching.
