@@ -160,9 +160,11 @@ def main(argv: list[str] | None = None) -> int:
     if a.head_sha:
         found = pr_for_sha(a.repo, a.head_sha)
         if found is None:
-            print(f"no open PR with head {a.head_sha[:12]}: nothing to label")
-            return 0
-        prs.append(found)
+            print(f"no open PR with head {a.head_sha[:12]}")
+            if not prs:
+                return 0
+        else:
+            prs.append(found)
     if not prs:
         ap.error("give --pr N, --head-sha SHA or --all-open")
     existing = repo_labels(a.repo)
