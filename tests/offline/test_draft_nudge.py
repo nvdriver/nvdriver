@@ -12,7 +12,7 @@ NOW = datetime(2027, 2, 1, tzinfo=timezone.utc)
 
 
 def pr(n, updated="2027-01-01T00:00:00Z", draft=True, labels=()):
-    return {"number": n, "isDraft": draft, "updatedAt": updated, "labels": list(labels)}
+    return {"number": n, "author": "alice", "isDraft": draft, "updatedAt": updated, "labels": list(labels)}
 
 
 class Fake:
@@ -21,7 +21,7 @@ class Fake:
     def __init__(self, prs, comments=None):
         self.prs = prs
         self.cm = comments or {}
-        self.posted, self.unlabeled = [], []
+        self.posted, self.unlabeled, self.labeled, self.finished = [], [], [], []
 
     def fetch(self, repo):
         return [dict(p) for p in self.prs]
@@ -40,9 +40,16 @@ class Fake:
     def unlabel(self, repo, n):
         self.unlabeled.append(n)
 
+    def label(self, repo, n):
+        self.labeled.append(n)
+
+    def finish(self, repo, comment_id, body):
+        self.finished.append(comment_id)
+
     def run(self, dry=False, limit=20):
         return dn.run("o/r", 21, limit, dry, now=NOW, fetch=self.fetch,
-                      fetch_comments=self.comments, do_post=self.post, do_unlabel=self.unlabel)
+                      fetch_comments=self.comments, do_post=self.post, do_unlabel=self.unlabel,
+                      do_label=self.label, do_finish=self.finish)
 
 
 class Nudge(unittest.TestCase):
@@ -62,6 +69,13 @@ class Nudge(unittest.TestCase):
         f = Fake([pr(1)], {1: [{"user": "bot", "created_at": "2027-01-02T00:00:00Z", "body": dn.MARKER}]})
         f.run()
         self.assertEqual(f.posted, [])
+
+    def test_pending_comment_recovers_missing_label_without_duplicate(self):
+        c = [{"id": 123, "user": "github-actions[bot]", "created_at": "2027-01-02T00:00:00Z",
+              "body": dn.MARKER + "\n" + dn.PENDING}]
+        f = Fake([pr(1)], {1: c})
+        f.run()
+        self.assertEqual((f.labeled, f.finished, f.posted), ([1], [123], []))
 
     def test_exempt_label_and_ready_pr_skipped(self):
         f = Fake([pr(1, labels=["keep-open"]), pr(2, draft=False)])
@@ -100,6 +114,13 @@ class Nudge(unittest.TestCase):
 
     def test_label_kept_when_nobody_answered(self):
         c = [{"user": "bot", "created_at": "2027-01-10T00:00:00Z", "body": dn.MARKER}]
+        f = Fake([pr(1, labels=["draft-stale"])], {1: c})
+        f.run()
+        self.assertEqual(f.unlabeled, [])
+
+    def test_other_user_does_not_count_as_author_reply(self):
+        c = [{"user": "bot", "created_at": "2027-01-10T00:00:00Z", "body": dn.MARKER},
+             {"user": "bob", "created_at": "2027-01-11T00:00:00Z", "body": "still on it"}]
         f = Fake([pr(1, labels=["draft-stale"])], {1: c})
         f.run()
         self.assertEqual(f.unlabeled, [])

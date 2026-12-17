@@ -22,6 +22,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 MARKER = "<!-- draft-nudge -->"
+PENDING = "<!-- draft-nudge-pending -->"
 LABEL = "draft-stale"
 EXEMPT = "keep-open"
 COMMENT = (
@@ -52,15 +53,15 @@ def select(prs: list[dict], now: datetime, days: int, limit: int) -> list[dict]:
     return due[:limit]
 
 
-def answered(comments: list[dict]) -> bool:
-    """True when somebody other than the nudge author commented after the nudge."""
+def answered(comments: list[dict], author: str) -> bool:
+    """True when the PR author commented after the nudge."""
     nudges = [c for c in comments if MARKER in c["body"]]
     if not nudges:
         return False
     last = max(nudges, key=lambda c: c["created_at"])
     return any(
         c["created_at"] > last["created_at"]
-        and c["user"] != last["user"]
+        and c["user"] == author
         and MARKER not in c["body"]
         for c in comments
     )
@@ -80,7 +81,7 @@ def _api_list(path: str, jq: str) -> list[dict]:
 def open_prs(repo: str) -> list[dict]:
     rows = _api_list(
         f"repos/{repo}/pulls?state=open&per_page=100",
-        ".[] | {number, isDraft: .draft, updatedAt: .updated_at, labels: [.labels[].name]}",
+        ".[] | {number, author: .user.login, isDraft: .draft, updatedAt: .updated_at, labels: [.labels[].name]}",
     )
     return rows
 
@@ -88,27 +89,60 @@ def open_prs(repo: str) -> list[dict]:
 def comments(repo: str, pr: int) -> list[dict]:
     return _api_list(
         f"repos/{repo}/issues/{pr}/comments?per_page=100",
-        ".[] | {user: .user.login, created_at, body}",
+        ".[] | {id, user: .user.login, created_at, body}",
     )
 
 
 def post(repo: str, pr: int, days: int) -> None:
-    _gh(["api", f"repos/{repo}/issues/{pr}/comments", "-F", "body=@-"],
-        stdin=COMMENT.format(days=days))
+    result = _gh(["api", f"repos/{repo}/issues/{pr}/comments", "-F", "body=@-"],
+                 stdin=COMMENT.format(days=days) + "\n" + PENDING)
+    comment_id = json.loads(result)["id"]
     _gh(["api", f"repos/{repo}/issues/{pr}/labels", "-f", f"labels[]={LABEL}"])
+    finish(repo, comment_id, COMMENT.format(days=days))
+
+
+def finish(repo: str, comment_id: int, body: str) -> None:
+    _gh(["api", "-X", "PATCH", f"repos/{repo}/issues/comments/{comment_id}", "-F", "body=@-"],
+        stdin=body.replace("\n" + PENDING, ""))
 
 
 def unlabel(repo: str, pr: int) -> None:
     _gh(["api", "-X", "DELETE", f"repos/{repo}/issues/{pr}/labels/{LABEL}"])
 
 
+def label(repo: str, pr: int) -> None:
+    _gh(["api", f"repos/{repo}/issues/{pr}/labels", "-f", f"labels[]={LABEL}"])
+
+
 def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None,
-        fetch=open_prs, fetch_comments=comments, do_post=post, do_unlabel=unlabel) -> int:
+        fetch=open_prs, fetch_comments=comments, do_post=post, do_unlabel=unlabel,
+        do_label=label, do_finish=finish) -> int:
     now = now or datetime.now(timezone.utc)
     prs = fetch(repo)
+    remaining = limit
+    for p in prs:
+        if not p["isDraft"] or EXEMPT in p["labels"]:
+            continue
+        if LABEL not in p["labels"] and now - parse_time(p["updatedAt"]) < timedelta(days=days):
+            continue
+        cs = fetch_comments(repo, p["number"])
+        pending = [c for c in cs if c["user"] == "github-actions[bot]" and MARKER in c["body"] and PENDING in c["body"]]
+        if not pending or answered(cs, p["author"]):
+            continue
+        c = pending[-1]
+        if LABEL not in p["labels"]:
+            if remaining == 0:
+                continue
+            print(f"#{p['number']}: complete pending nudge")
+            if not dry:
+                do_label(repo, p["number"])
+            remaining -= 1
+        if not dry:
+            do_finish(repo, c["id"], c["body"])
+        p["labels"] = [*p["labels"], LABEL]
     # clean up labels first: no longer a draft, or answered after the nudge
     for p in prs:
-        if LABEL in p["labels"] and (not p["isDraft"] or answered(fetch_comments(repo, p["number"]))):
+        if LABEL in p["labels"] and (not p["isDraft"] or answered(fetch_comments(repo, p["number"]), p["author"])):
             print(f"#{p['number']}: remove {LABEL}")
             if not dry:
                 do_unlabel(repo, p["number"])
@@ -117,7 +151,7 @@ def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None
            and now - parse_time(p["updatedAt"]) >= timedelta(days=days)]
     for p in old:
         p["hasMarker"] = any(MARKER in c["body"] for c in fetch_comments(repo, p["number"]))
-    todo = select(old, now, days, limit)
+    todo = select(old, now, days, remaining)
     for p in todo:
         print(f"#{p['number']}: nudge (updated {p['updatedAt']})")
         if not dry:
