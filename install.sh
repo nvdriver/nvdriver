@@ -82,14 +82,28 @@ saved_auto_tune_disabled() {
   return "$disabled"
 }
 
+_trim_ws() {
+  local s=$1
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  printf '%s' "$s"
+}
+
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
 AUTO_TUNE_EXPLICIT=0
-if [ -n "${AUTO_TUNE:-}" ]; then
+_auto_tune_env=$(_trim_ws "${AUTO_TUNE:-}")
+_nvdriver_auto_tune_env=$(_trim_ws "${NVDRIVER_AUTO_TUNE:-}")
+if [ -n "$_auto_tune_env" ]; then
   AUTO_TUNE_EXPLICIT=1
-elif [ -n "${NVDRIVER_AUTO_TUNE:-}" ]; then
+  AUTO_TUNE=$_auto_tune_env
+elif [ -n "$_nvdriver_auto_tune_env" ]; then
   AUTO_TUNE_EXPLICIT=1
-  case "${NVDRIVER_AUTO_TUNE}" in
+  case "$_nvdriver_auto_tune_env" in
+    \"*\") _nvdriver_auto_tune_env=${_nvdriver_auto_tune_env#\"}; _nvdriver_auto_tune_env=${_nvdriver_auto_tune_env%\"} ;;
+    \'*\') _nvdriver_auto_tune_env=${_nvdriver_auto_tune_env#\'}; _nvdriver_auto_tune_env=${_nvdriver_auto_tune_env%\'} ;;
+  esac
+  case "$_nvdriver_auto_tune_env" in
     0|false|FALSE|no|NO) AUTO_TUNE=0 ;;
     *) AUTO_TUNE=1 ;;
   esac
@@ -692,22 +706,31 @@ if [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ -e /etc/systemd/system/nvdriver-tune.ser
       printf 'NVDRIVER_AUTO_TUNE=0\n' | sudo tee /etc/default/nvdriver-tune >/dev/null
     fi
   fi
-  if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+  if command -v systemctl >/dev/null 2>&1 && { [ -e /etc/systemd/system/nvdriver-tune.service ] || systemctl is-active --quiet nvdriver-tune.service 2>/dev/null; }; then
     if [ "$AUTO_TUNE" = "1" ] && { [ "$AUTOLOAD" = "1" ] || [ "$CONFIGURE_MODPROBE" = "0" ]; }; then
       sudo systemctl enable nvdriver-tune.service 2>/dev/null || true
     else
-      if sudo systemctl disable nvdriver-tune.service 2>/dev/null &&
-         ! systemctl is-enabled --quiet nvdriver-tune.service 2>/dev/null; then
-        if [ "$AUTO_TUNE" != "1" ]; then
-          echo "note: nvdriver-tune.service is disabled (AUTO_TUNE=0)"
-        else
-          echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
+      if [ "$AUTO_TUNE" != "1" ]; then
+        sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
+        if systemctl is-active --quiet nvdriver-tune.service 2>/dev/null; then
+          echo "ABORT: failed to stop running nvdriver-tune.service under AUTO_TUNE=0; stop it before continuing." >&2
+          exit 1
         fi
-      elif [ "$AUTO_TUNE" != "1" ]; then
-        echo "ABORT: failed to disable existing nvdriver-tune.service under AUTO_TUNE=0; stop and remove it before continuing." >&2
-        exit 1
-      else
-        echo "WARN: failed to disable nvdriver-tune.service; check 'systemctl is-enabled nvdriver-tune.service'." >&2
+      fi
+      if [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+        if sudo systemctl disable nvdriver-tune.service 2>/dev/null &&
+           ! systemctl is-enabled --quiet nvdriver-tune.service 2>/dev/null; then
+          if [ "$AUTO_TUNE" != "1" ]; then
+            echo "note: nvdriver-tune.service is stopped and disabled (AUTO_TUNE=0)"
+          else
+            echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
+          fi
+        elif [ "$AUTO_TUNE" != "1" ]; then
+          echo "ABORT: failed to disable existing nvdriver-tune.service under AUTO_TUNE=0; stop and remove it before continuing." >&2
+          exit 1
+        else
+          echo "WARN: failed to disable nvdriver-tune.service; check 'systemctl is-enabled nvdriver-tune.service'." >&2
+        fi
       fi
     fi
   fi

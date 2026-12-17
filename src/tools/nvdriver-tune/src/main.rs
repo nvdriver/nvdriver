@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nvdriver_tune::calibrate::{
-    calibrate_gpus, clear_sysfs_entries_for_profiles, matches_gpu_filter, matches_profile_filter,
-    reconcile_and_apply, run_watch_loop, LinuxBackend, TuneBackend,
+    calibrate_gpus, reconcile_and_apply, reset_profiles, run_watch_loop, LinuxBackend, TuneBackend,
 };
-use nvdriver_tune::gpu::{normalize_bdf, GpuFamily};
+use nvdriver_tune::gpu::normalize_bdf;
 use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH};
 
 const DEFAULT_POLICY_PATH: &str = "/etc/default/nvdriver-tune";
@@ -45,11 +44,15 @@ fn is_disabled_value(val: &str) -> bool {
     )
 }
 
-fn auto_tune_disabled() -> bool {
-    if let Ok(val) = env::var("NVDRIVER_AUTO_TUNE") {
-        return is_disabled_value(&val);
+fn auto_tune_disabled_with(env_val: Option<&str>, policy_path: &Path) -> bool {
+    // Treat empty or whitespace-only `NVDRIVER_AUTO_TUNE` as unset so direct CLI invocations
+    // delegate to `/etc/default/nvdriver-tune` identically to `install.sh`.
+    if let Some(val) = env_val {
+        if !val.trim().is_empty() {
+            return is_disabled_value(val);
+        }
     }
-    if let Ok(text) = fs::read_to_string(DEFAULT_POLICY_PATH) {
+    if let Ok(text) = fs::read_to_string(policy_path) {
         // Match systemd `EnvironmentFile` grammar: whole-line `#`/`;` comments only (no inline
         // comment stripping) so installer, systemd service, and direct CLI agree identically.
         let mut disabled = false;
@@ -67,6 +70,11 @@ fn auto_tune_disabled() -> bool {
         return disabled;
     }
     false
+}
+
+fn auto_tune_disabled() -> bool {
+    let env_val = env::var("NVDRIVER_AUTO_TUNE").ok();
+    auto_tune_disabled_with(env_val.as_deref(), Path::new(DEFAULT_POLICY_PATH))
 }
 
 fn cmd_status(state_path: &Path) -> ExitCode {
@@ -137,49 +145,14 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode
         }
     };
     let mut backend = LinuxBackend::new(dry_run);
-    let discovered = backend.discover_gpus();
-    let mut removed_bdfs: Vec<(GpuFamily, String)> = Vec::new();
-    let before = store.profiles.len();
-    if let Some(target) = filter {
-        store.profiles.retain(|id, p| {
-            let matches = matches_profile_filter(p, &discovered, Some(target));
-            if matches {
-                // Only retire a historical BDF if no OTHER discovered GPU currently occupies it
-                // so resetting a removed/moved card by hardware ID never clears a successor's override.
-                for bdf in std::iter::once(p.last_bdf.as_str())
-                    .chain(p.pending_retire_bdfs.iter().map(String::as_str))
-                {
-                    let occupied_by_other = discovered.iter().any(|g| g.bdf == bdf && g.id != *id);
-                    if !bdf.is_empty() && !occupied_by_other {
-                        removed_bdfs.push((p.family, bdf.to_string()));
-                    }
-                }
-            }
-            !matches
-        });
-        // Also retire any live sysfs entry for a matching discovered GPU even if no profile was saved.
-        for g in &discovered {
-            if matches_gpu_filter(g, Some(target)) {
-                removed_bdfs.push((g.family, g.bdf.clone()));
-            }
+    let persist_path = (!dry_run).then_some(state_path);
+    let cleared = match reset_profiles(&mut backend, &mut store, persist_path, filter) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("nvdriver-tune: reset failed: {e}");
+            return ExitCode::FAILURE;
         }
-    } else {
-        for p in store.profiles.values() {
-            removed_bdfs.push((p.family, p.last_bdf.clone()));
-            for old_bdf in &p.pending_retire_bdfs {
-                removed_bdfs.push((p.family, old_bdf.clone()));
-            }
-        }
-        for g in &discovered {
-            removed_bdfs.push((g.family, g.bdf.clone()));
-        }
-        store.profiles.clear();
-    }
-    if let Err(e) = clear_sysfs_entries_for_profiles(&mut backend, &removed_bdfs) {
-        eprintln!("nvdriver-tune: failed to clear live sysfs map entries: {e}");
-        return ExitCode::FAILURE;
-    }
-    let cleared = before.saturating_sub(store.profiles.len());
+    };
     if dry_run {
         println!(
             "nvdriver-tune [dry-run]: would clear {} profile(s) from {}",
@@ -187,10 +160,6 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode
             state_path.display()
         );
         return ExitCode::SUCCESS;
-    }
-    if let Err(e) = store.save_atomic(state_path) {
-        eprintln!("nvdriver-tune: save failed: {e}");
-        return ExitCode::FAILURE;
     }
     println!(
         "nvdriver-tune: cleared {} profile(s) from {}",
@@ -344,5 +313,31 @@ fn main() -> ExitCode {
             print_usage();
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_whitespace_env_delegates_to_saved_policy_file() {
+        let policy = std::env::temp_dir().join(format!(
+            "nvdriver_tune_policy_test_{}.conf",
+            std::process::id()
+        ));
+        fs::write(&policy, "NVDRIVER_AUTO_TUNE=0\n").unwrap();
+
+        assert!(auto_tune_disabled_with(None, &policy));
+        assert!(auto_tune_disabled_with(Some(""), &policy));
+        assert!(auto_tune_disabled_with(Some("   "), &policy));
+        assert!(!auto_tune_disabled_with(Some("1"), &policy));
+        assert!(auto_tune_disabled_with(Some("0"), &policy));
+
+        fs::write(&policy, "NVDRIVER_AUTO_TUNE=1\n").unwrap();
+        assert!(!auto_tune_disabled_with(Some(""), &policy));
+        assert!(auto_tune_disabled_with(Some("false"), &policy));
+
+        let _ = fs::remove_file(&policy);
     }
 }

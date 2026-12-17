@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::gpu::{DiscoveredGpu, GpuFamily};
+use crate::gpu::{normalize_bdf, DiscoveredGpu, GpuFamily};
 use crate::sys;
 
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/nvdriver/profiles.conf";
@@ -397,6 +397,9 @@ impl GpuProfile {
 pub struct ProfileStore {
     pub schema_version: u32,
     pub profiles: BTreeMap<String, GpuProfile>,
+    /// Durable reset intents `(family, canonical_bdf)` whose live sysfs entries still need to be
+    /// cleared after a `reset` committed profile deletion before live cleanup completed.
+    pub pending_reset_bdfs: Vec<(GpuFamily, String)>,
 }
 
 fn parse_err(line_no: usize, msg: impl std::fmt::Display) -> io::Error {
@@ -431,6 +434,21 @@ impl ProfileStore {
         Self {
             schema_version: SCHEMA_VERSION,
             profiles: BTreeMap::new(),
+            pending_reset_bdfs: Vec::new(),
+        }
+    }
+
+    /// Records a durable reset cleanup target (canonicalizing BDF and deduplicating).
+    pub fn record_pending_reset(&mut self, family: GpuFamily, raw_bdf: &str) {
+        let Some(bdf) = normalize_bdf(raw_bdf) else {
+            return;
+        };
+        if !self
+            .pending_reset_bdfs
+            .iter()
+            .any(|(f, b)| *f == family && b == &bdf)
+        {
+            self.pending_reset_bdfs.push((family, bdf));
         }
     }
 
@@ -519,6 +537,34 @@ impl ProfileStore {
                     saw_schema = true;
                     continue;
                 }
+                if key == "pending_reset_bdfs" {
+                    for part in val.split(',') {
+                        let entry = part.trim();
+                        if entry.is_empty() || entry == "none" {
+                            continue;
+                        }
+                        let (fam_str, bdf_str) = entry.split_once(':').ok_or_else(|| {
+                            parse_err(
+                                line_no,
+                                format!("invalid pending_reset_bdfs entry: {entry:?}"),
+                            )
+                        })?;
+                        let family = GpuFamily::try_parse(fam_str).ok_or_else(|| {
+                            parse_err(
+                                line_no,
+                                format!("invalid pending_reset_bdfs family: {fam_str:?}"),
+                            )
+                        })?;
+                        let bdf = normalize_bdf(bdf_str).ok_or_else(|| {
+                            parse_err(
+                                line_no,
+                                format!("invalid pending_reset_bdfs bdf: {bdf_str:?}"),
+                            )
+                        })?;
+                        store.record_pending_reset(family, &bdf);
+                    }
+                    continue;
+                }
                 return Err(parse_err(
                     line_no,
                     format!("unexpected top-level key {key:?} outside profile section"),
@@ -541,7 +587,13 @@ impl ProfileStore {
                     prof.pci_device = u16::from_str_radix(hex, 16)
                         .map_err(|_| parse_err(line_no, format!("invalid pci_device: {val:?}")))?;
                 }
-                "last_bdf" => prof.last_bdf = val.to_string(),
+                "last_bdf" => {
+                    prof.last_bdf = if val.is_empty() {
+                        String::new()
+                    } else {
+                        normalize_bdf(val).unwrap_or_else(|| val.to_string())
+                    };
+                }
                 "uuid" => {
                     prof.uuid = if val.is_empty() {
                         None
@@ -626,11 +678,11 @@ impl ProfileStore {
                 "pending_retire_bdf" | "pending_retire_bdfs" => {
                     for part in val.split(',') {
                         let b = part.trim();
-                        if !b.is_empty()
-                            && b != "none"
-                            && !prof.pending_retire_bdfs.iter().any(|x| x == b)
-                        {
-                            prof.pending_retire_bdfs.push(b.to_string());
+                        if !b.is_empty() && b != "none" {
+                            let canonical = normalize_bdf(b).unwrap_or_else(|| b.to_string());
+                            if !prof.pending_retire_bdfs.iter().any(|x| x == &canonical) {
+                                prof.pending_retire_bdfs.push(canonical);
+                            }
                         }
                     }
                 }
@@ -686,6 +738,14 @@ impl ProfileStore {
         let mut out = String::new();
         out.push_str("# Managed by nvdriver-tune (per-GPU silicon capability store)\n");
         out.push_str(&format!("schema_version = {}\n", SCHEMA_VERSION));
+        if !self.pending_reset_bdfs.is_empty() {
+            let formatted: Vec<String> = self
+                .pending_reset_bdfs
+                .iter()
+                .map(|(f, b)| format!("{}:{b}", f.as_str()))
+                .collect();
+            out.push_str(&format!("pending_reset_bdfs = {}\n", formatted.join(",")));
+        }
         for p in self.profiles.values() {
             out.push('\n');
             out.push_str(&format!("[{}]\n", p.id));
@@ -872,11 +932,16 @@ mod tests {
         prof.pending_sync_hbm = true;
         prof.pending_retire_bdfs = vec!["0000:80:00.0".into(), "0000:81:00.0".into()];
         prof.demotions = 2;
+        store.record_pending_reset(GpuFamily::Gv100, "0000:82:0.0");
         store.profiles.insert(prof.id.clone(), prof.clone());
 
         let text = store.serialize();
         let parsed = ProfileStore::parse(&text).unwrap();
         assert_eq!(parsed.schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            parsed.pending_reset_bdfs,
+            vec![(GpuFamily::Gv100, "0000:82:00.0".to_string())]
+        );
         let p2 = parsed.profiles.get(&prof.id).unwrap();
         assert_eq!(p2.hbm_ndiv, 78);
         assert_eq!(p2.hbm_min_bad_ndiv, 82);

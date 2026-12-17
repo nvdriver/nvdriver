@@ -9,7 +9,7 @@
 //! - Kernel `/dev/kmsg` Xid 13/48/63/64/94/95 or HBM adaptive backoff events.
 //! - Thermal safety guard (`temp >= 80 C` or missing telemetry).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CString};
 use std::ptr;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -18,30 +18,71 @@ use std::time::{Duration, Instant};
 
 use crate::sys;
 
-static UNCONFIRMED_TEARDOWN_GPUS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
-
-fn teardown_set() -> &'static Mutex<BTreeSet<String>> {
-    UNCONFIRMED_TEARDOWN_GPUS.get_or_init(|| Mutex::new(BTreeSet::new()))
+#[derive(Default)]
+struct TeardownRegistry {
+    /// Active background teardown count per BDF.
+    pending: BTreeMap<String, usize>,
+    /// BDFs whose teardown retry budget expired with `cuCtxDestroy` still unconfirmed.
+    exhausted: BTreeSet<String>,
+    /// Unconfirmed CUDA context handles retained after retry exhaustion so ownership is never
+    /// dropped while the GPU remains quarantined.
+    retained: Vec<TeardownHandles>,
 }
 
-/// True if a prior probe on `bdf` exited with work in flight and `cuCtxDestroy` has not yet
-/// confirmed clean teardown; callers treat the GPU as ineligible for new probes until cleared.
+static TEARDOWN_REGISTRY: OnceLock<Mutex<TeardownRegistry>> = OnceLock::new();
+
+fn teardown_registry() -> &'static Mutex<TeardownRegistry> {
+    TEARDOWN_REGISTRY.get_or_init(|| Mutex::new(TeardownRegistry::default()))
+}
+
+/// True if a prior probe on `bdf` exited with an unconfirmed `cuCtxDestroy`; callers treat the
+/// GPU as ineligible for new probes until teardown is confirmed.
 pub fn is_gpu_teardown_pending(bdf: &str) -> bool {
-    teardown_set()
+    teardown_registry()
         .lock()
-        .map(|s| s.contains(bdf))
+        .map(|reg| reg.pending.get(bdf).copied().unwrap_or(0) > 0 || reg.exhausted.contains(bdf))
         .unwrap_or(true)
 }
 
+/// Returns BDFs whose background CUDA teardown retry budget expired without confirming
+/// `cuCtxDestroy`, allowing callers (e.g. `watch`) to surface a terminal restartable error.
+pub fn exhausted_teardown_gpus() -> Vec<String> {
+    teardown_registry()
+        .lock()
+        .map(|reg| reg.exhausted.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
 fn mark_teardown_pending(bdf: &str) {
-    if let Ok(mut s) = teardown_set().lock() {
-        s.insert(bdf.to_string());
+    if let Ok(mut reg) = teardown_registry().lock() {
+        *reg.pending.entry(bdf.to_string()).or_insert(0) += 1;
+    }
+}
+
+impl TeardownRegistry {
+    fn decrement_pending(&mut self, bdf: &str) {
+        if let Some(count) = self.pending.get_mut(bdf) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                self.pending.remove(bdf);
+            }
+        }
     }
 }
 
 fn clear_teardown_pending(bdf: &str) {
-    if let Ok(mut s) = teardown_set().lock() {
-        s.remove(bdf);
+    if let Ok(mut reg) = teardown_registry().lock() {
+        reg.decrement_pending(bdf);
+    }
+}
+
+fn retain_exhausted_teardown(handles: TeardownHandles) {
+    if let Ok(mut reg) = teardown_registry().lock() {
+        let bdf = handles.bdf.clone();
+        reg.decrement_pending(&bdf);
+        reg.exhausted.insert(bdf);
+        reg.retained.push(handles);
     }
 }
 
@@ -620,32 +661,51 @@ struct CuContextGuard {
     teardown_tx: Option<mpsc::Sender<(TeardownHandles, mpsc::Sender<bool>)>>,
 }
 
+const TEARDOWN_RETRY_COUNT: usize = 60;
+const TEARDOWN_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+fn run_teardown_worker(
+    mut handles: TeardownHandles,
+    done_tx: mpsc::Sender<bool>,
+    max_retries: usize,
+    retry_delay: Duration,
+) {
+    let bdf_key = handles.bdf.clone();
+    if handles.destroy_step() {
+        clear_teardown_pending(&bdf_key);
+        let _ = done_tx.send(true);
+        return;
+    }
+    let _ = done_tx.send(false);
+    // Keep retrying `cuCtxDestroy` in the background until cleanup is confirmed so quarantined
+    // GPUs always have an active cleanup owner.
+    for _ in 0..max_retries {
+        if !retry_delay.is_zero() {
+            thread::sleep(retry_delay);
+        }
+        if handles.destroy_step() {
+            clear_teardown_pending(&bdf_key);
+            return;
+        }
+    }
+    eprintln!(
+        "nvdriver-tune: CUDA context teardown on {bdf_key} remained unconfirmed after {max_retries} retries; retaining context and surfacing terminal teardown state"
+    );
+    retain_exhausted_teardown(handles);
+}
+
 impl CuContextGuard {
     fn create(api: Arc<CudaApi>, bdf: &str) -> Result<(Self, i32), String> {
         let (teardown_tx, teardown_rx) = mpsc::channel::<(TeardownHandles, mpsc::Sender<bool>)>();
         thread::Builder::new()
             .name("nvdriver-tune-cu-teardown".into())
             .spawn(move || {
-                if let Ok((mut handles, done_tx)) = teardown_rx.recv() {
-                    let bdf_key = handles.bdf.clone();
-                    let first_ok = handles.destroy_step();
-                    if first_ok {
-                        clear_teardown_pending(&bdf_key);
-                        let _ = done_tx.send(true);
-                        return;
-                    }
-                    let _ = done_tx.send(false);
-                    // Keep retrying `cuCtxDestroy` in the background until cleanup is confirmed so
-                    // `UNCONFIRMED_TEARDOWN_GPUS` always has an active cleanup owner.
-                    for _ in 0..60 {
-                        thread::sleep(Duration::from_secs(1));
-                        if handles.destroy_step() {
-                            clear_teardown_pending(&bdf_key);
-                            return;
-                        }
-                    }
-                    eprintln!(
-                        "nvdriver-tune: CUDA context teardown on {bdf_key} remained unconfirmed after retries"
+                if let Ok((handles, done_tx)) = teardown_rx.recv() {
+                    run_teardown_worker(
+                        handles,
+                        done_tx,
+                        TEARDOWN_RETRY_COUNT,
+                        TEARDOWN_RETRY_INTERVAL,
                     );
                 }
             })
@@ -718,17 +778,19 @@ impl CuContextGuard {
 
     /// Bounded event-polling wait on the default stream so a stalled kernel cannot wedge the
     /// watcher or hold `StateLock` indefinitely, while checking busy/fault/clock mid-slice.
-    fn wait_slice_bounded<FBusy, FFault, FClock>(
+    fn wait_slice_bounded<FBusy, FFault, FReadClock, FAcceptClock>(
         &mut self,
         label: &str,
         is_busy: &mut FBusy,
         check_fault: &mut FFault,
-        sample_clock: &mut FClock,
+        read_clock: &mut FReadClock,
+        accept_clock: &mut FAcceptClock,
     ) -> Result<(), ProbeOutcome>
     where
         FBusy: FnMut() -> bool,
         FFault: FnMut() -> Option<String>,
-        FClock: FnMut(),
+        FReadClock: FnMut() -> Option<u32>,
+        FAcceptClock: FnMut(u32),
     {
         let st = unsafe { (self.api.cu_event_record)(self.event, ptr::null_mut()) };
         if st != CUDA_SUCCESS {
@@ -742,12 +804,30 @@ impl CuContextGuard {
             match st {
                 CUDA_SUCCESS => {
                     self.work_in_flight = false;
-                    // Do NOT call `sample_clock()` after `CUDA_SUCCESS`: only samples taken while
-                    // the slice is actively in flight (`CUDA_ERROR_NOT_READY`) count as in-work.
+                    // Do NOT call `read_clock()` after `CUDA_SUCCESS`: only samples confirmed in
+                    // flight both before AND after the read count as in-work evidence.
                     return Ok(());
                 }
                 CUDA_ERROR_NOT_READY => {
-                    sample_clock();
+                    let sampled = read_clock();
+                    // Re-check the event AFTER reading the clock so a sample captured after the
+                    // slice completed between `cuEventQuery` and `read_clock` is discarded.
+                    match unsafe { (self.api.cu_event_query)(self.event) } {
+                        CUDA_ERROR_NOT_READY => {
+                            if let Some(clk) = sampled {
+                                accept_clock(clk);
+                            }
+                        }
+                        CUDA_SUCCESS => {
+                            self.work_in_flight = false;
+                            return Ok(());
+                        }
+                        other => {
+                            return Err(ProbeOutcome::Failed {
+                                reason: format!("cuEventQuery({label}) failed: {other}"),
+                            });
+                        }
+                    }
                     if let Some(reason) = check_fault() {
                         return Err(ProbeOutcome::Failed { reason });
                     }
@@ -772,6 +852,29 @@ impl CuContextGuard {
             }
         }
     }
+
+    fn hand_off_teardown(&mut self, handles: TeardownHandles) {
+        let bdf = handles.bdf.clone();
+        // Quarantine the GPU until the teardown worker confirms `cuCtxDestroy == CUDA_SUCCESS`.
+        mark_teardown_pending(&bdf);
+        match self.teardown_tx.take() {
+            Some(tx) => {
+                let (done_tx, done_rx) = mpsc::channel();
+                match tx.send((handles, done_tx)) {
+                    Ok(()) => {
+                        // Bounded wait; the worker clears pending iff `destroy_step()` succeeds.
+                        let _ = done_rx.recv_timeout(TEARDOWN_TIMEOUT);
+                    }
+                    Err(mpsc::SendError((unconfirmed, _))) => {
+                        retain_exhausted_teardown(unconfirmed);
+                    }
+                }
+            }
+            None => {
+                retain_exhausted_teardown(handles);
+            }
+        }
+    }
 }
 
 impl Drop for CuContextGuard {
@@ -779,39 +882,21 @@ impl Drop for CuContextGuard {
         let bdf = self.bdf.clone();
         let mut handles = TeardownHandles {
             api: Arc::clone(&self.api),
-            bdf: bdf.clone(),
+            bdf,
             ctx: std::mem::replace(&mut self.ctx, ptr::null_mut()),
             module: std::mem::replace(&mut self.module, ptr::null_mut()),
             event: std::mem::replace(&mut self.event, ptr::null_mut()),
             bufs: std::mem::take(&mut self.bufs),
         };
         if self.work_in_flight {
-            // Mark GPU ineligible for new probes until the pre-spawned teardown worker confirms
-            // `cuCtxDestroy == CUDA_SUCCESS`.
-            mark_teardown_pending(&bdf);
-            if let Some(tx) = self.teardown_tx.take() {
-                let (done_tx, done_rx) = mpsc::channel();
-                if tx.send((handles, done_tx)).is_ok() {
-                    if let Ok(true) = done_rx.recv_timeout(TEARDOWN_TIMEOUT) {
-                        clear_teardown_pending(&bdf);
-                    }
-                }
-            }
+            self.hand_off_teardown(handles);
             return;
         }
         // Normal synchronous cleanup when all GPU work has cleanly completed. If `cuCtxDestroy`
         // unexpectedly fails, hand the remaining context to the pre-spawned teardown worker so
-        // `UNCONFIRMED_TEARDOWN_GPUS` always has an active cleanup retry path.
+        // the quarantine always has an active cleanup owner (and retains ownership if exhausted).
         if !handles.destroy_step() {
-            mark_teardown_pending(&bdf);
-            if let Some(tx) = self.teardown_tx.take() {
-                let (done_tx, done_rx) = mpsc::channel();
-                if tx.send((handles, done_tx)).is_ok() {
-                    if let Ok(true) = done_rx.recv_timeout(TEARDOWN_TIMEOUT) {
-                        clear_teardown_pending(&bdf);
-                    }
-                }
-            }
+            self.hand_off_teardown(handles);
             return;
         }
         drop(self.teardown_tx.take());
@@ -935,16 +1020,18 @@ where
                 };
             }
         }
-        if let Err(outcome) =
-            guard.wait_slice_bounded("hbm", &mut is_busy, &mut check_fault, &mut || {
-                if let Some(clk) = read_mem_clock_mhz() {
-                    last_slice_clock_mhz = Some(clk);
-                    if (clk as f32 - expected_mhz).abs() <= clock_tol_mhz {
-                        slice_clock_matched = true;
-                    }
+        if let Err(outcome) = guard.wait_slice_bounded(
+            "hbm",
+            &mut is_busy,
+            &mut check_fault,
+            &mut read_mem_clock_mhz,
+            &mut |clk| {
+                last_slice_clock_mhz = Some(clk);
+                if (clk as f32 - expected_mhz).abs() <= clock_tol_mhz {
+                    slice_clock_matched = true;
                 }
-            })
-        {
+            },
+        ) {
             return outcome;
         }
         let mut errs: u32 = 0;
@@ -1087,15 +1174,21 @@ where
                 reason: format!("cuLaunchKernel(sm) failed: {st}"),
             };
         }
-        if let Err(outcome) =
-            guard.wait_slice_bounded("sm", &mut is_busy, &mut check_fault, &mut || {
+        if let Err(outcome) = guard.wait_slice_bounded(
+            "sm",
+            &mut is_busy,
+            &mut check_fault,
+            &mut || {
                 if slices >= 1 && start.elapsed() >= gpc_fresh_after {
-                    if let Some(clk) = read_gpc_clock_mhz() {
-                        peak_gpc_mhz = Some(peak_gpc_mhz.map_or(clk, |p| p.max(clk)));
-                    }
+                    read_gpc_clock_mhz()
+                } else {
+                    None
                 }
-            })
-        {
+            },
+            &mut |clk| {
+                peak_gpc_mhz = Some(peak_gpc_mhz.map_or(clk, |p| p.max(clk)));
+            },
+        ) {
             return outcome;
         }
         let st = unsafe {
@@ -1263,5 +1356,270 @@ mod tests {
             uncorrected: Some(0),
         };
         assert_eq!(after.delta_against(&before_ok), Some((5, 0)));
+    }
+
+    mod mock_cuda {
+        use super::*;
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+        pub static QUERY_SEQ: Mutex<Vec<c_int>> = Mutex::new(Vec::new());
+        pub static DESTROY_FAIL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        pub static DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        pub static DESTROY_RC: AtomicI32 = AtomicI32::new(CUDA_SUCCESS);
+
+        unsafe extern "C" fn ok_init(_: c_uint) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_dev_by_bus(_: *mut c_int, _: *const c_char) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_dev_attr(_: *mut c_int, _: c_int, _: c_int) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_ctx_create(_: *mut CuHandle, _: c_uint, _: c_int) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn mock_ctx_destroy(_: CuHandle) -> c_int {
+            let n = DESTROY_CALLS.fetch_add(1, Ordering::SeqCst);
+            let fails = DESTROY_FAIL_COUNT.load(Ordering::SeqCst);
+            if n < fails {
+                DESTROY_RC.load(Ordering::SeqCst)
+            } else {
+                CUDA_SUCCESS
+            }
+        }
+        unsafe extern "C" fn ok_ev_create(_: *mut CuHandle, _: c_uint) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_ev_destroy(_: CuHandle) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_ev_record(_: CuHandle, _: CuHandle) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn mock_ev_query(_: CuHandle) -> c_int {
+            let mut seq = QUERY_SEQ.lock().unwrap();
+            if seq.is_empty() {
+                CUDA_SUCCESS
+            } else {
+                seq.remove(0)
+            }
+        }
+        unsafe extern "C" fn ok_mod_load(_: *mut CuHandle, _: *const c_void) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_mod_unload(_: CuHandle) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_mod_get(_: *mut CuHandle, _: CuHandle, _: *const c_char) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_mem_alloc(_: *mut u64, _: usize) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_mem_free(_: u64) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_memset(_: u64, _: c_uint, _: usize) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_memcpy(_: *mut c_void, _: u64, _: usize) -> c_int {
+            CUDA_SUCCESS
+        }
+        unsafe extern "C" fn ok_launch(
+            _: CuHandle,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: c_uint,
+            _: CuHandle,
+            _: *mut *mut c_void,
+            _: *mut *mut c_void,
+        ) -> c_int {
+            CUDA_SUCCESS
+        }
+
+        pub fn api() -> Arc<CudaApi> {
+            Arc::new(CudaApi {
+                _lib: DlHandle(ptr::null_mut()),
+                cu_init: ok_init,
+                cu_dev_by_bus: ok_dev_by_bus,
+                cu_dev_attr: ok_dev_attr,
+                cu_ctx_create: ok_ctx_create,
+                cu_ctx_destroy: mock_ctx_destroy,
+                cu_event_create: ok_ev_create,
+                cu_event_destroy: ok_ev_destroy,
+                cu_event_record: ok_ev_record,
+                cu_event_query: mock_ev_query,
+                cu_mod_load_data: ok_mod_load,
+                cu_mod_unload: ok_mod_unload,
+                cu_mod_get_fn: ok_mod_get,
+                cu_mem_alloc: ok_mem_alloc,
+                cu_mem_free: ok_mem_free,
+                cu_memset_d32: ok_memset,
+                cu_memcpy_dtoh: ok_memcpy,
+                cu_launch_kernel: ok_launch,
+            })
+        }
+    }
+
+    static MOCK_CUDA_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn wait_slice_bounded_discards_clock_sample_if_event_completes_during_read() {
+        let _guard = MOCK_CUDA_TEST_LOCK.lock().unwrap();
+        let api = mock_cuda::api();
+        mock_cuda::DESTROY_FAIL_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+        mock_cuda::DESTROY_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        // First query: NOT_READY -> clock reads 1053 -> post-read query: SUCCESS -> MUST discard!
+        *mock_cuda::QUERY_SEQ.lock().unwrap() = vec![CUDA_ERROR_NOT_READY, CUDA_SUCCESS];
+        let mut ctx_guard = CuContextGuard {
+            api: Arc::clone(&api),
+            bdf: "0000:fa:00.0".into(),
+            ctx: ptr::null_mut(),
+            module: ptr::null_mut(),
+            event: ptr::null_mut(),
+            bufs: Vec::new(),
+            work_in_flight: true,
+            teardown_tx: None,
+        };
+        let mut accepted = Vec::new();
+        ctx_guard
+            .wait_slice_bounded(
+                "hbm",
+                &mut || false,
+                &mut || None,
+                &mut || Some(1053),
+                &mut |clk| accepted.push(clk),
+            )
+            .unwrap();
+        assert!(
+            accepted.is_empty(),
+            "post-completion clock sample must be discarded"
+        );
+        assert!(!ctx_guard.work_in_flight);
+
+        // First query: NOT_READY -> clock reads 1053 -> post-read query: NOT_READY -> accepted!
+        // Next poll: SUCCESS.
+        *mock_cuda::QUERY_SEQ.lock().unwrap() =
+            vec![CUDA_ERROR_NOT_READY, CUDA_ERROR_NOT_READY, CUDA_SUCCESS];
+        ctx_guard.work_in_flight = true;
+        ctx_guard
+            .wait_slice_bounded(
+                "sm",
+                &mut || false,
+                &mut || None,
+                &mut || Some(1425),
+                &mut |clk| accepted.push(clk),
+            )
+            .unwrap();
+        assert_eq!(accepted, vec![1425]);
+    }
+
+    #[test]
+    fn teardown_retry_exhaustion_retains_owner_and_surfaces_terminal_state() {
+        let _guard = MOCK_CUDA_TEST_LOCK.lock().unwrap();
+        let api = mock_cuda::api();
+        let dummy_ctx = 0x1000usize as CuHandle;
+
+        // Helper to spawn a fast test worker (3 retries, 0 ms delay) and join it.
+        let spawn_fast_worker = || {
+            let (tx, rx) = mpsc::channel::<(TeardownHandles, mpsc::Sender<bool>)>();
+            let handle = thread::spawn(move || {
+                if let Ok((h, done_tx)) = rx.recv() {
+                    run_teardown_worker(h, done_tx, 3, Duration::ZERO);
+                }
+            });
+            (tx, handle)
+        };
+
+        // 1) In-flight teardown exhausting retries retains handle & marks exhausted.
+        let bdf_inflight = "0000:fb:00.0";
+        mock_cuda::DESTROY_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        mock_cuda::DESTROY_FAIL_COUNT.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        mock_cuda::DESTROY_RC.store(999, std::sync::atomic::Ordering::SeqCst);
+        let (tx1, worker1) = spawn_fast_worker();
+        {
+            let _cg = CuContextGuard {
+                api: Arc::clone(&api),
+                bdf: bdf_inflight.into(),
+                ctx: dummy_ctx,
+                module: ptr::null_mut(),
+                event: ptr::null_mut(),
+                bufs: Vec::new(),
+                work_in_flight: true,
+                teardown_tx: Some(tx1),
+            };
+        }
+        worker1.join().unwrap();
+        assert!(is_gpu_teardown_pending(bdf_inflight));
+        assert!(exhausted_teardown_gpus().contains(&bdf_inflight.to_string()));
+        {
+            let reg = teardown_registry().lock().unwrap();
+            assert!(reg
+                .retained
+                .iter()
+                .any(|h| h.bdf == bdf_inflight && h.ctx == dummy_ctx));
+        }
+
+        // 2) Synchronous teardown whose initial destroy fails hands off and retains on exhaustion.
+        let bdf_sync = "0000:fc:00.0";
+        mock_cuda::DESTROY_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        mock_cuda::DESTROY_FAIL_COUNT.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let (tx2, worker2) = spawn_fast_worker();
+        {
+            let _cg = CuContextGuard {
+                api: Arc::clone(&api),
+                bdf: bdf_sync.into(),
+                ctx: dummy_ctx,
+                module: ptr::null_mut(),
+                event: ptr::null_mut(),
+                bufs: Vec::new(),
+                work_in_flight: false,
+                teardown_tx: Some(tx2),
+            };
+        }
+        worker2.join().unwrap();
+        assert!(is_gpu_teardown_pending(bdf_sync));
+        assert!(exhausted_teardown_gpus().contains(&bdf_sync.to_string()));
+        {
+            let reg = teardown_registry().lock().unwrap();
+            assert!(reg
+                .retained
+                .iter()
+                .any(|h| h.bdf == bdf_sync && h.ctx == dummy_ctx));
+        }
+
+        // 3) Retry that succeeds on attempt 2 clears quarantine and does NOT retain or mark exhausted.
+        let bdf_recover = "0000:fd:00.0";
+        mock_cuda::DESTROY_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        mock_cuda::DESTROY_FAIL_COUNT.store(2, std::sync::atomic::Ordering::SeqCst);
+        let (tx3, worker3) = spawn_fast_worker();
+        {
+            let _cg = CuContextGuard {
+                api: Arc::clone(&api),
+                bdf: bdf_recover.into(),
+                ctx: dummy_ctx,
+                module: ptr::null_mut(),
+                event: ptr::null_mut(),
+                bufs: Vec::new(),
+                work_in_flight: true,
+                teardown_tx: Some(tx3),
+            };
+        }
+        worker3.join().unwrap();
+        assert!(!is_gpu_teardown_pending(bdf_recover));
+        assert!(!exhausted_teardown_gpus().contains(&bdf_recover.to_string()));
+
+        // Clean up test entries from global registry so sibling tests see clean state.
+        let mut reg = teardown_registry().lock().unwrap();
+        reg.exhausted.remove(bdf_inflight);
+        reg.exhausted.remove(bdf_sync);
+        reg.retained
+            .retain(|h| h.bdf != bdf_inflight && h.bdf != bdf_sync);
     }
 }

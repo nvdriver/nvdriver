@@ -103,7 +103,15 @@ impl BdfClockMap {
             let Some((k, v)) = tok.split_once('=') else {
                 continue;
             };
-            let Some(sel) = BdfSelector::parse(ascii_trim(k)) else {
+            let key = ascii_trim(k);
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            {
+                continue;
+            }
+            let Some(sel) = BdfSelector::parse(key) else {
                 continue;
             };
             // Match kernel `hbm_clock::parse_dec_u32`: accept ASCII decimal digits only (reject `+82`).
@@ -513,7 +521,7 @@ mod tests {
         // overrides only domain 0 while leaving domain 1 at 74. ASCII spaces around `=` are
         // accepted, while `+82` and Unicode NBSP (`\u{00a0}`) are rejected (matching the kernel).
         let mut map = BdfClockMap::parse(
-            "81:00.0 = 74, 0000:B3:00.0 = 65, 0000:82:00.0 = +82, 0000:83:00.0 =\u{00a0}70",
+            "81:00.0 = 74, 0000:B3:00.0 = 65, 0000:82:00.0 = +82, 0000:83:00.0 =\u{00a0}70, 0000:84:00.0\u{00a0} = 74, +0000:85:00.0 = 74",
         );
         assert_eq!(map.effective_value("0000:81:00.0"), Some(74));
         assert_eq!(map.effective_value("0001:81:00.0"), Some(74));
@@ -521,6 +529,8 @@ mod tests {
         assert_eq!(map.effective_value("0001:b3:00.0"), None);
         assert_eq!(map.effective_value("0000:82:00.0"), None);
         assert_eq!(map.effective_value("0000:83:00.0"), None);
+        assert_eq!(map.effective_value("0000:84:00.0"), None);
+        assert_eq!(map.effective_value("0000:85:00.0"), None);
         assert_eq!(map.format_checked().unwrap(), "81:00.0=74,0000:b3:00.0=65");
 
         map.set_exact("0000:81:00.0", 82).unwrap();
