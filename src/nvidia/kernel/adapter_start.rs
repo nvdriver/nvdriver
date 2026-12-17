@@ -2866,6 +2866,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                             if hwcfg != u32::MAX
                                                 && (hwcfg & 0xfff0_0000) != 0xbad0_0000 =>
                                         {
+                                            // The PMU argument block (and every dmem_bytes
+                                            // derived offset) follows this value; the M40's
+                                            // was 0x400d40c0 (40 KiB DMEM). The 970's decides
+                                            // whether the RTOS boot descriptor's argv lands
+                                            // inside its DMEM.
+                                            unsafe {
+                                                nv_rs_bringup_note(pci, 0x4c47_01a6, hwcfg);
+                                            }
                                             Some(hwcfg)
                                         }
                                         _ => {
