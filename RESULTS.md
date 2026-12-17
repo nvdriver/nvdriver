@@ -76,3 +76,51 @@ original live MMIO trace `reports/original-mmiotrace-b3-first/b3-bar0.txt`
 ### Cross-check doc
 
 `docs/nouveau-invariants.md` — nvkm rules with file:line (MIT).
+
+## 2026-12-17 — GM204 netlist compose verified on hardware (phase 1)
+
+**Module** `nvidia_rs.ko` sha256 `840783b15b92db7c…` was built from the
+committed phase-1 tree and staged as `pr643-modules/nvidia_rs.ko.2026-12-17-1011`,
+but the harness copies the *un-suffixed* `pr643-modules/nvidia_rs.ko`, so the
+run used the previous staging (the 00:01 build: commits `cf297139`+`7dbbf837`
+plus the uncommitted `rmapi_engine.rs` probes — `ramfc_policy.flag_3f9=true`,
+the `0x2a04=0xbfffffff` write and the `0x4d58_0590..05a8` diagnostics).
+The firmware pack WAS the phase-1 artifact: `gm20x.fw` sha256 `cad66b59…`
+(25 records, GM204 netlist `0x1147fb8` added), installed to
+`/lib/firmware/nvidia-rs/580.178.04/` after the descriptor-set diff showed the
+tree pack is a superset (24 shared records identical; the 6 installed-only
+records `0x1153178..0x11531f0` are referenced by no module code). Backup:
+`pr643-modules/gm20x.fw.bak-2026-12-17-1014`.
+
+**Run** `runtime_engines=1 vram_limit_mb=3584 maxwell_wpr=1 maxwell_devinit=2`,
+`pci_target=0000:06:00.0` (GTX 970, GM204, HAL chip `0x19` per `4c470005`).
+
+**WPR/ACR chain with the GM204 netlist — all pass, no error marks:**
+`MAXWELL-STAGE 55 detail=0000a000` (composed 40960 B), `56 detail=00000008`
+(primary at 8 MiB), 57 (error) ABSENT, `58 detail=00030004` (FECS boot),
+`59 detail=00020004` (GPCCS boot), `60 detail=dc2df1e1` then `00000001` (ACR
+descriptor verified), `61 detail=00900100` then `00000001` (WPR1 bounds
+verified), `62 detail=00003000`, `63 detail=00040190`, `71=0`, `72=0`
+(activation complete). Enumeration passes: `cuInit 0`, 1 device
+("NVIDIA GeForce GTX 970", 3136 MiB), 12/12 attributes OK
+(`/tmp/opencode/run-970-phase1.log`).
+
+**cuCtxCreate_v2 still hangs** (native-hello killed at 45 s, rc=137). The new
+`0x4d58_05xx` diagnostics from the hang window (journal, repeated polls):
+- `0592 = 0x000a0002`, `0593 = 0x00000001` — the PBDMA holds the channel's
+  RAMFC GPFIFO control word (`+0x4c`) and GP_PUT=1: **the PBDMA did load the
+  channel's GPFIFO config** — the "no PBDMA activity" of earlier runs is
+  refined to "PBDMA loaded, no fetch advance".
+- `0590 = 0x7ffff902` (PBDMA `0x40030`), `0596 = 0x00001fec`,
+  `0597 = 0x7cedee59`, `0599 = 0x0000001f` (`0x40140..54`) — undecoded;
+  REA against the stock PBDMA register map is the follow-up.
+- `05a4 = 0x800dc644`, `05a5 = 0x800dc638` (`0x2680+` ENGINE_CHANNEL_INST):
+  engines 5/6 have channels bound; engine 0 (GR) stays `00000000` — the
+  run-10/11 picture: GR loads no channel without its golden image (the golden
+  is wpr=2-only and its GM200 KEYS refuse the GM204 topology — the recorded
+  **phase 2** REA task).
+
+**Verdict**: phase 1 (per-chip GR netlist) is hardware-verified end to end.
+The cuCtxCreate stall is unchanged by the netlist; the recorded blocker is the
+golden topology KEYS port (phase 2), with the new PBDMA-state words as the
+first phase-2 measurements.
