@@ -31,7 +31,7 @@ if [[ "${INIT_SYSTEM}" == systemd ]]; then
 fi
 rm -f /etc/systemd/system/nvidia-rs-boot.service \
       "${NV_RS_RUNIT_HOOK}" \
-      /usr/local/sbin/nvidia-rs-boot.sh
+      /usr/local/sbin/nvidia-rs-boot.sh \
       /etc/udev/rules.d/72-nvidia-rs.rules
 if [[ -d "$DEST_DIR" && ! -L "$DEST_DIR" ]]; then
     for module in nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge; do
