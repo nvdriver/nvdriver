@@ -35,7 +35,8 @@ TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\d[T ][\d:.]+Z?\s*")
 ERROR_LINE = re.compile(
     r"(?i)(\berror\b|\bfailed\b|\bfailure\b|\bfatal\b|panicked|assertionerror|traceback|^FAIL:)")
 NOT_ERROR = re.compile(
-    r"(?i)(\b0 failed\b|\.\.\. ok$|extraheader|includeIf|orphan process|0 errors?\b)")
+    r"(?i)(\b0 failed\b|\.\.\. ok$|extraheader|includeIf|orphan process|0 errors?\b"
+    r"|^##\[error\]Process completed with exit code \d+\.?$)")  # runner status, says nothing about the cause
 
 SECRETS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*", re.S),
@@ -47,7 +48,7 @@ SECRETS = [
     re.compile(r"[A-Za-z0-9+/_=-]{40,}"),  # any long opaque blob, hashes included
 ]
 
-SHA = re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}\b")
+SHA = re.compile(r"\b[0-9a-f]{7,64}\b")  # also digit-free ones such as deadbee
 HEX = re.compile(r"\b0x[0-9a-fA-F]+\b")
 PATH = re.compile(r"(?:[A-Za-z]:)?(?:\.{0,2}/)?[\w.@+~-]+(?:/[\w.@+~-]+)+(?::\d+)*")
 NUMBER = re.compile(r"\d+")
@@ -102,7 +103,8 @@ def excerpt(log: str, n: int = EXCERPT_LINES) -> str:
 
 
 def title(log: str) -> str:
-    first = (error_lines(log) or ["build failed"])[0]
+    tail = [clean_line(x) for x in log.splitlines() if x.strip()][-1:]
+    first = (error_lines(log) or tail or ["build failed"])[0]
     return "Build gate failed on master: " + sanitize(first)[:90].replace("\n", " ")
 
 
@@ -131,6 +133,14 @@ def _gh(args: list[str]) -> str:
                           timeout=180).stdout
 
 
+def all_labeled_issues(repo: str) -> list[dict]:
+    """Every issue with the label, all pages: a bounded list would stop
+    deduplicating once it overflows."""
+    out = _gh(["api", "--paginate", f"repos/{repo}/issues?labels={LABEL}&state=all&per_page=100",
+               "--jq", ".[] | select(.pull_request|not) | {number, state, body, createdAt: .created_at}"])
+    return [json.loads(x) for x in out.splitlines() if x.strip()]
+
+
 def run(repo: str, run_id: int, dry: bool) -> int:
     info = json.loads(_gh(["run", "view", str(run_id), "-R", repo, "--json",
                            "url,headSha,jobs"]))
@@ -138,15 +148,14 @@ def run(repo: str, run_id: int, dry: bool) -> int:
     log = _gh(["run", "view", str(run_id), "-R", repo, "--log-failed"])
     fp = fingerprint(log, jobs)
     print(f"fingerprint {fp} jobs {jobs}")
-    existing = json.loads(_gh(["issue", "list", "-R", repo, "--label", LABEL, "--state", "all",
-                               "--limit", "500", "--json", "number,state,body,createdAt"]))
-    hit = next((i for i in existing if f"{MARKER}: {fp} " in i["body"]), None)
+    existing = all_labeled_issues(repo)
+    hit = next((i for i in existing if f"{MARKER}: {fp} " in (i["body"] or "")), None)
     note = f"Same failure again: run {info['url']} at `{info['headSha'][:12]}`."
     if hit:
         print(f"existing issue #{hit['number']} ({hit['state']})")
         if dry:
             return 0
-        if hit["state"] == "CLOSED":
+        if hit["state"] == "closed":
             _gh(["issue", "reopen", str(hit["number"]), "-R", repo])
         _gh(["issue", "comment", str(hit["number"]), "-R", repo, "--body", note])
         return 0

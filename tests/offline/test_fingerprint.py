@@ -50,6 +50,17 @@ class Fingerprint(unittest.TestCase):
         self.assertEqual(fp.fingerprint("..x: final state 'failed'\n"),
                          fp.fingerprint("........x: final state 'failed'\n"))
 
+    def test_digit_free_abbreviated_sha_is_masked(self):
+        self.assertEqual(fp.fingerprint("error: revision deadbee failed\n"),
+                         fp.fingerprint("error: revision abcdefa failed\n"))
+
+    def test_runner_exit_line_alone_falls_back_to_the_log_tail(self):
+        a = "lint\tstep\tbad input A\nlint\tstep\t##[error]Process completed with exit code 1.\n"
+        b = "lint\tstep\tbad input B\nlint\tstep\t##[error]Process completed with exit code 1.\n"
+        self.assertEqual(fp.error_lines(a), [])
+        self.assertNotEqual(fp.fingerprint(a), fp.fingerprint(b))
+        self.assertIn("bad input A", fp.excerpt(a))
+
     def test_log_without_error_lines_still_fingerprints(self):
         self.assertEqual(len(fp.fingerprint("one\ntwo\n")), 16)
 
