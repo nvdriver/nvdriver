@@ -359,7 +359,8 @@ pub trait Backend {
     ) -> NvStatus {
         status::OK
     }
-    /// Prepare requester resources without modifying the current page tables.
+    /// Validate every entry. Return true for a single-use transport prepared
+    /// once per requester, shared by all entries for this identical window.
     fn prepare_external_map(
         &mut self,
         _gpu_va_space: u64,
@@ -368,8 +369,8 @@ pub trait Backend {
         _length: u64,
         _offset: u64,
         _attributes: &MappingAttributes,
-    ) -> NvStatus {
-        status::OK
+    ) -> Result<bool, NvStatus> {
+        Ok(false)
     }
     /// Recheck prepared DMA leases after preflight, before removing an incumbent.
     fn validate_prepared_maps(&self) -> NvStatus {
@@ -1915,6 +1916,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut mapped = 0u32;
         let op_res: Result<NvStatus, Unavailable> = (|| {
             let mut any_overlap = false;
+            let mut single_use = 0u32;
+            let mut last = [0u8; MAX_GPUS];
             for index in 0..count as usize {
                 let (gpu, token, attributes) = match self.validate_external_map_entry(
                     environment,
@@ -1934,10 +1937,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if policy != status::OK {
                     return Ok(policy);
                 }
-                let st =
-                    backend.prepare_external_map(token, &memory, base, length, offset, &attributes);
-                if st != status::OK {
-                    return Ok(st);
+                match backend.prepare_external_map(
+                    token,
+                    &memory,
+                    base,
+                    length,
+                    offset,
+                    &attributes,
+                ) {
+                    Ok(true) => {
+                        single_use |= 1 << gpu.id;
+                        last[gpu.id as usize] = index as u8;
+                    }
+                    Ok(false) => {}
+                    Err(st) => return Ok(st),
                 }
             }
             if any_overlap {
@@ -1994,6 +2007,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
                 let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
                     return Ok(status::INVALID_DEVICE);
+                };
+                // Keep the first occurrence's capacity/rollback order, but install
+                // the final attributes without consuming a second DMA lease.
+                let attributes = if single_use >> gpu.id & 1 != 0 {
+                    if mapped >> gpu.id & 1 != 0 {
+                        continue;
+                    }
+                    let final_index = last[gpu.id as usize] as usize;
+                    MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * final_index)
+                } else {
+                    attributes
                 };
                 let ready = backend.validate_prepared_maps();
                 if ready != status::OK {

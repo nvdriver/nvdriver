@@ -44,7 +44,7 @@ pub type NvStatus=u32;
 mod status{
  pub const INVALID_ACCESS_TYPE:u32=5;pub const BUSY_RETRY:u32=6;
  pub const OK:u32=0;pub const NOT_SUPPORTED:u32=1;pub const NO_MEMORY:u32=2;
- pub const INVALID_STATE:u32=3;pub const INVALID_ADDRESS:u32=4;
+ pub const INVALID_STATE:u32=3;pub const INVALID_ADDRESS:u32=4;pub const INVALID_ARGUMENT:u32=7;
 }
 
 struct RmUserObject{client:u32,object:u32}
@@ -62,6 +62,7 @@ struct State{
 thread_local!{static STATE: RefCell<State> = RefCell::new(State::default());}
 fn cfg<T>(f:impl FnOnce(&mut State)->T)->T { STATE.with(|x| f(&mut x.borrow_mut())) }
 mod gsp_route{
+ pub fn mmu_v3(_:u32)->bool{false}
  pub fn peer_session(_:u32)->u64{1}
  pub fn tu116_peer_revoke(_:u32)->bool{super::cfg(|x|!x.fail_revoke)}
  pub fn ga10x_peer_bar1_resource(g:u32,o:u32,p:u64,n:u64)->Option<u64>{
@@ -70,6 +71,9 @@ mod gsp_route{
  }
 }
 mod rmapi_node{
+ pub fn tu116_pair(_:u32,_:u32)->bool{false}
+ pub unsafe fn ensure_p2p_peer_id(_:u32,_:u32)->Option<u8>{Some(4)}
+ pub unsafe fn nvlink_link_count(a:u32,_:u32)->u32{u32::from(a==0x2900)}
  use super::*;
  pub struct DmabufPin{pub gpu:u32}
  pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{super::cfg(|x|!x.fail_publish)}
@@ -139,7 +143,7 @@ impl SysmemPageTree{
  }
 }
 """ + "\n".join(body(name) for name in [
-    "native_chunks", "prepare_native_range", "install_native_run", "map_peer_bar1"
+    "preflight_video_range", "peer_requires_bar1", "peer_has_nvlink", "native_chunks", "prepare_native_range", "install_native_run", "map_peer_bar1"
 ]) + r"""
 fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
  cfg(|c|*c=x);
@@ -216,6 +220,15 @@ fn check_lab_replacement(){
  cfg(|x|assert_eq!((x.pins,x.maps,x.blocks),(0,0,0)));
 }
 fn main(){
+ let t=SysmemPageTree{gpu_id:0x2900,v3:true,root_phys:1,tlb_rollback_pending:false,dev:ptr::null_mut(),peer_mappings:KernelVec::new(),ptes:vec![],failure:0};
+ let nvlink=peer_has_nvlink(t.gpu_id,0x2800);
+ assert!(!nvlink && peer_requires_bar1(&t,0x2800,nvlink));
+ let check=|link|preflight_video_range(&t,&RmUserObject{client:1,object:2},OFFSET,2*PAGE_4K,Some((0x2800,link)));
+ cfg(|x|{x.aperture=M;x.extents=vec![(0,0,PAGE_4K),(PAGE_4K,M,PAGE_4K)]});
+ assert_eq!(check(nvlink),Err(status::NOT_SUPPORTED));
+ assert_eq!(check(true),Ok(Some(4)));
+ cfg(|x|x.aperture=2*M);
+ assert_eq!(check(nvlink),Ok(None));
  check_lab_replacement();
  assert_eq!(run(big(),320*M,0),(Ok(()),5,0));
  for (fail_clear,fail_revoke) in [(false,false),(true,false),(false,true)]{

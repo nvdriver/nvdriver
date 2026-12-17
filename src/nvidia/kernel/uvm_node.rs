@@ -4023,6 +4023,55 @@ impl KernelUvmBackend {
     }
 }
 
+fn peer_has_nvlink(requester: u32, owner: u32) -> bool {
+    unsafe {
+        rmapi_node::nvlink_link_count(requester, owner) > 0
+            && rmapi_node::nvlink_link_count(owner, requester) > 0
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn peer_requires_bar1(tree: &SysmemPageTree, owner: u32, nvlink: bool) -> bool {
+    rmapi_node::tu116_pair(tree.gpu_id, owner)
+        || (!nvlink && (tree.v3 || crate::gsp_route::mmu_v3(owner)))
+}
+
+// Check every segment before writing a PTE. A mandatory BAR path can
+// also run this before replacement without allocating a peer ID.
+fn preflight_video_range(
+    tree: &SysmemPageTree,
+    memory: &RmUserObject,
+    offset: u64,
+    length: u64,
+    peer: Option<(u32, bool)>,
+) -> Result<Option<u8>, NvStatus> {
+    let mut peer_id = None;
+    unsafe {
+        rmapi_node::visit_video_range(memory.client, memory.object, offset, length, |cur, phys, bytes| {
+            if (cur | phys | bytes) & (PAGE_4K - 1) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            if let Some((owner, _nvlink)) = peer {
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    if crate::gsp_route::ga10x_peer_bar1_resource(tree.gpu_id, owner, phys, bytes).is_some() {
+                        return Ok(());
+                    }
+                    if peer_requires_bar1(tree, owner, _nvlink) {
+                        return Err(status::NOT_SUPPORTED);
+                    }
+                }
+                if peer_id.is_none() {
+                    peer_id = Some(rmapi_node::ensure_p2p_peer_id(tree.gpu_id, owner)
+                        .ok_or(status::INVALID_STATE)?);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(peer_id)
+}
+
 impl Backend for KernelUvmBackend {
     fn peer_access_supported(&self, gpu_a: u8, gpu_b: u8) -> bool {
         match unsafe {
@@ -4205,7 +4254,7 @@ impl Backend for KernelUvmBackend {
         length: u64,
         offset: u64,
         attributes: &MappingAttributes,
-    ) -> NvStatus {
+    ) -> Result<bool, NvStatus> {
         // EDU has no BAR1 peer transport.
         #[cfg(nv_rs_edu_guest)]
         let _ = (gpu_va_space, memory, base, length, offset, attributes);
@@ -4213,21 +4262,21 @@ impl Backend for KernelUvmBackend {
         #[cfg(not(nv_rs_edu_guest))]
         {
             let Some(tree) = find_tree_mut(gpu_va_space) else {
-                return status::INVALID_STATE;
+                return Err(status::INVALID_STATE);
             };
             if rmapi_node::pcie_peers_forced_off() {
-                return status::OK;
+                return Ok(false);
             }
             let st = unsafe {
                 rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
             };
             if st != status::OK {
-                return st;
+                return Err(st);
             }
             let Some(backing) =
                 (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
             else {
-                return status::INVALID_ARGUMENT;
+                return Err(status::INVALID_ARGUMENT);
             };
             let (is_video, owner, size, kind) = (backing.is_video, backing.gpu, backing.size, backing.pte_kind);
             // Only observe an authorized local VRAM allocation. No foreign map
@@ -4235,14 +4284,20 @@ impl Backend for KernelUvmBackend {
             if is_video && tree.gpu_id == owner && unsafe { nv_rs_peer_probe_enabled() } {
                 unsafe { nv_rs_probe_stage(owner, 1, length) };
                 probe_local_allocation(gpu_va_space, memory, owner, offset, length, size);
-                return status::OK;
+                return Ok(false);
             }
-            if !is_video || tree.gpu_id == 0 || tree.gpu_id == owner
-                || !rmapi_node::tu116_pair(tree.gpu_id, owner) {
-                return status::OK;
+            if !is_video || tree.gpu_id == 0 || tree.gpu_id == owner {
+                return Ok(false);
+            }
+            if !rmapi_node::tu116_pair(tree.gpu_id, owner) {
+                let nvlink = peer_has_nvlink(tree.gpu_id, owner);
+                if peer_requires_bar1(tree, owner, nvlink) {
+                    preflight_video_range(tree, memory, offset, length, Some((owner, nvlink)))?;
+                }
+                return Ok(false);
             }
             if offset.checked_add(length).is_none_or(|end| end > size) {
-                return status::INVALID_ARGUMENT;
+                return Err(status::INVALID_ARGUMENT);
             }
             tree.reclaim_retired();
             let native=rmapi_node::native_pair(tree.gpu_id,owner);
@@ -4258,7 +4313,7 @@ impl Backend for KernelUvmBackend {
                     | (u64::from(!crate::gsp_route::peer_evidence_ready(owner)) << 7);
                 if reasons != 0 {
                     unsafe { nv_rs_probe_stage(tree.gpu_id, 17, reasons) };
-                    return status::NOT_SUPPORTED;
+                    return Err(status::NOT_SUPPORTED);
                 }
             }
             let lab = lab_pair(tree.gpu_id,owner);
@@ -4268,43 +4323,49 @@ impl Backend for KernelUvmBackend {
                 || rmapi_node::external_identity((gpu_va_space >> 32) as u32, gpu_va_space as u32)
                     != Some((tree.rm_space_id,tree.gpu_id)) || (rmapi_node::pcie_peer_denied(tree.gpu_id,owner) && !lab)
                 || (lab && (tree.v3 || !lab_read_request(tree.gpu_id,owner,kind,length,attributes))) {
-                return status::NOT_SUPPORTED;
+                return Err(status::NOT_SUPPORTED);
             }
             if !crate::gsp_route::ga10x_gpu(tree.gpu_id) && !crate::gsp_route::ga10x_gpu(owner) {
-                return status::OK;
+                return Ok(false);
             }
             let prot = match mmu_v2::external_mapping_attributes(
                 attributes.mapping_type, attributes.caching_type, backing.device_read_only, false,
             ) {
                 Ok((prot, _)) => prot,
-                Err(st) => return st,
+                Err(st) => return Err(st),
             };
             if !native && !matches!(prot, Protection::ReadOnly) {
-                return status::NOT_SUPPORTED;
+                return Err(status::NOT_SUPPORTED);
             }
-            if (base | offset | length) & (PAGE_4K-1) != 0 { return status::INVALID_ARGUMENT; }
+            if (base | offset | length) & (PAGE_4K-1) != 0 { return Err(status::INVALID_ARGUMENT); }
+            // The VA block fixes memory, range and offset across entries.
+            // Revalidate attributes above even when this requester already has a lease.
+            if self.prepared_peer_dma && tree.peer_mappings.iter().flatten()
+                .any(|m| m.state == PeerLeaseState::Prepared) {
+                return Ok(true);
+            }
             if native {
                 // Cleanup must run even when a later pin or DMA attachment fails.
                 self.prepared_peer_dma = true;
                 return prepare_native_range(tree, memory, owner, base, offset, length)
-                    .err().unwrap_or(status::OK);
+                    .map(|_| true);
             }
             let Some((held, phys)) = (unsafe {
                 rmapi_node::pin_peer_extent::<false>(
                     memory.client, memory.object, owner, offset, length, lab,
                 )
             }) else {
-                return status::NOT_SUPPORTED;
+                return Err(status::NOT_SUPPORTED);
             };
             let mut pin = Some(held);
             let result = crate::gsp_route::ga10x_peer_bar1_resource(tree.gpu_id,owner,phys,length)
                 .ok_or(status::NOT_SUPPORTED)
                 .and_then(|resource| tree.prepare_peer_dma(&mut pin,owner,base,resource,length));
             if let Some(held) = pin { unsafe { rmapi_node::release_peer_pin(held) }; }
-            if let Err(st) = result { return st; }
+            result?;
             self.prepared_peer_dma = true;
         }
-        status::OK
+        Ok(self.prepared_peer_dma)
     }
 
     fn validate_prepared_maps(&self) -> NvStatus {
@@ -4395,10 +4456,7 @@ impl Backend for KernelUvmBackend {
             && !(lab_pair(tree.gpu_id,mem_gpu_id) && lab_read_request(tree.gpu_id,mem_gpu_id,obj_pte_kind,length,attributes)) {
             return Ok(status::NOT_SUPPORTED);
         }
-        let has_nvlink = is_peer_vram && unsafe {
-            rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
-                && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
-        };
+        let has_nvlink = is_peer_vram && peer_has_nvlink(tree.gpu_id, mem_gpu_id);
         let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
             attributes.mapping_type,
             attributes.caching_type,
@@ -4431,56 +4489,12 @@ impl Backend for KernelUvmBackend {
             {
                 return Ok(status::INVALID_ARGUMENT);
             }
-            let mut peer_id: Option<u8> = None;
-            // Preflight all segments before writing any PTE: reject unaligned segments and
-            // resolve non-BAR1 peer-ID eligibility up front so a failing later segment cannot
-            // leave an earlier BAR1/P2P prefix mapped on this GPU.
-            let preflight = unsafe {
-                rmapi_node::visit_video_range(
-                    memory.client,
-                    memory.object,
-                    offset,
-                    length,
-                    |cur, seg_phys, seg_len| {
-                        if (cur & (PAGE_4K - 1)) != 0
-                            || (seg_phys & (PAGE_4K - 1)) != 0
-                            || (seg_len & (PAGE_4K - 1)) != 0
-                        {
-                            return Err(status::INVALID_ARGUMENT);
-                        }
-                        if is_peer_vram {
-                            #[cfg(not(nv_rs_edu_guest))]
-                            if crate::gsp_route::ga10x_peer_bar1_resource(
-                                tree.gpu_id,
-                                mem_gpu_id,
-                                seg_phys,
-                                seg_len,
-                            )
-                            .is_some()
-                            {
-                                return Ok(());
-                            }
-                            #[cfg(not(nv_rs_edu_guest))]
-                            if rmapi_node::tu116_pair(tree.gpu_id,mem_gpu_id) ||
-                                (!has_nvlink && (tree.v3 || crate::gsp_route::mmu_v3(mem_gpu_id))) {
-                                return Err(status::NOT_SUPPORTED);
-                            }
-                            if peer_id.is_none() {
-                                let Some(pid) =
-                                    rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id)
-                                else {
-                                    return Err(status::INVALID_STATE);
-                                };
-                                peer_id = Some(pid);
-                            }
-                        }
-                        Ok(())
-                    },
-                )
+            let peer_id = match preflight_video_range(
+                tree, memory, offset, length, is_peer_vram.then_some((mem_gpu_id, has_nvlink)),
+            ) {
+                Ok(pid) => pid,
+                Err(st) => return Ok(st),
             };
-            if let Err(st) = preflight {
-                return Ok(st);
-            }
             let mut used_peer_dma = false;
             let mut mapped_bytes = 0u64;
             let map_res = unsafe {

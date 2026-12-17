@@ -271,15 +271,14 @@ impl Backend for Mock {
         _: u64,
         _: u64,
         _: &MappingAttributes,
-    ) -> NvStatus {
+    ) -> Result<bool, NvStatus> {
         if self.fail_external_prepare == Some(token) {
-            return status::NOT_SUPPORTED;
+            return Err(status::NOT_SUPPORTED);
         }
-        if self.track_preparation {
-            assert!(!self.prepared.contains(&token));
+        if self.track_preparation && !self.prepared.contains(&token) {
             self.prepared.push(token);
         }
-        status::OK
+        Ok(self.track_preparation)
     }
     fn validate_prepared_maps(&self) -> NvStatus {
         if self.blocked_after_prepare {
@@ -7813,6 +7812,19 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
         ],
         "repeated GPU B entry must install both mappings in order so mapping_type=1 wins last"
     );
+
+    // A prepared peer lease can only be consumed once. Last attributes still win.
+    mock.track_preparation = true;
+    assert_eq!(map(&mut file, &mut mock, base, page_2m, &repeated, 3), 0);
+    assert!(mock.prepared.is_empty());
+    assert_eq!(
+        mock.taken()
+            .into_iter()
+            .filter(|m| m.starts_with("map_external 102 "))
+            .collect::<Vec<_>>(),
+        ["map_external 102 5c000052 200000000 200000 0 1"]
+    );
+    mock.track_preparation = false;
 
     // 5. Backend `Err(Unavailable)` during Phase 2 checked unmap must STILL release all Phase 1
     //    replacement reservations across both GPUs before propagating the error.
