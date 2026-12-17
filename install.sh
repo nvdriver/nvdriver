@@ -238,7 +238,7 @@ fi
 
 if [ "$EXTRACT_FIRMWARE" = "1" ]; then
   source tools/stage_ad102_firmware.sh
-  stage_ad102_firmware /sys/bus/pci/devices /usr/src /lib/firmware "$MODPROBE_ARGS"
+  stage_ad102_firmware /sys/bus/pci/devices /usr/src /lib/firmware "${MODPROBE_ARG_ARRAY[*]}"
 fi
 
 # Two installs that select opposite AUTOLOAD modes must not interleave their
