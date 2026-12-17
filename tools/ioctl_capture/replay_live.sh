@@ -102,4 +102,4 @@ for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python
     python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
         "$run_dir/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
 done
-exit $rc
+exit "$rc"

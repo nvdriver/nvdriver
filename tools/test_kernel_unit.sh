@@ -18,10 +18,12 @@ rustc=${RUSTC:-rustc}
 "$rustc" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib \
     src/common/abi/src/lib.rs -o "$out/libnv_rs_abi.rlib"
 "$rustc" --edition=2024 --crate-name nv_rs_core --crate-type=rlib \
-    src/nvidia/src/lib.rs --extern nv_rs_abi="$out/libnv_rs_abi.rlib" -o "$out/libnv_rs_core.rlib"
+    src/nvidia/src/lib.rs --extern nv_rs_abi="$out/libnv_rs_abi.rlib" \
+    -o "$out/libnv_rs_core.rlib"
 "$rustc" --edition=2024 --test --crate-name nv_rs_kernel --cfg 'feature="host"' \
     src/nvidia/kernel/lib.rs --extern nv_rs_abi="$out/libnv_rs_abi.rlib" \
     --extern nv_rs_core="$out/libnv_rs_core.rlib" -L dependency="$out" \
-    -C link-arg="$out/dma.o" -C link-arg="$out/kernel-unit.o" -C link-arg=-lpthread -o "$out/kernel-tests"
+    -C link-arg="$out/dma.o" -C link-arg="$out/kernel-unit.o" \
+    -C link-arg=-lpthread -o "$out/kernel-tests"
 
 "$out/kernel-tests" "$@" --test-threads=1

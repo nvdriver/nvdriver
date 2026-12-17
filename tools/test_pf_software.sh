@@ -6,6 +6,11 @@ TASK_OUT="$TASK_ROOT/target/pf-software"
 mkdir -p "$TASK_OUT"
 . ./tools/host_rlib_env.sh
 cc -fPIC -std=c11 -Wall -Wextra -Werror -c tests/pf-software/ffi.c -o "$TASK_OUT/adapter.o"
-cc -fPIC -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -c tests/pf-software/registry.c -o "$TASK_OUT/registry.o"
-"$RUSTC" --edition=2024 --test --crate-name nv_pf_software tests/pf-software/owned.rs --extern nv_rs_abi="$HOST_RLIB_DIR/libnv_rs_abi.rlib" --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" -L dependency="$HOST_RLIB_DIR" -C link-arg="$TASK_OUT/adapter.o" -C link-arg="$TASK_OUT/registry.o" -o "$TASK_OUT/fixture"
+cc -fPIC -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror \
+        -c tests/pf-software/registry.c -o "$TASK_OUT/registry.o"
+"$RUSTC" --edition=2024 --test --crate-name nv_pf_software tests/pf-software/owned.rs \
+        --extern nv_rs_abi="$HOST_RLIB_DIR/libnv_rs_abi.rlib" \
+        --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" \
+        -L dependency="$HOST_RLIB_DIR" -C link-arg="$TASK_OUT/adapter.o" \
+        -C link-arg="$TASK_OUT/registry.o" -o "$TASK_OUT/fixture"
 "$TASK_OUT/fixture"

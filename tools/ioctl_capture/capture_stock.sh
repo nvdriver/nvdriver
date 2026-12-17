@@ -20,7 +20,7 @@ set -u
 # permissive.
 umask 077
 cd "$(dirname "$0")/../.." || exit 2
-repo_root=$(pwd)
+repo_root=$PWD
 STOCK_SRC=${STOCK_SRC:-$repo_root/../nvidia-open-620.73.04/kernel-open}
 
 # Preserve the configured artifact root byte-for-byte; command substitution

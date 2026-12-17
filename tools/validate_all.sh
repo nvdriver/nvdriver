@@ -1,9 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # The handoff's full validation list. Prints one PASS/FAIL/SKIP line per step; logs go
 # to target/validate-logs/. A strict ledger failure stops before compilation.
 # Exit status is nonzero if any step failed.
 # Pass --offline (or NV_RS_SKIP_LIVE=1) to skip the host-kernel `run_live_control.py` step.
-cd "$(dirname "$0")/.." || exit 2
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 export PATH="$HOME/.cargo/bin:$PATH"
 SKIP_LIVE=${NV_RS_SKIP_LIVE:-0}
 for arg in "$@"; do
@@ -23,11 +23,13 @@ case "$SKIP_LIVE" in
     0|1) ;;
     *) echo "invalid NV_RS_SKIP_LIVE=$SKIP_LIVE (expected 0 or 1)" >&2; exit 2 ;;
 esac
-LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
+LOGS=target/validate-logs; mkdir -p "$LOGS"
+rc=0
 step() {
     local name=$1
-    shift
-    if "$@" >"$LOGS/$name.log" 2>&1; then
+    local step_cmd=$2
+    local step_args=( "${@:3}" )
+    if "${step_cmd}" "${step_args[@]}" >"$LOGS/$name.log" 2>&1; then
         echo "PASS $name"
     else
         echo "FAIL $name (see $LOGS/$name.log)"
@@ -48,10 +50,11 @@ skip77_step() {
 }
 optional_step() {
     local n=$1
-    shift
-    if "$@" >"$LOGS/$n.log" 2>&1; then
+    local opt_cmd=$2
+    local opt_args=( "${@:3}" )
+    if "${opt_cmd}" "${opt_args[@]}" >"$LOGS/$n.log" 2>&1; then
         echo "PASS $n"
-    elif [ "$?" -eq 2 ]; then
+    elif (( $? == 2 )); then
         echo "SKIP $n (see $LOGS/$n.log)"
     else
         echo "FAIL $n (see $LOGS/$n.log)"
@@ -59,7 +62,7 @@ optional_step() {
     fi
 }
 STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
-if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
+if [[ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]]; then
     step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check || exit "$rc"
 else
     echo "SKIP parity_ledger_strict (stock 580.178.04 binaries not present in $STOCK_KMODS_DIR)"
@@ -93,7 +96,9 @@ step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
 step desktop_crc python3 tests/vm/test_desktop_crc.py
 step desktop_gl_probe_gate python3 tests/offline/test_verify_desktop_gl_probe.py
 step desktop_acceptance_script python3 tests/offline/test_verify_desktop_acceptance.py
-for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
+for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do
+    step "test_$t" sh "tools/test_$t.sh"
+done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_unit sh tools/test_kernel_unit.sh
 step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
@@ -108,7 +113,9 @@ step qualification_assembly python3 tests/offline/test_assemble_qualification_ev
 step build_receipt python3 tests/offline/test_build_receipt.py
 step qualification_cargo python3 tests/offline/test_qualification_cargo.py
 step evidence_json python3 tests/offline/test_evidence_json.py
-for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
+for t in gpu_firmware_owner lsf_image_owner; do
+    step "test_$t" bash "tools/test_$t.sh"
+done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step modules make modules
@@ -140,20 +147,23 @@ step guest_poweroff_marker python3 tests/offline/test_guest_poweroff_marker.py
 # Never load the module after an earlier validation step failed: the repeated
 # checks in this invocation are authoritative even when a prior offline run
 # passed.
-if [ "$rc" -ne 0 ]; then
+if (( rc != 0 )); then
     skip_step live "an earlier validation step failed"
-elif [ "$SKIP_LIVE" = "1" ]; then
+elif [[ "$SKIP_LIVE" == "1" ]]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
-elif [ ! -x target/compat32-rust-driver ] && ! step compat32_build python3 tools/build_compat32_probe.py \
-        --node /dev/nvidia-rsctl --out target/compat32-rust-driver; then
+elif [[ ! -x target/compat32-rust-driver ]] &&
+     ! step compat32_build python3 tools/build_compat32_probe.py \
+            --node /dev/nvidia-rsctl --out target/compat32-rust-driver; then
     skip_step live "compat32 probe build failed"
 else
     step live sudo -n python3 tools/run_live_control.py
 fi
 grep -h "test result" "$LOGS/test.log" | awk '{p+=$4; f+=$6} END{print "tests passed",p,"failed",f}'
-MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)
-if [ -n "$MODINFO" ]; then
+MODINFO=$(command -v modinfo 2>/dev/null || \
+        ([[ -x /sbin/modinfo ]] && echo /sbin/modinfo) || \
+        ([[ -x /usr/sbin/modinfo ]] && echo /usr/sbin/modinfo) || true)
+if [[ -n "$MODINFO" ]]; then
     "$MODINFO" -F vermagic kernel-open/nvidia_rs.ko
 fi
 sha256sum kernel-open/nvidia_rs.ko target/vm-module/nv_rs_edu_test.ko
-exit $rc
+exit "$rc"

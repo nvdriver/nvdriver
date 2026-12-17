@@ -47,24 +47,60 @@ Typical workflow on a server with nvdriver.service:
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
+while (( $# > 0 )); do
     case "$1" in
         --nvflash)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --nvflash requires a value." >&2; usage; exit 2; }
-            NVFLASH="$2"; shift 2 ;;
+            (( $# >= 2 )) && [[ -n "${2:-}" ]] || {
+                echo "ERROR: --nvflash requires a value." >&2
+                usage;
+                exit 2
+            }
+            NVFLASH="$2"
+            shift 2
+            ;;
         --rom)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --rom requires a value." >&2; usage; exit 2; }
-            ROM="$2"; shift 2 ;;
-        --flash)      DO_FLASH=1; shift ;;
+            (( $# >= 2 )) && [[ -n "${2:-}" ]] || {
+                echo "ERROR: --rom requires a value." >&2
+                usage;
+                exit 2
+            }
+            ROM="$2"
+            shift 2
+            ;;
+        --flash)
+            DO_FLASH=1
+            shift
+            ;;
         --index)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --index requires a value." >&2; usage; exit 2; }
-            ONLY_INDEX="$2"; shift 2 ;;
+            (( $# >= 2 )) && [[ -n "${2:-}" ]] || {
+                echo "ERROR: --index requires a value." >&2
+                usage;
+                exit 2
+            }
+            ONLY_INDEX="$2"
+            shift 2
+            ;;
         --backup-dir)
-            [[ $# -ge 2 && -n "${2:-}" ]] || { echo "ERROR: --backup-dir requires a value." >&2; usage; exit 2; }
-            BACKUP_DIR="$2"; shift 2 ;;
-        --no-backup)  DO_BACKUP=0; shift ;;
-        -h|--help)    usage; exit 0 ;;
-        *)            echo "Unknown option: $1" >&2; usage; exit 2 ;;
+            (( $# >= 2 )) && [[ -n "${2:-}" ]] || {
+                echo "ERROR: --backup-dir requires a value." >&2
+                usage;
+                exit 2
+            }
+            BACKUP_DIR="$2"
+            shift 2 ;;
+        --no-backup)
+            DO_BACKUP=0
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage
+            exit 2
+            ;;
     esac
 done
 
@@ -79,7 +115,7 @@ if [[ -z "$NVFLASH" || -z "$ROM" ]]; then
     exit 2
 fi
 
-if [[ $EUID -ne 0 ]]; then
+if (( EUID != 0 )); then
     echo "ERROR: must be run as root (use sudo)." >&2
     exit 1
 fi
@@ -95,7 +131,7 @@ if [[ ! -r "$ROM" ]]; then
 fi
 
 if [[ -z "$BACKUP_DIR" ]]; then
-    BACKUP_DIR="$(pwd)/vbios-backups"
+    BACKUP_DIR="$PWD/vbios-backups"
 fi
 
 # 1. Discover all NVIDIA display/3D controller PCI devices (vendor 0x10de, class 0x0300/0x0302).
@@ -110,7 +146,7 @@ mapfile -t GPU_BDFS < <(
     done | sort
 )
 
-if [[ ${#GPU_BDFS[@]} -eq 0 ]]; then
+if (( ${#GPU_BDFS[@]} == 0 )); then
     echo "ERROR: no NVIDIA GPUs found on PCI bus." >&2
     exit 1
 fi
@@ -126,7 +162,7 @@ for bdf in "${GPU_BDFS[@]}"; do
     fi
 done
 
-if [[ ${#BOUND[@]} -gt 0 ]]; then
+if (( ${#BOUND[@]} > 0 )); then
     echo "ERROR: refusing to run nvflash while GPUs have kernel drivers bound:" >&2
     printf '  - %s\n' "${BOUND[@]}" >&2
     echo "" >&2
@@ -203,7 +239,7 @@ mapfile -t ADAPTER_INDICES < <(
     printf '%s\n' "$LIST_OUT" | sed -n 's/^<\([0-9][0-9]*\)> .*/\1/p'
 )
 
-if [[ ${#ADAPTER_INDICES[@]} -eq 0 ]]; then
+if (( ${#ADAPTER_INDICES[@]} == 0 )); then
     echo "ERROR: nvflash --list found no adapters." >&2
     exit 1
 fi
@@ -216,7 +252,7 @@ if [[ -n "$ONLY_INDEX" ]]; then
             break
         fi
     done
-    if [[ $found -eq 0 ]]; then
+    if (( found == 0 )); then
         echo "ERROR: requested --index $ONLY_INDEX not found in detected adapters (${ADAPTER_INDICES[*]})." >&2
         exit 1
     fi
@@ -229,7 +265,7 @@ for idx in "${ADAPTER_INDICES[@]}"; do
     "$NVFLASH" --index="$idx" -A --version | grep -E "Adapter:|Version               :"
 done
 
-if [[ $DO_FLASH -eq 0 ]]; then
+if (( DO_FLASH == 0 )); then
     echo ""
     echo "DRY-RUN PASSED: all ${#ADAPTER_INDICES[@]} adapter(s) are awake, readable, and ready."
     echo "Re-run with --flash to back up and flash: $ROM"
@@ -237,7 +273,7 @@ if [[ $DO_FLASH -eq 0 ]]; then
 fi
 
 # 6. Back up current VBIOS image for every target adapter before flashing.
-if [[ $DO_BACKUP -eq 1 ]]; then
+if (( DO_BACKUP == 1 )); then
     mkdir -p "$BACKUP_DIR"
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
     for idx in "${ADAPTER_INDICES[@]}"; do

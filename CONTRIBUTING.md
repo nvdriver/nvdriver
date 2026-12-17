@@ -39,7 +39,7 @@ python3 tests/kernel-module-gate/test_kernel_archive.py
 On a dedicated/disposable test machine where loading experimental kernel modules is acceptable, you can run the full validation suite including live `sudo insmod`/`rmmod` of `nvidia_rs.ko` and `/dev/nvidia-rsctl` smoke tests:
 
 ```sh
-sh tools/validate_all.sh
+bash tools/validate_all.sh
 ```
 
 When modifying kernel C adapters (`kernel-open/`), DMA/IOMMU paths, or PCI/owner lifecycle code, also run the software QEMU EDU guest tests (no physical GPU required):
@@ -65,7 +65,7 @@ before a full validation run. For an intentional inventory change, run the
 same command without `--check` and review the generated JSON and Markdown
 in the same patch. If it also fails on clean `master` with the same inputs,
 refresh the upstream ledger separately. When stock modules are available,
-`tools/validate_all.sh` runs this check first and stops on failure.
+`bash tools/validate_all.sh` runs this check first and stops on failure.
 
 To see what a regenerated ledger actually changes, compare the two JSON files
 with `python3 tools/build_parity_ledger.py --semantic-diff OLD.json NEW.json`.

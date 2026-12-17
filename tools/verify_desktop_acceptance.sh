@@ -11,24 +11,24 @@ GPU_PROBE_ABORTED=0
 
 check() {
     local is_gpu=0
-    if [ "${1:-}" = "--gpu" ]; then
+    if [[ "${1:-}" == "--gpu" ]]; then
         is_gpu=1
         shift
     fi
     local name="$1"
     shift
-    if [ "${is_gpu}" -eq 1 ] && [ "${GPU_PROBE_ABORTED}" -ne 0 ]; then
+    if (( is_gpu == 1 && GPU_PROBE_ABORTED == 1 )); then
         echo "FAIL: ${name} (skipped after earlier GPU probe failure/timeout)"
-        FAIL=$((FAIL + 1))
+        (( FAIL++ )) || true
         return 0
     fi
     if "$@"; then
         echo "PASS: ${name}"
-        PASS=$((PASS + 1))
+        (( PASS++ )) || true
     else
         echo "FAIL: ${name}"
-        FAIL=$((FAIL + 1))
-        if [ "${is_gpu}" -eq 1 ]; then
+        (( FAIL++ )) || true
+        if (( is_gpu == 1 )); then
             GPU_PROBE_ABORTED=1
         fi
     fi
@@ -49,7 +49,7 @@ nvidia_egl_vendor_json() {
     # glvnd picks the default EGL vendor; on a hybrid laptop pin the NVIDIA one so the checks test it
     local j
     for j in /usr/share/glvnd/egl_vendor.d/10_nvidia.json /etc/glvnd/egl_vendor.d/10_nvidia.json; do
-        [ -r "$j" ] && { printf '%s\n' "$j"; return 0; }
+        [[ -r "$j" ]] && { printf '%s\n' "$j"; return 0; }
     done
     return 0
 }
@@ -57,19 +57,19 @@ run_gl_egl_gbm_probe() {
     local out vendor_json
     vendor_json="$(nvidia_egl_vendor_json)"
     local node gles_line
-    node="$(find_nvidia_render_node)" && [ -e "${node}" ] || {
+    node="$(find_nvidia_render_node)" && [[ -e "${node}" ]] || {
         echo "error: NVIDIA DRM render node not found" >&2
         return 1
     }
     out="$(
-        [ -z "${vendor_json}" ] || export __EGL_VENDOR_LIBRARY_FILENAMES="${vendor_json}"
+        [[ -z "${vendor_json}" ]] || export __EGL_VENDOR_LIBRARY_FILENAMES="${vendor_json}"
         timeout -k 2 15 "${PROBE}" "${node}"
     )" || return $?
     printf '%s\n' "${out}" >&2
     grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}" || return 1
     # a pixel match alone does not say which GPU rendered it: the probe's gles_result line carries the renderer
     gles_line="$(grep -E '^gles_result=' <<<"${out}" | head -n 1 || true)"
-    [ -n "${gles_line}" ] || { echo "error: probe printed no gles_result (rebuild ${PROBE})" >&2; return 1; }
+    [[ -n "${gles_line}" ]] || { echo "error: probe printed no gles_result (rebuild ${PROBE})" >&2; return 1; }
     # match the pattern against the renderer name only (an anchored pattern such as ^NVIDIA must work as it does for Vulkan)
     grep -qE '^gles_result=PASS renderer=' <<<"${gles_line}" &&
         grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${gles_line#gles_result=PASS renderer=}"
@@ -82,28 +82,28 @@ REQUIRE_VAAPI="${REQUIRE_VAAPI:-0}"
 REQUIRE_AUDIO_ELD="${REQUIRE_AUDIO_ELD:-0}"
 
 find_nvidia_drm_card() {
-    if [ -n "${EXPECTED_DRM_CARD:-}" ]; then
+    if [[ -n "${EXPECTED_DRM_CARD:-}" ]]; then
         printf '%s\n' "${EXPECTED_DRM_CARD}"
         return 0
     fi
     # one card for the mode check AND the render probes: the first NVIDIA card with a render node, else the first NVIDIA card
     local card base vendor first=""
     for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
-        [ -e "$card" ] || continue
+        [[ -e "$card" ]] || continue
         base="$(basename -- "$card")"
         case "$base" in
             card*-*) continue ;;
         esac
         vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
-        if [ "${vendor,,}" = "0x10de" ]; then
-            [ -n "${first}" ] || first="${base}"
+        if [[ "${vendor,,}" == "0x10de" ]]; then
+            [[ -n "${first}" ]] || first="${base}"
             if compgen -G "${card}/device/drm/renderD*" >/dev/null; then
                 printf '%s\n' "$base"
                 return 0
             fi
         fi
     done
-    [ -n "${first}" ] || return 1
+    [[ -n "${first}" ]] || return 1
     printf '%s\n' "${first}"
 }
 
@@ -111,11 +111,11 @@ nvidia_card_count() {
     # PCI display-class NVIDIA functions, not DRM cards: a GPU whose DRM registration failed still counts
     local dev vendor class n=0
     for dev in "${PCI_SYSFS_ROOT:-/sys/bus/pci/devices}"/*; do
-        [ -e "$dev/vendor" ] || continue
+        [[ -e "$dev/vendor" ]] || continue
         vendor="$(cat "$dev/vendor" 2>/dev/null || true)"
         class="$(cat "$dev/class" 2>/dev/null || true)"
-        if [ "${vendor,,}" = "0x10de" ] && [[ "${class,,}" == 0x03* ]]; then
-            n=$((n + 1))
+        if [[ "${vendor,,}" == "0x10de" && "${class,,}" == 0x03* ]]; then
+            (( n++ )) || true
         fi
     done
     printf '%s\n' "${n}"
@@ -140,7 +140,7 @@ run_connected_mode_probe() {
     shopt -s nullglob
     modes=("${DRM_SYSFS_ROOT}/${card}"-*/modes)
     shopt -u nullglob
-    [ "${#modes[@]}" -gt 0 ] || return 1
+    (( "${#modes[@]}" > 0 )) || return 1
     grep -qE -- "${EXPECTED_MODE_PATTERN}" "${modes[@]}" 2>/dev/null
 }
 
@@ -165,27 +165,27 @@ run_vulkan_probe() {
 
 has_nvidia_vaapi_backend() {
     local dir
-    if [ -n "${LIBVA_DRIVERS_PATH:-}" ]; then
+    if [[ -n "${LIBVA_DRIVERS_PATH:-}" ]]; then
         local IFS=:
         for dir in ${LIBVA_DRIVERS_PATH}; do
-            [ -r "${dir}/nvidia_drv_video.so" ] && return 0
+            [[ -r "${dir}/nvidia_drv_video.so" ]] && return 0
         done
     fi
     for dir in /usr/lib/x86_64-linux-gnu/dri /usr/lib64/dri /usr/lib/dri /usr/local/lib/dri; do
-        [ -r "${dir}/nvidia_drv_video.so" ] && return 0
+        [[ -r "${dir}/nvidia_drv_video.so" ]] && return 0
     done
     return 1
 }
 
 find_nvidia_render_node() {
-    if [ -n "${EXPECTED_RENDER_NODE:-}" ]; then
+    if [[ -n "${EXPECTED_RENDER_NODE:-}" ]]; then
         printf '%s\n' "${EXPECTED_RENDER_NODE}"
         return 0
     fi
     local card rnode
     card="$(find_nvidia_drm_card)" || return 1
     for rnode in "${DRM_SYSFS_ROOT}/${card}/device/drm"/renderD*; do
-        [ -e "$rnode" ] || continue
+        [[ -e "$rnode" ]] || continue
         printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
         return 0
     done
@@ -196,11 +196,11 @@ driver_health_ok() {
     local taint stuck
     taint="$(cat /proc/sys/kernel/tainted 2>/dev/null || echo 0)"
     # Bit 7 (128): TAINT_DIE (oops); bit 9 (512): TAINT_WARN (kernel warning).
-    if [ $((taint & (128 | 512))) -ne 0 ]; then
+    if (( (taint & (128 | 512)) != 0 )); then
         return 1
     fi
     stuck="$(ps -eLo stat,comm,wchan:32 2>/dev/null | awk '$1 ~ /^D/ && ($2 ~ /nv_open_q|nvidia/) && !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait")')"
-    [ -z "${stuck}" ]
+    [[ -z "${stuck}" ]]
 }
 
 run_vaapi_probe() {
@@ -213,7 +213,7 @@ run_vaapi_probe() {
 run_hda_eld_probe() {
     local f
     for f in "${ASOUND_PROC_ROOT:-/proc/asound}"/card*/eld#*; do
-        [ -r "$f" ] || continue
+        [[ -r "$f" ]] || continue
         if grep -qE '^monitor_present[[:space:]]+1$' "$f" &&
            grep -qE '^eld_valid[[:space:]]+1$' "$f"; then
             grep -E '^(monitor_present|eld_valid|monitor_name|connection_type|sad0_rates)' "$f" >&2 || true
@@ -230,8 +230,8 @@ if (( (TAINT & 128) != 0 || (TAINT & 512) != 0 )); then
     echo "STOP: kernel oops/WARN bit set in /proc/sys/kernel/tainted (${TAINT})" >&2
     exit 1
 fi
-STUCK_NV="$(ps -eLo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
-if [ -n "${STUCK_NV}" ]; then
+STUCK_NV="$(ps -eo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
+if [[ -n "${STUCK_NV}" ]]; then
     echo "STOP: uninterruptible D-state NVIDIA task detected!" >&2
     echo "${STUCK_NV}" >&2
     exit 1
@@ -244,9 +244,9 @@ check "nvidia_rs_loaded" bash -c "lsmod | grep -q '^nvidia_rs '"
 
 echo "=== 2. Physical DRM connectors ==="
 NV_DRM_CARD="$(find_nvidia_drm_card || true)"
-if [ -n "${NV_DRM_CARD}" ]; then
+if [[ -n "${NV_DRM_CARD}" ]]; then
     for c in "${DRM_SYSFS_ROOT}/${NV_DRM_CARD}"-*/status; do
-        [ -e "$c" ] || continue
+        [[ -e "$c" ]] || continue
         d="$(dirname "$c")"
         echo "  $(basename "$d"): $(cat "$c") modes=$(head -n 1 "$d/modes" 2>/dev/null || echo none)"
     done
@@ -256,7 +256,7 @@ fi
 check "connected_mode_present" run_connected_mode_probe
 
 echo "=== 3. GDM / GNOME Shell / Wayland health ==="
-ps -eo pid,user,stat,comm | grep -E 'gdm|gnome-shell|Xwayland' || true
+ps -o pid,user,stat,comm -p "$(pgrep -d, -f 'gdm|gnome-shell|Xwayland')" 2>/dev/null || true
 check "gnome_shell_running" pgrep -x gnome-shell >/dev/null
 check "xwayland_running" pgrep -x Xwayland >/dev/null
 check "zero_lock_front_buffer_err" check_log_absent 'Failed to lock front buffer' journalctl -b -t gnome-shell --no-pager
@@ -265,7 +265,7 @@ check "zero_rm_3d06_0x3b" check_log_absent 'cmd=0x3d06 status=0x3b' dmesg
 
 echo "=== 4. OpenGL ES / EGL / GBM render probe ==="
 PROBE="${REPO_ROOT}/target/desktop-gl-vk-probe"
-if [ -x "${PROBE}" ]; then
+if [[ -x "${PROBE}" ]]; then
     check --gpu "gl_egl_gbm_probe" run_gl_egl_gbm_probe
 else
     echo "SKIP: ${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
@@ -432,40 +432,40 @@ fi
 
 echo "=== 5b. VA-API hardware video decode (NVDEC) ==="
 NV_RENDER_NODE="$(find_nvidia_render_node || true)"
-if [ "${REQUIRE_VAAPI}" = "1" ] || {
+if [[ "${REQUIRE_VAAPI}" == "1" ]] || {
     command -v vainfo >/dev/null 2>&1 &&
-    [ -n "${NV_RENDER_NODE}" ] &&
-    [ -e "${NV_RENDER_NODE}" ] &&
+    [[ -n "${NV_RENDER_NODE}" &&
+       -e "${NV_RENDER_NODE}" ]] &&
     has_nvidia_vaapi_backend
 }; then
-    if [ "${GPU_PROBE_ABORTED}" -ne 0 ]; then
+    if (( GPU_PROBE_ABORTED != 0 )); then
         echo "FAIL: vaapi_nvdec_profiles (skipped after earlier GPU probe failure/timeout)"
-        FAIL=$((FAIL + 1))
-    elif command -v vainfo >/dev/null 2>&1 && [ -n "${NV_RENDER_NODE}" ] && [ -e "${NV_RENDER_NODE}" ]; then
+        (( FAIL++ )) || true
+    elif command -v vainfo >/dev/null 2>&1 && [[ -n "${NV_RENDER_NODE}" && -e "${NV_RENDER_NODE}" ]]; then
         # Run without tripping GPU_PROBE_ABORTED on a benign backend/profile mismatch,
         # but re-check driver health and abort subsequent GPU probes on timeout or oops/D-state.
         vaapi_rc=0
         run_vaapi_probe "${NV_RENDER_NODE}" || vaapi_rc=$?
-        if [ "${vaapi_rc}" -eq 0 ]; then
+        if (( vaapi_rc == 0 )); then
             echo "PASS: vaapi_nvdec_profiles"
-            PASS=$((PASS + 1))
+            (( PASS++ )) || true
         else
             echo "FAIL: vaapi_nvdec_profiles (rc=${vaapi_rc}, device=${NV_RENDER_NODE})"
-            FAIL=$((FAIL + 1))
-            if [ "${vaapi_rc}" -eq 124 ] || [ "${vaapi_rc}" -eq 137 ] || ! driver_health_ok; then
+            (( FAIL++ )) || true
+            if (( vaapi_rc == 124 )) || (( vaapi_rc == 137 )) || ! driver_health_ok; then
                 GPU_PROBE_ABORTED=1
             fi
         fi
     else
         echo "FAIL: vaapi_nvdec_profiles (REQUIRE_VAAPI=1 but vainfo or NVIDIA render node missing)"
-        FAIL=$((FAIL + 1))
+        (( FAIL++ )) || true
     fi
 else
     echo "SKIP: vainfo, NVIDIA render node, or NVIDIA VA-API backend (nvidia_drv_video.so) absent"
 fi
 
 echo "=== 5c. HDMI/DP audio ELD presence ==="
-if [ "${REQUIRE_AUDIO_ELD}" = "1" ]; then
+if [[ "${REQUIRE_AUDIO_ELD}" == "1" ]]; then
     check "hda_hdmi_dp_eld_valid" run_hda_eld_probe
 else
     echo "SKIP: HDMI/DP audio ELD not required (set REQUIRE_AUDIO_ELD=1 to require)"
@@ -500,4 +500,4 @@ echo "=== 7. Zero GPU Xid errors ==="
 check "zero_xid_errors" check_log_absent 'Xid,|NVRM: Xid' dmesg
 
 echo "=== Summary: ${PASS} passed, ${FAIL} failed ==="
-[ "${FAIL}" -eq 0 ]
+(( FAIL == 0 ))

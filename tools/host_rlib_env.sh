@@ -1,3 +1,4 @@
+#!/bin/sh
 # POSIX sh helper sourced by host-fixture test scripts from the repository root.
 # Sets RUSTC and HOST_RLIB_DIR (an immutable directory containing libnv_rs_abi.rlib
 # and libnv_rs_core.rlib). If NV_RS_HOST_RLIB_DIR is set, verifies its receipt
