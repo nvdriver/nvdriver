@@ -981,7 +981,13 @@ impl PreGspDisplayTopology {
                     }
                     s += 1;
                 }
-                if target_sor.is_none() && !self.has_sor_crossbar() && out.entry.or_mask != 0 {
+                if target_sor.is_none()
+                    && !self.has_sor_crossbar()
+                    && !out.is_crt()
+                    && !out.is_wfd()
+                    && (display_id & self.active_mask) != 0
+                    && out.entry.or_mask != 0
+                {
                     let cand = out.entry.or_mask.trailing_zeros();
                     if cand < 4
                         && (self.sor_assign[cand as usize] == 0
@@ -991,9 +997,40 @@ impl PreGspDisplayTopology {
                     }
                 }
                 let Some(sor) = target_sor else {
-                    // No SOR is currently driving this output (detached/inactive).
+                    // No SOR is currently driving this output (detached/inactive/CRT).
                     return Some(NV_OK);
                 };
+                if power == 0 {
+                    // Never power down a SOR that another active or pending-detach display
+                    // still owns or drives.
+                    let mut other_uses_sor = false;
+                    let mut h = 0usize;
+                    while h < self.head_dpy.len() {
+                        let dpy = self.head_dpy[h] | self.head_pending_detach_dpy[h];
+                        if dpy != 0 && dpy != display_id {
+                            if self.sor_assign[sor as usize] == dpy {
+                                other_uses_sor = true;
+                                break;
+                            }
+                            if !self.has_sor_crossbar() {
+                                if let Some((_, other_out)) = self.board.output_for_dpy_id(dpy) {
+                                    if !other_out.is_crt()
+                                        && !other_out.is_wfd()
+                                        && other_out.entry.or_mask != 0
+                                        && other_out.entry.or_mask.trailing_zeros() == sor
+                                    {
+                                        other_uses_sor = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        h += 1;
+                    }
+                    if other_uses_sor {
+                        return Some(NV_OK);
+                    }
+                }
                 match evo_sor_set_power(io, delay_us, sor, power == 1) {
                     Ok(()) => Some(NV_OK),
                     Err(st) => Some(st),
@@ -1147,7 +1184,7 @@ const EVO_SOR_POLL_DELAY_US: u32 = 10;
 
 fn evo_io_rd32_valid<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, u32> {
     let val = io.read32(offset).map_err(|_| NV_ERR_GENERIC)?;
-    if val == u32::MAX {
+    if crate::gpu::bar0_poll::is_pri_fault_word(val) {
         return Err(NV_ERR_GENERIC);
     }
     Ok(val)
@@ -3245,5 +3282,56 @@ mod tests {
             evo_sor_set_power(&mut io, &mut delay, 1, true),
             Err(NV_ERR_TIMEOUT)
         );
+
+        // 6. PRI-fault word (0xbad0_xxxx) fails cleanly before any read-modify-write.
+        io.sticky_busy = false;
+        io.writes.clear();
+        io.pll2 = 0xbad0_0100;
+        assert_eq!(
+            evo_sor_set_power(&mut io, &mut delay, 1, false),
+            Err(NV_ERR_GENERIC)
+        );
+        assert!(io.writes.is_empty());
+
+        // 7. DCB 4.0 fallback rejects CRT and inactive outputs so they never power down
+        //    a SOR driven by another active display.
+        io.pll2 = 0x0002_0000;
+        let mut dcb40_topo = PreGspDisplayTopology::empty();
+        dcb40_topo.board.outputs =
+            BoardOutputs::enumerate(&rom, DCB_OFFSET as u32).expect("valid GM200 DCB");
+        dcb40_topo.board.outputs.dcb_version = 0x40;
+        dcb40_topo.finalize_init(0x0000_0800, ArchFamily::Maxwell2, 4);
+        assert!(!dcb40_topo.has_sor_crossbar());
+        // Display bit 0 is TMDS on SOR 0 (active); display bit 1 is CRT on DAC 0 (or_mask=1).
+        dcb40_topo.set_head_active(0, 0x0000_0001, true);
+        let mut io0 = MockSorPowerIo::new(0);
+        // CRT power-off must not touch SOR 0.
+        let mut crt_params = [0u8; 20];
+        idx::put_u32(&mut crt_params, 4, 0x0000_0002);
+        idx::put_u32(&mut crt_params, 8, 0);
+        assert_eq!(
+            dcb40_topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut crt_params,
+                Some(&mut io0),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert!(io0.writes.is_empty());
+        // Inactive DFP power-off must not touch SOR 0 either.
+        let mut inactive_params = [0u8; 20];
+        idx::put_u32(&mut inactive_params, 4, 0x0000_0004);
+        idx::put_u32(&mut inactive_params, 8, 0);
+        assert_eq!(
+            dcb40_topo.handle_nv0073_ctrl(
+                NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER,
+                &mut inactive_params,
+                Some(&mut io0),
+                &mut delay,
+            ),
+            Some(NV_OK)
+        );
+        assert!(io0.writes.is_empty());
     }
 }
