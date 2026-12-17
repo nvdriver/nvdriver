@@ -18,13 +18,13 @@ on:
 permissions: {}
 
 concurrency:
-  # One group per failed run, never cancelled: every failure gets its report.
-  # A shared group would keep only one pending run and drop the others, and
-  # actionlint (pinned in CI) does not know `queue: max` yet. The price: two
-  # failures finishing in the same minute can both pass the daily-limit and
-  # dedup lookup, so the limit may be exceeded by one and a duplicate issue
-  # is possible. A maintainer closes it as a duplicate.
-  group: build-failure-issue-${{ github.event.workflow_run.id }}
+  # One shared group, never cancelled: reports run one at a time, so the dedup
+  # lookup, the daily limit and the issue creation cannot interleave. The
+  # default queue keeps one pending run; a third failure completing while one
+  # report runs (about half a minute) replaces the pending one. That needs three
+  # failed master runs within seconds. `queue: max` would remove the gap but the
+  # actionlint pinned in CI rejects the key.
+  group: build-failure-issue
   cancel-in-progress: false
 
 jobs:

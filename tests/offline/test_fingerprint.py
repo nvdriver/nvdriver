@@ -61,6 +61,10 @@ class Fingerprint(unittest.TestCase):
         self.assertNotEqual(fp.fingerprint(a), fp.fingerprint(b))
         self.assertIn("bad input A", fp.excerpt(a))
 
+    def test_title_fallback_skips_the_runner_exit_line(self):
+        log = "lint\tstep\tbad input A\nlint\tstep\t##[error]Process completed with exit code 1.\n"
+        self.assertTrue(fp.title(log).endswith("bad input A"), fp.title(log))
+
     def test_log_without_error_lines_still_fingerprints(self):
         self.assertEqual(len(fp.fingerprint("one\ntwo\n")), 16)
 

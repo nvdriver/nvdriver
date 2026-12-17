@@ -103,8 +103,9 @@ def excerpt(log: str, n: int = EXCERPT_LINES) -> str:
 
 
 def title(log: str) -> str:
-    tail = [clean_line(x) for x in log.splitlines() if x.strip()][-1:]
-    first = (error_lines(log) or tail or ["build failed"])[0]
+    lines = [clean_line(x) for x in log.splitlines() if x.strip()]
+    quiet = [x for x in lines if not NOT_ERROR.search(x)]  # skip the runner exit line
+    first = (error_lines(log) or quiet[-1:] or lines[-1:] or ["build failed"])[0]
     return "Build gate failed on master: " + sanitize(first)[:90].replace("\n", " ")
 
 
