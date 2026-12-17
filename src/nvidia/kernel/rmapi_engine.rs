@@ -1306,7 +1306,6 @@ pub struct BoundGrInstance {
     pub channel: u32,
     pub instance_addr: u64,
     pub evict_pending: bool,
-    pub restore_enable: bool,
 }
 
 /// Internal GV100 Copy Engine (`0xC3B5`) channel state for physical-VRAM zero-scrubbing
@@ -7967,13 +7966,19 @@ impl LiveEngine {
     }
 
     fn mark_tsg_gr_ctx_retire_unconfirmed(&mut self, group_id: u32, request_release: bool) {
+        let mut schedule_reclaim = false;
         for slot in self.tsg_gr_ctxs.iter_mut() {
             if slot.active && slot.group_id == group_id {
                 slot.retire_unconfirmed = true;
                 if request_release {
                     slot.release_requested = true;
+                    schedule_reclaim = true;
                 }
             }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if schedule_reclaim {
+            crate::uvm_interface_ffi::queue_backing_reclaim();
         }
     }
 
@@ -8046,26 +8051,22 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return false;
         }
-        if channels.is_none()
-            && self
-                .bound_gr_instances
-                .iter()
-                .any(|b| b.group_id == group_id && b.evict_pending && b.restore_enable)
-        {
+        let Some(owner) = channels else {
             return false;
-        }
+        };
         let b_len = self.bound_gr_instances.len();
         for idx in 0..b_len {
             let b = self.bound_gr_instances.as_slice()[idx];
-            if b.group_id == group_id && b.evict_pending {
+            if b.group_id == group_id
+                && b.evict_pending
+                && owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr)
+            {
                 let _ = self.disable(self.gpu_id, b.channel);
             }
         }
         let should_reenable = |b: &BoundGrInstance, gpu_id: u32| -> bool {
-            b.restore_enable
-                && channels.is_some_and(|ch| {
-                    ch.is_channel_instance_enabled(gpu_id, b.channel, b.instance_addr)
-                })
+            owner.channel_owns_instance(gpu_id, b.channel, b.instance_addr)
+                && owner.is_channel_instance_enabled(gpu_id, b.channel, b.instance_addr)
         };
         let Ok(sched) = self.preempt_and_disable_runlist(0) else {
             for idx in 0..b_len {
@@ -10779,7 +10780,7 @@ impl Engine for LiveEngine {
     }
 
     fn release_group_rm_gr_ctx(&mut self, _gpu: u32, group: u32, channels: &dyn RunlistOwner) {
-        self.mark_tsg_gr_ctx_retire_unconfirmed(group, true);
+        self.mark_tsg_gr_ctx_retire_unconfirmed(group, false);
         self.release_tsg_gr_ctx(group, Some(channels));
     }
 
@@ -10864,9 +10865,9 @@ impl Engine for LiveEngine {
     }
 
     /// Called after `unbind` (the core defers it while removal from a runlist is pending).
-    fn instance_free(&mut self, gpu: u32, _channel: u32, instance: Instance) {
+    fn instance_free(&mut self, gpu: u32, channel: u32, instance: Instance) {
         self.bound_gr_instances
-            .retain_unordered(|b| b.instance_addr != instance.address);
+            .retain_unordered(|b| !(b.channel == channel && b.instance_addr == instance.address));
         if instance.aperture == Aperture::Video {
             // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
             // instance address before returning the block to the free pool so a late
@@ -11430,11 +11431,11 @@ impl Engine for LiveEngine {
         {
             let _ = self.try_complete_tsg_gr_ctx_release(object.group, None);
         }
-        if self
-            .bound_gr_instances
-            .iter()
-            .any(|b| b.instance_addr == object.instance.address && b.evict_pending)
-        {
+        if self.bound_gr_instances.iter().any(|b| {
+            b.channel == object.channel
+                && b.instance_addr == object.instance.address
+                && b.evict_pending
+        }) {
             return status::STATE_IN_USE;
         }
         let cur_wfi_lo = self.pramin_read32(object.instance.address + 0x210);
@@ -11453,10 +11454,9 @@ impl Engine for LiveEngine {
         if !already_recorded && !self.tsg_gr_mappings.reserve_one() {
             return status::NO_MEMORY;
         }
-        let already_bound = self
-            .bound_gr_instances
-            .iter()
-            .any(|b| b.instance_addr == object.instance.address);
+        let already_bound = self.bound_gr_instances.iter().any(|b| {
+            b.channel == object.channel && b.instance_addr == object.instance.address
+        });
         if !already_bound && !self.bound_gr_instances.reserve_one() {
             return status::NO_MEMORY;
         }
@@ -11575,7 +11575,6 @@ impl Engine for LiveEngine {
                     channel: object.channel,
                     instance_addr: object.instance.address,
                     evict_pending: false,
-                    restore_enable: false,
                 });
             }
             let lo = ((ctx_va as u32) & !0xfff) | 0x4;
@@ -11605,16 +11604,16 @@ impl Engine for LiveEngine {
             }
             if st != status::OK {
                 for b in self.bound_gr_instances.iter_mut() {
-                    if b.instance_addr == object.instance.address {
+                    if b.channel == object.channel && b.instance_addr == object.instance.address {
                         b.evict_pending = true;
-                        b.restore_enable = object.restore_enable;
                     }
                 }
                 if object.release_rm_ctx {
                     self.mark_tsg_gr_ctx_retire_unconfirmed(object.group, true);
+                } else {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
-                #[cfg(not(nv_rs_edu_guest))]
-                crate::uvm_interface_ffi::queue_backing_reclaim();
                 return;
             }
         }
@@ -11676,7 +11675,7 @@ impl Engine for LiveEngine {
         self.pramin_write32(instance.address + 0x214, 0);
         self.flush_bus();
         self.bound_gr_instances
-            .retain_unordered(|b| b.instance_addr != instance.address);
+            .retain_unordered(|b| !(b.channel == channel && b.instance_addr == instance.address));
         status::OK
     }
 
@@ -25470,6 +25469,90 @@ mod tests {
                     );
                 }
             }
+
+            // Verify:
+            // (a) A member disabled when eviction was queued (`restore_enable = false`) that
+            //     RMAPI later enables before retry IS re-enabled based on current `RunlistOwner`
+            //     state (Architecture Finding #1);
+            // (b) A retired UVM-pinned instance whose CHID was reused by a successor channel
+            //     (`!channel_owns_instance`) does NOT touch the successor's CCSR while still
+            //     clearing WFI on the retired instance (Inline #1);
+            // (c) An unconfirmed first-in-group `gr_object_alloc` failure (`was_active = false`,
+            //     `last_map_unconfirmed = true`) queues background backing reclaim (Inline #2).
+            let mut disabled_at_free = mixed_rm_obj;
+            disabled_at_free.restore_enable = false;
+            assert_eq!(eng.gr_object_alloc(gpu_id, &disabled_at_free), status::OK);
+            mock.with(|m| m.tsg_preempt_read = Ok(u32::MAX));
+            eng.gr_object_free(gpu_id, &disabled_at_free);
+            // RMAPI later enables the channel before deferred eviction retry runs.
+            mock.with(|m| {
+                m.tsg_preempt_read = Ok(0);
+                m.runlist_preempt_val = 0;
+                m.ccsr_writes.clear();
+            });
+            assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledChannelOwner)));
+            assert!(
+                mock.with(|m| {
+                    m.ccsr_writes
+                        .iter()
+                        .any(|&(off, val)| off == ccsr_reg && (val & (1 << 10)) != 0)
+                }),
+                "channel enabled after eviction was queued must be re-enabled by live RunlistOwner state"
+            );
+
+            // Successor channel reused CHID 2 with a different instance address while old
+            // UVM-pinned instance still awaits deferred WFI eviction: retry must NOT write
+            // CCSR for CHID 2, yet must clear WFI on `inst`.
+            struct ReusedChidOwner;
+            impl RunlistOwner for ReusedChidOwner {
+                fn submit_runlist(
+                    &self,
+                    _: &mut dyn Engine,
+                    _: u32,
+                    _: u32,
+                ) -> nv_rs_abi::NvStatus {
+                    status::OK
+                }
+                fn channel_owns_instance(&self, _: u32, _: u32, _: u64) -> bool {
+                    false
+                }
+                fn is_channel_instance_enabled(&self, _: u32, _: u32, _: u64) -> bool {
+                    false
+                }
+            }
+            assert_eq!(eng.gr_object_alloc(gpu_id, &disabled_at_free), status::OK);
+            mock.with(|m| m.tsg_preempt_read = Ok(u32::MAX));
+            eng.gr_object_free(gpu_id, &disabled_at_free);
+            mock.with(|m| {
+                m.tsg_preempt_read = Ok(0);
+                m.runlist_preempt_val = 0;
+                m.ccsr_writes.clear();
+            });
+            assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&ReusedChidOwner)));
+            assert!(
+                mock.with(|m| !m.ccsr_writes.iter().any(|&(off, _)| off == ccsr_reg)),
+                "eviction retry for unbound retired instance disabled successor channel reusing CHID"
+            );
+            assert_eq!(eng.pramin_read32(inst + 0x210), 0x4);
+            assert_eq!(eng.pramin_read32(inst + 0x214), 0);
+
+            // Release group 3 cleanly, then trigger an unconfirmed TLB flush failure on
+            // first-in-group `gr_object_alloc` (`was_active = false`, `last_map_unconfirmed = true`)
+            // and verify `queue_backing_reclaim` is scheduled.
+            eng.release_group_rm_gr_ctx(gpu_id, 3, &EnabledChannelOwner);
+            assert!(eng.group_id_available(gpu_id, 3));
+            let queued_before_alloc =
+                crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get());
+            mock.with(|m| m.fail_tlb_flush = true);
+            assert_ne!(eng.gr_object_alloc(gpu_id, &rm_obj), status::OK);
+            assert!(
+                crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get())
+                    > queued_before_alloc,
+                "unconfirmed first-in-group gr_object_alloc failure must queue backing reclaim"
+            );
+            mock.with(|m| m.fail_tlb_flush = false);
+            assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledChannelOwner)));
+            assert!(eng.group_id_available(gpu_id, 3));
 
             // Also verify stop_channel_context returns ChannelStop::Unconfirmed when TSG preempt fails,
             // AND stop_channel_context_by_cid reports ChannelStop::Unconfirmed when the channel has
