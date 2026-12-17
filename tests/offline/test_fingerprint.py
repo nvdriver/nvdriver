@@ -78,6 +78,21 @@ class Sanitize(unittest.TestCase):
             self.assertNotIn(s.split("=")[-1].split(": ")[-1], out, s)
             self.assertIn("[redacted]", out, s)
 
+    def test_quoted_json_keys_are_redacted(self):
+        for line, secret in (('{"password": "hunter two"}', "hunter"),
+                             ("{'api_key': 'abc def'}", "abc"),
+                             ('"GITHUB_TOKEN":"abc123"', "abc123")):
+            self.assertNotIn(secret, fp.sanitize(line), line)
+
+    def test_title_fallback_ignores_blank_timestamped_lines(self):
+        log = ("lint\tstep\tbad input A\nlint\tstep\t2026-12-17T10:00:00.1Z \n"
+               "lint\tstep\t##[error]Process completed with exit code 1.\n")
+        self.assertTrue(fp.title(log).endswith("bad input A"), fp.title(log))
+
+    def test_title_does_not_leak_a_quoted_secret_from_the_fallback_line(self):
+        log = 'lint\tstep\t{"password": "hunter2"}\nlint\tstep\t##[error]Process completed with exit code 1.\n'
+        self.assertNotIn("hunter2", fp.title(log))
+
     def test_private_key_block_is_cut(self):
         out = fp.sanitize("-----BEGIN RSA PRIVATE KEY----- MIIE...")
         self.assertEqual(out, "[redacted]")
