@@ -1791,12 +1791,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_memory_object_probe(
 /// One bring-up note on the live engine of `gpu_id`, for callers in sibling modules that do not
 /// hold the engine pointer themselves.
 /// One bring-up note on every live engine, for diagnostics raised where only the client is known.
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_note_live(code: u32, value: u32) {
     unsafe {
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).note_live(code, value);
     }
 }
 
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn legacy_note_live(_code: u32, _value: u32) {}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_note(gpu_id: u32, code: u32, value: u32) {
     unsafe {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
@@ -1805,8 +1810,12 @@ pub(crate) unsafe fn legacy_note(gpu_id: u32, code: u32, value: u32) {
     }
 }
 
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn legacy_note(_gpu_id: u32, _code: u32, _value: u32) {}
+
 /// Legacy MMU-v1 BAR1 window: the aperture the bound page table can address, `0` when the
 /// window was never created (the historical identity pass-through then stays in force).
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_bar1_aperture(gpu_id: u32) -> u64 {
     unsafe {
         (&*ptr::addr_of!(LIVE_ENGINES))
@@ -1821,8 +1830,14 @@ pub(crate) unsafe fn legacy_bar1_aperture(gpu_id: u32) -> u64 {
     }
 }
 
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn legacy_bar1_aperture(_gpu_id: u32) -> u64 {
+    0
+}
+
 /// Legacy MMU-v1 BAR1 window: maps a VRAM window the PCI aperture does not cover and returns
 /// its BAR1 offset, or `None` when the window is absent, full, or cannot build its table.
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_bar1_map_window(gpu_id: u32, phys: u64, bytes: u64) -> Option<u64> {
     unsafe {
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
@@ -1831,9 +1846,15 @@ pub(crate) unsafe fn legacy_bar1_map_window(gpu_id: u32, phys: u64, bytes: u64) 
     }
 }
 
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn legacy_bar1_map_window(_gpu_id: u32, _phys: u64, _bytes: u64) -> Option<u64> {
+    None
+}
+
 /// Legacy MMU-v1 BAR1 window for the shared USERD block: a client `map_video` request
 /// that falls inside the block must return the same BAR1 VA the `0x2254` base names,
 /// so the PBDMA's BAR1 snoop sees the GP_PUT writes at `base + chid * 0x200`.
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_userd_bar1_offset(gpu_id: u32, offset: u64, length: u64) -> Option<u64> {
     unsafe {
         (&*ptr::addr_of!(LIVE_ENGINES))
@@ -1852,6 +1873,16 @@ pub(crate) unsafe fn legacy_userd_bar1_offset(gpu_id: u32, offset: u64, length: 
     }
 }
 
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn legacy_userd_bar1_offset(
+    _gpu_id: u32,
+    _offset: u64,
+    _length: u64,
+) -> Option<u64> {
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_set_flush_page(gpu_id: u32, bus: u64) {
     unsafe {
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
@@ -1860,6 +1891,9 @@ pub(crate) unsafe fn legacy_set_flush_page(gpu_id: u32, bus: u64) {
         }
     }
 }
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn legacy_set_flush_page(_gpu_id: u32, _bus: u64) {}
 
 /// Maxwell: the shared GR patch list page `(va, phys)` mapped into each UVM space.
 #[cfg(not(nv_rs_edu_guest))]

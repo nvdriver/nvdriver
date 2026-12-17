@@ -8654,6 +8654,10 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 u64 off = *(u64 *)(top + 16);
                 u64 len = *(u64 *)(top + 24);
                 u32 fl = *(u32 *)(top + 44);
+#ifndef NV_RS_PCI_TEST_EDU
+                /* The probe reads live-engine state, which the EDU guest build
+                 * does not link (nv_rs_rmapi_memory_object_probe is
+                 * non-guest-only on the Rust side, like the other rt traces). */
                 u64 obj_size = 0, backing_off = 0, backing_len = 0;
                 u32 obj_gpu = 0xffffffffu;
                 bool found = nv_rs_rmapi_memory_object_probe(h_client, h_mem, &obj_size,
@@ -8662,6 +8666,10 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x off=0x%llx len=0x%llx fl=0x%x found=%d gpu=%u size=0x%llx backing=0x%llx+0x%llx\n",
                                     h_mem, st, off, len, fl, (int)found, obj_gpu, obj_size,
                                     backing_off, backing_len);
+#else
+                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x off=0x%llx len=0x%llx fl=0x%x\n",
+                                    h_mem, st, off, len, fl);
+#endif
             }
         } else if (request.command == 0x57 && request.size >= 0x40) {
             u32 st = *(u32 *)(top + 56);
