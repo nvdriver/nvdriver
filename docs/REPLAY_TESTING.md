@@ -95,6 +95,13 @@ python3 tools/ioctl_capture/replay_diff.py diff \
   --baseline captures/baseline/cuda-basic.json --update-baseline
 ```
 
+`diff --json-report` uses the same strict destination policy as a baseline
+update: the immediate parent directory must be owned by the updater and must
+not be group/world-writable, and an existing report must be a regular,
+singly linked, updater-owned file without group/other write access.  Use a
+user-owned private directory such as `captures/reports/`, not a shared output
+directory.
+
 `--require-verdict` derives the companion `.verdict` path from the selected
 candidate and refuses a missing, empty, failed, or digest-mismatched verdict
 before comparison or baseline acceptance.  The comparator reads the candidate
@@ -344,6 +351,7 @@ if ! check_driver nvidia nvidia_rs; then
   exit 1
 fi
 stock_status=0
+stock_descendant=0
 stock_wrapper_log=$raw_dir/stock-wrapper.stderr
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 CAPTURE_TIMEOUT="$capture_timeout_s" \
@@ -353,8 +361,8 @@ NV_CAPTURE_ROOT="$raw_dir" \
   python3 tools/ioctl_capture/cuda_basic.py \
   2>"$stock_wrapper_log" || stock_status=$?
 if grep -Fq "capture workload left a descendant running" "$stock_wrapper_log"; then
-  echo "stock capture left a descendant running; do not restore yet. Confirm that it exited, then run the restore block below." >&2
-  exit 1
+  stock_descendant=1
+  echo "stock capture left a descendant running; do not restore yet. Confirm that it exited, then set stock_descendant=0 and run the restore block below." >&2
 fi
 if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then
   echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2
@@ -364,12 +372,18 @@ fi
 After the stock capture returns without a timeout, signal termination, or a
 reported surviving descendant, run the restore and candidate block immediately.
 After status 124, any signal-derived status (including 137), or the explicit
-descendant diagnostic, first confirm that the workload exited; only then run
-that block.  It restores and verifies
+descendant diagnostic, first confirm that the workload exited while keeping
+this same shell, with `stock_status`, `raw_dir`, and `check_driver` still
+available.  After confirming the descendant exited, set `stock_descendant=0`
+and rerun the restore block; it refuses to restore while that flag remains 1.
+The block restores and verifies
 `nvidia_rs` before the candidate capture and retains the private artifacts on
 failure:
 
 ```sh
+if [ "$stock_descendant" -ne 0 ]; then
+  echo "refusing to restore while a stock capture descendant may still be running" >&2
+else
 restore_status=0
 sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
 if [ "$stock_status" -ne 0 ] || [ "$restore_status" -ne 0 ]; then
@@ -395,6 +409,7 @@ grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
   "$raw_dir/cuda-basic.stdout" || exit 1
 grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
   "$raw_dir/ours.stdout" || exit 1
+fi
 ```
 
 The helper preserves `NV_CAPTURE_PCI_BUS_ID` through `CAPTURE_SUDO` and keeps
@@ -760,8 +775,9 @@ The comparison does not validate GPU execution or memory contents.
   starts, an error can leave the new baseline installed, so inspect the
   destination and any reported recovery file before retrying.  The destination
   directory must be owned by the updater and must not be group- or
-  world-writable.  A baseline must be a regular, singly linked file owned by
-  the updater; symlinks and hard links are rejected.  Group/other write bits
+  world-writable.  A diff JSON output or baseline must be a regular, singly
+  linked file owned by the updater; symlinks and hard links are rejected.
+  Group/other write bits
   and named POSIX ACL writers are rejected.  Publication retains the existing
   owner, group, mode, and access ACL, then verifies the exact inode exchanged
   at the destination.  A JSON report that aliases the baseline is rejected

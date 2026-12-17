@@ -778,55 +778,89 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 "exec \"$@\"\n"
             )
             writer.chmod(0o755)
-            child_ready = root / "late-writer.ready"
-            release_late_writer = root / "late-writer.release"
+            child_ready = root / "late-writer.ready.fifo"
+            release_late_writer = root / "late-writer.release.fifo"
+            child_pid_file = root / "late-writer.pid"
             late_writer_done = root / "late-writer.done"
-            first = subprocess.run(
-                [
-                    "sh",
-                    script,
-                    "run",
-                    "shared",
-                    "--",
-                    str(writer),
-                    "sh",
-                    "-c",
-                    '(exec 8>&-; touch "$CHILD_READY"; '
-                    'while [ ! -e "$RELEASE_LATE_WRITER" ]; do sleep 0.05; done; '
-                    'printf "late\\n" >> "$NV_CAPTURE_OUT"; touch "$LATE_WRITER_DONE") & '
-                    'while [ ! -e "$CHILD_READY" ]; do sleep 0.05; done',
-                ],
-                env=capture_env(
-                    CHILD_READY=str(child_ready),
-                    RELEASE_LATE_WRITER=str(release_late_writer),
-                    LATE_WRITER_DONE=str(late_writer_done),
-                ),
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
-            first_run_dirs = list((root / "captures").glob(".capture-run.*"))
-            self.assertEqual(len(first_run_dirs), 1)
+            os.mkfifo(child_ready)
+            os.mkfifo(release_late_writer)
+            first = None
+            second = None
+            first_run_dirs = []
+            try:
+                first = subprocess.run(
+                    [
+                        "sh",
+                        script,
+                        "run",
+                        "shared",
+                        "--",
+                        str(writer),
+                        "sh",
+                        "-c",
+                        '(printf "%s\\n" "$$" > "$CHILD_PID"; '
+                        'printf "ready\\n" > "$CHILD_READY"; '
+                        'read release < "$RELEASE_LATE_WRITER"; '
+                        'printf "late\\n" >> "$NV_CAPTURE_OUT"; '
+                        'touch "$LATE_WRITER_DONE") & '
+                        'read ready < "$CHILD_READY"',
+                    ],
+                    env=capture_env(
+                        CHILD_PID=str(child_pid_file),
+                        CHILD_READY=str(child_ready),
+                        RELEASE_LATE_WRITER=str(release_late_writer),
+                        LATE_WRITER_DONE=str(late_writer_done),
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+                first_run_dirs = list((root / "captures").glob(".capture-run.*"))
+                self.assertEqual(len(first_run_dirs), 1)
 
-            second = subprocess.run(
-                [
-                    "sh",
-                    script,
-                    "run",
-                    "shared",
-                    "--",
-                    str(writer),
-                    "sh",
-                    "-c",
-                    'printf "successor\\n" >> "$NV_CAPTURE_OUT"',
-                ],
-                env=capture_env(),
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+                second = subprocess.run(
+                    [
+                        "sh",
+                        script,
+                        "run",
+                        "shared",
+                        "--",
+                        str(writer),
+                        "sh",
+                        "-c",
+                        'printf "successor\\n" >> "$NV_CAPTURE_OUT"',
+                    ],
+                    env=capture_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            finally:
+                release_fd = None
+                deadline = time.monotonic() + 5
+                while release_fd is None and time.monotonic() < deadline:
+                    try:
+                        release_fd = os.open(
+                            release_late_writer,
+                            os.O_WRONLY | os.O_NONBLOCK,
+                        )
+                    except OSError:
+                        time.sleep(0.02)
+                if release_fd is not None:
+                    os.write(release_fd, b"release\n")
+                    os.close(release_fd)
+                deadline = time.monotonic() + 5
+                while not late_writer_done.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                if child_pid_file.exists():
+                    child_pid = int(child_pid_file.read_text().strip())
+                    try:
+                        os.kill(child_pid, 15)
+                    except ProcessLookupError:
+                        pass
+            self.assertTrue(late_writer_done.exists(), "late writer did not finish")
             expected = b"successor\n"
             self.assertEqual((root / "captures/shared.jsonl").read_bytes(), expected)
             verdict = (root / "captures/shared.verdict").read_text()
@@ -834,11 +868,6 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 f"sha256={hashlib.sha256(expected).hexdigest()}",
                 verdict,
             )
-            release_late_writer.touch()
-            deadline = time.monotonic() + 5
-            while not late_writer_done.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(late_writer_done.exists(), "late writer did not finish")
             staged = (first_run_dirs[0] / "transcript.jsonl").read_bytes()
             self.assertIn(b"late\n", staged)
             self.assertEqual((root / "captures/shared.jsonl").read_bytes(), expected)

@@ -102,18 +102,39 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
     wait "$pid"
 }
 
-pid_is_running() { # true for a live descendant, but not for an exited zombie
-    pid=$1
-    if [ -r "/proc/$pid/stat" ]; then
-        IFS= read -r proc_stat < "/proc/$pid/stat" || return 1
-        proc_state=${proc_stat##*) }
-        proc_state=${proc_state%% *}
-        case "$proc_state" in
-        Z|X) return 1 ;;
-        *) return 0 ;;
+refresh_fork_pids() { # add every fork record currently visible to the tracked set
+    latest_fork_pids=$(sed -n 's/^fork pid=\([0-9][0-9]*\)$/\1/p' "$fork_log")
+    for fork_pid in $latest_fork_pids; do
+        case " $tracked_fork_pids " in
+        *" $fork_pid "*) ;;
+        *) tracked_fork_pids="$tracked_fork_pids $fork_pid" ;;
         esac
+    done
+}
+
+pid_is_running() { # set pid_state to running, exited, or unknown for one PID
+    pid=$1
+    pid_state=unknown
+    if [ -r "/proc/$pid/stat" ]; then
+        if IFS= read -r proc_stat < "/proc/$pid/stat"; then
+            proc_state=${proc_stat##*) }
+            proc_state=${proc_state%% *}
+            case "$proc_state" in
+            Z|X) pid_state=exited; return 1 ;;
+            *) pid_state=running; return 0 ;;
+            esac
+        fi
     fi
-    kill -0 "$pid" 2>/dev/null
+    kill_output=$(kill -0 "$pid" 2>&1)
+    kill_status=$?
+    if [ "$kill_status" -eq 0 ]; then
+        pid_state=running
+        return 0
+    fi
+    case "$kill_output" in
+    *"No such process"*|*"no such process"*) pid_state=exited; return 1 ;;
+    *) pid_state=unknown; return 2 ;;
+    esac
 }
 
 case "${1:-}" in
@@ -227,7 +248,15 @@ run)
     # names the canonical destination, so two checkouts cannot publish the same
     # transcript concurrently.
     capture_uid=$(id -u) || exit 2
-    lock_digest=$(python3 - "$out" "$capture_uid" <<'PY' || exit 2
+    if [ -z "${HOME:-}" ]; then
+        echo "HOME must name the capture user's private state directory" >&2
+        exit 2
+    fi
+    case "$HOME" in
+    /*) ;;
+    *) echo "HOME must be an absolute path" >&2; exit 2 ;;
+    esac
+    lock_digest=$(python3 - "$out" "$capture_uid" "$HOME" <<'PY' || exit 2
 import hashlib
 import os
 from pathlib import Path
@@ -236,15 +265,12 @@ import sys
 
 destination = sys.argv[1]
 uid = int(sys.argv[2])
-lock_dir = Path("/tmp") / f"nvdriver-capture-locks-{uid}"
-try:
-    metadata = lock_dir.lstat()
-except FileNotFoundError:
-    try:
-        os.mkdir(lock_dir, 0o700)
-    except FileExistsError:
-        pass
-    metadata = lock_dir.lstat()
+home = Path(sys.argv[3])
+if not home.is_absolute():
+    raise SystemExit("HOME must be an absolute path")
+lock_dir = home / ".cache" / "nvdriver" / "capture-locks"
+lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+metadata = lock_dir.lstat()
 if not stat.S_ISDIR(metadata.st_mode):
     raise SystemExit(f"capture lock path is not a directory: {lock_dir}")
 if metadata.st_uid != uid:
@@ -257,7 +283,7 @@ canonical = os.path.realpath(destination)
 print(hashlib.sha256(os.fsencode(canonical)).hexdigest())
 PY
 )
-    lock_dir=/tmp/nvdriver-capture-locks-$capture_uid
+    lock_dir=$HOME/.cache/nvdriver/capture-locks
     lock_path=$lock_dir/$lock_digest.lock
     exec 8>>"$lock_path" || exit 2
     flock -n 8 || {
@@ -308,6 +334,7 @@ capture_status=$5
 pci_bus_id=$6
 library_path=$7
 shift 7
+exec 8>&-
 exec 3>>"$failure_file" || { echo "could not open capture failure channel" >&2; exit 126; }
 exec 4>>"$fork_file" || { echo "could not open capture fork channel" >&2; exit 126; }
 export LD_PRELOAD="$shim"
@@ -341,25 +368,47 @@ exec -- "$@"
     fi
     # A forked child is registered in the fork channel before it can write.
     # Require every such child to exit before certifying the staged snapshot.
-    fork_pids=$(sed -n 's/^fork pid=\([0-9][0-9]*\)$/\1/p' "$fork_log")
-    remaining_fork_pids=$fork_pids
+    tracked_fork_pids=
     fork_wait=0
-    while [ -n "$remaining_fork_pids" ] && [ "$fork_wait" -lt 20 ]; do
-        still_alive=
-        for child_pid in $remaining_fork_pids; do
-            if pid_is_running "$child_pid"; then
-                still_alive="$still_alive $child_pid"
-            fi
+    fork_needs_wait=1
+    while [ "$fork_needs_wait" -eq 1 ] && [ "$fork_wait" -lt 20 ]; do
+        refresh_fork_pids
+        fork_needs_wait=0
+        for child_pid in $tracked_fork_pids; do
+            pid_is_running "$child_pid"
+            case "$pid_state" in
+            running|unknown) fork_needs_wait=1 ;;
+            esac
         done
-        remaining_fork_pids=$still_alive
-        [ -n "$remaining_fork_pids" ] || break
+        [ "$fork_needs_wait" -eq 0 ] && break
         sleep 0.05
         fork_wait=$((fork_wait + 1))
+    done
+    # Refresh once more so a descendant registered during the wait is included.
+    refresh_fork_pids
+    if grep -Ev '^fork pid=[0-9][0-9]*$' "$fork_log" >/dev/null 2>&1; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture fork log is malformed" >&2
+    fi
+    remaining_fork_pids=
+    unknown_fork_pids=
+    for child_pid in $tracked_fork_pids; do
+        pid_is_running "$child_pid"
+        case "$pid_state" in
+        running) remaining_fork_pids="$remaining_fork_pids $child_pid" ;;
+        unknown) unknown_fork_pids="$unknown_fork_pids $child_pid" ;;
+        esac
     done
     if [ -n "$remaining_fork_pids" ]; then
         verdict_status=2
         capture_result=failed
         echo "capture workload left a descendant running" >&2
+    fi
+    if [ -n "$unknown_fork_pids" ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture could not prove that a recorded descendant exited" >&2
     fi
     # A descendant can report an internal failure while it is quiescing, so
     # check the run-level channel again before accepting any writer set.

@@ -310,6 +310,11 @@ def _acl_has_named_writer(acl):
 def _copy_access_acl(old_fd, new_fd):
     acl = _access_acl(old_fd)
     if acl is None:
+        try:
+            os.removexattr(new_fd, "system.posix_acl_access")
+        except OSError as exc:
+            if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                raise
         return
     os.setxattr(new_fd, "system.posix_acl_access", acl)
 
@@ -384,7 +389,24 @@ def _same_published_inode(metadata, expected):
     )
 
 
-def _publish_temporary(dir_fd, name, temporary_name, old_metadata):
+def _publish_temporary(
+    dir_fd,
+    name,
+    temporary_name,
+    old_metadata,
+    *,
+    recovery_directory=None,
+):
+    recovery_path = (
+        os.path.join(recovery_directory, temporary_name)
+        if recovery_directory
+        else None
+    )
+    recovery_text = (
+        f"at {recovery_path}"
+        if recovery_path
+        else "but no stable recovery path is available"
+    )
     if old_metadata is None:
         _renameat2(
             dir_fd,
@@ -415,7 +437,7 @@ def _publish_temporary(dir_fd, name, temporary_name, old_metadata):
     except OSError as exc:
         raise _OutputIdentityError(
             f"output {name} changed during publication; displaced baseline retained "
-            f"at /proc/self/fd/{dir_fd}/{temporary_name}",
+            f"{recovery_text}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
     if _same_published_inode(displaced, old_metadata):
@@ -438,7 +460,7 @@ def _publish_temporary(dir_fd, name, temporary_name, old_metadata):
     except OSError as exc:
         raise _OutputIdentityError(
             f"output {name} changed during publication; displaced baseline retained "
-            f"at /proc/self/fd/{dir_fd}/{temporary_name}",
+            f"{recovery_text}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
     try:
@@ -460,7 +482,7 @@ def _publish_temporary(dir_fd, name, temporary_name, old_metadata):
             pass
         raise _OutputIdentityError(
             f"output {name} changed during publication; displaced baseline retained "
-            f"at /proc/self/fd/{dir_fd}/{temporary_name}",
+            f"{recovery_text}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
     if _same_published_inode(prior_destination, staged_metadata):
@@ -477,12 +499,12 @@ def _publish_temporary(dir_fd, name, temporary_name, old_metadata):
     except OSError as exc:
         raise _OutputIdentityError(
             f"output {name} changed during publication; recovery copy retained "
-            f"at /proc/self/fd/{dir_fd}/{temporary_name}",
+            f"{recovery_text}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
     raise _OutputIdentityError(
         f"output {name} changed during publication; displaced baseline retained "
-        f"at /proc/self/fd/{dir_fd}/{temporary_name}",
+        f"{recovery_text}",
         preserved_temporary=(dir_fd, temporary_name),
     )
 
@@ -518,17 +540,31 @@ def atomic_write_json_outputs(
     temporary_names = []
     try:
         by_identity = {}
+        recovery_directories = {}
         for path, _ in outputs:
+            strict_output = os.path.realpath(path) in strict_writer_paths
             dir_fd, name = _open_parent_directory(path)
             metadata = os.fstat(dir_fd)
             identity = metadata.st_dev, metadata.st_ino
             if identity not in by_identity:
                 by_identity[identity] = dir_fd
                 directory_fds.append(dir_fd)
+                try:
+                    recovery_directories[identity] = os.readlink(
+                        f"/proc/self/fd/{dir_fd}"
+                    )
+                except OSError:
+                    recovery_directories[identity] = None
             else:
                 os.close(dir_fd)
                 dir_fd = by_identity[identity]
-            destinations.append((path, dir_fd, name))
+            destinations.append((
+                path,
+                dir_fd,
+                name,
+                strict_output,
+                recovery_directories[identity],
+            ))
         for _, dir_fd in sorted(
             ((os.fstat(fd).st_dev, os.fstat(fd).st_ino), fd)
             for fd in directory_fds
@@ -542,7 +578,7 @@ def atomic_write_json_outputs(
                 raise PermissionError("output directory trust changed during locking")
 
         pinned_entries = set()
-        for path, dir_fd, name in destinations:
+        for path, dir_fd, name, _, _ in destinations:
             metadata = os.fstat(dir_fd)
             entry = metadata.st_dev, metadata.st_ino, name
             if entry in pinned_entries:
@@ -551,12 +587,11 @@ def atomic_write_json_outputs(
                 )
             pinned_entries.add(entry)
 
-        for path, dir_fd, name in destinations:
-            reject_other_writers = os.path.realpath(path) in strict_writer_paths
+        for path, dir_fd, name, strict_output, _ in destinations:
             old_fd, old_metadata = _snapshot_output(
                 dir_fd,
                 name,
-                reject_other_writers=reject_other_writers,
+                reject_other_writers=strict_output,
             )
             snapshots.append((old_fd, old_metadata))
             if old_metadata is not None:
@@ -576,9 +611,10 @@ def atomic_write_json_outputs(
                             f"refusing output path {path} because it aliases {forbidden}"
                         )
 
-        for index, ((path, dir_fd, name), (old_fd, old_metadata)) in enumerate(
-            zip(destinations, snapshots)
-        ):
+        for index, (
+            (path, dir_fd, name, strict_output, _),
+            (old_fd, old_metadata),
+        ) in enumerate(zip(destinations, snapshots)):
             temporary_names.append(
                 (
                     dir_fd,
@@ -587,17 +623,22 @@ def atomic_write_json_outputs(
                         outputs[index][1],
                         old_fd,
                         old_metadata,
-                        reject_other_writers=(
-                            os.path.realpath(path) in strict_writer_paths
-                        ),
+                        reject_other_writers=strict_output,
                     ),
                 )
             )
-        for index, ((path, dir_fd, name), (_, old_metadata)) in enumerate(
-            zip(destinations, snapshots)
-        ):
+        for index, (
+            (path, dir_fd, name, _, recovery_directory),
+            (_, old_metadata),
+        ) in enumerate(zip(destinations, snapshots)):
             temporary_name = temporary_names[index][1]
-            _publish_temporary(dir_fd, name, temporary_name, old_metadata)
+            _publish_temporary(
+                dir_fd,
+                name,
+                temporary_name,
+                old_metadata,
+                recovery_directory=recovery_directory,
+            )
         for dir_fd in directory_fds:
             try:
                 os.fsync(dir_fd)
@@ -994,7 +1035,7 @@ def cmd_diff(a):
             atomic_write_json_outputs(
                 outputs,
                 forbidden_paths=[mask_target],
-                strict_writer_paths=[a.baseline] if a.update_baseline else [],
+                strict_writer_paths=[path for path, _ in outputs],
             )
         except (OSError, ValueError) as exc:
             print(f"error: could not atomically publish output: {exc}", file=sys.stderr)
@@ -1062,7 +1103,14 @@ def main(argv=None):
     d.add_argument("--gold-raw", action="store_true", help="Treat GOLDEN argument as a raw .jsonl capture instead of golden JSON")
     d.add_argument("--diff-payload", action="store_true", help="Compare masked pout byte payloads for matched OK steps")
     d.add_argument("--masks", default=None, help="Path to field_masks.json")
-    d.add_argument("--json-report", default=None, help="Write structured metrics & divergence report JSON")
+    d.add_argument(
+        "--json-report",
+        default=None,
+        help=(
+            "Write structured metrics & divergence report JSON; the parent "
+            "directory must be updater-owned and not group/world-writable"
+        ),
+    )
     d.set_defaults(fn=cmd_diff)
     s = sub.add_parser("score")
     s.add_argument("golden")

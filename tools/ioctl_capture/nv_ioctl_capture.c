@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -269,21 +270,26 @@ static int ensure_writer(void) {
     }
     if (writer_pid != pid) {
         writer_registration_failed = 0;
-        if (make_instance_id(instance_id) != 0) {
-            capture_failed = 1;
-            report_failure("writer-instance");
-            pthread_mutex_unlock(&lock);
-            pthread_setcancelstate(old_cancel_state, NULL);
-            return -1;
+        instance_id[0] = 0;
+        if (capture_status_path) {
+            if (make_instance_id(instance_id) != 0) {
+                capture_failed = 1;
+                report_failure("writer-instance");
+                pthread_mutex_unlock(&lock);
+                pthread_setcancelstate(old_cancel_state, NULL);
+                return -1;
+            }
         }
         writer_pid = pid;
-        if (publish_status("started", 0, instance_id) != 0) {
-            capture_failed = 1;
-            writer_registration_failed = 1;
-            report_failure("writer-registration");
-        } else if (capture_status_path && append_pending_instance(instance_id) != 0) {
-            capture_failed = 1;
-            report_failure("writer-instance-environment");
+        if (capture_status_path) {
+            if (publish_status("started", 0, instance_id) != 0) {
+                capture_failed = 1;
+                writer_registration_failed = 1;
+                report_failure("writer-registration");
+            } else if (append_pending_instance(instance_id) != 0) {
+                capture_failed = 1;
+                report_failure("writer-instance-environment");
+            }
         }
     }
     ready = writer_pid == pid && out_fd >= 0 && !writer_registration_failed;
@@ -392,6 +398,11 @@ __attribute__((constructor)) static void init_capture(void) {
             }
         }
     }
+    sigset_t blocked_signals;
+    sigemptyset(&blocked_signals);
+    sigaddset(&blocked_signals, SIGXFSZ);
+    if (pthread_sigmask(SIG_BLOCK, &blocked_signals, NULL) != 0)
+        report_failure("signal-mask");
     if (pthread_atfork(prepare_fork, parent_fork, child_fork) != 0 &&
         capture_status_path)
         report_failure("fork-handler");
