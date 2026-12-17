@@ -208,10 +208,10 @@ if [[ "$BUILD_BRIDGES" == "1" ]]; then
   )
 fi
 HAS_NVDRIVER_TUNE_BIN=0
-if [ "$AUTO_TUNE" = "1" ] && [ -f src/tools/nvdriver-tune/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+if [[ "$AUTO_TUNE" == "1" && -f src/tools/nvdriver-tune/Cargo.toml ]] && command -v cargo >/dev/null 2>&1; then
   echo "== build nvdriver-tune =="
   cargo build --release --manifest-path src/tools/nvdriver-tune/Cargo.toml
-  if [ -x target/release/nvdriver-tune ]; then
+  if [[ -x target/release/nvdriver-tune ]]; then
     HAS_NVDRIVER_TUNE_BIN=1
   fi
 fi
@@ -236,7 +236,7 @@ if sb_enabled; then
   done
 fi
 
-if [ "$EXTRACT_FIRMWARE" = "1" ]; then
+if [[ "$EXTRACT_FIRMWARE" == "1" ]]; then
   source tools/stage_ad102_firmware.sh
   stage_ad102_firmware /sys/bus/pci/devices /usr/src /lib/firmware "${MODPROBE_ARG_ARRAY[*]}"
 fi
@@ -252,12 +252,9 @@ fi
 POLICY_LOCK=${NVDRIVER_POLICY_LOCK:-/run/lock/nvdriver-policy.lock}
 POLICY_LOCK_HELD=0
 release_policy_lock() {
-  if [[ "$POLICY_LOCK_HELD" == "1" ]]; then
-    if ! sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null; then
-      echo "WARNING: could not remove $POLICY_LOCK directory and/or its contents" >&2
-    else
-      POLICY_LOCK_HELD=0
-    fi
+  if (( POLICY_LOCK_HELD == 1 )); then
+    POLICY_LOCK_HELD=0
+    sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null || true
   fi
 }
 acquire_policy_lock() {
@@ -278,50 +275,8 @@ acquire_policy_lock() {
   trap release_policy_lock EXIT
 }
 if [[ "$CONFIGURE_MODPROBE" == "1" || "$CONFIGURE_UDEV" == "1" || "$BIND_DEV_NODES" == "1" ||
-   -e /etc/systemd/system/nvdriver-devnodes.service ]]; then
-  # The binder reconcile below writes systemd state even when every configuration
-  # switch is off, so an existing unit puts that run in the same lock domain as an
-  # install that enables it: without the lock an all-off rerun could disable the
-  # unit right after a concurrent opt-in install enabled it.
-  acquire_policy_lock
-fi
-
-# Two installs that select opposite AUTOLOAD modes must not interleave their
-# policy writes: trial mode removes /etc/modules-load.d/nvdriver.conf, so a
-# concurrent opt-in install could leave the stock blacklist in place with
-# nothing to autoload at boot. The lock is taken before the unload phase, not
-# around the configuration writes: refusing a stale lock after the display
-# driver was already stopped and the module files replaced would leave the
-# machine without the driver it booted with. It is released before the reload,
-# so the wait never covers the current-boot driver state.
-POLICY_LOCK=${NVDRIVER_POLICY_LOCK:-/run/lock/nvdriver-policy.lock}
-POLICY_LOCK_HELD=0
-release_policy_lock() {
-  if [ "$POLICY_LOCK_HELD" = "1" ]; then
-    POLICY_LOCK_HELD=0
-    sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null || true
-  fi
-}
-acquire_policy_lock() {
-  local tries=${NVDRIVER_POLICY_LOCK_TRIES:-60}
-  # /run/lock is not guaranteed to exist (minimal images, hosts without systemd), and a
-  # missing parent would turn every acquire into a full wait that ends in the ERROR path.
-  # Use mkdir -p so existing parent directory permissions (e.g. /run/lock) are preserved.
-  sudo mkdir -p -- "$(dirname -- "$POLICY_LOCK")" 2>/dev/null || true
-  while ! sudo mkdir -- "$POLICY_LOCK" 2>/dev/null; do
-    tries=$((tries - 1))
-    if [ "$tries" -le 0 ]; then
-      echo "ERROR: cannot create $POLICY_LOCK; another install may hold it - remove the directory once no install is running." >&2
-      exit 3
-    fi
-    sleep 1
-  done
-  POLICY_LOCK_HELD=1
-  trap release_policy_lock EXIT
-}
-if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
-   [ "$AUTO_TUNE" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
-   [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+      "$AUTO_TUNE" == "1" || -e /etc/systemd/system/nvdriver-devnodes.service ||
+      -e /etc/systemd/system/nvdriver-tune.service ]]; then
   # The binder reconcile below writes systemd state even when every configuration
   # switch is off, so an existing unit puts that run in the same lock domain as an
   # install that enables it: without the lock an all-off rerun could disable the
@@ -707,7 +662,7 @@ WantedBy=multi-user.target
 EOF
   sudo systemctl daemon-reload 2>/dev/null || true
 fi
-if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+if command -v systemctl >/dev/null 2>&1 && [[ -e /etc/systemd/system/nvdriver-tune.service ]]; then
   if [[ "$AUTO_TUNE" == "1" ]] && [[ "$AUTOLOAD" == "1" || "$CONFIGURE_MODPROBE" == "0" ]]; then
     sudo systemctl enable nvdriver-tune.service 2>/dev/null || true
   else
@@ -767,7 +722,7 @@ echo "nvdriver installed and verified."
 if [[ "$PERSISTENCED_WAS_ACTIVE" == "1" ]]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
 fi
-if [ "$AUTO_TUNE" = "1" ] && [ -e /etc/systemd/system/nvdriver-tune.service ] && command -v systemctl >/dev/null 2>&1; then
+if [[ "$AUTO_TUNE" == "1" && -e /etc/systemd/system/nvdriver-tune.service ]] && command -v systemctl >/dev/null 2>&1; then
   sudo systemctl start nvdriver-tune.service 2>/dev/null || true
 fi
 
