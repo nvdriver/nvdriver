@@ -1811,6 +1811,30 @@ class LastRoundTests(unittest.TestCase):
             self.assertEqual([k["pid"] for k in cm.exception.children], [4242])
             stop.assert_not_called()  # the runner had exited: the already-exited branch ran, nothing was signalled
 
+    def test_rust_module_sha256_mismatch_with_ignored_inputs_is_rejected(self) -> None:
+        cfg = {
+            "cmd": "ok",
+            "kernel_sha256": "a" * 64,
+            "ignored_inputs": {"kernel-open/nvidia_rs.ko": "b" * 64},
+            "host_firmware": {"a": "c" * 64},
+            "guest_devices": ["0000:01:00.0"],
+            "romfile": False,
+            "romfile_sha256": None,
+            "host_userspace": {"libcuda.so": "d" * 64},
+            "tree": {"head": "1" * 40, "status_sha256": "2" * 64},
+        }
+        stock_rep = {"bdfs": ["0000:01:00.0"], "config": dict(cfg)}
+        rust_rep = {
+            "bdfs": ["0000:01:00.0"],
+            "config": dict(cfg),
+            "rust_module": {"sha256": "f" * 64},
+        }
+        diffs = vdiff.config_problems(stock_rep, rust_rep)
+        self.assertTrue(any(d.get("field") == "rust_module.sha256" for d in diffs), diffs)
+        rust_rep["rust_module"]["sha256"] = "b" * 64
+        diffs_ok = vdiff.config_problems(stock_rep, rust_rep)
+        self.assertFalse(any(d.get("field") == "rust_module.sha256" for d in diffs_ok), diffs_ok)
+
 
 if __name__ == "__main__":
     unittest.main()
