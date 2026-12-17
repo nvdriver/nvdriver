@@ -127,7 +127,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # Run inside a temporary copy layout so repo captures/ stays clean.
             tmp_root = Path(td)
             (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
                 (tmp_root / "tools/ioctl_capture" / name).write_text(
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
@@ -148,7 +148,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 "  fi\n"
                 "fi\n"
                 "if [ \"${FAKE_FAILURE:-0}\" = 1 ]; then\n"
-                "  printf 'capture failure phase=fake pid=%s\\n' \"$$\" >&3\n"
+                "  eval \"printf 'capture failure phase=fake pid=%s\\\\n' \\\"$$\\\" >&$NV_CAPTURE_FAILURE_FD\"\n"
                 "fi\n"
                 "exec \"$@\"\n"
             )
@@ -390,7 +390,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             space_checkout = tmp_root / "checkout with space"
             space_tools = space_checkout / "tools/ioctl_capture"
             space_tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
                 (space_tools / name).write_text(
                     (tmp_root / "tools/ioctl_capture" / name).read_text()
                 )
@@ -505,26 +505,25 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # the caller still needs the timeout to gate module restoration.
             fake_bin = tmp_root / "fake-bin"
             fake_bin.mkdir()
-            real_mv = shutil.which("mv")
-            self.assertIsNotNone(real_mv)
-            fake_mv = fake_bin / "mv"
-            fake_mv.write_text(
+            real_python = shutil.which("python3")
+            self.assertIsNotNone(real_python)
+            fake_python = fake_bin / "python3"
+            fake_python.write_text(
                 "#!/bin/sh\n"
-                "if [ -n \"${FAKE_MV_FAIL_MARKER:-}\" ] && "
-                "[ -e \"$FAKE_MV_FAIL_MARKER\" ]; then\n"
-                "  for arg in \"$@\"; do\n"
-                "    case \"$arg\" in\n"
-                "    */status_verdict.verdict)\n"
-                "      : > \"$FAKE_MV_FAIL_MARKER\"\n"
-                "      exit 1\n"
-                "      ;;\n"
-                "    esac\n"
-                "  done\n"
+                "if [ \"${1:-}\" = tools/ioctl_capture/capture_fs.py ] && "
+                "[ \"${2:-}\" = publish ] && "
+                "[ -n \"${FAKE_PUBLISH_FAIL_MARKER:-}\" ]; then\n"
+                "  case \"${4:-}\" in\n"
+                "  */status_verdict.verdict)\n"
+                "    : > \"$FAKE_PUBLISH_FAIL_MARKER\"\n"
+                "    exit 1\n"
+                "    ;;\n"
+                "  esac\n"
                 "fi\n"
-                f"exec {real_mv} \"$@\"\n"
+                f"exec {real_python} \"$@\"\n"
             )
-            fake_mv.chmod(0o755)
-            move_marker = tmp_root / "move-failure.enabled"
+            fake_python.chmod(0o755)
+            move_marker = tmp_root / "publish-failure.enabled"
             previous_verdict = tmp_root / "captures/sub/status_verdict.verdict"
             previous_verdict.write_text("previous verdict\n")
             status_preserved = subprocess.run(
@@ -542,7 +541,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 env=capture_env(
                     PATH=f"{fake_bin}:{os.environ['PATH']}",
                     CAPTURE_TIMEOUT="1",
-                    FAKE_MV_FAIL_MARKER=str(move_marker),
+                    FAKE_PUBLISH_FAIL_MARKER=str(move_marker),
                     FAKE_WRITER_DONE="0",
                     NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1",
                 ),
@@ -574,7 +573,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools/ioctl_capture"
             tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
                 (tools / name).write_text(
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
@@ -625,7 +624,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools/ioctl_capture"
             tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
                 (tools / name).write_text(
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
@@ -650,7 +649,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     str(writer),
                     "sh",
                     "-c",
-                    '(sleep 0.2; printf "capture failure phase=child pid=%s\\n" "$$" >&3) & exit 0',
+                    '(sleep 0.2; eval "printf \'capture failure phase=child pid=%s\\n\' \\\"$$\\\" >&$NV_CAPTURE_FAILURE_FD") & exit 0',
                 ],
                 env=capture_env(),
                 capture_output=True,
@@ -669,7 +668,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 checkout = root / f"checkout-{index}"
                 tools = checkout / "tools/ioctl_capture"
                 tools.mkdir(parents=True)
-                for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
                     (tools / name).write_text(
                         (ROOT / "tools/ioctl_capture" / name).read_text()
                     )
@@ -762,7 +761,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools/ioctl_capture"
             tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
                 (tools / name).write_text(
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )

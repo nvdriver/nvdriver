@@ -29,6 +29,9 @@
 
 static int out_fd = -1;
 static int out_owned;
+static dev_t out_fd_device;
+static ino_t out_fd_inode;
+static int out_fd_flags;
 static const char *capture_status_path;
 static const char *capture_out_path;
 static char instance_id[17];
@@ -93,17 +96,28 @@ static void report_failure(const char *phase) {
     errno = saved_errno;
 }
 
-static void report_fork(void) {
+static void report_fork_event(const char *kind, const char *role, long pid) {
     if (fork_fd < 0) {
         report_failure("fork-channel");
         return;
     }
-    char line[64];
+    char line[96];
     size_t offset = 0;
-    offset = append_text(line, sizeof line, offset, "fork pid=");
-    offset = append_pid(line, sizeof line, offset, (long)getpid());
+    offset = append_text(line, sizeof line, offset, "fork ");
+    offset = append_text(line, sizeof line, offset, kind);
+    if (role[0]) {
+        offset = append_text(line, sizeof line, offset, " ");
+        offset = append_text(line, sizeof line, offset, role);
+    }
+    offset = append_text(line, sizeof line, offset, "=");
+    offset = append_pid(line, sizeof line, offset, pid);
     if (offset < sizeof line) line[offset++] = '\n';
-    if (write_all_fd(fork_fd, line, offset) != 0) report_failure("fork-record");
+    if (write_all_fd(fork_fd, line, offset) != 0)
+        report_failure("fork-record");
+}
+
+static void report_fork(void) {
+    report_fork_event("pid", "", (long)getpid());
 }
 
 static int make_instance_id(char output[17]) {
@@ -233,6 +247,17 @@ static int publish_status(const char *kind, int complete, const char *instance) 
     return 0;
 }
 
+static void close_owned_output_fd(void) {
+    if (!out_owned || out_fd < 0) return;
+    struct stat metadata;
+    int flags = fcntl(out_fd, F_GETFL);
+    if (fstat(out_fd, &metadata) != 0 || flags < 0) return;
+    if (metadata.st_dev != out_fd_device || metadata.st_ino != out_fd_inode ||
+        flags != out_fd_flags)
+        return;
+    close(out_fd);
+}
+
 static void open_capture_out_locked(void) {
     const char *path = capture_status_path ? capture_out_path : getenv("NV_CAPTURE_OUT");
     output_pid = getpid();
@@ -244,8 +269,19 @@ static void open_capture_out_locked(void) {
     if (path && *path) {
         int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
         if (fd >= 0) {
-            out_fd = fd;
-            out_owned = 1;
+            struct stat metadata;
+            int flags = fcntl(fd, F_GETFL);
+            if (fstat(fd, &metadata) != 0 || flags < 0) {
+                close(fd);
+                capture_failed = 1;
+                report_failure("transcript-metadata");
+            } else {
+                out_fd = fd;
+                out_owned = 1;
+                out_fd_device = metadata.st_dev;
+                out_fd_inode = metadata.st_ino;
+                out_fd_flags = flags;
+            }
         } else {
             capture_failed = 1;
             report_failure("transcript-open");
@@ -265,7 +301,7 @@ static int ensure_writer(void) {
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
     pthread_mutex_lock(&lock);
     if (output_pid != pid) {
-        if (out_owned && out_fd >= 0) close(out_fd);
+        close_owned_output_fd();
         open_capture_out_locked();
     }
     if (writer_pid != pid) {
@@ -307,15 +343,19 @@ static int ensure_writer(void) {
 
 static void prepare_fork(void) {
     pthread_mutex_lock(&lock);
+    if (capture_status_path)
+        report_fork_event("pending", "parent", (long)getpid());
 }
 
 static void parent_fork(void) {
+    if (capture_status_path)
+        report_fork_event("complete", "parent", (long)getpid());
     pthread_mutex_unlock(&lock);
 }
 
 static void child_fork(void) {
     pthread_mutex_unlock(&lock);
-    if (out_owned && out_fd >= 0) close(out_fd);
+    close_owned_output_fd();
     out_fd = -1;
     out_owned = 0;
     output_pid = 0;

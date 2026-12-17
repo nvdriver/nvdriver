@@ -146,9 +146,10 @@ captures.
 Direct captures use a canonical-destination lock in a user-private common
 runtime directory, so two checkouts cannot publish the same final transcript
 concurrently.  The lock covers staging, workload execution, snapshot
-verification, and final publication.  The workload launcher reserves file
-descriptors 3 and 4 for the run-level failure and fork channels; do not close
-or reuse them in a captured workload.  Any failure-channel record, missing or
+verification, and final publication.  The workload launcher exports the actual
+run-level failure and fork descriptor numbers as `NV_CAPTURE_FAILURE_FD` and
+`NV_CAPTURE_FORK_FD`; a captured workload must not close or reuse those
+descriptors.  Any failure-channel record, missing or
 mismatched writer completion, surviving descendant, or published-digest
 mismatch makes `capture=complete` ineligible.
 
@@ -360,9 +361,10 @@ NV_CAPTURE_ROOT="$raw_dir" \
   sh tools/ioctl_capture/capture_stock.sh run cuda-basic -- \
   python3 tools/ioctl_capture/cuda_basic.py \
   2>"$stock_wrapper_log" || stock_status=$?
+stock_run_dir=$(sed -n 's/^capture run evidence: //p' "$stock_wrapper_log" | tail -n 1)
 if grep -Fq "capture workload left a descendant running" "$stock_wrapper_log"; then
   stock_descendant=1
-  echo "stock capture left a descendant running; do not restore yet. Confirm that it exited, then set stock_descendant=0 and run the restore block below." >&2
+  echo "stock capture left a descendant running; do not restore yet. Recorded PIDs are in $stock_run_dir/forks. Confirm that they exited, then set stock_descendant=0 and run the restore block below." >&2
 fi
 if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then
   echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2
@@ -761,6 +763,9 @@ The comparison does not validate GPU execution or memory contents.
   staging, workload, verification, and publication span, including across
   separate checkouts.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
+- `tools/ioctl_capture/capture_fs.py`: validates the capture directory chain, opens
+  the run-level channels through a directory descriptor, and publishes copied
+  snapshots through mode-`0600` descriptor-relative renames.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
   `diff` aligns a candidate with it step by step, can require a digest-bound companion verdict, and gates on a baseline.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.

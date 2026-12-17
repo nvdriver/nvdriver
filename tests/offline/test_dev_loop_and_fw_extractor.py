@@ -285,7 +285,7 @@ class TestDevLoopScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools/ioctl_capture"
             tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
                 shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
             fake_sudo = root / "fake-sudo"
             # Model sudo's environment filtering without gaining privileges.
@@ -330,7 +330,7 @@ class TestDevLoopScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools/ioctl_capture"
             tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
                 shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
             fake_sudo = root / "fake-sudo"
             fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
@@ -348,7 +348,7 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             workload.chmod(0o755)
             explicit = str(root / "versioned libs")
-            env = {"PATH": os.environ["PATH"], "LC_ALL": "C",
+            env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "HOME": str(root),
                    "CAPTURE_SUDO": str(fake_sudo), "CAPTURE_TIMEOUT": "10",
                    "NV_CAPTURE_LIBRARY_PATH": explicit}
             for args in ([], ["key=value", "argument with spaces"]):

@@ -451,6 +451,7 @@ class ReplayDiffTests(unittest.TestCase):
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -459,7 +460,18 @@ class ReplayDiffTests(unittest.TestCase):
 int ioctl(int fd, unsigned long request, ...) {
     (void)fd;
     (void)request;
-    if (getenv("FAKE_IOCTL_BLOCK")) sleep(2);
+    if (getenv("FAKE_IOCTL_BLOCK")) {
+        const char *marker = getenv("FAKE_IOCTL_MARKER");
+        if (marker) {
+            int marker_fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (marker_fd >= 0) {
+                ssize_t ignored = write(marker_fd, "entered\n", 7);
+                (void)ignored;
+                close(marker_fd);
+            }
+        }
+        sleep(2);
+    }
     errno = 42;
     return 123;
 }
@@ -523,8 +535,14 @@ int main(int argc, char **argv) {
         if (!thread_fd) return 2;
         *thread_fd = fd;
         if (pthread_create(&thread, NULL, capture_in_thread, thread_fd) != 0) return 2;
-        struct timespec delay = {0, 100000000};
-        nanosleep(&delay, NULL);
+        const char *marker = getenv("FAKE_IOCTL_MARKER");
+        int waited = 0;
+        while (marker && access(marker, F_OK) != 0 && waited < 200) {
+            struct timespec delay = {0, 10000000};
+            nanosleep(&delay, NULL);
+            waited++;
+        }
+        if (marker && access(marker, F_OK) != 0) return 4;
         pthread_cancel(thread);
         pthread_join(thread, NULL);
         free(thread_fd);
@@ -616,7 +634,10 @@ int main(int argc, char **argv) {
                         failure_file.seek(0)
                         fork_file.seek(0)
                         self.assertEqual(failure_file.read(), "")
-                        fork_records = fork_file.read().splitlines()
+                        fork_records = [
+                            record for record in fork_file.read().splitlines()
+                            if record.startswith("fork pid=")
+                        ]
                     self.assertEqual(len(fork_records), 1)
                     child_pid = int(fork_records[0].split("=", 1)[1])
                     started = sorted(root.glob(f"{status.name}.started.*"))
@@ -698,6 +719,7 @@ int main(int argc, char **argv) {
             self.assertEqual(len(transcript.read_text().splitlines()), 1)
 
             transcript = root / "cancel-transcript.jsonl"
+            cancel_marker = root / "cancel-entered"
             status = root / "cancel-status"
             failure = root / "cancel-failure"
             forks = root / "cancel-forks"
@@ -706,6 +728,7 @@ int main(int argc, char **argv) {
                 env.update({
                     "LD_PRELOAD": f"{shim_so}:{fake_so}",
                     "FAKE_IOCTL_BLOCK": "1",
+                    "FAKE_IOCTL_MARKER": str(cancel_marker),
                     "NV_CAPTURE_OUT": str(transcript),
                     "NV_CAPTURE_STATUS": str(status),
                     "NV_CAPTURE_FAILURE_FD": str(failure_file.fileno()),

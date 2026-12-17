@@ -54,39 +54,8 @@ capture_failure_present() { # true when any writer recorded a run-level failure
     [ -s "$failure_log" ] || grep -q '^capture failure phase=' "$staged_stderr"
 }
 
-publish_counter=0
-
-publish_capture_file() { # copy one staged artifact into place with a mode-0600 rename
-    src=$1
-    dest=$2
-    case "$dest" in
-    */*)
-        dest_dir=${dest%/*}
-        [ -n "$dest_dir" ] || dest_dir=/
-        ;;
-    *) dest_dir=. ;;
-    esac
-    mkdir -p "$dest_dir" || return 1
-    while :; do
-        publish_counter=$((publish_counter + 1))
-        temp=$dest_dir/.nv-capture.$$.$publish_counter
-        [ ! -e "$temp" ] && break
-    done
-    if ! (umask 077; set -C; : > "$temp") 2>/dev/null; then
-        echo "cannot create temporary capture file '$temp'" >&2
-        return 1
-    fi
-    if ! cat "$src" > "$temp"; then
-        rm -f "$temp"
-        echo "cannot copy staged capture file '$src'" >&2
-        return 1
-    fi
-    chmod 600 "$temp" || { rm -f "$temp"; return 1; }
-    if ! mv -fT -- "$temp" "$dest"; then
-        rm -f "$temp"
-        echo "cannot publish capture file '$dest'" >&2
-        return 1
-    fi
+publish_capture_file() { # copy one staged artifact through a validated directory fd
+    python3 tools/ioctl_capture/capture_fs.py publish "$1" "$2"
 }
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
@@ -102,7 +71,18 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
     wait "$pid"
 }
 
+record_count() { # validate wc output before trimming its formatting
+    count_raw=$(wc -l < "$1") || return 1
+    case "$count_raw" in
+    ""|*[!0-9\ ]*) return 1 ;;
+    esac
+    printf '%s' "$count_raw" | tr -d ' '
+}
+
 refresh_fork_pids() { # add every fork record currently visible to the tracked set
+    fork_pending_count=$(grep -Ec '^fork pending parent=[0-9][0-9]*$' "$fork_log" || true)
+    fork_complete_count=$(grep -Ec '^fork complete parent=[0-9][0-9]*$' "$fork_log" || true)
+    fork_child_count=$(grep -Ec '^fork pid=[0-9][0-9]*$' "$fork_log" || true)
     latest_fork_pids=$(sed -n 's/^fork pid=\([0-9][0-9]*\)$/\1/p' "$fork_log")
     for fork_pid in $latest_fork_pids; do
         case " $tracked_fork_pids " in
@@ -238,7 +218,7 @@ run)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2
     fi
-    for required_command in bash cat cmp flock grep mv sed sha256sum timeout tr wc; do
+    for required_command in cmp flock grep python3 sed sha256sum timeout tr wc; do
         command -v "$required_command" >/dev/null 2>&1 || {
             echo "$required_command is required for a digest-bound capture" >&2
             exit 2
@@ -323,31 +303,10 @@ PY
     private_capture_file "$fork_log"
     echo "capture run evidence: $run_dir" >&2
     # Open the run-level failure and fork channels inside the optional elevated
-    # context, then exec the exact workload argv.  The timeout supervisor and
-    # this launcher never load the capture shim.
-    launcher='
-failure_file=$1
-fork_file=$2
-shim=$3
-capture_out=$4
-capture_status=$5
-pci_bus_id=$6
-library_path=$7
-shift 7
-exec 8>&-
-exec 3>>"$failure_file" || { echo "could not open capture failure channel" >&2; exit 126; }
-exec 4>>"$fork_file" || { echo "could not open capture fork channel" >&2; exit 126; }
-export LD_PRELOAD="$shim"
-export NV_CAPTURE_OUT="$capture_out"
-export NV_CAPTURE_STATUS="$capture_status"
-export NV_CAPTURE_PCI_BUS_ID="$pci_bus_id"
-export NV_CAPTURE_FAILURE_FD=3
-export NV_CAPTURE_FORK_FD=4
-if [ -n "$library_path" ]; then export LD_LIBRARY_PATH="$library_path"; fi
-exec -- "$@"
-'
-    set -- bash -p -c "$launcher" _ \
-        "$failure_log" "$fork_log" "$SHIM_DIR/nv_ioctl_capture.so" \
+    # context through a validated run-directory descriptor, then exec the exact
+    # workload argv.  The timeout supervisor and launcher never load the shim.
+    set -- python3 tools/ioctl_capture/capture_fs.py launch \
+        "$run_dir" "$capture_uid" "$lock_path" "$SHIM_DIR/nv_ioctl_capture.so" \
         "$staged_out" "$capture_status" "${NV_CAPTURE_PCI_BUS_ID:-}" \
         "${NV_CAPTURE_LIBRARY_PATH:-}" "$@"
     # shellcheck disable=SC2086
@@ -361,7 +320,7 @@ exec -- "$@"
         capture_result=failed
         echo "capture writer reported an internal failure" >&2
     fi
-    if grep -Ev '^fork pid=[0-9][0-9]*$' "$fork_log" >/dev/null 2>&1; then
+    if grep -Ev '^(fork pid=[0-9][0-9]*|fork pending parent=[0-9][0-9]*|fork complete parent=[0-9][0-9]*)$' "$fork_log" >/dev/null 2>&1; then
         verdict_status=2
         capture_result=failed
         echo "capture fork log is malformed" >&2
@@ -374,6 +333,10 @@ exec -- "$@"
     while [ "$fork_needs_wait" -eq 1 ] && [ "$fork_wait" -lt 20 ]; do
         refresh_fork_pids
         fork_needs_wait=0
+        if [ "$fork_pending_count" -ne "$fork_complete_count" ] || \
+           [ "$fork_child_count" -lt "$fork_pending_count" ]; then
+            fork_needs_wait=1
+        fi
         for child_pid in $tracked_fork_pids; do
             pid_is_running "$child_pid"
             case "$pid_state" in
@@ -386,10 +349,16 @@ exec -- "$@"
     done
     # Refresh once more so a descendant registered during the wait is included.
     refresh_fork_pids
-    if grep -Ev '^fork pid=[0-9][0-9]*$' "$fork_log" >/dev/null 2>&1; then
+    if grep -Ev '^(fork pid=[0-9][0-9]*|fork pending parent=[0-9][0-9]*|fork complete parent=[0-9][0-9]*)$' "$fork_log" >/dev/null 2>&1; then
         verdict_status=2
         capture_result=failed
         echo "capture fork log is malformed" >&2
+    fi
+    if [ "$fork_pending_count" -ne "$fork_complete_count" ] || \
+       [ "$fork_child_count" -lt "$fork_pending_count" ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture could not prove that every forked writer registered" >&2
     fi
     remaining_fork_pids=
     unknown_fork_pids=
@@ -471,7 +440,12 @@ exec -- "$@"
         capture_result=failed
         echo "capture writer completion records do not match" >&2
     fi
-    staged_records=$(wc -l < "$staged_out" | tr -d '[:space:]')
+    staged_records=$(record_count "$staged_out") || {
+        staged_records=0
+        verdict_status=2
+        capture_result=failed
+        echo "could not validate the staged capture record count" >&2
+    }
     staged_digest_line=$(sha256sum < "$staged_out" 2>/dev/null) || verdict_status=2
     staged_digest=${staged_digest_line%% *}
     # Invalidate any previous success verdict before replacing its transcript.
@@ -512,7 +486,12 @@ exec -- "$@"
     published_records=0
     transcript_sha256=unavailable
     if [ -f "$out" ]; then
-        published_records=$(wc -l < "$out" | tr -d '[:space:]')
+        published_records=$(record_count "$out") || {
+            published_records=0
+            verdict_status=2
+            capture_result=failed
+            echo "could not validate the published capture record count" >&2
+        }
         published_digest_line=$(sha256sum < "$out" 2>/dev/null) || published_digest_line=
         transcript_sha256=${published_digest_line%% *}
         if [ "$published_records" != "$staged_records" ] || \

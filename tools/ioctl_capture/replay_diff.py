@@ -132,18 +132,21 @@ def key(step, use_inforom_object=False):
 
 
 def load_raw(path, *, keep_payload=False, expected_sha256=None):
-    raw = Path(path).read_bytes()
-    if expected_sha256 is not None:
-        actual_sha256 = hashlib.sha256(raw).hexdigest()
+    digest = hashlib.sha256() if expected_sha256 is not None else None
+    steps = []
+    with open(path, "rb") as handle:
+        for line in handle:
+            if digest is not None:
+                digest.update(line)
+            if line.strip():
+                steps.append(step_of(json.loads(line), keep_payload=keep_payload))
+    if digest is not None:
+        actual_sha256 = digest.hexdigest()
         if actual_sha256 != expected_sha256:
             raise ValueError(
                 f"candidate digest {actual_sha256} does not match verdict {expected_sha256}"
             )
-    return [
-        step_of(json.loads(line), keep_payload=keep_payload)
-        for line in raw.splitlines()
-        if line.strip()
-    ]
+    return steps
 
 
 AT_FDCWD = -100
@@ -569,7 +572,15 @@ def atomic_write_json_outputs(
             ((os.fstat(fd).st_dev, os.fstat(fd).st_ino), fd)
             for fd in directory_fds
         ):
-            fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                metadata = os.fstat(dir_fd)
+                current_identity = metadata.st_dev, metadata.st_ino
+                raise OSError(
+                    "output directory lock is already held: "
+                    f"{recovery_directories.get(current_identity)}"
+                ) from exc
         for dir_fd in directory_fds:
             metadata = os.fstat(dir_fd)
             if metadata.st_uid != os.geteuid() or metadata.st_mode & (
@@ -644,6 +655,14 @@ def atomic_write_json_outputs(
                 os.fsync(dir_fd)
             except OSError:
                 pass
+        return {
+            path: (
+                os.path.join(recovery_directory, name)
+                if recovery_directory
+                else None
+            )
+            for path, _, name, _, recovery_directory in destinations
+        }
     except BaseException as exc:
         preserved = getattr(exc, "preserved_temporary", None)
         for dir_fd, temporary_name in temporary_names:
@@ -676,7 +695,7 @@ def atomic_write_json(
     """Publish JSON atomically, preserving the old file if any write fails."""
     if not preserve_identity:
         raise ValueError("strict output identity is required")
-    atomic_write_json_outputs(
+    return atomic_write_json_outputs(
         [(path, data)],
         strict_writer_paths=[path] if reject_other_writers else [],
     )
@@ -1025,6 +1044,7 @@ def cmd_diff(a):
     for i in new[: a.limit]:
         print("  NEW", i)
     outputs = []
+    published_locations = {}
     if a.json_report:
         report = {"metrics": metrics, "divergences": issues, "new": new, "fixed": sorted(fixed)}
         outputs.append((a.json_report, report))
@@ -1032,7 +1052,7 @@ def cmd_diff(a):
         outputs.append((a.baseline, sorted(issues)))
     if outputs:
         try:
-            atomic_write_json_outputs(
+            published_locations = atomic_write_json_outputs(
                 outputs,
                 forbidden_paths=[mask_target],
                 strict_writer_paths=[path for path, _ in outputs],
@@ -1041,7 +1061,11 @@ def cmd_diff(a):
             print(f"error: could not atomically publish output: {exc}", file=sys.stderr)
             return 2
     if a.update_baseline:
-        print("baseline written", a.baseline)
+        published_baseline = published_locations.get(a.baseline)
+        print(
+            "baseline written",
+            published_baseline or a.baseline,
+        )
         return 0
     return 1 if new else 0
 
