@@ -305,6 +305,7 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	bool (*wait_win_idle)(struct nv_rs_kms_device *dev, u32 head);
 };
 
 #define NV_RS_KMS_ABI_VERSION      2U
