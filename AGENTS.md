@@ -111,7 +111,7 @@ Do not change, disarm or work around any of these. If one of them fires, the fir
 - **Primary reviewer (CodeRabbit):** Wait for CodeRabbit to complete its review (never merge while CodeRabbit is `Review in progress`, unreviewed, or has unresolved actionable findings).
 - **Rate-limit fallback (Greptile):** When CodeRabbit is `Review rate limited`, do not merge unreviewed — either wait for CodeRabbit quota to refill (`@coderabbitai review`) **or** trigger `@greptileai` and confirm a completed Greptile review on the latest head commit with all actionable findings resolved before merging.
 - **Reviewer of a different model family.** A PR built by an agent is reviewed by an agent of a different model family than the builder, in a fresh session. The PR body states `model-family: <name>` of the builder. Agents commit with `git commit -s` using the identity of the human who directed them. This adds to the automated review above and replaces none of it.
-- **Do-not-touch list.** Do not change `.github/`, `install.sh`, `dkms.conf`, `packaging/`, `rust-toolchain.toml` or the evidence trees `reports/`, `captures/`, `analysis/`, `licenses/` unless the task names them. Say so in the PR when it does.
+- **Do-not-touch list.** Do not change `.github/`, `install.sh`, `dkms.conf`, `packaging/` or `rust-toolchain.toml` unless the task names them, and say so in the PR when it does. The evidence trees `reports/`, `captures/`, `analysis/` and `licenses/` are never hand-edited; only output that the repo's own gates and generators write there (for example `make modules` rewriting `reports/kernel-module-codegen-validation.json`) may change, unless the task names them.
 
 ---
 
