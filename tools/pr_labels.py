@@ -131,6 +131,16 @@ def repo_labels(repo: str) -> set[str]:
         ["api", "--paginate", f"repos/{repo}/labels", "--jq", ".[] | {name}"])}
 
 
+def pr_for_sha(repo: str, sha: str) -> int | None:
+    """Open PR whose head commit is `sha`, found through the API (the
+    workflow_run payload lists no PR for a fork)."""
+    for pr in _gh_lines(["api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100",
+                         "--jq", ".[] | {number, sha: .head.sha}"]):
+        if pr["sha"] == sha:
+            return int(pr["number"])
+    return None
+
+
 def open_prs(repo: str) -> list[int]:
     # paginated API: `gh pr list --limit` would cap the total
     out = _gh(["api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100",
@@ -142,12 +152,19 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--repo", default="nvdriver/nvdriver")
     ap.add_argument("--pr", type=int, action="append", default=[])
+    ap.add_argument("--head-sha", help="label the open PR whose head commit is this SHA")
     ap.add_argument("--all-open", action="store_true")
     ap.add_argument("--apply", action="store_true", help="change labels (default: dry run)")
     a = ap.parse_args(argv)
     prs = list(a.pr) + (open_prs(a.repo) if a.all_open else [])
+    if a.head_sha:
+        found = pr_for_sha(a.repo, a.head_sha)
+        if found is None:
+            print(f"no open PR with head {a.head_sha[:12]}: nothing to label")
+            return 0
+        prs.append(found)
     if not prs:
-        ap.error("give --pr N or --all-open")
+        ap.error("give --pr N, --head-sha SHA or --all-open")
     existing = repo_labels(a.repo)
     rc = 0
     for pr in prs:

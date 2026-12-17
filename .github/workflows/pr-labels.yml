@@ -2,31 +2,29 @@ name: PR labels
 
 # Sets one size/* label and the area/* labels on every pull request.
 #
-# Fork PRs only get a read-only token on `pull_request`, so this uses
-# `pull_request_target`, which runs from the base branch with a write token.
-# That is safe only because of three rules, which must stay true:
-#   1. No step checks out or runs PR code. The checkout below has no `ref:`, so
-#      on this event it fetches the BASE branch, and only tools/pr_labels.py.
-#   2. The script reads file names and line counts from the API and treats them
-#      as data. The PR number is passed through env, never into a shell string.
-#   3. The job holds no secrets, only the job's own GITHUB_TOKEN.
-# workflow_run was considered and rejected: it would wait for the whole Build
-# gate (up to an hour), and for a first-time fork PR it never starts before a
-# maintainer approves the run, so new PRs would stay unlabeled.
+# Runs after the Build gate (workflow_run), from the default branch, which gives
+# the job a write token even for fork PRs. It never checks out or runs PR code:
+# the checkout has no `ref:`, so it fetches the default branch (one file), and
+# tools/pr_labels.py reads only file names and line counts from the API. The
+# head SHA comes from the event, the PR number is looked up through the API.
+# Consequence: a first-time fork PR is labeled only after a maintainer approved
+# its workflow run. pull_request_target was tried first and failed to start
+# (startup_failure, three runs), so it is not used.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["Build gate"]
+    types: [completed]
 
 permissions: {}
 
 concurrency:
-  group: pr-labels-${{ github.event.pull_request.number }}
+  group: pr-labels-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 
 jobs:
   label:
     name: size and area labels
-    if: github.event.pull_request.base.ref == 'master'
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -42,5 +40,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-        run: python3 tools/pr_labels.py --repo "$REPO" --pr "$PR" --apply
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: python3 tools/pr_labels.py --repo "$REPO" --head-sha "$HEAD_SHA" --apply

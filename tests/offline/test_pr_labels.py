@@ -98,5 +98,17 @@ class LabelNameEncoding(unittest.TestCase):
         self.assertEqual(pl.quote("size/XS", safe=""), "size%2FXS")
 
 
+class PrForSha(unittest.TestCase):
+    def test_finds_the_pr_with_that_head_and_none_otherwise(self):
+        rows = [{"number": 7, "sha": "aaa"}, {"number": 9, "sha": "bbb"}]
+        saved = pl._gh_lines
+        pl._gh_lines = lambda args: rows
+        try:
+            self.assertEqual(pl.pr_for_sha("o/r", "bbb"), 9)
+            self.assertIsNone(pl.pr_for_sha("o/r", "ccc"))
+        finally:
+            pl._gh_lines = saved
+
+
 if __name__ == "__main__":
     unittest.main()
