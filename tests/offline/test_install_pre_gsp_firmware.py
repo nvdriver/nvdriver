@@ -823,10 +823,12 @@ lsmod() {
         comp = zlib.compressobj(wbits=-15)
         deflated_16 = comp.compress(b"NVFW" * 4) + comp.flush()
         full_with_deflate = build_gm20x_pack(overrides={0x11482b8: (deflated_16, 16, 1)})
+        corrupt_nvdec_only = build_gm20x_pack(overrides={0x1147040: (b"\xff\xff\xff\xff", 16, 1)})
         ok_cases = [
             ("staged_full", full_pack, None, "", None, full_pack, None),
             ("staged_full_zst_only_kconfig", full_pack, None, "", kcfg_zst_only, full_pack, None),
             ("staged_full_deflate", full_with_deflate, None, "", None, full_with_deflate, None),
+            ("corrupt_optional_nvdec_keeps_core", corrupt_nvdec_only, None, "", None, corrupt_nvdec_only, None),
             ("installed_full", legacy_only, full_pack, "", None, full_pack, None),
             ("installed_full_xz_crc32_survives_and_not_shadowed", legacy_only, full_xz_crc32, ".xz", kcfg_xz_zst, None, full_xz_crc32),
         ]
