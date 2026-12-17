@@ -35,7 +35,10 @@ struct nv_rs_drm_device {
 #define NV_RS_KMS_MAX_GPUS 8U
 #define NV_RS_KMS_MAX_HEADS 2U
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define READ_ONCE(x) (x)
 #define IS_ERR(p) ((p) == NULL)
+static bool nv_rs_drm_exiting;
+static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
 static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { (void)c; }
 static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *d) { (void)d; }
 static void cancel_delayed_work_sync(int *w) { (void)w; }
