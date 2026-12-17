@@ -139,7 +139,7 @@ What `./install.sh` does automatically:
 3. Extracts pre-GSP firmware packs (`gv100.fw`, `gp100.fw`, `gp10x.fw`, `gm20x.fw`) from your installed 580.178.04 `nv-kernel.o_binary` (checking both `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`) and copies GSP firmware blobs (`gsp_*.bin`) to `/lib/firmware/nvidia/`.
 4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` with the module options (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false` only under `AUTOLOAD=1`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
-   Autoloading at boot is opt-in (`AUTOLOAD=1`): by default the installer loads the modules for the current boot only and writes no blacklist, so stock `nvidia` comes back on a reboot instead of a half-broken `nvidia_rs_drm` with `fbdev=0` and no stock driver behind it. That live rewrite does not touch the initramfs: if the image still embeds an earlier nvdriver blacklist, rebuild it before rebooting (Step 5).
+   Autoloading at boot is opt-in: run `AUTOLOAD=1 ./install.sh` to enable persistent `nvidia_rs` loading. By default the installer loads the modules for the current boot only and writes no blacklist, so stock `nvidia` comes back on a reboot instead of a half-broken `nvidia_rs_drm` with `fbdev=0` and no stock driver behind it. That live rewrite does not touch the initramfs: if the image still embeds an earlier nvdriver blacklist, rebuild it before rebooting (Step 5).
 
 #### Common `./install.sh` options
 
@@ -270,7 +270,7 @@ in {
 
 ## Step 5 — Rebuild Initramfs, Reboot & Verify
 
-The steps here depend on which mode the installer ran in, because only `AUTOLOAD=1` makes `nvidia_rs` load at boot.
+The default `./install.sh` is trial mode: `nvidia_rs` loads for the current boot only, and stock `nvidia` returns on the next boot. To enable persistent boot-time loading, run `AUTOLOAD=1 ./install.sh` before following the opt-in initramfs and reboot steps below. Leave `AUTOLOAD` unset to keep trial mode.
 
 ### Opt-in mode (`AUTOLOAD=1`)
 
