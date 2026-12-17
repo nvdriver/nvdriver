@@ -4511,6 +4511,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	mutex_unlock(&nv_rs_drm_list_lock);
 
 	if (placeholder) {
+		nv_rs_drm_clear_master(placeholder);
 		nv_rs_drm_unplug_locked(placeholder, placeholder_dev);
 		if (placeholder_dev) {
 			drm_dev_put(placeholder_dev); /* temporary ref */
