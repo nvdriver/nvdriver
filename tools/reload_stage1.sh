@@ -19,7 +19,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KVER="$(uname -r)"
 MOD_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
-# shellcheck source=tools/desktop_release.sh
+# shellcheck source=./desktop_release.sh
 . "${REPO_ROOT}/tools/desktop_release.sh"
 nv_rs_desktop_lock || exit 1
 nv_rs_desktop_release "${KVER}"
@@ -45,14 +45,18 @@ fi
 STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 trap 'rm -rf -- "${STAGE}"' EXIT
 stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
-    if { [[ -z "$1" || ! -f "$1" ]] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; }; then
+    if [[ -z "$1" || ! -f "$1" ]] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
         echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
         return 1
     fi
     printf '%s\n' "${STAGE}/$(basename -- "$1")"
 }
 repo_or_installed() { # repo_or_installed REPO_PATH NAME
-    if [[ -f "$1" ]]; then printf '%s\n' "$1"; else printf '%s\n' "${MOD_DIR}/$2"; fi
+    if [[ -f "$1" ]]; then
+        printf '%s\n' "$1"
+    else
+        printf '%s\n' "${MOD_DIR}/$2"
+    fi
 }
 RS_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/nvidia_rs.ko" nvidia_rs.ko)")" || exit 1
 BRIDGE_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
@@ -153,78 +157,13 @@ INIT_SYSTEM="$(nv_rs_init_system)"
 DM_SERVICE="$(nv_rs_dm_service "${INIT_SYSTEM}")"
 
 # Pre-flight health check (allow nvidia_rs_rt* normally parked in nv_rs_runtime_park_wait)
-STUCK_NV="$(ps -eo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
+STUCK_NV="$(ps -eLo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
 if [[ -n "${STUCK_NV}" ]]; then
     echo "error: found uninterruptible (D-state) nvidia process; refusing to reload" >&2
     echo "${STUCK_NV}" >&2
     exit 1
 fi
 
-fw_file_exists() {
-    local rel="$1"
-    local dir
-    for dir in "/lib/firmware/updates/${KVER}" "/lib/firmware/updates" "/lib/firmware/${KVER}" "/lib/firmware"; do
-        if [[ -r "${dir}/${rel}" || -r "${dir}/${rel}.zst" || -r "${dir}/${rel}.xz" ]]; then
-            return 0
-        fi
-    done
-    return 1
-}
-
-# Ada Lovelace (RTX 40 series) firmware check: cold-boot AD10x requires scrubber-580.bin
-# (in ad102/gsp/ or ad102/sec2/) plus bootloader/booter_{load,unload}-580.bin in ad102/gsp/.
-if [[ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]]; then
-    PCI_DEV_HEX="$(cat "/sys/bus/pci/devices/${PCI_BDF}/device" 2>/dev/null || echo 0)"
-    PCI_DEV_NUM=$((PCI_DEV_HEX))
-    if (( PCI_DEV_NUM >= 0x2680 && PCI_DEV_NUM <= 0x28ff )); then
-        MISSING_ADA_FW=()
-        for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin; do
-            if ! fw_file_exists "nvidia/ad102/gsp/${fw}"; then
-                MISSING_ADA_FW+=( "${fw}" )
-            fi
-        done
-        if ! fw_file_exists "nvidia/ad102/gsp/scrubber-580.bin" && \
-           ! fw_file_exists "nvidia/ad102/sec2/scrubber-580.bin"; then
-            MISSING_ADA_FW+=( 'scrubber-580.bin' )
-        fi
-        if (( ${#MISSING_ADA_FW[@]} != 0 )); then
-            RM_OBJ_HINT="/usr/src/nvidia-${DRIVER_VER}/nvidia/nv-kernel.o_binary"
-            if [[ ! -r "${RM_OBJ_HINT}" ]]; then
-                RM_OBJ_HINT="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
-                [[ -n "${RM_OBJ_HINT}" ]] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
-            fi
-            echo "error: Ada Lovelace GPU (${PCI_BDF}, dev=${PCI_DEV_HEX}) is missing /lib/firmware/nvidia/ad102/gsp/:${MISSING_ADA_FW[*]}" >&2
-            echo "       Extract 580 Ada GSP boot/scrubber ucode before cutting over the live desktop:" >&2
-            echo "         sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py --rm-object \"${RM_OBJ_HINT}\" --chip ad102 --out-dir /lib/firmware/nvidia" >&2
-            if [[ "${NV_RS_ALLOW_MISSING_FW:-0}" != "1" ]]; then
-                echo "       Refusing to stop GDM/unbind stock nvidia without required cold-boot firmware (set NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
-                exit 1
-            fi
-        fi
-    elif (( PCI_DEV_NUM >= 0x2b80 && PCI_DEV_NUM <= 0x2dff )) || \
-         (( PCI_DEV_NUM >= 0x2f00 && PCI_DEV_NUM <= 0x2fff )); then
-        MISSING_BW_FW=()
-        for fw in bootloader-580.bin fmc-580.bin; do
-            if ! fw_file_exists "nvidia/gb202/gsp/${fw}"; then
-                MISSING_BW_FW+=( "${fw}" )
-            fi
-        done
-        if (( ${#MISSING_BW_FW[@]} != 0 )); then
-            RM_OBJ_HINT="/usr/src/nvidia-${DRIVER_VER}/nvidia/nv-kernel.o_binary"
-            if [[ ! -r "${RM_OBJ_HINT}" ]]; then
-                RM_OBJ_HINT="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
-                [[ -n "${RM_OBJ_HINT}" ]] || RM_OBJ_HINT="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
-            fi
-            echo "error: Blackwell GPU (${PCI_BDF}, dev=${PCI_DEV_HEX}) is missing /lib/firmware/nvidia/gb202/gsp/:${MISSING_BW_FW[*]}" >&2
-            echo "       Extract 580 Blackwell GSP-FMC ucode before cutting over the live desktop:" >&2
-            echo "         sudo python3 ${REPO_ROOT}/tools/extract_gsp_boot_ucode.py --rm-object \"${RM_OBJ_HINT}\" --chip gb202 --out-dir /lib/firmware/nvidia" >&2
-            if [[ "${NV_RS_ALLOW_MISSING_FW:-0}" != "1" ]]; then
-                echo "       Refusing to stop GDM/unbind stock nvidia without required cold-boot firmware (set NV_RS_ALLOW_MISSING_FW=1 to override)." >&2
-                exit 1
-            fi
-        fi
-    fi
-fi
 # The chip's cold-boot ucodes (nv_rs_boot_ucode_ok), before GDM stops and stock nvidia is unbound.
 nv_rs_boot_ucode_ok "${KVER}" "${PCI_BDF}" "${DRIVER_VER}" "${REPO_ROOT}" "cutting over the live desktop" || exit 1
 MISSING_RELEASE_FW="$(nv_rs_release_fw_missing "${KVER}" "${NV_RS_FORM}" "${DRIVER_VER}")"
@@ -245,7 +184,7 @@ elif [[ -n "${MOK_CERT:-}" ]]; then
     SELECTED_MOK_CERT="${MOK_CERT}"
 elif [[ -r /var/lib/shim-signed/mok/MOK.priv && -r /var/lib/shim-signed/mok/MOK.der ]]; then
     SELECTED_MOK_CERT="/var/lib/shim-signed/mok/MOK.der"
-elif [[ -r /var/lib/dkms/mok.key &&  -r /var/lib/dkms/mok.pub ]]; then
+elif [[ -r /var/lib/dkms/mok.key && -r /var/lib/dkms/mok.pub ]]; then
     SELECTED_MOK_CERT="/var/lib/dkms/mok.pub"
 elif [[ -r /var/lib/shim-signed/mok/MOK.der ]]; then
     SELECTED_MOK_CERT="/var/lib/shim-signed/mok/MOK.der"
