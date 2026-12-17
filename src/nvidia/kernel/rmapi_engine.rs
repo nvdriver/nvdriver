@@ -1310,6 +1310,7 @@ pub struct BoundGrInstance {
     pub instance_addr: u64,
     pub evict_pending: bool,
     pub wfi_cleared: bool,
+    pub wfi_may_be_torn: bool,
 }
 
 /// Internal GV100 Copy Engine (`0xC3B5`) channel state for physical-VRAM zero-scrubbing
@@ -2639,35 +2640,71 @@ impl LiveEngine {
     /// Copies `bytes` (4-byte aligned) of VRAM from `src` to `dst` via the BAR0 PRAMIN
     /// window in 256-byte chunks to minimize window switches while keeping stack tiny.
     #[inline(never)]
-    fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) {
-        let saved = self.rd32(PRAMIN_WIN_REG);
-        let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
-        let mut off = 0u64;
-        while off < bytes {
-            let chunk = ((bytes - off) / 4).min(64) as usize;
-            let mut cur_win = u32::MAX;
-            for (i, slot) in buf.iter_mut().take(chunk).enumerate() {
-                let addr = src + off + (i as u64) * 4;
-                let win = (addr >> 16) as u32;
-                if win != cur_win {
-                    self.wr32(PRAMIN_WIN_REG, win);
-                    cur_win = win;
-                }
-                slot.write(self.rd32(PRAMIN_BASE + (addr & 0xffff)));
-            }
-            cur_win = u32::MAX;
-            for (i, slot) in buf.iter().take(chunk).enumerate() {
-                let addr = dst + off + (i as u64) * 4;
-                let win = (addr >> 16) as u32;
-                if win != cur_win {
-                    self.wr32(PRAMIN_WIN_REG, win);
-                    cur_win = win;
-                }
-                self.wr32(PRAMIN_BASE + (addr & 0xffff), unsafe { slot.assume_init() });
-            }
-            off += (chunk as u64) * 4;
+    fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), NvStatus> {
+        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
+        if saved == u32::MAX {
+            return Err(status::INVALID_STATE);
         }
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
+        let res = (|| -> Result<(), NvStatus> {
+            let mut off = 0u64;
+            while off < bytes {
+                let chunk = ((bytes - off) / 4).min(64) as usize;
+                let mut cur_win = u32::MAX;
+                for (i, slot) in buf.iter_mut().take(chunk).enumerate() {
+                    let addr = src + off + (i as u64) * 4;
+                    let win = (addr >> 16) as u32;
+                    if win != cur_win {
+                        self.pci_write32_checked(PRAMIN_WIN_REG, win)?;
+                        cur_win = win;
+                    }
+                    let word = self.pci_read32_checked(PRAMIN_BASE + (addr & 0xffff))?;
+                    slot.write(word);
+                }
+                cur_win = u32::MAX;
+                for (i, slot) in buf.iter().take(chunk).enumerate() {
+                    let addr = dst + off + (i as u64) * 4;
+                    let win = (addr >> 16) as u32;
+                    if win != cur_win {
+                        self.pci_write32_checked(PRAMIN_WIN_REG, win)?;
+                        cur_win = win;
+                    }
+                    self.pci_write32_checked(PRAMIN_BASE + (addr & 0xffff), unsafe {
+                        slot.assume_init()
+                    })?;
+                }
+                off += (chunk as u64) * 4;
+            }
+            Ok(())
+        })();
+        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        res?;
+        restore
+    }
+
+    /// Checked CCSR channel enable (`_nv040207rm` + `_nv027717rm` bit-0 `ENABLE` readback).
+    fn enable_channel_checked(&mut self, channel: u32) -> bool {
+        self.record_channel(channel);
+        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
+        let Ok(cur) = self.pci_read32_checked(reg) else {
+            return false;
+        };
+        if cur == u32::MAX || (cur >> 20) == 0xbad {
+            return false;
+        }
+        let write_ok = if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
+            self.exec_legacy_mmio_checked(legacy_fifo::ccsr_enable_mmio(channel, cur))
+                .is_ok()
+        } else {
+            self.pci_write32_checked(reg, cur | 0x400).is_ok()
+        };
+        if !write_ok {
+            return false;
+        }
+        matches!(
+            self.pci_read32_checked(reg),
+            Ok(v) if v != u32::MAX && (v >> 20) != 0xbad && (v & 0x1) != 0
+        )
     }
 
     /// Maps a contiguous VRAM range `[phys_base, phys_base + bytes)` at `va_base`
@@ -5647,8 +5684,13 @@ impl LiveEngine {
             self.external_pd_roots.retain_unordered(|r| r.va_space != va_space);
             if external {
                 let _ = self.external_pd_roots.push(ExternalPdRoot { va_space, root: new, abandoned: false });
-            } else if self.shared_globals_retained_in_default && default.phys != 0 {
-                let _ = self.unmap_unshared_globals_in_pde3(default.phys, None);
+            } else if self.shared_globals_retained_in_default
+                && default.phys != 0
+                && !self.unmap_unshared_globals_in_pde3(default.phys, None)
+                && self.shared_globals_retained_in_default
+            {
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::uvm_interface_ffi::queue_backing_reclaim();
             }
         }
         st
@@ -5876,6 +5918,14 @@ impl LiveEngine {
         };
         if st == status::OK {
             self.external_pd_roots.retain_unordered(|r| r.va_space != va_space);
+            if self.shared_globals_retained_in_default
+                && default.phys != 0
+                && !self.unmap_unshared_globals_in_pde3(default.phys, None)
+                && self.shared_globals_retained_in_default
+            {
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::uvm_interface_ffi::queue_backing_reclaim();
+            }
         }
         st
     }
@@ -7879,8 +7929,13 @@ impl LiveEngine {
             match outcome {
                 ScrubCeOutcome::Done => {}
                 ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                    self.flush_bus();
+                    if let Err(st) = self
+                        .pramin_copy(vram, self.gr_ctx_vram, main_sz)
+                        .and_then(|()| self.flush_bus_checked())
+                    {
+                        self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                        return Err(st);
+                    }
                 }
                 ScrubCeOutcome::RetirePending { submitted } => {
                     self.tsg_gr_ctxs.as_mut_slice()[pos].vram = if submitted { 0 } else { vram };
@@ -7911,8 +7966,20 @@ impl LiveEngine {
         match outcome {
             ScrubCeOutcome::Done => {}
             ScrubCeOutcome::Unavailable => {
-                self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                self.flush_bus();
+                if let Err(st) = self
+                    .pramin_copy(vram, self.gr_ctx_vram, main_sz)
+                    .and_then(|()| self.flush_bus_checked())
+                {
+                    let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                        active: false,
+                        retire_unconfirmed: false,
+                        release_requested: false,
+                        join_recovery_pending: false,
+                        group_id: 0,
+                        vram,
+                    });
+                    return Err(st);
+                }
             }
             ScrubCeOutcome::RetirePending { submitted } => {
                 if !submitted {
@@ -8273,58 +8340,92 @@ impl LiveEngine {
         let Some(owner) = channels else {
             return false;
         };
-        let b_len = self.bound_gr_instances.len();
-        for idx in 0..b_len {
+        let should_reenable = |b: &BoundGrInstance, gpu_id: u32| -> bool {
+            owner.channel_owns_instance(gpu_id, b.channel, b.instance_addr)
+                && owner.is_channel_instance_enabled(gpu_id, b.channel, b.instance_addr)
+        };
+        // First retry CCSR enable restoration for any records whose WFI clear + flush already
+        // succeeded on an earlier pass, removing records whose enable state is now confirmed.
+        let mut idx = 0;
+        while idx < self.bound_gr_instances.len() {
             let b = self.bound_gr_instances.as_slice()[idx];
+            if b.group_id == group_id && b.evict_pending && b.wfi_cleared && !b.wfi_may_be_torn {
+                if !should_reenable(&b, self.gpu_id) || self.enable_channel_checked(b.channel) {
+                    let last = self.bound_gr_instances.len() - 1;
+                    self.bound_gr_instances.as_mut_slice().swap(idx, last);
+                    let _ = self.bound_gr_instances.pop();
+                    continue;
+                }
+            }
+            idx += 1;
+        }
+        let needs_wfi_clear = self
+            .bound_gr_instances
+            .iter()
+            .any(|b| b.group_id == group_id && b.evict_pending && !b.wfi_cleared);
+        if !needs_wfi_clear {
+            return !self
+                .bound_gr_instances
+                .iter()
+                .any(|b| b.group_id == group_id && b.evict_pending);
+        }
+        let b_len = self.bound_gr_instances.len();
+        for i in 0..b_len {
+            let b = self.bound_gr_instances.as_slice()[i];
             if b.group_id == group_id
                 && b.evict_pending
+                && !b.wfi_cleared
                 && owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr)
             {
                 let _ = self.disable(self.gpu_id, b.channel);
             }
         }
-        let should_reenable = |b: &BoundGrInstance, gpu_id: u32| -> bool {
-            owner.channel_owns_instance(gpu_id, b.channel, b.instance_addr)
-                && owner.is_channel_instance_enabled(gpu_id, b.channel, b.instance_addr)
-        };
         let Ok(we_disabled) = self.preempt_and_disable_runlist(0) else {
-            for idx in 0..b_len {
-                let b = self.bound_gr_instances.as_slice()[idx];
-                if b.group_id == group_id && b.evict_pending && should_reenable(&b, self.gpu_id) {
-                    let _ = self.enable(self.gpu_id, b.channel);
+            for i in 0..b_len {
+                let b = self.bound_gr_instances.as_slice()[i];
+                if b.group_id == group_id
+                    && b.evict_pending
+                    && !b.wfi_cleared
+                    && !b.wfi_may_be_torn
+                    && should_reenable(&b, self.gpu_id)
+                {
+                    let _ = self.enable_channel_checked(b.channel);
                 }
             }
             return false;
         };
         let mut any_written = false;
-        for idx in 0..b_len {
-            let b = self.bound_gr_instances.as_slice()[idx];
-            if b.group_id == group_id && b.evict_pending {
+        for i in 0..b_len {
+            let b = self.bound_gr_instances.as_slice()[i];
+            if b.group_id == group_id && b.evict_pending && !b.wfi_cleared {
+                self.bound_gr_instances.as_mut_slice()[i].wfi_may_be_torn = true;
                 let cleared = self
                     .pramin_write32_checked(b.instance_addr + 0x210, 0x4)
                     .and_then(|()| self.pramin_write32_checked(b.instance_addr + 0x214, 0))
                     .is_ok();
-                self.bound_gr_instances.as_mut_slice()[idx].wfi_cleared = cleared;
+                self.bound_gr_instances.as_mut_slice()[i].wfi_cleared = cleared;
                 any_written |= cleared;
             }
         }
         let flush_ok = !any_written || self.flush_bus_checked().is_ok();
         if flush_ok {
-            for idx in 0..b_len {
-                let b = self.bound_gr_instances.as_slice()[idx];
-                if b.group_id == group_id
-                    && b.evict_pending
-                    && b.wfi_cleared
-                    && should_reenable(&b, self.gpu_id)
-                {
-                    let _ = self.enable(self.gpu_id, b.channel);
+            let mut i = 0;
+            while i < self.bound_gr_instances.len() {
+                let b = self.bound_gr_instances.as_slice()[i];
+                if b.group_id == group_id && b.evict_pending && b.wfi_cleared {
+                    self.bound_gr_instances.as_mut_slice()[i].wfi_may_be_torn = false;
+                    if !should_reenable(&b, self.gpu_id) || self.enable_channel_checked(b.channel) {
+                        let last = self.bound_gr_instances.len() - 1;
+                        self.bound_gr_instances.as_mut_slice().swap(i, last);
+                        let _ = self.bound_gr_instances.pop();
+                        continue;
+                    }
                 }
+                i += 1;
             }
-            self.bound_gr_instances
-                .retain_unordered(|b| !(b.group_id == group_id && b.evict_pending && b.wfi_cleared));
         } else {
             for b in self.bound_gr_instances.iter_mut() {
-                if b.group_id == group_id && b.evict_pending {
+                if b.group_id == group_id && b.evict_pending && b.wfi_cleared && b.wfi_may_be_torn {
                     b.wfi_cleared = false;
                 }
             }
@@ -8595,6 +8696,26 @@ impl LiveEngine {
                 pending = true;
             }
         }
+        // Also retry any pending per-channel WFI/CCSR-restore record whose group context slot
+        // was already released or absent.
+        let mut scan = 0;
+        while scan < self.bound_gr_instances.len() {
+            let b = self.bound_gr_instances.as_slice()[scan];
+            let has_active_slot = self
+                .tsg_gr_ctxs
+                .iter()
+                .any(|s| s.active && s.group_id == b.group_id);
+            if b.evict_pending && !has_active_slot {
+                let prev_len = self.bound_gr_instances.len();
+                if !self.try_evict_pending_gr_instances(b.group_id, channels) {
+                    pending = true;
+                }
+                if self.bound_gr_instances.len() < prev_len {
+                    continue;
+                }
+            }
+            scan += 1;
+        }
         pending
     }
 
@@ -8712,6 +8833,7 @@ impl LiveEngine {
                             b.group_id = object.group;
                             b.evict_pending = true;
                             b.wfi_cleared = false;
+                            b.wfi_may_be_torn = true;
                         }
                     }
                 } else {
@@ -8721,6 +8843,7 @@ impl LiveEngine {
                         instance_addr: object.instance.address,
                         evict_pending: true,
                         wfi_cleared: false,
+                        wfi_may_be_torn: true,
                     });
                 }
                 self.mark_tsg_gr_ctx_retire_unconfirmed(object.group, !was_active);
@@ -8734,6 +8857,7 @@ impl LiveEngine {
                     b.group_id = object.group;
                     b.evict_pending = false;
                     b.wfi_cleared = false;
+                    b.wfi_may_be_torn = false;
                 }
             }
         } else {
@@ -8743,6 +8867,7 @@ impl LiveEngine {
                 instance_addr: object.instance.address,
                 evict_pending: false,
                 wfi_cleared: false,
+                wfi_may_be_torn: false,
             });
         }
         status::OK
@@ -8808,8 +8933,6 @@ impl LiveEngine {
         {
             return (st, true);
         }
-        self.bound_gr_instances
-            .retain_unordered(|b| !(b.channel == channel && b.instance_addr == instance.address));
         (status::OK, false)
     }
 
@@ -12029,13 +12152,17 @@ impl Engine for LiveEngine {
         if object.external_space {
             return status::OK;
         }
-        if !self.active
-            || self.pci.is_null()
-            || self.gr_ctx_vram == 0
-            || !self.gr_golden_ready
-            || !self.uses_mmu_v2()
-        {
-            return status::NOT_SUPPORTED;
+        let can_install_saved_golden = self.active
+            && !self.pci.is_null()
+            && self.gr_ctx_vram != 0
+            && self.gr_golden_ready
+            && self.uses_mmu_v2();
+        if !can_install_saved_golden {
+            return if object.joining_scheduled_group {
+                status::NOT_SUPPORTED
+            } else {
+                status::OK
+            };
         }
         let _ = self.retry_pending_runlist_reenables();
         let pdb_raw = match self.pramin_read64_checked(object.instance.address + 0x200) {
@@ -12288,17 +12415,34 @@ impl Engine for LiveEngine {
         if !self.active || self.pci.is_null() || !self.uses_mmu_v2() {
             return;
         }
-        if !object.external_space && object.unbind_instance {
+        let is_bound = self.bound_gr_instances.iter().any(|b| {
+            b.channel == object.channel && b.instance_addr == object.instance.address
+        });
+        if !object.external_space && object.unbind_instance && is_bound {
             let (st, wfi_may_be_torn) =
                 self.evict_ctx_inner(gpu, object.group, object.channel, object.instance);
-            if object.restore_enable && !wfi_may_be_torn {
-                let _ = self.enable(gpu, object.channel);
-            }
-            if st != status::OK {
+            let enable_restored = if !object.restore_enable {
+                true
+            } else if !wfi_may_be_torn {
+                self.enable_channel_checked(object.channel)
+            } else {
+                false
+            };
+            if st == status::OK && enable_restored {
+                self.bound_gr_instances.retain_unordered(|b| {
+                    !(b.channel == object.channel && b.instance_addr == object.instance.address)
+                });
+            } else {
+                let wfi_cleared = st == status::OK;
                 for b in self.bound_gr_instances.iter_mut() {
                     if b.channel == object.channel && b.instance_addr == object.instance.address {
                         b.evict_pending = true;
-                        b.wfi_cleared = false;
+                        b.wfi_cleared = wfi_cleared;
+                        if wfi_cleared {
+                            b.wfi_may_be_torn = false;
+                        } else {
+                            b.wfi_may_be_torn |= wfi_may_be_torn;
+                        }
                     }
                 }
                 if object.release_rm_ctx {
@@ -12358,7 +12502,12 @@ impl Engine for LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        self.evict_ctx_inner(gpu, group, channel, instance).0
+        let (st, _) = self.evict_ctx_inner(gpu, group, channel, instance);
+        if st == status::OK {
+            self.bound_gr_instances
+                .retain_unordered(|b| !(b.channel == channel && b.instance_addr == instance.address));
+        }
+        st
     }
 
     fn scrub_video_memory(
@@ -15437,10 +15586,13 @@ mod tests {
         fail_sched_restore_read: bool,
         fail_sched_restore_write: bool,
         runlist_writes: Vec<(u64, u32)>,
+        ccsr_regs: BTreeMap<u64, u32>,
         ccsr_writes: Vec<(u64, u32)>,
         ccsr_unbinds: Vec<u64>,
         ccsr_disables: Vec<u64>,
         fail_ccsr_write: Option<u64>,
+        fail_ccsr_enable_write: Option<u64>,
+        fail_ccsr_enable_readback: Option<u64>,
         fail_runlist_write: Option<u64>,
         runlist_status: u32,
         runlist_status_reads: usize,
@@ -15506,10 +15658,13 @@ mod tests {
                 fail_sched_restore_read: false,
                 fail_sched_restore_write: false,
                 runlist_writes: Vec::new(),
+                ccsr_regs: BTreeMap::new(),
                 ccsr_writes: Vec::new(),
                 ccsr_unbinds: Vec::new(),
                 ccsr_disables: Vec::new(),
                 fail_ccsr_write: None,
+                fail_ccsr_enable_write: None,
+                fail_ccsr_enable_readback: None,
                 fail_runlist_write: None,
                 runlist_status: 0,
                 runlist_status_reads: 0,
@@ -15621,6 +15776,9 @@ mod tests {
                 }
                 return Ok(0);
             }
+            if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) {
+                return Ok(*self.ccsr_regs.get(&offset).unwrap_or(&0));
+            }
             if (PRAMIN_BASE..PRAMIN_BASE + 0x10_0000).contains(&offset) {
                 let phys = (u64::from(self.win) << 16) + (offset - PRAMIN_BASE);
                 if let Some(target) = self.fail_read_phys {
@@ -15688,8 +15846,32 @@ mod tests {
                 self.fail_ccsr_write = None;
                 return Err(status::INVALID_STATE);
             }
+            if self.fail_ccsr_enable_write == Some(offset) && (val & 0x500) != 0 {
+                self.fail_ccsr_enable_write = None;
+                return Err(status::INVALID_STATE);
+            }
             if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) {
                 self.ccsr_writes.push((offset, val));
+                if offset % 8 == 0 {
+                    if val == 0 {
+                        self.ccsr_regs.remove(&offset);
+                        self.ccsr_regs.remove(&(offset + 4));
+                    } else {
+                        self.ccsr_regs.insert(offset, val);
+                    }
+                } else if offset % 8 == 4 {
+                    let entry = self.ccsr_regs.entry(offset).or_insert(0);
+                    if (val & 0x500) != 0 {
+                        if self.fail_ccsr_enable_readback == Some(offset) {
+                            self.fail_ccsr_enable_readback = None;
+                        } else {
+                            *entry |= 0x1;
+                        }
+                    }
+                    if (val & 0x800) != 0 {
+                        *entry &= !0x1;
+                    }
+                }
             }
             if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) && offset % 8 == 0 && val == 0 {
                 self.ccsr_unbinds.push(offset);
@@ -25766,18 +25948,31 @@ mod tests {
             unbind_instance: true,
             release_rm_ctx: true,
             restore_enable: false,
+            joining_scheduled_group: false,
         };
-        assert_eq!(eng.gr_object_alloc(1, &rm_obj), status::NOT_SUPPORTED);
+        let join_obj = GrObject {
+            joining_scheduled_group: true,
+            ..rm_obj
+        };
+        // Merge-base compatibility: existing `object_alloc` (`!joining_scheduled_group`) succeeds
+        // without installing an unsaved image, while `schedule_joined` (`joining_scheduled_group`)
+        // refuses with `NOT_SUPPORTED` until a saved golden context is ready.
+        assert_eq!(eng.gr_object_alloc(1, &rm_obj), status::OK);
+        assert_eq!(eng.gr_object_alloc(1, &join_obj), status::NOT_SUPPORTED);
         eng.active = true;
         eng.pci = core::ptr::without_provenance_mut(1);
         eng.gr_ctx_vram = 0x20_0000;
         eng.gr_ctx_sizes[0].size = 0x18_0000;
         eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
-        assert_eq!(eng.gr_object_alloc(1, &rm_obj), status::NOT_SUPPORTED);
+        assert_eq!(eng.gr_object_alloc(1, &rm_obj), status::OK);
+        assert_eq!(eng.gr_object_alloc(1, &join_obj), status::NOT_SUPPORTED);
         // Zero-filled Pascal buffer (`gr_golden_ready == false`) must NOT qualify as a saved golden context.
         eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
         assert!(!eng.gr_golden_ready);
-        assert_eq!(eng.gr_object_alloc(1, &rm_obj), status::NOT_SUPPORTED);
+        assert_eq!(eng.gr_object_alloc(1, &rm_obj), status::OK);
+        assert!(eng.bound_gr_instances.is_empty());
+        assert!(eng.tsg_gr_ctxs.is_empty());
+        assert_eq!(eng.gr_object_alloc(1, &join_obj), status::NOT_SUPPORTED);
         assert_eq!(eng.gr_context_buffer_for_group_inner(1, None), Ok((0, 0)));
         let ext_obj = GrObject {
             external_space: true,
@@ -25945,6 +26140,7 @@ mod tests {
                 unbind_instance: true,
                 release_rm_ctx: true,
                 restore_enable: false,
+                joining_scheduled_group: false,
             };
             assert_eq!(eng.gr_object_alloc(gpu_id, &rm_obj), status::OK);
             let ctx_va = rm_gr_ctx_va(3, 0x4000).unwrap();
@@ -26367,6 +26563,7 @@ mod tests {
                 unbind_instance: true,
                 release_rm_ctx: true,
                 restore_enable: false,
+                joining_scheduled_group: false,
             };
 
             // (1) Failed `RUNLIST_PREEMPT_REG` write (even though register reads 0) fails
@@ -26577,6 +26774,153 @@ mod tests {
             let mut final_free = live_first;
             final_free.release_rm_ctx = true;
             eng.gr_object_free(gpu_id, &final_free);
+            assert!(eng.group_id_available(gpu_id, 4));
+
+            // (7) Round-8 checks:
+            //     (a) `uvm_unset_page_directory` immediately releases retained slot-0 global GR PTEs;
+            //     (b) `pramin_copy` failure in `gr_context_buffer_for_group_inner` (both new-slot and
+            //         reused-inactive-slot paths) fails `gr_object_alloc`, leaves the slot inactive,
+            //         and installs neither MAIN nor WFI;
+            //     (c) partial WFI clear (`wfi_may_be_torn = true`) is NOT re-enabled when a subsequent
+            //         retry fails `preempt_and_disable_runlist(0)`;
+            //     (d) failed CCSR `enable` restore after a confirmed WFI clear keeps `BoundGrInstance`
+            //         pending (`wfi_cleared = true`) until a later retry confirms CCSR `ENABLE` bit 0.
+            assert_eq!(eng.gr_object_alloc(gpu_id, &obj1), status::OK);
+            assert_eq!(
+                eng.uvm_set_registered_page_directory(
+                    0x9002,
+                    default_root,
+                    ext_root,
+                    default_root,
+                    0,
+                    &[],
+                ),
+                status::OK
+            );
+            assert_eq!(eng.uvm_map_global_ctx_in_pde3(ext_pde3), Ok(()));
+            eng.gr_object_free(gpu_id, &obj1);
+            assert!(eng.shared_globals_retained_in_default);
+            assert_eq!(
+                eng.uvm_unset_page_directory(0x9002, ext_root, default_root, 0, &[]),
+                status::OK
+            );
+            assert!(!eng.shared_globals_retained_in_default);
+            assert_eq!(
+                mock.with(|m| {
+                    m.read64(bundle_leaf + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8)
+                }),
+                0,
+                "uvm_unset_page_directory left retained default-root globals mapped"
+            );
+
+            // (7b) `pramin_copy` failure on existing inactive slot (`group = 4`) AND new slot (`group = 9`).
+            eng.pramin_write32(inst1 + 0x210, 0x4);
+            eng.pramin_write32(inst1 + 0x214, 0);
+            mock.with(|m| {
+                m.fail_read_phys = Some(eng.gr_ctx_vram + 0x100);
+                m.fail_read_remaining = 1;
+            });
+            assert_ne!(eng.gr_object_alloc(gpu_id, &obj1), status::OK);
+            assert!(
+                !eng.tsg_gr_ctxs.iter().any(|s| s.active && s.group_id == 4),
+                "failed pramin_copy on reused slot marked TSG GR context active"
+            );
+            assert_eq!(eng.pramin_read32(inst1 + 0x210), 0x4);
+            mock.with(|m| {
+                m.fail_read_phys = None;
+                m.fail_read_remaining = 0;
+            });
+            // Make slot 0 active (`group = 4`) so `group = 9` exercises the brand-new-slot path.
+            assert_eq!(eng.gr_object_alloc(gpu_id, &obj1), status::OK);
+
+            let inst9 = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            eng.pramin_write32(inst9 + 0x200, (pde3 as u32) | 0xc00);
+            eng.pramin_write32(inst9 + 0x204, (pde3 >> 32) as u32);
+            let obj_new_group = GrObject {
+                group: 9,
+                channel: 12,
+                instance: Instance {
+                    address: inst9,
+                    aperture: nv_rs_core::mmu::ramin::Aperture::Video,
+                },
+                ..obj1
+            };
+            mock.with(|m| {
+                m.fail_read_phys = Some(eng.gr_ctx_vram + 0x100);
+                m.fail_read_remaining = 1;
+            });
+            assert_ne!(eng.gr_object_alloc(gpu_id, &obj_new_group), status::OK);
+            assert!(
+                !eng.tsg_gr_ctxs.iter().any(|s| s.active && s.group_id == 9),
+                "failed pramin_copy on new slot marked TSG GR context active"
+            );
+            mock.with(|m| {
+                m.fail_read_phys = None;
+                m.fail_read_remaining = 0;
+            });
+            eng.gr_object_free(gpu_id, &obj1);
+
+            // (7c) Torn WFI clear (`inst1 + 0x214` fails after `inst1 + 0x210` succeeds) must keep
+            //      channel 10 disabled across a failed `preempt_and_disable_runlist(0)` retry.
+            let mut obj_en = obj1;
+            obj_en.restore_enable = true;
+            assert_eq!(eng.gr_object_alloc(gpu_id, &obj_en), status::OK);
+            let _ = eng.enable(gpu_id, obj_en.channel);
+            let ccsr_ch10 = CCSR_BASE + 4 + 8 * u64::from(obj_en.channel);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(1));
+            mock.with(|m| {
+                m.fail_write_phys = Some(inst1 + 0x214);
+                m.fail_write_remaining = Some(1);
+            });
+            eng.gr_object_free(gpu_id, &obj_en);
+            assert_eq!(
+                mock.with(|m| m.pci_read32(ccsr_ch10)),
+                Ok(0),
+                "gr_object_free re-enabled channel after torn WFI clear"
+            );
+            mock.with(|m| {
+                m.fail_write_phys = None;
+                m.fail_write_remaining = None;
+                m.fail_runlist_preempt_write = true;
+                m.ccsr_writes.clear();
+            });
+            assert!(eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledOwner)));
+            assert!(
+                mock.with(|m| {
+                    !m.ccsr_writes
+                        .iter()
+                        .any(|&(off, val)| off == ccsr_ch10 && (val & 0x400) != 0)
+                }),
+                "failed runlist pause rollback re-enabled channel with torn WFI"
+            );
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(0));
+
+            // (7d) Allow WFI clear to succeed, but inject a transient CCSR enable write failure and
+            //      then an unconfirmed CCSR `ENABLE` bit-0 readback: binding stays pending until
+            //      CCSR enable is confirmed!
+            mock.with(|m| {
+                m.fail_runlist_preempt_write = false;
+                m.fail_ccsr_enable_write = Some(ccsr_ch10);
+            });
+            assert!(
+                eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledOwner)),
+                "failed CCSR enable write dropped BoundGrInstance before channel enable was restored"
+            );
+            assert!(
+                eng.bound_gr_instances
+                    .iter()
+                    .any(|b| b.channel == 10 && b.evict_pending && b.wfi_cleared && !b.wfi_may_be_torn)
+            );
+            mock.with(|m| m.fail_ccsr_enable_readback = Some(ccsr_ch10));
+            assert!(
+                eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledOwner)),
+                "unconfirmed CCSR ENABLE bit-0 readback dropped BoundGrInstance prematurely"
+            );
+            // Clean retry confirms CCSR `ENABLE` bit 0 == 1 without re-pausing runlist 0, removes
+            // `BoundGrInstance`, and finishes releasing group 4!
+            assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledOwner)));
+            assert!(eng.bound_gr_instances.is_empty());
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(1));
             assert!(eng.group_id_available(gpu_id, 4));
         }
     }

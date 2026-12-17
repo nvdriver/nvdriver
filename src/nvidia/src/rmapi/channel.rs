@@ -247,6 +247,9 @@ pub struct GrObject {
     /// True when the channel remains scheduled/enabled in `Table` after `gr_object_free`
     /// so `LiveEngine` restores its CCSR enable state after evicting WFI.
     pub restore_enable: bool,
+    /// True when a channel is joining an already-scheduled group (`schedule_joined`) and
+    /// requires a saved golden GR context to share the live group's RM-managed GR context.
+    pub joining_scheduled_group: bool,
 }
 
 /// One phase of the channel construction during which the instance block is mapped.
@@ -3264,6 +3267,7 @@ impl<A: RmAlloc> Table<A> {
         external_space: bool,
         unbind_instance: bool,
         restore_enable: bool,
+        joining_scheduled_group: bool,
     ) -> GrObject {
         GrObject {
             group: group_id,
@@ -3275,6 +3279,7 @@ impl<A: RmAlloc> Table<A> {
             unbind_instance,
             release_rm_ctx: false,
             restore_enable,
+            joining_scheduled_group,
         }
     }
 
@@ -3305,7 +3310,7 @@ impl<A: RmAlloc> Table<A> {
         let joined_gr =
             if graphics && !external && self.has_group_rm_gr_object(client, channel.group) {
                 let gr_obj =
-                    Self::sibling_gr_object(channel.group_id, &channel, false, true, false);
+                    Self::sibling_gr_object(channel.group_id, &channel, false, true, false, true);
                 engine.retry_retained_rm_gr_ctxs(channel.gpu, self);
                 let result = engine.gr_object_alloc(channel.gpu, &gr_obj);
                 if result != status::OK {
@@ -3648,6 +3653,7 @@ impl<A: RmAlloc> Table<A> {
                 unbind_instance: first_rm_in_group,
                 release_rm_ctx: false,
                 restore_enable: ch_enabled,
+                joining_scheduled_group: false,
             };
             let result = {
                 engine.retry_retained_rm_gr_ctxs(ch_gpu, self);
@@ -3669,7 +3675,7 @@ impl<A: RmAlloc> Table<A> {
                         continue;
                     }
                     let gr_obj =
-                        Self::sibling_gr_object(group.id, other, false, true, other.enabled);
+                        Self::sibling_gr_object(group.id, other, false, true, other.enabled, false);
                     let sibling_st = engine.gr_object_alloc(ch_gpu, &gr_obj);
                     if sibling_st != status::OK {
                         failed_sibling = Some((other.handle, sibling_st));
@@ -3690,8 +3696,14 @@ impl<A: RmAlloc> Table<A> {
                         if other_ext {
                             continue;
                         }
-                        let gr_obj =
-                            Self::sibling_gr_object(group.id, other, false, true, other.enabled);
+                        let gr_obj = Self::sibling_gr_object(
+                            group.id,
+                            other,
+                            false,
+                            true,
+                            other.enabled,
+                            false,
+                        );
                         engine.gr_object_free(ch_gpu, &gr_obj);
                     }
                     engine.gr_object_free(ch_gpu, &primary);
@@ -3761,7 +3773,8 @@ impl<A: RmAlloc> Table<A> {
                 if other_ext {
                     continue;
                 }
-                let gr_obj = Self::sibling_gr_object(group.id, other, false, true, other.enabled);
+                let gr_obj =
+                    Self::sibling_gr_object(group.id, other, false, true, other.enabled, false);
                 engine.gr_object_free(channel.gpu, &gr_obj);
             }
         }
@@ -3777,6 +3790,7 @@ impl<A: RmAlloc> Table<A> {
                 unbind_instance: last_rm,
                 release_rm_ctx: false,
                 restore_enable: channel.enabled,
+                joining_scheduled_group: false,
             },
         );
         if release_rm_ctx {
