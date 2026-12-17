@@ -1,5 +1,6 @@
 """Boot-loader module selection in a private filesystem with recording commands."""
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -13,16 +14,27 @@ def _render_boot_loader_580() -> str:
     installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
     renderer = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
     renderer = "{\n    cat <<'EOF'\n#!/usr/bin/env bash\n" + renderer[1]
-    renderer = renderer.split("\n} > /usr/local/sbin/nvidia-rs-boot.sh\n", 1)[0] + "\n}\n"
-    script = '. "$1"\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
+    renderer = renderer.split('\n} > "$stage_dir/nvidia-rs-boot.sh"\n', 1)[0] + "\n}\n"
+    script = '. "$1"\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\nKVER=test-kernel\n' + renderer
     return subprocess.check_output(
         ["bash", "-c", script, "render", str(ROOT / "tools/desktop_release.sh")], text=True)
+
+
+def _stage_desktop_pair(work: Path) -> None:
+    desktop = work / "modules/test-kernel/updates/nvidia-rs"
+    desktop.mkdir(parents=True, exist_ok=True)
+    pair = ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko")
+    for module in pair:
+        (desktop / module).touch()
+    with (desktop / "dma-retention-pair.sha256").open("w") as record:
+        subprocess.run(["sha256sum", *pair], cwd=desktop, stdout=record, check=True)
+    shutil.copyfile(ROOT / "tools/dma_retention_module.sh", desktop / "dma_retention_module.sh")
 
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopStockModulesTests(unittest.TestCase):
     def test_stage1_loads_stock_modules_in_their_installed_format(self):
-        # Run the installer's own hook renderer (the `{ ... } > /usr/local/sbin/nvidia-rs-boot.sh` block) for the 580
+        # Run the installer's own hook renderer (the `{ ... } > "$stage_dir/nvidia-rs-boot.sh"` block) for the 580
         # form, with tools/desktop_release.sh loaded for the helpers it embeds through `declare -f`, without installing
         # its units or boot files.
         with tempfile.TemporaryDirectory() as tmp:
@@ -32,6 +44,7 @@ class DesktopStockModulesTests(unittest.TestCase):
             self.assertIn("nv_rs_stock_580_ko ()", loader)
             (work / "loader").write_text(loader)
             (work / "cmdline").write_text("nv_rs_desktop=stage1\n")
+            _stage_desktop_pair(work)
             (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
             for stock_dir in ("nvidia-580-open", "nvidia-580srv-open", "nvidia-580", "nvidia-580srv"):
                 stock = work / "modules/test-kernel/kernel" / stock_dir
@@ -74,6 +87,7 @@ class DesktopStockModulesTests(unittest.TestCase):
             (work / "cmdline").write_text("nv_rs_desktop=stage2\n")
             stock = work / "modules/test-kernel/kernel/nvidia-580srv-open"
             stock.mkdir(parents=True)
+            _stage_desktop_pair(work)
             (stock / "nvidia-modeset.ko.zst").touch()
             (stock / "nvidia-drm.ko.zst").touch()
             fw = work / "firmware/nvidia/580.178.04"
@@ -186,6 +200,7 @@ class DesktopStockModulesTests(unittest.TestCase):
             (work / "cmdline").write_text("nv_rs_desktop=stage2\n")
             stock = work / "modules/test-kernel/kernel/nvidia-580srv-open"
             stock.mkdir(parents=True)
+            _stage_desktop_pair(work)
             (stock / "nvidia-modeset.ko.zst").touch()
             fw = work / "firmware/nvidia/580.196.07"
             fw.mkdir(parents=True)

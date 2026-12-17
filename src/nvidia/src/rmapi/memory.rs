@@ -2600,6 +2600,20 @@ pub trait OsMemory {
     fn signal_event(&mut self, _notif_handle: u64) {}
     /// Posts a dataless OS event to the `nv_rs_rmapi_file*` token from `OsEvent::file`.
     fn post_os_event_file(&mut self, _file: u64) {}
+
+    fn reserve_semsurf_event(&mut self, _file: u64) -> Result<u64, NvStatus> {
+        Ok(0)
+    }
+    fn release_semsurf_event(&mut self, _reservation: u64) {}
+    fn post_semsurf_error(
+        &mut self,
+        _reservation: u64,
+        _notify_handle: u32,
+        _serial: u64,
+        _status: NvStatus,
+    ) {
+    }
+    fn purge_semsurf_errors(&mut self, _file: u64, _serial: u64) {}
 }
 
 /// The client-0 handles of [`Table::pin_object`] (`0xa000_0000 | n`).
@@ -2674,16 +2688,17 @@ pub enum Backing {
         /// head slot index into [`Table::scatter_segments`].
         scatter_id: u32,
     },
-    /// A BAR0 register window (`0xc361` VOLTA_USERMODE_A or `0x90e6` GF100_SUBDEVICE_MASTER).
+    /// A BAR0 register window (`0xc361` VOLTA_USERMODE_A, `0x90e6` GF100_SUBDEVICE_MASTER or
+    /// `0x3f` NV01_MEMORY_LOCAL_PRIVILEGED).
     Register {
         offset: u64,
         bytes: u64,
         write_only: bool,
         /// The client asked for the doorbell in BAR1 (`NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`).
         bar1: bool,
-        /// `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): non-admin clients may only map
-        /// the 64 KiB register-compatibility window.
-        compat_window: bool,
+        /// `ADDR_REGMEM` without `MEMDESC_FLAGS_SKIP_REGMEM_PRIV_CHECK`: `memMap_IMPL` refuses a
+        /// non-admin CPU map with `PROTECTION_FAULT` after the range checks, whatever the range.
+        admin_only: bool,
     },
     /// Pages of the operating system.
     System {
@@ -9747,7 +9762,7 @@ mod tests {
             bytes: PAGE_4K,
             write_only: false,
             bar1: false,
-            compat_window: false,
+            admin_only: false,
         };
         table.insert(register).unwrap();
         assert_eq!(table.pin_object(1, 3), Err(status::INVALID_ARGUMENT));

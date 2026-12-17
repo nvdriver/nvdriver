@@ -27,12 +27,16 @@ void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *);
 bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
+int nv_rs_gpu_owner_aer_teardown(struct nv_rs_gpu_owner *owner, u32 gpu_id,
+                                 unsigned long deadline, bool skip_teardown);
+void nv_rs_gpu_owner_aer_teardown_join(struct nv_rs_gpu_owner *owner);
 /* Process context only; retires the prepared registry key, then may sleep
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);
 unsigned int nv_rs_gpu_owner_pending(void);
 unsigned int nv_rs_gpu_owner_retries(void);
@@ -95,6 +99,7 @@ void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 sta
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out_stopped);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);

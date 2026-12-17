@@ -12,13 +12,18 @@ from test_uninstall_unbind_order import sandbox_works
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "615.71.09"
 
-DESKTOP_MODULES = ("nvidia_rs.ko", "nvidia_rs_peermem.ko", "modeset_bridge/nvidia_rs_modeset_bridge.ko")
+DESKTOP_MODULES = (
+    "nvidia_rs.ko",
+    "nvidia_rs_dma_retention.ko",
+    "nvidia_rs_peermem.ko",
+    "modeset_bridge/nvidia_rs_modeset_bridge.ko",
+)
 
 # Every replacement the installer makes goes through install/depmod; update-grub regenerates /boot/grub/grub.cfg
 # from the managed source and records whether the boot hook was still the earlier one at that point. With
 # FAIL_UPDATE_AT=N the Nth regeneration fails, as a failed publisher would.
 HOOKS = r'''
-install() { echo "install $*" >> /work/ops; }
+install() { echo "install $*" >> /work/ops; command install "$@"; }
 depmod() { echo "depmod $*" >> /work/ops; }
 udevadm() { :; }
 systemctl() { :; }
@@ -80,7 +85,27 @@ STAGE2 = (
 HEADER = "#!/bin/sh\nexec tail -n +3 $0\n# Managed by tools/install_desktop_boot.sh — do not edit manually.\n"
 
 
-@unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
+def desktop_sandbox_works():
+    if not sandbox_works():
+        return False
+    bwrap = shutil.which("bwrap")
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = subprocess.run(
+            [bwrap, "--unshare-all", "--uid", "0", "--gid", "0",
+             "--die-with-parent", "--cap-drop", "ALL",
+             "--ro-bind", "/usr", "/usr",
+             "--symlink", "usr/bin", "/bin",
+             "--symlink", "usr/lib", "/lib",
+             "--symlink", "usr/lib64", "/lib64",
+             "--bind", tmp, "/usr/lib/modules",
+             "--bind", tmp, "/usr/local/sbin",
+             "/usr/bin/true"],
+            capture_output=True, timeout=15,
+        )
+        return probe.returncode == 0
+
+
+@unittest.skipUnless(desktop_sandbox_works(), "requires bubblewrap with /usr/lib/modules and /usr/local/sbin binds")
 class DesktopInstallRetryTests(unittest.TestCase):
     def retry(self, fail_update_at=0, after_uninstall=False, source_left=False, grub_cmdline="",
               published_arguments="", allow_unsigned=False, firmware=True, ada_gpu=False, ada_ucode=False,
@@ -102,7 +127,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             for directory in ("tools", "etc/default/grub.d", "etc/grub.d", "etc/udev/rules.d",
-                              "etc/systemd/system", "sbin", "boot/grub", "stock"):
+                              "etc/systemd/system", "sbin", "boot/grub", "stock", "modules"):
                 (work / directory).mkdir(parents=True)
             for relative in DESKTOP_MODULES:
                 module = work / "kernel-open" / relative
@@ -125,7 +150,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
                 for name in ("bootloader-580.bin", "booter_load-580.bin", "booter_unload-580.bin",
                              "scrubber-580.bin"):
                     (work / "firmware" / "nvidia" / "ad102" / "gsp" / name).touch()
-            for script in ("install_desktop_boot.sh", "desktop_release.sh"):
+            for script in ("install_desktop_boot.sh", "desktop_release.sh", "dma_retention_module.sh"):
                 shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/os-release").write_text("ID=ubuntu\nID_LIKE=debian\n")
@@ -155,6 +180,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                  "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
                  "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+                 "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--bind", str(work / "sbin"), "/usr/local/sbin",
                  "--bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",

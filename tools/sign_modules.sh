@@ -3,7 +3,7 @@
 #
 # Usage:
 #   sudo sh tools/sign_modules.sh
-#   sudo sh tools/sign_modules.sh kernel-open/nvidia_rs.ko ...
+#   sudo sh tools/sign_modules.sh kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko
 #   sudo MOK_KEY=/path/to/MOK.priv MOK_CERT=/path/to/MOK.der sh tools/sign_modules.sh
 #
 # NV_RS_SIGN_OPTIONAL=1 (set by nv_rs_sign_modules in tools/desktop_release.sh only for NV_RS_ALLOW_UNSIGNED=1 on a
@@ -61,6 +61,7 @@ fi
 if [ "$#" -eq 0 ]; then
     for candidate in \
         "$ROOT/kernel-open/nvidia_rs.ko" \
+        "$ROOT/kernel-open/nvidia_rs_dma_retention.ko" \
         "$ROOT/kernel-open/nvidia_rs_modeset.ko" \
         "$ROOT/kernel-open/nvidia_rs_drm.ko" \
         "$ROOT/kernel-open/nvidia_rs_peermem.ko" \

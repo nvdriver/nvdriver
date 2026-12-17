@@ -47,6 +47,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from run_vgpu_vkpeak import detect_kernel_release
+
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
@@ -310,6 +312,7 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 
 
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+_RETENTION_BDF_RE = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
 
 def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
@@ -1833,6 +1836,62 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
+GUEST_KMOD_PATH = "/usr/bin:/usr/sbin"
+
+
+def check_rust_guest_tools(loader: Path, path: str = GUEST_KMOD_PATH) -> None:
+    subprocess.run(["/bin/sh", str(loader), "--check-tools"], env={**os.environ, "PATH": path},
+                   capture_output=True, text=True, check=True)
+
+
+def check_rust_guest_modules(pair: Path, release: str, path: str | None = None) -> None:
+    loader = pair / "load_nvdriver_module.sh"
+    for script in (loader, pair / "dma_retention_module.sh"):
+        subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True, check=True)
+    subprocess.run(["sh", str(loader), "--check-pair", str(pair / "nvidia_rs.ko"), release],
+                   env=None if path is None else {**os.environ, "PATH": path},
+                   capture_output=True, text=True, check=True)
+
+
+def check_rust_guest_retention_policy(
+    modprobe_dir: Path = Path("/usr/lib/modprobe.d"),
+    path: str | None = None,
+) -> None:
+    if not modprobe_dir.is_dir():
+        return
+    if path is None:
+        search_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        for fallback in GUEST_KMOD_PATH.split(os.pathsep):
+            if fallback not in search_entries:
+                search_entries.append(fallback)
+        search_path = os.pathsep.join(search_entries)
+    else:
+        search_path = path
+    proc = subprocess.run(
+        ["modprobe", "-C", str(modprobe_dir), "-c"],
+        env={**os.environ, "PATH": search_path},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for line in proc.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or fields[0] != "options":
+            continue
+        if fields[1].replace("-", "_") != "nvidia_rs_dma_retention":
+            continue
+        for option in fields[2:]:
+            if len(option) >= 2 and option.startswith('"') and option.endswith('"'):
+                option = option[1:-1]
+            name, sep, value = option.partition("=")
+            if not sep or name.replace("-", "_") != "retained_dma_flr":
+                raise RuntimeError(f"ABORT: unsupported DMA retention option {name}.")
+            if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+                value = value[1:-1]
+            if value and not _RETENTION_BDF_RE.fullmatch(value):
+                raise RuntimeError("ABORT: retained_dma_flr requires a PCI address or an empty value.")
+
+
 def build_initramfs(
     guest_cmd: str,
     extra_modparams: str,
@@ -1857,6 +1916,10 @@ def build_initramfs(
         (fs / link_name).symlink_to(target)
 
     stage_busybox(fs)
+    if driver == "rust" and (fs / "bin/busybox").exists():
+        applets = subprocess.check_output([str(fs / "bin/busybox"), "--list"], text=True, timeout=10)
+        if "flock" not in applets.splitlines():
+            raise RuntimeError("Guest BusyBox must provide flock for nvdriver activation")
     shutil.copy2("/etc/ld.so.cache", fs / "etc/ld.so.cache")
 
     kver = os.uname().release
@@ -1899,7 +1962,22 @@ def build_initramfs(
     if driver != "stock":
         if rust_ko is None:
             raise ValueError("the Rust driver needs its staged nvidia_rs.ko (stage_rust_module)")
-        shutil.copyfile(rust_ko, fs / "kmods/nvidia_rs.ko")
+        pair = fs / "kmods"
+        shutil.copyfile(rust_ko, pair / "nvidia_rs.ko")
+        retention_src = rust_ko.parent / "nvidia_rs_dma_retention.ko"
+        if not retention_src.exists():
+            retention_src = ROOT / "kernel-open/nvidia_rs_dma_retention.ko"
+        shutil.copyfile(retention_src, pair / "nvidia_rs_dma_retention.ko")
+        for name in ("load_nvdriver_module.sh", "dma_retention_module.sh"):
+            shutil.copyfile(ROOT / "tools" / name, pair / name)
+        if (pair / "load_nvdriver_module.sh").exists():
+            try:
+                check_rust_guest_tools(pair / "load_nvdriver_module.sh")
+                check_rust_guest_modules(pair, kver, GUEST_KMOD_PATH)
+                check_rust_guest_retention_policy()
+            except subprocess.CalledProcessError as error:
+                detail = (error.stderr or "").strip() or f"{error.cmd!r} exited with status {error.returncode}"
+                raise RuntimeError(detail) from error
 
     if driver == "stock":
         stock_dir_init = 'STOCK_DIR="/kmods/stock"'
@@ -1925,7 +2003,7 @@ if rmmod nvidia; then mark "NV_RS_VFIO_RMMOD_OK"; else mark "NV_RS_VFIO_RMMOD_FA
 """
     else:
         load_block = f"""
-if insmod /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
+if PATH="{GUEST_KMOD_PATH}:/bin" /bin/sh /kmods/load_nvdriver_module.sh /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
     mark "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
 else
     mark "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
@@ -2708,7 +2786,78 @@ def run_self_check() -> int:
             "HDA sibling vfio arg",
         )
 
-    print(json.dumps({"self_check": "PASS", "checks": 8}, indent=2))
+    # 8. Guest module pairing rejects a core without its DMA retention module.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "nvidia_rs.ko").touch()
+        for name in ("load_nvdriver_module.sh", "dma_retention_module.sh"):
+            shutil.copyfile(ROOT / "tools" / name, root / name)
+        try:
+            check_rust_guest_modules(root, "6.12.0-test")
+        except subprocess.CalledProcessError as error:
+            _check("nvidia_rs_dma_retention.ko" in error.stderr, "diagnostic identifies missing retention")
+        else:
+            raise AssertionError("guest loader accepted a core without a retention module")
+        retention = root / "nvidia_rs_dma_retention.ko"
+        retention.write_text("6.12.0-test SMP\n")
+        (root / "nvidia_rs.ko").write_text("6.12.0-test SMP\n")
+        modinfo = root / "modinfo"
+        modinfo.write_text('#!/bin/sh\ncat "$3"\n')
+        modinfo.chmod(0o755)
+        from unittest.mock import patch
+        with patch.dict(os.environ, PATH=f"{root}{os.pathsep}{os.defpath}"):
+            check_rust_guest_modules(root, "6.12.0-test")
+            retention.write_text("6.12.1-test SMP\n")
+            try:
+                check_rust_guest_modules(root, "6.12.0-test")
+            except subprocess.CalledProcessError as error:
+                _check("nvidia_rs_dma_retention.ko targets kernel 6.12.1-test" in error.stderr,
+                       "diagnostic identifies wrong-kernel retention")
+            else:
+                raise AssertionError("guest loader accepted retention for a different kernel")
+
+    # 9. The mounted /usr tools take precedence over the BusyBox applets for this load.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        usr_tools = root / "usr/bin"
+        applets = root / "bin"
+        usr_tools.mkdir(parents=True)
+        applets.mkdir()
+        for name in ("modprobe", "modinfo", "objcopy"):
+            tool = usr_tools / name
+            tool.write_text('#!/bin/sh\ntest "$1" = -c\n')
+            tool.chmod(0o755)
+        small_modprobe = applets / "modprobe"
+        small_modprobe.write_text("#!/bin/sh\nexit 1\n")
+        small_modprobe.chmod(0o755)
+        loader = ROOT / "tools/load_nvdriver_module.sh"
+        path = f"{usr_tools}:{applets}:{os.defpath}"
+        check_rust_guest_tools(loader, path)
+        try:
+            check_rust_guest_tools(loader, f"{applets}:{usr_tools}:{os.defpath}")
+        except subprocess.CalledProcessError as error:
+            _check("requires modprobe with configuration dump support" in error.stderr,
+                   "diagnostic identifies incompatible modprobe")
+        else:
+            raise AssertionError("guest loader accepted a modprobe without configuration dump support")
+
+    # 10. Guest retention policy preflight validates /usr/lib/modprobe.d independently of host /etc.
+    with tempfile.TemporaryDirectory() as td:
+        modprobe_dir = Path(td) / "modprobe.d"
+        modprobe_dir.mkdir()
+        conf = modprobe_dir / "nvdriver.conf"
+        conf.write_text("options nvidia_rs_dma_retention retained_dma_flr=0000:b3:00.0\n")
+        check_rust_guest_retention_policy(modprobe_dir=modprobe_dir)
+        conf.write_text("options nvidia_rs_dma_retention retained_dma_flr=not-a-bdf\n")
+        try:
+            check_rust_guest_retention_policy(modprobe_dir=modprobe_dir)
+        except RuntimeError as error:
+            _check("retained_dma_flr requires a PCI address" in str(error),
+                   "retention preflight rejects malformed retained_dma_flr")
+        else:
+            raise AssertionError("retention preflight accepted malformed retained_dma_flr")
+
+    print(json.dumps({"self_check": "PASS", "checks": 11}, indent=2))
     return 0
 
 
@@ -2853,11 +3002,15 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         ap.error("--stock-kmods-dir requires --driver stock")
     if args.self_check:
         return run_self_check()
+    bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+    for b in bdfs:
+        if not _BDF_RE.fullmatch(b):
+            print(f"ABORT: invalid PCI address {b!r}; expected DDDD:BB:DD.F")
+            return 1
     why = root_refusal()
     if why:
         ap.error(why)
     flag.install()  # first thing in the live path, before any workspace exists; record-only
-    bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
     args.bdf = bdfs
     if args.acpi_pr3 and len(bdfs) > 1:
         ap.error("--acpi-pr3 supports a single --bdf (the SSDT powers only the first root port)")

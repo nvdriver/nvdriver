@@ -38,14 +38,28 @@ case "$MODE" in
 esac
 SELECTIVE=0
 declare -A SELECTED=()
+declare -A GPU_BINDINGS=()
 if [ "$#" -ne 0 ]; then
     [ "$1" = --only ] || { usage >&2; exit 2; }
     SELECTIVE=1
     shift
-    for alias in "$@"; do
+    while [ "$#" -gt 0 ]; do
+        alias=$1
+        if [ "$alias" = --gpu-binding ]; then
+            [ "$MODE" = --bind ] && [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            shift
+            read -r bdf pci_id minor node_id origin extra <<< "$1"
+            [[ $bdf =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ &&
+               $pci_id =~ ^[0-9]+:[0-9]+$ && $minor =~ ^(0|[1-9][0-9]*)$ &&
+               $node_id =~ ^[0-9]+:[0-9]+$ && ( $origin = pci || $origin = legacy ) &&
+               -z $extra ]] || { usage >&2; exit 2; }
+            GPU_BINDINGS["$minor"]=$1
+            alias=nvidia$minor
+        fi
         alias_source "$alias" >/dev/null &&
             [ -z "${SELECTED[$alias]:-}" ] || { usage >&2; exit 2; }
         SELECTED["$alias"]=1
+        shift
     done
 fi
 selected() {
@@ -55,6 +69,62 @@ ALIAS_FAILED=0
 record_alias_failure() {
     [ "$SELECTIVE" -eq 1 ] || exit 1
     ALIAS_FAILED=1
+}
+
+verify_gpu_binding() {
+    local minor=$1 bdf pci_id node_id origin node bound
+    [ -n "$minor" ] && [ -n "${GPU_BINDINGS[$minor]:-}" ] || return 0
+    read -r bdf pci_id minor node_id origin <<< "${GPU_BINDINGS[$minor]}"
+    node=/sys/class/misc/nvidia-rs-rmapi-gpu$minor
+    bound=/sys/bus/pci/drivers/nvidia_rs/$bdf
+    if [ "$(stat -Lc '%d:%i' -- "$bound" 2>/dev/null)" = "$pci_id" ] &&
+       [ "$(stat -Lc '%d:%i' -- "$node" 2>/dev/null)" = "$node_id" ] &&
+       { { [ "$origin" = pci ] && [ "$node/device" -ef "$bound" ]; } ||
+         { [ "$origin" = legacy ] && [ ! -L "$node/device" ]; }; }; then
+        return 0
+    fi
+    echo "ABORT: the verified GPU binding for $bdf changed before its alias could be restored." >&2
+    return 1
+}
+
+verify_or_mount_gpu_node() {
+    local src=$1 gpu=$2 dst=${3:-} device
+    device=$(cat "/sys/class/misc/nvidia-rs-rmapi-gpu$gpu/dev") || return 1
+    python3 - "$src" "$device" "$dst" <<'PYTHON'
+import os
+import stat
+import subprocess
+import sys
+
+src, device, dst = sys.argv[1:]
+fd = os.open(src, os.O_PATH | os.O_NOFOLLOW)
+try:
+    source = os.fstat(fd)
+    if not stat.S_ISCHR(source.st_mode) or f"{os.major(source.st_rdev)}:{os.minor(source.st_rdev)}" != device:
+        sys.exit(f"ABORT: {src} no longer matches the verified GPU node")
+    if dst:
+        sys.exit(subprocess.run(
+            ["mount", "--no-canonicalize", "--bind", f"/proc/self/fd/{fd}", dst],
+            pass_fds=(fd,),
+        ).returncode)
+finally:
+    os.close(fd)
+PYTHON
+}
+
+verify_gpu_device() {
+    local target=$1 gpu=${2:-}
+    [ -n "$gpu" ] && [ -n "${GPU_BINDINGS[$gpu]:-}" ] || return 0
+    verify_or_mount_gpu_node "$target" "$gpu"
+}
+
+mount_alias_source() {
+    local src=$1 dst=$2 gpu=${3:-}
+    if [ -z "$gpu" ] || [ -z "${GPU_BINDINGS[$gpu]:-}" ]; then
+        mount --bind "$src" "$dst"
+        return
+    fi
+    verify_or_mount_gpu_node "$src" "$gpu" "$dst"
 }
 
 # A raw rmmod without --unbind lets udev delete our node but leaves the bind mount on the alias. mountinfo then
@@ -71,32 +141,49 @@ stale_alias_mount() {
 bind_one() {
     local src="$1"
     local dst="$2"
+    local gpu=${3:-}
+    verify_gpu_binding "$gpu" || return 1
     [ -c "$src" ] || return "$SELECTIVE"
-    local src_dev
-    src_dev=$(stat -Lc '%t:%T' "$src") || return 1
+    local mount_status=0
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+        inspect_owned_mount "$dst" "$src" || mount_status=$?
+        case "$mount_status" in
+            0) verify_gpu_binding "$gpu" && verify_gpu_device "$dst" "$gpu" && verify_gpu_binding "$gpu"; return $? ;;
+            2)
+                local src_dev dst_dev
+                src_dev=$(stat -Lc '%t:%T' "$src") || return 1
+                dst_dev=$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)
+                # A mount with the source's device number still opens the live device, stale or not: keep it rather
+                # than unmount it and risk leaving the alias offline if the new bind fails.
+                if [ "$dst_dev" = "$src_dev" ]; then
+                    verify_gpu_binding "$gpu" && verify_gpu_device "$dst" "$gpu" && verify_gpu_binding "$gpu"
+                    return $?
+                fi
+                umount "$dst" || return 1
+                ;;
+            32) ;;
+            *) return 1 ;;
+        esac
+    fi
     if [ -L "$dst" ]; then
         # Always replace symlinks with real bind mounts: nvidia-ctk cdi generate skips symlinks (#158).
         rm -f "$dst" || return 1
-    fi
-    if mountpoint -q "$dst" 2>/dev/null; then
-        local dst_dev
-        dst_dev=$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)
-        # A mount with the source's device number still opens the live device, stale or not: keep it rather
-        # than unmount it and risk leaving the alias offline if the new bind fails.
-        if [ "$dst_dev" = "$src_dev" ]; then
-            return 0
-        fi
-        umount "$dst" || return 1
     fi
     local created_stub=0
     if [ ! -e "$dst" ]; then
         touch "$dst" || return 1
         created_stub=1
     fi
-    if ! mount --bind "$src" "$dst"; then
+    if ! verify_gpu_binding "$gpu" || ! mount_alias_source "$src" "$dst" "$gpu"; then
         if [ "$created_stub" -eq 1 ]; then
             rm -f "$dst"
         fi
+        return 1
+    fi
+    if [ -n "$gpu" ] && [ -n "${GPU_BINDINGS[$gpu]:-}" ] &&
+       { ! verify_gpu_binding "$gpu" || [ ! "$dst" -ef "$src" ]; }; then
+        umount "$dst" || return 1
+        if [ "$created_stub" -eq 1 ]; then rm -f "$dst" || return 1; fi
         return 1
     fi
 }
@@ -112,9 +199,39 @@ stock_nvidia_modeset_loaded() {
     [ -d /sys/module/nvidia_modeset ] && [ ! /sys/module/nvidia_modeset -ef /sys/module/nvidia_rs_modeset ]
 }
 
+inspect_owned_mount() {
+    local dst=$1 src=$2 rc
+    if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
+        if [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; then
+            if stale_alias_mount "$dst" "$src"; then
+                return 2
+            fi
+            echo "refusing unrelated mount at $dst" >&2
+            return 1
+        fi
+        return 0
+    else
+        rc=$?
+        if [ "$rc" -ne 32 ]; then
+            echo "cannot inspect $dst (mountpoint exit $rc)" >&2
+            return 1
+        fi
+        return 32
+    fi
+}
+
 unbind_one() {
-    local dst="$1"
-    if mountpoint -q "$dst" 2>/dev/null; then
+    local dst=$1 src rc
+    if [ "$SELECTIVE" -eq 1 ]; then
+        src=$(alias_source "${dst##*/}") || return 1
+        rc=0
+        inspect_owned_mount "$dst" "$src" || rc=$?
+        case "$rc" in
+            0|2) umount "$dst" || return 1 ;;
+            32) ;;
+            *) return 1 ;;
+        esac
+    elif mountpoint -q "$dst" 2>/dev/null; then
         umount "$dst" || return 1
     fi
     # Clean up empty regular-file stub created by bind_one even if already unmounted
@@ -130,17 +247,13 @@ case "$MODE" in
             alias=${dst##*/}
             src=$(alias_source "$alias") || continue
             [ -e "$dst" ] || [ -L "$dst" ] || continue
-            if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
-                if { [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; } &&
-                    ! stale_alias_mount "$dst" "$src"; then
-                    echo "refusing unrelated mount at $dst" >&2
-                    exit 1
-                fi
-                printf '%s\n' "$alias"
-            else
-                rc=$?
-                [ "$rc" -eq 32 ] || { echo "cannot inspect $dst (mountpoint exit $rc)" >&2; exit 1; }
-            fi
+            rc=0
+            inspect_owned_mount "$dst" "$src" || rc=$?
+            case "$rc" in
+                0|2) printf '%s\n' "$alias" ;;
+                32) ;;
+                *) exit 1 ;;
+            esac
         done
         exit 0 ;;
     --bind)
@@ -157,7 +270,7 @@ case "$MODE" in
         fi
         if stock_nvidia_loaded \
             || { [ -d /sys/module/nvidia_uvm ] && [ ! /sys/module/nvidia_uvm -ef /sys/module/nvidia_rs ]; } \
-            || [ -d /sys/module/nvidia_drm ]; then
+            || { [ "$SELECTIVE" -eq 0 ] && [ -d /sys/module/nvidia_drm ]; }; then
             echo "ABORT: stock NVIDIA kernel module (nvidia/nvidia_uvm/nvidia_drm) is loaded; refusing to overwrite /dev/nvidia*." >&2
             exit 1
         fi
@@ -208,12 +321,27 @@ case "$MODE" in
                 selected "nvidia${idx}" || continue
                 hex_idx=$(printf '%x' "$idx")
                 dst="/dev/nvidia${idx}"
+                if ! verify_gpu_binding "$idx"; then
+                    record_alias_failure
+                    continue
+                fi
+                created_node=0
                 if [ -L "$dst" ] || [ ! -c "$dst" ] || [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" != "c3:${hex_idx}" ]; then
-                    if mountpoint -q "$dst" 2>/dev/null; then
-                        umount "$dst"
+                    if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
+                        rc=0
+                        inspect_owned_mount "$dst" "$src" || rc=$?
+                        case "$rc" in
+                            0|2) umount "$dst" || { record_alias_failure; continue; } ;;
+                            *) record_alias_failure; continue ;;
+                        esac
                     fi
                     rm -f "$dst"
                     mknod -m 666 "$dst" c 195 "$idx"
+                    created_node=1
+                fi
+                if ! verify_gpu_binding "$idx"; then
+                    [ "$created_node" -eq 0 ] || rm -f "$dst"
+                    record_alias_failure
                 fi
             done
         else
@@ -224,7 +352,7 @@ case "$MODE" in
                 fi
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
                 selected "nvidia${idx}" || continue
-                bind_one "$src" "/dev/nvidia${idx}" || record_alias_failure
+                bind_one "$src" "/dev/nvidia${idx}" "$idx" || record_alias_failure
             done
         fi
         if selected nvidia-uvm; then

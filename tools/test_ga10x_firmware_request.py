@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unittest
 
 
 def extract_item(source: str, pattern: str) -> str:
@@ -556,13 +557,14 @@ const P178: &str = "nvidia/580.178.04/gsp_ga10x.bin";
 const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 
 mod attach {
-    use core::cell::Cell;
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
                 EINVAL, EIO, GSP_PAGE};
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
+    const ENODEV: i32 = -19;
     const ENOMEM: i32 = -12;
+    const ESTALE: i32 = -116;
 
     fn gmc_active() -> bool { false }
 
@@ -572,9 +574,21 @@ mod attach {
         dma_opens: u32,
         bus_master: Vec<bool>,
         bus_master_status: i32,
+        disable_generations: Vec<u64>,
         flush_addr: u64,
         flush_error: i32,
         flush_writes: Vec<(u32, u32)>,
+        revoked: bool,
+        revoke_after_enable: bool,
+        revoke_write_at: Option<u32>,
+        refused_writes: u32,
+        revocation_clears: u32,
+        suspend_generation: u64,
+    }
+    impl Device {
+        fn boot_invalidated(&self, generation: u64) -> bool {
+            self.revoked || self.suspend_generation != generation
+        }
     }
     struct Regs(*mut c_void);
     impl Regs {
@@ -587,18 +601,37 @@ mod attach {
                 _ => panic!("unexpected register {reg:#x}"),
             }
         }
+        fn wr_unless_revoked(&self, reg: u32, value: u32) -> Result<(), i32> {
+            let dev = unsafe { &mut *self.0.cast::<Device>() };
+            if dev.revoked || dev.revoke_write_at == Some(reg) {
+                dev.refused_writes += 1;
+                return Err(EIO);
+            }
+            assert_eq!(dev.bus_master.last(), Some(&true));
+            dev.flush_writes.push((reg, value));
+            Ok(())
+        }
     }
     unsafe fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32 {
         let dev = unsafe { &mut *pci.cast::<Device>() };
         dev.bus_master.push(enable);
+        if enable && dev.revoke_after_enable {
+            dev.suspend_generation += 1;
+            dev.revoked = true;
+            dev.revocation_clears += 1;
+        }
         dev.bus_master_status
     }
-    unsafe fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, _: u64) -> i32 {
+    unsafe fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, generation: u64) -> i32 {
+        let dev = unsafe { &mut *pci.cast::<Device>() };
+        dev.disable_generations.push(generation);
+        if dev.suspend_generation != generation { return ESTALE; }
         unsafe { nv_rs_pci_bus_master(pci, false) }
     }
     @PCI_STATUS@
     struct BootBusMaster(bool);
     @BOOT_BUS_MASTER_IMPL@
+    @ENABLE_WHILE_BOOT_LIVE@
     unsafe fn nv_rs_pci_widen_dma(_: *mut c_void, _: u32) -> i32 { 0 }
     struct LinuxDma(*mut Device);
     impl LinuxDma {
@@ -621,21 +654,53 @@ mod attach {
         fn addr(&self) -> u64 { self.0 }
         fn free(&mut self, _: &mut LinuxDma) { self.0 = 0; }
     }
-    struct PciRegIo<'a>(*mut c_void, Option<&'a Cell<bool>>);
+    struct RevocationCheckedPciRegIo {
+        pci: *mut c_void,
+        last_err: i32,
+        writes_succeeded: u32,
+    }
+    impl RevocationCheckedPciRegIo {
+        fn new(pci: *mut c_void) -> Self {
+            Self { pci, last_err: 0, writes_succeeded: 0 }
+        }
+        fn writes_succeeded(&self) -> u32 { self.writes_succeeded }
+        fn errno(&self, protocol_error: i32) -> i32 {
+            if self.last_err == 0 { protocol_error } else { self.last_err }
+        }
+    }
     mod fsp {
         pub fn boots_through_fsp(_: super::GspFirmwareChipFamily) -> bool { false }
-        pub fn program_sysmem_flush(_: &mut super::PciRegIo<'_>, _: u64) -> Result<(), ()> { unreachable!() }
+        pub fn program_sysmem_flush(_: &mut super::RevocationCheckedPciRegIo, _: u64) -> Result<(), ()> { unreachable!() }
+    }
+    fn pci_is_removed(_: *mut c_void) -> bool { false }
+    unsafe fn boot_dma_invalidated_for(pci: *mut c_void, generation: u64) -> bool {
+        unsafe { (*pci.cast::<Device>()).boot_invalidated(generation) }
     }
     pub(crate) struct Ga10xGsp {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
-        gmc: bool, launch_reached: bool, suspend_gen: u64,
+        gmc: bool, launch_reached: bool, boot_cancelled: core::cell::Cell<bool>,
+        boot_aer_aborted: core::cell::Cell<bool>,
+        gpu_id: u32, boot_generation: u64, suspend_gen: u64,
     }
     impl Ga10xGsp {
         fn begin_provenance(&mut self) {}
         @NEW_INTO@
         @READ_REG@
         @SETUP_SYSMEM_FLUSH@
+        fn is_boot_cancelled(&self) -> bool {
+            unsafe { (*self.pci.cast::<Device>()).boot_invalidated(self.suspend_gen) }
+        }
+        fn aer_recovering(&self) -> bool { false }
+        fn is_boot_teardown_skipped(&self) -> bool { false }
+        fn enable_boot_bus_master(&mut self) -> Result<(), i32> {
+            let pci = self.pci;
+            let generation = self.suspend_gen;
+            enable_while_boot_live(
+                || !unsafe { (*pci.cast::<Device>()).boot_invalidated(generation) },
+                || unsafe { self.bus_master.enable(pci) },
+            )
+        }
         fn wr(&self, reg: u32, value: u32) {
             let dev = unsafe { &mut *self.pci.cast::<Device>() };
             assert_eq!(dev.bus_master.last(), Some(&true));
@@ -646,18 +711,25 @@ mod attach {
         fn error(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
         fn init(&mut self) -> Result<(), i32> { self.fw_family = GspFirmwareChipFamily::Ga100; Ok(()) }
         fn boot(&mut self) -> Result<(), i32> { self.setup_sysmem_flush() }
-        fn fini(&mut self) -> FiniStatus { FiniStatus { dma_closed: true, pending_hbm_baseline: 0 } }
+        fn fini(&mut self) -> FiniStatus {
+            let disabled = unsafe { self.bus_master.confirm_disabled_for_gen(self.pci, self.suspend_gen) };
+            let dma_exposed = self.launch_reached || self.sysmem_flush_programmed;
+            let dma_closed = disabled.is_ok() || (disabled == Err(ESTALE) && !dma_exposed);
+            FiniStatus { dma_closed, pending_hbm_baseline: 0 }
+        }
+        fn fini_without_dma(&mut self) -> FiniStatus { unreachable!("fixture is outside AER recovery") }
         fn abandon_dma_pci(&mut self) -> bool { panic!("unexpected DMA quarantine") }
     }
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
     @ALLOC_STATE@
     @BOOT_FAILURE@
+    @FINISH_BOOT_FAILURE@
     @BOOT_ENTRY@
 
     #[test]
     fn ga100_inherited_wpr2_refuses_attach_before_shared_dma() {
         let mut dev = Device { wpr2_hi: 0x10, ..Device::default() };
-        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0, 1, 0).err().unwrap();
         assert_eq!(dev.dma_opens, 0);
         assert!(dev.bus_master.is_empty());
         assert!(dev.flush_writes.is_empty());
@@ -666,7 +738,7 @@ mod attach {
         assert_eq!(failure.pending_hbm, 0);
 
         dev.wpr2_hi = 0xf;
-        assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).is_ok());
+        assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0, 1, 0).is_ok());
         assert_eq!(dev.dma_opens, 1);
         assert_eq!(dev.bus_master, [true]);
         assert_eq!(dev.flush_writes, [(0x10_0c40, 0x12), (0x10_0c10, 0x3456_7890)]);
@@ -675,9 +747,22 @@ mod attach {
     #[test]
     fn ga100_refuses_flush_programming_when_bus_master_enable_is_revoked() {
         let mut dev = Device { bus_master_status: EACCES, ..Device::default() };
-        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0, 1, 0).err().unwrap();
         assert_eq!(failure.error, EACCES);
         assert!(!failure.launch_reached);
+        assert_eq!(dev.bus_master, [true]);
+        assert!(dev.flush_writes.is_empty());
+    }
+
+    #[test]
+    fn revoke_after_bus_master_enable_refuses_boot_before_flush_programming() {
+        let mut dev = Device { revoke_after_enable: true, ..Device::default() };
+        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0, 1, 0).err().unwrap();
+        assert_eq!(failure.error, EIO);
+        assert!(!failure.launch_reached && !failure.dma_leaked);
+        assert_eq!(dev.suspend_generation, 1);
+        assert_eq!(dev.revocation_clears, 1);
+        assert_eq!(dev.disable_generations, [0]);
         assert_eq!(dev.bus_master, [true]);
         assert!(dev.flush_writes.is_empty());
     }
@@ -697,6 +782,7 @@ mod attach {
             let mut h = alloc_state().unwrap();
             let g = h.get();
             g.pci = (&raw mut dev).cast();
+            g.regs = Regs(g.pci);
             g.dma = unsafe { LinuxDma::from_owned_pci(g.pci, 32).ok().unwrap() };
             g.fw_family = GspFirmwareChipFamily::Tu10x;
             assert_eq!(g.setup_sysmem_flush(), result);
@@ -708,9 +794,30 @@ mod attach {
                 assert!(dev.flush_writes.is_empty());
             }
             if enable_error != 0 {
-                assert_eq!(g.sysmem_flush.addr(), 0);
+                assert_eq!(g.sysmem_flush.addr(), addr);
             }
         }
+    }
+
+    #[test]
+    fn turing_refused_flush_write_leaves_flag_clear_and_returns_error() {
+        let mut dev = Device {
+            flush_addr: 0x34_5678_9000,
+            revoke_write_at: Some(0x10_0c10),
+            ..Device::default()
+        };
+        let mut h = alloc_state().unwrap();
+        let g = h.get();
+        g.pci = (&raw mut dev).cast();
+        g.regs = Regs(g.pci);
+        g.dma = unsafe { LinuxDma::from_owned_pci(g.pci, 32).ok().unwrap() };
+        g.fw_family = GspFirmwareChipFamily::Tu10x;
+        assert_eq!(g.setup_sysmem_flush(), Err(EIO));
+        assert_eq!(dev.bus_master, [true]);
+        assert_eq!(dev.refused_writes, 1);
+        assert!(!g.sysmem_flush_programmed);
+        assert!(dev.flush_writes.is_empty());
+        assert!(g.fini().dma_closed);
     }
 }
 
@@ -971,7 +1078,7 @@ fn committed_new_pair_remains_owned_when_firmware_copy_fails() {
 '''
 
 
-def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware: str) -> str:
+def make_harness(source: str, image: str, core: str, pci: str, ga10x: str, le: str, firmware: str) -> str:
     method = extract_item(source, r"^[ \t]*fn gsprm_load\(")
     release = extract_item(image, r"^pub enum GspFwRelease\b")
     path = extract_item(image, r"^pub const fn firmware_filename_cstr_for_release\(")
@@ -995,9 +1102,11 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
     replacements = {
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
+        "@FINISH_BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) fn finish_boot_failure\("),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
         "@PCI_STATUS@": extract_item(pci, r"^fn status\("),
         "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),
+        "@ENABLE_WHILE_BOOT_LIVE@": extract_item(ga10x, r"^fn enable_while_boot_live\("),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),
         "@READ_REG@": extract_item(source, r"^[ \t]*fn rd\(&self, a:"),
         "@SETUP_SYSMEM_FLUSH@": extract_item(source, r"^[ \t]*fn setup_sysmem_flush\("),
@@ -1041,19 +1150,33 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="src/nvidia/kernel/ga10x_gsp.rs")
-    parser.add_argument("image", type=Path, help="src/nvidia/src/gpu/gsp_image.rs")
+    parser.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="[src/nvidia/kernel/ga10x_gsp.rs] src/nvidia/src/gpu/gsp_image.rs",
+    )
+    parser.add_argument(
+        "--source", dest="source_options", action="append", type=Path, help="ga10x_gsp.rs in the source tree to test"
+    )
     parser.add_argument("--core", type=Path, help="src/nvidia/src/gpu/ga10x_gsp.rs (defaults beside image)")
     parser.add_argument("--rustc", default="rustc")
     parser.add_argument("--emit-only", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
+    if args.source_options:
+        if len(args.source_options) != 1 or len(args.paths) != 1:
+            parser.error("specify the image path and specify the kernel source once, as a positional argument or with --source")
+        source, image = args.source_options[0], args.paths[0]
+    elif len(args.paths) == 2:
+        source, image = args.paths
+    else:
+        parser.error("specify both kernel source and image paths (or pass --source with the image path)")
     try:
-        core = args.core or args.image.with_name("ga10x_gsp.rs")
+        core = args.core or image.with_name("ga10x_gsp.rs")
         harness = make_harness(
-            args.source.read_text(), args.image.read_text(), core.read_text(),
-            args.source.with_name("pci.rs").read_text(),
-            core.parent.parent.joinpath("le.rs").read_text(),
-            args.source.with_name("firmware_pack.rs").read_text(),
+            source.read_text(), image.read_text(), core.read_text(),
+            source.with_name("pci.rs").read_text(), source.with_name("ga10x.rs").read_text(),
+            core.parent.parent.joinpath("le.rs").read_text(), source.with_name("firmware_pack.rs").read_text(),
         )
         if args.emit_only:
             args.emit_only.write_text(harness)
@@ -1070,6 +1193,50 @@ def main() -> int:
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired) as error:
         print(f"production Rust firmware-request tests could not run: {error}", file=sys.stderr)
         return 1
+
+
+class SourceTreeTest(unittest.TestCase):
+    def test_extracts_boot_helper_from_selected_tree(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        kernel = root / "src/nvidia/kernel"
+        image = root / "src/nvidia/src/gpu/gsp_image.rs"
+        with tempfile.TemporaryDirectory(prefix="ga10x-selected-source-") as directory:
+            selected = Path(directory)
+            for name in ("ga10x_gsp.rs", "pci.rs", "ga10x.rs", "firmware_pack.rs"):
+                (selected / name).write_text((kernel / name).read_text())
+            ga10x = selected / "ga10x.rs"
+            signature = "fn enable_while_boot_live("
+            ga10x.write_text(ga10x.read_text().replace(signature, signature + "/* selected fixture */", 1))
+            harness = selected / "harness.rs"
+            subprocess.run(
+                [sys.executable, __file__, "--source", str(selected / "ga10x_gsp.rs"),
+                 str(image), "--emit-only", str(harness)],
+                check=True, capture_output=True, timeout=10,
+            )
+            self.assertIn(signature + "/* selected fixture */", harness.read_text())
+
+            harness_intermixed = selected / "harness-intermixed.rs"
+            subprocess.run(
+                [sys.executable, __file__, str(selected / "ga10x_gsp.rs"),
+                 "--core", str(image.with_name("ga10x_gsp.rs")),
+                 str(image), "--emit-only", str(harness_intermixed)],
+                check=True, capture_output=True, timeout=10,
+            )
+            self.assertIn(signature + "/* selected fixture */", harness_intermixed.read_text())
+
+            selected_source = str(selected / "ga10x_gsp.rs")
+            for duplicate_sources in (
+                [selected_source, "--source", selected_source],
+                ["--source", str(kernel / "ga10x_gsp.rs"), "--source", selected_source],
+            ):
+                with self.subTest(duplicate_sources=duplicate_sources):
+                    dup = subprocess.run(
+                        [sys.executable, __file__, *duplicate_sources, str(image),
+                         "--emit-only", str(harness_intermixed)],
+                        check=False, capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(dup.returncode, 2)
+                    self.assertIn("specify the kernel source once", dup.stderr)
 
 
 if __name__ == "__main__":

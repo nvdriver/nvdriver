@@ -85,8 +85,9 @@ impl Bar1RootIo for Mock {
         value
     }
 
-    fn write_reg(&self, reg: u32, value: u32) {
+    fn write_reg(&self, reg: u32, value: u32) -> Result<(), i32> {
         self.log(Write(reg, value));
+        Ok(())
     }
 
     fn flush_writes(&self) {

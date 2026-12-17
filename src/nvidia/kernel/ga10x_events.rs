@@ -23,6 +23,8 @@
 //! past the thread's tries, a deferred work item (rmapi_node.c `nv_rs_rmapi_engine_events_later`) posts what is
 //! still pending once the lock is free ([`retry`]), so delivery never waits for another interrupt.
 use core::ffi::c_void;
+#[cfg(test)]
+use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::ga10x::Ga10xGpu;
@@ -101,6 +103,7 @@ pub(crate) struct PendingModeset {
     pub vblank_heads: u32,
     pub plug_mask: u32,
     pub unplug_mask: u32,
+    pub generation: u64,
 }
 
 /// Deferred `NV01_EVENT_KERNEL_CALLBACK` (`0x78`) / `EX` (`0x7e`) invocation decoded from
@@ -121,7 +124,26 @@ pub(crate) struct PendingKernelCb {
 }
 
 const KERNEL_CB_RING: usize = 512;
+const KCB_REF_RETIRED: u32 = 1 << 31;
 const SEMSURF_CB_RING: usize = 1024;
+
+#[cfg(test)]
+pub(crate) static TEST_KCB_QUEUE_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct KcbRefGuard(*const KcbQueue);
+
+impl KcbRefGuard {
+    #[inline(always)]
+    pub(crate) fn as_ref(&self) -> &KcbQueue {
+        unsafe { &*self.0 }
+    }
+}
+
+impl Drop for KcbRefGuard {
+    fn drop(&mut self) {
+        unsafe { KcbQueue::release_raw(self.0) };
+    }
+}
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
@@ -225,9 +247,9 @@ pub(crate) struct Events {
     /// Hotplug/unplug displayId masks queued from GSP `EVENT_POST_EVENT` (`0x1003`) under `nv_rs_rmapi_lock`.
     hotplug_plug_pending: AtomicU32,
     hotplug_unplug_pending: AtomicU32,
-    /// Serialized ring of deferred `0x78`/`0x7e` kernel event callbacks (producer: `nv_rs_gpu_events`
-    /// under `nv_rs_rmapi_lock`; consumer: `ga10x_thread` / deferred retry outside all RM locks).
-    kcb: KcbQueue<KERNEL_CB_RING>,
+    /// Separately heap-allocated kernel callback queue (owned by `Ga10xGpu`, pinned by
+    /// lock-free dispatchers via `Slot::kcb`).
+    kcb: *mut KcbQueue,
     irqs: AtomicU64,
     seen: [AtomicU64; SLOTS],
     posts: AtomicU64,
@@ -346,6 +368,7 @@ impl Events {
             vblank_heads: self.vblank_pending.swap(0, Ordering::AcqRel),
             plug_mask: self.hotplug_plug_pending.swap(0, Ordering::AcqRel),
             unplug_mask: self.hotplug_unplug_pending.swap(0, Ordering::AcqRel),
+            generation: 0,
         }
     }
 
@@ -405,7 +428,8 @@ impl Events {
 /// Reused both per-GPU inside [`Events`] (for GSP hardware event callbacks) and in the
 /// GPU-independent [`SEMSURF_KCB`] queue (for host-side `0x00da` semaphore surface waiters across
 /// all GPU generations, including GV100, and immune to per-GPU teardown drops).
-pub(crate) struct KcbQueue<const N: usize> {
+pub(crate) struct KcbQueue<const N: usize = KERNEL_CB_RING> {
+    refs: AtomicU32,
     ring: [core::cell::UnsafeCell<PendingKernelCb>; N],
     head: AtomicU32,
     tail: AtomicU32,
@@ -423,9 +447,60 @@ unsafe impl<const N: usize> Sync for KcbQueue<N> {}
 
 pub(crate) static SEMSURF_KCB: KcbQueue<SEMSURF_CB_RING> = KcbQueue::new();
 
+impl KcbQueue<KERNEL_CB_RING> {
+    /// Allocates a zeroed `KcbQueue` on the kernel heap.
+    pub(crate) fn alloc() -> Option<*mut Self> {
+        unsafe { ga10x_gsp::Heap::<Self>::zeroed() }.map(ga10x_gsp::Heap::into_raw)
+    }
+
+    /// Pins `p` for lock-free KCB dispatch if the owner has not retired it yet.
+    ///
+    /// # Safety
+    /// `p` must point to a live `Heap<KcbQueue>` that cannot be freed before this call
+    /// returns (e.g. caller holds `Slot::kcb_readers`).
+    pub(crate) unsafe fn try_pin_raw(p: *const Self) -> Option<KcbRefGuard> {
+        let prev = unsafe { (*p).refs.fetch_add(1, Ordering::AcqRel) };
+        if prev & KCB_REF_RETIRED == 0 {
+            return Some(KcbRefGuard(p));
+        }
+        unsafe { Self::release_raw(p) };
+        None
+    }
+
+    /// # Safety
+    /// Caller must own one active pin on `p`.
+    unsafe fn release_raw(p: *const Self) {
+        let prev = unsafe { (*p).refs.fetch_sub(1, Ordering::AcqRel) };
+        if prev == (KCB_REF_RETIRED | 1) {
+            #[cfg(test)]
+            TEST_KCB_QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
+            drop(unsafe { ga10x_gsp::Heap::from_raw(p.cast_mut()) });
+        }
+    }
+
+    /// Retires the owner's reference to `p`, freeing it immediately if no pinned readers
+    /// remain or deferring the free to the last `KcbRefGuard::drop`.
+    ///
+    /// # Safety
+    /// Caller must own the single owner reference to `p`, and no new `try_pin_raw` calls
+    /// may reach `p` concurrently.
+    pub(crate) unsafe fn retire_raw(p: *mut Self) {
+        if p.is_null() {
+            return;
+        }
+        let prev = unsafe { (*p).refs.fetch_or(KCB_REF_RETIRED, Ordering::AcqRel) };
+        if prev == 0 {
+            #[cfg(test)]
+            TEST_KCB_QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
+            drop(unsafe { ga10x_gsp::Heap::from_raw(p) });
+        }
+    }
+}
+
 impl<const N: usize> KcbQueue<N> {
     pub(crate) const fn new() -> Self {
         Self {
+            refs: AtomicU32::new(0),
             ring: [const {
                 core::cell::UnsafeCell::new(PendingKernelCb {
                     gpu: 0,
@@ -722,43 +797,62 @@ impl<const N: usize> KcbQueue<N> {
 }
 
 impl Events {
+    pub(crate) fn set_kcb(&mut self, kcb: *mut KcbQueue) {
+        self.kcb = kcb;
+    }
+
+    pub(crate) fn kcb_ptr(&self) -> *mut KcbQueue {
+        self.kcb
+    }
+
+    pub(crate) fn take_kcb(&mut self) -> *mut KcbQueue {
+        core::mem::replace(&mut self.kcb, core::ptr::null_mut())
+    }
+
+    #[inline(always)]
+    fn kcb_ref(&self) -> Option<&KcbQueue> {
+        unsafe { self.kcb.as_ref() }
+    }
+
     /// Remaining free slots in the deferred `0x78`/`0x7e` kernel callback ring.
     #[allow(dead_code)]
     pub(crate) fn kcb_free_slots(&self) -> usize {
-        self.kcb.free_slots()
+        self.kcb_ref().map_or(0, KcbQueue::free_slots)
     }
 
     /// True once kernel-callback delivery has been stopped for GPU teardown.
     pub(crate) fn kcb_is_stopped(&self) -> bool {
-        self.kcb.is_stopped()
+        self.kcb_ref().is_none_or(KcbQueue::is_stopped)
     }
 
     #[cfg(test)]
     pub(crate) fn new_stopped_for_test() -> Self {
-        let ev = GSP_EVENT_EMPTY.into_inner();
-        ev.kcb.stop_begin();
-        ev
+        GSP_EVENT_EMPTY.into_inner()
     }
 
     /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
     pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) -> bool {
-        self.kcb.queue(cb)
+        self.kcb_ref().is_some_and(|q| q.queue(cb))
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
     pub(crate) fn cancel_kernel_cb(&self, client: u32, h_event: u32) {
-        self.kcb.cancel(client, h_event);
+        if let Some(q) = self.kcb_ref() {
+            q.cancel(client, h_event);
+        }
     }
 
     pub(crate) fn has_pending_kcb(&self) -> bool {
-        self.kcb.has_pending()
+        self.kcb_ref().is_some_and(KcbQueue::has_pending)
     }
 
     /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
     pub(crate) fn dispatch_kernel_cbs(&self) {
-        self.kcb.dispatch();
+        if let Some(q) = self.kcb_ref() {
+            q.dispatch();
+        }
     }
 
     /// Dispatches pending display and kernel callbacks from the IRQ thread.
@@ -814,19 +908,18 @@ fn dispatch_modeset_masks(
 #[inline(never)]
 pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
     dispatch_modeset_masks(pm, |kind, head_or_dpy, unplug_mask| {
-        unsafe {
-            crate::modeset_ffi::nv_rs_modeset_dispatch_irq(
-                kind as u32,
-                pm.gpu_id,
-                head_or_dpy,
-                unplug_mask,
-            );
-        }
+        crate::modeset_ffi::dispatch_irq_for_generation(
+            kind,
+            pm.gpu_id,
+            head_or_dpy,
+            unplug_mask,
+            pm.generation,
+        );
         true
     });
-    if let Some(g) = crate::ga10x::get(pm.gpu_id) {
-        g.ev.dispatch_kernel_cbs();
-    }
+    crate::ga10x::with_active_for_events_generation(pm.gpu_id, pm.generation, |kcb| {
+        kcb.dispatch();
+    });
     if SEMSURF_KCB.has_pending() {
         SEMSURF_KCB.dispatch();
     }
@@ -1198,7 +1291,9 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
         return;
     }
     e.gpu.store(g.gpu_id, Ordering::Relaxed);
-    e.kcb.start();
+    if let Some(q) = e.kcb_ref() {
+        q.start();
+    }
     e.on.store(true, Ordering::Release);
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc == 0 {
@@ -1218,10 +1313,12 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
+pub(crate) fn stop(g: &Ga10xGpu, hardware_live: bool) -> bool {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
-    e.kcb.stop_begin();
+    if let Some(q) = e.kcb_ref() {
+        q.stop_begin();
+    }
     e.pending.store(0, Ordering::Release);
     let mut closed = true;
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
@@ -1265,7 +1362,9 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
             );
         }
     }
-    e.kcb.stop_drain();
+    if let Some(q) = e.kcb_ref() {
+        q.stop_drain();
+    }
     if closed {
         // The IRQ thread can no longer restore undelivered modeset events.
         e.vblank_pending.store(0, Ordering::Release);
@@ -1273,6 +1372,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
         e.hotplug_unplug_pending.store(0, Ordering::Release);
         e.armed.store(false, Ordering::Release);
     }
+    closed
 }
 
 /// Enables or disables hardware head VBLANK timing interrupts for `head` (0..4) on a GA10x+ GPU:
@@ -1317,7 +1417,7 @@ pub(crate) fn retry(
     modeset_out: &mut [PendingModeset],
 ) -> usize {
     let mut modeset_n = 0usize;
-    crate::ga10x::each_active(|g| {
+    crate::ga10x::each_active_with_generation(|g, generation| {
         let e = &g.ev;
         if e.on.load(Ordering::Acquire) {
             let mut p = e.pending.swap(0, Ordering::AcqRel);
@@ -1331,7 +1431,8 @@ pub(crate) fn retry(
                 post_now(e.gpu.load(Ordering::Relaxed), p);
                 e.posts.fetch_add(1, Ordering::Relaxed);
             }
-            let pm = e.take_pending_modeset();
+            let mut pm = e.take_pending_modeset();
+            pm.generation = generation;
             if (pm.vblank_heads != 0
                 || pm.plug_mask != 0
                 || pm.unplug_mask != 0
@@ -1353,6 +1454,7 @@ pub(crate) fn retry(
                     vblank_heads: 0,
                     plug_mask: 0,
                     unplug_mask: 0,
+                    generation,
                 };
                 modeset_n += 1;
             }
@@ -1452,7 +1554,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     rg_sem_pending: [const { AtomicU32::new(0) }; 4],
     hotplug_plug_pending: AtomicU32::new(0),
     hotplug_unplug_pending: AtomicU32::new(0),
-    kcb: KcbQueue::new(),
+    kcb: core::ptr::null_mut(),
     irqs: AtomicU64::new(0),
     seen: [const { AtomicU64::new(0) }; SLOTS],
     posts: AtomicU64::new(0),

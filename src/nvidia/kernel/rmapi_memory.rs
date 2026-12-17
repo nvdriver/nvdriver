@@ -190,6 +190,10 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
+    fn nv_rs_rmapi_semsurf_event_reserve(owner: u64) -> u64;
+    fn nv_rs_rmapi_semsurf_event_release(reservation: u64);
+    fn nv_rs_rmapi_semsurf_event_post(reservation: u64, handle: u32, serial: u64, status: u32);
+    fn nv_rs_rmapi_semsurf_event_purge(owner: u64, serial: u64);
     fn nv_rs_rmapi_os_sleep_us(microseconds: u32);
 }
 
@@ -1040,6 +1044,24 @@ impl OsMemory for KernelOs {
         if file != 0 {
             // SAFETY: caller holds `nv_rs_rmapi_lock` so `file` remains valid.
             unsafe { nv_rs_rmapi_file_post(file) };
+        }
+    }
+    fn reserve_semsurf_event(&mut self, file: u64) -> Result<u64, NvStatus> {
+        let record = unsafe { nv_rs_rmapi_semsurf_event_reserve(file) };
+        if record == 0 {
+            return Err(status::NO_MEMORY);
+        }
+        Ok(record)
+    }
+    fn release_semsurf_event(&mut self, reservation: u64) {
+        unsafe { nv_rs_rmapi_semsurf_event_release(reservation) };
+    }
+    fn post_semsurf_error(&mut self, reservation: u64, handle: u32, serial: u64, error: NvStatus) {
+        unsafe { nv_rs_rmapi_semsurf_event_post(reservation, handle, serial, error.0) };
+    }
+    fn purge_semsurf_errors(&mut self, file: u64, serial: u64) {
+        if file != 0 && serial != 0 {
+            unsafe { nv_rs_rmapi_semsurf_event_purge(file, serial) };
         }
     }
 }

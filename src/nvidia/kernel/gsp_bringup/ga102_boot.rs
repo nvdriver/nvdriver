@@ -879,26 +879,26 @@ impl RetainedGa102Dma {
 }
 
 static GA102_DMA_RETIREMENTS: [super::DmaRetirementSlot<RetainedGa102Dma>;
-    super::MAX_QUARANTINED_GPUS] =
-    [const { super::DmaRetirementSlot::new() }; super::MAX_QUARANTINED_GPUS];
+    super::MAX_NATIVE_DMA_RETIREMENTS] =
+    [const { super::DmaRetirementSlot::new() }; super::MAX_NATIVE_DMA_RETIREMENTS];
 
-/// Retries PCI lease abandonment for any retained GA102 diagnostic DMA bundles on `gpu_id`.
-pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
+/// Retries PCI lease abandonment for any retained GA102 diagnostic DMA bundles on `pci`.
+pub(crate) fn retry_retained_dma(pci: *mut c_void) -> bool {
     let mut drained = true;
     for slot in &GA102_DMA_RETIREMENTS {
-        drained &= slot.retry(gpu_id, |bundle| bundle.abandon_pci());
+        drained &= slot.retry(pci, |bundle| bundle.abandon_pci());
     }
     drained
 }
 
 #[inline(never)]
 fn retire_ga102_dma(
-    gpu_id: u32,
+    stop: super::GspStopReservation,
     reservation: super::DmaReservation<'static, RetainedGa102Dma>,
     dma: LinuxDma,
     session: &mut Ga102BootSession,
 ) {
-    super::NATIVE_DMA_QUARANTINE.record(gpu_id);
+    stop.publish(0);
     let bundle = RetainedGa102Dma {
         dma,
         shared: mem::replace(&mut session.shared, SharedQueueOwned::empty()),
@@ -3244,8 +3244,9 @@ pub(crate) fn boot_ga102_r620_diagnostic(
 
     let reservation = GA102_DMA_RETIREMENTS
         .iter()
-        .find_map(|slot| slot.reserve(gpu_id))
+        .find_map(|slot| slot.reserve(pci))
         .ok_or(-28)?;
+    let stop = super::GspStopReservation::allocate(gpu_id, super::NativeDeviceIdentity::read(pci))?;
 
     let radix3 = Radix3Owned::allocate(pci, fwimage)?;
     let radix3_lvl0_dma = radix3.lvl0_dma;
@@ -3338,12 +3339,12 @@ pub(crate) fn boot_ga102_r620_diagnostic(
         match dma.close_in_place() {
             Ok(()) => super::diagnostic_boot_result(boot_res, !post_invalidated),
             Err(close_err) => {
-                retire_ga102_dma(gpu_id, reservation, dma, session.as_mut());
+                retire_ga102_dma(stop, reservation, dma, session.as_mut());
                 boot_res.and(Err(close_err.0))
             }
         }
     } else {
-        retire_ga102_dma(gpu_id, reservation, dma, session.as_mut());
+        retire_ga102_dma(stop, reservation, dma, session.as_mut());
         super::diagnostic_boot_result(boot_res, false)
     }
 }

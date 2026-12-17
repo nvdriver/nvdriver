@@ -25,6 +25,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KVER="$(uname -r)"
 DEST_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
+BOOT_LOADER=/usr/local/sbin/nvidia-rs-boot.sh
+. "${REPO_ROOT}/tools/dma_retention_module.sh"
 # shellcheck source=tools/desktop_release.sh
 . "${REPO_ROOT}/tools/desktop_release.sh"
 nv_rs_desktop_lock || exit 1
@@ -64,20 +66,34 @@ if ! NV_RS_FW_CLASS_PATH="$(nv_rs_cmdline_firmware_path "/vmlinuz-${KVER} ro ${K
     NV_RS_FW_CLASS_PATH=""
 fi
 
+acquire_dma_retention_lock
 KERNEL_OPEN="${REPO_ROOT}/kernel-open"
 BRIDGE_KO="${KERNEL_OPEN}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
 # Stage 2 (own nvidia_rs_modeset.ko / nvidia_rs_drm.ko) speaks 580's nvkms-api.h: 580 only.
 STAGE2_MODULES=(nvidia_rs_modeset nvidia_rs_drm)
-desktop_modules=("${KERNEL_OPEN}/nvidia_rs.ko")
+companion_modules=()
 if [ "${NV_RS_FORM}" = 580 ]; then
     for module in "${STAGE2_MODULES[@]}"; do
-        desktop_modules+=("${KERNEL_OPEN}/${module}.ko")
+        companion_modules+=("${KERNEL_OPEN}/${module}.ko")
     done
 fi
-desktop_modules+=("${KERNEL_OPEN}/nvidia_rs_peermem.ko" "${BRIDGE_KO}")
+companion_modules+=("${KERNEL_OPEN}/nvidia_rs_peermem.ko" "${BRIDGE_KO}")
+desktop_owns_uvm_bridge=0
+for bridge in "${DEST_DIR}"/nvidia_rs_uvm_bridge.ko{,.gz,.xz,.zst}; do
+    if [[ -f "$bridge" ]]; then
+        companion_modules+=("${KERNEL_OPEN}/uvm_bridge/nvidia_rs_uvm_bridge.ko")
+        desktop_owns_uvm_bridge=1
+        break
+    fi
+done
+desktop_modules=(
+    "${KERNEL_OPEN}/nvidia_rs.ko"
+    "${KERNEL_OPEN}/nvidia_rs_dma_retention.ko"
+    "${companion_modules[@]}"
+)
 for module in "${desktop_modules[@]}"; do
     if [[ ! -f "$module" || ! -r "$module" ]]; then
-        echo "error: missing or unreadable desktop module: $module (run 'make modeset-bridge' first)" >&2
+        echo "error: missing or unreadable desktop module: $module" >&2
         exit 1
     fi
 done
@@ -85,14 +101,30 @@ done
 # desktop lock keeps the other desktop scripts out, not a build, and a module rebuilt after this point must change
 # neither what was checked (the bridge's release) nor what is signed and installed.
 STAGE="$(mktemp -d /run/nvidia-rs-install.XXXXXX)"
-trap 'rm -rf -- "${STAGE}"' EXIT
+stage_dir=""
+staged_identity=""
+launcher=""
+clean_desktop_stage() {
+    if [ -n "${stage_dir}" ] && [ -n "${staged_identity}" ] &&
+       [ "$(stat -c '%d:%i' -- "${stage_dir}" 2>/dev/null)" = "${staged_identity}" ]; then
+        rm -rf -- "${stage_dir}"
+    fi
+    if [ -n "${launcher}" ]; then rm -f -- "${launcher}"; fi
+    rm -rf -- "${STAGE}"
+}
+trap clean_desktop_stage EXIT
 staged_modules=()
+staged_companions=()
 for module in "${desktop_modules[@]}"; do
-    if ! cp -- "$module" "${STAGE}/$(basename -- "$module")"; then
+    base="$(basename -- "$module")"
+    if ! cp -- "$module" "${STAGE}/${base}"; then
         echo "error: cannot copy $module; nothing was changed" >&2
         exit 1
     fi
-    staged_modules+=("${STAGE}/$(basename -- "$module")")
+    staged_modules+=("${STAGE}/${base}")
+    if [[ "$base" != "nvidia_rs.ko" && "$base" != "nvidia_rs_dma_retention.ko" ]]; then
+        staged_companions+=("${STAGE}/${base}")
+    fi
 done
 desktop_modules=("${staged_modules[@]}")
 BRIDGE_KO="${STAGE}/$(basename -- "${BRIDGE_KO}")"
@@ -210,7 +242,7 @@ published_has() { # published_has PATTERN: the generated menu boots an entry mat
 # they may select another kernel, which the hook installed below refuses, so they are withdrawn the same way
 # (nv_rs_entries_withdrawn). A hook that binds another GPU than this install's is withdrawn as well.
 if nv_rs_entries_withdrawn "${NV_RS_FORM}" "${NV_RS_RELEASE}" "${KVER}" "${PCI_BDF}"; then
-    if [ -f "${NV_RS_BOOT_HOOK}" ]; then
+    if nv_rs_boot_hook_source "${KVER}" >/dev/null; then
         HOOK_DESC="the installed boot hook (${HOOK_FORM} ${HOOK_VER}, kernel ${HOOK_KVER:-?}, GPU ${HOOK_TARGET:-?})"
     else
         HOOK_DESC="no installed boot hook"
@@ -233,31 +265,15 @@ elif [ "${NV_RS_FORM}" != 580 ]; then
     fi
 fi
 
-echo "=== 2. Installing signed modules to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
-install -d -m 0755 "${DEST_DIR}"
-install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
-depmod -a "${KVER}"
+echo "=== 2. Publishing the desktop modules and boot loader to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
+install -d -m 0755 "${DEST_DIR%/*}"
+stage_dir=$(mktemp -d "${DEST_DIR%/*}/.nvidia-rs-boot.XXXXXX")
+staged_identity=$(stat -c '%d:%i' -- "$stage_dir")
+chmod 0755 "$stage_dir"
+stage_dma_retention_pair "${STAGE}" "$stage_dir"
+stage_nvdriver_companions "$stage_dir" "${staged_companions[@]}" "${REPO_ROOT}/tools/dma_retention_module.sh"
+verify_dma_retention_pair "$stage_dir"
 
-echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
-cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
-# nvidia_rs desktop device permissions, symlinks, and logind/switcheroo seat tags.
-# Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for DRIVERS=="nvidia_rs".
-KERNEL=="nvidiactl", MODE="0666"
-KERNEL=="nvidia[0-9]*", MODE="0666"
-KERNEL=="nvidia-modeset", MODE="0666"
-KERNEL=="nvidia-uvm", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
-SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
-EOF
-chmod 0644 /etc/udev/rules.d/72-nvidia-rs.rules
-udevadm control --reload-rules
-
-echo "=== 4. Installing early boot loader (/usr/local/sbin/nvidia-rs-boot.sh, started by ${INIT_SYSTEM}) ==="
 {
     cat <<'EOF'
 #!/usr/bin/env bash
@@ -280,6 +296,18 @@ esac
 
 KVER="$(uname -r)"
 MOD_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
+. "${MOD_DIR}/dma_retention_module.sh"
+acquire_dma_retention_lock
+stock_mask="/run/modprobe.d/nvidia-rs-mask.conf"
+pair_dir="$(mktemp -d /run/nvidia-rs-pair.XXXXXX)"
+cleanup() {
+    rm -rf "$pair_dir"
+    if [ ! -d /sys/module/nvidia_rs ]; then
+        rm -f "$stock_mask"
+    fi
+}
+trap cleanup EXIT
+copy_verified_dma_retention_pair "$MOD_DIR" "$pair_dir"
 EOF
     printf 'PCI_BDF=%q\nFORM=%q\nINSTALL_KVER=%q\n' "${PCI_BDF}" "${NV_RS_FORM}" "${KVER}"
     # the shared rules, copied from tools/desktop_release.sh
@@ -344,14 +372,14 @@ fi
 # Prevent nvidia-modprobe / udev from triggering stock nvidia*.ko during desktop startup.
 mkdir -p /run/modprobe.d
 if [ "$STAGE" = "stage2" ]; then
-    cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
+    cat > "$stock_mask" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 install nvidia_modeset /bin/true
 install nvidia_drm /bin/true
 MASK
 else
-    cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
+    cat > "$stock_mask" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
@@ -360,44 +388,48 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-if [ ! -d /sys/module/nvidia_rs ]; then
-    # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)
-    insmod "${MOD_DIR}/nvidia_rs.ko" \
-        compat_chardev_major=1 \
-        uvm_sysfs_compat=1 \
-        pci_target="${PCI_BDF}" \
-        runtime_engines=1 \
-        "${RELEASE_ARGS[@]}"
-else
-    check_nvidia_rs_param() {
-        local param="$1" expected="$2" pfile="/sys/module/nvidia_rs/parameters/$1" actual
-        if [ ! -r "${pfile}" ]; then
-            echo "nvidia-rs-boot: cannot read loaded nvidia_rs parameter '${param}' (${pfile})" >&2
-            exit 1
-        fi
-        actual="$(cat "${pfile}")"
-        if [ "${expected}" = "__BOOL_TRUE__" ]; then
-            case "${actual}" in
-                Y|1) return 0 ;;
-            esac
-            echo "nvidia-rs-boot: loaded nvidia_rs parameter ${param}='${actual}' does not match expected enabled (Y/1)" >&2
-            exit 1
-        elif [ "${actual}" != "${expected}" ]; then
-            echo "nvidia-rs-boot: loaded nvidia_rs parameter ${param}='${actual}' does not match expected '${expected}'" >&2
-            exit 1
-        fi
-    }
-    check_nvidia_rs_param compat_chardev_major __BOOL_TRUE__
+check_nvidia_rs_param() {
+    local param="$1" expected="$2" pfile="/sys/module/nvidia_rs/parameters/$1" actual
+    if [ ! -r "${pfile}" ]; then
+        echo "nvidia-rs-boot: cannot read loaded nvidia_rs parameter '${param}' (${pfile})" >&2
+        return 1
+    fi
+    actual="$(cat "${pfile}")"
+    if [ "${expected}" = "__BOOL_TRUE__" ]; then
+        case "${actual}" in
+            Y|1) return 0 ;;
+        esac
+        echo "nvidia-rs-boot: loaded nvidia_rs parameter ${param}='${actual}' does not match expected enabled (Y/1)" >&2
+        return 1
+    elif [ "${actual}" != "${expected}" ]; then
+        echo "nvidia-rs-boot: loaded nvidia_rs parameter ${param}='${actual}' does not match expected '${expected}'" >&2
+        return 1
+    fi
+}
+
+load_desktop_core() {
+    if [ ! -d /sys/module/nvidia_rs ]; then
+        # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)
+        insmod "${pair_dir}/nvidia_rs.ko" \
+            compat_chardev_major=1 \
+            uvm_sysfs_compat=1 \
+            pci_target="${PCI_BDF}" \
+            runtime_engines=1 \
+            "${RELEASE_ARGS[@]}"
+        return
+    fi
+    check_nvidia_rs_param compat_chardev_major __BOOL_TRUE__ || return
     # Stage 1's CUDA needs it (stock libcuda with the built-in UVM); Stage 2 runs without it, as before this check
     if [ "$STAGE" = "stage1" ]; then
-        check_nvidia_rs_param uvm_sysfs_compat __BOOL_TRUE__
+        check_nvidia_rs_param uvm_sysfs_compat __BOOL_TRUE__ || return
     fi
-    check_nvidia_rs_param pci_target "${PCI_BDF}"
-    check_nvidia_rs_param runtime_engines __BOOL_TRUE__
+    check_nvidia_rs_param pci_target "${PCI_BDF}" || return
+    check_nvidia_rs_param runtime_engines __BOOL_TRUE__ || return
     for arg in "${RELEASE_ARGS[@]}"; do
-        check_nvidia_rs_param "${arg%%=*}" "${arg#*=}"
+        check_nvidia_rs_param "${arg%%=*}" "${arg#*=}" || return
     done
-fi
+}
+activate_dma_retention_pair "${pair_dir}/nvidia_rs_dma_retention.ko" load_desktop_core
 
 if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
     echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
@@ -433,13 +465,88 @@ else
     exit 1
 fi
 
+exec 8<&-
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
 EOF
-} > /usr/local/sbin/nvidia-rs-boot.sh
-chmod 0755 /usr/local/sbin/nvidia-rs-boot.sh
+} > "$stage_dir/nvidia-rs-boot.sh"
+chmod 0755 "$stage_dir/nvidia-rs-boot.sh"
 
+if [ "$desktop_owns_uvm_bridge" -eq 1 ]; then
+    : > "$stage_dir/desktop-uvm-bridge.owned"
+fi
+
+launcher_published=0
+launcher_had_previous=0
+if ! desktop_boot_uses_module_payload "$BOOT_LOADER"; then
+    if [ -f "$BOOT_LOADER" ]; then
+        install -m 0755 "$BOOT_LOADER" "$BOOT_LOADER.previous"
+        launcher_had_previous=1
+    fi
+    launcher=$(mktemp "${BOOT_LOADER}.XXXXXX")
+    cat > "$launcher" <<EOF
+#!/bin/sh
+# nvdriver desktop boot payload v1
+loader=/lib/modules/\$(uname -r)/updates/nvidia-rs/nvidia-rs-boot.sh
+if [ -x "\$loader" ]; then
+    exec "\$loader"
+fi
+exec "$BOOT_LOADER.previous"
+EOF
+    chmod 0755 "$launcher"
+    mv -fT -- "$launcher" "$BOOT_LOADER"
+    launcher=""
+    launcher_published=1
+fi
+
+exchange_module_directories "$stage_dir" "$DEST_DIR"
+depmod_status=0
+depmod -a "$KVER" || depmod_status=$?
+if [ "$depmod_status" -ne 0 ]; then
+    if ! exchange_module_directories "$DEST_DIR" "$stage_dir"; then
+        echo "ABORT: could not restore the previous desktop installation at $stage_dir." >&2
+        staged_identity=""
+        exit "$depmod_status"
+    fi
+    if [ "$launcher_published" -eq 1 ]; then
+        if [ "$launcher_had_previous" -eq 1 ] && [ -f "$BOOT_LOADER.previous" ]; then
+            mv -fT -- "$BOOT_LOADER.previous" "$BOOT_LOADER"
+        else
+            rm -f -- "$BOOT_LOADER"
+        fi
+    fi
+    if ! depmod -a "$KVER"; then
+        echo "ABORT: could not refresh module dependencies after restoring $DEST_DIR." >&2
+    fi
+    rm -rf -- "$stage_dir"
+    staged_identity=""
+    exit "$depmod_status"
+fi
+rm -rf -- "$stage_dir"
+staged_identity=""
+exec 8<&-
+
+echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
+cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
+# nvidia_rs desktop device permissions, symlinks, and logind/switcheroo seat tags.
+# Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for DRIVERS=="nvidia_rs".
+KERNEL=="nvidiactl", MODE="0666"
+KERNEL=="nvidia[0-9]*", MODE="0666"
+KERNEL=="nvidia-modeset", MODE="0666"
+KERNEL=="nvidia-uvm", MODE="0666"
+KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
+KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
+SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
+EOF
+chmod 0644 /etc/udev/rules.d/72-nvidia-rs.rules
+udevadm control --reload-rules
+
+echo "=== 4. Installing early boot service (${INIT_SYSTEM}) ==="
 if [ "${INIT_SYSTEM}" = runit ]; then
     # A core service of its own (tools/desktop_release.sh, NV_RS_RUNIT_HOOK), sourced by runit stage 1 before stage 2
     # starts the display manager. The hook does nothing without nv_rs_desktop= on the kernel command line; a refusal

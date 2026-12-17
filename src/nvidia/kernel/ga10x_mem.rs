@@ -360,27 +360,58 @@ impl Ga10xMem {
     /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
     pub fn fb_flush(&self) -> Result<(), i32> {
         self.drain_bar1_wc();
+        let mut pri_error = false;
         let ok = match self.flush_mode {
             fw::SysmembarFlush::XalUflush => {
                 let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
+                if nv_rs_core::gpu::gr_golden::is_pri_error(start) {
+                    return Err(EIO);
+                }
                 fw::xal_fb_flush_wait(
                     start,
-                    || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
+                    || {
+                        let status = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED);
+                        if nv_rs_core::gpu::gr_golden::is_pri_error(status) {
+                            pri_error = true;
+                            start
+                        } else {
+                            status
+                        }
+                    },
                     crate::ga10x_gsp::now_ns,
                     || crate::ga10x_gsp::busy_us(1),
                 )
             }
             fw::SysmembarFlush::LegacyUflush => {
-                self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
+                self.regs.wr_while_operational(fw::UFLUSH_FB_FLUSH, 1)?;
                 fw::fb_flush_wait(
-                    || self.regs.rd(fw::UFLUSH_FB_FLUSH),
+                    || {
+                        let status = self.regs.rd(fw::UFLUSH_FB_FLUSH);
+                        if nv_rs_core::gpu::gr_golden::is_pri_error(status) {
+                            pri_error = true;
+                            0
+                        } else {
+                            status
+                        }
+                    },
                     crate::ga10x_gsp::now_ns,
                     || crate::ga10x_gsp::busy_us(1),
                 )
             }
             fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
         };
-        if ok { Ok(()) } else { Err(ETIMEDOUT) }
+        if pri_error {
+            Err(EIO)
+        } else if ok {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
+        }
+    }
+
+    pub fn publish_va_edits(&self, root: u64) -> Result<(), i32> {
+        self.fb_flush()?;
+        self.tlb_invalidate(root)
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -721,7 +752,7 @@ impl Ga10xMem {
         };
         command.issue(
             || self.invalidate_wait(),
-            |reg, value| self.regs.wr(reg, value),
+            |reg, value| self.regs.wr_while_operational(reg, value),
         )
     }
 
@@ -1872,8 +1903,8 @@ impl fw::Bar1RootIo for Ga10xMem {
         self.regs.rd(reg)
     }
 
-    fn write_reg(&self, reg: u32, value: u32) {
-        self.regs.wr(reg, value)
+    fn write_reg(&self, reg: u32, value: u32) -> Result<(), i32> {
+        self.regs.wr_while_operational(reg, value)
     }
 
     fn flush_writes(&self) {

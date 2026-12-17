@@ -491,12 +491,78 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
     unsafe {
         dispatch_irq_locked(
             LockGuard::acquire(),
+            #[cfg(not(nv_rs_edu_guest))]
+            None,
             ev,
             gpu_id,
             head_or_dpy,
             extra_unplug_mask,
         )
     }
+}
+
+/// Dispatches a deferred display IRQ only if `gpu_id` is still active at `generation` when
+/// checked under `nv_rs_rm_api_lock` -> `ga10x_slot_gen_lock`, holding the leaf slot-generation
+/// spinlock across the generation check and in-memory modeset IRQ state update so AER / teardown
+/// slot retirement cannot interleave without ever waiting on `nv_rs_rmapi_lock` (which another
+/// GPU may hold across a slow firmware RPC). Callbacks still run strictly outside all locks.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn dispatch_irq_for_generation(
+    ev: DispIrqEventKind,
+    gpu_id: u32,
+    head_or_dpy: u32,
+    extra_unplug_mask: u32,
+    generation: u64,
+) -> u32 {
+    unsafe {
+        // Strict lock order: `nv_rs_rm_api_lock` (`guard`) -> `ga10x_slot_gen_lock` (`gen_guard`).
+        // `ga10x_slot_gen_lock` is a strict leaf spinlock that only guards O(1) slot state
+        // retirement transitions and in-memory modeset IRQ state updates/callback collection;
+        // it is never held across firmware RPCs or `nv_rs_rmapi_lock`, so unrelated GPU firmware
+        // waits cannot block display IRQ delivery. Both locks are released inside
+        // `dispatch_irq_locked` before invoking any callback.
+        let guard = LockGuard::acquire();
+        let gen_guard = crate::ga10x::SlotGenLockGuard::acquire();
+        if !crate::ga10x::is_active_generation(gpu_id, generation) {
+            drop(gen_guard);
+            drop(guard);
+            return 0;
+        }
+        #[cfg(test)]
+        if let Some(hook) = TEST_AFTER_GEN_CHECK.take() {
+            hook();
+        }
+        dispatch_irq_locked(
+            guard,
+            Some(gen_guard),
+            ev,
+            gpu_id,
+            head_or_dpy,
+            extra_unplug_mask,
+        )
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+std::thread_local! {
+    static TEST_AFTER_GEN_CHECK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+    static TEST_AFTER_VBLANK_UPDATE: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_set_after_gen_check_hook(hook: Option<fn()>) {
+    TEST_AFTER_GEN_CHECK.set(hook);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_set_after_vblank_update_hook(hook: Option<fn()>) {
+    TEST_AFTER_VBLANK_UPDATE.set(hook);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_vblank_counter(head: u32) -> u32 {
+    unsafe { irqs_mut().vblank_counter(head).unwrap_or(0) }
 }
 
 /// Returns false on contention, before any IRQ state or callback slot changes.
@@ -510,7 +576,15 @@ pub(crate) fn try_dispatch_irq(
         let Some(guard) = LockGuard::try_acquire() else {
             return false;
         };
-        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask);
+        dispatch_irq_locked(
+            guard,
+            #[cfg(not(nv_rs_edu_guest))]
+            None,
+            ev,
+            gpu_id,
+            head_or_dpy,
+            extra_unplug_mask,
+        );
         true
     }
 }
@@ -518,6 +592,7 @@ pub(crate) fn try_dispatch_irq(
 #[inline(never)]
 unsafe fn dispatch_irq_locked(
     guard: LockGuard,
+    #[cfg(not(nv_rs_edu_guest))] gen_guard: Option<crate::ga10x::SlotGenLockGuard>,
     ev: DispIrqEventKind,
     gpu_id: u32,
     head_or_dpy: u32,
@@ -537,6 +612,10 @@ unsafe fn dispatch_irq_locked(
                 }
                 DispIrqEventKind::Vblank => {
                     let _ = irqs_mut().increment_vblank(head_or_dpy);
+                    #[cfg(all(test, not(nv_rs_edu_guest)))]
+                    if let Some(hook) = TEST_AFTER_VBLANK_UPDATE.take() {
+                        hook();
+                    }
                     for (slot, cb) in vblank_cbs_mut().iter().enumerate() {
                         if cb.active
                             && cb.gpu_id == gpu_id
@@ -582,6 +661,8 @@ unsafe fn dispatch_irq_locked(
                 }
                 slot += 1;
             }
+            #[cfg(not(nv_rs_edu_guest))]
+            drop(gen_guard);
             drop(guard);
         }
         let mut i = 0;

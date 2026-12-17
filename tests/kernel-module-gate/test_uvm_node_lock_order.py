@@ -16,12 +16,13 @@ NODE_MUTEX = re.compile(
     r"\b(?:mutex_lock_interruptible\s*\(\s*&nv_rs_rmapi_lock\s*\)"
     r"|nv_rs_rmapi_lock_acquire_interruptible\s*\(\s*\))"
 )
-NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)")
 CALLER_HOLDS_NODE = ("uvm_bind_channel_resources", "uvm_hw_set_page_directory")
 NATIVE_CALL = re.compile(
     r"\b(?:uvm_hw_(?!set_page_directory\b)\w+|(?:setup|teardown)_p2p_mailbox_pair)\s*\("
 )
-NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)\s*;")
+NODE_UNLOCK = re.compile(
+    r"\b(?:mutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)|nv_rs_rmapi_node_unlock\s*\(\s*\))\s*;"
+)
 UNPIN_TOKEN = r"\bnv_rs_rmapi_os_unlock_user_pages\s*\(\s*pp\s*\.\s*token\s*\)\s*;"
 SIGNATURE = re.compile(
     r'\bpub\s+unsafe\s+extern\s+"C"\s+fn\s+nv_rs_uvm_iface_(\w+)\s*'
@@ -407,13 +408,17 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_release_holds_node_mutex(self):
         body = c_body(self.rmapi, "nv_rs_rmapi_release")
         events = re.findall(
-            r"\b(?:(mutex_lock|mutex_unlock)\s*\(\s*&nv_rs_rmapi_lock\s*\)"
+            r"\b(?:(mutex_lock)\s*\(\s*&nv_rs_rmapi_lock\s*\)"
             r"|nv_rs_rmapi_lock_(acquire)\s*\(\s*\))"
+            r"|\b(mutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)|nv_rs_rmapi_node_unlock\s*\(\s*\))"
             r"|\bnv_rs_rmapi_(close|gpu_release)\s*\(",
             body,
         )
         self.assertEqual(
-            [("mutex_lock" if acq else lock) or call for lock, acq, call in events],
+            [
+                "mutex_unlock" if unlock else ("mutex_lock" if acq else lock) or call
+                for lock, acq, unlock, call in events
+            ],
             ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
         )
 

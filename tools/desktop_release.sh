@@ -366,36 +366,58 @@ nv_rs_desktop_lock() {
 }
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
+# Resolves the active boot-hook payload: either NV_RS_BOOT_HOOK itself or, when it is the v1 payload launcher
+# written by install_desktop_boot.sh, the per-kernel payload under /lib/modules/<KVER>/updates/nvidia-rs.
+nv_rs_boot_hook_source() { # nv_rs_boot_hook_source [KVER]
+    local kver="${1:-$(uname -r)}" payload
+    [ -f "${NV_RS_BOOT_HOOK}" ] || return 1
+    if grep -qx '# nvdriver desktop boot payload v1' "${NV_RS_BOOT_HOOK}" 2>/dev/null; then
+        payload="/lib/modules/${kver}/updates/nvidia-rs/nvidia-rs-boot.sh"
+        if [ -f "${payload}" ]; then
+            printf '%s\n' "${payload}"
+            return 0
+        fi
+        if [ -f "${NV_RS_BOOT_HOOK}.previous" ]; then
+            printf '%s\n' "${NV_RS_BOOT_HOOK}.previous"
+            return 0
+        fi
+        return 1
+    fi
+    printf '%s\n' "${NV_RS_BOOT_HOOK}"
+}
+
 # Prints the form the installed boot hook loads and, for 615, its release ("580 " or "615 615.71.09"); nothing
 # without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes with printf %q (FORM=
 # and, for 615, DRIVER_VER=); the hook is never executed. A hook without FORM= was written by the 580-only scripts.
 nv_rs_hook_release() {
-    local form ver=""
-    [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
-    form="$(sed -n 's/^FORM=\([0-9][0-9]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
+    local hook form ver=""
+    hook="$(nv_rs_boot_hook_source "${1:-}")" || return 0
+    form="$(sed -n 's/^FORM=\([0-9][0-9]*\)$/\1/p' "${hook}" | head -n 1)"
     form="${form:-580}"
     if [ "${form}" = 615 ]; then
-        ver="$(sed -n 's/^DRIVER_VER=\([0-9][0-9.]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
+        ver="$(sed -n 's/^DRIVER_VER=\([0-9][0-9.]*\)$/\1/p' "${hook}" | head -n 1)"
     fi
     printf '%s %s\n' "${form}" "${ver}"
 }
 
 # Prints the kernel release the installed boot hook was written for (its INSTALL_KVER=), nothing without one.
 nv_rs_hook_kernel() {
-    [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
-    sed -n 's/^INSTALL_KVER=\(.*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1
+    local hook
+    hook="$(nv_rs_boot_hook_source "${1:-}")" || return 0
+    sed -n 's/^INSTALL_KVER=\(.*\)$/\1/p' "${hook}" | head -n 1
 }
 
 # Prints the GPU the installed boot hook binds (its PCI_BDF=), nothing without one.
 nv_rs_hook_target() {
-    [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
-    sed -n 's/^PCI_BDF=\(.*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1
+    local hook
+    hook="$(nv_rs_boot_hook_source "${1:-}")" || return 0
+    sed -n 's/^PCI_BDF=\(.*\)$/\1/p' "${hook}" | head -n 1
 }
 
 # 0 when an installed boot hook loads another form than FORM, or for 615 another release than RELEASE: it would
 # refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
-nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
-    read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
+nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE [KVER]
+    read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release "${3:-}")"
     [ -n "${HOOK_FORM}" ] || return 1
     [ "${HOOK_FORM}" != "$1" ] || { [ "$1" = 615 ] && [ "${HOOK_VER}" != "$2" ]; }
 }
@@ -466,9 +488,9 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
 # another target an entry of another kernel would run a hook that may not bind there, so they are withdrawn. Sets
 # HOOK_FORM, HOOK_VER, HOOK_KVER and HOOK_TARGET.
 nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF
-    HOOK_KVER="$(nv_rs_hook_kernel)"
-    HOOK_TARGET="$(nv_rs_hook_target)"
-    if nv_rs_hook_differs "$1" "$2" || [ ! -f "${NV_RS_BOOT_HOOK}" ]; then
+    HOOK_KVER="$(nv_rs_hook_kernel "$3")"
+    HOOK_TARGET="$(nv_rs_hook_target "$3")"
+    if nv_rs_hook_differs "$1" "$2" "$3" || ! nv_rs_boot_hook_source "$3" >/dev/null; then
         return 0
     fi
     if [ "$1" = 580 ]; then

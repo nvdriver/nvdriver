@@ -962,20 +962,22 @@ mod tests {
 
         // the trees drop their video memory tables before GA10x tears the allocator down
         let ga10x = include_str!("../../kernel/ga10x.rs");
-        for (f, teardown) in [
-            ("fn end_with_restore(", ".teardown()"),
-            (
-                "pub(crate) fn mark_suspend_teardown_skipped(",
-                ".quarantine_skipped_teardown()",
-            ),
-        ] {
-            let end = body(ga10x, f);
-            let lost = end.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
-            assert!(
-                lost < end.find("s.gpu.swap(").unwrap() && lost < end.find(teardown).unwrap(),
-                "{f}"
-            );
-        }
+        let claim = body(ga10x, "fn claim_active_for_teardown(");
+        let claim_lost = claim.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+        assert!(claim_lost < claim.find("slot.gpu.swap(").unwrap());
+        let end = body(ga10x, "fn end_with_restore(");
+        assert!(
+            end.find("claim_active_for_teardown(").unwrap()
+                < end.find("Ga10xGpu::teardown").unwrap()
+        );
+        let quarantine = body(ga10x, "    fn quarantine_lost_gpu(");
+        let quarantine_lost = quarantine
+            .find("nv_rs_uvm_vid_area_ending(gpu_id)")
+            .unwrap();
+        assert!(quarantine_lost < quarantine.find("self.retire_gpu(").unwrap());
+        assert!(body(ga10x, "    fn retire_gpu(").contains(".quarantine_skipped_teardown()"));
+        assert!(body(ga10x, "fn mark_slots_suspend_teardown_skipped(")
+            .contains("s.quarantine_lost_gpu(gpu_id)"));
 
         let route = include_str!("../../kernel/gsp_route.rs");
         for f in [
