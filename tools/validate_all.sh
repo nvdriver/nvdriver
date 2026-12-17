@@ -103,6 +103,15 @@ step test_replay_uvm_status python3 tests/offline/test_replay_uvm_status.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
 step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
 step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
+step test_drm_exit_order python3 tests/modeset/test_drm_exit_order.py
+step test_modeset_c67d_bounds python3 tests/vm/test_modeset_c67d_bounds.py
+step test_modeset_dp_dsc python3 tests/vm/test_modeset_dp_dsc.py
+step test_modeset_output_protocol python3 tests/vm/test_modeset_output_protocol.py
+step test_drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
+step test_drm_connector_reprobe python3 tests/vm/test_drm_connector_reprobe.py
+step test_drm_wayland_syncobj python3 tests/vm/test_drm_wayland_syncobj.py
+step test_modeset_semsurf_rm python3 tests/offline/test_modeset_semsurf_rm.py
+step test_nvkms_static_routing python3 tests/vm/test_nvkms_static_routing.py
 step composable_qualification python3 tests/offline/test_qualify_composable_hardware.py
 step qualification_assembly python3 tests/offline/test_assemble_qualification_evidence.py
 step build_receipt python3 tests/offline/test_build_receipt.py

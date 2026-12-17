@@ -33,15 +33,19 @@ struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer { struct drm_gem_object *obj[4]; };
-struct scatterlist { u64 len; };
+struct scatterlist { u64 len, addr; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { int prepared; };
-struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; };
-struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; u64 modifiers[8]; };
+struct nv_rs_kms_memory { u32 rm_ctxdma_handle; uint8_t is_vidmem; u64 vram_offset; int prepared; };
+struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt, *fbdev_sgt;
+                          struct nv_rs_kms_memory *kms_mem; };
+#define NV_RS_KMS_CONN_HDMI 2
+#define NV_RS_KMS_CONN_DP 1
+struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; u64 modifiers[8]; struct { u32 window_channel_class; } caps; u32 num_connectors;
+                          struct { struct { u32 type; uint8_t is_virtual; } info; } connectors[2]; };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
-struct drm_plane { int type; };
+struct drm_plane { int type; struct drm_device *dev; };
 struct drm_crtc_state { int unused; };
 struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; };
 typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_rs_drm_atomic_state_t;
@@ -62,6 +66,7 @@ static struct {
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
+#define sg_dma_address(sg) ((sg)->addr)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
 #define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) ((void)0)
 #define drm_framebuffer_init(dev, fb, funcs) 0
@@ -80,12 +85,15 @@ CASES = r'''
 static void check(unsigned int planes, unsigned int segments, u64 first_len, u64 size,
                   bool imported, int register_error, int scanout_error) {
     struct nv_rs_kms_device kms_dev = { 0 };
-    struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID} } };
+    struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID}, .caps = {0xc97e} } };
     struct drm_format_info format = { .num_planes = planes, .hsub = 1, .vsub = 1 };
-    struct scatterlist sg = {.len = first_len};
+    struct scatterlist sg = {.len = first_len, .addr = 0x1000};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
     struct nv_rs_gem_object native = {.base.size = 8192};
-    struct nv_rs_gem_object buf = {.base.size = size, .kind = imported ? NV_RS_GEM_DMABUF : NV_RS_GEM_NVKMS, .import_sgt = &sgt};
+    struct nv_rs_kms_memory mem;
+    /* A native (NVKMS) buffer has a scanout source; an import has its scatterlist. */
+    struct nv_rs_gem_object buf = {.base.size = size, .kind = imported ? NV_RS_GEM_DMABUF : NV_RS_GEM_NVKMS, .import_sgt = &sgt,
+                                   .kms_mem = imported ? NULL : &mem};
     struct drm_file file = { .objects = {&native, &buf} };
     struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
                                    .handles = {planes == 1 ? 2 : 1, 2}, .pitches = {256, 256}};
@@ -95,7 +103,7 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     } else {
         assert((intptr_t)fb > 0);
         nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
-        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY};
+        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
         plane.type = DRM_PLANE_TYPE_CURSOR;
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
@@ -106,7 +114,76 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     }
     assert(!native.base.refs && !buf.base.refs);
 }
+/* A primary fb without any scanout source is refused; the cursor plane is not affected. */
+static void check_no_scanout_source(void) {
+    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID} };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+    struct nv_rs_gem_object native = {.base.size = 8192};
+    struct nv_rs_gem_object buf = {.base.size = 8192};
+    struct drm_file file = { .objects = {&native, &buf} };
+    struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+                                   .handles = {2}, .pitches = {256}};
+    struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+    assert((intptr_t)fb > 0);
+    nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
+    struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
+    assert(nv_rs_plane_atomic_check(&plane, &state) == -EINVAL);
+    plane.type = DRM_PLANE_TYPE_CURSOR;
+    assert(nv_rs_plane_atomic_check(&plane, &state) == 0);
+    drm_gem_object_put(fb->obj[0]);
+    free(fb);
+}
+/* Before C97E a primary needs a ContextDMA: imports and native buffers without one are refused
+ * at check time, a native buffer with one is accepted; the cursor plane is not affected.  From
+ * C97E a native primary needs VRAM (flush passes its offset) or, for the in-kernel console, a
+ * sysmem buffer with one DMA segment, and an import one segment.  A device with only virtual
+ * connectors (no Window class, KMS programs no Window) accepts both. */
+static bool fbdev; /* the next native buffer is the in-kernel console's: sysmem with one DMA segment */
+static void check_pre_c97e(u32 window_class, bool is_virtual, bool imported, u32 ctxdma, bool vidmem,
+                           u64 vram_offset, int primary_error) {
+    /* KMS types its virtual fallback DP (kms_query_connectors) and marks it is_virtual. */
+    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID}, .nv.caps = {window_class},
+                              .nv.num_connectors = 1,
+                              .nv.connectors = {{{is_virtual ? NV_RS_KMS_CONN_DP : NV_RS_KMS_CONN_HDMI, is_virtual}}} };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+    struct scatterlist sg = {.len = 8192, .addr = vram_offset}; /* an import's address, vidmem or not */
+    struct sg_table sgt = {.nents = 1, .sgl = &sg};
+    struct nv_rs_kms_memory mem = {ctxdma, vidmem, vidmem ? vram_offset : 0};
+    struct nv_rs_gem_object native = {.base.size = 8192};
+    struct nv_rs_gem_object buf = {.base.size = 8192, .kind = imported ? NV_RS_GEM_DMABUF : 0, .import_sgt = &sgt,
+                                   .fbdev_sgt = fbdev ? &sgt : NULL, .kms_mem = imported ? NULL : &mem};
+    struct drm_file file = { .objects = {&native, &buf} };
+    struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+                                   .handles = {2}, .pitches = {256}};
+    struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+    assert((intptr_t)fb > 0);
+    nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
+    struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev};
+    assert(nv_rs_plane_atomic_check(&plane, &state) == primary_error);
+    plane.type = DRM_PLANE_TYPE_CURSOR;
+    assert(nv_rs_plane_atomic_check(&plane, &state) == 0);
+    drm_gem_object_put(fb->obj[0]);
+    free(fb);
+}
 int main(void) {
+    check_pre_c97e(0xc67e, false, true, 0, true, 0x100000, -EINVAL);
+    check_pre_c97e(0xc67e, false, false, 0, true, 0x100000, -EINVAL);
+    check_pre_c97e(0xc67e, false, false, 0x1234, false, 0, 0);
+    check_pre_c97e(0, true, true, 0, false, 0, 0);
+    check_pre_c97e(0, true, false, 0, false, 0, 0);
+    check_pre_c97e(0xc67e, true, true, 0, false, 0, 0);
+    check_pre_c97e(0xc97e, false, false, 0x1234, false, 0, -EINVAL);
+    check_pre_c97e(0xc97e, false, false, 0, true, 0x100000, 0);
+    check_pre_c97e(0xc97e, false, false, 0, true, 0, -EINVAL); /* vidmem RM could not place */
+    check_pre_c97e(0xc97e, false, true, 0, false, 0x100000, 0);
+    check_pre_c97e(0xc97e, false, true, 0, false, 0, -EINVAL); /* KMS takes address 0 as no surface */
+    check_pre_c97e(0xc97e, true, false, 0, false, 0, 0);
+    fbdev = true;
+    check_pre_c97e(0xc97e, false, false, 0x1234, false, 0x100000, 0); /* fbdev=1 console */
+    check_pre_c97e(0xc97e, false, false, 0x1234, false, 0, -EINVAL);
+    check_pre_c97e(0xc67e, false, false, 0x1234, false, 0x100000, 0);
+    fbdev = false;
+    check_no_scanout_source();
     check(1, 2, 4096, 8192, true, 0, -EINVAL);
     check(2, 2, 4096, 8192, true, 0, -EINVAL);
     check(1, 1, 4096, 8192, true, -EINVAL, 0);
@@ -153,9 +230,25 @@ class ImportedFramebufferTest(unittest.TestCase):
         source = DRIVER.read_text()
         callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
+                     definition(source, "static bool nv_rs_drm_has_physical_connector(", "\n}"),
+                     definition(source, "static bool nv_rs_fb_has_scanout_source(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
+
+    def test_only_the_kms_virtual_fallback_is_marked_virtual(self):
+        """The virtual-only DRM cases above rely on KMS marking its fallback connectors, and on
+        the DRM detect refresh carrying the mark."""
+        kms = (DRIVER.parents[1] / "nvidia-modeset/nvidia_rs_modeset.c").read_text()
+        query = definition(kms, "static int kms_query_connectors(", "\n}")
+        fallback = query[query.index("if (count == 0) {"):]
+        self.assertEqual(query.count("is_virtual"), 1)
+        self.assertIn("c->is_virtual = 1;", fallback[:fallback.index("*out_count = count;")])
+        self.assertIn("nv_conn->info.is_virtual = conns[i].is_virtual;", DRIVER.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
