@@ -1,7 +1,7 @@
 # Kepler in nvdriver: upstream status, and what a Kepler target would actually require
 
 Date: 2026-12-17
-Checked against upstream `master` at `297b1eea` and the live GitHub issue/PR list.
+Checked against upstream `master` at `87e819b4` and the live GitHub issue/PR list.
 
 ## The short version
 

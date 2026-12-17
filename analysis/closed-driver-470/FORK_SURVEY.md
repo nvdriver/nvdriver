@@ -26,16 +26,18 @@ implementation or runtime-support claim.
 PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`, and
 PR #1719 was merged as `d4ef35097b564f43fe910bef0520f979ee56fde8`.
 Upstream `master` is now
-`297b1eeaac9d2ad39a59b4c6315a3a4c2221cfd9`, 143 commits after the
-`ac1dd0bb` snapshot above and 26 commits after `03826fc6`. Four of the 14
+`87e819b49c762e90ddd1fc5c3b2c140c7fa489cb`, 151 commits after the
+`ac1dd0bb` snapshot above and 34 commits after `03826fc6`. Four of the 22
 commits since `9dae9383` add legacy precedents: #1521 exposes stock
 `Model`/`Video BIOS` and `BIOS_GET_INFO_V2` on the native Maxwell/Pascal/GV100
 path; #1679 adds P106-090 VBIOS power-limit, SKU/brand, and thermal telemetry;
 #1787 adds GP106 live memory-clock readback; and #1791 adds GM200 BLCG/SLCG
-tables and a stock oracle, test-only. #1773 is the documentation merge, and
-the remaining nine commits are #1775/#1776, #1795/#1796/#1799/#1800, and
-#1797/#1798/#1801—ARM64/Blackwell, desktop/VM/tooling, and generic display
-fixes. None adds Kepler admission, a Kepler HAL, or a Kepler runtime path.
+tables and a stock oracle, test-only. #1773 is the documentation merge. The
+remaining 17 commits cover ARM64/Blackwell behavior, desktop/VM/CI/tooling,
+and contributor policy; the eight commits after `297b1eea` are #1835 (GB20
+sysmem-cache eviction), #1840 (VM tree identity), #1841/#1843/#1844/#1845
+(CI and PR tooling), and #1846/#1847 (contributor policy). None adds Kepler
+admission, a Kepler HAL, or a Kepler runtime path.
 
 The independent #972 Kepler branch remains open and conflicting with current
 `master`; it is still an implementation reference rather than landed work.
