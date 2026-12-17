@@ -239,7 +239,7 @@ def _path_identity(path):
         os.close(fd)
 
 
-def _snapshot_output(dir_fd, name):
+def _snapshot_output(dir_fd, name, *, reject_other_writers=False):
     """Pin an existing output entry without following its final symlink."""
     try:
         fd = os.open(
@@ -264,7 +264,54 @@ def _snapshot_output(dir_fd, name):
         raise PermissionError(
             f"refusing to replace output owned by another user: {name}"
         )
+    if reject_other_writers and metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        os.close(fd)
+        raise PermissionError(
+            f"refusing group/world-writable baseline: {name}"
+        )
     return fd, metadata
+
+
+def _access_acl(fd):
+    source = f"/proc/self/fd/{fd}"
+    try:
+        return os.getxattr(source, "system.posix_acl_access")
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, errno.ENOTSUP):
+            return None
+        raise
+
+
+def _acl_has_named_writer(acl):
+    if acl is None:
+        return False
+    if len(acl) < 8 or (len(acl) - 4) % 8:
+        raise ValueError("malformed POSIX access ACL")
+    version = int.from_bytes(acl[:4], "little")
+    if version != 2:
+        raise ValueError(f"unsupported POSIX access ACL version {version}")
+    entries = []
+    for offset in range(4, len(acl), 8):
+        tag = int.from_bytes(acl[offset:offset + 2], "little")
+        permissions = int.from_bytes(acl[offset + 2:offset + 4], "little")
+        entries.append((tag, permissions))
+    mask_permissions = next(
+        (permissions for tag, permissions in entries if tag == 0x10),
+        0,
+    )
+    return any(
+        tag in (0x02, 0x08)
+        and permissions & 0x02
+        and mask_permissions & 0x02
+        for tag, permissions in entries
+    )
+
+
+def _copy_access_acl(old_fd, new_fd):
+    acl = _access_acl(old_fd)
+    if acl is None:
+        return
+    os.setxattr(new_fd, "system.posix_acl_access", acl)
 
 
 def _write_all(fd, payload):
@@ -279,8 +326,15 @@ def _write_all(fd, payload):
         written += count
 
 
-def _prepare_temporary(dir_fd, name, data, old_metadata):
-    temporary_name = f".{name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+def _prepare_temporary(
+    dir_fd,
+    data,
+    old_fd,
+    old_metadata,
+    *,
+    reject_other_writers=False,
+):
+    temporary_name = f".nv-rs-json.{os.getpid()}.{secrets.token_hex(8)}"
     fd = os.open(
         temporary_name,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
@@ -296,6 +350,9 @@ def _prepare_temporary(dir_fd, name, data, old_metadata):
             # fchown can clear set-id bits, so restore the exact mode afterwards.
             os.fchown(fd, old_metadata.st_uid, old_metadata.st_gid)
             os.fchmod(fd, stat.S_IMODE(old_metadata.st_mode))
+            if reject_other_writers and _acl_has_named_writer(_access_acl(old_fd)):
+                raise PermissionError("refusing baseline with a named ACL writer")
+            _copy_access_acl(old_fd, fd)
         os.fsync(fd)
     except BaseException:
         os.close(fd)
@@ -331,6 +388,11 @@ def _publish_temporary(dir_fd, name, temporary_name, old_metadata):
             RENAME_NOREPLACE,
         )
         return
+    staged_metadata = os.stat(
+        temporary_name,
+        dir_fd=dir_fd,
+        follow_symlinks=False,
+    )
     _renameat2(
         dir_fd,
         temporary_name,
@@ -338,27 +400,100 @@ def _publish_temporary(dir_fd, name, temporary_name, old_metadata):
         name,
         RENAME_EXCHANGE,
     )
-    displaced = os.stat(temporary_name, dir_fd=dir_fd, follow_symlinks=False)
+    try:
+        displaced = os.stat(
+            temporary_name,
+            dir_fd=dir_fd,
+            follow_symlinks=False,
+        )
+    except OSError as exc:
+        raise _OutputIdentityError(
+            f"output {name} changed during publication; displaced baseline retained "
+            f"at /proc/self/fd/{dir_fd}/{temporary_name}",
+            preserved_temporary=(dir_fd, temporary_name),
+        ) from exc
     if _same_published_inode(displaced, old_metadata):
         os.unlink(temporary_name, dir_fd=dir_fd)
         return
-    # The path changed after it was inspected. Restore the successor that the
-    # exchange displaced and refuse to install the new policy.
+
+    # The destination changed after it was inspected. Exchange the displaced
+    # version back, then inspect what was at the destination. If that was the
+    # staged inode, the displaced version was restored. Otherwise a newer
+    # writer won the race; exchange once more so that newer version remains
+    # installed and retain the displaced version for recovery.
     try:
-        os.replace(temporary_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        _renameat2(
+            dir_fd,
+            temporary_name,
+            dir_fd,
+            name,
+            RENAME_EXCHANGE,
+        )
     except OSError as exc:
         raise _OutputIdentityError(
-            f"output {name} changed during publication and could not be restored",
+            f"output {name} changed during publication; displaced baseline retained "
+            f"at /proc/self/fd/{dir_fd}/{temporary_name}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
-    raise _OutputIdentityError(f"output {name} changed during publication")
+    try:
+        prior_destination = os.stat(
+            temporary_name,
+            dir_fd=dir_fd,
+            follow_symlinks=False,
+        )
+    except OSError as exc:
+        try:
+            _renameat2(
+                dir_fd,
+                temporary_name,
+                dir_fd,
+                name,
+                RENAME_EXCHANGE,
+            )
+        except OSError:
+            pass
+        raise _OutputIdentityError(
+            f"output {name} changed during publication; displaced baseline retained "
+            f"at /proc/self/fd/{dir_fd}/{temporary_name}",
+            preserved_temporary=(dir_fd, temporary_name),
+        ) from exc
+    if _same_published_inode(prior_destination, staged_metadata):
+        os.unlink(temporary_name, dir_fd=dir_fd)
+        raise _OutputIdentityError(f"output {name} changed during publication")
+    try:
+        _renameat2(
+            dir_fd,
+            temporary_name,
+            dir_fd,
+            name,
+            RENAME_EXCHANGE,
+        )
+    except OSError as exc:
+        raise _OutputIdentityError(
+            f"output {name} changed during publication; recovery copy retained "
+            f"at /proc/self/fd/{dir_fd}/{temporary_name}",
+            preserved_temporary=(dir_fd, temporary_name),
+        ) from exc
+    raise _OutputIdentityError(
+        f"output {name} changed during publication; displaced baseline retained "
+        f"at /proc/self/fd/{dir_fd}/{temporary_name}",
+        preserved_temporary=(dir_fd, temporary_name),
+    )
 
 
-def atomic_write_json_outputs(outputs, *, forbidden_paths=()):
+def atomic_write_json_outputs(
+    outputs,
+    *,
+    forbidden_paths=(),
+    strict_writer_paths=(),
+):
     """Publish one or more JSON outputs under pinned, locked destinations."""
     outputs = list(outputs)
     if not outputs:
         return
+    strict_writer_paths = {
+        os.path.realpath(path) for path in strict_writer_paths
+    }
     for index, (path, _) in enumerate(outputs):
         for other_path, _ in outputs[index + 1:]:
             if _paths_alias(path, other_path):
@@ -401,7 +536,12 @@ def atomic_write_json_outputs(outputs, *, forbidden_paths=()):
                 raise PermissionError("output directory trust changed during locking")
 
         for path, dir_fd, name in destinations:
-            old_fd, old_metadata = _snapshot_output(dir_fd, name)
+            reject_other_writers = os.path.realpath(path) in strict_writer_paths
+            old_fd, old_metadata = _snapshot_output(
+                dir_fd,
+                name,
+                reject_other_writers=reject_other_writers,
+            )
             snapshots.append((old_fd, old_metadata))
             if old_metadata is not None:
                 identity = old_metadata.st_dev, old_metadata.st_ino
@@ -420,13 +560,21 @@ def atomic_write_json_outputs(outputs, *, forbidden_paths=()):
                             f"refusing output path {path} because it aliases {forbidden}"
                         )
 
-        for index, ((path, dir_fd, name), (_, old_metadata)) in enumerate(
+        for index, ((path, dir_fd, name), (old_fd, old_metadata)) in enumerate(
             zip(destinations, snapshots)
         ):
             temporary_names.append(
                 (
                     dir_fd,
-                    _prepare_temporary(dir_fd, name, outputs[index][1], old_metadata),
+                    _prepare_temporary(
+                        dir_fd,
+                        outputs[index][1],
+                        old_fd,
+                        old_metadata,
+                        reject_other_writers=(
+                            os.path.realpath(path) in strict_writer_paths
+                        ),
+                    ),
                 )
             )
         for index, ((path, dir_fd, name), (_, old_metadata)) in enumerate(
@@ -461,11 +609,20 @@ def atomic_write_json_outputs(outputs, *, forbidden_paths=()):
             os.close(dir_fd)
 
 
-def atomic_write_json(path, data, *, preserve_identity=True):
+def atomic_write_json(
+    path,
+    data,
+    *,
+    preserve_identity=True,
+    reject_other_writers=False,
+):
     """Publish JSON atomically, preserving the old file if any write fails."""
     if not preserve_identity:
         raise ValueError("strict output identity is required")
-    atomic_write_json_outputs([(path, data)])
+    atomic_write_json_outputs(
+        [(path, data)],
+        strict_writer_paths=[path] if reject_other_writers else [],
+    )
 
 
 def cmd_golden(a):
@@ -750,7 +907,14 @@ def cmd_diff(a):
             )
             return 2
         expected_sha256 = verdict_match.group(2)
-        expected_records = int(verdict_match.group(1))
+        try:
+            expected_records = int(verdict_match.group(1))
+        except ValueError:
+            print(
+                f"error: companion verdict {verdict_path} does not report a successful digest-bound result",
+                file=sys.stderr,
+            )
+            return 2
         if not candidate_path.is_file() or candidate_path.stat().st_size == 0:
             print(f"error: candidate capture is missing or empty: {candidate_path}", file=sys.stderr)
             return 2
@@ -811,7 +975,11 @@ def cmd_diff(a):
         outputs.append((a.baseline, sorted(issues)))
     if outputs:
         try:
-            atomic_write_json_outputs(outputs, forbidden_paths=[mask_target])
+            atomic_write_json_outputs(
+                outputs,
+                forbidden_paths=[mask_target],
+                strict_writer_paths=[a.baseline] if a.update_baseline else [],
+            )
         except (OSError, ValueError) as exc:
             print(f"error: could not atomically publish output: {exc}", file=sys.stderr)
             return 2

@@ -50,6 +50,10 @@ private_capture_file() { # create/truncate one capture artifact and restrict its
     secure_capture_file "$1"
 }
 
+capture_failure_present() { # true when any writer recorded a run-level failure
+    [ -s "$failure_log" ] || grep -q '^capture failure phase=' "$staged_stderr"
+}
+
 publish_capture_file() { # copy one staged artifact into place with a mode-0600 rename
     src=$1
     dest=$2
@@ -78,7 +82,7 @@ publish_capture_file() { # copy one staged artifact into place with a mode-0600 
         return 1
     fi
     chmod 600 "$temp" || { rm -f "$temp"; return 1; }
-    if ! mv -f "$temp" "$dest"; then
+    if ! mv -fT -- "$temp" "$dest"; then
         rm -f "$temp"
         echo "cannot publish capture file '$dest'" >&2
         return 1
@@ -304,14 +308,14 @@ capture_status=$5
 pci_bus_id=$6
 library_path=$7
 shift 7
-exec 19>>"$failure_file" || { echo "could not open capture failure channel" >&2; exit 126; }
-exec 20>>"$fork_file" || { echo "could not open capture fork channel" >&2; exit 126; }
+exec 3>>"$failure_file" || { echo "could not open capture failure channel" >&2; exit 126; }
+exec 4>>"$fork_file" || { echo "could not open capture fork channel" >&2; exit 126; }
 export LD_PRELOAD="$shim"
 export NV_CAPTURE_OUT="$capture_out"
 export NV_CAPTURE_STATUS="$capture_status"
 export NV_CAPTURE_PCI_BUS_ID="$pci_bus_id"
-export NV_CAPTURE_FAILURE_FD=19
-export NV_CAPTURE_FORK_FD=20
+export NV_CAPTURE_FAILURE_FD=3
+export NV_CAPTURE_FORK_FD=4
 if [ -n "$library_path" ]; then export LD_LIBRARY_PATH="$library_path"; fi
 exec -- "$@"
 '
@@ -325,7 +329,7 @@ exec -- "$@"
     rc=$?
     verdict_status=0
     capture_result=complete
-    if [ -s "$failure_log" ] || grep -q '^capture failure phase=' "$staged_stderr"; then
+    if capture_failure_present; then
         verdict_status=2
         capture_result=failed
         echo "capture writer reported an internal failure" >&2
@@ -357,13 +361,31 @@ exec -- "$@"
         capture_result=failed
         echo "capture workload left a descendant running" >&2
     fi
+    # A descendant can report an internal failure while it is quiescing, so
+    # check the run-level channel again before accepting any writer set.
+    if capture_failure_present; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture writer reported an internal failure" >&2
+    fi
     started_count=0
     done_count=0
     for started in "$capture_status".started.*; do
         [ -f "$started" ] || continue
         started_count=$((started_count + 1))
-        writer_pid=${started##*.}
-        done_file=$capture_status.done.$writer_pid
+        writer_key=${started##*.started.}
+        case "$writer_key" in
+        *.*) ;;
+        *)
+            verdict_status=2
+            capture_result=failed
+            echo "capture writer registration has an invalid identity" >&2
+            continue
+            ;;
+        esac
+        writer_pid=${writer_key%%.*}
+        writer_instance=${writer_key#*.}
+        done_file=$capture_status.done.$writer_key
         case "$writer_pid" in
         ""|*[!0-9]*)
             verdict_status=2
@@ -372,8 +394,16 @@ exec -- "$@"
             continue
             ;;
         esac
-        if ! printf 'started pid=%s\n' "$writer_pid" | cmp -s - "$started" || \
-           ! printf 'complete=1 pid=%s\n' "$writer_pid" | cmp -s - "$done_file"; then
+        case "$writer_instance" in
+        ""|*[!0-9a-zA-Z_-]*)
+            verdict_status=2
+            capture_result=failed
+            echo "capture writer registration has an invalid instance" >&2
+            continue
+            ;;
+        esac
+        if ! printf 'started pid=%s instance=%s\n' "$writer_pid" "$writer_instance" | cmp -s - "$started" || \
+           ! printf 'complete=1 pid=%s instance=%s\n' "$writer_pid" "$writer_instance" | cmp -s - "$done_file"; then
             verdict_status=2
             capture_result=failed
             echo "capture writer $writer_pid did not complete its transcript" >&2
@@ -395,18 +425,33 @@ exec -- "$@"
     staged_records=$(wc -l < "$staged_out" | tr -d '[:space:]')
     staged_digest_line=$(sha256sum < "$staged_out" 2>/dev/null) || verdict_status=2
     staged_digest=${staged_digest_line%% *}
-    publish_capture_file "$staged_out" "$out" || {
+    # Invalidate any previous success verdict before replacing its transcript.
+    # If publication is interrupted, readers see capture=failed rather than
+    # pairing new bytes with an older successful attempt.
+    printf 'exit=%s records=%s capture=failed sha256=%s\n' \
+        "$rc" "$staged_records" "$staged_digest" > "$staged_verdict" || verdict_status=2
+    chmod 600 "$staged_verdict" || verdict_status=2
+    verdict_invalidated=0
+    if publish_capture_file "$staged_verdict" "$verdict"; then
+        verdict_invalidated=1
+    else
         verdict_status=2
         capture_result=failed
-    }
-    publish_capture_file "$staged_stdout" "$stdout" || {
-        verdict_status=2
-        capture_result=failed
-    }
-    publish_capture_file "$staged_stderr" "$stderr" || {
-        verdict_status=2
-        capture_result=failed
-    }
+    fi
+    if [ "$verdict_invalidated" -eq 1 ]; then
+        publish_capture_file "$staged_out" "$out" || {
+            verdict_status=2
+            capture_result=failed
+        }
+        publish_capture_file "$staged_stdout" "$stdout" || {
+            verdict_status=2
+            capture_result=failed
+        }
+        publish_capture_file "$staged_stderr" "$stderr" || {
+            verdict_status=2
+            capture_result=failed
+        }
+    fi
     published_records=0
     transcript_sha256=unavailable
     if [ -f "$out" ]; then

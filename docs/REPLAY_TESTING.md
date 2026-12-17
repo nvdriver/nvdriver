@@ -121,7 +121,10 @@ also tightens the mode of existing final artifacts.  `NV_CAPTURE_ROOT` lets one
 invocation use a private artifact root.  Each direct capture first writes to a
 unique mode-`0700` `.capture-run.*` directory under that root and publishes a
 copy of the staged snapshot; a late descendant can therefore modify only its
-private staged evidence, not a successor's final transcript.  The private run
+private staged evidence, not a successor's final transcript.  Before replacing
+a transcript, the wrapper replaces any previous success verdict with a
+`capture=failed` verdict, so interruption cannot pair new bytes with an older
+successful attempt.  The private run
 directory contains the per-writer status records, failure channel, and fork
 records and is retained with the raw evidence.  The preload library is always
 compiled into a separate unique mode-`0700` directory under this checkout's
@@ -137,7 +140,7 @@ Direct captures use a canonical-destination lock in a user-private common
 runtime directory, so two checkouts cannot publish the same final transcript
 concurrently.  The lock covers staging, workload execution, snapshot
 verification, and final publication.  The workload launcher reserves file
-descriptors 19 and 20 for the run-level failure and fork channels; do not close
+descriptors 3 and 4 for the run-level failure and fork channels; do not close
 or reuse them in a captured workload.  Any failure-channel record, missing or
 mismatched writer completion, surviving descendant, or published-digest
 mismatch makes `capture=complete` ineligible.
@@ -341,21 +344,28 @@ if ! check_driver nvidia nvidia_rs; then
   exit 1
 fi
 stock_status=0
+stock_wrapper_log=$raw_dir/stock-wrapper.stderr
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 CAPTURE_TIMEOUT="$capture_timeout_s" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" \
   sh tools/ioctl_capture/capture_stock.sh run cuda-basic -- \
-  python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
+  python3 tools/ioctl_capture/cuda_basic.py \
+  2>"$stock_wrapper_log" || stock_status=$?
+if grep -Fq "capture workload left a descendant running" "$stock_wrapper_log"; then
+  echo "stock capture left a descendant running; do not restore yet. Confirm that it exited, then run the restore block below." >&2
+  exit 1
+fi
 if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then
   echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2
 fi
 ```
 
-After the stock capture returns without a timeout or signal termination, run
-the restore and candidate block immediately.  After status 124 or any
-signal-derived status (including 137), first confirm that the workload
-exited; only then run that block.  It restores and verifies
+After the stock capture returns without a timeout, signal termination, or a
+reported surviving descendant, run the restore and candidate block immediately.
+After status 124, any signal-derived status (including 137), or the explicit
+descendant diagnostic, first confirm that the workload exited; only then run
+that block.  It restores and verifies
 `nvidia_rs` before the candidate capture and retains the private artifacts on
 failure:
 
@@ -722,9 +732,10 @@ The comparison does not validate GPU execution or memory contents.
   (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   The preload library is built under the checkout's trusted `captures/.build` tree, never under the selected artifact root.
   Each invocation stages into a unique private run directory.  Actual capture
-  writers atomically publish per-PID `status.started.PID` and
-  `status.done.PID` records there; forked writers register before their first
-  transcript write.  The timeout supervisor does not load the shim.  The
+  writers atomically publish per-instance `status.started.PID.INSTANCE` and
+  `status.done.PID.INSTANCE` records there; forked or exec-replaced writers
+  register a distinct instance before their first transcript write.  The
+  timeout supervisor does not load the shim.  The
   run-level failure and fork channels are opened inside the optional elevated
   context.  The verdict records `capture=complete` only when every registered
   writer completed, every forked descendant exited, the failure channel is
@@ -742,14 +753,17 @@ The comparison does not validate GPU execution or memory contents.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
   `replay_live.sh --update` or `replay_diff.py diff --update-baseline` (not committed).
   Ordinary comparisons report new and resolved divergences without rewriting the baseline;
-  an explicit update can add or remove accepted divergences.  Updates publish an
-  atomic replacement, so a failed write preserves the previous baseline.  The
-  destination directory must be owned by the updater and must not be group- or
+  an explicit update can add or remove accepted divergences.  A failure while
+  staging the replacement preserves the previous baseline.  After publication
+  starts, an error can leave the new baseline installed, so inspect the
+  destination and any reported recovery file before retrying.  The destination
+  directory must be owned by the updater and must not be group- or
   world-writable.  A baseline must be a regular, singly linked file owned by
-  the updater; symlinks and hard links are rejected.  Publication retains the
-  existing owner, group, and mode, then verifies the exact inode exchanged at
-  the destination.  A JSON report that aliases the baseline is rejected before
-  either output is written.
+  the updater; symlinks and hard links are rejected.  Group/other write bits
+  and named POSIX ACL writers are rejected.  Publication retains the existing
+  owner, group, mode, and access ACL, then verifies the exact inode exchanged
+  at the destination.  A JSON report that aliases the baseline is rejected
+  before either output is written.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.

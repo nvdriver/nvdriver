@@ -136,19 +136,19 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             fake_writer.write_text(
                 "#!/bin/sh\n"
                 "pid=$$\n"
-                "printf 'started pid=%s\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
+                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
                 "if [ \"${FAKE_WRITER_DONE:-1}\" = 1 ]; then\n"
                 "  if [ \"${FAKE_WRITER_PARTIAL:-0}\" = 1 ]; then\n"
-                "    printf 'complete=1 pid=%s' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "    printf 'complete=1 pid=%s instance=fake' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
                 "  else\n"
-                "    printf 'complete=1 pid=%s\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "    printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
                 "  fi\n"
                 "fi\n"
                 "if [ \"${FAKE_FAILURE:-0}\" = 1 ]; then\n"
-                "  printf 'capture failure phase=fake pid=%s\\n' \"$$\" >&19\n"
+                "  printf 'capture failure phase=fake pid=%s\\n' \"$$\" >&3\n"
                 "fi\n"
                 "exec \"$@\"\n"
             )
@@ -474,23 +474,26 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # the caller still needs the timeout to gate module restoration.
             fake_bin = tmp_root / "fake-bin"
             fake_bin.mkdir()
-            real_chmod = shutil.which("chmod")
-            self.assertIsNotNone(real_chmod)
-            fake_chmod = fake_bin / "chmod"
-            fake_chmod.write_text(
+            real_mv = shutil.which("mv")
+            self.assertIsNotNone(real_mv)
+            fake_mv = fake_bin / "mv"
+            fake_mv.write_text(
                 "#!/bin/sh\n"
-                "if [ -n \"${FAKE_CHMOD_FAIL_MARKER:-}\" ] && "
-                "[ -e \"$FAKE_CHMOD_FAIL_MARKER\" ]; then\n"
+                "if [ -n \"${FAKE_MV_FAIL_MARKER:-}\" ] && "
+                "[ -e \"$FAKE_MV_FAIL_MARKER\" ]; then\n"
                 "  for arg in \"$@\"; do\n"
                 "    case \"$arg\" in\n"
-                "    */status_verdict.verdict) exit 1 ;;\n"
+                "    */status_verdict.verdict)\n"
+                "      : > \"$FAKE_MV_FAIL_MARKER\"\n"
+                "      exit 1\n"
+                "      ;;\n"
                 "    esac\n"
                 "  done\n"
                 "fi\n"
-                f"exec {real_chmod} \"$@\"\n"
+                f"exec {real_mv} \"$@\"\n"
             )
-            fake_chmod.chmod(0o755)
-            chmod_marker = tmp_root / "chmod-failure.enabled"
+            fake_mv.chmod(0o755)
+            move_marker = tmp_root / "move-failure.enabled"
             status_preserved = subprocess.run(
                 [
                     "sh",
@@ -501,12 +504,12 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     str(fake_writer),
                     "sh",
                     "-c",
-                    'touch "$FAKE_CHMOD_FAIL_MARKER"; exec sleep 5',
+                    'touch "$FAKE_MV_FAIL_MARKER"; exec sleep 5',
                 ],
                 env=capture_env(
                     PATH=f"{fake_bin}:{os.environ['PATH']}",
                     CAPTURE_TIMEOUT="1",
-                    FAKE_CHMOD_FAIL_MARKER=str(chmod_marker),
+                    FAKE_MV_FAIL_MARKER=str(move_marker),
                     FAKE_WRITER_DONE="0",
                     NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1",
                 ),
@@ -521,6 +524,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 "could not persist a complete capture verdict",
                 status_preserved.stderr,
             )
+            self.assertTrue(move_marker.exists(), "verdict move failure was not injected")
+            self.assertFalse((tmp_root / "captures/sub/status_verdict.verdict").exists())
 
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
@@ -530,6 +535,96 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
+
+    def test_failed_recapture_invalidates_an_older_success_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools/ioctl_capture"
+            tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                (tools / name).write_text(
+                    (ROOT / "tools/ioctl_capture" / name).read_text()
+                )
+            writer = root / "fake-writer.sh"
+            writer.write_text(
+                "#!/bin/sh\n"
+                "pid=$$\n"
+                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
+                "if [ \"${FAKE_WRITER_DONE:-1}\" = 1 ]; then\n"
+                "  printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
+                "fi\n"
+                "exec \"$@\"\n"
+            )
+            writer.chmod(0o755)
+            captures = root / "captures"
+            captures.mkdir()
+            transcript = captures / "same.jsonl"
+            transcript.write_bytes(b"same\n")
+            digest = hashlib.sha256(transcript.read_bytes()).hexdigest()
+            (captures / "same.verdict").write_text(
+                f"exit=0 records=1 capture=complete sha256={digest}\n"
+            )
+            result = subprocess.run(
+                [
+                    "sh",
+                    str(tools / "capture_stock.sh"),
+                    "run",
+                    "same",
+                    "--",
+                    str(writer),
+                    "sh",
+                    "-c",
+                    'printf "same\\n" >> "$NV_CAPTURE_OUT"',
+                ],
+                env=capture_env(FAKE_WRITER_DONE="0"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            verdict = (captures / "same.verdict").read_text()
+            self.assertTrue(verdict.startswith("exit=0 records=1 capture=failed "))
+            self.assertIn(f"sha256={digest}", verdict)
+
+    def test_descendant_failure_is_checked_after_quiescence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools/ioctl_capture"
+            tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                (tools / name).write_text(
+                    (ROOT / "tools/ioctl_capture" / name).read_text()
+                )
+            writer = root / "fake-writer.sh"
+            writer.write_text(
+                "#!/bin/sh\n"
+                "pid=$$\n"
+                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
+                "printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
+                "exec \"$@\"\n"
+            )
+            writer.chmod(0o755)
+            result = subprocess.run(
+                [
+                    "sh",
+                    str(tools / "capture_stock.sh"),
+                    "run",
+                    "descendant_failure",
+                    "--",
+                    str(writer),
+                    "sh",
+                    "-c",
+                    '(sleep 0.2; printf "capture failure phase=child pid=%s\\n" "$$" >&3) & exit 0',
+                ],
+                env=capture_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("internal failure", result.stderr)
 
     def test_direct_capture_lock_is_global_across_checkouts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -550,10 +645,10 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             writer.write_text(
                 "#!/bin/sh\n"
                 "pid=$$\n"
-                "printf 'started pid=%s\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
-                "printf 'complete=1 pid=%s\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
+                "printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
                 "exec \"$@\"\n"
             )
             writer.chmod(0o755)
@@ -643,13 +738,16 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             writer.write_text(
                 "#!/bin/sh\n"
                 "pid=$$\n"
-                "printf 'started pid=%s\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
-                "printf 'complete=1 pid=%s\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
+                "printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
                 "exec \"$@\"\n"
             )
             writer.chmod(0o755)
+            child_ready = root / "late-writer.ready"
+            release_late_writer = root / "late-writer.release"
+            late_writer_done = root / "late-writer.done"
             first = subprocess.run(
                 [
                     "sh",
@@ -660,9 +758,16 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     str(writer),
                     "sh",
                     "-c",
-                    '(exec 8>&-; sleep 2; printf "late\\n" >> "$NV_CAPTURE_OUT") & exit 0',
+                    '(exec 8>&-; touch "$CHILD_READY"; '
+                    'while [ ! -e "$RELEASE_LATE_WRITER" ]; do sleep 0.05; done; '
+                    'printf "late\\n" >> "$NV_CAPTURE_OUT"; touch "$LATE_WRITER_DONE") & '
+                    'while [ ! -e "$CHILD_READY" ]; do sleep 0.05; done',
                 ],
-                env=capture_env(),
+                env=capture_env(
+                    CHILD_READY=str(child_ready),
+                    RELEASE_LATE_WRITER=str(release_late_writer),
+                    LATE_WRITER_DONE=str(late_writer_done),
+                ),
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -696,7 +801,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 f"sha256={hashlib.sha256(expected).hexdigest()}",
                 verdict,
             )
-            time.sleep(1.5)
+            release_late_writer.touch()
+            deadline = time.monotonic() + 5
+            while not late_writer_done.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(late_writer_done.exists(), "late writer did not finish")
             staged = (first_run_dirs[0] / "transcript.jsonl").read_bytes()
             self.assertIn(b"late\n", staged)
             self.assertEqual((root / "captures/shared.jsonl").read_bytes(), expected)

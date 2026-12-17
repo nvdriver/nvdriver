@@ -19,15 +19,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
-static FILE *out;
 static int out_fd = -1;
+static int out_owned;
 static const char *capture_status_path;
+static const char *capture_out_path;
+static char instance_id[17];
 static int failure_fd = -1;
 static int fork_fd = -1;
 static pid_t output_pid;
@@ -98,22 +101,44 @@ static void report_fork(void) {
     if (write_all_fd(fork_fd, line, offset) != 0) report_failure("fork-record");
 }
 
-static int publish_status(const char *kind, int complete) {
+static int make_instance_id(char output[17]) {
+    unsigned char random_bytes[8];
+    size_t generated = 0;
+    while (generated < sizeof random_bytes) {
+        ssize_t count = getrandom(random_bytes + generated,
+                                  sizeof random_bytes - generated, 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return -1;
+        generated += (size_t)count;
+    }
+    static const char digits[] = "0123456789abcdef";
+    for (size_t index = 0; index < sizeof random_bytes; index++) {
+        output[index * 2] = digits[random_bytes[index] >> 4];
+        output[index * 2 + 1] = digits[random_bytes[index] & 0x0f];
+    }
+    output[16] = 0;
+    return 0;
+}
+
+static int publish_status(const char *kind, int complete, const char *instance) {
     if (!capture_status_path) return 0;
-    char final_path[PATH_MAX], temporary_path[PATH_MAX], line[64];
+    char final_path[PATH_MAX], temporary_path[PATH_MAX], line[96];
     long pid = (long)getpid();
-    int final_length = snprintf(final_path, sizeof final_path, "%s.%s.%ld",
-                                capture_status_path, kind, pid);
-    int temporary_length = snprintf(temporary_path, sizeof temporary_path, "%s.tmp.%s.%ld",
-                                   capture_status_path, kind, pid);
+    int final_length = snprintf(final_path, sizeof final_path, "%s.%s.%ld.%s",
+                                capture_status_path, kind, pid, instance);
+    int temporary_length = snprintf(temporary_path, sizeof temporary_path,
+                                   "%s.tmp.%s.%ld.%s",
+                                   capture_status_path, kind, pid, instance);
     if (final_length < 0 || final_length >= (int)sizeof final_path ||
         temporary_length < 0 || temporary_length >= (int)sizeof temporary_path)
         return -1;
     int length;
     if (strcmp(kind, "started") == 0)
-        length = snprintf(line, sizeof line, "started pid=%ld\n", pid);
+        length = snprintf(line, sizeof line, "started pid=%ld instance=%s\n",
+                          pid, instance);
     else
-        length = snprintf(line, sizeof line, "complete=%d pid=%ld\n", complete, pid);
+        length = snprintf(line, sizeof line, "complete=%d pid=%ld instance=%s\n",
+                          complete, pid, instance);
     if (length < 0 || length >= (int)sizeof line) return -1;
 
     unlink(final_path);
@@ -147,57 +172,58 @@ static int publish_status(const char *kind, int complete) {
 }
 
 static void open_capture_out_locked(void) {
-    const char *path = getenv("NV_CAPTURE_OUT");
+    const char *path = capture_status_path ? capture_out_path : getenv("NV_CAPTURE_OUT");
     output_pid = getpid();
     writer_pid = 0;
     completion_published = 0;
     capture_failed = 0;
-    if (path) {
+    out_fd = -1;
+    out_owned = 0;
+    if (path && *path) {
         int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
         if (fd >= 0) {
-            out = fdopen(fd, "a");
-            if (out) {
-                out_fd = fd;
-                setvbuf(out, NULL, _IOFBF, 1 << 16);
-            } else {
-                close(fd);
-            }
-        }
-        if (!out) {
+            out_fd = fd;
+            out_owned = 1;
+        } else {
             capture_failed = 1;
             report_failure("transcript-open");
         }
+    } else if (!capture_status_path) {
+        out_fd = STDERR_FILENO;
     } else {
-        out = fopen("/dev/stderr", "a");
-        if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
+        capture_failed = 1;
+        report_failure("transcript-path");
     }
 }
 
-static void ensure_writer(void) {
+static int ensure_writer(void) {
     pid_t pid = getpid();
+    int ready = 0;
     pthread_mutex_lock(&lock);
     if (output_pid != pid) {
-        /* A forked child must not flush or reuse the parent's copied stdio state. */
-        out_fd = -1;
-        out = NULL;
+        if (out_owned && out_fd >= 0) close(out_fd);
         open_capture_out_locked();
     }
     if (writer_pid != pid) {
+        if (make_instance_id(instance_id) != 0) {
+            capture_failed = 1;
+            report_failure("writer-instance");
+            pthread_mutex_unlock(&lock);
+            return -1;
+        }
         writer_pid = pid;
-        if (publish_status("started", 0) != 0) {
+        if (publish_status("started", 0, instance_id) != 0) {
             capture_failed = 1;
             report_failure("writer-registration");
         }
     }
+    ready = writer_pid == pid && out_fd >= 0;
     pthread_mutex_unlock(&lock);
+    return ready ? 0 : -1;
 }
 
 static void prepare_fork(void) {
     pthread_mutex_lock(&lock);
-    if (out && (fflush(out) != 0 || ferror(out))) {
-        capture_failed = 1;
-        report_failure("fork-prepare-flush");
-    }
 }
 
 static void parent_fork(void) {
@@ -206,12 +232,12 @@ static void parent_fork(void) {
 
 static void child_fork(void) {
     pthread_mutex_unlock(&lock);
-    /* The prepare hook flushed the copied stdio buffer.  Leave its FILE
-     * object registered for process-exit cleanup, but stop using it here. */
+    if (out_owned && out_fd >= 0) close(out_fd);
     out_fd = -1;
-    out = NULL;
+    out_owned = 0;
     output_pid = 0;
     writer_pid = 0;
+    instance_id[0] = 0;
     capture_failed = 0;
     completion_published = 0;
     ioctl_once = (pthread_once_t)PTHREAD_ONCE_INIT;
@@ -231,6 +257,7 @@ static int parse_channel_fd(const char *text) {
 
 __attribute__((constructor)) static void init_capture(void) {
     capture_status_path = getenv("NV_CAPTURE_STATUS");
+    capture_out_path = getenv("NV_CAPTURE_OUT");
     if (capture_status_path) {
         failure_fd = parse_channel_fd(getenv("NV_CAPTURE_FAILURE_FD"));
         fork_fd = parse_channel_fd(getenv("NV_CAPTURE_FORK_FD"));
@@ -249,12 +276,12 @@ __attribute__((destructor)) static void finish_capture_out(void) {
         pthread_mutex_unlock(&lock);
         return;
     }
-    if (out && (fflush(out) != 0 || ferror(out) || fsync(fileno(out)) != 0)) {
+    if (out_owned && out_fd >= 0 && fsync(out_fd) != 0) {
         capture_failed = 1;
         report_failure("transcript-flush");
     }
     completion_published = 1;
-    if (publish_status("done", capture_failed ? 0 : 1) != 0) {
+    if (publish_status("done", capture_failed ? 0 : 1, instance_id) != 0) {
         capture_failed = 1;
         report_failure("writer-completion");
     }
@@ -274,21 +301,100 @@ static size_t safe_read(const void *p, void *dst, size_t n) {
     return done;
 }
 
-static void hex(const unsigned char *b, size_t n) {
-    for (size_t i = 0; i < n; i++) fprintf(out, "%02x", b[i]);
+struct capture_buffer {
+    char *data;
+    size_t length;
+    size_t capacity;
+};
+
+static void buffer_free(struct capture_buffer *buffer) {
+    free(buffer->data);
+    buffer->data = NULL;
+    buffer->length = 0;
+    buffer->capacity = 0;
 }
 
-static void json_str(const char *s) {
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p == '"' || *p == '\\') {
-            fputc('\\', out);
-            fputc(*p, out);
-        } else if (*p < 0x20) {
-            fprintf(out, "\\u%04x", *p);
-        } else {
-            fputc(*p, out);
+static int buffer_reserve(struct capture_buffer *buffer, size_t additional) {
+    if (additional > SIZE_MAX - buffer->length - 1) return -1;
+    size_t required = buffer->length + additional + 1;
+    if (required <= buffer->capacity) return 0;
+    size_t capacity = buffer->capacity ? buffer->capacity : 4096;
+    while (capacity < required) {
+        if (capacity > SIZE_MAX / 2) {
+            capacity = required;
+            break;
+        }
+        capacity *= 2;
+    }
+    char *data = realloc(buffer->data, capacity);
+    if (!data) return -1;
+    buffer->data = data;
+    buffer->capacity = capacity;
+    return 0;
+}
+
+static int buffer_append_bytes(struct capture_buffer *buffer,
+                               const char *data, size_t length) {
+    if (buffer_reserve(buffer, length) != 0) return -1;
+    memcpy(buffer->data + buffer->length, data, length);
+    buffer->length += length;
+    buffer->data[buffer->length] = 0;
+    return 0;
+}
+
+static int buffer_append_text(struct capture_buffer *buffer, const char *text) {
+    return buffer_append_bytes(buffer, text, strlen(text));
+}
+
+static int buffer_append_format(struct capture_buffer *buffer, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    va_list copy;
+    va_copy(copy, args);
+    int needed = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    if (needed < 0) {
+        va_end(args);
+        return -1;
+    }
+    if (buffer_reserve(buffer, (size_t)needed) != 0) {
+        va_end(args);
+        return -1;
+    }
+    int written = vsnprintf(buffer->data + buffer->length,
+                            buffer->capacity - buffer->length, format, args);
+    va_end(args);
+    if (written != needed) return -1;
+    buffer->length += (size_t)written;
+    return 0;
+}
+
+static int buffer_append_hex(struct capture_buffer *buffer,
+                             const unsigned char *data, size_t length) {
+    static const char digits[] = "0123456789abcdef";
+    if (buffer_reserve(buffer, length * 2) != 0) return -1;
+    for (size_t index = 0; index < length; index++) {
+        buffer->data[buffer->length++] = digits[data[index] >> 4];
+        buffer->data[buffer->length++] = digits[data[index] & 0x0f];
+    }
+    buffer->data[buffer->length] = 0;
+    return 0;
+}
+
+static int buffer_append_json_string(struct capture_buffer *buffer, const char *text) {
+    if (buffer_append_text(buffer, "\"") != 0) return -1;
+    for (const unsigned char *cursor = (const unsigned char *)text; *cursor; cursor++) {
+        if (*cursor == '"' || *cursor == '\\') {
+            if (buffer_append_text(buffer, "\\") != 0 ||
+                buffer_append_bytes(buffer, (const char *)cursor, 1) != 0)
+                return -1;
+        } else if (*cursor < 0x20) {
+            if (buffer_append_format(buffer, "\\u%04x", *cursor) != 0) return -1;
+        } else if (buffer_append_bytes(buffer, (const char *)cursor, 1) != 0) {
+            return -1;
         }
     }
+    return buffer_append_text(buffer, "\"");
 }
 
 int ioctl(int fd, unsigned long req, ...) {
@@ -321,7 +427,7 @@ int ioctl(int fd, unsigned long req, ...) {
         return real_ioctl(fd, req, arg);
     }
 
-    ensure_writer();
+    int writer_ready = ensure_writer();
     unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
     size_t size = (req >> 16) & 0x3fff;
     int is_rm = type == 'F';
@@ -333,7 +439,7 @@ int ioctl(int fd, unsigned long req, ...) {
     static __thread unsigned char top_in[1024], top_out[1024], pin[1 << 16], pout[1 << 16];
     size_t top_in_n = 0, plen = 0;
     uint64_t pptr = 0;
-    if (out) {
+    if (writer_ready == 0) {
         top_in_n = safe_read(arg, top_in, cap);
         if (is_rm && (nr == 0x2a || nr == 0x2b)) {
             uint32_t l = 0;
@@ -375,34 +481,41 @@ int ioctl(int fd, unsigned long req, ...) {
     long long dur_ns = (long long)(ts1.tv_sec - ts0.tv_sec) * 1000000000LL + (long long)(ts1.tv_nsec - ts0.tv_nsec);
     if (dur_ns < 0) dur_ns = 0;
 
-    if (out) {
+    if (writer_ready == 0) {
         size_t top_out_n = safe_read(arg, top_out, cap);
         size_t pout_n = plen ? safe_read((void *)(uintptr_t)pptr, pout, plen) : 0;
         pthread_mutex_lock(&lock);
-        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dur_ns\":%lld,\"dev\":\"",
-                seq++, (long)syscall(SYS_gettid), dur_ns);
-        json_str(dev);
-        fprintf(out, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
-                req, nr, rc, rc < 0 ? err : 0);
-        hex(top_in, top_in_n);
-        fprintf(out, "\",\"out\":\"");
-        hex(top_out, top_out_n);
-        fprintf(out, "\"");
-        if (plen) {
-            fprintf(out, ",\"pin\":\"");
-            hex(pin, pin_n);
-            fprintf(out, "\",\"pout\":\"");
-            hex(pout, pout_n);
-            fprintf(out, "\"");
+        struct capture_buffer record = {0};
+        int build_failed =
+            buffer_append_format(&record, "{\"seq\":%lu,\"tid\":%ld,\"dur_ns\":%lld,\"dev\":",
+                                 seq++, (long)syscall(SYS_gettid), dur_ns) != 0 ||
+            buffer_append_json_string(&record, dev) != 0 ||
+            buffer_append_format(&record, ",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
+                                 req, nr, rc, rc < 0 ? err : 0) != 0 ||
+            buffer_append_hex(&record, top_in, top_in_n) != 0 ||
+            buffer_append_text(&record, "\",\"out\":\"") != 0 ||
+            buffer_append_hex(&record, top_out, top_out_n) != 0 ||
+            buffer_append_text(&record, "\"") != 0;
+        if (!build_failed && plen) {
+            build_failed =
+                buffer_append_text(&record, ",\"pin\":\"") != 0 ||
+                buffer_append_hex(&record, pin, pin_n) != 0 ||
+                buffer_append_text(&record, "\",\"pout\":\"") != 0 ||
+                buffer_append_hex(&record, pout, pout_n) != 0 ||
+                buffer_append_text(&record, "\"") != 0;
         }
-        fprintf(out, "}\n");
-        if (fflush(out) != 0 || ferror(out)) {
+        if (!build_failed) build_failed = buffer_append_text(&record, "}\n") != 0;
+        if (build_failed) {
+            capture_failed = 1;
+            report_failure("transcript-buffer");
+        } else if (write_all_fd(out_fd, record.data, record.length) != 0) {
             capture_failed = 1;
             report_failure("transcript-write");
         }
+        buffer_free(&record);
         if (completion_published) {
             capture_failed = 1;
-            if (publish_status("done", 0) != 0) {
+            if (publish_status("done", 0, instance_id) != 0) {
                 capture_failed = 1;
                 report_failure("writer-late-write");
             }

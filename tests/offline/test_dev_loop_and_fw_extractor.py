@@ -22,10 +22,10 @@ def fake_capture_writer(root: Path) -> Path:
     writer.write_text(
         "#!/bin/sh\n"
         "pid=$$\n"
-        "printf 'started pid=%s\\n' \"$pid\" > "
-        "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
-        "printf 'complete=1 pid=%s\\n' \"$pid\" > "
-        "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+        "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
+        "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
+        "printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
+        "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
         "exec \"$@\"\n"
     )
     writer.chmod(0o755)
@@ -339,10 +339,10 @@ class TestDevLoopScripts(unittest.TestCase):
             workload.write_text(
                 "#!/bin/sh\n"
                 "pid=$$\n"
-                "printf 'started pid=%s\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.started.$pid\"\n"
-                "printf 'complete=1 pid=%s\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.done.$pid\"\n"
+                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
+                "printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
                 "printf \"%s\\n\" \"$LD_LIBRARY_PATH\"\n"
                 "printf \"<%s>\\n\" \"$@\"\n"
             )

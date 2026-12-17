@@ -143,7 +143,26 @@ class ReplayDiffTests(unittest.TestCase):
             with mock.patch.object(rd, "_renameat2", side_effect=OSError("no space")):
                 self.assertEqual(rd.main(args), 2)
             self.assertEqual(baseline.read_text(), '["accepted"]\n')
-            self.assertEqual(list(Path(td).glob(f".{baseline.name}.*")), [])
+            self.assertEqual(list(Path(td).glob(".nv-rs-json.*")), [])
+
+    def test_oversized_verdict_count_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gold, ours = root / "g", root / "o"
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            ours.with_suffix(".verdict").write_text(
+                "exit=0 records=" + ("9" * 5000) + " capture=complete sha256=" +
+                hashlib.sha256(ours.read_bytes()).hexdigest() + "\n"
+            )
+            self.assertEqual(
+                rd.main([
+                    "diff", str(gold), "test", str(ours), "--gold-raw",
+                    "--require-verdict",
+                ]),
+                2,
+            )
 
     def test_baseline_aliases_and_shared_identity_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -204,7 +223,7 @@ class ReplayDiffTests(unittest.TestCase):
             ours.write_text(record)
             baseline.write_text('["accepted"]\n')
             os.chown(baseline, os.geteuid(), alternate_groups[0])
-            baseline.chmod(0o660)
+            baseline.chmod(0o640)
             args = [
                 "diff", str(gold), "test", str(ours), "--gold-raw",
                 "--baseline", str(baseline), "--update-baseline",
@@ -213,7 +232,7 @@ class ReplayDiffTests(unittest.TestCase):
             metadata = baseline.stat()
             self.assertEqual(metadata.st_uid, os.geteuid())
             self.assertEqual(metadata.st_gid, alternate_groups[0])
-            self.assertEqual(metadata.st_mode & 0o777, 0o660)
+            self.assertEqual(metadata.st_mode & 0o777, 0o640)
 
     def test_baseline_publication_rejects_a_concurrent_successor(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -228,9 +247,12 @@ class ReplayDiffTests(unittest.TestCase):
                 "--baseline", str(baseline), "--update-baseline",
             ]
             real_rename = rd._renameat2
+            exchanges = 0
 
             def install_successor(old_dir_fd, old_name, new_dir_fd, new_name, flags):
-                if flags == rd.RENAME_EXCHANGE:
+                nonlocal exchanges
+                if flags == rd.RENAME_EXCHANGE and exchanges == 0:
+                    exchanges += 1
                     os.unlink(new_name, dir_fd=new_dir_fd)
                     fd = os.open(
                         new_name,
@@ -249,7 +271,57 @@ class ReplayDiffTests(unittest.TestCase):
             with mock.patch.object(rd, "_renameat2", side_effect=install_successor):
                 self.assertEqual(rd.main(args), 2)
             self.assertEqual(baseline.read_text(), "successor\n")
-            self.assertEqual(list(root.glob(f".{baseline.name}.*")), [])
+            self.assertEqual(list(root.glob(".nv-rs-json.*")), [])
+
+    def test_baseline_rollback_preserves_a_newer_concurrent_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gold, ours, baseline = (root / name for name in ("g", "o", "b"))
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            baseline.write_text('["accepted"]\n')
+            args = [
+                "diff", str(gold), "test", str(ours), "--gold-raw",
+                "--baseline", str(baseline), "--update-baseline",
+            ]
+            real_rename = rd._renameat2
+            exchanges = 0
+
+            def install_file(dir_fd, name, contents):
+                temporary = f".newer.{os.getpid()}"
+                fd = os.open(
+                    temporary,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                try:
+                    os.write(fd, contents)
+                finally:
+                    os.close(fd)
+                os.replace(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+            def race_newer_version(old_dir_fd, old_name, new_dir_fd, new_name, flags):
+                nonlocal exchanges
+                if flags == rd.RENAME_EXCHANGE and exchanges == 0:
+                    exchanges += 1
+                    install_file(new_dir_fd, new_name, b"successor\n")
+                    result = real_rename(
+                        old_dir_fd, old_name, new_dir_fd, new_name, flags
+                    )
+                    install_file(new_dir_fd, new_name, b"newer\n")
+                    return result
+                return real_rename(
+                    old_dir_fd, old_name, new_dir_fd, new_name, flags
+                )
+
+            with mock.patch.object(rd, "_renameat2", side_effect=race_newer_version):
+                self.assertEqual(rd.main(args), 2)
+            self.assertEqual(baseline.read_text(), "newer\n")
+            recovery = list(root.glob(".nv-rs-json.*"))
+            self.assertEqual(len(recovery), 1)
+            self.assertEqual(recovery[0].read_text(), "successor\n")
 
     def test_report_aliases_are_rejected_before_publication(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -276,6 +348,50 @@ class ReplayDiffTests(unittest.TestCase):
             self.assertEqual(rd.main(args), 2)
             self.assertEqual(baseline.read_text(), '["accepted"]\n')
             self.assertEqual(report.stat().st_ino, baseline.stat().st_ino)
+
+    def test_long_baseline_name_uses_a_bounded_temporary_name(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gold, ours = root / "g", root / "o"
+            baseline = root / ("b" * 240)
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            self.assertEqual(
+                rd.main([
+                    "diff", str(gold), "test", str(ours), "--gold-raw",
+                    "--baseline", str(baseline), "--update-baseline",
+                ]),
+                0,
+            )
+            self.assertTrue(baseline.is_file())
+            self.assertEqual(list(root.glob(".nv-rs-json.*")), [])
+
+    def test_group_writable_baseline_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gold, ours, baseline = (root / name for name in ("g", "o", "b"))
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            baseline.write_text('["accepted"]\n')
+            baseline.chmod(0o660)
+            self.assertEqual(
+                rd.main([
+                    "diff", str(gold), "test", str(ours), "--gold-raw",
+                    "--baseline", str(baseline), "--update-baseline",
+                ]),
+                2,
+            )
+            self.assertEqual(baseline.read_text(), '["accepted"]\n')
+
+    def test_named_acl_writer_detection_is_fail_closed(self) -> None:
+        header = struct.pack("<I", 2)
+        user = struct.pack("<HHI", 0x02, 0x02, 1001)
+        mask_write = struct.pack("<HHI", 0x10, 0x07, 0)
+        mask_read = struct.pack("<HHI", 0x10, 0x04, 0)
+        self.assertTrue(rd._acl_has_named_writer(header + user + mask_write))
+        self.assertFalse(rd._acl_has_named_writer(header + user + mask_read))
 
     def test_status_and_not_supported_metrics(self) -> None:
         s1 = rd.step_of(_rm_control_rec(0x20800102, 588, 0, b"\x00" * 16), keep_payload=True)
@@ -369,6 +485,7 @@ ssize_t readlink(const char *path, char *buffer, size_t size) {
         probe_source = r'''
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -378,23 +495,33 @@ ssize_t readlink(const char *path, char *buffer, size_t size) {
 
 int main(int argc, char **argv) {
     int fd = open("/dev/null", O_RDONLY);
-    if (fd < 0 || dup2(fd, 42) < 0) return 2;
-    close(fd);
+    if (fd < 0) return 2;
+    char fd_text[16];
+    snprintf(fd_text, sizeof fd_text, "%d", fd);
+    if (setenv("FAKE_NVIDIA_FD", fd_text, 1) != 0) return 2;
     if (argc < 2) return 2;
     if (strcmp(argv[1], "nofile") == 0) {
         struct rlimit limit = {0, 0};
         if (setrlimit(RLIMIT_NOFILE, &limit) != 0) return 2;
         errno = 0;
-        int result = ioctl(42, 0UL);
+        int result = ioctl(fd, 0UL);
         if (result != 123 || errno != 42) return 3;
         return 0;
     }
-    if (ioctl(42, 0UL) < 0) { }
+    if (ioctl(fd, 0UL) < 0) { }
+    if (strcmp(argv[1], "exec") == 0) {
+        execl(argv[0], argv[0], "afterexec", (char *)NULL);
+        return 4;
+    }
+    if (strcmp(argv[1], "afterexec") == 0) {
+        return 0;
+    }
     pid_t child = fork();
     if (child < 0) return 2;
     if (child == 0) {
-        if (ioctl(42, 0UL) < 0) { }
-        if (strcmp(argv[1], "_exit") == 0) _exit(0);
+        if (strcmp(argv[1], "unset") == 0) unsetenv("NV_CAPTURE_OUT");
+        if (ioctl(fd, 0UL) < 0) { }
+        if (strcmp(argv[1], "_exit") == 0 || strcmp(argv[1], "unset") == 0) _exit(0);
         return 0;
     }
     int status = 0;
@@ -429,7 +556,11 @@ int main(int argc, char **argv) {
                 result = subprocess.run(command, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-            for child_mode, expect_done in (("exit", True), ("_exit", False)):
+            for child_mode, expect_done in (
+                ("exit", True),
+                ("_exit", False),
+                ("unset", False),
+            ):
                 with self.subTest(child_mode=child_mode):
                     transcript = root / f"transcript-{child_mode}.jsonl"
                     status = root / f"status-{child_mode}"
@@ -439,7 +570,6 @@ int main(int argc, char **argv) {
                         env = dict(os.environ)
                         env.update({
                             "LD_PRELOAD": f"{shim_so}:{fake_so}",
-                            "FAKE_NVIDIA_FD": "42",
                             "NV_CAPTURE_OUT": str(transcript),
                             "NV_CAPTURE_STATUS": str(status),
                             "NV_CAPTURE_FAILURE_FD": str(failure_file.fileno()),
@@ -463,17 +593,50 @@ int main(int argc, char **argv) {
                     started = sorted(root.glob(f"{status.name}.started.*"))
                     done = sorted(root.glob(f"{status.name}.done.*"))
                     self.assertEqual(len(started), 2)
-                    self.assertIn(
-                        f"{status.name}.started.{child_pid}",
-                        [path.name for path in started],
-                    )
-                    self.assertEqual(len(done), 2 if expect_done else 1)
-                    self.assertEqual(
-                        (f"{status.name}.done.{child_pid}" in
-                         [path.name for path in done]),
-                        expect_done,
-                    )
+                    child_started = [
+                        path.name for path in started
+                        if path.name.startswith(f"{status.name}.started.{child_pid}.")
+                    ]
+                    child_done = [
+                        path.name for path in done
+                        if path.name.startswith(f"{status.name}.done.{child_pid}.")
+                    ]
+                    self.assertEqual(len(child_started), 1)
+                    self.assertEqual(len(child_done), 1 if expect_done else 0)
                     self.assertEqual(len(transcript.read_text().splitlines()), 2)
+
+            transcript = root / "exec-transcript.jsonl"
+            status = root / "exec-status"
+            failure = root / "exec-failure"
+            forks = root / "exec-forks"
+            with failure.open("w+") as failure_file, forks.open("w+") as fork_file:
+                env = dict(os.environ)
+                env.update({
+                    "LD_PRELOAD": f"{shim_so}:{fake_so}",
+                    "NV_CAPTURE_OUT": str(transcript),
+                    "NV_CAPTURE_STATUS": str(status),
+                    "NV_CAPTURE_FAILURE_FD": str(failure_file.fileno()),
+                    "NV_CAPTURE_FORK_FD": str(fork_file.fileno()),
+                })
+                result = subprocess.run(
+                    [str(probe), "exec"],
+                    env=env,
+                    pass_fds=(failure_file.fileno(), fork_file.fileno()),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                failure_file.seek(0)
+                fork_file.seek(0)
+                self.assertEqual(failure_file.read(), "")
+                self.assertEqual(fork_file.read(), "")
+            started = sorted(root.glob(f"{status.name}.started.*"))
+            done = sorted(root.glob(f"{status.name}.done.*"))
+            self.assertEqual(len(started), 2)
+            self.assertEqual(len(done), 1)
+            self.assertNotEqual(started[0].name, started[1].name)
+            self.assertEqual(len(transcript.read_text().splitlines()), 2)
 
             transcript = root / "nofile-transcript.jsonl"
             status = root / "nofile-status"
