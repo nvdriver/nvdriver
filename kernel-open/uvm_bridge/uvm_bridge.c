@@ -172,6 +172,12 @@ static struct nv_rs_bridge_chan g_bridge_chans[NV_RS_BRIDGE_MAX_CHANNELS];
 static atomic_t g_pbdma_poll_active = ATOMIC_INIT(0);
 static struct UvmOpsUvmEvents g_uvm_ops;
 static atomic_t g_uvm_ops_valid = ATOMIC_INIT(0);
+/* Stock UVM ABI learned at registration: -1 unseen, 0 = 580, 1 = 620.
+ * RegisterUvmEvents exists only in R620 stock, so seeing it is conclusive
+ * (sticky 1); a direct RegisterUvmCallbacks fills 580 only while unseen.
+ * RetainChannel refuses a mismatch instead of writing this build's
+ * UvmGpuChannelInstanceInfo layout into the other release's buffer. */
+static atomic_t g_consumer_abi = ATOMIC_INIT(-1);
 
 static void bridge_pbdma_poll_fn(struct work_struct *w);
 static DECLARE_DELAYED_WORK(g_pbdma_work, bridge_pbdma_poll_fn);
@@ -516,7 +522,7 @@ static inline void *u2h(u64 v) { return (void *)(uintptr_t)v; }
 
 #include "uvm_bridge_exports.h"
 
-NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps)
+static NV_STATUS bridge_register_uvm_callbacks(struct UvmOpsUvmEvents *importedUvmOps, int consumer_abi)
 {
 	NV_STATUS st;
 
@@ -527,14 +533,24 @@ NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvm
 		g_uvm_ops = *importedUvmOps;
 		smp_wmb();
 		atomic_set(&g_uvm_ops_valid, 1);
+		if (consumer_abi)
+			atomic_set(&g_consumer_abi, 1);
+		else if (atomic_read(&g_consumer_abi) < 0)
+			atomic_set(&g_consumer_abi, 0);
 	}
 	return st;
+}
+
+NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps)
+{
+	return bridge_register_uvm_callbacks(importedUvmOps, 0);
 }
 EXPORT_SYMBOL(nvUvmInterfaceRegisterUvmCallbacks);
 
 void nvUvmInterfaceDeRegisterUvmOps(void)
 {
 	atomic_set(&g_uvm_ops_valid, 0);
+	atomic_set(&g_consumer_abi, -1);
 	atomic_set(&g_pbdma_poll_active, 0);
 	cancel_delayed_work_sync(&g_pbdma_work);
 	memset(&g_uvm_ops, 0, sizeof(g_uvm_ops));
@@ -1398,7 +1414,7 @@ NV_STATUS nvUvmInterfaceRegisterUvmEvents(struct UvmEventsLinux *importedEvents)
 	ops.resume = importedEvents->resume;
 	ops.drainP2P = importedEvents->drainP2P;
 	ops.resumeP2P = importedEvents->resumeP2P;
-	st = nvUvmInterfaceRegisterUvmCallbacks(&ops);
+	st = bridge_register_uvm_callbacks(&ops, 1);
 	if (st == NV_OK)
 		g_uvm_events_registered = true;
 	mutex_unlock(&g_uvm_events_lock);
@@ -1505,6 +1521,19 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 
 	if (!retainedChannel || !channelInstanceInfo)
 		return NV_ERR_INVALID_ARGUMENT;
+	{
+		const int consumer_abi = atomic_read(&g_consumer_abi);
+#ifdef NV_RS_UVM_ABI_620
+		const int bridge_abi = 1;
+#else
+		const int bridge_abi = 0;
+#endif
+		if (consumer_abi >= 0 && consumer_abi != bridge_abi) {
+			pr_err("nv_rs_uvm_bridge: RetainChannel refused: stock UVM ABI %d, bridge ABI %d; load the matching pair\n",
+			       consumer_abi, bridge_abi);
+			return NV_ERR_INVALID_STATE;
+		}
+	}
 	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
 					    &inst_base, &runlist, &chid, &tsg_id,
 					    &engine_type, &ctx_vram, &ctx_size, uuid,
