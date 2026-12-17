@@ -7993,8 +7993,10 @@ impl LiveEngine {
         for m in self.tsg_gr_mappings.iter_mut() {
             if m.group_id == group_id && m.pde3 == pde3 {
                 m.ctx_va = ctx_va;
-                m.main_sz = main_sz;
-                m.global_pending = global_pending;
+                if main_sz != 0 {
+                    m.main_sz = main_sz;
+                }
+                m.global_pending |= global_pending;
                 return;
             }
         }
@@ -8028,6 +8030,69 @@ impl LiveEngine {
         true
     }
 
+    #[inline(never)]
+    fn try_evict_pending_gr_instances(
+        &mut self,
+        group_id: u32,
+        channels: Option<&dyn RunlistOwner>,
+    ) -> bool {
+        let has_evict_pending = self
+            .bound_gr_instances
+            .iter()
+            .any(|b| b.group_id == group_id && b.evict_pending);
+        if !has_evict_pending {
+            return true;
+        }
+        if !self.active || self.pci.is_null() {
+            return false;
+        }
+        if channels.is_none()
+            && self
+                .bound_gr_instances
+                .iter()
+                .any(|b| b.group_id == group_id && b.evict_pending && b.restore_enable)
+        {
+            return false;
+        }
+        let b_len = self.bound_gr_instances.len();
+        for idx in 0..b_len {
+            let b = self.bound_gr_instances.as_slice()[idx];
+            if b.group_id == group_id && b.evict_pending {
+                let _ = self.disable(self.gpu_id, b.channel);
+            }
+        }
+        let should_reenable = |b: &BoundGrInstance, gpu_id: u32| -> bool {
+            b.restore_enable
+                && channels.is_some_and(|ch| {
+                    ch.is_channel_instance_enabled(gpu_id, b.channel, b.instance_addr)
+                })
+        };
+        let Ok(sched) = self.preempt_and_disable_runlist(0) else {
+            for idx in 0..b_len {
+                let b = self.bound_gr_instances.as_slice()[idx];
+                if b.group_id == group_id && b.evict_pending && should_reenable(&b, self.gpu_id) {
+                    let _ = self.enable(self.gpu_id, b.channel);
+                }
+            }
+            return false;
+        };
+        for idx in 0..b_len {
+            let b = self.bound_gr_instances.as_slice()[idx];
+            if b.group_id == group_id && b.evict_pending {
+                self.pramin_write32(b.instance_addr + 0x210, 0x4);
+                self.pramin_write32(b.instance_addr + 0x214, 0);
+                if should_reenable(&b, self.gpu_id) {
+                    let _ = self.enable(self.gpu_id, b.channel);
+                }
+            }
+        }
+        self.flush_bus();
+        self.bound_gr_instances
+            .retain_unordered(|b| !(b.group_id == group_id && b.evict_pending));
+        self.reenable_runlist(0, sched);
+        true
+    }
+
     fn try_complete_tsg_gr_ctx_release(
         &mut self,
         group_id: u32,
@@ -8050,51 +8115,14 @@ impl LiveEngine {
         {
             return false;
         }
-        let has_evict_pending = self
+        let had_evict_pending = self
             .bound_gr_instances
             .iter()
             .any(|b| b.group_id == group_id && b.evict_pending);
-        if has_evict_pending {
-            if !self.active || self.pci.is_null() {
+        if had_evict_pending {
+            if !self.try_evict_pending_gr_instances(group_id, channels) {
                 return false;
             }
-            let b_len = self.bound_gr_instances.len();
-            for idx in 0..b_len {
-                let b = self.bound_gr_instances.as_slice()[idx];
-                if b.group_id == group_id && b.evict_pending {
-                    let _ = self.disable(self.gpu_id, b.channel);
-                }
-            }
-            let should_reenable = |b: &BoundGrInstance, gpu_id: u32| -> bool {
-                b.restore_enable
-                    && channels.is_some_and(|ch| {
-                        ch.is_channel_instance_enabled(gpu_id, b.channel, b.instance_addr)
-                    })
-            };
-            let Ok(sched) = self.preempt_and_disable_runlist(0) else {
-                for idx in 0..b_len {
-                    let b = self.bound_gr_instances.as_slice()[idx];
-                    if b.group_id == group_id && b.evict_pending && should_reenable(&b, self.gpu_id)
-                    {
-                        let _ = self.enable(self.gpu_id, b.channel);
-                    }
-                }
-                return false;
-            };
-            for idx in 0..b_len {
-                let b = self.bound_gr_instances.as_slice()[idx];
-                if b.group_id == group_id && b.evict_pending {
-                    self.pramin_write32(b.instance_addr + 0x210, 0x4);
-                    self.pramin_write32(b.instance_addr + 0x214, 0);
-                    if should_reenable(&b, self.gpu_id) {
-                        let _ = self.enable(self.gpu_id, b.channel);
-                    }
-                }
-            }
-            self.flush_bus();
-            self.bound_gr_instances
-                .retain_unordered(|b| b.group_id != group_id);
-            self.reenable_runlist(0, sched);
         } else if self.tsg_gr_ctxs.as_slice()[slot_idx].retire_unconfirmed {
             if !self.active
                 || self.pci.is_null()
@@ -8147,7 +8175,10 @@ impl LiveEngine {
                 slot.release_requested = true;
             }
         }
-        let _ = self.try_complete_tsg_gr_ctx_release(group_id, channels);
+        if !self.try_complete_tsg_gr_ctx_release(group_id, channels) {
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::uvm_interface_ffi::queue_backing_reclaim();
+        }
     }
 
     #[inline(never)]
@@ -8159,10 +8190,14 @@ impl LiveEngine {
         let len = self.tsg_gr_ctxs.len();
         for idx in 0..len {
             let slot = self.tsg_gr_ctxs.as_slice()[idx];
-            if slot.active
-                && slot.release_requested
-                && !self.try_complete_tsg_gr_ctx_release(slot.group_id, channels)
-            {
+            if !slot.active {
+                continue;
+            }
+            if slot.release_requested {
+                if !self.try_complete_tsg_gr_ctx_release(slot.group_id, channels) {
+                    pending = true;
+                }
+            } else if !self.try_evict_pending_gr_instances(slot.group_id, channels) {
                 pending = true;
             }
         }
@@ -10719,10 +10754,12 @@ impl Engine for LiveEngine {
     }
 
     fn group_id_available(&self, _gpu: u32, group: u32) -> bool {
-        !self
-            .tsg_gr_ctxs
+        !self.tsg_gr_ctxs.iter().any(|s| {
+            s.active && (s.retire_unconfirmed || s.release_requested) && s.group_id == group
+        }) && !self
+            .bound_gr_instances
             .iter()
-            .any(|s| s.active && s.retire_unconfirmed && s.group_id == group)
+            .any(|b| b.group_id == group && b.evict_pending)
     }
 
     fn has_retained_rm_gr_ctx_in_pdb(&self, _gpu: u32, space_pdb: u64) -> bool {
@@ -10743,7 +10780,7 @@ impl Engine for LiveEngine {
 
     fn release_group_rm_gr_ctx(&mut self, _gpu: u32, group: u32, channels: &dyn RunlistOwner) {
         self.mark_tsg_gr_ctx_retire_unconfirmed(group, true);
-        let _ = self.try_complete_tsg_gr_ctx_release(group, Some(channels));
+        self.release_tsg_gr_ctx(group, Some(channels));
     }
 
     fn retry_retained_rm_gr_ctxs(&mut self, _gpu: u32, channels: &dyn RunlistOwner) {
@@ -11573,7 +11610,11 @@ impl Engine for LiveEngine {
                         b.restore_enable = object.restore_enable;
                     }
                 }
-                self.mark_tsg_gr_ctx_retire_unconfirmed(object.group, object.release_rm_ctx);
+                if object.release_rm_ctx {
+                    self.mark_tsg_gr_ctx_retire_unconfirmed(object.group, true);
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::uvm_interface_ffi::queue_backing_reclaim();
                 return;
             }
         }
@@ -25326,6 +25367,109 @@ mod tests {
                 }),
                 "RC-disabled channel re-enabled on successful retry"
             );
+
+            // Mixed-TSG eviction (`release_rm_ctx = false`, `restore_enable = true`):
+            // 1) failed eviction queues background reclaim independently of `HAS_PENDING_BACKINGS`;
+            // 2) ownerless retry (`None`) defers eviction rather than disabling CCSR without an owner;
+            // 3) owner-backed retry (`Some(&EnabledChannelOwner)`) evicts WFI and restores CCSR enable
+            //    while keeping the TSG GR context and MAIN/global mappings reserved;
+            // 4) unconfirmed sibling global-remap failure preserves existing `main_sz`, and a failed
+            //    `release_group_rm_gr_ctx` queues background reclaim and later unmaps MAIN + globals.
+            struct EnabledChannelOwner;
+            impl RunlistOwner for EnabledChannelOwner {
+                fn submit_runlist(
+                    &self,
+                    _: &mut dyn Engine,
+                    _: u32,
+                    _: u32,
+                ) -> nv_rs_abi::NvStatus {
+                    status::OK
+                }
+                fn is_channel_instance_enabled(&self, _: u32, _: u32, _: u64) -> bool {
+                    true
+                }
+            }
+            let mut mixed_rm_obj = enabled_obj;
+            mixed_rm_obj.release_rm_ctx = false;
+            assert_eq!(eng.gr_object_alloc(gpu_id, &mixed_rm_obj), status::OK);
+            let _ = eng.enable(gpu_id, mixed_rm_obj.channel);
+            let queued_before_evict =
+                crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get());
+            mock.with(|m| m.tsg_preempt_read = Ok(u32::MAX));
+            eng.gr_object_free(gpu_id, &mixed_rm_obj);
+            assert!(
+                crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get())
+                    > queued_before_evict,
+                "failed mixed-TSG eviction must schedule background reclaim"
+            );
+            mock.with(|m| {
+                m.tsg_preempt_read = Ok(0);
+                m.runlist_preempt_val = 0;
+                m.ccsr_writes.clear();
+            });
+            // Ownerless retry must defer eviction without disabling CCSR.
+            assert!(eng.retry_quarantined_tsg_gr_ctxs(None));
+            assert!(
+                mock.with(|m| !m.ccsr_writes.iter().any(|&(off, _)| off == ccsr_reg)),
+                "ownerless retry touched CCSR on a restore_enable pending eviction"
+            );
+            assert!(!eng.group_id_available(gpu_id, 3));
+            assert_eq!(
+                eng.gr_object_alloc(gpu_id, &mixed_rm_obj),
+                status::STATE_IN_USE
+            );
+            // Retry with `EnabledChannelOwner` clears eviction debt, restores CCSR enable,
+            // and keeps TSG GR context + mappings reserved (`!release_requested`).
+            assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledChannelOwner)));
+            assert!(
+                mock.with(|m| {
+                    m.ccsr_writes
+                        .iter()
+                        .any(|&(off, val)| off == ccsr_reg && (val & (1 << 10)) != 0)
+                }),
+                "live enabled channel was not re-enabled after pending eviction completed"
+            );
+            assert!(
+                eng.tsg_gr_ctxs
+                    .iter()
+                    .any(|s| s.active && !s.release_requested && s.group_id == 3)
+            );
+            assert!(eng.has_retained_rm_gr_ctx_in_pdb(gpu_id, 0));
+            // Re-allocating RM GR object on the same channel now succeeds.
+            assert_eq!(eng.gr_object_alloc(gpu_id, &mixed_rm_obj), status::OK);
+
+            // Simulate an unconfirmed global-remap failure during a sibling join on `(group: 3, pde3)`
+            // and verify existing `main_sz` is preserved.
+            eng.upsert_tsg_gr_mapping(3, pde3, ctx_va, 0, true);
+            assert!(
+                eng.tsg_gr_mappings
+                    .iter()
+                    .any(|m| m.group_id == 3 && m.pde3 == pde3 && m.main_sz != 0),
+                "global-remap failure record overwrote existing MAIN mapping size"
+            );
+            eng.gr_object_free(gpu_id, &mixed_rm_obj);
+            let queued_before_rel =
+                crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get());
+            mock.with(|m| m.tsg_preempt_read = Ok(u32::MAX));
+            eng.release_group_rm_gr_ctx(gpu_id, 3, &EnabledChannelOwner);
+            assert!(
+                crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT.with(|c| c.get())
+                    > queued_before_rel,
+                "failed release_group_rm_gr_ctx must schedule background reclaim"
+            );
+            mock.with(|m| m.tsg_preempt_read = Ok(0));
+            assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledChannelOwner)));
+            assert!(eng.group_id_available(gpu_id, 3));
+            assert!(!eng.has_retained_rm_gr_ctx_in_pdb(gpu_id, 0));
+            for va in [GOLDEN_BUNDLE_CB_VA, GOLDEN_PAGEPOOL_VA, ctx_va] {
+                if let Some(leaf) = eng.walk_v2_pte4k_checked(pde3, va).unwrap() {
+                    assert_eq!(
+                        mock.with(|m| m.read64(leaf + ((va >> 12) & 0x1ff) * 8)),
+                        0,
+                        "MAIN or global PTE remained mapped at {va:#x} after release"
+                    );
+                }
+            }
 
             // Also verify stop_channel_context returns ChannelStop::Unconfirmed when TSG preempt fails,
             // AND stop_channel_context_by_cid reports ChannelStop::Unconfirmed when the channel has

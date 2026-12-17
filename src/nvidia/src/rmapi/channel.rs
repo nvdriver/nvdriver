@@ -3300,6 +3300,7 @@ impl<A: RmAlloc> Table<A> {
             if graphics && !external && self.has_group_rm_gr_object(client, channel.group) {
                 let gr_obj =
                     Self::sibling_gr_object(channel.group_id, &channel, false, true, false);
+                engine.retry_retained_rm_gr_ctxs(channel.gpu, self);
                 let result = engine.gr_object_alloc(channel.gpu, &gr_obj);
                 if result != status::OK {
                     return result;
@@ -3629,6 +3630,8 @@ impl<A: RmAlloc> Table<A> {
             rm_managed_gr = !external_space;
             let first_rm_in_group =
                 !external_space && !self.has_group_rm_gr_object(request.client, ch_group);
+            let release_on_rollback =
+                first_in_group && !self.has_retiring_group_member(ch_gpu, group.id);
             let primary = GrObject {
                 group: group.id,
                 channel: ch_id,
@@ -3637,7 +3640,7 @@ impl<A: RmAlloc> Table<A> {
                 external_space,
                 first_in_group,
                 unbind_instance: first_rm_in_group,
-                release_rm_ctx: first_in_group && !self.has_retiring_group_member(ch_gpu, group.id),
+                release_rm_ctx: false,
                 restore_enable: ch_enabled,
             };
             let result = {
@@ -3686,6 +3689,9 @@ impl<A: RmAlloc> Table<A> {
                         engine.gr_object_free(ch_gpu, &gr_obj);
                     }
                     engine.gr_object_free(ch_gpu, &primary);
+                    if release_on_rollback {
+                        engine.release_group_rm_gr_ctx(ch_gpu, group.id, self);
+                    }
                     return sibling_st;
                 }
             }

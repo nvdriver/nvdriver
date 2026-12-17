@@ -7531,13 +7531,40 @@ fn rm_managed_graphics_channel_joins_scheduled_group_and_skips_external_siblings
         "unexpected join order: {log:?}"
     );
 
-    // An external-space sibling joining the scheduled group skips `gr-alloc` while binding and enabling in order.
-    let sh_ext = 0x5c00_0071;
-    let ch_ext = 0x5c00_0072;
+    // An external-space graphics channel joining a scheduled nonlegacy group (whose shares are
+    // created before its channels) is rejected with `NOT_SUPPORTED` (`channel.rs:3293-3294`).
+    let nonlegacy_tsg = 0x5c00_0070;
+    let sh_rm = 0x5c00_0071;
+    let sh_ext = 0x5c00_0072;
+    let ch_rm = 0x5c00_0073;
+    let ch_ext = 0x5c00_0074;
+    let obj_3d_nl = 0x5c00_0075;
     assert_eq!(
         world
             .alloc(
-                rm_tsg,
+                DEVICE,
+                nonlegacy_tsg,
+                channel::CLASS_GROUP,
+                &group_params(0, 0, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                nonlegacy_tsg,
+                sh_rm,
+                channel::CLASS_SHARE,
+                &share_params(rm_space, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                nonlegacy_tsg,
                 sh_ext,
                 channel::CLASS_SHARE,
                 &share_params(SPACE, 1, 0)
@@ -7545,29 +7572,41 @@ fn rm_managed_graphics_channel_joins_scheduled_group_and_skips_external_siblings
             .0,
         0
     );
-    world.engine.take();
     assert_eq!(
         world
-            .channel(rm_tsg, ch_ext, &ChannelParams::workload(2, 0, sh_ext))
+            .channel(nonlegacy_tsg, ch_rm, &ChannelParams::workload(2, 0, sh_rm))
             .0,
         0
     );
+    assert_eq!(
+        world
+            .alloc(ch_rm, obj_3d_nl, channel::CLASS_3D_VOLTA, &[])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .control(nonlegacy_tsg, channel::CMD_SCHEDULE, &[1, 0, 0])
+            .0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(
+                nonlegacy_tsg,
+                ch_ext,
+                &ChannelParams::workload(3, 0, sh_ext)
+            )
+            .0,
+        status::NOT_SUPPORTED.0
+    );
     let log_ext = world.engine.take();
     assert!(
-        !log_ext.iter().any(|l| l.starts_with("gr-alloc ")),
-        "external sibling must skip RM gr-alloc: {log_ext:?}"
-    );
-    let ext_bind = log_ext
-        .iter()
-        .position(|l| l.starts_with("bind ch=2 "))
-        .expect("bind ch=2 logged");
-    let ext_enable = log_ext
-        .iter()
-        .position(|l| l == "enable ch=2")
-        .expect("enable ch=2 logged");
-    assert!(
-        ext_bind < ext_enable,
-        "unexpected external join order: {log_ext:?}"
+        !log_ext.iter().any(|l| {
+            l.starts_with("gr-alloc ") || l.starts_with("bind ch=3 ") || l == "enable ch=3"
+        }),
+        "rejected external graphics join must not gr-alloc, bind, or enable ch=3: {log_ext:?}"
     );
 }
 
