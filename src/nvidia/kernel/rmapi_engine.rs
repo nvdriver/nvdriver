@@ -1311,6 +1311,7 @@ pub struct BoundGrInstance {
     pub instance_aperture: Aperture,
     pub evict_pending: bool,
     pub wfi_cleared: bool,
+    pub wfi_restored: bool,
     pub wfi_may_be_torn: bool,
     pub disable_confirmed: bool,
 }
@@ -8399,26 +8400,51 @@ impl LiveEngine {
             owner.channel_owns_instance(gpu_id, b.channel, b.instance_addr)
                 && owner.is_channel_instance_enabled(gpu_id, b.channel, b.instance_addr)
         };
-        // First retry CCSR enable restoration for any records whose WFI clear + flush already
-        // succeeded on an earlier pass, removing records whose enable state is now confirmed.
+        let has_surviving_gr = |b: &BoundGrInstance, gpu_id: u32| -> bool {
+            owner.channel_instance_has_live_rm_gr_object(gpu_id, b.channel, b.instance_addr)
+        };
+        let is_wfi_done = |b: &BoundGrInstance, gpu_id: u32| -> bool {
+            if has_surviving_gr(b, gpu_id) {
+                b.wfi_restored
+            } else {
+                b.wfi_cleared
+            }
+        };
+        // First retry CCSR enable restoration for any records whose WFI clear or surviving-GR
+        // binding restore + flush already succeeded on an earlier pass, settling each record
+        // once its enable state is confirmed.
         let mut idx = 0;
         while idx < self.bound_gr_instances.len() {
             let b = self.bound_gr_instances.as_slice()[idx];
-            if b.group_id == group_id && b.evict_pending && b.wfi_cleared && !b.wfi_may_be_torn {
+            if b.group_id == group_id
+                && b.evict_pending
+                && !b.wfi_may_be_torn
+                && is_wfi_done(&b, self.gpu_id)
+            {
                 if !should_reenable(&b, self.gpu_id) || self.enable_channel_checked(b.channel) {
-                    let last = self.bound_gr_instances.len() - 1;
-                    self.bound_gr_instances.as_mut_slice().swap(idx, last);
-                    let _ = self.bound_gr_instances.pop();
+                    if has_surviving_gr(&b, self.gpu_id) {
+                        let slot = &mut self.bound_gr_instances.as_mut_slice()[idx];
+                        slot.evict_pending = false;
+                        slot.wfi_cleared = false;
+                        slot.wfi_restored = false;
+                        slot.wfi_may_be_torn = false;
+                        slot.disable_confirmed = false;
+                        idx += 1;
+                    } else {
+                        let last = self.bound_gr_instances.len() - 1;
+                        self.bound_gr_instances.as_mut_slice().swap(idx, last);
+                        let _ = self.bound_gr_instances.pop();
+                    }
                     continue;
                 }
             }
             idx += 1;
         }
-        let needs_wfi_clear = self
+        let needs_wfi_op = self
             .bound_gr_instances
             .iter()
-            .any(|b| b.group_id == group_id && b.evict_pending && !b.wfi_cleared);
-        if !needs_wfi_clear {
+            .any(|b| b.group_id == group_id && b.evict_pending && !is_wfi_done(b, self.gpu_id));
+        if !needs_wfi_op {
             return !self
                 .bound_gr_instances
                 .iter()
@@ -8427,7 +8453,7 @@ impl LiveEngine {
         let b_len = self.bound_gr_instances.len();
         for i in 0..b_len {
             let b = self.bound_gr_instances.as_slice()[i];
-            if b.group_id == group_id && b.evict_pending && !b.wfi_cleared {
+            if b.group_id == group_id && b.evict_pending && !is_wfi_done(&b, self.gpu_id) {
                 let dis_ok = if owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr)
                 {
                     self.disable_channel_checked(b.channel)
@@ -8442,7 +8468,7 @@ impl LiveEngine {
                 let b = self.bound_gr_instances.as_slice()[i];
                 if b.group_id == group_id
                     && b.evict_pending
-                    && !b.wfi_cleared
+                    && !is_wfi_done(&b, self.gpu_id)
                     && !b.wfi_may_be_torn
                     && should_reenable(&b, self.gpu_id)
                     && self.enable_channel_checked(b.channel)
@@ -8452,10 +8478,17 @@ impl LiveEngine {
             }
             return false;
         };
+        let group_ctx_live = self
+            .tsg_gr_ctxs
+            .iter()
+            .any(|s| s.active && !s.release_requested && s.group_id == group_id);
+        let group_restore_va = group_ctx_live
+            .then(|| rm_gr_ctx_va(group_id, self.gr_ctx_sizes[0].size))
+            .flatten();
         let mut any_written = false;
         for i in 0..b_len {
             let b = self.bound_gr_instances.as_slice()[i];
-            if b.group_id == group_id && b.evict_pending && !b.wfi_cleared {
+            if b.group_id == group_id && b.evict_pending && !is_wfi_done(&b, self.gpu_id) {
                 if !b.disable_confirmed
                     && owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr)
                 {
@@ -8463,12 +8496,41 @@ impl LiveEngine {
                     self.bound_gr_instances.as_mut_slice()[i].disable_confirmed = dis_ok;
                 }
                 self.bound_gr_instances.as_mut_slice()[i].wfi_may_be_torn = true;
-                let cleared = self
-                    .pramin_write32_checked(b.instance_addr + 0x210, 0x4)
-                    .and_then(|()| self.pramin_write32_checked(b.instance_addr + 0x214, 0))
-                    .is_ok();
-                self.bound_gr_instances.as_mut_slice()[i].wfi_cleared = cleared;
-                any_written |= cleared;
+                if has_surviving_gr(&b, self.gpu_id) {
+                    let restored = group_restore_va.is_some_and(|ctx_va| {
+                        let lo = ((ctx_va as u32) & !0xfff) | 0x4;
+                        let hi = ((ctx_va >> 32) as u32) & 0xff;
+                        self.pramin_write_pair_checked(
+                            (b.instance_addr + 0x214, hi),
+                            (b.instance_addr + 0x210, lo),
+                        )
+                        .is_ok()
+                            && (self.arch_mode.is_legacy_8b_runlist()
+                                || self
+                                    .pramin_read32_checked(b.instance_addr + 0xac)
+                                    .filter(|&v| v != u32::MAX)
+                                    .is_some_and(|ac| {
+                                        self.pramin_write32_checked(
+                                            b.instance_addr + 0xac,
+                                            ac | 0x1_0000,
+                                        )
+                                        .is_ok()
+                                    }))
+                    });
+                    let slot = &mut self.bound_gr_instances.as_mut_slice()[i];
+                    slot.wfi_restored = restored;
+                    slot.wfi_cleared = false;
+                    any_written |= restored;
+                } else {
+                    let cleared = self
+                        .pramin_write32_checked(b.instance_addr + 0x210, 0x4)
+                        .and_then(|()| self.pramin_write32_checked(b.instance_addr + 0x214, 0))
+                        .is_ok();
+                    let slot = &mut self.bound_gr_instances.as_mut_slice()[i];
+                    slot.wfi_cleared = cleared;
+                    slot.wfi_restored = false;
+                    any_written |= cleared;
+                }
             }
         }
         let flush_ok = !any_written || self.flush_bus_checked().is_ok();
@@ -8476,12 +8538,22 @@ impl LiveEngine {
             let mut i = 0;
             while i < self.bound_gr_instances.len() {
                 let b = self.bound_gr_instances.as_slice()[i];
-                if b.group_id == group_id && b.evict_pending && b.wfi_cleared {
+                if b.group_id == group_id && b.evict_pending && is_wfi_done(&b, self.gpu_id) {
                     self.bound_gr_instances.as_mut_slice()[i].wfi_may_be_torn = false;
                     if !should_reenable(&b, self.gpu_id) || self.enable_channel_checked(b.channel) {
-                        let last = self.bound_gr_instances.len() - 1;
-                        self.bound_gr_instances.as_mut_slice().swap(i, last);
-                        let _ = self.bound_gr_instances.pop();
+                        if has_surviving_gr(&b, self.gpu_id) {
+                            let slot = &mut self.bound_gr_instances.as_mut_slice()[i];
+                            slot.evict_pending = false;
+                            slot.wfi_cleared = false;
+                            slot.wfi_restored = false;
+                            slot.wfi_may_be_torn = false;
+                            slot.disable_confirmed = false;
+                            i += 1;
+                        } else {
+                            let last = self.bound_gr_instances.len() - 1;
+                            self.bound_gr_instances.as_mut_slice().swap(i, last);
+                            let _ = self.bound_gr_instances.pop();
+                        }
                         continue;
                     }
                 }
@@ -8489,8 +8561,13 @@ impl LiveEngine {
             }
         } else {
             for b in self.bound_gr_instances.iter_mut() {
-                if b.group_id == group_id && b.evict_pending && b.wfi_cleared && b.wfi_may_be_torn {
+                if b.group_id == group_id
+                    && b.evict_pending
+                    && (b.wfi_cleared || b.wfi_restored)
+                    && b.wfi_may_be_torn
+                {
                     b.wfi_cleared = false;
+                    b.wfi_restored = false;
                 }
             }
         }
@@ -8942,6 +9019,7 @@ impl LiveEngine {
                             b.group_id = object.group;
                             b.evict_pending = true;
                             b.wfi_cleared = false;
+                            b.wfi_restored = false;
                             b.wfi_may_be_torn = true;
                             b.disable_confirmed = disabled;
                         }
@@ -8954,6 +9032,7 @@ impl LiveEngine {
                         instance_aperture: object.instance.aperture,
                         evict_pending: true,
                         wfi_cleared: false,
+                        wfi_restored: false,
                         wfi_may_be_torn: true,
                         disable_confirmed: disabled,
                     });
@@ -8972,6 +9051,7 @@ impl LiveEngine {
                     b.group_id = object.group;
                     b.evict_pending = false;
                     b.wfi_cleared = false;
+                    b.wfi_restored = false;
                     b.wfi_may_be_torn = false;
                     b.disable_confirmed = false;
                 }
@@ -8984,6 +9064,7 @@ impl LiveEngine {
                 instance_aperture: object.instance.aperture,
                 evict_pending: false,
                 wfi_cleared: false,
+                wfi_restored: false,
                 wfi_may_be_torn: false,
                 disable_confirmed: false,
             });
@@ -12582,6 +12663,7 @@ impl Engine for LiveEngine {
                     if b.channel == object.channel && b.instance_addr == object.instance.address {
                         b.evict_pending = true;
                         b.wfi_cleared = wfi_cleared;
+                        b.wfi_restored = false;
                         b.wfi_may_be_torn = torn;
                         b.disable_confirmed = !did_reenable && disable_confirmed;
                     }
@@ -12787,6 +12869,29 @@ impl LiveEnginePool {
         self.engines
             .iter_mut()
             .find(|e| e.active && e.gpu_id == gpu_id)
+    }
+
+    /// True when any engine (active or parked/inactive) for `gpu_id` still holds a pending
+    /// GR instance eviction for `instance_addr`. Attempts bounded recovery first only while
+    /// the matching engine is active; never touches hardware on an inactive engine.
+    pub(crate) fn has_pending_gr_evict_for_instance(
+        &mut self,
+        gpu_id: u32,
+        instance_addr: u64,
+        channels: &dyn RunlistOwner,
+    ) -> bool {
+        let mut pending = false;
+        for eng in self.engines.iter_mut() {
+            if eng.gpu_id == gpu_id && eng.has_pending_gr_evict_for_instance(instance_addr) {
+                if eng.active {
+                    let _ = eng.retry_quarantined_tsg_gr_ctxs(Some(channels));
+                }
+                if eng.has_pending_gr_evict_for_instance(instance_addr) {
+                    pending = true;
+                }
+            }
+        }
+        pending
     }
 
     /// Releases dynamic BAR1 `cookie` on any active or retained-recovery engine matching `gpu_id`.
@@ -26776,6 +26881,14 @@ mod tests {
             node.classes.channels.channel_free(eng, client, ch);
             assert!(node.classes.channels.channel_info(client, ch).is_none());
         }
+        let ch2_id = unsafe { (*rm.node).classes.channels.channel_info(client2, ch2).unwrap().id };
+        let ccsr_ch2_bind = CCSR_BASE + 8 * u64::from(ch2_id);
+        let ccsr_ch2_ctrl = CCSR_BASE + 4 + 8 * u64::from(ch2_id);
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch2_ctrl)), Ok(1));
+        mock.with(|m| {
+            m.ccsr_disables.clear();
+            m.ccsr_unbinds.clear();
+        });
         // `stop_channel_context_by_uvm_pin` must target `ch`'s retiring pin (`Unconfirmed`),
         // NEVER redirecting to or disabling `client2`'s live `ch2` that reused `orig_cid`!
         assert_eq!(
@@ -26795,8 +26908,12 @@ mod tests {
                 .flatten()
                 .any(|c| c.client == client2 && c.handle == ch2 && c.enabled)
         });
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch2_ctrl)), Ok(1));
+        assert!(mock.with(|m| {
+            !m.ccsr_disables.contains(&ccsr_ch2_ctrl) && !m.ccsr_unbinds.contains(&ccsr_ch2_bind)
+        }));
         // Clear runlist busy: `stop_channel_context_by_uvm_pin` reaps the retiring record and reports `Stopped`,
-        // while `client2`'s `ch2` remains enabled and untouched!
+        // while `client2`'s `ch2` remains enabled and untouched in both `Table` and modeled CCSR!
         mock.with(|m| {
             m.runlist_status = 0;
         });
@@ -26813,6 +26930,66 @@ mod tests {
                 .flatten()
                 .any(|c| c.client == client2 && c.handle == ch2 && c.enabled)
         });
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch2_ctrl)), Ok(1));
+        assert!(mock.with(|m| {
+            !m.ccsr_disables.contains(&ccsr_ch2_ctrl) && !m.ccsr_unbinds.contains(&ccsr_ch2_bind)
+        }));
+
+        // Exercise the post-reap pending-GR-eviction debt path on `retained` (both active engine
+        // with failing WFI clear AND parked/inactive engine): must return `Unconfirmed` until
+        // active-engine WFI clear succeeds, then `Stopped`!
+        let pin_info = unsafe { (*rm.node).classes.channels.uvm_pin_info(retained).unwrap() };
+        unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            let _ = eng.bound_gr_instances.push(BoundGrInstance {
+                group_id: 99,
+                channel: ch2_id,
+                instance_addr: pin_info.address,
+                instance_aperture: Aperture::Video,
+                evict_pending: true,
+                wfi_cleared: false,
+                wfi_restored: false,
+                wfi_may_be_torn: true,
+                disable_confirmed: true,
+            });
+        }
+        mock.with(|m| {
+            m.fail_write_phys = Some(pin_info.address + 0x210);
+            m.fail_write_remaining = Some(1);
+        });
+        assert_eq!(
+            unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained, true) },
+            ChannelStop::Unconfirmed
+        );
+        // Park the engine (`active = false`) with hardware writes healthy: parked engine must
+        // still report `Unconfirmed` without touching hardware!
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_write_remaining = None;
+        });
+        unsafe {
+            (*fixture.pool).engines[0].active = false;
+        }
+        assert_eq!(
+            unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained, true) },
+            ChannelStop::Unconfirmed
+        );
+        assert!(unsafe {
+            (*fixture.pool).engines[0].has_pending_gr_evict_for_instance(pin_info.address)
+        });
+        // Re-activate engine: retry completes WFI clear on `pin_info.address` and reports `Stopped`
+        // without touching successor `ch2`'s CCSR!
+        unsafe {
+            (*fixture.pool).engines[0].active = true;
+        }
+        assert_eq!(
+            unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained, true) },
+            ChannelStop::Stopped
+        );
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch2_ctrl)), Ok(1));
+        assert!(mock.with(|m| {
+            !m.ccsr_disables.contains(&ccsr_ch2_ctrl) && !m.ccsr_unbinds.contains(&ccsr_ch2_bind)
+        }));
         unsafe { crate::rmapi_node::uvm_unpin_channel(retained) };
     }
 
@@ -27382,6 +27559,81 @@ mod tests {
             assert_eq!(eng.ce_topo_gr0_sched_restore, None);
             assert_eq!(eng.pending_runlist_reenable_mask, 0);
             assert_eq!(mock.with(|m| m.sched_disabled), 0);
+            assert!(eng.group_id_available(gpu_id, 4));
+
+            // (10) Round-11 check: when a channel already owns a surviving live RM-managed GR
+            //      object (`O1`) and a subsequent bind (`O2`) suffers torn WFI install + failed
+            //      restore, `retry_retained_rm_gr_ctxs` keeps the channel disabled while WFI
+            //      restoration fails, and once WFI writes recover it restores `O1`'s valid WFI
+            //      context pointer + RAMFC bit (NOT clearing WFI to `0x4/0`), keeps the live
+            //      `BoundGrInstance` record, re-enables the channel, and resumes runlist 0!
+            struct SurvivingGrOwner;
+            impl RunlistOwner for SurvivingGrOwner {
+                fn submit_runlist(
+                    &self,
+                    _: &mut dyn Engine,
+                    _: u32,
+                    _: u32,
+                ) -> nv_rs_abi::NvStatus {
+                    status::OK
+                }
+                fn is_channel_instance_enabled(&self, _: u32, _: u32, _: u64) -> bool {
+                    true
+                }
+                fn channel_instance_has_live_rm_gr_object(&self, _: u32, _: u32, _: u64) -> bool {
+                    true
+                }
+            }
+            assert_eq!(eng.gr_object_alloc(gpu_id, &obj_en), status::OK);
+            let _ = eng.enable(gpu_id, obj_en.channel, obj_en.instance);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(1));
+            // Trigger `gr_object_alloc` on already-bound `inst1` (clearing RAMFC bit first so the
+            // fast path does not short-circuit) with torn WFI + failed restore.
+            eng.pramin_write32(inst1 + 0xac, 0);
+            mock.with(|m| {
+                m.fail_write_phys = Some(inst1 + 0x210);
+                m.fail_write_remaining = Some(2);
+            });
+            assert_ne!(eng.gr_object_alloc(gpu_id, &obj_en), status::OK);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(0));
+            // While WFI restore continues to fail, channel stays disabled!
+            mock.with(|m| {
+                m.fail_write_phys = Some(inst1 + 0x210);
+                m.fail_write_remaining = Some(1);
+            });
+            eng.retry_retained_rm_gr_ctxs(gpu_id, &SurvivingGrOwner);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(0));
+            assert!(eng.bound_gr_instances.iter().any(|b| {
+                b.channel == obj_en.channel && b.instance_addr == inst1 && b.evict_pending
+            }));
+            // Clear fault: recovery restores `O1`'s valid WFI + RAMFC, keeps `BoundGrInstance`
+            // live (`!evict_pending`), re-enables channel 10, and keeps runlist 0 resumed!
+            mock.with(|m| {
+                m.fail_write_phys = None;
+                m.fail_write_remaining = None;
+            });
+            eng.retry_retained_rm_gr_ctxs(gpu_id, &SurvivingGrOwner);
+            assert_eq!(
+                eng.pramin_read32(inst1 + 0x210),
+                ((ctx_va as u32) & !0xfff) | 0x4,
+                "surviving GR recovery cleared WFI instead of restoring O1's valid context VA"
+            );
+            assert_eq!(
+                eng.pramin_read32(inst1 + 0x214),
+                ((ctx_va >> 32) as u32) & 0xff
+            );
+            assert_ne!(eng.pramin_read32(inst1 + 0xac) & 0x1_0000, 0);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(1));
+            assert_eq!(mock.with(|m| m.sched_disabled), 0);
+            assert!(eng.bound_gr_instances.iter().any(|b| {
+                b.channel == obj_en.channel
+                    && b.instance_addr == inst1
+                    && !b.evict_pending
+                    && !b.wfi_may_be_torn
+            }));
+            // Freeing `O1` cleans up the restored binding and releases group 4 cleanly.
+            eng.gr_object_free(gpu_id, &obj_en);
+            assert!(eng.bound_gr_instances.is_empty());
             assert!(eng.group_id_available(gpu_id, 4));
         }
     }

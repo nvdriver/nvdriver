@@ -1093,6 +1093,17 @@ pub trait RunlistOwner {
     fn is_channel_instance_enabled(&self, _gpu: u32, _chid: u32, _instance_addr: u64) -> bool {
         true
     }
+    /// Returns `true` when the live, non-retiring channel occupying `(gpu, chid, instance_addr)`
+    /// still owns at least one live RM-managed GR object, so recovery must restore its GR WFI
+    /// context binding before re-enabling the channel instead of clearing WFI to `0x4/0`.
+    fn channel_instance_has_live_rm_gr_object(
+        &self,
+        _gpu: u32,
+        _chid: u32,
+        _instance_addr: u64,
+    ) -> bool {
+        false
+    }
 }
 
 /// What a teardown does with scrub-on-free. Stock waits in `scrubberDestruct`,
@@ -6228,6 +6239,22 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
                 && ch.instance.address == instance_addr
                 && ch.enabled
                 && ch.disables == 0
+        })
+    }
+    fn channel_instance_has_live_rm_gr_object(
+        &self,
+        gpu: u32,
+        chid: u32,
+        instance_addr: u64,
+    ) -> bool {
+        self.channels.iter().flatten().any(|ch| {
+            !ch.retire_pending
+                && ch.gpu == gpu
+                && ch.id == chid
+                && ch.instance.address == instance_addr
+                && self.objects.iter().flatten().any(|obj| {
+                    obj.client == ch.client && obj.channel == ch.handle && obj.rm_managed_gr
+                })
         })
     }
 }

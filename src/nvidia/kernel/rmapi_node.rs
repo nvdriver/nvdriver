@@ -2646,13 +2646,12 @@ pub(crate) unsafe fn stop_channel_context_by_uvm_pin(
                 return ChannelStop::Unconfirmed;
             }
         }
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(pin.gpu) {
-            if eng.active && eng.has_pending_gr_evict_for_instance(pin.address) {
-                let _ = eng.retry_quarantined_tsg_gr_ctxs(Some(&node.classes.channels));
-                if eng.has_pending_gr_evict_for_instance(pin.address) {
-                    return ChannelStop::Unconfirmed;
-                }
-            }
+        if (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).has_pending_gr_evict_for_instance(
+            pin.gpu,
+            pin.address,
+            &node.classes.channels,
+        ) {
+            return ChannelStop::Unconfirmed;
         }
         ChannelStop::Stopped
     }
