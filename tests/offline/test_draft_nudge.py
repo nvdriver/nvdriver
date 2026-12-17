@@ -8,7 +8,7 @@ _spec = importlib.util.spec_from_file_location("draft_nudge", ROOT / "tools/draf
 dn = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(dn)
 
-NOW = datetime(2027, 1, 20, tzinfo=timezone.utc)
+NOW = datetime(2027, 2, 1, tzinfo=timezone.utc)
 
 
 def pr(n, updated="2027-01-01T00:00:00Z", draft=True, labels=()):
@@ -47,7 +47,7 @@ class Fake:
 
 class Nudge(unittest.TestCase):
     def test_fresh_draft_skipped(self):
-        f = Fake([pr(1, "2027-01-15T00:00:00Z")])
+        f = Fake([pr(1, "2027-01-25T00:00:00Z")])
         f.run()
         self.assertEqual(f.posted, [])
 
@@ -69,7 +69,7 @@ class Nudge(unittest.TestCase):
         self.assertEqual(f.posted, [])
 
     def test_exactly_21_days_counts(self):
-        f = Fake([pr(1, "2026-12-30T00:00:00Z"), pr(2, "2026-12-30T00:00:01Z")])
+        f = Fake([pr(1, "2027-01-11T00:00:00Z"), pr(2, "2027-01-11T00:00:01Z")])
         f.run()
         self.assertEqual(f.posted, [1])
 
