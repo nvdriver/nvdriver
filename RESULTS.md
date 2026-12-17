@@ -124,3 +124,33 @@ verified), `62 detail=00003000`, `63 detail=00040190`, `71=0`, `72=0`
 The cuCtxCreate stall is unchanged by the netlist; the recorded blocker is the
 golden topology KEYS port (phase 2), with the new PBDMA-state words as the
 first phase-2 measurements.
+
+## Phase 2 hardware run — 2026-12-18 (wpr=2, module c3891099/b1575559)
+
+Phase 2 (the generic `_nv033211rm` screen-tile builder, shared with gr_init)
+passed the full offline gate (2202 tests, validate_all 35/35) and was taken to
+the 970 with `maxwell_wpr=2` (`run-970-wpr2c.log`, clean GPU via a VM-cycle
+reset — WPR1 state survives vfio unbind/rebind):
+
+- **The wpr=2 chain now runs**: RTOS compose `S55=0x2f000` (matches the
+  offline 3-client compose: PMU 0x25b00 @0xa000, FECS 0x4a00, GPCCS 0x3200),
+  ACR descriptor verified, WPR1 bounds verified, FECS/GPCCS WPR-header
+  statuses LAZY (`00030002`/`00020001`), ACR executed (halted).
+- **The ACR fails its final step**: `mailbox0=0xb` (`S33=0x0b`, `S36=0x0b`,
+  mailbox1=0). `gp106_acr_verify.rs` knows `0xb` as the stock's "secondary"
+  branch (`_nv016938rm` reads MAILBOX1 again, status stays `NV_ERR_GENERIC`).
+  The PMU client's WPR-header status stays 1 (COPY): the ACR rejected the
+  PMU RTOS bootstrap before copying. Not HWCFG (live note
+  `4c4701a6 = 0x400d40c0` — identical to the M40 reference), not the netlist
+  (the compose embeds only the shared PMU records), not reset/FBIF state
+  (`S62=0x3000`, `S63=0x40190` before the ACR).
+- Every later open then takes the already-established path and fails in
+  `maxwell_pmu::recover_falcons` (`0x6b=10000000` PMU CPUCTL bit 4 halted,
+  `0x5e=10100000` FECS halted, `0x6f=16000010` = fail(0x16, 0x10)) →
+  `cuInit: 101` fast. Stage 70/73 never run.
+
+Recorded next REA task: the 580's own WPR-image composer for the RTOS path
+(`_nv043236rm` family — our compose is nouveau-modeled, "Not REA-derived as a
+whole") and the ACR binary's `0xb` producer. The M40 never exercised this
+path to completion on hardware (the M40 wpr=2 runs stopped at the golden
+KEYS gate), so there is no known-good GM200 mailbox0=0 trace to diff.
