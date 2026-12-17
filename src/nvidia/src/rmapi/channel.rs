@@ -395,12 +395,12 @@ pub trait Engine {
         false
     }
 
-    /// Releases `group`'s RM-managed TSG GR context once its last retiring
-    /// member channel has confirmed runlist removal and CCSR unbind.
-    fn release_group_rm_gr_ctx(&mut self, _gpu: u32, _group: u32) {}
+    /// Releases `group`'s RM-managed TSG GR context once no live GR object or
+    /// retiring member channel in the group still uses it.
+    fn release_group_rm_gr_ctx(&mut self, _gpu: u32, _group: u32, _channels: &dyn RunlistOwner) {}
 
     /// Retries pending release of any quarantined RM-managed TSG GR contexts on `gpu`.
-    fn retry_retained_rm_gr_ctxs(&mut self, _gpu: u32) {}
+    fn retry_retained_rm_gr_ctxs(&mut self, _gpu: u32, _channels: &dyn RunlistOwner) {}
 
     /// The reserved VRAM pool and the slot's framebuffer address, if backed.
     fn pascal_userd_slot(&self, _gpu: u32, _channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
@@ -1078,6 +1078,11 @@ pub trait RunlistOwner {
     /// for `gpu` (independent of any internal engine-private channel such as Scrub-CE).
     fn has_client_entries(&self, _gpu: u32, _runlist: u32) -> bool {
         false
+    }
+    /// Returns `true` when the live channel occupying `(gpu, chid, instance_addr)` remains
+    /// enabled in `Table` (`!retire_pending && enabled && disables == 0`).
+    fn is_channel_instance_enabled(&self, _gpu: u32, _chid: u32, _instance_addr: u64) -> bool {
+        true
     }
 }
 
@@ -1958,6 +1963,7 @@ pub struct Object {
 pub struct ChannelInfo {
     pub gpu: u32,
     pub id: u32,
+    pub cid: u32,
     pub runlist: u32,
     pub runlist_set: bool,
     pub group: u32,
@@ -2482,7 +2488,7 @@ impl<A: RmAlloc> Table<A> {
         }
         // kchangrpInit: group id, default timeslice, the heaps, the method buffers, the
         // unique id.
-        engine.retry_retained_rm_gr_ctxs(request.gpu);
+        engine.retry_retained_rm_gr_ctxs(request.gpu, self);
         let kernel = engine.kernel_ids(request.gpu);
         let Some(id) = self.allocate_group_id(request.gpu, &kernel, engine) else {
             // `_nv040225rm` with a full bitmap.
@@ -2546,7 +2552,7 @@ impl<A: RmAlloc> Table<A> {
         // member channel has confirmed retirement so CE_SHIM cannot fault or
         // alias recycled BAR2 slots while a bound channel is still draining.
         if !self.has_retiring_group_member(group.gpu, group.id) {
-            engine.release_group_rm_gr_ctx(group.gpu, group.id);
+            engine.release_group_rm_gr_ctx(group.gpu, group.id, self);
             engine.method_buffers_free(group.gpu, group.id);
             engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
@@ -3631,10 +3637,13 @@ impl<A: RmAlloc> Table<A> {
                 external_space,
                 first_in_group,
                 unbind_instance: first_rm_in_group,
-                release_rm_ctx: first_rm_in_group,
+                release_rm_ctx: first_in_group && !self.has_retiring_group_member(ch_gpu, group.id),
                 restore_enable: ch_enabled,
             };
-            let result = engine.gr_object_alloc(ch_gpu, &primary);
+            let result = {
+                engine.retry_retained_rm_gr_ctxs(ch_gpu, self);
+                engine.gr_object_alloc(ch_gpu, &primary)
+            };
             if result != status::OK {
                 return result;
             }
@@ -3728,7 +3737,7 @@ impl<A: RmAlloc> Table<A> {
             .space(client, channel.space)
             .is_ok_and(|space| space.space.externally_owned);
         let last_rm = !external_space && !self.has_group_rm_gr_object(client, channel.group);
-        let release_rm_ctx = last_rm && !self.has_retiring_group_member(channel.gpu, group.id);
+        let release_rm_ctx = last && !self.has_retiring_group_member(channel.gpu, group.id);
         if last_rm {
             for other in self
                 .members(client, channel.group)
@@ -3754,10 +3763,13 @@ impl<A: RmAlloc> Table<A> {
                 external_space,
                 first_in_group: last,
                 unbind_instance: last_rm,
-                release_rm_ctx,
+                release_rm_ctx: false,
                 restore_enable: channel.enabled,
             },
         );
+        if release_rm_ctx {
+            engine.release_group_rm_gr_ctx(channel.gpu, group.id, self);
+        }
     }
 
     /// Encodes a TSG timeslice in microseconds into `(timeout, scale)` for the RAMRL
@@ -5410,9 +5422,9 @@ impl<A: RmAlloc> Table<A> {
                     .copied()
                     .find(|g| g.gpu == ch.gpu && g.id == gid);
                 if !self.has_retiring_group_member(ch.gpu, gid)
-                    && !live_group.is_some_and(|g| self.has_group_rm_gr_object(g.client, g.handle))
+                    && !live_group.is_some_and(|g| self.has_group_gr_object(g.client, g.handle))
                 {
-                    engine.release_group_rm_gr_ctx(ch.gpu, gid);
+                    engine.release_group_rm_gr_ctx(ch.gpu, gid, self);
                 }
                 let any_channel_with_gid = self
                     .channels
@@ -6011,6 +6023,7 @@ impl<A: RmAlloc> Table<A> {
         Some(ChannelInfo {
             gpu: channel.gpu,
             id: channel.id,
+            cid: channel.cid,
             runlist: channel.runlist,
             runlist_set: channel.runlist_set,
             group: channel.group,
@@ -6021,6 +6034,39 @@ impl<A: RmAlloc> Table<A> {
             instance: channel.instance,
             context_bound: channel.context_bound,
         })
+    }
+
+    /// Resolves `(client, handle, gpu)` for a live (`!retire_pending`) channel with unique `cid`.
+    pub fn live_channel_handles_by_cid(&self, cid: u32) -> Option<(u32, u32, u32)> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|ch| !ch.retire_pending && ch.cid == cid)
+            .map(|ch| (ch.client, ch.handle, ch.gpu))
+    }
+
+    /// Resolves `(gpu, runlist, group_id, chid, instance)` for an unconfirmed `retire_pending`
+    /// channel record with unique `cid` whose `client`/`handle` were cleared on RM free.
+    pub fn retiring_channel_by_cid(&self, cid: u32) -> Option<(u32, u32, u32, u32, Instance)> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|ch| ch.retire_pending && ch.cid == cid)
+            .map(|ch| (ch.gpu, ch.runlist, ch.group_id, ch.id, ch.instance))
+    }
+
+    /// Resolves `(gpu, runlist)` for any `retire_pending` channel record pinned by UVM retain `retained`.
+    pub fn retiring_channel_by_uvm_pin(&self, retained: u64) -> Option<(u32, u32)> {
+        let pin = self
+            .uvm_pins
+            .iter()
+            .flatten()
+            .find(|p| p.retained == retained)?;
+        self.channels
+            .iter()
+            .flatten()
+            .find(|ch| ch.retire_pending && ch.gpu == pin.gpu && ch.instance.address == pin.address)
+            .map(|ch| (ch.gpu, ch.runlist))
     }
 }
 
@@ -6090,6 +6136,16 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
             .iter()
             .flatten()
             .any(|ch| ch.gpu == gpu && ch.runlist == runlist && (ch.on_runlist || ch.bound))
+    }
+    fn is_channel_instance_enabled(&self, gpu: u32, chid: u32, instance_addr: u64) -> bool {
+        self.channels.iter().flatten().any(|ch| {
+            !ch.retire_pending
+                && ch.gpu == gpu
+                && ch.id == chid
+                && ch.instance.address == instance_addr
+                && ch.enabled
+                && ch.disables == 0
+        })
     }
 }
 

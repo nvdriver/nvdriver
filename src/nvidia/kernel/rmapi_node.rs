@@ -2458,6 +2458,41 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     }
 }
 
+/// Returns the system-wide unique `cid` of `(client, handle)` when live in `Table`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_cid(client: u32, handle: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (&*ptr)
+            .classes
+            .channels
+            .channel_info(client, handle)
+            .map(|info| info.cid)
+            .filter(|&cid| cid != 0)
+    }
+}
+
+/// Resolves `(client, handle, gpu_id)` for a live (`!retire_pending`) channel with unique `cid`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_handles_by_cid(
+    cid: u32,
+) -> Result<(u32, u32, u32), nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        (&*ptr)
+            .classes
+            .channels
+            .live_channel_handles_by_cid(cid)
+            .ok_or(nv_rs_core::rmapi::status::INVALID_CHANNEL)
+    }
+}
+
 /// Resolves the GPU id of a channel object without mutating its context-bound state.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
@@ -2527,10 +2562,12 @@ pub(crate) unsafe fn bind_channel_context(
     }
 }
 
-/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
-/// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM. `Unconfirmed`
-/// only for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`);
-/// the GV100 path below evicts synchronously and is `Stopped`, as before.
+/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`.
+/// `immediate` is UVM's `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent
+/// only for a channel in GSP-RM. Returns `ChannelStop::Unconfirmed` when a GSP-RM channel's
+/// STOP_CHANNEL and EVICT_CTX both go unanswered (`ga10x_objects::stop_channel`), or when a
+/// pre-GSP / GV100 channel's synchronous context eviction fails or an unconfirmed
+/// `retire_pending` record for the channel remains bound on its runlist.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
@@ -2562,6 +2599,67 @@ pub(crate) unsafe fn stop_channel_context(
             }
         }
         ChannelStop::Stopped
+    }
+}
+
+/// Stops a retained pre-GSP / GV100 channel keyed by its retirement-surviving `cid`
+/// (`OBJSYS+0x180 currentChannelUniqueId`). When `channel_free_internal` has already moved
+/// the channel to `retire_pending` and cleared `client`/`handle`, attempts to reap the
+/// retiring runlist entry and reports `ChannelStop::Unconfirmed` while the record remains
+/// unretired so UVM holds its VA mappings instead of detaching a channel that may still run.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn stop_channel_context_by_cid(
+    cid: u32,
+    immediate: bool,
+) -> nv_rs_core::uvm::channel_stop::ChannelStop {
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return ChannelStop::Stopped;
+        }
+        let node = &mut *ptr;
+        if let Some((client, handle, _)) = node.classes.channels.live_channel_handles_by_cid(cid) {
+            return stop_channel_context(client, handle, immediate);
+        }
+        if let Some((gpu, runlist, _, _, _)) = node.classes.channels.retiring_channel_by_cid(cid) {
+            node.classes.channels.reap_retired_channels(
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu,
+                runlist,
+            );
+            if let Some((gpu, _, group_id, chid, instance)) =
+                node.classes.channels.retiring_channel_by_cid(cid)
+            {
+                if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu) {
+                    if eng.active {
+                        use nv_rs_core::rmapi::channel::Engine;
+                        let _ = eng.evict_ctx(gpu, group_id, chid, instance);
+                    }
+                }
+                return ChannelStop::Unconfirmed;
+            }
+        }
+        ChannelStop::Stopped
+    }
+}
+
+/// Attempts to reap a `retire_pending` channel pinned under UVM bridge retain `retained`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn reap_retiring_pinned_channel(retained: u64) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        let node = &mut *ptr;
+        if let Some((gpu, runlist)) = node.classes.channels.retiring_channel_by_uvm_pin(retained) {
+            node.classes.channels.reap_retired_channels(
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu,
+                runlist,
+            );
+        }
     }
 }
 

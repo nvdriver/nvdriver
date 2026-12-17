@@ -282,10 +282,10 @@ impl Engine for RecordingEngine {
         self.retained_gr_pdbs.contains(&space_pdb)
             || (space_pdb == 0 && self.default_pdb.is_some() && !self.rm_active_groups.is_empty())
     }
-    fn release_group_rm_gr_ctx(&mut self, _: u32, group: u32) {
+    fn release_group_rm_gr_ctx(&mut self, _: u32, group: u32, _: &dyn RunlistOwner) {
         self.rm_active_groups.retain(|&g| g != group);
     }
-    fn retry_retained_rm_gr_ctxs(&mut self, _: u32) {
+    fn retry_retained_rm_gr_ctxs(&mut self, _: u32, _: &dyn RunlistOwner) {
         if self.can_recover_retained_gr {
             self.retained_gr_pdbs.clear();
             self.quarantined_groups.clear();
@@ -453,14 +453,12 @@ impl Engine for RecordingEngine {
             object.channel,
             u8::from(object.first_in_group)
         ));
-        if !object.external_space {
-            if object.unbind_instance {
-                self.rm_bound_channels
-                    .retain(|&(g, c)| !(g == object.group && c == object.channel));
-            }
-            if object.release_rm_ctx {
-                self.rm_active_groups.retain(|&g| g != object.group);
-            }
+        if !object.external_space && object.unbind_instance {
+            self.rm_bound_channels
+                .retain(|&(g, c)| !(g == object.group && c == object.channel));
+        }
+        if object.release_rm_ctx {
+            self.rm_active_groups.retain(|&g| g != object.group);
         }
     }
     fn gr_context_buffers(
@@ -7516,11 +7514,61 @@ fn rm_managed_graphics_channel_joins_scheduled_group_and_skips_external_siblings
         0
     );
     let log = world.engine.take();
-    assert!(log
+    let gr_pos = log
         .iter()
-        .any(|l| l.starts_with("gr-alloc ") && l.ends_with("first=0")));
-    assert!(log.iter().any(|l| l.starts_with("bind ch=1 ")));
-    assert!(log.iter().any(|l| l == "enable ch=1"));
+        .position(|l| l.starts_with("gr-alloc ") && l.ends_with("first=0"))
+        .expect("gr-alloc logged");
+    let bind_pos = log
+        .iter()
+        .position(|l| l.starts_with("bind ch=1 "))
+        .expect("bind ch=1 logged");
+    let enable_pos = log
+        .iter()
+        .position(|l| l == "enable ch=1")
+        .expect("enable ch=1 logged");
+    assert!(
+        gr_pos < bind_pos && bind_pos < enable_pos,
+        "unexpected join order: {log:?}"
+    );
+
+    // An external-space sibling joining the scheduled group skips `gr-alloc` while binding and enabling in order.
+    let sh_ext = 0x5c00_0071;
+    let ch_ext = 0x5c00_0072;
+    assert_eq!(
+        world
+            .alloc(
+                rm_tsg,
+                sh_ext,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        0
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(rm_tsg, ch_ext, &ChannelParams::workload(2, 0, sh_ext))
+            .0,
+        0
+    );
+    let log_ext = world.engine.take();
+    assert!(
+        !log_ext.iter().any(|l| l.starts_with("gr-alloc ")),
+        "external sibling must skip RM gr-alloc: {log_ext:?}"
+    );
+    let ext_bind = log_ext
+        .iter()
+        .position(|l| l.starts_with("bind ch=2 "))
+        .expect("bind ch=2 logged");
+    let ext_enable = log_ext
+        .iter()
+        .position(|l| l == "enable ch=2")
+        .expect("enable ch=2 logged");
+    assert!(
+        ext_bind < ext_enable,
+        "unexpected external join order: {log_ext:?}"
+    );
 }
 
 #[test]
@@ -7637,11 +7685,13 @@ fn mixed_external_and_rm_tsg_binds_and_retires_rm_siblings_independently() {
     assert!(world.engine.rm_bound_channels.contains(&(gid, id_a)));
     assert!(world.engine.rm_bound_channels.contains(&(gid, id_c)));
 
-    // Freeing A (the last RM GR object) while B (external) remains evicts A & C and releases RM ctx.
+    // Freeing A (the last RM GR object) while B (external) remains evicts A & C's RM bindings
+    // while keeping the TSG GR context reserved until B (the last live GR object) is freed.
     assert_eq!(world.free(obj_a), 0);
-    assert!(!world.engine.rm_active_groups.contains(&gid));
     assert!(world.engine.rm_bound_channels.is_empty());
+    assert!(world.engine.rm_active_groups.contains(&gid));
     assert_eq!(world.free(obj_b), 0);
+    assert!(!world.engine.rm_active_groups.contains(&gid));
 }
 
 #[test]
@@ -7713,7 +7763,9 @@ fn device_default_alias_and_retained_gr_ctx_block_low_va_global_overwrites_and_q
         assert_eq!(rc, 0);
         NvStatus(word(&reply, 56))
     };
-    // Blocked via alias-backed GR object in shared default PDB.
+    // Blocked exclusively via alias-backed GR object lookup (`is_device_default_space`),
+    // with `rm_active_groups` cleared so `has_retained_rm_gr_ctx_in_pdb` cannot short-circuit.
+    world.engine.rm_active_groups.clear();
     assert_eq!(
         map_fixed(&mut world, 0x1_0000_6000),
         status::INVALID_ARGUMENT

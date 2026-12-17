@@ -7809,7 +7809,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if (space_pdb != 0 || target_is_default)
             && engine.has_retained_rm_gr_ctx_in_pdb(gpu, space_pdb)
         {
-            engine.retry_retained_rm_gr_ctxs(gpu);
+            engine.retry_retained_rm_gr_ctxs(gpu, &self.channels);
         }
         self.has_active_rm_gr_global_va(engine, client, va_space_handle, gpu, space_pdb)
     }
@@ -10089,16 +10089,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 base: 0x1_0000_0000,
                 last: 0x1_1fff_ffff,
             })
-        } else if reserves_kernel_ctx_va
-            && !space.externally_owned
-            && self.classes.retry_and_check_rm_gr_global_va(
+        } else if reserves_kernel_ctx_va && !space.externally_owned {
+            let _ = self.classes.retry_and_check_rm_gr_global_va(
                 self.engine,
                 object.client,
                 handle,
                 device.gpu_id,
                 target_space_pdb,
-            )
-        {
+            );
             Some(memory::Extent {
                 base: 0x1_0000_0000,
                 last: 0x1_01ff_ffff,
