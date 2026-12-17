@@ -90,6 +90,10 @@ class IncompleteFileList(Exception):
     pass
 
 
+class MissingLabels(Exception):
+    pass
+
+
 def _gh(args: list[str]) -> str:
     return subprocess.run(
         ["gh", *args], check=True, capture_output=True, text=True, timeout=120
@@ -145,15 +149,14 @@ def main(argv: list[str] | None = None) -> int:
     if not prs:
         ap.error("give --pr N or --all-open")
     existing = repo_labels(a.repo)
-    missing = sorted(MANAGED - existing)
-    if missing:
-        print("labels missing in repo (skipped): " + ", ".join(missing), file=sys.stderr)
     rc = 0
     for pr in prs:
         try:
             size, areas, lines = classify(fetch_files(a.repo, pr))
             add, rem = plan(fetch_labels(a.repo, pr), {size} | areas)
-            add &= existing
+            absent = ({size} | areas) - existing
+            if absent:  # never remove the old label when its replacement cannot be added
+                raise MissingLabels("labels missing in repo: " + ", ".join(sorted(absent)))
             print(f"#{pr} lines={lines} {size} {sorted(areas)} +{sorted(add)} -{sorted(rem)}")
             if a.apply:
                 # add first: an interrupted run then leaves a PR with an extra
@@ -166,7 +169,8 @@ def main(argv: list[str] | None = None) -> int:
                 for name in sorted(rem):  # names hold "/": encode as one segment
                     _gh(["api", "-X", "DELETE",
                          f"repos/{a.repo}/issues/{pr}/labels/{quote(name, safe='')}"])
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, IncompleteFileList) as e:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                IncompleteFileList, MissingLabels) as e:
             print(f"#{pr} failed: {getattr(e, 'stderr', e)}", file=sys.stderr)
             rc = 1
     return rc
