@@ -368,7 +368,7 @@ static int output_fd_owned(void) {
 }
 
 static void close_owned_output_fd(void) {
-    if (!output_fd_owned()) return;
+    if (!out_owned || out_fd < 0 || !output_fd_owned()) return;
     close(out_fd);
 }
 
@@ -478,11 +478,18 @@ static void parent_fork(void) {
 
 static void child_fork(void) {
     pthread_mutex_unlock(&lock);
-    close_owned_output_fd();
-    out_fd = -1;
-    out_owned = 0;
-    output_pid = 0;
-    writer_pid = 0;
+    if (!capture_status_path && output_fd_owned()) {
+        /* A standalone fork keeps the parent's selected transcript identity even
+         * if the child later changes directory. */
+        output_pid = getpid();
+        writer_pid = getpid();
+    } else {
+        close_owned_output_fd();
+        out_fd = -1;
+        out_owned = 0;
+        output_pid = 0;
+        writer_pid = 0;
+    }
     writer_registration_failed = 0;
     instance_id[0] = 0;
     exec_pending_instances[0] = 0;

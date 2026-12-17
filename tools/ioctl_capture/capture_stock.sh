@@ -335,19 +335,29 @@ PY
     private_capture_file "$fork_log"
     echo "capture run evidence: $run_dir" >&2
     # Open the run-level failure and fork channels inside the optional elevated
-    # context through a validated run-directory descriptor, then exec the exact
-    # workload argv.  The timeout supervisor and launcher never load the shim.
-    sigpipe_disposition=default
-    sigpipe_trap=$(trap -p SIGPIPE 2>/dev/null || true)
-    case "$sigpipe_trap" in
-    *"''"*) sigpipe_disposition=ignore ;;
-    esac
+    # context through a validated run-directory descriptor, then run the exact
+    # workload argv under a descendant-tracking supervisor.  The timeout
+    # supervisor and launcher never load the shim.
+    sigpipe_disposition=$(python3 - "/proc/$$/status" <<'PY'
+import signal
+import sys
+
+with open(sys.argv[1], encoding="ascii") as handle:
+    for line in handle:
+        if line.startswith("SigIgn:"):
+            ignored = int(line.split()[1], 16)
+            print("ignore" if ignored & (1 << (signal.SIGPIPE - 1)) else "default")
+            break
+    else:
+        raise SystemExit("could not determine the inherited SIGPIPE disposition")
+PY
+    ) || exit 2
     set -- python3 tools/ioctl_capture/capture_fs.py launch \
-        "$run_dir" "$capture_uid" "$lock_path" "$SHIM_DIR/nv_ioctl_capture.so" \
+        "$run_dir" "$capture_uid" "$SHIM_DIR/nv_ioctl_capture.so" \
         "$staged_out" "$capture_status" "${NV_CAPTURE_PCI_BUS_ID:-}" \
         "${NV_CAPTURE_LIBRARY_PATH:-}" "$run_id" "$sigpipe_disposition" "$@"
     # shellcheck disable=SC2086
-    ${CAPTURE_SUDO:-} timeout -k 5 -- "$timeout_s" "$@" \
+    ${CAPTURE_SUDO:-} timeout -k 5 -- "$timeout_s" "$@" 8>&- \
         > "$staged_stdout" 2> "$staged_stderr"
     rc=$?
     verdict_status=0
@@ -363,6 +373,15 @@ PY
         echo "capture could not identify the workload process group" >&2
         ;;
     esac
+    descendants_state=
+    if [ -r "$run_dir/descendants" ]; then
+        IFS= read -r descendants_state < "$run_dir/descendants" || true
+    fi
+    if [ "$descendants_state" != "exited" ]; then
+        verdict_status=2
+        capture_result=failed
+        echo "capture could not prove that all workload descendants exited" >&2
+    fi
     capture_failure_present
     failure_status=$?
     if [ "$failure_status" -eq 0 ]; then

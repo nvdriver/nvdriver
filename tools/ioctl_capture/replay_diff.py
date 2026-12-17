@@ -154,6 +154,13 @@ RENAME_NOREPLACE = 1
 RENAME_EXCHANGE = 2
 
 
+def _close_quietly(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 class _OutputIdentityError(OSError):
     """An output path changed identity while it was being published."""
 
@@ -197,7 +204,11 @@ def _open_parent_directory(path):
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    metadata = os.fstat(fd)
+    try:
+        metadata = os.fstat(fd)
+    except BaseException:
+        _close_quietly(fd)
+        raise
     if metadata.st_uid != os.geteuid():
         os.close(fd)
         raise PermissionError(
@@ -284,7 +295,11 @@ def _snapshot_output(dir_fd, name, *, reject_other_writers=False):
         )
     except FileNotFoundError:
         return None, None
-    metadata = os.fstat(fd)
+    try:
+        metadata = os.fstat(fd)
+    except BaseException:
+        _close_quietly(fd)
+        raise
     if not stat.S_ISREG(metadata.st_mode):
         os.close(fd)
         raise ValueError(f"refusing to replace non-regular output {name}")
@@ -567,7 +582,7 @@ def _publish_temporary(
     except OSError as exc:
         raise _OutputIdentityError(
             f"output {name} changed during publication; recovery copy retained "
-            f"{recovery_text}",
+            f"{recovery_text((prior_destination.st_dev, prior_destination.st_ino))}",
             preserved_temporary=(dir_fd, temporary_name),
         ) from exc
     raise _OutputIdentityError(
@@ -1054,7 +1069,7 @@ def _load_baseline(path):
         except FileNotFoundError:
             return set()
         try:
-            with os.fdopen(baseline_fd, "r") as handle:
+            with os.fdopen(baseline_fd, "r", closefd=False) as handle:
                 entries = json.load(handle)
         finally:
             try:
@@ -1200,10 +1215,10 @@ def cmd_diff(a):
             return 2
     if a.update_baseline:
         published_baseline = published_locations.get(a.baseline)
-        print(
-            "baseline written",
-            published_baseline or a.baseline,
-        )
+        if published_baseline is None:
+            print("baseline written (location could not be verified)")
+        else:
+            print("baseline written", published_baseline)
         return 0
     return 1 if new else 0
 

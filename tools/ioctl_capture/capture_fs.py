@@ -1,18 +1,147 @@
 #!/usr/bin/env python3
-"""Open capture run files and publish snapshots through validated directories."""
+"""Supervise capture workloads and publish snapshots through validated directories."""
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import stat
 import sys
+import time
 
 
 class InstalledDurabilityUnconfirmed(Exception):
     """The destination was renamed, but its directory entry was not synced."""
+
+
+PR_SET_CHILD_SUBREAPER = 36
+TERMINATION_GRACE_SECONDS = 1.0
+
+
+def _enable_child_subreaper() -> None:
+    """Make orphaned workload descendants reparent to this supervisor."""
+    try:
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (AttributeError, OSError) as exc:
+        raise OSError(errno.ENOSYS, "child-subreaper support is required") from exc
+    prctl.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    prctl.restype = ctypes.c_int
+    if prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, "could not enable the child subreaper")
+
+
+def _child_pids(pid: int) -> list[int]:
+    """Return every thread's direct children without trusting process groups."""
+    task_directory = Path(f"/proc/{pid}/task")
+    try:
+        tasks = list(task_directory.iterdir())
+    except FileNotFoundError:
+        return []
+    children = []
+    for task in tasks:
+        children_path = task / "children"
+        try:
+            contents = children_path.read_text(encoding="ascii")
+        except FileNotFoundError:
+            continue
+        for field in contents.split():
+            try:
+                children.append(int(field))
+            except ValueError as exc:
+                raise OSError(
+                    f"invalid child PID in {children_path}: {field}"
+                ) from exc
+    return children
+
+
+def _descendant_pids(root_pid: int) -> list[int]:
+    """Return the live descendant tree rooted at one supervisor process."""
+    descendants = []
+    pending = [root_pid]
+    visited = {root_pid}
+    while pending:
+        parent = pending.pop()
+        for child in _child_pids(parent):
+            if child in visited:
+                continue
+            visited.add(child)
+            descendants.append(child)
+            pending.append(child)
+    return descendants
+
+
+def _signal_descendants(root_pid: int, signal_number: int) -> None:
+    for pid in _descendant_pids(root_pid):
+        try:
+            os.kill(pid, signal_number)
+        except ProcessLookupError:
+            pass
+
+
+def _wait_status_code(status: int) -> int:
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 2
+
+
+def _supervise_workload(workload_pid: int) -> int:
+    """Wait for the workload and every descendant, forwarding termination signals."""
+    supervisor_pid = os.getpid()
+    termination = {"requested": False, "signal": signal.SIGTERM, "started": None}
+    terminated_pids = set()
+
+    def request_termination(signal_number, _frame):
+        if not termination["requested"]:
+            termination["requested"] = True
+            termination["signal"] = signal_number
+            termination["started"] = time.monotonic()
+
+    for termination_signal in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(termination_signal, request_termination)
+
+    workload_status = None
+    while True:
+        if termination["requested"]:
+            for pid in _descendant_pids(supervisor_pid):
+                if pid in terminated_pids:
+                    continue
+                terminated_pids.add(pid)
+                try:
+                    os.kill(pid, termination["signal"])
+                except ProcessLookupError:
+                    pass
+            elapsed = time.monotonic() - termination["started"]
+            if elapsed >= TERMINATION_GRACE_SECONDS:
+                _signal_descendants(supervisor_pid, signal.SIGKILL)
+
+        try:
+            waited_pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        except InterruptedError:
+            continue
+        if waited_pid == 0:
+            time.sleep(0.02)
+            continue
+        if waited_pid == workload_pid:
+            workload_status = status
+
+    if workload_status is None:
+        return 2
+    return _wait_status_code(workload_status)
 
 
 def _validated_directory(path: str, uid: int) -> Path:
@@ -74,29 +203,15 @@ def _write_run_file(directory_fd: int, name: str, contents: str) -> None:
         os.close(fd)
 
 
-def _close_inherited_lock(lock_path: str) -> None:
-    inherited = "/proc/self/fd/8"
-    if not os.path.exists(inherited):
-        return
-    inherited_metadata = os.stat(inherited)
-    lock_metadata = os.stat(lock_path)
-    if (
-        inherited_metadata.st_dev != lock_metadata.st_dev
-        or inherited_metadata.st_ino != lock_metadata.st_ino
-    ):
-        raise PermissionError("capture lock descriptor was replaced before launch")
-    os.close(8)
-
-
 def launch(args: list[str]) -> int:
-    if len(args) < 11:
+    if len(args) < 10:
         raise ValueError("launch requires run, channel, environment, and command arguments")
     run_dir = args[0]
     uid = int(args[1])
-    lock_path, shim, transcript, status, pci_bus_id, library_path = args[2:8]
-    run_id = args[8]
-    sigpipe_disposition = args[9]
-    command = args[10:]
+    shim, transcript, status, pci_bus_id, library_path = args[2:7]
+    run_id = args[7]
+    sigpipe_disposition = args[8]
+    command = args[9:]
     if not command:
         raise ValueError("launch requires a command")
     _validated_directory(run_dir, uid)
@@ -106,18 +221,18 @@ def launch(args: list[str]) -> int:
     )
     failure_fd = -1
     fork_fd = -1
+    workload_pid = -1
     try:
-        try:
-            os.setpgid(0, 0)
-        except OSError:
-            if os.getpgrp() != os.getpid():
-                raise
+        _enable_child_subreaper()
+        # Stay in GNU timeout's supervised process group. The supervisor, not a
+        # process-group membership test, accounts for descendants that create
+        # a separate group.
         _write_run_file(directory_fd, "process-group", str(os.getpgrp()))
+        _write_run_file(directory_fd, "supervisor-pid", str(os.getpid()))
         failure_fd = _open_channel(directory_fd, "failure", uid)
         fork_fd = _open_channel(directory_fd, "forks", uid)
         os.set_inheritable(failure_fd, True)
         os.set_inheritable(fork_fd, True)
-        _close_inherited_lock(lock_path)
         environment = dict(os.environ)
         environment["LD_PRELOAD"] = shim
         environment["NV_CAPTURE_OUT"] = transcript
@@ -128,20 +243,36 @@ def launch(args: list[str]) -> int:
         environment["NV_CAPTURE_FORK_FD"] = str(fork_fd)
         if library_path:
             environment["LD_LIBRARY_PATH"] = library_path
-        signal.signal(
-            signal.SIGPIPE,
-            signal.SIG_IGN if sigpipe_disposition == "ignore" else signal.SIG_DFL,
-        )
-        try:
-            os.execvpe(command[0], command, environment)
-        except OSError as exc:
-            if exc.errno != errno.ENOEXEC:
-                raise
-            os.execve(
-                "/bin/sh",
-                ["/bin/sh", command[0], *command[1:]],
-                environment,
-            )
+
+        workload_pid = os.fork()
+        if workload_pid == 0:
+            try:
+                signal.signal(
+                    signal.SIGPIPE,
+                    signal.SIG_IGN if sigpipe_disposition == "ignore" else signal.SIG_DFL,
+                )
+                try:
+                    os.execvpe(command[0], command, environment)
+                except OSError as exc:
+                    if exc.errno != errno.ENOEXEC:
+                        raise
+                    resolved = shutil.which(command[0]) or command[0]
+                    os.execve(
+                        "/bin/sh",
+                        ["/bin/sh", resolved, *command[1:]],
+                        environment,
+                    )
+            except BaseException as exc:
+                print(f"could not launch capture workload: {exc}", file=sys.stderr)
+                os._exit(127 if isinstance(exc, FileNotFoundError) else 126)
+
+        os.close(failure_fd)
+        failure_fd = -1
+        os.close(fork_fd)
+        fork_fd = -1
+        result = _supervise_workload(workload_pid)
+        _write_run_file(directory_fd, "descendants", "exited\n")
+        return result
     except BaseException as exc:
         print(f"could not launch capture workload: {exc}", file=sys.stderr)
         if isinstance(exc, FileNotFoundError):

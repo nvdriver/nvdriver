@@ -9,12 +9,18 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
 import unittest
+
+if __package__:
+    from .capture_fixtures import copy_capture_tools, fake_capture_writer
+else:
+    from capture_fixtures import copy_capture_tools, fake_capture_writer
 
 ROOT = Path(__file__).resolve().parents[2]
 CAPTURE_ENV_KEYS = {
@@ -127,11 +133,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             # Run inside a temporary copy layout so repo captures/ stays clean.
             tmp_root = Path(td)
-            (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
-                (tmp_root / "tools/ioctl_capture" / name).write_text(
-                    (ROOT / "tools/ioctl_capture" / name).read_text()
-                )
+            copy_capture_tools(tmp_root, ROOT)
             tmp_script = str(tmp_root / "tools/ioctl_capture/capture_stock.sh")
             fake_writer = tmp_root / "fake-writer.sh"
             fake_writer.write_text(
@@ -421,12 +423,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # The checkout's build path is the LD_PRELOAD value, so it remains
             # subject to loader delimiter and token restrictions.
             space_checkout = tmp_root / "checkout with space"
-            space_tools = space_checkout / "tools/ioctl_capture"
-            space_tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
-                (space_tools / name).write_text(
-                    (tmp_root / "tools/ioctl_capture" / name).read_text()
-                )
+            space_tools = copy_capture_tools(space_checkout, tmp_root)
             unsafe_build = subprocess.run(
                 ["sh", str(space_tools / "capture_stock.sh"), "run", "unsafe", "--", "true"],
                 env=capture_env(),
@@ -604,12 +601,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
     def test_failed_recapture_invalidates_an_older_success_verdict(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            tools = root / "tools/ioctl_capture"
-            tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
-                (tools / name).write_text(
-                    (ROOT / "tools/ioctl_capture" / name).read_text()
-                )
+            tools = copy_capture_tools(root, ROOT)
             writer = root / "fake-writer.sh"
             writer.write_text(
                 "#!/bin/sh\n"
@@ -655,23 +647,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
     def test_descendant_failure_is_checked_after_quiescence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            tools = root / "tools/ioctl_capture"
-            tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
-                (tools / name).write_text(
-                    (ROOT / "tools/ioctl_capture" / name).read_text()
-                )
-            writer = root / "fake-writer.sh"
-            writer.write_text(
-                "#!/bin/sh\n"
-                "pid=$$\n"
-                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
-                "printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
-                "exec \"$@\"\n"
-            )
-            writer.chmod(0o755)
+            tools = copy_capture_tools(root, ROOT)
+            writer = fake_capture_writer(root)
             result = subprocess.run(
                 [
                     "sh",
@@ -691,26 +668,73 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("internal failure", result.stderr)
 
+    def test_capture_launcher_does_not_claim_fd8_as_its_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / "run"
+            run_dir.mkdir(mode=0o700)
+            (run_dir / "failure").touch(mode=0o600)
+            (run_dir / "forks").touch(mode=0o600)
+            inherited = [
+                os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+                for _ in range(5)
+            ]
+            try:
+                result = subprocess.run(
+                    [
+                        "sh",
+                        "-c",
+                        'exec "$@"',
+                        "sh",
+                        sys.executable,
+                        str(ROOT / "tools/ioctl_capture/capture_fs.py"),
+                        "launch",
+                        str(run_dir),
+                        str(os.getuid()),
+                        "",
+                        str(root / "transcript.jsonl"),
+                        str(root / "status"),
+                        "",
+                        "",
+                        "test-run",
+                        "default",
+                        "true",
+                    ],
+                    pass_fds=tuple(inherited),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            finally:
+                for fd in inherited:
+                    os.close(fd)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((run_dir / "descendants").read_text(), "exited\n")
+
     def test_posix_spawn_descendant_cannot_escape_quiescence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            tools = root / "tools/ioctl_capture"
-            tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
-                (tools / name).write_text(
-                    (ROOT / "tools/ioctl_capture" / name).read_text()
-                )
+            tools = copy_capture_tools(root, ROOT)
+            child_group = root / "child-process-group"
             workload = root / "posix-spawn-workload.py"
             workload.write_text(
                 "#!/usr/bin/env python3\n"
                 "import os\n"
+                "import sys\n"
                 "pid = os.getpid()\n"
                 "status = os.environ['NV_CAPTURE_STATUS']\n"
                 "with open(f'{status}.started.{pid}.fake', 'w') as handle:\n"
                 "    handle.write(f'started pid={pid} instance=fake\\n')\n"
                 "with open(f'{status}.done.{pid}.fake', 'w') as handle:\n"
                 "    handle.write(f'complete=1 pid={pid} instance=fake\\n')\n"
-                "os.posix_spawn('/bin/sh', ['sh', '-c', 'sleep 2'], {})\n"
+                "child_code = (\n"
+                "    'import os, time\\n'\n"
+                "    'os.setpgid(0, 0)\\n'\n"
+                "    \"open(os.environ['CHILD_GROUP'], 'w').write(str(os.getpgrp()))\\n\"\n"
+                "    'time.sleep(1.0)\\n'\n"
+                "    \"open(os.environ['NV_CAPTURE_OUT'], 'a').write('child\\\\n')\\n\"\n"
+                ")\n"
+                "os.posix_spawn(sys.executable, [sys.executable, '-c', child_code], None)\n"
                 "os._exit(0)\n"
             )
             workload.chmod(0o755)
@@ -723,13 +747,84 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     "--",
                     str(workload),
                 ],
-                env=capture_env(),
+                env=capture_env(CHILD_GROUP=str(child_group)),
                 capture_output=True,
                 text=True,
                 timeout=5,
             )
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("process group is still running", result.stderr)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            run_dirs = list((root / "captures").glob(".capture-run.*"))
+            self.assertEqual(len(run_dirs), 1)
+            supervised_group = int((run_dirs[0] / "process-group").read_text())
+            self.assertNotEqual(int(child_group.read_text()), supervised_group)
+            self.assertEqual(
+                (root / "captures/posix_spawn.jsonl").read_text(),
+                "child\n",
+            )
+            self.assertEqual(
+                (run_dirs[0] / "descendants").read_text(),
+                "exited\n",
+            )
+
+    def test_timeout_stops_a_descendant_in_a_separate_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = copy_capture_tools(root, ROOT)
+            writer = fake_capture_writer(root)
+            child_pid_file = root / "descendant.pid"
+            workload = root / "separate-group-workload.py"
+            workload.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os\n"
+                "import sys\n"
+                "import time\n"
+                "child_code = (\n"
+                "    'import os, signal, time\\n'\n"
+                "    'os.setpgid(0, 0)\\n'\n"
+                "    'signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n'\n"
+                "    \"open(os.environ['DESCENDANT_PID'], 'w').write(str(os.getpid()))\\n\"\n"
+                "    'time.sleep(30)\\n'\n"
+                ")\n"
+                "os.posix_spawn(sys.executable, [sys.executable, '-c', child_code], None)\n"
+                "time.sleep(30)\n"
+            )
+            workload.chmod(0o755)
+            process = subprocess.Popen(
+                [
+                    "sh",
+                    str(tools / "capture_stock.sh"),
+                    "run",
+                    "separate_group_timeout",
+                    "--",
+                    str(writer),
+                    str(workload),
+                ],
+                env=capture_env(
+                    CAPTURE_TIMEOUT="2",
+                    DESCENDANT_PID=str(child_pid_file),
+                ),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            pidfd = -1
+            try:
+                deadline = time.monotonic() + 5
+                while not child_pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(child_pid_file.exists(), "descendant did not start")
+                child_pid = int(child_pid_file.read_text())
+                pidfd = os.pidfd_open(child_pid)
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 124, stdout + stderr)
+                with self.assertRaises(ProcessLookupError):
+                    signal.pidfd_send_signal(pidfd, 0)
+            finally:
+                if pidfd >= 0:
+                    os.close(pidfd)
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
 
     def test_direct_capture_lock_is_global_across_checkouts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -739,24 +834,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             checkouts = []
             for index in range(2):
                 checkout = root / f"checkout-{index}"
-                tools = checkout / "tools/ioctl_capture"
-                tools.mkdir(parents=True)
-                for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
-                    (tools / name).write_text(
-                        (ROOT / "tools/ioctl_capture" / name).read_text()
-                    )
+                tools = copy_capture_tools(checkout, ROOT)
                 checkouts.append(checkout)
-            writer = root / "fake-writer.sh"
-            writer.write_text(
-                "#!/bin/sh\n"
-                "pid=$$\n"
-                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
-                "printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
-                "exec \"$@\"\n"
-            )
-            writer.chmod(0o755)
+            writer = fake_capture_writer(root)
             started = root / "first.started"
             release = root / "first.release.fifo"
             os.mkfifo(release)
@@ -832,35 +912,28 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
     def test_late_writer_cannot_contaminate_a_successor_capture(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            tools = root / "tools/ioctl_capture"
-            tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "capture_fs.py", "nv_ioctl_capture.c"):
-                (tools / name).write_text(
-                    (ROOT / "tools/ioctl_capture" / name).read_text()
-                )
+            tools = copy_capture_tools(root, ROOT)
             script = str(tools / "capture_stock.sh")
-            writer = root / "fake-writer.sh"
-            writer.write_text(
-                "#!/bin/sh\n"
-                "pid=$$\n"
-                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
-                "printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
-                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
-                "exec \"$@\"\n"
-            )
-            writer.chmod(0o755)
+            writer = fake_capture_writer(root)
             child_ready = root / "late-writer.ready.fifo"
             release_late_writer = root / "late-writer.release.fifo"
-            child_pid_file = root / "late-writer.pid"
             late_writer_done = root / "late-writer.done"
+            late_writer_script = root / "late-writer.sh"
+            late_writer_script.write_text(
+                "#!/bin/sh\n"
+                "printf 'ready\\n' > \"$CHILD_READY\"\n"
+                "read release < \"$RELEASE_LATE_WRITER\"\n"
+                "printf 'late\\n' >> \"$NV_CAPTURE_OUT\"\n"
+                "touch \"$LATE_WRITER_DONE\"\n"
+            )
+            late_writer_script.chmod(0o755)
             os.mkfifo(child_ready)
             os.mkfifo(release_late_writer)
             first = None
             second = None
             first_run_dirs = []
             try:
-                first = subprocess.run(
+                first = subprocess.Popen(
                     [
                         "sh",
                         script,
@@ -870,25 +943,28 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                         str(writer),
                         "sh",
                         "-c",
-                        '(printf "ready\\n" > "$CHILD_READY"; '
-                        'read release < "$RELEASE_LATE_WRITER"; '
-                        'printf "late\\n" >> "$NV_CAPTURE_OUT"; '
-                        'touch "$LATE_WRITER_DONE") & '
-                        'writer_pid=$!; '
-                        'printf "%s\\n" "$writer_pid" > "$CHILD_PID"; '
+                        'timeout 10 "$LATE_WRITER_SCRIPT" & '
                         'read ready < "$CHILD_READY"',
                     ],
                     env=capture_env(
-                        CHILD_PID=str(child_pid_file),
                         CHILD_READY=str(child_ready),
                         RELEASE_LATE_WRITER=str(release_late_writer),
                         LATE_WRITER_DONE=str(late_writer_done),
+                        LATE_WRITER_SCRIPT=str(late_writer_script),
                     ),
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=5,
                 )
-                self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+                deadline = time.monotonic() + 5
+                while not child_ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(child_ready.exists(), "late writer did not start")
+                release_fd = os.open(release_late_writer, os.O_WRONLY)
+                os.write(release_fd, b"release\n")
+                os.close(release_fd)
+                first_stdout, first_stderr = first.communicate(timeout=10)
+                self.assertEqual(first.returncode, 0, first_stdout + first_stderr)
                 first_run_dirs = list((root / "captures").glob(".capture-run.*"))
                 self.assertEqual(len(first_run_dirs), 1)
 
@@ -924,15 +1000,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 if release_fd is not None:
                     os.write(release_fd, b"release\n")
                     os.close(release_fd)
-                deadline = time.monotonic() + 5
-                while not late_writer_done.exists() and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                if child_pid_file.exists():
-                    child_pid = int(child_pid_file.read_text().strip())
-                    try:
-                        os.kill(child_pid, 15)
-                    except ProcessLookupError:
-                        pass
+                if first is not None and first.poll() is None:
+                    first.communicate(timeout=10)
             self.assertTrue(late_writer_done.exists(), "late writer did not finish")
             expected = b"successor\n"
             self.assertEqual((root / "captures/shared.jsonl").read_bytes(), expected)

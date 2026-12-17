@@ -370,9 +370,9 @@ NV_CAPTURE_ROOT="$raw_dir" \
   python3 tools/ioctl_capture/cuda_basic.py \
   2>"$stock_wrapper_log" || stock_status=$?
 stock_run_dir=$(sed -n 's/^capture run evidence: //p' "$stock_wrapper_log" | tail -n 1)
-if grep -Eq "capture workload left a descendant running|capture could not prove that a recorded descendant exited|capture could not prove that every forked writer registered" "$stock_wrapper_log"; then
+if grep -Eq "capture workload left a descendant running|capture could not prove that a recorded descendant exited|capture could not prove that every forked writer registered|capture workload process group is still running|capture could not prove that the workload process group exited|capture could not prove that all workload descendants exited" "$stock_wrapper_log"; then
   stock_descendant=1
-  echo "stock capture descendant state is unresolved; do not restore yet. Recorded PIDs are in $stock_run_dir/forks, but that file may not list every child. Confirm that the entire workload stopped, then set stock_descendant=0 and run the restore block below." >&2
+  echo "stock capture descendant state is unresolved; do not restore yet. Recorded PIDs are in $stock_run_dir/forks, and the supervisor status is in $stock_run_dir/descendants. Confirm that the entire workload stopped, then set stock_descendant=0 and run the restore block below." >&2
 fi
 if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then
   echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2
@@ -381,6 +381,11 @@ fi
 
 After the stock capture returns without a timeout, signal termination, or a
 reported surviving descendant, run the restore and candidate block immediately.
+The capture supervisor remains in the timeout-supervised process group and
+waits for the workload tree, including children that create a separate process
+group.  It records `exited` in the run directory only after every descendant
+has exited; a missing or unresolved status fails closed.
+
 After status 124, any signal-derived status (including 137), or the explicit
 descendant diagnostic, first confirm that the workload exited while keeping
 this same shell, with `stock_status`, `raw_dir`, and `check_driver` still

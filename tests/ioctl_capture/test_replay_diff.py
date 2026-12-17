@@ -2,7 +2,9 @@
 """Unit tests for tools/ioctl_capture/replay_diff.py and nv_ioctl_capture.c."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import struct
@@ -37,6 +39,22 @@ def _rm_control_rec(cmd: int, size: int, status: int, pout: bytes, dur_ns: int =
         "pin": (b"\x00" * len(pout)).hex(),
         "pout": pout.hex(),
     }
+
+
+def _install_file(dir_fd: int, name: str, contents: bytes) -> None:
+    """Install a concurrent output version inside a pinned test directory."""
+    temporary = f".newer.{os.getpid()}"
+    fd = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC,
+        0o600,
+        dir_fd=dir_fd,
+    )
+    try:
+        os.write(fd, contents)
+    finally:
+        os.close(fd)
+    os.replace(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
 
 class ReplayDiffTests(unittest.TestCase):
@@ -288,29 +306,15 @@ class ReplayDiffTests(unittest.TestCase):
             real_rename = rd._renameat2
             exchanges = 0
 
-            def install_file(dir_fd, name, contents):
-                temporary = f".newer.{os.getpid()}"
-                fd = os.open(
-                    temporary,
-                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC,
-                    0o600,
-                    dir_fd=dir_fd,
-                )
-                try:
-                    os.write(fd, contents)
-                finally:
-                    os.close(fd)
-                os.replace(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-
             def race_newer_version(old_dir_fd, old_name, new_dir_fd, new_name, flags):
                 nonlocal exchanges
                 if flags == rd.RENAME_EXCHANGE and exchanges == 0:
                     exchanges += 1
-                    install_file(new_dir_fd, new_name, b"successor\n")
+                    _install_file(new_dir_fd, new_name, b"successor\n")
                     result = real_rename(
                         old_dir_fd, old_name, new_dir_fd, new_name, flags
                     )
-                    install_file(new_dir_fd, new_name, b"newer\n")
+                    _install_file(new_dir_fd, new_name, b"newer\n")
                     return result
                 return real_rename(
                     old_dir_fd, old_name, new_dir_fd, new_name, flags
@@ -322,6 +326,69 @@ class ReplayDiffTests(unittest.TestCase):
             recovery = list(root.glob(".nv-rs-json.*"))
             self.assertEqual(len(recovery), 1)
             self.assertEqual(recovery[0].read_text(), "successor\n")
+
+    def test_rollback_failure_reports_the_retained_recovery_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gold, ours, baseline = (root / name for name in ("g", "o", "b"))
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            baseline.write_text('["accepted"]\n')
+            args = [
+                "diff", str(gold), "test", str(ours), "--gold-raw",
+                "--baseline", str(baseline), "--update-baseline",
+            ]
+            real_rename = rd._renameat2
+            exchanges = 0
+
+            def fail_final_rollback(old_dir_fd, old_name, new_dir_fd, new_name, flags):
+                nonlocal exchanges
+                if flags == rd.RENAME_EXCHANGE:
+                    exchanges += 1
+                    if exchanges == 3:
+                        raise OSError("forced rollback failure")
+                    if exchanges == 1:
+                        _install_file(new_dir_fd, new_name, b"successor\n")
+                result = real_rename(
+                    old_dir_fd, old_name, new_dir_fd, new_name, flags
+                )
+                if flags == rd.RENAME_EXCHANGE and exchanges == 1:
+                    _install_file(new_dir_fd, new_name, b"newer\n")
+                return result
+
+            stderr = io.StringIO()
+            with mock.patch.object(rd, "_renameat2", side_effect=fail_final_rollback):
+                with contextlib.redirect_stderr(stderr):
+                    self.assertEqual(rd.main(args), 2)
+            message = stderr.getvalue()
+            self.assertIn("recovery copy retained at ", message)
+            recovery = list(root.glob(".nv-rs-json.*"))
+            self.assertEqual(len(recovery), 1)
+            self.assertIn(str(recovery[0].resolve()), message)
+
+    def test_baseline_report_does_not_claim_an_unverified_location(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gold, ours, baseline = (root / name for name in ("g", "o", "b"))
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            args = [
+                "diff", str(gold), "test", str(ours), "--gold-raw",
+                "--baseline", str(baseline), "--update-baseline",
+            ]
+            stdout = io.StringIO()
+            with mock.patch.object(
+                rd,
+                "atomic_write_json_outputs",
+                return_value={str(baseline): None},
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(rd.main(args), 0)
+            message = stdout.getvalue()
+            self.assertIn("baseline written (location could not be verified)", message)
+            self.assertNotIn(str(baseline), message)
 
     def test_report_aliases_are_rejected_before_publication(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -557,6 +624,19 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (ioctl(fd, 0UL, (void *)NULL) < 0) { }
+    if (strcmp(argv[1], "stderr") == 0) {
+        pid_t stderr_child = fork();
+        if (stderr_child < 0) return 2;
+        if (stderr_child == 0) {
+            const char message[] = "child-stderr-open\n";
+            if (write(STDERR_FILENO, message, sizeof(message) - 1) < 0) _exit(3);
+            _exit(0);
+        }
+        int stderr_status = 0;
+        if (waitpid(stderr_child, &stderr_status, 0) < 0) return 2;
+        if (!WIFEXITED(stderr_status) || WEXITSTATUS(stderr_status) != 0) return 4;
+        return 0;
+    }
     if (strcmp(argv[1], "exec") == 0) {
         execl(argv[0], argv[0], "afterexec", (char *)NULL);
         return 4;
@@ -572,6 +652,7 @@ int main(int argc, char **argv) {
     if (child < 0) return 2;
     if (child == 0) {
         if (strcmp(argv[1], "unset") == 0) unsetenv("NV_CAPTURE_OUT");
+        if (strcmp(argv[1], "chdir") == 0 && chdir("/") != 0) _exit(5);
         if (ioctl(fd, 0UL, (void *)NULL) < 0) { }
         if (strcmp(argv[1], "_exit") == 0 || strcmp(argv[1], "unset") == 0) _exit(0);
         return 0;
@@ -741,6 +822,46 @@ int main(int argc, char **argv) {
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(standalone_transcript.read_text().splitlines()), 1)
+
+            relative_env = dict(os.environ)
+            relative_env.update({
+                "LD_PRELOAD": f"{shim_so}:{fake_so}",
+                "NV_CAPTURE_OUT": "relative-transcript.jsonl",
+            })
+            relative_env.pop("NV_CAPTURE_STATUS", None)
+            relative_env.pop("NV_CAPTURE_FAILURE_FD", None)
+            relative_env.pop("NV_CAPTURE_FORK_FD", None)
+            result = subprocess.run(
+                [str(probe), "chdir"],
+                cwd=root,
+                env=relative_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                len((root / "relative-transcript.jsonl").read_text().splitlines()),
+                2,
+            )
+
+            stderr_env = dict(os.environ)
+            stderr_env.update({
+                "LD_PRELOAD": f"{shim_so}:{fake_so}",
+            })
+            stderr_env.pop("NV_CAPTURE_OUT", None)
+            stderr_env.pop("NV_CAPTURE_STATUS", None)
+            stderr_env.pop("NV_CAPTURE_FAILURE_FD", None)
+            stderr_env.pop("NV_CAPTURE_FORK_FD", None)
+            result = subprocess.run(
+                [str(probe), "stderr"],
+                env=stderr_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("child-stderr-open", result.stderr)
 
             transcript = root / "cancel-transcript.jsonl"
             cancel_marker = root / "cancel-entered"
