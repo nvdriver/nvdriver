@@ -66,7 +66,8 @@ typedef uint64_t u64;
 #define __user
 #define __iomem
 
-#define NVDISP_CORE_UPDATE 0x0200U
+#define NVDISP_CORE_UPDATE    0x0200U
+#define NVDISP_CORE_HEAD_BASE 0x2000U
 
 struct mutex { int held; };
 static inline void mutex_lock(struct mutex *m) { m->held++; }
@@ -92,6 +93,7 @@ struct nv_rs_kms_pb {
 };
 
 struct nv_rs_kms_gpu_caps {
+    u32 core_channel_class;
     u32 cursor_channel_class;
 };
 
@@ -116,9 +118,14 @@ struct nv_rs_kms_device {
 
 static struct nv_rs_kms_device g_dev;
 static int g_cursor_push_calls = 0;
+static u32 g_last_hbase = 0;
 static int g_core_kickoffs = 0;
 static int g_close_calls = 0;
 static int g_cursor_moves = 0;
+
+static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
+    return dev->caps.core_channel_class >= 0xc97dU;
+}
 
 static unsigned long copy_from_user(void *to, const void *from, unsigned long n) {
     memcpy(to, from, n);
@@ -157,7 +164,8 @@ static bool nvdisp_pb_make_room(void *ctrl, struct nv_rs_kms_pb *pb, u32 *put, u
 }
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
                                     const struct nv_rs_kms_head_commit *c) {
-    (void)dev; (void)hbase; (void)c;
+    (void)dev; (void)c;
+    g_last_hbase = hbase;
     g_cursor_push_calls++;
 }
 static void nvdisp_pb_push1(struct nv_rs_kms_pb *pb, u32 *put, u32 method, u32 val) {
@@ -229,6 +237,18 @@ int main(void) {
     /* Step 4: kms_move_cursor must reject moving the disabled cursor. */
     assert(kms_move_cursor(&g_dev, 0, 100, 200) == -EINVAL);
     assert(g_cursor_moves == 0);
+
+    /* Step 5: Verify head stride on head 1 for C3-C8 (0x400) vs Blackwell C9+ (0x800). */
+    g_dev.num_heads = 2;
+    g_dev.cursor_ready[1] = true;
+    payload[2] = 1U;
+    g_dev.caps.core_channel_class = 0xc67dU;
+    assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
+    assert(g_last_hbase == 0x2400U);
+
+    g_dev.caps.core_channel_class = 0xc97dU;
+    assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
+    assert(g_last_hbase == 0x2800U);
     return 0;
 }
 """
