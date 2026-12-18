@@ -1520,7 +1520,10 @@ fn invalidate_cache_for_control(
     if matches!(cmd, 0x2080_0174 | 0x2080_0176 | 0x2080_0183) {
         // NV2080_CTRL_CMD_GPU_{SET_PARTITIONS, CONFIGURE_PARTITION, SET_PARTITIONING_MODE}.
         cache.note_mig_active();
-    } else if cmd == 0x2080_e0af {
+    } else if matches!(cmd, 0x2080_e0af | 0x2080_206f) {
+        // `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2` (locked GPC clocks) and its
+        // reset companion `0x2080_206f` change the active clock/p-state range: drop the
+        // cached virtual P-state info (`0x2080_a026`), which carries the effective MCLK.
         cache.invalidate_large(0x2080_a026);
     }
 }
@@ -1911,14 +1914,24 @@ fn gsp_clock_offset_control(cmd: u32) -> bool {
     )
 }
 
+/// The GSP-RM clock-lock controls: `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`
+/// (`0x2080_e0af`, locked GPC clock range carried by `nvidia-smi -lgc` / `-rgc`) and its
+/// reset companion `0x2080_206f` (`_nv058509rm`, 12 B).
+#[inline]
+fn gsp_clock_lock_control(cmd: u32) -> bool {
+    matches!(cmd, 0x2080_e0af | 0x2080_206f)
+}
+
 /// A GSP-RM `NV_ERR_NOT_SUPPORTED` that is final (no CPU-RM fallback): the hardware PMGR
 /// power policy/monitor controls (except `0x2080_a613`, which can use CPU-RM's recorded
-/// live-power responder) and the clock-domain VF offset controls. The pre-GSP answers are
-/// GV100-only defaults (300 W; `INVALID_STATE`) and must not replace GSP-RM's status.
+/// live-power responder), the clock-domain VF offset controls and the clock-lock controls.
+/// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; a local NOT_SUPPORTED
+/// for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
+/// status or copyback.
 #[inline]
 fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
     ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
-        || (class == 0x2080 && gsp_clock_offset_control(cmd))
+        || (class == 0x2080 && (gsp_clock_offset_control(cmd) || gsp_clock_lock_control(cmd)))
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
@@ -17909,5 +17922,221 @@ mod tests {
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a610));
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_a61f));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_a613));
+    }
+
+    #[test]
+    fn clock_lock_controls_forward_flat_to_gsp_rm_and_keep_gsp_status() {
+        use nv_rs_core::gpu::gsp_pointer_controls::{ga10x_route_forwards_flat, holds_user_pointer};
+        use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
+        use nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache;
+
+        // `0x2080_e0af` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 B)
+        // and its reset companion `0x2080_206f` (12 B).
+        for (cmd, size, flags) in [
+            (0x2080_e0afu32, 80_904u32, 0x10244u32),
+            (0x2080_206fu32, 12, 0x10008),
+        ] {
+            let m = nv_rs_core::rmapi::server::control_info(cmd).expect("in 580 table");
+            assert_eq!(m.param_size, size, "{cmd:#x} param size");
+            assert_eq!(m.flags, flags, "{cmd:#x} flags");
+            assert!(gsp_clock_lock_control(cmd));
+            assert!(!gsp_clock_offset_control(cmd));
+            assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(cmd));
+            for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+                assert!(!holds_user_pointer(abi, cmd), "{cmd:#x} must not hold a pointer");
+            }
+            assert!(ga10x_route_forwards_flat(cmd, true));
+            assert!(!ga10x_route_forwards_flat(cmd, false));
+            // Exact size only; a different size is INVALID_ARGUMENT even for a kernel caller.
+            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(
+                validate(cmd, size as usize + 4, true, false),
+                Err(ST_INVALID_ARGUMENT)
+            );
+            // GPU lock (`-lgc`) is root/admin (`RMCTRL_PRIVILEGED`, and GSS-legacy privileged);
+            // the reset companion (`-rgc`) is NON_PRIVILEGED and passes the non-admin gate.
+            let non_admin = if cmd == 0x2080_e0af {
+                Err(ST_INSUFFICIENT_PERMISSIONS)
+            } else {
+                Ok(())
+            };
+            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            // GSP-RM's NOT_SUPPORTED is final for both controls (no CPU-RM fallback).
+            assert!(gsp_not_supported_is_final(0x2080, cmd));
+            assert!(!gsp_not_supported_is_final(0x0080, cmd));
+        }
+        // Nearby controls are not on the clock-lock list and keep their behavior.
+        assert!(!gsp_clock_lock_control(0x2080_206e));
+        assert!(!gsp_clock_lock_control(0x2080_e0b0));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_206e));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_e0b0));
+        // Existing clock-domain offset behavior is preserved.
+        use nv_rs_core::gpu::gsp_clk_offset as co;
+        assert!(gsp_clock_offset_control(co::CMD_CLK_DOMAINS_GET_INFO));
+        assert!(gsp_not_supported_is_final(0x2080, co::CMD_CLK_DOMAINS_GET_INFO));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_9019));
+
+        // Cache policy: a successful 0x2080_e0af or the `-rgc` reset companion 0x2080_206f
+        // invalidates a cached 0x2080_a026 (virtual P-state/MCLK info); unrelated controls keep it.
+        let mut cache = RmCtrlCache::new();
+        let seed_a026 = |cache: &mut RmCtrlCache| {
+            let mut vp = [0u8; 532];
+            wr(&mut vp, 0, 3);
+            let key = cache.pre_key(0x2080, 0x2080_a026, &vp);
+            assert!(key.is_some());
+            wr(&mut vp, 8, 2_100_000);
+            cache.store(0x2080, 0x2080_a026, key, &vp);
+        };
+        let has_a026 = |cache: &RmCtrlCache| {
+            let mut req = [0u8; 532];
+            wr(&mut req, 0, 3);
+            cache.try_get(0x2080, 0x2080_a026, &mut req)
+        };
+        for (class, cmd, expect_invalidated) in [
+            (0x2080u32, 0x2080_e0afu32, true),
+            (0x2080, 0x2080_206f, true),
+            (0x2080, 0x2080_a02f, false),
+            (0x0080, 0x2080_206f, false),
+        ] {
+            seed_a026(&mut cache);
+            assert!(has_a026(&cache));
+            invalidate_cache_for_control(&mut cache, class, cmd);
+            assert_eq!(
+                !has_a026(&cache),
+                expect_invalidated,
+                "class {class:#x} cmd {cmd:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn clock_lock_206f_returns_gsp_rm_status_and_copyback_without_local_fallback() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::status::NOT_SUPPORTED as GSP_NOT_SUPPORTED;
+
+        let gpu = 0x0007_0b02u32;
+        let client = 0xc1e0_0b02u32;
+        let subdev = 0x2080_0b02u32;
+        let owner = 0x777bu64;
+        let cmd = 0x2080_206fu32;
+
+        // 1) GSP-RM answers OK and copies back: the caller's bytes go to GSP-RM unchanged
+        //    (mode=5/flags=7 are neither cleared nor rejected locally) and GSP-RM's reply is
+        //    copied to the caller verbatim.
+        let mut params = [0u8; 12];
+        wr(&mut params, 0, 2); // client = 2 (nvidia-smi -rgc)
+        wr(&mut params, 4, 5); // mode != 0: the local 580 handler would say NOT_SUPPORTED
+        wr(&mut params, 8, 7); // flags > 1: the local handler would clear to 0
+        let want_params = params;
+        let mut reply = std::vec![0u8; H + 12];
+        wr(&mut reply, 8, cmd);
+        wr(&mut reply, 12, 0);
+        wr(&mut reply, H, 0x1111_2222);
+        wr(&mut reply, H + 4, 0x3333_4444);
+        wr(&mut reply, H + 8, 0x5555_6666);
+        let reply_params = reply[H..].to_vec();
+
+        let mut node = Node::new();
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, cmd);
+        wr(&mut top, 24, 12);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut nested = [0u8; 0];
+        let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut nested,
+                    );
+                    drop_client(gpu, client);
+                    r
+                });
+                (res, gsp.test_cmdq_payload(0, H + 12))
+            },
+        );
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0, "GSP-RM OK status reaches caller");
+        assert_eq!(&params[..], &reply_params[..], "GSP-RM copyback reaches caller");
+        // GSP_RM_CONTROL header: client, object, cmd, ... length@16, params at H.
+        assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+        assert_eq!(rd(&sent, 16), 12);
+        assert_eq!(&sent[H..H + 12], &want_params[..], "caller bytes forwarded unchanged");
+
+        // 2) GSP-RM answers NOT_SUPPORTED on a client=2/mode=0/flags=0 payload (the local 580
+        //    handler would return OK): the GSP-RM status must be returned, not replaced by the
+        //    local OK (no CPU-RM fallback for 0x2080_206f on GSP-RM).
+        let mut params = [0u8; 12];
+        wr(&mut params, 0, 2);
+        let want_params = params;
+        let mut reply = std::vec![0u8; H];
+        wr(&mut reply, 8, cmd);
+        wr(&mut reply, 12, GSP_NOT_SUPPORTED.0);
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, cmd);
+        wr(&mut top, 24, 12);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut node = Node::new();
+        let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut nested,
+                    );
+                    drop_client(gpu, client);
+                    r
+                });
+                (res, gsp.test_cmdq_payload(0, H + 12))
+            },
+        );
+        assert_eq!(res, Some(0));
+        assert_eq!(
+            rd(&top, 28),
+            GSP_NOT_SUPPORTED.0,
+            "GSP-RM NOT_SUPPORTED must not be replaced by the local 580 handler's OK"
+        );
+        assert_eq!(&params[..], &want_params[..], "refused request left untouched");
+        assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+        assert_eq!(&sent[H..H + 12], &want_params[..]);
     }
 }
