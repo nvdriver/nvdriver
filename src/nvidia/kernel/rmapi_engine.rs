@@ -16260,7 +16260,7 @@ impl Engine for LiveEngine {
                         }
                     }
                 }
-                self.clear_pfifo_pbdma_intrs_inner(false);
+                self.clear_pfifo_pbdma_intrs();
                 let restore_res = self.restore_non_gr_sched_mask(rl_bit);
                 if st != status::OK {
                     return st;
