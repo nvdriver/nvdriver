@@ -1899,6 +1899,28 @@ fn gr_info_v2_layout() -> (usize, usize, usize) {
     )
 }
 
+/// The GSP-RM clock-domain VF offset controls (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_*`).
+#[inline]
+fn gsp_clock_offset_control(cmd: u32) -> bool {
+    use nv_rs_core::gpu::gsp_clk_offset as co;
+    matches!(
+        cmd,
+        co::CMD_CLK_DOMAINS_GET_INFO
+            | co::CMD_CLK_DOMAINS_GET_CONTROL
+            | co::CMD_CLK_DOMAINS_SET_CONTROL
+    )
+}
+
+/// A GSP-RM `NV_ERR_NOT_SUPPORTED` that is final (no CPU-RM fallback): the hardware PMGR
+/// power policy/monitor controls (except `0x2080_a613`, which can use CPU-RM's recorded
+/// live-power responder) and the clock-domain VF offset controls. The pre-GSP answers are
+/// GV100-only defaults (300 W; `INVALID_STATE`) and must not replace GSP-RM's status.
+#[inline]
+fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
+    ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
+        || (class == 0x2080 && gsp_clock_offset_control(cmd))
+}
+
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
 #[inline(never)]
 fn validate(
@@ -3169,13 +3191,11 @@ pub(crate) fn pre(
         wr(top, 28, ST_INVALID_STATE);
         return Some(0);
     }
-    // Hardware PMGR power policy/monitor controls (0x2080_a610..=0x2080_a61f, excluding
-    // 0x2080_a613 which can use CPU-RM's recorded live-power responder) must never fall back
-    // from GSP-RM's NOT_SUPPORTED to CPU-RM's hardcoded GV100 300 W defaults.
-    if matches!(r, Ok((ST_NOT_SUPPORTED, _)))
-        && (0x2080_a610..=0x2080_a61f).contains(&cmd)
-        && cmd != 0x2080_a613
-    {
+    // Hardware PMGR power policy/monitor controls and the clock-domain VF offset controls
+    // (0x2080_9029 GET_INFO / 0x2080_9030 GET_CONTROL / 0x2080_d031 SET_CONTROL) are
+    // GSP-RM's on a GSP-RM GPU: never fall back from GSP-RM's NOT_SUPPORTED to CPU-RM's
+    // pre-GSP answers (hardcoded GV100 300 W defaults; INVALID_STATE).
+    if matches!(r, Ok((ST_NOT_SUPPORTED, _))) && gsp_not_supported_is_final(m.class, cmd) {
         reconcile_cuda_limit(cuda_limit_rollback, r);
         wr(top, 28, ST_NOT_SUPPORTED);
         return Some(0);
@@ -17838,5 +17858,56 @@ mod tests {
         crate::ga10x_events::SEMSURF_KCB.dispatch();
         assert_eq!(FIRED_COUNT.load(Ordering::Acquire) as usize, admitted);
         assert_eq!(crate::ga10x_events::SEMSURF_KCB.free_slots(), 1024);
+    }
+
+    #[test]
+    fn clock_offset_controls_forward_flat_to_gsp_rm_and_keep_gsp_status() {
+        use nv_rs_core::gpu::gsp_clk_offset as co;
+        use nv_rs_core::gpu::gsp_pointer_controls::{ga10x_route_forwards_flat, holds_user_pointer};
+        use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
+
+        let expected = [
+            (co::CMD_CLK_DOMAINS_GET_INFO, 904u32, 0x48u32),
+            (co::CMD_CLK_DOMAINS_GET_CONTROL, 1544, 0x48),
+            (co::CMD_CLK_DOMAINS_SET_CONTROL, 1544, 0x44),
+        ];
+        for (cmd, size, flags) in expected {
+            let m = nv_rs_core::rmapi::server::control_info(cmd).expect("in 580 table");
+            assert_eq!(m.param_size, size, "{cmd:#x} param size");
+            assert_eq!(m.flags, flags, "{cmd:#x} flags");
+            assert!(gsp_clock_offset_control(cmd));
+            assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(cmd));
+            for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+                assert!(!holds_user_pointer(abi, cmd), "{cmd:#x} must not hold a pointer");
+            }
+            // Flat parameters (no nested buffer) are forwarded to GSP-RM unchanged.
+            assert!(ga10x_route_forwards_flat(cmd, true));
+            assert!(!ga10x_route_forwards_flat(cmd, false));
+            // Exactly the declared size passes; a different size is INVALID_ARGUMENT.
+            // 0x2080_d031 has command bits 0xc000 set (GSS-legacy privileged) and needs an
+            // administrator; the host stub is non-admin, so only kernel callers pass here.
+            let non_admin = if cmd == co::CMD_CLK_DOMAINS_SET_CONTROL {
+                Err(ST_INSUFFICIENT_PERMISSIONS)
+            } else {
+                Ok(())
+            };
+            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(
+                validate(cmd, size as usize + 4, false, false),
+                Err(ST_INVALID_ARGUMENT)
+            );
+            // Kernel callers (the boot-time offset path has its own clamp) pass the gate.
+            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert!(gsp_not_supported_is_final(0x2080, cmd));
+            assert!(!gsp_not_supported_is_final(0x0080, cmd));
+        }
+        // Nearby clock-domain/limit controls are not on the offset list.
+        assert!(!gsp_clock_offset_control(0x2080_9019));
+        assert!(!gsp_clock_offset_control(0x2080_e0af));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_9019));
+        // Existing PMGR behavior is preserved (including the 0x2080_a613 exemption).
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_a610));
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_a61f));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_a613));
     }
 }
