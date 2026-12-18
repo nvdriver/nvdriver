@@ -2483,28 +2483,7 @@ impl LiveEngine {
     }
 
     fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
-        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
-        if saved == u32::MAX {
-            return Err(status::INVALID_STATE);
-        }
-        let res = (|| {
-            let mut off = 0u64;
-            let mut cur_win = u32::MAX;
-            while off < bytes {
-                let addr = phys + off;
-                let win = (addr >> 16) as u32;
-                if win != cur_win {
-                    self.pci_write32_checked(PRAMIN_WIN_REG, win)?;
-                    cur_win = win;
-                }
-                self.pci_write32_checked(PRAMIN_BASE + (addr & 0xffff), 0)?;
-                off += 4;
-            }
-            Ok(())
-        })();
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
-        res?;
-        restore
+        pramin_zero_checked(self.pci, phys, bytes)
     }
 
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
@@ -8917,6 +8896,11 @@ impl LiveEngine {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        if profile.id.is_kepler() {
+            // Kepler runtime HAL is not ported; never map it onto Pascal v2
+            // semantics (which would program the wrong MMU/USERD path).
+            return Err(-95);
+        }
         if self.pt_quiescence_unconfirmed {
             self.active = false;
             self.pci = core::ptr::null_mut();
@@ -11152,6 +11136,35 @@ pub(crate) fn pci_write32_checked(pci: *mut c_void, offset: u64, val: u32) -> Re
         return Err(status::INVALID_STATE);
     }
     Ok(())
+}
+
+/// Zeroes `[phys, phys + bytes)` of VRAM through the BAR0 PRAMIN window, saving
+/// and restoring the window selector even on a PCI access error. `phys` is a
+/// VRAM byte offset; `bytes` is a multiple of four. Shared by the live engine's
+/// MMU/instance builders and the pre-GSP Kepler CPU scrub fallback.
+pub(crate) fn pramin_zero_checked(pci: *mut c_void, phys: u64, bytes: u64) -> Result<(), NvStatus> {
+    let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
+    if saved == u32::MAX {
+        return Err(status::INVALID_STATE);
+    }
+    let res = (|| {
+        let mut off = 0u64;
+        let mut cur_win = u32::MAX;
+        while off < bytes {
+            let addr = phys + off;
+            let win = (addr >> 16) as u32;
+            if win != cur_win {
+                pci_write32_checked(pci, PRAMIN_WIN_REG, win)?;
+                cur_win = win;
+            }
+            pci_write32_checked(pci, PRAMIN_BASE + (addr & 0xffff), 0)?;
+            off += 4;
+        }
+        Ok(())
+    })();
+    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    res?;
+    restore
 }
 
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
@@ -13411,7 +13424,7 @@ impl Engine for LiveEnginePool {
             #[cfg(nv_rs_edu_guest)]
             None => status::OK,
             #[cfg(not(nv_rs_edu_guest))]
-            None => status::INVALID_STATE,
+            None => crate::rmapi_node::scrub_kepler_video_memory(gpu, offset, bytes),
         }
     }
 
@@ -24340,6 +24353,69 @@ mod tests {
         for eng in pool.engines.iter_mut() {
             eng.clear_and_free();
         }
+    }
+
+    #[test]
+    fn pramin_zero_checked_spans_windows_and_restores_selector() {
+        let mock = MockPraminGuard::install();
+        let base = 0x1_fff8;
+        let before = [0x1_fff8u64, 0x1_fffc, 0x2_0000, 0x2_0004, 0x2_0008, 0x2_000c];
+        mock.with(|m| {
+            m.win = 0x1234;
+            for phys in before {
+                m.vram.insert(phys, 0xdead_beef);
+            }
+            m.vram.insert(0x2_0010, 0x1111_2222);
+        });
+
+        assert_eq!(super::pramin_zero_checked(mock.pci(), base, 0x18), Ok(()));
+        mock.with(|m| {
+            assert_eq!(m.win, 0x1234);
+            for phys in before {
+                assert_eq!(m.vram.get(&phys), None);
+            }
+            assert_eq!(m.read64(0x2_0000), 0);
+            assert_eq!(m.vram.get(&0x2_0010), Some(&0x1111_2222));
+        });
+    }
+
+    #[test]
+    fn pramin_zero_checked_propagates_write_error_and_restores_selector() {
+        let mock = MockPraminGuard::install();
+        let base = 0x1_fff8;
+        mock.with(|m| {
+            m.win = 0x55;
+            for phys in [0x1_fff8u64, 0x1_fffc, 0x2_0000, 0x2_0004] {
+                m.vram.insert(phys, 0xdead_beef);
+            }
+            m.fail_write_phys = Some(0x2_0000);
+        });
+
+        assert_eq!(
+            super::pramin_zero_checked(mock.pci(), base, 0x10),
+            Err(status::INVALID_STATE)
+        );
+        mock.with(|m| {
+            assert_eq!(m.win, 0x55);
+            assert_eq!(m.vram.get(&0x1_fff8), None);
+            assert_eq!(m.vram.get(&0x1_fffc), None);
+            assert_eq!(m.vram.get(&0x2_0000), Some(&0xdead_beef));
+        });
+    }
+
+    #[test]
+    fn pramin_zero_checked_rejects_invalid_window_selector() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.win = u32::MAX;
+            m.vram.insert(0, 0xdead_beef);
+        });
+
+        assert_eq!(
+            super::pramin_zero_checked(mock.pci(), 0, 4),
+            Err(status::INVALID_STATE)
+        );
+        mock.with(|m| assert_eq!(m.vram.get(&0), Some(&0xdead_beef)));
     }
 
     #[test]

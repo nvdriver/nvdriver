@@ -2048,7 +2048,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
-                extract_function(source, "static void kms_release_entry_rm_handles("),
+                extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
@@ -2104,6 +2104,11 @@ static inline void list_del(struct list_head *e) {
          pos = container_of(pos->member.next, __typeof__(*pos), member))
 
 struct page { int dummy; };
+struct sg_table;
+struct device;
+typedef int spinlock_t;
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
 typedef struct { int64_t v; } atomic64_t;
 static atomic64_t nv_rs_kms_handle_gen = { 1 };
 static inline int64_t atomic64_inc_return(atomic64_t *a) { return ++a->v; }
@@ -2151,7 +2156,7 @@ static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
 
-struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u32 window_channel_class; u8 is_gsp_rm; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -2177,6 +2182,8 @@ struct nv_rs_kms_mem_entry {
     u32 fb_slot;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
     bool exported;
 };
 struct nv_rs_kms_device {
@@ -2188,7 +2195,12 @@ struct nv_rs_kms_device {
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
+    spinlock_t retained_mem_lock;
+    struct list_head retained_mem_list;
 };
+
+static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *entry) { (void)entry; }
+static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *entry) { (void)entry; }
 
 static int live_mem_handles = 0;
 static int live_ctx_handles = 0;
@@ -2277,6 +2289,7 @@ int run_tests(void) {
     dev.win_ready[0] = true;
     dev.win_ready[1] = true;
     dev.caps.window_channel_class = 0xc67eU;
+    dev.caps.is_gsp_rm = 1;
     INIT_LIST_HEAD(&dev.mem_list);
 
     /* (a) Import 320 VRAM buffers -> 0 ContextDMA allocations, 0 channel binds */
@@ -2330,6 +2343,18 @@ int run_tests(void) {
     if (rc != 0 || mems[2]->rm_ctxdma_handle != 0U || live_ctx_handles != 1)
         return 10;
     dev.caps.window_channel_class = 0xc67eU;
+
+    /* pre-GSP (Kepler) VRAM has no GSP ContextDma to bind: no-op with 0 */
+    dev.caps.is_gsp_rm = 0;
+    {
+        int lock_count = dev.scanout_bind_lock.lock_count;
+        rc = kms_prepare_scanout(&dev, mems[2]);
+        if (rc != 0 || mems[2]->rm_ctxdma_handle != 0U ||
+            live_ctx_handles != 1 ||
+            dev.scanout_bind_lock.lock_count != lock_count)
+            return 48;
+    }
+    dev.caps.is_gsp_rm = 1;
 
     /* !scanout_vram_valid VRAM rejected with -EINVAL */
     query_rm_mem_rc = -1;

@@ -111,8 +111,25 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
             return;
         }
         let family = arch_family_from_boot0(boot0);
-        // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
-        disp_mut().configure_display(family, 4, 0xff, 0x0f, &[]);
+        // Kepler connector discovery (VBIOS DCB + DDC/AUX EDID) is not ported
+        // yet, so report no connected displays. `nvidia_rs_modeset.ko`'s
+        // `kms_query_connectors` then takes its `virtual_display` fallback
+        // (default on): one DP connector backed by `nv_rs_virtual_edid`, which
+        // is what gives the DRM device a mode so `fbdev=1` can create
+        // `/dev/fb0`. Replace the zero mask with the DCB/EDID read when the
+        // Kepler display-engine write path lands; until then claiming the
+        // standard 0x0f mask would expose four connectors that can never
+        // produce a mode.
+        let connected = if matches!(
+            family,
+            nv_rs_core::gpu::chip_arch::ArchFamily::Kepler
+        ) {
+            0
+        } else {
+            // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
+            0x0f
+        };
+        disp_mut().configure_display(family, 4, 0xff, connected, &[]);
     }
 }
 
@@ -753,6 +770,9 @@ pub struct NvRsKmsGpuCaps {
     pub bar0_size: u64,
     pub bar1_phys: u64,
     pub bar1_size: u64,
+    /// Inclusive last usable VRAM byte (`nvkm` `ram_user - 1` equivalent) for
+    /// the whole-VRAM display ctxdma the pre-GSP Kepler path builds.
+    pub vram_user_last: u64,
     pub os_device_ptr: usize,
 }
 
@@ -788,7 +808,16 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
             let _node_guard = RmapiNodeLockGuard::acquire();
             crate::rmapi_node::query_gpu_hw_facts(gpu_id)
         };
-        let Some((boot0, opt_display_fuse, bar0, bar0_size, bar1, bar1_size, uses_gsp)) = hw_facts
+        let Some((
+            boot0,
+            opt_display_fuse,
+            bar0,
+            bar0_size,
+            bar1,
+            bar1_size,
+            uses_gsp,
+            vram_user_last,
+        )) = hw_facts
         else {
             return -19;
         };
@@ -842,10 +871,72 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
             bar0_size,
             bar1_phys: bar1,
             bar1_size,
+            vram_user_last,
             os_device_ptr: info.os_device_ptr,
         };
         0
     }
+}
+
+/// Measures the pre-GSP Kepler FB size from BAR0 and publishes the GPU's user VRAM
+/// region, so the display path can allocate scanout memory and bound its ctxdma.
+///
+/// Kepler is refused before `activate_legacy_runtime`, so nothing else fills
+/// `facts.video`; `nvidia_rs_modeset.ko` calls this once per open, before its B1
+/// restore, with a read-only BAR0 mapping. `read32(cookie, offset, &value)` reads one
+/// BAR0 word and returns 0 on success. The decode is the 470.256.02 sizing arm
+/// (`read_kepler_fb_bytes`, the same one `read_vram_bytes_for_family` uses) and the
+/// region is the same `legacy_vram_window` Maxwell/Pascal get at activation; this
+/// returns its inclusive last byte in `vram_user_last`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_kepler_publish_vram(
+    gpu_id: u32,
+    read32: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, *mut u32) -> i32>,
+    cookie: *mut core::ffi::c_void,
+    vram_user_last: *mut u64,
+) -> i32 {
+    // SAFETY: the caller passes a valid `read32` callback and `cookie`, and a
+    // writable `vram_user_last`; the lock guards serialize RM API and node access.
+    unsafe {
+        let Some(read32) = read32 else {
+            return -22;
+        };
+        if vram_user_last.is_null() {
+            return -22;
+        }
+        let _guard = LockGuard::acquire();
+        let Some(bytes) = nv_rs_core::mmu::vram::read_kepler_fb_bytes(|offset| {
+            let mut value = 0u32;
+            if read32(cookie, offset, &mut value) == 0 {
+                Some(value)
+            } else {
+                None
+            }
+        }) else {
+            return -19; // -ENODEV
+        };
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        let rc = crate::rmapi_node::publish_legacy_video(gpu_id, bytes);
+        if rc == 0 {
+            *vram_user_last = nv_rs_core::mmu::vram::legacy_vram_window(bytes).2;
+        }
+        rc
+    }
+}
+
+/// Guest build: the QEMU EDU fixture has no Kepler framing, so there is nothing to publish.
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_kepler_publish_vram(
+    _gpu_id: u32,
+    _read32: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, *mut u32) -> i32>,
+    _cookie: *mut core::ffi::c_void,
+    _vram_user_last: *mut u64,
+) -> i32 {
+    -19 // -ENODEV
 }
 
 #[unsafe(no_mangle)]

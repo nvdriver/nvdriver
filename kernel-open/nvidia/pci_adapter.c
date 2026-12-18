@@ -1142,48 +1142,40 @@ u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
     mutex_unlock(&p->access);
     return generation;
 }
-static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
+/* Bus-master enable/disable core on a raw pci_dev. Shared by the lease-based
+ * nv_rs_pci_bus_master_locked (PM resume / AER slot-reset / legacy first-open) and
+ * the modeset bridge nv_rs_modeset_set_bus_master, which holds a gpu_id rather than
+ * an nv_rs_pci lease. The lease wrappers layer their own removed/suspend-revoked
+ * guards on top; this core only toggles and verifies PCI_COMMAND_MASTER. */
+int nv_rs_pci_bus_master_pdev(struct pci_dev *pdev, bool enable)
 {
     int error = 0;
 
-    if (nv_rs_pci_is_removed(p)) {
-        error = -ENODEV;
-    } else if (enable && READ_ONCE(p->suspend_dma_revoked)) {
-        error = -EACCES;
-    } else if (enable) {
+    if (enable) {
         u16 cmd;
-
-        /* Acquire the pin before enabling DMA. A failed readback can still
-         * leave mastering enabled, so keep it through PCI lease retirement. */
-        if (!p->dma_module_pin) {
-            if (!try_module_get(THIS_MODULE))
-                return -ENODEV;
-            p->dma_module_pin = true;
-            dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this GPU before unloading\n");
-        }
-        pci_set_master(p->pdev);
-        if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) ||
+        pci_set_master(pdev);
+        if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
             cmd == U16_MAX || !(cmd & PCI_COMMAND_MASTER))
             error = -EIO;
     } else {
-        pci_clear_master(p->pdev);
+        pci_clear_master(pdev);
         {
             u16 cmd = 0;
-            if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) != 0 ||
+            if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) != 0 ||
                 cmd == U16_MAX || (cmd & PCI_COMMAND_MASTER) != 0) {
                 error = -EIO;
-            } else if (pci_is_pcie(p->pdev)) {
+            } else if (pci_is_pcie(pdev)) {
                 u16 devsta = 0;
                 unsigned int poll;
                 int rc;
                 for (poll = 0; poll < 500; poll++) {
-                    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta) != 0)
+                    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &devsta) != 0)
                         break;
                     if (!(devsta & PCI_EXP_DEVSTA_TRPND))
                         break;
                     udelay(100);
                 }
-                rc = pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &devsta);
+                rc = pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &devsta);
                 if (rc != 0 || devsta == U16_MAX) {
                     error = -EIO;
                 } else if ((devsta & PCI_EXP_DEVSTA_TRPND) != 0) {
@@ -1192,6 +1184,26 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
             }
         }
     }
+    return error;
+}
+
+static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
+{
+    int error;
+
+    if (nv_rs_pci_is_removed(p))
+        return -ENODEV;
+    if (enable && READ_ONCE(p->suspend_dma_revoked))
+        return -EACCES;
+    if (enable && !p->dma_module_pin) {
+        /* Acquire the pin before enabling DMA. A failed readback can still
+         * leave mastering enabled, so keep it through PCI lease retirement. */
+        if (!try_module_get(THIS_MODULE))
+            return -ENODEV;
+        p->dma_module_pin = true;
+        dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this GPU before unloading\n");
+    }
+    error = nv_rs_pci_bus_master_pdev(p->pdev, enable);
     return error;
 }
 int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)

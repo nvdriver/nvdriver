@@ -208,6 +208,75 @@ static INVENTORY: [(u32, u32); 23] = [
     (0x0041_a240, 1),
 ];
 
+/// Read-only Kepler (`GK10x`) registers logged when `hardware_inventory=1`.
+///
+/// The list exists to settle 470.256.02 REA questions against real silicon
+/// before any Kepler write path is enabled: identity, PTOP topology and FB
+/// partition masks (`0x22438` FBP count, `0x22554` FBPA override bitmap,
+/// `0x2243c`/`0x22450`/`0x22458` scalars read by the 470 `_nv03026xrm`
+/// helpers), the candidate local-memory-size words (`0x100ce0` family used by
+/// `_nv030509rm`, `0x11020c` per-FBP `CSTATUS` as in `gf100_ram_probe_fbpa_amount`,
+/// `0x1183a4` from `_nv030508rm`), PTIMER, and the Falcon control registers of
+/// the engines Kepler boot needs (`PMU` `0x10a000`, `FECS` `0x409000`,
+/// `GPCCS` `0x41a000`, `SEC2` `0x87000`). Every access is a single read.
+///
+/// Live GK107 result (2026-12-07, `evidence/kepler-470/live-probe-1.log`):
+/// `0x100ce0` and `0x1183a4` read back the NVIDIA "not implemented"
+/// signature (`0xbadf1000` / `0xbadf1100`), confirming the 470 HAL does not
+/// size GK107 VRAM through `_nv030509rm`/`_nv030508rm`. `0xa8..0xb4` and
+/// `0x21c00..0x21c1c` likewise return `0x0bad0011f`/`0xbadf1000`, so those
+/// Maxwell-derived offsets do not exist on Kepler. `0xa8` is not
+/// `PMC_BOOT_42`; that register is `0xa00` and did read real identity.
+///
+/// B1.10/B1.11 (2026-12-08) closed the PMC question: 470 for GK107 performs
+/// *discovery reads only* (no `PMC_ENABLE`/`INTR_ENABLE` write exists in the
+/// live path; the 18 wr32 call sites use engine windows). B1 is therefore a
+/// verify-only step, and `0x140`/`0x144` are read here to confirm devinit
+/// pre-programmed the interrupt masks just like `PMC_ENABLE`.
+static KEPLER_INVENTORY: [(u32, u32); 22] = [
+    (0x0000_0000, 2),   // PMC_BOOT_0/1
+    (0x0000_00a8, 4),   // 0xa8 block (not PMC_BOOT_42): unimplemented on GK107
+    (0x0000_0140, 2),   // PMC_INTR_EN_0/1 (Kepler): read-only, devinit-programmed
+    (0x0000_0200, 1),   // PMC_ENABLE
+    (0x0002_2430, 12),  // PTOP scalar topology block (0x22438 FBP count, 0x2243c ...)
+    (0x0002_2540, 8),   // PTOP 0x22548 / 0x22554 (FBPA override bitmap)
+    (0x0002_1c00, 8),   // fuse block near 0x21c14 (Maxwell-only; unimplemented on GK107)
+    (0x0010_0c00, 8),   // NV_PFB_CSTATUS/geometry candidates
+    (0x0010_0ce0, 1),   // 470 `_nv030509rm` word (unimplemented on GK107)
+    (0x0010_f20c, 1),   // Maxwell broadcast FBPA CSTATUS
+    (0x0011_020c, 4),   // FBPA0 CSTATUS + following words (not per-FBPA stride)
+    (0x0011_83a4, 1),   // 470 `_nv030508rm` word (unimplemented on GK107)
+    // Probe #2: the two size-source candidates probe #1 never read.
+    (0x0010_0800, 1),   // `_nv030055rm` config RMW word (bit 24): FBPA enable candidate
+    (0x0011_1200, 12),  // FBPA1 unit window: CSTATUS at 0x11120c + surrounding context
+    (0x0000_9400, 4),   // PTIMER
+    (0x0010_a100, 1),   // PMU FALCON_CPUCTL
+    (0x0008_7100, 1),   // SEC2 FALCON_CPUCTL (unimplemented at this GK107 offset)
+    (0x0040_9100, 1),   // FECS FALCON_CPUCTL
+    (0x0041_a100, 1),   // GPCCS FALCON_CPUCTL
+    // B3: 470's own device enumeration. `_nv020317rm`/`_nv031811rm` read
+    // NV_PTOP_DEVICE_INFO(i) at 0x22700 for i in 0..0x40; 470's `{base, class}`
+    // table maps class 0x28c40800 (SEC2) to base 0x87000. First read of this
+    // range on GK107 (read-only BAR0 probe, `gists/kepler_bar0_read.py`).
+    (0x0002_2700, 64),
+    // B3: B2 verify words 470 writes in the MMU/L2 plumbing (same round).
+    (0x0010_0c80, 1),
+    (0x0010_0cac, 2),
+];
+
+/// Probe #2 strided sweep: `(first, stride, count)` words. Reads the `+0x20c`
+/// `CSTATUS` word of every 0x1000-aligned unit page across the PFB aperture
+/// (`0x10020c..0x11f20c`), so the per-FBPA stride and the FBPA1 partition
+/// location are measured on silicon instead of assumed from Maxwell's
+/// `((0x110 + i) << 12) + 0x20c` layout. Read-only, like the table above.
+static KEPLER_INVENTORY_STRIDED: [(u32, u32, u32); 2] = [
+    (0x0010_020c, 0x1000, 32),
+    // B3: every candidate Falcon window in 0x84000..0x8a000, FALCON_CPUCTL at
+    // +0x100. 470's SEC2 base is 0x87000; a real Falcon reads 0x10/0x20 there
+    // (FECS/GPCCS/PMU do), a hole reads 0xbadf*.
+    (0x0008_4100, 0x1000, 7),
+];
+
 /// Diagnostic only. It performs no writes and is not part of initialization.
 fn log_register_inventory(lease: &GpuLease) -> Result<(), i32> {
     let mut guard = unsafe { lease.lock_register_io() }?;
@@ -215,6 +284,35 @@ fn log_register_inventory(lease: &GpuLease) -> Result<(), i32> {
         for index in 0..count {
             let offset = first + index * 4;
             let value = guard.read(offset)?;
+            unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
+        }
+    }
+    Ok(())
+}
+
+/// Diagnostic only: Kepler has no 580-era inventory table, so read the words
+/// the 470.256.02 REA still needs to resolve, plus probe #2's size-path
+/// discovery sweep (every candidate sizing source, so the working path is
+/// measured on silicon rather than chosen a priori). No write is made.
+fn log_kepler_inventory(lease: &GpuLease) -> Result<(), i32> {
+    // SAFETY: `lease` owns the live GPU reference and the returned guard
+    // serializes BAR0 register access for its PCI token.
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    for &(first, count) in KEPLER_INVENTORY.iter() {
+        for index in 0..count {
+            let offset = first + index * 4;
+            let value = guard.read(offset)?;
+            // SAFETY: `guard.pci_token()` is the live token protected by
+            // `guard`; the callee only records a diagnostic value.
+            unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
+        }
+    }
+    for &(first, stride, count) in KEPLER_INVENTORY_STRIDED.iter() {
+        for index in 0..count {
+            let offset = first + index * stride;
+            let value = guard.read(offset)?;
+            // SAFETY: `guard.pci_token()` is the live token protected by
+            // `guard`; the callee only records a diagnostic value.
             unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
         }
     }
@@ -1840,6 +1938,12 @@ const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
+/// Kepler (GK10x) diagnostic VRAM size, measured by the probe-#2 CSTATUS-sum arm
+/// ([`nv_rs_core::mmu::vram::read_kepler_fb_bytes`]) and logged on the first-open refusal.
+/// Low/high 32-bit halves of the byte count; `0`/`0` means the arm refused (unreadable
+/// topology). Read-only; the refusal itself is unchanged.
+const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
+const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2490,6 +2594,44 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
+    // Kepler is recognized (identity, classes, admission) but its 470.256.02
+    // pre-GSP HAL — devinit, MMU format, FIFO/runlist, GR/FECS/PMU/ACR and the
+    // signed firmware bundles — is not yet ported. Refuse before touching BAR0,
+    // requesting firmware, or consuming any profile capability field.
+    if profile.id.is_kepler() {
+        // Read-only diagnostic: the 470.256.02 HAL has no 580-era inventory, so
+        // this settles the topology/memory-size/Falcon register questions the
+        // REA still has to answer before any Kepler write path is enabled. Gated
+        // on the hardware_inventory module parameter so a production Kepler open
+        // stays a pure refusal with no BAR0 access.
+        // SAFETY: reads the module's `hardware_inventory` parameter; no pointer arguments.
+        if unsafe { nv_rs_hardware_inventory() } {
+            log_kepler_inventory(lease)?;
+            // Phase A4: run the probe-#2 measured sizing arm end-to-end and log the
+            // computed size (low/high 32-bit halves of the byte count; 0/0 = the arm
+            // refused). Best-effort: a register-lock failure here must NOT change the
+            // -EOPNOTSUPP refusal below, so it logs 0/0 and falls through.
+            // SAFETY: `lease` owns the live GPU reference and the guard serializes
+            // BAR0 register reads for its PCI token.
+            let bytes = match unsafe { lease.lock_register_io() } {
+                Ok(mut guard) => nv_rs_core::mmu::vram::read_vram_bytes_for_family(
+                    nv_rs_core::gpu::chip_arch::ArchFamily::Kepler,
+                    |reg| guard.read(reg).ok(),
+                )
+                .unwrap_or(0),
+                Err(_) => 0,
+            };
+            let pci = lease.pci_token();
+            // SAFETY: `pci` is the live lease's PCI token and the note calls only
+            // record diagnostic values for the bring-up log.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_KEPLER_VRAM_LO, bytes as u32);
+                nv_rs_bringup_note(pci, NOTE_KEPLER_VRAM_HI, (bytes >> 32) as u32);
+            }
+        }
+        return Err(-95);
+    }
+
     let pci = lease.pci_token();
     unsafe {
         unsafe extern "C" {
@@ -2533,7 +2675,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
-    // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
+    // 0. Tiered VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {

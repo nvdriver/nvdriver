@@ -37,6 +37,176 @@ pub struct ChipTuple {
     pub implementation: u32,
     pub soc: u32,
 }
+/// Kepler (`GK107M`) PCI device IDs and `pci.ids` names.
+///
+/// The 580.178.04 product matrix starts at Maxwell, and its legacy blacklist
+/// marks the 470-era Kepler branch as unsupported (`branch: 8`). These mobile
+/// GK107 device IDs are therefore admitted explicitly. Names are copied from
+/// `pci.ids` (`10de:0fXX GK107M [...]`); the `(arch, impl) = (0x0e, 0x07)`
+/// identity is REA-verified from the 470.256.02 chip table. This table is the
+/// single source of truth for Kepler admission and product naming.
+pub const KEPLER_PRODUCTS: &[Product] = &[
+    Product {
+        device: 0x0fcd,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 755M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fce,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 640M LE]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fd1,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 650M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fd2,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 640M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fd3,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 640M LE]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fd4,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GTX 660M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fd5,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 650M Mac Edition]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fd6,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [N13P-GS-W]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fd8,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 640M Mac Edition]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fd9,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 645M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fdf,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 740M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fe0,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GTX 660M Mac Edition]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fe1,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 730M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fe2,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 745M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fe3,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 745M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fe4,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 750M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fe8,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [N14P-GS]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fe9,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 750M Mac Edition]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fea,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce GT 755M Mac Edition]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fec,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce 710A]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fed,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce 820M]",
+        route: Route::Proprietary,
+    },
+    Product {
+        device: 0x0fee,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GK107M [GeForce 810M]",
+        route: Route::Proprietary,
+    },
+];
+
+/// `true` for the explicitly admitted Kepler (`GK107M`) PCI IDs.
+pub fn is_kepler_device(device: u16) -> bool {
+    KEPLER_PRODUCTS.iter().any(|p| p.device == device)
+}
+
 /// Ex-mining CMP cards unlocked for full CUDA compute, P2P, and (on CMP 100-210 GV100)
 /// 1107 MHz HBM2 overclocking without mining-only driver locks.
 pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
@@ -230,7 +400,10 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
     if generic.is_some() {
         return generic;
     }
-    CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == device)
+    CMP_UNLOCK_PRODUCTS
+        .iter()
+        .find(|p| p.device == device)
+        .or_else(|| KEPLER_PRODUCTS.iter().find(|p| p.device == device))
 }
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
 pub fn pci_admitted(
@@ -245,6 +418,9 @@ pub fn pci_admitted(
         return false;
     }
     if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device) {
+        return true;
+    }
+    if is_kepler_device(device) {
         return true;
     }
     let index = &generated::LEGACY_INDEX;
@@ -431,7 +607,11 @@ mod tests {
                     return Some(p);
                 }
             }
-            generic.or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
+            // Kepler rows are a deliberate post-580 extension (470.256.02
+            // baseline); they sit after CMP_UNLOCK exactly as `product` does.
+            generic
+                .or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
+                .or_else(|| KEPLER_PRODUCTS.iter().find(|p| p.device == d))
         }
         fn check(d: u16, v: u16, s: u16) {
             match (product(d, v, s), old_product(d, v, s)) {
@@ -453,6 +633,7 @@ mod tests {
             }
             let old = d > 0x1f
                 && (CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == d)
+                    || is_kepler_device(d)
                     || !LEGACY.iter().any(|r| {
                         r.device == d
                             && r.branch != 0
@@ -500,6 +681,35 @@ mod tests {
         assert!(product(0x13bd, 0x10de, 0xffff).is_none());
         assert!(pci_admitted(3, 2, 0x10de, 0x13bd, 0x10de, 0x1160));
     }
+    #[test]
+    fn kepler_gk107m_devices_are_admitted_from_explicit_list() {
+        // 580.178.04 lists most of these GK107M IDs in LEGACY with branch 8
+        // (unsupported). The explicit list admits them ahead of that check.
+        for p in KEPLER_PRODUCTS {
+            let device = p.device;
+            assert!(
+                pci_admitted(3, 2, 0x10de, device, 0x10de, 0),
+                "expected GK107M device {device:#x} to be admitted"
+            );
+            assert!(pci_admitted(3, 0, 0x10de, device, 0x10de, 0));
+            assert!(!PRODUCTS.iter().any(|q| q.device == device));
+            // Product naming must resolve for RMAPI card info.
+            let named = product(device, 0x10de, 0).expect("Kepler product entry");
+            assert!(
+                named.name.contains("GK107M"),
+                "{:#x}: {}",
+                device,
+                named.name
+            );
+            assert_eq!(named.route, Route::Proprietary);
+        }
+        assert_eq!(KEPLER_PRODUCTS.len(), 22);
+        assert!(is_kepler_device(0x0fd1));
+        assert!(!is_kepler_device(0x0f00));
+        assert!(pci_admitted(3, 2, 0x10de, 0x0fd1, 0, 0)); // GeForce GT 650M
+        assert!(!pci_admitted(3, 2, 0x10de, 0x0f00, 0, 0)); // not in the list
+    }
+
     #[test]
     fn blacklist_and_class() {
         assert!(!pci_admitted(3, 2, 0x10de, 0x20, 0, 0));

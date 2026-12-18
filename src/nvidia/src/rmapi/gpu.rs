@@ -3226,6 +3226,7 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         let architecture = u8::try_from(architecture >> 4).ok()?;
         crate::gpu::legacy_hal::chip::profile_for_arch_impl(architecture, implementation as u8)
+            .filter(|profile| !profile.id.is_kepler())
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
@@ -3322,7 +3323,11 @@ impl GpuFacts {
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
-        matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
+        // `arch()[0]` is `(arch << 4)`; Kepler is `0x0e0`. The device node's
+        // attach handshake only reads `0x21c04` (display fuse) and the
+        // PCE-LCE words when this is true, and that read is what configures
+        // the live display engine before `nvidia_rs_drm.ko` probes.
+        matches!(self.arch()[0], 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {
@@ -4886,6 +4891,9 @@ fn pre_gsp_gr_caps(
     use crate::gpu::legacy_hal::chip::ChipId;
     // (byte, bits) pairs.
     let bits: &[(usize, u8)] = match chip.map(|profile| profile.id) {
+        // Kepler profiles are identity/class data only and are filtered out of
+        // `GpuFacts::maxwell_pascal_chip`; keep the arm exhaustive.
+        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107) => &[],
         Some(ChipId::Gm107 | ChipId::Gm108) => &[(1, 0x40), (20, 0x18)],
         Some(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206) => &[(1, 0x40), (12, 0x01), (20, 0x01)],
         Some(ChipId::Gp100) => &[(1, 0x40), (12, 0x01), (20, 0xe0)],

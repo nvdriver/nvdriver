@@ -7,6 +7,7 @@ use core::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
+use nv_rs_core::gpu::chip_arch;
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
     fn nv_rs_pci_retain_devinit_dma(pci: *mut c_void);
@@ -1160,7 +1161,7 @@ impl KernelGpu {
             let soc = hardware::soc_key(info.boot0);
             // Tuple admission does not establish a live HAL factory or hardware
             // state. Never fabricate factory slots/readiness from this match.
-            if !hardware::CHIPS.iter().any(|t| {
+            let chip_known = hardware::CHIPS.iter().any(|t| {
                 if t.soc == 0 {
                     info.boot42 != 0
                         && t.architecture != 0
@@ -1169,7 +1170,15 @@ impl KernelGpu {
                 } else {
                     t.soc == soc
                 }
-            }) {
+            });
+            // Kepler is absent from the 580.178.04 chip table (580 dropped the
+            // 470 branch), so its tuple comes from the 470.256.02 table. Both
+            // the explicit PCI ID and the arch/impl tuple must agree before
+            // probe admits the part; neither source alone is enough.
+            let kepler_known = hardware::is_kepler_device(info.device)
+                && chip_arch::profile_for(architecture, implementation)
+                    .is_some_and(|p| p.family == chip_arch::ArchFamily::Kepler);
+            if !chip_known && !kepler_known {
                 return Err(-95);
             }
             // Original PCI probe begins with a conservative 32-bit DMA mask. A

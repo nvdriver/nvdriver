@@ -61,6 +61,7 @@ struct nv_rs_kms_gpu_caps {
 	u64 bar0_size;
 	u64 bar1_phys;
 	u64 bar1_size;
+	u64 vram_user_last;
 	void *os_device_ptr;
 };
 

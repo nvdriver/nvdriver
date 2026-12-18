@@ -182,6 +182,46 @@ pub fn read_maxwell_fb_bytes(
     (total_mb != 0).then_some(total_mb << 20)
 }
 
+/// Kepler PTOP scalar `NV_PTOP_SCAL_NUM_FBPAS`: the count of implemented FBPA partitions.
+/// GK107 has no `0x21c00` floorsweep fuse block (probe #1: all `0xbadf1000`), so the
+/// topology count itself is the enable source; probe #2 confirmed it bounds the implemented
+/// aperture exactly (FBPA2 `0x11220c` reads `0xbadf2012`).
+pub const KEPLER_NUM_FBPAS: u32 = 0x0002_243c;
+/// Unicast `NV_PFBPA_CSTATUS` of FBPA 0 and the per-FBPA stride — the same formula as
+/// Maxwell ([`MAXWELL_FBPA_CSTATUS`]/[`MAXWELL_FBPA_STRIDE`], from 580 `_nv045583rm`), but
+/// *measured* on GK107M silicon (probe #2 strided sweep): FBPA0 `0x11020c` = FBPA1
+/// `0x11120c` = `0x400` MiB, FBPA2 unimplemented.
+pub const KEPLER_FBPA_CSTATUS: u32 = MAXWELL_FBPA_CSTATUS;
+pub const KEPLER_FBPA_STRIDE: u32 = MAXWELL_FBPA_STRIDE;
+pub const KEPLER_FBPA_CSTATUS_MB_MASK: u32 = MAXWELL_FBPA_CSTATUS_MB_MASK;
+
+/// Total Kepler framebuffer, sized the way probe #2 *measured* on GK107M silicon: the sum of
+/// every implemented FBPA's own `NV_PFBPA_CSTATUS` (MiB in `[16:0]`) at
+/// `((0x110 + i) << 12) + 0x20c` for `i ∈ [0, PTOP NUM_FBPAS)`.
+///
+/// 470.256.02 has no live register/table sizing path for GK107 (Phase A1 negative result:
+/// FB-HAL size slots are `0x56` stubs), so this arm reproduces 470's *effective* size — the
+/// card's physical 2 GiB — not a 470 register sequence; the divergence is recorded in
+/// `evidence/kepler-470/REA.md` ("Live probe #2"). GK107 has no fuse block, so the PTOP
+/// topology count is the enable source (no fuse mask like [`read_maxwell_fb_bytes`]). The
+/// `0x11d/e/f20c` `0x400` mirrors lie outside the PTOP count and are excluded.
+///
+/// Returns `None` (caller refuses) on any unreadable/`0xbadf....` register, a zero or absurd
+/// partition count, or an empty sum.
+pub fn read_kepler_fb_bytes(mut read32: impl FnMut(u32) -> Option<u32>) -> Option<u64> {
+    let mut rd = |reg: u32| read32(reg).filter(|&v| v != 0xffff_ffff && (v >> 20) != 0xbad);
+    let num_fbpas = rd(KEPLER_NUM_FBPAS)?;
+    if num_fbpas == 0 || num_fbpas > 64 {
+        return None;
+    }
+    let mut total_mb = 0u64;
+    for fbpa in 0..num_fbpas {
+        let reg = KEPLER_FBPA_CSTATUS.checked_add(fbpa.checked_mul(KEPLER_FBPA_STRIDE)?)?;
+        total_mb += u64::from(rd(reg)? & KEPLER_FBPA_CSTATUS_MB_MASK);
+    }
+    (total_mb != 0).then_some(total_mb << 20)
+}
+
 /// Lower + upper range of `0x100ce0` as GM10x/GM20x RM programs it (`_nv046003rm`): lower
 /// scale `[3:0]` / magnitude `[9:4]` (with the ECC one-sixteenth of [`usable_bytes`]) plus upper
 /// scale `[13:10]` / magnitude `[19:14]`. On a GTX 970 `0x20581386` is 3584 + 512 MiB.
@@ -197,24 +237,21 @@ const VRAM_BYTES_PLAUSIBLE: core::ops::RangeInclusive<u64> = 0x0400_0000..=(1u64
 /// claim that an unknown device implements these registers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VramSizing {
+    /// Kepler (GK10x): per-FBPA `NV_PFBPA_CSTATUS` sum over the PTOP `NUM_FBPAS`
+    /// partitions, measured on GK107M silicon; no fallback.
+    KeplerFbpa,
     MaxwellFbpa {
         gm20x: bool,
     },
     LocalMemoryRange,
     FbSizeMbWithGa100Fallback,
-    /// Kepler GK10x/GK11x.
-    ///
-    /// The NVIDIA 470.256.02 driver's Kepler VRAM sizing is not modelled yet:
-    /// Kepler has no `PMC_BOOT_42`, so neither the 580-era `0x1183a4` nor the
-    /// `0x10ce0` path is the one the original uses.  No size is claimed.
-    Kepler,
 }
 
 impl VramSizing {
     pub const fn for_family(family: crate::gpu::chip_arch::ArchFamily) -> Self {
         use crate::gpu::chip_arch::ArchFamily as A;
         match family {
-            A::Kepler => Self::Kepler,
+            A::Kepler => Self::KeplerFbpa,
             A::Maxwell1 => Self::MaxwellFbpa { gm20x: false },
             A::Maxwell2 => Self::MaxwellFbpa { gm20x: true },
             A::Pascal | A::Volta | A::Turing => Self::LocalMemoryRange,
@@ -225,7 +262,10 @@ impl VramSizing {
     }
 }
 
-/// 3-tier VRAM sizing across Maxwell–Blackwell:
+/// Tiered VRAM sizing across Kepler–Blackwell:
+/// - Kepler (GK10x): per-FBPA `NV_PFBPA_CSTATUS` sum over the PTOP
+///   `NUM_FBPAS` partitions ([`read_kepler_fb_bytes`]); measured on GK107M silicon
+///   (probe #2), no fallback — every other candidate register is dead on GK107.
 /// - Maxwell (`GM10x`/`GM20x`): `_nv005925rm` wires `_nv041677rm` (NOT_SUPPORTED, no read); the
 ///   size is the per-FBPA `NV_PFBPA_CSTATUS` sum of `_nv043986rm`/`_nv043987rm`
 ///   ([`read_maxwell_fb_bytes`]). If that cannot be read, falls back to the lower + upper ranges
@@ -250,13 +290,11 @@ pub fn read_vram_bytes(
 ) -> Option<u64> {
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match sizing {
-        VramSizing::Kepler => {
-            // Kepler has no `PMC_BOOT_42`, so the 580-era `0x1183a4` /
-            // `0x10ce0` paths are not the ones the original uses.  The 470
-            // driver's Kepler VRAM sizing is not modelled yet, so no size is
-            // claimed here.
-            return None;
-        }
+        // Measured sizing path (probe #2, evidence/kepler-470/REA.md "Live probe #2"):
+        // per-FBPA CSTATUS sum over the PTOP NUM_FBPAS partitions. No fallback: Kepler's
+        // 0x100ce0 / 0x1183a4 reads are dead registers (probes #1/#2: 0xbadf1000) and
+        // 470's FB-HAL size slots are 0x56 stubs (Phase A1).
+        VramSizing::KeplerFbpa => read_kepler_fb_bytes(&mut read32)?,
         VramSizing::MaxwellFbpa { gm20x } => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
             // 0x100ce0 fallback rather than fail the final range check.
@@ -1713,6 +1751,83 @@ mod tests {
             (0x0011_020c, 0x400),
         ];
         assert_eq!(read_maxwell_fb_bytes(true, maxwell_regs(NO_LTCS)), None);
+    }
+
+    /// GK107M (GT 750M Mac Edition, `10de:0fe9`, mbp113) — every value below was read
+    /// read-only on live silicon by probe #2
+    /// (`evidence/kepler-470/live-probe-2.log`): the strided `+0x20c` sweep, the FBPA1 window
+    /// and `0x100800`. The `0x11220c`/`0x10020c`/`0x21c14`/`0x100ce0`/`0x1183a4` entries are
+    /// included as measured so the fixture doubles as the negative-evidence record; absent
+    /// registers default to `0xbadf1100` in [`maxwell_regs`].
+    const GK107M: &[(u32, u32)] = &[
+        (0x0002_243c, 0x2),
+        (0x0010_020c, 0xbadf_1100),
+        (0x0010_f20c, 0x400),
+        (0x0011_020c, 0x400),
+        (0x0011_120c, 0x400),
+        (0x0011_220c, 0xbadf_2012),
+        (0x0011_d20c, 0x400),
+        (0x0011_e20c, 0x400),
+        (0x0011_f20c, 0x400),
+        (0x0010_0800, 0x2),
+        (0x0010_0ce0, 0xbadf_1000),
+        (0x0011_83a4, 0xbadf_1100),
+        (0x0002_1c14, 0xbadf_1000),
+    ];
+
+    #[test]
+    fn kepler_gk107m_sizes_2048_mib_from_the_measured_cstatus_sum() {
+        use crate::gpu::chip_arch::ArchFamily;
+        // 2 PTOP-counted FBPAs x 1024 MiB = the card's physical 2 GiB. The broadcast
+        // 0x10f20c alone would give 1024 MiB; the past-aperture 0x11d/e/f20c mirrors are
+        // excluded because the PTOP count bounds the loop.
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Kepler, maxwell_regs(GK107M)),
+            Some(2048u64 << 20)
+        );
+        assert_eq!(
+            read_kepler_fb_bytes(maxwell_regs(GK107M)),
+            Some(2048u64 << 20)
+        );
+    }
+
+    #[test]
+    fn kepler_fb_size_refuses_dead_or_implausible_topology() {
+        use crate::gpu::chip_arch::ArchFamily;
+        // Zero partitions per PTOP: refuse rather than sum nothing.
+        assert_eq!(
+            read_kepler_fb_bytes(maxwell_regs(&[(0x0002_243c, 0)])),
+            None
+        );
+        // Dead NUM_FBPAS or a dead FBPA CSTATUS fails the whole read (no Kepler fallback:
+        // 0x100ce0 / 0x1183a4 are dead registers on GK107, measured in probes #1/#2).
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Kepler, maxwell_regs(&[])),
+            None
+        );
+        assert_eq!(
+            read_kepler_fb_bytes(maxwell_regs(&[
+                (0x0002_243c, 0x2),
+                (0x0011_020c, 0xbadf_1100),
+                (0x0011_120c, 0xbadf_2012),
+            ])),
+            None
+        );
+        // All-ones CSTATUS is filtered like every other family.
+        assert_eq!(
+            read_kepler_fb_bytes(maxwell_regs(&[
+                (0x0002_243c, 0x1),
+                (0x0011_020c, 0xffff_ffff),
+            ])),
+            None
+        );
+        // A sum below the plausibility floor is refused by the family reader (16 MiB).
+        const UNDERSIZED: &[(u32, u32)] =
+            &[(0x0002_243c, 0x2), (0x0011_020c, 0x8), (0x0011_120c, 0x8)];
+        assert_eq!(
+            read_vram_bytes_for_family(ArchFamily::Kepler, maxwell_regs(UNDERSIZED)),
+            None
+        );
     }
 
     #[test]

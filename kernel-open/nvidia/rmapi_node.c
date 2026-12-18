@@ -12472,6 +12472,29 @@ static struct nv_rs_rmapi_gpu_node *nv_rs_rmapi_live_gpu_node_locked(u32 gpu_id)
     return NULL;
 }
 
+/* A refcounted PCI lease of gpu_id when its live node is a Kepler GPU
+ * (PMC_BOOT_0 arch 0x0e0..=0x10f) and has its owner, else NULL. Kepler has
+ * no pre-GSP engine activation, so it has no LiveEngine; the RM API uses
+ * this lease to reach the GPU's BAR0 PRAMIN window for CPU zeroing. The
+ * caller must call nv_rs_pci_put(). */
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    struct nv_rs_pci *pci = NULL;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node && node->boot0 != 0 && node->owner) {
+        u32 arch = (node->boot0 >> 20) & 0x1ff;
+
+        if (arch >= 0x0e0 && arch <= 0x10f)
+            pci = nv_rs_gpu_owner_pci_get(node->owner);
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return pci;
+}
+
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw)
 {

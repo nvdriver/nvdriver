@@ -210,6 +210,84 @@ const INTERFACES:[u64;205]=[
 102168608,
 ];
 
+/// Kepler (`GK104`/`GK106`/`GK107`) identity profiles.
+///
+/// REA source: 470.256.02 `nv-kernel.o_binary` chip table at file offset
+/// `0xadd920` (113 x 12-byte entries). HAL indices `0x0f`/`0x10`/`0x11`
+/// resolve to `(arch, impl) = (0x0e, 0x04/0x06/0x07)`, i.e. GK104/GK106/GK107.
+/// Class IDs are the Kepler `KEPLER_*` classes present in 470 `.text`.
+///
+/// **Only identity and class IDs are REA-verified.** The 470 Kepler MMU,
+/// FIFO/runlist, ACR/PMU, devinit and firmware-bundle HAL is not yet ported
+/// from 470.256.02, so every capability field below carries its explicit
+/// "not supported" value and `boot_maxwell_pascal_pre_gsp()` refuses these
+/// chips before any of them is consumed.
+pub const KEPLER_PROFILES: [chip::ChipProfile; 3] = [
+    // GK104: HAL index 0x0f
+    chip::ChipProfile {
+        id: chip::ChipId::Gk104,
+        hal_index: 0x0f,
+        arch: 0x0e,
+        impl_id: 0x04,
+        mmu_version: chip::MmuVersion::Kepler,
+        va_bits: 0,
+        supports_sparse: false,
+        supports_per_vas_big_page: false,
+        acr_target: chip::AcrFalconTarget::None,
+        acr_bundle_offset: 0,
+        pmu_pri_reset: false,
+        runlist_entry_bytes: 0,
+        max_channels: 0,
+        fault_buffer_class: 0,
+        gr_class: 0xa097,
+        compute_class: 0xa0c0,
+        copy_class: 0xa0b5,
+        gpfifo_class: 0xa06f,
+    },
+    // GK106: HAL index 0x10
+    chip::ChipProfile {
+        id: chip::ChipId::Gk106,
+        hal_index: 0x10,
+        arch: 0x0e,
+        impl_id: 0x06,
+        mmu_version: chip::MmuVersion::Kepler,
+        va_bits: 0,
+        supports_sparse: false,
+        supports_per_vas_big_page: false,
+        acr_target: chip::AcrFalconTarget::None,
+        acr_bundle_offset: 0,
+        pmu_pri_reset: false,
+        runlist_entry_bytes: 0,
+        max_channels: 0,
+        fault_buffer_class: 0,
+        gr_class: 0xa097,
+        compute_class: 0xa0c0,
+        copy_class: 0xa0b5,
+        gpfifo_class: 0xa06f,
+    },
+    // GK107: HAL index 0x11 (the mobile GK107M parts are this chip)
+    chip::ChipProfile {
+        id: chip::ChipId::Gk107,
+        hal_index: 0x11,
+        arch: 0x0e,
+        impl_id: 0x07,
+        mmu_version: chip::MmuVersion::Kepler,
+        va_bits: 0,
+        supports_sparse: false,
+        supports_per_vas_big_page: false,
+        acr_target: chip::AcrFalconTarget::None,
+        acr_bundle_offset: 0,
+        pmu_pri_reset: false,
+        runlist_entry_bytes: 0,
+        max_channels: 0,
+        fault_buffer_class: 0,
+        gr_class: 0xa097,
+        compute_class: 0xa0c0,
+        copy_class: 0xa0b5,
+        gpfifo_class: 0xa06f,
+    },
+];
+
 /// Maxwell (GM107..GM206) and Pascal (GP100..GP108) static hardware profiles
 /// derived from REA of `nv-kernel.o_binary` (580.178.04):
 /// - `KernelGmmu` HAL wiring `_nv005914rm`

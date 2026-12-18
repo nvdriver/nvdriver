@@ -886,6 +886,15 @@ impl Drop for LinuxPci {
         unsafe { nv_rs_pci_put(self.raw.as_ptr()) }
     }
 }
+
+/// Releases a raw refcounted PCI lease obtained from C.
+pub(crate) fn raw_put(pci: *mut c_void) {
+    if !pci.is_null() {
+        // SAFETY: the caller holds a refcount obtained from `nv_rs_pci_get` or an
+        // equivalent C helper (`nv_rs_rmapi_kepler_pci_get`) and transfers it here.
+        unsafe { nv_rs_pci_put(pci) }
+    }
+}
 impl RegisterReader for LinuxPci {
     type Error = i32;
     fn read32(&mut self, offset: u32) -> Result<u32, i32> {

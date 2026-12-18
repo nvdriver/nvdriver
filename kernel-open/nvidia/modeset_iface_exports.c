@@ -17,6 +17,7 @@
 #include <linux/types.h>
 
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
+#include "pci_adapter.h"
 
 struct nv_rs_retained_dma;
 
@@ -59,6 +60,9 @@ extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
 extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
                                   u64 *out_bar1_phys, u64 *out_cookie);
 extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
+extern int nv_rs_kepler_publish_vram(u32 gpu_id,
+                                     int (*read32)(void *cookie, u32 offset, u32 *value),
+                                     void *cookie, u64 *vram_user_last);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out);
 extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
@@ -822,6 +826,29 @@ EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 
+int nv_rs_modeset_set_bus_master(u32 gpu_id, bool enable);
+
+/* Kepler pre-GSP display (B1) fetches its pushbuffer / instance by host DMA and
+ * therefore needs PCI bus mastering, but the Kepler RM open is a pure refusal that
+ * never reaches the legacy bus-master enable (adapter_start.rs returns -95 before
+ * it). The modeset module holds a gpu_id, not an nv_rs_pci lease, so it asks the
+ * main module -- which owns the pci_dev -- to toggle bus master here. Reuses the
+ * same pdev core as nv_rs_pci_bus_master_locked (no second pci_set_master body). */
+int nv_rs_modeset_set_bus_master(u32 gpu_id, bool enable)
+{
+	struct pci_dev *pdev;
+	int error;
+
+	pdev = pci_get_domain_bus_and_slot((int)((gpu_id >> 16) & 0xffffU),
+					   (gpu_id >> 8) & 0xffU,
+					   PCI_DEVFN(gpu_id & 0xffU, 0));
+	if (!pdev)
+		return -ENODEV;
+	error = nv_rs_pci_bus_master_pdev(pdev, enable);
+	pci_dev_put(pdev);
+	return error;
+}
+
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
 EXPORT_SYMBOL(nv_rs_modeset_free_stack);
@@ -839,11 +866,13 @@ EXPORT_SYMBOL(nv_rs_modeset_vram_free);
 EXPORT_SYMBOL(nv_rs_modeset_vram_bar1_info);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
+EXPORT_SYMBOL(nv_rs_kepler_publish_vram);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
 EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_dma_free);
+EXPORT_SYMBOL(nv_rs_modeset_set_bus_master);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_alloc_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_bind_ctxdma);

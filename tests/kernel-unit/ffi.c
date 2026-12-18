@@ -34,6 +34,14 @@ u64 nv_rs_clock_monotonic_ns(void)
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
 }
 
+/* No live GPU node in the kernel-unit host harness: the Kepler PRAMIN scrub
+ * provider fails closed with INVALID_STATE. */
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
+{
+    (void)gpu_id;
+    return NULL;
+}
+
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
     *cpu = calloc(1, 4096);

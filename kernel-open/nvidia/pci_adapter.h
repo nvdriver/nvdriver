@@ -45,6 +45,10 @@ int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
 /* Enable returns -EIO only after attempting to set PCI_COMMAND_MASTER. */
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
+/* Bus-master core on a raw pci_dev (no lease guards). Shared by
+ * nv_rs_pci_bus_master_locked and the modeset bridge, which holds a gpu_id
+ * rather than an nv_rs_pci lease. Same -EIO-only-after-set contract. */
+int nv_rs_pci_bus_master_pdev(struct pci_dev *pci, bool enable);
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *pci, u64 expected_gen);
 /* Revoke Bus Master enable authority and clear PCI_COMMAND_MASTER under p->access
  * on lost-device PM suspend so no concurrent boot worker can re-enable Bus Master. */
