@@ -102,14 +102,30 @@ def _read_dkms_version() -> str:
     return _parse_dkms_version((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
 
 
-def _read_module_version() -> str:
-    text = (REPO_ROOT / "kernel-open/nvidia/diagnostic.c").read_text(encoding="utf-8")
-    matches = re.findall(r'^\s*MODULE_VERSION\(\s*"([^"]+)"\s*\)\s*;', text, re.MULTILINE)
+_C_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+_MODULE_VERSION_RE = re.compile(r'\bMODULE_VERSION\s*\(\s*((?:"(?:\\.|[^"\\])*"\s*)+)\)\s*;')
+_C_STR_LIT_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
+
+
+def _parse_module_version(text: str) -> str:
+    stripped = _C_COMMENT_RE.sub(" ", text)
+    matches: list[str] = []
+    for m in _MODULE_VERSION_RE.finditer(stripped):
+        parts = _C_STR_LIT_RE.findall(m.group(1))
+        matches.append("".join(parts))
+    if len(matches) != len(re.findall(r"\bMODULE_VERSION\s*\(", stripped)):
+        raise AssertionError("unparsed MODULE_VERSION declaration in diagnostic.c")
     if len(matches) != 1:
         raise AssertionError(
             f"expected 1 MODULE_VERSION in kernel-open/nvidia/diagnostic.c, found {matches!r}"
         )
     return matches[0]
+
+
+def _read_module_version() -> str:
+    return _parse_module_version(
+        (REPO_ROOT / "kernel-open/nvidia/diagnostic.c").read_text(encoding="utf-8")
+    )
 
 
 class ModuleVersionSyncTests(unittest.TestCase):
@@ -143,6 +159,15 @@ class ModuleVersionSyncTests(unittest.TestCase):
             _parse_dkms_version('PACKAGE_VERSION="0.4.0"\ntrue &&PACKAGE_VERSION="0.4.1"\n')
         with self.assertRaises(AssertionError):
             _parse_dkms_version('PACKAGE_VERSION="0.4.0"\nfalse ||PACKAGE_VERSION=0.4.1\n')
+
+    def test_parse_module_version_handles_whitespace_and_rejects_duplicates(self) -> None:
+        self.assertEqual(_parse_module_version('MODULE_VERSION("0.4.0");\n'), "0.4.0")
+        self.assertEqual(
+            _parse_module_version('/* MODULE_VERSION("0.3.2"); */\nMODULE_VERSION ("0.4.0");\n'),
+            "0.4.0",
+        )
+        with self.assertRaises(AssertionError):
+            _parse_module_version('MODULE_VERSION("0.4.0");\nMODULE_VERSION ("0.4.1");\n')
 
     def test_dkms_and_module_version_match(self) -> None:
         dkms_version = _read_dkms_version()
