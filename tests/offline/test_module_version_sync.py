@@ -3,7 +3,6 @@
 
 import pathlib
 import re
-import shlex
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -15,12 +14,79 @@ SEMVER_RE = re.compile(
 )
 
 
+def _posix_line_words(line: str) -> list[str]:
+    """Tokenize a single shell line into words, treating unquoted # as comment only at word start."""
+    words: list[str] = []
+    buf: list[str] = []
+    in_word = False
+    quote: str | None = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\", "$", "`"):
+                buf.append(line[i + 1])
+                i += 2
+            elif ch == '"':
+                quote = None
+                i += 1
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+        if ch == "#" and not in_word:
+            break
+        if ch in (" ", "\t"):
+            if in_word:
+                words.append("".join(buf))
+                buf.clear()
+                in_word = False
+            i += 1
+            continue
+        if ch in (";", "&", "|", "(", ")"):
+            if in_word:
+                words.append("".join(buf))
+                buf.clear()
+                in_word = False
+            if ch in ("&", "|") and i + 1 < n and line[i + 1] == ch:
+                words.append(ch + ch)
+                i += 2
+            else:
+                words.append(ch)
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(line[i + 1])
+            in_word = True
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            in_word = True
+            i += 1
+            continue
+        buf.append(ch)
+        in_word = True
+        i += 1
+    if quote is not None:
+        raise AssertionError(f"unterminated quote in dkms.conf line: {line!r}")
+    if in_word:
+        words.append("".join(buf))
+    return words
+
+
 def _parse_dkms_version(text: str) -> str:
     matches: list[str] = []
     for raw_line in text.splitlines():
-        lexer = shlex.shlex(raw_line, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        for token in lexer:
+        for token in _posix_line_words(raw_line):
             if token.startswith("PACKAGE_VERSION="):
                 matches.append(token.split("=", 1)[1])
             elif "PACKAGE_VERSION=" in token:
@@ -64,6 +130,11 @@ class ModuleVersionSyncTests(unittest.TestCase):
             _parse_dkms_version("# PACKAGE_VERSION=\"0.3.2\"\nPACKAGE_VERSION='0.4.0'\n"),
             "0.4.0",
         )
+        self.assertEqual(
+            _parse_dkms_version("PACKAGE_VERSION=0.4.0#bad\n"),
+            "0.4.0#bad",
+        )
+        self.assertNotRegex(_parse_dkms_version("PACKAGE_VERSION=0.4.0#bad\n"), SEMVER_RE)
         with self.assertRaises(AssertionError):
             _parse_dkms_version('PACKAGE_VERSION="0.4.0"\nPACKAGE_VERSION="0.4.1" # release\n')
         with self.assertRaises(AssertionError):
