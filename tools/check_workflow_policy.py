@@ -46,7 +46,10 @@ def violations(path, text):
     if not isinstance(jobs, dict):
         raise ValueError(f"{path}: jobs must be a mapping")
     if "pull_request" in events and (
-        any(re.search(r"\bsecrets\s*[.\[]", value, re.I) for value in strings(workflow))
+        any(
+            re.search(r"\bsecrets\s*[.\[]|\$\{\{[^}]*\bsecrets\b", value, re.I)
+            for value in strings(workflow)
+        )
         or any(isinstance(job, dict) and "secrets" in job for job in jobs.values())
     ):
         findings.append(f"{path}: pull_request secrets")

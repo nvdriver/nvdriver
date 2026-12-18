@@ -60,7 +60,7 @@ jobs:
             self.check("on: push\njobs: []")
 
     def test_alias_cycles_and_secret_forms(self):
-        for secret in ("${{ secrets['TOKEN'] }}", "${{ secrets.TOKEN }}"):
+        for secret in ("${{ secrets['TOKEN'] }}", "${{ secrets.TOKEN }}", "${{ toJSON(secrets) }}"):
             text = """
 on: pull_request
 jobs:
