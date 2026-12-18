@@ -605,7 +605,8 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     const struct nv_rs_dmabuf_extent *extents,
     u32 num_extents,
     const struct nv_rs_dmabuf_pin *pins,
-    u32 num_pins)
+    u32 num_pins,
+    bool may_sleep)
 {
     DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
     struct nv_rs_dmabuf_priv *priv;
@@ -639,14 +640,26 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
         memcpy(priv->pins, pins, (size_t)num_pins * sizeof(*pins));
     }
 
-    if (nv_rs_pci_dev_power_get(pdev)) {
-        kvfree(priv->pins);
-        kvfree(priv->extents);
-        mutex_destroy(&priv->lock);
-        kfree(priv);
-        return ERR_PTR(-ENODEV);
+    if (may_sleep) {
+        if (nv_rs_pci_dev_power_get(pdev)) {
+            kvfree(priv->pins);
+            kvfree(priv->extents);
+            mutex_destroy(&priv->lock);
+            kfree(priv);
+            return ERR_PTR(-ENODEV);
+        }
+        priv->pm_held = true;
+    } else {
+        int pm_rc = nv_rs_pci_dev_power_get_if_active(pdev);
+        if (pm_rc == 0) {
+            kvfree(priv->pins);
+            kvfree(priv->extents);
+            mutex_destroy(&priv->lock);
+            kfree(priv);
+            return ERR_PTR(-EAGAIN);
+        }
+        priv->pm_held = pm_rc > 0;
     }
-    priv->pm_held = true;
     priv->pdev = pci_dev_get(pdev);
     priv->owner = owner;
     priv->h_client = h_client;
@@ -710,7 +723,7 @@ struct dma_buf *nv_rs_dmabuf_export_create(struct pci_dev *pdev,
         return ERR_PTR(-EINVAL);
     return nv_rs_dmabuf_create_internal(pdev, owner, h_client, gpu_id, total_objects,
                                         total_size, allow_mmap, extents, num_extents, pins,
-                                        num_pins);
+                                        num_pins, false);
 }
 
 int nv_rs_dmabuf_reserve_fd(struct nv_rs_dmabuf_pending *pending, struct dma_buf *dmabuf)
@@ -983,7 +996,7 @@ struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
     ext.bar1_phys = bar1_start + (resource_size_t)bar1_offset;
     ext.size = size;
 
-    return nv_rs_dmabuf_create_internal(pdev, 0, 0, 0, 1, size, false, &ext, 1, NULL, 0);
+    return nv_rs_dmabuf_create_internal(pdev, 0, 0, 0, 1, size, false, &ext, 1, NULL, 0, true);
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_export_bar1);
 

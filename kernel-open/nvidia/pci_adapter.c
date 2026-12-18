@@ -553,6 +553,17 @@ int nv_rs_pci_dev_power_get(struct pci_dev *pdev)
     return error < 0 ? error : 0;
 }
 
+int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev)
+{
+    if (!pdev)
+        return -ENODEV;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
+    return pm_runtime_get_if_active(&pdev->dev);
+#else
+    return pm_runtime_get_if_active(&pdev->dev, true);
+#endif
+}
+
 void nv_rs_pci_dev_power_put_autosuspend(struct pci_dev *pdev)
 {
     if (!pdev)
