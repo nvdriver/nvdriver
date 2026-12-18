@@ -272,3 +272,62 @@ through 0x409180/0x409184 with 0x409188 line bumps, IMEM zero-fill to the
 0x409620-derived bound, boot descriptor via the obj+70 hook slot, then CPUCTL
 `0x409100 = 2`. GPCCS: `0x40c10c = 0`, base pair 0x40c000/0x40c400, same port
 offsets, start `0x40c100 = 2`.
+
+## Phase 2d REA — the obj+70 hook resolved; GPCCS has no driver-side loader (2026-12-19)
+
+Corrections to the 2c sketch above, from the full instruction-level trace (all
+addresses are 580.178.04 `nv-kernel.o_binary`):
+
+* **The obj+70 boot hook is two register writes, not a boot descriptor.**
+  `_nv005875rm` installs `+0x70 = _nv027634rm` (c19dfb, 32S) on the default
+  path — and GM204 takes that path (`bt{24,25}` branch c19e08→c1a040 changes
+  `+0x78/+0x80/+0x88`, never `+0x70`). `_nv027634rm` (0x629e80) = the
+  Graphics+0x1368 call then `0x40910c = 0` (its `jmp` at 629ecb carries a
+  `__x86_indirect_thunk_rax` relocation — it tail-calls the register-write
+  method, not `_nv027341rm` as 2c sketched). Graphics+0x1368 is installed by
+  `_nv005889rm` c0658a for chips 0x18..0x1f (bit-index guard c06562: chip&0x1f
+  against 0xff000000) as **`_nv031679rm`** (0x64b730) = `write(0x409840 +
+  4*edx, ecx)` — the method-argument writer. The hook call passes (0,
+  0xffffffff), so the hook = **`0x409840 = 0xffffffff` then `0x40910c = 0`**.
+  The `_nv020152rm` writers of +0x1368 (2047f7/209937) target a different
+  object (its own `rdx` argument, not `_nv000333rm`'s result) and are
+  irrelevant here.
+* **The GM204 FECS ops table** (`_nv005875rm`, bt{24,25} branch c1a040):
+  `+0x70 = _nv027634rm` (hook), `+0x78 = _nv027635rm` (c19830, `mov $0x56;
+  ret` — NOT_SUPPORTED: no start-without-load), `+0x80 = _nv027341rm`
+  (c1a04f — the direct image writer), `+0x88 = _nv027612rm` (c19840, bare
+  `ret` — the ops-level mailbox sender is disabled; `_nv027611rm` remains
+  callable and writes `0x409804 = cmd; 0x409818 = 0`), then `+0x90 =
+  _nv027352rm`, `+0x98 = _nv027397rm`/0. No `_nv027631rm` on this path — the
+  falcon2 reset (`0x409a3c = (rd & 0xffffff00) | 0xc0`, 62b9e4..62ba19) comes
+  from the generic falcon-enable helper.
+* **`_nv027341rm` detail** (0x629ed0): capacity read `0x409620` low byte
+  (629f56 `movzbl`); DMEM ctrl `0x4091c0 = 0x1000000` then words to
+  `0x4091c4` (obj+1e0, count obj+1e8>>2); IMEM ctrl `0x409180 = 0x1000000`,
+  `0x409188 = 0`, words to `0x409184` (obj+1d0, count obj+1d8>>2), line bump
+  (16-bit `movzwl %r14w`) after every 64th word (62a040 `and $0x3f`); the
+  byte sums obj+1f0/obj+1f4 feed only the RM debug print `_nv047869rm`
+  (guarded by driver debug flags +0x90e/+0x4de2). Zero-fill bound =
+  `min((0x409620 & 0xff) << 8, (loaded & !0xff) + 0x200)` (62a0bc..62a0cd,
+  `cmova` picks the smaller); the fill bumps at 256-byte offsets only
+  (`test %r15b`). Empty image → 62a1d0: bound = min(capacity, 0x200), offset
+  0 never bumps. Then hook, then `0x409100 = 2`. **No BOOTVEC.**
+* **GPCCS: the driver never writes a GPCCS image.** There is no `0x40c1xx`
+  IMEM/DMEM port write anywhere in the object (the FECS ports `0x4091xx` are
+  hardcoded in `_nv027341rm`). `_nv027553rm` (0x62bb50) only returns the base
+  pair (`0x40c000`/`0x40c400`, or driver-state +0x1858 + 0xc000/0xc400);
+  `_nv027632rm` = the +0x1368 deferred call then `0x40c10c = 0`;
+  `_nv027637rm` (0x62bbb0) starts GPCCS: plain `0x40c100 = 2` outside the
+  loaded state {2,3}, which instead takes the object +0x5d8 hook and writes
+  `0x40ca68 = 0x11`. **FECS loads GPCCS** (its +1f8 image block from
+  `_nv033231rm` is consumed by FECS, not by the driver).
+
+Implementation: `gr_fecs_direct::fecs_direct_load` reproduces the exact
+sequence (reset → capacity → DMEM → IMEM with line bumps → zero-fill →
+`0x409840 = 0xffffffff` → `0x40910c = 0` → `0x409100 = 2`), wired into
+`golden_run_gm200::run` after `init_gpc_mmu` and before `create_golden`, fed
+by `LegacyGolden::GoldenFeed` (the GM204 netlist slot-1 FECS view alongside
+the replay lists; `adapter_start::gm200_netlist_feed`). GPCCS helpers
+(`gpccs_clear_alias`, `gpccs_start_loaded`) are implemented but not wired:
+M3 must first observe whether FECS made GPCCS resident before any start.
+Gate: 2192 lib tests, `validate_all` green, stack 1016.
