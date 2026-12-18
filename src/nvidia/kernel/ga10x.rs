@@ -2079,6 +2079,9 @@ impl Ga10xGpu {
                 nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
         } else if has_pma {
             self.mem.access_map = self.user_register_access_map(&info)?;
+            if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing) {
+                self.mem.pma_extra_context = nv_rs_core::gpu::fb_heap_gmc::TURING_CONTEXT_RESERVE;
+            }
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
@@ -2125,8 +2128,8 @@ impl Ga10xGpu {
                 let mut p = [0u8; 24];
                 let _ = fw::wr64(&mut p, 0x00, pa);
                 let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-                let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
-                let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
+                let _ = fw::wr32(&mut p, 0x10, nv_rs_core::gpu::kchan::ADDR_FBMEM);
+                let _ = fw::wr32(&mut p, 0x14, nv_rs_core::gpu::kchan::MEMORY_UNCACHED);
                 let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
                 let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
                 let note_rc = match rc {

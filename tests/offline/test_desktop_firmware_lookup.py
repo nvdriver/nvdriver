@@ -106,7 +106,7 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
     """The callers keep fw_file_exists' distinction: a firmware present only compressed, with unknown support, is
     reported as such in their final message, not as missing."""
 
-    def run_checks(self, files, script):
+    def run_checks(self, files, script, device="0x2684"):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "firmware").mkdir()
@@ -114,7 +114,7 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
                 (work / "firmware" / relative).parent.mkdir(parents=True, exist_ok=True)
                 (work / "firmware" / relative).touch()
             (work / "pci/0000:01:00.0").mkdir(parents=True)
-            (work / "pci/0000:01:00.0/device").write_text("0x2684\n")
+            (work / "pci/0000:01:00.0/device").write_text(device + "\n")
             return subprocess.run(
                 ["bash", "-c", '. "$1"; export NV_RS_FIRMWARE_DIR="$2/firmware" NV_RS_FW_CLASS_PATH="" '
                  'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + script, "x",
@@ -122,10 +122,17 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
 
     def test_release_firmware(self):
         result = self.run_checks(["nvidia/615.71.09/gsp_ga10x.bin.zst"],
-                                 'nv_rs_release_fw_missing 0.0.0-x 615 615.71.09')
+                                 'nv_rs_release_fw_missing 0.0.0-x 615 615.71.09 0000:01:00.0')
         self.assertIn("nvidia/615.71.09/gsp_ga10x.bin (only compressed", result.stdout)
         self.assertIn("nvidia/615.71.09/ucodes_ga10x.bin (missing)", result.stdout)
         self.assertNotIn("gsp_ga10x.bin (missing)", result.stdout)
+
+    def test_release_firmware_of_the_turing_container(self):
+        """A Turing target (TU104, 10de:1e87) needs the TU10x pair; the AD10x pair does not stand in for it."""
+        files = ["nvidia/620.73.04/gsp_ga10x.bin", "nvidia/620.73.04/ucodes_ga10x.bin",
+                 "nvidia/620.73.04/gsp_tu10x.bin"]
+        result = self.run_checks(files, 'nv_rs_release_fw_missing 0.0.0-x 615 620.73.04 0000:01:00.0', "0x1e87")
+        self.assertEqual(result.stdout, " nvidia/620.73.04/ucodes_tu10x.bin (missing)")
 
     def test_cold_boot_ucode(self):
         ucode = ["nvidia/ad102/gsp/" + n for n in ("bootloader-580.bin.zst", "booter_load-580.bin",
@@ -135,6 +142,77 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         self.assertIn("bootloader-580.bin (only compressed", result.stderr)
         self.assertIn("scrubber-580.bin (missing)", result.stderr)
         self.assertNotIn("booter_load-580.bin", result.stderr.split("cold-boot ucode", 1)[1].splitlines()[0])
+
+    def test_gb20x_cold_boot_ucode_follows_the_gmcapi_release(self):
+        """On a GMCAPI release a GB20x (10de:2b85) boots with the release's own FSP/FMC pair, not 580's; a release
+        without one cannot boot it at all."""
+        ucode_580 = ["nvidia/gb202/gsp/bootloader-580.bin", "nvidia/gb202/gsp/fmc-580.bin"]
+        ucode_620 = ["nvidia/gb202/gsp/bootloader-620.73.04.bin", "nvidia/gb202/gsp/fmc-620.73.04.bin"]
+        check = 'nv_rs_boot_ucode_ok 0.0.0-x 0000:01:00.0 {} "$3" "testing"'
+
+        def run(files, release):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                for relative in files:
+                    (work / "firmware" / relative).parent.mkdir(parents=True, exist_ok=True)
+                    (work / "firmware" / relative).touch()
+                (work / "pci/0000:01:00.0").mkdir(parents=True)
+                (work / "pci/0000:01:00.0/device").write_text("0x2b85\n")
+                return subprocess.run(
+                    ["bash", "-c", '. "$1"; export NV_RS_FIRMWARE_DIR="$2/firmware" NV_RS_FW_CLASS_PATH="" '
+                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + check.format(release), "x",
+                     str(ROOT / "tools/desktop_release.sh"), tmp, str(ROOT)], capture_output=True, text=True,
+                    timeout=10)
+
+        self.assertEqual(run(ucode_580, "580.178.04").returncode, 0)
+        refused = run(ucode_580 + ucode_620, "615.71.09")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("cannot boot under driver release 615.71.09", refused.stderr)
+        missing = run(ucode_580, "620.73.04")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("bootloader-620.73.04.bin (missing)", missing.stderr)
+        self.assertIn("fmc-620.73.04.bin (missing)", missing.stderr)
+        self.assertNotIn("extract_gsp_boot_ucode", missing.stderr)
+        self.assertEqual(run(ucode_620, "620.73.04").returncode, 0)
+
+    def test_gmcapi_preflight_refuses_a_chip_the_profile_does_not_boot(self):
+        """With every firmware file in place, a GMCAPI release still refuses the chips its driver profile does not
+        boot (Firmware::admits), before the desktop goes: GA100 (10de:20b0) and GA10x (10de:2204) under 615.71.09,
+        while a TU104 (10de:1e87, 615's Booter set) passes and an AD102 (10de:2684) is admitted."""
+        files = ["nvidia/615.71.09/" + n for n in ("gsp_tu10x.bin", "ucodes_tu10x.bin", "gsp_ga10x.bin",
+                                                     "ucodes_ga10x.bin")]
+        check = 'nv_rs_boot_ucode_ok 0.0.0-x 0000:01:00.0 615.71.09 "$3" "testing"'
+
+        def run(device):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                for relative in files:
+                    (work / "firmware" / relative).parent.mkdir(parents=True, exist_ok=True)
+                    (work / "firmware" / relative).touch()
+                (work / "pci/0000:01:00.0").mkdir(parents=True)
+                (work / "pci/0000:01:00.0/device").write_text(device + "\n")
+                return subprocess.run(
+                    ["bash", "-c", '. "$1"; export NV_RS_FIRMWARE_DIR="$2/firmware" NV_RS_FW_CLASS_PATH="" '
+                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + check, "x",
+                     str(ROOT / "tools/desktop_release.sh"), tmp, str(ROOT)], capture_output=True, text=True,
+                    timeout=10)
+
+        for device, family in (("0x20b0", "ga100"), ("0x2204", "other")):
+            refused = run(device)
+            self.assertNotEqual(refused.returncode, 0, device)
+            self.assertIn(f"family {family}) cannot boot under driver release 615.71.09", refused.stderr)
+        self.assertEqual(run("0x1e87").returncode, 0)
+        # admitted; what remains is its 580 SEC2 scrubber set, which this test does not install
+        self.assertNotIn("cannot boot under driver release", run("0x2684").stderr)
+
+    def test_the_desktop_selects_no_gb20x_release_yet(self):
+        """The GB20x FSP/FMC lookup above is preparatory: the desktop scripts accept 580.x and 615.71.09 only, and
+        615 has no GB20x pair, so a 620 release is refused at selection."""
+        result = subprocess.run(
+            ["bash", "-c", '. "$1"; NV_RS_DRIVER_VERSION=620.73.04 nv_rs_desktop_release 0.0.0-x', "x",
+             str(ROOT / "tools/desktop_release.sh")], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("'620.73.04' is not supported", result.stderr)
 
 
 class EntryFirmwarePathTests(unittest.TestCase):

@@ -122,6 +122,24 @@ fn rtx4090_total_is_stocks() {
 }
 
 #[test]
+fn rtx2080_total_is_stocks() {
+    // GSP-RM 620.73.04's usable region on the RTX 2080 (TU104, 8 GiB), the same under stock and nvidia_rs
+    let regions = [region(0x22a_0000, 0x1_f4c3_ffff, 0, 8)];
+    let p = PmaRegions::of(&regions).unwrap();
+    let reserved = cpu_rm_reserved(true, false);
+    assert_eq!(p.cpu_rm_carve(reserved), 0x3_0000);
+    // stock's CPU-RM reserved heap (FB_STATS_GET `cpu.reserved_heap`) and HEAP_SIZE 7984064 KiB [O]
+    assert_eq!(
+        reserved_heap(p.usable - 0x3_0000, ACCESS_MAP, TURING_CONTEXT_RESERVE),
+        189_267_968
+    );
+    assert_eq!(
+        p.total(ACCESS_MAP, reserved, TURING_CONTEXT_RESERVE),
+        7_984_064 * 1024
+    );
+}
+
+#[test]
 fn r580_rtx5070_ti_pma_total_matches_stock() {
     use crate::gpu::ga10x_gsp::{
         bar1_usable_and_pt_bytes, parse_static_info, plan_internal_vram_split, static_info, wr32,

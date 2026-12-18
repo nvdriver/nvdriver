@@ -127,6 +127,10 @@ class DesktopInstallRetryTests(unittest.TestCase):
                     (work / "firmware" / "nvidia" / "ad102" / "gsp" / name).touch()
             for script in ("install_desktop_boot.sh", "desktop_release.sh"):
                 shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
+            # nv_rs_gmcapi_admits reads the release's profile facts
+            profile = Path("analysis/driver-profiles") / RELEASE
+            (work / profile).mkdir(parents=True)
+            shutil.copyfile(ROOT / profile / "facts.json", work / profile / "facts.json")
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/os-release").write_text("ID=ubuntu\nID_LIKE=debian\n")
             (work / "etc/default/grub").write_text(f'GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX="{grub_cmdline}"\n')
