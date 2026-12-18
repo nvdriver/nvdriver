@@ -505,11 +505,11 @@ impl PermissionTable {
         &mut self,
         sub_owner_file_id: u64,
         rm_device_id: u32,
-        prev_scope: u32,
+        removed_scope: u32,
     ) {
         let remaining_scope = self.sub_owner_dpy_scope(sub_owner_file_id, rm_device_id);
         let clear_all = remaining_scope.is_none();
-        let lost_dpy_mask = prev_scope & !remaining_scope.unwrap_or(0);
+        let lost_dpy_mask = removed_scope & !remaining_scope.unwrap_or(0);
         if !clear_all && lost_dpy_mask == 0 {
             return;
         }
@@ -584,38 +584,41 @@ impl PermissionTable {
                 }
             }
         }
-        let mut affected = [(0u64, 0u32); MAX_PERM_ACQUIRES];
-        let mut n_affected = 0usize;
-        for i in 0..MAX_PERM_ACQUIRES {
-            if self.acquires[i].in_use
-                && self.acquires[i].owner_file_id == owner_file_id
-                && self.acquires[i].rm_device_id == rm_device_id
-                && ((type_mask & (1u32 << self.acquires[i].perm_type)) != 0)
-                && self.acquires[i].perm_type == PERM_TYPE_SUB_OWNERSHIP
-            {
-                let sub_file = self.acquires[i].acquirer_file_id;
-                if !affected[..n_affected].iter().any(|&(f, _)| f == sub_file) {
-                    let prev_scope = self
-                        .sub_owner_dpy_scope(sub_file, rm_device_id)
-                        .unwrap_or(0);
-                    affected[n_affected] = (sub_file, prev_scope);
-                    n_affected += 1;
-                }
-            }
-        }
-        for a in &mut self.acquires {
+        let mut affected_sub_bits = 0u64;
+        let mut sub_removed_all_bits = 0u64;
+        let mut i = 0usize;
+        while i < MAX_PERM_ACQUIRES {
+            let a = &mut self.acquires[i];
             if a.in_use
                 && a.owner_file_id == owner_file_id
                 && a.rm_device_id == rm_device_id
                 && ((type_mask & (1u32 << a.perm_type)) != 0)
-                && (dpy_mask == 0 || subtract_dpy_mask(a.perm_type, &mut a.payload, dpy_mask))
             {
-                a.in_use = false;
-                a.pending_commit = false;
+                if a.perm_type == PERM_TYPE_SUB_OWNERSHIP && !a.pending_commit {
+                    affected_sub_bits |= 1u64 << i;
+                    if payload_is_zero(&a.payload) {
+                        sub_removed_all_bits |= 1u64 << i;
+                    }
+                }
+                if dpy_mask == 0 || subtract_dpy_mask(a.perm_type, &mut a.payload, dpy_mask) {
+                    a.in_use = false;
+                    a.pending_commit = false;
+                }
             }
+            i += 1;
         }
-        for &(sub_file, prev_scope) in &affected[..n_affected] {
-            self.cascade_sub_owner_revoke(sub_file, rm_device_id, prev_scope);
+        while affected_sub_bits != 0 {
+            let idx = affected_sub_bits.trailing_zeros() as usize;
+            affected_sub_bits &= affected_sub_bits - 1;
+            let sub_file = self.acquires[idx].acquirer_file_id;
+            let removed_scope = if (sub_removed_all_bits & (1u64 << idx)) != 0 {
+                u32::MAX
+            } else if dpy_mask == 0 {
+                u32_le_at(&self.acquires[idx].payload, 0)
+            } else {
+                dpy_mask
+            };
+            self.cascade_sub_owner_revoke(sub_file, rm_device_id, removed_scope);
         }
         Ok(())
     }
@@ -718,38 +721,33 @@ impl PermissionTable {
                 g.pending_commit = false;
             }
         }
-        let mut affected = [(0u64, 0u32, 0u32); MAX_PERM_ACQUIRES];
-        let mut n_affected = 0usize;
-        for i in 0..MAX_PERM_ACQUIRES {
-            let a = &self.acquires[i];
+        let mut cleared_sub_bits = 0u64;
+        let mut i = 0usize;
+        while i < MAX_PERM_ACQUIRES {
+            let a = &mut self.acquires[i];
             if a.in_use
-                && a.perm_type == PERM_TYPE_SUB_OWNERSHIP
                 && ((a.acquirer_file_id == file_id && a.acquirer_device_handle == device_handle)
                     || (a.owner_file_id == file_id && a.owner_device_handle == device_handle))
             {
-                let sub_file = a.acquirer_file_id;
-                let rm_dev = a.rm_device_id;
-                if !affected[..n_affected]
-                    .iter()
-                    .any(|&(f, d, _)| f == sub_file && d == rm_dev)
-                {
-                    let prev_scope = self.sub_owner_dpy_scope(sub_file, rm_dev).unwrap_or(0);
-                    affected[n_affected] = (sub_file, rm_dev, prev_scope);
-                    n_affected += 1;
+                if a.perm_type == PERM_TYPE_SUB_OWNERSHIP && !a.pending_commit {
+                    cleared_sub_bits |= 1u64 << i;
                 }
-            }
-        }
-        for a in &mut self.acquires {
-            if a.in_use
-                && ((a.acquirer_file_id == file_id && a.acquirer_device_handle == device_handle)
-                    || (a.owner_file_id == file_id && a.owner_device_handle == device_handle))
-            {
                 a.in_use = false;
                 a.pending_commit = false;
             }
+            i += 1;
         }
-        for &(sub_file, rm_dev, prev_scope) in &affected[..n_affected] {
-            self.cascade_sub_owner_revoke(sub_file, rm_dev, prev_scope);
+        while cleared_sub_bits != 0 {
+            let idx = cleared_sub_bits.trailing_zeros() as usize;
+            cleared_sub_bits &= cleared_sub_bits - 1;
+            let sub_file = self.acquires[idx].acquirer_file_id;
+            let rm_dev = self.acquires[idx].rm_device_id;
+            let removed_scope = if payload_is_zero(&self.acquires[idx].payload) {
+                u32::MAX
+            } else {
+                u32_le_at(&self.acquires[idx].payload, 0)
+            };
+            self.cascade_sub_owner_revoke(sub_file, rm_dev, removed_scope);
         }
     }
 
@@ -760,34 +758,30 @@ impl PermissionTable {
                 g.pending_commit = false;
             }
         }
-        let mut affected = [(0u64, 0u32, 0u32); MAX_PERM_ACQUIRES];
-        let mut n_affected = 0usize;
-        for i in 0..MAX_PERM_ACQUIRES {
-            let a = &self.acquires[i];
-            if a.in_use
-                && a.perm_type == PERM_TYPE_SUB_OWNERSHIP
-                && (a.acquirer_file_id == file_id || a.owner_file_id == file_id)
-            {
-                let sub_file = a.acquirer_file_id;
-                let rm_dev = a.rm_device_id;
-                if !affected[..n_affected]
-                    .iter()
-                    .any(|&(f, d, _)| f == sub_file && d == rm_dev)
-                {
-                    let prev_scope = self.sub_owner_dpy_scope(sub_file, rm_dev).unwrap_or(0);
-                    affected[n_affected] = (sub_file, rm_dev, prev_scope);
-                    n_affected += 1;
-                }
-            }
-        }
-        for a in &mut self.acquires {
+        let mut cleared_sub_bits = 0u64;
+        let mut i = 0usize;
+        while i < MAX_PERM_ACQUIRES {
+            let a = &mut self.acquires[i];
             if a.in_use && (a.acquirer_file_id == file_id || a.owner_file_id == file_id) {
+                if a.perm_type == PERM_TYPE_SUB_OWNERSHIP && !a.pending_commit {
+                    cleared_sub_bits |= 1u64 << i;
+                }
                 a.in_use = false;
                 a.pending_commit = false;
             }
+            i += 1;
         }
-        for &(sub_file, rm_dev, prev_scope) in &affected[..n_affected] {
-            self.cascade_sub_owner_revoke(sub_file, rm_dev, prev_scope);
+        while cleared_sub_bits != 0 {
+            let idx = cleared_sub_bits.trailing_zeros() as usize;
+            cleared_sub_bits &= cleared_sub_bits - 1;
+            let sub_file = self.acquires[idx].acquirer_file_id;
+            let rm_dev = self.acquires[idx].rm_device_id;
+            let removed_scope = if payload_is_zero(&self.acquires[idx].payload) {
+                u32::MAX
+            } else {
+                u32_le_at(&self.acquires[idx].payload, 0)
+            };
+            self.cascade_sub_owner_revoke(sub_file, rm_dev, removed_scope);
         }
     }
 }
