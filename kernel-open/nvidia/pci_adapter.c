@@ -544,12 +544,28 @@ void nv_rs_pci_power_put(struct nv_rs_pci *p)
     pm_runtime_put_noidle(&p->pdev->dev);
 }
 
+int nv_rs_pci_dev_power_get(struct pci_dev *pdev)
+{
+    int error;
+    if (!pdev)
+        return -ENODEV;
+    error = pm_runtime_resume_and_get(&pdev->dev);
+    return error < 0 ? error : 0;
+}
+
+void nv_rs_pci_dev_power_put_autosuspend(struct pci_dev *pdev)
+{
+    if (!pdev)
+        return;
+    pm_runtime_mark_last_busy(&pdev->dev);
+    pm_runtime_put_autosuspend(&pdev->dev);
+}
+
 void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *p)
 {
     if (!p || !p->pdev)
         return;
-    pm_runtime_mark_last_busy(&p->pdev->dev);
-    pm_runtime_put_autosuspend(&p->pdev->dev);
+    nv_rs_pci_dev_power_put_autosuspend(p->pdev);
 }
 
 void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p)

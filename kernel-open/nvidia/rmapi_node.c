@@ -9971,7 +9971,8 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
             wake_up_all(&nv_rs_rmapi_owner_wq);
     }
     nv_rs_rmapi_lock_acquire();
-    if (!node->live || (owner && (node->owner != owner || node->generation != acquired_gen))) {
+    if (!node->live || (!node->is_platform && !owner) ||
+        (owner && (node->owner != owner || node->generation != acquired_gen))) {
         result = -ENODEV;
     } else {
         result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu);
@@ -12417,6 +12418,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->dev = desc->dev;
         node->pdev = pdev;
+        node->owner = desc->owner;
         node->gpu_id = gpu_id;
         node->boot0 = desc->boot0;
         node->dma_bits = desc->dma_bits ? desc->dma_bits
@@ -12455,6 +12457,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->dyn_bar1_pm_lost = false;
         node->dev = NULL;
         node->pdev = NULL;
+        node->owner = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
@@ -12568,7 +12571,7 @@ void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
-int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner)
 {
     struct nv_rs_rmapi_gpu_desc desc = {
         .dev = &pdev->dev,
@@ -12591,8 +12594,14 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .bar2_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)),
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
+        .owner = owner,
     };
     return nv_rs_rmapi_node_gpu_add_desc(&desc);
+}
+
+int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+{
+    return nv_rs_rmapi_node_gpu_add_owned(pdev, boot0, NULL);
 }
 
 int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
@@ -12873,7 +12882,8 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     }
     nv_rs_rmapi_lock_acquire();
     node = &nv_rs_rmapi_gpu_nodes[minor];
-    if (!node->live || (owner && (node->owner != owner || node->generation != acquired_gen))) {
+    if (!node->live || (!node->is_platform && !owner) ||
+        (owner && (node->owner != owner || node->generation != acquired_gen))) {
         result = -ENODEV;
     } else {
         result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor);

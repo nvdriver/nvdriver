@@ -44,6 +44,7 @@ struct nv_rs_dmabuf_priv {
     struct mutex lock;
     struct dma_buf *dmabuf;
     struct pci_dev *pdev;
+    bool pm_held;
     u64 owner;
     u32 h_client;
     u32 gpu_id;
@@ -415,6 +416,8 @@ out_unlock:
 
 static void nv_rs_dmabuf_free_priv(struct nv_rs_dmabuf_priv *priv)
 {
+    if (priv->pm_held)
+        nv_rs_pci_dev_power_put_autosuspend(priv->pdev);
     pci_dev_put(priv->pdev);
     kvfree(priv->pins);
     kvfree(priv->extents);
@@ -636,6 +639,14 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
         memcpy(priv->pins, pins, (size_t)num_pins * sizeof(*pins));
     }
 
+    if (nv_rs_pci_dev_power_get(pdev)) {
+        kvfree(priv->pins);
+        kvfree(priv->extents);
+        mutex_destroy(&priv->lock);
+        kfree(priv);
+        return ERR_PTR(-ENODEV);
+    }
+    priv->pm_held = true;
     priv->pdev = pci_dev_get(pdev);
     priv->owner = owner;
     priv->h_client = h_client;

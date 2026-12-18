@@ -219,7 +219,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * allows runtime PM. A runtime suspend forgets the client heap zero, so
      * enabling RTD3 would re-zero the whole heap (~95 GiB on GB202) per resume. */
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
-    error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0);
+    error = nv_rs_rmapi_node_gpu_add_owned(pdev, info.boot0, owner);
     if (error < 0)
         dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
     else {

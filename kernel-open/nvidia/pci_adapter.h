@@ -32,6 +32,8 @@ int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *pci);
 void nv_rs_pci_power_get_noresume(struct nv_rs_pci *pci);
+int nv_rs_pci_dev_power_get(struct pci_dev *pdev);
+void nv_rs_pci_dev_power_put_autosuspend(struct pci_dev *pdev);
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci);
