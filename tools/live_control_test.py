@@ -97,21 +97,62 @@ def _init_cwd_in_root():
         return None
 
 
-def _is_file_in_init_root(root_fd, path):
-    """Whether `path` names a regular file when resolved inside init's root, as the kernel resolves it: absolute
-    paths and absolute symlinks from that root, never from this process's (openat2 RESOLVE_IN_ROOT, final symlink
-    followed). True or False, or None when the lookup cannot be reproduced (no openat2, or refused)."""
-    how = _OpenHow(flags=os.O_PATH | os.O_CLOEXEC, mode=0, resolve=_RESOLVE_IN_ROOT)
+def _open_in_init_root(root_fd, path, flags):
+    """`path` opened with `flags` inside init's root, as the kernel resolves it there: absolute paths and absolute
+    symlinks from that root, never from this process's (openat2 RESOLVE_IN_ROOT, final symlink followed). The fd, or
+    the negative errno."""
+    how = _OpenHow(flags=flags | os.O_CLOEXEC, mode=0, resolve=_RESOLVE_IN_ROOT)
     ctypes.set_errno(0)
     fd = _LIBC.syscall(ctypes.c_long(_SYS_OPENAT2), ctypes.c_int(root_fd), ctypes.c_char_p(os.fsencode(path)),
                        ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
+    return fd if fd >= 0 else -ctypes.get_errno()
+
+
+def _is_file_in_init_root(root_fd, path):
+    """Whether `path` names a regular file inside init's root ([`_open_in_init_root`]). True or False, or None when the
+    lookup cannot be reproduced (no openat2, or refused)."""
+    fd = _open_in_init_root(root_fd, path, os.O_PATH)
     if fd < 0:
-        err = ctypes.get_errno()
-        return False if err in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) else None
+        return False if -fd in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) else None
     try:
         return stat.S_ISREG(os.fstat(fd).st_mode)
     finally:
         os.close(fd)
+
+
+_SYSFS_MAGIC = 0x62656572
+_FIRMWARE_CLASS_PATH = '/sys/module/firmware_class/parameters/path'
+
+
+def _sysfs_text(fd):
+    """The text of an open file when it is on sysfs (fstatfs f_type, as the adapter's SYSFS_MAGIC check), else None."""
+    buf = ctypes.create_string_buffer(256)
+    if _LIBC.fstatfs(fd, buf) != 0 or ctypes.c_long.from_buffer(buf).value != _SYSFS_MAGIC:
+        return None
+    return os.read(fd, 4096).decode('utf-8', 'replace').strip()
+
+
+def _firmware_class_path(root_fd):
+    """firmware_class.path as nv_rs_firmware_installed reads it: in init's root, else (not there) through this
+    process's /sys, in both cases only from a file on sysfs. '' when the adapter takes it as unset; None when this
+    process cannot tell what the adapter read."""
+    fd = _open_in_init_root(root_fd, _FIRMWARE_CLASS_PATH, os.O_RDONLY | os.O_NONBLOCK)
+    if fd == -errno.ENOENT or fd == -errno.ENOTDIR:
+        try:
+            fd = os.open(_FIRMWARE_CLASS_PATH, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return ''
+        except OSError:
+            return None
+    elif fd < 0:
+        return None
+    try:
+        text = _sysfs_text(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return '' if text is None else text
 
 
 def _gsp_firmware_installed(version):
@@ -122,11 +163,20 @@ def _gsp_firmware_installed(version):
     # True or False when known; None when only images of unknown loader support are present, or when this process
     # cannot reproduce the loader's lookup (then its own view does not decide).
     release = os.uname().release
-    # firmware_class.path in the loader's view (init's root), as nv_rs_firmware_installed reads it
-    param = 'sys/module/firmware_class/parameters/path'
-    custom = _read_optional_text(pathlib.Path(_INIT_ROOT) / param, None)
+    try:
+        root_fd = os.open(_INIT_ROOT, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        return _gsp_firmware_installed_in(root_fd, release, version)
+    finally:
+        os.close(root_fd)
+
+
+def _gsp_firmware_installed_in(root_fd, release, version):
+    custom = _firmware_class_path(root_fd)
     dirs = [f'/lib/firmware/updates/{release}', '/lib/firmware/updates', f'/lib/firmware/{release}', '/lib/firmware']
-    # a custom directory this process cannot establish (the parameter not readable in init's view, or a relative one
+    # a custom directory this process cannot establish (the parameter's source not reproducible, or a relative one
     # whose base, init's working directory, is unknown) leaves only that one directory unknown: the standard ones are
     # still searched, and an image found there decides
     custom_unknown = custom is None
@@ -142,30 +192,24 @@ def _gsp_firmware_installed(version):
                 dirs.insert(0, f"{cwd.rstrip('/')}/{custom}")
     names = [f'{ns}/{version}/gsp_{chip}.bin' for ns in ('nvidia', 'nvdriver') for chip in ('ga10x', 'tu10x')]
     supported, unknown = _firmware_suffixes()
-    try:
-        root_fd = os.open(_INIT_ROOT, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        def present(suffixes):
-            seen_unknown = False
-            for d in dirs:
-                for name in names:
-                    for suffix in suffixes:
-                        found = _is_file_in_init_root(root_fd, f'{d}/{name}{suffix}')
-                        if found:
-                            return True
-                        seen_unknown = seen_unknown or found is None
-            return None if seen_unknown else False
 
-        found = present(supported)
-        if found is not False:
-            return found
-        if custom_unknown:
-            return None
-        return None if present(unknown) is not False else False
-    finally:
-        os.close(root_fd)
+    def present(suffixes):
+        seen_unknown = False
+        for d in dirs:
+            for name in names:
+                for suffix in suffixes:
+                    found = _is_file_in_init_root(root_fd, f'{d}/{name}{suffix}')
+                    if found:
+                        return True
+                    seen_unknown = seen_unknown or found is None
+        return None if seen_unknown else False
+
+    found = present(supported)
+    if found is not False:
+        return found
+    if custom_unknown:
+        return None
+    return None if present(unknown) is not False else False
 
 
 def expected_default_versions():

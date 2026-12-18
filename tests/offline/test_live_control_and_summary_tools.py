@@ -73,13 +73,11 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             os.symlink("/usr/lib", root / "lib")
 
             def installed(release, custom, init_root=root, cwd="/cwd"):
-                values = {"path": custom}
                 with mock.patch.object(live, "_INIT_ROOT", str(init_root)), \
                         mock.patch.object(live, "_init_cwd_in_root", return_value=cwd), \
                         mock.patch.object(live.os, "uname", return_value=mock.Mock(release=release)), \
                         mock.patch.object(live, "_firmware_suffixes", return_value=([""], [])), \
-                        mock.patch.object(live, "_read_optional_text",
-                                          side_effect=lambda path, default: values.get(path.name, default)):
+                        mock.patch.object(live, "_firmware_class_path", return_value=custom):
                     return live._gsp_firmware_installed("580.196.07")
 
             self.assertIs(installed("7.3.1", "fw"), True)
@@ -94,6 +92,18 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             self.assertIs(installed("7.3.1", "fw", cwd=None), True)
             # init's root cannot be opened: the caller's own view does not decide
             self.assertIsNone(installed("7.3.1", "", init_root=Path(tmp, "missing")))
+            # firmware_class.path whose source cannot be told: only the custom directory is unknown
+            self.assertIs(installed("7.3.1", None), True)
+            # a regular file at the parameter's path in init's root is not sysfs: the adapter takes the path as unset
+            param = root / "sys/module/firmware_class/parameters/path"
+            param.parent.mkdir(parents=True)
+            param.write_text("fw\n")
+            fd = os.open(root, os.O_PATH | os.O_DIRECTORY)
+            try:
+                with mock.patch.object(live, "_INIT_ROOT", str(root)):
+                    self.assertEqual(live._firmware_class_path(fd), "")
+            finally:
+                os.close(fd)
 
     def test_live_control_expected_version_follows_installed_gsp_firmware(self):
         live = _load("live_control_test", "tools/live_control_test.py")
