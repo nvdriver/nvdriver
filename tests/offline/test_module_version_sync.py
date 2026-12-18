@@ -6,7 +6,12 @@ import re
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+SEMVER_RE = re.compile(
+    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 
 
 def _read_dkms_version() -> str:
@@ -28,6 +33,14 @@ def _read_module_version() -> str:
 
 
 class ModuleVersionSyncTests(unittest.TestCase):
+    def test_semver_pattern_accepts_valid_and_rejects_invalid(self) -> None:
+        for valid in ("0.4.0", "1.2.3-rc.1", "1.2.3-0a.1+build.42"):
+            with self.subTest(valid=valid):
+                self.assertRegex(valid, SEMVER_RE)
+        for invalid in ("01.4.0", "0.4.0-..", "0.4.0-01", "0.4.0-", "0.4.0+", "0.4"):
+            with self.subTest(invalid=invalid):
+                self.assertNotRegex(invalid, SEMVER_RE)
+
     def test_dkms_and_module_version_match(self) -> None:
         dkms_version = _read_dkms_version()
         module_version = _read_module_version()
