@@ -1363,9 +1363,10 @@ mod tests {
         assert!(!encode_thermal_channel_status_mask_req(&mut req, 0));
 
         // Populate distinct edge (64.5 C), hotspot (79.25 C), and VRAM (86.0 C) readings.
-        wr32(&mut req, 0x28 + 0 * 0x38 + 4, (64u32 << 8) | 128);
-        wr32(&mut req, 0x28 + 1 * 0x38 + 4, (79u32 << 8) | 64);
-        wr32(&mut req, 0x28 + 28 * 0x38 + 4, 86u32 << 8);
+        let slot_temp_off = |ch: usize| 0x28 + ch * 0x38 + 4;
+        wr32(&mut req, slot_temp_off(0), (64u32 << 8) | 128);
+        wr32(&mut req, slot_temp_off(1), (79u32 << 8) | 64);
+        wr32(&mut req, slot_temp_off(28), 86u32 << 8);
 
         let mut sample = HwmonSample::default();
         assert!(mirror_control_reply_with_channels(
@@ -1384,7 +1385,7 @@ mod tests {
         assert_eq!(sample.temp_mem_mc, 86_000);
 
         // Out-of-range hotspot (200 C) is filtered while valid edge and VRAM still publish.
-        wr32(&mut req, 0x28 + 1 * 0x38 + 4, 200u32 << 8);
+        wr32(&mut req, slot_temp_off(1), 200u32 << 8);
         let mut filtered = HwmonSample::default();
         assert!(decode_thermal_channels_status(&req, map, &mut filtered));
         assert_eq!(filtered.valid_mask, VALID_TEMP | VALID_TEMP_MEM);
