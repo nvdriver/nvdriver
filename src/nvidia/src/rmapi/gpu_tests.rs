@@ -4715,6 +4715,7 @@ fn pcie_power_control_mask_is_the_no_key_reply() {
     assert_eq!(short, [0xaau8; 11]);
 
     // The Device control path gives the same reply on every chip nvdriver runs natively.
+    // `0x00800106` carries flags `0x40` (kernel-only in `_nv054096rm`), so use an in-kernel client.
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();

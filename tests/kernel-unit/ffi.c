@@ -10,6 +10,22 @@
 
 struct nv_rs_irq_ops;
 struct nv_rs_extent;
+struct nv_rs_pci;
+
+void nv_rs_gsp_log(struct nv_rs_pci *pci, u32 stage, u32 a, u32 b)
+{
+    (void)pci;
+    (void)stage;
+    (void)a;
+    (void)b;
+}
+
+void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff)
+{
+    (void)gpu_id;
+    (void)gc6;
+    (void)gcoff;
+}
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -403,6 +419,11 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_is_disconnected, void *)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_channel_online, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_lock, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_unlock, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_pramin_zero, void *, u32, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
@@ -417,7 +438,6 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_free, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_pci_info, void *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_read_vbios, void *, uint8_t *, size_t, size_t *)
-void nv_rs_gsp_log(void *, u32, u32, u32) {}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
@@ -441,6 +461,10 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, co
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
+int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
+int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+bool fixture_mmio_active(void);
+
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 8u
@@ -464,8 +488,11 @@ static u32 *gsp_reg(u64 offset)
     gsp_reg_values[gsp_reg_count] = 0;
     return &gsp_reg_values[gsp_reg_count++];
 }
+// Interrupt-safe BAR0 accesses reach the programmed MMIO model when active; otherwise they serve the GSP fixtures.
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
+    if (pci && fixture_mmio_active())
+        return nv_rs_pci_read32(pci, offset, value);
     if (pci || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
@@ -475,6 +502,8 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
+    if (pci && fixture_mmio_active())
+        return nv_rs_pci_write32(pci, offset, value);
     if (pci)
         abort();
     if (gsp_regs_on) {

@@ -409,12 +409,12 @@ class TestNodeLockOrder(unittest.TestCase):
         events = re.findall(
             r"\b(?:(mutex_lock|mutex_unlock)\s*\(\s*&nv_rs_rmapi_lock\s*\)"
             r"|nv_rs_rmapi_lock_(acquire)\s*\(\s*\))"
-            r"|\bnv_rs_rmapi_(close|gpu_release)\s*\(",
+            r"|\bnv_rs_rmapi_(close_and_gpu_release|close|gpu_release)\s*\(",
             body,
         )
         self.assertEqual(
             [("mutex_lock" if acq else lock) or call for lock, acq, call in events],
-            ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
+            ["mutex_lock", "close_and_gpu_release", "close", "mutex_unlock"],
         )
 
     def test_a_guard_before_rm_read(self):

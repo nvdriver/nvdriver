@@ -312,6 +312,84 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 
 
+def privileged_exists(path: Path) -> bool:
+    """Whether `path` exists and is non-empty."""
+    return subprocess.run(["test", "-s", str(path)], check=False).returncode == 0
+
+
+def host_kernel_image_candidates(kver: str, root: Path = Path("/")) -> Tuple[Path, ...]:
+    """Candidate host kernel images for `kver`, in preference order."""
+    return (root / f"lib/modules/{kver}/vmlinuz", root / f"boot/vmlinuz-{kver}")
+
+
+def host_kernel_image(kver: str, root: Path = Path("/"), exists=privileged_exists) -> Path:
+    """The running kernel's image, in its module directory or in /boot; `root` and `exists` are injectable for tests."""
+    images = host_kernel_image_candidates(kver, root=root)
+    image = next((image for image in images if exists(image)), None)
+    if image is None:
+        raise FileNotFoundError(f"No kernel image for {kver}: none of {', '.join(map(str, images))}")
+    return image
+
+
+def _same_file_content(staged: Path, image: Path) -> bool:
+    """Return True iff `staged` and `image` have identical bytes."""
+    try:
+        if staged.stat().st_size != image.stat().st_size:
+            return False
+        with staged.open("rb") as left, image.open("rb") as right:
+            while True:
+                lb = left.read(65536)
+                rb = right.read(65536)
+                if lb != rb:
+                    return False
+                if not lb:
+                    return True
+    except OSError:
+        return False
+
+
+def guest_vmlinuz(kver: str, root: Path = Path("/"), exists=privileged_exists) -> Path:
+    """The host kernel's image staged for the guest, one per release, refreshed if the host image changes."""
+    staged = ROOT / f"target/vm/vmlinuz-{kver}"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    primary = (
+        host_kernel_image(kver)
+        if root == Path("/") and exists is privileged_exists
+        else host_kernel_image(kver, root=root, exists=exists)
+    )
+    staged_ok = staged.is_file() and staged.stat().st_size > 0
+    if staged_ok and _same_file_content(staged, primary):
+        return staged
+
+    with tempfile.TemporaryDirectory(dir=staged.parent) as tmp:
+        partial = Path(tmp) / staged.name
+
+        def _try_stage(image: Path) -> Exception | None:
+            partial.unlink(missing_ok=True)
+            try:
+                sh(f"cat {shlex.quote(str(image))} > {shlex.quote(str(partial))}")
+            except (subprocess.CalledProcessError, RuntimeError) as exc:
+                return exc
+            if partial.is_file() and partial.stat().st_size > 0:
+                partial.replace(staged)
+                return None
+            return RuntimeError(f"Staged kernel image for {kver} from {image} is empty")
+
+        last_err = _try_stage(primary)
+        if last_err is not None:
+            for alt in host_kernel_image_candidates(kver, root=root):
+                if alt == primary or not exists(alt):
+                    continue
+                if staged_ok and _same_file_content(staged, alt):
+                    return staged
+                last_err = _try_stage(alt)
+                if last_err is None:
+                    break
+        if last_err is not None:
+            raise last_err
+    return staged
+
+
 def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     """BDF of `bdf`'s upstream bridge/root port, resolved from the sysfs device-tree
     symlink (`/sys/bus/pci/devices/<bdf>` -> `.../devices/pci.../<parent>/<bdf>`), or None
@@ -2453,6 +2531,32 @@ def _check(cond: bool, msg: str) -> None:
 
 def run_self_check() -> int:
     """Offline unit test suite verifying VFIO runner helpers without touching any GPU (-O safe)."""
+    # 0. The guest boots the host's kernel image, wherever the distribution installs it.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        try:
+            host_kernel_image("6.1.0-1", root, Path.exists)
+            _check(False, "a missing kernel image must be reported")
+        except FileNotFoundError:
+            pass
+        (root / "boot").mkdir()
+        (root / "boot/vmlinuz-6.1.0-1").touch()
+        _check(
+            host_kernel_image("6.1.0-1", root, Path.exists) == root / "boot/vmlinuz-6.1.0-1",
+            "kernel image in /boot",
+        )
+        (root / "lib/modules/6.1.0-1").mkdir(parents=True)
+        (root / "lib/modules/6.1.0-1/vmlinuz").touch()
+        _check(
+            host_kernel_image("6.1.0-1", root, Path.exists) == root / "lib/modules/6.1.0-1/vmlinuz",
+            "kernel image by module dir",
+        )
+        hidden = root / "boot/vmlinuz-6.1.0-2"
+        _check(
+            host_kernel_image("6.1.0-2", root, lambda p: p == hidden) == hidden,
+            "kernel image found by a privileged lookup",
+        )
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(
