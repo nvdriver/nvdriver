@@ -90,11 +90,14 @@ class TestDevLoopScripts(unittest.TestCase):
             (root / "driver.ko").touch()
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
-                'if [ "$1" = pre ] && [ -e "$TEST_ROOT/inserted" ]; then\n'
-                '  module="$TEST_ROOT/sys/module/nvidia_rs"\n'
-                '  if [ "$TEST_RESTORE_STATE" = missing ]; then rm -r "$module";\n'
-                '  else printf "%s\\n" "$TEST_RESTORE_STATE" > "$module/initstate"; fi\n'
-                '  exit "$TEST_RESTORE_HEALTH_STATUS"\n'
+                'if [ "$1" = pre ]; then\n'
+                '  if [ -e "$TEST_ROOT/pre_seen" ]; then\n'
+                '    module="$TEST_ROOT/sys/module/nvidia_rs"\n'
+                '    if [ "$TEST_RESTORE_STATE" = missing ]; then rm -r "$module";\n'
+                '    elif [ -d "$module" ]; then printf "%s\\n" "$TEST_RESTORE_STATE" > "$module/initstate"; fi\n'
+                '    exit "$TEST_RESTORE_HEALTH_STATUS"\n'
+                '  fi\n'
+                '  touch "$TEST_ROOT/pre_seen"\n'
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
@@ -460,6 +463,20 @@ class TestDevLoopScripts(unittest.TestCase):
                             self.assertNotIn(action, output)
                         else:
                             self.assertIn(action, output)
+                    if status == 1:
+                        self.assertEqual(calls.count("health:pre"), 2, calls)
+                        self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 2, calls)
+
+    def test_display_rmmod_failure_refuses_persistence_restore_when_unhealthy_or_non_live(self):
+        for module in ("nvidia_rs_modeset", "nvidia_rs_drm"):
+            for options in ({"restore_health_status": 1}, {"restore_state": "going"},
+                            {"restore_state": "missing"}):
+                with self.subTest(module=module, options=options):
+                    proc, calls = self.exercise_reload("nvidia-modeset", persisted=True,
+                                                       display_failure=(module, 1), **options)
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertIn("bash tools/bind_dev_nodes.sh --bind --only", proc.stdout)
+                    self.assertNotIn("service:start nvidia-persistenced", calls)
 
     def test_reload_restores_only_saved_mounts_including_gpu_only(self):
         for aliases in ("", "nvidia12", "nvidia-uvm nvidia12 nvidia-modeset"):
