@@ -18,11 +18,15 @@ SEMVER_RE = re.compile(
 def _parse_dkms_version(text: str) -> str:
     matches: list[str] = []
     for raw_line in text.splitlines():
-        tokens = shlex.split(raw_line, comments=True, posix=True)
-        for token in tokens:
-            for part in token.split(";"):
-                if part.startswith("PACKAGE_VERSION="):
-                    matches.append(part.split("=", 1)[1])
+        lexer = shlex.shlex(raw_line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        for token in lexer:
+            if token.startswith("PACKAGE_VERSION="):
+                matches.append(token.split("=", 1)[1])
+            elif "PACKAGE_VERSION=" in token:
+                raise AssertionError(
+                    f"unparsed PACKAGE_VERSION assignment in dkms.conf token: {token!r}"
+                )
     if len(matches) != 1:
         raise AssertionError(f"expected 1 PACKAGE_VERSION in dkms.conf, found {matches!r}")
     return matches[0]
@@ -64,6 +68,10 @@ class ModuleVersionSyncTests(unittest.TestCase):
             _parse_dkms_version('PACKAGE_VERSION="0.4.0"\nPACKAGE_VERSION="0.4.1" # release\n')
         with self.assertRaises(AssertionError):
             _parse_dkms_version('PACKAGE_VERSION="0.4.0"; PACKAGE_VERSION=0.4.1\n')
+        with self.assertRaises(AssertionError):
+            _parse_dkms_version('PACKAGE_VERSION="0.4.0"\ntrue &&PACKAGE_VERSION="0.4.1"\n')
+        with self.assertRaises(AssertionError):
+            _parse_dkms_version('PACKAGE_VERSION="0.4.0"\nfalse ||PACKAGE_VERSION=0.4.1\n')
 
     def test_dkms_and_module_version_match(self) -> None:
         dkms_version = _read_dkms_version()
