@@ -1950,22 +1950,19 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`, exact 620.85.02.
-    /// Keep failures fatal here: this release's Turing RM unconditionally queries
-    /// the normal OOMRPT region. A successful boot without the input is not valid.
-    /// Other release profiles retain their current input contract until reviewed.
+    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`: gated on `layout.oom_report_bytes`
+    /// (`GSP_OOM_REPORT_BUFFER_SIZE`; 0 in 615). Keep failures fatal here:
+    /// R620 RM queries the region, and a 620 TU104 boot without it stalls after LibOS start.
     #[inline(never)]
     fn append_oom_report(&mut self, args: &mut [u8], index: usize) -> Result<(), i32> {
-        if !self.gmc
-            || !core::ptr::eq(
-                nv_rs_core::profile::current(),
-                &nv_rs_core::profile::v620_85_02::PROFILE,
-            )
-        {
+        if !self.gmc {
             return Ok(());
         }
-        self.oom_report
-            .alloc_into(&mut self.dma, fw::GSP_OOM_REPORT_BYTES)?;
+        let bytes = u64::from(nv_rs_core::profile::current().layout.oom_report_bytes);
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.oom_report.alloc_into(&mut self.dma, bytes)?;
         // Preserve the argument page while initializing every byte. Publish only
         // after the coherent backing's full fence succeeds. Partial allocations
         // remain owned by self.dma and use the existing checked fini path.
@@ -1973,20 +1970,14 @@ impl Ga10xGsp {
             core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
         };
         fw::zero(zeros);
-        for offset in (0..fw::GSP_OOM_REPORT_BYTES).step_by(GSP_PAGE as usize) {
+        for offset in (0..bytes).step_by(GSP_PAGE as usize) {
             self.oom_report.write(&mut self.dma, offset, zeros)?;
         }
         self.dma
             .flush_backing(&self.oom_report.backing)
             .map_err(|e| e.0)?;
-        fw::write_libos_arg(
-            args,
-            index,
-            fw::libos_id8(b"OOMRPT"),
-            self.oom_report.addr(),
-            fw::GSP_OOM_REPORT_BYTES,
-        )
-        .map_err(fw_errno)
+        fw::write_libos_arg(args, index, fw::libos_id8(b"OOMRPT"), self.oom_report.addr(), bytes)
+            .map_err(fw_errno)
     }
 
     /// 615: `GspMsgQueuesInit` / `_gspMsgQueueInit` (page table, `msgqTxCreate` on the command queue with

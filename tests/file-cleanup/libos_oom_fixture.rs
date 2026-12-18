@@ -114,8 +114,8 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
         assert_eq!(fw::rd64(rmarg, 0).unwrap(), fw::libos_id8(b"RMARGS"));
         assert_eq!(fw::rd64(rmarg, 8).unwrap(), g.rmargs.addr());
         let entry = &args[(logs + 1) * 32..(logs + 2) * 32];
-        // append_oom_report gates on the 620.85.02 profile
-        if profile.is_some_and(|i| nv_rs_core::profile::PROFILES[i].version == "620.85.02") {
+        // every R620+ release appends the region (GSP_OOM_REPORT_BUFFER_SIZE), 615.71.09 has none
+        if profile.is_some_and(|i| !nv_rs_core::profile::PROFILES[i].version.starts_with("615.")) {
             assert_eq!(fw::rd64(entry, 0).unwrap(), fw::libos_id8(b"OOMRPT"), "R620 missing OOMRPT");
             assert_eq!(fw::rd64(entry, 8).unwrap(), g.oom_report.addr());
             assert_ne!(g.oom_report.addr(), 0);
