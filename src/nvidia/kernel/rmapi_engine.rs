@@ -14785,8 +14785,10 @@ impl LiveEngine {
         let target = (cur & !todo) | want_bits;
         self.pci_write32_checked(SCHED_DISABLE_REG, target)?;
         self.flush_bus_checked()?;
-        self.pending_non_gr_sched_restore_mask &= !todo;
-        self.pending_non_gr_sched_restore_vals &= !todo;
+        // Bits still held by HBM stay disabled. Keep their records until the hold clears.
+        let released = todo & !held;
+        self.pending_non_gr_sched_restore_mask &= !released;
+        self.pending_non_gr_sched_restore_vals &= !released;
         Ok(())
     }
 

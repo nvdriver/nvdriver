@@ -3425,6 +3425,14 @@ fn gm200_write_segments_ls_slot(
     let Ok(sig) = Signature::parse(sig_slice) else {
         return Ok((next_offset, None));
     };
+    let expected_falcon_id = if is_nvenc {
+        FALCON_MSENC
+    } else {
+        nv_rs_core::gpu::wpr_blob::FALCON_NVDEC
+    };
+    if sig.falcon_id() != expected_falcon_id {
+        return Ok((next_offset, None));
+    }
     let Ok(segs) = Segments::parse(hdr_slice) else {
         return Ok((next_offset, None));
     };
