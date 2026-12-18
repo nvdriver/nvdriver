@@ -3889,7 +3889,11 @@ impl Ga10xGsp {
         }
         self.launch_reached = true;
         let run_res = self.run(3, SEC2, 0, Some(0));
-        self.frts.buf.free(&mut self.dma);
+        // a failed run (a timeout among them) neither stops nor resets SEC2, which may still read the image: it stays
+        // mapped until `free_all()` at `fini`, after the unload has reset the falcons, as `fwsec_frts` leaves it
+        if run_res.is_ok() {
+            self.frts.buf.free(&mut self.dma);
+        }
         let (m0, m1) = run_res?;
         let scratch15 = self.rd(0x11_80fc);
         self.note(
