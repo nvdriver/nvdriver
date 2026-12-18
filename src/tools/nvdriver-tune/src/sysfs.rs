@@ -77,6 +77,10 @@ impl BdfSelector {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BdfClockMap {
     pub entries: Vec<(BdfSelector, u16)>,
+    /// True if `parse` dropped any non-empty malformed comma-separated token (e.g. `,bad`) that
+    /// the kernel hashes (`hash_bdf_clock_map_bytes_for_domain`) but `format_checked` does not
+    /// re-emit.
+    pub has_malformed_tokens: bool,
 }
 
 /// Trims ASCII whitespace only, matching the kernel's `trim_ascii` so non-ASCII spaces such as
@@ -95,12 +99,14 @@ impl BdfClockMap {
     /// preserving explicit-domain vs domainless wildcard selectors.
     pub fn parse(raw: &str) -> Self {
         let mut entries = Vec::new();
+        let mut has_malformed_tokens = false;
         for token in ascii_trim(raw).split(',') {
             let tok = ascii_trim(token);
             if tok.is_empty() {
                 continue;
             }
             let Some((k, v)) = tok.split_once('=') else {
+                has_malformed_tokens = true;
                 continue;
             };
             let key = ascii_trim(k);
@@ -109,21 +115,29 @@ impl BdfClockMap {
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
             {
+                has_malformed_tokens = true;
                 continue;
             }
             let Some(sel) = BdfSelector::parse(key) else {
+                has_malformed_tokens = true;
                 continue;
             };
             // Match kernel `hbm_clock::parse_dec_u32`: accept ASCII decimal digits only (reject `+82`).
             let v_trimmed = ascii_trim(v);
             if v_trimmed.is_empty() || !v_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                has_malformed_tokens = true;
                 continue;
             }
             if let Ok(val) = v_trimmed.parse::<u16>() {
                 entries.push((sel, val));
+            } else {
+                has_malformed_tokens = true;
             }
         }
-        Self { entries }
+        Self {
+            entries,
+            has_malformed_tokens,
+        }
     }
 
     /// Evaluates the effective kernel override for `canonical_bdf` (last-match wins,
@@ -138,10 +152,16 @@ impl BdfClockMap {
         matched
     }
 
-    /// True if `self` and `other` hash identically under the kernel's order- and
-    /// format-independent map hash for `canonical_bdf`'s PCI domain (matching
-    /// `hbm_clock::hash_bdf_clock_map_bytes_for_domain`).
-    pub fn same_kernel_hbm_hash_for_bdf(&self, other: &Self, canonical_bdf: &str) -> bool {
+    /// True if writing `written` (formatted via `format_checked`, which emits only parsed entries)
+    /// produces the same canonical kernel map hash as raw `self` for `canonical_bdf`'s PCI domain
+    /// (matching `hbm_clock::hash_bdf_clock_map_bytes_for_domain`).
+    ///
+    /// Returns `false` if `self` contained malformed tokens that the kernel hashed but writing
+    /// `written` strips.
+    pub fn same_kernel_hbm_hash_for_bdf(&self, written: &Self, canonical_bdf: &str) -> bool {
+        if self.has_malformed_tokens {
+            return false;
+        }
         let default_dom = parse_bdf_parts(canonical_bdf)
             .and_then(|p| p.0)
             .unwrap_or(0);
@@ -162,7 +182,7 @@ impl BdfClockMap {
             items.sort_unstable();
             items
         };
-        canonical(self) == canonical(other)
+        canonical(self) == canonical(written)
     }
 
     /// Returns the last explicit-domain entry for `canonical_bdf` (ignoring domainless wildcards).

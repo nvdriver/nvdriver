@@ -1276,8 +1276,31 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     for m in cleared_markers {
         let hbm_ok = m.hbm_param.is_none_or(|p| !failed_params.contains(p));
         let gpc_ok = m.gpc_param.is_none_or(|p| !failed_params.contains(p));
+        let hbm_write_info = m.hbm_param.map(|p| {
+            let orig_map = initial_maps.get(p);
+            let new_map = pending_maps.get(p);
+            let orig_eff = orig_map.and_then(|map| map.effective_value(&m.gpu_bdf));
+            let new_eff = new_map.and_then(|map| map.effective_value(&m.gpu_bdf));
+            let committed = committed_params.contains(p);
+            // If the raw map contained malformed tokens (e.g. `,garbage`) that `format_checked()`
+            // stripped while keeping this GPU's effective entry identical, the kernel saw a hash
+            // change rather than an explicit targeted write for this GPU. Keep restore/sync
+            // retryable so the next pass (now on a clean map) delivers the targeted write.
+            let stripped_malformed_only = committed
+                && orig_eff == new_eff
+                && orig_map.is_some_and(|o| o.has_malformed_tokens);
+            // Mirror `HbmWriteTracker::observe`: only consider the committed map as targeting this
+            // GPU when its effective entry changed OR the kernel's raw-map hash stayed identical.
+            let targeted_gpu = committed
+                && (orig_eff != new_eff
+                    || orig_map.is_some_and(|o| {
+                        new_map.is_some_and(|n| o.same_kernel_hbm_hash_for_bdf(n, &m.gpu_bdf))
+                    }));
+            (orig_eff, targeted_gpu, stripped_malformed_only)
+        });
+        let stripped_malformed_only = hbm_write_info.is_some_and(|(_, _, s)| s);
         if let Some(prof) = store.profiles.get_mut(&m.gpu_id) {
-            if m.clear_hbm_restore && hbm_ok {
+            if m.clear_hbm_restore && hbm_ok && !stripped_malformed_only {
                 prof.pending_restore_hbm = None;
                 store_dirty = true;
             }
@@ -1285,7 +1308,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                 prof.pending_restore_gpc = None;
                 store_dirty = true;
             }
-            if m.clear_sync_hbm && hbm_ok {
+            if m.clear_sync_hbm && hbm_ok && !stripped_malformed_only {
                 prof.pending_sync_hbm = false;
                 store_dirty = true;
             }
@@ -1297,30 +1320,14 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                 match m.confirm_hbm {
                     ConfirmHbmPostCommit::None => {}
                     ConfirmHbmPostCommit::Clear => {
-                        if m.clear_hbm_restore {
+                        if m.clear_hbm_restore && !stripped_malformed_only {
                             prof.clear_pending_confirm_hbm();
                             store_dirty = true;
                         }
                     }
                     ConfirmHbmPostCommit::Stamp { pre_baseline_ndiv } => {
-                        // Mirror `HbmWriteTracker::observe`: only stamp this GPU when the
-                        // committed map actually targeted it (its effective entry changed, OR
-                        // the kernel's order- and format-independent map hash stayed identical).
-                        let hbm_targeted_gpu = m.hbm_param.is_some_and(|p| {
-                            if !committed_params.contains(p) {
-                                return false;
-                            }
-                            let orig_map = initial_maps.get(p);
-                            let new_map = pending_maps.get(p);
-                            let orig_eff = orig_map.and_then(|map| map.effective_value(&m.gpu_bdf));
-                            let new_eff = new_map.and_then(|map| map.effective_value(&m.gpu_bdf));
-                            orig_eff != new_eff
-                                || orig_map.is_some_and(|o| {
-                                    new_map.is_some_and(|n| {
-                                        o.same_kernel_hbm_hash_for_bdf(n, &m.gpu_bdf)
-                                    })
-                                })
-                        });
+                        let (orig_eff, hbm_targeted_gpu) = hbm_write_info
+                            .map_or((None, false), |(orig, targeted, _)| (orig, targeted));
                         if hbm_targeted_gpu {
                             let post_mhz = backend.read_hwmon(&m.gpu_bdf).mem_clock_mhz;
                             if post_mhz.is_some_and(|mhz| {
@@ -1329,16 +1336,25 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                             }) {
                                 prof.clear_pending_confirm_hbm();
                             } else {
-                                // Keep the lower of pre-submit and post-submit rungs so a
-                                // completed `65 -> 78 -> 74` backoff before `post_mhz` does not
-                                // overwrite baseline 65 with 74, while a pre-write `82 -> 65`
-                                // drop still re-baselines down to 65.
+                                // Raise `pre_baseline_ndiv` to any lower pre-write effective
+                                // request (`orig < target`, e.g. a previously queued 74) so a
+                                // rise explainable by that pre-write request is never mistaken
+                                // for backoff from `prof.hbm_ndiv`. Then keep the lower of
+                                // `effective_pre` and `post_rung` so a fast `65 -> 78 -> 74`
+                                // backoff before `post_mhz` keeps baseline 65 while a pre-write
+                                // `82 -> 65` drop still re-baselines down to 65.
+                                let effective_pre = match orig_eff {
+                                    Some(orig) if orig < prof.hbm_ndiv => {
+                                        pre_baseline_ndiv.max(orig)
+                                    }
+                                    _ => pre_baseline_ndiv,
+                                };
                                 let post_rung = post_mhz
                                     .and_then(|mhz| {
                                         m.gpu_family.hbm_rung_for_mhz(mhz, HBM_CLOCK_TOL_MHZ)
                                     })
                                     .unwrap_or(0);
-                                let baseline_ndiv = match (pre_baseline_ndiv, post_rung) {
+                                let baseline_ndiv = match (effective_pre, post_rung) {
                                     (0, p) => p,
                                     (pre, 0) => pre,
                                     (pre, p) => pre.min(p),
@@ -2859,7 +2875,7 @@ mod tests {
             param: &str,
             entries: &BdfClockMap,
         ) -> Result<(), SysfsWriteError> {
-            entries
+            let formatted = entries
                 .format_checked()
                 .map_err(SysfsWriteError::rejected)?;
             if let Some((ref target, confirmed)) = self.fail_next_write.clone() {
@@ -2874,7 +2890,8 @@ mod tests {
                 }
             }
             *self.write_counts.entry(param.to_string()).or_insert(0) += 1;
-            self.maps.insert(param.to_string(), entries.clone());
+            self.maps
+                .insert(param.to_string(), BdfClockMap::parse(&formatted));
             Ok(())
         }
         fn drain_kmsg_events(&mut self) -> Vec<FaultEvent> {
@@ -5073,5 +5090,100 @@ mod tests {
         assert!(!p_demoted.pending_confirm_hbm);
         assert_eq!(p_demoted.hbm_ndiv, 74);
         assert_eq!(p_demoted.hbm_min_bad_ndiv, 78);
+
+        // 3. If the pre-write map ALREADY requested 74 (queued) while live was 65, and that
+        //    queued 74 completes between pre-submit (65) and post-submit (74) when writing 78,
+        //    baseline MUST be 74 (not 65) so the next apply reading 74 does NOT blacklist 78!
+        let mut backend3 = MockBackend::with_v100("0000:81:00.0", 0x1068, 78, 190);
+        let mut map3 = BdfClockMap::default();
+        map3.set_exact("0000:81:00.0", 74).unwrap();
+        backend3.maps.insert("v100_hbm_ndiv_map".into(), map3);
+        backend3.hwmon.insert(
+            "0000:81:00.0".into(),
+            HwmonSample {
+                mem_clock_mhz: Some(999),
+                gpc_clock_mhz: Some(1290),
+                gpu_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                temp_c: Some(40),
+                power_mw: Some(50_000),
+            },
+        );
+        backend3.hwmon_seq.borrow_mut().insert(
+            "0000:81:00.0".into(),
+            VecDeque::from([
+                HwmonSample {
+                    mem_clock_mhz: Some(877),
+                    gpc_clock_mhz: Some(1290),
+                    gpu_util_pct: Some(0),
+                    mem_util_pct: Some(0),
+                    temp_c: Some(40),
+                    power_mw: Some(50_000),
+                },
+                HwmonSample {
+                    mem_clock_mhz: Some(999),
+                    gpc_clock_mhz: Some(1290),
+                    gpu_util_pct: Some(0),
+                    mem_util_pct: Some(0),
+                    temp_c: Some(40),
+                    power_mw: Some(50_000),
+                },
+            ]),
+        );
+        let mut store3 = ProfileStore::new();
+        let mut prof3 = GpuProfile::new_for_gpu(&backend3.gpus[0]);
+        prof3.status = ProfileStatus::Probing;
+        prof3.testing_domain = ClockDomain::Hbm;
+        prof3.testing_ndiv = 82;
+        store3.profiles.insert(prof3.id.clone(), prof3);
+
+        reconcile_and_apply(&mut backend3, &mut store3, None).unwrap();
+        let p3_after = store3.profiles.get("dsn:0000000000001068").unwrap();
+        assert_eq!(p3_after.pending_confirm_hbm_baseline, 74);
+
+        reconcile_and_apply(&mut backend3, &mut store3, None).unwrap();
+        let p3_next = store3.profiles.get("dsn:0000000000001068").unwrap();
+        assert!(p3_next.pending_confirm_hbm);
+        assert_eq!(p3_next.hbm_ndiv, 78);
+        assert_eq!(p3_next.hbm_min_bad_ndiv, 82);
+
+        // 4. Raw sysfs map with a malformed token (`,garbage`): stripping `,garbage` changes the
+        //    kernel hash without targeting the GPU when its effective entry stays 78, so Pass 1
+        //    cleans the map while keeping `pending_restore_hbm` retryable (and unstamped), and
+        //    Pass 2 delivers the clean identical rewrite and stamps the baseline.
+        let mut backend4 = MockBackend::with_v100("0000:81:00.0", 0x1069, 78, 190);
+        backend4.maps.insert(
+            "v100_hbm_ndiv_map".into(),
+            BdfClockMap::parse("0000:81:00.0=78,garbage"),
+        );
+        backend4.hwmon.insert(
+            "0000:81:00.0".into(),
+            HwmonSample {
+                mem_clock_mhz: Some(877),
+                gpc_clock_mhz: Some(1290),
+                gpu_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                temp_c: Some(40),
+                power_mw: Some(50_000),
+            },
+        );
+        let mut store4 = ProfileStore::new();
+        let mut prof4 = GpuProfile::new_for_gpu(&backend4.gpus[0]);
+        prof4.status = ProfileStatus::Demoted;
+        prof4.hbm_ndiv = 78;
+        prof4.pending_restore_hbm = Some(RestoreTarget::Set(78));
+        prof4.pending_confirm_hbm = true;
+        store4.profiles.insert(prof4.id.clone(), prof4);
+
+        reconcile_and_apply(&mut backend4, &mut store4, None).unwrap();
+        assert!(!backend4.maps["v100_hbm_ndiv_map"].has_malformed_tokens);
+        let p4_pass1 = store4.profiles.get("dsn:0000000000001069").unwrap();
+        assert_eq!(p4_pass1.pending_restore_hbm, Some(RestoreTarget::Set(78)));
+        assert_eq!(p4_pass1.pending_confirm_hbm_baseline, 0);
+
+        reconcile_and_apply(&mut backend4, &mut store4, None).unwrap();
+        let p4_pass2 = store4.profiles.get("dsn:0000000000001069").unwrap();
+        assert_eq!(p4_pass2.pending_restore_hbm, None);
+        assert_eq!(p4_pass2.pending_confirm_hbm_baseline, 65);
     }
 }
