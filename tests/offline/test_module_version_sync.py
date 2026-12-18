@@ -4,16 +4,17 @@
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SEMVER_RE = re.compile(
-    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
-    r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
-    r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+    r"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
 )
 
 
@@ -111,14 +112,18 @@ _C_STR_LIT_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
 
 
 def _parse_module_version(text: str) -> str:
-    cc = os.environ.get("CC") or shutil.which("cc")
-    if not cc:
-        raise unittest.SkipTest("requires cc")
+    cc_env = os.environ.get("CC", "").strip()
+    cc_cmd = shlex.split(cc_env) if cc_env else []
+    if not cc_cmd:
+        default_cc = shutil.which("cc")
+        if not default_cc:
+            raise unittest.SkipTest("requires cc")
+        cc_cmd = [default_cc]
     # Strip #include lines so host preprocessing does not require kernel headers while preserving
     # real C comment removal, string literals, macro definitions, and #if conditionals.
     no_includes = _INCLUDE_LINE_RE.sub("", text)
     proc = subprocess.run(
-        [cc, "-E", "-P", "-DMODULE_VERSION(v)=__NV_RS_MODVER__(v)", "-x", "c", "-"],
+        [*cc_cmd, "-E", "-P", "-DMODULE_VERSION(v)=__NV_RS_MODVER__(v)", "-x", "c", "-"],
         input=no_includes,
         check=True,
         capture_output=True,
@@ -149,7 +154,16 @@ class ModuleVersionSyncTests(unittest.TestCase):
         for valid in ("0.4.0", "1.2.3-rc.1", "1.2.3-0a.1+build.42"):
             with self.subTest(valid=valid):
                 self.assertRegex(valid, SEMVER_RE)
-        for invalid in ("01.4.0", "0.4.0-..", "0.4.0-01", "0.4.0-", "0.4.0+", "0.4"):
+        for invalid in (
+            "01.4.0",
+            "0.4.0-..",
+            "0.4.0-01",
+            "0.4.0-",
+            "0.4.0+",
+            "0.4",
+            "1\u0661.2.3",
+            "0.4.0\n",
+        ):
             with self.subTest(invalid=invalid):
                 self.assertNotRegex(invalid, SEMVER_RE)
 
