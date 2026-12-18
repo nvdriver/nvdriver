@@ -29,7 +29,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_semsurf_waiter_put(",
                 "static void kms_semsurf_rm_callback_ex(",
                 "static void kms_semsurf_destroy(",
-                "static u64 kms_semsurf_read(",
+                "static int kms_semsurf_read(",
                 "static int kms_semsurf_signal(",
                 "static int kms_semsurf_register_waiter(",
                 "static bool kms_semsurf_cancel_waiter(",
@@ -98,6 +98,10 @@ static int live_allocs;
 static void *kzalloc(size_t sz, int gfp) { (void)gfp; live_allocs++; return calloc(1, sz); }
 static void kfree(void *p) { if (p) { live_allocs--; free(p); } }
 static void kvfree(void *p) { free(p); }
+typedef int32_t s32;
+enum { NV_RS_SEMSURF_WAITER_REGISTER, NV_RS_SEMSURF_WAITER_FIRE, NV_RS_SEMSURF_SET_VALUE };
+static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status)
+{ (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
 
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_rm_kernel_cb_ex {
@@ -228,13 +232,15 @@ int main(void)
     assert(kms_semsurf_signal(ss, 2, 100) == 0);
     assert(last_ctrl_cmd == NV_SEMSURF_CMD_SET_VALUE && last_ctrl_size == 16U);
     assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 100ULL);
-    assert(kms_semsurf_read(ss, 2) == 100ULL);
-    assert(kms_semsurf_read(ss, 0) == 0ULL);
+    u64 v = 1;
+    assert(kms_semsurf_read(ss, 2, &v) == 0 && v == 100ULL);
+    assert(kms_semsurf_read(ss, 0, &v) == 0 && v == 0ULL);
     /* RM-backed read consults RM even past local ss->count (ss->count == 4). */
     rm_slots[6] = 777ULL;
-    assert(kms_semsurf_read(ss, 6) == 777ULL);
+    assert(kms_semsurf_read(ss, 6, &v) == 0 && v == 777ULL);
+    /* A failed RM read reports its errno, not a zero value. */
     next_read_rc = -EAGAIN;
-    assert(kms_semsurf_read(ss, 2) == 0ULL);
+    assert(kms_semsurf_read(ss, 2, &v) == -EAGAIN);
     next_read_rc = 0;
     next_ctrl_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
@@ -245,8 +251,8 @@ int main(void)
     local->count = 2;
     INIT_LIST_HEAD(&local->waiters);
     assert(kms_semsurf_signal(local, 1, 55) == 0);
-    assert(kms_semsurf_read(local, 1) == 55ULL);
-    assert(kms_semsurf_read(local, 2) == 0ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 55ULL);
+    assert(kms_semsurf_read(local, 2, &v) == -EINVAL);
     kms_semsurf_destroy(&dev, local);
 
     /* 6. Destroy frees rm_semsurf_handle FIRST before memory handles and leaks 0 allocations. */

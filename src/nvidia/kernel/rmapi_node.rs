@@ -428,6 +428,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_note_kernel_status(escape: u32, id: u32, status: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_acquire_kms_pages(
@@ -7204,6 +7206,69 @@ impl Drop for FastNonstallSyncGuard {
     }
 }
 
+/// The escape, block length, control-node flag and parameter block of a kernel-client RM op
+/// (`ops_cmd`: op number at +0, the NVOS block or, for NVOS32, a pointer to it at +8; see
+/// [`execute_kernel_rmapi_op`]). `None` for an op this table does not route or a null NVOS32 pointer.
+unsafe fn kernel_op_block(ops_cmd: *mut core::ffi::c_void) -> Option<(u32, usize, bool, *mut u8)> {
+    unsafe {
+        let (escape, top_len, control_node, is_ptr) = match *(ops_cmd as *const u32) {
+            0x00 => (0x29u32, 0x10usize, true, false), // NVOS00 -> NV_ESC_RM_FREE
+            0x02 => (0x27u32, 0x38usize, false, false), // NVOS02 -> NV_ESC_RM_ALLOC_MEMORY
+            0x15 => (0x2bu32, 0x30usize, true, false), // NVOS64 -> NV_ESC_RM_ALLOC
+            0x20 => (0x4au32, 0xb8usize, true, true),  // NVOS32* -> NV_ESC_RM_VID_HEAP_CONTROL
+            0x21 => (0x4eu32, 0x38usize, true, false), // NVOS33 -> NV_ESC_RM_MAP_MEMORY
+            0x22 => (0x4fu32, 0x20usize, true, false), // NVOS34 -> NV_ESC_RM_UNMAP_MEMORY
+            0x27 => (0x54u32, 0x38usize, true, false), // NVOS39 -> NV_ESC_RM_ALLOC_CONTEXT_DMA2
+            0x2e => (0x57u32, 0x40usize, true, false), // NVOS46 -> NV_ESC_RM_MAP_MEMORY_DMA
+            0x2f => (0x58u32, 0x30usize, true, false), // NVOS47 -> NV_ESC_RM_UNMAP_MEMORY_DMA
+            0x31 => (0x59u32, 0x10usize, true, false), // NVOS49 -> NV_ESC_RM_BIND_CONTEXT_DMA
+            0x36 => (0x2au32, 0x20usize, true, false), // NVOS54 -> NV_ESC_RM_CONTROL
+            0x37 => (0x34u32, 0x1cusize, true, false), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
+            0x3e => (0x35u32, 0x18usize, true, false), // NVOS57 -> NV_ESC_RM_SHARE
+            _ => return None,
+        };
+        let top_ptr = if is_ptr {
+            *((ops_cmd as *const u8).add(8) as *const u64) as *mut u8
+        } else {
+            (ops_cmd as *mut u8).add(8)
+        };
+        (!top_ptr.is_null()).then_some((escape, top_len, control_node, top_ptr))
+    }
+}
+
+/// Reports a failed kernel-client RM op (nvkms, nvidia_rs_modeset) once per kind: their callers
+/// often take a fallback without saying so, which can hide an op that always fails.
+pub(crate) unsafe fn note_kernel_op_status(ops_cmd: *mut core::ffi::c_void) {
+    unsafe {
+        let Some((escape, top_len, _, top_ptr)) = kernel_op_block(ops_cmd) else {
+            return;
+        };
+        let top = slice::from_raw_parts(top_ptr, top_len);
+        let Some(off) = nv_rs_core::rmapi::node::status_offset(escape, top_len) else {
+            return;
+        };
+        let status = nv_rs_core::le::idx::u32(top, off);
+        if status == 0 {
+            return;
+        }
+        // The class of an RM_ALLOC, the command of an RM_CONTROL.
+        let id = match escape {
+            0x2b => nv_rs_core::le::idx::u32(top, 12),
+            0x2a => nv_rs_core::le::idx::u32(top, 8),
+            _ => 0,
+        };
+        // An answer, not a failure: NV_SEMAPHORE_SURFACE_CTRL_CMD_REGISTER_WAITER on a value already reached
+        // (NV_ERR_ALREADY_SIGNALLED); the caller then signals at once.
+        if escape == 0x2a && id == 0x00da_0003 && status == 0x7b {
+            return;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        nv_rs_rmapi_note_kernel_status(escape, id, status);
+        #[cfg(nv_rs_edu_guest)]
+        let _ = id;
+    }
+}
+
 /// Executes a kernel-mode `rm_kernel_rmapi_op` command from `nvidia_rs_modeset.ko`
 /// against the live `ControlNode` and GSP-RM (caller holds `nv_rs_rmapi_lock`).
 ///
@@ -7235,37 +7300,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             return;
         }
         let node = RMAPI_NODE_PTR;
-        if node.is_null() {
+        if !valid(node) {
             return;
         }
-        if !is_aligned(node) {
+        let Some((escape, top_len, control_node, top_ptr)) = kernel_op_block(ops_cmd) else {
             return;
-        }
-        let op = *(ops_cmd as *const u32);
-        let (escape, top_len, control_node, is_ptr) = match op {
-            0x00 => (0x29u32, 0x10usize, true, false), // NVOS00 -> NV_ESC_RM_FREE
-            0x02 => (0x27u32, 0x38usize, false, false), // NVOS02 -> NV_ESC_RM_ALLOC_MEMORY
-            0x15 => (0x2bu32, 0x30usize, true, false), // NVOS64 -> NV_ESC_RM_ALLOC
-            0x20 => (0x4au32, 0xb8usize, true, true),  // NVOS32* -> NV_ESC_RM_VID_HEAP_CONTROL
-            0x21 => (0x4eu32, 0x38usize, true, false), // NVOS33 -> NV_ESC_RM_MAP_MEMORY
-            0x22 => (0x4fu32, 0x20usize, true, false), // NVOS34 -> NV_ESC_RM_UNMAP_MEMORY
-            0x27 => (0x54u32, 0x38usize, true, false), // NVOS39 -> NV_ESC_RM_ALLOC_CONTEXT_DMA2
-            0x2e => (0x57u32, 0x40usize, true, false), // NVOS46 -> NV_ESC_RM_MAP_MEMORY_DMA
-            0x2f => (0x58u32, 0x30usize, true, false), // NVOS47 -> NV_ESC_RM_UNMAP_MEMORY_DMA
-            0x31 => (0x59u32, 0x10usize, true, false), // NVOS49 -> NV_ESC_RM_BIND_CONTEXT_DMA
-            0x36 => (0x2au32, 0x20usize, true, false), // NVOS54 -> NV_ESC_RM_CONTROL
-            0x37 => (0x34u32, 0x1cusize, true, false), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
-            0x3e => (0x35u32, 0x18usize, true, false), // NVOS57 -> NV_ESC_RM_SHARE
-            _ => return,
-        };
-        let top_ptr = if is_ptr {
-            let p = *((ops_cmd as *const u8).add(8) as *const u64) as *mut u8;
-            if p.is_null() {
-                return;
-            }
-            p
-        } else {
-            (ops_cmd as *mut u8).add(8)
         };
         let top = slice::from_raw_parts_mut(top_ptr, top_len);
         const MODESET_OWNER: u64 = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;

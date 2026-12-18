@@ -78,6 +78,7 @@
 #include "procfs_params.h"
 #include "registry_adapter.h"
 #include "rmapi_node.h"
+#include "nv_rs_trace_emit.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
@@ -3183,6 +3184,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
                                  bool read_only, u64 bar1_cookie, s32 descriptor, u64 *address);
 void nv_rs_rmapi_os_revoke_bar1_cookie(u32 gpu_id, u64 bar1_cookie);
 void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id);
+void nv_rs_rmapi_note_kernel_status(u32 escape, u32 id, u32 status);
 bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
 void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost);
@@ -10688,6 +10690,25 @@ static noinline int nv_rs_rmapi_hint_for_build_version(u64 file_owner, u32 comma
     }
 }
 
+/* RM_ALLOC (0x2b) and RM_CONTROL (0x2a): the class or control command a request block names and
+ * the RM status it carries; false for other requests and short blocks. */
+static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *id, u32 *st)
+{
+    if (size < 0x20)
+        return false;
+    if (command == 0x2b) {
+        *id = *(const u32 *)(top + 12);
+        *st = size >= 0x30 ? *(const u32 *)(top + 40) : *(const u32 *)(top + 28);
+        return true;
+    }
+    if (command == 0x2a) {
+        *id = *(const u32 *)(top + 8);
+        *st = *(const u32 *)(top + 28);
+        return true;
+    }
+    return false;
+}
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -11009,38 +11030,36 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (build_major && result)
         goto out;
     if (nv_rs_runtime_engines() && result != 0)
-        pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
+        pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ESC cmd=0x%x size=0x%x rc=%d\n", current->comm, current->pid,
                             request.command, request.size, result);
-    if (nv_rs_runtime_engines() && result == 0) {
-        if (request.command == 0x2b && request.size >= 0x20) {
-            u32 hclass = *(u32 *)(top + 12);
-            u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
-            if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
-        } else if (request.command == 0x2a && request.size >= 0x20) {
-            u32 cmd = *(u32 *)(top + 8);
-            u32 size = *(u32 *)(top + 24);
-            u32 st = *(u32 *)(top + 28);
+    /* The rt log lines need runtime_engines; the rm_op trace at copy_top keeps every failure. */
+    if (result == 0 && nv_rs_runtime_engines()) {
+        u32 id, st;
+
+        if (nv_rs_rmapi_rm_op_status(request.command, top, request.size, &id, &st)) {
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size. */
-            if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
-                cmd != 0x2080a637 && cmd != 0x20808165 &&
-                !((cmd == 0x90960101u || cmd == 0x90960102u ||
-                   cmd == 0x90960104u || cmd == 0x90960105u) && st == 0x80u))
-                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u\n",
-                                    cmd, st, size);
+            if (st != 0 && request.command == 0x2b)
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ALLOC class=0x%x status=0x%x\n", current->comm, current->pid, id, st);
+            else if (st != 0 && request.command == 0x2a && id != 0x2080182a && id != 0x00de0001 &&
+                     id != 0x2080a637 && id != 0x20808165 &&
+                     !((id == 0x90960101u || id == 0x90960102u ||
+                        id == 0x90960104u || id == 0x90960105u) && st == 0x80u))
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_CONTROL cmd=0x%x status=0x%x size=%u\n", current->comm, current->pid,
+                                    id, st, *(u32 *)(top + 24));
         } else if (request.command == 0x4e && request.size >= 0x38) {
-            u32 st = *(u32 *)(top + 40);
+            st = *(u32 *)(top + 40);
             if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x\n",
-                                    *(u32 *)(top + 8), st);
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_MAP_MEMORY handle=0x%x off=0x%llx len=0x%llx fl=0x%x status=0x%x\n",
+                                    current->comm, current->pid, *(u32 *)(top + 8),
+                                    *(u64 *)(top + 16), *(u64 *)(top + 24), *(u32 *)(top + 44), st);
         } else if (request.command == 0x57 && request.size >= 0x40) {
-            u32 st = *(u32 *)(top + 56);
+            st = *(u32 *)(top + 56);
             if (st != 0) {
                 u64 off = *(u64 *)(top + 16);
                 u64 len = *(u64 *)(top + 24);
                 u32 fl = *(u32 *)(top + 32);
                 u64 va = *(u64 *)(top + 48);
-                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY_DMA handle=0x%x fl=0x%x off=0x%llx len=0x%llx va=0x%llx status=0x%x\n",
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_MAP_MEMORY_DMA handle=0x%x fl=0x%x off=0x%llx len=0x%llx va=0x%llx status=0x%x\n", current->comm, current->pid,
                                     *(u32 *)(top + 12), fl, off, len, va, st);
             }
         }
@@ -11063,6 +11082,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
     }
 copy_top:
+    /* After the copy faults, which may have replaced the status: every RM failure, whatever
+     * runtime_engines says. */
+    if (result == 0) {
+        u32 id, st;
+
+        if (nv_rs_rmapi_rm_op_status(request.command, top, request.size, &id, &st) && st != 0)
+            nv_rs_trace_rm_op(*(u32 *)top, request.command, id, st, 0);
+    }
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
     if (copy_to_user(user, top, request.size)) {
@@ -11275,6 +11302,40 @@ static bool nv_rs_rmapi_dyn_bar1_admitted(int gpu, unsigned int generation)
             nv_rs_rmapi_gpu_nodes[gpu].pdev != NULL);
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     return live;
+}
+
+/*
+ * A kernel-client RM op (nvkms, nvidia_rs_modeset) failed. Its caller may fall back silently, so the
+ * first failure of each (escape, class or command, status) is printed, and a call that always fails
+ * stands out without probes filling a rate limit. Past the table, the ratelimited line takes over.
+ */
+void nv_rs_rmapi_note_kernel_status(u32 escape, u32 id, u32 status)
+{
+    static struct { u32 escape, id, status; } seen[128];
+    static unsigned int seen_count;
+    static DEFINE_SPINLOCK(seen_lock);
+    unsigned long flags;
+    unsigned int i;
+    bool first = false;
+
+    spin_lock_irqsave(&seen_lock, flags);
+    for (i = 0; i < seen_count; i++)
+        if (seen[i].escape == escape && seen[i].id == id && seen[i].status == status)
+            break;
+    if (i == seen_count && seen_count < ARRAY_SIZE(seen)) {
+        seen[seen_count].escape = escape;
+        seen[seen_count].id = id;
+        seen[seen_count].status = status;
+        seen_count++;
+        first = true;
+    }
+    spin_unlock_irqrestore(&seen_lock, flags);
+    if (first)
+        pr_warn("nvidia_rs: kernel RM escape 0x%x (class/cmd 0x%x) by %s[%d]: status 0x%x (first time)\n",
+                escape, id, current->comm, task_pid_nr(current), status);
+    else if (i == ARRAY_SIZE(seen))
+        pr_warn_ratelimited("nvidia_rs: kernel RM escape 0x%x (class/cmd 0x%x) by %s[%d]: status 0x%x\n",
+                            escape, id, current->comm, task_pid_nr(current), status);
 }
 
 void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id)

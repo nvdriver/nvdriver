@@ -129,6 +129,7 @@ step qualification_cargo python3 tests/offline/test_qualification_cargo.py
 step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
+step silent_errors sh -c 'python3 tests/silent-errors/test_check_silent_errors.py && python3 tools/check_silent_errors.py'
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen
