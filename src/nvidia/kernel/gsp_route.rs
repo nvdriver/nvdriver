@@ -3855,7 +3855,10 @@ fn dev_get_caps_v1_gsp(
     };
     let req_len = rd(params, 0) as usize;
     let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-    if ptr == 0 || req_len == 0 || nested.len() < req_len {
+    // The stock v1 converters (`ctrlparamAcquire` / `legacy_caps_table`) require the exact
+    // caps table size for GR (23), FB (3) and FIFO (2) GET_CAPS before touching the pointer.
+    let exact_table = matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1701) && req_len != tbl_len;
+    if ptr == 0 || req_len == 0 || nested.len() < req_len || exact_table {
         wr(top, 28, ST_INVALID_ARGUMENT);
         return Some(0);
     }
@@ -19680,6 +19683,161 @@ mod tests {
             );
             assert_eq!(rd(&sent, 16), size as u32);
             assert_eq!(&sent[H..], &want_params[..]);
+        }
+    }
+
+    /// Builds a `GSP_RM_CONTROL` reply payload with the 40-byte `rpc_gsp_rm_control_v03_00`
+    /// header and `params` as its copyback body.
+    fn gsp_control_reply(cmd: u32, params: &[u8]) -> std::vec::Vec<u8> {
+        let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let mut reply = std::vec![0u8; h + params.len()];
+        fw::wr32(&mut reply, 8, cmd).unwrap();
+        fw::wr32(&mut reply, 12, 0).unwrap();
+        fw::wr32(&mut reply, 16, params.len() as u32).unwrap();
+        reply[h..].copy_from_slice(params);
+        reply
+    }
+
+    /// The deprecated v1 `NV0080_CTRL_CMD_{GR,FB,FIFO}_GET_CAPS` (`0x0080_1102`, `0x0080_1301`,
+    /// `0x0080_1701`) converters require the exact caps table size for the command (23, 3, 2 bytes:
+    /// stock `ctrlparamAcquire` / `legacy_caps_table`), returning `NV_ERR_INVALID_ARGUMENT` before
+    /// any GSP-RM RPC otherwise. The GSP translation must preserve that contract for userspace on
+    /// Turing/Ampere/Ada GSP-RM GPUs.
+    #[test]
+    fn v1_get_caps_translation_rejects_noncanonical_caps_table_sizes() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0010u32;
+        let owner = 0x7710u64;
+        let client = 0xc1e0_0010u32;
+        let dev = 0x0080_0010u32;
+
+        for (cmd, wrong_sizes) in [
+            (0x0080_1102u32, &[0u32, 1, 22, 24][..]),
+            (0x0080_1301, &[0u32, 1, 2, 4][..]),
+            (0x0080_1701, &[0u32, 1, 3][..]),
+        ] {
+            for &req_len in wrong_sizes {
+                let mut node = Node::new();
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, dev);
+                wr(&mut top, 8, cmd);
+                wr(&mut top, 24, 16);
+                wr(&mut top, 28, ST_BUSY_RETRY);
+                let mut params = [0u8; 16];
+                wr(&mut params, 0, req_len);
+                wr(&mut params, 8, 0x1000);
+                let mut nested = std::vec![0xa5u8; req_len as usize];
+                let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            class: CLASS_ROOT,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: dev,
+                            class: 0x0080,
+                            ..EMPTY
+                        }));
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        drop_client(gpu, client);
+                        r
+                    })
+                });
+                assert_eq!(res, Some(0), "{cmd:#x} size {req_len}");
+                assert_eq!(
+                    rd(&top, 28),
+                    ST_INVALID_ARGUMENT,
+                    "{cmd:#x} size {req_len} must be rejected without an RPC"
+                );
+                assert_eq!(
+                    nested,
+                    std::vec![0xa5u8; req_len as usize],
+                    "{cmd:#x} size {req_len} nested untouched"
+                );
+            }
+        }
+
+        // Canonical sizes still translate to the inline V2 counterpart and copy its table.
+        let cases: [(u32, u32, &[u8], &[u8]); 3] = [
+            (
+                0x0080_1102,
+                0x0080_1109,
+                &[0x5a; 48],
+                &[0x5a; 23],
+            ),
+            (0x0080_1301, 0x0080_1307, &[0x0b, 0x01, 0x10], &[0x0b, 0x01, 0x12]),
+            (0x0080_1701, 0x0080_1713, &[6, 32], &[6, 32]),
+        ];
+        for (cmd, v2_cmd, reply_params, expected) in cases {
+            let mut node = Node::new();
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, dev);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 24, 16);
+            let mut params = [0u8; 16];
+            wr(&mut params, 0, expected.len() as u32);
+            wr(&mut params, 8, 0x1000);
+            let mut nested = std::vec![0xa5u8; expected.len()];
+            let reply = gsp_control_reply(v2_cmd, reply_params);
+            let res = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            class: CLASS_ROOT,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: dev,
+                            class: 0x0080,
+                            ..EMPTY
+                        }));
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        drop_client(gpu, client);
+                        r
+                    })
+                },
+            );
+            assert_eq!(res, Some(0), "{cmd:#x} canonical size");
+            assert_eq!(rd(&top, 28), 0, "{cmd:#x} canonical size status");
+            assert_eq!(&nested[..], expected, "{cmd:#x} caps table");
         }
     }
 }
