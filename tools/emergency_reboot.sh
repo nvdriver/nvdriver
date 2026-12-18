@@ -13,10 +13,16 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MODE=${1:-}
-if [ "$(id -u)" != 0 ]; then echo "run with sudo" >&2; exit 2; fi
+if [ "$(id -u)" != 0 ]; then
+  echo "run with sudo" >&2
+  exit 2
+fi
 case "$MODE" in
   --capture|--confirm) ;;
-  *) echo "usage: sudo sh tools/emergency_reboot.sh --capture | --confirm" >&2; exit 2 ;;
+  *)
+    echo "usage: sudo sh tools/emergency_reboot.sh --capture | --confirm" >&2
+    exit 2
+    ;;
 esac
 
 OUT="$ROOT/reports/emergency-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -28,7 +34,11 @@ mkdir -p "$OUT" 2>/dev/null || OUT=/var/tmp
   # /proc only: ps can block on a stuck process's memory map.
   for s in /proc/[0-9]*/stat; do
     read -r line < "$s" 2>/dev/null || continue
-    case "$line" in *") D "*) echo "$line" | cut -c1-80 ;; esac
+    case "$line" in
+      *") D "*)
+        echo "$line" | cut -c1-80
+        ;;
+    esac
   done
   echo "--- PID 1 kernel stack"
   cat /proc/1/stack 2>&1
