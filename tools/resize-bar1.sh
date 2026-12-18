@@ -5,6 +5,10 @@
 # firmware allocates only 256 MiB bridge windows at boot and needs a root-port
 # remove + rescan so Linux rebuilds fresh bridge apertures.
 #
+# Turing advertises only 64-256 MiB until nvidia_rs has applied its BAR1 strap override: load it with
+# `turing_bar1_straps=1` (modprobe.d) before this runs. The override survives the unload below; the driver
+# re-applies it after a reset or resume.
+#
 # What it kills and what it refuses:
 #   - `fuser -k /dev/nvidia*` terminates EVERY process holding a GPU,
 #     including a display server. For headless servers; on a desktop run from

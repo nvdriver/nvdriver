@@ -16,6 +16,7 @@
 #include "pci_driver.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
+#include "turing_bar1.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
@@ -654,6 +655,14 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         return -EIO;
     }
     pci_clear_master(pdev);
+    /* A power loss resets the BAR1 straps; on failure decode stays off and the caller's retry path runs.
+     * Not nv_rs_pm_return_to_d3hot(): its pci_save_state() would snapshot the undefined BAR1, and the
+     * retry's pci_restore_state() has to put back the last good one before decode goes on. */
+    if (nv_rs_turing_bar1_straps(pdev)) {
+        pci_disable_device(pdev);
+        pci_set_power_state(pdev, PCI_D3hot);
+        return -EIO;
+    }
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
@@ -1076,6 +1085,10 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
+    if (nv_rs_turing_bar1_straps(pdev)) {
+        pci_clear_master(pdev);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);
@@ -1209,6 +1222,7 @@ static const struct pci_error_handlers nv_rs_err_handlers = {
     .error_detected = nv_rs_aer_error_detected,
     .slot_reset     = nv_rs_aer_slot_reset,
     .resume         = nv_rs_aer_resume,
+    .reset_done     = nv_rs_turing_bar1_reset_done,
 };
 
 static const struct pci_device_id nv_rs_ids[] = {
