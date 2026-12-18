@@ -17,8 +17,10 @@ and params size, RM_FREE, and every other ioctl keyed by node kind and request n
 Opaque handles, addresses and pids are never compared unless explicitly inspected via pout masks.
 """
 import argparse
+import contextlib
 import ctypes
 from collections import Counter
+from dataclasses import dataclass
 import difflib
 import errno
 import fcntl
@@ -31,6 +33,11 @@ import stat
 import struct
 import sys
 from pathlib import Path
+
+if __package__:
+    from .capture_paths import capture_lock_path, private_lock_directory
+else:
+    from capture_paths import capture_lock_path, private_lock_directory
 
 NODE = {
     "nvidiactl": "ctl", "nvidia-rs-rmapi-ctl": "ctl",
@@ -154,6 +161,30 @@ RENAME_NOREPLACE = 1
 RENAME_EXCHANGE = 2
 
 
+@dataclass(frozen=True)
+class _OutputPolicy:
+    uid: int
+    gid: int
+    mode: int
+    acl: bytes | None
+
+
+@dataclass(frozen=True)
+class _OutputSnapshot:
+    metadata: os.stat_result
+    acl: bytes | None
+
+
+@dataclass
+class _StagedOutput:
+    parent_fd: int
+    directory_fd: int
+    directory_name: str
+    proposal_name: str
+    proposal_fd: int
+    policy: _OutputPolicy
+
+
 def _close_quietly(fd: int) -> None:
     try:
         os.close(fd)
@@ -164,9 +195,10 @@ def _close_quietly(fd: int) -> None:
 class _OutputIdentityError(OSError):
     """An output path changed identity while it was being published."""
 
-    def __init__(self, message, preserved_temporary=None):
+    def __init__(self, message, preserved_temporary=None, preserved_stage=None):
         super().__init__(message)
         self.preserved_temporary = preserved_temporary
+        self.preserved_stage = preserved_stage
 
 
 def _renameat2(old_dir_fd, old_name, new_dir_fd, new_name, flags):
@@ -294,7 +326,7 @@ def _snapshot_output(dir_fd, name, *, reject_other_writers=False):
             dir_fd=dir_fd,
         )
     except FileNotFoundError:
-        return None, None
+        return None, None, None
     try:
         metadata = os.fstat(fd)
     except BaseException:
@@ -316,7 +348,7 @@ def _snapshot_output(dir_fd, name, *, reject_other_writers=False):
         raise PermissionError(
             f"refusing group/world-writable baseline: {name}"
         )
-    return fd, metadata
+    return fd, metadata, _access_acl(fd)
 
 
 def _access_acl(fd):
@@ -329,9 +361,9 @@ def _access_acl(fd):
         raise
 
 
-def _acl_has_named_writer(acl):
+def _acl_entries(acl):
     if acl is None:
-        return False
+        return []
     if len(acl) < 8 or (len(acl) - 4) % 8:
         raise ValueError("malformed POSIX access ACL")
     version = int.from_bytes(acl[:4], "little")
@@ -342,6 +374,13 @@ def _acl_has_named_writer(acl):
         tag = int.from_bytes(acl[offset:offset + 2], "little")
         permissions = int.from_bytes(acl[offset + 2:offset + 4], "little")
         entries.append((tag, permissions))
+    return entries
+
+
+def _acl_has_named_writer(acl):
+    if acl is None:
+        return False
+    entries = _acl_entries(acl)
     mask_permissions = next(
         (permissions for tag, permissions in entries if tag == 0x10),
         0,
@@ -354,6 +393,14 @@ def _acl_has_named_writer(acl):
     )
 
 
+def _clear_default_acl(fd):
+    try:
+        os.removexattr(fd, "system.posix_acl_default")
+    except OSError as exc:
+        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+            raise
+
+
 def _clear_access_acl(fd):
     try:
         os.removexattr(fd, "system.posix_acl_access")
@@ -362,11 +409,43 @@ def _clear_access_acl(fd):
             raise
 
 
-def _copy_access_acl(old_fd, new_fd):
-    acl = _access_acl(old_fd)
-    _clear_access_acl(new_fd)
+def _set_access_acl(fd, acl):
+    _clear_access_acl(fd)
     if acl is not None:
-        os.setxattr(new_fd, "system.posix_acl_access", acl)
+        os.setxattr(fd, "system.posix_acl_access", acl)
+
+
+def _acl_group_permissions(acl):
+    if acl is None:
+        return None
+    entries = _acl_entries(acl)
+    mask = next((permissions for tag, permissions in entries if tag == 0x10), None)
+    if mask is not None:
+        return mask & 0o07
+    group = next((permissions for tag, permissions in entries if tag == 0x04), None)
+    return group & 0o07 if group is not None else None
+
+
+def _install_output_policy(fd, policy):
+    os.fchown(fd, policy.uid, policy.gid)
+    group_permissions = _acl_group_permissions(policy.acl)
+    if group_permissions is not None and (policy.mode & 0o070) != group_permissions << 3:
+        raise PermissionError("POSIX ACL mask does not match the preserved mode")
+    _set_access_acl(fd, policy.acl)
+    os.fchmod(fd, policy.mode)
+    metadata = os.fstat(fd)
+    if (
+        metadata.st_uid != policy.uid
+        or metadata.st_gid != policy.gid
+        or stat.S_IMODE(metadata.st_mode) != policy.mode
+        or _access_acl(fd) != policy.acl
+    ):
+        raise PermissionError("could not preserve the output access policy")
+
+
+def _reset_output_policy(fd):
+    _clear_access_acl(fd)
+    os.fchmod(fd, 0)
 
 
 def _write_all(fd, payload):
@@ -384,49 +463,96 @@ def _write_all(fd, payload):
 def _prepare_temporary(
     dir_fd,
     data,
-    old_fd,
-    old_metadata,
+    snapshot,
     *,
     reject_other_writers=False,
 ):
-    temporary_name = f".nv-rs-json.{os.getpid()}.{secrets.token_hex(8)}"
-    fd = os.open(
-        temporary_name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
-        0o600,
-        dir_fd=dir_fd,
-    )
+    if snapshot is None:
+        policy = _OutputPolicy(
+            uid=os.geteuid(),
+            gid=os.geteuid(),
+            mode=0o600,
+            acl=None,
+        )
+    else:
+        if reject_other_writers and _acl_has_named_writer(snapshot.acl):
+            raise PermissionError("refusing baseline with a named ACL writer")
+        metadata = snapshot.metadata
+        policy = _OutputPolicy(
+            uid=metadata.st_uid,
+            gid=metadata.st_gid,
+            mode=stat.S_IMODE(metadata.st_mode),
+            acl=snapshot.acl,
+        )
+
+    directory_name = f".nv-rs-stage.{os.getpid()}.{secrets.token_hex(8)}"
+    os.mkdir(directory_name, 0o700, dir_fd=dir_fd)
+    directory_fd = -1
+    proposal_fd = -1
     try:
+        directory_fd = os.open(
+            directory_name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=dir_fd,
+        )
+        os.fchmod(directory_fd, 0o700)
+        _clear_default_acl(directory_fd)
+        proposal_fd = os.open(
+            "proposal",
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+            0,
+            dir_fd=directory_fd,
+        )
+        _clear_access_acl(proposal_fd)
         payload = json.dumps(data, indent=0).encode("utf-8")
-        _write_all(fd, payload)
-        if old_metadata is None:
-            os.fchmod(fd, 0o600)
-        else:
-            # fchown can clear set-id bits, so restore the exact mode afterwards.
-            os.fchown(fd, old_metadata.st_uid, old_metadata.st_gid)
-            if reject_other_writers and _acl_has_named_writer(_access_acl(old_fd)):
-                raise PermissionError("refusing baseline with a named ACL writer")
-            # Clear an inherited default ACL while the staging inode is still
-            # mode 0600, then restore the intended mode and access ACL.
-            _clear_access_acl(fd)
-            os.fchmod(fd, stat.S_IMODE(old_metadata.st_mode))
-            _copy_access_acl(old_fd, fd)
-        os.fsync(fd)
-        close_fd = fd
-        fd = -1
-        os.close(close_fd)
+        _write_all(proposal_fd, payload)
+        os.fsync(proposal_fd)
+        # Preflight the exact final policy while the proposal is reachable only
+        # through a private mode-0700 staging directory.
+        _install_output_policy(proposal_fd, policy)
+        _reset_output_policy(proposal_fd)
+        os.fsync(proposal_fd)
+        staged = _StagedOutput(
+            parent_fd=dir_fd,
+            directory_fd=directory_fd,
+            directory_name=directory_name,
+            proposal_name="proposal",
+            proposal_fd=proposal_fd,
+            policy=policy,
+        )
+        directory_fd = -1
+        proposal_fd = -1
+        return staged
     except BaseException:
-        if fd >= 0:
+        if proposal_fd >= 0:
+            _close_quietly(proposal_fd)
+        if directory_fd >= 0:
             try:
-                os.close(fd)
-            except OSError:
+                os.unlink("proposal", dir_fd=directory_fd)
+            except FileNotFoundError:
                 pass
+            _close_quietly(directory_fd)
         try:
-            os.unlink(temporary_name, dir_fd=dir_fd)
+            os.rmdir(directory_name, dir_fd=dir_fd)
         except FileNotFoundError:
             pass
         raise
-    return temporary_name
+
+
+def _cleanup_staged_output(staged, *, preserve=False):
+    _close_quietly(staged.proposal_fd)
+    if preserve:
+        _close_quietly(staged.directory_fd)
+        return
+    try:
+        os.unlink(staged.proposal_name, dir_fd=staged.directory_fd)
+    except FileNotFoundError:
+        pass
+    _close_quietly(staged.directory_fd)
+    try:
+        os.rmdir(staged.directory_name, dir_fd=staged.parent_fd)
+    except FileNotFoundError:
+        pass
 
 
 def _same_published_inode(metadata, expected):
@@ -439,6 +565,13 @@ def _same_published_inode(metadata, expected):
         and metadata.st_gid == expected.st_gid
         and metadata.st_size == expected.st_size
         and metadata.st_mtime_ns == expected.st_mtime_ns
+    )
+
+
+def _snapshot_matches(fd, metadata, expected):
+    return (
+        _same_published_inode(metadata, expected.metadata)
+        and _access_acl(fd) == expected.acl
     )
 
 
@@ -474,122 +607,128 @@ def _stable_directory_entry_path(dir_fd, name, expected=None):
 def _publish_temporary(
     dir_fd,
     name,
-    temporary_name,
-    old_metadata,
+    staged,
+    expected,
 ):
-    def recovery_text(expected=None):
+    def recovery_text(identity=None):
         recovery_path = _stable_directory_entry_path(
-            dir_fd,
-            temporary_name,
-            expected,
+            staged.directory_fd,
+            staged.proposal_name,
+            identity,
         )
         if recovery_path:
             return f"at {recovery_path}"
         return (
-            f"as basename {temporary_name}; no stable directory path is available"
+            f"inside staging directory {staged.directory_name}; "
+            "no stable directory path is available"
         )
-    if old_metadata is None:
+
+    if expected is None:
+        current_fd, current_metadata, _ = _snapshot_output(dir_fd, name)
+        if current_metadata is not None:
+            if current_fd is not None:
+                os.close(current_fd)
+            raise _OutputIdentityError(
+                f"output {name} appeared during publication"
+            )
         _renameat2(
-            dir_fd,
-            temporary_name,
+            staged.directory_fd,
+            staged.proposal_name,
             dir_fd,
             name,
             RENAME_NOREPLACE,
         )
-        published = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        return published.st_dev, published.st_ino
-    staged_metadata = os.stat(
-        temporary_name,
-        dir_fd=dir_fd,
-        follow_symlinks=False,
-    )
-    _renameat2(
-        dir_fd,
-        temporary_name,
-        dir_fd,
-        name,
-        RENAME_EXCHANGE,
-    )
-    try:
-        displaced = os.stat(
-            temporary_name,
-            dir_fd=dir_fd,
-            follow_symlinks=False,
-        )
-    except OSError as exc:
-        raise _OutputIdentityError(
-            f"output {name} changed during publication; displaced baseline retained "
-            f"{recovery_text()}",
-            preserved_temporary=(dir_fd, temporary_name),
-        ) from exc
-    if _same_published_inode(displaced, old_metadata):
-        os.unlink(temporary_name, dir_fd=dir_fd)
-        published = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        return published.st_dev, published.st_ino
-
-    # The destination changed after it was inspected. Exchange the displaced
-    # version back, then inspect what was at the destination. If that was the
-    # staged inode, the displaced version was restored. Otherwise a newer
-    # writer won the race; exchange once more so that newer version remains
-    # installed and retain the displaced version for recovery.
-    try:
+    else:
+        current_fd, current_metadata, _ = _snapshot_output(dir_fd, name)
+        try:
+            if current_metadata is None or not _snapshot_matches(
+                current_fd,
+                current_metadata,
+                expected,
+            ):
+                raise _OutputIdentityError(
+                    f"output {name} changed before publication"
+                )
+        finally:
+            if current_fd is not None:
+                os.close(current_fd)
         _renameat2(
-            dir_fd,
-            temporary_name,
+            staged.directory_fd,
+            staged.proposal_name,
             dir_fd,
             name,
             RENAME_EXCHANGE,
         )
-    except OSError as exc:
-        raise _OutputIdentityError(
-            f"output {name} changed during publication; displaced baseline retained "
-            f"{recovery_text((displaced.st_dev, displaced.st_ino))}",
-            preserved_temporary=(dir_fd, temporary_name),
-        ) from exc
-    try:
-        prior_destination = os.stat(
-            temporary_name,
-            dir_fd=dir_fd,
-            follow_symlinks=False,
-        )
-    except OSError as exc:
         try:
-            _renameat2(
-                dir_fd,
-                temporary_name,
-                dir_fd,
-                name,
-                RENAME_EXCHANGE,
+            displaced_fd, displaced_metadata, _ = _snapshot_output(
+                staged.directory_fd,
+                staged.proposal_name,
             )
+        except BaseException as exc:
+            raise _OutputIdentityError(
+                f"output {name} changed during publication; predecessor retained "
+                f"{recovery_text()}",
+                preserved_stage=(
+                    staged.directory_fd,
+                    staged.directory_name,
+                ),
+            ) from exc
+        try:
+            if displaced_metadata is None or not _snapshot_matches(
+                displaced_fd,
+                displaced_metadata,
+                expected,
+            ):
+                identity = None
+                if displaced_metadata is not None:
+                    identity = displaced_metadata.st_dev, displaced_metadata.st_ino
+                raise _OutputIdentityError(
+                    f"output {name} changed during publication; displaced baseline "
+                    f"retained {recovery_text(identity)}",
+                    preserved_stage=(
+                        staged.directory_fd,
+                        staged.directory_name,
+                    ),
+                )
+        finally:
+            if displaced_fd is not None:
+                os.close(displaced_fd)
+
+    try:
+        _install_output_policy(staged.proposal_fd, staged.policy)
+        live_fd, live_metadata, live_acl = _snapshot_output(dir_fd, name)
+        try:
+            proposal_metadata = os.fstat(staged.proposal_fd)
+            if live_metadata is None or (
+                live_metadata.st_dev != proposal_metadata.st_dev
+                or live_metadata.st_ino != proposal_metadata.st_ino
+            ):
+                raise _OutputIdentityError(
+                    f"output {name} changed during finalization"
+                )
+        finally:
+            if live_fd is not None:
+                os.close(live_fd)
+        os.fsync(staged.proposal_fd)
+    except BaseException as exc:
+        try:
+            _reset_output_policy(staged.proposal_fd)
         except OSError:
             pass
-        raise _OutputIdentityError(
-            f"output {name} changed during publication; displaced baseline retained "
-            f"{recovery_text((displaced.st_dev, displaced.st_ino))}",
-            preserved_temporary=(dir_fd, temporary_name),
-        ) from exc
-    if _same_published_inode(prior_destination, staged_metadata):
-        os.unlink(temporary_name, dir_fd=dir_fd)
-        raise _OutputIdentityError(f"output {name} changed during publication")
-    try:
-        _renameat2(
-            dir_fd,
-            temporary_name,
-            dir_fd,
-            name,
-            RENAME_EXCHANGE,
-        )
-    except OSError as exc:
-        raise _OutputIdentityError(
-            f"output {name} changed during publication; recovery copy retained "
-            f"{recovery_text((prior_destination.st_dev, prior_destination.st_ino))}",
-            preserved_temporary=(dir_fd, temporary_name),
-        ) from exc
-    raise _OutputIdentityError(
-        f"output {name} changed during publication; displaced baseline retained "
-        f"{recovery_text((displaced.st_dev, displaced.st_ino))}",
-        preserved_temporary=(dir_fd, temporary_name),
-    )
+        if expected is not None:
+            identity = expected.metadata.st_dev, expected.metadata.st_ino
+            raise _OutputIdentityError(
+                f"output {name} could not be finalized; predecessor retained "
+                f"{recovery_text(identity)}",
+                preserved_stage=(
+                    staged.directory_fd,
+                    staged.directory_name,
+                ),
+            ) from exc
+        raise
+
+    published = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    return published.st_dev, published.st_ino
 
 
 def atomic_write_json_outputs(
@@ -618,9 +757,10 @@ def atomic_write_json_outputs(
                 )
 
     directory_fds = []
+    lock_fds = []
     destinations = []
     snapshots = []
-    temporary_names = []
+    staged_outputs = []
     published_identities = []
     try:
         by_identity = {}
@@ -649,18 +789,18 @@ def atomic_write_json_outputs(
                 strict_output,
                 recovery_directories[identity],
             ))
-        for _, dir_fd in sorted(
+        for identity, dir_fd in sorted(
             ((os.fstat(fd).st_dev, os.fstat(fd).st_ino), fd)
             for fd in directory_fds
         ):
             try:
-                fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_fds.append(
+                    _open_replay_lock(identity, fcntl.LOCK_EX)
+                )
             except BlockingIOError as exc:
-                metadata = os.fstat(dir_fd)
-                current_identity = metadata.st_dev, metadata.st_ino
                 raise OSError(
                     "output directory lock is already held: "
-                    f"{recovery_directories.get(current_identity)}"
+                    f"{recovery_directories.get(identity)}"
                 ) from exc
         for dir_fd in directory_fds:
             metadata = os.fstat(dir_fd)
@@ -705,18 +845,23 @@ def atomic_write_json_outputs(
                     )
 
         for path, dir_fd, name, strict_output, _ in destinations:
-            old_fd, old_metadata = _snapshot_output(
+            old_fd, old_metadata, old_acl = _snapshot_output(
                 dir_fd,
                 name,
                 reject_other_writers=strict_output,
             )
-            snapshots.append((old_fd, old_metadata))
-            if old_metadata is not None:
-                identity = old_metadata.st_dev, old_metadata.st_ino
-                for other_fd, other_metadata in snapshots[:-1]:
-                    if other_metadata is not None and (
-                        other_metadata.st_dev,
-                        other_metadata.st_ino,
+            snapshot = (
+                _OutputSnapshot(metadata=old_metadata, acl=old_acl)
+                if old_metadata is not None
+                else None
+            )
+            snapshots.append((old_fd, snapshot))
+            if snapshot is not None:
+                identity = snapshot.metadata.st_dev, snapshot.metadata.st_ino
+                for other_fd, other_snapshot in snapshots[:-1]:
+                    if other_snapshot is not None and (
+                        other_snapshot.metadata.st_dev,
+                        other_snapshot.metadata.st_ino,
                     ) == identity:
                         raise ValueError(
                             f"output paths must name different files: {path}"
@@ -730,31 +875,26 @@ def atomic_write_json_outputs(
 
         for index, (
             (path, dir_fd, name, strict_output, _),
-            (old_fd, old_metadata),
+            (old_fd, snapshot),
         ) in enumerate(zip(destinations, snapshots)):
-            temporary_names.append(
-                (
+            staged_outputs.append(
+                _prepare_temporary(
                     dir_fd,
-                    _prepare_temporary(
-                        dir_fd,
-                        outputs[index][1],
-                        old_fd,
-                        old_metadata,
-                        reject_other_writers=strict_output,
-                    ),
+                    outputs[index][1],
+                    snapshot,
+                    reject_other_writers=strict_output,
                 )
             )
         for index, (
             (path, dir_fd, name, _, _),
-            (_, old_metadata),
+            (_, snapshot),
         ) in enumerate(zip(destinations, snapshots)):
-            temporary_name = temporary_names[index][1]
             published_identities.append(
                 _publish_temporary(
                     dir_fd,
                     name,
-                    temporary_name,
-                    old_metadata,
+                    staged_outputs[index],
+                    snapshot,
                 )
             )
         for dir_fd in directory_fds:
@@ -762,6 +902,8 @@ def atomic_write_json_outputs(
                 os.fsync(dir_fd)
             except OSError:
                 pass
+        for staged in staged_outputs:
+            _cleanup_staged_output(staged)
         locations = {}
         for (path, dir_fd, name, _, _), identity in zip(
             destinations,
@@ -774,24 +916,27 @@ def atomic_write_json_outputs(
             )
         return locations
     except BaseException as exc:
-        preserved = getattr(exc, "preserved_temporary", None)
-        for dir_fd, temporary_name in temporary_names:
-            if preserved == (dir_fd, temporary_name):
-                continue
-            try:
-                os.unlink(temporary_name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                pass
+        preserved = getattr(exc, "preserved_stage", None)
+        for staged in staged_outputs:
+            _cleanup_staged_output(
+                staged,
+                preserve=preserved == (
+                    staged.directory_fd,
+                    staged.directory_name,
+                ),
+            )
         raise
     finally:
         for old_fd, _ in snapshots:
             if old_fd is not None:
                 os.close(old_fd)
-        for dir_fd in directory_fds:
+        for lock_fd in lock_fds:
             try:
-                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
             except OSError:
                 pass
+            os.close(lock_fd)
+        for dir_fd in directory_fds:
             os.close(dir_fd)
 
 
@@ -1049,6 +1194,109 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
     return issues + payload_issues, metrics
 
 
+def _replay_lock_directory(uid):
+    return private_lock_directory("nvdriver-replay-locks", uid)
+
+
+def _open_replay_lock(identity, operation, *, blocking=False):
+    uid = os.geteuid()
+    lock_directory = _replay_lock_directory(uid)
+    digest = hashlib.sha256(
+        os.fsencode(f"{identity[0]}:{identity[1]}")
+    ).hexdigest()
+    lock_path = lock_directory / f"{digest}.lock"
+    fd = os.open(
+        lock_path,
+        os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_uid != uid
+        ):
+            raise PermissionError(f"replay lock file is not private: {lock_path}")
+        fcntl.flock(
+            fd,
+            operation if blocking else operation | fcntl.LOCK_NB,
+        )
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def _capture_read_lock(candidate_path):
+    uid = os.geteuid()
+    lock_path = capture_lock_path(candidate_path, uid)
+    fd = os.open(
+        lock_path,
+        os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_uid != uid
+        ):
+            raise PermissionError(f"capture lock file is not private: {lock_path}")
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _load_verified_candidate(candidate_path, *, keep_payload=False):
+    with _capture_read_lock(candidate_path):
+        verdict_path = Path(candidate_path).with_suffix(".verdict")
+        try:
+            verdict_line = next(
+                (line.strip() for line in verdict_path.read_text().splitlines() if line.strip()),
+                "",
+            )
+        except OSError as exc:
+            raise ValueError(f"cannot read companion verdict {verdict_path}: {exc}") from exc
+        verdict_match = re.fullmatch(
+            r"exit=0 records=([0-9]+) capture=complete sha256=([0-9a-f]{64})",
+            verdict_line,
+        )
+        if verdict_match is None:
+            raise ValueError(
+                f"companion verdict {verdict_path} does not report a successful digest-bound result"
+            )
+        expected_sha256 = verdict_match.group(2)
+        try:
+            expected_records = int(verdict_match.group(1))
+        except ValueError as exc:
+            raise ValueError(
+                f"companion verdict {verdict_path} does not report a successful digest-bound result"
+            ) from exc
+        if not Path(candidate_path).is_file() or Path(candidate_path).stat().st_size == 0:
+            raise ValueError(f"candidate capture is missing or empty: {candidate_path}")
+        candidate = load_raw(
+            candidate_path,
+            keep_payload=keep_payload,
+            expected_sha256=expected_sha256,
+        )
+        if len(candidate) != expected_records:
+            raise ValueError(
+                f"{candidate_path}: contains {len(candidate)} records, "
+                f"verdict reports {expected_records}"
+            )
+        return candidate
+
+
 def _load_baseline(path):
     baseline_path = Path(path)
     try:
@@ -1058,8 +1306,14 @@ def _load_baseline(path):
         )
     except FileNotFoundError:
         return set()
+    lock_fd = -1
     try:
-        fcntl.flock(parent_fd, fcntl.LOCK_SH)
+        parent_metadata = os.fstat(parent_fd)
+        lock_fd = _open_replay_lock(
+            (parent_metadata.st_dev, parent_metadata.st_ino),
+            fcntl.LOCK_SH,
+            blocking=True,
+        )
         try:
             baseline_fd = os.open(
                 baseline_path.name,
@@ -1072,10 +1326,7 @@ def _load_baseline(path):
             with os.fdopen(baseline_fd, "r", closefd=False) as handle:
                 entries = json.load(handle)
         finally:
-            try:
-                os.close(baseline_fd)
-            except OSError:
-                pass
+            os.close(baseline_fd)
         return {
             item.split(": payload mismatch at +", 1)[0] + ": payload mismatch"
             if ": payload mismatch at +" in item
@@ -1083,10 +1334,12 @@ def _load_baseline(path):
             for item in entries
         }
     finally:
-        try:
-            fcntl.flock(parent_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        if lock_fd >= 0:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
         os.close(parent_fd)
 
 
@@ -1110,41 +1363,6 @@ def cmd_diff(a):
     except OSError as exc:
         print(f"error: cannot validate output destinations: {exc}", file=sys.stderr)
         return 2
-    expected_sha256 = None
-    expected_records = None
-    if a.require_verdict:
-        candidate_path = Path(a.candidate)
-        verdict_path = candidate_path.with_suffix(".verdict")
-        try:
-            verdict_line = next(
-                (line.strip() for line in verdict_path.read_text().splitlines() if line.strip()),
-                "",
-            )
-        except OSError as exc:
-            print(f"error: cannot read companion verdict {verdict_path}: {exc}", file=sys.stderr)
-            return 2
-        verdict_match = re.fullmatch(
-            r"exit=0 records=([0-9]+) capture=complete sha256=([0-9a-f]{64})",
-            verdict_line,
-        )
-        if verdict_match is None:
-            print(
-                f"error: companion verdict {verdict_path} does not report a successful digest-bound result",
-                file=sys.stderr,
-            )
-            return 2
-        expected_sha256 = verdict_match.group(2)
-        try:
-            expected_records = int(verdict_match.group(1))
-        except ValueError:
-            print(
-                f"error: companion verdict {verdict_path} does not report a successful digest-bound result",
-                file=sys.stderr,
-            )
-            return 2
-        if not candidate_path.is_file() or candidate_path.stat().st_size == 0:
-            print(f"error: candidate capture is missing or empty: {candidate_path}", file=sys.stderr)
-            return 2
     masks = load_field_masks(a.masks)
     if a.gold_raw:
         gold = load_raw(a.golden, keep_payload=True)
@@ -1160,19 +1378,18 @@ def cmd_diff(a):
     has_gold_payload = any("pout" in s for s in gold)
     diff_payload = bool(a.diff_payload or (a.gold_raw and has_gold_payload))
     try:
-        cand = load_raw(
-            a.candidate,
-            keep_payload=diff_payload or has_gold_payload,
-            expected_sha256=expected_sha256,
-        )
+        if a.require_verdict:
+            cand = _load_verified_candidate(
+                a.candidate,
+                keep_payload=diff_payload or has_gold_payload,
+            )
+        else:
+            cand = load_raw(
+                a.candidate,
+                keep_payload=diff_payload or has_gold_payload,
+            )
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         print(f"error: {a.candidate}: {exc}", file=sys.stderr)
-        return 2
-    if expected_records is not None and len(cand) != expected_records:
-        print(
-            f"error: {a.candidate}: contains {len(cand)} records, verdict reports {expected_records}",
-            file=sys.stderr,
-        )
         return 2
     issues, metrics = analyze_workload(name, gold, cand, masks=masks, diff_payload=diff_payload)
 
