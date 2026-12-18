@@ -8,10 +8,14 @@
 
 #include <linux/types.h>
 #include <linux/ioctl.h>
+#ifdef __KERNEL__
+#include <linux/errno.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#endif
 
 struct sg_table;
+struct device;
 struct module;
 
 #define NV_RS_KMS_MAX_GPUS        32
@@ -157,10 +161,37 @@ struct nv_rs_rm_free_cmd {
 	u32 status;
 };
 
+#ifdef __KERNEL__
 struct nv_rs_kms_bar1_revoker {
 	struct list_head link;
 	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
 };
+
+/* Pinned memory backing (LUT/cursor/FB VRAM token or sysmem pages + RM pin token)
+ * transferred from a retained KMS device to nvidia_rs.ko on modeset unload when
+ * root RM_FREE remained unconfirmed. Released only on confirmed RM_FREE or
+ * confirmed GPU stop. */
+struct nv_rs_modeset_retained_mem {
+	struct list_head link;
+	u32 gpu_id;
+	u32 h_client;
+	u8 is_vidmem;
+	u64 vram_token;
+	struct page **pages;
+	u32 page_count;
+	u64 sysmem_pin_token;
+	struct sg_table *sysmem_dma_sgt;
+	struct device *sysmem_dma_dev;
+	/* Pending display-quiesce / unconfirmed-scanout / DSC-FEC / power-off
+	 * masks carried across modeset unload while root RM_FREE remained unconfirmed. */
+	u32 unquiesced_dpy_mask;
+	u32 unconfirmed_scanout_mask;
+	u32 dsc_teardown_sink_mask;
+	u32 dsc_teardown_fec_mask;
+	u32 dsc_teardown_fec_ready_mask;
+	u32 dsc_pending_power_off_mask;
+};
+#endif
 
 struct nv_rs_kms_memory {
 	u64 handle_id;
@@ -174,11 +205,15 @@ struct nv_rs_kms_memory {
 	u64 vram_token;
 	u64 bar1_phys;
 	u64 bar1_cookie;
+#ifdef __KERNEL__
+	/* Kernel-only dynamic BAR1 revocation state (#1272); userspace ABI probes
+	 * include this header without <linux/list.h> / <linux/mutex.h>. */
 	struct mutex bar1_lock;
 	bool bar1_revoked;
 	bool bar1_zap_done;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
+#endif
 	u32 rm_mem_handle;
 	u32 rm_ctxdma_handle;
 	u64 sysmem_pin_token;
@@ -238,6 +273,8 @@ struct nv_rs_kms_drm_callbacks {
 	void (*vblank)(u32 gpu_id, u32 head);
 };
 
+#define NV_RS_KMS_OPS_ABI_VERSION 3U
+
 struct nv_rs_kms_ops {
 	u32 (*enumerate_gpus)(u32 *gpu_ids, u32 max_gpus);
 	int (*set_drm_callbacks)(const struct nv_rs_kms_drm_callbacks *cb);
@@ -274,8 +311,10 @@ struct nv_rs_kms_ops {
 				    void (*release_fn)(void *),
 				    void *release_priv,
 				    struct module *release_owner);
-	void (*free_memory)(struct nv_rs_kms_device *dev,
-			    struct nv_rs_kms_memory *mem);
+	/* Returns 0 when RM handles and host tracking are released, or -EBUSY
+	 * when GSP-RM refused RM_FREE (entry and RM handle remain live for retry). */
+	int (*free_memory)(struct nv_rs_kms_device *dev,
+			   struct nv_rs_kms_memory *mem);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
@@ -313,6 +352,48 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+
+	/* ABI v2 extensions (appended to preserve v1 prefix offsets): */
+	u32 abi_version;
+	u32 ops_size;
+	/* Authoritative read-only probe flag from nvidia_rs_modeset.readonly_probe. */
+	u8  readonly_probe;
+	u8  abi_pad[7];
+	/* Binds a contiguous foreign PRIME DMA-BUF bus address as host-side
+	 * sysmem NV01_CONTEXT_DMA (0x0002) for Volta-Ada (< C97E) scanout.
+	 * If ContextDma allocation or channel bind fails AND rollback RM_FREE
+	 * fails, returns a cleanup-only entry with `no_scanout = 1` so DRM can
+	 * transfer the entry and GEM reference to its retained cleanup list
+	 * without permitting scanout. */
+	struct nv_rs_kms_memory *(*import_dmabuf_dma)(struct nv_rs_kms_device *dev,
+						      u64 dma_addr, u64 size,
+						      u8 block_linear);
+	/* Emergency hardware teardown during device unplug/unload when a head
+	 * disable or PRIME RM_FREE still failed: stops display channels and
+	 * destroys the GSP RM client while keeping host mem_list intact so
+	 * subsequent free_memory() calls release remaining entries cleanly.
+	 * Returns 0 only when RM client destruction is confirmed, or -EBUSY
+	 * when root RM_FREE failed (caller MUST keep DMA/GEM refs pinned). */
+	int (*quiesce_device)(struct nv_rs_kms_device *dev);
+	/* Waits until any pending primary/cursor flip kicked off by
+	 * commit_head() on `head` has latched in hardware ARMED state
+	 * (or returns 0 immediately when no physical display channels are
+	 * active). Returns -EBUSY if hardware has not latched or PCI/teardown
+	 * state is unconfirmed. */
+	int (*wait_head_latched)(struct nv_rs_kms_device *dev, u32 head);
+	/* Like free_memory(), but when RM_FREE fails (-EBUSY) hands ownership
+	 * of `mem` to the modeset device's deferred retry worker instead of
+	 * leaving it caller-owned on mem_list. */
+	void (*abandon_memory)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_memory *mem);
+	/* Bitmask of heads ready for primary scanout (all heads on synthetic
+	 * devices; heads with ready Window pushbuffers on physical hardware). */
+	u32 (*get_ready_head_mask)(struct nv_rs_kms_device *dev);
+	/* Non-sleeping single-sample check matching wait_head_latched(): returns 0
+	 * once the pending flip has latched, -EAGAIN while hardware is still pending,
+	 * -ENOLCK on lock contention (hardware not sampled), or -EBUSY if
+	 * hardware/PCI state is unconfirmed. */
+	int (*poll_head_latched)(struct nv_rs_kms_device *dev, u32 head);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,

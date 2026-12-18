@@ -398,6 +398,8 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
 }
 
 /// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback.
+/// OR `DISP_IRQ_FLAG_PASSIVE` (`1 << 31`) with `1` (Hotplug) to subscribe passively
+/// without arming or mutating hardware IRQ state (`readonly_probe=1`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     kind: u32,
@@ -407,8 +409,11 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     callback_fn: usize,
     user_data: usize,
 ) -> i32 {
+    // SAFETY: Caller passes a valid C callback pointer/user_data; DISP_IRQS is
+    // serialized by nv_rs_rm_api_lock (`_guard`) and ga10x access obeys the
+    // strict lock order nv_rs_rm_api_lock -> nv_rs_rmapi_lock (`_node_guard`).
     unsafe {
-        let Some(ev) = DispIrqEventKind::from_u32(kind) else {
+        let Some((ev, passive)) = DispIrqEventKind::decode_register_kind(kind) else {
             return -22;
         };
         let _guard = LockGuard::acquire();
@@ -424,7 +429,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             Err(_) => return -22,
         };
         #[cfg(not(nv_rs_edu_guest))]
-        if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
+        if !passive && matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
             // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
             let _node_guard = RmapiNodeLockGuard::acquire();
             if let Some(g) = crate::ga10x::get(gpu_id) {
@@ -3545,7 +3550,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     // Exact stock 580.178.04 clc37dcrcnotif.h layout:
     //   STATUS_0 (word 0): DONE=0:0, COMPOSITOR/RG/PRIMARY_OUTPUT_OVERFLOW=5:3, COUNT=27:16
     //   CRC_ENTRY0: COMPOSITOR=word 11 (0x0B), RG=word 12 (0x0C), PRIMARY_OUTPUT=word 13 (0x0D)
-    //   CRC_ENTRY1 starts at word 21 (0x15), stride = 10 words; 32 entries = 331 words <= 336.
+    //   One-shot capture takes entry 0 (entry limit 1) even if a second vblank appends entry 1.
     let count_f = Crc32BitField {
         word_offset: 0,
         base_bit: 16,
@@ -3571,17 +3576,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
         base_bit: 0,
         extent_bit: 31,
     };
-    let raw_count = (raw[0] >> 16) & 0xfff;
-    let entry_index: usize = if raw_count == 0 {
-        0
-    } else {
-        (raw_count - 1).min(31) as usize
-    };
     match decode_crc32_notifier(
         raw,
         10,
-        32,
-        entry_index,
+        1,
+        0,
         count_f,
         overflow_f,
         comp_f,

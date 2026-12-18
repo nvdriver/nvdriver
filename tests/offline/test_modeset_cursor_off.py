@@ -99,6 +99,8 @@ struct nv_rs_kms_gpu_caps {
 
 struct nv_rs_kms_head_state {
     bool hw_active;
+    bool hw_cur_latch_pending;
+    u32 hw_latch_cur_hi, hw_latch_cur_lo, hw_latch_cur_ctx;
     u32 cursor_surface_handle;
     u64 hw_cursor_handle_id;
     u32 hw_cursor_w;
@@ -107,6 +109,7 @@ struct nv_rs_kms_head_state {
 struct nv_rs_kms_device {
     struct mutex commit_lock;
     u8 *disp_bar0;
+    bool pci_removed;
     bool hw_channels_ready;
     bool cursor_ready[4];
     struct nv_rs_kms_pb core_pb;
@@ -171,6 +174,20 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 static void nvdisp_pb_push1(struct nv_rs_kms_pb *pb, u32 *put, u32 method, u32 val) {
     (void)pb; (void)method; (void)val;
     (*put)++;
+}
+static void kms_hw_push_core_update(struct nv_rs_kms_device *dev, u32 a, u32 b) {
+    (void)a; (void)b;
+    nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_UPDATE, 0x1U);
+}
+static void kms_record_cur_latch_locked(const struct nv_rs_kms_device *dev,
+                                        struct nv_rs_kms_head_state *hs,
+                                        const struct nv_rs_kms_head_commit *c) {
+    (void)dev;
+    hs->hw_cur_latch_pending = true;
+    hs->hw_latch_cur_hi = 0U;
+    hs->hw_latch_cur_lo = 0U;
+    hs->hw_latch_cur_ctx = 0U;
+    assert(c->cursor_w == 0U);
 }
 static void nvdisp_pb_kickoff(void *ctrl, u32 put) {
     (void)ctrl; (void)put;

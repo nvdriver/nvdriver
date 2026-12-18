@@ -14145,7 +14145,13 @@ mod tests {
 
     #[unsafe(export_name = "nv_rs_rmapi_os_page_dma")]
     extern "C" fn test_os_page_dma(_gpu: u32, token: u64, index: u64, out: *mut u64) -> u32 {
-        unsafe { out.write(token + index * 0x1000) };
+        // Low bit 1 selects a 1 MiB non-contiguous stride for ContextDma discontiguous tests.
+        let addr = if token & 1 != 0 {
+            (token & !1) + index * 0x10_0000
+        } else {
+            token + index * 0x1000
+        };
+        unsafe { out.write(addr) };
         0
     }
 

@@ -26,6 +26,7 @@ struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connect
 static struct nv_rs_kms_connector_info listed[NV_RS_KMS_MAX_CONNECTORS];
 static u32 count, calls;
 static int query_error;
+static bool readonly_probe = false;
 static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, u32 *n) {
     assert(dev && count <= capacity);
     calls++;

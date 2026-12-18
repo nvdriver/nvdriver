@@ -7,8 +7,9 @@ Verifies:
    to exact NVC37E..NVCC7E SET_POINT_IN(0) and SET_CROPPED_SIZE_IN / SET_SIZE_OUT words.
 2. Zeroed src_w/src_h falls back to the full framebuffer dimensions.
 3. Out-of-bounds or oversized source rectangles are rejected with -EINVAL.
-4. nv_rs_plane_atomic_check() rejects fractional 16.16 primary-plane source rects
-   and out-of-range coordinates, while accepting integer cropped rects.
+4. nv_rs_plane_atomic_check() accepts full-frame primary rects while rejecting
+   fractional 16.16 coordinates, cropped primary rects (per the full-frame-only
+   restriction in nv_rs_plane_validate_scanout_backing), and out-of-range sizes.
 5. kms_hw_commit_head() pushes NVDISP_WIN_SET_POINT_IN0, NVDISP_WIN_SET_CROPPED_SIZE_IN,
    and NVDISP_WIN_SET_SIZE_OUT with crop_xy / crop_wh rather than full fb_width/fb_height.
 """
@@ -90,9 +91,14 @@ struct nv_rs_drm_fb { struct drm_framebuffer base; bool has_unscannable_import; 
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
 }
+struct drm_device { void *dev_private; };
+struct nv_rs_drm_device { int dummy; };
+static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
+    return d ? (struct nv_rs_drm_device *)d->dev_private : NULL;
+}
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
-struct drm_plane { enum drm_plane_type type; };
+struct drm_plane { struct drm_device *dev; enum drm_plane_type type; };
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;
@@ -100,6 +106,22 @@ struct drm_plane_state {
     s32 crtc_x, crtc_y;
     u32 crtc_w, crtc_h;
 };
+static int nv_rs_plane_validate_scanout_backing(struct nv_rs_drm_device *nv_dev,
+                                                struct drm_plane *plane,
+                                                struct drm_plane_state *new_state) {
+    (void)nv_dev;
+    if (new_state && new_state->fb && to_nv_fb(new_state->fb)->has_unscannable_import)
+        return -EINVAL;
+    /* Mirror the production full-frame-only primary restriction in
+     * nv_rs_plane_validate_scanout_backing (nvidia_rs_drm.c:3660-3665). */
+    if (plane && plane->type == DRM_PLANE_TYPE_PRIMARY && new_state && new_state->fb) {
+        if (new_state->src_x != 0U || new_state->src_y != 0U ||
+            (u64)new_state->src_w != ((u64)new_state->fb->width << 16) ||
+            (u64)new_state->src_h != ((u64)new_state->fb->height << 16))
+            return -EINVAL;
+    }
+    return 0;
+}
 typedef struct drm_atomic_state {
     struct drm_plane_state *ps;
     struct drm_crtc_state *cs;
@@ -167,19 +189,26 @@ int main(void) {
     };
     assert(nvdisp_win_resolve_src_rect(&c, &point_in, &crop_wh) == -EINVAL);
 
-    /* 5. nv_rs_plane_atomic_check: integer cropped primary plane passes. */
+    /* 5. nv_rs_plane_atomic_check: full-frame primary plane passes; cropped primary plane
+     * is rejected with -EINVAL per nv_rs_plane_validate_scanout_backing (nvidia_rs_drm.c:3660-3665). */
     struct drm_crtc crtc = { 0 };
     struct drm_crtc_state cs = { 0 };
     struct nv_rs_drm_fb fb = { .base = { 3840, 1080 }, .has_unscannable_import = false };
     struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base,
-        .src_x = 1920U << 16, .src_y = 0U,
-        .src_w = 1920U << 16, .src_h = 1080U << 16,
-        .crtc_w = 1920U, .crtc_h = 1080U,
+        .src_x = 0U, .src_y = 0U,
+        .src_w = 3840U << 16, .src_h = 1080U << 16,
+        .crtc_w = 3840U, .crtc_h = 1080U,
     };
     nv_rs_drm_atomic_state_t st = { .ps = &ps, .cs = &cs };
     assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+
+    /* Cropped primary rect (src_x != 0) is rejected with -EINVAL by production scanout validation. */
+    ps.src_x = 1920U << 16;
+    ps.src_w = 1920U << 16;
+    ps.crtc_w = 1920U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
 
     /* Fractional src_x is rejected. */
     ps.src_x = (1920U << 16) | 0x8000U;

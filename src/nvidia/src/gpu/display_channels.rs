@@ -777,6 +777,11 @@ impl RmKernelOp {
     }
 }
 
+/// Flag bit OR'd into `kind` for `nv_rs_modeset_register_irq_callback` to
+/// subscribe passively to hotplug notifications without arming hardware IRQs
+/// (used by `readonly_probe=1` sessions).
+pub const DISP_IRQ_FLAG_PASSIVE: u32 = 1u32 << 31;
+
 /// Display IRQ event types dispatched to registered modeset/DRM listeners.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -795,6 +800,20 @@ impl DispIrqEventKind {
             3 => Some(Self::RgLine),
             _ => None,
         }
+    }
+
+    /// Decodes a `nv_rs_modeset_register_irq_callback` `kind` argument into
+    /// `(event_kind, passive)`. Only `Hotplug` supports passive registration;
+    /// unknown flag bits or passive vblank/RG-line requests return `None`.
+    pub const fn decode_register_kind(raw: u32) -> Option<(Self, bool)> {
+        let passive = (raw & DISP_IRQ_FLAG_PASSIVE) != 0;
+        let Some(kind) = Self::from_u32(raw & !DISP_IRQ_FLAG_PASSIVE) else {
+            return None;
+        };
+        if passive && !matches!(kind, Self::Hotplug) {
+            return None;
+        }
+        Some((kind, passive))
     }
 }
 
@@ -3761,6 +3780,38 @@ mod tests {
         }
         assert_eq!(DispIrqEventKind::from_u32(0), None);
         assert_eq!(DispIrqEventKind::from_u32(4), None);
+        assert_eq!(
+            DispIrqEventKind::decode_register_kind(1),
+            Some((DispIrqEventKind::Hotplug, false))
+        );
+        assert_eq!(
+            DispIrqEventKind::decode_register_kind(1 | DISP_IRQ_FLAG_PASSIVE),
+            Some((DispIrqEventKind::Hotplug, true))
+        );
+        assert_eq!(
+            DispIrqEventKind::decode_register_kind(2),
+            Some((DispIrqEventKind::Vblank, false))
+        );
+        assert_eq!(
+            DispIrqEventKind::decode_register_kind(2 | DISP_IRQ_FLAG_PASSIVE),
+            None
+        );
+        assert_eq!(
+            DispIrqEventKind::decode_register_kind(3),
+            Some((DispIrqEventKind::RgLine, false))
+        );
+        assert_eq!(
+            DispIrqEventKind::decode_register_kind(3 | DISP_IRQ_FLAG_PASSIVE),
+            None
+        );
+        assert_eq!(
+            DispIrqEventKind::decode_register_kind(DISP_IRQ_FLAG_PASSIVE),
+            None
+        );
+        assert_eq!(
+            DispIrqEventKind::decode_register_kind(1 | (1u32 << 30)),
+            None
+        );
     }
 
     #[test]

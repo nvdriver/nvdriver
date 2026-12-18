@@ -178,6 +178,22 @@ struct nv_rs_kms_gpu_caps {
     bool display_present;
 };
 
+#define NV_RS_KMS_MAX_HEADS 4U
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+#ifndef WRITE_ONCE
+#define WRITE_ONCE(x, val) ((x) = (val))
+#endif
+struct delayed_work { int dummy; };
+#define INIT_DELAYED_WORK(dw, fn) do { (void)(dw); (void)(fn); } while (0)
+static bool readonly_probe = false;
+static void nv_rs_retained_retry_work_fn(void *w) { (void)w; }
+
+struct nv_rs_drm_crtc {
+    struct mutex scanout_pin_lock;
+    struct list_head retiring_fbs;
+    void *pending_event;
+};
+
 struct nv_rs_drm_device {
     struct list_head link;
     struct drm_device *dev;
@@ -190,8 +206,17 @@ struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     bool is_placeholder;
     bool removing;
+    bool releasing;
+    bool shutdown_done;
     bool mode_config_inited;
     struct mutex master_lock;
+    struct mutex teardown_retained_lock;
+    struct mutex retained_prime_drain_lock;
+    struct mutex retained_prime_lock;
+    struct list_head retained_prime_list;
+    struct delayed_work retained_retry_work;
+    u32 retained_retry_backoff_ms;
+    struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
     struct drm_file *active_master_file;
     struct file *active_master_filp;
     atomic_t master_pid;
@@ -202,6 +227,12 @@ static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
     return d ? (struct nv_rs_drm_device *)d->dev_private : NULL;
 }
 static inline u64 nv_rs_drm_issuer_id(struct drm_file *fp) { (void)fp; return 0; }
+static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *d, struct nv_rs_drm_crtc *c, bool *he) { (void)d; (void)c; if (he) *he = false; return false; }
+static bool nv_rs_crtc_retry_pending_disable(struct nv_rs_drm_device *d, struct nv_rs_drm_crtc *c) { (void)d; (void)c; return false; }
+static bool nv_rs_crtc_try_retire_latched(struct nv_rs_drm_device *d, struct nv_rs_drm_crtc *c, struct list_head *l) { (void)d; (void)c; (void)l; return false; }
+static void nv_rs_put_retiring_fbs(struct list_head *l) { (void)l; }
+static bool nv_rs_drain_retained_primes(struct nv_rs_drm_device *d) { (void)d; return true; }
+static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *d) { (void)d; }
 
 /* Event log to verify exact ordering of set_drm_master and unplug calls. */
 enum ev_kind { EV_SET_MASTER = 1, EV_UNPLUG = 2 };

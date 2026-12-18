@@ -68,15 +68,24 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
 
         funcs = "\n".join(
             [
+                extract_function(source, "static inline bool kms_rm_free_status_confirmed("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
-                extract_function(source, "static void kms_rm_free("),
+                extract_function(source, "static u32 kms_rm_free("),
+                extract_function(source, "static bool kms_reserve_fb_slot("),
+                extract_function(source, "static void kms_release_fb_slot("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
-                extract_function(source, "static bool kms_release_entry_rm_handles("),
-                extract_function(source, "static void kms_free_memory_entry("),
+                extract_function(source, "static struct nv_rs_kms_mem_entry *kms_alloc_mem_entry("),
+                extract_function(source, "static void kms_free_mem_entry_shell("),
+                extract_function(source, "static int kms_free_memory_entry("),
+                extract_function(source, "static void kms_schedule_deferred_free_locked("),
+                extract_function(source, "static void kms_defer_failed_rollback("),
+                extract_function(source, "static void kms_retry_deferred_entries_impl("),
+                extract_function(source, "static void kms_retry_deferred_entries("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
-                extract_function(source, "static void kms_free_memory("),
+                extract_function(source, "static int kms_free_memory_impl("),
+                extract_function(source, "static int kms_free_memory("),
             ]
         )
 
@@ -138,6 +147,47 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
+static inline void list_del_init(struct list_head *e) {
+    list_del(e);
+    INIT_LIST_HEAD(e);
+}
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next, *last = list->prev, *at = head->next;
+        first->prev = head; head->next = first; last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }
+}
+static inline void list_splice_tail(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next, *last = list->prev, *at = head->prev;
+        first->prev = at; at->next = first; last->next = head; head->prev = last;
+    }
+}
+#define list_entry(ptr, type, member) container_of(ptr, type, member)
+#define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
+#define list_next_entry(pos, member) list_entry((pos)->member.next, typeof(*(pos)), member)
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = list_first_entry(head, typeof(*(pos)), member), \
+         n = list_next_entry(pos, member); \
+         &pos->member != (head); \
+         pos = n, n = list_next_entry(n, member))
+
+struct delayed_work { int dummy; };
+static int nv_rs_kms_wq_val = 1;
+static void *nv_rs_kms_wq = &nv_rs_kms_wq_val;
+static unsigned long jiffies = 1000UL;
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+static inline unsigned long msecs_to_jiffies(u32 m) { return (unsigned long)m; }
+static inline bool delayed_work_pending(struct delayed_work *w) { (void)w; return false; }
+static inline bool queue_delayed_work(void *wq, struct delayed_work *w, unsigned long d) {
+    (void)wq; (void)w; (void)d; return true;
+}
+static inline bool mod_delayed_work(void *wq, struct delayed_work *w, unsigned long d) {
+    (void)wq; (void)w; (void)d; return false;
+}
 
 struct ida { u32 used_mask; };
 static int live_ida_slots = 0;
@@ -163,6 +213,7 @@ static inline void ida_free(struct ida *ida, unsigned int id) {
 
 struct page { int dummy; };
 struct sg_table { int dummy; };
+struct nv_rs_modeset_retained_mem { int dummy; };
 struct device { int dummy; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
@@ -181,6 +232,7 @@ struct nv_rs_kms_memory {
 struct nv_rs_kms_mem_entry {
     struct list_head link;
     struct nv_rs_kms_memory mem;
+    struct nv_rs_modeset_retained_mem *park;
     u64 export_token;
     u32 fb_slot;
     u8 scanout_vram_valid;
@@ -188,11 +240,12 @@ struct nv_rs_kms_mem_entry {
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
     bool exported;
+    bool deferred_free;
 };
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_open; bool rm_disp_ready; bool hw_channels_ready;
+    bool rm_open; bool rm_disp_ready; bool hw_channels_ready; bool hw_quiescing; bool pci_removed;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -200,6 +253,12 @@ struct nv_rs_kms_device {
     struct list_head retained_mem_list;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
+    struct list_head deferred_free_list;
+    struct delayed_work deferred_free_work;
+    u32 deferred_free_backoff_ms;
+    bool deferred_free_armed;
+    unsigned long deferred_free_deadline;
+    bool deferred_free_closing;
 };
 
 enum mock_ev {
@@ -427,6 +486,7 @@ int run_tests(void) {
     memset(&dev, 0, sizeof(dev));
     INIT_LIST_HEAD(&dev.mem_list);
     INIT_LIST_HEAD(&dev.retained_mem_list);
+    INIT_LIST_HEAD(&dev.deferred_free_list);
     ida_init(&dev.fb_slot_ida);
     dev.gpu_id = 0x2900U;
     dev.h_client = 0xc1d00001U;
@@ -563,6 +623,20 @@ int run_tests(void) {
         return 36;
     if (!list_empty(&dev.mem_list) || !list_empty(&dev.retained_mem_list))
         return 37;
+
+    /* 8. After PCI remove (pci_removed=true, h_client=0), freeing an old-generation entry
+     *    must NOT call nv_rs_modeset_bar1_unmap() with a stale cookie against a re-probed GPU. */
+    reset_evs();
+    dev.pci_removed = false;
+    mem = kms_alloc_memory(&dev, size_1440p, 1, 0, 0);
+    if (!mem || mem->bar1_cookie == 0ULL) return 38;
+    reset_evs();
+    dev.pci_removed = true;
+    dev.h_client = 0U;
+    kms_free_memory(&dev, mem);
+    if (find_ev(EV_BAR1_UNMAP) >= 0 || find_ev(EV_RM_FREE_MEM) >= 0 || live_ida_slots != 0)
+        return 39;
+    dev.pci_removed = false;
 
     return 0;
 }
