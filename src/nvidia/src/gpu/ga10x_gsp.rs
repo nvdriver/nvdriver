@@ -5488,6 +5488,13 @@ mod tests {
         assert_eq!(saw_elcg, Some(2));
         assert_eq!(saw_slcg, Some(2));
         assert_eq!(saw_logon, Some(0));
+
+        // Kernel boot paths forward user DWORDs on both 580 SET_REGISTRY and 615/620 GMCAPI.
+        let gsp = include_str!("../../kernel/ga10x_gsp.rs");
+        assert!(gsp.contains("fn build_merged_registry("));
+        assert!(gsp.contains("fw::write_registry_from_table("));
+        assert!(gsp.contains("gsp_gmc::encode_system_info_with_registry("));
+        assert!(!gsp.contains("Bytes::zeroed(512)"));
     }
 
     #[test]
