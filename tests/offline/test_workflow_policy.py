@@ -62,6 +62,7 @@ jobs:
     def test_expression_identifiers_and_large_unclosed_input(self):
         self.assertFalse(references_secrets("${{ contains(github.ref, 'secrets') }}"))
         self.assertFalse(references_secrets("${{ steps.scan.outputs.secrets }}"))
+        self.assertFalse(references_secrets("${{ steps.scan.outputs.no-secrets }}"))
         self.assertFalse(references_secrets("${{ " * 20000))
         self.assertTrue(references_secrets("${{ toJSON(secrets) }}"))
         self.assertTrue(references_secrets("${{ format('{0}', toJSON(secrets)) }}"))

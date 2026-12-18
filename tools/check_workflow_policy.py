@@ -52,7 +52,7 @@ def references_secrets(value):
             elif not quoted:
                 expression.append(char)
             offset += 1
-        if re.search(r"(?<![\w.])secrets\b", "".join(expression), re.I):
+        if re.search(r"(?<![\w.-])secrets\b", "".join(expression), re.I):
             return True
     return False
 
