@@ -306,6 +306,28 @@ pub(crate) fn read_kernel_callback_ex_ptr(addr: u64) -> Option<(u64, u64)> {
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
 pub struct KernelOs;
 
+/// A GSP GPU's static BAR1 window maps video memory 1:1 only below `bar1_mapped` (a v3 doorbell slot lies at or
+/// above it, and the arena's on-demand pages above that): a static map reaching past it is refused, and noted so
+/// the caller that should have gone through the arena names itself.
+#[cfg(not(nv_rs_edu_guest))]
+fn gsp_bar1_static_check(gpu: u32, bar1_offset: u64, length: u64) -> Result<(), NvStatus> {
+    let Some(g) = crate::ga10x::get(gpu) else {
+        return Ok(());
+    };
+    if g.mem.bar1_window_covers(bar1_offset, length) {
+        return Ok(());
+    }
+    crate::ga10x_gsp::note(
+        g.mem.regs.0,
+        b"BAR1: static map past the window refused (offset, length, window)\0",
+        bar1_offset,
+        length,
+        g.mem.bar1_mapped,
+        0,
+    );
+    Err(status::INVALID_ADDRESS)
+}
+
 /// The offset inside BAR1 of a video-memory mapping request (`offset` is the video-memory
 /// byte offset, or a channel USERD offset), refusing requests outside the identity window.
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
@@ -341,12 +363,7 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
             id_bytes,
         )
         .ok_or(status::INVALID_ADDRESS)?;
-        if crate::gsp_route::bar1_doorbell(gpu)
-            .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
-        {
-            // The doorbell's slot of the window is not video memory.
-            return Err(status::INVALID_ADDRESS);
-        }
+        gsp_bar1_static_check(gpu, bar1_offset, length)?;
         Ok(bar1_offset)
     }
     #[cfg(nv_rs_edu_guest)]
@@ -389,7 +406,6 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
             crate::gsp_bringup::bar1_identity_window_locked(gpu);
         let use_gsp_window =
             gsp_bar1_base != 0 && bar1_base == gsp_bar1_base && id_bytes == gsp_bar1_len;
-        let doorbell = crate::gsp_route::bar1_doorbell(gpu);
         for ext in extents {
             if ext.last < ext.base {
                 return Err(status::INVALID_ARGUMENT);
@@ -409,13 +425,7 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
                 ext.base, seg_len, bar1_base, id_bytes,
             )
             .ok_or(status::INVALID_ADDRESS)?;
-            let bar1_end = bar1_offset
-                .checked_add(seg_len)
-                .ok_or(status::INVALID_ADDRESS)?;
-            if doorbell.is_some_and(|d| bar1_end > d) {
-                // The doorbell's slot of the window is not video memory.
-                return Err(status::INVALID_ADDRESS);
-            }
+            gsp_bar1_static_check(gpu, bar1_offset, seg_len)?;
         }
     }
     #[cfg(nv_rs_edu_guest)]
@@ -666,7 +676,7 @@ impl OsMemory for KernelOs {
         descriptor: i32,
     ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
-        if super::bar1_dynamic_active(gpu) {
+        if super::bar1_dynamic_for(gpu, offset, length) {
             return map_video_dynamic_user(gpu, &[(offset, length)], read_only, descriptor)
                 .map(|(address, cookie)| (address, cookie, 0));
         }
@@ -694,7 +704,7 @@ impl OsMemory for KernelOs {
         read_only: bool,
     ) -> Result<(u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
-        if super::bar1_dynamic_active(gpu) {
+        if super::bar1_dynamic_for(gpu, offset, length) {
             let (bar1_offset, cookie) =
                 super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
             let mut address = 0u64;
@@ -728,7 +738,9 @@ impl OsMemory for KernelOs {
         descriptor: i32,
     ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
-        if super::bar1_dynamic_active(gpu) {
+        if extents.iter().any(|e| {
+            super::bar1_dynamic_for(gpu, e.base, e.last.saturating_sub(e.base).saturating_add(1))
+        }) {
             let mut pairs = KernelVec::new();
             for ext in extents {
                 if ext.last < ext.base {
@@ -958,7 +970,7 @@ impl OsMemory for KernelOs {
         read_only: bool,
     ) -> Result<(u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
-        if super::bar1_dynamic_active(gpu) {
+        if super::bar1_dynamic_for(gpu, offset, length) {
             let (bar1_offset, cookie) =
                 super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
             let mut phys = 0u64;

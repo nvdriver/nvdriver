@@ -28,9 +28,10 @@ struct nv_rs_p2p_page_table {
     struct nv_rs_p2p_page **pages;
 };
 
-/* One physically contiguous piece of exported video memory, as a BAR1 bus address. */
+/* One physically contiguous piece of exported video memory: its video memory offset (a BAR1
+ * offset for the raw BAR1 export), put into BAR1 only while the dma-buf is mapped. */
 struct nv_rs_dmabuf_extent {
-    phys_addr_t bar1_phys;
+    u64 offset;
     u64 size;
 };
 
@@ -112,8 +113,9 @@ struct nv_rs_dmabuf_removal {
 /* Revoke the exports of a PCI device that is going away: refuse new exports over it, then
  * invalidate importer mappings, wait for their fences to retire and for every mapping to be
  * unmapped, and zap CPU mappings. Call without nv_rs_rmapi_lock, so RM calls do not wait behind
- * the importers. Then, with the lock held and before the GPU leaves the RM, drop their pins
- * (nv_rs_dmabuf_drop_pdev_pins(), which never waits), and once the device is gone end the
+ * the importers. Then, with the lock held and before the GPU leaves the RM, release the BAR1
+ * placements CPU mappings still hold and drop their pins (nv_rs_dmabuf_drop_pdev_pins(), which
+ * never waits), and once the device is gone end the
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
@@ -124,9 +126,18 @@ void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
  * state goes away. */
 void nv_rs_dmabuf_flush_unpins(void);
 
-/* Drop pins (rmapi_node.c, over the Rust memory table); _locked: nv_rs_rmapi_lock is held. */
+/* Drop pins (rmapi_node.c, over the Rust memory table), with nv_rs_rmapi_lock held. */
 void nv_rs_dmabuf_unpin_pins_locked(const struct nv_rs_dmabuf_pin *pins, u32 num_pins);
-void nv_rs_dmabuf_unpin_pins(const struct nv_rs_dmabuf_pin *pins, u32 num_pins);
+
+/* Put `count` extents into the GPU's BAR1 (rmapi_node.c, over the Rust BAR1 arena): their BAR1
+ * offsets go to bar1[], the arena cookie (0: none) to *cookie. -ENOSPC when the arena is full.
+ * The placement holds until the unmap. Both with nv_rs_rmapi_lock held. */
+int nv_rs_dmabuf_bar1_map_locked(u32 gpu_id, const struct nv_rs_dmabuf_extent *extents, u32 count,
+                                 u64 *bar1, u64 *cookie);
+void nv_rs_dmabuf_bar1_unmap_locked(u32 gpu_id, u64 cookie);
+/* nv_rs_rmapi_lock (rmapi_node.c) */
+void nv_rs_rmapi_node_lock(void);
+void nv_rs_rmapi_node_unlock(void);
 
 /* GPUDirect RDMA P2P page-table helpers over GPU BAR1 physical bus addresses. */
 int nv_rs_p2p_get_pages(struct pci_dev *pdev,

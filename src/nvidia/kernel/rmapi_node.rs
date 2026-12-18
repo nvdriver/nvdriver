@@ -646,6 +646,35 @@ pub(crate) fn bar1_dynamic_active(gpu_id: u32) -> bool {
     }
 }
 
+/// A GSP GPU's BAR1 arena (`Ga10xMem::bar1_dyn_map`), when its BAR1 is smaller than its video memory.
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_bar1_arena(gpu_id: u32) -> Option<&'static mut crate::ga10x::Ga10xGpu> {
+    crate::ga10x::get(gpu_id).filter(|g| g.mem.bar1_dyn_active())
+}
+
+/// `[offset, offset + length)` of `gpu_id`'s video memory is CPU-mapped through dynamic BAR1: all of it on a
+/// dynamic-BAR1 GV100, and on a GSP GPU whatever its static window does not reach.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_dynamic_for(gpu_id: u32, offset: u64, length: u64) -> bool {
+    bar1_dynamic_active(gpu_id)
+        || ga10x_bar1_arena(gpu_id).is_some_and(|g| !g.mem.bar1_window_covers(offset, length))
+}
+
+/// Opens a GSP GPU's BAR1 arena to mappings once the GPU is published, as the GV100 runtime does after activation.
+/// The caller holds the RM API node lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn ga10x_bar1_arena_open(gpu_id: u32) {
+    if ga10x_bar1_arena(gpu_id).is_some() {
+        unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id) };
+    }
+}
+
+/// [`bar1_dynamic_map`] can map on `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_dynamic_available(gpu_id: u32) -> bool {
+    bar1_dynamic_active(gpu_id) || ga10x_bar1_arena(gpu_id).is_some()
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_stats(gpu_id: u32) -> Option<(u64, u64)> {
     unsafe {
@@ -667,6 +696,10 @@ pub(crate) fn bar1_dynamic_map(
     unsafe {
         if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) {
             return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        }
+        if let Some(g) = ga10x_bar1_arena(gpu_id) {
+            // the arena never splits an extent: `allow_discontig` has nothing to choose
+            return g.mem.bar1_dyn_map(extents, read_only, out_extents);
         }
         let Some(engine) = (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
             return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
@@ -704,6 +737,11 @@ pub(crate) fn bar1_dynamic_map_contiguous(
 #[inline(never)]
 pub(crate) fn bar1_dynamic_unmap(gpu_id: u32, cookie: u64) {
     if cookie == 0 {
+        return;
+    }
+    if let Some(g) = ga10x_bar1_arena(gpu_id) {
+        // a failed unmap is noted inside and retires its range; the caller's object goes away regardless
+        let _ = g.mem.bar1_dyn_unmap(cookie);
         return;
     }
     unsafe {
@@ -7124,7 +7162,7 @@ pub(crate) unsafe fn modeset_bar1_map(
         let Some(node) = live_rmapi_node_ref() else {
             return -19; // -ENODEV
         };
-        if !bar1_dynamic_active(gpu_id) {
+        if !bar1_dynamic_available(gpu_id) {
             return -95; // -EOPNOTSUPP
         }
         if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) {
@@ -9391,10 +9429,11 @@ pub struct DmabufResolved {
     pub reserved: u32,
 }
 
-/// One physically contiguous piece of an exported entry, as an offset into the GPU's BAR1.
+/// One physically contiguous piece of an exported entry, as an offset into the GPU's video memory.
+/// The dma-buf puts it into BAR1 only while it is mapped ([`nv_rs_rmapi_dmabuf_bar1_map`]).
 #[repr(C)]
 pub struct DmabufRange {
-    pub bar1_offset: u64,
+    pub vram_offset: u64,
     pub size: u64,
 }
 
@@ -9410,13 +9449,13 @@ pub struct DmabufPin {
     pub bytes: u64,
 }
 
-/// `[vram_start, vram_start + size)` as a BAR1 offset, if BAR1 maps all of it. Only GSP-RM GPUs
-/// export: their BAR1 maps VRAM 1:1 for as long as the GPU is in the RM. A pre-GSP GPU's BAR1
+/// `[vram_start, vram_start + size)` can be put into BAR1 when the export is mapped: the static
+/// window maps it, or the GPU has a BAR1 arena. Only GSP-RM GPUs export. A pre-GSP GPU's BAR1
 /// window belongs to the runtime engines, which clear it when they stop (suspend, AER) while an
 /// export would keep its offsets, so those GPUs do not export.
-fn dmabuf_bar1_offset(gpu: u32, vram_start: u64, size: u64) -> Result<u64, u32> {
+fn dmabuf_bar1_reachable(gpu: u32, vram_start: u64, size: u64) -> Result<(), u32> {
     use nv_rs_core::rmapi::status;
-    let vram_end = vram_start
+    vram_start
         .checked_add(size)
         .ok_or(status::INVALID_ARGUMENT.0)?;
     #[cfg(not(nv_rs_edu_guest))]
@@ -9424,21 +9463,21 @@ fn dmabuf_bar1_offset(gpu: u32, vram_start: u64, size: u64) -> Result<u64, u32> 
         let Some(g) = crate::ga10x::get(gpu) else {
             return Err(status::NOT_SUPPORTED.0);
         };
-        if vram_end > g.mem.bar1_mapped {
+        if !g.mem.bar1_window_covers(vram_start, size) && !g.mem.bar1_dyn_active() {
             return Err(status::NOT_SUPPORTED.0);
         }
-        Ok(vram_start)
+        Ok(())
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = (gpu, vram_end);
-        Ok(vram_start)
+        let _ = gpu;
+        Ok(())
     }
 }
 
 /// Validates client ownership and resolves `[offset, offset + size)` of one RM video memory
-/// handle into BAR1 ranges, one per physically contiguous piece (a non-contiguous allocation
-/// has several), for Linux `dma-buf` P2PDMA export. On success the backing is pinned
+/// handle into video memory ranges, one per physically contiguous piece (a non-contiguous
+/// allocation has several), for Linux `dma-buf` P2PDMA export. On success the backing is pinned
 /// ([`Table::pin_export`]): freeing the handle by any route leaves the frames allocated until
 /// [`nv_rs_rmapi_dmabuf_unpin`] drops the pin, as the original's export holds its own reference
 /// to the memory. `ranges` has room for `max_ranges`; when more are needed, nothing is pinned,
@@ -9511,24 +9550,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
             .classes
             .memory
             .visit_video_range(&obj, offset, size, |_, phys, len| {
+                dmabuf_bar1_reachable(obj.gpu, phys, len).map_err(nv_rs_abi::NvStatus)?;
                 if count != 0 && phys == last_end {
                     let idx = (count - 1) as usize;
                     if idx < max_ranges as usize {
-                        let r = &mut *ranges.add(idx);
-                        let merged = r.size + len;
-                        let start = phys - r.size;
-                        r.bar1_offset = dmabuf_bar1_offset(obj.gpu, start, merged)
-                            .map_err(nv_rs_abi::NvStatus)?;
-                        r.size = merged;
+                        (*ranges.add(idx)).size += len;
                     }
                 } else {
                     if (count as usize) < max_ranges as usize {
-                        let bar1 =
-                            dmabuf_bar1_offset(obj.gpu, phys, len).map_err(nv_rs_abi::NvStatus)?;
                         ptr::write(
                             ranges.add(count as usize),
                             DmabufRange {
-                                bar1_offset: bar1,
+                                vram_offset: phys,
                                 size: len,
                             },
                         );
@@ -9606,4 +9639,107 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
             node.classes.memory.release_video_scatter(backing);
         }
     }
+}
+
+/// Puts the pieces of a dma-buf export into `gpu_id`'s BAR1 while it is mapped, as stock's
+/// `map_dma_buf` does when BAR1 is smaller than video memory (`rm_dma_buf_map_mem_handle` ->
+/// `kbusMapFbAperture_HAL`, 620.85.02 `osapi.c:5295-5441`): a piece the static window maps keeps
+/// its 1:1 offset, the others go through the BAR1 arena in one map. Writes each piece's BAR1
+/// offset to `bar1` and the arena cookie for [`nv_rs_rmapi_dmabuf_bar1_unmap`] (0: none) to
+/// `cookie`. Returns 0, `-ENOSPC` when the arena has no room (it never waits for room, nor takes
+/// it from a live mapping), `-ENODEV` when the GPU or its arena is gone, or another negative errno.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_lock`; `pieces` is readable and `bar1` writable for `count`
+/// entries; `cookie` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_bar1_map(
+    gpu_id: u32,
+    pieces: *const DmabufRange,
+    count: u32,
+    bar1: *mut u64,
+    cookie: *mut u64,
+) -> i32 {
+    if pieces.is_null() || bar1.is_null() || cookie.is_null() || count == 0 {
+        return EINVAL;
+    }
+    // SAFETY: non-null; the caller passes `count` readable pieces and `count` writable BAR1 offsets
+    // in separate arrays.
+    let (pieces, bar1) = unsafe {
+        (
+            slice::from_raw_parts(pieces, count as usize),
+            slice::from_raw_parts_mut(bar1, count as usize),
+        )
+    };
+    match dmabuf_bar1_place(gpu_id, pieces, bar1) {
+        Ok(c) => {
+            // SAFETY: non-null and writable by the caller's contract.
+            unsafe { ptr::write(cookie, c) };
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn dmabuf_bar1_place(gpu_id: u32, pieces: &[DmabufRange], bar1: &mut [u64]) -> Result<u64, i32> {
+    use crate::ga10x_gsp::{EIO, ENODEV, ENOMEM, ENOSPC};
+    use nv_rs_core::rmapi::status;
+    let in_window = |p: &DmabufRange| {
+        crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.bar1_window_covers(p.vram_offset, p.size))
+    };
+    let mut far = crate::kernel_vec::AutoKernelVec::new();
+    for (p, b) in pieces.iter().zip(bar1.iter_mut()) {
+        if in_window(p) {
+            *b = p.vram_offset;
+        } else {
+            far.0.push((p.vram_offset, p.size)).ok_or(ENOMEM)?;
+        }
+    }
+    if far.0.is_empty() {
+        return Ok(0);
+    }
+    let mut placed = crate::kernel_vec::AutoKernelVec::new();
+    let cookie = bar1_dynamic_map(gpu_id, far.0.as_slice(), false, false, &mut placed.0).map_err(|st| {
+        if st == status::NO_MEMORY {
+            ENOSPC
+        } else if st == status::NOT_SUPPORTED {
+            ENODEV
+        } else {
+            EIO
+        }
+    })?;
+    // the arena never splits a piece: one extent per piece, in order
+    if placed.0.len() != far.0.len() {
+        bar1_dynamic_unmap(gpu_id, cookie);
+        return Err(EIO);
+    }
+    let mut arena = placed.0.as_slice().iter();
+    for (_, b) in pieces.iter().zip(bar1.iter_mut()).filter(|(p, _)| !in_window(p)) {
+        if let Some(e) = arena.next() {
+            *b = e.base;
+        }
+    }
+    Ok(cookie)
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn dmabuf_bar1_place(_gpu_id: u32, pieces: &[DmabufRange], bar1: &mut [u64]) -> Result<u64, i32> {
+    for (p, b) in pieces.iter().zip(bar1.iter_mut()) {
+        *b = p.vram_offset;
+    }
+    Ok(0)
+}
+
+/// Drops the arena mapping [`nv_rs_rmapi_dmabuf_bar1_map`] made (`cookie` 0: none). Its BAR1
+/// range may be handed out again once this returns, so no importer or CPU mapping may use it.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_bar1_unmap(gpu_id: u32, cookie: u64) {
+    #[cfg(not(nv_rs_edu_guest))]
+    bar1_dynamic_unmap(gpu_id, cookie);
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, cookie);
 }

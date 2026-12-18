@@ -246,6 +246,8 @@ fn swap_remove<T: Copy, A: RmAlloc>(vec: &mut DynVec<T, A>, idx: usize) {
 pub struct DynamicBar1Allocator<A: RmAlloc = DefaultAlloc> {
     active: bool,
     force_64k: bool,
+    /// [`Self::init_window`]: every span maps whole 64 KiB pages and an extent is never split.
+    big_only: bool,
     aperture_bytes: u64,
     va_start: u64,
     va_end: u64,
@@ -268,6 +270,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
         Self {
             active: false,
             force_64k: false,
+            big_only: false,
             aperture_bytes: 0,
             va_start: 0,
             va_end: 0,
@@ -283,12 +286,38 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
 
     /// Initializes the dynamic BAR1 VA arena `[0x8_0000, align_down(aperture - 0x1000, 64 KiB))`.
     pub fn init(&mut self, aperture_bytes: u64, force_64k: bool) -> Result<(), NvStatus> {
-        self.clear_and_free();
-        let va_start = BAR1_MAILBOX_RESERVED;
         let va_end = align_down(
             aperture_bytes.saturating_sub(BAR1_TOP_GUARD),
             BAR1_VA_GRANULE,
         );
+        self.init_arena(
+            BAR1_MAILBOX_RESERVED,
+            va_end,
+            aperture_bytes,
+            force_64k,
+            false,
+        )
+    }
+
+    /// Initializes an arena `[va_start, va_end)` (64 KiB-aligned) of a BAR1 whose part below
+    /// `va_start` the caller maps itself (a GSP GPU's static window), with 64 KiB pages only
+    /// (`bBar1Force64KBMapping`) and no discontiguous splits, so one page-table layout serves it.
+    pub fn init_window(&mut self, va_start: u64, va_end: u64) -> Result<(), NvStatus> {
+        if (va_start | va_end) & (BAR1_VA_GRANULE - 1) != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        self.init_arena(va_start, va_end, va_end, true, true)
+    }
+
+    fn init_arena(
+        &mut self,
+        va_start: u64,
+        va_end: u64,
+        aperture_bytes: u64,
+        force_64k: bool,
+        big_only: bool,
+    ) -> Result<(), NvStatus> {
+        self.clear_and_free();
         if va_end <= va_start {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -308,6 +337,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
         self.generation = generation;
         self.active = true;
         self.force_64k = force_64k;
+        self.big_only = big_only;
         self.aperture_bytes = aperture_bytes;
         self.va_start = va_start;
         self.va_end = va_end;
@@ -320,6 +350,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
     pub fn clear_and_free(&mut self) {
         self.active = false;
         self.force_64k = false;
+        self.big_only = false;
         self.aperture_bytes = 0;
         self.va_start = 0;
         self.va_end = 0;
@@ -626,7 +657,11 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
         }
 
         // 2) Single contiguous BAR1 VA reservation.
-        let ps = select_page_size(vram_phys, len, self.force_64k);
+        let ps = if self.big_only {
+            Bar1PageSize::K64
+        } else {
+            select_page_size(vram_phys, len, self.force_64k)
+        };
         let page_bytes = ps.bytes();
         let phys_aligned = align_down(vram_phys, page_bytes);
         let in_page_off = vram_phys - phys_aligned;
@@ -681,7 +716,7 @@ impl<A: RmAlloc> DynamicBar1Allocator<A> {
             }
         }
 
-        if !allow_discontig {
+        if !allow_discontig || self.big_only {
             return Err(status::NO_MEMORY);
         }
 
@@ -1085,6 +1120,82 @@ mod tests {
         let pte_ro = leaf_pte(0x7_c123_0000, true);
         assert_eq!(pte_rw, ((0x7_c123_0000u64 >> 12) << 8) | 1);
         assert_eq!(pte_ro, pte_rw | (1 << 6));
+    }
+
+    #[test]
+    fn window_arena_maps_whole_64k_pages_and_never_splits() {
+        // RTX 2080: static window [0, 110 MiB), arena up to the 256 MiB BAR1 minus a 64 KiB guard.
+        let (start, end) = (0x6e0_0000u64, 0xfff_0000u64);
+        let mut alloc = DynamicBar1Allocator::<DefaultAlloc>::new();
+        assert_eq!(
+            alloc.init_window(start, 0xfff_1000),
+            Err(status::INVALID_ARGUMENT)
+        );
+        alloc.init_window(start, end).unwrap();
+        assert_eq!(alloc.avail_bytes(), end - start);
+        let mut chunks = DynVec::<Bar1Chunk, DefaultAlloc>::new();
+        let mut ops = DynVec::<Bar1PteOp, DefaultAlloc>::new();
+
+        // A 4 KiB object above the window (the greeter's 0x1be2_0000) takes one whole 64 KiB page.
+        let c1 = alloc
+            .reserve(&[(0x1be2_0000, 0x1000)], false, true, &mut chunks, &mut ops)
+            .unwrap();
+        assert_eq!(
+            chunks.as_slice()[0],
+            Bar1Chunk {
+                bar1_offset: start,
+                length: 0x1000
+            }
+        );
+        assert_eq!(ops.as_slice()[0].page_size, Bar1PageSize::K64);
+        assert_eq!(
+            (
+                ops.as_slice()[0].vram_phys_aligned,
+                ops.as_slice()[0].mapped_bytes
+            ),
+            (0x1be2_0000, 0x1_0000)
+        );
+
+        // A second page of the same 64 KiB reuses it at its offset; no new PTEs.
+        let c2 = alloc
+            .reserve(&[(0x1be2_3000, 0x1000)], false, true, &mut chunks, &mut ops)
+            .unwrap();
+        assert_eq!(chunks.as_slice()[0].bar1_offset, start + 0x3000);
+        assert!(ops.is_empty());
+
+        // An unaligned extent rounds out to whole 64 KiB pages and keeps its in-page offset.
+        let c3 = alloc
+            .reserve(
+                &[(0x2000_8000, 0x1_0000)],
+                false,
+                true,
+                &mut chunks,
+                &mut ops,
+            )
+            .unwrap();
+        let op = ops.as_slice()[0];
+        assert_eq!(
+            (op.page_size, op.vram_phys_aligned, op.mapped_bytes),
+            (Bar1PageSize::K64, 0x2000_0000, 0x2_0000)
+        );
+        assert_eq!(chunks.as_slice()[0].bar1_offset & 0xffff, 0x8000);
+
+        // More than the arena holds fails instead of splitting, even when discontiguity is allowed.
+        assert_eq!(
+            alloc.reserve(
+                &[(0x4000_0000, end - start)],
+                false,
+                true,
+                &mut chunks,
+                &mut ops
+            ),
+            Err(status::NO_MEMORY)
+        );
+        for c in [c1, c2, c3] {
+            alloc.begin_unmap(c, &mut ops).unwrap();
+            alloc.finish_unmap_va(ops.as_slice());
+        }
+        assert_eq!(alloc.avail_bytes(), end - start);
     }
 
     #[test]

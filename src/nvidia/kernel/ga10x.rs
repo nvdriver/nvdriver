@@ -46,6 +46,7 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
@@ -3081,6 +3082,7 @@ fn publish_facts(gpu_id: u32) {
     publish_heap_locked(gpu_id);
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
+        crate::rmapi_node::ga10x_bar1_arena_open(gpu_id);
         g.apply_boot_clock_offsets_locked();
         g.poll_telemetry_locked(true);
     }
@@ -3114,6 +3116,9 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             nv_rs_rm_api_unlock();
             rc
         };
+        // Close dynamic BAR1 admission and zap its user mappings before the arena's tables go, outside both locks
+        // as `deactivate_runtime` does for GV100.
+        unsafe { nv_rs_rmapi_revoke_runtime_userd(gpu_id, false) };
         // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
         // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
         // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.

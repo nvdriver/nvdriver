@@ -56,10 +56,16 @@ struct nv_rs_dmabuf_priv {
     /* live importer mappings (map_dma_buf not yet unmapped); a revoke waits for 0 */
     u32 mapped;
     wait_queue_head_t unmap_wq;
-    /* the BAR1 pieces, in dma-buf offset order (an object may have several) */
+    /* the video memory pieces, in dma-buf offset order (an object may have several) */
     struct nv_rs_dmabuf_extent *extents;
     u32 num_extents;
     u32 cap_extents;
+    /* BAR1 bus address of each piece while the dma-buf is placed in BAR1, else NULL. The raw
+     * BAR1 export is placed for good; the others while bar1_holds > 0 (importer maps and CPU
+     * VMAs), in place from the first hold to the last, with arena mapping bar1_cookie (0: none). */
+    u64 *bar1;
+    u32 bar1_holds;
+    u64 bar1_cookie;
     /* one pin per filled object (NULL for the raw BAR1 export); dropped on release, or by
      * the GPU-removal revoke (pins_dropped) */
     struct nv_rs_dmabuf_pin *pins;
@@ -179,18 +185,89 @@ static void nv_rs_dmabuf_detach(struct dma_buf *dmabuf,
     (void)attachment;
 }
 
+/* Lock order: mmap_lock -> dma_resv -> nv_rs_rmapi_lock -> priv->lock. An importer maps and
+ * unmaps with the reservation held, .mmap and VMA close run under mmap_lock. */
+
+/* Releases the BAR1 placement; its range may be handed out again at once. After the last hold, or
+ * on GPU removal once the importers have unmapped and the CPU mappings are zapped. With
+ * nv_rs_rmapi_lock and priv->lock held. */
+static void nv_rs_dmabuf_bar1_release_locked(struct nv_rs_dmabuf_priv *priv)
+{
+    if (!priv->bar1)
+        return;
+    nv_rs_dmabuf_bar1_unmap_locked(priv->gpu_id, priv->bar1_cookie);
+    kvfree(priv->bar1);
+    priv->bar1 = NULL;
+    priv->bar1_cookie = 0;
+}
+
+/* Takes a BAR1 hold for an importer map or a CPU VMA. As stock's map_dma_buf and mmap on a GPU
+ * whose BAR1 is smaller than video memory (nv_dma_buf_get_phys_addresses, 620.85.02
+ * nv-dmabuf.c:582-693), the first hold maps the pieces into BAR1 and the others reuse that
+ * placement: it does not move until the last hold goes, as an importer keeps the DMA addresses
+ * of its map until it unmaps. With nv_rs_rmapi_lock and priv->lock held. */
+static int nv_rs_dmabuf_bar1_get_locked(struct nv_rs_dmabuf_priv *priv)
+{
+    resource_size_t bar1_start, bar1_len;
+    u64 *bar1, cookie = 0;
+    u32 i;
+    int rc;
+
+    if (!priv->pins)
+        return 0;
+    if (priv->bar1_holds) {
+        if (priv->bar1_holds == U32_MAX)
+            return -EOVERFLOW;
+        priv->bar1_holds++;
+        return 0;
+    }
+    bar1_start = pci_resource_start(priv->pdev, nv_rs_pci_bar_index(priv->pdev, 1));
+    bar1_len = pci_resource_len(priv->pdev, nv_rs_pci_bar_index(priv->pdev, 1));
+    bar1 = kvmalloc_array(priv->num_extents, sizeof(*bar1), GFP_KERNEL);
+    if (!bar1)
+        return -ENOMEM;
+    rc = nv_rs_dmabuf_bar1_map_locked(priv->gpu_id, priv->extents, priv->num_extents, bar1,
+                                      &cookie);
+    if (rc) {
+        kvfree(bar1);
+        return rc;
+    }
+    for (i = 0; i < priv->num_extents; i++) {
+        if ((bar1[i] & (PAGE_SIZE - 1)) || bar1[i] >= (u64)bar1_len ||
+            priv->extents[i].size > (u64)bar1_len - bar1[i]) {
+            nv_rs_dmabuf_bar1_unmap_locked(priv->gpu_id, cookie);
+            kvfree(bar1);
+            return -EIO;
+        }
+        bar1[i] += (u64)bar1_start;
+    }
+    priv->bar1 = bar1;
+    priv->bar1_cookie = cookie;
+    priv->bar1_holds = 1;
+    return 0;
+}
+
+/* Drops a BAR1 hold; the last releases the placement. With nv_rs_rmapi_lock and priv->lock held. */
+static void nv_rs_dmabuf_bar1_put_locked(struct nv_rs_dmabuf_priv *priv)
+{
+    if (!priv->pins || WARN_ON_ONCE(!priv->bar1_holds))
+        return;
+    if (--priv->bar1_holds == 0)
+        nv_rs_dmabuf_bar1_release_locked(priv);
+}
+
 static unsigned int nv_rs_dmabuf_count_segments_locked(const struct nv_rs_dmabuf_priv *priv)
 {
     unsigned int segs = 0;
     u32 i = 0;
 
     while (i < priv->num_extents) {
-        phys_addr_t run_phys = priv->extents[i].bar1_phys;
+        phys_addr_t run_phys = priv->bar1[i];
         u64 run_len = priv->extents[i].size;
 
         i++;
         while (i < priv->num_extents &&
-               priv->extents[i].bar1_phys == run_phys + (phys_addr_t)run_len) {
+               priv->bar1[i] == run_phys + (phys_addr_t)run_len) {
             run_len += priv->extents[i].size;
             i++;
         }
@@ -212,45 +289,42 @@ static struct sg_table *nv_rs_dmabuf_map(struct dma_buf_attachment *attachment,
     if (!priv || !priv->pdev || !pci_device_is_present(priv->pdev))
         return ERR_PTR(-ENODEV);
 
+    nv_rs_rmapi_node_lock();
     mutex_lock(&priv->lock);
-    if (priv->revoked) {
-        mutex_unlock(&priv->lock);
-        return ERR_PTR(-ENODEV);
-    }
+    err = -ENODEV;
+    if (priv->revoked)
+        goto out_unlock;
+    err = -EINVAL;
     if (priv->total_objects == 0 ||
         priv->filled_objects != priv->total_objects ||
-        priv->filled_size != priv->total_size) {
-        mutex_unlock(&priv->lock);
-        return ERR_PTR(-EINVAL);
-    }
+        priv->filled_size != priv->total_size)
+        goto out_unlock;
+    err = nv_rs_dmabuf_bar1_get_locked(priv);
+    if (err)
+        goto out_unlock;
 
+    err = -EINVAL;
     n_segs = nv_rs_dmabuf_count_segments_locked(priv);
-    if (n_segs == 0) {
-        mutex_unlock(&priv->lock);
-        return ERR_PTR(-EINVAL);
-    }
+    if (n_segs == 0)
+        goto out_put;
 
+    err = -ENOMEM;
     sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
-    if (!sgt) {
-        mutex_unlock(&priv->lock);
-        return ERR_PTR(-ENOMEM);
-    }
+    if (!sgt)
+        goto out_put;
 
     err = sg_alloc_table(sgt, n_segs, GFP_KERNEL);
-    if (err) {
-        kfree(sgt);
-        mutex_unlock(&priv->lock);
-        return ERR_PTR(err);
-    }
+    if (err)
+        goto out_free;
 
     sg = sgt->sgl;
     while (i < priv->num_extents) {
-        phys_addr_t run_phys = priv->extents[i].bar1_phys;
+        phys_addr_t run_phys = priv->bar1[i];
         u64 run_len = priv->extents[i].size;
 
         i++;
         while (i < priv->num_extents &&
-               priv->extents[i].bar1_phys == run_phys + (phys_addr_t)run_len) {
+               priv->bar1[i] == run_phys + (phys_addr_t)run_len) {
             run_len += priv->extents[i].size;
             i++;
         }
@@ -270,9 +344,8 @@ static struct sg_table *nv_rs_dmabuf_map(struct dma_buf_attachment *attachment,
                                        DMA_ATTR_SKIP_CPU_SYNC);
                 }
                 sg_free_table(sgt);
-                kfree(sgt);
-                mutex_unlock(&priv->lock);
-                return ERR_PTR(-EIO);
+                err = -EIO;
+                goto out_free;
             }
 
             sg_assign_page(sg, NULL);
@@ -291,7 +364,17 @@ static struct sg_table *nv_rs_dmabuf_map(struct dma_buf_attachment *attachment,
     sgt->nents = mapped;
     WRITE_ONCE(priv->mapped, priv->mapped + 1);
     mutex_unlock(&priv->lock);
+    nv_rs_rmapi_node_unlock();
     return sgt;
+
+out_free:
+    kfree(sgt);
+out_put:
+    nv_rs_dmabuf_bar1_put_locked(priv);
+out_unlock:
+    mutex_unlock(&priv->lock);
+    nv_rs_rmapi_node_unlock();
+    return ERR_PTR(err);
 }
 
 static void nv_rs_dmabuf_unmap(struct dma_buf_attachment *attachment,
@@ -313,13 +396,17 @@ static void nv_rs_dmabuf_unmap(struct dma_buf_attachment *attachment,
     kfree(sgt);
 
     if (priv) {
+        /* the hold goes before the revoke's wait sees the map gone */
+        nv_rs_rmapi_node_lock();
         mutex_lock(&priv->lock);
         if (priv->mapped) {
+            nv_rs_dmabuf_bar1_put_locked(priv);
             WRITE_ONCE(priv->mapped, priv->mapped - 1);
             if (!priv->mapped)
                 wake_up_all(&priv->unmap_wq);
         }
         mutex_unlock(&priv->lock);
+        nv_rs_rmapi_node_unlock();
     }
 }
 
@@ -339,12 +426,12 @@ static vm_fault_t nv_rs_dmabuf_vm_fault(struct vm_fault *vmf)
     if (!priv)
         return VM_FAULT_SIGBUS;
     mutex_lock(&priv->lock);
-    if (!priv->revoked && off < priv->total_size) {
+    if (!priv->revoked && priv->bar1 && off < priv->total_size) {
         for (i = 0; i < priv->num_extents; i++) {
             u64 len = priv->extents[i].size;
 
             if (off < cursor + len) {
-                phys_addr_t phys = priv->extents[i].bar1_phys + (phys_addr_t)(off - cursor);
+                phys_addr_t phys = priv->bar1[i] + (phys_addr_t)(off - cursor);
 
                 ret = vmf_insert_pfn(vma, vmf->address, phys >> PAGE_SHIFT);
                 break;
@@ -356,7 +443,32 @@ static vm_fault_t nv_rs_dmabuf_vm_fault(struct vm_fault *vmf)
     return ret;
 }
 
+/* A VMA copy (fork, split, mremap) holds the placement as well; the VMA it came from keeps it
+ * placed meanwhile, so this only counts. */
+static void nv_rs_dmabuf_vm_open(struct vm_area_struct *vma)
+{
+    struct nv_rs_dmabuf_priv *priv = vma->vm_private_data;
+
+    mutex_lock(&priv->lock);
+    if (priv->pins && !WARN_ON_ONCE(!priv->bar1_holds))
+        priv->bar1_holds++;
+    mutex_unlock(&priv->lock);
+}
+
+static void nv_rs_dmabuf_vm_close(struct vm_area_struct *vma)
+{
+    struct nv_rs_dmabuf_priv *priv = vma->vm_private_data;
+
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&priv->lock);
+    nv_rs_dmabuf_bar1_put_locked(priv);
+    mutex_unlock(&priv->lock);
+    nv_rs_rmapi_node_unlock();
+}
+
 static const struct vm_operations_struct nv_rs_dmabuf_vm_ops = {
+    .open = nv_rs_dmabuf_vm_open,
+    .close = nv_rs_dmabuf_vm_close,
     .fault = nv_rs_dmabuf_vm_fault,
 };
 
@@ -369,6 +481,7 @@ static int nv_rs_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
     if (!priv)
         return -EINVAL;
 
+    nv_rs_rmapi_node_lock();
     mutex_lock(&priv->lock);
     if (!priv->allow_mmap) {
         ret = -EPERM;
@@ -396,6 +509,10 @@ static int nv_rs_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
         ret = -EINVAL;
         goto out_unlock;
     }
+    /* the whole dma-buf, whatever part is mapped (as stock's mmap); faults fill pages in */
+    ret = nv_rs_dmabuf_bar1_get_locked(priv);
+    if (ret)
+        goto out_unlock;
 
     vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 #if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
@@ -410,12 +527,16 @@ static int nv_rs_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 
 out_unlock:
     mutex_unlock(&priv->lock);
+    nv_rs_rmapi_node_unlock();
     return ret;
 }
 
 static void nv_rs_dmabuf_free_priv(struct nv_rs_dmabuf_priv *priv)
 {
+    /* every map and VMA is gone by now, and with them the placement */
+    WARN_ON_ONCE(priv->pins && priv->bar1);
     pci_dev_put(priv->pdev);
+    kvfree(priv->bar1);
     kvfree(priv->pins);
     kvfree(priv->extents);
     mutex_destroy(&priv->lock);
@@ -440,7 +561,11 @@ static void nv_rs_dmabuf_unpin_work_fn(struct work_struct *work)
         spin_unlock(&nv_rs_dmabuf_unpin_lock);
         if (!priv)
             break;
-        nv_rs_dmabuf_unpin_pins(priv->pins, priv->filled_objects);
+        nv_rs_rmapi_node_lock();
+        /* still placed only if a VMA's hold was never dropped (a failed mmap that skipped close) */
+        nv_rs_dmabuf_bar1_release_locked(priv);
+        nv_rs_dmabuf_unpin_pins_locked(priv->pins, priv->filled_objects);
+        nv_rs_rmapi_node_unlock();
         nv_rs_dmabuf_free_priv(priv);
     }
 }
@@ -522,7 +647,7 @@ static u64 nv_rs_dmabuf_batch_size(const struct nv_rs_dmabuf_extent *extents, u3
 
     for (i = 0; i < num_extents; i++) {
         if (extents[i].size == 0 || (extents[i].size & (PAGE_SIZE - 1)) ||
-            (extents[i].bar1_phys & (PAGE_SIZE - 1)) || extents[i].size > room - batch)
+            (extents[i].offset & (PAGE_SIZE - 1)) || extents[i].size > room - batch)
             return 0;
         batch += extents[i].size;
     }
@@ -634,6 +759,15 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
         if (nv_rs_dmabuf_reserve_pins(priv, num_pins))
             goto err_free;
         memcpy(priv->pins, pins, (size_t)num_pins * sizeof(*pins));
+    } else {
+        resource_size_t bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+        u32 i;
+
+        priv->bar1 = kvmalloc_array(num_extents, sizeof(*priv->bar1), GFP_KERNEL_ACCOUNT);
+        if (!priv->bar1)
+            goto err_free;
+        for (i = 0; i < num_extents; i++)
+            priv->bar1[i] = (u64)bar1_start + extents[i].offset;
     }
 
     priv->pdev = pci_dev_get(pdev);
@@ -676,6 +810,7 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     return dmabuf;
 
 err_free:
+    kvfree(priv->bar1);
     kvfree(priv->pins);
     kvfree(priv->extents);
     mutex_destroy(&priv->lock);
@@ -941,6 +1076,11 @@ void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev)
 
     list_for_each_entry_safe(priv, tmp, &drop, list) {
         list_del_init(&priv->list);
+        /* The importers have unmapped and the CPU mappings are zapped, and both stay refused:
+         * the BAR1 range the CPU VMAs still hold may go back to the arena. */
+        mutex_lock(&priv->lock);
+        nv_rs_dmabuf_bar1_release_locked(priv);
+        mutex_unlock(&priv->lock);
         nv_rs_dmabuf_unpin_pins_locked(priv->pins, priv->filled_objects);
         priv->pins_dropped = true;
         dma_buf_put(priv->dmabuf);
@@ -969,7 +1109,7 @@ struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
     if (!bar1_start || bar1_offset >= (u64)bar1_len || size > (u64)bar1_len - bar1_offset)
         return ERR_PTR(-ERANGE);
 
-    ext.bar1_phys = bar1_start + (resource_size_t)bar1_offset;
+    ext.offset = bar1_offset;
     ext.size = size;
 
     return nv_rs_dmabuf_create_internal(pdev, 0, 0, 0, 1, size, false, &ext, 1, NULL, 0);
