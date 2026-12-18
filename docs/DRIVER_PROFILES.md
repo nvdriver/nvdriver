@@ -30,6 +30,9 @@ that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.r
 Profiles live side by side: `src/nvidia/src/profile/v<release>.rs` with `v<release>/{tables,class_db,keys}.rs` and
 `v<release>/vectors/*.rs`, all generated; `profile/gmc_keys.rs` (the key struct, the union of every profile's keys;
 a key a release lacks is a never-matching sentinel) and the `PROFILES` registry in `profile.rs` are generated too.
+A `tables.rs`, `class_db.rs` or `keys.rs` whose generated code is identical to an older profile's (the header and the
+RM object's digest aside) is a `pub use` of that profile's statics, so the module keeps one copy of the data;
+`generate` lists each such alias.
 The extracted facts are kept in `analysis/driver-profiles/<release>/` (JSON), so `generate` needs no source tree.
 Where the checkout has no `src/nvidia/src/profile.rs` yet, `add` publishes the extracted facts and leaves the
 Rust step out (it says so); `generate` refuses to run there.
