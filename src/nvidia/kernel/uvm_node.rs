@@ -23,7 +23,16 @@ use nv_rs_core::uvm::va_space::{
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3, tools};
 
+/// `Environment::PROPRIETARY_BUILD` with this kernel's `uvm_cpu_num_va_bits()`.
+fn uvm_environment() -> Environment {
+    Environment {
+        cpu_va_bits: unsafe { nv_rs_uvm_cpu_va_bits() },
+        ..Environment::PROPRIETARY_BUILD
+    }
+}
+
 unsafe extern "C" {
+    fn nv_rs_uvm_cpu_va_bits() -> u8;
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
     fn nv_rs_uvm_alloc_pt_page_for_dev(
@@ -2796,7 +2805,11 @@ fn map_peer_bar1(
 /// On OOM, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
 #[inline(never)]
-fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+fn map_global_ctx_buffers(
+    tree: &mut SysmemPageTree,
+    globals: &[(u64, u64, u64); 3],
+    video: bool,
+) -> bool {
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
@@ -2804,7 +2817,7 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
                 if !tree.map_page_4k(
                     va + i * PAGE_4K,
                     phys + i * PAGE_4K,
-                    true,
+                    video,
                     Protection::ReadWriteAtomic,
                     true,
                 ) {
@@ -3530,6 +3543,12 @@ impl Backend for KernelUvmBackend {
             Ok(attrs) => attrs,
             Err(st) => return Ok(st),
         };
+        // See `Engine::sysmem_cache_coherent`: pages the CPU caches or maps bypass the GPU L2.
+        if !is_video
+            && (backing.cpu_cached || !backing.gpu_cacheable)
+            && !unsafe { rmapi_node::gpu_sysmem_cache_coherent(tree.gpu_id) } {
+            cached = false;
+        }
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): always uncached in local L2 (`VOL=1`),
             // even if the caller passes `caching_type=2` (`ForceCached`).
@@ -3944,9 +3963,13 @@ impl Backend for KernelUvmBackend {
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
         if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+            // Bit 63 marks system memory for `map_channel_resource` (zero-FB carveout).
+            let sysmem = unsafe {
+                rmapi_node::channel_local_memory_is_sysmem(channel.client, channel.object)
+            };
             out.resources[0] = ChannelResource {
                 id: 0,
-                descriptor: ctx_vram,
+                descriptor: ctx_vram | (u64::from(sysmem) << 63),
                 alignment: PAGE_4K,
                 size: ctx_size,
                 page_size: PAGE_4K,
@@ -4043,7 +4066,8 @@ impl Backend for KernelUvmBackend {
             // fails the current bind while preserving retry on a later bind.
             if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
+                let video = unsafe { !rmapi_node::gpu_local_memory_is_sysmem(gpu_id) };
+                if !map_global_ctx_buffers(tree, &globals, video) {
                     unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
                     return Ok(status::NO_MEMORY);
                 }
@@ -4104,6 +4128,8 @@ impl Backend for KernelUvmBackend {
             return Ok(status::NO_MEMORY);
         };
         let pool = &mut table.pools.as_mut_slice()[pool_idx];
+        // See `Engine::sysmem_cache_coherent`.
+        let cached = cached && unsafe { rmapi_node::gpu_sysmem_cache_coherent(tree.gpu_id) };
         let tpl = tree.sysmem_pte_template(protection, cached, mmu_v2::PTE_KIND_PITCH);
         let tree_v3 = tree.v3;
         let mut cached_pt: Option<(u64, usize, u16, usize, bool)> = None;
@@ -5202,7 +5228,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = with_rmapi_lock(|| {
             match (&mut *file).ioctl(
-                &Environment::PROPRIETARY_BUILD,
+                &uvm_environment(),
                 &mut backend,
                 command,
                 slice,
@@ -5406,7 +5432,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
+        let rc = match (&mut *file).mmap(&uvm_environment(), &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };

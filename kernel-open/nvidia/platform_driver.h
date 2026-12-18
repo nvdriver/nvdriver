@@ -26,6 +26,7 @@
 #define NV_RS_PMC_INTR_EN_0_OFF         0x140U
 #define NV_RS_PMC_INTR_EN_1_OFF         0x144U
 #define NV_RS_PMC_INTR_EN_SET_0         0x160U
+#define NV_RS_PMC_INTR_PFIFO            0x100U
 #define NV_RS_PMC_INTR_EN_SET_1         0x164U
 #define NV_RS_PMC_INTR_EN_CLEAR_0       0x180U
 #define NV_RS_PMC_INTR_EN_CLEAR_1       0x184U

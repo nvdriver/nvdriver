@@ -707,8 +707,11 @@ static int nv_rs_gv11b_acr_run_pmu(const struct nv_rs_gv11b_regio *io, u8 *acr, 
         *out = nv_rs_mock_bringup.acr_status;
     return nv_rs_mock_bringup.acr_rc;
 }
-static int nv_rs_gv11b_gr_bringup(const struct nv_rs_gv11b_regio *io, struct nv_rs_gv11b_gr_state *out)
+static int nv_rs_gv11b_gr_bringup(const struct nv_rs_gv11b_regio *io, const u8 *netlist,
+                                  size_t netlist_len, struct nv_rs_gv11b_gr_state *out)
 {
+    (void)netlist;
+    (void)netlist_len;
     nv_rs_mock_bringup.gr_calls++;
     if (!out)
         return -EINVAL;
@@ -719,7 +722,7 @@ static int nv_rs_gv11b_gr_bringup(const struct nv_rs_gv11b_regio *io, struct nv_
         *out = nv_rs_mock_bringup.gr_state;
     return nv_rs_mock_bringup.gr_rc;
 }
-struct clk { int enabled; unsigned long rate_hz; };
+struct clk { int enabled; unsigned long rate_hz; unsigned long requested_hz; };
 struct reset_control { int deasserted; int assert_rc; };
 struct platform_device {
     const char *name;
@@ -794,6 +797,8 @@ static inline struct clk *devm_clk_get_optional(struct device *dev, const char *
 static inline int clk_prepare_enable(struct clk *c) { if (c) c->enabled++; return 0; }
 static inline void clk_disable_unprepare(struct clk *c) { if (c && c->enabled > 0) c->enabled--; }
 static inline unsigned long clk_get_rate(struct clk *c) { return c ? c->rate_hz : 0UL; }
+/* Records the request; rate_hz stays the rate the provider reports. */
+static inline int clk_set_rate(struct clk *c, unsigned long rate) { if (c) c->requested_hz = rate; return 0; }
 static inline struct reset_control *devm_reset_control_get_optional(struct device *dev, const char *id)
 {
     struct platform_device *pdev = (struct platform_device *)((char *)dev - offsetof(struct platform_device, dev));
@@ -1137,6 +1142,7 @@ static int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
 #include <linux/version.h>
 #include <linux/workqueue.h>
 #include "hwmon_adapter.h"
+#include "pci_adapter.h"
 #include "platform_driver.h"
 #include "rmapi_node.h"
 
@@ -1155,8 +1161,8 @@ extern int nv_rs_gv11b_compose_ls_blob(const struct nv_rs_gv11b_ls_fw *fw,
 extern int nv_rs_gv11b_acr_run_pmu(const struct nv_rs_gv11b_regio *io, u8 *acr, size_t acr_len,
                                    u64 inst_dma, u64 blob_dma, u32 blob_size, u8 coherent,
                                    struct nv_rs_gv11b_acr_status *out, u8 *out_published);
-extern int nv_rs_gv11b_gr_bringup(const struct nv_rs_gv11b_regio *io,
-                                  struct nv_rs_gv11b_gr_state *out);
+extern int nv_rs_gv11b_gr_bringup(const struct nv_rs_gv11b_regio *io, const u8 *netlist,
+                                  size_t netlist_len, struct nv_rs_gv11b_gr_state *out);
 extern int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
                                          u32 *out_gpc_mhz, u64 *out_cap_uw,
                                          s32 *out_tmax_mc, s32 *out_tcrit_mc,
@@ -1203,6 +1209,19 @@ module_param(tegra_gv11b_bringup, uint, 0400);
 MODULE_PARM_DESC(tegra_gv11b_bringup,
                  "Tegra194 GV11B bring-up level (0=probe+rmapi+hwmon, 1=+fw+bar2_inst+irq, 2=+bar2_bind, "
                  "3=+privring/fb/mmu/wpr1_probe, 4=+pmu_hs_acr(fecs/gpccs), 5=+gr_deltas/ctxsw/ecc; default: 0)");
+
+static unsigned int tegra_gv11b_gpcclk_khz = 0;
+module_param(tegra_gv11b_gpcclk_khz, uint, 0400);
+MODULE_PARM_DESC(tegra_gv11b_gpcclk_khz,
+                 "Tegra194 GV11B: GPC clock to request from BPMP at probe, in kHz (0 = nvgpu's "
+                 "1000000; above 1377000 the rate is reached in 51 MHz steps; the clock framework "
+                 "rounds to a supported rate; default: 0)");
+
+static unsigned int tegra_gv11b_runtime_mb = 0;
+module_param(tegra_gv11b_runtime_mb, uint, 0400);
+MODULE_PARM_DESC(tegra_gv11b_runtime_mb,
+                 "Tegra194 GV11B: after bring-up level 5, start the channel/GR runtime on a coherent "
+                 "carveout of this many MiB (0 = off; default: 0)");
 
 /* Bookkeeping for DMA buffers kept pinned until a GPU stop/reset is confirmed. */
 struct nv_rs_retained_inst {
@@ -1314,6 +1333,15 @@ struct nv_rs_platform_gpu {
     bool rmapi_registered;
     bool hwmon_registered;
     bool removed;
+    /* Runtime (tegra_gv11b_runtime_mb): engine "VRAM" carveout and register lease. */
+    void *rt_carveout_cpu;
+    dma_addr_t rt_carveout_dma;
+    struct nv_rs_retained_inst *rt_carveout_rec;
+    size_t rt_carveout_bytes;
+    struct nv_rs_pci *rt_lease;
+    bool rt_active;
+    /* RM events from the GR/CE non-stall interrupts on the "nonstall" line (ga10x_events.rs). */
+    bool rt_events;
 };
 
 #if defined(CONFIG_PM_GENERIC_DOMAINS) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
@@ -2173,6 +2201,12 @@ static void nv_rs_platform_mask_all_irqs(struct nv_rs_platform_gpu *g)
     (void)readl((const volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_1_OFF);
 }
 
+#ifndef NV_RS_PLATFORM_HOST_FIXTURE
+/* ga10x_events.rs: 0 not ours, 1 handled, 2 wake the thread. */
+extern u32 nv_rs_gv11b_events_top(void *pci);
+extern void nv_rs_gv11b_events_thread(void *pci);
+#endif
+
 /* Platform IRQ top-half: reads NV_PMC_INTR_{0,1} and masks EN_CLEAR without touching PCIe XVE. */
 static irqreturn_t nv_rs_platform_irq_top(int irq, void *cookie)
 {
@@ -2185,6 +2219,16 @@ static irqreturn_t nv_rs_platform_irq_top(int irq, void *cookie)
         return IRQ_NONE;
     if (g->bar0_len < NV_RS_PMC_INTR_EN_CLEAR_1 + 4U)
         return IRQ_NONE;
+#ifndef NV_RS_PLATFORM_HOST_FIXTURE
+    if (irq == g->irq_nonstall && g->irq_nonstall > 0 && READ_ONCE(g->rt_events)) {
+        u32 r = nv_rs_gv11b_events_top(g->rt_lease);
+
+        if (r == 2U)
+            return IRQ_WAKE_THREAD;
+        if (r == 1U)
+            return IRQ_HANDLED;
+    }
+#endif
     if (irq == g->irq_nonstall && g->irq_nonstall > 0) {
         intr_off = NV_RS_PMC_INTR_1_OFF;
         en_off = NV_RS_PMC_INTR_EN_1_OFF;
@@ -2227,6 +2271,10 @@ static irqreturn_t nv_rs_platform_irq_thread(int irq, void *cookie)
         return IRQ_HANDLED;
     if (g->bar0_len < NV_RS_PMC_INTR_EN_CLEAR_1 + 4U)
         return IRQ_HANDLED;
+#ifndef NV_RS_PLATFORM_HOST_FIXTURE
+    if (irq == g->irq_nonstall && g->irq_nonstall > 0 && READ_ONCE(g->rt_events))
+        nv_rs_gv11b_events_thread(g->rt_lease);
+#endif
     if (irq == g->irq_nonstall && g->irq_nonstall > 0) {
         intr_off = NV_RS_PMC_INTR_1_OFF;
         en_off = NV_RS_PMC_INTR_EN_1_OFF;
@@ -2248,6 +2296,12 @@ static irqreturn_t nv_rs_platform_irq_thread(int irq, void *cookie)
     spin_unlock_irqrestore(&g->irq_lock, flags);
     if (!masked)
         return IRQ_HANDLED;
+#ifndef NV_RS_PLATFORM_HOST_FIXTURE
+    /* With the runtime up, its engine services the units before the sources are re-armed. */
+    if (READ_ONCE(g->rt_active))
+        nv_rs_rmapi_node_service_gpu_interrupts(
+            nv_rs_rmapi_gpu_id_for_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS, NV_RS_PLAT_SLOT));
+#endif
 
     still_pending = readl((const volatile char __iomem *)g->bar0 + intr_off) & masked;
     rearm = masked & ~still_pending;
@@ -2580,6 +2634,16 @@ static void nv_rs_platform_free_bringup_dma(struct nv_rs_platform_gpu *g, bool s
         nv_rs_platform_dma_free(g, NV_RS_GV11B_FB_PAGE_BYTES, &g->fb_dbg_rd_rec,
                                 &g->fb_dbg_rd_cpu, &g->fb_dbg_rd_dma);
     }
+    if (!stop_confirmed && g->rt_carveout_cpu) {
+        dev_warn(&g->pdev->dev,
+                 "nvidia_rs: retaining GV11B runtime carveout until GPU stop is confirmed\n");
+        nv_rs_platform_retain_dma(g, &g->rt_carveout_rec, &g->rt_carveout_cpu,
+                                  &g->rt_carveout_dma, g->rt_carveout_bytes, true);
+    } else {
+        nv_rs_platform_dma_free(g, g->rt_carveout_bytes, &g->rt_carveout_rec,
+                                &g->rt_carveout_cpu, &g->rt_carveout_dma);
+    }
+    g->rt_carveout_bytes = 0;
     g->fb_dma_published = false;
     g->acr_dma_published = false;
     g->acr_dma_pinned = false;
@@ -2759,11 +2823,10 @@ int nv_rs_platform_gr_bringup(struct nv_rs_platform_gpu *g)
         return -EINVAL;
     nv_rs_platform_regio(g, &io);
     memset(&g->gr, 0, sizeof(g->gr));
-    err = nv_rs_gv11b_gr_bringup(&io, &g->gr);
-    if (err == -EOPNOTSUPP && g->gr.ecc_enabled) {
-        dev_err(&g->pdev->dev,
-                "nvidia_rs: GV11B ECC fused on; SM ECC scrub is not implemented, refusing GR bring-up\n");
-        return err;
+    {
+        const struct firmware *net = g->fw_blobs[NV_RS_GV11B_FW_NETLIST];
+
+        err = nv_rs_gv11b_gr_bringup(&io, net ? net->data : NULL, net ? net->size : 0, &g->gr);
     }
     if (err < 0) {
         dev_err(&g->pdev->dev, "nvidia_rs: GV11B GR bring-up failed (%d)\n", err);
@@ -2776,6 +2839,99 @@ int nv_rs_platform_gr_bringup(struct nv_rs_platform_gpu *g)
              g->gr.fecs_ecc_corrected, g->gr.fecs_ecc_uncorrected);
     return 0;
 }
+
+#ifndef NV_RS_PLATFORM_HOST_FIXTURE
+extern int nv_rs_gv11b_runtime_activate(void *pci, void *kva, u64 iova, u64 bytes,
+                                        const u8 *netlist, size_t netlist_len, u64 main_ctx_size);
+extern int nv_rs_gv11b_runtime_deactivate(void *pci);
+extern u32 nv_rs_gv11b_events_start(void *pci, u32 gpu);
+extern void nv_rs_gv11b_events_stop(void *pci);
+extern void nv_rs_gv11b_events_release(void *pci);
+
+/* Retires the runtime engine and drops the register lease. The carveout stays allocated: the GPU
+ * may still reference it, so it is freed with the other bring-up DMA once the GPU is stopped. */
+static void nv_rs_platform_runtime_stop(struct nv_rs_platform_gpu *g)
+{
+    if (g->rt_events) {
+        nv_rs_gv11b_events_stop(g->rt_lease);
+        WRITE_ONCE(g->rt_events, false);
+        synchronize_irq((unsigned int)g->irq_nonstall);
+        nv_rs_gv11b_events_release(g->rt_lease);
+    }
+    if (g->rt_active) {
+        int err = nv_rs_gv11b_runtime_deactivate(g->rt_lease);
+
+        if (err < 0)
+            dev_warn(&g->pdev->dev, "nvidia_rs: GV11B runtime deactivate failed (%d)\n", err);
+        g->rt_active = false;
+    }
+    if (g->rt_lease) {
+        nv_rs_pci_platform_revoke(g->rt_lease);
+        nv_rs_pci_put(g->rt_lease);
+        g->rt_lease = NULL;
+    }
+}
+
+/* tegra_gv11b_runtime_mb: channels/GR contexts on a coherent carveout used as engine "VRAM". */
+static void nv_rs_platform_runtime_start(struct nv_rs_platform_gpu *g)
+{
+    const struct firmware *net = g->fw_blobs[NV_RS_GV11B_FW_NETLIST];
+    size_t bytes = (size_t)tegra_gv11b_runtime_mb << 20;
+    struct device *dev = &g->pdev->dev;
+    int err;
+
+    if (!tegra_gv11b_runtime_mb || !g->gr_ready || !g->rmapi_registered || !net)
+        return;
+    err = nv_rs_platform_dma_alloc(g, bytes, &g->rt_carveout_rec, &g->rt_carveout_cpu,
+                                   &g->rt_carveout_dma);
+    if (err < 0) {
+        dev_warn(dev, "nvidia_rs: GV11B runtime carveout of %u MiB unavailable (%d)\n",
+                 tegra_gv11b_runtime_mb, err);
+        return;
+    }
+    g->rt_carveout_bytes = bytes;
+    err = nv_rs_pci_open_platform(dev, g->bar0, g->bar0_len, g->bar0_phys, g->dma_bits,
+                                  nv_rs_rmapi_gpu_id_for_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS,
+                                                             NV_RS_PLAT_SLOT),
+                                  &g->rt_lease);
+    if (err < 0) {
+        /* The GPU never saw the carveout. */
+        nv_rs_platform_dma_free(g, bytes, &g->rt_carveout_rec, &g->rt_carveout_cpu,
+                                &g->rt_carveout_dma);
+        g->rt_carveout_bytes = 0;
+        dev_warn(dev, "nvidia_rs: GV11B runtime lease failed (%d)\n", err);
+        return;
+    }
+    err = nv_rs_gv11b_runtime_activate(g->rt_lease, g->rt_carveout_cpu, (u64)g->rt_carveout_dma,
+                                       (u64)bytes, net->data, net->size, g->gr.image_size);
+    if (err < 0) {
+        nv_rs_platform_runtime_stop(g);
+        dev_warn(dev, "nvidia_rs: GV11B runtime activation failed (%d)\n", err);
+        return;
+    }
+    g->rt_active = true;
+    /* nvgpu `enable_fifo_interrupts`: CIC stall unit FIFO (`mc_intr_pfifo_pending`). The
+     * runtime engine services it; the other units stay as the bring-up levels left them. */
+    writel(NV_RS_PMC_INTR_PFIFO, (volatile char __iomem *)g->bar0 + NV_RS_PMC_INTR_EN_SET_0);
+    /* libcuda's blocking waits end on RM events from the engines' non-stall interrupts. */
+    if (g->irq_nonstall > 0 && g->irq_nonstall_registered) {
+        u32 mask = nv_rs_gv11b_events_start(
+            g->rt_lease, nv_rs_rmapi_gpu_id_for_bdf(NV_RS_PLAT_DOMAIN, NV_RS_PLAT_BUS, NV_RS_PLAT_SLOT));
+
+        WRITE_ONCE(g->rt_events, mask != 0U);
+        dev_info(dev, "nvidia_rs: GV11B non-stall events mask=0x%x\n", mask);
+    }
+    dev_info(dev, "nvidia_rs: GV11B runtime up carveout=%u MiB iova=%pad\n",
+             tegra_gv11b_runtime_mb, &g->rt_carveout_dma);
+}
+#else
+static void nv_rs_platform_runtime_stop(struct nv_rs_platform_gpu *g) { (void)g; }
+static void nv_rs_platform_runtime_start(struct nv_rs_platform_gpu *g)
+{
+    (void)g;
+    (void)tegra_gv11b_runtime_mb;
+}
+#endif
 
 static void nv_rs_platform_teardown_interfaces(struct nv_rs_platform_gpu *g)
 {
@@ -2871,6 +3027,27 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         dev_err(dev, "nvidia_rs: GV11B clk_get fuse failed (%d)\n", err);
         goto fail_alloc;
     }
+    /* nvgpu gp10b_tegra_acquire_platform_clocks (tegra_gp10b_clocks): gpu 1 GHz, pwr 204 MHz,
+     * fuse at its maximum. Without a request BPMP leaves GPCCLK at its 114.75 MHz floor. */
+    if (g->clk_gpu) {
+        /* Above the stock 1377 MHz maximum (a raised BPMP DTB), step up 51 MHz at a time:
+         * one jump from the 114.75 MHz floor to 1581 MHz made the board power itself off
+         * (PMIC event recorder 0x40) on two runs, while the same rate reached in steps ran. */
+        unsigned long target = tegra_gv11b_gpcclk_khz ? tegra_gv11b_gpcclk_khz * 1000UL
+                                                      : 1000000000UL;
+        unsigned long rate = target < 1377000000UL ? target : 1377000000UL;
+
+        clk_set_rate(g->clk_gpu, rate);
+        while (rate < target) {
+            usleep_range(1000U, 2000U);
+            rate = rate + 51000000UL < target ? rate + 51000000UL : target;
+            clk_set_rate(g->clk_gpu, rate);
+        }
+    }
+    if (g->clk_pwr)
+        clk_set_rate(g->clk_pwr, 204000000UL);
+    if (g->clk_fuse)
+        clk_set_rate(g->clk_fuse, UINT_MAX);
     /* Tegra194 BPMP genpd (dev->pm_domain) owns GPU reset via MRQ_PG; direct MRQ_RESET returns -EINVAL. */
     if (!dev->pm_domain) {
         g->rst_gpu = devm_reset_control_get_optional(dev, "gpu");
@@ -3058,6 +3235,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         }
     }
     nv_rs_platform_hwmon_init(g);
+    nv_rs_platform_runtime_start(g);
     dev_info(dev,
              "nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d bringup=%u fw=%u bar2=0x%08x hwmon=%u fb=%u acr=%u gr=%u\n",
              g->boot0, g->boot42, g->dma_bits, g->irq_stall, tegra_gv11b_bringup,
@@ -3084,6 +3262,7 @@ static int nv_rs_platform_remove(struct platform_device *pdev)
     struct nv_rs_platform_gpu *g = platform_get_drvdata(pdev);
 
     if (g) {
+        nv_rs_platform_runtime_stop(g);
         mutex_lock(&g->access);
         WRITE_ONCE(g->removed, true);
         mutex_unlock(&g->access);

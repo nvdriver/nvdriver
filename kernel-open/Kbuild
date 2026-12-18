@@ -2,7 +2,9 @@
 include $(src)/compat_probes.mk
 obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
 ifneq ($(CONFIG_DRM),)
+ifeq ($(NV_RS_DRM_ATOMIC_STATE_HOOKS),y)
 obj-m += nvidia_rs_drm.o
+endif
 endif
 nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o
 nvidia_rs_drm-y := nvidia-drm/nvidia_rs_drm.o

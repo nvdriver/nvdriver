@@ -798,6 +798,22 @@ pub trait Engine {
         self.dummy_page(gpu)
     }
 
+    /// Whether the memory the engine allocates for itself (page tables, instance blocks,
+    /// [`Self::default_page_dir`]) is coherent system memory rather than video memory: a
+    /// zero-FB GPU (`GV11B`) has no video memory.
+    fn local_memory_is_sysmem(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Whether a GPU-cacheable system-memory mapping stays coherent with CPU writes. On
+    /// `GV11B` the GPU L2 is not invalidated by CPU stores, so a cached GPFIFO or pushbuffer
+    /// line goes stale (nvgpu maps its own sysmem buffers uncached, `nvgpu_dma_alloc_map_sys`);
+    /// there a mapping of pages the CPU caches is made volatile whatever the client asked for
+    /// (see `Node::map_dma_backing_to_engine`).
+    fn sysmem_cache_coherent(&self, gpu: u32) -> bool {
+        !self.local_memory_is_sysmem(gpu)
+    }
+
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
     /// `read_only`: the PTEs get READ_ONLY (MMU v2 bit 6).
@@ -2914,7 +2930,7 @@ impl<A: RmAlloc> Table<A> {
             PageDir {
                 address: pdb,
                 entries: 0,
-                sysmem: false,
+                sysmem: engine.local_memory_is_sysmem(request.gpu),
             }
         } else {
             cleanup_rm_group(self, engine);
@@ -3242,6 +3258,7 @@ impl<A: RmAlloc> Table<A> {
         let shares = &self.shares;
         let group = physical.group;
         let dummy = engine.dummy_page(gpu);
+        let dummy_sysmem = engine.local_memory_is_sysmem(gpu);
         let mut space_of = |veid: u32| {
             if physical.legacy {
                 return Ok((veid < LEGACY_SUBCONTEXTS).then_some(base));
@@ -3252,7 +3269,9 @@ impl<A: RmAlloc> Table<A> {
             if physical.subcontexts >> veid & 1 == 0 {
                 // The zombie-subcontext workaround: VEID 0 points at the dummy page
                 // while no context share holds it.
-                return Ok(dummy.filter(|_| veid == 0).map(image::dummy_words));
+                return Ok(dummy
+                    .filter(|_| veid == 0)
+                    .map(|address| image::dummy_words(address, dummy_sysmem)));
             }
             // Another context share of the group, in its own address space. (Not in
             // the executed cases.)

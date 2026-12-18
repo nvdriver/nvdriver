@@ -14,7 +14,7 @@ use nv_rs_core::{
         gv11b_acr::{self, LsFalcon, LsFalconFw, PmuInstBlock, SysAperture, Wpr1},
         gv11b_dvfs,
         gv11b_fb::{self, Gv11bFbSysmem},
-        gv11b_fw, gv11b_gr, registers,
+        gv11b_fifo, gv11b_fw, gv11b_golden, gv11b_gr, gv11b_gr_init, registers,
     },
     mmu::{bar2, ramin::Aperture},
 };
@@ -257,7 +257,7 @@ fn valid_opt_out<T>(out: *mut T) -> bool {
     out.is_null() || out.is_aligned()
 }
 
-unsafe fn byte_slice<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
+pub(crate) unsafe fn byte_slice<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
     if bytes.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
@@ -730,20 +730,21 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     }
 }
 
-/// GR bring-up: GV11B GR register deltas, FECS/GPCCS start + ctxsw-ready handshake
-/// (context image/zcull/preempt/PM sizes), then ECC status and FECS ECC counts.
+/// GR bring-up in nvgpu order: PFIFO reset and CE init, `gr_init_prepare_hw_impl`
+/// (interrupts, FIFO access, netlist non-context loads, memory scrubbing, idle), FECS/GPCCS
+/// start + ctxsw-ready handshake (context image/zcull/preempt/PM sizes), `gr_init_setup_hw`
+/// (including the SM ECC scrub of an ECC part, `out.ecc_enabled`), then ECC status and FECS
+/// ECC counts.
 ///
-/// FECS/GPCCS must already have been bootstrapped by the HS ACR. When the
-/// `fuse_opt_ecc_en` fuse is set, returns `-EOPNOTSUPP` before touching GR: the
-/// SM ECC scrub task masks `gv11b_gr::scrub_gv11b_ecc_if_enabled` needs are not
-/// yet derived, and GR must not run on unscrubbed SM RAMs. `out.ecc_enabled` is
-/// written in that case.
+/// FECS/GPCCS must already have been bootstrapped by the HS ACR.
 ///
 /// # Safety
 /// `io` and `out` must be valid, aligned pointers for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
     io: *const Gv11bRegIo,
+    netlist: *const u8,
+    netlist_len: usize,
     out: *mut Gv11bGrState,
 ) -> i32 {
     if out.is_null() || !out.is_aligned() {
@@ -756,16 +757,45 @@ pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
         return EINVAL;
     }
     let mut state = Gv11bGrState::default();
+    // nvgpu takes PFIFO out of reset in early init (`gv11b_init_fifo_reset_enable_hw`),
+    // before GR init: the host-to-FE interface must not be reset under an initialised GR.
+    let st = gv11b_fifo::reset_enable_hw(&mut io);
+    if st != NvStatus::OK || io.err != 0 {
+        return gr_errno(st, &io);
+    }
+    // nvgpu `nvgpu_finalize_poweron`: CE init follows FIFO init, before GR.
+    let st = gv11b_fifo::ce_init_support(&mut io);
+    if st != NvStatus::OK || io.err != 0 {
+        return gr_errno(st, &io);
+    }
+    // An ECC part is scrubbed in `gr_init_setup_hw` (`gv11b_gr_init_ecc_scrub_reg`).
     match gv11b_gr::gv11b_ecc_enabled(&mut io) {
-        Ok(false) => {}
-        Ok(true) => {
-            state.ecc_enabled = 1;
-            unsafe { out.write(state) };
-            return EOPNOTSUPP;
-        }
+        Ok(enabled) => state.ecc_enabled = u8::from(enabled),
         Err(st) => return gr_errno(st, &io),
     }
-    let st = gv11b_gr::apply_gv11b_gr_deltas(&mut io);
+    // nvgpu `gr_init_prepare_hw_impl`: GR interrupts and FIFO access on, then the netlist
+    // non-context loads, then memory scrubbing and GR idle.
+    let st = gv11b_gr_init::enable_interrupts_and_fifo_access(&mut io);
+    if st != NvStatus::OK || io.err != 0 {
+        return gr_errno(st, &io);
+    }
+    let cfg = match gv11b_golden::read_config(&mut io) {
+        Ok(cfg) if io.err == 0 => cfg,
+        Ok(_) => return io.errno(EIO),
+        Err(st) => return gr_errno(st, &io),
+    };
+    // nvgpu `prepare_hw`: the netlist non-context loads, before FECS/GPCCS start.
+    // The caller keeps the firmware loaded for the call.
+    if let Some(bytes) = unsafe { byte_slice(netlist, netlist_len) } {
+        let Ok(parsed) = gv11b_fw::parse_netlist(bytes) else {
+            return EINVAL;
+        };
+        gv11b_golden::load_non_ctx(&mut io, &gv11b_golden::Gv11bNetlistLists::from_netlist(&parsed));
+        if io.err != 0 {
+            return io.errno(EIO);
+        }
+    }
+    let st = gv11b_gr_init::prepare_hw_after_non_ctx(&mut io, &cfg);
     if st != NvStatus::OK || io.err != 0 {
         return gr_errno(st, &io);
     }
@@ -778,6 +808,18 @@ pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
     state.zcull_size = sizes.zcull;
     state.preempt_size = sizes.preempt;
     state.pm_size = sizes.pm;
+    // `nvgpu_gr_init_support` after the ctxsw falcons boot: `gr_init_setup_hw`.
+    let ecc = match gv11b_gr_init::detect_ecc_units(&mut io) {
+        Ok(ecc) if io.err == 0 => ecc,
+        Ok(_) => return io.errno(EIO),
+        Err(st) => return gr_errno(st, &io),
+    };
+    if let Err((_, st)) = gv11b_gr_init::setup_hw(&mut io, &cfg, ecc) {
+        return gr_errno(st, &io);
+    }
+    if io.err != 0 {
+        return io.errno(EIO);
+    }
     match gv11b_gr::read_gv11b_ecc_status(&mut io) {
         Ok(words) => state.ecc_status = words,
         Err(st) => return gr_errno(st, &io),
@@ -1082,6 +1124,17 @@ mod bringup_tests {
                 PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS,
             );
             g.regs.insert(gv11b_acr::FUSE_OPT_PRIV_SEC_EN, 1);
+            // One GPC with four TPCs, four zcull banks and one PES (`gv11b_golden::read_config`):
+            // top_num_gpcs, ringmaster enum_gpc, top_tpc_per_gpc, gpc0 fs_gpc, gpc0 pes0 mask.
+            for (reg, value) in [
+                (0x2_2430, 1),
+                (0x12_0078, 1),
+                (0x2_2434, 4),
+                (0x50_2608, 4 | (4 << 16)),
+                (0x50_0c30, 0xf),
+            ] {
+                g.regs.insert(reg, value);
+            }
             // 0x100 IMEM blocks (64 KiB), 0x40 DMEM blocks (16 KiB).
             g.regs.insert(PMU_HWCFG, 0x100 | (0x40 << 9));
             // `fb_mmu_wpr_info` lo/hi encodings for WPR1 = [WPR1_START, WPR1_END).
@@ -1712,11 +1765,11 @@ mod bringup_tests {
     }
 
     #[test]
-    fn gr_bringup_handshakes_and_refuses_unscrubbed_ecc() {
+    fn gr_bringup_handshakes_and_scrubs_ecc() {
         let mut gpu = FakeGpu::new();
         let io = regio(&mut gpu);
         let mut state = Gv11bGrState::default();
-        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) }, 0);
+        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, ptr::null(), 0, &mut state) }, 0);
         assert_eq!(
             (
                 state.image_size,
@@ -1740,27 +1793,25 @@ mod bringup_tests {
         gpu.regs.insert(gv11b_gr::FUSE_OPT_ECC_EN, 1);
         let io = regio(&mut gpu);
         let mut state = Gv11bGrState::default();
-        assert_eq!(
-            unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) },
-            EOPNOTSUPP
-        );
+        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, ptr::null(), 0, &mut state) }, 0);
         assert_eq!(state.ecc_enabled, 1);
+        // `gv11b_gr_init_ecc_scrub_reg`: the LRF scrub goes out to the broadcast register.
         assert!(
-            gpu.writes.is_empty(),
-            "GR untouched when ECC scrub is required"
+            !gpu.wrote(gv11b_gr::GV11B_SM_ECC_CONTROL_REGS[0]).is_empty(),
+            "ECC part is scrubbed"
         );
 
         let mut gpu = FakeGpu::new();
         gpu.fail_read = Some(gv11b_gr::FUSE_OPT_ECC_EN);
         let io = regio(&mut gpu);
-        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) }, ENODEV);
+        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, ptr::null(), 0, &mut state) }, ENODEV);
 
         // If FECS_MAILBOX0 write fails (even when FECS_MAILBOX0 already reads MAILBOX_PASS),
         // CbIo must short-circuit all subsequent writes and reads and return the recorded errno.
         let mut gpu = FakeGpu::new();
         gpu.fail_write = Some(gr_golden::FECS_MAILBOX0);
         let io = regio(&mut gpu);
-        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) }, ENODEV);
+        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, ptr::null(), 0, &mut state) }, ENODEV);
         assert!(gpu.wrote(gv11b_gr::FECS_MAILBOX1).is_empty());
         assert!(gpu.wrote(gv11b_gr::FECS_MAILBOX6).is_empty());
         assert!(gpu.wrote(gv11b_gr::FECS_CPUCTL_ALIAS).is_empty());
@@ -1774,9 +1825,9 @@ mod bringup_tests {
             delay_us: None,
             ..regio(&mut gpu)
         };
-        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, &mut state) }, EINVAL);
+        assert_eq!(unsafe { nv_rs_gv11b_gr_bringup(&io, ptr::null(), 0, &mut state) }, EINVAL);
         assert_eq!(
-            unsafe { nv_rs_gv11b_gr_bringup(&io, ptr::null_mut()) },
+            unsafe { nv_rs_gv11b_gr_bringup(&io, ptr::null(), 0, ptr::null_mut()) },
             EINVAL
         );
     }

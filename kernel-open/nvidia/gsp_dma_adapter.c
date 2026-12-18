@@ -9,6 +9,7 @@
 #include <linux/vmalloc.h>
 #include <asm/barrier.h>
 #include "gsp_dma_adapter.h"
+#include "nv_rs_compat.h"
 #include "pci_adapter.h"
 
 extern void *nv_rs_pci_pdev(struct nv_rs_pci *p);

@@ -29,9 +29,10 @@ use nv_rs_abi::NvStatus;
 /// Status of an expired original timeout check.
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 /// Value of NV_PBUS_BAR2_BLOCK the bind writes is `bar2::encode_bind`.
-const BAR2_BLOCK: u32 = 0x1714;
-const BIND_STATUS: u32 = 0x1710;
-const BAR2_BIND_BUSY: u32 = 0xc;
+pub const BAR2_BLOCK: u32 = 0x1714;
+/// `NV_PBUS_BIND_STATUS`; `BAR2_BIND_BUSY` are its BAR2 pending and outstanding bits.
+pub const BIND_STATUS: u32 = 0x1710;
+pub const BAR2_BIND_BUSY: u32 = 0xc;
 const WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x70_0000;
 const PRAMIN_BYTES: u64 = 0x10_0000;

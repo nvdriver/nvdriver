@@ -683,5 +683,8 @@ pub mod gv11b_acr;
 pub mod gv11b_bringup;
 pub mod gv11b_dvfs;
 pub mod gv11b_fb;
+pub mod gv11b_fifo;
 pub mod gv11b_fw;
+pub mod gv11b_golden;
 pub mod gv11b_gr;
+pub mod gv11b_gr_init;

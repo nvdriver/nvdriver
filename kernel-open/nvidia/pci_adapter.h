@@ -11,6 +11,10 @@ struct nv_rs_pci;
 /* Called only by this driver's PCI probe, after Linux has assigned ownership.
  * Does not initialize engines or claim CUDA readiness. */
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
+int nv_rs_pci_open_platform(struct device *dev, void __iomem *bar0, u64 bar0_len, u64 bar0_phys,
+                            unsigned int dma_bits, u32 gpu_id, struct nv_rs_pci **out);
+void nv_rs_pci_platform_revoke(struct nv_rs_pci *p);
+u32 nv_rs_pci_platform_gpu_id(struct nv_rs_pci *p);
 /* Linux resource index of GPU BAR0 (0), BAR1 (1) or BAR3 (2); see pci_adapter.c. */
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 /* enable_resizable_bar: whether probe resizes BAR1 (false in builds without the ReBAR path). */

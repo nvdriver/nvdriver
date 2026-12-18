@@ -106,6 +106,12 @@ pub trait Io {
     fn read32(&mut self, offset: u32) -> u32;
     fn write32(&mut self, offset: u32, value: u32);
     fn delay_us(&mut self, microseconds: u32);
+    /// A write whose rejection (an unaligned or out-of-range offset) the caller must see.
+    /// Implementations that cannot reject a write keep this default.
+    fn write32_checked(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.write32(offset, value);
+        Ok(())
+    }
 }
 
 /// Instance-block target field (bits 29:28) of the FECS operand; same
@@ -349,14 +355,32 @@ pub fn fecs_golden_save<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     fecs_save(io, inst_block_phys, FECS_METHOD_GOLDEN_SAVE)
 }
 
+/// [`fecs_golden_save`] for an instance block in `aperture`.
+pub fn fecs_golden_save_with_aperture<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    aperture: Aperture,
+) -> NvStatus {
+    fecs_save_with_aperture(io, inst_block_phys, aperture, FECS_METHOD_GOLDEN_SAVE)
+}
+
 /// `_nv033702rm`: unloads the scratch context via FECS bind (method `0x03`) +
 /// save/unload (method `0x01`), then clears bit 31 of `0x409b00` (`GR_CUR_CTX`).
 pub fn fecs_unload_ctx<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
-    let st = fecs_bind(io, inst_block_phys);
+    fecs_unload_ctx_with_aperture(io, inst_block_phys, Aperture::Video)
+}
+
+/// [`fecs_unload_ctx`] for an instance block in `aperture`.
+pub fn fecs_unload_ctx_with_aperture<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    aperture: Aperture,
+) -> NvStatus {
+    let st = fecs_bind_with_aperture(io, inst_block_phys, aperture);
     if st != NvStatus::OK {
         return st;
     }
-    let st = fecs_save(io, inst_block_phys, FECS_METHOD_SAVE);
+    let st = fecs_save_with_aperture(io, inst_block_phys, aperture, FECS_METHOD_SAVE);
     let cur = io.read32(GR_CUR_CTX);
     io.write32(GR_CUR_CTX, cur & 0x7fff_ffff);
     st
@@ -690,6 +714,18 @@ pub fn create_golden_diag<I: Io>(
     regions: &GoldenRegions<'_>,
     global_cbs: &GlobalCtxBuffers,
 ) -> GoldenOutcome {
+    create_golden_diag_with_aperture(io, inst_block_phys, Aperture::Video, regions, global_cbs)
+}
+
+/// [`create_golden_diag`] for a scratch instance block in `aperture` (system memory on a
+/// zero-FB GPU).
+pub fn create_golden_diag_with_aperture<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    aperture: Aperture,
+    regions: &GoldenRegions<'_>,
+    global_cbs: &GlobalCtxBuffers,
+) -> GoldenOutcome {
     let finish = |io: &mut I, status: NvStatus, step: u32| GoldenOutcome {
         status,
         step,
@@ -704,7 +740,7 @@ pub fn create_golden_diag<I: Io>(
     if st != NvStatus::OK {
         return finish(io, st, 2);
     }
-    let st = fecs_bind(io, inst_block_phys);
+    let st = fecs_bind_with_aperture(io, inst_block_phys, aperture);
     if st != NvStatus::OK {
         return finish(io, st, 3);
     }
@@ -712,12 +748,12 @@ pub fn create_golden_diag<I: Io>(
     if st != NvStatus::OK {
         return finish(io, st, 4);
     }
-    let st = fecs_golden_save(io, inst_block_phys);
+    let st = fecs_golden_save_with_aperture(io, inst_block_phys, aperture);
     if st != NvStatus::OK {
         return finish(io, st, 5);
     }
     // `_nv033702rm`: unload scratch context and clear GR_CUR_CTX valid bit 31.
-    let st = fecs_unload_ctx(io, inst_block_phys);
+    let st = fecs_unload_ctx_with_aperture(io, inst_block_phys, aperture);
     if st != NvStatus::OK {
         return finish(io, st, 6);
     }

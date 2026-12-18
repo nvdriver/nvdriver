@@ -7,6 +7,24 @@ ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | gre
 ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
 endif
 
+# Interfaces newer than the 5.10 Jetson kernels; fallbacks in kernel-open/nvidia/nv_rs_compat.h.
+ifeq ($(shell grep -q 'pci_rebar_get_possible_sizes' $(NV_RS_PCI_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_PCI_REBAR_SIZES
+endif
+ifeq ($(shell grep -q 'sg_alloc_table_from_pages_segment' $(srctree)/include/linux/scatterlist.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_SG_ALLOC_TABLE_FROM_PAGES_SEGMENT
+endif
+ifeq ($(shell grep -q 'is_swiotlb_force_bounce' $(srctree)/include/linux/swiotlb.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_IS_SWIOTLB_FORCE_BOUNCE
+endif
+ifeq ($(shell grep -qw 'dma_resv_wait_timeout' $(srctree)/include/linux/dma-resv.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_RESV_WAIT_TIMEOUT
+endif
+# The DRM driver needs the atomic helper hooks that take the atomic state container (5.13:
+# struct drm_atomic_state, renamed struct drm_atomic_commit later, see NV_RS_HAVE_DRM_ATOMIC_COMMIT);
+# on older kernels (the 5.10 Jetson kernels, whose display is the Tegra one) it is not built.
+NV_RS_DRM_ATOMIC_STATE_HOOKS := $(if $(wildcard $(srctree)/include/drm/drm_gem_atomic_helper.h),$(shell grep -A1 'atomic_check.*struct drm_plane \*plane,' $(srctree)/include/drm/drm_modeset_helper_vtables.h 2>/dev/null | grep -Eq 'drm_atomic_(state|commit)' && echo y))
+
 NV_RS_TIMER_H := $(srctree)/include/linux/timer.h
 ifeq ($(shell grep -q 'timer_delete_sync' $(NV_RS_TIMER_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_TIMER_DELETE_SYNC

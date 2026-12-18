@@ -6,6 +6,7 @@
 #include <linux/sched.h>
 #include <linux/printk.h>
 #include "scheduling_adapter.h"
+#include "nv_rs_compat.h"
 u32 nv_rs_os_context(void)
 {
     return (in_hardirq()?1:0) | (in_interrupt()?2:0) |

@@ -1608,6 +1608,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !self.classes.memory.mapping_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // See `Engine::sysmem_cache_coherent`: on a zero-FB GPU the L2 does not see CPU stores,
+        // so pages the CPU maps (pushbuffers, GPFIFOs, notifiers) stop being GPU-cacheable and
+        // every later GPU mapping of them, RM or UVM, is volatile.
+        if matches!(object.backing, Backing::System { .. })
+            && self
+                .gpus
+                .facts(object.gpu)
+                .is_some_and(|gpu| gpu.is_zero_fb())
+            && let Some(memory::Object {
+                backing: Backing::System { gpu_cacheable, .. },
+                ..
+            }) = self.classes.memory.find_mut(client, handle)
+        {
+            *gpu_cacheable = false;
+        }
         match object.backing {
             Backing::System { pages, .. } => {
                 let flags = match memory::map_direct(flags) {
@@ -2814,6 +2829,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let st = match backing {
             Backing::System {
                 pages,
+                cache,
                 gpu_cacheable,
                 shared,
                 pte_kind,
@@ -2838,7 +2854,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         pte_kind,
                         // shared pages and a GPU's RUSD buffer (written by GSP-RM) map read-only
                         read_only || shared || self.classes.rusd.is_buffer(plan.mem.gpu, pages),
-                        volatile,
+                        // Without CPU/GPU-L2 coherence pages the CPU caches (NV_MEMORY_CACHED
+                        // = 0) or maps (`gpu_cacheable` cleared by `map_memory`) bypass the GPU
+                        // L2 whatever the map flags ask; unmapped "device" memory stays cached.
+                        volatile
+                            || ((cache == 0 || !gpu_cacheable)
+                                && !engine.sysmem_cache_coherent(plan.gpu)),
                         plan.dma_sparse,
                     )
                 } else {
@@ -2864,7 +2885,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.map_len.div_ceil(0x1000),
                         pte_kind,
                         read_only,
-                        volatile,
+                        volatile || !engine.sysmem_cache_coherent(plan.gpu),
                         plan.dma_sparse,
                     )
                 } else {

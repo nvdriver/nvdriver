@@ -1919,14 +1919,17 @@ impl Gv100 {
         );
     }
 
-    fn unmask_hw(&self) -> i32 {
+    /// Enables our non-stall bits; `msi` re-arms the PCIe MSI first (a V100; GV11B has no XVE).
+    fn unmask_hw(&self, msi: bool) -> i32 {
         let m = self.mask.load(Ordering::Acquire);
         if m == 0 {
             return ENODEV;
         }
         self.on.store(true, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
-        wr(pci, MSI_REARM, 0);
+        if msi {
+            wr(pci, MSI_REARM, 0);
+        }
         wr(pci, PMC_INTR_EN_SET_NONSTALL, m);
         0
     }
@@ -1982,7 +1985,7 @@ unsafe extern "C" fn gv100_mask(ctx: *mut c_void) -> i32 {
 }
 
 unsafe extern "C" fn gv100_unmask(ctx: *mut c_void) -> i32 {
-    unsafe { (*ctx.cast::<Gv100>()).unmask_hw() }
+    unsafe { (*ctx.cast::<Gv100>()).unmask_hw(true) }
 }
 
 static GV100_OPS: IrqCallbacks = IrqCallbacks {
@@ -2023,7 +2026,7 @@ unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
             // Even when the inner stall servicer refuses unmask (e.g. PGRAPH is
             // quarantined by the storm breaker), restore and keep the shared Linux IRQ
             // line armed so healthy GV100 non-stall RM completion events keep firing.
-            return e.unmask_hw();
+            return e.unmask_hw(true);
         }
         r
     }
@@ -2220,6 +2223,93 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
         );
         rc
     }
+}
+
+// ---- GV11B ----
+//
+// Tegra GV11B has GV100's PMC non-stall tree and sources (nvgpu `gv11b_mc_intr_nonstall`: `mc_intr_r(1)` 0x104, the
+// engine bits from `top_device_info`; `gr_intr_nonstall_r` 0x400120, `ce_intr_status_r(i)` 0x104410 + 128 i), on
+// the SoC's own "nonstall" interrupt line (device tree `interrupt-names`) instead of a PCIe MSI: there is no XVE to
+// re-arm. platform_driver.c calls these from that line's handlers while the runtime engine is up; the entry is the
+// V100 table's, keyed and owned by the runtime's register lease.
+
+/// The GV11B entry of the lease `pci`, if started.
+fn gv11b_entry(pci: *mut c_void) -> Option<&'static Gv100> {
+    if pci.is_null() {
+        return None;
+    }
+    GV100
+        .0
+        .iter()
+        .map(|cell| unsafe { &*cell.get() })
+        .find(|e| e.pci.load(Ordering::Acquire) == pci && e.owner == pci)
+}
+
+/// Starts RM events for the GV11B runtime on lease `pci` (RM GPU id `gpu`): enables GR's and the copy engines'
+/// non-stall bits. Returns the enabled `NV_PMC_INTR(1)` mask, 0 when events are off or no source was found.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_start(pci: *mut c_void, gpu: u32) -> u32 {
+    if !unsafe { nv_rs_ga10x_events_enabled() } || pci.is_null() {
+        return 0;
+    }
+    let Some(e) = gv100_entry(pci, gpu) else {
+        return 0;
+    };
+    e.owner = pci;
+    e.inner = None;
+    e.inner_ctx = core::ptr::null_mut();
+    if e.unmask_hw(false) != 0 {
+        gv100_owner_closed(pci);
+        return 0;
+    }
+    e.mask.load(Ordering::Acquire)
+}
+
+/// Hard IRQ of the "nonstall" line: [`HANDLED`] / [`WAKE_THREAD`] when one of our sources was pending, else
+/// [`NONE`] (the caller's own handling goes on).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_top(pci: *mut c_void) -> u32 {
+    match gv11b_entry(pci) {
+        Some(e) if e.on.load(Ordering::Acquire) && e.top() => {
+            if e.pending.load(Ordering::Acquire) != 0 {
+                WAKE_THREAD
+            } else {
+                HANDLED
+            }
+        }
+        _ => NONE,
+    }
+}
+
+/// IRQ thread of the "nonstall" line: posts the slots the hard IRQ could not.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_thread(pci: *mut c_void) {
+    if let Some(e) = gv11b_entry(pci) {
+        if e.on.load(Ordering::Acquire) {
+            post(
+                e.gpu.load(Ordering::Acquire),
+                &e.pending,
+                &e.on,
+                &e.posts,
+                &e.busy,
+            );
+        }
+    }
+}
+
+/// Stops the events of lease `pci` and disables their bits. The caller then waits for the line's handlers
+/// (`synchronize_irq`) before [`nv_rs_gv11b_events_release`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_stop(pci: *mut c_void) {
+    if let Some(e) = gv11b_entry(pci) {
+        e.mask_hw();
+    }
+}
+
+/// Frees the entry of lease `pci` once no handler can reach it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gv11b_events_release(pci: *mut c_void) {
+    gv100_owner_closed(pci);
 }
 
 #[cfg(test)]

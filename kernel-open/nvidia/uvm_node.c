@@ -25,6 +25,10 @@
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
+#include "nv_rs_compat.h"
+#ifndef NV_RS_UVM_GFP_ACCOUNT
+#define NV_RS_UVM_GFP_ACCOUNT __GFP_ACCOUNT
+#endif
 
 #define NV_RS_UVM_MAP_EXTERNAL_ALLOCATION 0x21
 struct nv_rs_external_map_diagnostic {
@@ -216,6 +220,14 @@ extern void nv_rs_uvm_dma_release_storage(void);
 
 /* Leaf mutex serializing Rust's `UvmCpuDmaLedger` (never acquires uvm or rmapi locks). */
 static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
+
+/* `uvm_cpu_num_va_bits()`: fls64(TASK_SIZE - 1) + 1 (48 on x86-64 with four-level
+ * paging, 49 on arm64 with 48-bit VA). */
+u8 nv_rs_uvm_cpu_va_bits(void);
+u8 nv_rs_uvm_cpu_va_bits(void)
+{
+    return (u8)(fls64(TASK_SIZE - 1) + 1);
+}
 
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
@@ -544,7 +556,7 @@ int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
     struct page *p;
     if (!phys_out || !cpu_out)
         return -EINVAL;
-    p = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+    p = alloc_page(GFP_KERNEL | NV_RS_UVM_GFP_ACCOUNT | __GFP_ZERO);
     if (!p)
         return -ENOMEM;
     *phys_out = (u64)PFN_PHYS(page_to_pfn(p));

@@ -303,6 +303,8 @@ impl GpuTable {
             let flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
                 mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
+                // gpumgrGetGpuInfoV2: a zero-FB GPU is SOC with SOC_TYPE IGPU.
+                zero_fb: gpu.facts.as_ref().is_some_and(|f| f.is_zero_fb()),
                 ..IdFlags::default()
             };
             gpu.attached = Some(AttachedGpu {
@@ -517,7 +519,11 @@ impl GpuTable {
         self.gpus
             .iter()
             .flatten()
-            .find(|gpu| gpu.facts.as_ref().is_some_and(|f| &f.uuid == uuid))
+            .find(|gpu| {
+                gpu.facts
+                    .as_ref()
+                    .is_some_and(|f| crate::le::idx::eq(&f.effective_uuid(gpu.card.gpu_id), uuid))
+            })
             .map(|gpu| (gpu.card.minor_number, gpu.card.gpu_id))
     }
     /// PCI BAR0 physical base address of a GPU, if present and non-zero.

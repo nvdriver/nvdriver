@@ -1191,6 +1191,10 @@ static void test_platform_hwmon_live_poll(void)
     memset(&sample, 0, sizeof(sample));
     assert(nv_rs_mock_hwmon_poll_fn(nv_rs_mock_hwmon_poll_cookie, &sample) == 0);
     assert(sample.gpc_mhz == 675U);
+    /* nvgpu tegra_gp10b_clocks: the probe requests gpu 1 GHz, pwr 204 MHz, fuse max. */
+    assert(c_gpu.requested_hz == 1000000000UL);
+    assert(c_pwr.requested_hz == 204000000UL);
+    assert(c_fuse.requested_hz == UINT_MAX);
     assert(sample.power_cap_uw == 15000000ULL);
     assert(sample.temp_max_mc == 95000);
     assert(sample.temp_crit_mc == 105000);

@@ -410,6 +410,12 @@ pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
     }
 }
 
+// PCI lease queries (`pci_adapter.c`): one declaration for every caller in this module.
+unsafe extern "C" {
+    fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+}
+
 // hwmon and RM API power-cap publication (`kernel-open/nvidia`): one declaration for every caller in this module.
 unsafe extern "C" {
     fn nv_rs_hwmon_update_sample(
@@ -425,6 +431,11 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_lock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_unlock();
+    /// The outer RM API lock; release it before taking the node lock (see `deactivate_runtime`).
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rm_api_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rm_api_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
@@ -1247,6 +1258,8 @@ pub(crate) struct ExternalMemory {
     pub pte_kind: u8,
     pub device_read_only: bool,
     pub gpu_cacheable: bool,
+    /// The CPU maps the pages cached: `NV_MEMORY_CACHED` system memory and pinned user pages.
+    pub cpu_cached: bool,
 }
 
 /// Cross-node lookup of a `0x3e` sysmem, `0x40` video, or `0x71` OS-descriptor memory object
@@ -1256,18 +1269,20 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
     use nv_rs_core::rmapi::memory::Backing;
     unsafe {
         let obj = RMAPI_NODE_PTR.as_ref()?.classes.memory.find(client, handle)?;
-        let (is_video, address, pte_kind, read_only, gpu_cacheable) = match obj.backing {
+        let (is_video, address, pte_kind, read_only, gpu_cacheable, cpu_cached) = match obj.backing
+        {
             Backing::System {
                 pages,
+                cache,
                 gpu_cacheable,
                 ..
-            } => (false, pages, 0, false, gpu_cacheable),
+            } => (false, pages, 0, false, gpu_cacheable, cache == 0),
             Backing::UserPages {
                 pages, writable, ..
-            } => (false, pages, 0, !writable, false),
+            } => (false, pages, 0, !writable, false, true),
             Backing::Video {
                 offset, pte_kind, ..
-            } => (true, offset, pte_kind, false, true),
+            } => (true, offset, pte_kind, false, true, false),
             _ => return None,
         };
         Some(ExternalMemory {
@@ -1278,6 +1293,7 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
             pte_kind,
             device_read_only: obj.device_read_only || read_only,
             gpu_cacheable,
+            cpu_cached,
         })
     }
 }
@@ -2376,6 +2392,35 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     nv_rs_core::rmapi::status::OK
 }
 
+/// Whether `gpu`'s engine keeps its "video memory" in system memory (the `GV11B` zero-FB
+/// carveout), so context and global buffers are mapped with a system aperture.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_local_memory_is_sysmem(gpu: u32) -> bool {
+    unsafe {
+        nv_rs_core::rmapi::channel::Engine::local_memory_is_sysmem(
+            &*ptr::addr_of!(LIVE_ENGINES),
+            gpu,
+        )
+    }
+}
+
+/// `Engine::sysmem_cache_coherent` of `gpu`'s engine.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_sysmem_cache_coherent(gpu: u32) -> bool {
+    unsafe {
+        nv_rs_core::rmapi::channel::Engine::sysmem_cache_coherent(
+            &*ptr::addr_of!(LIVE_ENGINES),
+            gpu,
+        )
+    }
+}
+
+/// [`gpu_local_memory_is_sysmem`] for the GPU of a channel.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_local_memory_is_sysmem(client: u32, handle: u32) -> bool {
+    unsafe { channel_gpu_id(client, handle).is_ok_and(|gpu| gpu_local_memory_is_sysmem(gpu)) }
+}
+
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
 /// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
@@ -2565,7 +2610,6 @@ pub(crate) unsafe fn stop_channel_context(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
     unsafe extern "C" {
-        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
         fn nv_rs_pci_retain_removed_dma(pci: *mut core::ffi::c_void);
     }
     let _guard = unsafe { RmapiNodeLockGuard::acquire() };
@@ -2661,9 +2705,6 @@ struct PciPromRegs {
 #[cfg(not(nv_rs_edu_guest))]
 impl nv_rs_core::gpu::registers::RegisterIo for PciPromRegs {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
-        unsafe extern "C" {
-            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-        }
         let mut v = 0u32;
         if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut v) } != 0 {
             return Err(nv_rs_abi::NvStatus(0x25));
@@ -2761,9 +2802,6 @@ unsafe fn apply_live_inforom_retired_pages(
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
-    unsafe extern "C" {
-        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-    }
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
     let recovered =
@@ -2837,6 +2875,70 @@ mod recovery_tests {
     }
 }
 
+/// Zero-FB counterpart of [`activate_runtime`] for a platform GPU (`GV11B`): the engine's
+/// "VRAM" is `carveout`, there is no BAR1, no video heap for RM clients and no NVLink.
+///
+/// The GPU is already published when this runs, so ioctls and the platform interrupt service
+/// can reach `RMAPI_NODE_PTR` and `LIVE_ENGINES`: they are changed under the node lock, taken
+/// with the same order as `deactivate_runtime` (outer RM API lock released first).
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`; `pci` is a live platform lease.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn activate_runtime_zero_fb(
+    pci: *mut core::ffi::c_void,
+    main_ctx_size: u64,
+    carveout: crate::rmapi_engine::ZeroFbCarveout,
+    golden: &nv_rs_core::gpu::gv11b_golden::Gv11bNetlistLists<'_>,
+) -> Result<(), i32> {
+    // SAFETY: the caller holds the RM API lock released here and retaken below; every return
+    // of `activate_runtime_zero_fb_locked` comes back here, so both locks are balanced.
+    unsafe {
+        nv_rs_rm_api_unlock();
+        nv_rs_rmapi_node_lock();
+        let result = activate_runtime_zero_fb_locked(pci, main_ctx_size, carveout, golden);
+        nv_rs_rmapi_node_unlock();
+        nv_rs_rm_api_lock();
+        result
+    }
+}
+
+/// [`activate_runtime_zero_fb`] with the node lock held.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn activate_runtime_zero_fb_locked(
+    pci: *mut core::ffi::c_void,
+    main_ctx_size: u64,
+    carveout: crate::rmapi_engine::ZeroFbCarveout,
+    golden: &nv_rs_core::gpu::gv11b_golden::Gv11bNetlistLists<'_>,
+) -> Result<(), i32> {
+    // SAFETY: the node lock is held (caller), so the node and engine pool are not shared.
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return Err(-19);
+        }
+        let node = &mut *node_ptr;
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return Err(-19);
+        }
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        engines.activate_zero_fb(
+            gpu_id,
+            pci,
+            main_ctx_size,
+            carveout,
+            golden,
+            &node.classes.channels,
+        )?;
+        if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            facts.gv100_gr_static_info_loaded = engines.by_gpu(gpu_id).is_some();
+            facts.video = None;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
@@ -2850,10 +2952,6 @@ pub(crate) unsafe fn activate_runtime(
     bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
 ) -> Result<(), i32> {
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-        }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return Err(-19);
@@ -3045,10 +3143,6 @@ pub(crate) unsafe fn update_live_telemetry(
     hw_volt_uv: Option<u32>,
 ) {
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-        }
         if pci.is_null() {
             return;
         }
@@ -3252,9 +3346,6 @@ pub(crate) unsafe fn legacy_ina3221_config(
     pci: *mut core::ffi::c_void,
 ) -> Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221> {
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-        }
         if pci.is_null() {
             return None;
         }
@@ -3296,10 +3387,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_probed: bool,
 ) -> Result<(), i32> {
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-        }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return Err(-19);
@@ -3615,10 +3702,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
 
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn with_runtime_bar1_engines<T>(run: impl FnOnce(&mut LiveEnginePool) -> T) -> T {
-    unsafe extern "C" {
-        fn nv_rs_rm_api_lock();
-        fn nv_rs_rm_api_unlock();
-    }
     unsafe { nv_rs_rm_api_unlock() };
     let result = with_uvm_backing(|engines, _| run(engines));
     unsafe { nv_rs_rm_api_lock() };
@@ -3627,9 +3710,6 @@ unsafe fn with_runtime_bar1_engines<T>(run: impl FnOnce(&mut LiveEnginePool) -> 
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn reserve_runtime_bar1(pci: *mut core::ffi::c_void) -> Result<usize, i32> {
-    unsafe extern "C" {
-        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-    }
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     if gpu_id == u32::MAX {
         return Err(-19);
@@ -3669,11 +3749,6 @@ fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
 #[inline(never)]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-            fn nv_rs_rm_api_lock();
-            fn nv_rs_rm_api_unlock();
-        }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
@@ -4361,9 +4436,6 @@ pub(crate) unsafe fn update_live_ecc(
     pci: *mut core::ffi::c_void,
     snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
 ) {
-    unsafe extern "C" {
-        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-    }
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {

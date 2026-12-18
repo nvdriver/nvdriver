@@ -106,12 +106,16 @@ pub fn directory_words(
 }
 
 /// The directory words of the zombie-subcontext dummy page (`kfifoGetDummyPageMemDesc`):
-/// video memory, version-2 format, 64 KiB big pages, no fault replay.
-pub fn dummy_words(address: u64) -> PdbWords {
-    PdbWords {
-        lo: (address as u32 & !0xfff) | PDB_VER2 | PDB_BIG_PAGE_64K,
-        hi: (address >> 32) as u32,
-    }
+/// version-2 format, 64 KiB big pages, no fault replay; video memory on a GPU with a
+/// framebuffer (the observed case), otherwise coherent volatile system memory like any
+/// other directory in [`PdbWords::new`].
+pub fn dummy_words(address: u64, sysmem: bool) -> PdbWords {
+    let directory = PageDir {
+        address,
+        entries: 0,
+        sysmem,
+    };
+    PdbWords::new(&directory, false)
 }
 
 /// The subcontext table: each of the 64 entries in turn, high word then low word (the

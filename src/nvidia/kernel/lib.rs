@@ -69,6 +69,8 @@ mod gsp_bringup;
 mod gsp_route;
 #[allow(dead_code)]
 mod gv11b_platform;
+#[cfg(not(nv_rs_edu_guest))]
+mod gv11b_runtime;
 #[allow(dead_code)]
 mod hypervisor;
 #[allow(dead_code)]
