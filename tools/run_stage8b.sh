@@ -30,7 +30,8 @@ fi
 echo "NO_D_STATE"
 
 echo "=== PRE-RUN STOCK BASELINE ==="
-timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
+timeout 20 target/hardware-hello/native-hello \
+           target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
 
 echo "=== STAGE 8B ($TAG) ==="
 DMESG_START_TS=$(sudo dmesg | awk 'END { if (match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/)) { s = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", s); print s } else print 0 }')
@@ -99,7 +100,8 @@ fi
 
 echo "=== REBIND STOCK NVIDIA & POST-RUN BASELINE ==="
 sudo python3 tools/gpu_binding.py restore "$BDF" >/dev/null
-timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
+timeout 20 target/hardware-hello/native-hello \
+           target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
 TAINT_AFTER=$(cat /proc/sys/kernel/tainted)
 echo "tainted=$TAINT_AFTER"
 if pgrep -r D -l 'nv_open_q|nvidia' >/dev/null; then
@@ -107,4 +109,6 @@ if pgrep -r D -l 'nv_open_q|nvidia' >/dev/null; then
     exit 3
 fi
 echo "NO_D_STATE"
-exit "$HELLO_RC"
+if [ "$HELLO_RC" -ne 0 ]; then
+    exit "$HELLO_RC"
+fi
