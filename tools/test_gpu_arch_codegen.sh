@@ -10,7 +10,9 @@ if [ -z "${RUSTC:-}" ]; then
     elif [ -n "${HOME:-}" ]; then
         _cargo_bin="$HOME/.cargo/bin"
     fi
-    if [ -n "$_cargo_bin" ] && [ -f "$_cargo_bin/rustup" ] && [ -x "$_cargo_bin/rustup" ]; then
+    if [ -n "$_cargo_bin" ] &&
+       [ -f "$_cargo_bin/rustup" ] &&
+       [ -x "$_cargo_bin/rustup" ]; then
         RUSTC=$("$_cargo_bin/rustup" which rustc 2>/dev/null || true)
     elif command -v rustup >/dev/null 2>&1; then
         RUSTC=$(rustup which rustc 2>/dev/null || true)
@@ -18,7 +20,9 @@ if [ -z "${RUSTC:-}" ]; then
     if [ -z "${RUSTC:-}" ]; then
         if command -v rustc >/dev/null 2>&1; then
             RUSTC=$(command -v rustc)
-        elif [ -n "$_cargo_bin" ] && [ -f "$_cargo_bin/rustc" ] && [ -x "$_cargo_bin/rustc" ]; then
+        elif [ -n "$_cargo_bin" ] &&
+             [ -f "$_cargo_bin/rustc" ] &&
+             [ -x "$_cargo_bin/rustc" ]; then
             RUSTC="$_cargo_bin/rustc"
         else
             echo "error: rustc not found (set RUSTC or CARGO_HOME, or add rustc to PATH)" >&2
