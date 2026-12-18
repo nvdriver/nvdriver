@@ -25537,3 +25537,77 @@ fn dma_get_caps_is_0x19_for_every_turing_plus_chip_index() {
         0x19
     );
 }
+
+#[test]
+fn fb_info_v2_gsp_gpu_without_topology_does_not_guess_gv100_hbm2() {
+    let bars = PciBars {
+        bar0: 0xde00_0000,
+        bar0_size: 0x100_0000,
+        bar1: 0x40_0000_0000,
+        bar1_size: 0x1000_0000,
+        bar2: 0,
+        bar2_size: 0,
+    };
+    // TU102 Quadro RTX 6000 (10de:1e30), 24 GiB, no board topology recorded: bus width and
+    // RAM type must be NOT_SUPPORTED, not GV100 HBM2's 0x1000 / 0xf defaults.
+    let tu102 = GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1);
+    assert!(!tu102.is_ga10x());
+    assert!(tu102.uses_gsp_rm());
+    assert!(tu102.fb_topology.is_none());
+    for idx in [0x0bu32, 0x0du32, 0x14, 0x1b, 0x22, 0x23, 0x2b] {
+        let mut params = [0u8; 4 + 4 + 8];
+        params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        params[4..8].copy_from_slice(&idx.to_le_bytes());
+        assert_eq!(
+            fb_info_v2_for_gpu(&tu102, &bars, 0x6_0000_0000, 0, &mut params),
+            status::NOT_SUPPORTED,
+            "index {idx:#x}"
+        );
+        assert_eq!(u32::from_le_bytes(params[8..12].try_into().unwrap()), 0);
+    }
+    // HBM2 tip index 0xd is not synthesized either.
+    let mut hbm = [0u8; 16];
+    hbm[0..4].copy_from_slice(&1u32.to_le_bytes());
+    hbm[4..8].copy_from_slice(&0xdu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_for_gpu(&tu102, &bars, 0x6_0000_0000, 0, &mut hbm),
+        status::NOT_SUPPORTED
+    );
+
+    // A recorded board topology is still answered on the same Turing facts.
+    let mut with_topo = tu102;
+    with_topo.fb_topology = Some(FbTopology {
+        bus_width: 384,
+        ram_type: 0x09,
+        fbp_count: 12,
+        fbp_mask: 0xfff,
+        ltc_count: 12,
+        ltc_mask: 0xfff,
+        lts_count: 96,
+        l2_size: 0x60_0000,
+        bank_swizzle_alignment: None,
+    });
+    let mut bus = [0u8; 16];
+    bus[0..4].copy_from_slice(&1u32.to_le_bytes());
+    bus[4..8].copy_from_slice(&0xbu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_for_gpu(&with_topo, &bars, 0x6_0000_0000, 0, &mut bus),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(bus[8..12].try_into().unwrap()), 384);
+
+    // Pre-GSP GP102 keeps its register/GV100-fallback geometry path.
+    let p40 = GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0x11a2_10de, 0xa1);
+    assert!(!p40.uses_gsp_rm());
+    let mut legacy = [0u8; 16];
+    legacy[0..4].copy_from_slice(&1u32.to_le_bytes());
+    legacy[4..8].copy_from_slice(&0xbu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_for_gpu(&p40, &bars, 0x6_0000_0000, 0, &mut legacy),
+        status::OK
+    );
+    assert_eq!(
+        u32::from_le_bytes(legacy[8..12].try_into().unwrap()),
+        0x1000
+    );
+}
