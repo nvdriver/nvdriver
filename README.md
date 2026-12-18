@@ -382,6 +382,8 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+[Field report guide](docs/FIELD_REPORTS.md) · [Community benchmark results](benchmarks/results/SUMMARY.md)
+
 ### V100-SXM2-32GB, Ubuntu 26.04, kernel 7.0.0-44 — [full report](docs/FIELD-REPORT-v100-sxm2.md)
 
 Single card, bare metal, a 251B-class MoE (`IQ3_S`, 84 GiB, ~45 GiB of experts streamed) at
@@ -539,6 +541,7 @@ CUDA MPS clients fail because `MPS_COMPUTE` (`0x900e`) is not supported (#1625).
 - [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): Full 43-chip architecture matrix, verified workload digests, and unlocked NVIDIA restrictions.
 - [docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md): Guide for safe GPU bring-up, disposable VFIO VM testing, `BRINGUP=0..9` staging, and `dmesg` diagnostics.
 - [docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md): Kernel-version compatibility guards across Linux 5.15–7.3+.
+- [Driver benchmark](docs/DRIVER_BENCHMARK.md) for paired CUDA measurements on the same GPU. Add `--llm` for llama.cpp measurements (roughly 2 GB of downloads on the first run and several minutes).
 - [docs/REPLAY_TESTING.md](docs/REPLAY_TESTING.md): Offline replay testing workflow.
 - [docs/blog-nvidia-artificial-restrictions.md](docs/blog-nvidia-artificial-restrictions.md): Write-up on the software locks found in NVIDIA's closed driver.
 - [reports/nvidia-580-artificial-restrictions-rea.md](reports/nvidia-580-artificial-restrictions-rea.md): Reverse-engineering notes, disassembly, `.rodata` tables, and struct offsets.
