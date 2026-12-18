@@ -771,11 +771,28 @@ fn derive_attrs_matches_the_memory_class_constructor() {
     assert_eq!(word(&block, 24) & (3 << 25), 0);
     assert_eq!(word(&block, 8), 0x200_0000);
 
+    // CACHE_TYPE 2 (write-combined) sets coherency 2 and keeps the system location.
+    assert_eq!(
+        super::memory::derive_attrs(&mut block, 0x3e, 2 << 12),
+        Ok(())
+    );
+    assert_eq!(word(&block, 24), 0x1200_0000 | (2 << 29));
+
     // CACHE_TYPE 6 does not exist.
     assert_eq!(
         super::memory::derive_attrs(&mut block, 0x3e, 6 << 12),
         Err(status::INVALID_FLAGS)
     );
+}
+
+/// The sysmem cache type comes from the allocation's coherency bits (`attr[30:29]`),
+/// not from the NVOS33 mmap flags: 0 uncached, 1 cached, 2 write-combined map to
+/// `NV_MEMORY_UNCACHED` (1), `CACHED` (0), `WRITECOMBINED` (2).
+#[test]
+fn sysmem_cache_type_is_fixed_at_allocation_coherency() {
+    assert_eq!(super::memory::sysmem_cache(0), 1); // uncached -> UNCACHED
+    assert_eq!(super::memory::sysmem_cache(1), 0); // cached -> CACHED
+    assert_eq!(super::memory::sysmem_cache(2), 2); // write-combined -> WRITECOMBINED
 }
 
 /// RUSD (`rmapi::rusd`): every `0xde` object of a GPU with a buffer maps that one buffer (no pages of its own),
