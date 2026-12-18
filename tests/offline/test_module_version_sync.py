@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Offline check that dkms.conf PACKAGE_VERSION matches nvidia_rs MODULE_VERSION."""
 
+import os
 import pathlib
 import re
+import shutil
+import subprocess
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -102,18 +105,31 @@ def _read_dkms_version() -> str:
     return _parse_dkms_version((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
 
 
-_C_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
-_MODULE_VERSION_RE = re.compile(r'\bMODULE_VERSION\s*\(\s*((?:"(?:\\.|[^"\\])*"\s*)+)\)\s*;')
+_INCLUDE_LINE_RE = re.compile(r"^[ \t]*#[ \t]*include\b[^\n]*", re.MULTILINE)
+_PREPROC_MODVER_RE = re.compile(r'\b__NV_RS_MODVER__\s*\(\s*((?:"(?:\\.|[^"\\])*"\s*)+)\)\s*;')
 _C_STR_LIT_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
 
 
 def _parse_module_version(text: str) -> str:
-    stripped = _C_COMMENT_RE.sub(" ", text)
+    cc = os.environ.get("CC") or shutil.which("cc")
+    if not cc:
+        raise unittest.SkipTest("requires cc")
+    # Strip #include lines so host preprocessing does not require kernel headers while preserving
+    # real C comment removal, string literals, macro definitions, and #if conditionals.
+    no_includes = _INCLUDE_LINE_RE.sub("", text)
+    proc = subprocess.run(
+        [cc, "-E", "-P", "-DMODULE_VERSION(v)=__NV_RS_MODVER__(v)", "-x", "c", "-"],
+        input=no_includes,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    preprocessed = proc.stdout
     matches: list[str] = []
-    for m in _MODULE_VERSION_RE.finditer(stripped):
+    for m in _PREPROC_MODVER_RE.finditer(preprocessed):
         parts = _C_STR_LIT_RE.findall(m.group(1))
         matches.append("".join(parts))
-    if len(matches) != len(re.findall(r"\bMODULE_VERSION\s*\(", stripped)):
+    if len(matches) != len(re.findall(r"\b__NV_RS_MODVER__\s*\(", preprocessed)):
         raise AssertionError("unparsed MODULE_VERSION declaration in diagnostic.c")
     if len(matches) != 1:
         raise AssertionError(
@@ -168,6 +184,15 @@ class ModuleVersionSyncTests(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             _parse_module_version('MODULE_VERSION("0.4.0");\nMODULE_VERSION ("0.4.1");\n')
+        with self.assertRaises(AssertionError):
+            _parse_module_version('#define UNUSED MODULE_VERSION("0.4.0");\n')
+        with self.assertRaises(AssertionError):
+            _parse_module_version('#if 0\nMODULE_VERSION("0.4.0");\n#endif\n')
+        with self.assertRaises(AssertionError):
+            _parse_module_version(
+                'const char *a = "/*";\nMODULE_VERSION("0.4.1");\n'
+                'const char *b = "*/";\nMODULE_VERSION("0.4.0");\n'
+            )
 
     def test_dkms_and_module_version_match(self) -> None:
         dkms_version = _read_dkms_version()
