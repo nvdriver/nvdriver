@@ -786,9 +786,11 @@ if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
 fi
 if [ -e /etc/systemd/system/nvdriver-tune.service ] && command -v systemctl >/dev/null 2>&1; then
   # Re-check the persisted operator policy under the policy lock so an earlier opted-in
-  # install cannot start nvdriver-tune after a later AUTO_TUNE=0 / NVDRIVER_AUTO_TUNE=0 run.
+  # install cannot start nvdriver-tune after a later AUTO_TUNE=0 / NVDRIVER_AUTO_TUNE=0 run,
+  # and match the AUTOLOAD=1 || CONFIGURE_MODPROBE=0 enable gate so AUTOLOAD=0 trial installs
+  # never start calibration right away.
   acquire_policy_lock
-  if [ "$AUTO_TUNE" = "1" ] && ! saved_auto_tune_disabled && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+  if [ "$AUTO_TUNE" = "1" ] && { [ "$AUTOLOAD" = "1" ] || [ "$CONFIGURE_MODPROBE" = "0" ]; } && ! saved_auto_tune_disabled && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
     sudo systemctl start nvdriver-tune.service 2>/dev/null || true
   fi
   release_policy_lock

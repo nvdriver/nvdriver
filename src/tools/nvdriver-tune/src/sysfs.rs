@@ -337,10 +337,9 @@ fn parse_modprobe_logical_line(line: &str, out: &mut ManualOverrides) {
         let val = raw_val.trim_matches(['"', '\'']);
         match key {
             "v100_hbm_ndiv" | "p100_hbm_ndiv" | "ga100_hbm_ndiv" => {
-                // `0` is the stock/default unset value; treat non-zero as explicit admin override.
-                if val.parse::<u32>().is_ok_and(|n| n > 0)
-                    && !out.global_params.iter().any(|p| p == key)
-                {
+                // Any explicit admin setting in modprobe.d — including `0` (stock HBM clocks,
+                // as documented in the README) — locks HBM auto-tuning.
+                if val.parse::<u32>().is_ok() && !out.global_params.iter().any(|p| p == key) {
                     out.global_params.push(key.to_string());
                 }
             }
@@ -577,10 +576,10 @@ mod tests {
     }
 
     #[test]
-    fn modprobe_overrides_detect_explicit_admin_locks_including_gpc_zero_and_wildcards() {
+    fn modprobe_overrides_detect_explicit_admin_locks_including_gpc_and_hbm_zero_and_wildcards() {
         let conf = r#"
 # Admin config
-options nvidia_rs runtime_engines=1 v100_hbm_ndiv=0 \
+options nvidia_rs runtime_engines=1 \
     v100_p0_gpc_ndiv=511 v100_hbm_ndiv_map="81:00.0=74"
 "#;
         let ov = parse_modprobe_overrides(conf);
@@ -602,10 +601,11 @@ options nvidia_rs runtime_engines=1 v100_hbm_ndiv=0 \
             "0000:82:00.0"
         ));
 
-        // Explicit `v100_p0_gpc_ndiv=0` disables boost and MUST lock GPC tuning.
-        let conf_zero = "options nvidia_rs v100_p0_gpc_ndiv=0\n";
+        // Explicit `v100_p0_gpc_ndiv=0` and `v100_hbm_ndiv=0` (stock HBM) MUST both lock tuning.
+        let conf_zero = "options nvidia_rs v100_p0_gpc_ndiv=0 v100_hbm_ndiv=0\n";
         let ov_zero = parse_modprobe_overrides(conf_zero);
         assert!(ov_zero.is_locked(Some("v100_p0_gpc_ndiv"), None, "0000:82:00.0"));
+        assert!(ov_zero.is_locked(Some("v100_hbm_ndiv"), None, "0000:82:00.0"));
 
         let conf2 = "options nvidia_rs v100_hbm_ndiv=80 v100_p0_gpc_ndiv=172\n";
         let ov2 = parse_modprobe_overrides(conf2);
