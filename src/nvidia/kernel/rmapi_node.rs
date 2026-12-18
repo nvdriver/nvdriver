@@ -2414,6 +2414,86 @@ pub(crate) unsafe fn lookup_channel(
     }
 }
 
+/// The work-submit token RM publishes for a `0xc36f` channel, as the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl returns it: the HAL encoder
+/// (`kfifoGenerateWorkSubmitTokenHal_*`) over the channel's runlist and
+/// hardware chid, with bit 30 set on Blackwell2 boots. Legacy (non-GSP)
+/// arch modes keep the plain chid token.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_work_submit_token(client: u32, handle: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let node = &*ptr;
+        let info = node.classes.channels.channel_info(client, handle)?;
+        let mode = (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(info.gpu)
+            .map(|e| e.arch_mode);
+        match mode {
+            Some(
+                crate::rmapi_engine::EngineArchMode::Maxwell(_)
+                | crate::rmapi_engine::EngineArchMode::Pascal(_)
+                | crate::rmapi_engine::EngineArchMode::VoltaGv100,
+            ) => Some(info.id & 0xfff),
+            _ => {
+                let gb20x = matches!(
+                    mode,
+                    Some(crate::rmapi_engine::EngineArchMode::GspRm(
+                        nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
+                    ))
+                );
+                Some(
+                    nv_rs_core::gpu::kchan::work_submit_token(info.runlist, info.id, 0, gb20x)
+                        .0,
+                )
+            }
+        }
+    }
+}
+
+/// BAR0 offset of the usermode doorbell for the channel's GPU
+/// (`kfifoGetUsermodeMapInfo`: `0xbb0000` base on GSP-RM GPUs, `0x810000`
+/// on Volta), plus the `0x90` doorbell register. Other arch modes keep
+/// the Volta offset the bridge published before.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_doorbell_offset(client: u32, handle: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let node = &*ptr;
+        let info = node.classes.channels.channel_info(client, handle)?;
+        let mode = (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(info.gpu)
+            .map(|e| e.arch_mode);
+        Some(match mode {
+            Some(crate::rmapi_engine::EngineArchMode::GspRm(_)) => 0xbb0090,
+            _ => 0x810090,
+        })
+    }
+}
+
+/// Submission values for a GSP-hosted (`0xc96f`) channel, which has no
+/// RMAPI channel-table record: `(token, runlist, chid, inst)` from the
+/// GSP object table, with the token encoded exactly as the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl computes it. Pinning `retained` defers
+/// the channel's instance/ChID recycling until the matching unpin, so
+/// the returned instance stays valid while retained. The caller holds
+/// the RM API node's lock, as `ga10x::get` requires.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gsp_channel_submission(
+    gpu_id: u32,
+    retained: u64,
+    client: u32,
+    handle: u32,
+) -> Option<(u32, u32, u32, u64)> {
+    let g = crate::ga10x::get(gpu_id)?;
+    crate::ga10x_objects::pin_retained_channel(g, retained, gpu_id, client, handle)
+}
+
 /// Pins the channel's instance block while nvidia-uvm retains the channel, so RM
 /// free does not hand it to another channel (decision in `channel::Table::uvm_pin`).
 #[cfg(not(nv_rs_edu_guest))]
@@ -2444,6 +2524,10 @@ pub(crate) unsafe fn uvm_unpin_channel(retained: u64) {
                 .channels
                 .uvm_unpin_with_engine(engines, retained);
         }
+        // GSP-hosted retains pin through the GSP object table instead;
+        // dropping that pin here completes any deferred channel release.
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x_objects::unpin_gsp_retained(retained);
     }
 }
 

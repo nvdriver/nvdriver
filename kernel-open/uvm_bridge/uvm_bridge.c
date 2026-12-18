@@ -20,6 +20,7 @@
 
 /* Imported from nvidia_rs.ko (all 76 Rust UVM interface handlers). */
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
+extern u32 nv_rs_uvm_iface_abi_word(void);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
@@ -68,7 +69,7 @@ extern u32 nv_rs_uvm_iface_dup_memory(u64 device, u32 user_client, u32 user_memo
 extern u32 nv_rs_uvm_iface_free_duped_handle(u64 device, u32 duped_handle);
 extern u32 nv_rs_uvm_iface_memory_cpu_map(u64 va_space, u64 gpu_va, u64 length, u64 *cpu_ptr_out);
 extern u32 nv_rs_uvm_iface_memory_cpu_unmap(u64 va_space, u64 cpu_ptr);
-extern u32 nv_rs_uvm_iface_retain_channel(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out);
+extern u32 nv_rs_uvm_iface_retain_channel(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out, u64 *bar0_out, volatile u32 **work_token_out, u32 *doorbell_offset_out);
 extern u32 nv_rs_uvm_iface_bind_channel_resources(u64 retained_channel, const u32 *resource_ids, const u64 *resource_vas, u32 count);
 extern u32 nv_rs_uvm_iface_stop_channel(u64 retained_channel, bool immediate);
 extern u32 nv_rs_uvm_iface_release_channel(u64 retained_channel);
@@ -171,6 +172,12 @@ static struct nv_rs_bridge_chan g_bridge_chans[NV_RS_BRIDGE_MAX_CHANNELS];
 static atomic_t g_pbdma_poll_active = ATOMIC_INIT(0);
 static struct UvmOpsUvmEvents g_uvm_ops;
 static atomic_t g_uvm_ops_valid = ATOMIC_INIT(0);
+/* Stock UVM ABI learned at registration: -1 unseen, 0 = 580, 1 = 620.
+ * RegisterUvmEvents exists only in R620 stock, so seeing it is conclusive
+ * (sticky 1); a direct RegisterUvmCallbacks fills 580 only while unseen.
+ * RetainChannel refuses a mismatch instead of writing this build's
+ * UvmGpuChannelInstanceInfo layout into the other release's buffer. */
+static atomic_t g_consumer_abi = ATOMIC_INIT(-1);
 
 static void bridge_pbdma_poll_fn(struct work_struct *w);
 static DECLARE_DELAYED_WORK(g_pbdma_work, bridge_pbdma_poll_fn);
@@ -515,7 +522,7 @@ static inline void *u2h(u64 v) { return (void *)(uintptr_t)v; }
 
 #include "uvm_bridge_exports.h"
 
-NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps)
+static NV_STATUS bridge_register_uvm_callbacks(struct UvmOpsUvmEvents *importedUvmOps, int consumer_abi)
 {
 	NV_STATUS st;
 
@@ -526,14 +533,24 @@ NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvm
 		g_uvm_ops = *importedUvmOps;
 		smp_wmb();
 		atomic_set(&g_uvm_ops_valid, 1);
+		if (consumer_abi)
+			atomic_set(&g_consumer_abi, 1);
+		else if (atomic_read(&g_consumer_abi) < 0)
+			atomic_set(&g_consumer_abi, 0);
 	}
 	return st;
+}
+
+NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps)
+{
+	return bridge_register_uvm_callbacks(importedUvmOps, 0);
 }
 EXPORT_SYMBOL(nvUvmInterfaceRegisterUvmCallbacks);
 
 void nvUvmInterfaceDeRegisterUvmOps(void)
 {
 	atomic_set(&g_uvm_ops_valid, 0);
+	atomic_set(&g_consumer_abi, -1);
 	atomic_set(&g_pbdma_poll_active, 0);
 	cancel_delayed_work_sync(&g_pbdma_work);
 	memset(&g_uvm_ops, 0, sizeof(g_uvm_ops));
@@ -1397,7 +1414,7 @@ NV_STATUS nvUvmInterfaceRegisterUvmEvents(struct UvmEventsLinux *importedEvents)
 	ops.resume = importedEvents->resume;
 	ops.drainP2P = importedEvents->drainP2P;
 	ops.resumeP2P = importedEvents->resumeP2P;
-	st = nvUvmInterfaceRegisterUvmCallbacks(&ops);
+	st = bridge_register_uvm_callbacks(&ops, 1);
 	if (st == NV_OK)
 		g_uvm_events_registered = true;
 	mutex_unlock(&g_uvm_events_lock);
@@ -1496,16 +1513,31 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 				      void **retainedChannel,
 				      UvmGpuChannelInstanceInfo *channelInstanceInfo)
 {
-	u64 h = 0, inst_base = 0, ctx_vram = 0, ctx_size = 0;
-	u32 runlist = 0, chid = 0, tsg_id = 0, engine_type = 1;
+	u64 h = 0, inst_base = 0, ctx_vram = 0, ctx_size = 0, bar0_vaddr = 0;
+	volatile u32 *work_token = NULL;
+	u32 runlist = 0, chid = 0, tsg_id = 0, engine_type = 1, doorbell_offset = 0;
 	u8 uuid[16] = { 0 };
 	NV_STATUS st;
 
 	if (!retainedChannel || !channelInstanceInfo)
 		return NV_ERR_INVALID_ARGUMENT;
+	{
+		const int consumer_abi = atomic_read(&g_consumer_abi);
+#ifdef NV_RS_UVM_ABI_620
+		const int bridge_abi = 1;
+#else
+		const int bridge_abi = 0;
+#endif
+		if (consumer_abi >= 0 && consumer_abi != bridge_abi) {
+			pr_err("nv_rs_uvm_bridge: RetainChannel refused: stock UVM ABI %d, bridge ABI %d; load the matching pair\n",
+			       consumer_abi, bridge_abi);
+			return NV_ERR_INVALID_STATE;
+		}
+	}
 	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
 					    &inst_base, &runlist, &chid, &tsg_id,
-					    &engine_type, &ctx_vram, &ctx_size, uuid);
+					    &engine_type, &ctx_vram, &ctx_size, uuid,
+					    &bar0_vaddr, &work_token, &doorbell_offset);
 	if (st == NV_OK) {
 		*retainedChannel = u2h(h);
 		memset(channelInstanceInfo, 0, sizeof(*channelInstanceInfo));
@@ -1519,6 +1551,16 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 		channelInstanceInfo->tsgId = tsg_id;
 		channelInstanceInfo->tsgMaxSubctxCount = 64;
 		channelInstanceInfo->channelEngineType = engine_type;
+#ifdef NV_RS_UVM_ABI_620
+		if (work_token) {
+			channelInstanceInfo->workSubmissionOffset = (bar0_vaddr != 0)
+				? (volatile NvU32 *)((u8 *)(uintptr_t)bar0_vaddr +
+					(doorbell_offset ? doorbell_offset : 0x810090))
+				: work_token;
+			channelInstanceInfo->workSubmissionToken = *work_token;
+			channelInstanceInfo->pWorkSubmissionToken = work_token;
+		}
+#endif
 		if (ctx_vram != 0 && ctx_size != 0) {
 			UvmGpuChannelResourceInfo *r = &channelInstanceInfo->resourceInfo[0];
 
@@ -1896,6 +1938,18 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 
 static int __init nv_rs_uvm_bridge_init(void)
 {
+#ifdef NV_RS_UVM_ABI_620
+	const u32 bridge_abi = 1;
+#else
+	const u32 bridge_abi = 0;
+#endif
+	const u32 core_abi = nv_rs_uvm_iface_abi_word();
+
+	if (bridge_abi != core_abi) {
+		pr_err("nv_rs_uvm_bridge: ABI mismatch (bridge %u, nvidia_rs core %u); rebuild both with the same TARGET_STOCK_ABI\n",
+		       bridge_abi, core_abi);
+		return -EINVAL;
+	}
 	return 0;
 }
 
