@@ -5963,6 +5963,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         {
             set_live_pstate_low_power(gpu_id, false);
             let _ = crate::ga10x::end(gpu_id, true);
+            // `ga10x::end` may briefly drop `nv_rs_rmapi_node_lock` while waiting for an external
+            // KCB dispatcher to drop its slot ref; re-invalidate before mutating `node`.
+            crate::gsp_route::invalidate_fast_nonstall_table();
             // A waited teardown already dropped the channel without closing. Closing
             // again would leave scrub-on-free off for the rest of this load.
             if ga10x_scrub_armed(gpu_id) {
@@ -8212,7 +8215,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_route::unpublish_fast_semsurf_client(client);
             });
-            crate::gsp_route::close(&mut (*node).gpu_nice, owner);
+            crate::gsp_route::close(ptr::addr_of_mut!((*node).gpu_nice), owner);
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
@@ -9605,5 +9608,76 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         if !node.classes.memory.has_backing_ref(gpu, backing) {
             node.classes.memory.release_video_scatter(backing);
         }
+    }
+}
+
+/// Drains queued operations on any `NV_MEMORY_MAPPER` (`0x00fe`) whose semaphore wait has
+/// completed. `retry_mode` controls deferred-MAP retry eligibility:
+/// - `0` (`MAPPER_RETRY_SKIP_DEFERRED`): rapid burst passes skip deferred mappers.
+/// - `1` (`MAPPER_RETRY_SCHEDULED`): scheduled backoff ticks retry deferred mappers and consume
+///   their retry budget on `BUSY_RETRY`.
+/// - `2` (`MAPPER_RETRY_UNMAP_PROBE`): node-wide DMA-unmap wakes probe deferred mappers without
+///   consuming `head_retries` if an unrelated MAP still returns `BUSY_RETRY`.
+/// Returns `0` (`IDLE`), `1` (`PROGRESS`), or `2` (`STALLED`).
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_drain_mappers(node: *mut Node, retry_mode: u32) -> u32 {
+    unsafe {
+        if !valid(node) {
+            return 0;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            with_live_engines_locked(|engine| {
+                crate::gsp_route::drain_mem_mappers(&mut *node, engine, retry_mode)
+            })
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = retry_mode;
+            0
+        }
+    }
+}
+
+/// Returns `true` if any `NV_MEMORY_MAPPER` (`0x00fe`) object has pending queued operations or
+/// a deferred failure notification awaiting delivery.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_has_pending_mappers(node: *mut Node) -> bool {
+    if !valid(node) {
+        return false;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gsp_route::has_pending_mem_mappers()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+}
+
+/// Consumes and returns whether RMAPI execution recorded a relevant mapper state change
+/// while mapper work remains pending.
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_take_mapper_wake(node: *mut Node) -> bool {
+    if !valid(node) {
+        return false;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gsp_route::take_mem_mapper_wake()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
     }
 }

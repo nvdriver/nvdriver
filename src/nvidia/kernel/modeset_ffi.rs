@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
     fn nv_rs_rmapi_os_free_pages(token: u64);
+    fn nv_rs_rmapi_mapper_wake_now();
 }
 
 /// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
@@ -1012,7 +1013,16 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
             }
         }
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+        #[cfg(not(nv_rs_edu_guest))]
+        let wake_mapper = crate::gsp_route::take_mem_mapper_wake();
+        #[cfg(nv_rs_edu_guest)]
+        let wake_mapper = false;
+        #[cfg(not(nv_rs_edu_guest))]
+        let kcb_joins = crate::ga10x::take_pending_kcb_joins();
         drop(_node_guard);
+        if wake_mapper {
+            nv_rs_rmapi_mapper_wake_now();
+        }
         if retire_client != 0
             && ptr::read_unaligned((ops_cmd as *const u8).add(0x14) as *const u32) == NV_OK
         {
@@ -1033,6 +1043,11 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     i += 1;
                 }
             }
+        }
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if kcb_joins.mask != 0 {
+            crate::ga10x::finish_pending_kcb_joins(&kcb_joins);
         }
     }
 }

@@ -930,8 +930,82 @@ static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_ME
 static mut MEM_MAPPERS_HI: usize = 0;
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 
+#[derive(Clone, Copy)]
+struct MapperRetryState {
+    /// Per-slot eligibility bitmap (`MAX_MEM_MAPPERS == 128`) for deferred-MAP retries within
+    /// the active `drain_mem_mappers` call. Bits are only consumed when a slot is actually
+    /// visited with remaining op budget, so unvisited slots keep `queue.retry_deferred == true`.
+    retry_eligible: [u64; 2],
+    consume_retry_budget: bool,
+}
+
+impl MapperRetryState {
+    const DEFAULT: Self = Self {
+        retry_eligible: [0, 0],
+        consume_retry_budget: true,
+    };
+}
+
+struct RetryStateGuard(MapperRetryState);
+impl Drop for RetryStateGuard {
+    fn drop(&mut self) {
+        unsafe { MM_RETRY_STATE = self.0 };
+    }
+}
+
 static mut MM_PENDING_COUNT: u32 = 0;
 static mut MM_PUMP_CURSOR: usize = 0;
+static mut MM_WAKE_IMMEDIATE: bool = false;
+static mut MM_RETRY_STATE: MapperRetryState = MapperRetryState::DEFAULT;
+
+fn enter_mm_retry_state(retry_mode: u32) -> RetryStateGuard {
+    let mut eligible = [0u64; 2];
+    if matches!(
+        retry_mode,
+        MAPPER_RETRY_SCHEDULED | MAPPER_RETRY_UNMAP_PROBE
+    ) {
+        for (i, mm) in mem_mappers().iter().enumerate() {
+            if mm.used && mm.queue.retry_deferred {
+                eligible[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+    }
+    let next = MapperRetryState {
+        retry_eligible: eligible,
+        consume_retry_budget: retry_mode != MAPPER_RETRY_UNMAP_PROBE,
+    };
+    let prev = unsafe {
+        let prev = MM_RETRY_STATE;
+        MM_RETRY_STATE = next;
+        prev
+    };
+    RetryStateGuard(prev)
+}
+
+fn take_mm_retry_eligible(idx: usize) -> bool {
+    let word = idx / 64;
+    let bit = 1u64 << (idx % 64);
+    unsafe {
+        if (MM_RETRY_STATE.retry_eligible[word] & bit) != 0 {
+            MM_RETRY_STATE.retry_eligible[word] &= !bit;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub(crate) const MAPPER_DRAIN_IDLE: u32 = 0;
+pub(crate) const MAPPER_DRAIN_PROGRESS: u32 = 1;
+pub(crate) const MAPPER_DRAIN_STALLED: u32 = 2;
+
+pub(crate) const MAPPER_RETRY_SKIP_DEFERRED: u32 = 0;
+pub(crate) const MAPPER_RETRY_SCHEDULED: u32 = 1;
+pub(crate) const MAPPER_RETRY_UNMAP_PROBE: u32 = 2;
+
+fn mark_mem_mapper_wake_needed() {
+    unsafe { MM_WAKE_IMMEDIATE = true };
+}
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MEM_MAPPERS) }
@@ -991,9 +1065,13 @@ fn mm_push(idx: usize, op: MemMapperNode) -> bool {
     ) {
         return false;
     }
-    mem_mappers()[idx]
+    let pushed = mem_mappers()[idx]
         .queue
-        .push(mm_pool(), mm_pending_count(), op)
+        .push(mm_pool(), mm_pending_count(), op);
+    if pushed {
+        mark_mem_mapper_wake_needed();
+    }
+    pushed
 }
 
 fn mm_clear_queue(idx: usize) {
@@ -4111,9 +4189,19 @@ pub(crate) fn post(
                         crate::ga10x_events::arm(g);
                     }
                 }
+                let ops_before = *mm_pending_count();
+                let notif_before = pending_mem_mapper_notifications();
                 let mut remaining = MAX_MM_OPS_PER_DRAIN;
                 let (fired_any, still_waiting) =
                     poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
+                if cmd == 0x00da_0004
+                    && has_pending_mem_mappers()
+                    && (*mm_pending_count() < ops_before
+                        || pending_mem_mapper_notifications() < notif_before
+                        || fired_any)
+                {
+                    mark_mem_mapper_wake_needed();
+                }
                 // Userspace `nv_rs_rmapi_ioctl` drains `kcb_ring` synchronously right after
                 // releasing `nv_rs_rmapi_lock` (<1 us). Kernel modeset callers (`nvidia-modeset.ko`)
                 // may hold `nvkms_lock` across `nv_rs_modeset_op`, so dispatch `fired_any` via a
@@ -5678,6 +5766,11 @@ fn drain_mem_mapper(
     remaining: &mut usize,
     mut exec: impl FnMut(&MemMapperNode) -> Result<bool, u32>,
 ) -> bool {
+    if mem_mappers()[idx].queue.retry_deferred
+        && (*remaining == 0 || !take_mm_retry_eligible(idx))
+    {
+        return mem_mappers()[idx].queue.q_head != 0;
+    }
     while *remaining != 0 {
         let Some(&op) = mem_mappers()[idx].queue.peek(mm_pool()) else {
             break;
@@ -5688,11 +5781,18 @@ fn drain_mem_mapper(
             other => other,
         };
         let mm = &mut mem_mappers()[idx];
-        if !mm
-            .queue
-            .apply_op_outcome(mm_pool(), mm_pending_count(), result)
-        {
+        let consume_retry_budget = unsafe { MM_RETRY_STATE.consume_retry_budget };
+        if !mm.queue.apply_op_outcome_with_budget(
+            mm_pool(),
+            mm_pending_count(),
+            result,
+            consume_retry_budget,
+        ) {
+            let had_notif = mm.notification_pending;
             mm.notification_pending |= mm.queue.failed_status != 0;
+            if !had_notif && mm.notification_pending {
+                mark_mem_mapper_wake_needed();
+            }
             break;
         }
     }
@@ -5704,6 +5804,7 @@ fn fail_mem_mapper(idx: usize, status: u32) {
     mm.queue.failed_status = status;
     mm.notification_pending = true;
     mm_clear_queue(idx);
+    mark_mem_mapper_wake_needed();
 }
 
 #[inline(never)]
@@ -5808,6 +5909,75 @@ fn pump_all_mem_mappers(
     result
 }
 
+fn pending_mem_mapper_notifications() -> u32 {
+    mem_mappers()
+        .iter()
+        .filter(|mm| mm.used && mm.notification_pending)
+        .count() as u32
+}
+
+/// Returns `true` if any `NV_MEMORY_MAPPER` (`0x00fe`) instance has queued operations or a
+/// deferred failure notification awaiting delivery.
+pub(crate) fn has_pending_mem_mappers() -> bool {
+    mem_mappers()
+        .iter()
+        .any(|mm| mm.used && (mm.queue.q_head != 0 || mm.notification_pending))
+}
+
+/// Consumes and returns whether RMAPI execution recorded a relevant mapper state change
+/// (e.g. enqueue, failure notification, or semaphore signal that advanced a mapper) while
+/// mapper work remains pending.
+pub(crate) fn take_mem_mapper_wake() -> bool {
+    let wake = unsafe {
+        let prev = MM_WAKE_IMMEDIATE;
+        MM_WAKE_IMMEDIATE = false;
+        prev
+    };
+    wake && has_pending_mem_mappers()
+}
+
+/// Drains ready queued operations on all `NV_MEMORY_MAPPER` (`0x00fe`) instances, wakes any
+/// semaphore surface waiters unblocked by `SEMAPHORE_SIGNAL` ops, and re-arms wait thresholds.
+///
+/// `retry_mode` controls deferred-MAP retry eligibility:
+/// - [`MAPPER_RETRY_SKIP_DEFERRED`] (`0`): rapid burst passes skip mappers whose head `MAP`
+///   previously returned `BUSY_RETRY`.
+/// - [`MAPPER_RETRY_SCHEDULED`] (`1`): scheduled backoff ticks clear `retry_deferred` and spend
+///   one attempt of `head_retries` if a head `MAP` still returns `BUSY_RETRY`.
+/// - [`MAPPER_RETRY_UNMAP_PROBE`] (`2`): node-wide DMA-unmap wakes clear `retry_deferred` so a
+///   newly unblocked `MAP` completes immediately, without spending `head_retries` on unrelated
+///   mappers that still return `BUSY_RETRY`.
+///
+/// Returns:
+/// - [`MAPPER_DRAIN_IDLE`] (`0`): no mapper work remains pending.
+/// - [`MAPPER_DRAIN_PROGRESS`] (`1`): work remains pending and this call made forward progress.
+/// - [`MAPPER_DRAIN_STALLED`] (`2`): work remains pending and this call made no progress.
+#[inline(never)]
+pub(crate) fn drain_mem_mappers(
+    node: &mut Node,
+    engine: &mut dyn Engine,
+    retry_mode: u32,
+) -> u32 {
+    if !has_pending_mem_mappers() {
+        return MAPPER_DRAIN_IDLE;
+    }
+    let _retry_guard = enter_mm_retry_state(retry_mode);
+    let ops_before = *mm_pending_count();
+    let notif_before = pending_mem_mapper_notifications();
+    let mut remaining = MAX_MM_OPS_PER_DRAIN;
+    let (fired_any, _) = poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
+    if !has_pending_mem_mappers() {
+        return MAPPER_DRAIN_IDLE;
+    }
+    let ops_after = *mm_pending_count();
+    let notif_after = pending_mem_mapper_notifications();
+    if ops_after < ops_before || notif_after < notif_before || fired_any {
+        MAPPER_DRAIN_PROGRESS
+    } else {
+        MAPPER_DRAIN_STALLED
+    }
+}
+
 /// Handles host-side `NV_MEMORY_MAPPER` (`0x00fe`) controls:
 /// - `0x00fe_0102` (`NV00FE_CTRL_CMD_RESIZE_QUEUE`, 4 B)
 /// - `0x00fe_0101` (`NV00FE_CTRL_CMD_SUBMIT_OPERATIONS`, 229,392 B = `0x3_8010`)
@@ -5892,6 +6062,9 @@ fn handle_mem_mapper_ctrl(
                 if !mm_push(idx, op) {
                     ret_st = ST_NO_MEMORY;
                     break;
+                }
+                if op.op_type == 1 {
+                    mem_mappers()[idx].queue.retry_deferred = true;
                 }
                 queueing = true;
                 processed += 1;
@@ -6649,15 +6822,14 @@ fn rm_free_object(
     drop_on_failure: bool,
 ) -> Option<Result<u32, i32>> {
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
-    // returning to the caller.
+    // returning to the caller, including on `ENDING`/`QUARANTINED` slots that still
+    // retain `Ga10xGpu` for live callback ownership.
     crate::ga10x_events::SEMSURF_KCB.cancel(root, object);
     if kcb_may_exist(root, object) {
         purge_deferred_kcbs(root, object);
-        ga10x::each_active(|g| {
-            g.ev.cancel_kernel_cb(root, object);
-        });
         kcb_track_remove(root, object);
     }
+    ga10x::cancel_kernel_cb_all(root, object);
     // host-side state keyed by `object`: `NV01_CONTEXT_DMA` (`0x0002`) and `NV_MEMORY_MAPPER` (`0x00fe`) live
     // host-side in 580.196.07
     drop_mem_mapper(root, object);
@@ -8594,16 +8766,11 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     } else {
         crate::ga10x_events::SEMSURF_KCB.cancel(client, handle);
     }
-    if !kcb_may_exist(client, handle) {
-        return;
+    if kcb_may_exist(client, handle) {
+        purge_deferred_kcbs(client, handle);
+        kcb_track_remove(client, handle);
     }
-    purge_deferred_kcbs(client, handle);
-    ga10x::each_active(|g| {
-        if kcb_may_exist_gpu(g.gpu_id, client, handle) {
-            g.ev.cancel_kernel_cb(client, handle);
-        }
-    });
-    kcb_track_remove(client, handle);
+    ga10x::cancel_kernel_cb_all(client, handle);
 }
 #[inline(never)]
 /// Forgets every root mirror of `client` under `owner` without touching the firmware.
@@ -8653,11 +8820,11 @@ fn free_client(
     if kcb_may_exist(client, 0) {
         purge_deferred_kcbs_scoped(client, 0, Some(authorized));
         for &gpu in authorized {
-            if let Some(g) = ga10x::get(gpu) {
-                g.ev.cancel_kernel_cb(client, 0);
-            }
             kcb_track_remove_gpu(gpu, client, 0);
         }
+    }
+    for &gpu in authorized {
+        ga10x::cancel_kernel_cb_for_gpu(gpu, client, 0);
     }
     drop_mem_mapper_client(client, owner);
     clear_nonstall_actions_client(client, authorized);
@@ -8712,6 +8879,13 @@ fn free_client(
                     // does not overwrite the first status this call reports.
                     status = err(r);
                 }
+            }
+        } else if ga10x::is_ending(gpu) {
+            // Teardown owns `ENDING` for this GPU and is still waiting for external callback
+            // references to drain before stopping GSP-RM or publishing quarantine. Keep the root
+            // mirror so per-client cleanup ownership is not dropped prematurely.
+            if status == 0 {
+                status = ST_BUSY_RETRY;
             }
         } else {
             // No live GSP-RM session for this GPU, so nothing can be freed any more; drop the stale
@@ -8960,8 +9134,14 @@ pub(crate) fn test_clear_fast_nonstall_state() {
 }
 
 /// A file was released: its clients go, in GSP-RM too.
+///
+/// # Safety
+/// `gpu_nice` must point to the valid, initialized `GpuNiceTable` protected by
+/// `nv_rs_rmapi_node_lock`, and the caller must hold `nv_rs_rmapi_node_lock`.
+/// Passing a raw pointer rather than `&mut` avoids holding a live exclusive reference
+/// across `ga10x::wait_ending_complete`, which temporarily releases the node lock.
 #[inline(never)]
-pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
+pub(crate) unsafe fn close(gpu_nice: *mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
     while let Some(c) = active_roots()
         .iter()
         .find(|e| e.used && e.owner == owner)
@@ -8974,7 +9154,34 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         unpublish_fast_semsurf_client(c);
         let mut status = 0u32;
         for _ in 0..CLOSE_FREE_TRIES {
-            status = free_client(gpu_nice, c, owner);
+            let mut waited_ending = false;
+            loop {
+                let (authorized, nauth) = authorized_gpus(c, owner);
+                let Some(&ending_gpu) = authorized[..nauth]
+                    .iter()
+                    .find(|&&gpu| ga10x::is_ending(gpu))
+                else {
+                    break;
+                };
+                if ga10x::wait_ending_complete(ending_gpu) {
+                    waited_ending = true;
+                } else {
+                    break;
+                }
+            }
+            if waited_ending {
+                // `wait_ending_complete` briefly dropped `nv_rs_rmapi_node_lock` while waiting
+                // for teardown to confirm stop or publish quarantine; re-invalidate the hardirq
+                // snapshot and check whether teardown's `forget_gpu` already cleared this root.
+                invalidate_fast_nonstall_table();
+                if find_owned_root_any(c, owner).is_none() {
+                    status = 0;
+                    break;
+                }
+            }
+            // Create a short-lived `&mut GpuNiceTable` only while `nv_rs_rmapi_node_lock` is held
+            // and after revalidating root ownership.
+            status = free_client(unsafe { &mut *gpu_nice }, c, owner);
             // `free_client` keeps the root mirror exactly when a retry still has something to free:
             // firmware refusing the free leaves it, a confirmed free and an absent session both drop
             // it.  Without the mirror a retry can only repeat the host-side cleanup and then report
@@ -8992,7 +9199,7 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
             forget_client(c, owner);
             // The TSGs stay behind only when the firmware refused the free; a handle another
             // session reuses on another GPU keeps its records.
-            gpu_nice.remove_client_scoped(c, Some(&authorized[..nauth]));
+            unsafe { &mut *gpu_nice }.remove_client_scoped(c, Some(&authorized[..nauth]));
         }
     }
 }
@@ -11199,18 +11406,38 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     count
 }
 
-/// Dispatches any deferred `0x78`/`0x7e` kernel callbacks queued while holding `nv_rs_rmapi_lock`
-/// (e.g. immediately satisfied `NV_SEMAPHORE_SURFACE` waiters).
+/// Returns whether any active GA10x GPU currently has deferred `0x78`/`0x7e` kernel callbacks
+/// pending without acquiring a slot reference.
+///
+/// # Safety
+/// Caller MUST hold `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_has_pending_kcbs() -> bool {
+    ga10x::has_pending_kcb_slots() || crate::ga10x_events::SEMSURF_KCB.has_pending()
+}
+
+/// Acquires a per-GPU lifetime reference for the first active GA10x GPU at or after `start_slot`
+/// that has deferred `0x78`/`0x7e` kernel callbacks pending. Returns a single-bit mask of the
+/// acquired slot index (or `0` if none) that MUST be passed to [`nv_rs_gpu_dispatch_pending_kcbs`]
+/// after releasing `nv_rs_rmapi_lock`.
+///
+/// # Safety
+/// Caller MUST hold `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_acquire_pending_kcb_refs(start_slot: u32) -> u32 {
+    ga10x::acquire_pending_kcb_slot(start_slot)
+}
+
+/// Dispatches any deferred `0x78`/`0x7e` kernel callbacks for the GPU slots in `slot_mask` and
+/// releases the GPU lifetime references acquired by [`nv_rs_gpu_acquire_pending_kcb_refs`].
 ///
 /// # Safety
 /// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs() {
-    ga10x::each_active(|g| {
-        if g.ev.has_pending_kcb() {
-            g.ev.dispatch_kernel_cbs();
-        }
-    });
+pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs(slot_mask: u32) {
+    if slot_mask != 0 {
+        ga10x::dispatch_pending_kcb_slots(slot_mask);
+    }
     if crate::ga10x_events::SEMSURF_KCB.has_pending() {
         crate::ga10x_events::SEMSURF_KCB.dispatch();
     }
@@ -13020,6 +13247,8 @@ mod tests {
             } else {
                 status::INVALID_OBJECT_HANDLE
             };
+            // Simulate the next eligible retry tick after backoff/unmap wake.
+            mem_mappers()[idx].queue.retry_deferred = false;
             let mut replayed = 0;
             assert!(!drain_mem_mapper(idx, &mut remaining, |op| {
                 replayed += 1;
@@ -13081,6 +13310,345 @@ mod tests {
         assert_eq!(remaining, MAX_MM_OPS_PER_DRAIN - 1);
         assert_eq!(*mm_pending_count(), 0);
         mem_mapper_clear(idx);
+    }
+
+    #[test]
+    fn mem_mapper_async_workqueue_ffi_reports_and_drains_pending_work() {
+        let idx = 0usize;
+        for slot in mem_mappers().iter_mut() {
+            *slot = EMPTY_MEM_MAPPER;
+        }
+        unsafe { MM_WAKE_IMMEDIATE = false };
+        assert!(!has_pending_mem_mappers());
+        unsafe {
+            assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(
+                core::ptr::null_mut()
+            ));
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(
+                core::ptr::null_mut()
+            ));
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(
+                    core::ptr::null_mut(),
+                    MAPPER_RETRY_SCHEDULED
+                ),
+                MAPPER_DRAIN_IDLE
+            );
+        }
+
+        let mut node = Box::new(Node::new());
+        let node_ptr: *mut Node = &mut *node;
+        unsafe {
+            assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr, MAPPER_RETRY_SCHEDULED),
+                MAPPER_DRAIN_IDLE
+            );
+        }
+
+        // Active mapper with empty queue and no deferred notification is not pending.
+        mem_mappers()[idx] = MemMapper {
+            used: true,
+            client: 0xc1d0_0001,
+            object: 0x00fe_0001,
+            queue: MemMapperQueue::with_max_size(4),
+            ..EMPTY_MEM_MAPPER
+        };
+        assert!(!has_pending_mem_mappers());
+        unsafe {
+            assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
+        }
+
+        // Pending deferred failure notification marks the mapper pending until published/cleared.
+        mem_mappers()[idx].queue.failed_status = ST_INVALID_OBJECT_HANDLE;
+        mem_mappers()[idx].notification_pending = true;
+        mem_mappers()[idx].notification = MemMapperNotification {
+            handle: 0xdead_beef,
+            instance: 1,
+            offset: 0,
+        };
+        assert!(has_pending_mem_mappers());
+        unsafe {
+            assert!(crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+            // Without a recorded state change, unrelated callers must not trigger immediate wake.
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
+            // Missing notification handle is terminal (ST_INVALID_OBJECT_HANDLE != ST_BUSY_RETRY),
+            // so drain_mappers clears notification_pending and reports IDLE.
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr, MAPPER_RETRY_SCHEDULED),
+                MAPPER_DRAIN_IDLE
+            );
+            assert!(!crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+        }
+        assert!(!mem_mappers()[idx].notification_pending);
+
+        // Enqueuing an op marks the mapper pending and sets a one-shot immediate wake.
+        mem_mappers()[idx].queue = MemMapperQueue::with_max_size(4);
+        assert!(mm_push(
+            idx,
+            MemMapperNode {
+                op_type: 1,
+                ..MemMapperNode::EMPTY
+            }
+        ));
+        assert!(has_pending_mem_mappers());
+        unsafe {
+            assert!(crate::rmapi_node::nv_rs_rmapi_has_pending_mappers(node_ptr));
+            assert!(crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
+            // Subsequent unrelated ioctls see false and preserve delayed-work backoff.
+            assert!(!crate::rmapi_node::nv_rs_rmapi_take_mapper_wake(node_ptr));
+            // With no forward progress possible on the queued op, drain reports STALLED so the
+            // worker exits its fast burst loop immediately instead of exhausting the retry budget.
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(node_ptr, MAPPER_RETRY_SCHEDULED),
+                MAPPER_DRAIN_STALLED
+            );
+        }
+        // Single stalled MAP attempt sets retry_deferred so burst passes skip it without burning
+        // the 16-attempt retry budget while peer mappers continue making progress.
+        let mut remaining = MAX_MM_OPS_PER_DRAIN;
+        assert!(drain_mem_mapper(idx, &mut remaining, |_| Ok(false)));
+        assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+        assert!(mem_mappers()[idx].queue.retry_deferred);
+        assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+
+        // When one mapper makes forward progress (clearing a pending notification) while another
+        // mapper remains pending, drain_mappers reports PROGRESS (1), then STALLED (2) once no
+        // further progress can be made.
+        let idx2 = 1usize;
+        mem_mappers()[idx2] = MemMapper {
+            used: true,
+            client: 0xc1d0_0002,
+            object: 0x00fe_0002,
+            queue: MemMapperQueue::with_max_size(4),
+            notification_pending: true,
+            notification: MemMapperNotification {
+                handle: 0xdead_beef,
+                instance: 2,
+                offset: 0,
+            },
+            ..EMPTY_MEM_MAPPER
+        };
+        mem_mappers()[idx2].queue.failed_status = ST_INVALID_OBJECT_HANDLE;
+        unsafe {
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(
+                    node_ptr,
+                    MAPPER_RETRY_SKIP_DEFERRED
+                ),
+                MAPPER_DRAIN_PROGRESS
+            );
+            assert!(!mem_mappers()[idx2].notification_pending);
+            // Burst pass (MAPPER_RETRY_SKIP_DEFERRED) must keep mapper A deferred.
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(
+                    node_ptr,
+                    MAPPER_RETRY_SKIP_DEFERRED
+                ),
+                MAPPER_DRAIN_STALLED
+            );
+            // Node-wide DMA-unmap probe leaves `retry_deferred` intact on any mapper that did not
+            // execute (e.g. no active GPU or exhausted budget) and does not spend `head_retries`.
+            assert_eq!(
+                crate::rmapi_node::nv_rs_rmapi_drain_mappers(
+                    node_ptr,
+                    MAPPER_RETRY_UNMAP_PROBE
+                ),
+                MAPPER_DRAIN_STALLED
+            );
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+        }
+
+        // Regression test: mapper A blocked on MAP (Ok(false)) + mapper B rapidly draining
+        // across >16 burst passes must NOT exhaust mapper A's retry budget.
+        let mut next_slot = 0usize;
+        mm_clear_queue(idx);
+        mem_mappers()[idx].queue = MemMapperQueue::with_max_size(4);
+        assert!(mm_push(
+            idx,
+            MemMapperNode {
+                op_type: 1,
+                ..MemMapperNode::EMPTY
+            }
+        ));
+        mem_mappers()[idx2] = MemMapper {
+            used: true,
+            client: 0xc1d0_0002,
+            object: 0x00fe_0002,
+            queue: MemMapperQueue::with_max_size(32),
+            ..EMPTY_MEM_MAPPER
+        };
+        for _ in 0..24 {
+            assert!(mm_push(
+                idx2,
+                MemMapperNode {
+                    op_type: 4,
+                    ..MemMapperNode::EMPTY
+                }
+            ));
+        }
+        // Pass 0 (delayed-work tick): A tries once and defers; B completes 1 op.
+        let mut rem = 2usize;
+        let _ = pump_mapper_slots(&mut next_slot, 2, &mut rem, |slot, budget| {
+            if slot == idx {
+                (false, drain_mem_mapper(slot, budget, |_| Ok(false)))
+            } else {
+                (true, drain_mem_mapper(slot, budget, |_| Ok(true)))
+            }
+        });
+        assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+        assert!(mem_mappers()[idx].queue.retry_deferred);
+        assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        // Burst passes 1..=23 (allow_deferred_retry = false): B drains all remaining 23 ops
+        // rapidly while A is skipped and never increments head_retries or latches INVALID_STATE.
+        for _ in 0..23 {
+            let mut rem = 1usize;
+            let _ = pump_mapper_slots(&mut next_slot, 2, &mut rem, |slot, budget| {
+                if slot == idx {
+                    (false, drain_mem_mapper(slot, budget, |_| Ok(false)))
+                } else {
+                    (true, drain_mem_mapper(slot, budget, |_| Ok(true)))
+                }
+            });
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        }
+        assert_eq!(mem_mappers()[idx2].queue.q_len, 0);
+        // Unrelated DMA-unmap wakes (probe without budget consumption) must NOT spend mapper A's
+        // 16-attempt retry budget or abort its FIFO, even across >16 probes.
+        for _ in 0..24 {
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_UNMAP_PROBE);
+            let mut rem = 1usize;
+            assert!(drain_mem_mapper(idx, &mut rem, |_| Ok(false)));
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        }
+        // Budget exhaustion on mapper B during an unmap probe must leave unvisited deferred
+        // mapper A with `retry_deferred == true` so a subsequent SKIP_DEFERRED burst never
+        // charges mapper A before its scheduled deadline.
+        for i in 0..2u64 {
+            assert!(mm_push(
+                idx2,
+                MemMapperNode {
+                    op_type: 4,
+                    h_virt: 0,
+                    virt_off: i + 1,
+                    ..MemMapperNode::EMPTY
+                },
+            ));
+        }
+        {
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_UNMAP_PROBE);
+            let mut probe_cursor = idx2;
+            let mut rem = 2usize;
+            let _ = pump_mapper_slots(&mut probe_cursor, 2, &mut rem, |slot, budget| {
+                if slot == idx {
+                    (false, drain_mem_mapper(slot, budget, |_| Ok(false)))
+                } else {
+                    (true, drain_mem_mapper(slot, budget, |_| Ok(true)))
+                }
+            });
+            assert_eq!(rem, 0);
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+        }
+        {
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_SKIP_DEFERRED);
+            let mut rem = 4usize;
+            assert!(drain_mem_mapper(idx, &mut rem, |_| Ok(false)));
+            assert_eq!(rem, 4);
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 1);
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        }
+        // Next scheduled backoff tick consumes head_retries normally.
+        {
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_SCHEDULED);
+            let mut rem = 1usize;
+            assert!(drain_mem_mapper(idx, &mut rem, |_| Ok(false)));
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 2);
+            assert!(mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        }
+        // Once the real blocker clears, an unmap probe unblocks the MAP immediately.
+        {
+            let _guard = enter_mm_retry_state(MAPPER_RETRY_UNMAP_PROBE);
+            let mut rem = 1usize;
+            assert!(!drain_mem_mapper(idx, &mut rem, |_| Ok(true)));
+            assert_eq!(mem_mappers()[idx].queue.q_len, 0);
+            assert_eq!(mem_mappers()[idx].queue.head_retries, 0);
+            assert!(!mem_mappers()[idx].queue.retry_deferred);
+            assert_eq!(mem_mappers()[idx].queue.failed_status, 0);
+        }
+
+        mm_clear_queue(idx);
+        mm_clear_queue(idx2);
+        mem_mappers()[idx] = EMPTY_MEM_MAPPER;
+        mem_mappers()[idx2] = EMPTY_MEM_MAPPER;
+        unsafe { MM_WAKE_IMMEDIATE = false };
+        assert!(!has_pending_mem_mappers());
+    }
+
+    #[test]
+    fn modeset_op_consumes_and_publishes_mapper_wake() {
+        unsafe extern "C" {
+            fn nv_rs_test_take_mapper_wake_now_calls() -> u32;
+        }
+        let idx = 0usize;
+        for slot in mem_mappers().iter_mut() {
+            *slot = EMPTY_MEM_MAPPER;
+        }
+        unsafe {
+            MM_WAKE_IMMEDIATE = false;
+            let _ = nv_rs_test_take_mapper_wake_now_calls();
+        }
+        mem_mappers()[idx] = MemMapper {
+            used: true,
+            client: 0xc1d0_0001,
+            object: 0x00fe_0001,
+            queue: MemMapperQueue::with_max_size(4),
+            ..EMPTY_MEM_MAPPER
+        };
+        assert!(mm_push(
+            idx,
+            MemMapperNode {
+                op_type: 1,
+                ..MemMapperNode::EMPTY
+            }
+        ));
+        mem_mappers()[idx].queue.retry_deferred = true;
+
+        // Invoke the kernel modeset submit entrypoint (`nv_rs_modeset_op`); it must consume
+        // `MM_WAKE_IMMEDIATE` and arm the mapper workqueue without needing a userspace ioctl.
+        let mut ops_cmd = [0u8; 64];
+        // Unknown opcode (0xff) falls through directly to `execute_kernel_rmapi_op` and returns.
+        ops_cmd[0..4].copy_from_slice(&0xffu32.to_le_bytes());
+        unsafe {
+            crate::modeset_ffi::nv_rs_modeset_op(
+                core::ptr::null_mut(),
+                ops_cmd.as_mut_ptr().cast(),
+            );
+            assert_eq!(nv_rs_test_take_mapper_wake_now_calls(), 1);
+            assert!(!take_mem_mapper_wake());
+
+            // A subsequent modeset op without a new mapper wake must not re-arm immediate wake.
+            crate::modeset_ffi::nv_rs_modeset_op(
+                core::ptr::null_mut(),
+                ops_cmd.as_mut_ptr().cast(),
+            );
+            assert_eq!(nv_rs_test_take_mapper_wake_now_calls(), 0);
+        }
+
+        mm_clear_queue(idx);
+        mem_mappers()[idx] = EMPTY_MEM_MAPPER;
+        unsafe { MM_WAKE_IMMEDIATE = false };
     }
 
     #[test]
@@ -13992,6 +14560,54 @@ mod tests {
         assert_eq!(chan_res, Some(ST_NO_MEMORY));
         assert_eq!(share_cnt, 0);
         assert_eq!(chan_cnt, 0);
+    }
+
+    #[test]
+    fn free_client_and_close_preserve_root_mirror_while_gpu_is_ending() {
+        let gpu = 0x0007_0007u32;
+        let client = 0xc1e0_0007u32;
+        let owner = 0xdead_beef_0007u64;
+
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        ga10x::with_test_ending_slot(gpu, |slot_state| {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client,
+                parent: client,
+                object: client,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+
+            // While the GPU is in `ENDING`, `free_client` must not drop the root mirror.
+            assert_eq!(free_client(&mut gpu_nice, client, owner), ST_BUSY_RETRY);
+            assert!(find_owned_root_any(client, owner).is_some());
+
+            // `close` waits for `ENDING` to publish a terminal state before dropping cleanup
+            // ownership. Synchronize the releaser with `wait_ending_complete`'s wait checkpoint
+            // before clearing `ENDING` so the test deterministically exercises the wait path.
+            let wait_before = ga10x::test_wait_ending_entered_count();
+            let close_done = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let close_done_bg = std::sync::Arc::clone(&close_done);
+            let releaser = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while ga10x::test_wait_ending_entered_count() == wait_before {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "close did not enter wait_ending_complete before timeout"
+                    );
+                    std::thread::yield_now();
+                }
+                assert!(!close_done_bg.load(core::sync::atomic::Ordering::Acquire));
+                slot_state.store(0, core::sync::atomic::Ordering::Release);
+            });
+
+            unsafe { close(&mut gpu_nice as *mut _, owner) };
+            close_done.store(true, core::sync::atomic::Ordering::Release);
+            releaser.join().unwrap();
+            assert!(find_owned_root_any(client, owner).is_none());
+        });
     }
 
     #[test]

@@ -48,12 +48,19 @@ unsafe extern "C" {
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_quiesce_hardirq_lost(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
+    fn nv_rs_current_thread_token() -> u64;
+}
+
+#[inline(always)]
+fn current_thread_token() -> u64 {
+    unsafe { nv_rs_current_thread_token() }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -417,6 +424,13 @@ pub(crate) struct KcbQueue<const N: usize> {
     exec_gpu: AtomicU32,
     exec_client: AtomicU32,
     exec_handle: AtomicU32,
+    /// Non-zero token identifying the thread currently executing the active `0x78`/`0x7e`
+    /// callback (`0` when idle), so a callback freeing its own event skips self-joining.
+    exec_thread: AtomicU64,
+    /// Monotonically incremented whenever a `0x78`/`0x7e` callback finishes executing so
+    /// deferred cancel-join waiters outside `nv_rs_rmapi_node_lock` can join that specific
+    /// callback execution without deadlocking if the callback re-enters RMAPI.
+    exec_seq: AtomicU32,
 }
 
 unsafe impl<const N: usize> Sync for KcbQueue<N> {}
@@ -450,6 +464,8 @@ impl<const N: usize> KcbQueue<N> {
             exec_gpu: AtomicU32::new(0),
             exec_client: AtomicU32::new(0),
             exec_handle: AtomicU32::new(0),
+            exec_thread: AtomicU64::new(0),
+            exec_seq: AtomicU32::new(0),
         }
     }
 
@@ -580,6 +596,57 @@ impl<const N: usize> KcbQueue<N> {
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
+    /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
+    /// executing on another thread, returns `Some(seq)` so the caller can pin the slot and join
+    /// that execution via [`Self::wait_exec`] strictly outside `nv_rs_rmapi_node_lock`.
+    /// If the matching callback is executing on the calling thread (e.g. a callback freeing its
+    /// own event through RMAPI), returns `None` to avoid self-deadlocking while still cancelling
+    /// any queued duplicate entries.
+    #[inline(never)]
+    pub(crate) fn cancel_queued(&self, client: u32, h_event: u32) -> Option<u32> {
+        self.lock_kcb();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = head;
+        while idx != tail {
+            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
+            if entry.client == client && (h_event == 0 || entry.h_event == h_event) {
+                entry.callback_fn = 0;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        let active = self.exec_active.load(Ordering::Acquire)
+            && self.exec_client.load(Ordering::Relaxed) == client
+            && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event);
+        let same_thread = active && {
+            let exec_thread = self.exec_thread.load(Ordering::Relaxed);
+            exec_thread != 0 && exec_thread == current_thread_token()
+        };
+        let seq = if active && !same_thread {
+            Some(self.exec_seq.load(Ordering::Acquire))
+        } else {
+            None
+        };
+        self.unlock_kcb();
+        seq
+    }
+
+    /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued`]
+    /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock` (a running callback may
+    /// re-enter RMAPI) and must keep `self` alive via `Slot::dispatch_refs`.
+    #[inline(never)]
+    pub(crate) fn wait_exec(&self, seq: u32, #[cfg(test)] checkpoint_addr: usize) {
+        while self.exec_seq.load(Ordering::Acquire) == seq {
+            #[cfg(test)]
+            notify_test_kcb_wait_checkpoint(checkpoint_addr);
+            #[cfg(not(any(test, feature = "host")))]
+            ga10x_gsp::sleep_us(50);
+            #[cfg(any(test, feature = "host"))]
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
     pub(crate) fn cancel(&self, client: u32, h_event: u32) {
@@ -613,15 +680,26 @@ impl<const N: usize> KcbQueue<N> {
         let mut wait = self.exec_active.load(Ordering::Acquire)
             && self.exec_client.load(Ordering::Relaxed) == client
             && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-            && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
+            && gpu_matches(self.exec_gpu.load(Ordering::Relaxed))
+            && {
+                let exec_thread = self.exec_thread.load(Ordering::Relaxed);
+                exec_thread == 0 || exec_thread != current_thread_token()
+            };
         self.unlock_kcb();
         while wait {
+            #[cfg(not(any(test, feature = "host")))]
+            ga10x_gsp::sleep_us(50);
+            #[cfg(any(test, feature = "host"))]
             core::hint::spin_loop();
             self.lock_kcb();
             wait = self.exec_active.load(Ordering::Acquire)
                 && self.exec_client.load(Ordering::Relaxed) == client
                 && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-                && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
+                && gpu_matches(self.exec_gpu.load(Ordering::Relaxed))
+                && {
+                    let exec_thread = self.exec_thread.load(Ordering::Relaxed);
+                    exec_thread == 0 || exec_thread != current_thread_token()
+                };
             self.unlock_kcb();
         }
     }
@@ -629,6 +707,16 @@ impl<const N: usize> KcbQueue<N> {
     pub(crate) fn has_pending(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
             && self.head.load(Ordering::Acquire) != self.tail.load(Ordering::Acquire)
+    }
+
+    /// Prevents any further `0x78`/`0x7e` kernel callback execution and discards queued items.
+    pub(crate) fn cancel_pending(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.lock_kcb();
+        let tail = self.tail.load(Ordering::Relaxed);
+        self.head.store(tail, Ordering::Release);
+        self.reserved.store(0, Ordering::Relaxed);
+        self.unlock_kcb();
     }
 
     /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
@@ -665,6 +753,8 @@ impl<const N: usize> KcbQueue<N> {
                 self.exec_gpu.store(cb.gpu, Ordering::Relaxed);
                 self.exec_client.store(cb.client, Ordering::Relaxed);
                 self.exec_handle.store(cb.h_event, Ordering::Relaxed);
+                self.exec_thread
+                    .store(current_thread_token(), Ordering::Relaxed);
                 self.exec_active.store(true, Ordering::Release);
                 self.unlock_kcb();
                 unsafe {
@@ -690,7 +780,11 @@ impl<const N: usize> KcbQueue<N> {
                         );
                     }
                 }
+                self.lock_kcb();
                 self.exec_active.store(false, Ordering::Release);
+                self.exec_thread.store(0, Ordering::Relaxed);
+                self.exec_seq.fetch_add(1, Ordering::AcqRel);
+                self.unlock_kcb();
             }
             self.draining.store(false, Ordering::Release);
             // Re-check after releasing `draining` to eliminate the 2-CPU lost-wakeup race
@@ -746,14 +840,89 @@ impl Events {
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
+    /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
+    /// executing on another thread, returns `Some(seq)` so the caller can pin the slot and join
+    /// that execution via [`Self::wait_kernel_cb_exec`] strictly outside `nv_rs_rmapi_node_lock`.
+    pub(crate) fn cancel_queued_kernel_cb(&self, client: u32, h_event: u32) -> Option<u32> {
+        self.kcb.cancel_queued(client, h_event)
+    }
+
+    /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued_kernel_cb`]
+    /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock`.
+    pub(crate) fn wait_kernel_cb_exec(&self, seq: u32) {
+        self.kcb.wait_exec(
+            seq,
+            #[cfg(test)]
+            (self as *const Events as usize),
+        );
+    }
+
+    /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
+    #[allow(dead_code)]
     pub(crate) fn cancel_kernel_cb(&self, client: u32, h_event: u32) {
         self.kcb.cancel(client, h_event);
     }
 
     pub(crate) fn has_pending_kcb(&self) -> bool {
         self.kcb.has_pending()
+    }
+
+    pub(crate) fn has_irq(&self) -> bool {
+        !self.irq.load(Ordering::Acquire).is_null()
+    }
+
+    pub(crate) fn take_irq(&self) -> *mut c_void {
+        self.irq.swap(core::ptr::null_mut(), Ordering::AcqRel)
+    }
+
+    pub(crate) fn restore_irq(&self, irq: *mut c_void) {
+        self.irq.store(irq, Ordering::Release);
+    }
+
+    pub(crate) fn clear_after_irq_closed(&self) {
+        self.vblank_pending.store(0, Ordering::Release);
+        self.hotplug_plug_pending.store(0, Ordering::Release);
+        self.hotplug_unplug_pending.store(0, Ordering::Release);
+        self.armed.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_irq_state(&self, irq: *mut c_void, on: bool, armed: bool) {
+        self.irq.store(irq, Ordering::Release);
+        self.on.store(on, Ordering::Release);
+        self.armed.store(armed, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_irq_ptr(&self) -> *mut c_void {
+        self.irq.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_irq_on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_irq_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_invoke_top(&self) -> u32 {
+        unsafe { ga10x_top((self as *const Events as *mut Events).cast(), 0) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_invoke_thread(&self) {
+        unsafe { ga10x_thread((self as *const Events as *mut Events).cast(), 0) }
+    }
+
+    /// Prevents any further `0x78`/`0x7e` kernel callback execution and discards queued items.
+    pub(crate) fn cancel_pending_kcbs(&self) {
+        self.kcb.cancel_pending();
     }
 
     /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
@@ -824,9 +993,7 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
         }
         true
     });
-    if let Some(g) = crate::ga10x::get(pm.gpu_id) {
-        g.ev.dispatch_kernel_cbs();
-    }
+    crate::ga10x::dispatch_pending_kcb_for_gpu(pm.gpu_id);
     if SEMSURF_KCB.has_pending() {
         SEMSURF_KCB.dispatch();
     }
@@ -983,6 +1150,9 @@ impl Ga10xTopBus for EventsTopBus<'_> {
 
 unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
     let e = unsafe { &*ctx.cast::<Events>() };
+    if !e.on.load(Ordering::Acquire) {
+        return 0;
+    }
     e.irqs.fetch_add(1, Ordering::Relaxed);
     // First few interrupts only: how many deliveries the single MSI really carried. A session that
     // never sees a display interrupt then differs from one whose MSI stopped after N deliveries.
@@ -1214,6 +1384,52 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
         u64::from(rd(g.pci, INTR + 0x1608)),
         0,
     );
+}
+
+/// Disarms GA10x event delivery and quiesces only the hard-IRQ handler (`ga10x_top`) for a lost
+/// GPU before entering D3hot, WITHOUT waiting for the threaded IRQ handler (`ga10x_thread`) to
+/// exit.
+///
+/// Safe to call while holding `nv_rs_rmapi_node_lock`: if `ga10x_thread` is currently executing a
+/// `0x78`/`0x7e` kernel callback that re-enters RMAPI, this does not wait on the IRQ thread and
+/// cannot deadlock. The IRQ owner (`e.irq`) is retained so the caller can defer
+/// [`close_lost_irq_raw`] (IRQ-thread join + `free_irq`) to run outside `nv_rs_rmapi_node_lock`.
+///
+/// Returns `true` if an IRQ owner is still attached and requires a deferred close/join.
+#[inline(never)]
+pub(crate) fn quiesce_hardirq_lost(g: &Ga10xGpu) -> bool {
+    let e = &g.ev;
+    e.on.store(false, Ordering::Release);
+    e.cancel_pending_kcbs();
+    e.pending.store(0, Ordering::Release);
+    e.armed.store(false, Ordering::Release);
+    let irq = e.irq.load(Ordering::Acquire);
+    if !irq.is_null() {
+        let rc = unsafe { nv_rs_irq_quiesce_hardirq_lost(irq) };
+        if rc != 0 {
+            ga10x_gsp::note(
+                g.pci,
+                b"events: lost hardirq quiesce failed (rc, GPU)\0",
+                rc as u64,
+                u64::from(g.gpu_id),
+                0,
+                0,
+            );
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Joins the IRQ thread and frees a lost GPU's IRQ owner.
+///
+/// # Safety
+/// Caller MUST NOT hold `nv_rs_rmapi_node_lock` (an in-flight IRQ-thread kernel callback may
+/// re-enter RMAPI) and MUST keep `Ga10xGpu` pinned alive until this returns.
+#[inline(never)]
+pub(crate) unsafe fn close_lost_irq_raw(irq: *mut c_void) -> i32 {
+    unsafe { nv_rs_irq_close_lost(irq) }
 }
 
 /// At teardown: the enables off, the handler and the vector freed.
@@ -2219,6 +2435,93 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
             0,
         );
         rc
+    }
+}
+
+#[cfg(test)]
+static TEST_KCB_WAIT_CHECKPOINT: std::sync::Mutex<Option<(usize, std::sync::mpsc::Sender<()>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn test_set_kcb_wait_checkpoint(
+    target: Option<(usize, std::sync::mpsc::Sender<()>)>,
+) {
+    *TEST_KCB_WAIT_CHECKPOINT.lock().unwrap() = target;
+}
+
+#[cfg(test)]
+fn notify_test_kcb_wait_checkpoint(ev_addr: usize) {
+    let mut guard = TEST_KCB_WAIT_CHECKPOINT.lock().unwrap();
+    if guard.as_ref().is_some_and(|(addr, _)| *addr == ev_addr) {
+        if let Some((_, tx)) = guard.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod kcb_cancel_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    #[test]
+    fn cancel_queued_kernel_cb_serializes_completion_seq_with_active_state() {
+        struct SyncEvents(Events);
+        unsafe impl Send for SyncEvents {}
+        unsafe impl Sync for SyncEvents {}
+
+        extern "C" fn noop_kcb(_arg: *mut c_void) {}
+
+        let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
+        let client = 0xc1d0_0001u32;
+        let h_event = 0xe000_0001u32;
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let completed = std::sync::Arc::new(AtomicU32::new(0));
+
+        let ev_disp = std::sync::Arc::clone(&ev);
+        let stop_disp = std::sync::Arc::clone(&stop);
+        let completed_disp = std::sync::Arc::clone(&completed);
+        let dispatcher = std::thread::spawn(move || {
+            for _ in 0..2_000 {
+                let cb = PendingKernelCb {
+                    gpu: 0,
+                    client,
+                    h_event,
+                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                    callback_fn: noop_kcb as *const () as usize as u64,
+                    callback_arg: 0,
+                    data: 0,
+                    status: 0,
+                    ev_data_words: 0,
+                    ev_data: [0; 2],
+                };
+                assert!(ev_disp.0.queue_kernel_cb(cb));
+                ev_disp.0.dispatch_kernel_cbs();
+                completed_disp.fetch_add(1, Ordering::Release);
+            }
+            stop_disp.store(true, Ordering::Release);
+        });
+
+        let ev_cancel = std::sync::Arc::clone(&ev);
+        let stop_cancel = std::sync::Arc::clone(&stop);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let canceller = std::thread::spawn(move || {
+            while !stop_cancel.load(Ordering::Acquire) {
+                if let Some(seq) = ev_cancel.0.cancel_queued_kernel_cb(client, h_event) {
+                    ev_cancel.0.wait_kernel_cb_exec(seq);
+                }
+            }
+            // Final check after all callbacks finished must never return a stale sequence.
+            assert_eq!(ev_cancel.0.cancel_queued_kernel_cb(client, h_event), None);
+            let _ = done_tx.send(());
+        });
+
+        dispatcher.join().unwrap();
+        assert_eq!(completed.load(Ordering::Acquire), 2_000);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("canceller hung waiting on a post-completion kcb_exec_seq");
+        canceller.join().unwrap();
     }
 }
 

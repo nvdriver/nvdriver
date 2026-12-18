@@ -190,6 +190,21 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_range *ranges, u32 max_ranges,
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
+extern u32 nv_rs_rmapi_drain_mappers(void *node, u32 retry_mode);
+extern bool nv_rs_rmapi_has_pending_mappers(void *node);
+extern bool nv_rs_rmapi_take_mapper_wake(void *node);
+#ifndef NV_RS_PCI_TEST_EDU
+struct nv_rs_kcb_join_batch {
+    u32 mask;
+    u32 seq[8];
+};
+extern bool nv_rs_gpu_has_pending_kcbs(void);
+extern u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot);
+extern void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask);
+extern void nv_rs_ga10x_retry_deferred_retire(u32 slot_idx);
+extern void nv_rs_ga10x_take_pending_kcb_joins(struct nv_rs_kcb_join_batch *out);
+extern void nv_rs_ga10x_finish_pending_kcb_joins(const struct nv_rs_kcb_join_batch *batch);
+#endif
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_drain_uvm_unpins(void);
@@ -2158,6 +2173,219 @@ static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
 #endif
 
+#define NV_RS_MAPPER_DRAIN_IDLE 0u
+#define NV_RS_MAPPER_DRAIN_PROGRESS 1u
+#define NV_RS_MAPPER_DRAIN_STALLED 2u
+
+#define NV_RS_MAPPER_RETRY_SKIP_DEFERRED 0u
+#define NV_RS_MAPPER_RETRY_SCHEDULED 1u
+#define NV_RS_MAPPER_RETRY_UNMAP_PROBE 2u
+
+static DEFINE_SPINLOCK(nv_rs_mapper_sched_lock);
+static atomic_t nv_rs_mapper_stopping = ATOMIC_INIT(0);
+static atomic_t nv_rs_mapper_delay_jiffies = ATOMIC_INIT(1);
+static atomic_t nv_rs_mapper_unmap_wake = ATOMIC_INIT(0);
+/* Owned exclusively by the single-instance delayed work item `nv_rs_mapper_work_fn`. */
+static unsigned long nv_rs_mapper_next_retry_jiffies;
+static unsigned long nv_rs_mapper_retry_delay = 1;
+static bool nv_rs_mapper_retry_armed;
+static void nv_rs_mapper_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_mapper_work, nv_rs_mapper_work_fn);
+
+static unsigned long nv_rs_mapper_backoff_jiffies(unsigned long cur, unsigned long *next_out)
+{
+    unsigned long max_delay = max(1UL, (unsigned long)(HZ / 10));
+    unsigned long delay = clamp(cur, 1UL, max_delay);
+
+    if (next_out)
+        *next_out = min(delay * 2UL, max_delay);
+    return delay;
+}
+
+#ifndef NV_RS_PCI_TEST_EDU
+/*
+ * Dispatches pending 0x78/0x7e kernel callbacks one GPU slot at a time, releasing
+ * `nv_rs_rmapi_lock` around each slot's callbacks and dropping its lifetime pin before
+ * acquiring the next slot so teardown on an unrelated GPU never waits behind another GPU's
+ * callback execution.
+ */
+static void nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(u32 first_mask)
+{
+    u32 mask = first_mask;
+
+    while (mask) {
+        u32 next_start = (u32)__ffs((unsigned long)mask) + 1u;
+
+        nv_rs_gpu_dispatch_pending_kcbs(mask);
+        mutex_lock(&nv_rs_rmapi_lock);
+        mask = nv_rs_gpu_acquire_pending_kcb_refs(next_start);
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+}
+
+/*
+ * Dedicated worker for kernel callbacks queued by `nv_rs_mapper_work_fn`, keeping slow
+ * callback execution on one GPU from blocking mapper drain/retry progress or timer re-arming
+ * on other GPUs.
+ */
+static void nv_rs_mapper_kcb_work_fn(struct work_struct *work)
+{
+    u32 kcb_mask = 0;
+    bool active = false;
+    (void)work;
+
+    mutex_lock(&nv_rs_rmapi_lock);
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_mapper_stopping)) {
+        active = true;
+        kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (kcb_mask)
+        nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
+    else if (active)
+        nv_rs_gpu_dispatch_pending_kcbs(0);
+}
+static DECLARE_WORK(nv_rs_mapper_kcb_work, nv_rs_mapper_kcb_work_fn);
+
+static void nv_rs_mapper_schedule_kcb_dispatch(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+    if (!atomic_read(&nv_rs_mapper_stopping))
+        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_mapper_kcb_work);
+    spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+}
+
+#define NV_RS_GA10X_MAX_SLOTS 8u
+struct nv_rs_ga10x_retire_slot {
+    struct work_struct work;
+    u32 slot_idx;
+};
+static DEFINE_SPINLOCK(nv_rs_ga10x_retire_lock);
+static bool nv_rs_ga10x_retire_stopping;
+static struct nv_rs_ga10x_retire_slot nv_rs_ga10x_retire_slots[NV_RS_GA10X_MAX_SLOTS];
+
+static void nv_rs_ga10x_retire_work_fn(struct work_struct *work)
+{
+    struct nv_rs_ga10x_retire_slot *slot =
+        container_of(work, struct nv_rs_ga10x_retire_slot, work);
+
+    if (nv_rs_rmapi_state && !READ_ONCE(nv_rs_ga10x_retire_stopping))
+        nv_rs_ga10x_retry_deferred_retire(slot->slot_idx);
+}
+
+void nv_rs_ga10x_schedule_deferred_retire(u32 slot_idx);
+void nv_rs_ga10x_schedule_deferred_retire(u32 slot_idx)
+{
+    unsigned long flags;
+
+    if (slot_idx >= NV_RS_GA10X_MAX_SLOTS)
+        return;
+    spin_lock_irqsave(&nv_rs_ga10x_retire_lock, flags);
+    if (!nv_rs_ga10x_retire_stopping)
+        queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_ga10x_retire_slots[slot_idx].work);
+    spin_unlock_irqrestore(&nv_rs_ga10x_retire_lock, flags);
+}
+#endif
+
+static void nv_rs_mapper_schedule(bool immediate)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+    if (!atomic_read(&nv_rs_mapper_stopping)) {
+        if (immediate) {
+            atomic_set(&nv_rs_mapper_delay_jiffies, 1);
+            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_mapper_work, 0);
+        } else {
+            unsigned long delay = nv_rs_mapper_backoff_jiffies(
+                (unsigned long)atomic_read(&nv_rs_mapper_delay_jiffies), NULL);
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_mapper_work, delay);
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+}
+
+void nv_rs_rmapi_mapper_wake_now(void);
+void nv_rs_rmapi_mapper_wake_now(void)
+{
+    nv_rs_mapper_schedule(true);
+}
+
+static void nv_rs_mapper_work_fn(struct work_struct *work)
+{
+    u32 drain_rc = NV_RS_MAPPER_DRAIN_IDLE;
+    int iter;
+    (void)work;
+
+    for (iter = 0; iter < 64 && !atomic_read(&nv_rs_mapper_stopping); iter++) {
+#ifndef NV_RS_PCI_TEST_EDU
+        bool has_kcb = false;
+#endif
+        bool unmap_woke = atomic_xchg(&nv_rs_mapper_unmap_wake, 0) != 0;
+        bool scheduled_due = (iter == 0) &&
+                             (!nv_rs_mapper_retry_armed ||
+                              time_after_eq(jiffies, nv_rs_mapper_next_retry_jiffies));
+        u32 retry_mode;
+
+        if (scheduled_due)
+            retry_mode = NV_RS_MAPPER_RETRY_SCHEDULED;
+        else if (unmap_woke)
+            retry_mode = NV_RS_MAPPER_RETRY_UNMAP_PROBE;
+        else
+            retry_mode = NV_RS_MAPPER_RETRY_SKIP_DEFERRED;
+
+        mutex_lock(&nv_rs_rmapi_lock);
+        if (nv_rs_rmapi_state && !atomic_read(&nv_rs_mapper_stopping))
+            drain_rc = nv_rs_rmapi_drain_mappers(nv_rs_rmapi_state, retry_mode);
+        else
+            drain_rc = NV_RS_MAPPER_DRAIN_IDLE;
+#ifndef NV_RS_PCI_TEST_EDU
+        has_kcb = nv_rs_gpu_has_pending_kcbs();
+#endif
+        mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+        if (has_kcb)
+            nv_rs_mapper_schedule_kcb_dispatch();
+#endif
+        if (drain_rc == NV_RS_MAPPER_DRAIN_IDLE) {
+            atomic_set(&nv_rs_mapper_delay_jiffies, 1);
+            nv_rs_mapper_retry_armed = false;
+            nv_rs_mapper_retry_delay = 1;
+            break;
+        }
+        if (scheduled_due) {
+            unsigned long next_retry_delay;
+            unsigned long delay =
+                nv_rs_mapper_backoff_jiffies(nv_rs_mapper_retry_delay, &next_retry_delay);
+
+            nv_rs_mapper_next_retry_jiffies = jiffies + delay;
+            nv_rs_mapper_retry_armed = true;
+            nv_rs_mapper_retry_delay = next_retry_delay;
+        }
+        if (drain_rc == NV_RS_MAPPER_DRAIN_STALLED)
+            break;
+        /* Forward progress was made; keep draining rapidly and reset backoff. */
+        atomic_set(&nv_rs_mapper_delay_jiffies, 1);
+        usleep_range(50, 150);
+    }
+    if (drain_rc != NV_RS_MAPPER_DRAIN_IDLE) {
+        unsigned long flags;
+
+        spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+        if (!atomic_read(&nv_rs_mapper_stopping)) {
+            unsigned long next_delay;
+            unsigned long cur = nv_rs_mapper_backoff_jiffies(
+                (unsigned long)atomic_read(&nv_rs_mapper_delay_jiffies), &next_delay);
+
+            atomic_set(&nv_rs_mapper_delay_jiffies, (int)next_delay);
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_mapper_work, cur);
+        }
+        spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+    }
+}
+
 enum nv_rs_pool_kind {
     NV_RS_POOL_NONE = 0,
     NV_RS_POOL_WB = 1,
@@ -3535,8 +3763,11 @@ static void nv_rs_rmapi_pending_unmap_wake(bool kick_events)
 {
     wake_up_all(&nv_rs_rmapi_pending_unmap_wq);
 #ifndef NV_RS_PCI_TEST_EDU
-    if (kick_events && !smp_load_acquire(&nv_rs_rmapi_events_stopping) && nv_rs_rmapi_state)
+    if (kick_events && !smp_load_acquire(&nv_rs_rmapi_events_stopping) && nv_rs_rmapi_state) {
         nv_rs_rmapi_engine_events_later();
+        atomic_set(&nv_rs_mapper_unmap_wake, 1);
+        nv_rs_mapper_schedule(true);
+    }
 #else
     (void)kick_events;
 #endif
@@ -9985,6 +10216,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     struct nv_rs_rmapi_file *context = file->private_data;
     struct nv_rs_file_map_record removed;
     bool had_map;
+#ifndef NV_RS_PCI_TEST_EDU
+    struct nv_rs_kcb_join_batch kcb_joins;
+#endif
     (void)inode;
     nv_rs_rmapi_lock_acquire();
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
@@ -10006,7 +10240,14 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
         else
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
+#endif
     mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (kcb_joins.mask)
+        nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
+#endif
     nv_rs_rmapi_dyn_bar1_release_file(context);
     nv_rs_rmapi_plat_io_release_file(file);
     nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);
@@ -10997,14 +11238,34 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     {
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
-        mutex_unlock(&nv_rs_rmapi_lock);
+        bool wake_mapper = nv_rs_rmapi_take_mapper_wake(nv_rs_rmapi_state);
 #ifndef NV_RS_PCI_TEST_EDU
-        {
-            extern void nv_rs_gpu_dispatch_pending_kcbs(void);
-            nv_rs_gpu_dispatch_pending_kcbs();
-        }
+        u32 kcb_mask = 0;
+        struct nv_rs_kcb_join_batch kcb_joins;
+        nv_rs_ga10x_take_pending_kcb_joins(&kcb_joins);
+        if (!kcb_joins.mask && !atomic_read(&nv_rs_mapper_stopping))
+            kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
 #endif
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (wake_mapper)
+            nv_rs_mapper_schedule(true);
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
+#ifndef NV_RS_PCI_TEST_EDU
+        if (kcb_joins.mask) {
+            /*
+             * Finish cancellation joins before acquiring any dispatch pin so a
+             * slow callback on GPU A cannot hold GPU B's dispatch pin across the
+             * join wait.
+             */
+            nv_rs_ga10x_finish_pending_kcb_joins(&kcb_joins);
+            mutex_lock(&nv_rs_rmapi_lock);
+            if (nv_rs_rmapi_state && !atomic_read(&nv_rs_mapper_stopping))
+                kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        }
+        if (kcb_mask)
+            nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
+#endif
     }
     if (build_major && result)
         goto out;
@@ -11953,20 +12214,27 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
 {
     extern u32 nv_rs_gpu_events_retry(void *node, struct nv_rs_pending_modeset *out, u32 cap);
     extern void nv_rs_gpu_events_dispatch_modeset(const struct nv_rs_pending_modeset *items, u32 count);
-    extern void nv_rs_gpu_dispatch_pending_kcbs(void);
     static struct nv_rs_pending_modeset pending[NV_RS_RMAPI_MAX_GPUS];
     u32 count = 0;
+    u32 kcb_mask = 0;
+    bool active = false;
 
     if (!mutex_trylock(&nv_rs_rmapi_lock)) {
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
         return;
     }
-    if (nv_rs_rmapi_state)
+    if (nv_rs_rmapi_state) {
+        active = true;
         count = nv_rs_gpu_events_retry(nv_rs_rmapi_state, pending, ARRAY_SIZE(pending));
+        kcb_mask = nv_rs_gpu_acquire_pending_kcb_refs(0);
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (count > 0)
         nv_rs_gpu_events_dispatch_modeset(pending, count);
-    nv_rs_gpu_dispatch_pending_kcbs();
+    if (kcb_mask)
+        nv_rs_gpu_dispatch_all_pending_kcbs_unlocked(kcb_mask);
+    else if (active)
+        nv_rs_gpu_dispatch_pending_kcbs(0);
     if (count >= ARRAY_SIZE(pending))
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
 }
@@ -13662,6 +13930,13 @@ int nv_rs_rmapi_node_init(void)
     }
     {
         unsigned long flags;
+        spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+        atomic_set(&nv_rs_mapper_stopping, 0);
+        atomic_set(&nv_rs_mapper_delay_jiffies, 1);
+        spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+    }
+    {
+        unsigned long flags;
         spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
         atomic_set(&nv_rs_gpu_nice_stopping, 0);
         spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
@@ -13726,6 +14001,18 @@ int nv_rs_rmapi_node_init(void)
     nv_rs_rmapi_pending_unmap_had_busy = false;
 #ifndef NV_RS_PCI_TEST_EDU
     smp_store_release(&nv_rs_rmapi_events_stopping, false);
+    {
+        unsigned long flags;
+        u32 i;
+
+        for (i = 0; i < NV_RS_GA10X_MAX_SLOTS; i++) {
+            nv_rs_ga10x_retire_slots[i].slot_idx = i;
+            INIT_WORK(&nv_rs_ga10x_retire_slots[i].work, nv_rs_ga10x_retire_work_fn);
+        }
+        spin_lock_irqsave(&nv_rs_ga10x_retire_lock, flags);
+        nv_rs_ga10x_retire_stopping = false;
+        spin_unlock_irqrestore(&nv_rs_ga10x_retire_lock, flags);
+    }
     {
         unsigned long flags;
 
@@ -13868,10 +14155,28 @@ void nv_rs_rmapi_node_exit(void)
     if (!nv_rs_rmapi_state)
         return;
     smp_store_release(&nv_rs_std_major_ready, false);
+    {
+        unsigned long flags;
+        spin_lock_irqsave(&nv_rs_mapper_sched_lock, flags);
+        atomic_set(&nv_rs_mapper_stopping, 1);
+        spin_unlock_irqrestore(&nv_rs_mapper_sched_lock, flags);
+    }
+    cancel_delayed_work_sync(&nv_rs_mapper_work);
 #ifndef NV_RS_PCI_TEST_EDU
+    cancel_work_sync(&nv_rs_mapper_kcb_work);
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+    {
+        unsigned long flags;
+        u32 i;
+
+        spin_lock_irqsave(&nv_rs_ga10x_retire_lock, flags);
+        nv_rs_ga10x_retire_stopping = true;
+        spin_unlock_irqrestore(&nv_rs_ga10x_retire_lock, flags);
+        for (i = 0; i < NV_RS_GA10X_MAX_SLOTS; i++)
+            cancel_work_sync(&nv_rs_ga10x_retire_slots[i].work);
+    }
     {
         unsigned long flags;
 

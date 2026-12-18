@@ -141,8 +141,14 @@ bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
+u64 nv_rs_current_thread_token(void)
+{
+    static _Thread_local unsigned char token;
+    return (u64)(uintptr_t)&token;
+}
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
+bool nv_rs_rm_api_trylock(void) { return true; }
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 
@@ -425,7 +431,41 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *,
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
+static unsigned int g_irq_close_lost_calls;
+static void *g_irq_close_lost_last;
+static void (*g_irq_close_lost_hook)(void *);
+static unsigned int g_irq_quiesce_hardirq_lost_calls;
+static void *g_irq_quiesce_hardirq_lost_last;
+int nv_rs_irq_close_lost(void *irq)
+{
+    g_irq_close_lost_calls++;
+    g_irq_close_lost_last = irq;
+    if (g_irq_close_lost_hook)
+        g_irq_close_lost_hook(irq);
+    return 0;
+}
+int nv_rs_irq_quiesce_hardirq_lost(void *irq)
+{
+    g_irq_quiesce_hardirq_lost_calls++;
+    g_irq_quiesce_hardirq_lost_last = irq;
+    return 0;
+}
+unsigned int test_irq_close_lost_calls(void) { return g_irq_close_lost_calls; }
+void *test_irq_close_lost_last(void) { return g_irq_close_lost_last; }
+void test_irq_close_lost_set_hook(void (*hook)(void *)) { g_irq_close_lost_hook = hook; }
+void test_irq_close_lost_reset(void)
+{
+    g_irq_close_lost_calls = 0;
+    g_irq_close_lost_last = NULL;
+    g_irq_close_lost_hook = NULL;
+}
+unsigned int test_irq_quiesce_hardirq_lost_calls(void) { return g_irq_quiesce_hardirq_lost_calls; }
+void *test_irq_quiesce_hardirq_lost_last(void) { return g_irq_quiesce_hardirq_lost_last; }
+void test_irq_quiesce_hardirq_lost_reset(void)
+{
+    g_irq_quiesce_hardirq_lost_calls = 0;
+    g_irq_quiesce_hardirq_lost_last = NULL;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
@@ -488,6 +528,17 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
+static uint32_t g_mapper_wake_now_calls = 0;
+void nv_rs_rmapi_mapper_wake_now(void)
+{
+    g_mapper_wake_now_calls++;
+}
+uint32_t nv_rs_test_take_mapper_wake_now_calls(void)
+{
+    uint32_t n = g_mapper_wake_now_calls;
+    g_mapper_wake_now_calls = 0;
+    return n;
+}
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
