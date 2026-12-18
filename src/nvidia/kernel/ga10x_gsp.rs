@@ -3833,6 +3833,17 @@ impl Ga10xGsp {
                 function: (info.dev_id & 0x7) as u8,
             };
             table.get().apply_user_options(global, per_device, device);
+            if boot_opts.is_some_and(|opts| opts.disable_ecc) {
+                if let Some(requested) = table.get().enforce_builtin(b"RMEnableEcc\0", 0) {
+                    self.note(
+                        b"GSP registry (580): disable_ecc=1 overrides user RMEnableEcc (requested)\0",
+                        u64::from(requested),
+                        0,
+                        0,
+                        0,
+                    );
+                }
+            }
             let user_count = table.as_ref().user_entries();
             let skipped = table.as_ref().skipped();
             if user_count > 0 || skipped > 0 {
