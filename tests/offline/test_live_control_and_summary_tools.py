@@ -90,6 +90,8 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             (root / "usr/lib/firmware" / image).parent.mkdir(parents=True)
             (root / "usr/lib/firmware" / image).write_bytes(b"x")
             self.assertIs(installed("7.2.0", ""), True)
+            # an image in a standard directory decides even when the relative custom directory cannot be placed
+            self.assertIs(installed("7.3.1", "fw", cwd=None), True)
             # init's root cannot be opened: the caller's own view does not decide
             self.assertIsNone(installed("7.3.1", "", init_root=Path(tmp, "missing")))
 
