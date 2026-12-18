@@ -352,8 +352,12 @@ assert remove.index("nv_rs_peer_withdraw_provider(") < remove.index("nv_rs_rmapi
 assert "nv_peer_pair_suspended(" in body(uvm, "static int nv_peer_map_locked(")
 for name in ("nv_rs_pm_do_suspend", "nv_rs_pmops_runtime_suspend"):
     assert "nv_rs_peer_pm_busy(pdev)" in body(pci, "static int " + name + "(")
-for name in ("nv_rs_aer_error_detected", "nv_rs_aer_slot_reset"):
-    assert "nv_rs_peer_block_endpoint(pdev)" in body(pci, "static pci_ers_result_t " + name + "(")
+aer = body(pci, "static pci_ers_result_t nv_rs_aer_error_detected(")
+# The admission mutex can be held by a sleeping map on a different GPU pair.
+clear_master = "pci_clear_master(pdev)"
+assert aer.index(clear_master) < aer.index("nv_rs_peer_block_endpoint(pdev)")
+assert aer.index("nv_rs_gpu_owner_runtime_stop_bounded(") < aer.rindex(clear_master)
+assert "nv_rs_peer_block_endpoint(pdev)" in body(pci, "static pci_ers_result_t nv_rs_aer_slot_reset(")
 print("PASS native DMA reservations, six-GPU distribution and withdrawal accounting")
 print("PASS busy PM refusal preserves leases, fatal transitions remain terminal")
 
