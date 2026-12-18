@@ -140,6 +140,9 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
+    /// Turing: client TLB invalidates carry `SYS_MEMBAR` and `ACK_GLOBALLY` (stock divergence SD-24). Set with the
+    /// BAR1 window in [`Self::bar1_identity`]; false (zeroed state) until then.
+    membar_war: bool,
     /// A TU10x / TU11x, GA100, Ada or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
     /// RTX 3090's answers.
     pub ce_class_db: bool,
@@ -713,13 +716,14 @@ impl Ga10xMem {
         }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    /// TLB invalidate of `pdb` (0 = every PDB), with the Turing membar WAR (stock divergence SD-24).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
+        let war = self.membar_war;
         let command = if pdb == 0 {
-            VfTlbInvalidate::AllPdbs
+            VfTlbInvalidate::AllPdbs(war)
         } else {
-            VfTlbInvalidate::VideoPdb(pdb)
+            VfTlbInvalidate::VideoPdb(pdb, war)
         };
         command.issue(
             || self.invalidate_wait(),
@@ -785,6 +789,7 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn bar1_identity(&mut self, chip: nv_rs_core::gpu::chip_arch::BootId) -> Result<(), i32> {
         let kind = fw::Bar1Invalidate::from_boot(chip);
+        self.membar_war = kind.membar_war();
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =

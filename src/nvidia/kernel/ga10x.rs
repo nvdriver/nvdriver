@@ -899,6 +899,37 @@ impl Ga10xGpu {
     /// - GB10B / GB10C / GB110 / GB112 / GB20x / GB20B / GB20C / Rubin (`SysmembarFlush::XalUflush`):
     ///   direct XAL UFLUSH ticket pair `0x10f800` / `0x10f804`.
     /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
+    /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
+    /// (`memdescFlushGpuCaches` -> `kmemsysCacheOp_GM200`): sysmembar, L2 writeback, L2 sysmem invalidate.
+    /// Hopper and later use `kmemsysCacheOp_GH100`, not done here. Failures are logged; stock goes on too.
+    pub fn evict_sysmem_from_l2(&mut self) {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        if !matches!(
+            self.boot_id().arch_family(),
+            Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada)
+        ) {
+            return;
+        }
+        let flush = self.fb_flush();
+        let deadline = ga10x_gsp::now_ns() + ga10x_gsp::GPU_TIMEOUT_US * 1000;
+        let regs = &self.mem.regs;
+        let stuck = fw::pre_hopper_evict_sysmem(
+            |reg| regs.rd(reg),
+            |reg, v| regs.wr(reg, v),
+            || ga10x_gsp::now_ns() >= deadline,
+        );
+        if flush.is_err() || stuck.is_some() {
+            ga10x_gsp::error(
+                self.pci,
+                b"sysmem free: GPU cache evict failed (sysmembar rc, stuck register)\0",
+                flush.err().unwrap_or(0) as u64,
+                u64::from(stuck.unwrap_or(0)),
+                0,
+                0,
+            );
+        }
+    }
+
     pub fn fb_flush(&mut self) -> Result<(), i32> {
         if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
             self.mem.drain_bar1_wc();
