@@ -15,6 +15,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
 /* enable_resizable_bar: whether probe resizes BAR1 (false in builds without the ReBAR path). */
 bool nv_rs_pci_resizable_bar_enabled(void);
+/* NVreg_EnablePCIERelaxedOrderingMode: 0=off (stock default), 1=safe enable, 2=force enable. */
+u32 nv_rs_pci_relaxed_ordering_mode(void);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
