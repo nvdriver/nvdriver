@@ -69,6 +69,7 @@ mod engine_live_support;
 pub mod engine_set;
 pub mod engine_set_tables;
 pub mod evo_pushbuf;
+pub mod evo_v0205;
 #[cfg(test)]
 mod fake_gsp;
 pub mod falcon_boot;
@@ -222,6 +223,7 @@ pub mod thermal_vbios_table;
 pub mod thread_timeout;
 pub mod timeout;
 pub mod timer;
+pub mod tmds_link_script;
 pub mod uvm_push;
 pub mod vbios_devinit;
 pub mod vbios_voltage_map;

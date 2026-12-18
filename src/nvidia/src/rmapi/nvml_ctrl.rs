@@ -99,7 +99,7 @@ impl<'a> CachedPromPage<'a> {
 
 /// Reads PROM byte `off` through 32-bit BAR0 reads.
 #[inline(always)]
-fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
+pub(crate) fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
     let w = rd32(PROM_BASE + u64::from(off & !3));
     ((w >> ((off & 3) * 8)) & 0xff) as u8
 }
@@ -147,12 +147,16 @@ fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32
 }
 
 /// Finds the BIT header when its sizes are usable; the first signature is authoritative.
-fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
     prom_bit_scan(rd32, false)
 }
 
 /// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
-fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32) -> u32 {
+pub(crate) fn prom_bit_token_pointer(
+    rd32: &mut impl FnMut(u64) -> u32,
+    p: u32,
+    tok_sz: u32,
+) -> u32 {
     if tok_sz >= 8 {
         u32::from_le_bytes([
             prom_u8(rd32, p + 4),

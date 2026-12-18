@@ -105,6 +105,7 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u8  is_virtual;       /* Nonzero for headless/VM virtual fallback connectors */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -309,6 +310,14 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	/* The only mode `dpy_id` accepts (a DP output a Pascal GOP lit, driven in place on the
+	 * GOP's head): 0 and the timings, or -ENOENT for an ordinary output. */
+	int (*get_fixed_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
+			      struct nv_rs_kms_mode_timings *out);
+	/* -EINVAL when a primary framebuffer cannot be scanned out on `head` because it is a
+	 * Pascal GOP head that keeps the GOP's size, storage and format; 0 otherwise. */
+	int (*check_gop_surface)(struct nv_rs_kms_device *dev, u32 head, u32 fb_width,
+				 u32 fb_height, u32 pitch, u32 fourcc, bool block_linear);
 };
 
 #define NV_RS_KMS_ABI_VERSION      2U

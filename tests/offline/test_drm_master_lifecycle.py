@@ -178,7 +178,12 @@ struct nv_rs_kms_gpu_caps {
     bool display_present;
 };
 
+#define NV_RS_KMS_MAX_HEADS 4
+struct nv_rs_drm_crtc { int recovery_cancels; };
+static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { c->recovery_cancels++; }
+
 struct nv_rs_drm_device {
+    struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
     struct list_head link;
     struct drm_device *dev;
     struct pci_dev *pdev;
@@ -298,6 +303,7 @@ static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state
     (void)d; (void)s; (void)nb; return 0;
 }
 static void drm_kms_helper_poll_fini(struct drm_device *d) { (void)d; }
+static void nv_rs_drm_stop_polling(struct drm_device *d) { (void)d; }
 static void drm_mode_config_cleanup(struct drm_device *d) { (void)d; }
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { (void)nv_dev; return 0; }
 static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; }
