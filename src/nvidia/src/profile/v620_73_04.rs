@@ -44,6 +44,8 @@ pub static PROFILE: DriverProfile = DriverProfile {
     firmware: Firmware {
         gsp_ga10x: b"nvidia/620.73.04/gsp_ga10x.bin\0",
         ucodes_ga10x: b"nvidia/620.73.04/ucodes_ga10x.bin\0",
+        gsp_fmc_gb20x: b"nvidia/gb202/gsp/fmc-620.73.04.bin\0",
+        gsp_bootloader_gb20x: b"nvidia/gb202/gsp/bootloader-620.73.04.bin\0",
     },
     layout: Layout {
         fmc: FmcLayout {
@@ -187,5 +189,5 @@ pub static PROFILE: DriverProfile = DriverProfile {
         timeout_us_graphics_mode: 0x3d0900,
         timeout_us_vgpu: 0x1b7740,
     },
-    open_items: 48,
+    open_items: 0,
 };
