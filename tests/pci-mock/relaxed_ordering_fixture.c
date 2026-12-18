@@ -155,6 +155,18 @@ int main(void)
     nv_rs_pci_put(lease);
     CHECK(p.devctl_clears == 0);
 
+    /* 11. Unsupported mode (> 2) is rejected and never bypasses topology checks. */
+    enable_pcie_relaxed_ordering = 3;
+    CHECK(nv_rs_pci_relaxed_ordering_mode() == 0);
+    p = base_pcie_gpu();
+    p.bus = &gpu_bus;
+    reset_counters();
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(p.device_control == 0x0020);
+    CHECK(p.devctl_sets == 0 && dev_warns == 1);
+    nv_rs_pci_put(lease);
+    CHECK(p.devctl_clears == 0);
+
     CHECK(allocations == 0);
     printf("{\"production_relaxed_ordering_checks\":%u,\"physical_device_access\":false}\n", checks);
     return 0;

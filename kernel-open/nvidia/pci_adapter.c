@@ -173,18 +173,37 @@ bool nv_rs_pci_resizable_bar_enabled(void)
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_RELAXED_ORDERING)) && !defined(NV_RS_PCI_TEST_EDU)
 static unsigned int enable_pcie_relaxed_ordering;
 #ifndef NV_RS_PCI_HOST_FIXTURE
-module_param(enable_pcie_relaxed_ordering, uint, 0444);
+static int nv_rs_relaxed_ordering_param_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int rc = kstrtouint(val, 0, &parsed);
+
+    if (rc)
+        return rc;
+    if (parsed > 2u)
+        return -EINVAL;
+    *(unsigned int *)kp->arg = parsed;
+    return 0;
+}
+
+static const struct kernel_param_ops nv_rs_relaxed_ordering_param_ops = {
+    .set = nv_rs_relaxed_ordering_param_set,
+    .get = param_get_uint,
+};
+
+module_param_cb(enable_pcie_relaxed_ordering, &nv_rs_relaxed_ordering_param_ops,
+                &enable_pcie_relaxed_ordering, 0444);
 MODULE_PARM_DESC(enable_pcie_relaxed_ordering,
                  "PCIe Relaxed Ordering mode (alias: NVreg_EnablePCIERelaxedOrderingMode; 0=off/stock default, 1=enable when topology allows, 2=force-enable)");
-module_param_named(NVreg_EnablePCIERelaxedOrderingMode,
-                   enable_pcie_relaxed_ordering, uint, 0444);
+module_param_cb(NVreg_EnablePCIERelaxedOrderingMode, &nv_rs_relaxed_ordering_param_ops,
+                &enable_pcie_relaxed_ordering, 0444);
 MODULE_PARM_DESC(NVreg_EnablePCIERelaxedOrderingMode,
                  "PCIe Relaxed Ordering mode (0=off/stock default, 1=enable when topology allows, 2=force-enable)");
 #endif
 
 u32 nv_rs_pci_relaxed_ordering_mode(void)
 {
-    return enable_pcie_relaxed_ordering;
+    return enable_pcie_relaxed_ordering <= 2u ? enable_pcie_relaxed_ordering : 0u;
 }
 #else
 u32 nv_rs_pci_relaxed_ordering_mode(void)
@@ -262,15 +281,21 @@ static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p)
     u16 readback = 0;
     int rc;
 
-    if (enable_pcie_relaxed_ordering == 0)
+    if (enable_pcie_relaxed_ordering == 0 || enable_pcie_relaxed_ordering > 2u) {
+        if (enable_pcie_relaxed_ordering > 2u) {
+            dev_warn(&pdev->dev,
+                     "nvidia_rs: ignoring unsupported PCIe Relaxed Ordering mode=%u (valid: 0..2)\n",
+                     enable_pcie_relaxed_ordering);
+        }
         return;
+    }
     if (!pci_is_pcie(pdev)) {
         dev_info(&pdev->dev,
                  "nvidia_rs: PCIe Relaxed Ordering requested (mode=%u) on non-PCIe device; skipping\n",
                  enable_pcie_relaxed_ordering);
         return;
     }
-    if (enable_pcie_relaxed_ordering == 1 &&
+    if (enable_pcie_relaxed_ordering != 2u &&
         nv_rs_pci_upstream_forbids_relaxed_ordering(pdev)) {
         dev_warn(&pdev->dev,
                  "nvidia_rs: PCIe Relaxed Ordering skipped (PCI_DEV_FLAGS_NO_RELAXED_ORDERING quirk; set NVreg_EnablePCIERelaxedOrderingMode=2 to override)\n");
