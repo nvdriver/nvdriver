@@ -76,6 +76,16 @@ fn u32_le_at(p: &[u8; PERM_PAYLOAD_BYTES], off: usize) -> u32 {
         | (u32::from(p[off + 3]) << 24)
 }
 
+fn modeset_dpy_mask(payload: &[u8; PERM_PAYLOAD_BYTES]) -> u32 {
+    let mut mask = 0u32;
+    let mut slot = 0;
+    while slot < PERM_PAYLOAD_BYTES / 4 {
+        mask |= u32_le_at(payload, slot * 4);
+        slot += 1;
+    }
+    mask
+}
+
 fn subtract_dpy_mask(
     perm_type: u32,
     payload: &mut [u8; PERM_PAYLOAD_BYTES],
@@ -493,9 +503,10 @@ impl PermissionTable {
             {
                 found = true;
                 if payload_is_zero(&a.payload) {
-                    return Some(u32::MAX);
+                    mask |= a.dpy_scope_mask;
+                } else {
+                    mask |= u32_le_at(&a.payload, 0) & a.dpy_scope_mask;
                 }
-                mask |= u32_le_at(&a.payload, 0);
             }
         }
         found.then_some(mask)
@@ -524,11 +535,16 @@ impl PermissionTable {
                     g.in_use = false;
                     g.pending_commit = false;
                 } else {
+                    let narrowed = if g.perm_type == PERM_TYPE_MODESET {
+                        (modeset_dpy_mask(&g.payload) & lost_dpy_mask) != 0
+                    } else {
+                        (g.dpy_scope_mask & lost_dpy_mask) != 0
+                    };
                     g.dpy_scope_mask &= !lost_dpy_mask;
-                    if g.dpy_scope_mask == 0
+                    let empty_after = g.dpy_scope_mask == 0
                         || (g.perm_type == PERM_TYPE_MODESET
-                            && subtract_dpy_mask(g.perm_type, &mut g.payload, lost_dpy_mask))
-                    {
+                            && subtract_dpy_mask(g.perm_type, &mut g.payload, lost_dpy_mask));
+                    if empty_after || (g.pending_commit && narrowed) {
                         g.in_use = false;
                         g.pending_commit = false;
                     }
@@ -546,11 +562,16 @@ impl PermissionTable {
                     a.in_use = false;
                     a.pending_commit = false;
                 } else {
+                    let narrowed = if a.perm_type == PERM_TYPE_MODESET {
+                        (modeset_dpy_mask(&a.payload) & lost_dpy_mask) != 0
+                    } else {
+                        (a.dpy_scope_mask & lost_dpy_mask) != 0
+                    };
                     a.dpy_scope_mask &= !lost_dpy_mask;
-                    if a.dpy_scope_mask == 0
+                    let empty_after = a.dpy_scope_mask == 0
                         || (a.perm_type == PERM_TYPE_MODESET
-                            && subtract_dpy_mask(a.perm_type, &mut a.payload, lost_dpy_mask))
-                    {
+                            && subtract_dpy_mask(a.perm_type, &mut a.payload, lost_dpy_mask));
+                    if empty_after || (a.pending_commit && narrowed) {
                         a.in_use = false;
                         a.pending_commit = false;
                     }
@@ -596,11 +617,19 @@ impl PermissionTable {
             {
                 if a.perm_type == PERM_TYPE_SUB_OWNERSHIP && !a.pending_commit {
                     affected_sub_bits |= 1u64 << i;
-                    if payload_is_zero(&a.payload) {
+                    if dpy_mask == 0 && payload_is_zero(&a.payload) {
                         sub_removed_all_bits |= 1u64 << i;
                     }
                 }
-                if dpy_mask == 0 || subtract_dpy_mask(a.perm_type, &mut a.payload, dpy_mask) {
+                let clear_row = if dpy_mask == 0 {
+                    true
+                } else if a.perm_type == PERM_TYPE_SUB_OWNERSHIP && payload_is_zero(&a.payload) {
+                    a.dpy_scope_mask &= !dpy_mask;
+                    a.dpy_scope_mask == 0
+                } else {
+                    subtract_dpy_mask(a.perm_type, &mut a.payload, dpy_mask)
+                };
+                if clear_row {
                     a.in_use = false;
                     a.pending_commit = false;
                 }
@@ -669,11 +698,12 @@ impl PermissionTable {
             }
             match a.perm_type {
                 PERM_TYPE_SUB_OWNERSHIP => {
-                    let dpy_bits = u32_le_at(&a.payload, 0);
-                    if payload_is_zero(&a.payload)
-                        || head_dpy_mask == 0
-                        || (dpy_bits & head_dpy_mask) != 0
-                    {
+                    let dpy_bits = if payload_is_zero(&a.payload) {
+                        a.dpy_scope_mask
+                    } else {
+                        u32_le_at(&a.payload, 0) & a.dpy_scope_mask
+                    };
+                    if dpy_bits != 0 && (head_dpy_mask == 0 || (dpy_bits & head_dpy_mask) != 0) {
                         return true;
                     }
                 }
@@ -2883,5 +2913,77 @@ mod tests {
         );
         assert!(!perms.commit_acquire(101, tok_ms));
         assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x01, 0));
+    }
+
+    #[test]
+    fn commit_acquire_returns_false_when_parent_partially_revoked_in_flight() {
+        let mut perms = PermissionTable::new();
+        let mut out = [0u8; PERM_PAYLOAD_BYTES];
+
+        let mut sub_pay = [0u8; PERM_PAYLOAD_BYTES];
+        sub_pay[0] = 0x07;
+        assert_eq!(
+            perms.grant_with_authority(1, 10, 0, 200, PERM_TYPE_SUB_OWNERSHIP, &sub_pay, false),
+            Ok(())
+        );
+        let (_, tok_sub) = perms.acquire(2, 20, 0, 200, &mut out).unwrap();
+        assert!(perms.commit_acquire(200, tok_sub));
+
+        // C starts acquiring MODESET for displays 0x03; D starts acquiring 0x04 (disjoint).
+        let mut ms_c = [0u8; PERM_PAYLOAD_BYTES];
+        ms_c[0] = 0x03;
+        assert_eq!(
+            perms.grant_with_authority(2, 20, 0, 201, PERM_TYPE_MODESET, &ms_c, true),
+            Ok(())
+        );
+        let (_, tok_c) = perms.acquire(3, 30, 0, 201, &mut out).unwrap();
+
+        let mut ms_d = [0u8; PERM_PAYLOAD_BYTES];
+        ms_d[0] = 0x04;
+        assert_eq!(
+            perms.grant_with_authority(2, 20, 0, 202, PERM_TYPE_MODESET, &ms_d, true),
+            Ok(())
+        );
+        let (_, tok_d) = perms.acquire(4, 40, 0, 202, &mut out).unwrap();
+
+        // Parent partially revokes display 0x01 from B while C and D are pending commit.
+        assert_eq!(
+            perms.revoke(1, 0, 1u32 << PERM_TYPE_SUB_OWNERSHIP, 0x01),
+            Ok(())
+        );
+        // C's tentative row overlapped revoked display 0x01 -> canceled so reply cannot overstate.
+        assert!(!perms.commit_acquire(201, tok_c));
+        assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x01, 0));
+        assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0));
+        // D's disjoint tentative row still commits cleanly.
+        assert!(perms.commit_acquire(202, tok_d));
+        assert!(perms.has_head_layer_permission(4, 0, 0, 0, 0x04, 0));
+    }
+
+    #[test]
+    fn partial_revoke_preserves_unrevoked_displays_for_device_wide_sub_owner() {
+        let mut perms = PermissionTable::new();
+        let mut out = [0u8; PERM_PAYLOAD_BYTES];
+
+        let zero_pay = [0u8; PERM_PAYLOAD_BYTES];
+        assert_eq!(
+            perms.grant_with_authority(1, 10, 0, 300, PERM_TYPE_SUB_OWNERSHIP, &zero_pay, false),
+            Ok(())
+        );
+        let (_, tok_sub) = perms.acquire(2, 20, 0, 300, &mut out).unwrap();
+        assert!(perms.commit_acquire(300, tok_sub));
+
+        assert_eq!(
+            perms.revoke(1, 0, 1u32 << PERM_TYPE_SUB_OWNERSHIP, 0x01),
+            Ok(())
+        );
+        assert!(!perms.has_head_layer_permission(2, 0, 0, 0, 0x01, 0));
+        assert!(perms.has_head_layer_permission(2, 0, 0, 0, 0x02, 0));
+        // Full revoke of remaining authority clears the row.
+        assert_eq!(
+            perms.revoke(1, 0, 1u32 << PERM_TYPE_SUB_OWNERSHIP, 0),
+            Ok(())
+        );
+        assert!(!perms.has_head_layer_permission(2, 0, 0, 0, 0x02, 0));
     }
 }
