@@ -107,11 +107,12 @@ impl Bar1RootIo for Mock {
         self.root.get()
     }
 
-    fn write_root(&self, addr: u64, entry: u64) {
+    fn write_root(&self, addr: u64, entry: u64) -> Result<(), i32> {
         self.log(WriteRoot(addr, entry));
         if !(self.drop_new_write && entry == NEW) {
             self.root.set(entry);
         }
+        Ok(())
     }
 
     fn poll_bind(&self, mut done: impl FnMut() -> bool) -> bool {
@@ -239,12 +240,12 @@ fn turing_bar1_root_invalidates_without_rebinding() {
 
 #[test]
 fn ga102_bar1_root_check_failure_rolls_back_with_a_second_bind_and_invalidate() {
-    let io = Mock::new(&[]);
+    let mut io = Mock::new(&[]);
     assert_eq!(
-        ga102().replace_bar1_root(&io, ROOT, OLD, NEW, FB_LEN, || {
+        ga102().replace_bar1_root(&mut io, ROOT, OLD, NEW, FB_LEN, |io| {
             assert_eq!(io.root.get(), NEW);
             assert_eq!(
-                rebind_and_invalidate_writes(&io).last(),
+                rebind_and_invalidate_writes(io).last(),
                 Some(&(INVALIDATE, AMPERE_TRIGGER))
             );
             io.log(Check);
@@ -281,7 +282,7 @@ fn ga102_bar1_root_readback_failure_skips_check_and_rolls_back() {
     let mut io = Mock::new(&[]);
     io.drop_new_write = true;
     assert_eq!(
-        ga102().replace_bar1_root(&io, ROOT, OLD, NEW, FB_LEN, || panic!(
+        ga102().replace_bar1_root(&mut io, ROOT, OLD, NEW, FB_LEN, |_| panic!(
             "root readback failed"
         )),
         Err((-5, Ok(())))
@@ -303,7 +304,9 @@ fn ga102_bar1_root_bind_timeout_does_not_overwrite_pending_bind_on_rollback() {
     let mut io = Mock::new(&[0]);
     io.stuck_status = 2;
     assert_eq!(
-        ga102().replace_bar1_root(&io, ROOT, OLD, NEW, FB_LEN, || panic!("bind timed out")),
+        ga102().replace_bar1_root(&mut io, ROOT, OLD, NEW, FB_LEN, |_| panic!(
+            "bind timed out"
+        )),
         Err((-110, Err(-110)))
     );
     assert_eq!(io.root.get(), OLD);

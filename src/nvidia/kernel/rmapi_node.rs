@@ -11,7 +11,7 @@
 pub(crate) mod memory_os;
 
 #[cfg(not(nv_rs_edu_guest))]
-use crate::rmapi_engine::LiveEnginePool;
+use crate::rmapi_engine::{DynamicBar1, LiveEnginePool};
 use core::{mem, ptr, slice};
 use memory_os::KernelOs;
 #[cfg(not(nv_rs_edu_guest))]
@@ -639,6 +639,9 @@ pub(crate) fn bar1_identity_unmapped(gpu_id: u32) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_active(gpu_id: u32) -> bool {
+    if crate::ga10x::dynamic_bar1_mem(gpu_id).is_some() {
+        return true;
+    }
     unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
@@ -648,6 +651,9 @@ pub(crate) fn bar1_dynamic_active(gpu_id: u32) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_stats(gpu_id: u32) -> Option<(u64, u64)> {
+    if let Some(mem) = crate::ga10x::dynamic_bar1_mem(gpu_id) {
+        return mem.bar1_dynamic_stats();
+    }
     unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)?
@@ -664,9 +670,25 @@ pub(crate) fn bar1_dynamic_map(
     allow_discontig: bool,
     out_extents: &mut crate::kernel_vec::KernelVec<nv_rs_core::rmapi::memory::Extent>,
 ) -> Result<u64, nv_rs_abi::NvStatus> {
+    // SAFETY: The RM node lock serializes aperture liveness and engine access.
     unsafe {
         if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) {
             return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        }
+        if let Some(mem) = crate::ga10x::dynamic_bar1_mem(gpu_id) {
+            use nv_rs_core::rmapi::memory::{Backing, cpu_map_window};
+            if extents.iter().any(|&(base, len)| {
+                !matches!(
+                    cpu_map_window(base, len),
+                    Some(Backing::Video { offset, bytes, .. })
+                        if len != 0 && offset >= mem.client_base
+                            && (offset + bytes).checked_sub(1).is_some_and(|last| last <= mem.client_last)
+                )
+            }) {
+                out_extents.clear();
+                return Err(nv_rs_core::rmapi::status::INVALID_ADDRESS);
+            }
+            return mem.bar1_map_dynamic(extents, read_only, allow_discontig, out_extents);
         }
         let Some(engine) = (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
             return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
@@ -1969,6 +1991,24 @@ pub(crate) unsafe fn rollback_gsp_device_mirror(client: u32, object: u32) {
     }
 }
 
+/// Caller holds the RM node lock. Publish only after the BAR1 probe succeeded.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn dynamic_bar1_ready(gpu_id: u32) {
+    // SAFETY: The caller holds the node lock and has installed this GPU's BAR1 tables.
+    unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id) };
+}
+
+/// Drop OS mappings after detaching the old owner, before reclaiming its page tables.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn release_bar1_mappings_locked(gpu_id: u32) {
+    // SAFETY: The caller holds the RM node lock with no outstanding node borrow.
+    if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() } {
+        node.classes
+            .memory
+            .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
     unsafe {
@@ -2895,8 +2935,8 @@ pub(crate) unsafe fn activate_runtime(
                 last: video_last,
             });
         }
-        if bar1_dynamic_active(gpu_id) {
-            nv_rs_rmapi_dyn_bar1_ready(gpu_id);
+        if engines.by_gpu(gpu_id).is_some_and(|e| e.has_dynamic_bar1()) {
+            dynamic_bar1_ready(gpu_id);
         }
         if nvlink_ready {
             engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
@@ -3692,14 +3732,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     gpu_id,
                     false,
                 );
-                // Release kernel `ioremap_wc` dynamic BAR1 mappings and remove stale dynamic
-                // BAR1 mapping records before hardware teardown reclaims the BAR1 aperture,
-                // so a later re-activation can neither alias a stale kernel `ioremap` nor
-                // collide with recycled cookies/addresses.
-                node.classes
-                    .memory
-                    .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
+            // Remove stale ioremaps and cookies before hardware teardown reclaims the aperture.
+            release_bar1_mappings_locked(gpu_id);
             let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host"), not(test)))]
         {

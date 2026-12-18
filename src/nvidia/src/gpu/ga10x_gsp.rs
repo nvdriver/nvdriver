@@ -630,6 +630,17 @@ impl VfTlbInvalidate {
         wait: impl Fn() -> core::result::Result<(), E>,
         mut write: impl FnMut(u32, u32),
     ) -> core::result::Result<(), E> {
+        self.try_issue(wait, |reg, value| {
+            write(reg, value);
+            Ok(())
+        })
+    }
+
+    pub fn try_issue<E>(
+        self,
+        wait: impl Fn() -> core::result::Result<(), E>,
+        mut write: impl FnMut(u32, u32) -> core::result::Result<(), E>,
+    ) -> core::result::Result<(), E> {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
         const TRIGGER_ALL_VA: u32 = 0x8000_0001;
@@ -646,10 +657,10 @@ impl VfTlbInvalidate {
         wait()?;
         if let Some(pdb) = pdb {
             // ADDR starts at bit 4, with VRAM aperture (bit 1) clear.
-            write(PDB, ((pdb >> 12) as u32) << 4);
-            write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff);
+            write(PDB, ((pdb >> 12) as u32) << 4)?;
+            write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff)?;
         }
-        write(VF_MMU_INVALIDATE, command);
+        write(VF_MMU_INVALIDATE, command)?;
         wait()
     }
 }
@@ -848,9 +859,9 @@ impl Bar1Invalidate {
             Self::Ampere => VfTlbInvalidate::AmpereBar1(pdb),
             Self::AllPdbs => VfTlbInvalidate::AllPdbs,
         };
-        command.issue(
+        command.try_issue(
             || io.invalidate_wait(),
-            |reg, value| io.write_reg(reg, value),
+            |reg, value| io.try_write_reg(reg, value),
         )
     }
 
@@ -864,14 +875,14 @@ impl Bar1Invalidate {
         }
     }
 
-    fn update_bar1_root(
+    pub fn update_bar1_root(
         self,
         io: &impl Bar1RootIo,
         root: u64,
         entry: u64,
         fb_len: u64,
     ) -> Bar1Result {
-        io.write_root(root, entry);
+        io.write_root(root, entry)?;
         // Drain the PRAMIN writes before rebinding or invalidating.
         if self == Self::AllPdbs {
             let _ = io.read_fb32(root);
@@ -886,18 +897,18 @@ impl Bar1Invalidate {
 
     /// Restore the old root if either installation or verification fails.
     /// Return the original error and the rollback result separately.
-    pub fn replace_bar1_root(
+    pub fn replace_bar1_root<T: Bar1RootIo>(
         self,
-        io: &impl Bar1RootIo,
+        io: &mut T,
         root: u64,
         old: u64,
         new: u64,
         fb_len: u64,
-        verify: impl FnOnce() -> Bar1Result,
+        verify: impl FnOnce(&mut T) -> Bar1Result,
     ) -> core::result::Result<(), (i32, Bar1Result)> {
         if let Err(e) = self
             .update_bar1_root(io, root, new, fb_len)
-            .and_then(|()| verify())
+            .and_then(|()| verify(io))
         {
             return Err((e, self.update_bar1_root(io, root, old, fb_len)));
         }
@@ -949,11 +960,15 @@ fn wait_bind_idle(io: &impl Bar1RootIo) -> Bar1Result {
 pub trait Bar1RootIo {
     fn read_reg(&self, reg: u32) -> u32;
     fn write_reg(&self, reg: u32, value: u32);
+    fn try_write_reg(&self, reg: u32, value: u32) -> Bar1Result {
+        self.write_reg(reg, value);
+        Ok(())
+    }
     /// `osFlushCpuWriteCombineBuffer` after the instance-block write.
     fn flush_writes(&self);
     fn read_fb32(&self, addr: u64) -> u32;
     fn read_root(&self, addr: u64) -> u64;
-    fn write_root(&self, addr: u64, entry: u64);
+    fn write_root(&self, addr: u64, entry: u64) -> Bar1Result;
     fn poll_bind(&self, done: impl FnMut() -> bool) -> bool;
     fn invalidate_wait(&self) -> Bar1Result;
 }

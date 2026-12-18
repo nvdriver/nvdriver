@@ -1436,8 +1436,8 @@ struct DynBar1Slot {
     touched: bool,
 }
 
-/// Runtime hardware state for GV100 dynamic BAR1 (`kbusInitBar1_GM107` / `kbusMapFbAperture_GM107`).
-struct DynamicBar1Hw {
+/// Dynamic BAR1 hardware state. An all-zero instance is inactive until `init`.
+pub(crate) struct DynamicBar1Hw {
     pde3: u64,
     pde1: u64,
     alloc: DynamicBar1Allocator<crate::rmapi_node::kernel_alloc::KernelAlloc>,
@@ -1470,7 +1470,18 @@ impl DynamicBar1Hw {
         }
     }
 
-    fn clear_and_free(&mut self) {
+    pub(crate) fn init(&mut self, aperture: u64, pde3: u64, pde1: u64) -> Result<(), i32> {
+        self.alloc.init(aperture, force_64k_for_aperture(aperture)).map_err(|_| -12)?;
+        self.pde3 = pde3;
+        self.pde1 = pde1;
+        Ok(())
+    }
+
+    fn is_initialized(&self) -> bool {
+        self.alloc.is_active() && self.pde3 != 0
+    }
+
+    pub(crate) fn clear_and_free(&mut self) {
         self.pde3 = 0;
         self.pde1 = 0;
         self.alloc.clear_and_free();
@@ -6291,44 +6302,101 @@ impl LiveEngine {
         let Some((pde3, pde1)) = self.read_bar1_root_dirs() else {
             return Err(-5);
         };
-        let force_64k = force_64k_for_aperture(aperture);
-        if self.dyn_bar1.alloc.init(aperture, force_64k).is_err() {
-            return Err(-12);
-        }
-        self.dyn_bar1.pde3 = pde3;
-        self.dyn_bar1.pde1 = pde1;
+        self.dyn_bar1.init(aperture, pde3, pde1)?;
         unsafe { nv_rs_bringup_note(self.pci, NOTE_BAR1_DYNAMIC, (aperture >> 20) as u32) };
         Ok(())
     }
 
+    pub fn has_bar1_pinned_vram(&self) -> bool {
+        self.bar1_pins_active()
+    }
+
+    pub fn retry_bar1_pending_unmaps(&mut self) {
+        self.retry_bar1_unmaps();
+    }
+
+    pub fn visit_bar1_pinned_vram(&self, visit: impl FnMut(u64, u64) -> bool) -> bool {
+        self.visit_bar1_pins(visit)
+    }
+}
+
+impl DynamicBar1 for LiveEngine {
+    fn bar1_hw(&self) -> &DynamicBar1Hw {
+        &self.dyn_bar1
+    }
+
+    fn bar1_hw_mut(&mut self) -> &mut DynamicBar1Hw {
+        &mut self.dyn_bar1
+    }
+
+    fn bar1_io_live(&self) -> bool {
+        self.active && !self.pci.is_null()
+    }
+
+    fn bar1_alloc_page(&mut self) -> Option<(u64, u64)> {
+        let cursor = self.vram_cursor;
+        self.alloc_vram(0x1000, 0x1000).map(|page| (page, cursor))
+    }
+
+    fn bar1_undo_page(&mut self, cursor: u64) {
+        self.vram_cursor = cursor;
+    }
+
+    fn bar1_read_entry(&self, addr: u64) -> Result<u64, NvStatus> {
+        self.uvm_read_pde_checked(addr)
+    }
+
+    fn bar1_write_entry(&self, addr: u64, val: u64) -> Result<(), (NvStatus, bool)> {
+        self.pramin_write64_checked(addr, val)
+    }
+
+    fn invalidate_dynamic_bar1(&self, root: u64) -> Result<(), NvStatus> {
+        self.invalidate_gv100_bar1(root)
+    }
+}
+
+/// MMU v2 aperture transactions. The GPU owns its root, page allocator and
+/// invalidate sequence; the mapping and rollback rules are shared.
+pub(crate) trait DynamicBar1 {
+    fn bar1_hw(&self) -> &DynamicBar1Hw;
+    fn bar1_hw_mut(&mut self) -> &mut DynamicBar1Hw;
+    fn bar1_io_live(&self) -> bool;
+    /// Returns the page and an undo token, valid only until publication.
+    fn bar1_alloc_page(&mut self) -> Option<(u64, u64)>;
+    fn bar1_undo_page(&mut self, token: u64);
+    fn bar1_read_entry(&self, addr: u64) -> Result<u64, NvStatus>;
+    /// The error flag indicates whether the write may have reached VRAM.
+    fn bar1_write_entry(&self, addr: u64, val: u64) -> Result<(), (NvStatus, bool)>;
+    fn invalidate_dynamic_bar1(&self, root: u64) -> Result<(), NvStatus>;
+
     #[inline]
-    pub fn has_dynamic_bar1(&self) -> bool {
-        self.active && self.dyn_bar1.alloc.is_active() && self.dyn_bar1.pde3 != 0
+    fn has_dynamic_bar1(&self) -> bool {
+        self.bar1_io_live() && self.bar1_hw().is_initialized()
     }
 
     /// True when this engine owns any live or unretired-quarantined dynamic BAR1 hardware
     /// translation whose VRAM backing must remain pinned against reallocation and scrubbing.
     #[inline]
-    pub fn has_bar1_pinned_vram(&self) -> bool {
-        self.dyn_bar1.alloc.active_span_count() != 0 || !self.dyn_bar1.pending_unmap_ops.is_empty()
+    fn bar1_pins_active(&self) -> bool {
+        self.bar1_hw().alloc.active_span_count() != 0 || !self.bar1_hw().pending_unmap_ops.is_empty()
     }
 
     /// Retries any deferred dynamic BAR1 hardware unmaps so recovered hardware releases both
     /// BAR1 VA ranges and their retained VRAM backing extents.
     #[inline(never)]
-    pub fn retry_bar1_pending_unmaps(&mut self) {
-        if self.has_dynamic_bar1() && !self.dyn_bar1.pending_unmap_ops.is_empty() {
+    fn retry_bar1_unmaps(&mut self) {
+        if self.has_dynamic_bar1() && !self.bar1_hw().pending_unmap_ops.is_empty() {
             self.retry_pending_dyn_bar1_unmaps();
         }
     }
 
     /// Visits every VRAM physical range `(base, bytes)` currently referenced by a live or
     /// unretired-quarantined dynamic BAR1 hardware translation on this engine.
-    pub fn visit_bar1_pinned_vram(&self, mut visit: impl FnMut(u64, u64) -> bool) -> bool {
-        if !self.dyn_bar1.alloc.visit_active_vram_ranges(&mut visit) {
+    fn visit_bar1_pins(&self, mut visit: impl FnMut(u64, u64) -> bool) -> bool {
+        if !self.bar1_hw().alloc.visit_active_vram_ranges(&mut visit) {
             return false;
         }
-        for op in self.dyn_bar1.pending_unmap_ops.as_slice() {
+        for op in self.bar1_hw().pending_unmap_ops.as_slice() {
             if op.mapped_bytes != 0 && !visit(op.vram_phys_aligned, op.mapped_bytes) {
                 return false;
             }
@@ -6336,13 +6404,13 @@ impl LiveEngine {
         true
     }
 
-    pub fn bar1_dynamic_stats(&self) -> Option<(u64, u64)> {
+    fn bar1_dynamic_stats(&self) -> Option<(u64, u64)> {
         if !self.has_dynamic_bar1() {
             return None;
         }
         Some((
-            self.dyn_bar1.alloc.avail_bytes(),
-            self.dyn_bar1.alloc.max_contiguous_avail_bytes(),
+            self.bar1_hw().alloc.avail_bytes(),
+            self.bar1_hw().alloc.max_contiguous_avail_bytes(),
         ))
     }
 
@@ -6351,9 +6419,9 @@ impl LiveEngine {
         if dir_idx >= 512 {
             return Err(status::INVALID_ADDRESS);
         }
-        let pde1_entry_addr = self.dyn_bar1.pde1 + u64::from(dir_idx) * 8;
+        let pde1_entry_addr = self.bar1_hw().pde1 + u64::from(dir_idx) * 8;
         let cached = self
-            .dyn_bar1
+            .bar1_hw()
             .dirs
             .as_slice()
             .iter()
@@ -6366,19 +6434,19 @@ impl LiveEngine {
             }
             // Previous PDE1 link write failed with `may_have_stored`; establish/repair
             // the PDE1 link via a checked write before allowing leaf PTEs under this PDE0.
-            self.pramin_write64_checked(pde1_entry_addr, directory_pointer(pde0_phys))
+            self.bar1_write_entry(pde1_entry_addr, directory_pointer(pde0_phys))
                 .map_err(|(st, _)| st)?;
-            self.dyn_bar1.dirs.as_mut_slice()[idx].pde1_linked = true;
+            self.bar1_hw_mut().dirs.as_mut_slice()[idx].pde1_linked = true;
             return Ok(pde0_phys);
         }
-        let existing = self.uvm_read_pde_checked(pde1_entry_addr)?;
+        let existing = self.bar1_read_entry(pde1_entry_addr)?;
         if (existing & 0x7) == 2 {
             // Reuse `Space::init`'s pre-allocated `PDE0` (256 MiB BAR1 boards).
             let addr = ((existing >> 8) & 0x0fff_ffff) << 12;
             if addr == 0 {
                 return Err(status::INVALID_STATE);
             }
-            self.dyn_bar1
+            self.bar1_hw_mut()
                 .dirs
                 .push(DynBar1Dir {
                     dir_idx,
@@ -6394,44 +6462,43 @@ impl LiveEngine {
         if existing != 0 && existing != BAR1_SPARSE_ENTRY {
             return Err(status::INVALID_STATE);
         }
-        let saved_cursor = self.vram_cursor;
-        let pde0 = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let (pde0, undo) = self.bar1_alloc_page().ok_or(status::NO_MEMORY)?;
         for s in 0..256u64 {
-            if let Err((st, _)) = self.pramin_write64_checked(pde0 + s * 16, BAR1_SPARSE_ENTRY) {
-                self.vram_cursor = saved_cursor;
+            if let Err((st, _)) = self.bar1_write_entry(pde0 + s * 16, BAR1_SPARSE_ENTRY) {
+                self.bar1_undo_page(undo);
                 return Err(st);
             }
-            if let Err((st, _)) = self.pramin_write64_checked(pde0 + s * 16 + 8, 0) {
-                self.vram_cursor = saved_cursor;
+            if let Err((st, _)) = self.bar1_write_entry(pde0 + s * 16 + 8, 0) {
+                self.bar1_undo_page(undo);
                 return Err(st);
             }
         }
         // Record `owned_pde0 = true, pde1_linked = false` BEFORE writing `PDE1` so even a
         // torn write (`may_have_stored`) is restored to `SPARSE` by `restore_dynamic_bar1()`.
-        let Some(dir_slot) = self.dyn_bar1.dirs.push(DynBar1Dir {
+        let Some(dir_slot) = self.bar1_hw_mut().dirs.push(DynBar1Dir {
             dir_idx,
             pde0_phys: pde0,
             owned_pde0: true,
             pde1_linked: false,
         }) else {
-            self.vram_cursor = saved_cursor;
+            self.bar1_undo_page(undo);
             return Err(status::NO_MEMORY);
         };
         if let Err((st, may_have_stored)) =
-            self.pramin_write64_checked(pde1_entry_addr, directory_pointer(pde0))
+            self.bar1_write_entry(pde1_entry_addr, directory_pointer(pde0))
         {
             if !may_have_stored {
-                let _ = self.dyn_bar1.dirs.pop_owned();
-                self.vram_cursor = saved_cursor;
+                let _ = self.bar1_hw_mut().dirs.pop_owned();
+                self.bar1_undo_page(undo);
             }
             return Err(st);
         }
-        self.dyn_bar1.dirs.as_mut_slice()[dir_slot].pde1_linked = true;
+        self.bar1_hw_mut().dirs.as_mut_slice()[dir_slot].pde1_linked = true;
         Ok(pde0)
     }
 
     fn find_dyn_bar1_dir_pde0(&self, dir_idx: u32) -> Option<u64> {
-        for d in self.dyn_bar1.dirs.as_slice() {
+        for d in self.bar1_hw().dirs.as_slice() {
             if d.dir_idx == dir_idx {
                 return Some(d.pde0_phys);
             }
@@ -6440,7 +6507,7 @@ impl LiveEngine {
     }
 
     fn find_dyn_bar1_slot(&self, slot_key: u32) -> Option<usize> {
-        for (i, s) in self.dyn_bar1.slots.as_slice().iter().enumerate() {
+        for (i, s) in self.bar1_hw().slots.as_slice().iter().enumerate() {
             if s.slot_key == slot_key {
                 return Some(i);
             }
@@ -6453,7 +6520,7 @@ impl LiveEngine {
         if let Some(idx) = self.find_dyn_bar1_slot(slot_key) {
             return Ok(idx);
         }
-        self.dyn_bar1
+        self.bar1_hw_mut()
             .slots
             .push(DynBar1Slot {
                 slot_key,
@@ -6469,20 +6536,19 @@ impl LiveEngine {
 
     #[inline(never)]
     fn ensure_dyn_bar1_pt64k(&mut self, slot_idx: usize) -> Result<u64, NvStatus> {
-        let existing = self.dyn_bar1.slots.as_slice()[slot_idx].pt64k_phys;
+        let existing = self.bar1_hw().slots.as_slice()[slot_idx].pt64k_phys;
         if existing != 0 {
             return Ok(existing);
         }
-        let small_groups = self.dyn_bar1.slots.as_slice()[slot_idx].small_groups;
-        let saved_cursor = self.vram_cursor;
-        let saved_page = self.dyn_bar1.pt64k_slab_page;
-        let saved_next = self.dyn_bar1.pt64k_slab_next;
+        let small_groups = self.bar1_hw().slots.as_slice()[slot_idx].small_groups;
+        let saved_page = self.bar1_hw().pt64k_slab_page;
+        let saved_next = self.bar1_hw().pt64k_slab_next;
         let allocated_new_page = saved_next >= 16 || saved_page == 0;
-        let (slab_page, chunk_idx) = if allocated_new_page {
-            let page = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
-            (page, 0u8)
+        let (slab_page, chunk_idx, undo) = if allocated_new_page {
+            let (page, undo) = self.bar1_alloc_page().ok_or(status::NO_MEMORY)?;
+            (page, 0u8, undo)
         } else {
-            (saved_page, saved_next)
+            (saved_page, saved_next, 0)
         };
         let pt64k = slab_page + u64::from(chunk_idx) * 256;
         // Preserve fall-through (`0`, NOT `SPARSE`) for any 64 KiB group already mapped in `pt4k`.
@@ -6492,34 +6558,33 @@ impl LiveEngine {
             } else {
                 BAR1_SPARSE_ENTRY
             };
-            if let Err((st, _)) = self.pramin_write64_checked(pt64k + u64::from(g) * 8, entry) {
+            if let Err((st, _)) = self.bar1_write_entry(pt64k + u64::from(g) * 8, entry) {
                 if allocated_new_page {
-                    self.vram_cursor = saved_cursor;
+                    self.bar1_undo_page(undo);
                 }
                 return Err(st);
             }
         }
-        self.dyn_bar1.pt64k_slab_page = slab_page;
-        self.dyn_bar1.pt64k_slab_next = chunk_idx + 1;
-        self.dyn_bar1.slots.as_mut_slice()[slot_idx].pt64k_phys = pt64k;
+        self.bar1_hw_mut().pt64k_slab_page = slab_page;
+        self.bar1_hw_mut().pt64k_slab_next = chunk_idx + 1;
+        self.bar1_hw_mut().slots.as_mut_slice()[slot_idx].pt64k_phys = pt64k;
         Ok(pt64k)
     }
 
     #[inline(never)]
     fn ensure_dyn_bar1_pt4k(&mut self, slot_idx: usize) -> Result<u64, NvStatus> {
-        let existing = self.dyn_bar1.slots.as_slice()[slot_idx].pt4k_phys;
+        let existing = self.bar1_hw().slots.as_slice()[slot_idx].pt4k_phys;
         if existing != 0 {
             return Ok(existing);
         }
-        let saved_cursor = self.vram_cursor;
-        let pt4k = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
+        let (pt4k, undo) = self.bar1_alloc_page().ok_or(status::NO_MEMORY)?;
         for i in 0..512u64 {
-            if let Err((st, _)) = self.pramin_write64_checked(pt4k + i * 8, BAR1_SPARSE_ENTRY) {
-                self.vram_cursor = saved_cursor;
+            if let Err((st, _)) = self.bar1_write_entry(pt4k + i * 8, BAR1_SPARSE_ENTRY) {
+                self.bar1_undo_page(undo);
                 return Err(st);
             }
         }
-        self.dyn_bar1.slots.as_mut_slice()[slot_idx].pt4k_phys = pt4k;
+        self.bar1_hw_mut().slots.as_mut_slice()[slot_idx].pt4k_phys = pt4k;
         Ok(pt4k)
     }
 
@@ -6535,15 +6600,15 @@ impl LiveEngine {
         if lo == BAR1_SPARSE_ENTRY && hi == 0 {
             // Tearing down to SPARSE: write low half (`SPARSE = 8`) BEFORE clearing high half
             // so a `pt4k`-only slot never passes through a transient `(0, 0)` INVALID-PDE window.
-            self.pramin_write64_checked(addr, lo)
+            self.bar1_write_entry(addr, lo)
                 .map_err(|(st, _)| st)?;
-            self.pramin_write64_checked(addr + 8, hi)
+            self.bar1_write_entry(addr + 8, hi)
                 .map_err(|(st, _)| st)
         } else {
             // Installing/updating: write high half (`pt4k`) before low half (`pt64k` / huge PTE).
-            self.pramin_write64_checked(addr + 8, hi)
+            self.bar1_write_entry(addr + 8, hi)
                 .map_err(|(st, _)| st)?;
-            self.pramin_write64_checked(addr, lo)
+            self.bar1_write_entry(addr, lo)
                 .map_err(|(st, _)| st)
         }
     }
@@ -6561,15 +6626,15 @@ impl LiveEngine {
                     let slot_in_dir = u64::from(slot_key & 0xff);
                     let pde0_phys = self.ensure_dyn_bar1_dir(dir_idx)?;
                     let s_idx = self.ensure_dyn_bar1_slot(slot_key)?;
-                    let slot = self.dyn_bar1.slots.as_slice()[s_idx];
+                    let slot = self.bar1_hw().slots.as_slice()[s_idx];
                     if slot.big_groups != 0 || slot.small_groups != 0 || slot.huge_active {
                         return Err(status::INVALID_STATE);
                     }
                     // Mark `touched` before writing hardware so a torn write is always restored.
-                    self.dyn_bar1.slots.as_mut_slice()[s_idx].touched = true;
+                    self.bar1_hw_mut().slots.as_mut_slice()[s_idx].touched = true;
                     let (lo, hi) = huge_pde_words(phys, op.read_only);
                     self.write_dyn_bar1_pde0(pde0_phys, slot_in_dir, lo, hi)?;
-                    self.dyn_bar1.slots.as_mut_slice()[s_idx].huge_active = true;
+                    self.bar1_hw_mut().slots.as_mut_slice()[s_idx].huge_active = true;
                     va += BAR1_PAGE_2M;
                     phys += BAR1_PAGE_2M;
                 }
@@ -6585,17 +6650,17 @@ impl LiveEngine {
                     let grp = ((va >> 16) & 0x1f) as u32;
                     let pde0_phys = self.ensure_dyn_bar1_dir(dir_idx)?;
                     let s_idx = self.ensure_dyn_bar1_slot(slot_key)?;
-                    if self.dyn_bar1.slots.as_slice()[s_idx].huge_active {
+                    if self.bar1_hw().slots.as_slice()[s_idx].huge_active {
                         return Err(status::INVALID_STATE);
                     }
                     let pt64k = self.ensure_dyn_bar1_pt64k(s_idx)?;
-                    self.pramin_write64_checked(
+                    self.bar1_write_entry(
                         pt64k + u64::from(grp) * 8,
                         leaf_pte(phys, op.read_only),
                     )
                     .map_err(|(st, _)| st)?;
                     let (pt4k_opt, new_big) = {
-                        let s = &mut self.dyn_bar1.slots.as_mut_slice()[s_idx];
+                        let s = &mut self.bar1_hw_mut().slots.as_mut_slice()[s_idx];
                         s.big_groups |= 1u32 << grp;
                         s.touched = true;
                         ((s.small_groups != 0).then_some(s.pt4k_phys), s.big_groups)
@@ -6621,7 +6686,7 @@ impl LiveEngine {
                     let grp = ((va >> 16) & 0x1f) as u32;
                     let pde0_phys = self.ensure_dyn_bar1_dir(dir_idx)?;
                     let s_idx = self.ensure_dyn_bar1_slot(slot_key)?;
-                    if self.dyn_bar1.slots.as_slice()[s_idx].huge_active {
+                    if self.bar1_hw().slots.as_slice()[s_idx].huge_active {
                         return Err(status::INVALID_STATE);
                     }
                     let pt4k = self.ensure_dyn_bar1_pt4k(s_idx)?;
@@ -6632,11 +6697,11 @@ impl LiveEngine {
                         let page = ((grp_off << 4) + p) % pages;
                         let pte =
                             leaf_pte(op.vram_phys_aligned + page * BAR1_PAGE_4K, op.read_only);
-                        self.pramin_write64_checked(pt4k + (u64::from(grp) * 16 + p) * 8, pte)
+                        self.bar1_write_entry(pt4k + (u64::from(grp) * 16 + p) * 8, pte)
                             .map_err(|(st, _)| st)?;
                     }
                     let (pt64k_phys, pt64k_opt) = {
-                        let s = &mut self.dyn_bar1.slots.as_mut_slice()[s_idx];
+                        let s = &mut self.bar1_hw_mut().slots.as_mut_slice()[s_idx];
                         s.small_groups |= 1u32 << grp;
                         s.touched = true;
                         (s.pt64k_phys, (s.big_groups != 0).then_some(s.pt64k_phys))
@@ -6645,7 +6710,7 @@ impl LiveEngine {
                     // Link `pt4k` into `PDE0.hi` BEFORE clearing `pt64k[grp]` to `0` (fall-through).
                     self.write_dyn_bar1_pde0(pde0_phys, slot_in_dir, lo, hi)?;
                     if pt64k_phys != 0 {
-                        self.pramin_write64_checked(pt64k_phys + u64::from(grp) * 8, 0)
+                        self.bar1_write_entry(pt64k_phys + u64::from(grp) * 8, 0)
                             .map_err(|(st, _)| st)?;
                     }
                     grp_off += 1;
@@ -6673,13 +6738,13 @@ impl LiveEngine {
                         self.find_dyn_bar1_dir_pde0(dir_idx),
                         self.find_dyn_bar1_slot(slot_key),
                     ) {
-                        let s = self.dyn_bar1.slots.as_slice()[s_idx];
+                        let s = self.bar1_hw().slots.as_slice()[s_idx];
                         if s.big_groups == 0 && s.small_groups == 0 {
                             if self
                                 .write_dyn_bar1_pde0(pde0_phys, slot_in_dir, BAR1_SPARSE_ENTRY, 0)
                                 .is_ok()
                             {
-                                self.dyn_bar1.slots.as_mut_slice()[s_idx].huge_active = false;
+                                self.bar1_hw_mut().slots.as_mut_slice()[s_idx].huge_active = false;
                             } else {
                                 all_ok = false;
                             }
@@ -6697,7 +6762,7 @@ impl LiveEngine {
                     let slot_in_dir = u64::from(slot_key & 0xff);
                     let grp = ((va >> 16) & 0x1f) as u32;
                     if let Some(s_idx) = self.find_dyn_bar1_slot(slot_key) {
-                        let s = self.dyn_bar1.slots.as_slice()[s_idx];
+                        let s = self.bar1_hw().slots.as_slice()[s_idx];
                         if s.huge_active {
                             va += BAR1_PAGE_64K;
                             continue;
@@ -6706,7 +6771,7 @@ impl LiveEngine {
                         let mut grp_ok = true;
                         if s.pt64k_phys != 0
                             && self
-                                .pramin_write64_checked(
+                                .bar1_write_entry(
                                     s.pt64k_phys + u64::from(grp) * 8,
                                     BAR1_SPARSE_ENTRY,
                                 )
@@ -6728,7 +6793,7 @@ impl LiveEngine {
                             }
                         }
                         if grp_ok {
-                            self.dyn_bar1.slots.as_mut_slice()[s_idx].big_groups = next_big;
+                            self.bar1_hw_mut().slots.as_mut_slice()[s_idx].big_groups = next_big;
                         } else {
                             all_ok = false;
                         }
@@ -6745,7 +6810,7 @@ impl LiveEngine {
                     let slot_in_dir = u64::from(slot_key & 0xff);
                     let grp = ((va >> 16) & 0x1f) as u32;
                     if let Some(s_idx) = self.find_dyn_bar1_slot(slot_key) {
-                        let s = self.dyn_bar1.slots.as_slice()[s_idx];
+                        let s = self.bar1_hw().slots.as_slice()[s_idx];
                         if s.huge_active {
                             va += BAR1_PAGE_64K;
                             continue;
@@ -6755,7 +6820,7 @@ impl LiveEngine {
                         if s.pt4k_phys != 0 {
                             for p in 0..16u64 {
                                 if self
-                                    .pramin_write64_checked(
+                                    .bar1_write_entry(
                                         s.pt4k_phys + (u64::from(grp) * 16 + p) * 8,
                                         BAR1_SPARSE_ENTRY,
                                     )
@@ -6767,7 +6832,7 @@ impl LiveEngine {
                         }
                         if s.pt64k_phys != 0
                             && self
-                                .pramin_write64_checked(
+                                .bar1_write_entry(
                                     s.pt64k_phys + u64::from(grp) * 8,
                                     BAR1_SPARSE_ENTRY,
                                 )
@@ -6789,7 +6854,7 @@ impl LiveEngine {
                             }
                         }
                         if grp_ok {
-                            self.dyn_bar1.slots.as_mut_slice()[s_idx].small_groups = next_small;
+                            self.bar1_hw_mut().slots.as_mut_slice()[s_idx].small_groups = next_small;
                         } else {
                             all_ok = false;
                         }
@@ -6803,19 +6868,19 @@ impl LiveEngine {
 
     #[inline(never)]
     fn retry_pending_dyn_bar1_unmaps(&mut self) {
-        let pending_count = self.dyn_bar1.pending_unmap_ops.len();
+        let pending_count = self.bar1_hw().pending_unmap_ops.len();
         if pending_count == 0 {
             return;
         }
         let mut all_hw_ok = true;
         for i in 0..pending_count {
-            let op = self.dyn_bar1.pending_unmap_ops.as_slice()[i];
+            let op = self.bar1_hw().pending_unmap_ops.as_slice()[i];
             if !self.unmap_dyn_bar1_op(op) {
                 all_hw_ok = false;
             }
         }
-        if all_hw_ok && self.invalidate_gv100_bar1(self.dyn_bar1.pde3).is_ok() {
-            let hw = &mut self.dyn_bar1;
+        if all_hw_ok && self.invalidate_dynamic_bar1(self.bar1_hw().pde3).is_ok() {
+            let hw = self.bar1_hw_mut();
             hw.alloc.finish_unmap_va(hw.pending_unmap_ops.as_slice());
             hw.pending_unmap_ops.clear();
         }
@@ -6823,7 +6888,7 @@ impl LiveEngine {
 
     #[inline(never)]
     fn quarantine_scratch_unmap(&mut self) {
-        let hw = &mut self.dyn_bar1;
+        let hw = self.bar1_hw_mut();
         for &op in hw.scratch_unmap.as_slice() {
             let _ = hw.pending_unmap_ops.push(op);
         }
@@ -6832,7 +6897,7 @@ impl LiveEngine {
     #[inline(never)]
     fn rollback_dyn_bar1_va(&mut self, cookie: u64, out_extents: &mut KernelVec<Extent>) {
         // Allocation-free rollback for reservations that have not touched hardware PTEs.
-        self.dyn_bar1.alloc.rollback_uninstalled(cookie);
+        self.bar1_hw_mut().alloc.rollback_uninstalled(cookie);
         out_extents.clear();
     }
 
@@ -6845,18 +6910,18 @@ impl LiveEngine {
     ) {
         let mut all_hw_ok = true;
         for j in 0..undo_count {
-            let undo = self.dyn_bar1.scratch_ops.as_slice()[j];
+            let undo = self.bar1_hw().scratch_ops.as_slice()[j];
             if !self.unmap_dyn_bar1_op(undo) {
                 all_hw_ok = false;
             }
         }
-        let inv_ok = self.invalidate_gv100_bar1(self.dyn_bar1.pde3).is_ok();
+        let inv_ok = self.invalidate_dynamic_bar1(self.bar1_hw().pde3).is_ok();
         {
-            let hw = &mut self.dyn_bar1;
+            let hw = self.bar1_hw_mut();
             let _ = hw.alloc.begin_unmap(cookie, &mut hw.scratch_unmap);
         }
         if all_hw_ok && inv_ok {
-            let hw = &mut self.dyn_bar1;
+            let hw = self.bar1_hw_mut();
             hw.alloc.finish_unmap_va(hw.scratch_unmap.as_slice());
         } else {
             self.quarantine_scratch_unmap();
@@ -6868,7 +6933,7 @@ impl LiveEngine {
     /// space, writing the resulting BAR1 aperture `Extent` chunks to `out_extents` and returning
     /// the immutable `bar1_cookie`.
     #[inline(never)]
-    pub fn bar1_map_dynamic(
+    fn bar1_map_dynamic(
         &mut self,
         extents: &[(u64, u64)],
         read_only: bool,
@@ -6881,7 +6946,7 @@ impl LiveEngine {
         }
         self.retry_pending_dyn_bar1_unmaps();
         let cookie = {
-            let hw = &mut self.dyn_bar1;
+            let hw = self.bar1_hw_mut();
             hw.alloc.reserve(
                 extents,
                 read_only,
@@ -6890,22 +6955,22 @@ impl LiveEngine {
                 &mut hw.scratch_ops,
             )?
         };
-        let chunk_count = self.dyn_bar1.scratch_chunks.len();
+        let chunk_count = self.bar1_hw().scratch_chunks.len();
         let quarantine_need = self
-            .dyn_bar1
+            .bar1_hw()
             .pending_unmap_ops
             .len()
-            .saturating_add(self.dyn_bar1.alloc.active_span_count());
+            .saturating_add(self.bar1_hw().alloc.active_span_count());
         // Pre-reserve unmap scratch and quarantine capacity upfront so hardware rollback or
         // later unmap quarantine can never OOM.
-        if !self.dyn_bar1.scratch_unmap.reserve_total(chunk_count)
-            || !self.dyn_bar1.pending_unmap_ops.reserve_total(quarantine_need)
+        if !self.bar1_hw_mut().scratch_unmap.reserve_total(chunk_count)
+            || !self.bar1_hw_mut().pending_unmap_ops.reserve_total(quarantine_need)
         {
             self.rollback_dyn_bar1_va(cookie, out_extents);
             return Err(status::NO_MEMORY);
         }
         for i in 0..chunk_count {
-            let c = self.dyn_bar1.scratch_chunks.as_slice()[i];
+            let c = self.bar1_hw().scratch_chunks.as_slice()[i];
             let Some(last) = c.bar1_offset.checked_add(c.length.saturating_sub(1)) else {
                 self.rollback_dyn_bar1_va(cookie, out_extents);
                 return Err(status::INVALID_ADDRESS);
@@ -6921,16 +6986,16 @@ impl LiveEngine {
                 return Err(status::NO_MEMORY);
             }
         }
-        let op_count = self.dyn_bar1.scratch_ops.len();
+        let op_count = self.bar1_hw().scratch_ops.len();
         if op_count != 0 {
             for i in 0..op_count {
-                let op = self.dyn_bar1.scratch_ops.as_slice()[i];
+                let op = self.bar1_hw().scratch_ops.as_slice()[i];
                 if let Err(err) = self.install_dyn_bar1_op(op) {
                     self.rollback_dyn_bar1_hw(cookie, i + 1, out_extents);
                     return Err(err);
                 }
             }
-            if let Err(err) = self.invalidate_gv100_bar1(self.dyn_bar1.pde3) {
+            if let Err(err) = self.invalidate_dynamic_bar1(self.bar1_hw().pde3) {
                 self.rollback_dyn_bar1_hw(cookie, op_count, out_extents);
                 return Err(err);
             }
@@ -6944,22 +7009,22 @@ impl LiveEngine {
     /// — or an unmap arriving while the engine is parked in retained recovery without a PCI lease
     /// — is retained in `pending_unmap_ops` and retried once hardware is accessible again.
     #[inline(never)]
-    pub fn bar1_unmap_dynamic(&mut self, cookie: u64) {
-        if !self.dyn_bar1.alloc.is_active() || self.dyn_bar1.pde3 == 0 || cookie == 0 {
+    fn bar1_unmap_dynamic(&mut self, cookie: u64) {
+        if !self.bar1_hw().is_initialized() || cookie == 0 {
             return;
         }
-        let hw_live = self.active && !self.pci.is_null();
+        let hw_live = self.bar1_io_live();
         if hw_live {
             self.retry_pending_dyn_bar1_unmaps();
         }
         let found = {
-            let hw = &mut self.dyn_bar1;
+            let hw = self.bar1_hw_mut();
             matches!(hw.alloc.begin_unmap(cookie, &mut hw.scratch_unmap), Ok(true))
         };
         if !found {
             return;
         }
-        let unmap_count = self.dyn_bar1.scratch_unmap.len();
+        let unmap_count = self.bar1_hw().scratch_unmap.len();
         if unmap_count == 0 {
             return;
         }
@@ -6969,18 +7034,21 @@ impl LiveEngine {
         }
         let mut all_hw_ok = true;
         for i in 0..unmap_count {
-            let op = self.dyn_bar1.scratch_unmap.as_slice()[i];
+            let op = self.bar1_hw().scratch_unmap.as_slice()[i];
             if !self.unmap_dyn_bar1_op(op) {
                 all_hw_ok = false;
             }
         }
-        if all_hw_ok && self.invalidate_gv100_bar1(self.dyn_bar1.pde3).is_ok() {
-            let hw = &mut self.dyn_bar1;
+        if all_hw_ok && self.invalidate_dynamic_bar1(self.bar1_hw().pde3).is_ok() {
+            let hw = self.bar1_hw_mut();
             hw.alloc.finish_unmap_va(hw.scratch_unmap.as_slice());
         } else {
             self.quarantine_scratch_unmap();
         }
     }
+}
+
+impl LiveEngine {
 
     /// Restores every `PDE0` slot / `PDE1` entry touched by dynamic BAR1 back to `SPARSE (8)`
     /// before `bar1_bringup` tears down `bar1_setup::Space`.
@@ -11225,6 +11293,10 @@ impl LiveEnginePool {
         if cookie == 0 {
             return;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(mem) = crate::ga10x::dynamic_bar1_mem(gpu_id) {
+            mem.bar1_unmap_dynamic(cookie);
+        }
         for engine in self.engines.iter_mut() {
             if engine.gpu_id == gpu_id && engine.dyn_bar1.alloc.is_active() {
                 engine.bar1_unmap_dynamic(cookie);
@@ -13570,18 +13642,32 @@ impl Engine for LiveEnginePool {
     }
 
     fn retry_bar1_pending_unmaps(&mut self, gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(mem) = crate::ga10x::dynamic_bar1_mem(gpu) {
+            mem.retry_bar1_unmaps();
+        }
         if let Some(e) = self.by_gpu_mut(gpu) {
             LiveEngine::retry_bar1_pending_unmaps(e);
         }
     }
 
     fn has_bar1_pinned_vram(&self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::ga10x::dynamic_bar1_mem(gpu).is_some_and(|mem| mem.bar1_pins_active()) {
+            return true;
+        }
         self.engines
             .iter()
             .any(|e| e.gpu_id == gpu && LiveEngine::has_bar1_pinned_vram(e))
     }
 
     fn visit_bar1_pinned_vram(&self, gpu: u32, visit: &mut dyn FnMut(u64, u64) -> bool) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(mem) = crate::ga10x::dynamic_bar1_mem(gpu)
+            && !mem.visit_bar1_pins(&mut *visit)
+        {
+            return false;
+        }
         for e in &self.engines {
             if e.gpu_id == gpu && !LiveEngine::visit_bar1_pinned_vram(e, &mut *visit) {
                 return false;
@@ -14091,6 +14177,10 @@ mod tests {
 
     struct MockPramin {
         win: u32,
+        bar1_probe: Option<u64>,
+        bar1_live: Option<u32>,
+        user_bar1: Option<(u64, u64)>,
+        vf_bar1: bool,
         removed: bool,
         vram: BTreeMap<u64, u32>,
         bar1_bytes: Option<u64>,
@@ -14159,6 +14249,10 @@ mod tests {
     impl MockPramin {
         fn new() -> Self {
             Self {
+                bar1_probe: None,
+                bar1_live: None,
+                user_bar1: None,
+                vf_bar1: false,
                 win: 0,
                 removed: false,
                 vram: BTreeMap::new(),
@@ -14235,6 +14329,30 @@ mod tests {
         fn write64(&mut self, phys: u64, val: u64) {
             self.vram.insert(phys, val as u32);
             self.vram.insert(phys + 4, (val >> 32) as u32);
+        }
+
+        // Walk the GSP root and the 4K/64K dual PDE independently of allocator metadata.
+        fn mock_bar1_pa(&self, va: u64) -> Option<u64> {
+            let mut table = (u64::from(self.tlb_pdb_high) << 40)
+                | (u64::from(self.tlb_pdb_low >> 4) << 12);
+            for shift in [47, 38, 29] {
+                let e = self.read64(table + ((va >> shift) & 511) * 8);
+                if e & 7 != 2 {
+                    return None;
+                }
+                table = (e >> 8) << 12;
+            }
+            let slot = table + ((va >> 21) & 255) * 16;
+            let big = self.read64(slot);
+            let small = self.read64(slot + 8);
+            let mut pte = 0;
+            if big & 7 == 2 {
+                pte = self.read64(((big >> 4) << 8) + ((va >> 16) & 31) * 8);
+            }
+            if pte == 0 && small & 7 == 2 {
+                pte = self.read64(((small >> 8) << 12) + ((va >> 12) & 511) * 8);
+            }
+            (pte & 1 != 0).then_some((pte >> 8) << 12)
         }
 
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
@@ -14434,13 +14552,14 @@ mod tests {
                 self.bus_flushes += 1;
                 return Ok(());
             }
-            if offset == 0x10_0cb8 {
+            if offset == 0x10_0cb8 || offset == 0xb8_30a0 {
                 self.tlb_pdb_low = val;
             }
-            if offset == 0x10_0cec {
+            if offset == 0x10_0cec || offset == 0xb8_30a4 {
                 self.tlb_pdb_high = val;
             }
-            if offset == MMU_INVALIDATE_REG {
+            if offset == MMU_INVALIDATE_REG || offset == 0xb8_30b0 {
+                self.vf_bar1 = offset == 0xb8_30b0;
                 self.tlb_commands.push((self.tlb_pdb_low, self.tlb_pdb_high, val));
                 if self.fail_tlb_remaining > 0 {
                     self.fail_tlb_remaining -= 1;
@@ -14528,6 +14647,106 @@ mod tests {
             return None;
         }
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_write32(offset, val)))
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_test_pramin_read(pci: *mut c_void, offset: u64, value: *mut u32) -> i32 {
+        match mock_pci_read32(pci, offset).expect("no mock PCI owner") {
+            Ok(word) => {
+                // SAFETY: The fixture forwards the PCI reader's writable u32 output.
+                unsafe { *value = word };
+                0
+            }
+            Err(_) => -5,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_test_pramin_write(pci: *mut c_void, offset: u64, value: u32) -> i32 {
+        mock_pci_write32(pci, offset, value).expect("no mock PCI owner").map_or(-5, |_| 0)
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar1_map(_: *mut c_void, offset: u64, bytes: u64) -> i32 {
+        MOCK_PRAMIN.with(|m| {
+            let mut m = m.borrow_mut();
+            let m = m.as_mut().unwrap();
+            if bytes != 4096 || offset + bytes > m.bar1_bytes.unwrap() || m.fail_bar1_read {
+                return -5;
+            }
+            m.bar1_probe = m.mock_bar1_pa(offset);
+            if m.bar1_probe.is_some() { 0 } else { -5 }
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar1_read32(_: *mut c_void, off: u64, word: *mut u32) -> i32 {
+        MOCK_PRAMIN.with(|m| {
+            let m = m.borrow();
+            let m = m.as_ref().unwrap();
+            // SAFETY: The BAR1 probe supplies a mutable local u32 for this read.
+            unsafe { *word = *m.vram.get(&(m.bar1_probe.unwrap() + off)).unwrap_or(&0) };
+        });
+        0
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar1_write32(_: *mut c_void, off: u64, word: u32) -> i32 {
+        MOCK_PRAMIN.with(|m| {
+            let mut m = m.borrow_mut();
+            let m = m.as_mut().unwrap();
+            m.vram.insert(m.bar1_probe.unwrap() + off, word);
+        });
+        0
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_pci_bar1_unmap(_: *mut c_void) {
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().bar1_probe = None);
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32) {
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().bar1_live = Some(gpu_id));
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool {
+        MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|m| m.bar1_live == Some(gpu_id)))
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_os_map_video_dyn(
+        gpu_id: u32, extents: *const Extent, count: usize, _: bool,
+        cookie: u64, fd: i32, address: *mut u64,
+    ) -> u32 {
+        if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) || count != 1 || fd < 0 {
+            return status::INVALID_ARGUMENT.0;
+        }
+        MOCK_PRAMIN.with(|m| {
+            let mut m = m.borrow_mut();
+            let m = m.as_mut().unwrap();
+            // SAFETY: KernelOs passes a live extent slice and count was checked above.
+            let ext = unsafe { *extents };
+            if ext.last >= m.bar1_bytes.unwrap() || m.mock_bar1_pa(ext.base).is_none() {
+                return status::INVALID_ARGUMENT.0;
+            }
+            m.user_bar1 = Some((cookie, ext.base));
+            // SAFETY: KernelOs provides a writable u64 for the mapped address.
+            unsafe { *address = 0xe000_0000 + ext.base };
+            0
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_os_revoke_bar1_cookie(_: u32, cookie: u64) {
+        MOCK_PRAMIN.with(|m| {
+            let mut m = m.borrow_mut();
+            let m = m.as_mut().unwrap();
+            let (issued, va) = m.user_bar1.take().unwrap();
+            assert_eq!(issued, cookie);
+            assert!(m.mock_bar1_pa(va).is_some(), "revocation must precede PTE removal");
+        });
     }
 
     struct MockPraminGuard(*mut c_void);
@@ -23870,6 +24089,172 @@ mod tests {
         assert_ne!(new_sparse_pde0, new_empty_pde0);
         assert_eq!(eng.dyn_bar1.dirs.len(), 3);
         eng.clear_and_free();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Bar1Fault {
+        None,
+        Probe,
+        Rollback,
+        RestoreWrite,
+        RestoreRead,
+        RestoreInvalidate,
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn with_turing_bar1(fault: Bar1Fault, check: impl FnOnce(&MockPraminGuard, u64, u64)) {
+        use crate::ga10x;
+        use crate::gsp_bringup::{nv_rs_gpu_pm_quarantine_state, PM_QUARANTINE_PERMANENT};
+        #[cfg(feature = "host")]
+        let _pool_lock = crate::rmapi_node::lock_test_engine_pool();
+        let mock = MockPraminGuard::install();
+        ga10x::with_test_owned_gpu(0x300, mock.pci(), || {
+            let mem = &mut ga10x::get(0x300).unwrap().mem;
+            mem.fixture_bar1_pool(mock.pci());
+            let root = mem.info.bar1_pde;
+            let old = directory_pointer(0xb_f705_3000);
+            mock.with(|m| {
+                m.write64(root, old);
+                m.bar1_bytes = Some(mem.bar1_size);
+                m.fail_bar1_read = fault == Bar1Fault::Probe;
+                if fault == Bar1Fault::Rollback {
+                    m.fail_tlb_remaining = 2;
+                }
+            });
+            let chip = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
+            let result = mem.bar1_identity(chip);
+            let failed_setup = matches!(fault, Bar1Fault::Probe | Bar1Fault::Rollback);
+            assert_eq!(result, if failed_setup { Err(-5) } else { Ok(()) });
+            assert_eq!(mem.bar1_mapped, 0);
+            assert!(mem.pt_window().is_none());
+            assert!(!mem.bar1_pins_active());
+            assert_eq!(crate::rmapi_node::bar1_dynamic_active(0x300), !failed_setup);
+            if !failed_setup {
+                crate::rmapi_node::dynamic_bar1_ready(0x300);
+            }
+            check(&mock, root, old);
+            let restored = ga10x::end(0x300, false);
+            if matches!(
+                fault,
+                Bar1Fault::RestoreWrite | Bar1Fault::RestoreRead | Bar1Fault::RestoreInvalidate
+            ) {
+                assert_eq!(restored, Err(-5));
+                assert!(ga10x::retry_retained_dma(0x300));
+                assert_eq!(ga10x::end(0x300, true), Err(-5));
+                assert_eq!(nv_rs_gpu_pm_quarantine_state(0x300), PM_QUARANTINE_PERMANENT);
+                return;
+            }
+            restored.unwrap();
+            mock.with(|m| assert_eq!(m.read64(root), old));
+            if fault == Bar1Fault::Rollback {
+                mock.with(|m| assert_eq!(m.tlb_flushes, 1));
+            }
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn turing_dynamic_bar1_maps_high_vram_and_quarantines_failed_unmap() {
+        use crate::rmapi_node::{bar1_dynamic_map_contiguous, bar1_dynamic_stats, bar1_dynamic_unmap};
+        with_turing_bar1(Bar1Fault::None, |mock, root, _| {
+            let gpu = 0x300;
+            let before = bar1_dynamic_stats(gpu).unwrap();
+            for fb in [0x11f3_f000, 0xb_e920_0000, u64::MAX] {
+                assert_eq!(
+                    bar1_dynamic_map_contiguous(gpu, fb, 4096, false),
+                    Err(status::INVALID_ADDRESS)
+                );
+            }
+            let (va, cookie) = bar1_dynamic_map_contiguous(gpu, 0x11f4_0000, 4096, false).unwrap();
+            let (big, big_cookie) =
+                bar1_dynamic_map_contiguous(gpu, 0xb_e91f_0000, 65536, true).unwrap();
+            assert!(va < 0x1000_0000 && big < 0x1000_0000);
+            mock.with(|m| {
+                assert!(m.vf_bar1);
+                assert_eq!(m.tlb_commands.last(), Some(&((root >> 8) as u32, 0, 0x8000_00c5)));
+                assert_eq!(m.mock_bar1_pa(va), Some(0x11f4_0000));
+                assert_eq!(m.mock_bar1_pa(big), Some(0xb_e91f_0000));
+                m.fail_tlb_remaining = 1;
+            });
+            bar1_dynamic_unmap(gpu, cookie);
+            // SAFETY: The fixture holds exclusive pool access until the check returns.
+            let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            assert!(pool.bar1_pins_overlap_vram(gpu, 0x11f4_0000, 0x11f4_0fff));
+            pool.retry_bar1_pending_unmaps(gpu);
+            assert!(!pool.bar1_pins_overlap_vram(gpu, 0x11f4_0000, 0x11f4_0fff));
+            assert!(pool.has_bar1_pinned_vram(gpu));
+            bar1_dynamic_unmap(gpu, big_cookie);
+            assert_eq!(bar1_dynamic_stats(gpu), Some(before));
+            mock.with(|m| {
+                assert_eq!(m.mock_bar1_pa(va), None);
+                assert_eq!(m.mock_bar1_pa(big), None);
+            });
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn turing_dynamic_bar1_user_map_revokes_before_reuse() {
+        use crate::rmapi_node::{bar1_dynamic_stats, memory_os::KernelOs};
+        use nv_rs_core::rmapi::memory::OsMemory;
+
+        with_turing_bar1(Bar1Fault::None, |mock, _, _| {
+            let gpu = 0x300;
+            let before = bar1_dynamic_stats(gpu).unwrap();
+            let map = |fd| KernelOs.map_video_with_cookie(gpu, 0x11f4_0200, 512, false, fd);
+            assert_eq!(map(-1), Err(status::INVALID_ARGUMENT));
+            assert_eq!(bar1_dynamic_stats(gpu), Some(before));
+            let (addr, cookie, owner) = map(7).unwrap();
+            assert_eq!(owner, 0);
+            assert_ne!(cookie, 0);
+            assert_eq!(addr & 4095, 512);
+            mock.with(|m| {
+                assert_eq!(m.mock_bar1_pa(addr - 0xe000_0000), Some(0x11f4_0000));
+            });
+            KernelOs.unmap_video_cookie(gpu, addr, cookie);
+            mock.with(|m| assert!(m.user_bar1.is_none()));
+            assert_eq!(bar1_dynamic_stats(gpu), Some(before));
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn turing_dynamic_bar1_failed_loopback_restores_firmware_root() {
+        with_turing_bar1(Bar1Fault::Probe, |mock, root, old| {
+            mock.with(|m| {
+                assert_eq!(m.read64(root), old);
+                assert!(m.tlb_flushes >= 2);
+            });
+            assert_eq!(crate::rmapi_node::bar1_dynamic_stats(0x300), None);
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn turing_dynamic_bar1_failed_rollback_requires_restore() {
+        with_turing_bar1(Bar1Fault::Rollback, |mock, _, _| {
+            mock.with(|m| assert_eq!(m.tlb_flushes, 0));
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn turing_dynamic_bar1_failed_handoff_quarantines_slot() {
+        use Bar1Fault::{RestoreInvalidate, RestoreRead, RestoreWrite};
+        for fault in [RestoreWrite, RestoreRead, RestoreInvalidate] {
+            with_turing_bar1(fault, |mock, root, _| {
+                mock.with(|m| match fault {
+                    RestoreWrite => m.fail_write_phys = Some(root),
+                    RestoreRead => {
+                        m.fail_read_phys = Some(root);
+                        m.fail_read_remaining = 1;
+                    }
+                    RestoreInvalidate => m.fail_tlb_remaining = 1,
+                    _ => unreachable!(),
+                });
+            });
+        }
     }
 
     #[test]

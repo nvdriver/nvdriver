@@ -403,7 +403,18 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
+extern int nv_rs_test_pramin_read(void *, u64, u32 *);
+extern int nv_rs_test_pramin_write(void *, u64, u32);
+
+int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
+{
+    for (u32 i = 0; i < count; ++i) {
+        int rc = nv_rs_test_pramin_write(pci, offset + 4 * i, value);
+        if (rc)
+            return rc;
+    }
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_radix3_alloc, void *, const uint8_t *, size_t, u64 *, void **)
@@ -428,9 +439,8 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_context_wc_flush, void)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)
@@ -439,7 +449,6 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write64, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64, u64, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
@@ -466,7 +475,9 @@ static u32 *gsp_reg(u64 offset)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
-    if (pci || !gsp_regs_on) {
+    if (pci)
+        return nv_rs_test_pramin_read(pci, offset, value);
+    if (!gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
     }
@@ -476,7 +487,7 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
     if (pci)
-        abort();
+        return nv_rs_test_pramin_write(pci, offset, value);
     if (gsp_regs_on) {
         *gsp_reg(offset) = value;
         return 0;
@@ -514,11 +525,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_doorbell, u32, u64, u64, int, u64
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_pascal_userd, u32, u64, u64, int, u64, u32, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_register, u32, u64, u64, bool, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video, u32, u64, u64, int, u64 *, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_dyn, u32, const struct nv_rs_extent *, size_t, bool, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_scatter, u32, u64, const struct nv_rs_extent *, size_t, int, u64 *, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_revoke_bar1_cookie, u32, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32)
-UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)

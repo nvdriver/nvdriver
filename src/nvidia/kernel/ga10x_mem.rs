@@ -9,7 +9,8 @@
 //!    `kbusSetBAR0WindowVidOffset_GM107` is still the GA102 path);
 //!  - an allocator for kernel-side objects carved from the client heap (page tables, instance blocks, context
 //!    buffers): 4 KiB pages, first fit in a bitmap, returned with their objects;
-//!  - the BAR1 window: video memory 1:1 under GSP-RM's BAR1 root, 2 MiB pages (MMU format version 2: PDE =
+//!  - the BAR1 window: dynamic on Turing when no client page is visible, otherwise 1:1 under GSP-RM's
+//!    BAR1 root, 2 MiB pages (MMU format version 2: PDE =
 //!    address >> 4 | aperture << 1, a 2 MiB PTE in the low half of a 16-byte PDE0 entry = address >> 4 | valid);
 //!  - Hopper and later (`v3`): the window register moved (`NV_XAL_EP_BAR0_WINDOW`, `kbusSetBAR0WindowVidOffset_GH100`)
 //!    and the tables are MMU format version 3, with one more directory level above (PDE4, `kgmmuFmtInitLevels_GH10X`);
@@ -20,7 +21,10 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
+use crate::rmapi_engine::{DynamicBar1, DynamicBar1Hw};
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
+use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
@@ -136,6 +140,12 @@ pub(crate) struct Ga10xMem {
     int_pages: usize,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    // Dynamic mappings never publish an identity extent, including to the scrubber.
+    dyn_bar1: DynamicBar1Hw,
+    // An install can fail before the dynamic allocator is initialized. A zero root
+    // entry is valid, so track the restoration obligation independently.
+    saved_bar1_root: u64,
+    bar1_restore_pending: bool,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
@@ -252,6 +262,9 @@ impl Ga10xMem {
     }
 
     pub fn fini(&mut self) {
+        // Also called after PCI loss: only release host storage here. The table
+        // pages belong to this boot's pool and cannot outlive its GSP session.
+        self.dyn_bar1.clear_and_free();
         for entry in &mut self.pd0_cache {
             *entry = core::hint::black_box((0, 0, 0));
         }
@@ -297,7 +310,9 @@ impl Ga10xMem {
         };
         if self.regs.try_rd(reg)? != want {
             self.regs.try_wr(reg, want)?;
-            let _ = self.regs.try_rd(reg)?;
+            if self.regs.try_rd(reg)? != want {
+                return Err(EIO);
+            }
         }
         Ok(PRAMIN + (fb & 0xffff) as u32)
     }
@@ -373,7 +388,7 @@ impl Ga10xMem {
                 )
             }
             fw::SysmembarFlush::LegacyUflush => {
-                self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
+                self.regs.try_wr(fw::UFLUSH_FB_FLUSH, 1)?;
                 fw::fb_flush_wait(
                     || self.regs.rd(fw::UFLUSH_FB_FLUSH),
                     crate::ga10x_gsp::now_ns,
@@ -435,7 +450,7 @@ impl Ga10xMem {
             }
         }
         while bytes > 0 {
-            let a = self.window(fb);
+            let a = self.try_window(fb)?;
             let n = bytes.min(0x10_0000 - (fb & 0xffff));
             let rc =
                 unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), v, (n / 4) as u32) };
@@ -553,6 +568,21 @@ impl Ga10xMem {
     }
 
     // ---- kernel-side video memory: 4 KiB pages, first fit ----
+
+    #[cfg(test)]
+    pub(crate) fn fixture_bar1_pool(&mut self, pci: *mut c_void) {
+        self.regs = Regs(pci);
+        self.bar1_size = 0x1000_0000;
+        self.info.fb_length = 0xc_0000_0000;
+        self.info.bar1_pde = 0xb_f705_4000;
+        self.client_base = 0x11f4_0000;
+        self.client_last = 0xb_e91f_ffff;
+        self.int_floor = self.client_last + 1;
+        self.int_top = 0xb_f380_0000;
+        self.int_pages = ((self.int_top - self.int_floor) >> 12) as usize;
+        self.map = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast();
+        assert!(!self.map.is_null());
+    }
 
     fn bit(&self, i: usize) -> bool {
         unsafe { *self.map.add(i / 64) >> (i % 64) & 1 != 0 }
@@ -776,9 +806,8 @@ impl Ga10xMem {
 
     // ---- BAR1 ----
 
-    /// Maps video memory 1:1 into BAR1 under GSP-RM's BAR1 root (2 MiB pages), then checks a word both ways. The
-    /// extent is published (`bar1_mapped`) only once the invalidate and the check succeeded; on any failure the
-    /// tables go back.
+    /// Install the CPU aperture under GSP-RM's root. Publish an identity extent only
+    /// for a verified 1:1 mapping. Dynamic BAR1 leaves that extent empty.
     ///
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
@@ -803,7 +832,20 @@ impl Ga10xMem {
             return Err(EINVAL);
         };
         let root = self.info.bar1_pde;
-        let old = self.rd64(root);
+        let probe = fw::bar1_probe_va(self.client_base, self.client_last, vram);
+        // Only substitute a dynamic aperture for an unreachable client heap.
+        // Malformed heaps and MMU v3 doorbells must not take this path.
+        let dynamic = kind == fw::Bar1Invalidate::Turing && !self.v3 && self.client_base >= vram;
+        if dynamic && (self.client_last < self.client_base || self.client_last >= self.info.fb_length) {
+            return Err(EINVAL);
+        }
+        if root == 0 || root & 7 != 0 || root > self.info.fb_length.saturating_sub(8) {
+            return Err(EINVAL);
+        }
+        if (dynamic && root & 0xfff != 0) || (!dynamic && probe.is_none()) {
+            return Err(EINVAL);
+        }
+        let old = self.read_bar1_word(root)?;
         if !kind.root_entry_readable(old) {
             crate::ga10x_gsp::error(
                 self.regs.0,
@@ -825,50 +867,63 @@ impl Ga10xMem {
             self.free(pd1, uppers << 12);
             return Err(ENOMEM);
         };
-        let mut va = 0u64;
-        while va < len {
-            let pte = self.pte(va, false, 0, false, false);
-            self.wr64(pd0 + (va >> 21) * 16, pte);
-            va += 2 << 20;
-        }
-        for i in 0..n_pd0 as u64 {
-            self.wr64(pd1 + 8 * i, self.pde(pd0 + (i << 12)));
-        }
-        for i in 1..uppers {
-            self.wr64(pd1 + (i << 12), self.pde(pd1 + ((i - 1) << 12)));
-        }
         let mut small = None;
-        if self.v3 {
-            let Some(pt) = self.alloc_top(0x1000, 0x1000) else {
-                self.free(pd0, (n_pd0 as u64) << 12);
-                self.free(pd1, uppers << 12);
-                return Err(ENOMEM);
-            };
-            for i in 0..BAR1_DOORBELL_BYTES >> 12 {
-                let reg = VF_DOORBELL_PAGE + (i << 12);
-                self.wr64(
-                    pt + 8 * i,
-                    self.pte(
-                        reg,
-                        true,
-                        mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8,
-                        false,
-                        false,
-                    ),
-                );
+        let build = (|| {
+            let mut va = 0u64;
+            while va < len {
+                let pte = if dynamic {
+                    SPARSE_PDE
+                } else {
+                    self.pte(va, false, 0, false, false)
+                };
+                self.write_bar1_word(pd0 + (va >> 21) * 16, pte)?;
+                va += 2 << 20;
             }
-            let [big, small_pde] = mmu_v3::make_dual_pde(None, Some((pt, true)), false);
-            self.wr64(pd0 + (vram >> 21) * 16, big);
-            self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
-            small = Some(pt);
-        }
+            for i in 0..n_pd0 as u64 {
+                self.write_bar1_word(pd1 + 8 * i, self.pde(pd0 + (i << 12)))?;
+            }
+            for i in 1..uppers {
+                self.write_bar1_word(pd1 + (i << 12), self.pde(pd1 + ((i - 1) << 12)))?;
+            }
+            if self.v3 {
+                let pt = self.alloc_top(0x1000, 0x1000).ok_or(ENOMEM)?;
+                small = Some(pt);
+                for i in 0..BAR1_DOORBELL_BYTES >> 12 {
+                    let reg = VF_DOORBELL_PAGE + (i << 12);
+                    self.write_bar1_word(
+                        pt + 8 * i,
+                        self.pte(reg, true, mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8, false, false),
+                    )?;
+                }
+                let [big, small_pde] = mmu_v3::make_dual_pde(None, Some((pt, true)), false);
+                let slot = pd0 + (vram >> 21) * 16;
+                self.write_bar1_word(slot, big)?;
+                self.write_bar1_word(slot + 8, small_pde)?;
+            }
+            Ok(())
+        })();
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
-        let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
-            self.bar1_check(vram)
+        // Before the root switch, no new directory can be visible to hardware.
+        let r = build.map_err(|e| (e, Ok(()))).and_then(|()| {
+            if dynamic {
+                self.saved_bar1_root = old;
+                self.bar1_restore_pending = true;
+            }
+            kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, |mem| {
+                if dynamic {
+                    mem.dyn_bar1.init(vram, root, pd1)?;
+                    mem.bar1_check_dynamic()
+                } else {
+                    let va = probe.ok_or(EINVAL)?;
+                    mem.bar1_check(va, va)
+                }
+            })
         });
         if let Err((e, rollback)) = r {
+            self.dyn_bar1.clear_and_free();
             // without the invalidate the GPU may still walk these tables: then they stay allocated
             if rollback.is_ok() {
+                self.bar1_restore_pending = false;
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
@@ -884,6 +939,17 @@ impl Ga10xMem {
                 0,
             );
             return Err(e);
+        }
+        if dynamic {
+            crate::ga10x_gsp::note(
+                self.regs.0,
+                b"BAR1 window: dynamic (bytes, PD1, PD0, root)\0",
+                vram,
+                pd1,
+                pd0,
+                root,
+            );
+            return Ok(());
         }
         self.bar1_mapped = vram;
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
@@ -930,25 +996,76 @@ impl Ga10xMem {
         )
     }
 
+    fn read_bar1_word(&self, addr: u64) -> Result<u64, i32> {
+        let a = self.try_window(addr)?;
+        Ok(u64::from(self.regs.try_rd(a)?) | u64::from(self.regs.try_rd(a + 4)?) << 32)
+    }
+
+    fn write_bar1_word(&self, addr: u64, value: u64) -> Result<(), i32> {
+        let a = self.try_window(addr)?;
+        self.regs.try_wr(a, value as u32)?;
+        self.regs.try_wr(a + 4, (value >> 32) as u32)
+    }
+
+    /// Probe a pool page, never the reserved framebuffer prefix below the client heap.
+    #[inline(never)]
+    fn bar1_check_dynamic(&mut self) -> Result<(), i32> {
+        let fb = self.alloc_top(0x1000, 0x1000).ok_or(ENOMEM)?;
+        let mut chunks = crate::kernel_vec::AutoKernelVec::new();
+        let result = match self.bar1_map_dynamic(&[(fb, 0x1000)], false, false, &mut chunks.0) {
+            Ok(cookie) => {
+                let result = match chunks.0.as_slice() {
+                    [chunk] => self.bar1_check(fb, chunk.base),
+                    _ => Err(EIO),
+                };
+                self.bar1_unmap_dynamic(cookie);
+                result
+            }
+            Err(status::NO_MEMORY) => Err(ENOMEM),
+            Err(_) => Err(EIO),
+        };
+        if self.bar1_pins_active() {
+            return Err(EIO);
+        }
+        self.free(fb, 0x1000);
+        result
+    }
+
+    /// Restore the firmware root before dropping this boot's private page tables.
+    pub fn restore_bar1_root(&mut self) -> Result<(), i32> {
+        if self.bar1_restore_pending {
+            fw::Bar1Invalidate::Turing.update_bar1_root(
+                self,
+                self.info.bar1_pde,
+                self.saved_bar1_root,
+                self.info.fb_length,
+            )?;
+            self.bar1_restore_pending = false;
+        }
+        Ok(())
+    }
+
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
     #[inline(never)]
-    fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
-        let va = fw::bar1_probe_va(self.client_base, self.client_last, mapped_len).ok_or(EINVAL)?;
+    fn bar1_check(&self, fb: u64, va: u64) -> Result<(), i32> {
         let pci = self.regs.0;
         if unsafe { nv_rs_pci_bar1_map(pci, va, 0x1000) } != 0 {
             return Err(EIO);
         }
-        self.wr32(va, 0x6a10_2b1a);
         let (mut got, mut flush) = (0u32, 0u32);
-        unsafe {
-            nv_rs_pci_bar1_read32(pci, 0, &mut got);
-            nv_rs_pci_bar1_write32(pci, 4, 0x51de_0ba1);
-            nv_rs_pci_bar1_read32(pci, 4, &mut flush);
-            nv_rs_pci_bar1_unmap(pci);
-        }
-        let back = self.rd32(va + 4);
-        self.wr32(va, 0);
-        self.wr32(va + 4, 0);
+        let ok = self.try_wr32(fb, 0x6a10_2b1a).is_ok()
+            // SAFETY: Both words are within the mapped probe page and the outputs are local.
+            && unsafe {
+                nv_rs_pci_bar1_read32(pci, 0, &mut got) == 0
+                    && got == 0x6a10_2b1a
+                    && nv_rs_pci_bar1_write32(pci, 4, 0x51de_0ba1) == 0
+                    && nv_rs_pci_bar1_read32(pci, 4, &mut flush) == 0
+            };
+        // SAFETY: This probe still owns the successful mapping above.
+        unsafe { nv_rs_pci_bar1_unmap(pci) };
+        let back = self.try_rd32(fb + 4);
+        self.write_bar1_word(fb, 0)?;
+        let back = back?;
         crate::ga10x_gsp::note(
             pci,
             b"BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
@@ -957,7 +1074,7 @@ impl Ga10xMem {
             0,
             0,
         );
-        if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
+        if ok && back == 0x51de_0ba1 {
             Ok(())
         } else {
             Err(EIO)
@@ -1869,6 +1986,47 @@ pub(crate) fn params(len: usize) -> Result<Bytes, i32> {
     Bytes::zeroed(len.max(16))
 }
 
+impl DynamicBar1 for Ga10xMem {
+    fn bar1_hw(&self) -> &DynamicBar1Hw {
+        &self.dyn_bar1
+    }
+
+    fn bar1_hw_mut(&mut self) -> &mut DynamicBar1Hw {
+        &mut self.dyn_bar1
+    }
+
+    fn bar1_io_live(&self) -> bool {
+        !self.regs.0.is_null() && !self.map.is_null()
+    }
+
+    fn bar1_alloc_page(&mut self) -> Option<(u64, u64)> {
+        self.alloc_top(0x1000, 0x1000).map(|page| (page, page))
+    }
+
+    fn bar1_undo_page(&mut self, page: u64) {
+        self.free(page, 0x1000);
+    }
+
+    fn bar1_read_entry(&self, addr: u64) -> Result<u64, NvStatus> {
+        let entry = self.read_bar1_word(addr).map_err(|_| status::INVALID_STATE)?;
+        if !fw::Bar1Invalidate::Turing.root_entry_readable(entry) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(entry)
+    }
+
+    fn bar1_write_entry(&self, addr: u64, val: u64) -> Result<(), (NvStatus, bool)> {
+        self.write_bar1_word(addr, val)
+            .map_err(|_| (status::INVALID_STATE, true))
+    }
+
+    fn invalidate_dynamic_bar1(&self, root: u64) -> Result<(), NvStatus> {
+        self.fb_flush()
+            .and_then(|()| fw::Bar1Invalidate::Turing.issue(self, root))
+            .map_err(|_| status::INVALID_STATE)
+    }
+}
+
 impl fw::Bar1RootIo for Ga10xMem {
     fn read_reg(&self, reg: u32) -> u32 {
         self.regs.rd(reg)
@@ -1876,6 +2034,10 @@ impl fw::Bar1RootIo for Ga10xMem {
 
     fn write_reg(&self, reg: u32, value: u32) {
         self.regs.wr(reg, value)
+    }
+
+    fn try_write_reg(&self, reg: u32, value: u32) -> Result<(), i32> {
+        self.regs.try_wr(reg, value)
     }
 
     fn flush_writes(&self) {
@@ -1887,11 +2049,11 @@ impl fw::Bar1RootIo for Ga10xMem {
     }
 
     fn read_root(&self, addr: u64) -> u64 {
-        self.rd64(addr)
+        self.read_bar1_word(addr).unwrap_or(u64::MAX)
     }
 
-    fn write_root(&self, addr: u64, entry: u64) {
-        self.wr64(addr, entry)
+    fn write_root(&self, addr: u64, entry: u64) -> Result<(), i32> {
+        self.write_bar1_word(addr, entry)
     }
 
     fn poll_bind(&self, done: impl FnMut() -> bool) -> bool {

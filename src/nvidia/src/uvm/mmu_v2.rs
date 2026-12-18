@@ -962,17 +962,22 @@ mod tests {
 
         // the trees drop their video memory tables before GA10x tears the allocator down
         let ga10x = include_str!("../../kernel/ga10x.rs");
+        let take = body(ga10x, "fn take_ending_gpu(");
+        let lost = take.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
+        let detach = take.find("slot.gpu.swap(").unwrap();
+        let drain = take.find("unpublish_fast_semsurf_gpu(gpu_id)").unwrap();
+        let revoke = take.find("release_bar1_mappings_locked(gpu_id)").unwrap();
+        assert!(lost < detach && detach < drain && drain < revoke);
         for (f, teardown) in [
-            ("fn end_with_restore(", ".teardown()"),
+            ("fn end_with_restore(", ".teardown(s)"),
             (
                 "pub(crate) fn mark_suspend_teardown_skipped(",
                 ".quarantine_skipped_teardown()",
             ),
         ] {
             let end = body(ga10x, f);
-            let lost = end.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
             assert!(
-                lost < end.find("s.gpu.swap(").unwrap() && lost < end.find(teardown).unwrap(),
+                end.find("take_ending_gpu(s, gpu_id)").unwrap() < end.find(teardown).unwrap(),
                 "{f}"
             );
         }
