@@ -118,6 +118,8 @@ struct PermGrantEntry {
     /// True when this grant was issued solely under delegated `SUB_OWNERSHIP` authority
     /// (as opposed to exclusive device ownership or DRM master).
     from_sub_owner: bool,
+    /// Display scope mask allowed for this grant (`u32::MAX` for full owner authority).
+    dpy_scope_mask: u32,
     payload: [u8; PERM_PAYLOAD_BYTES],
 }
 
@@ -139,6 +141,8 @@ struct PermAcquireEntry {
     perm_type: u32,
     /// True when this acquisition derives from a `SUB_OWNERSHIP`-delegated grant.
     from_sub_owner: bool,
+    /// Effective display scope mask surviving any parent `SUB_OWNERSHIP` revocations.
+    dpy_scope_mask: u32,
     payload: [u8; PERM_PAYLOAD_BYTES],
 }
 
@@ -168,6 +172,7 @@ impl PermissionTable {
                 rm_device_id: 0,
                 perm_type: 0,
                 from_sub_owner: false,
+                dpy_scope_mask: u32::MAX,
                 payload: [0u8; PERM_PAYLOAD_BYTES],
             }; MAX_PERM_GRANTS],
             acquires: [PermAcquireEntry {
@@ -182,6 +187,7 @@ impl PermissionTable {
                 rm_device_id: 0,
                 perm_type: 0,
                 from_sub_owner: false,
+                dpy_scope_mask: u32::MAX,
                 payload: [0u8; PERM_PAYLOAD_BYTES],
             }; MAX_PERM_ACQUIRES],
         }
@@ -241,21 +247,28 @@ impl PermissionTable {
             return Err(EINVAL);
         }
         // Only when delegating via SUB_OWNERSHIP authority (not exclusive device ownership),
-        // MODESET grants must stay within the sub-owner's own committed display scope.
-        if from_sub_owner
-            && perm_type == PERM_TYPE_MODESET
-            && let Some(allowed_dpy) = self.sub_owner_dpy_scope(owner_file_id, rm_device_id)
-            && allowed_dpy != u32::MAX
-        {
-            let slots = PERM_PAYLOAD_BYTES / 4;
-            let mut slot = 0;
-            while slot < slots {
-                if (u32_le_at(payload, slot * 4) & !allowed_dpy) != 0 {
-                    return Err(EPERM);
-                }
-                slot += 1;
+        // grants are bounded to the sub-owner's committed display scope.
+        let grant_dpy_scope = if from_sub_owner {
+            let allowed_dpy = self
+                .sub_owner_dpy_scope(owner_file_id, rm_device_id)
+                .ok_or(EPERM)?;
+            if allowed_dpy == 0 {
+                return Err(EPERM);
             }
-        }
+            if perm_type == PERM_TYPE_MODESET && allowed_dpy != u32::MAX {
+                let slots = PERM_PAYLOAD_BYTES / 4;
+                let mut slot = 0;
+                while slot < slots {
+                    if (u32_le_at(payload, slot * 4) & !allowed_dpy) != 0 {
+                        return Err(EPERM);
+                    }
+                    slot += 1;
+                }
+            }
+            allowed_dpy
+        } else {
+            u32::MAX
+        };
         let mut free_idx = None;
         for (idx, g) in self.grants.iter().enumerate() {
             if g.in_use && g.grant_file_id == grant_file_id {
@@ -276,6 +289,7 @@ impl PermissionTable {
         g.rm_device_id = rm_device_id;
         g.perm_type = perm_type;
         g.from_sub_owner = from_sub_owner;
+        g.dpy_scope_mask = grant_dpy_scope;
         copy_payload(&mut g.payload, payload);
         Ok(())
     }
@@ -336,6 +350,7 @@ impl PermissionTable {
         a.rm_device_id = g.rm_device_id;
         a.perm_type = g.perm_type;
         a.from_sub_owner = g.from_sub_owner;
+        a.dpy_scope_mask = g.dpy_scope_mask;
         copy_payload(&mut a.payload, &g.payload);
         copy_payload(out_payload, &g.payload);
         // Reserve the grant slot until reply copyout commits or rolls back.
@@ -347,8 +362,9 @@ impl PermissionTable {
     /// Finalizes `ACQUIRE_PERMISSIONS` after reply copyout succeeds: publishes ONLY the
     /// tentative acquired permission row matching `(grant_file_id, pending_token)` and
     /// consumes the reserved one-shot grant slot only when that acquisition is still live
-    /// (if a concurrent `FREE_DEVICE` already removed the tentative row, un-reserve instead).
-    pub fn commit_acquire(&mut self, grant_file_id: u64, pending_token: u64) {
+    /// (if a concurrent `FREE_DEVICE` or parent revoke already removed the tentative row,
+    /// un-reserve and return `false` so the ioctl reports cancellation instead of success).
+    pub fn commit_acquire(&mut self, grant_file_id: u64, pending_token: u64) -> bool {
         let mut found_acq = false;
         for a in &mut self.acquires {
             if a.in_use
@@ -376,6 +392,7 @@ impl PermissionTable {
                 break;
             }
         }
+        found_acq
     }
 
     /// Transactional rollback for `ACQUIRE_PERMISSIONS` if reply copyout faults:
@@ -488,12 +505,14 @@ impl PermissionTable {
         &mut self,
         sub_owner_file_id: u64,
         rm_device_id: u32,
-        dpy_mask: u32,
+        prev_scope: u32,
     ) {
-        let still_sub_owner = self
-            .sub_owner_dpy_scope(sub_owner_file_id, rm_device_id)
-            .is_some();
-        let clear_all = dpy_mask == 0 || !still_sub_owner;
+        let remaining_scope = self.sub_owner_dpy_scope(sub_owner_file_id, rm_device_id);
+        let clear_all = remaining_scope.is_none();
+        let lost_dpy_mask = prev_scope & !remaining_scope.unwrap_or(0);
+        if !clear_all && lost_dpy_mask == 0 {
+            return;
+        }
         for g in &mut self.grants {
             if g.in_use
                 && g.from_sub_owner
@@ -501,12 +520,18 @@ impl PermissionTable {
                 && g.rm_device_id == rm_device_id
                 && (g.perm_type == PERM_TYPE_FLIPPING || g.perm_type == PERM_TYPE_MODESET)
             {
-                if clear_all
-                    || (g.perm_type == PERM_TYPE_MODESET
-                        && subtract_dpy_mask(g.perm_type, &mut g.payload, dpy_mask))
-                {
+                if clear_all {
                     g.in_use = false;
                     g.pending_commit = false;
+                } else {
+                    g.dpy_scope_mask &= !lost_dpy_mask;
+                    if g.dpy_scope_mask == 0
+                        || (g.perm_type == PERM_TYPE_MODESET
+                            && subtract_dpy_mask(g.perm_type, &mut g.payload, lost_dpy_mask))
+                    {
+                        g.in_use = false;
+                        g.pending_commit = false;
+                    }
                 }
             }
         }
@@ -517,12 +542,18 @@ impl PermissionTable {
                 && a.rm_device_id == rm_device_id
                 && (a.perm_type == PERM_TYPE_FLIPPING || a.perm_type == PERM_TYPE_MODESET)
             {
-                if clear_all
-                    || (a.perm_type == PERM_TYPE_MODESET
-                        && subtract_dpy_mask(a.perm_type, &mut a.payload, dpy_mask))
-                {
+                if clear_all {
                     a.in_use = false;
                     a.pending_commit = false;
+                } else {
+                    a.dpy_scope_mask &= !lost_dpy_mask;
+                    if a.dpy_scope_mask == 0
+                        || (a.perm_type == PERM_TYPE_MODESET
+                            && subtract_dpy_mask(a.perm_type, &mut a.payload, lost_dpy_mask))
+                    {
+                        a.in_use = false;
+                        a.pending_commit = false;
+                    }
                 }
             }
         }
@@ -553,29 +584,38 @@ impl PermissionTable {
                 }
             }
         }
-        let mut i = 0usize;
-        while i < MAX_PERM_ACQUIRES {
-            let mut sub_file = 0u64;
+        let mut affected = [(0u64, 0u32); MAX_PERM_ACQUIRES];
+        let mut n_affected = 0usize;
+        for i in 0..MAX_PERM_ACQUIRES {
+            if self.acquires[i].in_use
+                && self.acquires[i].owner_file_id == owner_file_id
+                && self.acquires[i].rm_device_id == rm_device_id
+                && ((type_mask & (1u32 << self.acquires[i].perm_type)) != 0)
+                && self.acquires[i].perm_type == PERM_TYPE_SUB_OWNERSHIP
             {
-                let a = &mut self.acquires[i];
-                if a.in_use
-                    && a.owner_file_id == owner_file_id
-                    && a.rm_device_id == rm_device_id
-                    && ((type_mask & (1u32 << a.perm_type)) != 0)
-                {
-                    if a.perm_type == PERM_TYPE_SUB_OWNERSHIP {
-                        sub_file = a.acquirer_file_id;
-                    }
-                    if dpy_mask == 0 || subtract_dpy_mask(a.perm_type, &mut a.payload, dpy_mask) {
-                        a.in_use = false;
-                        a.pending_commit = false;
-                    }
+                let sub_file = self.acquires[i].acquirer_file_id;
+                if !affected[..n_affected].iter().any(|&(f, _)| f == sub_file) {
+                    let prev_scope = self
+                        .sub_owner_dpy_scope(sub_file, rm_device_id)
+                        .unwrap_or(0);
+                    affected[n_affected] = (sub_file, prev_scope);
+                    n_affected += 1;
                 }
             }
-            if sub_file != 0 {
-                self.cascade_sub_owner_revoke(sub_file, rm_device_id, dpy_mask);
+        }
+        for a in &mut self.acquires {
+            if a.in_use
+                && a.owner_file_id == owner_file_id
+                && a.rm_device_id == rm_device_id
+                && ((type_mask & (1u32 << a.perm_type)) != 0)
+                && (dpy_mask == 0 || subtract_dpy_mask(a.perm_type, &mut a.payload, dpy_mask))
+            {
+                a.in_use = false;
+                a.pending_commit = false;
             }
-            i += 1;
+        }
+        for &(sub_file, prev_scope) in &affected[..n_affected] {
+            self.cascade_sub_owner_revoke(sub_file, rm_device_id, prev_scope);
         }
         Ok(())
     }
@@ -636,10 +676,11 @@ impl PermissionTable {
                 }
                 PERM_TYPE_MODESET => {
                     let mut dpy_bits = u32_le_at(&a.payload, slot * 4);
-                    if a.from_sub_owner
-                        && let Some(allowed_dpy) =
-                            self.sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
-                    {
+                    if a.from_sub_owner {
+                        let allowed_dpy = a.dpy_scope_mask
+                            & self
+                                .sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
+                                .unwrap_or(0);
                         dpy_bits &= allowed_dpy;
                     }
                     if dpy_bits != 0 && (head_dpy_mask == 0 || (dpy_bits & head_dpy_mask) != 0) {
@@ -647,13 +688,16 @@ impl PermissionTable {
                     }
                 }
                 PERM_TYPE_FLIPPING => {
-                    if a.from_sub_owner
-                        && let Some(allowed_dpy) =
-                            self.sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
-                        && head_dpy_mask != 0
-                        && (allowed_dpy & head_dpy_mask) == 0
-                    {
-                        continue;
+                    if a.from_sub_owner {
+                        let allowed_dpy = a.dpy_scope_mask
+                            & self
+                                .sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
+                                .unwrap_or(0);
+                        if allowed_dpy == 0
+                            || (head_dpy_mask != 0 && (allowed_dpy & head_dpy_mask) == 0)
+                        {
+                            continue;
+                        }
                     }
                     granted_layers |= a.payload[slot];
                     if required_layers != 0 && (granted_layers & required_layers) == required_layers
@@ -674,29 +718,38 @@ impl PermissionTable {
                 g.pending_commit = false;
             }
         }
-        let mut i = 0usize;
-        while i < MAX_PERM_ACQUIRES {
-            let mut sub_file = 0u64;
-            let mut rm_dev = 0u32;
+        let mut affected = [(0u64, 0u32, 0u32); MAX_PERM_ACQUIRES];
+        let mut n_affected = 0usize;
+        for i in 0..MAX_PERM_ACQUIRES {
+            let a = &self.acquires[i];
+            if a.in_use
+                && a.perm_type == PERM_TYPE_SUB_OWNERSHIP
+                && ((a.acquirer_file_id == file_id && a.acquirer_device_handle == device_handle)
+                    || (a.owner_file_id == file_id && a.owner_device_handle == device_handle))
             {
-                let a = &mut self.acquires[i];
-                if a.in_use
-                    && ((a.acquirer_file_id == file_id
-                        && a.acquirer_device_handle == device_handle)
-                        || (a.owner_file_id == file_id && a.owner_device_handle == device_handle))
+                let sub_file = a.acquirer_file_id;
+                let rm_dev = a.rm_device_id;
+                if !affected[..n_affected]
+                    .iter()
+                    .any(|&(f, d, _)| f == sub_file && d == rm_dev)
                 {
-                    if a.perm_type == PERM_TYPE_SUB_OWNERSHIP {
-                        sub_file = a.acquirer_file_id;
-                        rm_dev = a.rm_device_id;
-                    }
-                    a.in_use = false;
-                    a.pending_commit = false;
+                    let prev_scope = self.sub_owner_dpy_scope(sub_file, rm_dev).unwrap_or(0);
+                    affected[n_affected] = (sub_file, rm_dev, prev_scope);
+                    n_affected += 1;
                 }
             }
-            if sub_file != 0 {
-                self.cascade_sub_owner_revoke(sub_file, rm_dev, 0);
+        }
+        for a in &mut self.acquires {
+            if a.in_use
+                && ((a.acquirer_file_id == file_id && a.acquirer_device_handle == device_handle)
+                    || (a.owner_file_id == file_id && a.owner_device_handle == device_handle))
+            {
+                a.in_use = false;
+                a.pending_commit = false;
             }
-            i += 1;
+        }
+        for &(sub_file, rm_dev, prev_scope) in &affected[..n_affected] {
+            self.cascade_sub_owner_revoke(sub_file, rm_dev, prev_scope);
         }
     }
 
@@ -707,25 +760,34 @@ impl PermissionTable {
                 g.pending_commit = false;
             }
         }
-        let mut i = 0usize;
-        while i < MAX_PERM_ACQUIRES {
-            let mut sub_file = 0u64;
-            let mut rm_dev = 0u32;
+        let mut affected = [(0u64, 0u32, 0u32); MAX_PERM_ACQUIRES];
+        let mut n_affected = 0usize;
+        for i in 0..MAX_PERM_ACQUIRES {
+            let a = &self.acquires[i];
+            if a.in_use
+                && a.perm_type == PERM_TYPE_SUB_OWNERSHIP
+                && (a.acquirer_file_id == file_id || a.owner_file_id == file_id)
             {
-                let a = &mut self.acquires[i];
-                if a.in_use && (a.acquirer_file_id == file_id || a.owner_file_id == file_id) {
-                    if a.perm_type == PERM_TYPE_SUB_OWNERSHIP {
-                        sub_file = a.acquirer_file_id;
-                        rm_dev = a.rm_device_id;
-                    }
-                    a.in_use = false;
-                    a.pending_commit = false;
+                let sub_file = a.acquirer_file_id;
+                let rm_dev = a.rm_device_id;
+                if !affected[..n_affected]
+                    .iter()
+                    .any(|&(f, d, _)| f == sub_file && d == rm_dev)
+                {
+                    let prev_scope = self.sub_owner_dpy_scope(sub_file, rm_dev).unwrap_or(0);
+                    affected[n_affected] = (sub_file, rm_dev, prev_scope);
+                    n_affected += 1;
                 }
             }
-            if sub_file != 0 {
-                self.cascade_sub_owner_revoke(sub_file, rm_dev, 0);
+        }
+        for a in &mut self.acquires {
+            if a.in_use && (a.acquirer_file_id == file_id || a.owner_file_id == file_id) {
+                a.in_use = false;
+                a.pending_commit = false;
             }
-            i += 1;
+        }
+        for &(sub_file, rm_dev, prev_scope) in &affected[..n_affected] {
+            self.cascade_sub_owner_revoke(sub_file, rm_dev, prev_scope);
         }
     }
 }
@@ -2718,5 +2780,114 @@ mod tests {
             Ok(())
         );
         assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0));
+    }
+
+    #[test]
+    fn sub_owner_partial_revoke_preserves_independent_issuer_and_blocks_reacquired_flipping() {
+        let mut perms = PermissionTable::new();
+        let mut out = [0u8; PERM_PAYLOAD_BYTES];
+
+        // Issuer A (file 1) grants SUB_OWNERSHIP on display 0x01 to B (file 2).
+        let mut sub_a = [0u8; PERM_PAYLOAD_BYTES];
+        sub_a[0] = 0x01;
+        assert_eq!(
+            perms.grant_with_authority(1, 10, 0, 100, PERM_TYPE_SUB_OWNERSHIP, &sub_a, false),
+            Ok(())
+        );
+        let (_, tok_a) = perms.acquire(2, 20, 0, 100, &mut out).unwrap();
+        assert!(perms.commit_acquire(100, tok_a));
+
+        // Independent issuer D (file 4) grants SUB_OWNERSHIP on display 0x02 to B (file 2).
+        let mut sub_d = [0u8; PERM_PAYLOAD_BYTES];
+        sub_d[0] = 0x02;
+        assert_eq!(
+            perms.grant_with_authority(4, 40, 0, 101, PERM_TYPE_SUB_OWNERSHIP, &sub_d, false),
+            Ok(())
+        );
+        let (_, tok_d) = perms.acquire(2, 20, 0, 101, &mut out).unwrap();
+        assert!(perms.commit_acquire(101, tok_d));
+
+        // B delegates both MODESET (displays 0x01 | 0x02) and FLIPPING (head 0 layer 0x1) to C (file 3).
+        let mut ms_pay = [0u8; PERM_PAYLOAD_BYTES];
+        ms_pay[0] = 0x03;
+        assert_eq!(
+            perms.grant_with_authority(2, 20, 0, 102, PERM_TYPE_MODESET, &ms_pay, true),
+            Ok(())
+        );
+        let (_, tok_ms) = perms.acquire(3, 30, 0, 102, &mut out).unwrap();
+        assert!(perms.commit_acquire(102, tok_ms));
+
+        let mut flip_pay = [0u8; PERM_PAYLOAD_BYTES];
+        flip_pay[0] = 0x01;
+        assert_eq!(
+            perms.grant_with_authority(2, 20, 0, 103, PERM_TYPE_FLIPPING, &flip_pay, true),
+            Ok(())
+        );
+        let (_, tok_fl) = perms.acquire(3, 30, 0, 103, &mut out).unwrap();
+        assert!(perms.commit_acquire(103, tok_fl));
+
+        assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x01, 0));
+        assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0));
+        assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x01, 0x01));
+        assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0x01));
+
+        // A revokes its entire SUB_OWNERSHIP (dpy_mask = 0). D's 0x02 grant still stands,
+        // so C must lose 0x01 (both MODESET and FLIPPING) while keeping 0x02 intact.
+        assert_eq!(
+            perms.revoke(1, 0, 1u32 << PERM_TYPE_SUB_OWNERSHIP, 0),
+            Ok(())
+        );
+        assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x01, 0));
+        assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0));
+        assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x01, 0x01));
+        assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0x01));
+
+        // Even if A later re-grants 0x01 to B, C's previously narrowed FLIPPING and MODESET
+        // rows must NOT revive access to 0x01.
+        assert_eq!(
+            perms.grant_with_authority(1, 10, 0, 104, PERM_TYPE_SUB_OWNERSHIP, &sub_a, false),
+            Ok(())
+        );
+        let (_, tok_a2) = perms.acquire(2, 20, 0, 104, &mut out).unwrap();
+        assert!(perms.commit_acquire(104, tok_a2));
+        assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x01, 0));
+        assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x01, 0x01));
+        assert!(perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0x01));
+
+        // Closing D's file removes D's 0x02 sub-ownership and permanently drops C's remaining 0x02.
+        perms.release_file(4);
+        assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0));
+        assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x02, 0x01));
+    }
+
+    #[test]
+    fn commit_acquire_returns_false_when_parent_revoked_in_flight() {
+        let mut perms = PermissionTable::new();
+        let mut out = [0u8; PERM_PAYLOAD_BYTES];
+
+        let mut sub_pay = [0u8; PERM_PAYLOAD_BYTES];
+        sub_pay[0] = 0x01;
+        assert_eq!(
+            perms.grant_with_authority(1, 10, 0, 100, PERM_TYPE_SUB_OWNERSHIP, &sub_pay, false),
+            Ok(())
+        );
+        let (_, tok_sub) = perms.acquire(2, 20, 0, 100, &mut out).unwrap();
+        assert!(perms.commit_acquire(100, tok_sub));
+
+        let mut ms_pay = [0u8; PERM_PAYLOAD_BYTES];
+        ms_pay[0] = 0x01;
+        assert_eq!(
+            perms.grant_with_authority(2, 20, 0, 101, PERM_TYPE_MODESET, &ms_pay, true),
+            Ok(())
+        );
+        let (_, tok_ms) = perms.acquire(3, 30, 0, 101, &mut out).unwrap();
+
+        // Parent revokes B's SUB_OWNERSHIP before C commits the reply copyout.
+        assert_eq!(
+            perms.revoke(1, 0, 1u32 << PERM_TYPE_SUB_OWNERSHIP, 0),
+            Ok(())
+        );
+        assert!(!perms.commit_acquire(101, tok_ms));
+        assert!(!perms.has_head_layer_permission(3, 0, 0, 0, 0x01, 0));
     }
 }

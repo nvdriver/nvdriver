@@ -239,7 +239,7 @@ extern int nv_rs_nvkms_perm_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_i
 extern int nv_rs_nvkms_perm_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
                                     u32 acquirer_rm_device_id, u64 grant_file_id,
                                     u32 *out_perm_type, u8 *out_payload, u64 *out_pending_token);
-extern void nv_rs_nvkms_perm_commit(u64 grant_file_id, u64 pending_token);
+extern int nv_rs_nvkms_perm_commit(u64 grant_file_id, u64 pending_token);
 extern void nv_rs_nvkms_perm_rollback(u64 acquirer_file_id, u32 acquirer_device_handle,
                                       u64 grant_file_id, u64 pending_token);
 extern int nv_rs_nvkms_perm_revoke_expl(u64 owner_file_id, u32 rm_device_id, u32 perm_type,

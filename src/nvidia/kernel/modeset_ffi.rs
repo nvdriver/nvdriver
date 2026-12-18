@@ -3566,9 +3566,13 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) {
+pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) -> i32 {
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    tbl.commit_acquire(grant_file_id, pending_token);
+    if tbl.commit_acquire(grant_file_id, pending_token) {
+        0
+    } else {
+        -2 /* -ENOENT */
+    }
 }
 
 #[unsafe(no_mangle)]
