@@ -7959,11 +7959,54 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 3] = [
+        // Verify opt-in RTD3 remains disabled by default so unopted GPUs (e.g. GB202)
+        // never re-zero the client heap on idle runtime suspend.
+        let pci_driver_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../kernel-open/nvidia/pci_driver.c"),
+        )
+        .unwrap();
+        assert!(
+            pci_driver_src.contains("static bool rtd3_enable = false;"),
+            "rtd3_enable must remain opt-in (default false) while runtime suspend forgets heap zero"
+        );
+        const ALLOWED: [(&str, &str, usize); 9] = [
             (
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
                 2,
+            ),
+            (
+                // Opt-in RTD3 helper; probe only drops its initial usage ref when rtd3_enable=1.
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_put_autosuspend(",
+                1,
+            ),
+            (
+                // Guarded by `if (rtd3_enable)` (default false) in nv_rs_probe.
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_set_autosuspend_delay(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_use_autosuspend(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_put_autosuspend(",
+                1,
             ),
             (
                 "kernel-open/nvidia/platform_driver.c",

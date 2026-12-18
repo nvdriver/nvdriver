@@ -58,6 +58,12 @@ static char *pci_target = "";
 static char *pci_target = "*";
 #endif
 module_param(pci_target, charp, 0400);
+static bool rtd3_enable = false;
+module_param(rtd3_enable, bool, 0444);
+MODULE_PARM_DESC(rtd3_enable, "Opt-in runtime PM (RTD3 / D3cold) autosuspend for mobile dGPUs (default: 0)");
+static unsigned int rtd3_delay_ms = 500;
+module_param(rtd3_delay_ms, uint, 0444);
+MODULE_PARM_DESC(rtd3_delay_ms, "RTD3 autosuspend idle delay in ms when rtd3_enable=1 (default: 500)");
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
@@ -228,6 +234,16 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
              nv_rs_runtime_engines()
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
                  : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
+#ifdef CONFIG_PM
+    if (rtd3_enable) {
+        pm_runtime_set_autosuspend_delay(&pdev->dev, (int)rtd3_delay_ms);
+        pm_runtime_use_autosuspend(&pdev->dev);
+        pm_runtime_mark_last_busy(&pdev->dev);
+        pm_runtime_put_autosuspend(&pdev->dev);
+        dev_info(&pdev->dev, "RTD3 runtime PM armed (autosuspend=%u ms, d3cold_allowed=%u)\n",
+                 rtd3_delay_ms, pdev->d3cold_allowed ? 1u : 0u);
+    }
+#endif
     return 0;
 fail_lease:
     nv_rs_pci_mark_removed(lease);
@@ -290,6 +306,12 @@ static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
+#ifdef CONFIG_PM
+    if (rtd3_enable) {
+        pm_runtime_get_sync(&pdev->dev);
+        pm_runtime_dont_use_autosuspend(&pdev->dev);
+    }
+#endif
 #ifdef CONFIG_PCI_IOV
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
         if (pci_vfs_assigned(pdev)) {
@@ -523,19 +545,19 @@ static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev)
         pci_disable_device(pdev);
     if (error)
         return error;
-    error = pci_set_power_state(pdev, PCI_D3hot);
+    error = pci_set_power_state(pdev, (rtd3_enable && pdev->d3cold_allowed) ? PCI_D3cold : PCI_D3hot);
     if (error)
         return error;
 
     state = READ_ONCE(pdev->current_state);
-    if (state != PCI_D3hot)
+    if (state != PCI_D3cold && state != PCI_D3hot)
         dev_warn(&pdev->dev,
-                 "PM suspend did not reach D3hot (state=%d); device left with bus mastering disabled\n",
+                 "PM suspend did not reach D3 (state=%d); device left with bus mastering disabled\n",
                  (int)state);
 
     /* A device left in D0 is already quiesced. Resume still restores PCI
      * configuration and verifies the device before enabling Bus Master. */
-    return state == PCI_D3hot || state == PCI_D0 ? 0 : -EIO;
+    return (state == PCI_D3cold || state == PCI_D3hot || state == PCI_D0) ? 0 : -EIO;
 }
 
 static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,

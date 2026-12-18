@@ -543,6 +543,21 @@ void nv_rs_pci_power_put(struct nv_rs_pci *p)
      * the GPU operation mutex. The lifecycle owner controls idle scheduling. */
     pm_runtime_put_noidle(&p->pdev->dev);
 }
+
+void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *p)
+{
+    if (!p || !p->pdev)
+        return;
+    pm_runtime_mark_last_busy(&p->pdev->dev);
+    pm_runtime_put_autosuspend(&p->pdev->dev);
+}
+
+void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p)
+{
+    if (!p || !p->pdev)
+        return;
+    pm_runtime_get_noresume(&p->pdev->dev);
+}
 #endif
 
 void nv_rs_pci_mark_removed(struct nv_rs_pci *p)

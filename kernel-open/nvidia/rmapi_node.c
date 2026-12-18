@@ -741,6 +741,7 @@ struct nv_rs_rmapi_file {
     struct file *control;
     struct file *file;
     struct file *userd_control;
+    struct nv_rs_pci *pm_pci;
     unsigned long userd_pgoff;
     bool userd_file;
     u32 userd_gpu_id;
@@ -9918,6 +9919,7 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     struct nv_rs_rmapi_gpu_node *node;
     struct nv_rs_rmapi_file *context;
     struct nv_rs_gpu_owner *owner = NULL;
+    struct nv_rs_pci *pm_pci = NULL;
     int result;
 #ifndef NV_RS_PCI_TEST_EDU
     if (!nv_rs_rmapi_driver_version_supported())
@@ -9935,11 +9937,28 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
         atomic_inc(&node->runtime_start_users);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (owner) {
+        pm_pci = nv_rs_gpu_owner_pci_get(owner);
+        if (pm_pci) {
+            result = nv_rs_pci_power_get(pm_pci);
+            if (result) {
+                nv_rs_pci_put(pm_pci);
+                if (atomic_dec_and_test(&node->runtime_start_users))
+                    wake_up_all(&nv_rs_rmapi_owner_wq);
+                kfree(context);
+                return result;
+            }
+        }
+    }
     if (owner && nv_rs_runtime_engines()) {
         result = nv_rs_gpu_owner_runtime_start(owner);
         if (atomic_dec_and_test(&node->runtime_start_users))
             wake_up_all(&nv_rs_rmapi_owner_wq);
         if (result) {
+            if (pm_pci) {
+                nv_rs_pci_power_put_autosuspend(pm_pci);
+                nv_rs_pci_put(pm_pci);
+            }
             kfree(context);
             return result;
         }
@@ -9954,9 +9973,14 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
         nv_rs_rmapi_read_attach_registers(node, gpu);
     mutex_unlock(&nv_rs_rmapi_lock);
     if (result) {
+        if (pm_pci) {
+            nv_rs_pci_power_put_autosuspend(pm_pci);
+            nv_rs_pci_put(pm_pci);
+        }
         kfree(context);
         return result;
     }
+    context->pm_pci = pm_pci;
     file->private_data = context;
     return nonseekable_open(inode, file);
 }
@@ -10024,14 +10048,22 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
             kfree(ev_node);
         }
     }
-    if (context->control)
-        fput(context->control);
-    if (context->userd_control)
-        fput(context->userd_control);
-    kfree_rcu(context, rcu);
-    /* Return pooled system pages to the OS after client teardown (both control-fd
-     * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
-    nv_rs_rmapi_trim_page_pools_on_client_close();
+    {
+        struct nv_rs_pci *pm_pci = context->pm_pci;
+        context->pm_pci = NULL;
+        if (context->control)
+            fput(context->control);
+        if (context->userd_control)
+            fput(context->userd_control);
+        kfree_rcu(context, rcu);
+        /* Return pooled system pages to the OS after client teardown (both control-fd
+         * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
+        nv_rs_rmapi_trim_page_pools_on_client_close();
+        if (pm_pci) {
+            nv_rs_pci_power_put_autosuspend(pm_pci);
+            nv_rs_pci_put(pm_pci);
+        }
+    }
     return 0;
 }
 
