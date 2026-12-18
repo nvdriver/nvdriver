@@ -1153,7 +1153,8 @@ module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb,
  * Shrinker-backed high-order PAT page pool for already-UC- sysmem pages (O7,
  * matching stock nv-vm.c:121,324-370,1058). Keeps order-5..9 (128 KiB..2 MiB)
  * contiguous UC- chunks (shared by cache==1 UC and cache==2 WC allocations)
- * with fast WC-vmap background zero-scrubbing so repeated pushbuffer allocs
+ * with background zeroing. Only clean chunks may back reservations or be
+ * returned by the allocator. Repeated pushbuffer allocations can then
  * avoid set_pages_array_uc/wb IPI+WBINVD. All pooled pages are restored to WB
  * and freed under kernel shrinker pressure and on module exit.
  */
@@ -2219,13 +2220,37 @@ struct nv_rs_pat_chunk {
 struct nv_rs_pat_pool_state {
     struct list_head clean_list[NV_RS_PAT_NUM_ORDERS];
     struct list_head dirty_list[NV_RS_PAT_NUM_ORDERS];
-    u64 order_pages[NV_RS_PAT_NUM_ORDERS];
-    u64 pages;
-    u64 in_scrub_pages;
+    /* Dirty, in-flight and detached chunks still count against the global
+     * pool cap. Only these clean pages can satisfy an allocation claim. */
+    u64 clean_by_order[NV_RS_PAT_NUM_ORDERS];
+    u64 clean_pages;
+    u64 scrubbed_pages;
+    u64 reused_pages;
 };
 
 static DEFINE_SPINLOCK(nv_rs_pat_pool_lock);
 static struct nv_rs_pat_pool_state nv_rs_pat_pool;
+static int nv_rs_pat_stats_get(char *buf, const struct kernel_param *kp)
+{
+    u64 clean, scrubbed, reused;
+
+    (void)kp;
+    spin_lock(&nv_rs_pat_pool_lock);
+    clean = nv_rs_pat_pool.clean_pages;
+    scrubbed = nv_rs_pat_pool.scrubbed_pages;
+    reused = nv_rs_pat_pool.reused_pages;
+    spin_unlock(&nv_rs_pat_pool_lock);
+    return scnprintf(buf, PAGE_SIZE, "clean=%llu scrubbed=%llu reused=%llu\n",
+                     (unsigned long long)clean, (unsigned long long)scrubbed,
+                     (unsigned long long)reused);
+}
+
+static const struct kernel_param_ops nv_rs_pat_stats_ops = {
+    .get = nv_rs_pat_stats_get,
+};
+module_param_cb(pat_pool_stats, &nv_rs_pat_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(pat_pool_stats, "PAT pages ready now, scrubbed and reused since initialization");
+
 static atomic64_t nv_rs_pat_pool_total = ATOMIC64_INIT(0);
 static atomic64_t nv_rs_pat_in_scrub_total = ATOMIC64_INIT(0);
 static atomic64_t nv_rs_pat_pending_free_total = ATOMIC64_INIT(0);
@@ -2273,14 +2298,12 @@ static bool nv_rs_pat_pool_can_reuse(u64 count, u64 claimed)
         return false;
 
     spin_lock(&nv_rs_pat_pool_lock);
-    total_avail = nv_rs_pat_pool.pages > nv_rs_pat_pool.in_scrub_pages
-                      ? nv_rs_pat_pool.pages - nv_rs_pat_pool.in_scrub_pages
-                      : 0;
+    total_avail = nv_rs_pat_pool.clean_pages;
     for (oi = (int)NV_RS_PAT_NUM_ORDERS - 1; oi >= 0; oi--) {
         u64 span = 1ULL << (NV_RS_PAT_MIN_ORDER + (unsigned int)oi);
 
         if (span <= count) {
-            u64 avail_o = nv_rs_pat_pool.order_pages[oi];
+            u64 avail_o = nv_rs_pat_pool.clean_by_order[oi];
 
             avail_fit += avail_o;
             if (rem >= span && avail_o >= span) {
@@ -2299,9 +2322,9 @@ static bool nv_rs_pat_pool_can_reuse(u64 count, u64 claimed)
 /* Zeroes a contiguous UC- chunk directly through its UC- kernel direct-map
  * address (matching its direct-map PAT attribute with a single memory type,
  * avoiding x86 WC/UC- aliasing and avoiding global IPI TLB shootdowns). In
- * background mode (`check_stop == true`), yields every 64 KiB and aborts promptly
+ * the worker, yield every 64 KiB and abort promptly
  * when the pool is stopping. */
-static bool nv_rs_pat_scrub_chunk(struct nv_rs_pat_chunk *chunk, bool check_stop)
+static bool nv_rs_pat_scrub_chunk(struct nv_rs_pat_chunk *chunk)
 {
     u8 *base = (u8 *)page_address(chunk->head);
     u32 off = 0;
@@ -2313,14 +2336,13 @@ static bool nv_rs_pat_scrub_chunk(struct nv_rs_pat_chunk *chunk, bool check_stop
     while (off < chunk->nr_pages) {
         u32 step = min_t(u32, chunk->nr_pages - off, 16U);
 
-        if (check_stop && atomic_read(&nv_rs_pat_pool_stopping)) {
+        if (atomic_read(&nv_rs_pat_pool_stopping)) {
             completed = false;
             break;
         }
         memset(base + ((size_t)off << PAGE_SHIFT), 0, (size_t)step << PAGE_SHIFT);
         off += step;
-        if (check_stop)
-            cond_resched();
+        cond_resched();
     }
     mb();
     return completed;
@@ -2379,9 +2401,7 @@ static u64 nv_rs_pat_pool_detach_locked(struct list_head *reclaim, u64 target_pa
         return 0;
 
     spin_lock(&nv_rs_pat_pool_lock);
-    avail_after = nv_rs_pat_pool.pages > nv_rs_pat_pool.in_scrub_pages
-                      ? nv_rs_pat_pool.pages - nv_rs_pat_pool.in_scrub_pages
-                      : 0;
+    avail_after = nv_rs_pat_pool.clean_pages;
     for (dirty_pass = 0; dirty_pass < 2 && detached < target_pages; dirty_pass++) {
         struct list_head *lists = dirty_pass == 0 ? nv_rs_pat_pool.dirty_list
                                                   : nv_rs_pat_pool.clean_list;
@@ -2391,15 +2411,15 @@ static u64 nv_rs_pat_pool_detach_locked(struct list_head *reclaim, u64 target_pa
             while (!list_empty(&lists[oi]) && detached < target_pages) {
                 struct nv_rs_pat_chunk *c =
                     list_first_entry(&lists[oi], struct nv_rs_pat_chunk, node);
-                if (min_keep_avail > 0 &&
+                if (dirty_pass == 1 && min_keep_avail > 0 &&
                     (avail_after < min_keep_avail || avail_after - min_keep_avail < c->nr_pages))
                     break;
                 list_move_tail(&c->node, reclaim);
-                nv_rs_pat_pool.order_pages[oi] -= c->nr_pages;
-                nv_rs_pat_pool.pages -= c->nr_pages;
-                avail_after = nv_rs_pat_pool.pages > nv_rs_pat_pool.in_scrub_pages
-                                  ? nv_rs_pat_pool.pages - nv_rs_pat_pool.in_scrub_pages
-                                  : 0;
+                if (dirty_pass == 1) {
+                    nv_rs_pat_pool.clean_by_order[oi] -= c->nr_pages;
+                    nv_rs_pat_pool.clean_pages -= c->nr_pages;
+                    avail_after = nv_rs_pat_pool.clean_pages;
+                }
                 detached += c->nr_pages;
             }
         }
@@ -2429,8 +2449,6 @@ static void nv_rs_pat_scrub_work_fn(struct work_struct *work)
                 chunk = list_first_entry(&nv_rs_pat_pool.dirty_list[oi],
                                          struct nv_rs_pat_chunk, node);
                 list_del_init(&chunk->node);
-                nv_rs_pat_pool.order_pages[oi] -= chunk->nr_pages;
-                nv_rs_pat_pool.in_scrub_pages += chunk->nr_pages;
                 atomic64_add((s64)chunk->nr_pages, &nv_rs_pat_in_scrub_total);
                 break;
             }
@@ -2440,23 +2458,22 @@ static void nv_rs_pat_scrub_work_fn(struct work_struct *work)
         if (!chunk)
             break;
 
-        if (nv_rs_pat_scrub_chunk(chunk, true)) {
+        if (nv_rs_pat_scrub_chunk(chunk)) {
             spin_lock(&nv_rs_pat_pool_lock);
-            nv_rs_pat_pool.in_scrub_pages -= chunk->nr_pages;
             atomic64_sub((s64)chunk->nr_pages, &nv_rs_pat_in_scrub_total);
-            nv_rs_pat_pool.order_pages[chunk->order_idx] += chunk->nr_pages;
             if (atomic_read(&nv_rs_pat_pool_stopping)) {
                 list_add(&chunk->node, &nv_rs_pat_pool.dirty_list[chunk->order_idx]);
                 spin_unlock(&nv_rs_pat_pool_lock);
                 break;
             }
+            nv_rs_pat_pool.clean_by_order[chunk->order_idx] += chunk->nr_pages;
+            nv_rs_pat_pool.clean_pages += chunk->nr_pages;
+            nv_rs_pat_pool.scrubbed_pages += chunk->nr_pages;
             list_add(&chunk->node, &nv_rs_pat_pool.clean_list[chunk->order_idx]);
             spin_unlock(&nv_rs_pat_pool_lock);
         } else {
             spin_lock(&nv_rs_pat_pool_lock);
-            nv_rs_pat_pool.in_scrub_pages -= chunk->nr_pages;
             atomic64_sub((s64)chunk->nr_pages, &nv_rs_pat_in_scrub_total);
-            nv_rs_pat_pool.order_pages[chunk->order_idx] += chunk->nr_pages;
             list_add(&chunk->node, &nv_rs_pat_pool.dirty_list[chunk->order_idx]);
             spin_unlock(&nv_rs_pat_pool_lock);
             break;
@@ -2513,8 +2530,6 @@ static bool nv_rs_pat_pool_try_push_chunk(u8 order_idx, struct page *head, u32 s
     if (!atomic_read(&nv_rs_pat_pool_stopping) &&
         nv_rs_pat_pool_total_pages() + span <= cap_pages) {
         list_add(&chunk->node, &nv_rs_pat_pool.dirty_list[order_idx]);
-        nv_rs_pat_pool.order_pages[order_idx] += span;
-        nv_rs_pat_pool.pages += span;
         atomic64_add((s64)span, &nv_rs_pat_pool_total);
         pushed = true;
     }
@@ -2566,14 +2581,13 @@ static u64 nv_rs_pat_pool_push_pages(struct page **pages, u64 count)
 }
 
 /* Pops up to `count` already-UC- zeroed pages from the PAT pool (shared by
- * cache==1 UC and cache==2 WC allocations). Clean chunks are returned with zero
- * scrubbing; dirty chunks are scrubbed inline via temporary WC `vmap`. */
+ * cache==1 UC and cache==2 WC allocations). Never scrub UC- pages in the
+ * caller. A partial hit leaves the remainder to the zeroed page allocator,
+ * which clears fresh pages before changing their cache attributes. */
 static u64 nv_rs_pat_pool_pop_pages(struct page **out_pages, u64 count,
                                     enum nv_rs_pool_kind claim_kind, u64 *local_claim)
 {
     LIST_HEAD(clean_chunks);
-    LIST_HEAD(dirty_chunks);
-    LIST_HEAD(bad_chunks);
     u64 remain = count, popped = 0, filled = 0, avail_after = 0;
     struct nv_rs_pat_chunk *chunk, *tmp;
 
@@ -2595,39 +2609,22 @@ static u64 nv_rs_pat_pool_pop_pages(struct page **out_pages, u64 count,
                 chunk = list_first_entry(&nv_rs_pat_pool.clean_list[oi],
                                          struct nv_rs_pat_chunk, node);
                 list_move_tail(&chunk->node, &clean_chunks);
-                nv_rs_pat_pool.order_pages[oi] -= span;
-                nv_rs_pat_pool.pages -= span;
+                nv_rs_pat_pool.clean_by_order[oi] -= span;
+                nv_rs_pat_pool.clean_pages -= span;
                 remain -= span;
                 popped += span;
                 got = true;
                 break;
             }
         }
-        if (!got) {
-            for (oi = (int)NV_RS_PAT_NUM_ORDERS - 1; oi >= 0; oi--) {
-                u64 span = 1ULL << (NV_RS_PAT_MIN_ORDER + (unsigned int)oi);
-
-                if (remain >= span && !list_empty(&nv_rs_pat_pool.dirty_list[oi])) {
-                    chunk = list_first_entry(&nv_rs_pat_pool.dirty_list[oi],
-                                             struct nv_rs_pat_chunk, node);
-                    list_move_tail(&chunk->node, &dirty_chunks);
-                    nv_rs_pat_pool.order_pages[oi] -= span;
-                    nv_rs_pat_pool.pages -= span;
-                    remain -= span;
-                    popped += span;
-                    got = true;
-                    break;
-                }
-            }
-        }
         if (!got)
             break;
     }
-    if (popped)
+    if (popped) {
+        nv_rs_pat_pool.reused_pages += popped;
         atomic64_sub((s64)popped, &nv_rs_pat_pool_total);
-    avail_after = nv_rs_pat_pool.pages > nv_rs_pat_pool.in_scrub_pages
-                      ? nv_rs_pat_pool.pages - nv_rs_pat_pool.in_scrub_pages
-                      : 0;
+    }
+    avail_after = nv_rs_pat_pool.clean_pages;
     spin_unlock(&nv_rs_pat_pool_lock);
     if (popped) {
         u64 my_used = (claim_kind == NV_RS_POOL_PAT) ? min_t(u64, popped, *local_claim) : 0;
@@ -2648,22 +2645,6 @@ static u64 nv_rs_pat_pool_pop_pages(struct page **out_pages, u64 count,
             out_pages[filled++] = chunk->head + k;
         kfree(chunk);
     }
-    list_for_each_entry_safe(chunk, tmp, &dirty_chunks, node) {
-        u32 k;
-        if (!nv_rs_pat_scrub_chunk(chunk, false)) {
-            atomic64_add((s64)chunk->nr_pages, &nv_rs_pat_pool_total);
-            atomic64_add((s64)chunk->nr_pages, &nv_rs_pat_pending_free_total);
-            list_move_tail(&chunk->node, &bad_chunks);
-            continue;
-        }
-        list_del(&chunk->node);
-        for (k = 0; k < chunk->nr_pages; k++)
-            out_pages[filled++] = chunk->head + k;
-        kfree(chunk);
-        cond_resched();
-    }
-    if (!list_empty(&bad_chunks))
-        (void)nv_rs_pat_chunk_free_list(&bad_chunks);
     return filled;
 }
 
@@ -2751,10 +2732,11 @@ static void nv_rs_pat_pool_init(void)
     for (oi = 0; oi < NV_RS_PAT_NUM_ORDERS; oi++) {
         INIT_LIST_HEAD(&nv_rs_pat_pool.clean_list[oi]);
         INIT_LIST_HEAD(&nv_rs_pat_pool.dirty_list[oi]);
-        nv_rs_pat_pool.order_pages[oi] = 0;
+        nv_rs_pat_pool.clean_by_order[oi] = 0;
     }
-    nv_rs_pat_pool.pages = 0;
-    nv_rs_pat_pool.in_scrub_pages = 0;
+    nv_rs_pat_pool.clean_pages = 0;
+    nv_rs_pat_pool.scrubbed_pages = 0;
+    nv_rs_pat_pool.reused_pages = 0;
     atomic64_set(&nv_rs_pat_pool_total, 0);
     atomic64_set(&nv_rs_pat_in_scrub_total, 0);
     atomic64_set(&nv_rs_pat_pending_free_total, 0);
@@ -4950,8 +4932,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         }
         if (local_claim > 0) {
             /* Admission counted pooled pages as reuse, but pop returned fewer pages (e.g.,
-             * background scrub took a dirty chunk, clean-first pop left an oversized dirty
-             * chunk, or concurrent pop/trim drained the pool). Convert the unpopped shortfall
+             * a concurrent pop or reclaim changed the available orders). Convert the unpopped shortfall
              * from a pool-reuse claim to a fresh reservation against the current pool total
              * before allocating any fresh pages so `memory_max` can never be exceeded. */
             u64 shortfall = local_claim;
