@@ -18,10 +18,10 @@
 //! the original's handler records the root and touches no register: no instance block is
 //! written and no TLB invalidate is issued (see `analysis/closed-driver-580/uvm.md`).
 //!
-//! Refused here: a GPU with MIG in use, a VA space whose parent is not a device (the
-//! original dereferences a null `Device` there), and channels of the session's own client
-//! bound to the space (the disable/enable control around the commit; needs kernel
-//! channel objects, and never happens for a user's space).
+//! Refused here: a GPU with MIG in use, and channels of the session's own client bound to
+//! the space (the disable/enable control around the commit; needs kernel channel objects,
+//! and never happens for a user's space). A VA space whose parent is not a device gets
+//! `NV_ERR_INVALID_OBJECT`, as from 620.73.04 on (580 and 615 dereference a null `Device`).
 use super::device::{Device, Devices};
 use super::gpu_ops::{AllocParams, Interface, RmApi, Unavailable};
 use super::objects::{LockSet, Locks, Objects, ResourceKind};
@@ -192,11 +192,9 @@ pub fn dup_address_space(
     if reference.kind != ResourceKind::VaSpace {
         return Ok(Err(status::INVALID_OBJECT));
     }
+    // 620.73.04 nvGpuOpsDupAddressSpace; 580 and 615 dereference a null Device here
     let Some(instance) = reference.parent_device_instance else {
-        return Err(Unavailable(
-            "VA space whose parent is not a device: nvGpuOpsDupAddressSpace dereferences \
-             a null Device there",
-        ));
+        return Ok(Err(status::INVALID_OBJECT));
     };
     if instance != device.device_instance {
         return Ok(Err(status::OTHER_DEVICE_FOUND));
