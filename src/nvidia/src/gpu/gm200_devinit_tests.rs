@@ -680,6 +680,48 @@ fn gm20x_pack_has_gm204_gr_netlist_if_available() {
     assert_eq!(images.fecs.data.region.id, 0, "FECS data region");
     assert_eq!(images.gpccs.instructions.region.id, 3, "GPCCS code region");
     assert_eq!(images.gpccs.data.region.id, 2, "GPCCS data region");
+
+    // CHIP CORRECTION follow-up (2026-12-19): the real GM204 (HAL 0x1b) records,
+    // verified from the 580 object via the `cmp $0x1b` getter branches and added
+    // to the pack: netlist `0x1147fd0` (decoded 0x121c0), FECS LS signature
+    // `0x1148810` (192 B raw), GPCCS LS signature `0x11499c8` (192 B raw).
+    // The netlist slot for 0x1b is still R2 — only decode/parse is asserted here.
+    let Some(gm204) = pack.descriptor(0x114_7fd0) else {
+        return; // pack predates the rebuild
+    };
+    assert_eq!(gm204.header.decoded_size, 0x121c0, "GM204 netlist size");
+    let n = gm204.header.decoded_size as usize;
+    let mut out = std::vec![0u8; n];
+    let mut ws = std::boxed::Box::new(Workspace::new());
+    firmware_unpack::unpack(
+        gm204.header,
+        gm204.stored,
+        &mut out,
+        &mut ws,
+        Limits {
+            max_output: n,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .expect("unpack GM204 (0x1b) netlist");
+    let netlist = Netlist::parse(
+        &out,
+        gr_netlist::Limits {
+            max_bytes: n,
+            max_regions: 4096,
+        },
+    )
+    .expect("parse GM204 (0x1b) netlist");
+    let _ = &netlist;
+    for (name, descriptor) in [("FECS LS sig", 0x114_8810), ("GPCCS LS sig", 0x114_99c8)] {
+        let rec = pack
+            .descriptor(descriptor)
+            .unwrap_or_else(|| panic!("{name} descriptor"));
+        assert_eq!(rec.header.decoded_size, 0xc0, "{name} is 192 B");
+        assert_eq!(rec.header.flags & 1, 0, "{name} stored raw");
+        assert_eq!(rec.stored.len(), 0xc0, "{name} stored bytes");
+    }
 }
 
 /// Composes the GM204 WPR image (the GTX 970's chip) from an extracted `gm20x.fw`

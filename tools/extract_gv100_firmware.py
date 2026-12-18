@@ -122,9 +122,13 @@ LEGACY_FAMILY_BUNDLES = {
 #   PMU LS signature (192 B, falcon id 0; GM200 and GM204, GM206 uses _nv052122rm)
 # Appended after the bundle records so existing record indices do not move.
 LEGACY_FAMILY_DIRECT = {
-    # 0x1147fb8 (GM204 GR netlist) is appended last so every earlier record keeps its index.
+    # Appended last so every earlier record keeps its index. CHIP CORRECTION
+    # (2026-12-19): 0x1147fb8 is GM108's netlist (HAL 0x19); the GM204 (0x1b)
+    # netlist 0x1147fd0 and its LS signatures 0x1148810/0x11499c8 (getters
+    # _nv032806rm/_nv027424rm/_nv029686rm, all installed on `cmp $0x1b`
+    # branches) were missing — appended after it.
     "gm20x": (0x11482b8, 0x1148ac8, 0x11492f0, 0x11493f8, 0x1149c80, 0x114a478, 0x114a568,
-              0x114b0d8, 0x1147fb8),
+              0x114b0d8, 0x1147fb8, 0x1147fd0, 0x1148810, 0x11499c8),
 }
 
 
