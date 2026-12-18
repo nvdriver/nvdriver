@@ -3516,7 +3516,11 @@ static const struct drm_plane_funcs nv_rs_plane_funcs = {
 	.update_plane           = drm_atomic_helper_update_plane,
 	.disable_plane          = drm_atomic_helper_disable_plane,
 	.destroy                = drm_plane_cleanup,
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+	.atomic_create_state    = drm_atomic_helper_plane_create_state,
+#else
 	.reset                  = drm_atomic_helper_plane_reset,
+#endif
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_plane_destroy_state,
 	.format_mod_supported   = nv_rs_plane_format_mod_supported,
@@ -3953,7 +3957,11 @@ static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
 	.set_config             = drm_atomic_helper_set_config,
 	.page_flip              = drm_atomic_helper_page_flip,
 	.destroy                = drm_crtc_cleanup,
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+	.atomic_create_state    = drm_atomic_helper_crtc_create_state,
+#else
 	.reset                  = drm_atomic_helper_crtc_reset,
+#endif
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
 	.enable_vblank          = nv_rs_crtc_enable_vblank,
@@ -4297,6 +4305,26 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	kfree(conns);
 
 	drm_mode_config_reset(dev);
+	/* drm_mode_config_reset() drops a failed state allocation (.reset and, from 7.4, .atomic_create_state), and
+	 * an object without state oopses at its first atomic check. Stock nvidia-drm allocates the initial plane and
+	 * CRTC state when it creates them and fails the init on -ENOMEM (nvidia-drm-crtc.c); fail it here instead. */
+	{
+		struct drm_plane *plane;
+		struct drm_crtc *crtc;
+
+		drm_for_each_plane(plane, dev) {
+			if (!plane->state) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+		}
+		drm_for_each_crtc(crtc, dev) {
+			if (!crtc->state) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+		}
+	}
 	mutex_lock(&dev->mode_config.mutex);
 	for (i = 0; i < nv_dev->num_connectors; i++) {
 		(void)drm_helper_probe_single_connector_modes(
