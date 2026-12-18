@@ -8,9 +8,13 @@
 //!
 //! * `_nv027631rm` (0x62b9d0): the falcon2 reset `0x409a3c =
 //!   (read & 0xffffff00) | 0xc0` (the low byte cleared, then `or 0xc0`),
-//!   tail-calling `_nv027634rm`. Not part of GM204's ops table (no reference
-//!   on this path), but the reset the generic falcon-enable helper performs
-//!   before a load.
+//!   tail-calling `_nv027634rm`. NOT part of GM204's ops table (no reference
+//!   on this path), so GM204 does not reset here. Reproducing it on hardware
+//!   additionally proved harmful: with the falcon not enabled, `0x409a3c`
+//!   reads as a PRI fault (`0xbadf5040`, wpr0b probes) and writing the
+//!   faulting value back leaves the CPU held in reset (`CPUCTL` read 0, the
+//!   GPCCS block aliased faults). The driver-side reset is therefore not
+//!   reproduced: GM204's flow is hook → load → start.
 //! * `_nv027341rm` (0x629ed0), in order:
 //!     1. read `0x409620`, keep the low byte — the IMEM capacity in 256-byte
 //!        lines (`629f1e`..`629f56`, `movzbl %al`);
@@ -80,8 +84,6 @@ pub const GPCCS_REG_A68: u32 = 0x040c_a68;
 pub const PORT_CTRL: u32 = 0x0100_0000;
 /// The start bit of CPUCTL (`_nv027638rm` writes 2).
 pub const CPUCTL_START: u32 = 2;
-/// The reset value `_nv027631rm` ORs in after clearing the low byte.
-pub const FECS2_RESET_BITS: u32 = 0xc0;
 
 /// What the load did, for bring-up notes and tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,12 +98,6 @@ pub struct FecsLoadNotes {
     pub zero_bound: u32,
     /// Zero bytes actually written (bound - loaded, 0 when skipped).
     pub zero_bytes: u32,
-}
-
-/// `_nv027631rm`: hold the falcon2 in reset before the image write.
-pub fn fecs2_reset<I: Io>(io: &mut I) {
-    let reset = io.read32(FECS2_RESET);
-    io.write32(FECS2_RESET, (reset & 0xffff_ff00) | FECS2_RESET_BITS);
 }
 
 /// The word iterator of the original: `count = rounded_bytes >> 2` words, the
@@ -119,11 +115,12 @@ fn words(image: &[u8], rounded_bytes: u32) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-/// `_nv027341rm` with its `_nv027631rm` reset and the `_nv027634rm` hook
-/// writes, in the original order. `fecs` is the FECS engine view of the
+/// `_nv027341rm` with the `_nv027634rm` hook writes, in the original order.
+/// No falcon2 reset: stock GM204's ops path never reaches `_nv027631rm` (see
+/// the module notes), and on hardware the reset register reads as a PRI
+/// fault before the falcon is enabled. `fecs` is the FECS engine view of the
 /// selected netlist (`gr_images::Images::fecs`).
 pub fn fecs_direct_load<I: Io>(io: &mut I, fecs: &Engine<'_>) -> FecsLoadNotes {
-    fecs2_reset(io);
     // 1. The IMEM capacity byte.
     let capacity_bytes = (io.read32(FECS_IMEM_CAPACITY) & 0xff) << 8;
     // 2. DMEM control then the data words.

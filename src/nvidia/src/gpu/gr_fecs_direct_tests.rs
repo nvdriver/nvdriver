@@ -18,8 +18,6 @@ impl Io for Log {
     fn read32(&mut self, offset: u32) -> u32 {
         match offset {
             fecs::FECS_IMEM_CAPACITY => self.capacity_byte & 0xff,
-            // The reset register's power-on value: 0 (the write records 0xc0).
-            fecs::FECS2_RESET => 0,
             other => panic!("unexpected read at {other:#x}"),
         }
     }
@@ -67,10 +65,7 @@ fn write_sequence_matches_the_original() {
         }
     );
     let mut expected = Vec::new();
-    // `_nv027631rm`: reset with the read low byte cleared.
-    // (The read side is checked by `read32` above; the write value depends on
-    // the reset register's power-on value, recorded by the fake as 0.)
-    expected.push(entry(fecs::FECS2_RESET, 0xc0));
+    // No falcon2 reset on the GM204 path: the load opens with the DMEM port.
     expected.push(entry(fecs::FECS_DMEM_CTRL, 0x0100_0000));
     for word in 0..3u32 {
         expected.push(entry(fecs::FECS_DMEM_DATA, word));
@@ -149,8 +144,8 @@ fn empty_image_zero_fills_the_first_bound() {
             zero_bytes: 0x200,
         }
     );
-    let first = io.entries[0];
-    assert_eq!(first, entry(fecs::FECS2_RESET, 0xc0));
+    // The first write is the DMEM port control, not a falcon2 reset.
+    assert_eq!(io.entries[0], entry(fecs::FECS_DMEM_CTRL, 0x0100_0000));
     assert!(io.entries.contains(&entry(fecs::FECS_IMEM_LINE, 0)));
     // No line bump at offset 0: the first fill bump is at 256.
     let lines: Vec<u32> = io
