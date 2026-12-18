@@ -4060,8 +4060,14 @@ impl Ga10xGsp {
             self.system_info()?;
         }
         let boot_len = self.boot.backing.bytes;
+        let heap = nv_rs_core::gpu::gsp_boot::FwHeapSizeParams::for_fw_family(self.fw_family);
         self.layout
-            .place_wpr2(boot_len, self.image_len, self.tu_falcons())
+            .place_wpr2(
+                boot_len,
+                self.image_len,
+                &heap,
+                self.fw_family.scrubber_ucode(),
+            )
             .map_err(fw_errno)?;
         self.note(
             b"WPR2: start, heap, ELF, FRTS\0",
@@ -4080,10 +4086,10 @@ impl Ga10xGsp {
         if self.is_fmc_boot() {
             use nv_rs_core::gpu::gsp_boot::{
                 calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
-                wpr_params_for_boot, Gh100WprInputs,
+                wpr_params_for_active_profile, Gh100WprInputs,
             };
             let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
-            let wp = wpr_params_for_boot(&profile, false, self.gmc);
+            let wp = wpr_params_for_active_profile(&profile, false, self.gmc);
             let heap_size = calculate_wpr_heap_size(
                 self.layout.fb_size,
                 0,
