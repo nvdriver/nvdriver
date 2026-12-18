@@ -161,17 +161,15 @@ descriptors.  Any failure-channel record, missing or
 mismatched writer completion, surviving descendant, or published-digest
 mismatch makes `capture=complete` ineligible.
 
-For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
-set `umask 077` **before** either workload starts, then direct both
-recordings into that directory.  The shim creates or appends to the output
-file under the active umask, so the raw payload is protected from creation
-onward.
+The supervised `capture_stock.sh run` helper is the only supported capture
+workflow.  It creates each artifact in the private root, compiles the shim in
+a separate private build directory, tracks the complete descendant tree, and
+publishes mode-`0600` snapshots.  Do not launch the shim directly with
+`LD_PRELOAD` or restore the driver from an untracked `timeout` workload.
 
-Run this preparation block before any driver swap, whichever capture workflow
-you choose.  It validates the private directory, compiles the shim, validates
-the bounded timeout and optional elevation command, and pre-creates both
-output files as invoking-user-owned mode-`0600` files.  A preparation failure
-therefore cannot leave the stock driver loaded:
+Run this preparation block before any driver swap.  It validates the private
+directory, the bounded timeout, and the optional elevation command.  A
+preparation failure therefore cannot leave the stock driver loaded:
 
 ```sh
 umask 077
@@ -182,9 +180,6 @@ if [ -z "$raw_dir" ] || [ ! -d "$raw_dir" ]; then
 fi
 chmod 700 "$raw_dir" || exit 1
 printf 'private raw-capture directory: %s\n' "$raw_dir"
-gcc -shared -fPIC -O1 -pthread \
-  -o "$raw_dir/nv_ioctl_capture.so" \
-  tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 1
 
 capture_timeout_s=${CAPTURE_TIMEOUT:-120}
 case "$capture_timeout_s" in
@@ -214,38 +209,28 @@ if [ -n "${CAPTURE_SUDO:-}" ]; then
     exit 1
   }
 fi
-: > "$raw_dir/cuda-basic.jsonl" || exit 1
-: > "$raw_dir/ours.jsonl" || exit 1
-: > "$raw_dir/stock.stdout" || exit 1
-: > "$raw_dir/stock.stderr" || exit 1
-: > "$raw_dir/candidate.stdout" || exit 1
-: > "$raw_dir/candidate.stderr" || exit 1
-chmod 600 "$raw_dir"/* || exit 1
 ```
 
-The direct workflow requires the user's explicit approval and the approved
+The supervised workflow requires the user's explicit approval and the approved
 driver swap/restore procedure described under **Re-recording** below.  After
 preparation, export the approved `NV_RS_CAPTURE_BDF` and use
 `capture_stock.sh swap` to put the stock driver in place.  Keep that exported
-variable set through the restore step.  Then run this capture block.  It
-verifies the
-active driver before each capture, restores `nvidia_rs` between them, bounds
-both workloads, checks their exit statuses, and retains the private
-recordings on failure.  `CAPTURE_SUDO` is applied to both runs so development
-mode's root-only nodes remain accessible; because the output files already
-exist and are owned by the invoking user, an elevated capture does not make
-them root-owned.  If `NV_CAPTURE_LIBRARY_PATH` is set, it must name a trusted
-directory; the capture function applies it inside the elevated workload just
-as `capture_stock.sh` does.
+variable set through the restore step.  The helper blocks below verify the
+active driver before each capture, restore `nvidia_rs` between them, bound
+both workloads, check their exit statuses, and retain the private recordings
+on failure.  `CAPTURE_SUDO` is applied to both runs so development mode's
+root-only nodes remain accessible.  If `NV_CAPTURE_LIBRARY_PATH` is set, it
+must name a trusted directory; the helper applies it inside the elevated
+workload.
 
 Both runs set `NV_CAPTURE_PCI_BUS_ID=$NV_RS_CAPTURE_BDF`.  In that mode
 `cuda_basic.py` selects the device with `cuDeviceGetByPCIBusId`, verifies the
 selected PCI bus ID, and writes `selected_pci_bus_id=...` to its private stdout
-log.  The direct workflow verifies that line before accepting either capture.
-This pinned mode changes the CUDA API call sequence relative to the committed
-golden's historical `cuDeviceGet(0)` path, so compare the two direct captures
-with each other (or regenerate the golden from this stock capture), not with
-the committed golden.
+log.  The supervised workflow verifies that line before accepting either
+capture.  This pinned mode changes the CUDA API call sequence relative to the
+committed golden's historical `cuDeviceGet(0)` path, so compare the two helper
+captures with each other (or regenerate the golden from this stock capture),
+not with the committed golden.
 
 If `capture_stock.sh swap` fails, distinguish a preflight refusal from a
 partial or timed-out swap.  Invalid-BDF, missing-stock-module, and
@@ -266,76 +251,9 @@ Do not resume the capture until restore has completed and the active driver
 has been verified.  The private recordings remain in `$raw_dir` for
 diagnosis.
 
-```sh
-run_cuda_capture() { # output stdout stderr workload...
-  output=$1
-  stdout=$2
-  stderr=$3
-  shift 3
-  if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
-    # Apply the trusted library path inside the elevated workload, as
-    # capture_stock.sh does.
-    set -- bash -p -c \
-      'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' \
-      _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
-  fi
-  ${CAPTURE_SUDO:-} env \
-    NV_CAPTURE_OUT="$output" \
-    NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF" \
-    LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
-    timeout -k 5 -- "$capture_timeout_s" \
-    "$@" > "$stdout" 2> "$stderr"
-}
-
-# The approved swap must already have put the stock driver in place.
-stock_driver_status=0
-check_driver nvidia nvidia_rs || stock_driver_status=$?
-if [ "$stock_driver_status" -ne 0 ]; then
-  restore_status=0
-  sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
-  echo "stock driver verification failed (restore_status=$restore_status); raw captures retained in $raw_dir" >&2
-  exit 1
-fi
-stock_status=0
-run_cuda_capture \
-  "$raw_dir/cuda-basic.jsonl" "$raw_dir/stock.stdout" "$raw_dir/stock.stderr" \
-  python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
-stock_mode_status=0
-chmod 600 "$raw_dir/cuda-basic.jsonl" || stock_mode_status=$?
-stock_bdf_status=0
-grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
-  "$raw_dir/stock.stdout" || stock_bdf_status=$?
-
-# Always attempt the restore, including after a workload timeout.
-restore_status=0
-sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
-if [ "$stock_status" -ne 0 ] || [ "$stock_mode_status" -ne 0 ] || \
-   [ "$stock_bdf_status" -ne 0 ] || [ "$restore_status" -ne 0 ]; then
-  echo "stock capture or restore failed; retaining $raw_dir" >&2
-  exit 1
-fi
-
-candidate_driver_status=0
-check_driver nvidia_rs nvidia || candidate_driver_status=$?
-if [ "$candidate_driver_status" -ne 0 ]; then
-  echo "candidate driver verification failed; raw captures retained in $raw_dir" >&2
-  exit 1
-fi
-candidate_status=0
-run_cuda_capture \
-  "$raw_dir/ours.jsonl" "$raw_dir/candidate.stdout" "$raw_dir/candidate.stderr" \
-  python3 tools/ioctl_capture/cuda_basic.py || candidate_status=$?
-candidate_mode_status=0
-chmod 600 "$raw_dir/ours.jsonl" || candidate_mode_status=$?
-candidate_bdf_status=0
-grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
-  "$raw_dir/candidate.stdout" || candidate_bdf_status=$?
-if [ "$candidate_status" -ne 0 ] || [ "$candidate_mode_status" -ne 0 ] || \
-   [ "$candidate_bdf_status" -ne 0 ]; then
-  echo "candidate capture failed; retaining $raw_dir" >&2
-  exit 1
-fi
-```
+Do not replace the supervised helper blocks below with a direct `LD_PRELOAD`
+launch.  A plain `timeout` process does not prove that descendants which leave
+its process group have exited, so it cannot safely gate a driver restore.
 
 For helper-created pinned captures, do not stage shared `captures/stock` and
 `captures/ours` files after the fact: moving the transcript and its
@@ -375,7 +293,8 @@ if grep -Eq "capture workload left a descendant running|capture could not prove 
   echo "stock capture descendant state is unresolved; do not restore yet. Recorded PIDs are in $stock_run_dir/forks, and the supervisor status is in $stock_run_dir/descendants. Confirm that the entire workload stopped, then set stock_descendant=0 and run the restore block below." >&2
 fi
 if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then
-  echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2
+  stock_descendant=1
+  echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then set stock_descendant=0 and run the restore block below." >&2
 fi
 ```
 

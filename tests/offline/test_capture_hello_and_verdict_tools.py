@@ -1014,6 +1014,18 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertIn(b"late\n", staged)
             self.assertEqual((root / "captures/shared.jsonl").read_bytes(), expected)
 
+    def test_replay_restore_documentation_requires_descendant_clearance(self) -> None:
+        source = (ROOT / "docs/REPLAY_TESTING.md").read_text()
+        self.assertIn(
+            'if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then\n'
+            "  stock_descendant=1",
+            source,
+        )
+        self.assertIn('if [ "$stock_descendant" -ne 0 ]; then', source)
+        self.assertNotIn("run_cuda_capture()", source)
+        self.assertNotIn("Always attempt the restore, including after a workload timeout.", source)
+        self.assertIn("capture_stock.sh run cuda-basic --", source)
+
     def test_capture_signal_traps_preserve_signal_status(self) -> None:
         source = (ROOT / "tools/ioctl_capture/capture_stock.sh").read_text()
         self.assertIn("trap 'exit 129' 1", source)
