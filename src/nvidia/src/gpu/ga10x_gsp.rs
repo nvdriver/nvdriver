@@ -5489,6 +5489,7 @@ mod tests {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: true,
+            enable_pcie_relaxed_ordering: false,
         };
         let mut expected = [0u8; 512];
         let expected_len = write_registry_with_options(&mut expected, &opts).unwrap();
