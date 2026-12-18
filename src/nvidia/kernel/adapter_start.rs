@@ -85,24 +85,26 @@ unsafe extern "C" {
 /// the +0x318 bundle getter for HAL chip words 0x1a/0x1b/0x1c (c8a46e — GM200, GM206,
 /// GP100) while GM204's path (c8ab08) installs `_nv052093rm`, which returns 0/NULL,
 /// and the +0x378 signature getter is guarded by bits 26,27 only (c8a52f). `wpr=2`
-/// selects the 580's PMU-RTOS WPR image; on GM204 stock never builds one (no LS
-/// records, RESULTS.md 2b), so the ACR/RTOS path stays a GM200-family experiment and
-/// GM204 runs the non-LS direct image at stock parity (wpr=0).
+/// selects the 580's PMU-RTOS WPR image. CHIP CORRECTION (2026-12-19): the
+/// 970 is HAL `0x1b`, and `_nv006035rm`'s `0x1c000000` feature mask (bits
+/// 26/27/28 = chips 0x1a/0x1b/0x1c) installs the PMU-LS bundle getter for
+/// GM204 too — the earlier "GM204 has no LS records" verdict was read off the
+/// HAL-0x19 (GM108) branches. The ACR/RTOS path is therefore the stock path
+/// for GM204 as well.
 fn pmu_rtos_chip(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    matches!(chip, ChipId::Gm200 | ChipId::Gm206 | ChipId::Gp100)
+    matches!(chip, ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 | ChipId::Gp100)
 }
 
-/// Whether the GR golden arms on this chip/wpr combination. GM200/GM206/GP100 via the
-/// PMU LS RTOS image (wpr=2: the ACR bootstraps the PMU, which loads FECS/GPCCS
-/// lazily). GM204 always: stock never light-secures FECS/GPCCS on this chip (no LS
-/// records, RESULTS.md 2b), so there is no ACR image to build at any wpr; the falcons
-/// load non-secure and the golden talks to them directly — stock parity is wpr=0.
+/// Whether the GR golden arms on this chip/wpr combination. The Maxwell-Gen2
+/// LS chips (GM200/GM204/GM206/GP100) via the PMU LS RTOS image (wpr=2: the
+/// ACR bootstraps the PMU, which loads FECS/GPCCS lazily). GM204 previously
+/// armed at any wpr for the direct non-LS image — that premise is gone with
+/// the chip correction; stock GM204 light-secures via the same ACR path.
 fn golden_chip(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId, wpr: u32) -> bool {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     match chip {
-        ChipId::Gm204 => true,
-        ChipId::Gm200 | ChipId::Gm206 | ChipId::Gp100 => wpr == 2,
+        ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 | ChipId::Gp100 => wpr == 2,
         _ => false,
     }
 }
@@ -2942,9 +2944,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         } else {
                             None
                         };
-                        // `maxwell_wpr != 0` on a chip without the stock PMU-LS/LS
-                        // records (GM204) is refused, not ignored: the LS images stock
-                        // never builds would mislead a run that expected ACR behavior.
+                        // `maxwell_wpr != 0` on a gen2 chip whose WPR stage could not
+                        // prepare is refused, not ignored: a run expecting ACR behavior
+                        // must not continue without it. (CHIP CORRECTION 2026-12-19:
+                        // GM204 is a full LS chip — HAL 0x1b has the PMU-LS bundle —
+                        // so this now fires only on genuine prepare failures.)
                         if unsafe { nv_rs_maxwell_wpr() } != 0
                             && profile.id.is_maxwell_gen2()
                             && wpr.is_none()
@@ -2952,10 +2956,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         {
                             return Err(-5);
                         }
-                        // Stock drives the ACR/LS stage only where the PMU-LS bundle
-                        // getter exists (`_nv006035rm`, chips 0x1a/0x1b/0x1c). GM204
-                        // constructs the ACR object but loads no LS falcons with it —
-                        // its FECS/GPCCS boot directly (non-LS), so the ACR must not run.
+                        // Stock drives the ACR/LS stage on the chips with the PMU-LS
+                        // bundle getter (`_nv006035rm` bits 26/27/28 = HAL 0x1a/0x1b/
+                        // 0x1c, plus GP100's own evidence): the ACR bootstraps the PMU,
+                        // which loads FECS/GPCCS lazily from the WPR image.
                         let acr_run = if acr_already_done || !pmu_rtos_chip(profile.id) {
                             Ok(None)
                         } else {

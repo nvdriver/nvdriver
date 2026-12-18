@@ -157,6 +157,15 @@ KEYS gate), so there is no known-good GM200 mailbox0=0 trace to diff.
 
 ## Phase 2b REA — stock GM204 has NO FECS/GPCCS light-secure records (2026-12-18)
 
+> **SUPERSEDED — CHIP-ATTRIBUTION ERROR (2026-12-19, handoff 1797625535).** This
+> section and phases 2c–2e were REA'd off the HAL **0x19** branches, which are
+> **GM108**, not GM204: `4c470005 = 0x19` was the 25-record pack count, while the
+> 970's chip word is `4c470001 = 0x1b` (Gm204 profile hal_index 0x1b). GM204
+> **does** have FECS/GPCCS LS records and stock drives the ACR/LS path on it. The
+> sections below remain as historical records of the GM108 paths and the wrong-chip
+> hardware runs; the corrected facts are in phase 2f. The netlist our pack carried
+> ("GM204", 0x1147fb8, decoded 0x117a8, sha256 85b312fc…) is GM108's.
+
 The ACR mailbox0=0xb blocker dissolved into a stock-parity finding: on GM204 the 580
 driver never light-secures FECS/GPCCS at all, so our WPR/ACR/LS construct (wpr=1 or 2)
 builds something stock never builds on this chip.
@@ -366,3 +375,56 @@ no stock values on any chip — the accessor family is dead code with zero
 relocations in 580.178.04, and stock derives GR floorsweep topology from
 live registers (`_nv033147rm` per-GPC records at grObj+0x570), so the `4/2/2`
 litter values in `golden_run_gm200.rs` remain guesses, flagged as such.
+
+## Phase 2f — chip-attribution correction: the 970 is HAL 0x1b (2026-12-19)
+
+Scottcjn's #615 comment (2026-12-18 20:05 UTC) flagged the chip error; verified
+locally end-to-end the same day:
+
+1. **Journal (hardware):** `4c470001 = 0x1b` is `profile.hal_index` (the chip);
+   `4c470005 = 0x19` is `loaded.pack().len()` = the 25-record pack count. The
+   2b REA keyed on the latter.
+2. **Profile table** (`legacy_hal_data.rs`): Gm107=0x18, Gm108=0x19, Gm200=0x1a,
+   **Gm204=0x1b**, Gm206=0x1c, GP100=0x1d — the tree always said 0x1b.
+3. **Getter routing (580.178.04, relocs from raw `.rela.*`):**
+   `_nv005889rm` netlist getters — `cmp $0x1b` at c06710 → `_nv032806rm`
+   (reloc c0671c) → `_nv029066rm+0x1050`; the 0x19 branch → `_nv032805rm`
+   (reloc c06376) → `_nv029066rm+0x1038`. `_nv005875rm` FECS — `cmp $0x1b` at
+   c19ea5 → `+0xa8 = _nv027424rm` (reloc c19eb5) → `_nv029066rm+0x1890`; the
+   `cmp $0x1a` branch (c19ec9) → GM200's; the NULL stubs install at c1a069 for
+   the OTHER chips (0x19 among them) — not for 0x1b. `_nv005879rm` GPCCS —
+   `cmp $0x1b` at c1cc0e → `+0xb8 = _nv029686rm` (reloc c1cc1e) →
+   `_nv029066rm+0x2a48`. `_nv006035rm` PMU — mask `0x1c000000` (bits 26/27/28 =
+   0x1a/0x1b/0x1c) → `+0x318 = _nv052096rm`, so 0x1b gets the PMU LS bundle.
+   `_nv005875rm` bt{24,25} (chips 0x18/0x19) → `+0x78 = c19830`,
+   `+0x80 = _nv027341rm`; the else path (incl. 0x1b) → `+0x78 = _nv027638rm`,
+   `+0x80 = _nv027343rm` — the direct loader we ported is GM107/GM108's.
+   `_nv005888rm` tile-map — bt{24,25} → `_nv033211rm`; else (incl. 0x1b) →
+   `_nv033212rm` (fixed tables when full, generic fallback for the 970's
+   13-TPC layout — algorithm unchanged, dispatch doc corrected).
+4. **Records (note: tool/doc addresses are +0x100000 vs the object's vaddrs —
+   `extract_gv100_firmware.py` maps `.rodata` at 0x111d660; actual
+   `_nv029066rm` vaddr base is 0x1046f80):**
+   - GM108 netlist `0x1147fb8`: decoded **0x117a8**, stored 0x68da — exactly
+     what our pack carried (test pin sha f8c2627a… unchanged).
+   - **GM204 netlist `0x1147fd0`: decoded 0x121c0, stored 0x6c70** — was absent.
+   - **GM204 FECS LS sig `0x1148810`** and **GPCCS LS sig `0x11499c8`**: 192 B
+     raw records, same shape as GM200's — were absent.
+5. **Pack rebuilt** (commit "gm20x.fw: add the GM204 (0x1b) records"): 28
+   records, 235,328 bytes, sha256 4dc232a4…; the 25 originals keep their
+   indices; the 0x1147fb8/0x11482b8 records verify byte-identical. Installed
+   to `/lib/firmware/nvidia-rs/580.178.04/gm20x.fw` (backup:
+   `pr643-modules/gm20x.fw.bak-pre-gm204-2026-12-19`).
+
+**Code restored (commit "gm204: restore the LS/ACR path on the corrected chip"):**
+`pmu_rtos_chip` includes Gm204 (PMU-LS bundle per `_nv006035rm` bits 26/27/28);
+`golden_chip` now arms GM204 only at wpr=2 (the LS path — the any-wpr arming
+served the retired non-LS experiment); `fecs_direct_load` has no live caller
+(`_nv027341rm` is the GM107/GM108 loader; the 0x1b chain `_nv027638rm`/
+`_nv027343rm` is R2). The `maxwell_wpr != 0` refusal stays as a genuine-failure
+guard for all gen2 chips. **The wpr0a/wpr0b runs and the wpr=1/2 ACR 0xb runs
+are GM108-image data, not a GM204 baseline** — ACR must be re-measured with
+the corrected pack before any conclusion; it may still fail 0xb for a genuine
+GM204 reason. The KEYS REA (`docs/gm204-keys-rea.md`) is likewise 0x19-based;
+its chip-independent findings (dead accessors, runtime topology) need an 0x1b
+re-trace (R2).

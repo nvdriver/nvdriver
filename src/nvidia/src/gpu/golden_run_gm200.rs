@@ -478,13 +478,14 @@ pub fn run<E: Io + Vram>(
 
     // Before any GR work (the allocations can still refuse without touching GR).
     init_gpc_mmu(e);
-    // The GM204 direct non-LS FECS load (`_nv027341rm`): stock boots the
-    // falcon before the golden's step 3 bind can get an answer. On GM200 the
-    // falcon is bootstrapped by the PMU RTOS (maxwell_wpr=2) and this call
-    // never reaches it (the golden only arms there via the wpr=2 path, which
-    // supplies its own falcons). Stock order: the load sits between the GR
-    // MMU init and the ctxctl work, which this mirrors.
-    super::gr_fecs_direct::fecs_direct_load(e, fecs);
+    // CHIP CORRECTION (2026-12-19): `_nv027341rm` is the HAL 0x18/0x19
+    // (GM107/GM108) direct loader, not GM204's — the 0x1b branch of
+    // `_nv005875rm` installs `+0x78 = _nv027638rm`, `+0x80 = _nv027343rm`
+    // instead, and stock GM204 boots the falcons through the ACR/PMU-LS path
+    // (RESULTS.md 2f). No golden currently arms on GM107/GM108, so the direct
+    // load has no live caller until one of those paths is ported (R2); the
+    // loader itself stays REA'd with its tests.
+    let _ = fecs;
     let inputs = Inputs {
         sw_ctx_load: lists.sw_ctx_load,
         sw_bundle_init: lists.sw_bundle_init,
