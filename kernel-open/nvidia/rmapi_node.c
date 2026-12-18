@@ -741,6 +741,7 @@ struct nv_rs_rmapi_file {
     struct file *control;
     struct file *file;
     struct file *userd_control;
+    struct nv_rs_pci_pm_hold pm_hold;
     unsigned long userd_pgoff;
     bool userd_file;
     u32 userd_gpu_id;
@@ -773,11 +774,14 @@ struct nv_rs_rmapi_gpu_node {
     bool dyn_bar1_runtime_live;
     bool dyn_bar1_pm_lost;
     unsigned int generation;
+    u64 instance_token;
     /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader); NULL without one. */
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;
     struct nv_rs_gpu_owner *owner;
+    unsigned int kernel_pm_refs;
+    struct nv_rs_pci *kernel_pm_pci;
     struct device *dev;
     struct pci_dev *pdev;
     u32 gpu_id;
@@ -789,6 +793,7 @@ struct nv_rs_rmapi_gpu_node {
     atomic_t runtime_start_users;
     /* NV_RS_RMAPI_GCX_*: GC6 / GC-OFF support from the GSP-RM static config (nv_rs_rmapi_set_gcx_support). */
     atomic_t gcx_support;
+    atomic_t rtd3_enabled;
     atomic_t idle_pstate_mode;
     atomic64_t idle_pstate_transitions;
     atomic64_t idle_pstate_total_secs;
@@ -804,6 +809,7 @@ static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
 #define NV_RS_RMAPI_ATTACH_REGISTERS 48
 /* Indexed by the minor number the Rust table gave the GPU; guarded by nv_rs_rmapi_lock. */
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
+static atomic64_t nv_rs_rmapi_next_instance_seq = ATOMIC64_INIT(0);
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
 /* Revoke serializes zaps and keeps file contexts alive across the unlocked zap.
@@ -1578,13 +1584,15 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
     int gcx = node ? atomic_read(&node->gcx_support) : 0;
+    int rtd3 = node ? atomic_read(&node->rtd3_enabled) : 0;
     int mode = node ? atomic_read(&node->idle_pstate_mode) : 0;
     s64 transitions = node ? atomic64_read(&node->idle_pstate_transitions) : 0;
     s64 idle_secs = node ? atomic64_read(&node->idle_pstate_total_secs) : 0;
     s64 cap_mw = node ? atomic64_read(&node->power_cap_mw) : 0;
 
     (void)v;
-    seq_puts(m, "Runtime D3 status:          Not supported\n");
+    seq_printf(m, "Runtime D3 status:          %s\n",
+               rtd3 ? "Enabled (fine-grained)" : "Not supported");
     seq_puts(m, "Video Memory:               Active\n");
     seq_puts(m, "\nGPU Hardware Support:\n");
     seq_printf(m, " Video Memory Self Refresh: %s\n", nv_rs_supported_str(gcx & NV_RS_RMAPI_GCX_GC6));
@@ -9918,6 +9926,8 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     struct nv_rs_rmapi_gpu_node *node;
     struct nv_rs_rmapi_file *context;
     struct nv_rs_gpu_owner *owner = NULL;
+    unsigned int acquired_gen = 0;
+    bool pm_held = false;
     int result;
 #ifndef NV_RS_PCI_TEST_EDU
     if (!nv_rs_rmapi_driver_version_supported())
@@ -9932,14 +9942,31 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
     nv_rs_rmapi_lock_acquire();
     if (node->live && node->owner) {
         owner = node->owner;
+        acquired_gen = node->generation;
         atomic_inc(&node->runtime_start_users);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (owner) {
+        struct nv_rs_pci *pm_pci = nv_rs_gpu_owner_pci_get(owner);
+        if (pm_pci) {
+            result = nv_rs_pci_pm_hold_acquire(pm_pci, &context->pm_hold);
+            nv_rs_pci_put(pm_pci);
+            if (result) {
+                if (atomic_dec_and_test(&node->runtime_start_users))
+                    wake_up_all(&nv_rs_rmapi_owner_wq);
+                kfree(context);
+                return result;
+            }
+            pm_held = true;
+        }
+    }
     if (owner && nv_rs_runtime_engines()) {
         result = nv_rs_gpu_owner_runtime_start(owner);
         if (atomic_dec_and_test(&node->runtime_start_users))
             wake_up_all(&nv_rs_rmapi_owner_wq);
         if (result) {
+            if (pm_held)
+                nv_rs_pci_pm_hold_release(&context->pm_hold);
             kfree(context);
             return result;
         }
@@ -9948,12 +9975,23 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
             wake_up_all(&nv_rs_rmapi_owner_wq);
     }
     nv_rs_rmapi_lock_acquire();
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu) : -ENODEV;
-    context->generation = node->generation;
-    if (!result)
-        nv_rs_rmapi_read_attach_registers(node, gpu);
+#ifdef NV_RS_PCI_TEST_EDU
+    if (!node->live || (owner && (node->owner != owner || node->generation != acquired_gen))) {
+#else
+    if (!node->live || (!node->is_platform && !owner) ||
+        (owner && (node->owner != owner || node->generation != acquired_gen))) {
+#endif
+        result = -ENODEV;
+    } else {
+        result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu);
+        context->generation = node->generation;
+        if (!result)
+            nv_rs_rmapi_read_attach_registers(node, gpu);
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (result) {
+        if (pm_held)
+            nv_rs_pci_pm_hold_release(&context->pm_hold);
         kfree(context);
         return result;
     }
@@ -10024,6 +10062,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
             kfree(ev_node);
         }
     }
+    /* Release the tracked runtime-PM hold BEFORE kfree_rcu(context) so retire_all() on unbind
+     * can never race with context reclamation. */
+    nv_rs_pci_pm_hold_release(&context->pm_hold);
     if (context->control)
         fput(context->control);
     if (context->userd_control)
@@ -10314,6 +10355,7 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
     struct nv_rs_dmabuf_pin pin;
     struct nv_rs_rmapi_file *context;
     struct pci_dev *pdev = NULL;
+    struct pci_dev *wake_pdev = NULL;
     struct dma_buf *dmabuf = NULL;
     struct file *rm_file;
     bool admin = capable(CAP_SYS_ADMIN);
@@ -10332,7 +10374,13 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
         return -EINVAL;
     }
     context = rm_file->private_data;
+retry_pm:
+    pdev = NULL;
     if (nv_rs_rmapi_lock_acquire_interruptible()) {
+        if (wake_pdev) {
+            nv_rs_pci_dev_power_put_autosuspend(wake_pdev);
+            pci_dev_put(wake_pdev);
+        }
         fput(rm_file);
         return -ERESTARTSYS;
     }
@@ -10345,12 +10393,31 @@ int nv_rs_rmapi_export_dmabuf_object(int rm_fd, u32 h_client, u32 h_memory, u64 
         dmabuf = nv_rs_dmabuf_export_create(pdev, res.client_owner, h_client, res.gpu_id, 1,
                                             size, allow_mmap, e.ext, e.count, &pin, 1);
         if (IS_ERR(dmabuf)) {
-            st = nv_rs_errno_to_nv_status(PTR_ERR(dmabuf));
+            int err = PTR_ERR(dmabuf);
             dmabuf = NULL;
             nv_rs_dmabuf_unpin_pins_locked(&pin, 1);
+            if (err == -EAGAIN && !wake_pdev && pdev) {
+                wake_pdev = pci_dev_get(pdev);
+                mutex_unlock(&nv_rs_rmapi_lock);
+                nv_rs_dmabuf_extents_free(&e);
+                memset(&e, 0, sizeof(e));
+                if (nv_rs_pci_dev_power_get(wake_pdev)) {
+                    pci_dev_put(wake_pdev);
+                    wake_pdev = NULL;
+                    fput(rm_file);
+                    *status_out = nv_rs_errno_to_nv_status(-ENODEV);
+                    return -EINVAL;
+                }
+                goto retry_pm;
+            }
+            st = nv_rs_errno_to_nv_status(err);
         }
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (wake_pdev) {
+        nv_rs_pci_dev_power_put_autosuspend(wake_pdev);
+        pci_dev_put(wake_pdev);
+    }
     fput(rm_file);
     nv_rs_dmabuf_extents_free(&e);
     if (st != 0) {
@@ -10457,49 +10524,73 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
         goto reply;
     }
 
-    if (nv_rs_rmapi_lock_acquire_interruptible()) {
-        kfree(pins);
-        return -ERESTARTSYS;
-    }
-    if (context->control)
-        control_owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
-
-    status = 0;
-    for (i = 0; i < num_objects; i++) {
-        struct nv_rs_dmabuf_resolved res;
-        u32 h_mem = 0;
-        u64 off_i = 0, size_i = 0;
-
-        memcpy(&h_mem, top + 36 + (size_t)i * 4, sizeof(h_mem));
-        memcpy(&off_i, top + 552 + (size_t)i * 8, sizeof(off_i));
-        memcpy(&size_i, top + 1576 + (size_t)i * 8, sizeof(size_i));
-
-        status = nv_rs_dmabuf_resolve_one(context->owner, control_owner, admin, h_client, h_mem,
-                                          off_i, size_i, &ext, &pdev, &res, &pins[num_pins]);
-        if (status != 0)
-            break;
-        num_pins++;
-        if (num_pins == 1) {
-            gpu_id = res.gpu_id;
-            client_owner = res.client_owner;
-        } else if (res.gpu_id != gpu_id) {
-            status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT: cross-GPU mix */
-            break;
-        }
-    }
-
-    /* Create (or extend) the dma-buf in the critical section that took the pins; it owns them
-     * from then on. A failure drops them again. */
-    if (status == 0 && pdev) {
-        if (index == 0) {
-            new_buf = nv_rs_dmabuf_export_create(pdev, client_owner, h_client, gpu_id,
-                                                 total_objects, total_size, allow_mmap != 0,
-                                                 ext.ext, ext.count, pins, num_pins);
-            if (IS_ERR(new_buf)) {
-                status = nv_rs_errno_to_nv_status(PTR_ERR(new_buf));
-                new_buf = NULL;
+    {
+        struct pci_dev *wake_pdev = NULL;
+retry_batch_pm:
+        pdev = NULL;
+        num_pins = 0;
+        if (nv_rs_rmapi_lock_acquire_interruptible()) {
+            if (wake_pdev) {
+                nv_rs_pci_dev_power_put_autosuspend(wake_pdev);
+                pci_dev_put(wake_pdev);
             }
-        } else {
+            kfree(pins);
+            return -ERESTARTSYS;
+        }
+        if (context->control)
+            control_owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
+
+        status = 0;
+        for (i = 0; i < num_objects; i++) {
+            struct nv_rs_dmabuf_resolved res;
+            u32 h_mem = 0;
+            u64 off_i = 0, size_i = 0;
+
+            memcpy(&h_mem, top + 36 + (size_t)i * 4, sizeof(h_mem));
+            memcpy(&off_i, top + 552 + (size_t)i * 8, sizeof(off_i));
+            memcpy(&size_i, top + 1576 + (size_t)i * 8, sizeof(size_i));
+
+            status = nv_rs_dmabuf_resolve_one(context->owner, control_owner, admin, h_client, h_mem,
+                                              off_i, size_i, &ext, &pdev, &res, &pins[num_pins]);
+            if (status != 0)
+                break;
+            num_pins++;
+            if (num_pins == 1) {
+                gpu_id = res.gpu_id;
+                client_owner = res.client_owner;
+            } else if (res.gpu_id != gpu_id) {
+                status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT: cross-GPU mix */
+                break;
+            }
+        }
+
+        /* Create (or extend) the dma-buf in the critical section that took the pins; it owns them
+         * from then on. A failure drops them again. */
+        if (status == 0 && pdev) {
+            if (index == 0) {
+                new_buf = nv_rs_dmabuf_export_create(pdev, client_owner, h_client, gpu_id,
+                                                     total_objects, total_size, allow_mmap != 0,
+                                                     ext.ext, ext.count, pins, num_pins);
+                if (IS_ERR(new_buf)) {
+                    int err = PTR_ERR(new_buf);
+                    new_buf = NULL;
+                    if (err == -EAGAIN && !wake_pdev) {
+                        wake_pdev = pci_dev_get(pdev);
+                        nv_rs_dmabuf_unpin_pins_locked(pins, num_pins);
+                        mutex_unlock(&nv_rs_rmapi_lock);
+                        nv_rs_dmabuf_extents_free(&ext);
+                        memset(&ext, 0, sizeof(ext));
+                        if (nv_rs_pci_dev_power_get(wake_pdev)) {
+                            pci_dev_put(wake_pdev);
+                            wake_pdev = NULL;
+                            status = nv_rs_errno_to_nv_status(-ENODEV);
+                            goto done_batch_pm;
+                        }
+                        goto retry_batch_pm;
+                    }
+                    status = nv_rs_errno_to_nv_status(err);
+                }
+            } else {
             int rc = nv_rs_dmabuf_export_append_fd(in_fd, client_owner, h_client,
                                                    gpu_id, total_objects, index,
                                                    ext.ext, ext.count, pins, num_pins);
@@ -10509,9 +10600,15 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size,
                 status = nv_rs_errno_to_nv_status(rc);
         }
     }
-    if (status != 0)
-        nv_rs_dmabuf_unpin_pins_locked(pins, num_pins);
-    mutex_unlock(&nv_rs_rmapi_lock);
+        if (status != 0)
+            nv_rs_dmabuf_unpin_pins_locked(pins, num_pins);
+        mutex_unlock(&nv_rs_rmapi_lock);
+done_batch_pm:
+        if (wake_pdev) {
+            nv_rs_pci_dev_power_put_autosuspend(wake_pdev);
+            pci_dev_put(wake_pdev);
+        }
+    }
 
     if (new_buf) {
         int res_fd = nv_rs_dmabuf_reserve_fd(pending, new_buf);
@@ -12377,6 +12474,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->dev = desc->dev;
         node->pdev = pdev;
+        node->owner = desc->owner;
         node->gpu_id = gpu_id;
         node->boot0 = desc->boot0;
         node->dma_bits = desc->dma_bits ? desc->dma_bits
@@ -12390,6 +12488,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic64_set(&node->power_cap_mw, 0);
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
+        atomic_set(&node->rtd3_enabled, 0);
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134;
@@ -12397,6 +12496,12 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->userd_pm_lost = false;
         node->dyn_bar1_runtime_live = false;
         node->dyn_bar1_pm_lost = false;
+        {
+            u64 seq = (u64)atomic64_inc_return(&nv_rs_rmapi_next_instance_seq) & 0xffffffffffffULL;
+            if (!seq)
+                seq = (u64)atomic64_inc_return(&nv_rs_rmapi_next_instance_seq) & 0xffffffffffffULL;
+            node->instance_token = (((u64)(u32)minor) << 48) | seq;
+        }
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -12410,11 +12515,13 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->cookie = NULL;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->live = false;
+        node->instance_token = 0;
         node->userd_runtime_live = false;
         node->dyn_bar1_runtime_live = false;
         node->dyn_bar1_pm_lost = false;
         node->dev = NULL;
         node->pdev = NULL;
+        node->owner = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
@@ -12528,7 +12635,19 @@ void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
-int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node)
+        atomic_set(&node->rtd3_enabled, enabled ? 1 : 0);
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner)
 {
     struct nv_rs_rmapi_gpu_desc desc = {
         .dev = &pdev->dev,
@@ -12551,8 +12670,14 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .bar2_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)),
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
+        .owner = owner,
     };
     return nv_rs_rmapi_node_gpu_add_desc(&desc);
+}
+
+int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
+{
+    return nv_rs_rmapi_node_gpu_add_owned(pdev, boot0, NULL);
 }
 
 int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
@@ -12627,6 +12752,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     void (*release)(void *cookie) = NULL;
     void *cookie = NULL;
     struct nv_rs_gpu_owner *owner = NULL;
+    struct nv_rs_pci *kernel_pm_pci = NULL;
     struct device *dev = NULL;
     struct nv_rs_dmabuf_removal dmabuf_removal;
     u32 generation = 0;
@@ -12656,6 +12782,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         unsigned long flags;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
+        nv_rs_rmapi_gpu_nodes[minor].instance_token = 0;
         dev = nv_rs_rmapi_gpu_nodes[minor].dev ? get_device(nv_rs_rmapi_gpu_nodes[minor].dev) : NULL;
         nv_rs_rmapi_gpu_nodes[minor].dev = NULL;
         nv_rs_rmapi_gpu_nodes[minor].pdev = NULL;
@@ -12664,6 +12791,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         generation = nv_rs_rmapi_gpu_nodes[minor].generation;
         nv_rs_rmapi_gpu_nodes[minor].generation = nv_rs_gpu_slot_deactivate((u32)minor);
+        kernel_pm_pci = nv_rs_rmapi_gpu_nodes[minor].kernel_pm_pci;
+        nv_rs_rmapi_gpu_nodes[minor].kernel_pm_pci = NULL;
+        nv_rs_rmapi_gpu_nodes[minor].kernel_pm_refs = 0;
         release = nv_rs_rmapi_gpu_nodes[minor].release;
         cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
         nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
@@ -12703,6 +12833,10 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);
     }
+    /* Re-run idempotent modeset unregister once all admitted runtime starts and
+     * the runtime worker have stopped so a racing register_live_gpu() cannot
+     * leave a stale modeset registry or open-tracker entry behind. */
+    nv_rs_modeset_unregister_gpu(remove_gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, true);
 #endif
@@ -12733,6 +12867,10 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         if (nv_rs_compat_gpu_registered && nv_rs_compat_class)
             device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, (unsigned int)minor));
         misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);
+    }
+    if (kernel_pm_pci) {
+        nv_rs_pci_power_put_autosuspend(kernel_pm_pci);
+        nv_rs_pci_put(kernel_pm_pci);
     }
     if (release)
         release(cookie);
@@ -12769,14 +12907,16 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
                                     PCI_SLOT(pdev->devfn), pdev);
 }
 
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
+int nv_rs_rmapi_kernel_open_gpu_instance(u32 gpu_id, u64 *token_out);
+int nv_rs_rmapi_kernel_open_gpu_instance(u32 gpu_id, u64 *token_out)
 {
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
     u8 slot = (u8)(gpu_id & 0xffU);
     struct nv_rs_gpu_owner *owner = NULL;
+    struct nv_rs_pci *pm_pci = NULL;
     struct nv_rs_rmapi_gpu_node *node;
+    unsigned int acquired_gen = 0;
     int minor, result;
 
     if (!nv_rs_rmapi_state)
@@ -12785,6 +12925,7 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
         owner = nv_rs_rmapi_gpu_nodes[minor].owner;
+        acquired_gen = nv_rs_rmapi_gpu_nodes[minor].generation;
         if (owner)
             atomic_inc(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users);
     } else {
@@ -12793,22 +12934,105 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (minor < 0)
         return minor;
+    if (owner) {
+        pm_pci = nv_rs_gpu_owner_pci_get(owner);
+        if (pm_pci) {
+            result = nv_rs_pci_power_get(pm_pci);
+            if (result) {
+                nv_rs_pci_put(pm_pci);
+                if (atomic_dec_and_test(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users))
+                    wake_up_all(&nv_rs_rmapi_owner_wq);
+                return result;
+            }
+        }
+    }
     if (owner && nv_rs_runtime_engines()) {
         result = nv_rs_gpu_owner_runtime_start(owner);
         if (atomic_dec_and_test(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users))
             wake_up_all(&nv_rs_rmapi_owner_wq);
-        if (result)
+        if (result) {
+            if (pm_pci) {
+                nv_rs_pci_power_put_autosuspend(pm_pci);
+                nv_rs_pci_put(pm_pci);
+            }
             return result;
+        }
     } else if (owner) {
         if (atomic_dec_and_test(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users))
             wake_up_all(&nv_rs_rmapi_owner_wq);
     }
     nv_rs_rmapi_lock_acquire();
     node = &nv_rs_rmapi_gpu_nodes[minor];
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
-    if (!result)
-        nv_rs_rmapi_read_attach_registers(node, (u32)minor);
+#ifdef NV_RS_PCI_TEST_EDU
+    if (!node->live || (owner && (node->owner != owner || node->generation != acquired_gen))) {
+#else
+    if (!node->live || (!node->is_platform && !owner) ||
+        (owner && (node->owner != owner || node->generation != acquired_gen))) {
+#endif
+        result = -ENODEV;
+    } else {
+        result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor);
+        if (!result) {
+            if (token_out)
+                *token_out = node->instance_token;
+            nv_rs_rmapi_read_attach_registers(node, (u32)minor);
+            if (pm_pci) {
+                if (node->kernel_pm_refs == 0) {
+                    node->kernel_pm_pci = pm_pci;
+                    pm_pci = NULL;
+                }
+                node->kernel_pm_refs++;
+            }
+        }
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (pm_pci) {
+        nv_rs_pci_power_put_autosuspend(pm_pci);
+        nv_rs_pci_put(pm_pci);
+    }
+    return result;
+}
+
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
+{
+    return nv_rs_rmapi_kernel_open_gpu_instance(gpu_id, NULL);
+}
+
+static int nv_rs_rmapi_kernel_close_minor_locked(int minor, struct nv_rs_pci **drop_pci_out)
+{
+    struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];
+
+    nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);
+    if (node->kernel_pm_refs > 0) {
+        node->kernel_pm_refs--;
+        if (node->kernel_pm_refs == 0) {
+            *drop_pci_out = node->kernel_pm_pci;
+            node->kernel_pm_pci = NULL;
+        }
+    }
+    return 0;
+}
+
+int nv_rs_rmapi_kernel_close_gpu_instance(u64 token);
+int nv_rs_rmapi_kernel_close_gpu_instance(u64 token)
+{
+    struct nv_rs_pci *drop_pci = NULL;
+    int minor = (int)(token >> 48);
+    int result = -ENODEV;
+
+    if (!nv_rs_rmapi_state || !token || minor < 0 || minor >= NV_RS_RMAPI_MAX_GPUS)
+        return -ENODEV;
+    nv_rs_rmapi_lock_acquire();
+    if (nv_rs_rmapi_gpu_nodes[minor].live &&
+        nv_rs_rmapi_gpu_nodes[minor].instance_token == token) {
+        result = nv_rs_rmapi_kernel_close_minor_locked(minor, &drop_pci);
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (drop_pci) {
+        nv_rs_pci_power_put_autosuspend(drop_pci);
+        nv_rs_pci_put(drop_pci);
+    }
     return result;
 }
 
@@ -12818,6 +13042,7 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
     u8 slot = (u8)(gpu_id & 0xffU);
+    struct nv_rs_pci *drop_pci = NULL;
     int minor;
 
     if (!nv_rs_rmapi_state)
@@ -12825,8 +13050,12 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
     nv_rs_rmapi_lock_acquire();
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS)
-        nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);
+        (void)nv_rs_rmapi_kernel_close_minor_locked(minor, &drop_pci);
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (drop_pci) {
+        nv_rs_pci_power_put_autosuspend(drop_pci);
+        nv_rs_pci_put(drop_pci);
+    }
 }
 
 #ifndef NV_RS_PCI_TEST_EDU
@@ -13902,6 +14131,7 @@ void nv_rs_rmapi_node_exit(void)
         for (gpu = 0; gpu < NV_RS_RMAPI_MAX_GPUS; gpu++) {
             if (nv_rs_rmapi_gpu_nodes[gpu].live) {
                 nv_rs_rmapi_gpu_nodes[gpu].live = false;
+                nv_rs_rmapi_gpu_nodes[gpu].instance_token = 0;
                 nv_rs_rmapi_gpu_nodes[gpu].generation++;
                 if (nv_rs_compat_gpu_registered && nv_rs_compat_class)
                     device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, (unsigned int)gpu));

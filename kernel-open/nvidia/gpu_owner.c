@@ -54,6 +54,7 @@ struct nv_rs_gpu_owner {
     struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
+    bool runtime_pm_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
@@ -884,6 +885,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         /* Release the global RM API lock while parked so additional GPUs can initialize
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
+        /* Release with_open_power()'s runtime-PM reference while parked so closing the last
+         * client fd allows RTD3 autosuspend into D3cold; balanced on exit via get_noresume. */
+        nv_rs_pci_power_put_autosuspend(pci);
+        owner->runtime_pm_parked = true;
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
@@ -903,6 +908,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
+    if (owner->runtime_pm_parked) {
+        nv_rs_pci_power_get_noresume(pci);
+        owner->runtime_pm_parked = false;
+    }
     nv_rs_rm_api_lock();
     return 0;
 }
@@ -1600,25 +1609,67 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
     return nv_rs_gpu_first_open(&owner->key);
 }
 
+struct nv_rs_gpu_open_file {
+    struct nv_rs_pci_pm_hold pm_hold;
+};
+
 static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
+    struct nv_rs_pci *pci;
+    struct nv_rs_gpu_open_file *open_file;
     int error;
 
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
-    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return -ENODEV;
+    open_file = kzalloc(sizeof(*open_file), GFP_KERNEL);
+    if (!open_file) {
+        nv_rs_pci_put(pci);
+        return -ENOMEM;
+    }
+    error = nv_rs_pci_pm_hold_acquire(pci, &open_file->pm_hold);
+    nv_rs_pci_put(pci);
+    if (error) {
+        kfree(open_file);
+        return error;
+    }
+    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
         return -EBUSY;
+    }
     error = open_gpu_locked(owner);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
-    return error;
+    if (error) {
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
+        return error;
+    }
+    file->private_data = open_file;
+    return 0;
+}
+
+static int release_gpu(struct inode *inode, struct file *file)
+{
+    struct nv_rs_gpu_open_file *open_file = file->private_data;
+
+    if (open_file) {
+        file->private_data = NULL;
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
+    }
+    return 0;
 }
 
 static const struct file_operations gpu_open_operations = {
     .owner = THIS_MODULE,
     .open = open_gpu,
+    .release = release_gpu,
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 

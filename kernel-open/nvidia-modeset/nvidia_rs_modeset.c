@@ -2284,16 +2284,34 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				mutex_unlock(&nv_rs_kms_open_lock);
 				return -ENODEV;
 			}
-			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
-				dev->rm_open = true;
-				/* A teardown whose client free GSP-RM refused parked its
-				 * buffers in the core module.  Retry that free here: the RM
-				 * path is alive again, and no client of this open exists yet,
-				 * so the numeric handle the parked entry names cannot belong
-				 * to a live client of ours. */
-				nv_rs_modeset_dma_reclaim(gpu_id);
-				kms_init_rm_display_session(dev);
+			rc = nv_rs_modeset_open_gpu(gpu_id, NULL);
+			if (rc != 0) {
+				pr_warn("nvidia_rs_modeset: failed to open gpu_id=%u (rc=%d), refusing to publish device\n",
+					gpu_id, rc);
+				if (dev->disp_bar0) {
+					iounmap(dev->disp_bar0);
+					dev->disp_bar0 = NULL;
+				}
+				if (dev->disp_fe) {
+					iounmap(dev->disp_fe);
+					dev->disp_fe = NULL;
+				}
+				ida_destroy(&dev->fb_slot_ida);
+				mutex_destroy(&dev->scanout_bind_lock);
+				mutex_destroy(&dev->commit_lock);
+				kfree(dev->session_retention);
+				kfree(dev);
+				mutex_unlock(&nv_rs_kms_open_lock);
+				return rc < 0 ? rc : -EIO;
 			}
+			dev->rm_open = true;
+			/* A teardown whose client free GSP-RM refused parked its
+			 * buffers in the core module.  Retry that free here: the RM
+			 * path is alive again, and no client of this open exists yet,
+			 * so the numeric handle the parked entry names cannot belong
+			 * to a live client of ours. */
+			nv_rs_modeset_dma_reclaim(gpu_id);
+			kms_init_rm_display_session(dev);
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
 			dev->is_placeholder = true;
