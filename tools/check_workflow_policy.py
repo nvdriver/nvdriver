@@ -13,16 +13,21 @@ POLICY = ROOT / ".github"
 PIN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
 
-def strings(value):
+def strings(value, seen=None):
+    seen = set() if seen is None else seen
+    if isinstance(value, (dict, list)):
+        if id(value) in seen:
+            return
+        seen.add(id(value))
     if isinstance(value, str):
         yield value
     elif isinstance(value, dict):
         for key, item in value.items():
-            yield from strings(key)
-            yield from strings(item)
+            yield from strings(key, seen)
+            yield from strings(item, seen)
     elif isinstance(value, list):
         for item in value:
-            yield from strings(item)
+            yield from strings(item, seen)
 
 
 def violations(path, text):
@@ -37,13 +42,14 @@ def violations(path, text):
     findings = []
     if "pull_request_target" in events:
         findings.append(f"{path}: pull_request_target")
-    if "pull_request" in events and any(
-        re.search(r"\bsecrets\s*\.", value, re.I) for value in strings(workflow)
-    ):
-        findings.append(f"{path}: pull_request secrets")
     jobs = workflow.get("jobs")
     if not isinstance(jobs, dict):
         raise ValueError(f"{path}: jobs must be a mapping")
+    if "pull_request" in events and (
+        any(re.search(r"\bsecrets\s*[.\[]", value, re.I) for value in strings(workflow))
+        or any(isinstance(job, dict) and "secrets" in job for job in jobs.values())
+    ):
+        findings.append(f"{path}: pull_request secrets")
     for name, job in jobs.items():
         if not isinstance(job, dict):
             raise ValueError(f"{path}: job {name} must be a mapping")

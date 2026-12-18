@@ -59,6 +59,29 @@ jobs:
         with self.assertRaises(ValueError):
             self.check("on: push\njobs: []")
 
+    def test_alias_cycles_and_secret_forms(self):
+        for secret in ("${{ secrets['TOKEN'] }}", "${{ secrets.TOKEN }}"):
+            text = """
+on: pull_request
+jobs:
+  test:
+    timeout-minutes: 5
+    env: {TOKEN: "%s"}
+    steps: &steps [*steps]
+""" % secret
+            with self.assertRaises(ValueError):
+                self.check(text)
+            self.assertTrue(any("pull_request secrets" in finding for finding in self.check(
+                text.replace("steps: &steps [*steps]", "steps: []")
+            )))
+        self.assertTrue(any("pull_request secrets" in finding for finding in self.check("""
+on: pull_request
+jobs:
+  test:
+    uses: owner/repo/workflow@0123456789abcdef0123456789abcdef01234567
+    secrets: inherit
+""")))
+
 
 if __name__ == "__main__":
     unittest.main()
