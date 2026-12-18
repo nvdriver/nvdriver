@@ -1112,9 +1112,9 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_popped(pages: u64) {
     ledger.pool_popped(pages);
 }
 
-/// Returns an admission whose pages were never registered. Per-pool claim credit is retired
+/// Returns an admission whose pages were never registered. Pool claim credit is retired
 /// explicitly by C via `nv_rs_alloc_reg_pool_popped`, so `unreserve` leaves `pool_claim` intact
-/// to avoid double-debiting another pool's in-flight claim.
+/// to avoid double-debiting another reservation's in-flight claim.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_unreserve(count: u64, user_pinned: bool) {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
@@ -2357,7 +2357,7 @@ mod tests {
             ));
             assert_eq!(taken, 2);
 
-            // Second-device DMA map blocked by 32 idle PAT pool pages at mem_max = 98.
+            // Second-device DMA map blocked by 32 idle pool pages at mem_max = 98.
             assert!(!nv_rs_alloc_reg_charge_map(
                 tok, 2, false, 32, 1000, 98, &mut taken
             ));
@@ -2389,7 +2389,7 @@ mod tests {
                 &mut target
             ));
             assert_eq!(target, 22);
-            // Concurrent shrinker already reclaimed the pool -> AlreadyFits returns true with target == pool_pages.
+            // Concurrent trim already reclaimed the pool -> AlreadyFits returns true with target == pool_pages.
             assert!(nv_rs_alloc_reg_pool_trim_target_fresh(
                 150,
                 true,
@@ -2409,7 +2409,7 @@ mod tests {
                 &mut target
             ));
 
-            // Per-pool claim isolation through FFI: unreserve does not wipe sibling pool_claim.
+            // Claim isolation through FFI: unreserve does not wipe another reservation's pool_claim.
             assert!(nv_rs_alloc_reg_reserve(16, false, true, 32, 1000, 200));
             assert_eq!(nv_rs_alloc_reg_pool_claim(), 16);
             assert!(nv_rs_alloc_reg_reserve(8, false, false, 32, 1000, 200));
