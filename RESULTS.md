@@ -161,16 +161,23 @@ The ACR mailbox0=0xb blocker dissolved into a stock-parity finding: on GM204 the
 driver never light-secures FECS/GPCCS at all, so our WPR/ACR/LS construct (wpr=1 or 2)
 builds something stock never builds on this chip.
 
-Hardware record for this section (module 2a32f1b6 = 862b2fa1 + the cold-load revert,
-VM-cycle-reset GPU, wpr=1):
-- probe: direct compose S55=0x9000, ACR failed **mailbox0=0xb** (S33=0x0b, S36=0x0b,
-  FECS/GPCCS WPR-header statuses LAZY-shaped 0x…02) → probe bring-up returned Err(-5);
-- the open path still armed the golden (**S73=1**) and `golden_run_gm200::run`
-  **passed STEP_PREPARE** — the phase-2 topology work works: status 0x65
-  (NV_ERR_NOT_SUPPORTED) at **step 3** (474f0001=0x65, 474f0002=3, fecs_mailbox0=0,
-  gr_status=0x400081);
+Hardware records for this section (VM-cycle-reset GPU, wpr=1; both runs bound
+06:00.0 and produced the identical trail — journal, boot of 2026-12-17 17:18):
+- run 04:27, module 39ea22f8 = 862b2fa1 with the cold GR load still armed
+  (MAXWELL-STAGE 94 marks a0000001/d7000000/b1fff0a9 in the journal);
+- run 04:33, module 2a32f1b6 = 862b2fa1 + the cold-load revert (no stage-94
+  marks — the load was skipped; the `bind 0000:06:00.0 failed` lines in
+  run-970-golden-wpr1b.log are the post-run restore, not the run's bind);
+- shared trail: direct compose S55=0x9000, ACR failed **mailbox0=0xb** (S33=0x0b,
+  S36=0x0b, FECS/GPCCS WPR-header statuses LAZY-shaped 0x…02) → probe bring-up
+  returned Err(-5); the open path still armed the golden (**S73=1**) and
+  `golden_run_gm200::run` **passed STEP_PREPARE** — the phase-2 topology work
+  works: status 0x65 (NV_ERR_NOT_SUPPORTED) at **step 3** (474f0001=0x65,
+  474f0002=3, fecs_mailbox0=0, gr_status=0x400081);
 - so the golden's own failure (step 3) is masked behind the same ACR 0xb that also
-  killed the wpr=2 runs; both were symptoms of the LS image being wrong for the chip.
+  killed the wpr=2 runs; both were symptoms of the LS image being wrong for the
+  chip. The A/B also falsifies the cold-GR-load story: the 0xb appears with the
+  load armed and with it skipped, so the load order never mattered.
 
 The REA (nv-kernel.o_binary 580.178.04, disasm cache /tmp/opencode/nvk-full.asm):
 - `_nv006035rm` (PMU HAL setter, 0xc89b50): the +0x318 PMU-LS bundle getter installs
@@ -188,11 +195,9 @@ The REA (nv-kernel.o_binary 580.178.04, disasm cache /tmp/opencode/nvk-full.asm)
 
 Correct GM204 stock-parity path (next implementation):
 1. `maxwell_devinit=2` (VBIOS POST) — already works.
-2. Direct (non-LS) FECS/GPCCS load: the ucode comes from the GM204 netlist
-   (`Images::from_selected` slot 1: regions 0/1 FECS data/inst, 2/3 GPCCS) — reset the
-   falcon, DMA the IMEM segments with tags and DMEM data through the falcon ports,
-   BOOTVEC = entry, start. Needs the stock loader REA'd (which 580 function loads
-   FECS on GM204 — trace from `_nv033196rm`'s family or the GR init).
+2. Direct (non-LS) FECS/GPCCS load — see the REA below (2026-12-19) for the exact
+   stock loader chain; the ucode comes from the GM204 netlist
+   (`Images::from_selected` slot 1: regions 0/1 FECS data/inst, 2/3 GPCCS).
 3. GR setup + golden via FECS methods (the phase-2 flow: per-chip netlist, generic
    tile map, STEP_PREPARE passes) with the golden context in plain VRAM.
 4. GR channels then load (the original cuCtxCreate hang's root cause was GR loading
@@ -201,3 +206,69 @@ Correct GM204 stock-parity path (next implementation):
 The wpr/ACR experiments on GM204 (wpr=1 and 2, compose verified byte-exact, ACR
 0xb on both) are documented above and remain valid as *GM200-path* verification; on
 GM204 they should be off (`maxwell_wpr=0`) for stock parity.
+
+## Phase 2c REA — the stock non-LS falcon load chain and the ACR gate (2026-12-19)
+
+Disassembly: nv-kernel.o_binary 580.178.04, cache /tmp/opencode/nvk-full.asm
+(.text only; function names survive as relocations). Confirms the non-LS path
+before writing it:
+
+**Image attach** — `_nv033232rm` (GR init) calls `_nv033231rm` (0x6346b0): reads
+0x40960c, selects the netlist catalog and fetches regions through `_nv032983rm`
+(ids 0xf, 0x12, 0x3d, 0x3e, …), then fills the FECS RM object: +1c8 = netlist
+slot, +1d0 = instruction image, +1d8 = size rounded to 4, +1dc = exact bytes,
++1e0/+1e8 = DMEM data pointer/size (GPCCS block at +1f8). (This is the
+`original033231` our `gr_images.rs` already borrows the view types from.)
+
+**FECS ops table** — `_nv005875rm` (0xc19dd0) fills the falcon descriptor per
+chip. Slot **+70 = `_nv027634rm`, installed unconditionally for every chip** —
+the direct loader. Slots +b8/+c0 (the light-secure record getters) install real
+functions only when the chip word is 0x1a (GM200); GM204 (0x19) takes the
+c1a040 branch and installs the NULL stubs (already in the 2b section).
+
+**The direct FECS load+start chain** (all register writes from the disasm):
+- `_nv027631rm` (0x62b9d0): `0x409a3c = rd | 0xc0` — the FECS falcon2 reset
+  bits, then tail-calls the loader chain.
+- `_nv027634rm` (0x629e80): writes `0x40910c = 0` (FECS+10c), reads the
+  Graphics+1368 vtable slot, tail-calls `_nv027341rm`.
+- `_nv027341rm` (0x629ed0): DMEM first — `0x4091c0 = 0x1000000` (port ctrl,
+  bit 24), then the DMEM words from obj+1e0 (count obj+1e8 >> 2) written to
+  `0x4091c4`, running byte sum kept in obj+1f4. Then IMEM — `0x409180 =
+  0x1000000`, `0x409188 = 0` (256-byte line index), then the instruction words
+  from obj+1d0 (count obj+1d8 >> 2) written to `0x409184`, bumping `0x409188`
+  (16-bit) at every 64-word (256-byte) boundary. Then IMEM zero-fill: bound =
+  min(((0x409620 & 0xff) << 8), align256(loaded) + 0x200); every remaining line
+  gets 0 via 0x409184 with the same 0x409188 line bumps. Then the obj+70 hook
+  (the boot-descriptor/OS bootstrap slot) and finally **`0x409100 = 2`**
+  (CPUCTL START). No BOOTVEC write anywhere in the chain.
+- `_nv027638rm` (0x62b8e0): standalone `0x409100 = 2` (start without load).
+- `_nv027611rm` (0x62b4c0): the FECS mailbox method sender — reads
+  0x409804/0x409818, writes 0x409a20, methods 0x80000002/0x80000003 (already
+  modeled in `gr_fecs_start.rs`).
+
+**GPCCS** — `_nv027632rm` (0x62bb00): writes `0x40c10c = 0`, then
+`_nv027553rm` computes the GPCCS falcon base pair (0x40c000, 0x40c400; or
+driver-state +0x1858 adjusted by +0xc000/+0xc400) into the caller's struct;
+`_nv027637rm` starts GPCCS with `0x40c100 = 2` (its 0x650-state ∈ {2,3} branch
+takes the +5d8 hook). So GPCCS lives at 0x40c000 on this stack, not 0x41a000
+(the GV100 value in `falcon_ls_start.rs`, which is the *LS* counterpart of this
+path and does not apply to GM204).
+
+**ACR support gate: chip, not fuse.** `_nv016915rm` (0xc9a1b0) is `mov $0x56,
+%eax; ret` — the GM10x OBJACR-construct HAL slot returning
+NV_ERR_NOT_SUPPORTED, with no register reads at all; `_nv016827rm` (0x154e0)
+and the whole `_nv0167xx/_nv0168xx/_nv0169xx` family are per-chip table slots
+returning .rodata name pointers or constants. The LS plumbing in `_nv005875rm`
+/ `_nv006035rm` branches purely on chip feature bits (0x1a/0x1b/0x1c; GM204's
+0x19 takes the NULL paths; the +378 signature getter on bits 26/27). No fuse
+register (0x21xxxx block) is read anywhere in these setters: the gate is the
+per-chip HAL table selection. On GM204 the ACR object constructs but has no LS
+records to authenticate — the observed mailbox0=0xb.
+
+**Consequence for implementation**: the GM204 direct loader to write is the
++70 chain — falcon2 reset (`0x409a3c |= 0xc0`, and the GPCCS counterpart off
+the 0x40c000 base pair), `FECS+10c = 0`, DMEM through 0x4091c0/0x4091c4, IMEM
+through 0x409180/0x409184 with 0x409188 line bumps, IMEM zero-fill to the
+0x409620-derived bound, boot descriptor via the obj+70 hook slot, then CPUCTL
+`0x409100 = 2`. GPCCS: `0x40c10c = 0`, base pair 0x40c000/0x40c400, same port
+offsets, start `0x40c100 = 2`.
