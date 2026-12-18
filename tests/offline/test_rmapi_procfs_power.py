@@ -24,6 +24,7 @@ FUNCTIONS = (
     "nv_rs_proc_gpu_power_show",
     "nv_rs_rmapi_live_gpu_node_locked",
     "nv_rs_rmapi_set_gcx_support",
+    "nv_rs_rmapi_set_rtd3_enabled",
 )
 
 FIXTURE = r"""
@@ -57,6 +58,7 @@ struct nv_rs_rmapi_gpu_node {
     bool live;
     u32 gpu_id;
     atomic_t gcx_support;
+    atomic_t rtd3_enabled;
     atomic_t idle_pstate_mode;
     atomic64_t idle_pstate_transitions;
     atomic64_t idle_pstate_total_secs;
@@ -121,18 +123,22 @@ int main(void)
     /* 4: GC6 only */
     nv_rs_rmapi_set_gcx_support(0x100, true, false);
     show(node);
+    /* 5: opt-in RTD3 enabled on live GPU */
+    nv_rs_rmapi_set_rtd3_enabled(0x100, true);
+    show(node);
     return 0;
 }
 """
 
 
-def stock(gc6, gcoff, s0ix_platform):
-    """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 never enabled
-    ("Not supported"), GC-OFF never entered ("Active"), s0ix_pm_enabled clear ("Disabled"), NVPCF
-    GET_SUPPORTED answered NOT_SUPPORTED ("Not Supported")."""
+def stock(gc6, gcoff, s0ix_platform, rtd3=False):
+    """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 opt-in
+    ("Enabled (fine-grained)" when armed, "Not supported" otherwise), GC-OFF never entered ("Active"),
+    s0ix_pm_enabled clear ("Disabled"), NVPCF GET_SUPPORTED answered NOT_SUPPORTED ("Not Supported")."""
     supported = lambda b: "Supported" if b else "Not Supported"
+    rtd3_str = "Enabled (fine-grained)" if rtd3 else "Not supported"
     return (
-        "Runtime D3 status:          %s\n" % "Not supported"
+        "Runtime D3 status:          %s\n" % rtd3_str
         + "Video Memory:               %s\n\n" % "Active"
         + "GPU Hardware Support:\n"
         + " Video Memory Self Refresh: %s\n" % supported(gc6)
@@ -190,6 +196,7 @@ class ProcfsPowerTest(unittest.TestCase):
                 stock(False, True, False) + running,
                 stock(False, False, False) + extras("active", 0, 0, "Default"),
                 stock(True, False, False) + running,
+                stock(True, False, False, rtd3=True) + running,
             ],
         )
 

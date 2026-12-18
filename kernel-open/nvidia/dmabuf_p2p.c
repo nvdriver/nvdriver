@@ -663,9 +663,9 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
         }
 #ifdef CONFIG_PM
         if (pm_rc < 0) {
-            /* If runtime PM is enabled on this PCI device, route recoverable errors
-             * through the unlocked wake-and-retry path rather than exporting unprotected. */
-            if (pm_runtime_enabled(&pdev->dev)) {
+            /* If runtime PM is enabled or in runtime-error recovery on this PCI device,
+             * route through the unlocked wake-and-retry path rather than exporting unprotected. */
+            if (nv_rs_pci_dev_pm_may_need_wake(pdev)) {
                 kvfree(priv->pins);
                 kvfree(priv->extents);
                 mutex_destroy(&priv->lock);

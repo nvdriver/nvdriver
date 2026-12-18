@@ -236,11 +236,16 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
 #ifdef CONFIG_PM
     if (rtd3_enable) {
+        u32 rtd3_gpu_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
+                          (((u32)pdev->bus->number & 0xffu) << 8) |
+                          ((u32)PCI_SLOT(pdev->devfn) & 0xffu);
         pm_runtime_set_autosuspend_delay(&pdev->dev, (int)rtd3_delay_ms);
         pm_runtime_use_autosuspend(&pdev->dev);
         pm_runtime_mark_last_busy(&pdev->dev);
         pm_runtime_allow(&pdev->dev);
         pm_runtime_put_autosuspend(&pdev->dev);
+        if (pdev->d3cold_allowed)
+            nv_rs_rmapi_set_rtd3_enabled(rtd3_gpu_id, true);
         dev_info(&pdev->dev, "RTD3 runtime PM armed (autosuspend=%u ms, d3cold_allowed=%u)\n",
                  rtd3_delay_ms, pdev->d3cold_allowed ? 1u : 0u);
     }
