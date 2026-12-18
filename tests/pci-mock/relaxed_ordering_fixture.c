@@ -181,15 +181,79 @@ int main(void)
     CHECK(p.device_control == 0x0020);
     CHECK(p.devctl_clears == 1);
 
-    /* 13. Failed clear on release logs warning cleanly, and active flag tracks confirmed state. */
+    /* 13. Failed clear on release retries, warns, and preserves restoration ownership
+     * across subsequent opens (both when reopened in mode 1 and when reopened in mode 0). */
     p = base_pcie_gpu();
     reset_counters();
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(nv_rs_pci_relaxed_ordering_active(lease));
     p.devctl_write_error = -EIO;
     nv_rs_pci_put(lease);
-    CHECK(p.devctl_clears == 1 && dev_warns == 1);
+    CHECK(p.devctl_clears == 2 && dev_warns == 1);
+    CHECK((p.device_control & PCI_EXP_DEVCTL_RELAX_EN) != 0);
     CHECK(!nv_rs_pci_relaxed_ordering_active(NULL));
+
+    /* Reopen same device in mode 1 after config writes recover: must NOT mistake the stale
+     * bit for firmware-owned, so closing this lease clears RELAX_EN back to 0x0020. */
+    p.devctl_write_error = 0;
+    p.devctl_sets = 0;
+    p.devctl_clears = 0;
+    reset_counters();
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(nv_rs_pci_relaxed_ordering_active(lease));
+    CHECK(p.devctl_sets == 0);
+    nv_rs_pci_put(lease);
+    CHECK(p.devctl_clears == 1);
+    CHECK(p.device_control == 0x0020);
+
+    /* Repeat failed release clear, then reopen in mode 0: deferred clear runs on open. */
+    p = base_pcie_gpu();
+    reset_counters();
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    p.devctl_write_error = -EIO;
+    nv_rs_pci_put(lease);
+    CHECK((p.device_control & PCI_EXP_DEVCTL_RELAX_EN) != 0);
+    p.devctl_write_error = 0;
+    p.devctl_clears = 0;
+    enable_pcie_relaxed_ordering = 0;
+    reset_counters();
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(!nv_rs_pci_relaxed_ordering_active(lease));
+    CHECK(p.devctl_clears == 1);
+    CHECK(p.device_control == 0x0020);
+    nv_rs_pci_put(lease);
+
+    /* 14. Topology chains deeper than 32 hops fail closed in mode 1, while mode 2 still overrides. */
+    {
+        struct pci_dev bridges[34];
+        struct pci_bus buses[34];
+        unsigned int i;
+
+        memset(bridges, 0, sizeof(bridges));
+        memset(buses, 0, sizeof(buses));
+        for (i = 0; i < 34; i++) {
+            buses[i].self = &bridges[i];
+            if (i + 1 < 34)
+                bridges[i].bus = &buses[i + 1];
+        }
+        p = base_pcie_gpu();
+        p.bus = &buses[0];
+        enable_pcie_relaxed_ordering = 1;
+        reset_counters();
+        CHECK(!nv_rs_pci_open(&p, &lease));
+        CHECK(!nv_rs_pci_relaxed_ordering_active(lease));
+        CHECK(p.device_control == 0x0020);
+        CHECK(p.devctl_sets == 0 && dev_warns == 1);
+        nv_rs_pci_put(lease);
+
+        enable_pcie_relaxed_ordering = 2;
+        reset_counters();
+        CHECK(!nv_rs_pci_open(&p, &lease));
+        CHECK(nv_rs_pci_relaxed_ordering_active(lease));
+        CHECK(p.device_control == (0x0020 | PCI_EXP_DEVCTL_RELAX_EN));
+        nv_rs_pci_put(lease);
+        CHECK(p.device_control == 0x0020);
+    }
 
     CHECK(allocations == 0);
     printf("{\"production_relaxed_ordering_checks\":%u,\"physical_device_access\":false}\n", checks);
