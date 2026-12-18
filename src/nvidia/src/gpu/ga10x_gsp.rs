@@ -7970,7 +7970,7 @@ mod tests {
             pci_driver_src.contains("static bool rtd3_enable = false;"),
             "rtd3_enable must remain opt-in (default false) while runtime suspend forgets heap zero"
         );
-        const ALLOWED: [(&str, &str, usize); 9] = [
+        const ALLOWED: [(&str, &str, usize); 10] = [
             (
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
@@ -8001,6 +8001,11 @@ mod tests {
             (
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_allow(",
                 1,
             ),
             (

@@ -239,6 +239,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         pm_runtime_set_autosuspend_delay(&pdev->dev, (int)rtd3_delay_ms);
         pm_runtime_use_autosuspend(&pdev->dev);
         pm_runtime_mark_last_busy(&pdev->dev);
+        pm_runtime_allow(&pdev->dev);
         pm_runtime_put_autosuspend(&pdev->dev);
         dev_info(&pdev->dev, "RTD3 runtime PM armed (autosuspend=%u ms, d3cold_allowed=%u)\n",
                  rtd3_delay_ms, pdev->d3cold_allowed ? 1u : 0u);
@@ -309,6 +310,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
 #ifdef CONFIG_PM
     if (rtd3_enable) {
         pm_runtime_get_sync(&pdev->dev);
+        pm_runtime_forbid(&pdev->dev);
         pm_runtime_dont_use_autosuspend(&pdev->dev);
     }
 #endif
@@ -534,7 +536,7 @@ static void nv_rs_pm_mark_runtime_suspended_for_retry(struct device *dev,
     }
 }
 
-static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev)
+static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, bool allow_d3cold)
 {
     pci_power_t state;
     int error;
@@ -545,7 +547,7 @@ static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev)
         pci_disable_device(pdev);
     if (error)
         return error;
-    error = pci_set_power_state(pdev, (rtd3_enable && pdev->d3cold_allowed) ? PCI_D3cold : PCI_D3hot);
+    error = pci_set_power_state(pdev, (allow_d3cold && rtd3_enable && pdev->d3cold_allowed) ? PCI_D3cold : PCI_D3hot);
     if (error)
         return error;
 
@@ -561,7 +563,8 @@ static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev)
 }
 
 static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
-                                  struct nv_rs_gpu_owner *owner, u32 gpu_id)
+                                  struct nv_rs_gpu_owner *owner, u32 gpu_id,
+                                  bool allow_d3cold)
 {
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
     int stop_err, clean_err;
@@ -577,11 +580,12 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
 
     nv_rs_pci_advance_suspend_dma_gen(lease);
     nv_rs_pci_put(lease);
-    return nv_rs_pm_enter_d3hot(pdev);
+    return nv_rs_pm_enter_d3hot(pdev, allow_d3cold);
 }
 
 static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
-                                 struct nv_rs_gpu_owner *owner, u32 gpu_id)
+                                 struct nv_rs_gpu_owner *owner, u32 gpu_id,
+                                 bool allow_d3cold)
 {
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
@@ -591,7 +595,7 @@ static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
     nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
     if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000))
         dev_warn(&pdev->dev, "runtime worker did not retire during lost-GPU PM suspend\n");
-    return nv_rs_pm_enter_d3hot(pdev);
+    return nv_rs_pm_enter_d3hot(pdev, allow_d3cold);
 }
 
 static int nv_rs_pm_do_resume(struct device *dev);
@@ -635,8 +639,8 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id)
-                 : nv_rs_pm_suspend_alive(pdev, owner, gpu_id);
+    error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id, false)
+                 : nv_rs_pm_suspend_alive(pdev, owner, gpu_id, false);
 
     if (error)
         nv_rs_pm_do_resume(dev);
@@ -910,9 +914,9 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision == 1) {
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
-            error = nv_rs_pm_suspend_lost(pdev, owner, gpu_id);
+            error = nv_rs_pm_suspend_lost(pdev, owner, gpu_id, true);
         } else {
-            error = nv_rs_pm_suspend_alive(pdev, owner, gpu_id);
+            error = nv_rs_pm_suspend_alive(pdev, owner, gpu_id, true);
         }
         if (error)
             error = nv_rs_pmops_runtime_resume(dev) ? -EIO : -EBUSY;
