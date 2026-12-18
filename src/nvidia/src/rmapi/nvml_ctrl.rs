@@ -2318,6 +2318,15 @@ pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
+/// Quadro RTX 6000 (`TU102GL`, `10de:1e30`) fallback board envelope: min 100 W,
+/// default and max 260 W, as stock 580.178.04 `nvidia-smi -q` reports on that board [T].
+/// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
+pub const TU102_QUADRO_RTX_6000_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 100_000,
+    default_mw: 260_000,
+    max_mw: 260_000,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
@@ -2326,6 +2335,8 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
         GP100_PCIE_16GB_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
         GV100_PCIE_PWR_LIMITS
+    } else if arch[0] == 0x160 && dev == 0x1e30 {
+        TU102_QUADRO_RTX_6000_PWR_LIMITS
     } else {
         pwr_limits_for_arch(arch)
     }
@@ -4297,6 +4308,24 @@ mod tests {
         let gv11b = pwr_limits_for_arch([0x150, 0xb, 0xa2]);
         assert_eq!(gv11b, GV11B_PWR_LIMITS);
         assert_eq!(pwr_limits_for_arch([0x140, 0, 0xa1]), GV100_PWR_LIMITS);
+        // Quadro RTX 6000 (TU102GL 10de:1e30): stock 580.178.04 reports min 100 W,
+        // default/max 260 W [T]; a different Turing board keeps the generic fallback.
+        assert_eq!(
+            pwr_limits_for_board([0x160, 2, 0xa1], 0x1e30_10de),
+            TU102_QUADRO_RTX_6000_PWR_LIMITS
+        );
+        assert_eq!(
+            TU102_QUADRO_RTX_6000_PWR_LIMITS,
+            PwrLimits {
+                min_mw: 100_000,
+                default_mw: 260_000,
+                max_mw: 260_000,
+            }
+        );
+        assert_eq!(
+            pwr_limits_for_board([0x160, 2, 0xa1], 0x1e04_10de),
+            GV100_PWR_LIMITS
+        );
 
         let mut info = [0u8; 8620];
         assert_eq!(
