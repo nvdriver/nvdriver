@@ -217,6 +217,23 @@ DRM_IOCTL_SPECS: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
     ),
 )
 
+# 620 additions registered by nvidia_rs_drm.c but absent from the stock 580 header, so they are
+# checked against nvidia_rs_drm.c only (0x19..0x1c, the ROI CRC ioctls, are not implemented).
+DRM_IOCTL_SPECS_620: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
+    (
+        "SEMSURF_EXPORT_TO_SYNCOBJ_POINT",
+        0x1D,
+        "drm_nvidia_semsurf_export_to_syncobj_point_params",
+        ("fence_context_handle", "syncobj_handle", "wait_value", "syncobj_point"),
+    ),
+    (
+        "SYNCOBJ_GET_SYNCFD",
+        0x1E,
+        "drm_nvidia_syncobj_get_syncfd_params",
+        ("syncobj_handle", "fd", "syncobj_point"),
+    ),
+)
+
 DRM_HELPER_STRUCTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("drm_nvidia_crtc_crc32", ("value", "supported", "__pad0", "__pad1")),
     (
@@ -469,12 +486,13 @@ def verify_drm_ioctl_abi() -> dict:
                 "extra_in_spec": sorted(spec_structs - stock_structs),
             }
         )
-    if rs_table_suffixes != spec_suffixes:
+    rs_spec_suffixes = spec_suffixes | {s for s, _, _, _ in DRM_IOCTL_SPECS_620}
+    if rs_table_suffixes != rs_spec_suffixes:
         completeness_diffs.append(
             {
                 "check": "nvidia_rs_drm_ioctl_table_registration",
-                "missing_in_table": sorted(spec_suffixes - rs_table_suffixes),
-                "extra_in_table": sorted(rs_table_suffixes - spec_suffixes),
+                "missing_in_table": sorted(rs_spec_suffixes - rs_table_suffixes),
+                "extra_in_table": sorted(rs_table_suffixes - rs_spec_suffixes),
             }
         )
 
@@ -491,6 +509,16 @@ def verify_drm_ioctl_abi() -> dict:
                     "spec_fields": list(fields),
                 }
             )
+        parsed_rs_fields = extract_c_struct_fields(rs_uapi_snippet, st_name)
+        if tuple(parsed_rs_fields) != fields:
+            completeness_diffs.append(
+                {
+                    "check": f"rs_fields:{st_name}",
+                    "rs_fields": parsed_rs_fields,
+                    "spec_fields": list(fields),
+                }
+            )
+    for _suffix, _idx, st_name, fields in DRM_IOCTL_SPECS_620:
         parsed_rs_fields = extract_c_struct_fields(rs_uapi_snippet, st_name)
         if tuple(parsed_rs_fields) != fields:
             completeness_diffs.append(

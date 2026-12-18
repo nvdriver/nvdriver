@@ -144,8 +144,10 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     last_ctrl_size = size;
     memset(last_ctrl_words, 0, sizeof(last_ctrl_words));
     memcpy(last_ctrl_words, params, size <= sizeof(last_ctrl_words) ? size : sizeof(last_ctrl_words));
-    if (cmd == NV_SEMSURF_CMD_SET_VALUE && next_ctrl_rc == 0U && last_ctrl_words[0] < 8ULL)
-        rm_slots[last_ctrl_words[0]] = last_ctrl_words[1];
+    if (cmd == NV_SEMSURF_CMD_REGISTER_WAITER && last_ctrl_words[3] == 0ULL &&
+        last_ctrl_words[0] < 8ULL &&
+        (next_ctrl_rc == 0U || next_ctrl_rc == NV_RM_STATUS_ALREADY_SIGNALLED))
+        rm_slots[last_ctrl_words[0]] = last_ctrl_words[2];
     return next_ctrl_rc;
 }
 
@@ -221,13 +223,14 @@ int main(void)
     kcb->func(kcb->arg, NULL, 0, 0, 0);
     assert(cb_fired == 2 && cb_ctx_seen == (void *)0x9999);
 
-    /* 5. SET_VALUE (0x00da0004) forwards to RM, kms_semsurf_read reads RM backing,
-     *    and BUSY_RETRY maps to -EAGAIN. */
+    /* 5. FENCE_WAIT auto-update is REGISTER_WAITER with pCallback NULL, kms_semsurf_read
+     *    reads RM backing, ALREADY_SIGNALLED is success, and BUSY_RETRY maps to -EAGAIN. */
     next_ctrl_rc = 0U;
     next_read_rc = 0;
-    assert(kms_semsurf_signal(ss, 2, 100) == 0);
-    assert(last_ctrl_cmd == NV_SEMSURF_CMD_SET_VALUE && last_ctrl_size == 16U);
-    assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 100ULL);
+    assert(kms_semsurf_signal(ss, 2, 99, 100) == 0);
+    assert(last_ctrl_cmd == NV_SEMSURF_CMD_REGISTER_WAITER && last_ctrl_size == 32U);
+    assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 99ULL &&
+           last_ctrl_words[2] == 100ULL && last_ctrl_words[3] == 0ULL);
     assert(kms_semsurf_read(ss, 2) == 100ULL);
     assert(kms_semsurf_read(ss, 0) == 0ULL);
     /* RM-backed read consults RM even past local ss->count (ss->count == 4). */
@@ -236,15 +239,18 @@ int main(void)
     next_read_rc = -EAGAIN;
     assert(kms_semsurf_read(ss, 2) == 0ULL);
     next_read_rc = 0;
+    next_ctrl_rc = NV_RM_STATUS_ALREADY_SIGNALLED;
+    assert(kms_semsurf_signal(ss, 2, 100, 101) == 0);
+    assert(kms_semsurf_read(ss, 2) == 101ULL);
     next_ctrl_rc = NV_ERR_BUSY_RETRY;
-    assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
+    assert(kms_semsurf_signal(ss, 2, 101, 102) == -EAGAIN);
 
     /* 5b. Non-RM local surface continues to use ss->values directly. */
     struct nv_rs_kms_semsurf *local = kzalloc(sizeof(*local), GFP_KERNEL);
     local->values = calloc(2, sizeof(u64));
     local->count = 2;
     INIT_LIST_HEAD(&local->waiters);
-    assert(kms_semsurf_signal(local, 1, 55) == 0);
+    assert(kms_semsurf_signal(local, 1, 0, 55) == 0);
     assert(kms_semsurf_read(local, 1) == 55ULL);
     assert(kms_semsurf_read(local, 2) == 0ULL);
     kms_semsurf_destroy(&dev, local);
