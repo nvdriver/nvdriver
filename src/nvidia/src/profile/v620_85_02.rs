@@ -46,6 +46,27 @@ pub static PROFILE: DriverProfile = DriverProfile {
         ucodes_ga10x: b"nvidia/620.85.02/ucodes_ga10x.bin\0",
     },
     layout: Layout {
+        fmc: FmcLayout {
+            boot_gsp_rm_params: 0x40,
+            bytes: 0x100,
+            gsp_rm_mem_params: 0xc0,
+            gsp_rm_params: 0x80,
+            gsp_tdisp_params: 0xf8,
+        },
+        fw_heap: FwHeap {
+            base_rm_size_gh100: 0x1200000,
+            base_rm_size_tu10x: 0x800000,
+            client_alloc_size: 0x6000000,
+            libos2_max_mb: 0x100,
+            libos2_min_mb: 0x1c,
+            libos3_baremetal_max_mb: 0x109,
+            libos3_baremetal_min_mb: 0x25,
+            os_size_libos2: 0x0,
+            os_size_libos3_baremetal: 0x700000,
+            size_per_gb: 0x18000,
+            ucode_reclaim_ga10x: 0x3700000,
+            ucode_reclaim_tu10x: 0x700000,
+        },
         gmc: Gmc {
             err_internal_rm_error: 0x9e,
             err_invalid_command_id: 0x92,
@@ -70,6 +91,7 @@ pub static PROFILE: DriverProfile = DriverProfile {
             ucode_imem_size: 0x28,
             ucode_imem_va: 0x20,
         },
+        oom_report_bytes: 0x4000,
         queue: QueueParams {
             command_queue_bytes: 0x40000,
             element_align: 0xc,
