@@ -3297,8 +3297,9 @@ pub(crate) fn pre(
     if mirror_hwmon {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         if cmd == ht::CMD_THERMAL_CHANNEL_GET_INFO {
-            if let Some(ch) = ht::parse_thermal_channel_info(params) {
-                g.record_hwmon_therm_ch(ch);
+            let map = ht::parse_thermal_channels(params);
+            if !map.is_empty() {
+                g.record_hwmon_therm_map(map);
             }
         } else if cmd == ht::CMD_VOLT_RAILS_GET_INFO {
             if let Some((mask, idx)) = ht::parse_volt_rails_info(params) {
@@ -3306,10 +3307,10 @@ pub(crate) fn pre(
             }
         }
         let mut sample = ht::HwmonSample::default();
-        if ht::mirror_control_reply_with_volt(
+        if ht::mirror_control_reply_with_channels(
             cmd,
             params,
-            g.primary_hwmon_therm_ch(),
+            g.hwmon_therm_map(),
             g.primary_hwmon_volt_rail(),
             &mut sample,
         ) {
