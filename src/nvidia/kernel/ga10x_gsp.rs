@@ -422,7 +422,13 @@ impl<T> Heap<T> {
     }
 
     pub fn get(&mut self) -> &mut T {
+        // SAFETY: `self.0` is an exclusively owned, non-null, properly aligned `T` allocation.
         unsafe { self.0.as_mut() }
+    }
+
+    pub fn as_ref(&self) -> &T {
+        // SAFETY: `self.0` is an owned, non-null, properly aligned `T` allocation live for `&self`.
+        unsafe { self.0.as_ref() }
     }
 
     pub fn into_raw(self) -> *mut T {
@@ -3795,9 +3801,51 @@ impl Ga10xGsp {
                 0,
             );
         }
-        let mut r = Bytes::zeroed(512)?;
-        let n = fw::write_registry_with_options(r.get(), &reg_opts).map_err(fw_errno)?;
+        let table = self.build_merged_registry(&info, Some(&reg_opts))?;
+        let mut r = Bytes::zeroed(table.as_ref().packed_size())?;
+        let n = fw::write_registry_from_table(r.get(), table.as_ref()).map_err(fw_errno)?;
         self.send(function::SET_REGISTRY, &r.get()[..n])
+    }
+
+    #[inline(never)]
+    fn build_merged_registry(
+        &self,
+        info: &PciInfo,
+        boot_opts: Option<&fw::BootRegistryOptions>,
+    ) -> Result<Heap<nv_rs_core::gpu::registry_options::MergedDwordTable>, i32> {
+        use nv_rs_core::gpu::gv100::load::access::PciAddress;
+        use nv_rs_core::gpu::registry_options::MergedDwordTable;
+
+        // SAFETY: `MergedDwordTable` consists solely of integer primitives and byte arrays,
+        // so the all-zero bit pattern is a valid empty table.
+        let mut table = unsafe { Heap::<MergedDwordTable>::zeroed() }.ok_or(ENOMEM)?;
+        if let Some(opts) = boot_opts {
+            fw::populate_boot_registry(table.get(), opts);
+        } else {
+            gsp_gmc::populate_boot_registry(table.get());
+        }
+        let (_, global, per_device) = crate::irq::module_registry_options();
+        if !global.is_empty() || !per_device.is_empty() {
+            let device = PciAddress {
+                domain: info.domain,
+                bus: ((info.dev_id >> 8) & 0xff) as u8,
+                slot: ((info.dev_id >> 3) & 0x1f) as u8,
+                function: (info.dev_id & 0x7) as u8,
+            };
+            table.get().apply_user_options(global, per_device, device);
+            let user_count = table.as_ref().user_entries();
+            let skipped = table.as_ref().skipped();
+            if user_count > 0 || skipped > 0 {
+                self.note(
+                    b"GSP registry: user DWORDs merged (forwarded, skipped, total, packed_bytes)\0",
+                    user_count as u64,
+                    skipped as u64,
+                    table.as_ref().len() as u64,
+                    table.as_ref().packed_size() as u64,
+                );
+            }
+        }
+        Ok(table)
     }
     #[inline]
     fn is_fmc_boot(&self) -> bool {
@@ -5525,6 +5573,7 @@ impl Ga10xGsp {
             b.get()[0x380] != 0
         };
         let s = Self::build_system_info_gmc(&info, &self.boot_id, self.fw_family, primary);
+        let table = self.build_merged_registry(&info, None)?;
         // the 580 path's optional SET_REGISTRY entries are GSP-RM keys no open tree defines: whether a GMCAPI
         // release still reads them is not verified, so they are not sent; say so when one was asked for
         let (ecc_off, dyn_bar1, unpriv) = unsafe {
@@ -5548,7 +5597,7 @@ impl Ga10xGsp {
             - nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES)
             & !7;
         let out = &mut elem[ELEM_GMC_DATA..ELEM_GMC_DATA + limit];
-        gsp_gmc::encode_system_info(out, &s).map_err(|e| {
+        gsp_gmc::encode_system_info_with_registry(out, &s, Some(table.as_ref())).map_err(|e| {
             let needed = match e {
                 gsp_gmc::SystemInfoError::BufferTooSmall { needed_words } => needed_words,
                 gsp_gmc::SystemInfoError::RegistryNameTooLong => 0,
