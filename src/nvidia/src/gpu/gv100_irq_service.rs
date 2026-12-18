@@ -2517,8 +2517,8 @@ mod tests {
         impl TwoPbdmaGpu {
             fn mask(&self) -> u32 {
                 let mut m = 0;
-                for i in 0..14 {
-                    if self.i0[i] != 0 {
+                for (i, &v) in self.i0.iter().enumerate() {
+                    if v != 0 {
                         m |= 1u32 << i;
                     }
                 }
