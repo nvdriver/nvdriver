@@ -114,7 +114,8 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
         assert_eq!(fw::rd64(rmarg, 0).unwrap(), fw::libos_id8(b"RMARGS"));
         assert_eq!(fw::rd64(rmarg, 8).unwrap(), g.rmargs.addr());
         let entry = &args[(logs + 1) * 32..(logs + 2) * 32];
-        if profile == Some(1) {
+        // append_oom_report gates on the 620.85.02 profile
+        if profile.is_some_and(|i| nv_rs_core::profile::PROFILES[i].version == "620.85.02") {
             assert_eq!(fw::rd64(entry, 0).unwrap(), fw::libos_id8(b"OOMRPT"), "R620 missing OOMRPT");
             assert_eq!(fw::rd64(entry, 8).unwrap(), g.oom_report.addr());
             assert_ne!(g.oom_report.addr(), 0);
@@ -133,7 +134,7 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
 }
 fn main() {
     let mut runs = 0;
-    for profile in [None, Some(0), Some(1), Some(2)] {
+    for profile in core::iter::once(None).chain((0..nv_rs_core::profile::PROFILES.len()).map(Some)) {
         for turing in [false, true] {
             let calls = run(profile, turing, 0);
             runs += 1;

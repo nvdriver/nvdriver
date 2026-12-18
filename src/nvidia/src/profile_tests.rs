@@ -33,6 +33,19 @@ fn every_profile_is_consistent() {
         assert_eq!(p.identity.driver_version, p.version.as_bytes());
         assert!(p.firmware.gsp_ga10x.ends_with(b"/gsp_ga10x.bin\0"));
         assert!(p.firmware.ucodes_ga10x.ends_with(b"/ucodes_ga10x.bin\0"));
+        if p.version == "620.73.04" {
+            assert_eq!(
+                p.firmware.gsp_fmc_gb20x,
+                b"nvidia/gb202/gsp/fmc-620.73.04.bin\0"
+            );
+            assert_eq!(
+                p.firmware.gsp_bootloader_gb20x,
+                b"nvidia/gb202/gsp/bootloader-620.73.04.bin\0"
+            );
+        } else {
+            assert!(p.firmware.gsp_fmc_gb20x.is_empty());
+            assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
+        }
         // the tables are sorted by (class, id) and the resource list names each class once
         for pair in p.tables.methods.windows(2) {
             assert!((pair[0].class, pair[0].id) < (pair[1].class, pair[1].id));
@@ -215,4 +228,51 @@ fn the_615_profile_equals_the_former_constants() {
         p.firmware.ucodes_ga10x,
         b"nvidia/615.71.09/ucodes_ga10x.bin\0"
     );
+    assert!(p.firmware.gsp_fmc_gb20x.is_empty());
+    assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
+}
+
+/// GB20x boots only under a profile with GB20x FMC names and a usable FMC layout (ga10x_gsp.rs `init`): starting
+/// from the admitted 620.73.04 firmware and layout, clearing any one of the three refuses it.
+#[test]
+fn gb20x_admission_needs_fmc_names_and_layout() {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    use crate::profile::{Firmware, FmcLayout};
+    let of = |v: &str| {
+        PROFILES
+            .iter()
+            .find(|p| p.version == v)
+            .expect("compiled-in profile")
+    };
+    let p620 = of("620.73.04");
+    assert!(p620.boots(F::Gb20x));
+    let fw = &p620.firmware;
+    let names = |fmc: &'static [u8], bootloader: &'static [u8]| Firmware {
+        gsp_ga10x: fw.gsp_ga10x,
+        ucodes_ga10x: fw.ucodes_ga10x,
+        gsp_fmc_gb20x: fmc,
+        gsp_bootloader_gb20x: bootloader,
+    };
+    let fmc = &p620.layout.fmc;
+    let no_layout = FmcLayout { bytes: 0, ..*fmc };
+    let wrong_size = FmcLayout { bytes: 320, ..*fmc };
+    let wrong_boot_off = FmcLayout {
+        boot_gsp_rm_params: 72,
+        ..*fmc
+    };
+    let wrong_rm_off = FmcLayout {
+        gsp_rm_params: 136,
+        ..*fmc
+    };
+    assert!(names(fw.gsp_fmc_gb20x, fw.gsp_bootloader_gb20x).admits(F::Gb20x, fmc));
+    assert!(!names(b"", fw.gsp_bootloader_gb20x).admits(F::Gb20x, fmc));
+    assert!(!names(fw.gsp_fmc_gb20x, b"").admits(F::Gb20x, fmc));
+    assert!(!fw.admits(F::Gb20x, &no_layout));
+    assert!(!fw.admits(F::Gb20x, &wrong_size));
+    assert!(!fw.admits(F::Gb20x, &wrong_boot_off));
+    assert!(!fw.admits(F::Gb20x, &wrong_rm_off));
+    assert!(fw.admits(F::Ad10x, &no_layout));
+    let p615 = of("615.71.09");
+    assert!(!p615.boots(F::Gb20x));
+    assert!(p615.boots(F::Ad10x));
 }
