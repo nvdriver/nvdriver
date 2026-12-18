@@ -3068,7 +3068,26 @@ fn publish_heap_locked(gpu_id: u32) {
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, gcx) };
+        // The static 1:1 BAR1 window covers `[0, bar1_mapped)`; when it is smaller than the
+        // framebuffer, client allocations below it are CPU-mappable through BAR1 and those
+        // above it are not (no dynamic BAR1 on this GSP path).
+        let bar1_mappable_end =
+            if g.mem.bar1_mapped != 0 && g.mem.bar1_mapped < g.mem.info.fb_length {
+                g.mem.bar1_mapped
+            } else {
+                0
+            };
+        unsafe {
+            crate::rmapi_node::ga10x_facts(
+                gpu_id,
+                base,
+                last,
+                uuid,
+                mobile,
+                gcx,
+                bar1_mappable_end,
+            )
+        };
         start_client_heap_scrub(gpu_id, g, base, last);
     }
 }
