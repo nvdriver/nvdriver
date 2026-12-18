@@ -734,10 +734,32 @@ static char gpc_clk_max_map[256] = "";
 static atomic_t gsp_clk_override_gen = ATOMIC_INIT(0);
 static atomic_t gsp_clk_exiting = ATOMIC_INIT(0);
 
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_rmapi_node_lock(void);
+extern void nv_rs_rmapi_node_unlock(void);
+extern void nv_rs_ga10x_sync_clock_overrides(void);
+#endif
+
+static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work)
+{
+    (void)work;
+    if (atomic_read(&gsp_clk_exiting))
+        return;
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_rmapi_node_lock();
+    if (!atomic_read(&gsp_clk_exiting))
+        nv_rs_ga10x_sync_clock_overrides();
+    nv_rs_rmapi_node_unlock();
+#endif
+}
+static DECLARE_WORK(gsp_clk_override_work, nv_rs_gsp_clk_override_work_fn);
+
 static void nv_rs_gsp_clk_override_bump(void)
 {
     smp_wmb();
     atomic_inc(&gsp_clk_override_gen);
+    if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting))
+        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work);
 }
 
 static int gsp_clk_int_set(const char *val, const struct kernel_param *kp)
@@ -851,7 +873,13 @@ size_t nv_rs_gpc_clk_max_map_copy(u8 *out, size_t cap)
 }
 void nv_rs_gsp_clk_override_exit(void)
 {
+    /* Serialize with sysfs param setters (which hold kernel_param_lock while checking
+     * gsp_clk_exiting and calling queue_work), then release the lock before cancel_work_sync
+     * so an in-flight worker calling nv_rs_copy_param_string cannot deadlock. */
+    kernel_param_lock(THIS_MODULE);
     atomic_set(&gsp_clk_exiting, 1);
+    kernel_param_unlock(THIS_MODULE);
+    cancel_work_sync(&gsp_clk_override_work);
 }
 static bool dyn_bar1_p2p = true;
 module_param(dyn_bar1_p2p, bool, 0444);
