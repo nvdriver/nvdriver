@@ -13,39 +13,78 @@ F=${1:?usage: dmabuf_unbind_race_run.sh <file>}
 BDF=${BDF:-0000:01:00.0}
 PY=${PY:-python3}
 D=$REPO/target/unbind_race
+SECS=60
 cd "$REPO" || exit 1
-[ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ] || { echo "nvidia_rs is not bound to $BDF" >&2; exit 1; }
+[ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ] || {
+    echo "nvidia_rs is not bound to $BDF" >&2
+    exit 1
+}
 rm -rf "$D"; mkdir -p "$REPO/target"; mkdir -m 755 "$D" || exit 1
 now() { date +%s.%N; }
 now > "$D/start"
 ROLES="reader rmcall exporter"
 [ "${HOLD:-5}" != 0 ] && ROLES="$ROLES holder"
-[ "${HOLD:-5}" = 0 ] || [ -e /sys/kernel/debug/sync/sw_sync ] || { echo "no /sys/kernel/debug/sync/sw_sync (CONFIG_SW_SYNC)" >&2; exit 1; }
+[ "${HOLD:-5}" = 0 ] || [ -e /sys/kernel/debug/sync/sw_sync ] || {
+    echo "no /sys/kernel/debug/sync/sw_sync (CONFIG_SW_SYNC)" >&2
+    exit 1
+}
 PIDS=
 for role in $ROLES; do
-    timeout -k 5 300 python3 tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0="$BDF" \
-        -- env LD_LIBRARY_PATH="$LIB" HOLD="${HOLD:-5}" NV_RS_FASTSAFETENSORS="${NV_RS_FASTSAFETENSORS:-}" "$PY" "$REPO/tools/dmabuf_unbind_race_test.py" "$role" "$D" "$F" "$LIB/libcuda.so.1" \
-        > "$D/$role.out" 2>&1 &
+    timeout -k 5 300 python3 tools/rmapi_namespace_launcher.py \
+        --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0="$BDF" \
+        -- env LD_LIBRARY_PATH="$LIB" \
+        HOLD="${HOLD:-5}" NV_RS_FASTSAFETENSORS="${NV_RS_FASTSAFETENSORS:-}" \
+        "$PY" "$REPO/tools/dmabuf_unbind_race_test.py" "$role" "$D" "$F" \
+        "$LIB/libcuda.so.1" > "$D/$role.out" 2>&1 &
     PIDS="$PIDS $!"
 done
-running() { for p in $PIDS; do kill -0 "$p" 2>/dev/null && return 0; done; return 1; }
-all_running() { for p in $PIDS; do kill -0 "$p" 2>/dev/null || return 1; done; }
+running() {
+    for p in $PIDS; do
+        kill -0 "$p" 2>/dev/null && return 0
+    done
+    return 1
+}
+all_running() {
+    for p in $PIDS; do
+        kill -0 "$p" 2>/dev/null || return 1
+    done
+}
 i=0
-all_ready() { for role in $ROLES; do [ -e "$D/ready.$role" ] || return 1; done; }
-while [ "$i" -lt 60 ] && ! all_ready; do
-    sleep 1; i=$((i + 1))
+all_ready() {
+    for role in $ROLES; do
+        [ -e "$D/ready.$role" ] || return 1
+    done
+}
+while [ "$i" -lt "${SECS}" ] && ! all_ready; do
+    sleep 1
+    i=$((i + 1))
 done
 
 #shellcheck disable=SC2086
-[ "$i" -lt 60 ] || { echo "the test processes did not start" >&2; touch "$D/stop"; wait $PIDS; cat "$D"/*.out; exit 1; }
+[ "$i" -lt "${SECS}" ] || {
+    echo "the test processes did not start" >&2
+    touch "$D/stop"
+    wait $PIDS
+    cat "$D"/*.out
+    exit 1
+}
 sleep 3
 #shellcheck disable=SC2086
-all_running || { echo "a test process exited before the unbind" >&2; touch "$D/stop"; wait $PIDS; cat "$D"/*.out; exit 1; }
+all_running || {
+    echo "a test process exited before the unbind" >&2
+    touch "$D/stop"
+    wait $PIDS
+    cat "$D"/*.out
+    exit 1
+}
 now > "$D/unbind_start"
 ( echo "$BDF" > /sys/bus/pci/drivers/nvidia_rs/unbind; echo $? > "$D/unbind_rc"; now > "$D/unbind_end" ) &
 i=0
 LIMIT=$(( ${HOLD:-5} + 20 ))
-while [ "$i" -lt "$LIMIT" ] && [ ! -e "$D/unbind_end" ]; do sleep 1; i=$((i + 1)); done
+while [ "$i" -lt "$LIMIT" ] && [ ! -e "$D/unbind_end" ]; do
+    sleep 1
+    i=$((i + 1))
+done
 if [ ! -e "$D/unbind_end" ]; then
     now > "$D/stop_forced"
     echo "unbind still running after $LIMIT s: telling the test processes to stop"
@@ -53,11 +92,17 @@ fi
 touch "$D/stop"
 # The unbind writer is never waited for: a removal that does not return must still be reported.
 i=0
-while [ "$i" -lt 60 ] && { [ ! -e "$D/unbind_end" ] || running; }; do sleep 1; i=$((i + 1)); done
+while [ "$i" -lt "${SECS}" ] && { [ ! -e "$D/unbind_end" ] || running; }; do
+    sleep 1
+    i=$((i + 1))
+done
 FAILED=
 [ -e "$D/unbind_end" ] || FAILED="the unbind did not return"
 [ "$(cat "$D/unbind_rc" 2>/dev/null)" = 0 ] || [ -n "$FAILED" ] || FAILED="the unbind failed"
-running && { echo "test processes still running 60 s after the stop: not waiting for them"; FAILED="${FAILED:-test processes stuck}"; }
+running && {
+    echo "test processes still running ${SECS} s after the stop: not waiting for them"
+    FAILED="${FAILED:-test processes stuck}"
+}
 for p in $PIDS; do
     kill -0 "$p" 2>/dev/null && continue
     wait "$p" || FAILED="${FAILED:-a test process failed (see the EXCEPTION lines)}"
@@ -82,6 +127,12 @@ for role in ("holder", "reader", "rmcall", "exporter"):
             print(f"  {(float(ts) - u0) * 1000:+9.1f} ms  {rest.rstrip()[:200]}")
 PYEOF
 echo "--- kernel log"
-journalctl -k -b --no-pager | grep -q "locking correctness validator" && echo "lockdep is off in this boot: no lockdep claim from this run"
-journalctl -k --since "@$(cut -d. -f1 "$D/start")" --no-pager | grep -E "KASAN|lockdep|locking correctness|circular|hung_task|blocked for more|BUG:|WARNING:|Oops|nvidia_rs.*(remov|revok|dmabuf)" | cut -c1-240 | tail -40
-[ -z "$FAILED" ] || { echo "FAIL: $FAILED" >&2; exit 1; }
+journalctl -k -b --no-pager | grep -q "locking correctness validator" &&
+    echo "lockdep is off in this boot: no lockdep claim from this run"
+journalctl -k --since "@$(cut -d. -f1 "$D/start")" --no-pager | \
+    grep -E "KASAN|lockdep|locking correctness|circular|hung_task|blocked for more|BUG:|WARNING:|Oops|nvidia_rs.*(remov|revok|dmabuf)" | \
+    cut -c1-240 | tail -40
+[ -z "$FAILED" ] || {
+    echo "FAIL: $FAILED" >&2
+    exit 1
+}
