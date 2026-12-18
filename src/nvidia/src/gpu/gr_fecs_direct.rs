@@ -105,16 +105,17 @@ pub fn fecs2_reset<I: Io>(io: &mut I) {
 }
 
 /// The word iterator of the original: `count = rounded_bytes >> 2` words, the
-/// tail below a full word zero-padded in a stack copy (never read past the
-/// borrowed region).
+/// tail below a full word zero-padded (never read past the borrowed region).
+/// Byte-at-a-time so no memcpy reaches the kernel object.
 fn words(image: &[u8], rounded_bytes: u32) -> impl Iterator<Item = u32> + '_ {
     let words = (rounded_bytes >> 2) as usize;
     (0..words).map(move |index| {
         let at = index * 4;
-        let mut word = [0u8; 4];
-        let take = (image.len() - at).min(4);
-        word[..take].copy_from_slice(&image[at..at + take]);
-        u32::from_le_bytes(word)
+        let mut word = 0u32;
+        for (lane, byte) in image[at..].iter().take(4).enumerate() {
+            word |= u32::from(*byte) << (8 * lane);
+        }
+        word
     })
 }
 
@@ -138,7 +139,10 @@ pub fn fecs_direct_load<I: Io>(io: &mut I, fecs: &Engine<'_>) -> FecsLoadNotes {
     io.write32(FECS_IMEM_LINE, 0);
     let mut imem_words = 0u32;
     let mut line = 0u32;
-    for word in words(fecs.instructions.region.bytes, fecs.instructions.rounded_bytes) {
+    for word in words(
+        fecs.instructions.region.bytes,
+        fecs.instructions.rounded_bytes,
+    ) {
         io.write32(FECS_IMEM_DATA, word);
         imem_words += 1;
         if imem_words & 63 == 0 {

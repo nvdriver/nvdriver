@@ -3125,13 +3125,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             let golden = if gm200_golden {
                 let pack = legacy_fw.as_ref().ok().and_then(|l| l.pack().ok());
-                let lists = match (pack, netlist.as_mut()) {
+                let feed = match (pack, netlist.as_mut()) {
                     (Some(pack), Some(buf)) => netlist_descriptor_for(profile.id)
-                        .and_then(|d| gm200_netlist_lists(&pack, buf.as_mut_slice(), d)),
+                        .and_then(|d| gm200_netlist_feed(&pack, buf.as_mut_slice(), d, profile.id)),
                     _ => None,
                 };
-                nv_rs_stage_mark(pci, 73, u32::from(lists.is_some()));
-                crate::rmapi_engine::LegacyGolden::Gm200(lists)
+                nv_rs_stage_mark(pci, 73, u32::from(feed.is_some()));
+                crate::rmapi_engine::LegacyGolden::Gm200(feed)
             } else {
                 crate::rmapi_engine::LegacyGolden::NotApplicable
             };
@@ -3874,4 +3874,35 @@ fn gm200_netlist_lists<'a>(
 ) -> Option<nv_rs_core::gpu::golden_run_gm200::Lists<'a>> {
     let output: &'a [u8] = gm200_netlist_decode(pack, out, descriptor)?;
     nv_rs_core::gpu::golden_run_gm200::lists(output)
+}
+
+/// The decoded netlist split into the golden's payloads: the replay lists and
+/// the FECS engine view (the direct non-LS loader's input). The GPCCS view is
+/// not carried: the driver writes no GPCCS image (`gr_fecs_direct`), FECS
+/// does.
+fn gm200_netlist_feed<'a>(
+    pack: &firmware_pack_core::Pack<'_>,
+    out: &'a mut [u8],
+    descriptor: u32,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+) -> Option<crate::rmapi_engine::GoldenFeed<'a>> {
+    use nv_rs_core::gpu::gr_images::{Architecture, Images};
+    use nv_rs_core::gpu::wpr_blob;
+    use nv_rs_core::gpu::{gr_netlist, golden_run_gm200};
+    let decoded: &'a [u8] = gm200_netlist_decode(pack, out, descriptor)?;
+    let lists = golden_run_gm200::lists(decoded)?;
+    let selection = wpr_blob::netlist_selection(chip)?;
+    let netlist = gr_netlist::Netlist::parse(
+        decoded,
+        gr_netlist::Limits {
+            max_bytes: decoded.len(),
+            max_regions: 4096,
+        },
+    )
+    .ok()?;
+    let images = Images::from_selected(&netlist, selection.slot, Architecture::Falcon).ok()?;
+    Some(crate::rmapi_engine::GoldenFeed {
+        lists,
+        fecs: images.fecs,
+    })
 }

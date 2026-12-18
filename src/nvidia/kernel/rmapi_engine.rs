@@ -4270,8 +4270,10 @@ impl LiveEngine {
         // Fail closed: GM200 is exposed only with a FECS-saved golden image. A failed
         // creation (no netlist, no context, GR refused) is returned to the caller, which
         // then neither parks nor signals readiness, so a later open retries the bring-up.
-        if let LegacyGolden::Gm200(lists) = golden {
-            if !self.create_golden_gm200(ctx_vram, main_sz, lists) {
+        if let LegacyGolden::Gm200(feed) = golden {
+            let lists = feed.map(|f| f.lists);
+            let fecs = feed.map(|f| f.fecs);
+            if !self.create_golden_gm200(ctx_vram, main_sz, lists, fecs) {
                 self.deactivate();
                 return Err(-5);
             }
@@ -4288,16 +4290,18 @@ impl LiveEngine {
         ctx_vram: Option<u64>,
         ctx_bytes: u64,
         lists: Option<nv_rs_core::gpu::golden_run_gm200::Lists<'_>>,
+        fecs: Option<nv_rs_core::gpu::gr_images::Engine<'_>>,
     ) -> bool {
         let pci = self.pci;
         let mut memory = nv_rs_core::gpu::golden_channel_gm200::Backings::default();
-        let out = match (ctx_vram, lists) {
-            (Some(ctx), Some(lists)) => {
+        let out = match (ctx_vram, lists, fecs) {
+            (Some(ctx), Some(lists), Some(fecs)) => {
                 let mut out = nv_rs_core::gpu::golden_run_gm200::run(
                     self,
                     ctx,
                     ctx_bytes,
                     &lists,
+                    &fecs,
                     &mut memory,
                 );
                 if out.status == NvStatus::OK && !self.legacy_runtime_ctx_setup(&memory) {
@@ -5042,8 +5046,18 @@ pub enum LegacyGolden<'a> {
     /// Not built for this chip or mode: the engine activates without a golden image.
     NotApplicable,
     /// GM200 with the PMU RTOS (maxwell_wpr=2): required, with the netlist lists when
-    /// they could be loaded. The engine stays inactive when this fails.
-    Gm200(Option<nv_rs_core::gpu::golden_run_gm200::Lists<'a>>),
+    /// they could be loaded. The engine stays inactive when this fails. GM204
+    /// (non-LS, any wpr) arms the same way and additionally carries the FECS
+    /// engine view for the direct image load (`gr_fecs_direct`).
+    Gm200(Option<GoldenFeed<'a>>),
+}
+
+/// The netlist-derived payloads the golden run consumes: the three replay
+/// lists and the FECS instruction/data image (`gr_images::Images::fecs`).
+#[derive(Clone, Copy)]
+pub struct GoldenFeed<'a> {
+    pub lists: nv_rs_core::gpu::golden_run_gm200::Lists<'a>,
+    pub fecs: nv_rs_core::gpu::gr_images::Engine<'a>,
 }
 
 /// GM200 test channel diagnostics as bring-up notes 0x4348_0015 + index.

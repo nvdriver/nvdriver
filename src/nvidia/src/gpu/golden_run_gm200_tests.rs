@@ -114,6 +114,16 @@ fn lists_fixed() -> Lists<'static> {
     }
 }
 
+fn fecs_fixed() -> crate::gpu::gr_images::Engine<'static> {
+    // A minimal (empty) image; the loader still exercises its ctrl/line/
+    // zero-fill/hook/start sequence through the fake.
+    let empty: &'static [u8] = &[];
+    crate::gpu::gr_images::Engine {
+        instructions: crate::gpu::gr_images::test_hooks::segment(empty, 1),
+        data: crate::gpu::gr_images::test_hooks::segment(empty, 0),
+    }
+}
+
 fn no_gr_writes(f: &Fake) -> bool {
     f.regs.is_empty() && f.vram.is_empty()
 }
@@ -126,6 +136,7 @@ fn m40_run_completes_and_binds_the_scratch_space() {
         CTX,
         0x6_a500,
         &lists_fixed(),
+        &fecs_fixed(),
         &mut Backings::default(),
     );
     assert_eq!((out.status, out.step), (NvStatus::OK, 7));
@@ -154,6 +165,7 @@ fn pri_error_on_gpc_count_refuses_before_any_write() {
         CTX,
         0x6_a500,
         &lists_fixed(),
+        &fecs_fixed(),
         &mut Backings::default(),
     );
     assert_eq!(
@@ -172,6 +184,7 @@ fn pes_with_three_tpcs_is_refused() {
         CTX,
         0x6_a500,
         &lists_fixed(),
+        &fecs_fixed(),
         &mut Backings::default(),
     );
     assert_eq!(
@@ -194,6 +207,7 @@ fn full_five_gpc_layout_builds_through_the_generic_fallback() {
             CTX,
             0x6_a500,
             &lists_fixed(),
+            &fecs_fixed(),
             &mut Backings::default()
         )
         .status,
@@ -210,6 +224,7 @@ fn short_vram_is_refused_before_gr() {
         CTX,
         0x6_a500,
         &lists_fixed(),
+        &fecs_fixed(),
         &mut Backings::default(),
     );
     assert_eq!(out.status, crate::rmapi::status::NO_MEMORY);

@@ -49,8 +49,7 @@ fn entry(offset: u32, value: u32) -> (u32, u32) {
 #[test]
 fn write_sequence_matches_the_original() {
     let data: Vec<u8> = (0u32..3).flat_map(|w| w.to_le_bytes()).collect();
-    let instructions: Vec<u8> =
-        (0u32..130).flat_map(|w| w.to_le_bytes()).collect();
+    let instructions: Vec<u8> = (0u32..130).flat_map(|w| w.to_le_bytes()).collect();
     let fecs = engine(&instructions, &data);
     let mut io = Log {
         capacity_byte: 8, // 8 * 256 = 2048 bytes
@@ -81,10 +80,7 @@ fn write_sequence_matches_the_original() {
     for word in 0..130u32 {
         expected.push(entry(fecs::FECS_IMEM_DATA, word));
         if (word + 1) % 64 == 0 {
-            expected.push(entry(
-                fecs::FECS_IMEM_LINE,
-                (word + 1) / 64,
-            ));
+            expected.push(entry(fecs::FECS_IMEM_LINE, (word + 1) / 64));
         }
     }
     // Zero-fill from 520 bytes to 1024: offsets 520..1024, bumps at 768
@@ -109,8 +105,7 @@ fn line_counter_continues_into_the_zero_fill() {
     let data: Vec<u8> = std::vec![];
     // 128 words = 512 bytes; bound = (512 & !0xff) + 0x200 = 1024; capacity
     // large. Zero-fill 512..1024 bumps lines at 512 (line 2), 768 (3).
-    let instructions: Vec<u8> =
-        (0u32..128).flat_map(|w| w.to_le_bytes()).collect();
+    let instructions: Vec<u8> = (0u32..128).flat_map(|w| w.to_le_bytes()).collect();
     let fecs = engine(&instructions, &data);
     let mut io = Log {
         capacity_byte: 64,
@@ -124,7 +119,11 @@ fn line_counter_continues_into_the_zero_fill() {
         .filter(|(o, _)| *o == fecs::FECS_IMEM_LINE)
         .map(|(_, v)| *v)
         .collect();
-    assert_eq!(lines, std::vec![0, 1, 2, 3, 4], "load bumps then fill bumps");
+    assert_eq!(
+        lines,
+        std::vec![0, 1, 2, 3, 4],
+        "load bumps then fill bumps"
+    );
 }
 
 /// An empty instruction image takes the `62a1d0` path: bound = min(capacity,
@@ -191,8 +190,7 @@ fn zero_fill_skipped_when_capacity_below_loaded() {
 #[test]
 fn aligned_loaded_adds_one_line() {
     let data: Vec<u8> = std::vec![];
-    let instructions: Vec<u8> =
-        (0u32..128).flat_map(|w| w.to_le_bytes()).collect(); // 512 bytes
+    let instructions: Vec<u8> = (0u32..128).flat_map(|w| w.to_le_bytes()).collect(); // 512 bytes
     let fecs = engine(&instructions, &data);
     let mut io = Log {
         capacity_byte: 0xff,
@@ -270,8 +268,14 @@ fn gm204_netlist_regions_load() {
         },
     )
     .expect("unpack GM204 netlist");
-    let netlist = gr_netlist::Netlist::parse(&out, Limits { max_bytes: n, max_regions: 4096 })
-        .expect("parse GM204 netlist");
+    let netlist = gr_netlist::Netlist::parse(
+        &out,
+        Limits {
+            max_bytes: n,
+            max_regions: 4096,
+        },
+    )
+    .expect("parse GM204 netlist");
     let images = Images::from_selected(&netlist, GM204_NETLIST.slot, Architecture::Falcon)
         .expect("slot 1 images");
     assert!(!images.fecs.instructions.region.bytes.is_empty());
