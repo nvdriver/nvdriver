@@ -754,16 +754,19 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     enum ConfirmHbmPostCommit {
         None,
         Clear,
-        Stamp { baseline_ndiv: u16 },
+        Stamp,
     }
     struct ClearedMarkers {
         gpu_id: String,
+        gpu_bdf: String,
+        gpu_family: GpuFamily,
         clear_hbm_restore: bool,
         clear_gpc_restore: bool,
         clear_sync_hbm: bool,
         clear_sync_gpc: bool,
         confirm_hbm: ConfirmHbmPostCommit,
         hbm_param: Option<&'static str>,
+        gpc_param: Option<&'static str>,
     }
     let mut cleared_markers: Vec<ClearedMarkers> = Vec::new();
     // Autonomous backoff sync targets to re-check against live clock BEFORE mutating `pending_maps`.
@@ -909,14 +912,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                                 if v == 0 {
                                     confirm_hbm = ConfirmHbmPostCommit::Clear;
                                 } else {
-                                    let baseline_ndiv = backend
-                                        .read_hwmon(&gpu.bdf)
-                                        .mem_clock_mhz
-                                        .and_then(|mhz| {
-                                            gpu.family.hbm_rung_for_mhz(mhz, HBM_CLOCK_TOL_MHZ)
-                                        })
-                                        .unwrap_or(0);
-                                    confirm_hbm = ConfirmHbmPostCommit::Stamp { baseline_ndiv };
+                                    confirm_hbm = ConfirmHbmPostCommit::Stamp;
                                 }
                             }
                         }
@@ -959,17 +955,28 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                                         gpu.family.hbm_rung_for_mhz(live_mhz, HBM_CLOCK_TOL_MHZ);
                                     let cur_boot = backend.current_boot_id();
                                     if prof.pending_confirm_hbm_same_boot(cur_boot.as_deref()) {
-                                        let moved_off_baseline = prof.pending_confirm_hbm_baseline
+                                        // Only treat a same-boot departure below target as backoff
+                                        // of `prof.hbm_ndiv` when the recorded baseline was already
+                                        // strictly below `prof.hbm_ndiv` (e.g. stock 65 -> driver
+                                        // applied 78 -> backed off to 74). If the baseline was
+                                        // above target (e.g. still at crashed 82), a drop below 78
+                                        // may be a pre-apply backoff from 82, so re-baseline
+                                        // without blacklisting `prof.hbm_ndiv`.
+                                        let moved_off_lower_baseline = prof
+                                            .pending_confirm_hbm_baseline
                                             != 0
+                                            && prof.pending_confirm_hbm_baseline < prof.hbm_ndiv
                                             && live_rung.is_some_and(|r| {
                                                 r < prof.hbm_ndiv
                                                     && r != prof.pending_confirm_hbm_baseline
                                             });
-                                        if moved_off_baseline {
+                                        if moved_off_lower_baseline {
                                             prof.clear_pending_confirm_hbm();
                                             store_dirty = true;
                                             allow_backoff_check = true;
-                                        } else if prof.pending_confirm_hbm_baseline == 0 {
+                                        } else if prof.pending_confirm_hbm_baseline == 0
+                                            || prof.pending_confirm_hbm_baseline >= prof.hbm_ndiv
+                                        {
                                             if let Some(rung) = live_rung {
                                                 prof.pending_confirm_hbm_baseline = rung;
                                                 store_dirty = true;
@@ -1043,10 +1050,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                         let map = pending_maps.get_mut(hbm_param).expect("loaded above");
                         map.set_exact(&gpu.bdf, prof.hbm_ndiv)?;
                         if prof.pending_confirm_hbm && cur_effective != Some(prof.hbm_ndiv) {
-                            let baseline_ndiv = sampled_live_mhz
-                                .and_then(|mhz| gpu.family.hbm_rung_for_mhz(mhz, HBM_CLOCK_TOL_MHZ))
-                                .unwrap_or(0);
-                            confirm_hbm = ConfirmHbmPostCommit::Stamp { baseline_ndiv };
+                            confirm_hbm = ConfirmHbmPostCommit::Stamp;
                         }
                         if prof.pending_sync_hbm {
                             if can_force_write_hbm(filter_gpu, map, &gpu.bdf) {
@@ -1106,12 +1110,15 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
         {
             cleared_markers.push(ClearedMarkers {
                 gpu_id: gpu.id.clone(),
+                gpu_bdf: gpu.bdf.clone(),
+                gpu_family: gpu.family,
                 clear_hbm_restore,
                 clear_gpc_restore,
                 clear_sync_hbm,
                 clear_sync_gpc,
                 confirm_hbm,
                 hbm_param: gpu.family.hbm_map_param(),
+                gpc_param: gpu.family.gpc_map_param(),
             });
         }
     }
@@ -1150,7 +1157,11 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     // When any GPU on a shared HBM map deferred its backoff update, suppress identical forced
     // rewrites on that map so the kernel does not treat the generation bump as a fresh explicit
     // request for the deferred GPU, and retain the HBM sync/restore markers that depended on it.
+    // Record per-parameter success/failure so a later map write failure (e.g. GPC) still
+    // acknowledges an already-committed map (e.g. HBM) without clearing the failed map's markers.
     let mut committed_params: BTreeSet<&'static str> = BTreeSet::new();
+    let mut failed_params: BTreeSet<&'static str> = BTreeSet::new();
+    let mut first_write_err: Option<io::Error> = None;
     for (param, map) in &pending_maps {
         let unchanged = initial_maps.get(param).is_some_and(|orig| orig == map);
         if unchanged && (!force_write_params.contains(param) || deferred_hbm_params.contains(param))
@@ -1165,10 +1176,17 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
             }
             continue;
         }
-        backend
-            .write_sysfs_map(param, map)
-            .map_err(|e| e.io_error)?;
-        committed_params.insert(param);
+        match backend.write_sysfs_map(param, map) {
+            Ok(()) => {
+                committed_params.insert(param);
+            }
+            Err(e) => {
+                failed_params.insert(param);
+                if first_write_err.is_none() {
+                    first_write_err = Some(e.io_error);
+                }
+            }
+        }
     }
 
     // Verify retirement and reset completion AFTER the HBM recheck and map commit so a deferred
@@ -1245,39 +1263,83 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
         }
     }
     for m in cleared_markers {
+        let hbm_ok = m.hbm_param.is_none_or(|p| !failed_params.contains(p));
+        let gpc_ok = m.gpc_param.is_none_or(|p| !failed_params.contains(p));
         if let Some(prof) = store.profiles.get_mut(&m.gpu_id) {
-            if m.clear_hbm_restore {
+            if m.clear_hbm_restore && hbm_ok {
                 prof.pending_restore_hbm = None;
                 store_dirty = true;
             }
-            if m.clear_gpc_restore {
+            if m.clear_gpc_restore && gpc_ok {
                 prof.pending_restore_gpc = None;
                 store_dirty = true;
             }
-            if m.clear_sync_hbm {
+            if m.clear_sync_hbm && hbm_ok {
                 prof.pending_sync_hbm = false;
                 store_dirty = true;
             }
-            if m.clear_sync_gpc {
+            if m.clear_sync_gpc && gpc_ok {
                 prof.pending_sync_gpc = false;
                 store_dirty = true;
             }
-            match m.confirm_hbm {
-                ConfirmHbmPostCommit::None => {}
-                ConfirmHbmPostCommit::Clear => {
-                    if m.clear_hbm_restore {
-                        prof.clear_pending_confirm_hbm();
-                        store_dirty = true;
+            if hbm_ok {
+                match m.confirm_hbm {
+                    ConfirmHbmPostCommit::None => {}
+                    ConfirmHbmPostCommit::Clear => {
+                        if m.clear_hbm_restore {
+                            prof.clear_pending_confirm_hbm();
+                            store_dirty = true;
+                        }
                     }
-                }
-                ConfirmHbmPostCommit::Stamp { baseline_ndiv } => {
-                    if m.hbm_param.is_some_and(|p| committed_params.contains(p)) {
-                        prof.stamp_pending_confirm_hbm(baseline_ndiv, backend.current_boot_id());
-                        store_dirty = true;
+                    ConfirmHbmPostCommit::Stamp => {
+                        // Mirror `HbmWriteTracker::observe`: only stamp this GPU when the
+                        // committed map actually targeted it (its effective entry changed, OR
+                        // the full map was an explicit identical rewrite rather than a sibling
+                        // GPU mutation).
+                        let hbm_targeted_gpu = m.hbm_param.is_some_and(|p| {
+                            if !committed_params.contains(p) {
+                                return false;
+                            }
+                            let orig_map = initial_maps.get(p);
+                            let new_map = pending_maps.get(p);
+                            let orig_eff = orig_map.and_then(|map| map.effective_value(&m.gpu_bdf));
+                            let new_eff = new_map.and_then(|map| map.effective_value(&m.gpu_bdf));
+                            orig_eff != new_eff
+                                || orig_map.is_some_and(|o| new_map.is_some_and(|n| o == n))
+                        });
+                        if hbm_targeted_gpu {
+                            let post_mhz = backend.read_hwmon(&m.gpu_bdf).mem_clock_mhz;
+                            if post_mhz.is_some_and(|mhz| {
+                                prof.hbm_ndiv != 0
+                                    && hbm_clock_matches_target(m.gpu_family, mhz, prof.hbm_ndiv)
+                            }) {
+                                prof.clear_pending_confirm_hbm();
+                            } else {
+                                let baseline_ndiv = post_mhz
+                                    .and_then(|mhz| {
+                                        m.gpu_family.hbm_rung_for_mhz(mhz, HBM_CLOCK_TOL_MHZ)
+                                    })
+                                    .unwrap_or(0);
+                                prof.stamp_pending_confirm_hbm(
+                                    baseline_ndiv,
+                                    backend.current_boot_id(),
+                                );
+                            }
+                            store_dirty = true;
+                        }
                     }
                 }
             }
         }
+    }
+
+    if let Some(err) = first_write_err {
+        // Persist any partial progress (e.g. HBM succeeded before GPC failed) before returning
+        // the write error so retry does not re-issue already-acknowledged map requests.
+        if store_dirty {
+            let _ = save_if_enabled(store, state_path);
+        }
+        return Err(err);
     }
 
     Ok((applied, store_dirty))
@@ -4601,15 +4663,25 @@ mod tests {
         );
         assert_eq!(p2.hbm_ndiv, 78);
 
-        // Run 3: driver applied 78 then backed off to 74 (999 MHz) while tuner was stopped ->
-        // even without advancing monotonic clock, moving off baseline 82 to 74 (< 78) MUST end
-        // confirmation protection and demote 78 -> 74.
-        backend.hwmon.get_mut("0000:81:00.0").unwrap().mem_clock_mhz = Some(999);
+        // Run 3: if 82 backed off directly to stock 65 (877 MHz) before 78 ran, baseline was
+        // still >= target (82), so we MUST re-baseline to 65 without blacklisting 78!
+        backend.hwmon.get_mut("0000:81:00.0").unwrap().mem_clock_mhz = Some(877);
         reconcile_and_apply(&mut backend, &mut store, None).unwrap();
         let p3 = store.profiles.get("dsn:0000000000001060").unwrap();
-        assert!(!p3.pending_confirm_hbm);
-        assert_eq!(p3.hbm_min_bad_ndiv, 78);
-        assert_eq!(p3.hbm_ndiv, 74);
+        assert!(p3.pending_confirm_hbm);
+        assert_eq!(p3.hbm_min_bad_ndiv, 82);
+        assert_eq!(p3.hbm_ndiv, 78);
+        assert_eq!(p3.pending_confirm_hbm_baseline, 65);
+
+        // Run 4: now that baseline is strictly below target (65 < 78), observing 74 (999 MHz)
+        // proves the driver applied 78 and backed off to 74 while the tuner was stopped -> MUST
+        // end confirmation protection and demote 78 -> 74.
+        backend.hwmon.get_mut("0000:81:00.0").unwrap().mem_clock_mhz = Some(999);
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p4 = store.profiles.get("dsn:0000000000001060").unwrap();
+        assert!(!p4.pending_confirm_hbm);
+        assert_eq!(p4.hbm_min_bad_ndiv, 78);
+        assert_eq!(p4.hbm_ndiv, 74);
         assert_eq!(
             backend
                 .maps
@@ -4731,5 +4803,124 @@ mod tests {
         assert!(!p_cal.pending_confirm_hbm);
         assert_eq!(p_cal.pending_confirm_hbm_baseline, 0);
         assert_eq!(p_cal.pending_confirm_hbm_boot_id, None);
+    }
+
+    #[test]
+    fn hbm_acknowledgment_survives_gpc_write_failure_and_ignores_sibling_map_mutation() {
+        let state_path = std::env::temp_dir().join(format!(
+            "nvdriver_tune_partial_ack_test_{}.conf",
+            crate::sys::current_pid()
+        ));
+        let _ = std::fs::remove_file(&state_path);
+
+        // 1. HBM restore succeeds, then GPC map write fails -> HBM restore MUST be cleared,
+        //    HBM confirmation baseline stamped, and persisted to disk while GPC restore stays
+        //    pending so retry does not re-issue the acknowledged HBM write.
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x1063, 78, 190);
+        let mut hbm_map = BdfClockMap::default();
+        hbm_map.set_exact("0000:81:00.0", 82).unwrap();
+        backend.maps.insert("v100_hbm_ndiv_map".into(), hbm_map);
+        let mut gpc_map = BdfClockMap::default();
+        gpc_map.set_exact("0000:81:00.0", 190).unwrap();
+        backend.maps.insert("v100_p0_gpc_ndiv_map".into(), gpc_map);
+        backend.hwmon.insert(
+            "0000:81:00.0".into(),
+            HwmonSample {
+                mem_clock_mhz: Some(877),
+                gpc_clock_mhz: Some(1290),
+                gpu_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                temp_c: Some(40),
+                power_mw: Some(50_000),
+            },
+        );
+        backend.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), false));
+
+        let mut store = ProfileStore::new();
+        let mut prof = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof.status = ProfileStatus::Demoted;
+        prof.hbm_ndiv = 78;
+        prof.hbm_min_bad_ndiv = 82;
+        prof.pending_restore_hbm = Some(RestoreTarget::Set(78));
+        prof.pending_confirm_hbm = true;
+        prof.gpc_ndiv = 184;
+        prof.pending_restore_gpc = Some(RestoreTarget::Set(184));
+        store.profiles.insert(prof.id.clone(), prof);
+
+        assert!(reconcile_and_apply(&mut backend, &mut store, Some(&state_path)).is_err());
+        let persisted = ProfileStore::load(&state_path).unwrap();
+        let p = persisted.profiles.get("dsn:0000000000001063").unwrap();
+        assert_eq!(
+            p.pending_restore_hbm, None,
+            "HBM restore must be acknowledged"
+        );
+        assert!(p.pending_confirm_hbm);
+        assert_eq!(p.pending_confirm_hbm_baseline, 65);
+        assert_eq!(
+            p.pending_restore_gpc,
+            Some(RestoreTarget::Set(184)),
+            "failed GPC restore must remain pending"
+        );
+
+        // 2. Sibling GPU mutation on shared HBM map: GPU A already has 78 in the map while GPU B
+        //    changes 82 -> 78 -> committing the shared map targets only B, NOT A.
+        backend.gpus.push(DiscoveredGpu {
+            bdf: "0000:82:00.0".into(),
+            id: "dsn:0000000000001064".into(),
+            dsn: Some(0x1064),
+            uuid: None,
+            minor: Some(1),
+            pci_device: 0x1db5,
+            family: GpuFamily::Gv100,
+        });
+        backend
+            .maps
+            .get_mut("v100_hbm_ndiv_map")
+            .unwrap()
+            .set_exact("0000:82:00.0", 82)
+            .unwrap();
+        backend.hwmon.insert(
+            "0000:82:00.0".into(),
+            HwmonSample {
+                mem_clock_mhz: Some(877),
+                gpc_clock_mhz: Some(1290),
+                gpu_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                temp_c: Some(40),
+                power_mw: Some(50_000),
+            },
+        );
+        let mut store_shared = ProfileStore::new();
+        let mut prof_a = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof_a.status = ProfileStatus::Demoted;
+        prof_a.hbm_ndiv = 78;
+        prof_a.pending_restore_hbm = Some(RestoreTarget::Set(78));
+        prof_a.pending_confirm_hbm = true;
+        let mut prof_b = GpuProfile::new_for_gpu(&backend.gpus[1]);
+        prof_b.status = ProfileStatus::Demoted;
+        prof_b.hbm_ndiv = 78;
+        prof_b.pending_restore_hbm = Some(RestoreTarget::Set(78));
+        prof_b.pending_confirm_hbm = true;
+        store_shared.profiles.insert(prof_a.id.clone(), prof_a);
+        store_shared.profiles.insert(prof_b.id.clone(), prof_b);
+
+        reconcile_and_apply(&mut backend, &mut store_shared, None).unwrap();
+        let pa = store_shared.profiles.get("dsn:0000000000001063").unwrap();
+        let pb = store_shared.profiles.get("dsn:0000000000001064").unwrap();
+        assert_eq!(
+            pa.pending_confirm_hbm_baseline, 0,
+            "GPU A was not targeted by sibling GPU B's map change"
+        );
+        assert_eq!(pa.pending_confirm_hbm_boot_id, None);
+        assert_eq!(
+            pb.pending_confirm_hbm_baseline, 65,
+            "GPU B's effective entry changed so B must be stamped"
+        );
+        assert_eq!(
+            pb.pending_confirm_hbm_boot_id.as_deref(),
+            Some("mock-boot-1")
+        );
+
+        let _ = std::fs::remove_file(&state_path);
     }
 }
