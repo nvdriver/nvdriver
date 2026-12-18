@@ -79,6 +79,7 @@ unsafe extern "C" {
     fn nv_rs_dyn_bar1_p2p() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
+    fn nv_rs_pci_relaxed_ordering_mode() -> u32;
     fn nv_rs_ga100_hbm_ndiv() -> u32;
     fn nv_rs_ga100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_arch_log(
@@ -3786,12 +3787,14 @@ impl Ga10xGsp {
             );
         }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
+        // SAFETY: read-only module parameter accessor returning `NVreg_EnablePCIERelaxedOrderingMode`.
+        let ro_mode = unsafe { nv_rs_pci_relaxed_ordering_mode() };
         let reg_opts = fw::BootRegistryOptions {
             enable_resizable_bar: true,
             enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
             disable_ecc: unsafe { nv_rs_disable_ecc() },
-            ..fw::BootRegistryOptions::default()
+            enable_pcie_relaxed_ordering: ro_mode != 0,
         };
         if reg_opts.disable_ecc {
             self.note(
@@ -3802,7 +3805,16 @@ impl Ga10xGsp {
                 0,
             );
         }
-        let table = self.build_merged_registry(&info, Some(&reg_opts))?;
+        if ro_mode != 0 {
+            self.note(
+                b"SET_REGISTRY: RmSetPCIERelaxedOrdering=1 requested (mode)\0",
+                u64::from(ro_mode),
+                0,
+                0,
+                0,
+            );
+        }
+        let table = self.build_merged_registry(&info, Some(&reg_opts), false)?;
         let mut r = Bytes::zeroed(table.as_ref().packed_size())?;
         let n = fw::write_registry_from_table(r.get(), table.as_ref()).map_err(fw_errno)?;
         self.send(function::SET_REGISTRY, &r.get()[..n])
@@ -3813,6 +3825,7 @@ impl Ga10xGsp {
         &self,
         info: &PciInfo,
         boot_opts: Option<&fw::BootRegistryOptions>,
+        gmc_relaxed_ordering: bool,
     ) -> Result<Heap<nv_rs_core::gpu::registry_options::MergedDwordTable>, i32> {
         use nv_rs_core::gpu::gv100::load::access::PciAddress;
         use nv_rs_core::gpu::registry_options::MergedDwordTable;
@@ -3823,7 +3836,7 @@ impl Ga10xGsp {
         if let Some(opts) = boot_opts {
             fw::populate_boot_registry(table.get(), opts);
         } else {
-            gsp_gmc::populate_boot_registry(table.get());
+            gsp_gmc::populate_boot_registry_with_options(table.get(), gmc_relaxed_ordering);
         }
         let (_, global, per_device) = crate::irq::module_registry_options();
         if !global.is_empty() || !per_device.is_empty() {
@@ -5590,7 +5603,18 @@ impl Ga10xGsp {
             b.get()[0x380] != 0
         };
         let s = Self::build_system_info_gmc(&info, &self.boot_id, self.fw_family, primary);
-        let table = self.build_merged_registry(&info, None)?;
+        // SAFETY: read-only module parameter accessor returning `NVreg_EnablePCIERelaxedOrderingMode`.
+        let ro_mode = unsafe { nv_rs_pci_relaxed_ordering_mode() };
+        if ro_mode != 0 {
+            self.note(
+                b"gmc: RmSetPCIERelaxedOrdering=1 requested (mode)\0",
+                u64::from(ro_mode),
+                0,
+                0,
+                0,
+            );
+        }
+        let table = self.build_merged_registry(&info, None, ro_mode != 0)?;
         // The 580 path's automatic feature-unlock switches (`disable_ecc`, `dyn_bar1_p2p`,
         // `unpriv_profiling`) are not auto-injected on GMCAPI because open GMC trees do not
         // verify those keys; explicitly passed `NVreg_RegistryDwords` /
