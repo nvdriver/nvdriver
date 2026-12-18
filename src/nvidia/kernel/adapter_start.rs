@@ -2775,8 +2775,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 // maxwell_wpr needs a valid firmware pack; without it the WPR stage would
                 // be skipped and the bring-up would continue without WPR. The pack stays
-                // optional when WPR is off.
+                // optional when WPR is off. Chip-gated like the compose below: on GM204
+                // the pack is not required because wpr != 0 is refused outright.
                 if profile.id.is_maxwell_gen2()
+                    && pmu_rtos_chip(profile.id)
                     && unsafe { nv_rs_maxwell_wpr() } != 0
                     && !legacy_fw.as_ref().is_ok_and(|l| l.pack().is_ok())
                 {
@@ -2787,7 +2789,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     if let Ok(pack) = loaded.pack() {
                         unsafe { nv_rs_stage_mark(pci, 32, 0); }
                         let mut acr_already_done = false;
+                        // The WPR compose (and with it the whole ACR/LS stage) is a
+                        // `pmu_rtos_chip` construct: stock installs the PMU-LS bundle
+                        // getter only for HAL chips 0x1a/0x1b/0x1c and has no FECS/GPCCS
+                        // LS records on GM204 (RESULTS.md 2b/2c), so GM204 never enters
+                        // this block at any `maxwell_wpr` value.
                         let wpr = if profile.id.is_maxwell_gen2()
+                            && pmu_rtos_chip(profile.id)
                             && unsafe { nv_rs_maxwell_wpr() } != 0
                         {
                             // GR must be out of reset for the ACR to load FECS/GPCCS.
@@ -2934,6 +2942,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         } else {
                             None
                         };
+                        // `maxwell_wpr != 0` on a chip without the stock PMU-LS/LS
+                        // records (GM204) is refused, not ignored: the LS images stock
+                        // never builds would mislead a run that expected ACR behavior.
                         if unsafe { nv_rs_maxwell_wpr() } != 0
                             && profile.id.is_maxwell_gen2()
                             && wpr.is_none()
@@ -2941,7 +2952,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         {
                             return Err(-5);
                         }
-                        let acr_run = if acr_already_done {
+                        // Stock drives the ACR/LS stage only where the PMU-LS bundle
+                        // getter exists (`_nv006035rm`, chips 0x1a/0x1b/0x1c). GM204
+                        // constructs the ACR object but loads no LS falcons with it —
+                        // its FECS/GPCCS boot directly (non-LS), so the ACR must not run.
+                        let acr_run = if acr_already_done || !pmu_rtos_chip(profile.id) {
                             Ok(None)
                         } else {
                             run_legacy_acr_hs_falcon(
