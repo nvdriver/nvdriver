@@ -309,7 +309,7 @@ pub fn parse_pci_address(input: &[u8]) -> Option<PciAddress> {
 /// Iterates every user-supplied `(raw_name, dword_value)` applying to `device`:
 /// first all valid global `NVreg_RegistryDwords`, then BDF-matched entries from
 /// `NVreg_RegistryDwordsPerDevice` (skipping `pci=...` selectors and resetting the
-/// active target on any invalid or non-matching `pci=...` selector).
+/// active target on any malformed, empty, invalid, or non-matching `pci` selector).
 pub fn for_each_device_dword<F: FnMut(&[u8], u32)>(
     global: &[u8],
     per_device: &[u8],
@@ -321,10 +321,30 @@ pub fn for_each_device_dword<F: FnMut(&[u8], u32)>(
         visit(name, value);
     }
     let mut matches_device = false;
-    for (name, option) in assignments(per_device) {
+    for token in per_device.split(|&byte| byte == b';') {
+        let mut parts = token.split(|&byte| byte == b'=');
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let value = parts.next();
+        let extra_eq = parts.next().is_some();
         if strip_spaces(name).eq(b"pci".iter().copied()) {
-            matches_device = parse_pci_address(option) == Some(device);
-        } else if matches_device {
+            // Reset match on any malformed selector (`pci`, `pci=`, `pci=a=b`, or invalid BDF)
+            // so following firmware DWORDs never bleed onto the preceding GPU.
+            matches_device = !extra_eq
+                && value.is_some_and(|v| {
+                    strip_spaces(v).next().is_some() && parse_pci_address(v) == Some(device)
+                });
+            continue;
+        }
+        let Some(option) = value else {
+            continue;
+        };
+        if extra_eq || strip_spaces(name).next().is_none() || strip_spaces(option).next().is_none()
+        {
+            continue;
+        }
+        if matches_device {
             let value = parse_number(&mut strip_spaces(option).peekable(), 0).0;
             visit(name, value);
         }
@@ -481,6 +501,27 @@ mod tests {
                 (b"Wrap".to_vec(), 0xF),
                 (b"RMBlcg".to_vec(), 0xCAFE),
                 (b"RMSlcg".to_vec(), 0x0F),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_pci_selectors_clear_target_without_bleeding_to_prior_device() {
+        let mut seen: Vec<(Vec<u8>, u32)> = Vec::new();
+        for_each_device_dword(
+            b"",
+            b"pci=1a:0;KeepA=1;pci=;DropEmpty=2;pci=1a:0;KeepB=3;pci=1a:0=extra;DropMulti=4;pci=1a:0;pci;DropBare=5;pci=1a:0;KeepC=6",
+            DEV,
+            |name, value| {
+                seen.push((strip_spaces(name).collect(), value));
+            },
+        );
+        assert_eq!(
+            seen,
+            std::vec![
+                (b"KeepA".to_vec(), 1),
+                (b"KeepB".to_vec(), 3),
+                (b"KeepC".to_vec(), 6),
             ]
         );
     }
