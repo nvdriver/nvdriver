@@ -16,7 +16,7 @@
 #   unless an entry this install publishes (GRUB_CMDLINE_LINUX*) or one the menu already offers enforces signatures
 set -euo pipefail
 
-if (( "$(id -u)" != 0 )); then
+if (( EUID != 0 )); then
     echo "error: run with sudo: sudo bash $0" >&2
     exit 1
 fi
@@ -33,10 +33,15 @@ echo "Installed driver release: ${NV_RS_RELEASE} (Stage 1 form ${NV_RS_FORM})"
 INIT_SYSTEM="$(nv_rs_init_system)"
 # GRUB entry style: Debian/Ubuntu (recordfail, /etc/default/grub.d, grub-reboot with GRUB_DEFAULT=saved) or the
 # plain grub-mkconfig style of other distributions (Void: load_video, gfxpayload=keep, /boot/initramfs-*.img).
+OS_RELEASE=/etc/os-release
+grep_os() {
+    grep -E "^$1=" "${OS_RELEASE}" | tr -d '"'
+}
 GRUB_STYLE=generic
-if [[ -r /etc/os-release ]]; then
-    # shellcheck disable=SC1091
-    case " $(. /etc/os-release; printf '%s %s' "${ID:-}" "${ID_LIKE:-}") " in
+if [[ -r "${OS_RELEASE}" ]]; then
+    ID="$(grep_os 'ID')"
+    ID_LIKE="$(grep_os 'ID_LIKE')"
+    case " $(printf '%s %s' "${ID:-}" "${ID_LIKE:-}") " in
         *" ubuntu "* | *" debian "*) GRUB_STYLE=debian ;;
     esac
 fi
@@ -53,7 +58,9 @@ KERNEL_CMDLINE="$(
     set +u
     . /etc/default/grub >&2
     for config in /etc/default/grub.d/*.cfg; do
-        if [[ -f "$config" ]]; then . "$config" >&2; fi
+        if [[ -f "$config" ]]; then
+            . "$config" >&2
+        fi
     done
     printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
 )"
