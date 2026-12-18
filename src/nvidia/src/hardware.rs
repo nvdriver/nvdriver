@@ -725,6 +725,35 @@ mod tests {
         );
     }
     #[test]
+    fn tu102_quadro_products_and_names() {
+        // Quadro RTX 6000 (10de:1e30) as in the TU102 VFIO guest: subsystem 10de:12ba has no
+        // specific row and falls back to the generic product; the 8000 rows match subsystem
+        // 0x129e; TITAN RTX (1e02) is the third TU102 workstation/consumer product.
+        let rtx6000 = product(0x1e30, 0x10de, 0x12ba).expect("Quadro RTX 6000");
+        assert_eq!(rtx6000.name, "Quadro RTX 6000");
+        assert_eq!(rtx6000.route, Route::BothGsp);
+        assert!(pci_admitted(3, 0, 0x10de, 0x1e30, 0x10de, 0x12ba));
+        let rtx8000 = product(0x1e30, 0x10de, 0x129e).expect("Quadro RTX 8000");
+        assert_eq!(rtx8000.name, "Quadro RTX 8000");
+        assert_eq!(rtx8000.route, Route::BothGsp);
+        let rtx6000_1e36 = product(0x1e36, 0x10de, 0).expect("Quadro RTX 6000 (1e36)");
+        assert_eq!(rtx6000_1e36.name, "Quadro RTX 6000");
+        let titan = product(0x1e02, 0x10de, 0).expect("TITAN RTX");
+        assert_eq!(titan.name, "NVIDIA TITAN RTX");
+        assert_eq!(titan.route, Route::BothGsp);
+
+        // RM procfs names from the stock device_names table for the same boards.
+        assert_eq!(device_name(0x1e30, 0x10de, 0x12ba), "Quadro RTX 6000");
+        assert_eq!(device_name(0x1e30, 0x10de, 0x129e), "Quadro RTX 8000");
+        assert_eq!(device_name(0x1e02, 0x10de, 0), "NVIDIA TITAN RTX");
+
+        // TU102 is a real discrete chip tuple (architecture 0x16, implementation 2).
+        assert!(CHIPS
+            .iter()
+            .any(|c| c.architecture == 0x16 && c.implementation == 2 && c.soc == 0));
+    }
+
+    #[test]
     fn tesla_t10_pci_id_admitted() {
         // 10de:1e37 TU102GL Tesla T10 16GB: not in the pinned product matrix or legacy blacklist.
         for subdevice in [0x1304u16, 0x1370, 0] {
