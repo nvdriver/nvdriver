@@ -1359,6 +1359,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
         .unpriv_profiling = nv_rs_unpriv_profiling(),
         .nvlink = nv_rs_nvlink_enabled(),
         .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
+        .enable_pcie_relaxed_ordering = nv_rs_pci_relaxed_ordering_mode(),
     };
 
     (void)v;
