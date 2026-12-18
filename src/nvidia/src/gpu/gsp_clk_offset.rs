@@ -15,14 +15,27 @@
 //!   - `+0x08 + i * 48`: per-domain control record
 //!     - `+0x08`: `delta_khz: i32` (signed real clock offset in kHz)
 
-use crate::le::{get, set};
+use crate::gpu::hbm_clock::{parse_bdf_clock_override_bytes, parse_bdf_signed_override_bytes};
+use crate::le::{get, idx, set};
+use crate::rmapi::nvml_ctrl;
 
 pub const CMD_CLK_DOMAINS_GET_INFO: u32 = 0x2080_9029;
 pub const CMD_CLK_DOMAINS_GET_CONTROL: u32 = 0x2080_9030;
 pub const CMD_CLK_DOMAINS_SET_CONTROL: u32 = 0x2080_d031;
+pub const CMD_PERF_LIMITS_SET_STATUS_V2: u32 = 0x2080_e0af;
+pub const CMD_PERF_LOCKED_CLOCKS_RESET: u32 = 0x2080_206f;
 
 pub const GET_INFO_BYTES: usize = 904;
 pub const CONTROL_BYTES: usize = 1544;
+pub const PERF_LIMITS_SET_STATUS_V2_BYTES: usize = nvml_ctrl::PERF_LIMITS_SET_STATUS_V2_SIZE;
+pub const PERF_LOCKED_CLOCKS_RESET_BYTES: usize = 12;
+/// `NV2080_CTRL_PERF_SET_LOCKED_CLOCKS_MODE` client ID used by NVML (`nvidia-smi -rgc`).
+pub const PERF_LOCKED_CLOCKS_RESET_CLIENT_NVML: u32 = 2;
+
+/// Minimum non-zero GPC frequency ceiling accepted for `gpc_clk_max_mhz` (MHz).
+pub const MIN_GPC_CLK_MAX_MHZ: u32 = 210;
+/// Maximum non-zero GPC frequency ceiling accepted for `gpc_clk_max_mhz` (MHz).
+pub const MAX_GPC_CLK_MAX_MHZ: u32 = 5_000;
 
 const HEADER_BYTES: usize = 8;
 const MAX_DOMAINS: usize = 32;
@@ -116,20 +129,76 @@ pub fn prepare_get_control(domains: &ProgDomains, control: &mut [u8]) {
     set::u32(control, 4, domains.prog_mask);
 }
 
+/// Effective per-GPU GSP-RM clock tuning targets resolved from global module parameters
+/// and optional per-PCI-BDF override maps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockOverrideTargets {
+    pub gpc_offset_mhz: i32,
+    pub mem_offset_mhz: i32,
+    pub gpc_max_mhz: u32,
+}
+
+/// Clamps a requested `gpc_clk_max_mhz` ceiling (`0` = unlocked/clear, non-zero clamped to
+/// `[MIN_GPC_CLK_MAX_MHZ, MAX_GPC_CLK_MAX_MHZ]`).
+#[inline]
+pub const fn clamp_gpc_clk_max_mhz(raw_mhz: u32) -> u32 {
+    if raw_mhz == 0 {
+        0
+    } else if raw_mhz < MIN_GPC_CLK_MAX_MHZ {
+        MIN_GPC_CLK_MAX_MHZ
+    } else if raw_mhz > MAX_GPC_CLK_MAX_MHZ {
+        MAX_GPC_CLK_MAX_MHZ
+    } else {
+        raw_mhz
+    }
+}
+
+/// Resolves per-GPU effective clock offset and ceiling targets from global defaults and
+/// per-PCI-BDF override maps.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_clock_override_targets(
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    global_gpc_offset_mhz: i32,
+    gpc_offset_map: &[u8],
+    global_mem_offset_mhz: i32,
+    mem_offset_map: &[u8],
+    global_gpc_max_mhz: u32,
+    gpc_max_map: &[u8],
+) -> ClockOverrideTargets {
+    let gpc_offset_mhz = parse_bdf_signed_override_bytes(gpc_offset_map, domain, bus, dev, func)
+        .unwrap_or(global_gpc_offset_mhz);
+    let mem_offset_mhz = parse_bdf_signed_override_bytes(mem_offset_map, domain, bus, dev, func)
+        .unwrap_or(global_mem_offset_mhz);
+    let raw_max = parse_bdf_clock_override_bytes(gpc_max_map, domain, bus, dev, func)
+        .unwrap_or(global_gpc_max_mhz);
+    ClockOverrideTargets {
+        gpc_offset_mhz,
+        mem_offset_mhz,
+        gpc_max_mhz: clamp_gpc_clk_max_mhz(raw_max),
+    }
+}
+
 /// Patches a `0x2080_9030` (`GET_CONTROL`, 1544 B) reply buffer in place for `0x2080_d031`.
 ///
 /// - `gpc_offset_mhz`: core offset in MHz (`1 MHz = 1000 kHz`).
 /// - `mem_offset_mhz`: effective memory offset in MHz matching NVML
 ///   `nvmlDeviceSetMemClkVfOffset` (`1 MHz effective = 500 kHz` real MCLK).
 ///
-/// A zero offset leaves that domain untouched. Non-zero offsets are clamped to the
-/// VBIOS `[min_khz, max_khz]` range discovered from `0x2080_9029`.
+/// A zero offset leaves that domain untouched unless `force_*_zero` is set (used when
+/// reverting a previously applied live offset back to `0`). Non-zero offsets are clamped to
+/// the VBIOS `[min_khz, max_khz]` range discovered from `0x2080_9029`.
 #[inline(never)]
-pub fn patch_control_offsets(
+pub fn patch_control_offsets_with_reset(
     domains: &ProgDomains,
     control: &mut [u8],
     gpc_offset_mhz: i32,
     mem_offset_mhz: i32,
+    force_gpc_zero: bool,
+    force_mem_zero: bool,
 ) -> AppliedOffsets {
     let mut out = AppliedOffsets::default();
     if control.len() < CONTROL_BYTES {
@@ -137,12 +206,12 @@ pub fn patch_control_offsets(
     }
     let obj_mask = get::u32(control, 0).unwrap_or(0);
     let prog_mask = get::u32(control, 4).unwrap_or(0) & obj_mask;
-    if gpc_offset_mhz != 0 {
+    if gpc_offset_mhz != 0 || force_gpc_zero {
         if let Some(gpc) = domains.gpc {
             let idx = usize::from(gpc.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
                 let khz = gpc.clamp_khz(i64::from(gpc_offset_mhz).saturating_mul(1000));
-                if khz != 0 {
+                if khz != 0 || (force_gpc_zero && gpc_offset_mhz == 0) {
                     set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
                     out.gpc_khz = khz;
                     out.patched_mask |= 1;
@@ -150,12 +219,12 @@ pub fn patch_control_offsets(
             }
         }
     }
-    if mem_offset_mhz != 0 {
+    if mem_offset_mhz != 0 || force_mem_zero {
         if let Some(mclk) = domains.mclk {
             let idx = usize::from(mclk.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
                 let khz = mclk.clamp_khz(i64::from(mem_offset_mhz).saturating_mul(500));
-                if khz != 0 {
+                if khz != 0 || (force_mem_zero && mem_offset_mhz == 0) {
                     set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
                     out.mclk_khz = khz;
                     out.patched_mask |= 2;
@@ -164,6 +233,61 @@ pub fn patch_control_offsets(
         }
     }
     out
+}
+
+/// Patches a `0x2080_9030` (`GET_CONTROL`, 1544 B) reply buffer in place for `0x2080_d031`,
+/// leaving zero-offset domains untouched.
+#[inline(never)]
+pub fn patch_control_offsets(
+    domains: &ProgDomains,
+    control: &mut [u8],
+    gpc_offset_mhz: i32,
+    mem_offset_mhz: i32,
+) -> AppliedOffsets {
+    patch_control_offsets_with_reset(domains, control, gpc_offset_mhz, mem_offset_mhz, false, false)
+}
+
+/// Encodes `0x2080_e0af` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 B) to apply or
+/// clear the `CLIENT_LOCKED_CLOCKS_MAX` (`0x76`) GPCCLK frequency ceiling.
+///
+/// - `max_mhz == 0`: encodes `INPUT_TYPE_DISABLED` (`0`) to clear the ceiling and returns `Some(0)`.
+/// - `max_mhz > 0`: clamps to `[MIN_GPC_CLK_MAX_MHZ, MAX_GPC_CLK_MAX_MHZ]`, encodes
+///   `INPUT_TYPE_FREQ` (`2`) for `CLK_DOMAIN_GPC2CLK` (`0x1`), and returns `Some(freq_khz)`.
+/// - Returns `None` if `buf.len() < PERF_LIMITS_SET_STATUS_V2_BYTES`.
+#[inline(never)]
+pub fn encode_gpc_clk_max_ceiling(buf: &mut [u8], max_mhz: u32) -> Option<u32> {
+    if buf.len() < PERF_LIMITS_SET_STATUS_V2_BYTES {
+        return None;
+    }
+    idx::zero(&mut buf[..PERF_LIMITS_SET_STATUS_V2_BYTES]);
+    set::u32(buf, 0x00, 1);
+    set::u32(buf, 0x04, 0);
+    // Entry 0 at +0x08 (`NV2080_CTRL_PERF_LIMIT_SET_STATUS`, stride 0x13c):
+    set::u32(buf, 0x08, nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX);
+    let clamped = clamp_gpc_clk_max_mhz(max_mhz);
+    if clamped == 0 {
+        set::u32(buf, 0x0c, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED);
+        return Some(0);
+    }
+    let freq_khz = clamped.saturating_mul(1_000);
+    set::u32(buf, 0x0c, nvml_ctrl::PERF_LIMIT_INPUT_TYPE_FREQ);
+    set::u32(buf, 0x08 + 0x0c, freq_khz);
+    set::u32(buf, 0x08 + 0x10, nvml_ctrl::CLK_DOMAIN_GPC2CLK);
+    Some(freq_khz)
+}
+
+/// Encodes the 12-byte `0x2080_206f` locked-clocks reset companion (`client=2, mode=0, flags=0`)
+/// matching `nvidia-smi -rgc` / `nvmlDeviceResetGpuLockedClocks`.
+#[inline(never)]
+pub fn encode_gpc_clk_lock_reset(buf: &mut [u8]) -> bool {
+    if buf.len() < PERF_LOCKED_CLOCKS_RESET_BYTES {
+        return false;
+    }
+    idx::zero(&mut buf[..PERF_LOCKED_CLOCKS_RESET_BYTES]);
+    set::u32(buf, 0x00, PERF_LOCKED_CLOCKS_RESET_CLIENT_NVML);
+    set::u32(buf, 0x04, 0);
+    set::u32(buf, 0x08, 0);
+    true
 }
 
 #[cfg(test)]
@@ -316,5 +440,126 @@ mod tests {
         assert_eq!(applied, AppliedOffsets::default());
         assert_eq!(applied.patched_mask, 0);
         assert_eq!(ctrl, before);
+    }
+
+    #[test]
+    fn patch_control_offsets_with_reset_explicitly_zeros_reverted_domain() {
+        let info = rtx4060_info_fixture();
+        let domains = parse_prog_domains(&info).unwrap();
+        let mut ctrl = rtx4060_ctrl_fixture();
+        set::u32(&mut ctrl, 0x0010, 180_000);
+        set::u32(&mut ctrl, 0x0040, 250_000);
+
+        let applied = patch_control_offsets_with_reset(&domains, &mut ctrl, 0, 0, true, false);
+        assert_eq!(applied.patched_mask, 1);
+        assert_eq!(applied.gpc_khz, 0);
+        assert_eq!(get::u32(&ctrl, 0x0010), Some(0));
+        // Untouched MCLK stays intact when only GPCCLK is reset.
+        assert_eq!(get::u32(&ctrl, 0x0040), Some(250_000));
+
+        let applied = patch_control_offsets_with_reset(&domains, &mut ctrl, 0, 0, false, true);
+        assert_eq!(applied.patched_mask, 2);
+        assert_eq!(applied.mclk_khz, 0);
+        assert_eq!(get::u32(&ctrl, 0x0040), Some(0));
+    }
+
+    #[test]
+    fn encode_gpc_clk_max_ceiling_and_reset_match_580_wire_layout() {
+        extern crate std;
+        use crate::gpu::gv100_p0_boost::LockedGpcRange;
+        use crate::rmapi::status;
+
+        let mut short = [0u8; 64];
+        assert_eq!(encode_gpc_clk_max_ceiling(&mut short, 2550), None);
+        assert!(!encode_gpc_clk_lock_reset(&mut [0u8; 8]));
+
+        let mut buf = std::vec![0xaau8; PERF_LIMITS_SET_STATUS_V2_BYTES];
+        assert_eq!(encode_gpc_clk_max_ceiling(&mut buf, 2550), Some(2_550_000));
+        let mut locked = LockedGpcRange::UNLOCKED;
+        assert_eq!(
+            nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut buf),
+            status::OK
+        );
+        assert_eq!(locked.min_khz, None);
+        assert_eq!(locked.max_khz, Some(2_550_000));
+
+        // Clamping extreme requests keeps ceilings within safe bounds.
+        assert_eq!(
+            encode_gpc_clk_max_ceiling(&mut buf, 50),
+            Some(MIN_GPC_CLK_MAX_MHZ * 1_000)
+        );
+        assert_eq!(
+            encode_gpc_clk_max_ceiling(&mut buf, 9999),
+            Some(MAX_GPC_CLK_MAX_MHZ * 1_000)
+        );
+
+        // Zero clears CLIENT_LOCKED_CLOCKS_MAX (`INPUT_TYPE_DISABLED`).
+        assert_eq!(encode_gpc_clk_max_ceiling(&mut buf, 0), Some(0));
+        assert_eq!(
+            nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut buf),
+            status::OK
+        );
+        assert_eq!(locked, LockedGpcRange::UNLOCKED);
+
+        let mut rst = [0xffu8; PERF_LOCKED_CLOCKS_RESET_BYTES];
+        assert!(encode_gpc_clk_lock_reset(&mut rst));
+        assert_eq!(get::u32(&rst, 0), Some(2));
+        assert_eq!(get::u32(&rst, 4), Some(0));
+        assert_eq!(get::u32(&rst, 8), Some(0));
+    }
+
+    #[test]
+    fn resolve_clock_override_targets_prefers_per_bdf_maps_over_globals() {
+        let t0 = resolve_clock_override_targets(
+            0,
+            0x01,
+            0,
+            0,
+            100,
+            b"0000:01:00.0=+180,02:00.0=-50",
+            200,
+            b"01:00.0=500",
+            0,
+            b"0000:01:00.0=2550,02:00.0=100",
+        );
+        assert_eq!(
+            t0,
+            ClockOverrideTargets {
+                gpc_offset_mhz: 180,
+                mem_offset_mhz: 500,
+                gpc_max_mhz: 2550,
+            }
+        );
+
+        let t1 = resolve_clock_override_targets(
+            0,
+            0x02,
+            0,
+            0,
+            100,
+            b"0000:01:00.0=+180,02:00.0=-50",
+            200,
+            b"01:00.0=500",
+            2400,
+            b"0000:01:00.0=2550,02:00.0=100",
+        );
+        assert_eq!(
+            t1,
+            ClockOverrideTargets {
+                gpc_offset_mhz: -50,
+                mem_offset_mhz: 200,
+                gpc_max_mhz: MIN_GPC_CLK_MAX_MHZ,
+            }
+        );
+
+        let t2 = resolve_clock_override_targets(0, 0x03, 0, 0, 75, b"", -100, b"", 2600, b"");
+        assert_eq!(
+            t2,
+            ClockOverrideTargets {
+                gpc_offset_mhz: 75,
+                mem_offset_mhz: -100,
+                gpc_max_mhz: 2600,
+            }
+        );
     }
 }
