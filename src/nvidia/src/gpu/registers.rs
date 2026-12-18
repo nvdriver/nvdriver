@@ -26,6 +26,17 @@ pub trait RegisterIo {
         Ok(())
     }
 }
+/// Read-modify-write: one read of `offset`, then one write of `(old & !clear) | set`. A failed
+/// read writes nothing.
+pub fn rmw32<R: RegisterIo + ?Sized>(
+    io: &mut R,
+    offset: u32,
+    clear: u32,
+    set: u32,
+) -> Result<(), NvStatus> {
+    let old = io.read32(offset)?;
+    io.write32(offset, (old & !clear) | set)
+}
 /// Selects only the verified BAR0 PCI-config-window HAL variant.
 pub struct ConfigWindow<B: RegisterIo> {
     backend: B,

@@ -3338,11 +3338,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
             );
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
+        let mut legacy_boot0 = 0u32;
+        let mut legacy_opt_display = 1u32;
+        let mut legacy_bar1_size = 0u64;
         let mut bios = None;
         let mut legacy_arch = if profile.id.is_pascal() { 0x130u32 } else { 0x120u32 };
         let mut legacy_impl = 0u32;
         let mut legacy_ecc = false;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            legacy_boot0 = facts.boot0;
+            legacy_bar1_size = facts.bars.map_or(0, |b| b.bar1_size);
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
@@ -3351,6 +3356,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
             };
+            legacy_opt_display = facts.display_fuse.map_or_else(|| rd(0x21c04), |d| d.fuse);
             let try_rd = |off: u64| -> Option<u32> {
                 let mut v = 0u32;
                 if nv_rs_pci_read32(pci, off, &mut v) != 0 {
@@ -3599,6 +3605,27 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
         );
+        crate::modeset_ffi::configure_live_display(legacy_boot0, legacy_opt_display);
+        crate::evo_display::configure_pre_gsp_display(
+            gpu_id,
+            pci,
+            legacy_boot0,
+            legacy_opt_display,
+            total_vram,
+            legacy_bar1_size,
+        );
+        // Pascal GOP takeover: ordinary client VRAM grants (`video_memory`) start above the GOP's
+        // live console surface too, not only display buffers (`modeset_vram_alloc`), so no
+        // client allocation or its scrub lands inside the surface the console is restored to.
+        // A reserve reaching past the heap ceiling leaves the heap empty (base above last):
+        // client grants then fail instead of starting at 0 under the console, as the modeset
+        // allocator does for the same range (`modeset_vram_alloc`).
+        let gop_floor = crate::evo_display::pascal_gop_fb_reserve(gpu_id);
+        if gop_floor != 0 {
+            if let Some(video) = node.gpus.facts_mut(gpu_id).and_then(|f| f.video.as_mut()) {
+                video.base = video.base.max(gop_floor);
+            }
+        }
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
@@ -6578,6 +6605,16 @@ unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)
     }
     let facts = node.gpus.facts_mut(gpu_id)?;
     let (bar1, bar1_size) = facts.bars.map_or((0, 0), |b| (b.bar1, b.bar1_size));
+    // If Maxwell EVO runtime attempted a BAR1 identity bind for this GPU, publish only
+    // its confirmed mapped extent (capped at 256 MiB, or 0 if bind/invalidate failed)
+    // instead of the raw PCI BAR1 aperture size.
+    if let Some(evo_bytes) = unsafe { crate::evo_display::bar1_identity_window(gpu_id) } {
+        return if bar1 != 0 && evo_bytes != 0 {
+            Some((bar1, evo_bytes.min(bar1_size)))
+        } else {
+            Some((0, 0))
+        };
+    }
     let runtime = runtime_bar1_window(gpu_id, facts.boot0);
     Some(nv_rs_core::mmu::bar1_setup::resolve_modeset_bar1_window(
         bar1, bar1_size, runtime,
@@ -6676,6 +6713,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
         } else {
             client_last
         };
+        // Pascal GOP takeover: keep display buffers above the GOP's live scanout surface, which
+        // stays on the GOP's console (`pascal_gop_fb_reserve`). Only on the GPU the GOP lit.
+        let heap_base = heap_base.max(crate::evo_display::pascal_gop_fb_reserve(gpu_id));
         if heap_base > region_last {
             return -12; // -ENOMEM
         }
