@@ -25,12 +25,21 @@ cd "$(dirname "$0")/.." || exit 2
 NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF:-}
 case "$NV_RS_DEV_RELOAD_BDF" in
 [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
-*) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
+*)
+    echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2
+    exit 2
+    ;;
 esac
-[ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
+[ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || {
+    echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2
+    exit 2
+}
 for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
     [ -e "$d" ] || continue
-    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
+    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || {
+        echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"
+        exit 2
+    }
 done
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
@@ -41,7 +50,10 @@ DRM_KO="$KO_DIR/nvidia_rs_drm.ko"
 set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
-[ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+[ -f "$KO" ] || {
+    echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"
+    exit 2
+}
 
 RELOAD_MODESET=0
 RELOAD_DRM=0
@@ -61,7 +73,10 @@ v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
 [ "$v" != 1 ] || set -- uvm_sysfs_compat=1 "$@"
 
 if [ -e /sys/module/nvidia_rs_modeset ]; then
-    [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
+    [ -f "$MODESET_KO" ] || {
+        echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"
+        exit 2
+    }
     RELOAD_MODESET=1
     for p in virtual_display modeset_sysfs_compat; do
         v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p")
@@ -74,7 +89,10 @@ if [ -e /sys/module/nvidia_rs_modeset ]; then
 fi
 
 if [ -e /sys/module/nvidia_rs_drm ]; then
-    [ -f "$DRM_KO" ] || { echo "missing $DRM_KO (needed to reload loaded nvidia_rs_drm)"; exit 2; }
+    [ -f "$DRM_KO" ] || {
+        echo "missing $DRM_KO (needed to reload loaded nvidia_rs_drm)"
+        exit 2
+    }
     RELOAD_DRM=1
     for p in modeset fbdev compat_drm_name; do
         v=$(read_bool_param "/sys/module/nvidia_rs_drm/parameters/$p")
@@ -82,7 +100,10 @@ if [ -e /sys/module/nvidia_rs_drm ]; then
     done
 fi
 
-sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
+sh tools/dev_health.sh pre || {
+    echo "health check failed: no reload attempted"
+    exit 1
+}
 
 holders() {
     for p in /proc/[0-9]*; do
@@ -97,7 +118,10 @@ rmmod_wait() {
     sudo rmmod "$mod" &
     RMMOD=$!
     i=0
-    while kill -0 "$RMMOD" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
+    while kill -0 "$RMMOD" 2>/dev/null && [ "$i" -lt 60 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
     if kill -0 "$RMMOD" 2>/dev/null; then
         echo "rmmod $mod has not returned after 60 s."
         sudo journalctl -k --no-pager --since "$STAMP" | tail -20
@@ -108,7 +132,10 @@ rmmod_wait() {
         sudo journalctl -k --no-pager --since "$STAMP" | tail -20
         return 1
     }
-    [ -e "/sys/module/$mod" ] && { echo "$mod is still loaded"; return 1; }
+    [ -e "/sys/module/$mod" ] && {
+        echo "$mod is still loaded"
+        return 1
+    }
     return 0
 }
 
@@ -162,6 +189,7 @@ restore_persistence() {
     # fail closed without probing GPU nodes or retrying the start.
     sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
     start_rc=$?
+
     if [ "$start_rc" -eq 124 ] || [ "$start_rc" -eq 137 ]; then
         echo "persistence start timed out; systemd job may still be running; not probing GPU" >&2
         return 1
@@ -233,7 +261,10 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
         UNBIND=$!
         i=0
-        while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
+        while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
         if kill -0 "$UNBIND" 2>/dev/null; then
             echo "unbind of ${d##*/} has not returned after 60 s; not attempting rmmod or insmod."
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
@@ -248,7 +279,11 @@ if [ -e /sys/module/nvidia_rs ]; then
     rmmod_wait nvidia_rs || exit 1
 fi
 
-sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+sudo insmod "$KO" "$@" || {
+    echo "insmod failed"
+    sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+    exit 1
+}
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
 restore_persistence_on_exit() {
@@ -260,11 +295,19 @@ restore_persistence_on_exit() {
 trap restore_persistence_on_exit 0
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    sudo insmod "$MODESET_KO" $MODESET_ARGS || {
+        echo "insmod $MODESET_KO failed"
+        sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+        exit 1
+    }
 fi
 if [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$DRM_KO" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    sudo insmod "$DRM_KO" $DRM_ARGS || {
+        echo "insmod $DRM_KO failed"
+        sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+        exit 1
+    }
 fi
 UDEV_FAILED=0
 if ! sudo udevadm settle; then
@@ -273,7 +316,10 @@ if ! sudo udevadm settle; then
 fi
 # Restore requested aliases before reporting a settle failure.
 if [ -n "$SAVED_ALIASES" ]; then
-    apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
+    apply_saved_aliases --bind || {
+        echo "failed to rebind /dev/nvidia* node aliases" >&2
+        exit 1
+    }
 fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
