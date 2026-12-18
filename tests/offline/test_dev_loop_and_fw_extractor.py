@@ -13,6 +13,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+if __package__:
+    from .capture_fixtures import copy_capture_tools, fake_capture_writer
+else:
+    from capture_fixtures import copy_capture_tools, fake_capture_writer
+
 REPO = Path(__file__).resolve().parents[2]
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 
@@ -268,14 +273,12 @@ class TestDevLoopScripts(unittest.TestCase):
     def test_capture_run_library_path_survives_sudo(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            tools = root / "tools/ioctl_capture"
-            tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
-                shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
+            tools = copy_capture_tools(root, REPO)
             fake_sudo = root / "fake-sudo"
             # Model sudo's environment filtering without gaining privileges.
             fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
             fake_sudo.chmod(0o755)
+            writer = fake_capture_writer(root)
             env = dict(os.environ, CAPTURE_SUDO=str(fake_sudo),
                        CAPTURE_TIMEOUT="10", LD_LIBRARY_PATH="/inherited")
             env.pop("LD_PRELOAD", None)
@@ -300,6 +303,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         run_env.pop("CAPTURE_SUDO")
                     proc = subprocess.run(
                         ["sh", str(tools / "capture_stock.sh"), "run", "library-path", "--",
+                         str(writer),
                          "sh", "-c", 'printf "%s\\n%s\\n" "${LD_LIBRARY_PATH:-}" "$1"; exit "$2"',
                          "_", "argument with spaces", str(status)],
                         env=run_env, capture_output=True, text=True, timeout=20,
@@ -308,21 +312,70 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertEqual((root / "captures/library-path.stdout").read_text(),
                                      expected + "\nargument with spaces\n")
 
+    def test_capture_run_preserves_inherited_sigpipe_disposition(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = copy_capture_tools(root, REPO)
+            writer = fake_capture_writer(root)
+            env = dict(os.environ, CAPTURE_TIMEOUT="10")
+            env.pop("LD_PRELOAD", None)
+            env.pop("NV_CAPTURE_ROOT", None)
+            for ignored in (False, True):
+                with self.subTest(ignored=ignored):
+                    command = [
+                        "sh",
+                        str(tools / "capture_stock.sh"),
+                        "run",
+                        f"sigpipe-{int(ignored)}",
+                        "--",
+                        str(writer),
+                        "sh",
+                        "-c",
+                        'sed -n "s/^SigIgn:[[:space:]]*//p" /proc/$$/status',
+                    ]
+                    if ignored:
+                        command = ["sh", "-c", 'trap "" PIPE; exec "$@"', "sh", *command]
+                    proc = subprocess.run(
+                        command,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    workload_stdout = (
+                        root / "captures" / f"sigpipe-{int(ignored)}.stdout"
+                    ).read_text()
+                    sig_ign = next(
+                        line for line in workload_stdout.splitlines()
+                        if line and all(character in "0123456789abcdefABCDEF" for character in line)
+                    )
+                    self.assertEqual(
+                        bool(int(sig_ign, 16) & (1 << 12)),
+                        ignored,
+                    )
+
     def test_capture_run_library_path_preserves_equals_in_executable(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            tools = root / "tools/ioctl_capture"
-            tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
-                shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
+            tools = copy_capture_tools(root, REPO)
             fake_sudo = root / "fake-sudo"
             fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
             fake_sudo.chmod(0o755)
             workload = root / "work=load"
-            workload.write_text('#!/bin/sh\nprintf "%s\\n" "$LD_LIBRARY_PATH"\nprintf "<%s>\\n" "$@"\n')
+            workload.write_text(
+                "#!/bin/sh\n"
+                "pid=$$\n"
+                "printf 'started pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.started.$pid.fake\"\n"
+                "printf 'complete=1 pid=%s instance=fake\\n' \"$pid\" > "
+                "\"$NV_CAPTURE_STATUS.done.$pid.fake\"\n"
+                "printf \"%s\\n\" \"$LD_LIBRARY_PATH\"\n"
+                "printf \"<%s>\\n\" \"$@\"\n"
+            )
             workload.chmod(0o755)
             explicit = str(root / "versioned libs")
-            env = {"PATH": os.environ["PATH"], "LC_ALL": "C",
+            env = {"PATH": os.environ["PATH"], "LC_ALL": "C", "HOME": str(root),
                    "CAPTURE_SUDO": str(fake_sudo), "CAPTURE_TIMEOUT": "10",
                    "NV_CAPTURE_LIBRARY_PATH": explicit}
             for args in ([], ["key=value", "argument with spaces"]):
