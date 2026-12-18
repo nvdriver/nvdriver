@@ -132,10 +132,14 @@ private staged evidence, not a successor's final transcript.  Shim records carry
 a random run identifier, so the transcript digest binds the verdict to one
 capture attempt rather than merely to repeatable bytes.  Run-owned outstanding
 markers survive `exec` and prevent a successor from acknowledging a writer
-whose ioctl was admitted but not recorded.  Before replacing a transcript, the
-wrapper replaces any previous success verdict with a `capture=failed` verdict,
-so interruption cannot pair new bytes with an older successful attempt.  The
-private run
+whose ioctl was admitted but not recorded.  Before the workload starts, the
+wrapper replaces any previous success verdict with a `capture=failed` verdict;
+it refuses to launch if that invalidation cannot be published.  The replay
+comparator takes the same destination lock while reading a digest-bound
+verdict and candidate, so it cannot combine an old receipt with new bytes.
+The transcript, diagnostics, and final verdict are published through one
+pinned output-directory identity; replacing that directory makes publication
+fail rather than install a verdict beside a different transcript.  The private run
 directory contains the per-writer status records, failure channel, and fork
 records and is retained with the raw evidence.  The preload library is always
 compiled into a separate unique mode-`0700` directory under this checkout's
@@ -707,18 +711,21 @@ The comparison does not validate GPU execution or memory contents.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
   `replay_live.sh --update` or `replay_diff.py diff --update-baseline` (not committed).
   Ordinary comparisons report new and resolved divergences without rewriting the baseline;
-  an explicit update can add or remove accepted divergences.  A failure while
-  staging the replacement preserves the previous baseline.  After publication
-  starts, an error can leave the new baseline installed, so inspect the
-  destination and any reported recovery file before retrying.  The destination
-  directory must be owned by the updater and must not be group- or
-  world-writable.  A diff JSON output or baseline must be a regular, singly
-  linked file owned by the updater; symlinks and hard links are rejected.
-  Group/other write bits
-  and named POSIX ACL writers are rejected.  Publication retains the existing
-  owner, group, mode, and access ACL, then verifies the exact inode exchanged
-  at the destination.  A JSON report that aliases the baseline is rejected
-  before either output is written.
+  an explicit update can add or remove accepted divergences.  A proposal is
+  staged in a private mode-`0700` directory and remains mode `000` with no
+  access ACL until the displaced entry's inode and ACL have been verified.
+  A successful publication then restores the exact predecessor owner, group,
+  mode, and access ACL.  If the destination changed concurrently, publication
+  fails without an automatic rollback exchange: the live proposal can remain
+  inaccessible and the displaced version is retained under the reported
+  `.nv-rs-stage.*/proposal` recovery path.  Inspect that recovery file and the
+  live directory entry before retrying; do not assume the previous baseline
+  was restored automatically.  The destination directory must be owned by the
+  updater and must not be group- or world-writable.  A diff JSON output or
+  baseline must be a regular, singly linked file owned by the updater;
+  symlinks and hard links are rejected.  Group/other write bits and named
+  POSIX ACL writers are rejected.  A JSON report that aliases the baseline is
+  rejected before either output is written.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.

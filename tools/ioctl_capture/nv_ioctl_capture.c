@@ -51,8 +51,11 @@ static pthread_once_t ioctl_once = PTHREAD_ONCE_INIT;
 static pthread_once_t fork_once = PTHREAD_ONCE_INIT;
 static unsigned long seq;
 static unsigned long admission_counter;
-static __thread char outstanding_marker[PATH_MAX];
 static __thread int fork_cancel_state;
+struct outstanding_call {
+    char path[PATH_MAX];
+    pid_t owner_pid;
+};
 static int (*real_ioctl)(int, unsigned long, ...);
 static pid_t (*real_fork)(void);
 
@@ -155,46 +158,48 @@ static int status_directory(char output[PATH_MAX]) {
     return 0;
 }
 
-static int create_outstanding_marker(void) {
+static int create_outstanding_marker(struct outstanding_call *call) {
     char directory[PATH_MAX];
     if (status_directory(directory) != 0) return -1;
     unsigned long counter = __sync_add_and_fetch(&admission_counter, 1);
+    call->owner_pid = getpid();
     int length = snprintf(
-        outstanding_marker,
-        sizeof outstanding_marker,
+        call->path,
+        PATH_MAX,
         "%s/.outstanding.%ld.%ld.%lu",
         directory,
         (long)getpid(),
         (long)syscall(SYS_gettid),
         counter
     );
-    if (length < 0 || length >= (int)sizeof outstanding_marker) {
-        outstanding_marker[0] = 0;
+    if (length < 0 || length >= PATH_MAX) {
+        call->path[0] = 0;
         return -1;
     }
     int fd = open(
-        outstanding_marker,
+        call->path,
         O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
         0600
     );
     if (fd < 0) {
-        outstanding_marker[0] = 0;
+        call->path[0] = 0;
         return -1;
     }
     int close_result = close(fd);
     if (close_result != 0) {
-        unlink(outstanding_marker);
-        outstanding_marker[0] = 0;
+        unlink(call->path);
+        call->path[0] = 0;
         return -1;
     }
     return 0;
 }
 
-static void remove_outstanding_marker(void) {
-    if (outstanding_marker[0]) {
-        if (unlink(outstanding_marker) != 0 && errno != ENOENT)
+static void remove_outstanding_marker(struct outstanding_call *call) {
+    if (call->path[0]) {
+        if (call->owner_pid == getpid()
+            && unlink(call->path) != 0 && errno != ENOENT)
             report_failure("outstanding-marker-cleanup");
-        outstanding_marker[0] = 0;
+        call->path[0] = 0;
     }
 }
 
@@ -346,7 +351,6 @@ static int publish_status(const char *kind, int complete, const char *instance) 
 }
 
 static int output_fd_owned(void) {
-    if (!capture_status_path && out_fd == STDERR_FILENO) return 1;
     if (!out_owned || out_fd < 0) return 0;
     struct stat metadata;
     int flags = fcntl(out_fd, F_GETFL);
@@ -361,6 +365,18 @@ static void close_owned_output_fd(void) {
     close(out_fd);
 }
 
+static int adopt_output_fd(int fd) {
+    struct stat metadata;
+    int flags = fcntl(fd, F_GETFL);
+    if (fstat(fd, &metadata) != 0 || flags < 0) return -1;
+    out_fd = fd;
+    out_owned = 1;
+    out_fd_device = metadata.st_dev;
+    out_fd_inode = metadata.st_ino;
+    out_fd_flags = flags;
+    return 0;
+}
+
 static void open_capture_out_locked(void) {
     const char *path = capture_status_path ? capture_out_path : getenv("NV_CAPTURE_OUT");
     output_pid = getpid();
@@ -372,32 +388,32 @@ static void open_capture_out_locked(void) {
     if (path && *path) {
         int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
         if (fd >= 0) {
-            struct stat metadata;
-            int flags = fcntl(fd, F_GETFL);
-            if (fstat(fd, &metadata) != 0 || flags < 0) {
+            if (adopt_output_fd(fd) != 0) {
                 close(fd);
                 capture_failed = 1;
                 report_failure("transcript-metadata");
-            } else {
-                out_fd = fd;
-                out_owned = 1;
-                out_fd_device = metadata.st_dev;
-                out_fd_inode = metadata.st_ino;
-                out_fd_flags = flags;
             }
         } else {
             capture_failed = 1;
             report_failure("transcript-open");
         }
     } else if (!capture_status_path) {
-        out_fd = STDERR_FILENO;
+        int fd = open("/dev/stderr", O_WRONLY | O_APPEND | O_CLOEXEC);
+        if (fd < 0) {
+            capture_failed = 1;
+            report_failure("transcript-stderr-open");
+        } else if (adopt_output_fd(fd) != 0) {
+            close(fd);
+            capture_failed = 1;
+            report_failure("transcript-stderr-metadata");
+        }
     } else {
         capture_failed = 1;
         report_failure("transcript-path");
     }
 }
 
-static int ensure_writer(void) {
+static int ensure_writer(struct outstanding_call *call) {
     pid_t pid = getpid();
     int ready = 0;
     int old_cancel_state;
@@ -439,7 +455,7 @@ static int ensure_writer(void) {
     ready = writer_pid == pid && output_fd_owned() && !writer_registration_failed;
     if (ready) {
         outstanding_ioctls++;
-        if (capture_status_path && create_outstanding_marker() != 0) {
+        if (capture_status_path && create_outstanding_marker(call) != 0) {
             outstanding_ioctls--;
             ready = 0;
             capture_failed = 1;
@@ -699,6 +715,7 @@ int ioctl(int fd, unsigned long req, ...) {
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+    struct outstanding_call outstanding = {0};
 
     pthread_once(&ioctl_once, resolve_real_ioctl);
     if (!real_ioctl) {
@@ -723,7 +740,7 @@ int ioctl(int fd, unsigned long req, ...) {
         return real_ioctl(fd, req, arg);
     }
 
-    int writer_ready = ensure_writer();
+    int writer_ready = ensure_writer(&outstanding);
     unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
     size_t size = (req >> 16) & 0x3fff;
     int is_rm = type == 'F';
@@ -823,7 +840,7 @@ int ioctl(int fd, unsigned long req, ...) {
             report_failure("transcript-writeback");
         }
         buffer_free(&record);
-        remove_outstanding_marker();
+        remove_outstanding_marker(&outstanding);
         if (outstanding_ioctls) outstanding_ioctls--;
         if (completion_published) {
             capture_failed = 1;

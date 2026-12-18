@@ -38,6 +38,13 @@ CAPTURE_ENV_KEYS = {
     "STOCK_SRC",
 }
 
+SPAWN_CHILD_ENV = (
+    "child_env = dict(os.environ)\n"
+    "for key in ('LD_PRELOAD', 'LD_LIBRARY_PATH', 'NV_CAPTURE_STATUS', "
+    "'NV_CAPTURE_FAILURE_FD', 'NV_CAPTURE_FORK_FD', 'NV_CAPTURE_PENDING'):\n"
+    "    child_env.pop(key, None)\n"
+)
+
 
 def capture_env(**overrides: str) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in CAPTURE_ENV_KEYS}
@@ -542,7 +549,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 "#!/bin/sh\n"
                 "if [ \"${1:-}\" = tools/ioctl_capture/capture_fs.py ] && "
                 "[ \"${2:-}\" = publish ] && "
-                "[ -n \"${FAKE_PUBLISH_FAIL_MARKER:-}\" ]; then\n"
+                "[ -n \"${FAKE_PUBLISH_FAIL_MARKER:-}\" ] && "
+                "[ -e \"${FAKE_PUBLISH_FAIL_AFTER_MARKER:-}\" ]; then\n"
                 "  case \"${4:-}\" in\n"
                 "  */status_verdict.verdict)\n"
                 "    : > \"$FAKE_PUBLISH_FAIL_MARKER\"\n"
@@ -566,12 +574,13 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     str(fake_writer),
                     "sh",
                     "-c",
-                    'touch "$FAKE_MV_FAIL_MARKER"; exec sleep 5',
+                    'touch "$FAKE_PUBLISH_FAIL_AFTER_MARKER"; exec sleep 5',
                 ],
                 env=capture_env(
                     PATH=f"{fake_bin}:{os.environ['PATH']}",
                     CAPTURE_TIMEOUT="1",
                     FAKE_PUBLISH_FAIL_MARKER=str(move_marker),
+                    FAKE_PUBLISH_FAIL_AFTER_MARKER=str(move_marker),
                     FAKE_WRITER_DONE="0",
                     NV_CAPTURE_ALLOW_WORKLOAD_FAIL="1",
                 ),
@@ -587,7 +596,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 status_preserved.stderr,
             )
             self.assertTrue(move_marker.exists(), "verdict move failure was not injected")
-            self.assertEqual(previous_verdict.read_text(), "previous verdict\n")
+            self.assertTrue(
+                previous_verdict.read_text().startswith(
+                    "exit=125 records=0 capture=failed "
+                )
+            )
 
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
@@ -597,6 +610,111 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
+
+    def test_recapture_invalidates_success_verdict_before_workload_starts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = copy_capture_tools(root, ROOT)
+            writer = fake_capture_writer(root)
+            captures = root / "captures"
+            captures.mkdir()
+            transcript = captures / "same.jsonl"
+            transcript.write_bytes(b"old transcript\n")
+            digest = hashlib.sha256(transcript.read_bytes()).hexdigest()
+            verdict = captures / "same.verdict"
+            verdict.write_text(
+                f"exit=0 records=1 capture=complete sha256={digest}\n"
+            )
+            observed = root / "observed-verdict"
+            started = root / "workload-started"
+            release = root / "release.fifo"
+            os.mkfifo(release)
+            process = subprocess.Popen(
+                [
+                    "sh",
+                    str(tools / "capture_stock.sh"),
+                    "run",
+                    "same",
+                    "--",
+                    str(writer),
+                    "sh",
+                    "-c",
+                    'cat "$VERDICT_PATH" > "$OBSERVED"; touch "$WORKLOAD_STARTED"; '
+                    'read release < "$RELEASE_FIFO"',
+                ],
+                env=capture_env(
+                    VERDICT_PATH=str(verdict),
+                    OBSERVED=str(observed),
+                    WORKLOAD_STARTED=str(started),
+                    RELEASE_FIFO=str(release),
+                ),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(started.exists(), "workload did not start")
+                self.assertTrue(observed.exists(), "workload did not inspect the verdict")
+                observed_text = observed.read_text()
+                self.assertIn("capture=failed", observed_text)
+                self.assertNotIn(digest, observed_text)
+                release_fd = os.open(release, os.O_WRONLY)
+                os.write(release_fd, b"release\n")
+                os.close(release_fd)
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 0, stdout + stderr)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def test_failed_prelaunch_invalidation_does_not_start_the_workload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = copy_capture_tools(root, ROOT)
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            real_python = shutil.which("python3")
+            self.assertIsNotNone(real_python)
+            fake_python = fake_bin / "python3"
+            fake_python.write_text(
+                "#!/bin/sh\n"
+                "if [ \"${1:-}\" = tools/ioctl_capture/capture_fs.py ] && "
+                "[ \"${2:-}\" = publish ]; then\n"
+                "  case \"${4:-}\" in\n"
+                "  */status_verdict.verdict) exit 1 ;;\n"
+                "  esac\n"
+                "fi\n"
+                f"exec {shlex.quote(real_python)} \"$@\"\n"
+            )
+            fake_python.chmod(0o755)
+            workload_marker = root / "workload-started"
+            result = subprocess.run(
+                [
+                    "sh",
+                    str(tools / "capture_stock.sh"),
+                    "run",
+                    "status_verdict",
+                    "--",
+                    "true",
+                    "sh",
+                    "-c",
+                    'touch "$WORKLOAD_MARKER"',
+                ],
+                env=capture_env(
+                    PATH=f"{fake_bin}:{os.environ['PATH']}",
+                    WORKLOAD_MARKER=str(workload_marker),
+                ),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertFalse(workload_marker.exists())
+            self.assertIn("refusing to start the workload", result.stderr)
 
     def test_failed_recapture_invalidates_an_older_success_verdict(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -711,6 +829,56 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((run_dir / "descendants").read_text(), "exited\n")
 
+    def test_capture_publisher_rejects_a_replaced_output_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            output_dir = root / "output"
+            output_dir.mkdir()
+            source = root / "source"
+            source.write_text("snapshot\n")
+            identity = subprocess.check_output(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/ioctl_capture/capture_fs.py"),
+                    "directory-identity",
+                    str(output_dir),
+                    str(os.getuid()),
+                ],
+                text=True,
+            ).split()
+            self.assertEqual(len(identity), 2)
+            first = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/ioctl_capture/capture_fs.py"),
+                    "publish",
+                    str(source),
+                    str(output_dir / "first"),
+                    *identity,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            output_dir.rename(root / "moved")
+            output_dir.mkdir()
+            second = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/ioctl_capture/capture_fs.py"),
+                    "publish",
+                    str(source),
+                    str(output_dir / "second"),
+                    *identity,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(second.returncode, 2, second.stdout + second.stderr)
+            self.assertFalse((output_dir / "second").exists())
+
     def test_posix_spawn_descendant_cannot_escape_quiescence(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -734,7 +902,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 "    'time.sleep(1.0)\\n'\n"
                 "    \"open(os.environ['NV_CAPTURE_OUT'], 'a').write('child\\\\n')\\n\"\n"
                 ")\n"
-                "os.posix_spawn(sys.executable, [sys.executable, '-c', child_code], None)\n"
+                + SPAWN_CHILD_ENV
+                + "os.posix_spawn(sys.executable, [sys.executable, '-c', child_code], child_env)\n"
                 "os._exit(0)\n"
             )
             workload.chmod(0o755)
@@ -785,7 +954,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 "    \"open(os.environ['DESCENDANT_PID'], 'w').write(str(os.getpid()))\\n\"\n"
                 "    'time.sleep(30)\\n'\n"
                 ")\n"
-                "os.posix_spawn(sys.executable, [sys.executable, '-c', child_code], None)\n"
+                + SPAWN_CHILD_ENV
+                + "os.posix_spawn(sys.executable, [sys.executable, '-c', child_code], child_env)\n"
                 "time.sleep(30)\n"
             )
             workload.chmod(0o755)

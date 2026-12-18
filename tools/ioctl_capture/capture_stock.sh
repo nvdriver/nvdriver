@@ -62,8 +62,9 @@ capture_failure_present() { # 0=present, 1=absent, 2=unreadable
     return 2
 }
 
-publish_capture_file() { # copy one staged artifact through a validated directory fd
-    python3 tools/ioctl_capture/capture_fs.py publish "$1" "$2"
+publish_capture_file() { # copy one staged artifact through the pinned output directory
+    python3 tools/ioctl_capture/capture_fs.py publish \
+        "$1" "$2" "$out_dir_dev" "$out_dir_ino"
 }
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
@@ -234,6 +235,22 @@ run)
     }
     python3 tools/ioctl_capture/capture_fs.py validate-root \
         "$out_dir" "$capture_uid" || exit 2
+    out_dir_identity=$(python3 tools/ioctl_capture/capture_fs.py \
+        directory-identity "$out_dir" "$capture_uid") || exit 2
+    out_dir_dev=${out_dir_identity%% *}
+    out_dir_ino=${out_dir_identity##* }
+    case "$out_dir_dev" in
+    ""|*[!0-9]*)
+        echo "could not identify the pinned capture output directory" >&2
+        exit 2
+        ;;
+    esac
+    case "$out_dir_ino" in
+    ""|*[!0-9]*)
+        echo "could not identify the pinned capture output directory" >&2
+        exit 2
+        ;;
+    esac
     # Tighten any existing artifacts without truncating them.  A preflight
     # refusal below must preserve the previous diagnostics.
     secure_capture_file "$out"
@@ -266,36 +283,9 @@ run)
     # Use one destination lock namespace per invoking user, independent of the
     # caller's HOME and shared by every checkout.  The digest names the
     # canonical destination, so two checkouts cannot publish it concurrently.
-    lock_runtime=/run/user/$capture_uid
-    if [ ! -d "$lock_runtime" ]; then
-        lock_runtime=/tmp
-    fi
-    lock_dir=$lock_runtime/nvdriver-capture-locks-$capture_uid
-    lock_digest=$(python3 - "$out" "$capture_uid" "$lock_dir" <<'PY' || exit 2
-import hashlib
-import os
-from pathlib import Path
-import stat
-import sys
-
-destination = sys.argv[1]
-uid = int(sys.argv[2])
-lock_dir = Path(sys.argv[3])
-lock_dir.mkdir(exist_ok=True, mode=0o700)
-metadata = lock_dir.lstat()
-if not stat.S_ISDIR(metadata.st_mode):
-    raise SystemExit(f"capture lock path is not a directory: {lock_dir}")
-if metadata.st_uid != uid:
-    raise SystemExit(f"capture lock directory has the wrong owner: {lock_dir}")
-if stat.S_IMODE(metadata.st_mode) & 0o077:
-    raise SystemExit(f"capture lock directory is not private: {lock_dir}")
-if not metadata.st_mode & stat.S_IWUSR:
-    raise SystemExit(f"capture lock directory is not writable: {lock_dir}")
-canonical = os.path.realpath(destination)
-print(hashlib.sha256(os.fsencode(canonical)).hexdigest())
-PY
-)
-    lock_path=$lock_dir/$lock_digest.lock
+    lock_path=$(python3 tools/ioctl_capture/capture_fs.py lock-path \
+        "$out" "$capture_uid") || exit 2
+    [ -n "$lock_path" ] || exit 2
     exec 8>>"$lock_path" || exit 2
     flock -n 8 || {
         echo "another capture is already using this destination; refusing to overlap" >&2
@@ -334,6 +324,17 @@ PY
     private_capture_file "$failure_log"
     private_capture_file "$fork_log"
     echo "capture run evidence: $run_dir" >&2
+    # Invalidate any predecessor success before the workload can start.  A
+    # recapture must not leave the old transcript/verdict pair acceptable.
+    if printf '%s\n' \
+        'exit=125 records=0 capture=failed sha256=0000000000000000000000000000000000000000000000000000000000000000' \
+        > "$staged_verdict" && chmod 600 "$staged_verdict" && \
+       publish_capture_file "$staged_verdict" "$verdict"; then
+        :
+    else
+        echo "could not invalidate the previous capture verdict; refusing to start the workload" >&2
+        exit 2
+    fi
     # Open the run-level failure and fork channels inside the optional elevated
     # context through a validated run-directory descriptor, then run the exact
     # workload argv under a descendant-tracking supervisor.  The timeout
@@ -655,10 +656,20 @@ PY
         capture_result=failed
     fi
     if [ "$final_verdict_staged" -eq 1 ]; then
-        publish_capture_file "$staged_verdict" "$verdict" || {
+        if ! publish_capture_file "$staged_verdict" "$verdict"; then
             verdict_status=2
             capture_result=failed
-        }
+            # The rename may have succeeded before a durability error. Replace
+            # any installed success receipt with a failed one before returning.
+            if printf 'exit=%s records=%s capture=failed sha256=%s\n' \
+                "$rc" "$published_records" "$transcript_sha256" \
+                > "$staged_verdict" && chmod 600 "$staged_verdict" && \
+               publish_capture_file "$staged_verdict" "$verdict"; then
+                :
+            else
+                echo "could not invalidate a verdict whose publication was uncertain" >&2
+            fi
+        fi
     fi
     if [ "$capture_result" != complete ]; then
         verdict_status=2

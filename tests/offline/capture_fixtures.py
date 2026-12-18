@@ -8,6 +8,7 @@ import shutil
 CAPTURE_TOOL_NAMES = (
     "capture_stock.sh",
     "capture_fs.py",
+    "capture_paths.py",
     "nv_ioctl_capture.c",
 )
 

@@ -13,6 +13,11 @@ import stat
 import sys
 import time
 
+if __package__:
+    from .capture_paths import capture_lock_path
+else:
+    from capture_paths import capture_lock_path
+
 
 class InstalledDurabilityUnconfirmed(Exception):
     """The destination was renamed, but its directory entry was not synced."""
@@ -287,9 +292,12 @@ def launch(args: list[str]) -> int:
 
 
 def publish(args: list[str]) -> int:
-    if len(args) != 2:
+    if len(args) not in (2, 4):
         raise ValueError("publish requires source and destination paths")
-    source_path, destination_path = args
+    source_path, destination_path = args[:2]
+    expected_directory = None
+    if len(args) == 4:
+        expected_directory = int(args[2]), int(args[3])
     uid = os.getuid()
     destination = Path(destination_path)
     if destination.name in ("", ".", ".."):
@@ -299,6 +307,11 @@ def publish(args: list[str]) -> int:
         parent,
         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
     )
+    if expected_directory is not None:
+        metadata = os.fstat(parent_fd)
+        if (metadata.st_dev, metadata.st_ino) != expected_directory:
+            os.close(parent_fd)
+            raise PermissionError("capture output directory identity changed")
     temporary_name = f".nv-capture.{os.getpid()}.{secrets.token_hex(6)}"
     source_fd = -1
     temporary_fd = -1
@@ -343,6 +356,18 @@ def publish(args: list[str]) -> int:
             raise InstalledDurabilityUnconfirmed(
                 "capture output was installed but directory durability is unconfirmed"
             ) from exc
+        try:
+            pinned_metadata = os.fstat(parent_fd)
+            current_metadata = os.stat(parent, follow_symlinks=False)
+            if (
+                current_metadata.st_dev != pinned_metadata.st_dev
+                or current_metadata.st_ino != pinned_metadata.st_ino
+            ):
+                raise OSError(errno.ESTALE, "capture output directory path changed")
+        except OSError as exc:
+            raise InstalledDurabilityUnconfirmed(
+                "capture output was installed but its directory path changed"
+            ) from exc
     finally:
         if temporary_fd >= 0:
             os.close(temporary_fd)
@@ -357,6 +382,29 @@ def publish(args: list[str]) -> int:
     return 0
 
 
+def lock_path(args: list[str]) -> int:
+    if len(args) != 2:
+        raise ValueError("lock-path requires a destination and invoking uid")
+    print(capture_lock_path(args[0], int(args[1])))
+    return 0
+
+
+def directory_identity(args: list[str]) -> int:
+    if len(args) != 2:
+        raise ValueError("directory-identity requires a path and invoking uid")
+    directory = _validated_directory(args[0], int(args[1]))
+    fd = os.open(
+        directory,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+    )
+    try:
+        metadata = os.fstat(fd)
+        print(f"{metadata.st_dev} {metadata.st_ino}")
+    finally:
+        os.close(fd)
+    return 0
+
+
 def validate_root(args: list[str]) -> int:
     if len(args) != 2:
         raise ValueError("validate-root requires a path and invoking uid")
@@ -367,7 +415,10 @@ def validate_root(args: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if not arguments:
-        print("usage: capture_fs.py launch|publish|validate-root ...", file=sys.stderr)
+        print(
+            "usage: capture_fs.py launch|publish|lock-path|directory-identity|validate-root ...",
+            file=sys.stderr,
+        )
         return 2
     command = arguments.pop(0)
     try:
@@ -375,6 +426,10 @@ def main(argv: list[str] | None = None) -> int:
             return launch(arguments)
         if command == "publish":
             return publish(arguments)
+        if command == "lock-path":
+            return lock_path(arguments)
+        if command == "directory-identity":
+            return directory_identity(arguments)
         if command == "validate-root":
             return validate_root(arguments)
         raise ValueError(f"unknown capture filesystem command: {command}")
