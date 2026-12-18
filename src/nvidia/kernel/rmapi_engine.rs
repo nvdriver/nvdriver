@@ -4832,6 +4832,27 @@ impl LiveEngine {
                     self.note(0x4d58_054d, self.rd32(0x2100));
                     self.note(0x4d58_054e, self.rd32(0x2a00));
                     self.note(0x4d58_054f, self.rd32(0x2254));
+                    // PBDMA-internal state for the stall the USERD fix moved inside the
+                    // channel: what the PBDMA is acquiring/fetching, and its HCE interrupt
+                    // pair, none of which any earlier run has read.
+                    self.note(0x4d58_0590, self.rd32(0x40030));
+                    self.note(0x4d58_0591, self.rd32(0x40048));
+                    self.note(0x4d58_0592, self.rd32(0x4004c));
+                    self.note(0x4d58_0593, self.rd32(0x40050));
+                    self.note(0x4d58_0594, self.rd32(0x40148));
+                    self.note(0x4d58_0595, self.rd32(0x4014c));
+                    self.note(0x4d58_0596, self.rd32(0x40150));
+                    self.note(0x4d58_0597, self.rd32(0x40154));
+                    self.note(0x4d58_0598, self.rd32(0x40108));
+                    self.note(0x4d58_0599, self.rd32(0x40140));
+                    // Which channel/instance each engine has loaded (rnndb 0x680
+                    // ENGINE_CHANNEL_INST, RO, one per engine slot): if GR (slot 0) shows
+                    // nothing, the method crossbar has nowhere to deliver and the method
+                    // pipeline stays BLOCKED with no fault.
+                    for e in 0..8u32 {
+                        self.note(0x4d58_05a0 + e, self.rd32(0x2680 + 4 * u64::from(e)));
+                    }
+                    self.note(0x4d58_05a8, self.rd32(0x400700));
                     // Latched PFIFO error words and the top-level dispatch masks.  These
                     // report bind/ctxsw/scheduling refusal independently of `0x2140`.
                     self.note(0x4d58_0560, self.rd32(0x252c));
@@ -5172,7 +5193,13 @@ impl Engine for LiveEngine {
 
     fn ramfc_policy(&mut self, _gpu: u32) -> RamfcPolicy {
         RamfcPolicy {
-            flag_3f9: false,
+            // The stock trace (`channel_tests.rs` 28-word capture) writes RAMFC +0xf4 =
+            // 0x1120 on the client channel (its +0x08 is the client USERD and +0xe8 its
+            // chid): bit 8 set. The earlier policy guessed `false` because the REA notes
+            // only established the bit on kernel channels ("its value for a client channel
+            // is not established"). Run 8 stalled a BUSY PBDMA inside channel processing
+            // with every other RAMFC word stock-identical, so take the traced value.
+            flag_3f9: true,
             engine_mode_84c: Some(2),
             subdevice: 0,
         }
@@ -5533,6 +5560,17 @@ impl Engine for LiveEngine {
                 let _ = self.rd32(0x2254);
             }
             self.note(0x4d58_0584, self.rd32(0x2254));
+        }
+        // `NV_PFIFO_FB_TIMEOUT` (0x2a04, rnndb fifo 0xa04): GK104 reset value is
+        // 0x800003ff and nouveau's `gk104_fifo_init_pbdmas` ends with
+        // `nvkm_mask(0x2a04, 0xbfffffff, 0xbfffffff)` — bits 12..29 (timeout period) and
+        // bit 30 set, bit 30 actually cleared by the mask. Our part still holds the reset
+        // value 0x800003ff, so the firebus timeout runs at reset defaults. The PBDMA is
+        // BLOCKED in the pushbuffer pipeline with no fault, so take the stock value.
+        {
+            self.note(0x4d58_0580, self.rd32(0x2a04));
+            self.wr32(0x2a04, 0xbfff_ffff);
+            self.note(0x4d58_0581, self.rd32(0x2a04));
         }
         Ok(self.userd_prealloc)
     }
