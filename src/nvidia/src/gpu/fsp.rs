@@ -12,7 +12,7 @@
 
 use super::ga10x_gsp::{copy, rd32, span, span_mut, wr32, wr64, zero, Error, Result};
 use super::gsp_boot::riscv_reg::NV_PGSP_FALCON_HWCFG2;
-use super::gsp_boot::GspFirmwareChipFamily;
+use super::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
 use super::gsp_rpc::mctp_create_nvdm_header;
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
@@ -54,6 +54,8 @@ const SIGNATURE_BYTES: usize = 96;
 
 /// `sizeof(GSP_FMC_BOOT_PARAMS)`.
 pub const FMC_ARGS_BYTES: usize = 88;
+/// `GSP_ACR_BOOT_GSP_RM_PARAMS::gspRmDescSize` (`gspifpub.h`): `sizeof(GspFwWprMeta)`.
+const WPR_META_BYTES: u32 = size_of::<GspFwWprMeta>() as u32;
 /// `GSP_DMA_TARGET_COHERENT_SYSTEM`.
 const DMA_TARGET_COHERENT_SYSTEM: u32 = 1;
 
@@ -168,18 +170,41 @@ pub fn write_cot_packet(
     wr64(p, 852, args_dma)
 }
 
-/// Writes `GSP_FMC_BOOT_PARAMS`: where the FMC finds `GspFwWprMeta` and where GSP-RM finds its LibOS arguments.
+/// Shared `bootGspRmParams` / `gspRmParams` fills for both R580 and R620 `GSP_FMC_BOOT_PARAMS`.
+fn write_fmc_boot_and_rm_params(
+    out: &mut [u8],
+    boot_off: usize,
+    rm_off: usize,
+    wpr_meta_dma: u64,
+    libos_dma: u64,
+) -> Result<()> {
+    wr32(out, boot_off, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr32(out, boot_off + 4, WPR_META_BYTES)?;
+    wr64(out, boot_off + 8, wpr_meta_dma)?;
+    wr32(out, boot_off + 28, 1)?; // bIsGspRmBoot
+    wr32(out, rm_off, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr64(out, rm_off + 8, libos_dma)
+}
+
+/// Writes `GSP_FMC_BOOT_PARAMS` (R580 layout, [`FMC_ARGS_BYTES`]).
 pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<()> {
     let out = span_mut(out, 0, FMC_ARGS_BYTES)?;
     zero(out);
-    // bootGspRmParams
-    wr32(out, 8, DMA_TARGET_COHERENT_SYSTEM)?;
-    wr32(out, 12, 256)?; // sizeof(GspFwWprMeta)
-    wr64(out, 16, wpr_meta_dma)?;
-    wr32(out, 36, 1)?; // bIsGspRmBoot
-                       // gspRmParams
-    wr32(out, 40, DMA_TARGET_COHERENT_SYSTEM)?;
-    wr64(out, 48, libos_dma)
+    write_fmc_boot_and_rm_params(out, 8, 40, wpr_meta_dma, libos_dma)
+}
+
+/// `sizeof(GSP_FMC_BOOT_PARAMS)` on R620 / GMCAPI (`gspifpub.h`).
+pub const FMC_ARGS_GMC_BYTES: usize = 256;
+
+/// Writes `GSP_FMC_BOOT_PARAMS` (R620 / GMCAPI layout). `gspRmMemParams` / `gspTdispParams` stay 0
+/// on GB20x (WAR_5107790 and TDISP are not set for that family).
+pub fn write_fmc_args_gmc(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<()> {
+    const MAGIC_FMC: u32 = 0x2043_4d46; // (' ' << 24 | 'C' << 16 | 'M' << 8 | 'F')
+    let out = span_mut(out, 0, FMC_ARGS_GMC_BYTES)?;
+    zero(out);
+    wr32(out, 0, MAGIC_FMC)?;
+    wr32(out, 4, FMC_ARGS_GMC_BYTES as u32)?;
+    write_fmc_boot_and_rm_params(out, 64, 128, wpr_meta_dma, libos_dma)
 }
 
 /// `kmemsysProgramSysmemFlushBuffer_GB10B`.
@@ -369,6 +394,32 @@ mod tests {
         assert_eq!(rd32(&a, 40).unwrap(), 1);
         assert_eq!(rd64(&a, 48).unwrap(), 0x2222_2000);
         assert!(a[56..].iter().all(|&b| b == 0));
+    }
+
+    /// GB202..GB207 cold boot / FLR / reload (discrete, non-CC, no NVLink): pin the full
+    /// 256-byte `GSP_FMC_BOOT_PARAMS` (620.73.04 `kgspSetupGspFmcArgs_GH100`).
+    #[test]
+    fn fmc_args_gmc_gb20x_cold_boot_is_pinned() {
+        let mut a = [0xffu8; FMC_ARGS_GMC_BYTES];
+        write_fmc_args_gmc(&mut a, 0x1111_1000, 0x2222_2000).unwrap();
+        let mut expect = [0u8; FMC_ARGS_GMC_BYTES];
+        expect[..4].copy_from_slice(&0x2043_4d46u32.to_le_bytes());
+        expect[4..8].copy_from_slice(&(FMC_ARGS_GMC_BYTES as u32).to_le_bytes());
+        // bootGspRmParams @64: target, descSize, descOffset, bIsGspRmBoot; bIcu/bScrub/flags 0
+        expect[64..68].copy_from_slice(&1u32.to_le_bytes());
+        expect[68..72].copy_from_slice(&256u32.to_le_bytes());
+        expect[72..80].copy_from_slice(&0x1111_1000u64.to_le_bytes());
+        expect[92] = 1;
+        // gspRmParams @128
+        expect[128..132].copy_from_slice(&1u32.to_le_bytes());
+        expect[136..144].copy_from_slice(&0x2222_2000u64.to_le_bytes());
+        assert_eq!(a, expect);
+        assert_eq!(rd32(&a, 32).unwrap(), 0); // initParams.regkeys
+        assert_eq!(a[94], 0); // bIcuEnabled
+        assert_eq!(a[95], 0); // bScrubCbcSr
+        assert_eq!(rd32(&a, 96).unwrap(), 0); // flags
+        assert_eq!(rd64(&a, 192).unwrap(), 0); // flushSysmemAddr
+        assert_eq!(a[248], 0); // bTdispEnabled
     }
 
     #[test]
