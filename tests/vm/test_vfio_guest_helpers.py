@@ -288,6 +288,115 @@ class TestVfioGuestHelpers(unittest.TestCase):
             self.assertNotIn(gone, src)
         self.assertEqual(vfio.build_qemu_cmd(["0000:01:00.0"], ram_mb=4096, hole64_gb=0, root=Path("/r"), extra_args=[], vmlinuz=Path("/k"), initramfs=Path("/i"), qemu="/x/qemu")[0], "/x/qemu")
 
+class GuestVmlinuzTests(unittest.TestCase):
+    def test_overlapping_stagings_each_publish_the_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+
+            def fake_sh(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"kernel")
+                calls.append(cmd)
+                if len(calls) == 1:
+                    vfio.guest_vmlinuz("6.0-test")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz("6.0-test")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(staged.read_bytes(), b"kernel")
+            self.assertEqual(sorted(p.name for p in staged.parent.iterdir()), [staged.name])
+
+    def test_empty_staged_cache_and_empty_copy_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            staged_path = Path(td) / "target/vm/vmlinuz-6.0-empty"
+            staged_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_path.write_bytes(b"")
+
+            def fake_sh_empty(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh_empty):
+                with self.assertRaises(RuntimeError):
+                    vfio.guest_vmlinuz("6.0-empty", root=Path(td), exists=lambda _: False)
+            self.assertEqual(staged_path.read_bytes(), b"")
+
+            def fake_sh_valid(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"kernel")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh_valid):
+                staged = vfio.guest_vmlinuz("6.0-empty")
+            self.assertEqual(staged.read_bytes(), b"kernel")
+
+    def test_falls_back_to_boot_when_module_tree_copy_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_img = root / "lib/modules/6.0-fallback/vmlinuz"
+            boot_img = root / "boot/vmlinuz-6.0-fallback"
+            mod_img.parent.mkdir(parents=True)
+            boot_img.parent.mkdir(parents=True)
+            mod_img.write_bytes(b"unreadable")
+            boot_img.write_bytes(b"boot-kernel")
+            calls = []
+
+            def fake_sh(cmd: str):
+                calls.append(cmd)
+                if str(mod_img) in cmd:
+                    raise subprocess.CalledProcessError(1, cmd, stderr="permission denied")
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"boot-kernel")
+
+            with mock.patch.object(vfio, "ROOT", root), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz(
+                    "6.0-fallback",
+                    root=root,
+                    exists=lambda p: p.is_file() and p.stat().st_size > 0,
+                )
+            self.assertEqual(len(calls), 2)
+            self.assertIn(str(mod_img), calls[0])
+            self.assertIn(str(boot_img), calls[1])
+            self.assertEqual(staged.read_bytes(), b"boot-kernel")
+
+    def test_same_release_host_kernel_update_refreshes_cached_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mod_img = root / "lib/modules/6.0-refresh/vmlinuz"
+            mod_img.parent.mkdir(parents=True)
+            mod_img.write_bytes(b"kernel-v1")
+            calls = []
+
+            def fake_sh(cmd: str):
+                calls.append(cmd)
+                parts = vfio.shlex.split(cmd)
+                src = Path(parts[parts.index("cat") + 1])
+                dst = Path(parts[-1])
+                dst.write_bytes(src.read_bytes())
+
+            exists = lambda p: p.is_file() and p.stat().st_size > 0
+            with mock.patch.object(vfio, "ROOT", root), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(staged.read_bytes(), b"kernel-v1")
+
+                # Unchanged host image reuses the cached image without re-staging.
+                staged_cached = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(staged_cached, staged)
+                self.assertEqual(len(calls), 1)
+
+                # Same-release rebuild (even with identical size) refreshes the cached image.
+                mod_img.write_bytes(b"kernel-v2")
+                staged_refreshed = vfio.guest_vmlinuz("6.0-refresh", root=root, exists=exists)
+                self.assertEqual(staged_refreshed, staged)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(staged_refreshed.read_bytes(), b"kernel-v2")
+                self.assertEqual(sorted(p.name for p in staged.parent.iterdir()), [staged.name])
+
+
 class BoundDriverTests(unittest.TestCase):
     """`ensure_vfio_bind` must cope with a host that has never loaded vfio-pci.
 
@@ -740,7 +849,7 @@ class BuildQemuCmdTests(unittest.TestCase):
         self.assertIn("-kernel /repo/target/vm/vmlinuz", joined)
         self.assertIn("-initrd /repo/target/vm-vfio/initramfs.cpio.gz", joined)
         self.assertIn("console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc", joined)
-        self.assertIn("local,path=/repo,mount_tag=repo", joined)
+        self.assertIn("local,path=/repo,mount_tag=repo,security_model=none,readonly=on", joined)
         self.assertIn("local,path=/usr,mount_tag=hostusr", joined)
 
     def test_extra_args_are_appended_before_kernel(self) -> None:

@@ -628,7 +628,7 @@ impl VfTlbInvalidate {
     pub fn issue<E>(
         self,
         wait: impl Fn() -> core::result::Result<(), E>,
-        mut write: impl FnMut(u32, u32),
+        mut write: impl FnMut(u32, u32) -> core::result::Result<(), E>,
     ) -> core::result::Result<(), E> {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
@@ -646,10 +646,10 @@ impl VfTlbInvalidate {
         wait()?;
         if let Some(pdb) = pdb {
             // ADDR starts at bit 4, with VRAM aperture (bit 1) clear.
-            write(PDB, ((pdb >> 12) as u32) << 4);
-            write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff);
+            write(PDB, ((pdb >> 12) as u32) << 4)?;
+            write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff)?;
         }
-        write(VF_MMU_INVALIDATE, command);
+        write(VF_MMU_INVALIDATE, command)?;
         wait()
     }
 }
@@ -850,7 +850,10 @@ impl Bar1Invalidate {
         };
         command.issue(
             || io.invalidate_wait(),
-            |reg, value| io.write_reg(reg, value),
+            |reg, value| {
+                io.write_reg(reg, value);
+                Ok(())
+            },
         )
     }
 
@@ -871,7 +874,7 @@ impl Bar1Invalidate {
         entry: u64,
         fb_len: u64,
     ) -> Bar1Result {
-        io.write_root(root, entry);
+        io.write_root(root, entry)?;
         // Drain the PRAMIN writes before rebinding or invalidating.
         if self == Self::AllPdbs {
             let _ = io.read_fb32(root);
@@ -953,7 +956,7 @@ pub trait Bar1RootIo {
     fn flush_writes(&self);
     fn read_fb32(&self, addr: u64) -> u32;
     fn read_root(&self, addr: u64) -> u64;
-    fn write_root(&self, addr: u64, entry: u64);
+    fn write_root(&self, addr: u64, entry: u64) -> Bar1Result;
     fn poll_bind(&self, done: impl FnMut() -> bool) -> bool;
     fn invalidate_wait(&self) -> Bar1Result;
 }
@@ -2750,9 +2753,11 @@ pub fn walk_4k(
 /// Video memory holding an MMU version 3 page tree, as [`v3_set_4k`] reads, writes and grows it.
 pub trait V3Tables {
     fn rd64(&self, pa: u64) -> u64;
-    fn wr64(&mut self, pa: u64, v: u64);
+    fn wr64(&mut self, pa: u64, v: u64) -> core::result::Result<(), i32>;
     /// A zeroed 4 KiB table; `None` when there is no room.
     fn alloc_table(&mut self) -> Option<u64>;
+    /// Releases a 4 KiB table returned by [`Self::alloc_table`] that was never published into the tree.
+    fn free_table(&mut self, pa: u64);
 }
 
 /// `va`'s entry in each MMU version 3 directory from the root down, as byte offsets: PD4 (VA 56), PD3 (55:47),
@@ -2791,17 +2796,28 @@ fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize
         mmu_v3::make_sparse_single_pde(false)
     };
     for idx in 0..512u64 {
-        t.wr64(child + idx * 8, fill);
+        if t.wr64(child + idx * 8, fill).is_err() {
+            t.free_table(child);
+            return None;
+        }
     }
     if depth == 4 {
         // Clear the 64 KiB big-page half of the PD0 dual entry before pointing the small half at
         // the new 4 KiB page table.
-        t.wr64(t_pa + off - 8, 0);
+        if t.wr64(t_pa + off - 8, 0).is_err() {
+            t.free_table(child);
+            return None;
+        }
     }
-    t.wr64(
+    if t.wr64(
         t_pa + off,
         mmu_v3::make_single_pde(Some((child, true)), false),
-    );
+    )
+    .is_err()
+    {
+        t.free_table(child);
+        return None;
+    }
     Some(child)
 }
 
@@ -2835,10 +2851,15 @@ pub fn v3_set_4k<T: V3Tables>(
                     }
                     None => {
                         let child = t.alloc_table().ok_or(i)?;
-                        t.wr64(
+                        if t.wr64(
                             t_pa + off,
                             mmu_v3::make_single_pde(Some((child, true)), false),
-                        );
+                        )
+                        .is_err()
+                        {
+                            t.free_table(child);
+                            return Err(i);
+                        }
                         Some(child)
                     }
                 };
@@ -2848,7 +2869,7 @@ pub fn v3_set_4k<T: V3Tables>(
         if let Some(pt) = pt_for.1 {
             let a = pt + ((cur >> 12) & 0x1ff) * 8;
             let old = t.rd64(a);
-            t.wr64(a, entry(i, old));
+            t.wr64(a, entry(i, old)).map_err(|_| i)?;
         }
     }
     Ok(())
@@ -2874,10 +2895,15 @@ fn v3_ensure_dir<T: V3Tables>(
             return Ok(None);
         } else {
             let child = t.alloc_table().ok_or(())?;
-            t.wr64(
+            if t.wr64(
                 table + off,
                 mmu_v3::make_single_pde(Some((child, true)), false),
-            );
+            )
+            .is_err()
+            {
+                t.free_table(child);
+                return Err(());
+            }
             table = child;
         }
     }
@@ -2911,7 +2937,7 @@ pub fn v3_sparsify<T: V3Tables>(
                     let off = v3_dirs(cur)[3];
                     let e = t.rd64(pd1 + off);
                     if e == 0 {
-                        t.wr64(pd1 + off, sparse_pde);
+                        t.wr64(pd1 + off, sparse_pde).map_err(|_| done)?;
                         done += 1 << 17;
                         continue;
                     } else if mmu_v3::is_sparse_single_pde(e) || (e & mmu_v3::PTE_VALID_TRUE) != 0 {
@@ -2937,8 +2963,8 @@ pub fn v3_sparsify<T: V3Tables>(
         let small = t.rd64(pd0 + slot_off + 8);
         if (cur & 0x1f_ffff) == 0 && rem >= 512 {
             if big == 0 && small == 0 {
-                t.wr64(pd0 + slot_off, sparse_pde);
-                t.wr64(pd0 + slot_off + 8, sparse_pde);
+                t.wr64(pd0 + slot_off, sparse_pde).map_err(|_| done)?;
+                t.wr64(pd0 + slot_off + 8, sparse_pde).map_err(|_| done)?;
                 done += 512;
                 continue;
             } else if mmu_v3::is_sparse_single_pde(small)
@@ -3005,7 +3031,7 @@ pub fn v3_unsparsify<T: V3Tables>(
         }
         if mmu_v3::is_sparse_single_pde(pd1_e) {
             if (cur & 0x1fff_ffff) == 0 && rem >= (1 << 17) {
-                t.wr64(pd1 + pd1_off, 0);
+                t.wr64(pd1 + pd1_off, 0).map_err(|_| done)?;
                 done += 1 << 17;
                 continue;
             }
@@ -3025,20 +3051,20 @@ pub fn v3_unsparsify<T: V3Tables>(
         if mmu_v3::is_sparse_single_pde(small) || (small == 0 && mmu_v3::is_sparse_single_pde(big))
         {
             if (cur & 0x1f_ffff) == 0 && step == 512 {
-                t.wr64(pd0 + slot_off, 0);
-                t.wr64(pd0 + slot_off + 8, 0);
+                t.wr64(pd0 + slot_off, 0).map_err(|_| done)?;
+                t.wr64(pd0 + slot_off + 8, 0).map_err(|_| done)?;
             } else {
                 let pt = v3_split_sparse_pde(t, pd0, slot_off + 8, 4).ok_or(done)?;
-                for idx in pt_idx..pt_idx + step {
-                    t.wr64(pt + idx * 8, 0);
+                for (k, idx) in (pt_idx..pt_idx + step).enumerate() {
+                    t.wr64(pt + idx * 8, 0).map_err(|_| done + k as u64)?;
                 }
             }
             done += step;
             continue;
         }
         if let Some(pt) = mmu_v3::pde_child(small) {
-            for idx in pt_idx..pt_idx + step {
-                t.wr64(pt + idx * 8, 0);
+            for (k, idx) in (pt_idx..pt_idx + step).enumerate() {
+                t.wr64(pt + idx * 8, 0).map_err(|_| done + k as u64)?;
             }
         }
         done += step;
@@ -5297,7 +5323,10 @@ mod tests {
                         trace.borrow_mut().push((0xb8_30b0, None));
                         Ok::<(), ()>(())
                     },
-                    |reg, value| trace.borrow_mut().push((reg, Some(value))),
+                    |reg, value| {
+                        trace.borrow_mut().push((reg, Some(value)));
+                        Ok(())
+                    },
                 )
                 .unwrap();
             assert_eq!(
@@ -5318,12 +5347,42 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_pdb_write_stops_the_vf_tlb_invalidate_before_its_trigger() {
+        use core::cell::Cell;
+
+        let (waits, mut writes) = (Cell::new(0), std::vec::Vec::new());
+        let result = VfTlbInvalidate::VideoPdb(0x1234_5678_9000).issue(
+            || {
+                waits.set(waits.get() + 1);
+                Ok(())
+            },
+            |reg, value| {
+                writes.push((reg, value));
+                if writes.len() == 2 {
+                    Err(-5)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err(-5));
+        assert_eq!(writes, [(0xb8_30a0, 0x3456_7890), (0xb8_30a4, 0x12)]);
+        assert_eq!(waits.get(), 1);
+    }
+
+    #[test]
     fn vf_tlb_invalidate_preserves_normal_commands_and_wait_errors() {
         use core::cell::Cell;
 
         let mut writes = std::vec::Vec::new();
         VfTlbInvalidate::AllPdbs
-            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .issue(
+                || Ok::<(), ()>(()),
+                |reg, value| {
+                    writes.push((reg, value));
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
         writes.clear();
@@ -5339,7 +5398,10 @@ mod tests {
                         Err(-110)
                     }
                 },
-                |reg, value| writes.push((reg, value)),
+                |reg, value| {
+                    writes.push((reg, value));
+                    Ok(())
+                },
             ),
             Err(-110)
         );
@@ -8225,19 +8287,44 @@ mod tests {
         words: std::collections::BTreeMap<u64, u64>,
         next: u64,
         room: u32,
+        live_tables: std::collections::BTreeSet<u64>,
+        freed_tables: std::vec::Vec<u64>,
+    }
+
+    impl FakeVram {
+        fn new(room: u32) -> Self {
+            Self {
+                words: Default::default(),
+                next: 0x10_0000,
+                room,
+                live_tables: Default::default(),
+                freed_tables: Default::default(),
+            }
+        }
     }
 
     impl V3Tables for FakeVram {
         fn rd64(&self, pa: u64) -> u64 {
             self.words.get(&pa).copied().unwrap_or(0)
         }
-        fn wr64(&mut self, pa: u64, v: u64) {
+        fn wr64(&mut self, pa: u64, v: u64) -> core::result::Result<(), i32> {
             self.words.insert(pa, v);
+            Ok(())
         }
         fn alloc_table(&mut self) -> Option<u64> {
             self.room = self.room.checked_sub(1)?;
             self.next += 0x1000;
-            Some(self.next)
+            let pa = self.next;
+            self.live_tables.insert(pa);
+            Some(pa)
+        }
+        fn free_table(&mut self, pa: u64) {
+            assert!(
+                self.live_tables.remove(&pa),
+                "double-free or unknown table {pa:#x}"
+            );
+            self.room += 1;
+            self.freed_tables.push(pa);
         }
     }
 
@@ -8248,13 +8335,9 @@ mod tests {
         // a kernel space as `vas_server_pdes` builds it: PD4[0] -> PD3[0] -> PD2[0] -> PD1[8] -> GSP-RM's PD0
         let (root, pd3, pd2, pd1, gsp_pd0) =
             (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64, 0x5000u64);
-        let mut f = FakeVram {
-            words: Default::default(),
-            next: 0x10_0000,
-            room: 64,
-        };
+        let mut f = FakeVram::new(64);
         for (a, v) in [(root, pd3), (pd3, pd2), (pd2, pd1), (pd1 + 8 * 8, gsp_pd0)] {
-            f.wr64(a, pde(v));
+            f.wr64(a, pde(v)).unwrap();
         }
         // HW-CODEC5: hMem 0x80000012 at 0x120080000, 0x30000 bytes; the GPFIFO at 0x1200a0000
         let (va, n) = (0x1_2008_0000u64, 0x30u64);
@@ -8317,7 +8400,7 @@ mod tests {
 
         // a leaf PTE above the page table is kept, and so are the pages set before it
         let leaf_va = 0x1_4000_0000u64;
-        f.wr64(pd1 + 10 * 8, 0x8000_0001);
+        f.wr64(pd1 + 10 * 8, 0x8000_0001).unwrap();
         assert_eq!(
             v3_set_4k(&mut f, root, leaf_va - 0x2000, 4, true, |i, _| pte(i)),
             Err(2)
@@ -8337,11 +8420,7 @@ mod tests {
     fn v3_sparsify_uses_directory_entries_and_splits_on_map_and_unsparsify() {
         use crate::uvm::mmu_v3;
         let root = 0x1000u64;
-        let mut f = FakeVram {
-            words: Default::default(),
-            next: 0x10_0000,
-            room: 16,
-        };
+        let mut f = FakeVram::new(16);
         let sparse_pde = mmu_v3::make_sparse_single_pde(false);
         let sparse_pte = mmu_v3::make_sparse_pte();
         assert_eq!(sparse_pde, 0x18);
@@ -8390,6 +8469,205 @@ mod tests {
         assert_eq!(walk(&f, target), (5, 0, 0));
         assert_eq!(walk(&f, target - 0x1000), (5, 0, 0));
         assert_eq!(walk(&f, partial + 0x1000), (5, 0, 0));
+    }
+
+    #[test]
+    fn v3_write_failures_propagate_instead_of_reporting_success() {
+        struct FailingVram {
+            inner: FakeVram,
+            writes_remaining: u32,
+        }
+        impl V3Tables for FailingVram {
+            fn rd64(&self, pa: u64) -> u64 {
+                self.inner.rd64(pa)
+            }
+            fn wr64(&mut self, pa: u64, v: u64) -> core::result::Result<(), i32> {
+                if self.writes_remaining == 0 {
+                    return Err(-5);
+                }
+                self.writes_remaining -= 1;
+                self.inner.wr64(pa, v)
+            }
+            fn alloc_table(&mut self) -> Option<u64> {
+                self.inner.alloc_table()
+            }
+            fn free_table(&mut self, pa: u64) {
+                self.inner.free_table(pa);
+            }
+        }
+
+        let root = 0x1000u64;
+        let va = 0x20_0000_0000u64;
+        let mut f = FailingVram {
+            inner: FakeVram::new(32),
+            writes_remaining: u32::MAX,
+        };
+        let pte = |i: u64| v3_range_pte(0x8000_0000 + (i << 12), false, 6, false, false);
+
+        // Populate directory + 4 mapped pages cleanly.
+        v3_set_4k(&mut f, root, va, 4, true, |i, _| pte(i)).unwrap();
+
+        // Failing the 3rd leaf PTE write during unmap must stop at page 2 and return Err(2).
+        f.writes_remaining = 2;
+        assert_eq!(v3_set_4k(&mut f, root, va, 4, false, |_, _| 0), Err(2));
+
+        // Failing the 2nd leaf PTE write during unsparsify must stop at page 1 and return Err(1).
+        f.writes_remaining = 1;
+        assert_eq!(v3_unsparsify(&mut f, root, va, 4), Err(1));
+
+        // Failing the PD1 sparse PDE write during sparsify must return Err(0).
+        let sparse_va = 0x20_2000_0000u64;
+        f.writes_remaining = 0;
+        assert_eq!(v3_sparsify(&mut f, root, sparse_va, 1 << 17), Err(0));
+
+        // Populate sparse PD1 cleanly, then fail the PD1 clear in unsparsify.
+        f.writes_remaining = u32::MAX;
+        v3_sparsify(&mut f, root, sparse_va, 1 << 17).unwrap();
+        f.writes_remaining = 0;
+        assert_eq!(v3_unsparsify(&mut f, root, sparse_va, 1 << 17), Err(0));
+    }
+
+    #[test]
+    fn v3_failed_table_publication_frees_unpublished_child_without_leaking() {
+        use crate::uvm::mmu_v3;
+        struct FailingVram {
+            inner: FakeVram,
+            writes_remaining: u32,
+        }
+        impl V3Tables for FailingVram {
+            fn rd64(&self, pa: u64) -> u64 {
+                self.inner.rd64(pa)
+            }
+            fn wr64(&mut self, pa: u64, v: u64) -> core::result::Result<(), i32> {
+                if self.writes_remaining == 0 {
+                    return Err(-5);
+                }
+                self.writes_remaining -= 1;
+                self.inner.wr64(pa, v)
+            }
+            fn alloc_table(&mut self) -> Option<u64> {
+                self.inner.alloc_table()
+            }
+            fn free_table(&mut self, pa: u64) {
+                self.inner.free_table(pa);
+            }
+        }
+
+        let root = 0x1000u64;
+        let pte = v3_range_pte(0x8000_0000, false, 6, false, false);
+
+        // 1. v3_ensure_dir: fail when publishing PD2 (after PD3 publishes).
+        let mut f = FailingVram {
+            inner: FakeVram::new(16),
+            writes_remaining: 1,
+        };
+        let va = 0x20_0000_0000u64; // 512 MiB aligned
+        assert_eq!(v3_sparsify(&mut f, root, va, 1 << 17), Err(0));
+        assert_eq!(
+            f.inner.live_tables.len(),
+            1,
+            "published PD3 must remain allocated"
+        );
+        assert_eq!(
+            f.inner.freed_tables.len(),
+            1,
+            "unpublished PD2 must be freed on write failure"
+        );
+        assert_eq!(f.inner.room, 15);
+
+        // Retry completes PD2 + PD1 + sparse PD1 PDE cleanly.
+        f.writes_remaining = u32::MAX;
+        v3_sparsify(&mut f, root, va, 1 << 17).unwrap();
+        assert_eq!(f.inner.live_tables.len(), 3, "PD3 + PD2 + PD1 live");
+
+        // 2. v3_split_sparse_pde at depth 3 (PD1 -> PD0):
+        //    a) fail during sparse initialization (write #10 of 512).
+        let live_before = f.inner.live_tables.len();
+        let freed_before = f.inner.freed_tables.len();
+        f.writes_remaining = 10;
+        assert_eq!(v3_set_4k(&mut f, root, va, 1, true, |_, _| pte), Err(0));
+        assert_eq!(f.inner.live_tables.len(), live_before);
+        assert_eq!(f.inner.freed_tables.len(), freed_before + 1);
+
+        //    b) fail during parent PD1 publication (after 512 sparse fills).
+        f.writes_remaining = 512;
+        assert_eq!(v3_set_4k(&mut f, root, va, 1, true, |_, _| pte), Err(0));
+        assert_eq!(f.inner.live_tables.len(), live_before);
+        assert_eq!(f.inner.freed_tables.len(), freed_before + 2);
+
+        //    c) succeed splitting PD1 -> PD0 (513 writes), then fail splitting PD0 -> PT:
+        //       - during PT sparse initialization (513 + 7 writes): PD0 stays live, PT is freed.
+        f.writes_remaining = 513 + 7;
+        assert_eq!(v3_set_4k(&mut f, root, va, 1, true, |_, _| pte), Err(0));
+        assert_eq!(
+            f.inner.live_tables.len(),
+            live_before + 1,
+            "published PD0 stays live; unpublished PT freed"
+        );
+        assert_eq!(f.inner.freed_tables.len(), freed_before + 3);
+
+        //       - during PD0 big-half clear (512 PT fills succeed, write #513 fails).
+        f.writes_remaining = 512;
+        assert_eq!(v3_set_4k(&mut f, root, va, 1, true, |_, _| pte), Err(0));
+        assert_eq!(f.inner.live_tables.len(), live_before + 1);
+        assert_eq!(f.inner.freed_tables.len(), freed_before + 4);
+
+        //       - during PD0 parent publication (512 PT fills + big-half clear succeed, write #514 fails).
+        f.writes_remaining = 513;
+        assert_eq!(v3_set_4k(&mut f, root, va, 1, true, |_, _| pte), Err(0));
+        assert_eq!(f.inner.live_tables.len(), live_before + 1);
+        assert_eq!(f.inner.freed_tables.len(), freed_before + 5);
+
+        //       - retry succeeds and keeps PT live.
+        f.writes_remaining = u32::MAX;
+        v3_set_4k(&mut f, root, va, 1, true, |_, _| pte).unwrap();
+        assert_eq!(f.inner.live_tables.len(), live_before + 2);
+        assert_eq!(
+            walk_4k(&v3_dirs(va), root, va, |a| f.rd64(a), mmu_v3::pde_child),
+            (5, pte, 0)
+        );
+
+        // 3. v3_set_4k non-sparse directory & 4K PT installation:
+        //    Use a fresh VA in an unpopulated PD1 slot so PD0 + PT must be allocated.
+        let fresh_va = 0x20_4000_0000u64;
+        let live_before = f.inner.live_tables.len();
+        let freed_before = f.inner.freed_tables.len();
+        // Fail publishing PD0 (0 writes allowed).
+        f.writes_remaining = 0;
+        assert_eq!(
+            v3_set_4k(&mut f, root, fresh_va, 1, true, |_, _| pte),
+            Err(0)
+        );
+        assert_eq!(f.inner.live_tables.len(), live_before);
+        assert_eq!(f.inner.freed_tables.len(), freed_before + 1);
+
+        // Publish PD0 (1 write), then fail publishing 4K PT.
+        f.writes_remaining = 1;
+        assert_eq!(
+            v3_set_4k(&mut f, root, fresh_va, 1, true, |_, _| pte),
+            Err(0)
+        );
+        assert_eq!(
+            f.inner.live_tables.len(),
+            live_before + 1,
+            "published PD0 stays live; unpublished 4K PT freed"
+        );
+        assert_eq!(f.inner.freed_tables.len(), freed_before + 2);
+
+        // Retry publishes 4K PT and writes the leaf PTE cleanly.
+        f.writes_remaining = u32::MAX;
+        v3_set_4k(&mut f, root, fresh_va, 1, true, |_, _| pte).unwrap();
+        assert_eq!(f.inner.live_tables.len(), live_before + 2);
+        assert_eq!(
+            walk_4k(
+                &v3_dirs(fresh_va),
+                root,
+                fresh_va,
+                |a| f.rd64(a),
+                mmu_v3::pde_child
+            ),
+            (5, pte, 0)
+        );
     }
 
     #[test]
