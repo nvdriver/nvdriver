@@ -1355,13 +1355,22 @@ pub mod pre_gsp_boot {
         pub const SIGNATURE_FALCON_ID_OFFSET: usize = 72;
     }
 
-    /// GM204 (HAL chip `0x19`) GR light-secure inputs in `gm20x.fw`. The original netlist
-    /// getter table (`_nv005889rm`, 8-byte stride at `+0x12a8`) maps HAL chip `0x19` to
-    /// `_nv032805rm` → pack record `0x1147fb8` (slot 1; verified in the rebuilt pack:
-    /// decoded 0x117a8, sha256 85b312fc…), versus `0x1a` → `_nv032818rm` → `0x11482b8`
-    /// (slot 2). The FECS/GPCCS signature, boot-loader and metadata getters are shared
-    /// by both chips (same slots `0xb8`/`0x130`/`0x138`/`0xc8`), so this module only
-    /// carries the divergent descriptor and re-exports the shared inputs.
+    /// GM204 GR light-secure inputs in `gm20x.fw`. CHIP-ATTRIBUTION CORRECTION
+    /// (2026-12-19): the 970 is HAL chip **0x1b**, not 0x19 — `4c470005 = 0x19`
+    /// was the 25-record pack count, `4c470001 = 0x1b` is the chip. The record
+    /// this module selects today, `0x1147fb8`, is `_nv032805rm` = the **GM108**
+    /// netlist (HAL 0x19 branch of `_nv005889rm`; decoded 0x117a8, sha256
+    /// 85b312fc…). The real GM204 (0x1b) netlist is `0x1147fd0` (`_nv032806rm`,
+    /// `cmp $0x1b` at c06710, reloc c0671c; decoded 0x121c0, stored 0x6c70),
+    /// absent from the pack until it is rebuilt. GM204 has its own FECS/GPCCS
+    /// LS signature getters too — `_nv005875rm` `cmp $0x1b` (c19ea5) installs
+    /// `+0xa8 = _nv027424rm` (FECS sig `0x1148810`) and `_nv005879rm` `cmp
+    /// $0x1b` (c1cc0e) installs `+0xb8 = _nv029686rm` (GPCCS sig `0x11499c8`)
+    /// — so the "GM204 has no LS records" conclusion (read off the 0x19 NULL
+    /// stubs) is wrong. The direct loader `_nv027341rm` installs only on the
+    /// HAL 0x18/0x19 (bt 24/25) path; 0x1b takes `_nv027638rm`/`_nv027343rm`.
+    /// The signature, boot-loader and metadata getters shared with GM200 (same
+    /// GM200 slot values) still re-export from `gm200_gr_ls`.
     pub mod gm204_gr_ls {
         /// GR netlist; regions 0/1 FECS data/inst, 2/3 GPCCS data/inst (same layout).
         pub const NETLIST: u32 = 0x0114_7fb8;

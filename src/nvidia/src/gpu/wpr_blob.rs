@@ -722,8 +722,10 @@ pub mod gm204 {
         DESCRIPTOR as PMU_DESCRIPTOR, IMAGE as PMU_IMAGE, SIGNATURE as PMU_SIGNATURE,
     };
     pub use crate::gpu::legacy_hal::pre_gsp_boot::gm204_gr_ls::*;
-    /// The netlist slot the graphics engine selects on GM204 (`_nv005889rm` slot table at
-    /// `+0x12a8`, HAL chip `0x19` → `_nv032805rm` → `0x1147fb8`).
+    /// The netlist slot the graphics engine selects on GM204. CHIP CORRECTION
+    /// (2026-12-19): the 970 is HAL `0x1b`; `0x1b` selects `_nv032806rm` →
+    /// `0x1147fd0` (decoded 0x121c0, stored 0x6c70 — not yet in the pack).
+    /// The record below (`0x1147fb8`, slot 1) is GM108's; see `gm204_gr_ls`.
     pub const NETLIST_SLOT: u32 = 1;
 }
 
@@ -744,8 +746,9 @@ pub const GM200_NETLIST: NetlistSelection = NetlistSelection {
     slot: gm200::NETLIST_SLOT,
 };
 
-/// GM204: netlist `0x1147fb8` (`_nv032805rm`), slot 1 (verified: decoded 0x117a8,
-/// sha256 85b312fc…, against the corrected handoff's [E] numbers).
+/// GM204: netlist `0x1147fd0` (`_nv032806rm`, HAL 0x1b), slot 1 — pending the
+/// pack rebuild; the value below still selects GM108's `0x1147fb8` (decoded
+/// 0x117a8, sha256 85b312fc…), see `gm204_gr_ls` for the full correction.
 pub const GM204_NETLIST: NetlistSelection = NetlistSelection {
     descriptor: gm204::NETLIST,
     slot: gm204::NETLIST_SLOT,

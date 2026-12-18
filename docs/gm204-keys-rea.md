@@ -1,15 +1,26 @@
 # GM204 KEYS REA — NVIDIA 580.178.04 (`nv-kernel.o_binary`)
 
-**Task:** extract the stock values the 580 driver programs for HAL chip word `0x19` (GM204) into the
+> **Chip-attribution correction (2026-12-19, handoff 1797625535):** this REA was run
+> against the HAL `0x19` branches, which are **GM108**, not GM204 — `4c470005 = 0x19`
+> was the 25-record pack count; the 970's chip word is `0x1b` (`4c470001`). The
+> not-found verdict below therefore describes GM108's KEYS surface. The
+> accessor-dead-code finding and the runtime-topology derivation (`_nv033147rm`)
+> are chip-independent observations likely to hold for `0x1b` as well, but the
+> `0x1b` setters must be re-traced before any GM204 KEYS claim is made (R2 of the
+> corrected plan).
+
+**Task (as originally scoped, on the 0x19 = GM108 branches):** extract the stock values the 580
+driver programs for HAL chip word `0x19` into the
 GPU object's `+0x420` KEYS table — keys `0x17` (tpc_per_gpc), `0x1c` (pes_per_gpc), `0x1e`
 (tpc_per_pes_limit) — plus any chip-dependent golden-geometry defaults (stock counterpart of
 `Sizes::gm200_defaults`).
 
-**Verdict: NOT FOUND — and provably absent as static per-chip data.** In 580.178.04 the KEYS table
+**Verdict: NOT FOUND — and provably absent as static per-chip data (on the 0x19 paths).** In
+580.178.04 the KEYS table
 is runtime storage on the per-GPU object. The only code that ever *writes a value* into it is dead
 code in this build; the only other writes are zero-initialization; and the GR floorsweep topology
 that our `Sizes::gm200_defaults` models is derived from **live registers at runtime**, not from
-static per-chip keys. No static GM204 golden geometry exists anywhere in `nv-kernel.o_binary`.
+static per-chip keys. No static per-chip golden geometry was found on these paths.
 
 All addresses below are `.text` VMAs (== file offsets in the object). Disassembly cache:
 `/tmp/opencode/nvk-full.asm`; raw checks against `nvextract/kernel/nvidia/nv-kernel.o_binary` with

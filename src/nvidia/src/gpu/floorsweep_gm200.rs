@@ -396,9 +396,9 @@ pub fn tile_map_generic(counts: &[u32], total: u32, map: &mut [u8]) -> Result<u3
 
 /// The screen-tile map and its row offset for a Maxwell floorsweep: the
 /// `_nv005888rm` map-object constructor selects the +0xe90 builder by the
-/// 16-bit chip word at info+0x10. GM204 (0x19) falls through the bit-24/25
+/// 16-bit chip word at info+0x10. GM108 (0x19) falls through the bit-24/25
 /// test at c08605 to c08645 — always the generic [`tile_map_generic`] — while
-/// GM200/GM206/GP100 (0x1a/0x1b/0x1c) take the `jae c09240` arm that installs
+/// GM200/GM204/GM206 (0x1a/0x1b/0x1c) take the `jae c09240` arm that installs
 /// `_nv033212rm` (c0925e). `_nv033212rm` serves its hard-coded T2/T4/T6
 /// tables (offsets 1/4/5) only when the layout is full — TPCs per GPC 4 (the
 /// `_nv034000rm` litter value, our key 0x17) and `tpc_total == 4·gpc_count`,

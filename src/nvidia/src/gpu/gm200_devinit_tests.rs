@@ -616,10 +616,12 @@ fn netlist_selection_follows_the_chip() {
     assert!(netlist_selection(ChipId::Gm107).is_none());
 }
 
-/// Checks an extracted `gm20x.fw` (`NV_RS_GM20X_FW`) carries the GM204 GR netlist
-/// (`0x114_7fb8`, HAL chip 0x19 → `_nv032805rm`, slot 1) and that its regions select from
-/// slot 1 with the shared FECS/GPCCS region ids. Verified against the corrected handoff's
-/// [E] numbers: decoded 0x117a8, sha256 85b312fc….
+/// Checks an extracted `gm20x.fw` (`NV_RS_GM20X_FW`) carries the GR netlist this
+/// build selects (`0x114_7fb8` = `_nv032805rm`, slot 1) and that its regions select from
+/// slot 1 with the shared FECS/GPCCS region ids. CHIP CORRECTION (2026-12-19): that
+/// record is GM108's (HAL 0x19 branch); decoded 0x117a8, sha256 85b312fc… are GM108
+/// numbers. The GM204 (HAL 0x1b) netlist is `0x1147fd0` (decoded 0x121c0, stored
+/// 0x6c70) and is not in the pack yet — the constant flip lands with the rebuild.
 #[test]
 fn gm20x_pack_has_gm204_gr_netlist_if_available() {
     use crate::gpu::{

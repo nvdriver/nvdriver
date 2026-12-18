@@ -89,9 +89,15 @@ MINION_BUNDLES = (0x1143968,)
 #   GM20x (gm20x.fw): _nv016827rm (0x11432b8 ACR HS), _nv016823rm/_nv016824rm (0x1143200/0x1143248 ACR sigs),
 #                     _nv052064rm (0x1143330 PMU HS bl), _nv052095rm/_nv052096rm (0x11437b8/0x1143790 PMU LS)
 #   GM20x direct also carries the per-chip GR netlists (_nv005889rm slot table, 8-byte stride
-#   at +0x12a8): HAL 0x19 (GM204) -> _nv032805rm -> 0x1147fb8 (slot 1), HAL 0x1a (GM200) ->
-#   _nv032818rm -> 0x11482b8 (slot 2). The FECS/GPCCS/PMU/ACR descriptors are shared: the
-#   stock object holds exactly one per asset (one relocation each).
+#   at +0x12a8). CHIP CORRECTION (2026-12-19, handoff 1797625535): HAL 0x19 is GM108, not
+#   GM204; the 970 is HAL 0x1b. 0x19 (GM108) -> _nv032805rm -> 0x1147fb8 (slot 1; decoded
+#   0x117a8), 0x1b (GM204) -> _nv032806rm -> 0x1147fd0 (decoded 0x121c0, stored 0x6c70 —
+#   NOT yet in this pack; add with 0x1148810/0x11499c8 before the LS path is restored),
+#   HAL 0x1a (GM200) -> _nv032818rm -> 0x11482b8 (slot 2). The FECS/GPCCS/PMU/ACR
+#   descriptors are shared: the stock object holds exactly one per asset (one relocation
+#   each) — except the FECS/GPCCS LS signature getters, which are per-chip: _nv005875rm
+#   `cmp $0x1b` (c19ea5) -> +0xa8 = _nv027424rm -> 0x1148810 (GM204 FECS sig), _nv005879rm
+#   `cmp $0x1b` (c1cc0e) -> +0xb8 = _nv029686rm -> 0x11499c8 (GM204 GPCCS sig).
 #   GP100 (gp100.fw): _nv016828rm (0x1143290 ACR HS), _nv016825rm (0x11431b8 ACR sigs),
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
