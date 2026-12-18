@@ -2651,6 +2651,19 @@ pub(crate) fn hwmon_poll(
     0
 }
 
+/// Copies part of GPU `gpu_id`'s GSP log stream ([`Ga10xGsp::log_read`]) into `dst[..len]`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+pub(crate) fn gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize) -> isize {
+    if dst.is_null() {
+        return EINVAL as isize;
+    }
+    let Some(g) = get(gpu_id).filter(|g| !g.gsp.is_null()) else {
+        return -19; // -ENODEV
+    };
+    let dst = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    unsafe { (*g.gsp).log_read(off, dst) as isize }
+}
+
 #[inline(never)]
 fn finish_power_control(
     res: Result<(u32, Option<u32>), i32>,
