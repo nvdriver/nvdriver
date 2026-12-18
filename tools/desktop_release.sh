@@ -317,12 +317,27 @@ nv_rs_fw_problem() { # nv_rs_fw_problem KVER RELATIVE... LABEL
     fi
 }
 
-# Checks the 580 boot ucodes a cold boot of PCI_BDF's chip needs, whatever the release (the AD10x SEC2 scrubber with
-# the GSP bootloader and booters, the Blackwell GSP-FMC; src/nvidia/kernel/ga10x_gsp.rs). Prints what is missing and
-# how to extract it and fails, unless NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next.
+# The GB20x FSP/FMC firmware paths (bootloader, then FMC) a GMCAPI RELEASE boots with, from the record the driver
+# profile is generated from (analysis/driver-profiles/<release>/gb20x-firmware.json, tools/driver_profile.py;
+# Firmware::gsp_fmc_gb20x / gsp_bootloader_gb20x). Prints nothing when the release has none.
+nv_rs_gb20x_fw_names() { # nv_rs_gb20x_fw_names REPO_ROOT RELEASE
+    local json="$1/analysis/driver-profiles/$2/gb20x-firmware.json"
+    [ -r "${json}" ] || return 0
+    python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+if d.get("bootloader") and d.get("fmc"):
+    print(d["bootloader"], d["fmc"])' "${json}"
+}
+
+# Checks the boot ucodes a cold boot of PCI_BDF's chip needs: the 580 ones on 580 (the AD10x SEC2 scrubber with the
+# GSP bootloader and booters, the Blackwell GSP-FMC; src/nvidia/kernel/ga10x_gsp.rs), and on a GMCAPI release the
+# release's own GB20x FSP/FMC pair, which the kernel loads there instead of 580's (Firmware::admits refuses GB20x
+# without it). Prints what is missing and how to get it and fails, unless NV_RS_ALLOW_MISSING_FW=1; a GMCAPI release
+# without a GB20x pair cannot boot a GB20x at all and always fails. WHAT says what the caller would do next.
 # NV_RS_PCI_SYSFS overrides the PCI device directory (the offline tests).
 nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT WHAT
     local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex dev chip kind what missing="" fw hint
+    local names="" gmcapi=0
     [ -r "${dev_file}" ] || return 0
     dev_hex="$(cat "${dev_file}" 2>/dev/null || echo 0)"
     dev=$((dev_hex))
@@ -336,9 +351,22 @@ nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT 
     elif { [ "${dev}" -ge $((0x2b80)) ] && [ "${dev}" -le $((0x2dff)) ]; } ||
          { [ "${dev}" -ge $((0x2f00)) ] && [ "${dev}" -le $((0x2fff)) ]; }; then
         chip=gb202 kind="Blackwell" what="GSP-FMC"
-        for fw in bootloader-580.bin fmc-580.bin; do
-            missing+="$(nv_rs_fw_problem "$1" "nvidia/gb202/gsp/${fw}" "${fw}")"
-        done
+        if [ "${3#580.}" = "$3" ]; then
+            gmcapi=1
+            names="$(nv_rs_gb20x_fw_names "$4" "$3")"
+            if [ -z "${names}" ]; then
+                echo "error: ${kind} GPU ($2, dev=${dev_hex}) cannot boot under driver release $3: the release has no" \
+                    "GB20x FSP/FMC firmware (analysis/driver-profiles/$3/gb20x-firmware.json); use a release that has" >&2
+                return 1
+            fi
+            for fw in ${names}; do
+                missing+="$(nv_rs_fw_problem "$1" "${fw}" "${fw##*/}")"
+            done
+        else
+            for fw in bootloader-580.bin fmc-580.bin; do
+                missing+="$(nv_rs_fw_problem "$1" "nvidia/gb202/gsp/${fw}" "${fw}")"
+            done
+        fi
     fi
     [ -n "${missing}" ] || return 0
     hint="/usr/src/nvidia-$3/nvidia/nv-kernel.o_binary"
@@ -347,8 +375,12 @@ nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT 
         [ -n "${hint}" ] || hint="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
     fi
     echo "error: ${kind} GPU ($2, dev=${dev_hex}) cannot use its cold-boot ucode in /lib/firmware/nvidia/${chip}/:${missing}" >&2
-    echo "       Extract the 580 ${kind} ${what} ucode before $5:" >&2
-    echo "         sudo python3 $4/tools/extract_gsp_boot_ucode.py --rm-object \"${hint}\" --chip ${chip} --out-dir /lib/firmware/nvidia" >&2
+    if [ "${gmcapi}" = 1 ]; then
+        echo "       The $3 driver package installs them; install its firmware before $5." >&2
+    else
+        echo "       Extract the 580 ${kind} ${what} ucode before $5:" >&2
+        echo "         sudo python3 $4/tools/extract_gsp_boot_ucode.py --rm-object \"${hint}\" --chip ${chip} --out-dir /lib/firmware/nvidia" >&2
+    fi
     if [ "${NV_RS_ALLOW_MISSING_FW:-0}" = 1 ]; then
         echo "       NV_RS_ALLOW_MISSING_FW=1: going on without it" >&2
         return 0
