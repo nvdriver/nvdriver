@@ -177,10 +177,10 @@ if [[ "$UNLOAD" == "1" ]]; then
               if ! [[ "${node#/dev/nvidia}" =~ ^(0|[1-9][0-9]*)$ ]]; then
                 #shellcheck disable=SC2015
                 [[ -c "$node" ]] && possibly_private_gpu "$node" || continue
-                custom_gpu_nodes+=("$node")
+                custom_gpu_nodes+=( "$node" )
               fi ;;
           esac
-          client_nodes+=("$node")
+          client_nodes+=( "$node" )
         done
         # Once stock is live and bound it owns the regular and control RM
         # ranges. Before then, nvdriver may own major 195 even with compat off.
@@ -188,7 +188,7 @@ if [[ "$UNLOAD" == "1" ]]; then
         if stock_rm_live &&
             read -r compat_major 2>/dev/null < /sys/module/nvidia_rs/parameters/compat_chardev_major &&
             [[ "$compat_major" == N ]]; then
-          client_nodes=(/dev/nvidia-rs* /dev/nvidia-uvm* /dev/nvidia-modeset "${custom_gpu_nodes[@]}")
+          client_nodes=( /dev/nvidia-rs* /dev/nvidia-uvm* /dev/nvidia-modeset "${custom_gpu_nodes[@]}" )
         fi
         # A process with a device node open is a real client: leave its GPUs bound.
         if (( "${#client_nodes[@]}" > 0 )) && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
@@ -201,7 +201,7 @@ if [[ "$UNLOAD" == "1" ]]; then
         for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
           [[ -e "$d" ]] || continue
           if echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
-            unbound+=("${d##*/}")
+            unbound+=( "${d##*/}" )
           fi
         done
         unbound_plat=()
@@ -209,7 +209,7 @@ if [[ "$UNLOAD" == "1" ]]; then
           [[ -e "$d" && -L "$d" ]] || continue
           [[ "${d##*/}" != "module" ]] || continue
           if echo "${d##*/}" | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/unbind >/dev/null; then
-            unbound_plat+=("${d##*/}")
+            unbound_plat+=( "${d##*/}" )
           fi
         done
         # The check above and the unbind are separate steps, so a program can open a GPU node

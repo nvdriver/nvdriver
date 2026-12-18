@@ -21,7 +21,10 @@ for arg in "$@"; do
 done
 case "$SKIP_LIVE" in
     0|1) ;;
-    *) echo "invalid NV_RS_SKIP_LIVE=$SKIP_LIVE (expected 0 or 1)" >&2; exit 2 ;;
+    *)
+        echo "invalid NV_RS_SKIP_LIVE=$SKIP_LIVE (expected 0 or 1)" >&2
+        exit 2
+        ;;
 esac
 LOGS=target/validate-logs; mkdir -p "$LOGS"
 rc=0
@@ -38,14 +41,16 @@ step() {
     fi
 }
 skip77_step() {
-    local n=$1 c
-    shift
-    "$@" >"$LOGS/$n.log" 2>&1
-    c=$?
+    local n=$1 c=0
+    local skip_77_args=( "${@:2}" )
+    "${skip_77_args[@]}" >"$LOGS/$n.log" 2>&1 || c=$?
     case $c in
         0) echo "PASS $n" ;;
         77) echo "SKIP $n (see $LOGS/$n.log)" ;;
-        *) echo "FAIL $n (see $LOGS/$n.log)"; rc=1 ;;
+        *)
+            echo "FAIL $n (see $LOGS/$n.log)"
+            rc=1
+            ;;
     esac
 }
 optional_step() {

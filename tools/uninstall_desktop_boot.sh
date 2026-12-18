@@ -20,9 +20,10 @@ nv_rs_grub_select || exit 1
 # would blacklist the stock modules and load nothing. If regenerating fails, nothing else is removed.
 rm -f /etc/grub.d/42_nvidia_rs
 rm -f /etc/default/grub.d/42-nvidia-rs-saved.cfg
+
 if ! nv_rs_grub_update; then
     echo "error: regenerating the GRUB menu failed; the boot hook and modules stay so its entries still work." \
-        "Run this again once the menu regenerates" >&2
+          "Run this again once the menu regenerates" >&2
     exit 1
 fi
 
@@ -34,7 +35,14 @@ rm -f /etc/systemd/system/nvidia-rs-boot.service \
       /usr/local/sbin/nvidia-rs-boot.sh \
       /etc/udev/rules.d/72-nvidia-rs.rules
 if [[ -d "$DEST_DIR" && ! -L "$DEST_DIR" ]]; then
-    for module in nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge; do
+    MODULES=(
+        nvidia_rs
+        nvidia_rs_modeset
+        nvidia_rs_drm
+        nvidia_rs_peermem
+        nvidia_rs_modeset_bridge
+    )
+    for module in "${MODULES[@]}"; do
         rm -f -- "$DEST_DIR/$module.ko"
     done
     rmdir --ignore-fail-on-non-empty -- "$DEST_DIR"

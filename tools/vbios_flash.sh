@@ -158,7 +158,7 @@ BOUND=()
 for bdf in "${GPU_BDFS[@]}"; do
     if [[ -L "/sys/bus/pci/devices/$bdf/driver" ]]; then
         drv="$(basename "$(readlink -f "/sys/bus/pci/devices/$bdf/driver")")"
-        BOUND+=("$bdf ($drv)")
+        BOUND+=( "$bdf ($drv)" )
     fi
 done
 
@@ -181,7 +181,7 @@ for bdf in "${GPU_BDFS[@]}"; do
     # Collect GPU + all PCIe ancestor bridges (any PCI domain), then wake top-down.
     chain=()
     while [[ "$cur" =~ /[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$ ]]; do
-        chain=("$cur" "${chain[@]}")
+        chain=( "$cur" "${chain[@]}" )
         cur="$(dirname "$cur")"
     done
     for node in "${chain[@]}"; do
@@ -256,7 +256,7 @@ if [[ -n "$ONLY_INDEX" ]]; then
         echo "ERROR: requested --index $ONLY_INDEX not found in detected adapters (${ADAPTER_INDICES[*]})." >&2
         exit 1
     fi
-    ADAPTER_INDICES=("$ONLY_INDEX")
+    ADAPTER_INDICES=( "$ONLY_INDEX" )
 fi
 
 echo ""

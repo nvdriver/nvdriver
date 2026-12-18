@@ -25,7 +25,7 @@ lock_wait=${NV_RS_INITRAMFS_LOCK_WAIT:-600}
 # but reads leading zeros as octal, so pass it the decimal digits without padding.
 digits=${lock_wait#+}
 digits=${digits#"${digits%%[!0]*}"}
-if ! [ "$lock_wait" -ge 0 ] 2>/dev/null || ! printf '%d' "${digits:-0}" >/dev/null 2>&1; then
+if [ "$lock_wait" -lt 0 ] 2>/dev/null || ! printf '%d' "${digits:-0}" >/dev/null 2>&1; then
     echo "error: NV_RS_INITRAMFS_LOCK_WAIT must be a nonnegative integer: $lock_wait" >&2
     exit 1
 fi
@@ -72,7 +72,10 @@ mirror_lib_dir_links() {
         [ -L "$m_host/$m_dir" ] || continue
         m_target=$(readlink -f "$m_host/$m_dir") || continue
         m_target=${m_target#"$m_host"}
-        case "$m_target" in /*) ;; *) continue ;; esac
+        case "$m_target" in
+            /*) ;;
+            *) continue ;;
+        esac
         [ "$m_target" != "/$m_dir" ] || continue
         m_parent=$(dirname "/$m_dir")
         if [ "$m_parent" = / ]; then

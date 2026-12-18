@@ -48,8 +48,12 @@ check_log_absent() {
 nvidia_egl_vendor_json() {
     # glvnd picks the default EGL vendor; on a hybrid laptop pin the NVIDIA one so the checks test it
     local j
-    for j in /usr/share/glvnd/egl_vendor.d/10_nvidia.json /etc/glvnd/egl_vendor.d/10_nvidia.json; do
-        [[ -r "$j" ]] && { printf '%s\n' "$j"; return 0; }
+    local json_file='glvnd/egl_vendor.d/10_nvidia.json'
+    for j in /usr/share/"${json_file}" /etc/"${json_file}"; do
+        [[ -r "$j" ]] && {
+            printf '%s\n' "$j"
+            return 0
+        }
     done
     return 0
 }
@@ -69,7 +73,10 @@ run_gl_egl_gbm_probe() {
     grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}" || return 1
     # a pixel match alone does not say which GPU rendered it: the probe's gles_result line carries the renderer
     gles_line="$(grep -E '^gles_result=' <<<"${out}" | head -n 1 || true)"
-    [[ -n "${gles_line}" ]] || { echo "error: probe printed no gles_result (rebuild ${PROBE})" >&2; return 1; }
+    [[ -n "${gles_line}" ]] || {
+        echo "error: probe printed no gles_result (rebuild ${PROBE})" >&2
+        return 1
+    }
     # match the pattern against the renderer name only (an anchored pattern such as ^NVIDIA must work as it does for Vulkan)
     grep -qE '^gles_result=PASS renderer=' <<<"${gles_line}" &&
         grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${gles_line#gles_result=PASS renderer=}"
@@ -124,11 +131,11 @@ nvidia_card_count() {
 # NVIDIA card they cannot say which card they tested, so they do not PASS (the run is not accepted).
 check_one_card() {
     local name="$1" n
-    [ "$name" != "--gpu" ] || name="$2"
+    [[ "$name" != "--gpu" ]] || name="$2"
     n="$(nvidia_card_count)"
-    if [ "${n}" -gt 1 ]; then
+    if (( n > 1 )); then
         echo "FAIL: ${name} (${n} NVIDIA cards: the tested card is ambiguous)"
-        FAIL=$((FAIL + 1))
+        (( FAIL++ )) || true
         return 0
     fi
     check "$@"
@@ -138,7 +145,7 @@ run_connected_mode_probe() {
     card="$(find_nvidia_drm_card)" || return 1
     local modes=()
     shopt -s nullglob
-    modes=("${DRM_SYSFS_ROOT}/${card}"-*/modes)
+    modes=( "${DRM_SYSFS_ROOT}/${card}"-*/modes )
     shopt -u nullglob
     (( "${#modes[@]}" > 0 )) || return 1
     grep -qE -- "${EXPECTED_MODE_PATTERN}" "${modes[@]}" 2>/dev/null
@@ -165,13 +172,19 @@ run_vulkan_probe() {
 
 has_nvidia_vaapi_backend() {
     local dir
+    local dri_dirs=(
+        /usr/lib/x86_64-linux-gnu/dri
+        /usr/lib64/dri
+        /usr/lib/dri
+        /usr/local/lib/dri
+    )
     if [[ -n "${LIBVA_DRIVERS_PATH:-}" ]]; then
         local IFS=:
         for dir in ${LIBVA_DRIVERS_PATH}; do
             [[ -r "${dir}/nvidia_drv_video.so" ]] && return 0
         done
     fi
-    for dir in /usr/lib/x86_64-linux-gnu/dri /usr/lib64/dri /usr/lib/dri /usr/local/lib/dri; do
+    for dir in "${dri_dirs[@]}"; do
         [[ -r "${dir}/nvidia_drv_video.so" ]] && return 0
     done
     return 1
@@ -205,7 +218,8 @@ driver_health_ok() {
 
 run_vaapi_probe() {
     local render_node="$1" out
-    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo \
+                --display drm --device "${render_node}" 2>&1)" || return $?
     printf '%s\n' "${out}" >&2
     grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
 }

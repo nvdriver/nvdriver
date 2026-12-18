@@ -21,8 +21,8 @@ mod timer {
     pub mod load;
 }
 RUST
-"$RUSTC" -D warnings --edition=2024 --test --crate-name timer_state_load \
-            "$TASK_OUT/fixture.rs" \
+"$RUSTC" -D warnings --edition=2024 --test \
+            --crate-name timer_state_load "$TASK_OUT/fixture.rs" \
             --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" \
             --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" \
             -L dependency="$TASK_OUT" -o "$TASK_OUT/test"
@@ -42,8 +42,8 @@ if [ -z "${CLIPPY_DRIVER:-}" ]; then
                         printf '%s/clippy-driver' "$RUSTC_DIR")
     fi
 fi
-"$CLIPPY_DRIVER" -D warnings --edition=2024 --test \
-            --crate-name timer_state_load "$TASK_OUT/fixture.rs" \
-            --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" \
-            --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" \
-            -L dependency="$TASK_OUT" -o "$TASK_OUT/test-clippy"
+"$CLIPPY_DRIVER" -D warnings --edition=2024 \
+                --test --crate-name timer_state_load "$TASK_OUT/fixture.rs" \
+                --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" \
+                --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" \
+                -L dependency="$TASK_OUT" -o "$TASK_OUT/test-clippy"
