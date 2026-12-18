@@ -25,7 +25,10 @@ for m in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge nvidia_uvm nvidia_rs
   lsmod | grep -q "^$m " && rmmod "$m"
 done
 for m in "${DRIVER_MOD}" nvidia nvidia_rs nouveau; do
-  lsmod | grep -q "^${m} " && { echo "FATAL: ${m} module still loaded"; exit 1; }
+  lsmod | grep -q "^${m} " && {
+    echo "FATAL: ${m} module still loaded"
+    exit 1
+  }
 done
 
 echo "== programming Resizable BAR control (BAR1 -> max supported) =="
@@ -92,7 +95,10 @@ for dev in gpus:
             ok = False
 sys.exit(0 if ok else 1)
 PY
-(( $? != 0 )) && { echo "ABORT: ReBAR programming failed, nothing removed"; exit 1; }
+(( $? != 0 )) && {
+  echo "ABORT: ReBAR programming failed, nothing removed"
+  exit 1
+}
 
 echo "== removing GPU root-port subtrees =="
 ports=""
@@ -100,7 +106,10 @@ gpus=$(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}')
 for dev in $gpus; do
   p=$(readlink -f "/sys/bus/pci/devices/$dev")
   port=$(echo "$p" | grep -o '[0-9a-f]\{4\}:[0-9a-f]\{2\}:[0-9a-f]\{2\}\.[0-9a-f]' | head -1)
-  case " $ports " in *" $port "*) ;; *) ports+=" $port";; esac
+  case " $ports " in
+    *" $port "*) ;;
+    *) ports+=" $port" ;;
+  esac
 done
 echo "root ports:$ports"
 if [[ -z "$ports" ]]; then
@@ -116,7 +125,8 @@ foreign=""
 for port in $ports; do
   mapfile -d '' files < <(find "/sys/bus/pci/devices/$port/" -mindepth 2 -maxdepth 8 -name 'vendor' -print0)
   for d in "${files[@]}"; do
-    dev=$(basename "$(dirname "$d")"); vendor=$(cat "$d")
+    dev=$(basename "$(dirname "$d")")
+    vendor=$(cat "$d")
     [[ "$vendor" == "0x10de" ]] && continue
     foreign="$foreign $dev($vendor under $port)"
   done
@@ -143,16 +153,23 @@ echo "== verifying BAR1 assignment =="
 bad=0
 for dev in $(lspci -d 10de: -D | awk '$2 ~ /^(VGA|3D)/ {print $1}'); do
   res="/sys/bus/pci/devices/$dev/resource"
-  [[ -r "$res" ]] || { echo "  $dev: gone after rescan"; bad=1; continue; }
+  [[ -r "$res" ]] || {
+    echo "  $dev: gone after rescan"
+    bad=1
+    continue
+  }
   read -r start end flags < <(sed -n 2p "$res")
   if [[ "$start" == "0x0000000000000000" && "$end" == "0x0000000000000000" ]]; then
-    echo "  $dev: BAR1 NOT ASSIGNED (kernel could not fit it; enlarge the MMIO aperture in firmware)"; bad=1
+    echo "  $dev: BAR1 NOT ASSIGNED (kernel could not fit it; enlarge the MMIO aperture in firmware)"
+    bad=1
   else
-    echo "  $dev: BAR1 $(( ( end - start + 1 ) >> 20 )) MiB"
+    (( bar1_size = ( end - start + 1 ) >> 20 )) || true
+    echo "  $dev: BAR1 $bar1_size MiB"
   fi
 done
 if dmesg | tail -200 | grep -q "BAR 1 .*can't assign; no space"; then
-  echo "  dmesg: 'BAR 1 ... can't assign; no space' seen"; bad=1
+  echo "  dmesg: 'BAR 1 ... can't assign; no space' seen"
+  bad=1
 fi
 if (( bad != 0 )); then
   echo "FAIL: BAR1 resize did not take effect; loading ${DRIVER_MOD} anyway so the box stays usable, but P2P will be limited."
