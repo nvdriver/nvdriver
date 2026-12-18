@@ -323,11 +323,46 @@ addresses are 580.178.04 `nv-kernel.o_binary`):
   `_nv033231rm` is consumed by FECS, not by the driver).
 
 Implementation: `gr_fecs_direct::fecs_direct_load` reproduces the exact
-sequence (reset → capacity → DMEM → IMEM with line bumps → zero-fill →
-`0x409840 = 0xffffffff` → `0x40910c = 0` → `0x409100 = 2`), wired into
+sequence (capacity → DMEM → IMEM with line bumps → zero-fill →
+`0x409840 = 0xffffffff` → `0x40910c = 0` → `0x409100 = 2`; the driver-side
+falcon2 reset was dropped after the wpr0b evidence, see 2e), wired into
 `golden_run_gm200::run` after `init_gpc_mmu` and before `create_golden`, fed
 by `LegacyGolden::GoldenFeed` (the GM204 netlist slot-1 FECS view alongside
 the replay lists; `adapter_start::gm200_netlist_feed`). GPCCS helpers
 (`gpccs_clear_alias`, `gpccs_start_loaded`) are implemented but not wired:
 M3 must first observe whether FECS made GPCCS resident before any start.
 Gate: 2192 lib tests, `validate_all` green, stack 1016.
+
+## Phase 2e hardware runs — the wpr=0 direct load (2026-12-19/20)
+
+Two runs with the M2 loader, stock-parity `maxwell_wpr=0`, GPU reset via a
+`llama-vm` start/stop cycle before each:
+
+* **wpr0a** (module cc30a84d, log `run-970-wpr0a.log`): 06:00.0 bound, **no
+  ACR stages at all** (2c/2e verified — M0's gate works), MAXWELL-STAGE 73=1
+  (the GM204 feed built and decoded). Golden still fails
+  `474f0001 = 0x65` (TIMEOUT) at **step 3** (fecs_bind) with
+  `fecs_mailbox0 = 0`, `gr_status = 0x400081`; `cuInit` returns 101.
+* **wpr0b** (module b757edc5, log `run-970-wpr0b.log`, adds the post-load
+  probes `474f0010..17` — FECS CPUCTL, `0x409800`, `0x409804`, capacity,
+  HWCFG, falcon2 reset, GPCCS CPUCTL/alias): same `0x65` at step 3. Probes:
+  `0x409620 = 0x1460` (capacity byte 0x60 → 96 lines = 24 KiB IMEM), HWCFG
+  `0x409108 = 0x20202060` (sane — the main FECS block is clocked and
+  accessible), but `0x409100/0x409800/0x409804 = 0` and **`0x409a3c =
+  0xbadf5040`, `0x40c100 = 0x40c10c = 0xbadf1100`** — the falcon2 reset
+  register and the whole GPCCS block read the `0xbadf****` PRI-fault
+  pattern (falcon not selected/enabled, per the nv-uefi-unlocker evidence).
+
+Diagnosis: our loader reproduced `_nv027631rm`'s falcon2 reset before the
+image write — but that reset is **not in GM204's stock ops path** (2d: no
+`_nv027631rm` reference on the bt{24,25} branch), and on hardware the
+read-modify-write touches a PRI-faulting register: `0x409a3c` reads
+`0xbadf5040`, we write `0xbadf50c0` back, and the CPU ends held in reset
+(`CPUCTL = 0` in the probes, GPCCS alias faulting). Fix: drop
+`fecs2_reset` from `fecs_direct_load` (commit "gm204: drop the falcon2
+reset from the direct load") — stock GM204 is hook → load → start. Keys REA
+(`docs/gm204-keys-rea.md`): the +0x420 KEYS accessors (0x17/0x1c/0x1e) have
+no stock values on any chip — the accessor family is dead code with zero
+relocations in 580.178.04, and stock derives GR floorsweep topology from
+live registers (`_nv033147rm` per-GPC records at grObj+0x570), so the `4/2/2`
+litter values in `golden_run_gm200.rs` remain guesses, flagged as such.
