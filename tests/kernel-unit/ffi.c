@@ -145,6 +145,20 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *dst, u32 *status)
+{
+    (void)pci; (void)offset; (void)bytes; (void)dst;
+    if (status) *status = 0xffff;
+    return -1;
+}
+void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
+{
+    (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
+{
+    (void)gpu_id; (void)power_cap_mw;
+}
 
 struct nv_rs_fast_nonstall_entry {
     u32 gpu_id;
