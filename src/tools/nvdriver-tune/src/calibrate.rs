@@ -13,8 +13,8 @@ use crate::gpu::{
 };
 use crate::kmsg::{FaultEvent, FaultKind, KmsgTail};
 use crate::profile::{
-    now_epoch, ClockDomain, GpuProfile, PendingReset, ProfileStatus, ProfileStore, RestoreTarget,
-    SaveAtomicError, StateLock,
+    canonicalize_hardware_id, now_epoch, ClockDomain, GpuProfile, PendingReset, ProfileStatus,
+    ProfileStore, RestoreTarget, SaveAtomicError, StateLock,
 };
 use crate::sys;
 use crate::sysfs::{
@@ -89,6 +89,12 @@ pub trait TuneBackend {
     fn settle_clock_change(&mut self, gpu: &DiscoveredGpu, domain: ClockDomain, target_ndiv: u16);
     fn probe_hbm(&mut self, gpu: &DiscoveredGpu, ndiv: u16, multi_gv100: bool) -> ProbeOutcome;
     fn probe_gpc(&mut self, gpu: &DiscoveredGpu, ndiv: u16, multi_gv100: bool) -> ProbeOutcome;
+    fn current_boot_id(&self) -> Option<String> {
+        sys::read_boot_id()
+    }
+    fn current_kmsg_ts_us(&self) -> Option<u64> {
+        sys::monotonic_us()
+    }
 }
 
 /// Real Linux backend backed by sysfs, procfs, `/dev/kmsg`, and dynamic `libcuda.so.1`.
@@ -704,13 +710,15 @@ fn matches_pending_reset_filter(
         return true;
     };
     let canonical = normalize_bdf(&entry.bdf);
-    entry
-        .gpu_id
+    let canonical_filter_id = canonicalize_hardware_id(f);
+    entry.gpu_ids.iter().any(|id| {
+        id.eq_ignore_ascii_case(f)
+            || canonical_filter_id
+                .as_deref()
+                .is_some_and(|cid| id.eq_ignore_ascii_case(cid))
+    }) || canonical
         .as_deref()
-        .is_some_and(|id| id.eq_ignore_ascii_case(f))
-        || canonical
-            .as_deref()
-            .is_some_and(|b| normalize_bdf(f).as_deref() == Some(b))
+        .is_some_and(|b| normalize_bdf(f).as_deref() == Some(b))
         || canonical.as_deref().is_some_and(|b| {
             gpus.iter()
                 .any(|g| g.bdf == b && matches_gpu_filter(g, Some(f)))
@@ -1230,25 +1238,33 @@ pub fn reset_profiles<B: TuneBackend>(
         let Some(bdf) = normalize_bdf(raw_bdf) else {
             return;
         };
-        let clean_id = gpu_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_id = gpu_id.and_then(canonicalize_hardware_id);
         if let Some(existing) = removed_bdfs
             .iter_mut()
             .find(|e| e.family == family && e.bdf == bdf)
         {
-            if existing.gpu_id.is_none() {
-                existing.gpu_id = clean_id.map(str::to_string);
+            if let Some(id) = clean_id {
+                if !existing.gpu_ids.iter().any(|x| x == &id) {
+                    existing.gpu_ids.push(id);
+                }
             }
             return;
+        }
+        let mut gpu_ids = Vec::new();
+        if let Some(id) = clean_id {
+            gpu_ids.push(id);
         }
         removed_bdfs.push(PendingReset {
             family,
             bdf,
-            gpu_id: clean_id.map(str::to_string),
+            gpu_ids,
         });
     };
     let mut push_reset_id = |id: &str| {
-        if !id.is_empty() && !reset_gpu_ids.iter().any(|x| x == id) {
-            reset_gpu_ids.push(id.to_string());
+        if let Some(canonical) = canonicalize_hardware_id(id) {
+            if !reset_gpu_ids.iter().any(|x| x == &canonical) {
+                reset_gpu_ids.push(canonical);
+            }
         }
     };
     let before = store.profiles.len();
@@ -1281,10 +1297,11 @@ pub fn reset_profiles<B: TuneBackend>(
                 push_unique(g.family, &g.bdf, Some(g.id.as_str()));
             }
         }
-        // If `target` is an explicit hardware ID (e.g. `dsn:...` / `uuid:...`) for an offline GPU
-        // whose profile was already absent, still advance its per-GPU reset generation.
-        if target.starts_with("dsn:") || target.starts_with("uuid:") || target.starts_with("pci:") {
-            push_reset_id(target);
+        // If `target` is a valid explicit hardware ID (`dsn:` / `uuid:` / `pci:`) for an offline
+        // GPU whose profile was already absent, advance its per-GPU reset generation/boundary
+        // without accepting malformed selectors that could corrupt `profiles.conf`.
+        if let Some(canonical_id) = canonicalize_hardware_id(target) {
+            push_reset_id(&canonical_id);
         }
     } else {
         for p in store.profiles.values() {
@@ -1304,15 +1321,27 @@ pub fn reset_profiles<B: TuneBackend>(
     // mid-cleanup failure or interruption can leave live state cleared with an authoritative old
     // profile that the watcher would replay.
     if let Some(path) = state_path {
+        let boot_id = backend.current_boot_id();
+        let reset_ts_us = backend.current_kmsg_ts_us();
         for entry in &removed_bdfs {
-            store.record_pending_reset(entry.family, &entry.bdf, entry.gpu_id.as_deref());
+            if entry.gpu_ids.is_empty() {
+                store.record_pending_reset(entry.family, &entry.bdf, None);
+            } else {
+                for id in &entry.gpu_ids {
+                    store.record_pending_reset(entry.family, &entry.bdf, Some(id.as_str()));
+                }
+            }
         }
         if filter.is_none() {
-            if cleared > 0 || !removed_bdfs.is_empty() || !store.pending_reset_bdfs.is_empty() {
-                store.record_global_reset();
-            }
+            // Advance global reset generation & kmsg boundary on EVERY persisted unfiltered reset,
+            // even when no profiles/GPUs were present locally (e.g. offline card with queued fault).
+            store.record_global_reset(boot_id.as_deref(), reset_ts_us);
         } else if !reset_gpu_ids.is_empty() {
-            store.record_gpu_resets(reset_gpu_ids.iter().map(String::as_str));
+            store.record_gpu_resets(
+                reset_gpu_ids.iter().map(String::as_str),
+                boot_id.as_deref(),
+                reset_ts_us,
+            );
         }
         store.save_atomic(path)?;
     }
@@ -1333,7 +1362,7 @@ pub fn reset_profiles<B: TuneBackend>(
             cleanup_targets.push(PendingReset {
                 family: entry.family,
                 bdf,
-                gpu_id: entry.gpu_id.clone(),
+                gpu_ids: entry.gpu_ids.clone(),
             });
         }
     }
@@ -2140,6 +2169,21 @@ pub fn handle_fault_event_detailed<B: TuneBackend>(
     handle_fault_event_detailed_bound(backend, store, state_path, event, filter_gpu, None)
 }
 
+/// Returns `true` when `event` carries a `/dev/kmsg` monotonic timestamp emitted at or before
+/// the persisted reset boundary for `gpu_id` in the current boot.
+fn is_fault_before_reset(
+    store: &ProfileStore,
+    gpu_id: &str,
+    event: &FaultEvent,
+    current_boot_id: Option<&str>,
+) -> bool {
+    event.kmsg_ts_us.is_some_and(|ev_ts| {
+        store
+            .effective_reset_ts_us(gpu_id, current_boot_id)
+            .is_some_and(|rst_ts| ev_ts <= rst_ts)
+    })
+}
+
 /// Same as [`handle_fault_event_detailed`], but when `expected_gpu_id` is `Some(id)`, binds the
 /// fault strictly to that hardware ID in a single discovery snapshot (so a moved card still
 /// receives its demotion and a replacement card in the old slot can never receive it).
@@ -2163,6 +2207,10 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
         || !gpu.has_stable_identity()
         || !gpu.family.supports_live_calibration()
     {
+        return Ok(FaultApplyOutcome::Unchanged);
+    }
+    let boot_id = backend.current_boot_id();
+    if is_fault_before_reset(store, &gpu.id, event, boot_id.as_deref()) {
         return Ok(FaultApplyOutcome::Unchanged);
     }
     let overrides = backend.manual_overrides();
@@ -2344,6 +2392,7 @@ fn drain_and_stamp_faults<B: TuneBackend>(
         return;
     }
     let gpus = backend.discover_gpus();
+    let boot_id = backend.current_boot_id();
     for event in drained {
         // Only enqueue events that resolve to a stable hardware identity at drain time;
         // never defer unbound/unattributed events that could later match a new occupant.
@@ -2352,6 +2401,9 @@ fn drain_and_stamp_faults<B: TuneBackend>(
                 && gpu.family.supports_live_calibration()
                 && matches_gpu_filter(gpu, filter_gpu)
             {
+                if is_fault_before_reset(store, &gpu.id, &event, boot_id.as_deref()) {
+                    continue;
+                }
                 let observed_reset_gen = store.effective_reset_gen(&gpu.id);
                 retry_events.push_back(BoundFaultEvent {
                     gpu_id: gpu.id.clone(),
@@ -2526,6 +2578,8 @@ mod tests {
         /// Number of actual `write_sysfs_map` calls per parameter.
         write_counts: BTreeMap<String, usize>,
         kmsg: Vec<FaultEvent>,
+        boot_id: Option<String>,
+        kmsg_clock_us: Option<u64>,
     }
 
     impl MockBackend {
@@ -2558,6 +2612,8 @@ mod tests {
                 fail_read_param: None,
                 write_counts: BTreeMap::new(),
                 kmsg: Vec::new(),
+                boot_id: Some("mock-boot-1".into()),
+                kmsg_clock_us: Some(1_000_000),
             }
         }
     }
@@ -2621,6 +2677,12 @@ mod tests {
         fn requeue_kmsg_events(&mut self, mut events: Vec<FaultEvent>) {
             events.append(&mut self.kmsg);
             self.kmsg = events;
+        }
+        fn current_boot_id(&self) -> Option<String> {
+            self.boot_id.clone()
+        }
+        fn current_kmsg_ts_us(&self) -> Option<u64> {
+            self.kmsg_clock_us
         }
         fn settle_clock_change(&mut self, _gpu: &DiscoveredGpu, _domain: ClockDomain, _ndiv: u16) {}
         fn probe_hbm(
@@ -2883,6 +2945,7 @@ mod tests {
         let sm_ev = FaultEvent {
             bdf: Some("0000:81:00.0".into()),
             gpu_id: None,
+            kmsg_ts_us: None,
             kind: FaultKind::SmFault { xid: 48 },
         };
         assert!(handle_fault_event(&mut backend, &mut store, None, &sm_ev, None).unwrap());
@@ -2895,6 +2958,7 @@ mod tests {
         let gpu_id_ev = FaultEvent {
             bdf: None,
             gpu_id: Some(0x0000_8100),
+            kmsg_ts_us: None,
             kind: FaultKind::HbmEccXid { xid: 48 },
         };
         assert!(handle_fault_event(&mut backend, &mut store, None, &gpu_id_ev, None).unwrap());
@@ -2906,6 +2970,7 @@ mod tests {
         let hbm_ev = FaultEvent {
             bdf: None,
             gpu_id: None,
+            kmsg_ts_us: None,
             kind: FaultKind::HbmAdaptiveBackoff {
                 from_ndiv: 78,
                 to_ndiv: 74,
@@ -2940,6 +3005,7 @@ mod tests {
         let unattr = FaultEvent {
             bdf: None,
             gpu_id: None,
+            kmsg_ts_us: None,
             kind: FaultKind::HbmAdaptiveBackoff {
                 from_ndiv: 82,
                 to_ndiv: 78,
@@ -2959,6 +3025,7 @@ mod tests {
         let attr = FaultEvent {
             bdf: Some("0000:82:00.0".into()),
             gpu_id: None,
+            kmsg_ts_us: None,
             kind: FaultKind::HbmAdaptiveBackoff {
                 from_ndiv: 82,
                 to_ndiv: 78,
@@ -3042,6 +3109,7 @@ mod tests {
         let ev = FaultEvent {
             bdf: Some("0000:81:00.0".into()),
             gpu_id: None,
+            kmsg_ts_us: None,
             kind: FaultKind::HbmEccXid { xid: 63 },
         };
         assert!(handle_fault_event(&mut backend, &mut store, Some(&tmp_state), &ev, None).is_err());
@@ -3085,6 +3153,7 @@ mod tests {
             event: FaultEvent {
                 bdf: Some("0000:81:00.0".into()),
                 gpu_id: None,
+                kmsg_ts_us: None,
                 kind: FaultKind::HbmEccXid { xid: 63 },
             },
             observed_reset_gen: store.effective_reset_gen("dsn:0000000000008899"),
@@ -3190,6 +3259,7 @@ mod tests {
         backend.kmsg.push(FaultEvent {
             bdf: Some("0000:81:00.0".into()),
             gpu_id: None,
+            kmsg_ts_us: None,
             kind: FaultKind::HbmAdaptiveBackoff {
                 from_ndiv: 82,
                 to_ndiv: 78,
@@ -3422,7 +3492,7 @@ mod tests {
             vec![PendingReset {
                 family: GpuFamily::Gv100,
                 bdf: "0000:81:00.0".to_string(),
-                gpu_id: Some("dsn:000000000000cccc".to_string()),
+                gpu_ids: vec!["dsn:000000000000cccc".to_string()],
             }]
         );
 
@@ -3863,6 +3933,7 @@ mod tests {
         backend.kmsg.push(FaultEvent {
             bdf: Some("0000:81:00.0".into()),
             gpu_id: None,
+            kmsg_ts_us: Some(500_000),
             kind: FaultKind::HbmAdaptiveBackoff {
                 from_ndiv: 82,
                 to_ndiv: 78,
@@ -3942,6 +4013,7 @@ mod tests {
         backend.kmsg.push(FaultEvent {
             bdf: Some("0000:81:00.0".into()),
             gpu_id: None,
+            kmsg_ts_us: Some(500_000),
             kind: FaultKind::HbmAdaptiveBackoff {
                 from_ndiv: 82,
                 to_ndiv: 78,
@@ -3950,6 +4022,7 @@ mod tests {
         backend.kmsg.push(FaultEvent {
             bdf: Some("0000:82:00.0".into()),
             gpu_id: None,
+            kmsg_ts_us: Some(500_000),
             kind: FaultKind::HbmAdaptiveBackoff {
                 from_ndiv: 82,
                 to_ndiv: 78,
@@ -3994,6 +4067,278 @@ mod tests {
             reloaded.profiles["dsn:0000000000001021"].hbm_ndiv, 82,
             "pre-reset fault for GPU B must not demote B's freshly recalibrated profile"
         );
+
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn crash_recovery_step_down_applies_78_without_blacklisting_over_stock_clock() {
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x1030, 78, 190);
+        // Live sysfs still holds 82 from the interrupted probe, while hardware is still at stock 877 MHz.
+        let mut hbm_map = BdfClockMap::default();
+        hbm_map.set_exact("0000:81:00.0", 82).unwrap();
+        backend.maps.insert("v100_hbm_ndiv_map".into(), hbm_map);
+        backend.hwmon.insert(
+            "0000:81:00.0".into(),
+            HwmonSample {
+                mem_clock_mhz: Some(877),
+                gpc_clock_mhz: Some(1290),
+                gpu_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                temp_c: Some(40),
+                power_mw: Some(50_000),
+            },
+        );
+
+        let mut store = ProfileStore::new();
+        let mut prof = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof.status = ProfileStatus::Probing;
+        prof.testing_domain = ClockDomain::Hbm;
+        prof.testing_ndiv = 82;
+        store.profiles.insert(prof.id.clone(), prof);
+
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p = store.profiles.get("dsn:0000000000001030").unwrap();
+        assert_eq!(p.hbm_min_bad_ndiv, 82, "only crashed 82 may be blacklisted");
+        assert_eq!(p.hbm_ndiv, 78, "78 must be applied, not falsely demoted");
+        assert_eq!(p.pending_restore_hbm, None);
+        assert_eq!(
+            backend
+                .maps
+                .get("v100_hbm_ndiv_map")
+                .and_then(|m| m.effective_value("0000:81:00.0")),
+            Some(78)
+        );
+    }
+
+    #[test]
+    fn shared_hbm_deferral_does_not_rewrite_map_on_noop_selector_order() {
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x1031, 82, 190);
+        backend.gpus.push(DiscoveredGpu {
+            bdf: "0000:82:00.0".into(),
+            id: "dsn:0000000000001032".into(),
+            dsn: Some(0x1032),
+            uuid: None,
+            minor: Some(1),
+            pci_device: 0x1db5,
+            family: GpuFamily::Gv100,
+        });
+        // B already has exact=78 followed by wildcard=78 (effective 78); staging B=78 must be a no-op!
+        let orig_map = BdfClockMap::parse("0000:81:00.0=82,0000:82:00.0=78,82:00.0=78");
+        backend
+            .maps
+            .insert("v100_hbm_ndiv_map".into(), orig_map.clone());
+        let sample = |mhz| HwmonSample {
+            mem_clock_mhz: Some(mhz),
+            gpc_clock_mhz: Some(1290),
+            gpu_util_pct: Some(0),
+            mem_util_pct: Some(0),
+            temp_c: Some(40),
+            power_mw: Some(50_000),
+        };
+        backend.hwmon_seq.borrow_mut().insert(
+            "0000:81:00.0".into(),
+            VecDeque::from([sample(1053), sample(999)]),
+        );
+        backend
+            .hwmon_seq
+            .borrow_mut()
+            .insert("0000:82:00.0".into(), VecDeque::from([sample(1053)]));
+
+        let mut store = ProfileStore::new();
+        let mut prof_a = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof_a.hbm_ndiv = 82;
+        let mut prof_b = GpuProfile::new_for_gpu(&backend.gpus[1]);
+        prof_b.hbm_ndiv = 78;
+        store.profiles.insert(prof_a.id.clone(), prof_a);
+        store.profiles.insert(prof_b.id.clone(), prof_b);
+
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        assert_eq!(
+            backend
+                .write_counts
+                .get("v100_hbm_ndiv_map")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "no-op selector reorder for B must not trigger a shared HBM write while A defers"
+        );
+        assert_eq!(backend.maps.get("v100_hbm_ndiv_map"), Some(&orig_map));
+    }
+
+    #[test]
+    fn unfiltered_reset_advances_global_gen_even_when_empty_and_rejects_unread_pre_reset_kmsg() {
+        let state_path = std::env::temp_dir().join(format!(
+            "nvdriver_tune_kmsg_boundary_test_{}.conf",
+            crate::sys::current_pid()
+        ));
+        let _ = std::fs::remove_file(&state_path);
+
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x1033, 82, 190);
+        backend.gpus.clear();
+        backend.kmsg_clock_us = Some(2_000_000);
+        let mut store = ProfileStore::new();
+        store.save_atomic(&state_path).unwrap();
+
+        // Unfiltered reset with NO profiles, NO discovered GPUs, NO pending intents MUST still
+        // advance `global_reset_gen` and persist the kmsg timestamp boundary.
+        let cleared = reset_profiles(&mut backend, &mut store, Some(&state_path), None).unwrap();
+        assert_eq!(cleared, 0);
+        let mut reloaded = ProfileStore::load(&state_path).unwrap();
+        assert!(reloaded.global_reset_gen > 0);
+        assert_eq!(
+            reloaded.effective_reset_ts_us("dsn:0000000000001033", Some("mock-boot-1")),
+            Some(2_000_000)
+        );
+
+        // GPU returns online; an UNREAD pre-reset kmsg fault (ts=1_500_000 <= 2_000_000) must be
+        // rejected by BOTH watcher drain AND pre-probe flush, while a post-reset fault (2_500_000)
+        // must still be accepted.
+        backend.gpus.push(DiscoveredGpu {
+            bdf: "0000:81:00.0".into(),
+            id: "dsn:0000000000001033".into(),
+            dsn: Some(0x1033),
+            uuid: None,
+            minor: Some(0),
+            pci_device: 0x1db5,
+            family: GpuFamily::Gv100,
+        });
+        let stale_ev = FaultEvent {
+            bdf: Some("0000:81:00.0".into()),
+            gpu_id: None,
+            kmsg_ts_us: Some(1_500_000),
+            kind: FaultKind::HbmAdaptiveBackoff {
+                from_ndiv: 82,
+                to_ndiv: 78,
+            },
+        };
+        backend.kmsg.push(stale_ev.clone());
+        let mut retry_events = VecDeque::new();
+        drain_and_stamp_faults(&mut backend, &reloaded, &mut retry_events, None);
+        assert!(
+            retry_events.is_empty(),
+            "unread pre-reset kmsg fault must be dropped at drain"
+        );
+
+        // Pre-probe flush must also reject the unread pre-reset kmsg fault.
+        backend.kmsg.push(stale_ev);
+        flush_kmsg_before_probe(&mut backend, &mut reloaded, Some(&state_path), None).unwrap();
+        assert!(reloaded.profiles.is_empty());
+
+        // Post-reset fault (ts=2_500_000 > 2_000_000) MUST still be processed.
+        let fresh_ev = FaultEvent {
+            bdf: Some("0000:81:00.0".into()),
+            gpu_id: None,
+            kmsg_ts_us: Some(2_500_000),
+            kind: FaultKind::HbmAdaptiveBackoff {
+                from_ndiv: 82,
+                to_ndiv: 78,
+            },
+        };
+        assert!(handle_fault_event(
+            &mut backend,
+            &mut reloaded,
+            Some(&state_path),
+            &fresh_ev,
+            None
+        )
+        .unwrap());
+        assert_eq!(reloaded.profiles["dsn:0000000000001033"].hbm_ndiv, 78);
+
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn shared_slot_resets_retain_both_hardware_ids_and_reject_malformed_selector() {
+        let state_path = std::env::temp_dir().join(format!(
+            "nvdriver_tune_shared_slot_reset_test_{}.conf",
+            crate::sys::current_pid()
+        ));
+        let _ = std::fs::remove_file(&state_path);
+
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x1040, 82, 190);
+        let mut hbm_map = BdfClockMap::default();
+        hbm_map.set_exact("0000:81:00.0", 82).unwrap();
+        backend.maps.insert("v100_hbm_ndiv_map".into(), hbm_map);
+
+        let mut store = ProfileStore::new();
+        let mut prof_a = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof_a.hbm_ndiv = 82;
+        store.profiles.insert(prof_a.id.clone(), prof_a);
+        store.save_atomic(&state_path).unwrap();
+
+        // Reset A fails sysfs write -> saves pending reset with A's ID.
+        backend.fail_next_write = Some(("v100_hbm_ndiv_map".into(), false));
+        assert!(reset_profiles(
+            &mut backend,
+            &mut store,
+            Some(&state_path),
+            Some("dsn:0000000000001040"),
+        )
+        .is_err());
+
+        // B moves into the same slot 0000:81:00.0; reset B also fails sysfs write -> BOTH A and B
+        // hardware IDs MUST remain attached to the slot's PendingReset.
+        backend.gpus[0].id = "dsn:0000000000001041".into();
+        backend.gpus[0].dsn = Some(0x1041);
+        let mut store_b = ProfileStore::load(&state_path).unwrap();
+        let mut prof_b = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof_b.hbm_ndiv = 78;
+        store_b.profiles.insert(prof_b.id.clone(), prof_b);
+        store_b.save_atomic(&state_path).unwrap();
+
+        backend.fail_next_write = Some(("v100_hbm_ndiv_map".into(), false));
+        assert!(reset_profiles(
+            &mut backend,
+            &mut store_b,
+            Some(&state_path),
+            Some("dsn:0000000000001041"),
+        )
+        .is_err());
+
+        // Malformed selector with comma MUST NOT corrupt `profiles.conf`.
+        let mut store_mal = ProfileStore::load(&state_path).unwrap();
+        assert_eq!(
+            reset_profiles(
+                &mut backend,
+                &mut store_mal,
+                Some(&state_path),
+                Some("dsn:1234,5678"),
+            )
+            .unwrap(),
+            0
+        );
+        let mut store_retry = ProfileStore::load(&state_path).unwrap();
+        assert_eq!(store_retry.pending_reset_bdfs.len(), 1);
+        assert_eq!(
+            store_retry.pending_reset_bdfs[0].gpu_ids,
+            vec![
+                "dsn:0000000000001040".to_string(),
+                "dsn:0000000000001041".to_string(),
+            ]
+        );
+
+        // B goes offline; retrying reset by B's hardware ID MUST match and clear the map entry.
+        backend.gpus.clear();
+        assert_eq!(
+            reset_profiles(
+                &mut backend,
+                &mut store_retry,
+                Some(&state_path),
+                Some("dsn:0000000000001041"),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            backend
+                .maps
+                .get("v100_hbm_ndiv_map")
+                .and_then(|m| m.exact_value("0000:81:00.0")),
+            None
+        );
+        let final_store = ProfileStore::load(&state_path).unwrap();
+        assert!(final_store.pending_reset_bdfs.is_empty());
 
         let _ = std::fs::remove_file(&state_path);
     }

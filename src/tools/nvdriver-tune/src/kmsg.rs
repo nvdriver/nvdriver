@@ -27,6 +27,9 @@ pub struct FaultEvent {
     pub bdf: Option<String>,
     /// Driver `nv_rs_pci_gpu_id` (`(domain << 16) | (bus << 8) | dev`) when logged as `GPU:0x...`.
     pub gpu_id: Option<u32>,
+    /// `/dev/kmsg` monotonic timestamp in microseconds when parsed from a `/dev/kmsg` record
+    /// (`<prio>,<seq>,<ts_us>,<flags>;<msg>`), used to reject pre-reset unread records.
+    pub kmsg_ts_us: Option<u64>,
     pub kind: FaultKind,
 }
 
@@ -77,9 +80,15 @@ fn extract_optional_pci_bdf(msg: &str) -> Option<String> {
 /// Parses a single `/dev/kmsg` record (or plain dmesg line) into a [`FaultEvent`] if relevant.
 pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
     // `/dev/kmsg` format: `<prio>,<seq>,<ts_us>,<flags>;<message>\n`
-    let msg = match raw.split_once(';') {
-        Some((hdr, body)) if hdr.contains(',') => body.trim(),
-        _ => raw.trim(),
+    let (kmsg_ts_us, msg) = match raw.split_once(';') {
+        Some((hdr, body)) if hdr.contains(',') => {
+            let ts_us = hdr
+                .split(',')
+                .nth(2)
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            (ts_us, body.trim())
+        }
+        _ => (None, raw.trim()),
     };
 
     if let Some(rest) = msg.split("NVRM: Xid (PCI:").nth(1) {
@@ -89,6 +98,7 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
         return Some(FaultEvent {
             bdf: Some(bdf),
             gpu_id: None,
+            kmsg_ts_us,
             kind,
         });
     }
@@ -105,6 +115,7 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
         return Some(FaultEvent {
             bdf: None,
             gpu_id: Some(gpu_id),
+            kmsg_ts_us,
             kind,
         });
     }
@@ -124,6 +135,7 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
             return Some(FaultEvent {
                 bdf: extract_optional_pci_bdf(msg),
                 gpu_id: None,
+                kmsg_ts_us,
                 kind: FaultKind::HbmAdaptiveBackoff { from_ndiv, to_ndiv },
             });
         }
@@ -142,6 +154,7 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
                 return Some(FaultEvent {
                     bdf: extract_optional_pci_bdf(msg),
                     gpu_id: None,
+                    kmsg_ts_us,
                     kind: FaultKind::HbmLockFailed { ndiv },
                 });
             }
@@ -204,6 +217,7 @@ mod tests {
             Some(FaultEvent {
                 bdf: Some("0000:81:00.0".into()),
                 gpu_id: None,
+                kmsg_ts_us: Some(144_052_000),
                 kind: FaultKind::SmFault { xid: 48 },
             })
         );
@@ -214,6 +228,7 @@ mod tests {
             Some(FaultEvent {
                 bdf: Some("0000:b3:00.0".into()),
                 gpu_id: None,
+                kmsg_ts_us: Some(144_052_001),
                 kind: FaultKind::SmFault { xid: 13 },
             })
         );
@@ -227,6 +242,7 @@ mod tests {
             Some(FaultEvent {
                 bdf: Some("0000:01:00.0".into()),
                 gpu_id: None,
+                kmsg_ts_us: Some(5000),
                 kind: FaultKind::HbmEccXid { xid: 63 },
             })
         );
@@ -237,6 +253,7 @@ mod tests {
             Some(FaultEvent {
                 bdf: None,
                 gpu_id: Some(0x0000_8100),
+                kmsg_ts_us: Some(5000),
                 kind: FaultKind::HbmEccXid { xid: 48 },
             })
         );
@@ -247,6 +264,7 @@ mod tests {
             Some(FaultEvent {
                 bdf: None,
                 gpu_id: None,
+                kmsg_ts_us: Some(5001),
                 kind: FaultKind::HbmAdaptiveBackoff {
                     from_ndiv: 82,
                     to_ndiv: 78,
@@ -260,6 +278,7 @@ mod tests {
             Some(FaultEvent {
                 bdf: Some("0000:81:00.0".into()),
                 gpu_id: None,
+                kmsg_ts_us: Some(5001),
                 kind: FaultKind::HbmAdaptiveBackoff {
                     from_ndiv: 82,
                     to_ndiv: 78,
@@ -273,6 +292,7 @@ mod tests {
             Some(FaultEvent {
                 bdf: None,
                 gpu_id: None,
+                kmsg_ts_us: Some(5002),
                 kind: FaultKind::HbmLockFailed { ndiv: 82 },
             })
         );

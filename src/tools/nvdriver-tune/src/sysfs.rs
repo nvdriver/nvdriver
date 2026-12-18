@@ -164,6 +164,11 @@ impl BdfClockMap {
             .iter()
             .any(|(sel, _)| sel.domain.is_none() && sel.matches_bdf(canonical_bdf));
         if has_matching_wildcard {
+            // Avoid a no-op selector reorder when the effective value for `canonical_bdf`
+            // already equals `val`, preventing unnecessary shared-map generation bumps.
+            if self.effective_value(canonical_bdf) == Some(val) {
+                return Ok(());
+            }
             // Remove any prior exact entry for `target` and append at the end so this exact
             // entry wins over the wildcard for `canonical_bdf` without altering other domains.
             self.entries.retain(|(sel, _)| *sel != target);

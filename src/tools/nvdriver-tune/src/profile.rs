@@ -227,7 +227,11 @@ impl GpuProfile {
                     match self.family.next_lower_hbm(bad) {
                         Some(next) if self.is_hbm_allowed(next) => {
                             self.hbm_ndiv = next;
-                            self.pending_sync_hbm = true;
+                            // Route crash-recovery step-down through `pending_restore_hbm` rather
+                            // than `pending_sync_hbm` so applying the untested lower rung never
+                            // mistakes a stale higher map entry + stock clock for autonomous
+                            // backoff on `next`.
+                            self.pending_restore_hbm = Some(RestoreTarget::Set(next));
                         }
                         _ => {
                             self.hbm_ndiv = 0;
@@ -392,12 +396,51 @@ impl GpuProfile {
     }
 }
 
+/// Validates and canonicalizes a persistent GPU hardware identifier (`dsn:`, `uuid:`, or `pci:`)
+/// so malformed CLI selectors (e.g. containing `,`, `=`, `|`, or whitespace) can never corrupt
+/// `profiles.conf`.
+pub fn canonicalize_hardware_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("dsn:")
+        .or_else(|| trimmed.strip_prefix("DSN:"))
+    {
+        if !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let val = u64::from_str_radix(hex, 16).ok()?;
+            return Some(format!("dsn:{val:016x}"));
+        }
+        return None;
+    }
+    if let Some(uuid) = trimmed
+        .strip_prefix("uuid:")
+        .or_else(|| trimmed.strip_prefix("UUID:"))
+    {
+        if !uuid.is_empty()
+            && uuid
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Some(format!("uuid:{uuid}"));
+        }
+        return None;
+    }
+    if let Some(bdf) = trimmed
+        .strip_prefix("pci:")
+        .or_else(|| trimmed.strip_prefix("PCI:"))
+    {
+        let canonical = normalize_bdf(bdf)?;
+        return Some(format!("pci:{canonical}"));
+    }
+    None
+}
+
 /// Durable reset cleanup target persisted across interrupted or failed live sysfs clears.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingReset {
     pub family: GpuFamily,
     pub bdf: String,
-    pub gpu_id: Option<String>,
+    /// All known hardware IDs whose reset cleanup targets this `(family, bdf)` slot.
+    pub gpu_ids: Vec<String>,
 }
 
 /// Collection of per-GPU profiles persisted in `profiles.conf`.
@@ -412,6 +455,13 @@ pub struct ProfileStore {
     /// Per-GPU (`gpu_id -> reset_gen`) reset generations persisted independently of `profiles`
     /// so targeted resets affect only that GPU and survive subsequent recalibration.
     pub gpu_reset_gens: BTreeMap<String, u64>,
+    /// Boot UUID associated with `global_reset_ts_us` / `gpu_reset_ts_us` so monotonic kmsg
+    /// timestamps from a prior boot never reject faults after reboot.
+    pub reset_boot_id: Option<String>,
+    /// Monotonic `/dev/kmsg` timestamp (us) of the latest unfiltered `reset` in `reset_boot_id`.
+    pub global_reset_ts_us: u64,
+    /// Per-GPU monotonic `/dev/kmsg` timestamp (us) of the latest targeted `reset` in `reset_boot_id`.
+    pub gpu_reset_ts_us: BTreeMap<String, u64>,
     pub profiles: BTreeMap<String, GpuProfile>,
     /// Durable reset intents whose live sysfs entries still need to be cleared after a `reset`
     /// committed profile deletion before live cleanup completed.
@@ -452,6 +502,9 @@ impl ProfileStore {
             reset_gen: 0,
             global_reset_gen: 0,
             gpu_reset_gens: BTreeMap::new(),
+            reset_boot_id: None,
+            global_reset_ts_us: 0,
+            gpu_reset_ts_us: BTreeMap::new(),
             profiles: BTreeMap::new(),
             pending_reset_bdfs: Vec::new(),
         }
@@ -460,54 +513,110 @@ impl ProfileStore {
     /// Returns the effective reset generation for `gpu_id`, combining global resets and
     /// GPU-specific targeted resets.
     pub fn effective_reset_gen(&self, gpu_id: &str) -> u64 {
-        self.global_reset_gen
-            .max(self.gpu_reset_gens.get(gpu_id).copied().unwrap_or(0))
+        let key = canonicalize_hardware_id(gpu_id);
+        let specific = key
+            .as_deref()
+            .and_then(|k| self.gpu_reset_gens.get(k))
+            .or_else(|| self.gpu_reset_gens.get(gpu_id))
+            .copied()
+            .unwrap_or(0);
+        self.global_reset_gen.max(specific)
     }
 
-    /// Advances `reset_gen` and marks all GPUs as reset at the new generation.
-    pub fn record_global_reset(&mut self) {
-        self.reset_gen = self.reset_gen.saturating_add(1);
-        self.global_reset_gen = self.reset_gen;
+    /// Returns the effective monotonic `/dev/kmsg` reset timestamp boundary (us) for `gpu_id`
+    /// when `current_boot_id` matches `self.reset_boot_id`.
+    pub fn effective_reset_ts_us(
+        &self,
+        gpu_id: &str,
+        current_boot_id: Option<&str>,
+    ) -> Option<u64> {
+        if self.reset_boot_id.as_deref() != current_boot_id {
+            return None;
+        }
+        let key = canonicalize_hardware_id(gpu_id);
+        let specific = key
+            .as_deref()
+            .and_then(|k| self.gpu_reset_ts_us.get(k))
+            .or_else(|| self.gpu_reset_ts_us.get(gpu_id))
+            .copied()
+            .unwrap_or(0);
+        let ts = self.global_reset_ts_us.max(specific);
+        (ts > 0).then_some(ts)
     }
 
-    /// Advances `reset_gen` once and records it for each targeted GPU hardware ID.
-    pub fn record_gpu_resets<'a>(&mut self, gpu_ids: impl IntoIterator<Item = &'a str>) {
-        let mut bumped = false;
-        for id in gpu_ids {
-            if id.is_empty() {
-                continue;
-            }
-            if !bumped {
-                self.reset_gen = self.reset_gen.saturating_add(1);
-                bumped = true;
-            }
-            self.gpu_reset_gens.insert(id.to_string(), self.reset_gen);
+    fn sync_reset_boot_id(&mut self, current_boot_id: Option<&str>) {
+        if self.reset_boot_id.as_deref() != current_boot_id {
+            self.reset_boot_id = current_boot_id.map(str::to_string);
+            self.global_reset_ts_us = 0;
+            self.gpu_reset_ts_us.clear();
         }
     }
 
-    /// Records a durable reset cleanup target (canonicalizing BDF, deduplicating, and preserving
-    /// any known hardware ID so offline `--gpu <id>` retries match directly).
+    /// Advances `reset_gen` and marks all GPUs as reset at the new generation and kmsg boundary.
+    pub fn record_global_reset(&mut self, boot_id: Option<&str>, kmsg_ts_us: Option<u64>) {
+        self.reset_gen = self.reset_gen.saturating_add(1);
+        self.global_reset_gen = self.reset_gen;
+        if let Some(ts) = kmsg_ts_us.filter(|&t| t > 0) {
+            self.sync_reset_boot_id(boot_id);
+            self.global_reset_ts_us = self.global_reset_ts_us.max(ts);
+        }
+    }
+
+    /// Advances `reset_gen` once and records it (and the optional kmsg timestamp boundary) for
+    /// each valid, canonicalized GPU hardware ID.
+    pub fn record_gpu_resets<'a>(
+        &mut self,
+        gpu_ids: impl IntoIterator<Item = &'a str>,
+        boot_id: Option<&str>,
+        kmsg_ts_us: Option<u64>,
+    ) {
+        let mut bumped = false;
+        for raw_id in gpu_ids {
+            let Some(id) = canonicalize_hardware_id(raw_id) else {
+                continue;
+            };
+            if !bumped {
+                self.reset_gen = self.reset_gen.saturating_add(1);
+                bumped = true;
+                if kmsg_ts_us.is_some_and(|t| t > 0) {
+                    self.sync_reset_boot_id(boot_id);
+                }
+            }
+            self.gpu_reset_gens.insert(id.clone(), self.reset_gen);
+            if let Some(ts) = kmsg_ts_us.filter(|&t| t > 0) {
+                let entry = self.gpu_reset_ts_us.entry(id).or_insert(0);
+                *entry = (*entry).max(ts);
+            }
+        }
+    }
+
+    /// Records a durable reset cleanup target (canonicalizing BDF and hardware ID, deduplicating
+    /// slots, and retaining ALL hardware IDs associated with a shared `(family, bdf)` slot).
     pub fn record_pending_reset(&mut self, family: GpuFamily, raw_bdf: &str, gpu_id: Option<&str>) {
         let Some(bdf) = normalize_bdf(raw_bdf) else {
             return;
         };
-        let clean_id = gpu_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_id = gpu_id.and_then(canonicalize_hardware_id);
         if let Some(existing) = self
             .pending_reset_bdfs
             .iter_mut()
             .find(|e| e.family == family && e.bdf == bdf)
         {
-            if existing.gpu_id.is_none() {
-                if let Some(id) = clean_id {
-                    existing.gpu_id = Some(id.to_string());
+            if let Some(id) = clean_id {
+                if !existing.gpu_ids.iter().any(|x| x == &id) {
+                    existing.gpu_ids.push(id);
                 }
             }
             return;
         }
+        let mut gpu_ids = Vec::new();
+        if let Some(id) = clean_id {
+            gpu_ids.push(id);
+        }
         self.pending_reset_bdfs.push(PendingReset {
             family,
             bdf,
-            gpu_id: clean_id.map(str::to_string),
+            gpu_ids,
         });
     }
 
@@ -617,23 +726,62 @@ impl ProfileStore {
                         let (id_str, gen_str) = entry.split_once('=').ok_or_else(|| {
                             parse_err(line_no, format!("invalid gpu_reset_gens entry: {entry:?}"))
                         })?;
-                        let id = id_str.trim();
-                        if id.is_empty() {
-                            return Err(parse_err(
-                                line_no,
-                                format!("empty gpu_reset_gens id: {entry:?}"),
-                            ));
-                        }
+                        let id = canonicalize_hardware_id(id_str).ok_or_else(|| {
+                            parse_err(line_no, format!("invalid gpu_reset_gens id: {id_str:?}"))
+                        })?;
                         let g = gen_str.trim().parse::<u64>().map_err(|_| {
                             parse_err(
                                 line_no,
                                 format!("invalid gpu_reset_gens value: {gen_str:?}"),
                             )
                         })?;
-                        store.gpu_reset_gens.insert(id.to_string(), g);
+                        store.gpu_reset_gens.insert(id, g);
                         if g > store.reset_gen {
                             store.reset_gen = g;
                         }
+                    }
+                    continue;
+                }
+                if key == "reset_boot_id" {
+                    if !val.is_empty() && val != "none" {
+                        if !val
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        {
+                            return Err(parse_err(
+                                line_no,
+                                format!("invalid reset_boot_id: {val:?}"),
+                            ));
+                        }
+                        store.reset_boot_id = Some(val.to_string());
+                    }
+                    continue;
+                }
+                if key == "global_reset_ts_us" {
+                    store.global_reset_ts_us = val.parse::<u64>().map_err(|_| {
+                        parse_err(line_no, format!("invalid global_reset_ts_us: {val:?}"))
+                    })?;
+                    continue;
+                }
+                if key == "gpu_reset_ts_us" {
+                    for part in val.split(',') {
+                        let entry = part.trim();
+                        if entry.is_empty() || entry == "none" {
+                            continue;
+                        }
+                        let (id_str, ts_str) = entry.split_once('=').ok_or_else(|| {
+                            parse_err(line_no, format!("invalid gpu_reset_ts_us entry: {entry:?}"))
+                        })?;
+                        let id = canonicalize_hardware_id(id_str).ok_or_else(|| {
+                            parse_err(line_no, format!("invalid gpu_reset_ts_us id: {id_str:?}"))
+                        })?;
+                        let ts = ts_str.trim().parse::<u64>().map_err(|_| {
+                            parse_err(
+                                line_no,
+                                format!("invalid gpu_reset_ts_us value: {ts_str:?}"),
+                            )
+                        })?;
+                        store.gpu_reset_ts_us.insert(id, ts);
                     }
                     continue;
                 }
@@ -643,21 +791,8 @@ impl ProfileStore {
                         if entry.is_empty() || entry == "none" {
                             continue;
                         }
-                        let (slot_part, gpu_id) = match entry.split_once('|') {
-                            Some((slot, id)) => {
-                                let id = id.trim();
-                                if id.is_empty() {
-                                    return Err(parse_err(
-                                        line_no,
-                                        format!(
-                                            "empty pending_reset_bdfs gpu_id in entry: {entry:?}"
-                                        ),
-                                    ));
-                                }
-                                (slot.trim(), Some(id))
-                            }
-                            None => (entry, None),
-                        };
+                        let mut segs = entry.split('|');
+                        let slot_part = segs.next().unwrap_or("").trim();
                         let (fam_str, bdf_str) = slot_part.split_once(':').ok_or_else(|| {
                             parse_err(
                                 line_no,
@@ -676,7 +811,22 @@ impl ProfileStore {
                                 format!("invalid pending_reset_bdfs bdf: {bdf_str:?}"),
                             )
                         })?;
-                        store.record_pending_reset(family, &bdf, gpu_id);
+                        let mut parsed_any_id = false;
+                        for raw_id in segs {
+                            let id = canonicalize_hardware_id(raw_id).ok_or_else(|| {
+                                parse_err(
+                                    line_no,
+                                    format!(
+                                        "invalid pending_reset_bdfs gpu_id in entry: {entry:?}"
+                                    ),
+                                )
+                            })?;
+                            store.record_pending_reset(family, &bdf, Some(&id));
+                            parsed_any_id = true;
+                        }
+                        if !parsed_any_id {
+                            store.record_pending_reset(family, &bdf, None);
+                        }
                     }
                     continue;
                 }
@@ -870,17 +1020,50 @@ impl ProfileStore {
             let formatted: Vec<String> = self
                 .gpu_reset_gens
                 .iter()
-                .map(|(id, g)| format!("{id}={g}"))
+                .filter_map(|(id, g)| canonicalize_hardware_id(id).map(|cid| format!("{cid}={g}")))
                 .collect();
-            out.push_str(&format!("gpu_reset_gens = {}\n", formatted.join(",")));
+            if !formatted.is_empty() {
+                out.push_str(&format!("gpu_reset_gens = {}\n", formatted.join(",")));
+            }
+        }
+        if let Some(boot_id) = &self.reset_boot_id {
+            out.push_str(&format!("reset_boot_id = {boot_id}\n"));
+        }
+        if self.global_reset_ts_us > 0 {
+            out.push_str(&format!(
+                "global_reset_ts_us = {}\n",
+                self.global_reset_ts_us
+            ));
+        }
+        if !self.gpu_reset_ts_us.is_empty() {
+            let formatted: Vec<String> = self
+                .gpu_reset_ts_us
+                .iter()
+                .filter_map(|(id, ts)| {
+                    (*ts > 0)
+                        .then(|| canonicalize_hardware_id(id).map(|cid| format!("{cid}={ts}")))
+                        .flatten()
+                })
+                .collect();
+            if !formatted.is_empty() {
+                out.push_str(&format!("gpu_reset_ts_us = {}\n", formatted.join(",")));
+            }
         }
         if !self.pending_reset_bdfs.is_empty() {
             let formatted: Vec<String> = self
                 .pending_reset_bdfs
                 .iter()
-                .map(|e| match &e.gpu_id {
-                    Some(id) => format!("{}:{}|{id}", e.family.as_str(), e.bdf),
-                    None => format!("{}:{}", e.family.as_str(), e.bdf),
+                .map(|e| {
+                    let valid_ids: Vec<String> = e
+                        .gpu_ids
+                        .iter()
+                        .filter_map(|id| canonicalize_hardware_id(id))
+                        .collect();
+                    if valid_ids.is_empty() {
+                        format!("{}:{}", e.family.as_str(), e.bdf)
+                    } else {
+                        format!("{}:{}|{}", e.family.as_str(), e.bdf, valid_ids.join("|"))
+                    }
                 })
                 .collect();
             out.push_str(&format!("pending_reset_bdfs = {}\n", formatted.join(",")));
@@ -1084,7 +1267,16 @@ mod tests {
             "0000:82:0.0",
             Some("dsn:0123456789abcdef"),
         );
-        store.record_gpu_resets(["dsn:0123456789abcdef"]);
+        store.record_pending_reset(
+            GpuFamily::Gv100,
+            "0000:82:00.0",
+            Some("dsn:fedcba9876543210"),
+        );
+        store.record_gpu_resets(
+            ["dsn:0123456789abcdef"],
+            Some("boot-uuid-1"),
+            Some(42_000_000),
+        );
         store.profiles.insert(prof.id.clone(), prof.clone());
 
         let text = store.serialize();
@@ -1094,11 +1286,22 @@ mod tests {
         assert_eq!(parsed.effective_reset_gen("dsn:0123456789abcdef"), 1);
         assert_eq!(parsed.effective_reset_gen("dsn:other"), 0);
         assert_eq!(
+            parsed.effective_reset_ts_us("dsn:0123456789abcdef", Some("boot-uuid-1")),
+            Some(42_000_000)
+        );
+        assert_eq!(
+            parsed.effective_reset_ts_us("dsn:0123456789abcdef", Some("boot-uuid-2")),
+            None
+        );
+        assert_eq!(
             parsed.pending_reset_bdfs,
             vec![PendingReset {
                 family: GpuFamily::Gv100,
                 bdf: "0000:82:00.0".to_string(),
-                gpu_id: Some("dsn:0123456789abcdef".to_string()),
+                gpu_ids: vec![
+                    "dsn:0123456789abcdef".to_string(),
+                    "dsn:fedcba9876543210".to_string(),
+                ],
             }]
         );
         let p2 = parsed.profiles.get(&prof.id).unwrap();
