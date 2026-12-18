@@ -148,6 +148,27 @@ unsafe extern "C" {
     fn nv_rs_os_capable_nice() -> bool;
 }
 
+/// Probes the ABI's GSP-RM releases with the configured `driver_version` tried first.
+fn probe_gsp_image_with<T>(
+    family: GspFirmwareChipFamily,
+    abi: GspAbiVersion,
+    version_hint: &[u8],
+    request: impl FnMut(&'static [u8]) -> Result<T, RequestError>,
+) -> Result<(gsp_image::GspFwRelease, T), i32> {
+    gsp_image::probe_firmware(
+        family,
+        gsp_image::releases_for_abi_with_hint(abi, version_hint)
+            .into_iter()
+            .flatten(),
+        gsp_image::FirmwareRetryPolicy::AnyLoaderError,
+        request,
+    )
+    .map_err(|err| match err {
+        gsp_image::FirmwareProbeError::NoImage => -95,
+        gsp_image::FirmwareProbeError::Request(error) => error.errno(),
+    })
+}
+
 struct LoadedGspFirmware {
     handle: NonNull<c_void>,
     data: NonNull<u8>,
@@ -159,16 +180,14 @@ impl LoadedGspFirmware {
         unsafe {
             // Preserve the diagnostic loader's retry policy. NoData stops,
             // while loader errors advance only within the selected ABI.
-            let (_, Requested { handle, data, size }) = gsp_image::probe_firmware(
+            let mut ver_buf = [0u8; 64];
+            let ver_len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf);
+            let (_, Requested { handle, data, size }) = probe_gsp_image_with(
                 family,
-                gsp_image::releases_for_abi(gsp_abi()).iter().copied(),
-                gsp_image::FirmwareRetryPolicy::AnyLoaderError,
+                gsp_abi(),
+                &ver_buf[..ver_len],
                 |name| firmware_pack::request_cstr(pci, name.as_ptr()),
-            )
-            .map_err(|err| match err {
-                gsp_image::FirmwareProbeError::NoImage => -95,
-                gsp_image::FirmwareProbeError::Request(error) => error.errno(),
-            })?;
+            )?;
             Ok(Self { handle, data, size })
         }
     }
@@ -4930,6 +4949,31 @@ mod tests {
         unpack_message_620, AllocRootPayload, ContinuationSplitter, NVDM_TYPE_RM_RPC,
         NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
+
+    #[test]
+    fn firmware_probe_prefers_the_configured_driver_version() {
+        let mut asked = std::vec::Vec::new();
+        let (release, ()) = probe_gsp_image_with(
+            GspFirmwareChipFamily::Tu10x,
+            GspAbiVersion::R620,
+            b"620.73.04",
+            |name: &'static [u8]| -> Result<(), RequestError> {
+                asked.push(name);
+                if name == b"nvidia/620.73.04/gsp_tu10x.bin\0" {
+                    Ok(())
+                } else {
+                    Err(RequestError::Loader(-2))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(release, gsp_image::GspFwRelease::V620_73_04);
+        assert_eq!(
+            asked.first().copied(),
+            Some(&b"nvidia/620.73.04/gsp_tu10x.bin\0"[..])
+        );
+        assert_eq!(asked.len(), 1);
+    }
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
