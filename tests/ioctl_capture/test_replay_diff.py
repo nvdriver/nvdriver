@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -620,6 +621,12 @@ int main(int argc, char **argv) {
         if (thread_status != PTHREAD_CANCELED) return 5;
         return 0;
     }
+    if (strcmp(argv[1], "fsize") == 0) {
+        struct rlimit limit = {0, 0};
+        if (setrlimit(RLIMIT_FSIZE, &limit) != 0) return 2;
+        (void)ioctl(fd, 0UL, (void *)NULL);
+        return 0;
+    }
     if (strcmp(argv[1], "afterexecfinal") == 0) {
         return 0;
     }
@@ -862,6 +869,23 @@ int main(int argc, char **argv) {
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("child-stderr-open", result.stderr)
+
+            fsize_env = dict(os.environ)
+            fsize_env.update({
+                "LD_PRELOAD": f"{shim_so}:{fake_so}",
+                "NV_CAPTURE_OUT": str(root / "fsize-transcript.jsonl"),
+            })
+            fsize_env.pop("NV_CAPTURE_STATUS", None)
+            fsize_env.pop("NV_CAPTURE_FAILURE_FD", None)
+            fsize_env.pop("NV_CAPTURE_FORK_FD", None)
+            result = subprocess.run(
+                [str(probe), "fsize"],
+                env=fsize_env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, -signal.SIGXFSZ, result.stderr)
 
             transcript = root / "cancel-transcript.jsonl"
             cancel_marker = root / "cancel-entered"

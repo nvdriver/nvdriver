@@ -78,24 +78,13 @@ static int write_all_fd_raw(int fd, const char *buffer, size_t length) {
 static int write_all_fd(int fd, const char *buffer, size_t length) {
     sigset_t blocked_signal;
     sigset_t old_mask;
-    sigset_t pending_before;
-    sigset_t pending_after;
     sigemptyset(&blocked_signal);
-    sigemptyset(&pending_before);
-    sigemptyset(&pending_after);
     sigaddset(&blocked_signal, SIGXFSZ);
     if (pthread_sigmask(SIG_BLOCK, &blocked_signal, &old_mask) != 0)
         return write_all_fd_raw(fd, buffer, length);
-    sigpending(&pending_before);
     int result = write_all_fd_raw(fd, buffer, length);
-    if (!sigismember(&old_mask, SIGXFSZ)) {
-        sigpending(&pending_after);
-        if (sigismember(&pending_after, SIGXFSZ) &&
-            !sigismember(&pending_before, SIGXFSZ)) {
-            struct timespec no_wait = {0, 0};
-            (void)sigtimedwait(&blocked_signal, NULL, &no_wait);
-        }
-    }
+    /* Restoring the caller's mask also preserves any SIGXFSZ that was pending
+     * before the capture-owned write or became pending during it. */
     (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
     return result;
 }
