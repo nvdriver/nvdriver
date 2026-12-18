@@ -3836,8 +3836,13 @@ impl Ga10xGsp {
             let user_count = table.as_ref().user_entries();
             let skipped = table.as_ref().skipped();
             if user_count > 0 || skipped > 0 {
+                let tag: &'static [u8] = if boot_opts.is_some() {
+                    b"GSP registry (580): user DWORDs merged (forwarded, skipped, total, packed_bytes)\0"
+                } else {
+                    b"GSP registry (gmc): explicit user DWORDs forwarded (forwarded, skipped, total, packed_bytes)\0"
+                };
                 self.note(
-                    b"GSP registry: user DWORDs merged (forwarded, skipped, total, packed_bytes)\0",
+                    tag,
                     user_count as u64,
                     skipped as u64,
                     table.as_ref().len() as u64,
@@ -5574,8 +5579,10 @@ impl Ga10xGsp {
         };
         let s = Self::build_system_info_gmc(&info, &self.boot_id, self.fw_family, primary);
         let table = self.build_merged_registry(&info, None)?;
-        // the 580 path's optional SET_REGISTRY entries are GSP-RM keys no open tree defines: whether a GMCAPI
-        // release still reads them is not verified, so they are not sent; say so when one was asked for
+        // The 580 path's automatic feature-unlock switches (`disable_ecc`, `dyn_bar1_p2p`,
+        // `unpriv_profiling`) are not auto-injected on GMCAPI because open GMC trees do not
+        // verify those keys; explicitly passed `NVreg_RegistryDwords` /
+        // `NVreg_RegistryDwordsPerDevice` entries are forwarded verbatim above.
         let (ecc_off, dyn_bar1, unpriv) = unsafe {
             (
                 nv_rs_disable_ecc(),
@@ -5585,7 +5592,7 @@ impl Ga10xGsp {
         };
         if ecc_off || dyn_bar1 || unpriv {
             self.error(
-                b"gmc: registry options not sent to this GSP-RM release (disable_ecc, dyn_bar1_p2p, unpriv_profiling)\0",
+                b"gmc: automatic 580 feature switches not sent (disable_ecc, dyn_bar1_p2p, unpriv_profiling); explicit NVreg_RegistryDwords still forwarded\0",
                 u64::from(ecc_off),
                 u64::from(dyn_bar1),
                 u64::from(unpriv),
