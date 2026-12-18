@@ -3213,6 +3213,22 @@ impl GpuFacts {
     pub fn default_space(&self) -> VaSpace {
         VaSpace::device_default(self.mmu_format(), self.default_big_page())
     }
+    /// RM memory-allocation page geometry for this chip (`memmgrDeterminePageSize_IMPL`,
+    /// `memmgrAllocDetermineAlignment_GM107`, `kgmmuIsHugePageSupported`).
+    ///
+    /// MMU version 1 chips (Kepler/Maxwell) have no 2 MiB huge pages and use the chip's
+    /// big page size ([`Self::default_big_page`]: 128 KiB on GM10x, 64 KiB on GM20x).
+    /// MMU version 2/3 chips (Pascal+) use 64 KiB big pages and 2 MiB huge pages.
+    pub fn page_geometry(&self) -> memory::PageGeometry {
+        if self.mmu_format() == MmuFormat::Ver1 {
+            memory::PageGeometry {
+                big_page: u64::from(self.default_big_page()),
+                huge_page: false,
+            }
+        } else {
+            memory::PageGeometry::V2_DEFAULT
+        }
+    }
     /// The stock chip index (`_nv005860rm` and the other property initializers) of a Maxwell or
     /// Pascal GPU, from its PMC_BOOT_0 architecture and implementation through the chip profiles.
     /// `None` for every other GPU, Tegra parts and GV100 included.
@@ -6891,6 +6907,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gsp_reserved: Option<memory::Extent>,
         kernel_ctx_reserved: Option<memory::Extent>,
         turing_plus: bool,
+        geom: memory::PageGeometry,
         gpu_id: u32,
         target_explicit_new: bool,
         target_space_pdb: u64,
@@ -6910,12 +6927,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps_nosid_pdb_live,
             ..
         } = self;
-        memory.virtual_alloc_reserved_indexed(
+        memory.virtual_alloc_reserved_indexed_for_geom(
             reply,
             heap,
             gsp_reserved,
             kernel_ctx_reserved,
             turing_plus,
+            geom,
             gpu_id,
             target_explicit_new,
             target_space_pdb,
@@ -6956,6 +6974,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gsp_reserved: Option<memory::Extent>,
         kernel_ctx_reserved: Option<memory::Extent>,
         turing_plus: bool,
+        geom: memory::PageGeometry,
         target_explicit_new: bool,
         target_space_pdb: u64,
         target_space_id: u64,
@@ -6981,12 +7000,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps_nosid_pdb_live,
             ..
         } = self;
-        memory.virtual_alloc_reserved_matching_with_pending(
+        memory.virtual_alloc_reserved_matching_with_pending_for_geom(
             reply,
             heap,
             gsp_reserved,
             kernel_ctx_reserved,
             turing_plus,
+            geom,
             target_hw_space,
             |obj_client, obj_handle, obj_gpu, owner| {
                 if obj_client == 0 || (obj_gpu != 0 && obj_gpu != device.gpu_id) {
@@ -9224,14 +9244,16 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
 /// [`channel::RECOVERY_ZERO_BYTES`] of pending spans per call and holds the gpu until
 /// the last one, then re-arms; this call still returns the alloc error (stock step 17).
 /// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub fn grant_client_video<A: RmAlloc>(
+pub fn grant_client_video_for_geom<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
     gpu_id: u32,
     block: &mut [u8],
     region: &memory::VideoRegion,
     turing_plus: bool,
+    geom: memory::PageGeometry,
 ) -> Result<memory::ScrubGrant, NvStatus> {
     // Dynamic BAR1 (#1272): retire what the hardware now allows, free the spans whose
     // pin is gone, then keep every placement below off the VRAM still pinned.
@@ -9247,25 +9269,52 @@ pub fn grant_client_video<A: RmAlloc>(
         return Err(status::INSUFFICIENT_RESOURCES);
     }
     if !engine.video_scrub_active(gpu_id) {
-        let video = memory.video_alloc_for_arch(gpu_id, block, region, turing_plus)?;
+        let video = memory.video_alloc_for_geom(gpu_id, block, region, turing_plus, geom)?;
         return Ok(memory::ScrubGrant::Fallback(video));
     }
-    match memory.alloc_video_scrubbed(gpu_id, block, region, turing_plus, &mut |wait| match wait {
-        None => match engine.video_scrub_sample(gpu_id) {
-            Some(seq) => Some(seq),
-            None => {
-                engine.video_scrub_retire(gpu_id);
-                None
-            }
+    match memory.alloc_video_scrubbed_for_geom(
+        gpu_id,
+        block,
+        region,
+        turing_plus,
+        geom,
+        &mut |wait| match wait {
+            None => match engine.video_scrub_sample(gpu_id) {
+                Some(seq) => Some(seq),
+                None => {
+                    engine.video_scrub_retire(gpu_id);
+                    None
+                }
+            },
+            Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
         },
-        Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
-    }) {
+    ) {
         Ok(grant) => Ok(grant),
         Err(st) => {
             let _ = channel::settle_scrub_fault(memory, engine, gpu_id);
             Err(st)
         }
     }
+}
+
+#[inline(never)]
+pub fn grant_client_video<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu_id: u32,
+    block: &mut [u8],
+    region: &memory::VideoRegion,
+    turing_plus: bool,
+) -> Result<memory::ScrubGrant, NvStatus> {
+    grant_client_video_for_geom(
+        memory,
+        engine,
+        gpu_id,
+        block,
+        region,
+        turing_plus,
+        memory::PageGeometry::V2_DEFAULT,
+    )
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
@@ -9698,11 +9747,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let (region, turing_plus) = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.boot0 != 0 => {
-                (facts.video, !facts.is_gv100() && facts.arch()[0] >= 0x160)
-            }
-            _ => (None, false),
+        let (region, turing_plus, geom) = match self.gpus.facts_mut(device.gpu_id) {
+            Some(facts) if facts.boot0 != 0 => (
+                facts.video,
+                !facts.is_gv100() && facts.arch()[0] >= 0x160,
+                facts.page_geometry(),
+            ),
+            _ => (None, false, memory::PageGeometry::V2_DEFAULT),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -9715,13 +9766,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let compr_req = (get(params, 24) >> 12) & 3;
         let gpu_id = device.gpu_id;
-        let (granted, skip_vram_scrub) = match grant_client_video(
+        let (granted, skip_vram_scrub) = match grant_client_video_for_geom(
             &mut self.classes.memory,
             self.engine,
             gpu_id,
             &mut reply,
             &region,
             turing_plus,
+            geom,
         ) {
             Ok(memory::ScrubGrant::Clean(video)) => (video, true),
             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
@@ -9818,13 +9870,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let turing_plus = self
+        let (turing_plus, geom) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
+                (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
+            });
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let request = match memory::system_for_arch(&mut reply, turing_plus) {
+        let request = match memory::system_for_geom(&mut reply, turing_plus, geom) {
             Ok(request) => request,
             Err(status) => return status,
         };
@@ -10029,10 +10083,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let turing_plus = self
+        let (turing_plus, geom) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
+                (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
+            });
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
@@ -10079,6 +10135,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gsp_reserved,
                 kernel_ctx_reserved,
                 turing_plus,
+                geom,
                 device.gpu_id,
                 target_explicit_new,
                 target_space_pdb,
@@ -10097,6 +10154,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gsp_reserved,
                 kernel_ctx_reserved,
                 turing_plus,
+                geom,
                 target_explicit_new,
                 target_space_pdb,
                 target_space_id,
@@ -10115,8 +10173,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut virt_kind = get(&reply, 32) as u8;
         let virt_page = match (get(&reply, 24) >> 23) & 3 {
             1 => memory::PAGE_4K,
-            2 => memory::PAGE_64K,
-            3 => memory::PAGE_2M,
+            2 => geom.big_page_bytes(),
+            3 if geom.huge_page => memory::PAGE_2M,
             _ => memory::PAGE_4K,
         };
         if let (true, Some(range)) = (reserves, range) {
