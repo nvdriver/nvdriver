@@ -98,6 +98,28 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             # in a nested PID namespace /proc/1 is not the loader's init: unknown
             with mock.patch.object(live, "_in_initial_pid_namespace", return_value=False):
                 self.assertIsNone(live._gsp_firmware_installed("580.196.07"))
+            # the check itself: /proc/1 and this process are the loader's view only in the initial PID namespace, as
+            # its nsfs inode (PROC_PID_INIT_INO) says, whatever NSpid the procfs instance reports; a procfs mounted in
+            # a nested namespace shows that namespace's init, whose /proc/1/ns/pid is another inode
+            real_stat = os.stat
+
+            def ns_stat(inos):
+                def fake(path, *args, **kwargs):
+                    for pid, ino in inos.items():
+                        if path == f"/proc/{pid}/ns/pid":
+                            return mock.Mock(st_ino=ino)
+                    return real_stat(path, *args, **kwargs)
+                return fake
+
+            initial, nested = live._PROC_PID_INIT_INO, 0xF0000123
+            for inos, expected in (
+                ({"1": initial, "self": initial}, True),
+                ({"1": nested, "self": nested}, False),  # namespace-local procfs, this process inside it
+                ({"1": nested, "self": initial}, False),  # namespace-local procfs seen from the initial namespace
+                ({"1": initial, "self": nested}, False),
+            ):
+                with mock.patch.object(live.os, "stat", side_effect=ns_stat(inos)):
+                    self.assertIs(live._in_initial_pid_namespace(), expected, inos)
             # a regular file at the parameter's path in init's root is not sysfs: the adapter takes the path as unset
             param = root / "sys/module/firmware_class/parameters/path"
             param.parent.mkdir(parents=True)
