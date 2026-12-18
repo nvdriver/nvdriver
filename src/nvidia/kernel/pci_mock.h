@@ -92,6 +92,7 @@ unsigned int bus_nr;
 u32 dev_flags;
 u16 device_control;
 int devctl_read_error, devctl_write_error;
+unsigned int devctl_read_fail_at, devctl_reads;
 bool devctl_ignore_set;
 unsigned int devctl_sets, devctl_clears;
 #else
@@ -278,7 +279,10 @@ static int pcie_capability_read_word(struct pci_dev *p, int where, u16 *value)
 {
 #ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
     if (where == PCI_EXP_DEVCTL) {
+        p->devctl_reads++;
         *value = p->device_control;
+        if (p->devctl_read_fail_at && p->devctl_reads == p->devctl_read_fail_at)
+            return -EIO;
         return p->devctl_read_error;
     }
 #endif

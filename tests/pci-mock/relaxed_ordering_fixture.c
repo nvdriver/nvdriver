@@ -162,10 +162,34 @@ int main(void)
     p.bus = &gpu_bus;
     reset_counters();
     CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(!nv_rs_pci_relaxed_ordering_active(lease));
     CHECK(p.device_control == 0x0020);
     CHECK(p.devctl_sets == 0 && dev_warns == 1);
     nv_rs_pci_put(lease);
     CHECK(p.devctl_clears == 0);
+
+    /* 12. Successful set followed by verification readback failure retains restore obligation. */
+    enable_pcie_relaxed_ordering = 1;
+    p = base_pcie_gpu();
+    p.devctl_read_fail_at = 2; /* initial read succeeds, post-set verification read fails */
+    reset_counters();
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(p.device_control == (0x0020 | PCI_EXP_DEVCTL_RELAX_EN));
+    CHECK(p.devctl_sets == 1 && dev_warns == 1);
+    CHECK(!nv_rs_pci_relaxed_ordering_active(lease));
+    nv_rs_pci_put(lease);
+    CHECK(p.device_control == 0x0020);
+    CHECK(p.devctl_clears == 1);
+
+    /* 13. Failed clear on release logs warning cleanly, and active flag tracks confirmed state. */
+    p = base_pcie_gpu();
+    reset_counters();
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(nv_rs_pci_relaxed_ordering_active(lease));
+    p.devctl_write_error = -EIO;
+    nv_rs_pci_put(lease);
+    CHECK(p.devctl_clears == 1 && dev_warns == 1);
+    CHECK(!nv_rs_pci_relaxed_ordering_active(NULL));
 
     CHECK(allocations == 0);
     printf("{\"production_relaxed_ordering_checks\":%u,\"physical_device_access\":false}\n", checks);

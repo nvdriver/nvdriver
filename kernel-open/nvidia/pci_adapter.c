@@ -242,6 +242,7 @@ struct nv_rs_pci {
     bool dma_widen_warned;
     bool relaxed_ordering_changed;
     bool relaxed_ordering_was_enabled;
+    bool relaxed_ordering_active;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
@@ -310,6 +311,7 @@ static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p)
     }
     if (devctl & PCI_EXP_DEVCTL_RELAX_EN) {
         p->relaxed_ordering_was_enabled = true;
+        p->relaxed_ordering_active = true;
         dev_info(&pdev->dev,
                  "nvidia_rs: PCIe Relaxed Ordering already enabled in DEVCTL (mode=%u)\n",
                  enable_pcie_relaxed_ordering);
@@ -323,32 +325,57 @@ static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p)
         return;
     }
     rc = pcie_capability_read_word(pdev, PCI_EXP_DEVCTL, &readback);
-    if (rc == 0 && (readback & PCI_EXP_DEVCTL_RELAX_EN)) {
+    if (rc != 0) {
+        /* Set succeeded but readback failed: retain restoration responsibility so release
+         * still clears RELAX_EN if config access recovers, without claiming confirmed active. */
         p->relaxed_ordering_changed = true;
         p->relaxed_ordering_was_enabled = false;
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: PCI_EXP_DEVCTL_RELAX_EN set succeeded but verification read failed (%d); will restore on release\n",
+                 rc);
+        return;
+    }
+    if (readback & PCI_EXP_DEVCTL_RELAX_EN) {
+        p->relaxed_ordering_changed = true;
+        p->relaxed_ordering_was_enabled = false;
+        p->relaxed_ordering_active = true;
         dev_info(&pdev->dev,
                  "nvidia_rs: enabled PCIe Relaxed Ordering in DEVCTL (mode=%u)\n",
                  enable_pcie_relaxed_ordering);
     } else {
         dev_warn(&pdev->dev,
-                 "nvidia_rs: PCI_EXP_DEVCTL_RELAX_EN readback did not stick (rc=%d devctl=0x%04x)\n",
-                 rc, readback);
+                 "nvidia_rs: PCI_EXP_DEVCTL_RELAX_EN readback did not stick (devctl=0x%04x)\n",
+                 readback);
     }
 }
 
 static void nv_rs_pci_restore_relaxed_ordering(struct nv_rs_pci *p)
 {
+    int rc;
+
     if (!p->relaxed_ordering_changed)
         return;
     if (!pci_dev_is_disconnected(p->pdev) && !p->relaxed_ordering_was_enabled) {
-        (void)pcie_capability_clear_word(p->pdev, PCI_EXP_DEVCTL,
-                                         PCI_EXP_DEVCTL_RELAX_EN);
+        rc = pcie_capability_clear_word(p->pdev, PCI_EXP_DEVCTL,
+                                        PCI_EXP_DEVCTL_RELAX_EN);
+        if (rc != 0) {
+            dev_warn(&p->pdev->dev,
+                     "nvidia_rs: failed to restore PCI_EXP_DEVCTL_RELAX_EN on release (%d)\n",
+                     rc);
+        }
     }
     p->relaxed_ordering_changed = false;
+    p->relaxed_ordering_active = false;
+}
+
+bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *p)
+{
+    return p != NULL && p->relaxed_ordering_active;
 }
 #else
 static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p) { (void)p; }
 static void nv_rs_pci_restore_relaxed_ordering(struct nv_rs_pci *p) { (void)p; }
+bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *p) { (void)p; return false; }
 #endif
 
 /* Track the old lease until its BAR0 claim is released. */
