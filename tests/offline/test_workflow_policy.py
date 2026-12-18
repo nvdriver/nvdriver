@@ -65,6 +65,9 @@ jobs:
         self.assertFalse(references_secrets("${{ " * 20000))
         self.assertTrue(references_secrets("${{ toJSON(secrets) }}"))
         self.assertTrue(references_secrets("${{ format('{0}', toJSON(secrets)) }}"))
+        self.assertTrue(references_secrets("${{ contains('${{ hello', toJSON(secrets)) }} don't"))
+        self.assertFalse(references_secrets("${{ '${{ secrets }}' }}"))
+        self.assertTrue(references_secrets("it's ${{ toJSON(secrets) }} and it's"))
 
     def test_alias_cycles_and_secret_forms(self):
         for secret in ("${{ secrets['TOKEN'] }}", "${{ secrets.TOKEN }}", "${{ toJSON(secrets) }}"):

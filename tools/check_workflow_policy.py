@@ -33,9 +33,26 @@ def strings(value, seen=None):
 def references_secrets(value):
     if re.search(r"\bsecrets\s*[.\[]", value, re.I):
         return True
-    for chunk in value.split("${{")[1:]:
-        expression = re.sub(r"'(?:''|[^'])*'", "''", chunk).split("}", 1)[0]
-        if re.search(r"(?<![\w.])secrets\b", expression, re.I):
+    offset = 0
+    while (start := value.find("${{", offset)) != -1:
+        offset = start + 3
+        expression = []
+        quoted = False
+        while offset < len(value):
+            char = value[offset]
+            if char == "'":
+                if quoted and value[offset:offset + 2] == "''":
+                    offset += 2
+                    continue
+                quoted = not quoted
+                expression.append(" ")
+            elif not quoted and value[offset:offset + 2] == "}}":
+                offset += 2
+                break
+            elif not quoted:
+                expression.append(char)
+            offset += 1
+        if re.search(r"(?<![\w.])secrets\b", "".join(expression), re.I):
             return True
     return False
 
