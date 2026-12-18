@@ -6265,7 +6265,27 @@ fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
             g.mem.has_display
                 && GspFirmwareChipFamily::from_boot_id(&g.boot_id()) == GspFirmwareChipFamily::Gb20y
         });
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, display, gcx) };
+        // The static 1:1 BAR1 window covers `[0, bar1_mapped)`; when it is smaller than the
+        // framebuffer, client allocations below it are CPU-mappable through BAR1 and those
+        // above it are not (no dynamic BAR1 on this GSP path).
+        let bar1_mappable_end =
+            if g.mem.bar1_mapped != 0 && g.mem.bar1_mapped < g.mem.info.fb_length {
+                g.mem.bar1_mapped
+            } else {
+                0
+            };
+        unsafe {
+            crate::rmapi_node::ga10x_facts(
+                gpu_id,
+                base,
+                last,
+                uuid,
+                mobile,
+                display,
+                gcx,
+                bar1_mappable_end,
+            )
+        };
         start_client_heap_scrub(gpu_id, g, base, last);
         Some(bar1_state)
     } else {
