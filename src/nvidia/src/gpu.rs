@@ -94,6 +94,7 @@ pub mod gp106_sec2_tlb;
 pub mod gp106_upload;
 pub mod gp106_wpr;
 pub mod gr_fecs_start;
+pub mod gr_fecs_direct;
 pub mod gr_golden;
 pub mod gr_golden_gm200;
 pub mod gr_images;

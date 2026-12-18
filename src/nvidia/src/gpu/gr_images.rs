@@ -51,15 +51,19 @@ fn segment<'a>(netlist: &Netlist<'a>, id: u32) -> Result<Segment<'a>, Error> {
     if region.bytes.is_empty() {
         return Err(Error::EmptyImage(id));
     }
-    let rounded_bytes = u32::try_from(region.bytes.len())
+    let rounded = rounded_bytes(region.bytes, id)?;
+    Ok(Segment {
+        region,
+        rounded_bytes: rounded,
+    })
+}
+/// The original stores exact logical bytes and separately rounds to 4 bytes.
+fn rounded_bytes(bytes: &[u8], id: u32) -> Result<u32, Error> {
+    u32::try_from(bytes.len())
         .ok()
         .and_then(|n| n.checked_add(3))
         .map(|n| n & !3)
-        .ok_or(Error::SizeOverflow(id))?;
-    Ok(Segment {
-        region,
-        rounded_bytes,
-    })
+        .ok_or(Error::SizeOverflow(id))
 }
 impl<'a> Images<'a> {
     /// Caller supplies the catalog already selected by the actual version,
@@ -87,5 +91,22 @@ impl<'a> Images<'a> {
             },
             netlist_slot,
         })
+    }
+}
+/// Synthetic `Segment`/`Engine` construction for fake-IO loader tests.
+#[doc(hidden)]
+pub mod test_hooks {
+    use super::super::gr_netlist::Region;
+    use super::{rounded_bytes, Segment};
+    /// A segment over borrowed bytes with the same rounding as `segment`.
+    pub fn segment(bytes: &[u8], id: u32) -> Segment<'_> {
+        Segment {
+            region: Region {
+                id,
+                offset: 0,
+                bytes,
+            },
+            rounded_bytes: rounded_bytes(bytes, id).expect("synthetic segment"),
+        }
     }
 }
