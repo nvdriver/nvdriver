@@ -114,8 +114,13 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
 extern u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu_id, u32 h_client, u32 h_class,
 					    u32 h_instance);
 extern void nv_rs_irq_stats_dump(void);
+extern int nv_rs_modeset_evo_service_sv(u32 gpu_id, u32 head, u32 sor,
+					u32 dpy_id, u32 pclk_khz, u32 enable);
+extern u32 nv_rs_modeset_evo_rg_dpca(u32 gpu_id, u32 head);
 /* Exported by nvidia_rs.ko (rmapi_node.c, EXPORT_SYMBOL_GPL). */
 extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
+extern u32 nv_rs_modeset_evo_gop_heads(u32 gpu_id);
+extern u32 nv_rs_modeset_evo_gop_dpys(u32 gpu_id);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
 				     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
 				     const void *mode, void *out_plan);
@@ -408,6 +413,11 @@ static bool detach_pushbuf = true;
 module_param(detach_pushbuf, bool, 0644);
 MODULE_PARM_DESC(detach_pushbuf,
 		 "Detach display channels from their push buffer at teardown (default 1)");
+
+static bool gop_restore_on_disable;
+module_param(gop_restore_on_disable, bool, 0644);
+MODULE_PARM_DESC(gop_restore_on_disable,
+		 "Point a GOP head back at the GOP's surface on disable (raises a Core exception; default 0)");
 
 static bool modeset_sysfs_compat = true;
 module_param(modeset_sysfs_compat, bool, 0444);
@@ -842,6 +852,16 @@ struct nv_rs_kms_head_state {
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
+	u32  hw_evo_wh;
+	u32  hw_evo_storage;
+	/* Pascal GOP head: the GOP's armed Core surface (0x460..0x474), restored on disable. */
+	u32  gop_surface[5];
+	bool gop_surface_saved;
+	/* Pascal GOP head: the framebuffer it scans out (no reference while the head is
+	 * enabled: DRM holds it), and the one a disable left it on, held by a reference
+	 * until the head is flipped to another one. */
+	struct nv_rs_kms_memory *gop_scanout_mem;
+	struct nv_rs_kms_memory *gop_held_mem;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -873,6 +893,7 @@ struct nv_rs_kms_retained_session {
 	struct list_head link;
 	struct list_head retiring_link;
 	bool retiring;
+	bool unquiesced_evo_client;
 	u64 seq;
 	u32 gpu_id;
 	u32 h_client;
@@ -880,6 +901,7 @@ struct nv_rs_kms_retained_session {
 	u32 unquiesced_fec_mask;
 	u32 unquiesced_fec_ready_mask;
 	u32 unquiesced_power_off_mask;
+	struct list_head pending_mem_list;
 	struct nv_rs_modeset_dma_buf core_pb;
 	struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
 	struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
@@ -935,6 +957,7 @@ struct nv_rs_kms_device {
 	spinlock_t retained_mem_lock;
 	struct list_head retained_mem_list;
 	struct nv_rs_modeset_dma_buf notify_pb;
+	struct list_head pending_free_mem_list;
 	u64 bar1_revoke_epoch;
 	struct ida fb_slot_ida;
 	struct mutex scanout_bind_lock;
@@ -993,6 +1016,13 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id);
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on);
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
+static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
+				    u32 pclk_khz, u32 *out_proto, u32 *out_or_index);
+
+static inline bool kms_is_evo(const struct nv_rs_kms_device *dev)
+{
+	return dev && dev->caps.disp_class != 0U && dev->caps.disp_class < 0xc370U;
+}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev,
 				   struct nv_rs_kms_head_state *hs,
 				   bool pre_modeset);
@@ -1536,65 +1566,70 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			KMS_MARK("core-channel-alloc");
 			if (st == 0) {
 				dev->core_ch_ready = true;
-				/* Program the core window bounds the engine needs before
-				 * any window channel runs (nouveau corec57d_init()).
-				 * The batch is one notifier packet plus three packets per
-				 * window for all eight windows: 25 * 8 = 200 bytes.
-				 * C9+ splits the notifier address over two methods instead
-				 * of one ctxdma packet; the 200-byte reservation covers the
-				 * extra word. */
-				if (dev->notify_ready && dev->disp_bar0 &&
-				    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
-							&dev->core_put, 200U)) {
-					u32 b;
-					bool notifier_ok = true;
+				if (kms_is_evo(dev)) {
+					core_init_ok = true;
+					dev->hw_channels_ready = true;
+				} else {
+					/* Program the core window bounds the engine needs before
+					 * any window channel runs (nouveau corec57d_init()).
+					 * The batch is one notifier packet plus three packets per
+					 * window for all eight windows: 25 * 8 = 200 bytes.
+					 * C9+ splits the notifier address over two methods instead
+					 * of one ctxdma packet; the 200-byte reservation covers the
+					 * extra word. */
+					if (dev->notify_ready && dev->disp_bar0 &&
+					    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
+								&dev->core_put, 200U)) {
+						u32 b;
+						bool notifier_ok = true;
 
-					if (!nvdisp_core_is_c9_plus(dev)) {
-						u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
-							dev->gpu_id, h_client,
-							NV_KMS_H_CORE_CH,
-							NV_KMS_H_SYNC_PB_CTX);
+						if (!nvdisp_core_is_c9_plus(dev)) {
+							u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
+								dev->gpu_id, h_client,
+								NV_KMS_H_CORE_CH,
+								NV_KMS_H_SYNC_PB_CTX);
 
-						if (bind_st == 0) {
-							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-									NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
-									NV_KMS_H_SYNC_PB_CTX);
+							if (bind_st == 0) {
+								nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+										NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+										NV_KMS_H_SYNC_PB_CTX);
+							} else {
+								pr_warn("nvidia_rs_modeset: failed to bind core notifier ctxdma (rc=0x%x)\n",
+									bind_st);
+								notifier_ok = false;
+							}
 						} else {
-							pr_warn("nvidia_rs_modeset: failed to bind core notifier ctxdma (rc=0x%x)\n",
-								bind_st);
-							notifier_ok = false;
-						}
-					} else {
-						u64 addr = dev->notify_pb.dma_addr;
+							u64 addr = dev->notify_pb.dma_addr;
 
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_NOTIFIER_ADDR_HI,
-								(u32)(addr >> 32));
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_NOTIFIER_ADDR_LO,
-								((u32)addr & ~0xfU) |
-								NVDISP_C9_ADDR_APERTURE_SYSMEM_COH |
-								NVDISP_C9_ADDR_VALID);
-					}
-					if (notifier_ok) {
-						for (b = 0; b < 8U; b++) {
 							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
-									0x0000000fU);
+									NVDISP_CORE_SET_NOTIFIER_ADDR_HI,
+									(u32)(addr >> 32));
 							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF + b * 0x80U,
-									0x00000000U);
-							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-									NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + b * 0x80U,
-									0x00117fffU);
+									NVDISP_CORE_SET_NOTIFIER_ADDR_LO,
+									((u32)addr & ~0xfU) |
+									NVDISP_C9_ADDR_APERTURE_SYSMEM_COH |
+									NVDISP_C9_ADDR_VALID);
 						}
-						nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
-						core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
-										  dev->core_put);
+						if (notifier_ok) {
+							for (b = 0; b < 8U; b++) {
+								nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+										NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
+										0x0000000fU);
+								nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+										NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF + b * 0x80U,
+										0x00000000U);
+								nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+										NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + b * 0x80U,
+										0x00117fffU);
+							}
+							nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+							core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
+											  dev->core_put);
+						}
 					}
+					if (!core_init_ok)
+						pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
 				}
-				if (!core_init_ok)
-					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
 				for (h = 0; h < head_count; h++) {
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
 					u32 h_pb_ctx = NV_KMS_H_WIN_PB_CTX_BASE + h;
@@ -1630,15 +1665,13 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						void __iomem *wc;
 
 						dev->win_ready[h] = true;
+						dev->hw_channels_ready = true;
 						KMS_MARK("win-channel-alloc");
-						/* The window channel may inherit a non-zero GET
-						 * from the previous owner of the physical
-						 * channel (stock driver).  Align the software
-						 * PUT with it, otherwise the first flips land
-						 * behind GET and make_room() starves
-						 * (GET=0x138 vs PUT=240).  Virtual/headless
-						 * devices have no BAR0 window area at all. */
-						if (!dev->disp_bar0)
+						/* On NvDisplay (0xc370+), align the window channel's
+						 * software PUT with any inherited hardware GET. */
+						if (!dev->disp_bar0 ||
+						    (dev->caps.disp_class != 0U &&
+						     dev->caps.disp_class < 0xc370U))
 							goto win_crc_notifier;
 						wc = dev->disp_bar0 + 0x10000U +
 						     h * NV_UDISP_CHANNEL_STRIDE;
@@ -1659,8 +1692,9 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 							}
 						}
 win_crc_notifier:
-						/* Allocate & bind per-head CRC32 DMA notifier (clc37dcrcnotif.h). */
-						if (nv_rs_modeset_dma_alloc(
+						/* Allocate & bind per-head CRC32 DMA notifier (NvDisplay 0xc37d+ only). */
+						if (dev->caps.disp_class >= 0xc370U &&
+						    nv_rs_modeset_dma_alloc(
 							    dev->gpu_id, PAGE_SIZE,
 							    &dev->heads[h].crc_notifier_buf) == 0) {
 							u32 h_crc_mem = NV_KMS_H_CRC_MEM_BASE + h;
@@ -1798,14 +1832,17 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev,
  * display session never touches disp_bar0. */
 static void kms_map_disp_bar0(struct nv_rs_kms_device *dev)
 {
+	bool is_evo = (dev->caps.disp_class != 0U && dev->caps.disp_class < 0xc370U);
+	u64 udisp_base = is_evo ? 0x640000ULL : NV_UDISP_NVDISP_CORE_BASE;
+	unsigned long udisp_size = is_evo ? 0x20000UL : 0x60000UL;
+
 	if (!dev->caps.display_present || dev->caps.bar0_phys == 0 ||
-	    dev->caps.bar0_size < (NV_UDISP_NVDISP_CORE_BASE + 0x60000ULL))
+	    dev->caps.bar0_size < (udisp_base + (u64)udisp_size))
 		return;
 	/* Guard each mapping by its own pointer: a retry after only one of the
 	 * two ioremaps failed must not throw away the mapping that worked. */
 	if (!dev->disp_bar0)
-		dev->disp_bar0 = ioremap(dev->caps.bar0_phys + NV_UDISP_NVDISP_CORE_BASE,
-					 0x60000UL);
+		dev->disp_bar0 = ioremap(dev->caps.bar0_phys + udisp_base, udisp_size);
 	if (!dev->disp_fe)
 		dev->disp_fe = ioremap(dev->caps.bar0_phys + 0x600000ULL, 0x40000UL);
 }
@@ -1872,6 +1909,8 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
+static void kms_release_pending_mem_list(u32 gpu_id, struct list_head *list);
+
 /* The client is gone: either the firmware confirmed its free or the teardown of its GPU confirmed
  * the firmware stopped.  The record can go, but the sink-side work it still holds cannot: a stopped
  * firmware proves nothing about whether the monitor was told to disable DSC or FEC, or to power
@@ -1908,6 +1947,7 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	 * for it is free too: a second free of the same handle would only come back
 	 * invalid and leave those buffers parked. */
 	nv_rs_modeset_dma_release_client(s->gpu_id, s->h_client);
+	kms_release_pending_mem_list(s->gpu_id, &s->pending_mem_list);
 	kfree(s);
 }
 
@@ -2078,8 +2118,9 @@ static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 
 	list_for_each_entry(s, &nv_rs_retained_session_list, link) {
 		if (s->gpu_id == gpu_id &&
-		    (s->unquiesced_sink_mask | s->unquiesced_fec_mask |
-		     s->unquiesced_fec_ready_mask | s->unquiesced_power_off_mask) != 0U)
+		    (s->unquiesced_evo_client ||
+		     (s->unquiesced_sink_mask | s->unquiesced_fec_mask |
+		      s->unquiesced_fec_ready_mask | s->unquiesced_power_off_mask) != 0U))
 			return true;
 	}
 	return false;
@@ -2239,6 +2280,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	dev->gpu_id = gpu_id;
 	dev->hotplug_irq_slot = -1;
 	INIT_LIST_HEAD(&dev->mem_list);
+	INIT_LIST_HEAD(&dev->pending_free_mem_list);
 	spin_lock_init(&dev->retained_mem_lock);
 	INIT_LIST_HEAD(&dev->retained_mem_list);
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -2324,9 +2366,14 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			dev->num_heads = 1;
 	}
 
-	/* NvDisplay user area (0x680000..0x6e0000: Core, Window, WindowImm,
-	 * CursorImm) is already mapped above, before the display session that needs
-	 * it; the mapping is idempotent and gated on its own pointers. */
+	/* Display user area (EVO 0x640000..0x660000 or NvDisplay 0x680000..0x6e0000)
+	 * is already mapped above via kms_map_disp_bar0(); sync EVO Core PUT after session init. */
+	if (dev->disp_bar0 && dev->caps.disp_class != 0U && dev->caps.disp_class < 0xc370U) {
+		u32 hw_put = readl(dev->disp_bar0);
+
+		if (hw_put != 0xffffffffU)
+			dev->core_put = hw_put & 0xffcU;
+	}
 
 	if (dev->rm_open) {
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
@@ -2479,11 +2526,64 @@ static void kms_release_retained_mem_list(struct list_head *list)
 	}
 }
 
-static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
-				  struct nv_rs_kms_mem_entry *entry)
+/* Releases entries kept on a pending list because their RM handles could not be freed while
+ * EVO might still scan them out; runs once RM confirmed teardown of the whole client, which
+ * took those handles with it. */
+static void kms_release_pending_mem_list(u32 gpu_id, struct list_head *list)
+{
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+
+	if (!list)
+		return;
+	list_for_each_entry_safe(entry, tmp, list, link) {
+		list_del_init(&entry->link);
+		entry->mem.rm_ctxdma_handle = 0;
+		entry->unconfirmed_ctxdma_handle = 0;
+		entry->mem.rm_mem_handle = 0;
+		if (entry->mem.is_vidmem) {
+			void __iomem *kmap_io = NULL;
+
+			if (entry->mem.bar1_phys)
+				kms_zap_mem_bar1_revokers(&entry->mem);
+			mutex_lock(&entry->mem.bar1_lock);
+			if (entry->mem.kmap_addr) {
+				kmap_io = (void __iomem __force *)entry->mem.kmap_addr;
+				entry->mem.kmap_addr = NULL;
+			}
+			mutex_unlock(&entry->mem.bar1_lock);
+			if (kmap_io)
+				iounmap(kmap_io);
+			if (entry->mem.bar1_cookie) {
+				nv_rs_modeset_bar1_unmap(gpu_id, entry->mem.bar1_cookie);
+				entry->mem.bar1_cookie = 0;
+				entry->mem.bar1_phys = 0;
+			}
+			if (entry->mem.vram_token) {
+				nv_rs_modeset_vram_free(gpu_id, entry->mem.vram_token);
+				entry->mem.vram_token = 0;
+			}
+		} else {
+			if (entry->mem.kmap_addr) {
+				vunmap(entry->mem.kmap_addr);
+				entry->mem.kmap_addr = NULL;
+			}
+			kms_release_sysmem_dma(entry);
+			kms_release_sysmem_pages(entry);
+		}
+		kms_destroy_mem_entry_sync(entry);
+		kfree(entry);
+	}
+}
+
+/* Frees one memory entry. On EVO a framebuffer whose ContextDma or memory handle RM refused
+ * to free may still be scanned out, so its VRAM is kept and false is returned: the caller
+ * parks the entry on dev->pending_free_mem_list for a retry (kms_retry_pending_free_mem) or
+ * for release with the client. Everything else frees as before and returns true. */
+static bool kms_free_memory_entry_try(struct nv_rs_kms_device *dev,
+				      struct nv_rs_kms_mem_entry *entry)
 {
 	if (!entry)
-		return;
+		return true;
 	if (entry->mem.is_vidmem) {
 		void __iomem *kmap_io = NULL;
 
@@ -2502,10 +2602,15 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
-		(void)kms_release_entry_rm_handles(dev, entry, true);
+		if (!kms_release_entry_rm_handles(dev, entry, false) && dev && kms_is_evo(dev))
+			return false;
+		if (dev && entry->mem.vram_token) {
+			nv_rs_modeset_vram_free(dev->gpu_id, entry->mem.vram_token);
+			entry->mem.vram_token = 0;
+		}
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
-		return;
+		return true;
 	}
 	if (entry->mem.kmap_addr) {
 		vunmap(entry->mem.kmap_addr);
@@ -2525,7 +2630,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				list_add_tail(&entry->link, &dev->retained_mem_list);
 				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
 			}
-			return;
+			return true;
 		}
 		kms_release_sysmem_dma(entry);
 		kms_release_sysmem_pages(entry);
@@ -2538,6 +2643,43 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	}
 	kms_destroy_mem_entry_sync(entry);
 	kfree(entry);
+	return true;
+}
+
+static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
+				  struct nv_rs_kms_mem_entry *entry)
+{
+	if (!entry)
+		return;
+	if (!kms_free_memory_entry_try(dev, entry) && dev) {
+		mutex_lock(&nv_rs_kms_lock);
+		list_add_tail(&entry->link, &dev->pending_free_mem_list);
+		mutex_unlock(&nv_rs_kms_lock);
+	}
+}
+
+static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev)
+{
+	LIST_HEAD(retry_list);
+	LIST_HEAD(still_pending);
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+
+	if (!dev)
+		return;
+	mutex_lock(&nv_rs_kms_lock);
+	list_splice_init(&dev->pending_free_mem_list, &retry_list);
+	mutex_unlock(&nv_rs_kms_lock);
+
+	list_for_each_entry_safe(entry, tmp, &retry_list, link) {
+		list_del_init(&entry->link);
+		if (!kms_free_memory_entry_try(dev, entry))
+			list_add_tail(&entry->link, &still_pending);
+	}
+	if (!list_empty(&still_pending)) {
+		mutex_lock(&nv_rs_kms_lock);
+		list_splice_tail(&still_pending, &dev->pending_free_mem_list);
+		mutex_unlock(&nv_rs_kms_lock);
+	}
 }
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
@@ -2592,20 +2734,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
 
-	mutex_lock(&nv_rs_kms_lock);
-	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
-		list_del(&entry->link);
-		kms_free_memory_entry(dev, entry);
-	}
-	mutex_unlock(&nv_rs_kms_lock);
-
-	/* Quiesce the display engine before the DMA-backed push buffers are
-	 * freed.  A ring left with in-flight methods keeps the display PBDMA
-	 * reading memory that we are about to hand back to the allocator; the
-	 * engine then wedges and the next driver (stock nvidia) times out
-	 * allocating its own display push buffer (NV_ERR_TIMEOUT 0x65).
-	 * nouveau only destroys the channels once GET has reached PUT. */
-	if (dev->disp_bar0 && dev->hw_channels_ready) {
+	/* Quiesce the NvDisplay engine before the DMA-backed push buffers are
+	 * freed.  EVO heads are detached in the teardown block below before
+	 * freeing scanout buffers and channels. */
+	if (!kms_is_evo(dev) && dev->disp_bar0 && dev->hw_channels_ready) {
 		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 			void __iomem *wctrl;
 			u32 tries;
@@ -2632,7 +2764,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					    dev->core_put, readl(dev->disp_bar0 + 0x004U));
 	}
 
-	if (dev->disp_bar0) {
+	if (!kms_is_evo(dev) && dev->disp_bar0) {
 		u32 s, hh;
 
 		/* Snapshot the display engine exactly as we hand it back, so the
@@ -2713,6 +2845,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		u32 unquiesced_mask = 0U;
 		u32 h_client = dev->h_client;
 		bool root_freed = true;
+		bool evo_detach_unconfirmed = false;
+		LIST_HEAD(to_free);
 
 		if (h_client != 0U) {
 			u32 pending_mask, pwr_off_mask;
@@ -2720,14 +2854,20 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				kms_audio_disable_head(dev, &dev->heads[i], false);
-				if (kms_head_needs_quiesce(&dev->heads[i])) {
+				if (kms_head_needs_quiesce(&dev->heads[i]) ||
+				    (kms_is_evo(dev) && dev->heads[i].hw_active)) {
 					need_quiesce = true;
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
-					} else if (dev->heads[i].hw_dsc_enabled &&
-						   dev->heads[i].hw_dpy_id != 0) {
-						unquiesced_mask |= dev->heads[i].hw_dpy_id;
+					} else {
+						if (kms_is_evo(dev)) {
+							evo_detach_unconfirmed = true;
+							pr_info("nvidia_rs_modeset: teardown EVO head %d detach unconfirmed\n", i);
+						}
+						if (dev->heads[i].hw_dsc_enabled &&
+						    dev->heads[i].hw_dpy_id != 0)
+							unquiesced_mask |= dev->heads[i].hw_dpy_id;
 					}
 				}
 				if (dev->heads[i].hw_dsc_enabled && dev->heads[i].hw_dpy_id != 0) {
@@ -2798,16 +2938,40 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			pending_mask = kms_dp_pending_dsc_mask(dev);
 			if (need_quiesce && dev->hw_channels_ready && dev->caps.disp_class != 0) {
 				/* Free NvDisplay (parent of Core/Window/Cursor channels) before
-				 * mutating DP sink DSC/FEC via NV_KMS_H_DISP_COMMON so even a
-				 * stalled Core channel cannot still be scanning out compressed pixels. */
+				 * releasing framebuffer backing or mutating DP sink DSC/FEC so
+				 * even a stalled Core channel cannot still be scanning out. */
 				u32 disp_st = kms_rm_free_status(h_client, NV_KMS_H_DEVICE,
 								 NV_KMS_H_NVDISPLAY);
 
 				if (disp_st == 0U || disp_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
 					dev->hw_channels_ready = false;
 					unquiesced_mask = 0U;
+					/* Parent NV_KMS_H_NVDISPLAY FREE on EVO does not quiesce
+					 * child hardware channels; keep evo_detach_unconfirmed
+					 * set until root RM FREE confirms child teardown. */
 				}
 			}
+
+			/* Release framebuffer backing only after EVO scanout detach / channel
+			 * teardown; retain ContextDMA-backed buffers while detach is unconfirmed. */
+			mutex_lock(&nv_rs_kms_lock);
+			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
+			list_splice_init(&dev->mem_list, &to_free);
+			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
+			mutex_unlock(&nv_rs_kms_lock);
+			list_for_each_entry_safe(entry, tmp, &to_free, link) {
+				list_del_init(&entry->link);
+				if (evo_detach_unconfirmed &&
+				    (entry->mem.rm_ctxdma_handle != 0 || entry->unconfirmed_ctxdma_handle != 0)) {
+					mutex_lock(&nv_rs_kms_lock);
+					list_add_tail(&entry->link, &dev->pending_free_mem_list);
+					mutex_unlock(&nv_rs_kms_lock);
+				} else {
+					kms_free_memory_entry(dev, entry);
+				}
+			}
+
 			pending_mask &= ~unquiesced_mask;
 			for (i = 0; i < 32 && pending_mask != 0U; i++) {
 				u32 dpy_bit = 1U << i;
@@ -2854,9 +3018,21 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				client_h = h_client;
 			}
 			dev->h_client = 0;
-		} else if (dev->disp_bar0) {
-			iounmap(dev->disp_bar0);
-			dev->disp_bar0 = NULL;
+		} else {
+			if (dev->disp_bar0) {
+				iounmap(dev->disp_bar0);
+				dev->disp_bar0 = NULL;
+			}
+			mutex_lock(&nv_rs_kms_lock);
+			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+				dev->heads[i].gop_scanout_mem = dev->heads[i].gop_held_mem = NULL;
+			list_splice_init(&dev->mem_list, &to_free);
+			list_splice_tail_init(&dev->pending_free_mem_list, &to_free);
+			mutex_unlock(&nv_rs_kms_lock);
+			list_for_each_entry_safe(entry, tmp, &to_free, link) {
+				list_del_init(&entry->link);
+				kms_free_memory_entry(dev, entry);
+			}
 		}
 		/* Already-quiesced displays remain eligible for successor adoption; any
 		 * displays still unquiesced after a failed root FREE stay gated until RM
@@ -2877,6 +3053,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				if (dev->win_pb[i].os_handle)
 					nv_rs_modeset_dma_free(&dev->win_pb[i]);
 			}
+			kms_release_pending_mem_list(dev->gpu_id, &dev->pending_free_mem_list);
 			spin_lock_irqsave(&dev->retained_mem_lock, flags);
 			list_splice_init(&dev->retained_mem_list, &retained_mem);
 			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
@@ -2891,6 +3068,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
 
 			has_unconfirmed = (unquiesced_mask != 0U) ||
+					  kms_is_evo(dev) ||
+					  !list_empty(&dev->pending_free_mem_list) ||
 					  (dev->core_pb.os_handle != NULL) ||
 					  !list_empty(&retained_mem);
 
@@ -2910,6 +3089,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				if (ret) {
 					INIT_LIST_HEAD(&ret->link);
 					INIT_LIST_HEAD(&ret->retiring_link);
+					INIT_LIST_HEAD(&ret->pending_mem_list);
+					ret->unquiesced_evo_client = kms_is_evo(dev);
 					INIT_LIST_HEAD(&ret->retained_mem_list);
 					list_splice_init(&retained_mem, &ret->retained_mem_list);
 					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
@@ -2923,6 +3104,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 						dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
 					ret->unquiesced_power_off_mask =
 						dev->dsc_pending_power_off_mask & unquiesced_mask;
+					list_splice_init(&dev->pending_free_mem_list,
+							 &ret->pending_mem_list);
 					ret->core_pb = dev->core_pb;
 					memset(&dev->core_pb, 0, sizeof(dev->core_pb));
 					for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -3014,6 +3197,99 @@ static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev)
 	return dev->gpu_id == 0 ? dev->num_heads : 1;
 }
 
+/* Pascal GOP takeover, DP in place: a DP output the UEFI GOP lit keeps the GOP's head, SOR,
+ * protocol, raster and pixel clock; only the head's surface is retargeted, so the supervisor
+ * does no link work (stock, static analysis: an offset + ctxdma change is a plain flip). The
+ * one mode offered is the GOP's scanout size (HEAD_SET_VIEWPORT_SIZE_IN, the scaler input) on
+ * the GOP's raster: hdisplay/vdisplay = viewport-in, every other timing from the armed
+ * RASTER_* / PIXEL_CLOCK state (Core ARM state at disp_bar0 + method, cl987d.h fields).
+ * Observed on GTX 1060 (GP106) as boot display: 1280x800 in, 3840x2160 raster, 533.25 MHz,
+ * OUTPUT_RESOURCE 0x150. The head is the lowest GOP head; its SOR must be armed for DP
+ * (SOR_SET_CONTROL protocol 11:8 DP_A or DP_B), so a GOP that also drives a TMDS output on a
+ * lower head gives the DP output no mode rather than that head's timing. Returns the head, its
+ * SOR and that mode. */
+static bool kms_gop_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *head_out,
+			       u32 *sor_out, struct nv_rs_kms_mode_timings *tm)
+{
+	u32 gop_heads, head, s, sor = 4U, proto = 0U;
+	u32 or_res, rs, se, be, bs, pclk_hz, vp;
+	void __iomem *arm;
+
+	if (!dev || !dev->disp_bar0 || dev->caps.core_channel_class != 0x987dU ||
+	    !(nv_rs_modeset_evo_gop_dpys(dev->gpu_id) & dpy_id))
+		return false;
+	gop_heads = nv_rs_modeset_evo_gop_heads(dev->gpu_id) & 0xfU;
+	if (!gop_heads)
+		return false;
+	head = __ffs(gop_heads);
+	for (s = 0; s < 4U; s++) {
+		u32 ctl = readl(dev->disp_bar0 + 0x200U + s * 0x20U);
+
+		if (ctl & (1U << head)) {
+			sor = s;
+			proto = (ctl >> 8) & 0xfU;
+			break;
+		}
+	}
+	if (sor >= 4U || (proto != NVDISP_SOR_PROTO_DP_A && proto != NVDISP_SOR_PROTO_DP_B))
+		return false;
+	arm = dev->disp_bar0 + head * 0x300U;
+	or_res = readl(arm + 0x404U);
+	rs = readl(arm + 0x414U);
+	se = readl(arm + 0x418U);
+	be = readl(arm + 0x41cU);
+	bs = readl(arm + 0x420U);
+	pclk_hz = readl(arm + 0x450U);
+	vp = readl(arm + 0x4b8U);
+	memset(tm, 0, sizeof(*tm));
+	tm->htotal = rs & 0x7fffU;
+	tm->vtotal = (rs >> 16) & 0x7fffU;
+	/* An armed raster whose blank end is not inside the total, or whose blank start is before
+	 * its blank end, gives no mode (the unsigned arithmetic below would wrap). */
+	if ((be & 0x7fffU) >= tm->htotal || ((be >> 16) & 0x7fffU) >= tm->vtotal ||
+	    (bs & 0x7fffU) < (be & 0x7fffU) || ((bs >> 16) & 0x7fffU) < ((be >> 16) & 0x7fffU))
+		return false;
+	tm->hsync_start = tm->htotal - ((be & 0x7fffU) + 1U);
+	tm->hsync_end = tm->hsync_start + (se & 0x7fffU) + 1U;
+	tm->vsync_start = tm->vtotal - (((be >> 16) & 0x7fffU) + 1U);
+	tm->vsync_end = tm->vsync_start + ((se >> 16) & 0x7fffU) + 1U;
+	tm->hdisplay = vp & 0x7fffU;
+	tm->vdisplay = (vp >> 16) & 0x7fffU;
+	tm->pixel_clock_khz = pclk_hz / 1000U;
+	/* DRM_MODE_FLAG_PHSYNC/NHSYNC (bits 0/1), PVSYNC/NVSYNC (bits 2/3). */
+	tm->flags = ((or_res & (1U << 3)) ? (1U << 1) : (1U << 0)) |
+		    ((or_res & (1U << 4)) ? (1U << 3) : (1U << 2));
+	if (tm->htotal == 0U || tm->vtotal == 0U || tm->hdisplay == 0U || tm->vdisplay == 0U ||
+	    tm->hsync_end > tm->htotal || tm->vsync_end > tm->vtotal ||
+	    tm->hdisplay > tm->hsync_start || tm->vdisplay > tm->vsync_start ||
+	    tm->pixel_clock_khz == 0U ||
+	    ((bs & 0x7fffU) + 1U) - ((be & 0x7fffU) + 1U) < tm->hdisplay)
+		return false;
+	if (head_out)
+		*head_out = head;
+	if (sor_out)
+		*sor_out = sor;
+	return true;
+}
+
+static bool kms_timings_equal(const struct nv_rs_kms_mode_timings *a,
+			      const struct nv_rs_kms_mode_timings *b)
+{
+	return a->hdisplay == b->hdisplay && a->vdisplay == b->vdisplay &&
+	       a->htotal == b->htotal && a->vtotal == b->vtotal &&
+	       a->hsync_start == b->hsync_start && a->hsync_end == b->hsync_end &&
+	       a->vsync_start == b->vsync_start && a->vsync_end == b->vsync_end &&
+	       a->pixel_clock_khz == b->pixel_clock_khz;
+}
+
+static int kms_get_fixed_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
+			      struct nv_rs_kms_mode_timings *out)
+{
+	if (!out)
+		return -EINVAL;
+	return kms_gop_fixed_mode(dev, dpy_id, NULL, NULL, out) ? 0 : -ENOENT;
+}
+
 static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_connector_info *out_conns,
 				u32 max_conns, u32 *out_count)
@@ -3029,6 +3305,16 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		return -EINVAL;
 
 	head_mask = (dev->num_heads >= 32) ? 0xffffffffU : ((1U << dev->num_heads) - 1U);
+	/* Pascal GOP takeover: the heads the UEFI GOP drives stay its own (the DP console keeps
+	 * running); no ordinary connector may be committed to them. Observed on GTX 1060 as boot
+	 * display: Xorg put HDMI on CRTC 0 = GOP head 0 and the Core rejected the commit
+	 * (INVALID_STATE); with head 0 removed Xorg uses head 1. */
+	{
+		u32 gop_heads = nv_rs_modeset_evo_gop_heads(dev->gpu_id);
+
+		if ((head_mask & ~gop_heads) != 0U)
+			head_mask &= ~gop_heads;
+	}
 
 	if (dev->rm_disp_ready) {
 		struct nv0073_get_supported_params sup;
@@ -3132,6 +3418,9 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c->physical_index = U32_MAX; /* GET_CONNECTOR may not supply an index. */
 		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
 		c->possible_heads = head_mask;
+		/* A DP output the GOP lit is driven only on the GOP's head (kms_gop_fixed_mode). */
+		if (nv_rs_modeset_evo_gop_dpys(dev->gpu_id) & dpy_id)
+			c->possible_heads = nv_rs_modeset_evo_gop_heads(dev->gpu_id) & 0xfU;
 		c->connected = (connected_mask & dpy_id) ? 1 : 0;
 
 		memset(&tp, 0, sizeof(tp));
@@ -3181,6 +3470,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			c->type = NV_RS_KMS_CONN_DP;
 			c->display_type = 2u; /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
 			c->connected = 1;
+			c->is_virtual = 1;
 		}
 	}
 
@@ -3258,7 +3548,7 @@ static bool kms_bind_fb_ctxdma(struct nv_rs_kms_device *dev,
 		if (nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, dev->h_client,
 						  NV_KMS_H_CORE_CH, h_ctx) != 0)
 			bind_ok = false;
-		for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
+		for (h = 0; (!kms_is_evo(dev) || dev->caps.core_channel_class == 0x987dU) && h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
 			if (dev->win_ready[h] &&
 			    nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, dev->h_client,
 							  NV_KMS_H_WIN_CH_BASE + h,
@@ -3409,7 +3699,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			u8 mp[128];
 			u32 owner_tag = 0x4b4d5300U; /* "KMS\0" */
 			u32 alloc_flags = 0x00008000U; /* NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED */
-			u32 alloc_attr = (2U << 27) | (2U << 23); /* CONTIGUOUS | VIDMEM | PAGE_64K */
+			u32 alloc_attr = (2U << 27) | (2U << 23) |
+					 (block_linear ? 0x00020000U : 0U); /* CONTIGUOUS | VIDMEM | PAGE_64K | BLOCK_LINEAR */
 			u32 req_pte_kind = block_linear ? dev->caps.generic_page_kind : 0U;
 			u64 req_align = 65536ULL;
 			u32 st;
@@ -3455,9 +3746,12 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					bar1_ok = true;
 				}
 
-				if (!bar1_ok) {
-					/* Non-ReBAR GPU (e.g. 256 MiB BAR1): allocation landed above BAR1
-					 * or dynamic BAR1 window is full; free and fall through. */
+				if (!bar1_ok && !block_linear) {
+					/* Non-ReBAR GPU (e.g. 256 MiB BAR1): linear buffer landed above
+					 * BAR1 or dynamic BAR1 window is full; free and fall through so
+					 * CPU-mapped linear/dumb buffers land in BAR1 or sysmem.
+					 * Block-linear GPU surfaces do not require BAR1 CPU mmap and
+					 * scan out directly from full VRAM with their generic PTE kind. */
 					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
 						ida_free(&dev->fb_slot_ida, slot);
 				} else {
@@ -3499,7 +3793,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 									    dev->gpu_id, dev->h_client,
 									    NV_KMS_H_CORE_CH, h_ctx) != 0)
 									bind_ok = false;
-								for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
+								for (h = 0; (!kms_is_evo(dev) || dev->caps.core_channel_class == 0x987dU) && h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
 									if (dev->win_ready[h] &&
 									    nv_rs_modeset_gsp_bind_ctxdma(
 										    dev->gpu_id,
@@ -3553,23 +3847,30 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	}
 
 	if (dev->rm_open && dev->caps.bar1_phys != 0 &&
-	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
+	    !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && (!(flags & 1U) || block_linear)) {
 		struct nv_rs_modeset_vram_alloc va;
+		int vram_rc = -ENOMEM;
 
 		memset(&va, 0, sizeof(va));
-		if (nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
-					     1U | (block_linear ? 2U : 0U),
-					     &va) == 0 && va.size >= aligned_size) {
+		if (!(flags & 1U))
+			vram_rc = nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
+							   1U | (block_linear ? 2U : 0U), &va);
+		if (vram_rc != 0 && block_linear) {
+			memset(&va, 0, sizeof(va));
+			vram_rc = nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
+							   2U, &va);
+		}
+		if (vram_rc == 0 && va.size >= aligned_size) {
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
 
-			entry->scanout_vram_valid = 1;
+			entry->scanout_vram_valid = (flags & 1U) ? 0 : 1;
 			entry->mem.handle_id = hid;
 			entry->mem.size = va.size;
 			entry->mem.page_count = (u32)(va.size >> PAGE_SHIFT);
 			entry->mem.block_linear = block_linear;
 			entry->mem.compressible = compressible;
 			entry->mem.is_vidmem = 1;
-			entry->mem.no_scanout = 0;
+			entry->mem.no_scanout = (flags & 1U) ? 1 : 0;
 			entry->mem.vram_offset = va.vram_offset;
 			entry->mem.vram_token = va.token;
 			entry->mem.bar1_phys = va.bar1_phys;
@@ -3622,6 +3923,19 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			mutex_unlock(&nv_rs_kms_lock);
 			return &entry->mem;
 		}
+	}
+
+	/* Physical EVO scanout requires a ContextDMA-backed VRAM surface; do not fall
+	 * back to an unscannable page-backed buffer for scanout requests (keep fallback
+	 * for non-scanout allocations and virtual outputs). */
+	if (kms_is_evo(dev) && dev->has_physical_connectors && !(flags & 1U)) {
+		/* An in-kernel client (fbdev) asks for sysmem because VRAM gets no kernel
+		 * mapping (#1525), and EVO sysmem scanout is not implemented. */
+		if (flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM)
+			pr_info_once("nvidia_rs_modeset: no fbdev console on a physical EVO display yet (needs sysmem scanout)\n");
+		kms_destroy_mem_entry_sync(entry);
+		kfree(entry);
+		return NULL;
 	}
 
 	entry->mem.pages = kvcalloc(page_count, sizeof(struct page *), GFP_KERNEL);
@@ -4048,6 +4362,20 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 	}
 
 	h_ctx = NV_KMS_H_FB_CTX_BASE + entry->fb_slot;
+	/* Pre-GSP EVO: the display ContextDma needs the imported memory registered with its
+	 * VRAM offset and PTE kind first. */
+	if (kms_is_evo(dev)) {
+		struct nv_rs_modeset_vram_alloc va;
+
+		memset(&va, 0, sizeof(va));
+		if (nv_rs_modeset_query_rm_mem(dev->h_client, mem->rm_mem_handle, &va) != 0 ||
+		    nv_rs_modeset_gsp_register_mem(dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
+						   mem->rm_mem_handle, 0x0040U, mem->vram_offset,
+						   mem->size, va.pte_kind, 0) != 0) {
+			mutex_unlock(&dev->scanout_bind_lock);
+			return -ENOMEM;
+		}
+	}
 	if (nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, dev->h_client,
 					   NV_KMS_H_DEVICE, NV_KMS_H_SUBDEVICE,
 					   h_ctx, mem->rm_mem_handle, 0, 0,
@@ -4063,7 +4391,7 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 		if (nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, dev->h_client,
 						  NV_KMS_H_CORE_CH, h_ctx) != 0)
 			bind_ok = false;
-		for (h = 0; h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
+		for (h = 0; (!kms_is_evo(dev) || dev->caps.core_channel_class == 0x987dU) && h < NV_RS_KMS_MAX_HEADS && bind_ok; h++) {
 			if (dev->win_ready[h] &&
 			    nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id,
 							  dev->h_client,
@@ -4102,6 +4430,7 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 	}
 	list_del(&entry->link);
 	mutex_unlock(&nv_rs_kms_lock);
+	kms_retry_pending_free_mem(dev);
 	kms_free_memory_entry(dev, entry);
 }
 
@@ -4233,28 +4562,39 @@ static u32 kms_sor_protocol_for_conn(u32 conn_type)
  * RefreshSORAssignments) so GSP-RM assigns the SOR crossbar for `dpy_id`, and returns
  * the assigned primary SOR index from `sorAssignList[4]` at +0x28 (stride 8:
  * `{ u32 displayMask, u32 sorType }`, sorType 1=primary / 2=secondary), or `fallback`. */
-static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fallback)
+static u32 kms_assign_sor_gsp_status(struct nv_rs_kms_device *dev, u32 dpy_id, u32 *out_sor)
 {
 	u8 params[80];
 	u32 st, sor;
 
-	if (!dev || !dev->h_client || dpy_id == 0)
-		return fallback;
+	if (!dev || !dev->h_client || dpy_id == 0 || !out_sor)
+		return 0x1fU; /* NV_ERR_INVALID_ARGUMENT */
 	memset(params, 0, sizeof(params));
 	/* +0x00 subDeviceInstance = 0, +0x04 displayId = dpy_id, +0x08 sorExcludeMask = 0 */
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_DFP_ASSIGN_SOR, params, sizeof(params));
 	if (st != 0)
-		return fallback;
+		return st;
 	for (sor = 0; sor < 4U; sor++) {
 		u32 dpy_mask = 0, sor_type = 0;
 
 		memcpy(&dpy_mask, params + 0x28 + sor * 8U, sizeof(dpy_mask));
 		memcpy(&sor_type, params + 0x2c + sor * 8U, sizeof(sor_type));
-		if ((dpy_mask & dpy_id) == dpy_id && (sor_type == 1U || sor_type == 2U))
-			return sor;
+		if ((dpy_mask & dpy_id) == dpy_id && (sor_type == 1U || sor_type == 2U)) {
+			*out_sor = sor;
+			return 0U;
+		}
 	}
+	return 0x1aU; /* NV_ERR_INSUFFICIENT_RESOURCES */
+}
+
+static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fallback)
+{
+	u32 sor = fallback;
+
+	if (kms_assign_sor_gsp_status(dev, dpy_id, &sor) == 0U)
+		return sor;
 	return fallback;
 }
 
@@ -5891,6 +6231,30 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits for Core idle so scanout is confirmed quiesced before touching
  * DP sink DSC / GPU FEC link controls. */
+static bool evo_fourcc_to_hw_fmt(u32 fourcc, u32 *out_fmt)
+{
+	/* Verified from 580.178.04 nv-modeset-kernel.o_binary .rodata+0x27020 (shifted << 8). */
+	switch (fourcc) {
+	case 0x36314752U: /* DRM_FORMAT_RGB565 */
+		*out_fmt = 0xe9U << 8;
+		return true;
+	case 0x34324258U: /* DRM_FORMAT_XBGR8888 */
+	case 0x34324241U: /* DRM_FORMAT_ABGR8888 */
+		*out_fmt = 0xd5U << 8;
+		return true;
+	case 0x30334241U: /* DRM_FORMAT_ABGR2101010 */
+	case 0x30334258U: /* DRM_FORMAT_XBGR2101010 */
+		*out_fmt = 0xd1U << 8;
+		return true;
+	case 0x34325258U: /* DRM_FORMAT_XRGB8888 */
+	case 0x34325241U: /* DRM_FORMAT_ARGB8888 */
+		*out_fmt = 0xcfU << 8;
+		return true;
+	default:
+		return false;
+	}
+}
+
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 {
 	u32 head_stride, hbase, win = head;
@@ -5901,10 +6265,28 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	    !dev->disp_bar0 || !dev->core_pb.cpu_va)
 		return false;
 
-	head_stride = (dev->caps.core_channel_class >= 0xc97dU) ? 0x800U : 0x400U;
-	hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
 	core_ctrl = dev->disp_bar0;
 	hs = &dev->heads[head];
+
+	if (kms_is_evo(dev)) {
+		u32 evo_hbase = head * 0x300U;
+		u32 sor = hs->hw_sor < 4U ? hs->hw_sor : 0U;
+		int sv_rc;
+
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 48U))
+			return false;
+		/* NV957D_SOR_SET_CONTROL(sor) = 0, HEAD_SET_CONTEXT_DMA_ISO = 0, DISPLAY_ID = 0, UPDATE = 0 */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x200U + sor * 0x20U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, evo_hbase + 0x474U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, evo_hbase + 0x52cU, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 2U);
+		return sv_rc == 0 && nvdisp_pb_wait_idle(core_ctrl, dev->core_put);
+	}
+
+	head_stride = (dev->caps.core_channel_class >= 0xc97dU) ? 0x800U : 0x400U;
+	hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
 
 	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
 		return false;
@@ -6113,6 +6495,11 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	u8 rx_caps[2];
 	int rx_st;
 	bool have_sink_caps, legacy_fallback;
+	struct nv_rs_kms_mode_timings gop_tm;
+
+	/* GOP-lit DP output: only the GOP's own mode (no link work). */
+	if (mode && kms_gop_fixed_mode(dev, dpy_id, NULL, NULL, &gop_tm))
+		return kms_timings_equal(mode, &gop_tm) ? 0 : -EINVAL;
 	bool uhbr_read_done = false, dsc_aux_done = false, dsc_aux_ok = false;
 	u32 sink_uhbr = 0U;
 	int uhbr_rc = -EIO;
@@ -6133,6 +6520,21 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (!dev->rm_disp_ready || dev->h_client == 0U ||
 	    !dev->has_physical_connectors || dpy_id == 0U)
 		return 0;
+	if (kms_is_evo(dev)) {
+		u32 evo_proto = 0U, evo_or_idx = 0U;
+
+		if (mode->pixel_clock_khz < 20000U || mode->pixel_clock_khz > 600000U)
+			return -EINVAL;
+		rc = kms_query_evo_tmds_proto(dev, dpy_id, mode->pixel_clock_khz,
+					      &evo_proto, &evo_or_idx);
+		if (rc != 0)
+			return rc;
+		if (connector_type == NV_RS_KMS_CONN_DVI &&
+		    evo_proto != NVDISP_SOR_PROTO_DUAL_TMDS &&
+		    mode->pixel_clock_khz > 165000U)
+			return -EINVAL;
+		return 0;
+	}
 	if (connector_type != NV_RS_KMS_CONN_DP &&
 	    connector_type != NV_RS_KMS_CONN_EDP)
 		return 0;
@@ -6331,6 +6733,643 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
+static bool evo_commit_is_block_linear(const struct nv_rs_kms_head_commit *commit)
+{
+	return (commit->fb_modifier == 0ULL) ? false :
+	       (((commit->fb_modifier >> 56) == 0x03ULL) ?
+		((commit->fb_modifier & 0x10ULL) != 0ULL) :
+		(commit->primary_mem ? (commit->primary_mem->block_linear != 0) : false));
+}
+
+static bool evo_pitch_valid(bool is_bl, u32 pitch)
+{
+	if (is_bl)
+		return pitch >= 64U && (pitch & 0x3fU) == 0U && (pitch >> 6) <= 0x1fffU;
+	return pitch >= 256U && (pitch & 0xffU) == 0U && (pitch >> 8) <= 0x1fffU;
+}
+
+/* Encodes NV957D_HEAD_SET_STORAGE (0x46c) per 580.178.04 _nv000297kms + _nv002823kms:
+ * - PITCH:       bit 24 = 1, bits [20:8] = (pitch_bytes >> 8) & 0x1fff
+ * - BLOCKLINEAR: bit 24 = 0, bits [20:8] = (pitch_bytes >> 6) & 0x1fff (64B GOB columns),
+ *                bits [3:0] = log2_gobs_per_block_y & 0xf */
+static u32 evo_head_storage(const struct nv_rs_kms_head_commit *commit)
+{
+	if (evo_commit_is_block_linear(commit)) {
+		u32 log2_gobs = 4U;
+		u32 blocks = (commit->fb_pitch >> 6) & 0x1fffU;
+
+		if ((commit->fb_modifier >> 56) == 0x03ULL)
+			log2_gobs = (u32)(commit->fb_modifier & 0xfULL);
+		return (blocks << 8) | (log2_gobs & 0xfU);
+	}
+	return 0x01000000U | (((commit->fb_pitch >> 8) & 0x1fffU) << 8);
+}
+
+/* Verifies the board-wired EVO output resource is a TMDS SOR and selects single vs dual link.
+ * Rejects unimplemented protocols (DisplayPort, analog DAC/CRT) with -EOPNOTSUPP. */
+static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
+				    u32 pclk_khz, u32 *out_proto, u32 *out_or_index)
+{
+	u8 params[56];
+	u32 or_index = 0, or_type = 0, or_proto = 0;
+
+	if (!dev || !dev->h_client || dpy_id == 0 || !out_proto)
+		return -EINVAL;
+	memset(params, 0, sizeof(params));
+	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+	if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			   NV0073_CMD_SPECIFIC_OR_GET_INFO, params, sizeof(params)) != 0)
+		return -EOPNOTSUPP;
+	memcpy(&or_index, params + 0x08, sizeof(or_index));
+	memcpy(&or_type, params + 0x0c, sizeof(or_type));
+	memcpy(&or_proto, params + 0x10, sizeof(or_proto));
+	if (or_type != 2U) /* Require SOR (reject DAC/CRT) */
+		return -EOPNOTSUPP;
+	if (out_or_index)
+		*out_or_index = or_index;
+	switch (or_proto) {
+	case NVDISP_SOR_PROTO_DUAL_TMDS:
+		*out_proto = (pclk_khz > 165000U) ?
+			     NVDISP_SOR_PROTO_DUAL_TMDS : NVDISP_SOR_PROTO_SINGLE_TMDS_A;
+		return 0;
+	case NVDISP_SOR_PROTO_SINGLE_TMDS_A:
+	case NVDISP_SOR_PROTO_SINGLE_TMDS_B:
+		*out_proto = or_proto;
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+/* EVO v02_05 (NV957D Core) physical modeset & page-flip commit path.
+ * All method offsets and bitfields verified against 580.178.04 nv-modeset-kernel.o_binary. */
+/* NV987D (GP102+): show the primary surface through the head's base channel (NV927C), as
+ * stock 580.196.07 does on a Quadro P400 (base channel 3 push buffer dump): LUT controls,
+ * identity CSC (0x140 = 0x80010000, 0x154 = 0x168 = 0x10000), CONTEXT_DMAS_ISO, surface
+ * OFFSET/SIZE/STORAGE/PARAMS, UPDATE. Without it the base layer covers the core surface
+ * and the background colour with black. */
+static int evo987_base_flip(struct nv_rs_kms_device *dev, u32 head,
+			    const struct nv_rs_kms_head_commit *commit, bool interlock_core)
+{
+	void __iomem *ctrl;
+	struct nv_rs_modeset_dma_buf *pb;
+	u32 *put, params = 0U, i;
+
+	if (head >= NV_RS_KMS_MAX_HEADS || !dev->win_ready[head] || !dev->disp_bar0 ||
+	    !commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0)
+		return -EOPNOTSUPP;
+	ctrl = dev->disp_bar0 + 0x1000U * (1U + head);
+	pb = &dev->win_pb[head];
+	put = &dev->win_put[head];
+	if (!nvdisp_pb_make_room(ctrl, pb, put, 256U))
+		return -EBUSY;
+	(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
+	nvdisp_pb_push1(pb, put, 0x0e0U, 0x40000000U);
+	nvdisp_pb_push1(pb, put, 0x0e8U, 0x40000000U);
+	nvdisp_pb_push1(pb, put, 0x0a4U, 0U);
+	nvdisp_pb_push1(pb, put, 0x0a0U, 0U);
+	nvdisp_pb_push1(pb, put, 0x094U, 0U);
+	nvdisp_pb_push1(pb, put, 0x088U, 0U);
+	nvdisp_pb_push1(pb, put, 0x08cU, 0U);
+	nvdisp_pb_push1(pb, put, 0x090U, 0U);
+	for (i = 0x130U; i <= 0x13cU; i += 4U)
+		nvdisp_pb_push1(pb, put, i, 0U);
+	nvdisp_pb_push1(pb, put, 0x084U, 0U);
+	for (i = 0x140U; i <= 0x16cU; i += 4U)
+		nvdisp_pb_push1(pb, put, i, i == 0x140U ? 0x80010000U :
+				(i == 0x154U || i == 0x168U) ? 0x00010000U : 0U);
+	nvdisp_pb_push1(pb, put, 0x400U, (u32)(commit->fb_offset >> 8));
+	nvdisp_pb_push1(pb, put, 0x0c0U, commit->primary_mem->rm_ctxdma_handle);
+	nvdisp_pb_push1(pb, put, 0x404U, 0U);
+	nvdisp_pb_push1(pb, put, 0x0c4U, 0U);
+	{
+		/* SIZE is the scanned-out region: the active mode (the modeset's, else the head's
+		 * current one), clamped to the framebuffer. A larger framebuffer is legal in DRM but
+		 * a base SIZE beyond the raster is INVALID_STATE. */
+		const struct nv_rs_kms_mode_timings *mt = commit->mode.hdisplay ? &commit->mode :
+							   &dev->heads[head].hw_mode;
+		u32 w = commit->fb_width, h = commit->fb_height;
+
+		if (mt->hdisplay && mt->hdisplay < w)
+			w = mt->hdisplay;
+		if (mt->vdisplay && mt->vdisplay < h)
+			h = mt->vdisplay;
+		nvdisp_pb_push1(pb, put, 0x408U, ((h & 0x7fffU) << 16) | (w & 0x7fffU));
+	}
+	nvdisp_pb_push1(pb, put, 0x40cU, evo_head_storage(commit));
+	nvdisp_pb_push1(pb, put, 0x410U, params);
+	/* UPDATE: INTERLOCK_WITH_CORE (0x1) for a modeset, so the new surface latches together
+	 * with the Core UPDATE that carries this head's base interlock bit (stock order). */
+	nvdisp_pb_push1(pb, put, 0x080U, interlock_core ? 1U : 0U);
+	nvdisp_pb_kickoff(ctrl, *put);
+	if (interlock_core)
+		return 0;
+	if (!nvdisp_pb_wait_idle(ctrl, *put)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: 987D base %u flip not idle put=0x%x get=0x%x\n",
+				    head, *put, readl(ctrl + 4U));
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* NV957D/NV987D_HEAD_SET_CONTROL_OUTPUT_RESOURCE: BPP_24_444 = 0x140 (_nv000207kms) plus the
+ * sync polarities from the mode (cl987d.h: HSYNC_POLARITY 3:3, VSYNC_POLARITY 4:4,
+ * 1 = NEGATIVE_TRUE). Stock driver on GTX 1060 (readback): 0x150 for a +hsync -vsync CVT-RB
+ * mode where this sent 0x140. DRM flags: NHSYNC bit 1, NVSYNC bit 3. */
+static u32 evo9x7d_output_resource(const struct nv_rs_kms_mode_timings *m)
+{
+	return 0x00000140U |
+	       ((m->flags & (1U << 1)) ? (1U << 3) : 0U) |
+	       ((m->flags & (1U << 3)) ? (1U << 4) : 0U);
+}
+
+/* Pascal GOP head flip: one Core UPDATE that changes only HEAD_SET_OFFSET (0x460) and
+ * HEAD_SET_CONTEXT_DMAS_ISO (0x474) (cl987d.h). SIZE 0x468, STORAGE 0x46c and PARAMS 0x470 stay
+ * as the GOP armed them (GTX 1060 boot display: 0x03200500 / 0x01002000 / 0xcf00) and are not
+ * re-sent: stock (static analysis), an offset + ctxdma change is a plain flip with no IMP
+ * realloc and no supervisor link work; a geometry change would need the IMP recompute path
+ * (not done). The base channel is not used on this head: the GOP left its usage bounds at
+ * USABLE 0 (0x4d0 = 0x00110300; observed: a base surface raised INVALID_STATE). Completion as
+ * the Core flip path below: the supervisor is serviced without programming only if the ring
+ * stalls. */
+static int evo987_gop_core_flip(struct nv_rs_kms_device *dev, u32 head, u32 sor, u32 offset,
+				u32 ctxdma)
+{
+	void __iomem *core_ctrl = dev->disp_bar0;
+	u32 hbase = head * 0x300U;
+	int sv_rc;
+
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
+		return -EBUSY;
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U, offset);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U, ctxdma);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+	if (nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
+		return 0;
+	sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 0U);
+	if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: GOP head %u flip SV/stall rc=%d put=0x%x get=0x%x\n",
+				    head, sv_rc, dev->core_put, readl(core_ctrl + 4U));
+		return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* Pascal GOP takeover, a DP output the GOP lit (kms_gop_fixed_mode): no SOR_SET_CONTROL, no
+ * HEAD_SET_CONTROL / OUTPUT_RESOURCE / RASTER_* / PIXEL_CLOCK, no VPLL or SOR programming.
+ * Every commit is a Core flip (evo987_gop_core_flip) of the GOP's surface to the framebuffer,
+ * which must match the GOP's armed size, storage (pitch) and format exactly. The GOP's offset
+ * and ctxdma are saved on the first commit. A disable leaves the head on the last framebuffer,
+ * which stays allocated until the head is flipped to another one: pointing 0x474 back at the
+ * GOP's "core" handle (not in this channel's ctxdma table) raises Core exception reason 7 and
+ * wedges later UPDATEs (gop_restore_on_disable=1 still does it). How stock hands a GOP head
+ * back on unload is not known yet. */
+static int kms_hw_commit_gop_head(struct nv_rs_kms_device *dev,
+				  const struct nv_rs_kms_head_commit *commit)
+{
+	u32 head = commit->head, gop_head = 4U, sor = 4U, hw_fmt = 0U, i;
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	struct nv_rs_kms_mode_timings tm;
+	u32 surf[5];
+	int sv_rc;
+
+	if (!commit->enable) {
+		/* The GOP's ctxdma handle is not in this Core's table: pointing 0x474 back at it
+		 * raises a Core exception (reason 7) that wedges every later UPDATE. Unless asked
+		 * for, leave the head on the last framebuffer. */
+		if (hs->hw_active && hs->gop_surface_saved && READ_ONCE(gop_restore_on_disable)) {
+			sv_rc = evo987_gop_core_flip(dev, head, hs->hw_sor, hs->gop_surface[0],
+						     hs->gop_surface[4]);
+			pr_info("nvidia_rs_modeset: GOP head %u surface restored sv_rc=%d\n",
+				head, sv_rc);
+		} else if (hs->hw_active) {
+			/* DRM frees the framebuffer after this commit: keep it while scanned out. */
+			if (hs->gop_scanout_mem && !hs->gop_held_mem) {
+				mutex_lock(&nv_rs_kms_lock);
+				hs->gop_scanout_mem->refcount++;
+				mutex_unlock(&nv_rs_kms_lock);
+				hs->gop_held_mem = hs->gop_scanout_mem;
+			}
+			pr_info("nvidia_rs_modeset: GOP head %u left on its last surface\n", head);
+		}
+		hs->hw_active = false;
+		hs->hw_detach_pending = false;
+		hs->hw_disable_cleanup_pending = false;
+		hs->hw_dpy_id = 0;
+		hs->hw_fb_format = 0;
+		hs->hw_evo_wh = 0;
+		hs->hw_evo_storage = 0;
+		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+		return 0;
+	}
+	if (!kms_gop_fixed_mode(dev, commit->dpy_id, &gop_head, &sor, &tm) || gop_head != head ||
+	    !kms_timings_equal(&commit->mode, &tm))
+		return -EINVAL;
+	if (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0 ||
+	    commit->fb_width < tm.hdisplay || commit->fb_height < tm.vdisplay ||
+	    (commit->fb_offset & 0xffULL) != 0ULL ||
+	    !evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt))
+		return -EINVAL;
+
+	if (!hs->gop_surface_saved) {
+		/* ARM OFFSET 0x460, SIZE 0x468, STORAGE 0x46c, PARAMS 0x470, CONTEXT_DMAS_ISO 0x474
+		 * (0x464 is not part of the record: it holds an unrelated value on GTX 1060). */
+		static const u16 gop_surf_reg[5] = {0x460U, 0x468U, 0x46cU, 0x470U, 0x474U};
+
+		for (i = 0; i < 5U; i++)
+			hs->gop_surface[i] = readl(dev->disp_bar0 + head * 0x300U + gop_surf_reg[i]);
+		hs->gop_surface_saved = true;
+	}
+	surf[0] = (u32)(commit->fb_offset >> 8);
+	surf[1] = ((tm.vdisplay & 0x7fffU) << 16) | (tm.hdisplay & 0x7fffU);
+	surf[2] = evo_head_storage(commit);
+	surf[3] = hw_fmt;
+	surf[4] = commit->primary_mem->rm_ctxdma_handle;
+	if (surf[1] != hs->gop_surface[1] || surf[2] != hs->gop_surface[2] ||
+	    surf[3] != hs->gop_surface[3]) {
+		pr_info_ratelimited("nvidia_rs_modeset: GOP head %u: fb size/storage/format 0x%x/0x%x/0x%x != GOP 0x%x/0x%x/0x%x\n",
+				    head, surf[1], surf[2], surf[3], hs->gop_surface[1],
+				    hs->gop_surface[2], hs->gop_surface[3]);
+		return -EINVAL;
+	}
+	sv_rc = evo987_gop_core_flip(dev, head, sor, surf[0], surf[4]);
+	if (!hs->hw_active)
+		pr_info("nvidia_rs_modeset: GOP head %u in place: sor %u %ux%u core surface 0x%x/0x%x/0x%x/0x%x/0x%x (GOP 0x%x/0x%x/0x%x/0x%x/0x%x) sv_rc=%d\n",
+			head, sor, tm.hdisplay, tm.vdisplay, surf[0], surf[1], surf[2], surf[3],
+			surf[4], hs->gop_surface[0], hs->gop_surface[1], hs->gop_surface[2],
+			hs->gop_surface[3], hs->gop_surface[4], sv_rc);
+	if (sv_rc != 0)
+		return sv_rc;
+	hs->gop_scanout_mem = commit->primary_mem;
+	if (hs->gop_held_mem) {
+		struct nv_rs_kms_memory *old = hs->gop_held_mem;
+
+		hs->gop_held_mem = NULL;
+		kms_free_memory(dev, old);
+	}
+	hs->hw_active = true;
+	hs->hw_detach_pending = false;
+	hs->hw_disable_cleanup_pending = false;
+	hs->hw_dpy_id = commit->dpy_id;
+	hs->hw_sor = sor;
+	hs->hw_mode = commit->mode;
+	hs->hw_fb_format = commit->fb_format;
+	return 0;
+}
+
+static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
+				  const struct nv_rs_kms_head_commit *commit)
+{
+	u32 head = commit->head;
+	u32 hbase = head * 0x300U;
+	void __iomem *core_ctrl = dev->disp_bar0;
+	struct nv_rs_kms_head_state *hs;
+	bool needs_modeset, will_flip;
+
+	if (!dev->has_physical_connectors)
+		return 0;
+	if (!dev->hw_channels_ready || !core_ctrl || head >= NV_RS_KMS_MAX_HEADS ||
+	    !dev->core_pb.cpu_va)
+		return -EIO;
+
+	hs = &dev->heads[head];
+	if (dev->caps.core_channel_class == 0x987dU &&
+	    (nv_rs_modeset_evo_gop_heads(dev->gpu_id) & (1U << head)))
+		return kms_hw_commit_gop_head(dev, commit);
+	if (!commit->enable) {
+		if (hs->hw_active || hs->hw_detach_pending) {
+			if (!kms_hw_detach_head_core(dev, head)) {
+				hs->hw_detach_pending = true;
+				return -EBUSY;
+			}
+		}
+		hs->hw_active = false;
+		hs->hw_detach_pending = false;
+		hs->hw_disable_cleanup_pending = false;
+		hs->hw_dpy_id = 0;
+		hs->hw_fb_format = 0;
+		hs->hw_evo_wh = 0;
+		hs->hw_evo_storage = 0;
+		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+		return 0;
+	}
+
+	needs_modeset = !hs->hw_active ||
+			hs->hw_detach_pending ||
+			hs->hw_dpy_id != commit->dpy_id ||
+			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0;
+	if ((commit->primary_dma_addr != 0 && !commit->primary_mem) ||
+	    (commit->primary_mem && commit->primary_mem->rm_ctxdma_handle == 0))
+		return -EOPNOTSUPP;
+
+	will_flip = commit->primary_mem &&
+		    commit->primary_mem->rm_ctxdma_handle != 0 &&
+		    commit->fb_width > 0 && commit->fb_height > 0;
+
+	if (will_flip) {
+		u32 hw_fmt = 0;
+
+		if ((commit->fb_offset & 0xffULL) != 0ULL)
+			return -EINVAL;
+		if (!evo_fourcc_to_hw_fmt(commit->fb_format, &hw_fmt))
+			return -EINVAL;
+		if (!evo_pitch_valid(evo_commit_is_block_linear(commit), commit->fb_pitch))
+			return -EINVAL;
+	}
+
+	if (needs_modeset) {
+		const struct nv_rs_kms_mode_timings *m = &commit->mode;
+		u32 sync_w = (m->hsync_end > m->hsync_start) ? (m->hsync_end - m->hsync_start) : 1U;
+		u32 sync_h = (m->vsync_end > m->vsync_start) ? (m->vsync_end - m->vsync_start) : 1U;
+		u32 h_blank_end = (m->htotal > m->hsync_start) ? (m->htotal - m->hsync_start) : sync_w;
+		u32 v_blank_end = (m->vtotal > m->vsync_start) ? (m->vtotal - m->vsync_start) : sync_h;
+		u32 h_blank_start = h_blank_end + m->hdisplay;
+		u32 v_blank_start = v_blank_end + m->vdisplay;
+		u32 vp = ((m->vdisplay & 0x7fffU) << 16) | (m->hdisplay & 0x7fffU);
+		u32 pclk_hz = (m->pixel_clock_khz * 1000U) & 0x7ffffff8U;
+		u32 sor = 4U, sor_proto = 0, or_index = 4U, assign_st;
+		u32 flip_wh = 0U, flip_storage = 0U;
+		bool base_interlock = false;
+		int proto_rc, sv_rc, base_rc;
+
+		if (m->pixel_clock_khz < 20000U || m->pixel_clock_khz > 600000U)
+			return -EINVAL;
+		proto_rc = kms_query_evo_tmds_proto(dev, commit->dpy_id,
+						    m->pixel_clock_khz, &sor_proto, &or_index);
+		if (proto_rc != 0)
+			return proto_rc;
+		assign_st = kms_assign_sor_gsp_status(dev, commit->dpy_id, &sor);
+		if (assign_st == 0x56U) {
+			/* DCB 4.0 boards without SOR crossbar (e.g. GM107): use OR_GET_INFO index. */
+			sor = or_index;
+		} else if (assign_st != 0U) {
+			return (assign_st == 0x1aU) ? -EBUSY : -EOPNOTSUPP;
+		}
+		if (sor >= 4U)
+			return -EOPNOTSUPP;
+		/* Pascal GOP takeover: a SOR whose armed SOR_SET_CONTROL owner bits name a GOP head
+		 * keeps driving what the GOP lit. DFP_ASSIGN_SOR gives it to no other display; this
+		 * covers the OR_GET_INFO index of a board without SOR crossbar. Refused before
+		 * anything is pushed. */
+		if (dev->caps.core_channel_class == 0x987dU &&
+		    (readl(dev->disp_bar0 + 0x200U + sor * 0x20U) &
+		     nv_rs_modeset_evo_gop_heads(dev->gpu_id) & 0xfU)) {
+			pr_info_ratelimited("nvidia_rs_modeset: head %u: SOR %u is the GOP's\n", head, sor);
+			return -EBUSY;
+		}
+
+		/* Up to 35 nvdisp_pb_push1 calls (280 bytes) when will_flip is true. */
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 640U)) {
+			pr_warn("nvidia_rs_modeset: EVO modeset pb full core_put=0x%x hw_put=0x%x hw_get=0x%x disp_class=0x%x bar0=0x%llx\n",
+				dev->core_put, readl(core_ctrl), readl(core_ctrl + 4U),
+				dev->caps.disp_class, (unsigned long long)dev->caps.bar0_phys);
+			return -EBUSY;
+		}
+
+		if (dev->caps.core_channel_class == 0x987dU && will_flip) {
+			/* The base channel carries the primary surface on NV987D: without it the
+			 * modeset would light the head with the old (or no) surface. It fails
+			 * before pushing anything, so nothing is queued on the Core yet. */
+			base_rc = evo987_base_flip(dev, head, commit, true);
+			if (base_rc != 0)
+				return base_rc;
+			base_interlock = true;
+		}
+		if (dev->caps.core_channel_class == 0x987dU) {
+#define P987(m, v) nvdisp_pb_push1(&dev->core_pb, &dev->core_put, (m), (v))
+			/* NV987D (GP102+): the head-method stream stock 580.196.07 sends for a
+			 * single-link TMDS modeset on a Quadro P400 (core PB dump, head 3). */
+			u32 hh;
+
+			for (hh = 0; hh < 4U; hh++)
+				P987(0x42cU + hh * 0x300U, 0U);
+			P987(hbase + 0x410U, 0U);
+			P987(hbase + 0x414U, ((m->vtotal & 0x7fffU) << 16) | (m->htotal & 0x7fffU));
+			P987(hbase + 0x418U, (((sync_h - 1U) & 0x7fffU) << 16) | ((sync_w - 1U) & 0x7fffU));
+			P987(hbase + 0x41cU, (((v_blank_end - 1U) & 0x7fffU) << 16) | ((h_blank_end - 1U) & 0x7fffU));
+			P987(hbase + 0x420U, (((v_blank_start - 1U) & 0x7fffU) << 16) | ((h_blank_start - 1U) & 0x7fffU));
+			P987(hbase + 0x450U, pclk_hz);
+			P987(hbase + 0x454U, 0x00200000U);
+			P987(hbase + 0x458U, pclk_hz);
+			P987(hbase + 0x524U, 0U);
+			P987(hbase + 0x520U, 0U);
+			P987(hbase + 0x408U, 0x31086000U | ((head & 0x7U) << 25));
+			P987(hbase + 0x428U, 0U);
+			P987(hbase + 0x4a0U, 0x23U);
+			P987(hbase + 0x404U, evo9x7d_output_resource(m));
+			P987(hbase + 0x498U, 0U);
+			P987(0x200U + sor * 0x20U, ((sor_proto & 0xfU) << 8) | (1U << head));
+			P987(hbase + 0x52cU, commit->dpy_id ? commit->dpy_id : 1U);
+			P987(hbase + 0x4b8U, vp);
+			P987(hbase + 0x4bcU, 0U);
+			P987(hbase + 0x4c0U, vp);
+			P987(hbase + 0x4c4U, vp);
+			P987(hbase + 0x4c8U, vp);
+			P987(hbase + 0x4b0U, 0U);
+			P987(hbase + 0x494U, 0U);
+			P987(hbase + 0x498U, 0x00040000U);
+			P987(hbase + 0x4d0U, 0x00200301U);
+			P987(hbase + 0x4d4U, 0x00002100U);
+			P987(hbase + 0x4b0U, 0U);
+			if (will_flip) {
+				u32 params = 0U;
+
+				flip_wh = ((min(commit->fb_height, m->vdisplay) & 0x7fffU) << 16) |
+					  (min(commit->fb_width, m->hdisplay) & 0x7fffU);
+				flip_storage = evo_head_storage(commit);
+				(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
+				P987(hbase + 0x460U, (u32)(commit->fb_offset >> 8));
+				P987(hbase + 0x468U, flip_wh);
+				P987(hbase + 0x46cU, flip_storage);
+				P987(hbase + 0x470U, params);
+				P987(hbase + 0x474U, commit->primary_mem->rm_ctxdma_handle);
+			}
+			for (hh = 0x4f0U; hh <= 0x51cU; hh += 4U)
+				P987(hbase + hh, 0U);
+			P987(hbase + 0x47cU, 0U);
+			for (hh = 0x484U; hh <= 0x490U; hh += 4U)
+				P987(hbase + hh, 0U);
+			P987(hbase + 0x480U, 0x11000000U);
+#undef P987
+		} else {
+		/* NV957D_SOR_SET_CONTROL(sor) */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				0x200U + sor * 0x20U,
+				((sor_proto & 0xfU) << 8) | (1U << head));
+		/* NV957D_HEAD_SET_CONTROL_OUTPUT_RESOURCE(head) */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x404U,
+				evo9x7d_output_resource(m));
+		/* NV957D_HEAD_SET_CONTROL(head): unlocked standalone head (_nv000317kms:
+		 * MASTER/SLAVE/FLIP lock pins = NONE (0x10), stereo pin = INTERNAL_0 + head). */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x408U,
+				0x31084000U | ((head & 0x7U) << 25));
+		/* NV957D_HEAD_SET_OVERSCAN_COLOR(head) = black */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x410U, 0U);
+		/* NV957D_HEAD_SET_RASTER_SIZE / SYNC_END / BLANK_END / BLANK_START */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x414U,
+				((m->vtotal & 0x7fffU) << 16) | (m->htotal & 0x7fffU));
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x418U,
+				(((sync_h - 1U) & 0x7fffU) << 16) | ((sync_w - 1U) & 0x7fffU));
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x41cU,
+				(((v_blank_end - 1U) & 0x7fffU) << 16) | ((h_blank_end - 1U) & 0x7fffU));
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x420U,
+				(((v_blank_start - 1U) & 0x7fffU) << 16) | ((h_blank_start - 1U) & 0x7fffU));
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x428U, 0U);
+		/* NV957D_HEAD_SET_PIXEL_CLOCK_FREQUENCY / CONFIGURATION / FREQUENCY_MAX */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x450U, pclk_hz);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x454U, 0x00200000U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x458U, pclk_hz);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x430U, 0xffffff00U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x440U, 0x04000000U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x444U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x45cU, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4a0U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4d0U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4d4U, 0x00002100U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x520U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x524U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x52cU,
+				commit->dpy_id ? commit->dpy_id : 1U);
+		/* Primary surface on Core ISO channel if provided */
+		if (will_flip) {
+			u32 params = 0U;
+
+			flip_wh = ((commit->fb_height & 0x7fffU) << 16) |
+				  (commit->fb_width & 0x7fffU);
+			flip_storage = evo_head_storage(commit);
+			(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
+
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U,
+					(u32)(commit->fb_offset >> 8));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x468U, flip_wh);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x46cU, flip_storage);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x470U, params);
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U,
+					commit->primary_mem->rm_ctxdma_handle);
+		}
+		/* Disable HW cursor (_nv002821kms: 0x01000000) and set NV957D viewport
+		 * (_nv000373kms 0x4b0=point_in(0), _nv000369kms 0x4b8=size_in(vp),
+		 * 0x4bc=out_adjust(0), 0x4c0=size_out(vp), 0x4c4=out_min(vp), 0x4c8=out_max(vp)). */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x480U, 0x01000000U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4b0U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4b8U, vp);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4bcU, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4c0U, vp);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4c4U, vp);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x4c8U, vp);
+		}
+		/* NV957D_UPDATE (NV987D: INTERLOCK_WITH_BASE(head) = bit 4 * head + 1, stock 0x2000
+		 * for head 3, when the base channel was pre-loaded above). */
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U,
+				base_interlock ? (1U << (4U * head + 1U)) : 0U);
+		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+
+		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor,
+						     commit->dpy_id,
+						     m->pixel_clock_khz,
+						     1U | ((sor_proto & 0xffU) << 8));
+		if (sv_rc != 0) {
+			pr_warn("nvidia_rs_modeset: EVO SV timeout/err=%d head=%u sor=%u pclk=%u\n",
+				sv_rc, head, sor, m->pixel_clock_khz);
+			hs->hw_active = false;
+			hs->hw_detach_pending = true;
+			hs->hw_sor = sor;
+			return sv_rc;
+		}
+
+		base_rc = 0;
+		if (base_interlock &&
+		    !nvdisp_pb_wait_idle(dev->disp_bar0 + 0x1000U * (1U + head), dev->win_put[head])) {
+			pr_warn("nvidia_rs_modeset: 987D base %u not idle after modeset\n", head);
+			/* The head is lit (supervisor done), so record it; the primary surface
+			 * may not be on screen, so report the commit as failed. */
+			base_rc = -ETIMEDOUT;
+		}
+		hs->hw_active = true;
+		hs->hw_detach_pending = false;
+		hs->hw_disable_cleanup_pending = false;
+		hs->hw_dpy_id = commit->dpy_id;
+		hs->hw_sor = sor;
+		hs->hw_sor_proto = sor_proto;
+		hs->hw_mode = commit->mode;
+		hs->hw_fb_format = commit->fb_format;
+		hs->hw_evo_wh = flip_wh;
+		hs->hw_evo_storage = flip_storage;
+		return base_rc;
+	}
+
+	if (will_flip) {
+		u32 wh = ((commit->fb_height & 0x7fffU) << 16) |
+			 (commit->fb_width & 0x7fffU);
+		u32 storage = evo_head_storage(commit);
+		u32 params = 0U;
+		bool iso_geom_changed = (wh != hs->hw_evo_wh) ||
+					(storage != hs->hw_evo_storage) ||
+					(commit->fb_format != hs->hw_fb_format);
+
+		(void)evo_fourcc_to_hw_fmt(commit->fb_format, &params);
+		/* NV987D: a page flip only re-points the base channel (stock flips go to the base
+		 * channel). Rewriting the Core surface here is rejected with INVALID_STATE when the
+		 * new surface is larger than the current raster (Xorg grows its screen pixmap by
+		 * flipping before the modeset). */
+		if (dev->caps.core_channel_class == 0x987dU) {
+			int brc = evo987_base_flip(dev, head, commit, false);
+
+			if (brc != 0)
+				return brc;
+			hs->hw_fb_format = commit->fb_format;
+			hs->hw_evo_wh = wh;
+			hs->hw_evo_storage = storage;
+			return 0;
+		}
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U)) {
+			pr_warn_ratelimited("nvidia_rs_modeset: EVO flip pb full put=0x%x get=0x%x dpca=0x%08x\n",
+					    dev->core_put, readl(core_ctrl + 4U),
+					    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
+			return -EBUSY;
+		}
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x460U,
+				(u32)(commit->fb_offset >> 8));
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x468U, wh);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x46cU, storage);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x470U, params);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x474U,
+				commit->primary_mem->rm_ctxdma_handle);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
+		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+		/* EVO Core ISO geometry/format changes (e.g. direct-scanout surface size or
+		 * XRGB8888 <-> XBGR8888 switch) raise SV1/SV2/SV3 on UPDATE; service the
+		 * supervisor cycle without reprogramming VPLL/SOR clocks and require both
+		 * supervisor completion and ring idle before publishing the new geometry. */
+		if (iso_geom_changed) {
+			int sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, hs->hw_sor,
+								 commit->dpy_id, 0U, 0U);
+			if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+				pr_warn_ratelimited("nvidia_rs_modeset: EVO flip SV/stall rc=%d put=0x%x get=0x%x dpca=0x%08x\n",
+						    sv_rc, dev->core_put, readl(core_ctrl + 4U),
+						    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
+				hs->hw_detach_pending = true;
+				return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+			}
+		} else if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+			int sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, hs->hw_sor,
+								 commit->dpy_id, 0U, 0U);
+			if (sv_rc != 0 || !nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
+				pr_warn_ratelimited("nvidia_rs_modeset: EVO flip stall rc=%d put=0x%x get=0x%x dpca=0x%08x\n",
+						    sv_rc, dev->core_put, readl(core_ctrl + 4U),
+						    nv_rs_modeset_evo_rg_dpca(dev->gpu_id, head));
+				hs->hw_detach_pending = true;
+				return sv_rc != 0 ? sv_rc : -ETIMEDOUT;
+			}
+		}
+		hs->hw_fb_format = commit->fb_format;
+		hs->hw_evo_wh = wh;
+		hs->hw_evo_storage = storage;
+	}
+	return 0;
+}
+
 /* Write CursorImm PIO hotspot coordinates and trigger immediate update (no Core/Window push). */
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 {
@@ -6382,6 +7421,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u64 cur_handle_id;
 	u32 crop_xy = 0U, crop_wh = 0U;
 	bool needs_modeset, cursor_changed, will_flip, have_surface;
+
+	if (kms_is_evo(dev))
+		return kms_hw_commit_head_evo(dev, commit);
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -7535,6 +8577,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->commit_head             = kms_commit_head;
 	out_ops->move_cursor             = kms_move_cursor;
 	out_ops->validate_mode           = kms_validate_mode;
+	out_ops->get_fixed_mode          = kms_get_fixed_mode;
 	out_ops->enable_vblank           = kms_enable_vblank;
 	out_ops->disable_vblank          = kms_disable_vblank;
 	out_ops->get_crc32               = kms_get_crc32;
@@ -8960,6 +10003,10 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 		if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) ||
 		    !kms_dev)
 			return -ENODEV;
+		if (kms_is_evo(kms_dev)) {
+			kms_close_device(kms_dev);
+			return -EOPNOTSUPP;
+		}
 		mutex_lock(&kms_dev->commit_lock);
 		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
 		    !kms_dev->cursor_ready[req[2]]) {
@@ -9050,8 +10097,10 @@ static long nv_rs_modeset_move_cursor(struct nv_rs_modeset_file *f,
 		return -EOPNOTSUPP;
 	}
 	mutex_lock(&nv_rs_kms_lock);
-	if (kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
-	    kms_dev->caps.cursor_channel_class != 0) {
+	if (kms_is_evo(kms_dev)) {
+		rc = -EOPNOTSUPP;
+	} else if (kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
+		   kms_dev->caps.cursor_channel_class != 0) {
 		void __iomem *cur_ctrl = kms_dev->disp_bar0 + 0x58000U +
 					 req.head * NV_UDISP_CHANNEL_STRIDE;
 		u32 pos = (((u32)(s32)req.y & 0xffffU) << 16) |
@@ -9116,6 +10165,10 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	}
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
 		return -ENODEV;
+	if (kms_is_evo(kms_dev)) {
+		kms_close_device(kms_dev);
+		return -EOPNOTSUPP;
+	}
 	mutex_lock(&kms_dev->commit_lock);
 	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready || !kms_dev->core_pb.cpu_va) {
 		mutex_unlock(&kms_dev->commit_lock);
@@ -9255,6 +10308,11 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 	if (!kms_dev) {
 		memset(stop, 0, sizeof(stop));
 		goto reply;
+	}
+	/* EVO base channels are not polled here (no window channel PUT/GET layout). */
+	if (kms_is_evo(kms_dev)) {
+		kms_close_device(kms_dev);
+		return -EOPNOTSUPP;
 	}
 	deadline = ktime_add_us(ktime_get(), NV_RS_KMS_IDLE_TIMEOUT_US);
 	for (;;) {
@@ -11168,6 +12226,12 @@ static long nv_rs_modeset_set_layer_position(struct nv_rs_modeset_file *f,
 		}
 	}
 	mutex_lock(&nv_rs_kms_lock);
+	if (kms_is_evo(kms_dev)) {
+		mutex_unlock(&nv_rs_kms_lock);
+		kms_close_device(kms_dev);
+		kfree(buf);
+		return -EOPNOTSUPP;
+	}
 	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
 		mutex_unlock(&nv_rs_kms_lock);
 		kms_close_device(kms_dev);
