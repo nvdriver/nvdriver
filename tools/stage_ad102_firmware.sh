@@ -1,3 +1,4 @@
+#shellcheck shell=bash
 # Sourced by install.sh before it stops services or unloads drivers.
 stage_ad102_firmware() (
   set -euo pipefail
@@ -6,7 +7,7 @@ stage_ad102_firmware() (
   local -a args
   strip_quotes() {
     local v=$1
-    if [[ ( $v == \"*\" && ${#v} -ge 2 ) || ( $v == \'*\' && ${#v} -ge 2 ) ]]; then
+    if [[ $v == \"*\" || $v == \'*\' ]] && (( ${#v} >= 2 )); then
       v=${v:1:${#v}-2}
     fi
     printf '%s' "$v"
@@ -23,7 +24,11 @@ stage_ad102_firmware() (
       ga10x[-_]gsp) native=1 ;;
     esac
   done
-  case "${native,,}" in 0|n|no|false|off) return 0 ;; esac
+  case "${native,,}"
+    in 0|n|no|false|off)
+      return 0
+      ;;
+  esac
   if [[ $bringup =~ ^(0+|0[xX]0+)$ ]]; then
     case "${runtime,,}" in 0|n|no|false|off) return 0 ;; esac
   fi
@@ -33,7 +38,11 @@ stage_ad102_firmware() (
     [[ $(<"$dev/vendor") == 0x10de && $(<"$dev/class") == 0x03* ]] || continue
     id=$(<"$dev/device")
     # AD102, AD103, AD104, AD106 and AD107 all request nvidia/ad102/gsp/.
-    case "$id" in 0x26[89a-f]?|0x27??|0x28??) ada=1; break ;; esac
+    case "$id" in 0x26[89a-f]?|0x27??|0x28??)
+      ada=1
+      break
+      ;;
+    esac
   done
   (( ada )) || return 0
 
@@ -60,9 +69,9 @@ stage_ad102_firmware() (
     local part=$1 root dir
     local -a dirs=(nvidia/ad102/gsp)
     local -a roots=()
-    [[ -n "$custom_fw_path" ]] && roots+=("$custom_fw_path")
+    [[ -n "$custom_fw_path" ]] && roots+=( "$custom_fw_path" )
     roots+=("$firmware/updates/$release" "$firmware/updates" "$firmware/$release" "$firmware")
-    [[ "$part" != scrubber-580.bin ]] || dirs+=(nvidia/ad102/sec2)
+    [[ "$part" != scrubber-580.bin ]] || dirs+=( nvidia/ad102/sec2 )
     for root in "${roots[@]}"; do
       for dir in "${dirs[@]}"; do
         [[ -f "$root/$dir/$part" ]] && return 0
@@ -73,13 +82,13 @@ stage_ad102_firmware() (
     return 1
   }
   for name in bootloader-580.bin booter_load-580.bin booter_unload-580.bin scrubber-580.bin; do
-    firmware_present "$name" || missing+=("$name")
+    firmware_present "$name" || missing+=( "$name" )
   done
   (( ${#missing[@]} )) || return 0
   if [[ -n ${GSP_RM_OBJECT:-} ]]; then
-    candidates=("$GSP_RM_OBJECT")
+    candidates=( "$GSP_RM_OBJECT" )
   else
-    candidates=("$sources"/nvidia*580.178.04/{kernel-open/nvidia,nvidia}/nv-kernel.o_binary)
+    candidates=( "$sources"/nvidia*580.178.04/{kernel-open/nvidia,nvidia}/nv-kernel.o_binary )
   fi
   local extractor=tools/extract_gsp_boot_ucode.py input out
   local -a reader=()
@@ -91,7 +100,7 @@ stage_ad102_firmware() (
     # directory under an unused dynamic UID (not shared `nobody`) so no other local
     # process can tamper with extracted firmware before publication.
     local priv_id="" cand
-    for cand in $(seq 61184 65519); do
+    for cand in {61184..65519}; do
       if ! getent passwd "$cand" >/dev/null 2>&1 && ! getent group "$cand" >/dev/null 2>&1; then
         priv_id=$cand
         break
