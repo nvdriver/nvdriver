@@ -621,6 +621,8 @@ bool nv_rs_pci_dev_pm_may_need_wake(struct pci_dev *pdev)
     p = nv_rs_pci_get_by_pdev(pdev);
     if (p) {
         recovering = nv_rs_pci_pm_runtime_err_pending(p);
+        smp_rmb();
+        recovering = recovering || pm_runtime_enabled(&pdev->dev);
         nv_rs_pci_put(p);
     }
     return recovering;

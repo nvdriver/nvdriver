@@ -244,8 +244,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         pm_runtime_mark_last_busy(&pdev->dev);
         pm_runtime_allow(&pdev->dev);
         pm_runtime_put_autosuspend(&pdev->dev);
-        if (pdev->d3cold_allowed)
-            nv_rs_rmapi_set_rtd3_enabled(rtd3_gpu_id, true);
+        nv_rs_rmapi_set_rtd3_enabled(rtd3_gpu_id, true);
         dev_info(&pdev->dev, "RTD3 runtime PM armed (autosuspend=%u ms, d3cold_allowed=%u)\n",
                  rtd3_delay_ms, pdev->d3cold_allowed ? 1u : 0u);
     }
