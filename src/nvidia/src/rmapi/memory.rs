@@ -4044,6 +4044,10 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        // Direct engine-backed grants also need the heap gate.
+        if engine.video_heap_blocked(gpu) {
+            return Err(status::TIMEOUT);
+        }
         engine.retry_bar1_pending_unmaps(gpu);
         self.load_bar1_pins(engine, gpu)?;
         self.video_alloc_for_arch(gpu, block, region, turing_plus)

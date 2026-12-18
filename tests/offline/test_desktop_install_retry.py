@@ -158,7 +158,9 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--bind", str(work / "sbin"), "/usr/local/sbin",
                  "--bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
-                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 # On Debian /usr/bin/awk points through /etc/alternatives, outside the fixture.
+                 "--ro-bind", str(Path(shutil.which("awk")).resolve()), "/test-bin/awk",
+                 "--clearenv", "--setenv", "PATH", "/test-bin:/usr/bin:/bin",
                  "--setenv", "NV_RS_ALLOW_UNSIGNED", "1" if allow_unsigned else "0",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
                  "--setenv", "NV_RS_FIRMWARE_DIR", "/work/firmware",

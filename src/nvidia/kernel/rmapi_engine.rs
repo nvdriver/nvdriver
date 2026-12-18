@@ -13415,6 +13415,15 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn video_heap_blocked(&self, gpu: u32) -> bool {
+        // An unsuccessful teardown unpublishes the live slot, but the
+        // modeset fallback can still see the last published video region.
+        crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
+            != crate::gsp_bringup::PM_QUARANTINE_NONE
+            || crate::ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::unclean(g))
+    }
+
     /// Background scrub-on-free hook. Dispatches to the GSP CE scrubber only when the
     /// session has an active CE channel (`scrub_ce.active`); until follow-up GSP channel
     /// bring-up activates `SCRUB_CE_CLIENT`, `has_async_scrub_ready_locked` returns `false`.

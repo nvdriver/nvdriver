@@ -115,6 +115,9 @@ step desktop_acceptance_script python3 tests/offline/test_verify_desktop_accepta
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_unit sh tools/test_kernel_unit.sh
+for t in native_ranges peer_channel peer_drain peer_membar peer_pin peer_pm route_probe route_selector sg tu116_revoke vmm_read; do
+    step "test_$t" python3 "tools/test_$t.py"
+done
 step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
@@ -148,8 +151,10 @@ elif ! step initramfs sh tools/vm/build_initramfs.sh; then
     skip_step guest "initramfs build failed"
     skip_step guest_iommu "initramfs build failed"
 else
-    step guest python3 tools/vm/run_guest.py
-    step guest_iommu python3 tools/vm/run_guest.py --iommu
+    guest_args=
+    if [ "${NV_RS_VM_TCG:-0}" = 1 ]; then guest_args=--tcg; fi
+    step guest python3 tools/vm/run_guest.py ${guest_args:+"$guest_args"}
+    step guest_iommu python3 tools/vm/run_guest.py --iommu ${guest_args:+"$guest_args"}
 fi
 step result_gate python3 tests/vm/test_result_gate.py
 step run_guest_report python3 tests/vm/test_run_guest_report.py

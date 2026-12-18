@@ -70,6 +70,10 @@ pub struct GpuTable {
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
     pub force_p2p: u32,
+    pub lab_vmm: bool,
+    pub native_mask: u32,
+    /// Kernel policy is evaluated on the calling thread, never cached at probe.
+    pub peer_admission: Option<fn(u32, u32) -> bool>,
     pub props: SystemProps,
 }
 
@@ -81,6 +85,42 @@ impl Gpu {
 }
 
 impl GpuTable {
+    fn peer_allowed(&self, a: u32, b: u32) -> bool {
+        self.peer_admission.is_some_and(|check| check(a, b))
+    }
+
+    pub fn native_access(&self, a: u32, b: u32) -> bool {
+        self.native_pair(a, b) && self.peer_allowed(a, b)
+    }
+
+    /// Pair membership is also needed by teardown workers without user credentials.
+    pub fn native_pair(&self, a: u32, b: u32) -> bool {
+        let other = match (a, b) {
+            (0x2900, x) | (x, 0x2900) => x,
+            _ => return false,
+        };
+        let bit = match other {
+            0x2100 => 1,
+            0x2500 => 2,
+            0x2600 => 4,
+            0x2700 => 8,
+            0x2800 => 16,
+            _ => return false,
+        };
+        !self.lab_vmm
+            && self.force_p2p == 0x11
+            && self.native_mask < 32
+            && self.native_mask & bit != 0
+            && self.tu116_pair(a, a)
+            && self.tu116_pair(b, b)
+    }
+    pub fn tu116_pair(&self, a: u32, b: u32) -> bool {
+        self.gpus.iter().flatten().any(|g| {
+            (g.card.gpu_id == a || g.card.gpu_id == b)
+                && g.card.pci_info.vendor_id == 0x10de
+                && g.card.pci_info.device_id == 0x21c4
+        })
+    }
     pub const fn new() -> Self {
         Self {
             gpus: [None; MAX_GPUS],
@@ -92,6 +132,9 @@ impl GpuTable {
             next_instance_gen: 1,
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
+            lab_vmm: false,
+            native_mask: 0,
+            peer_admission: None,
             props: SystemProps::new(),
         }
     }
@@ -223,6 +266,7 @@ impl GpuTable {
     /// `gpu_b` (`force_p2p` enabled and neither GPU sits behind a translating IOMMU).
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+            && !self.tu116_pair(gpu_a, gpu_b)
             && !self.has_translating_iommu(gpu_a)
             && !self.has_translating_iommu(gpu_b)
     }
@@ -639,8 +683,27 @@ impl SystemView for GpuTable {
     fn force_p2p(&self) -> u32 {
         self.force_p2p
     }
+    fn vmm_read_pair(&self, local: u32, remote: u32) -> bool {
+        self.lab_vmm
+            && self.force_p2p != 0
+            && matches!(
+                (local, remote),
+                (0x2100 | 0x2500 | 0x2600 | 0x2700 | 0x2800, 0x2900)
+                    | (0x2900, 0x2100 | 0x2500 | 0x2600 | 0x2700 | 0x2800)
+            )
+            && self.tu116_pair(local, local)
+            && self.tu116_pair(remote, remote)
+            && self.peer_allowed(local, remote)
+    }
+    fn pcie_peer_denied(&self, local: u32, remote: u32) -> bool {
+        local != remote
+            && ((self.tu116_pair(local, remote) && !self.native_access(local, remote))
+                || (self.force_p2p == 0
+                    && (self.nvlink_link_mask(local, remote) == 0
+                        || self.nvlink_link_mask(remote, local) == 0)))
+    }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+        self.native_access(gpu_a, gpu_b) || self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
@@ -1100,5 +1163,90 @@ mod tests {
             ),
             None
         );
+    }
+}
+#[cfg(test)]
+mod tu116_admission {
+    use super::*;
+    #[test]
+    fn tu116_no_advertisement_until_drain_is_verified() {
+        let mut table = GpuTable::new();
+        for (i, bus) in [0x21, 0x25, 0x26, 0x27, 0x28, 0x29].into_iter().enumerate() {
+            let mut card = super::tests::card(bus, i as u32);
+            card.pci_info.device_id = 0x21c4;
+            table
+                .add(Gpu {
+                    card,
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: None,
+                    opens: 0,
+                })
+                .unwrap();
+        }
+        // The native mask permits translated peer mappings only. It must
+        // never enable generic physical BAR DMA through a translating IOMMU.
+        table.set_translating_iommu(0x2900, true);
+        fn admin(_: u32, _: u32) -> bool {
+            true
+        }
+        fn user(_: u32, _: u32) -> bool {
+            false
+        }
+        table.native_mask = 16;
+        table.peer_admission = Some(user);
+        assert!(table.native_pair(0x2800, 0x2900));
+        assert!(table.pcie_peer_denied(0x2800, 0x2900));
+        assert!(!table.pcie_p2p_allowed(0x2800, 0x2900));
+        table.lab_vmm = true;
+        assert!(!table.vmm_read_pair(0x2800, 0x2900));
+        table.lab_vmm = false;
+        table.peer_admission = Some(|a, b| a != 0x2800 && b != 0x2800);
+        table.native_mask = 31;
+        assert!(table.native_pair(0x2800, 0x2900));
+        assert!(table.pcie_peer_denied(0x2800, 0x2900));
+        assert!(table.pcie_peer_denied(0x2900, 0x2800));
+        assert!(table.native_access(0x2700, 0x2900));
+        table.peer_admission = Some(admin);
+        table.native_mask = 0;
+        for opt in [0x11, 0x211, 0] {
+            table.force_p2p = opt;
+            assert!(table.pcie_peer_denied(0x2800, 0x2900));
+            assert!(table.pcie_peer_denied(0x2900, 0x2800));
+            assert!(!table.pcie_peer_denied(0x2800, 0x2800));
+            assert!(!table.vmm_read_pair(0x2800, 0x2900));
+            table.lab_vmm = true;
+            assert_eq!(table.vmm_read_pair(0x2800, 0x2900), opt != 0);
+            assert_eq!(table.vmm_read_pair(0x2900, 0x2800), opt != 0);
+            assert!(!table.vmm_read_pair(0x2800, 0x2200));
+            for a in [0x2100, 0x2500, 0x2600, 0x2700, 0x2800, 0x2900] {
+                for b in [0x2100, 0x2500, 0x2600, 0x2700, 0x2800, 0x2900] {
+                    assert_eq!(
+                        table.vmm_read_pair(a, b),
+                        opt != 0 && a != b && (a == 0x2900 || b == 0x2900)
+                    );
+                }
+            }
+            assert!(table.pcie_peer_denied(0x2800, 0x2900));
+            table.lab_vmm = false;
+            for mask in 0..=32 {
+                table.native_mask = mask;
+                for (i, a) in [0x2100, 0x2500, 0x2600, 0x2700, 0x2800]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let allowed = opt == 0x11 && mask < 32 && mask & (1 << i) != 0;
+                    assert_eq!(table.native_pair(a, 0x2900), allowed);
+                    assert_eq!(table.pcie_p2p_allowed(a, 0x2900), allowed);
+                    assert!(!table.pcie_p2p_allowed_pair(a, 0x2900));
+                    assert_eq!(table.pcie_peer_denied(0x2900, a), !allowed);
+                    for b in [0x2100, 0x2500, 0x2600, 0x2700, 0x2800, 0x2200] {
+                        assert!(!table.native_pair(a, b));
+                    }
+                }
+            }
+            table.native_mask = 0;
+        }
     }
 }

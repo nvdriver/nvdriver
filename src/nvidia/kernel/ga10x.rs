@@ -784,25 +784,40 @@ impl Ga10xGpu {
         class: u32,
         params: &mut [u8],
     ) -> Result<u32, i32> {
+        self.rm_alloc_staged(client, parent, object, class, params)
+            .map_err(|(err, _)| err)
+    }
+
+    /// The channel path needs to distinguish an unsubmitted request from
+    /// an ALLOC whose reply never arrived. Only the latter can own backing.
+    #[inline(never)]
+    pub(crate) fn rm_alloc_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
         if object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, client, object)?;
+            crate::ga10x_objects::reconcile_retained_vas(self, client, object).map_err(|e| (e, false))?;
         }
         let h = RM_ALLOC_HEADER_BYTES;
         let len = params.len();
-        let b = self.scratch(h + len)?;
-        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| EINVAL);
+        let b = self.scratch(h + len).map_err(|e| (e, false))?;
+        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
         w(b, 0, client)?;
         w(b, 4, parent)?;
         w(b, 8, object)?;
         w(b, 12, class)?;
         w(b, 20, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch(function::GSP_RM_ALLOC, h + len)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_ALLOC, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = if res != 0 {
             res
         } else {
-            fw::rd32(b, 16).unwrap_or(0x40)
+            fw::rd32(&b[..n.min(b.len())], 16).map_err(|_| (EIO, true))?
         };
         if len > 0 && n >= h + len {
             fw::copy(params, &b[h..h + len]);
@@ -978,16 +993,28 @@ impl Ga10xGpu {
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
-        let b = self.scratch(FREE_PAYLOAD_BYTES)?;
+        self.rm_free_staged(client, parent, object).map_err(|(e, _)| e)
+    }
+
+    /// Keep publication evidence for native group retries. A queue timeout
+    /// before submission cannot be treated as a lost firmware reply.
+    #[inline(never)]
+    pub(crate) fn rm_free_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<u32, (i32, bool)> {
+        let b = self.scratch(FREE_PAYLOAD_BYTES).map_err(|e| (e, false))?;
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
-            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+            fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
         }
-        let (res, n) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch_staged(function::FREE, FREE_PAYLOAD_BYTES)?;
         if res != 0 {
             return Ok(res);
         }
         if n < FREE_PAYLOAD_BYTES {
-            return Err(EIO);
+            return Err((EIO, true));
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         Ok(fw::rd32(b, 12).unwrap_or(0x40))
@@ -2918,6 +2945,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             // Xids an init RPC wait queued while the slot was BOOTING: the event retry found no published GPU then
             unsafe { (*h.get().gsp).xids_later() };
             let _ = h.into_raw();
+            if crate::rmapi_node::tu116_pair(gpu_id, gpu_id) {
+                crate::gsp_route::peer_session_published(gpu_id);
+            }
             {
                 let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
                 nv_rs_core::rmapi::client::sync_auto_booted_driver_version(booted_ver);
@@ -3592,6 +3622,11 @@ mod tests {
         SLOTS[0].state.store(QUARANTINED, Ordering::Release);
 
         assert!(dma_quarantined(gpu_a));
+        use nv_rs_core::rmapi::channel::Engine;
+        let engines = crate::rmapi_engine::LiveEnginePool::new();
+        assert!(get(gpu_a).is_none());
+        assert!(engines.video_heap_blocked(gpu_a));
+        assert!(!engines.video_heap_blocked(gpu_b));
         assert_eq!(quarantine_state(gpu_a), PM_QUARANTINE_PERMANENT);
         assert_eq!(
             nv_rs_gpu_pm_quarantine_state(gpu_a),

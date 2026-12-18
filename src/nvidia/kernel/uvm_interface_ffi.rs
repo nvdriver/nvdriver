@@ -3309,6 +3309,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                     ) {
                         return st.0;
                     }
+                    if backing.is_video && crate::rmapi_node::pcie_peer_denied(vas_gpu_id, backing.gpu) {
+                        return NvStatus::NOT_SUPPORTED.0;
+                    }
                     if let Err(st) = write_external_pages(
                         pin,
                         backing.is_video,

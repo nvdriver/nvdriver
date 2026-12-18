@@ -3640,8 +3640,13 @@ fn ga10x_vid_heap_free_runs_the_route_free_hooks() {
     let rm_free_object = fn_body(route, "rm_free_object");
     assert!(pre_free.contains("free_memory_users("));
     assert!(pre_free.contains("pre_free_virtual_sparse("));
-    assert!(rm_free_object.contains(".rm_free("));
-    assert!(rm_free_object.contains("drop_subtree("));
+    // After any channel retirement the object itself still takes the shared free path.
+    assert!(rm_free_object
+        .contains("rm_free_one(gpu_nice, root, parent, object, drop_on_failure, explicit_group)"));
+    let free_one = fn_body(route, "rm_free_one");
+    assert!(free_one.contains("g.rm_free_staged(root, parent, object)"));
+    assert!(free_one.contains("group_retry_result(m, explicit_group, staged)"));
+    assert!(free_one.contains("drop_subtree(gpu_nice, Some(g), r == Ok(0), m.gpu, root, object)"));
     for body in [pre, post] {
         assert_eq!(body.matches("vid_heap_free_handle(top)").count(), 1);
     }
@@ -3649,9 +3654,11 @@ fn ga10x_vid_heap_free_runs_the_route_free_hooks() {
     assert_eq!(pre.matches("pre_free(node, owner,").count(), 2);
     // NVOS32 +0x04 is the device, not the parent: the 0x4a free takes it from the mirror.
     assert!(post.contains("if let Some(m) = find(root, object) {"));
-    assert!(post.contains("rm_free_object(&mut node.gpu_nice, root, m.parent, object, true)"));
+    assert!(post.contains(
+        "rm_free_object(&mut node.gpu_nice, &node.gpus, root, m.parent, object, true, false)"
+    ));
     assert_eq!(
-        post.matches("rm_free_object(&mut node.gpu_nice, root,")
+        post.matches("rm_free_object(&mut node.gpu_nice, &node.gpus, root,")
             .count(),
         2
     );

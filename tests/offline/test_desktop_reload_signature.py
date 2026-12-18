@@ -68,7 +68,9 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
                  "--dir", "/run/systemd/system",
                  "--bind", tmp, "/work", "--bind", str(work / "boot"), "/boot",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
-                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+                 # On Debian /usr/bin/awk points through /etc/alternatives, outside the fixture.
+                 "--ro-bind", str(Path(shutil.which("awk")).resolve()), "/test-bin/awk",
+                 "--clearenv", "--setenv", "PATH", "/test-bin:/usr/bin:/bin",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
                  "--setenv", "NV_RS_ALLOW_UNSIGNED", "1",
                  "--setenv", "NV_RS_ALLOW_MISSING_FW", "1",

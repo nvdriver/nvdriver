@@ -2626,6 +2626,12 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     let mut p2p = [0u8; 72];
     p2p[0..4].copy_from_slice(&0x50u32.to_le_bytes());
     p2p[4..8].copy_from_slice(&0x51u32.to_le_bytes());
+    node.gpus.force_p2p = 0;
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5001, CLASS_P2P, &mut p2p).0,
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.force_p2p = crate::rmapi::client::FORCE_P2P_DEFAULT;
     assert_eq!(
         alloc(&mut node, client, client, 0x5001, CLASS_P2P, &mut p2p).0,
         0
@@ -14497,6 +14503,7 @@ mod pr10_tests {
         clear_unconfirmed_on_unmap: bool,
         reject_compressible_scrub: bool,
         fail_all_scrub: bool,
+        blocked_heap: Option<u32>,
         space_active: bool,
         allow_channel_alloc: bool,
         defer_dma_commit: bool,
@@ -14522,7 +14529,38 @@ mod pr10_tests {
         }
     }
 
+    #[test]
+    fn unretired_scrub_blocks_scanout_and_user_grants_only_on_its_gpu() {
+        let mut node = Box::new(Node::new());
+        let mut eng = TestEngine::active();
+        let region = VideoRegion {
+            base: 0x100_0000,
+            last: 0x11f_ffff,
+        };
+        let mut grant = |eng: &mut TestEngine, gpu, turing| {
+            let mut p = [0u8; memory::PARAMS];
+            p[..4].copy_from_slice(&1u32.to_le_bytes());
+            p[24..28].copy_from_slice(&((2u32 << 27) | (2u32 << 23)).to_le_bytes());
+            p[64..72].copy_from_slice(&0x20_0000u64.to_le_bytes());
+            node.classes
+                .memory
+                .video_alloc_for_arch_with_engine(eng, gpu, &mut p, &region, turing)
+                .map(|v| v.offset)
+        };
+        // A failed scrub never publishes the first grant as an RM object.
+        assert_eq!(grant(&mut eng, 1, true), Ok(region.base));
+        eng.blocked_heap = Some(1);
+        assert_eq!(grant(&mut eng, 1, false), Err(status::TIMEOUT));
+        assert_eq!(grant(&mut eng, 1, true), Err(status::TIMEOUT));
+        assert_eq!(grant(&mut eng, 2, false), Ok(region.base));
+        eng.blocked_heap = None;
+        assert_eq!(grant(&mut eng, 1, false), Ok(region.base));
+    }
+
     impl Engine for TestEngine {
+        fn video_heap_blocked(&self, gpu: u32) -> bool {
+            self.blocked_heap == Some(gpu)
+        }
         fn present(&self, _: u32) -> bool {
             self.space_active
         }
