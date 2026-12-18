@@ -13938,9 +13938,9 @@ fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
 /// GPC2CLK (`0x1000`) at 50 %, memory to MCLK, video to SYS2CLK (`0x8000`) at 50 % with flags
 /// 0, lists the 2x domains in `0x20809001`, and answers GPC2CLK at twice the clock nvidia-smi
 /// shows [O]. The node answers twice its live 1x clocks there, and twice its GPCCLK rating in
-/// `0x2080a026`. GV100 and GP102 keep their answers.
+/// `0x2080a026`. GV100 keeps its existing 1x answers.
 #[test]
-fn gp100_answers_the_doubled_clock_domains() {
+fn pre_volta_answers_the_doubled_clock_domains() {
     let public_map = |sub: &mut Gp100Subdevice| {
         let mut p = std::vec![0u8; 520];
         p[4] = 3;
@@ -13998,7 +13998,50 @@ fn gp100_answers_the_doubled_clock_domains() {
     // Arch rating (no VBIOS table in the fixture): boost 1328 MHz.
     assert_eq!(vpstate_boost(&mut p100), (2_656_000, 1_328_000));
 
-    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1320_00a1, 0x1b06_10de)] {
+    // GP100 without a usable sample: VIDEO keeps the observed P100 SYS2CLK even when
+    // 0x137198 bit 27 reads clear, because the P100 fallback list has no NVDCLK.
+    p100.facts().live_video_sys2clk = Some(false);
+    assert_eq!(public_map(&mut p100)[2], (0x8000, 0, 50));
+    assert_eq!(domains(&mut p100), [0x002d_f030, 0x0029_f000]);
+    // With a usable sample that keeps NVDCLK (0x137f20 bit 14 set), stock's NVDCLK mapping is
+    // used and the computed list holds it.
+    p100.facts().live_pre_volta_clock_registers = Some([0x130f_d987, 0x3, 0x3]);
+    assert_eq!(public_map(&mut p100)[2], (0x10_0000, 1, 100));
+    assert_ne!(domains(&mut p100)[0] & 0x10_0000, 0);
+    // A present but unusable sample (an all-zero 0x137f20 trims GPC2CLK) is treated as missing:
+    // VIDEO keeps SYS2CLK and the observed P100 lists stay.
+    p100.facts().live_pre_volta_clock_registers = Some([0, 0x3, 0x3]);
+    p100.facts().live_video_sys2clk = Some(false);
+    assert_eq!(public_map(&mut p100)[2], (0x8000, 0, 50));
+    assert_eq!(domains(&mut p100), [0x002d_f030, 0x0029_f000]);
+    p100.facts().live_pre_volta_clock_registers = None;
+    p100.facts().live_video_sys2clk = None;
+
+    // A Maxwell sample that trims MCLK (0x137f24 bit 0 clear) is not usable: MEMORY would name
+    // a domain the list omits, so every control keeps master's 1x answers.
+    {
+        let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
+        gm107.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x2, 0x3]);
+        gm107.facts().live_video_sys2clk = Some(true);
+        assert_eq!(public_map(&mut gm107)[0], (0x1, 1, 100));
+        assert_eq!(domains(&mut gm107), [0x003c_0037, 0x0038_0037]);
+    }
+
+    // Stock clears MCLK from both lists when the GPU's simulation properties are set; the gate
+    // uses the same inputs as the reply, so such a sample is not usable either.
+    {
+        let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
+        gm107.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
+        gm107.facts().live_video_sys2clk = Some(true);
+        assert_eq!(domains(&mut gm107), [0x000d_d030, 0x0009_d030]);
+        gm107.facts().props.simulation[3] = true;
+        assert_eq!(public_map(&mut gm107)[0], (0x1, 1, 100));
+        assert_eq!(domains(&mut gm107), [0x003c_0037, 0x0038_0037]);
+    }
+
+    // GV100 (Tesla V100) keeps the 1x model.
+    {
+        let (boot0, pci) = (0x1400_00a1, 0x1db5_10de);
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         set_live(&mut other);
         assert_eq!(
@@ -14015,6 +14058,177 @@ fn gp100_answers_the_doubled_clock_domains() {
         let boost = GpuFacts::arch_clock_defaults(boot0).1;
         assert_eq!(vpstate_boost(&mut other), (0, boost), "{boot0:#x}");
     }
+
+    // GM107 before any live clock sample: the 1x fallback answers GPC2CLK nowhere, including
+    // the virtual P-state (0x2080a026), because 0x20809001 does not list it.
+    {
+        let boot0 = 0x1170_00a1;
+        let mut gm107 = Gp100Subdevice::with_chip(boot0, 0x13c2_10de);
+        assert_eq!(domains(&mut gm107), [0x003c_0037, 0x0038_0037]);
+        assert_eq!(public_map(&mut gm107)[0], (0x1, 1, 100));
+        let boost = GpuFacts::arch_clock_defaults(boot0).1;
+        assert_eq!(vpstate_boost(&mut gm107), (0, boost));
+    }
+
+    // Issue #371's GTX 1080 Ti (GP102): stock maps GRAPHICS to GPC2CLK, and at
+    // 139 MHz returns 278 MHz from 0x20809004.
+    let mut gp102 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de);
+    gp102.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
+    gp102.facts().vbios_programmable_clock_domains = Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS);
+    gp102.facts().fb_geo = Some(super::gpu::FbGeometry {
+        bus_width: 256,
+        ram_type: 0x10, // NV2080_CTRL_FB_INFO_RAM_TYPE_GDDR5X (GTX 1080 Ti)
+        fbp_count: 1,
+        fbp_mask: 1,
+        l2_cache_bytes: 1,
+        ltc_count: 1,
+        lts_count: 1,
+    });
+    set_live(&mut gp102);
+    // Trim registers known but 0x137198 not yet: every control keeps master's 1x answers, so
+    // VIDEO cannot name NVDCLK while the 2x list has trimmed it.
+    assert_eq!(
+        public_map(&mut gp102),
+        [(0x1, 1, 100), (0x10, 1, 100), (0x10_0000, 1, 100)]
+    );
+    assert_eq!(domains(&mut gp102), [0x003c_0037, 0x0038_0037]);
+    gp102.facts().live_video_sys2clk = Some(true);
+    assert_eq!(domains(&mut gp102), [0x002d_d030, 0x0029_d010]);
+    assert_eq!(
+        public_map(&mut gp102),
+        [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
+    );
+    // VIDEO would name NVDCLK, which this sample trims (0x137f20 bit 14 clear): the sample is
+    // not usable, so every control keeps the 1x answers.
+    gp102.facts().live_video_sys2clk = Some(false);
+    assert_eq!(
+        public_map(&mut gp102),
+        [(0x1, 1, 100), (0x10, 1, 100), (0x10_0000, 1, 100)]
+    );
+    assert_eq!(domains(&mut gp102), [0x003c_0037, 0x0038_0037]);
+    // With NVDCLK present (bit 14 set), stock's VIDEO -> NVDCLK mapping is used and listed.
+    gp102.facts().live_pre_volta_clock_registers = Some([0x130f_d985, 0x3, 0x3]);
+    assert_eq!(
+        public_map(&mut gp102),
+        [(0x1000, 1, 50), (0x10, 1, 100), (0x10_0000, 1, 100)]
+    );
+    assert_ne!(domains(&mut gp102)[0] & 0x10_0000, 0);
+    // An all-zero 0x137f20 read would trim GPC2CLK: not usable, 1x everywhere.
+    gp102.facts().live_pre_volta_clock_registers = Some([0, 0x3, 0x3]);
+    gp102.facts().live_video_sys2clk = Some(true);
+    assert_eq!(public_map(&mut gp102)[0], (0x1, 1, 100));
+    assert_eq!(domains(&mut gp102), [0x003c_0037, 0x0038_0037]);
+    gp102.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
+    let mut issue_371 = std::vec![0u8; 1544];
+    issue_371[4] = 1;
+    issue_371[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+    gp102.facts().live_gpc_khz = 139_000;
+    assert_eq!(gp102.control(CMD_CLK_GET_INFO_V2, &mut issue_371), 0);
+    assert_eq!(word(&issue_371, 16), 278_000);
+    assert_eq!(word(&issue_371, 20), 278_000);
+    assert_eq!(word(&issue_371, 28), 278_000);
+
+    // Maxwell GM107 and Pascal GP106 use the same public 2x mapping.
+    for (boot0, pci) in [(0x1170_00a1, 0x13c2_10de), (0x1360_00a1, 0x1c03_10de)] {
+        let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        other.facts().live_pre_volta_clock_registers = Some([0x130f_9985, 0x3, 0x3]);
+        // Our GM107 stock trace reads 0x137198 = 0x08000003 (bit 27 set).
+        other.facts().live_video_sys2clk = Some(true);
+        if boot0 == 0x1360_00a1 {
+            other.facts().vbios_programmable_clock_domains = Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS);
+        }
+        assert_eq!(
+            public_map(&mut other),
+            [(0x1000, 1, 50), (0x10, 1, 100), (0x8000, 0, 50)]
+        );
+        let expected = if boot0 == 0x1360_00a1 {
+            [0x002d_d030, 0x0029_d000]
+        } else {
+            [0x000d_d030, 0x0009_d030]
+        };
+        assert_eq!(domains(&mut other), expected);
+    }
+    assert_eq!(
+        super::gpu::pre_volta_sys2clk_from_ptrim(1 << 27),
+        Some(true)
+    );
+    assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(0), Some(false));
+    assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(0xbadf_0000), None);
+    assert_eq!(super::gpu::pre_volta_sys2clk_from_ptrim(u32::MAX), None);
+}
+
+const PASCAL_GDDR5_CLOCK_DOMAIN_IDS: u64 = (1 << 5)
+    | (1 << 7)
+    | (1 << 13)
+    | (1 << 14)
+    | (1 << 15)
+    | (1 << 16)
+    | (1 << 19)
+    | (1 << 20)
+    | (1 << 26);
+
+#[test]
+fn pre_volta_clock_masks_follow_stock_trim_and_fallback_together() {
+    let regs = [0x130f_9985, 0x3, 0x3];
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks(regs, false, 0, false, None),
+        (0x000d_d030, 0x0009_d030)
+    );
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks(regs, true, 8, false, None),
+        (0x002d_d030, 0x0029_d030)
+    );
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks(
+            regs,
+            true,
+            0x08, // NV2080_CTRL_FB_INFO_RAM_TYPE_GDDR5
+            false,
+            Some(PASCAL_GDDR5_CLOCK_DOMAIN_IDS),
+        ),
+        (0x002d_d030, 0x0029_d010)
+    );
+    assert_ne!(0x002d_d030 & 0x1000, 0);
+    let p100_ids = PASCAL_GDDR5_CLOCK_DOMAIN_IDS | (1u64 << 21);
+    // P100 RE inference: 0x137f20 bit 1 is set and bit 14 is clear. The synthetic
+    // 0x137f28 bit 0 keeps HOSTCLK in ALL; the observed P100 masks then follow rules 1-4.
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks([0x1987, 1, 1], true, 0x0f, false, Some(p100_ids)),
+        (0x002d_f030, 0x0029_f000)
+    );
+    let mut fused = regs;
+    fused[0] &= !1;
+    assert_eq!(
+        super::gpu::pre_volta_clock_domain_masks(fused, false, 0, false, None).0 & 0x1000,
+        0
+    );
+
+    // Missing/failed reads keep the master 1x list and mapping paired: graphics is public bit 1,
+    // so the listed domain remains present. Its 0x20809004 1x answer is also not doubled.
+    let mut failed = Gp100Subdevice::with_chip(0x1170_00a1, 0x13c2_10de);
+    let mut domains = std::vec![0u8; 8];
+    assert_eq!(failed.control(CMD_CLK_GET_DOMAINS, &mut domains), 0);
+    let all = word(&domains, 0);
+    let mut map = std::vec![0u8; 520];
+    map[4] = 1;
+    map[8..12].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(failed.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut map), 0);
+    assert_eq!(word(&map, 12), 1);
+    assert_ne!(all & word(&map, 12), 0);
+    failed.facts().live_gpc_khz = 139_000;
+    let mut info = std::vec![0u8; 1544];
+    info[4] = 1;
+    info[12..16].copy_from_slice(&word(&map, 12).to_le_bytes());
+    assert_eq!(failed.control(CMD_CLK_GET_INFO_V2, &mut info), 0);
+    assert_eq!(word(&info, 16), 139_000);
+    assert_eq!(
+        super::gpu::pre_volta_clock_registers_from_words([0xbadf_0000, 0, 0]),
+        None
+    );
+    assert_eq!(
+        super::gpu::pre_volta_clock_registers_from_words([0, u32::MAX, 0]),
+        None
+    );
 }
 
 /// GP100's clock tables: NVML finds a domain's P0 entry (`0x2080a0a7` / `0x2080a0a8`) and its

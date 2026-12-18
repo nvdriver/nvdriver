@@ -635,31 +635,152 @@ pub fn read_prom_perf_test_spec(mut rd32: impl FnMut(u64) -> u32) -> Option<Perf
     Some(PerfTestSpec { reply })
 }
 
-/// Decodes the Clock Domains 3.0/3.5 header (`BIT 'C'[2]`, `clocksHAL` at `+4`, `_nv059905rm`),
-/// returning `(cptr, gpc_idx, gpc_div2, mclk_idx)`.
+struct PromClocksTableHeader {
+    pointer: u32,
+    version: u8,
+    header_bytes: u32,
+    entry_bytes: u32,
+    entry_count: u32,
+    clocks_hal: u8,
+}
+
+/// Reads the shared Clock Domains 3.0/3.5 header fields (`BIT 'C'[2]`, `_nv059905rm`).
+fn prom_clocks_table_header(
+    rd32: &mut impl FnMut(u64) -> u32,
+    clocks_table_raw: u32,
+    image0_end: u32,
+    expansion_delta: u32,
+) -> Option<PromClocksTableHeader> {
+    let cptr = adjust_prom_ptr(clocks_table_raw, image0_end, expansion_delta)?;
+    if cptr.checked_add(5)? > PROM_BYTES {
+        return None;
+    }
+    let version = prom_u8(rd32, cptr);
+    let header_bytes = u32::from(prom_u8(rd32, cptr + 1));
+    if !matches!(version, 0x10 | 0x35) || header_bytes < 5 {
+        return None;
+    }
+    Some(PromClocksTableHeader {
+        pointer: cptr,
+        version,
+        header_bytes,
+        entry_bytes: u32::from(prom_u8(rd32, cptr + 2)),
+        entry_count: u32::from(prom_u8(rd32, cptr + 3)),
+        clocks_hal: prom_u8(rd32, cptr + 4),
+    })
+}
+
+/// The stock `_nv059905rm` internal domain IDs for Pascal ClockManager HALs 0, 1, and 2.
+/// Rows are indexed by Clocks Table entry number; the final 0 in HAL 2 is padding only.
+const PASCAL_CLOCK_DOMAIN_HAL_IDS: [[u8; 10]; 3] = [
+    [13, 14, 21, 5, 15, 16, 20, 19, 7, 26],
+    [13, 14, 21, 5, 15, 16, 20, 19, 7, 26],
+    [13, 14, 5, 15, 16, 20, 19, 7, 26, 0],
+];
+const PASCAL_CLOCK_DOMAIN_HAL_LENGTHS: [usize; 3] = [10, 10, 9];
+
+/// Returns the internal bits for the Clocks Table entries stock turns into domain objects.
+/// Stock `_nv013024rm` builds an object for usage 0 (FIXED), 1 (MASTER) or 2 (SLAVE). At the
+/// first entry with any other low-five-bit usage it logs and returns success without building
+/// that entry or any later one, so the mask stops there.
+fn pascal_clock_domain_mask_from_usages(clocks_hal: u8, usages: &[u8]) -> Option<u64> {
+    let hal = usize::from(clocks_hal);
+    if hal >= PASCAL_CLOCK_DOMAIN_HAL_IDS.len()
+        || usages.len() > PASCAL_CLOCK_DOMAIN_HAL_LENGTHS[hal]
+    {
+        return None;
+    }
+    let mut mask = 0u64;
+    let mut index = 0usize;
+    while index < usages.len() {
+        if usages[index] & 0x1f > 2 {
+            break;
+        }
+        mask |= 1u64 << PASCAL_CLOCK_DOMAIN_HAL_IDS[hal][index];
+        index += 1;
+    }
+    Some(mask)
+}
+
+/// Reads stock Pascal's programmable clock-domain IDs from BIT C v2's version 0x10 Clocks
+/// Table. Returns `None` when its header, entry array, HAL row, or table bounds are unusable so
+/// callers leave the register-trimmed PROG mask intact. Maxwell uses the P-state 4.0 map and is
+/// intentionally outside this decoder.
+#[inline(never)]
+pub fn read_prom_vbios_pascal_clock_domain_mask(mut rd32: impl FnMut(u64) -> u32) -> Option<u64> {
+    let tables = prom_perf_tables(&mut rd32)?;
+    let header = prom_clocks_table_header(
+        &mut rd32,
+        tables.clocks_table_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    )?;
+    if header.version != 0x10
+        || header.header_bytes < 7
+        || header.entry_bytes < 9
+        || header.entry_count >= 0x20
+        || header.clocks_hal >= 10
+    {
+        return None;
+    }
+    let hal = usize::from(header.clocks_hal);
+    if hal >= PASCAL_CLOCK_DOMAIN_HAL_IDS.len()
+        || header.entry_count as usize > PASCAL_CLOCK_DOMAIN_HAL_LENGTHS[hal]
+    {
+        return None;
+    }
+    let entries = header.pointer.checked_add(header.header_bytes)?;
+    let end = entries.checked_add(header.entry_count.checked_mul(header.entry_bytes)?)?;
+    if end > PROM_BYTES {
+        return None;
+    }
+    let mut usages = [0u8; 0x1f];
+    let mut index = 0u32;
+    while index < header.entry_count {
+        let entry = entries.checked_add(index.checked_mul(header.entry_bytes)?)?;
+        usages[index as usize] = prom_u8(&mut rd32, entry);
+        index += 1;
+    }
+    pascal_clock_domain_mask_from_usages(header.clocks_hal, &usages[..header.entry_count as usize])
+}
+
+/// Fallible-reader form for PCI and ACPI PROM paths. Any failed word read rejects the complete
+/// mask instead of turning missing bytes into a partially valid domain set.
+#[inline(never)]
+pub fn read_prom_vbios_pascal_clock_domain_mask_fallible(
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+) -> Option<u64> {
+    let mut read_failed = false;
+    let mask = read_prom_vbios_pascal_clock_domain_mask(|addr| {
+        rd32(addr).unwrap_or_else(|| {
+            read_failed = true;
+            0
+        })
+    });
+    if read_failed {
+        None
+    } else {
+        mask
+    }
+}
+
+/// Decodes the Clock Domains 3.0/3.5 index map (`BIT 'C'[2]`), returning
+/// `(cptr, gpc_idx, gpc_div2, mclk_idx)`.
 fn prom_clocks_domain_map(
     rd32: &mut impl FnMut(u64) -> u32,
     clocks_table_raw: u32,
     image0_end: u32,
     expansion_delta: u32,
 ) -> Option<(u32, u32, bool, u32)> {
-    let cptr = adjust_prom_ptr(clocks_table_raw, image0_end, expansion_delta)?;
-    if cptr + 5 > PROM_BYTES {
-        return None;
-    }
-    let cver = prom_u8(rd32, cptr);
-    let chsz = prom_u8(rd32, cptr + 1);
-    if !matches!(cver, 0x10 | 0x35) || chsz < 5 {
-        return None;
-    }
-    let clocks_hal = prom_u8(rd32, cptr + 4);
+    let header = prom_clocks_table_header(rd32, clocks_table_raw, image0_end, expansion_delta)?;
+    let clocks_hal = header.clocks_hal;
     let (gpc_idx, gpc_div2, mclk_idx) = match clocks_hal {
         0 | 1 => (0u32, true, 3u32), // GP100/GP102/GP104/GP106: clk[0]=GPC2CLK, clk[3]=MCLK
         2 => (0u32, true, 2u32),     // GP102/GP104/GP107/GP108: clk[0]=GPC2CLK, clk[2]=MCLK
         3..=9 => (0u32, false, 2u32), // GV100+: clk[0]=GPCCLK, clk[2]=MCLK
         _ => return None,
     };
-    Some((cptr, gpc_idx, gpc_div2, mclk_idx))
+    Some((header.pointer, gpc_idx, gpc_div2, mclk_idx))
 }
 
 /// Factory overclock overrides parsed from `BIT 'P'` v2 `+0x98` (v1.0 table).
@@ -4882,6 +5003,83 @@ mod tests {
                 p0_mclk_khz: 6_950_000,
             })
         );
+    }
+
+    fn prom_with_pascal_clock_domains(
+        table_version: u8,
+        header_bytes: u8,
+        entry_bytes: u8,
+        clocks_hal: u8,
+        usages: &[u8],
+    ) -> [u8; 0x600] {
+        let mut prom = [0u8; 0x600];
+        bit_header_at(&mut prom, 0x100, 12, 8, 1, true);
+        prom[0x10c..0x114].copy_from_slice(&[b'C', 2, 12, 0, 0, 3, 0, 0]);
+        prom[0x308..0x30c].copy_from_slice(&0x400u32.to_le_bytes());
+        prom[0x400] = table_version;
+        prom[0x401] = header_bytes;
+        prom[0x402] = entry_bytes;
+        prom[0x403] = usages.len() as u8;
+        prom[0x404] = clocks_hal;
+        let mut i = 0usize;
+        while i < usages.len() {
+            prom[0x400 + usize::from(header_bytes) + i * usize::from(entry_bytes)] = usages[i];
+            i += 1;
+        }
+        prom
+    }
+
+    #[test]
+    fn pascal_clock_domain_ids_follow_clocks_hal_and_valid_usage_entries() {
+        // HAL 2, nine valid entries (usage bits above the low five are ignored).
+        let p40_usages = [0, 1, 2, 0x21, 0x22, 0, 1, 2, 0x40];
+        let p40 = prom_with_pascal_clock_domains(0x10, 7, 9, 2, &p40_usages);
+        let p40_mask = read_prom_vbios_pascal_clock_domain_mask(prom_reader(&p40)).unwrap();
+        let p40_ids = (1u64 << 13)
+            | (1u64 << 14)
+            | (1u64 << 5)
+            | (1u64 << 15)
+            | (1u64 << 16)
+            | (1u64 << 20)
+            | (1u64 << 19)
+            | (1u64 << 7)
+            | (1u64 << 26);
+        assert_eq!(p40_mask, p40_ids);
+        assert_eq!(p40_mask & (1u64 << 6), 0);
+
+        // The first invalid usage ends the table: entries 3.. build no object.
+        let stopped = prom_with_pascal_clock_domains(0x10, 7, 9, 2, &[0, 1, 2, 3, 0, 0, 0, 0, 0]);
+        let stopped_mask = read_prom_vbios_pascal_clock_domain_mask(prom_reader(&stopped)).unwrap();
+        assert_eq!(stopped_mask, (1u64 << 13) | (1u64 << 14) | (1u64 << 5));
+
+        let p100_usages = [0u8; 10];
+        let p100 = prom_with_pascal_clock_domains(0x10, 7, 9, 1, &p100_usages);
+        let p100_mask = read_prom_vbios_pascal_clock_domain_mask(prom_reader(&p100)).unwrap();
+        assert_eq!(p100_mask, p40_mask | (1u64 << 21));
+    }
+
+    #[test]
+    fn pascal_clock_domain_ids_refuse_unknown_or_malformed_tables() {
+        let usages = [0u8; 9];
+        for (version, hsz, esz, hal) in [
+            (0x35, 7, 9, 2),
+            (0x10, 6, 9, 2),
+            (0x10, 7, 8, 2),
+            (0x10, 7, 9, 3),
+        ] {
+            let prom = prom_with_pascal_clock_domains(version, hsz, esz, hal, &usages);
+            assert_eq!(
+                read_prom_vbios_pascal_clock_domain_mask(prom_reader(&prom)),
+                None
+            );
+        }
+        let too_many = [0u8; 10];
+        let prom = prom_with_pascal_clock_domains(0x10, 7, 9, 2, &too_many);
+        assert_eq!(
+            read_prom_vbios_pascal_clock_domain_mask(prom_reader(&prom)),
+            None
+        );
+        assert_eq!(pascal_clock_domain_mask_from_usages(10, &[0]), None);
     }
 
     /// Neither Maxwell decoder nor the Factory OC decoder reads `BIT 'P'+0x98` on a P-state 4.0
