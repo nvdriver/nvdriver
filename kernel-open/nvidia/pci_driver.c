@@ -396,6 +396,14 @@ static void nv_rs_remove(struct pci_dev *pdev)
         }
     }
 #endif
+    {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+        if (lease) {
+            nv_rs_pci_pm_holds_retire_all(lease);
+            nv_rs_pci_put(lease);
+        }
+    }
     nv_rs_gpu_owner_remove(owner);
     nv_rs_open_trace("remove-exit");
 }

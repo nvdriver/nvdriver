@@ -417,8 +417,10 @@ out_unlock:
 
 static void nv_rs_dmabuf_free_priv(struct nv_rs_dmabuf_priv *priv)
 {
-    if (priv->pm_held)
+    if (priv->pm_held) {
+        priv->pm_held = false;
         nv_rs_pci_dev_power_put_autosuspend(priv->pdev);
+    }
     pci_dev_put(priv->pdev);
     kvfree(priv->pins);
     kvfree(priv->extents);
@@ -941,6 +943,20 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev)
         struct dma_buf *dmabuf = priv->dmabuf;
 
         nv_rs_dmabuf_wait_idle(dmabuf, priv);
+        /* Importers are drained and mappings revoked; retire the runtime-PM hold now so a
+         * lingering revoked dma-buf fd from an old binding cannot block RTD3 after rebind. */
+        {
+            bool drop_pm = false;
+
+            mutex_lock(&priv->lock);
+            if (priv->pm_held) {
+                priv->pm_held = false;
+                drop_pm = true;
+            }
+            mutex_unlock(&priv->lock);
+            if (drop_pm)
+                nv_rs_pci_dev_power_put_autosuspend(priv->pdev);
+        }
         /* Nothing reaches the memory any more: its frames may go with the GPU. */
         mutex_lock(&nv_rs_dmabuf_list_lock);
         list_del_init(&priv->list);

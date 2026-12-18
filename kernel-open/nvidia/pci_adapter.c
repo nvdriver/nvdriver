@@ -200,6 +200,9 @@ struct nv_rs_pci {
     unsigned int dma_users;
     bool dma_widen_warned;
 #ifndef NV_RS_PCI_HOST_FIXTURE
+    spinlock_t pm_holds_lock;
+    struct list_head pm_holds;
+    bool pm_holds_retired;
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
 #ifdef CONFIG_PM
@@ -584,6 +587,83 @@ void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p)
     if (!p || !p->pdev)
         return;
     pm_runtime_get_noresume(&p->pdev->dev);
+}
+#endif
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *p, struct nv_rs_pci_pm_hold *hold)
+{
+    unsigned long flags;
+    int error;
+
+    if (!p || !hold)
+        return -EINVAL;
+    INIT_LIST_HEAD(&hold->node);
+    hold->pci = NULL;
+    hold->active = false;
+    if (!nv_rs_pci_get(p))
+        return -ENODEV;
+    error = nv_rs_pci_power_get(p);
+    if (error) {
+        nv_rs_pci_put(p);
+        return error;
+    }
+    spin_lock_irqsave(&p->pm_holds_lock, flags);
+    if (p->pm_holds_retired) {
+        spin_unlock_irqrestore(&p->pm_holds_lock, flags);
+        nv_rs_pci_power_put(p);
+        nv_rs_pci_put(p);
+        return -ENODEV;
+    }
+    hold->pci = p;
+    hold->active = true;
+    list_add_tail(&hold->node, &p->pm_holds);
+    spin_unlock_irqrestore(&p->pm_holds_lock, flags);
+    return 0;
+}
+
+void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold)
+{
+    struct nv_rs_pci *p;
+    unsigned long flags;
+    bool drop_pm = false;
+
+    if (!hold)
+        return;
+    p = hold->pci;
+    if (!p)
+        return;
+    hold->pci = NULL;
+    spin_lock_irqsave(&p->pm_holds_lock, flags);
+    if (hold->active) {
+        hold->active = false;
+        list_del_init(&hold->node);
+        drop_pm = true;
+    }
+    spin_unlock_irqrestore(&p->pm_holds_lock, flags);
+    if (drop_pm)
+        nv_rs_pci_power_put_autosuspend(p);
+    nv_rs_pci_put(p);
+}
+
+void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *p)
+{
+    struct nv_rs_pci_pm_hold *hold, *tmp;
+    unsigned long flags;
+    unsigned int retired = 0;
+
+    if (!p)
+        return;
+    spin_lock_irqsave(&p->pm_holds_lock, flags);
+    p->pm_holds_retired = true;
+    list_for_each_entry_safe(hold, tmp, &p->pm_holds, node) {
+        hold->active = false;
+        list_del_init(&hold->node);
+        retired++;
+    }
+    spin_unlock_irqrestore(&p->pm_holds_lock, flags);
+    while (retired--)
+        nv_rs_pci_power_put(p);
 }
 #endif
 
@@ -1053,6 +1133,11 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     atomic_set(&p->pm_runtime_err_seq, 0);
     atomic_set(&p->pm_runtime_err_done_seq, 0);
     p->pm_runtime_err_can_retry = NULL;
+#endif
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    spin_lock_init(&p->pm_holds_lock);
+    INIT_LIST_HEAD(&p->pm_holds);
+    p->pm_holds_retired = false;
 #endif
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);

@@ -1609,11 +1609,16 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
     return nv_rs_gpu_first_open(&owner->key);
 }
 
+struct nv_rs_gpu_open_file {
+    struct nv_rs_pci_pm_hold pm_hold;
+};
+
 static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *pci;
+    struct nv_rs_gpu_open_file *open_file;
     int error;
 
     if (!device)
@@ -1622,35 +1627,41 @@ static int open_gpu(struct inode *inode, struct file *file)
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
-    error = nv_rs_pci_power_get(pci);
-    if (error) {
+    open_file = kzalloc(sizeof(*open_file), GFP_KERNEL);
+    if (!open_file) {
         nv_rs_pci_put(pci);
+        return -ENOMEM;
+    }
+    error = nv_rs_pci_pm_hold_acquire(pci, &open_file->pm_hold);
+    nv_rs_pci_put(pci);
+    if (error) {
+        kfree(open_file);
         return error;
     }
     if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
-        nv_rs_pci_power_put_autosuspend(pci);
-        nv_rs_pci_put(pci);
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
         return -EBUSY;
     }
     error = open_gpu_locked(owner);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     if (error) {
-        nv_rs_pci_power_put_autosuspend(pci);
-        nv_rs_pci_put(pci);
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
         return error;
     }
-    file->private_data = pci;
+    file->private_data = open_file;
     return 0;
 }
 
 static int release_gpu(struct inode *inode, struct file *file)
 {
-    struct nv_rs_pci *pci = file->private_data;
+    struct nv_rs_gpu_open_file *open_file = file->private_data;
 
-    if (pci) {
-        nv_rs_pci_power_put_autosuspend(pci);
-        nv_rs_pci_put(pci);
+    if (open_file) {
         file->private_data = NULL;
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
     }
     return 0;
 }
