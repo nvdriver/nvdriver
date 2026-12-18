@@ -129,7 +129,7 @@ release's own. 621.73.03 against 620.85.02 lists no item of its own, but carries
 Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
 `cargo test --workspace`, `make modules`, and the full gate `sh tools/validate_all.sh` (every step, the `live` one
-included: AGENTS.md section 1.4). The offline gate `prepare` runs (`validate_all.sh --offline`) does not replace it.
+included: AGENTS.md section 1.5). The offline gate `prepare` runs (`validate_all.sh --offline`) does not replace it.
 The offline gate includes EDU guest boots. Before running `prepare`, install BusyBox
 (the initramfs builder prefers `busybox.static` when available) and ensure
 `qemu-system-x86_64`, `flock` (util-linux or BusyBox), `ldd`, `cpio`, and `gzip` are on PATH.
