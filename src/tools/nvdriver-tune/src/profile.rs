@@ -128,8 +128,17 @@ pub struct GpuProfile {
     /// True when an HBM demotion was persisted durably before sysfs application succeeded.
     pub pending_sync_hbm: bool,
     /// True when a crash-recovered HBM target has not yet been confirmed on live hardware;
-    /// skips autonomous backoff detection until hardware reaches `hbm_ndiv` or reports a fault.
+    /// skips autonomous backoff detection only while hardware is still waiting at its pre-apply
+    /// baseline clock (before the driver's quiescent tick applies `hbm_ndiv`).
     pub pending_confirm_hbm: bool,
+    /// Pre-apply live HBM NDIV observed when an unconfirmed crash-recovery target was submitted
+    /// (`0` = unknown). Any live rung `< hbm_ndiv` that differs from this baseline indicates the
+    /// driver already switched clocks and backed off.
+    pub pending_confirm_hbm_baseline: u16,
+    /// Kernel boot UUID when an unconfirmed crash-recovery HBM target was submitted to sysfs.
+    pub pending_confirm_hbm_boot_id: Option<String>,
+    /// Monotonic timestamp (µs) when an unconfirmed crash-recovery HBM target was submitted.
+    pub pending_confirm_hbm_ts_us: Option<u64>,
     /// True when a GPC demotion was persisted durably before sysfs application succeeded.
     pub pending_sync_gpc: bool,
     /// Old PCI BDFs whose kernel map entries must be retired after this card moved slots;
@@ -161,6 +170,9 @@ impl GpuProfile {
             pending_restore_gpc: None,
             pending_sync_hbm: false,
             pending_confirm_hbm: false,
+            pending_confirm_hbm_baseline: 0,
+            pending_confirm_hbm_boot_id: None,
+            pending_confirm_hbm_ts_us: None,
             pending_sync_gpc: false,
             pending_retire_bdfs: Vec::new(),
             demotions: 0,
@@ -181,6 +193,55 @@ impl GpuProfile {
         if gpu.uuid.is_some() {
             self.uuid = gpu.uuid.clone();
         }
+    }
+
+    /// Clears `pending_confirm_hbm` and its pre-apply baseline/submission metadata.
+    pub fn clear_pending_confirm_hbm(&mut self) {
+        self.pending_confirm_hbm = false;
+        self.pending_confirm_hbm_baseline = 0;
+        self.pending_confirm_hbm_boot_id = None;
+        self.pending_confirm_hbm_ts_us = None;
+    }
+
+    /// Stamps `pending_confirm_hbm` with the pre-apply live HBM rung and current boot/monotonic
+    /// submission time so later runs can distinguish a not-yet-applied write from autonomous
+    /// driver backoff.
+    pub fn stamp_pending_confirm_hbm(
+        &mut self,
+        baseline_ndiv: u16,
+        boot_id: Option<String>,
+        ts_us: Option<u64>,
+    ) {
+        self.pending_confirm_hbm = true;
+        self.pending_confirm_hbm_baseline = baseline_ndiv;
+        if let (Some(boot), Some(ts)) = (boot_id.filter(|b| !b.is_empty()), ts_us) {
+            self.pending_confirm_hbm_boot_id = Some(boot);
+            self.pending_confirm_hbm_ts_us = Some(ts);
+        } else {
+            self.pending_confirm_hbm_boot_id = None;
+            self.pending_confirm_hbm_ts_us = None;
+        }
+    }
+
+    /// True if `grace_us` has elapsed in the same boot since the unconfirmed HBM target was
+    /// submitted to sysfs.
+    pub fn pending_confirm_hbm_grace_elapsed(
+        &self,
+        cur_boot_id: Option<&str>,
+        cur_ts_us: Option<u64>,
+        grace_us: u64,
+    ) -> bool {
+        let Some(cur_boot) = cur_boot_id.filter(|b| !b.is_empty()) else {
+            return false;
+        };
+        let (Some(sub_boot), Some(sub_ts), Some(now_ts)) = (
+            self.pending_confirm_hbm_boot_id.as_deref(),
+            self.pending_confirm_hbm_ts_us,
+            cur_ts_us,
+        ) else {
+            return false;
+        };
+        sub_boot == cur_boot && now_ts.saturating_sub(sub_ts) >= grace_us
     }
 
     /// True if `ndiv` is strictly below any previously failed HBM rung.
@@ -236,12 +297,13 @@ impl GpuProfile {
                             // mistakes a stale map/stock clock for autonomous backoff on `next`
                             // before the driver's quiescent tick actually applies it.
                             self.pending_restore_hbm = Some(RestoreTarget::Set(next));
+                            self.clear_pending_confirm_hbm();
                             self.pending_confirm_hbm = true;
                         }
                         _ => {
                             self.hbm_ndiv = 0;
                             self.pending_restore_hbm = Some(RestoreTarget::Remove);
-                            self.pending_confirm_hbm = false;
+                            self.clear_pending_confirm_hbm();
                             exhausted = true;
                         }
                     }
@@ -324,7 +386,7 @@ impl GpuProfile {
                 self.hbm_ndiv = next;
                 // A newer non-terminal HBM demotion supersedes any stale interrupted-probe restore.
                 self.pending_restore_hbm = None;
-                self.pending_confirm_hbm = false;
+                self.clear_pending_confirm_hbm();
                 self.status = ProfileStatus::Demoted;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -337,7 +399,7 @@ impl GpuProfile {
                 }
                 self.hbm_ndiv = 0;
                 self.pending_restore_hbm = Some(RestoreTarget::Remove);
-                self.pending_confirm_hbm = false;
+                self.clear_pending_confirm_hbm();
                 self.status = ProfileStatus::Failed;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -692,6 +754,9 @@ impl ProfileStore {
                         pending_restore_gpc: None,
                         pending_sync_hbm: false,
                         pending_confirm_hbm: false,
+                        pending_confirm_hbm_baseline: 0,
+                        pending_confirm_hbm_boot_id: None,
+                        pending_confirm_hbm_ts_us: None,
                         pending_sync_gpc: false,
                         pending_retire_bdfs: Vec::new(),
                         demotions: 0,
@@ -958,6 +1023,33 @@ impl ProfileStore {
                     prof.pending_confirm_hbm =
                         parse_bool_field(val, line_no, "pending_confirm_hbm")?;
                 }
+                "pending_confirm_hbm_baseline" => {
+                    prof.pending_confirm_hbm_baseline = val.parse::<u16>().map_err(|_| {
+                        parse_err(
+                            line_no,
+                            format!("invalid pending_confirm_hbm_baseline: {val:?}"),
+                        )
+                    })?;
+                }
+                "pending_confirm_hbm_boot_id" => {
+                    prof.pending_confirm_hbm_boot_id = if val.is_empty() || val == "none" {
+                        None
+                    } else {
+                        Some(val.to_string())
+                    };
+                }
+                "pending_confirm_hbm_ts_us" => {
+                    prof.pending_confirm_hbm_ts_us = if val.is_empty() || val == "none" {
+                        None
+                    } else {
+                        Some(val.parse::<u64>().map_err(|_| {
+                            parse_err(
+                                line_no,
+                                format!("invalid pending_confirm_hbm_ts_us: {val:?}"),
+                            )
+                        })?)
+                    };
+                }
                 "pending_sync_gpc" => {
                     prof.pending_sync_gpc = parse_bool_field(val, line_no, "pending_sync_gpc")?;
                 }
@@ -1126,6 +1218,21 @@ impl ProfileStore {
             }
             if p.pending_confirm_hbm {
                 out.push_str("pending_confirm_hbm = true\n");
+                if p.pending_confirm_hbm_baseline != 0 {
+                    out.push_str(&format!(
+                        "pending_confirm_hbm_baseline = {}\n",
+                        p.pending_confirm_hbm_baseline
+                    ));
+                }
+                if let (Some(boot), Some(ts)) = (
+                    p.pending_confirm_hbm_boot_id
+                        .as_deref()
+                        .filter(|b| !b.is_empty()),
+                    p.pending_confirm_hbm_ts_us,
+                ) {
+                    out.push_str(&format!("pending_confirm_hbm_boot_id = {boot}\n"));
+                    out.push_str(&format!("pending_confirm_hbm_ts_us = {ts}\n"));
+                }
             }
             if p.pending_sync_gpc {
                 out.push_str("pending_sync_gpc = true\n");
@@ -1500,5 +1607,48 @@ testing_ndiv = 82
         prof_bl.hbm_min_bad_ndiv = 65;
         assert_eq!(prof_bl.demote_hbm(None, None), None);
         assert_eq!(prof_bl.hbm_ndiv, 0);
+    }
+
+    #[test]
+    fn pending_confirm_hbm_metadata_round_trips_and_clears() {
+        let mut store = ProfileStore::new();
+        let mut prof = GpuProfile::new_for_gpu(&sample_gpu());
+        prof.hbm_ndiv = 78;
+        prof.stamp_pending_confirm_hbm(65, Some("boot-uuid-1".into()), Some(12_345_678));
+        assert!(prof.pending_confirm_hbm);
+        assert!(prof.pending_confirm_hbm_grace_elapsed(
+            Some("boot-uuid-1"),
+            Some(22_345_678),
+            10_000_000,
+        ));
+        assert!(!prof.pending_confirm_hbm_grace_elapsed(
+            Some("boot-uuid-1"),
+            Some(22_345_677),
+            10_000_000,
+        ));
+        assert!(!prof.pending_confirm_hbm_grace_elapsed(
+            Some("boot-uuid-2"),
+            Some(99_999_999),
+            10_000_000,
+        ));
+        store.profiles.insert(prof.id.clone(), prof);
+
+        let text = store.serialize();
+        let parsed = ProfileStore::parse(&text).unwrap();
+        let p = parsed.profiles.get(&sample_gpu().id).unwrap();
+        assert!(p.pending_confirm_hbm);
+        assert_eq!(p.pending_confirm_hbm_baseline, 65);
+        assert_eq!(
+            p.pending_confirm_hbm_boot_id.as_deref(),
+            Some("boot-uuid-1")
+        );
+        assert_eq!(p.pending_confirm_hbm_ts_us, Some(12_345_678));
+
+        let mut cleared = p.clone();
+        cleared.clear_pending_confirm_hbm();
+        assert!(!cleared.pending_confirm_hbm);
+        assert_eq!(cleared.pending_confirm_hbm_baseline, 0);
+        assert_eq!(cleared.pending_confirm_hbm_boot_id, None);
+        assert_eq!(cleared.pending_confirm_hbm_ts_us, None);
     }
 }

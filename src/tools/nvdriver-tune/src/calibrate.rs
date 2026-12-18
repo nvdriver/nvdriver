@@ -28,9 +28,18 @@ pub const MAX_IDLE_UTIL_PCT: u32 = 5;
 /// Half of the smallest GV100 HBM rung gap (`67 - 65 = 27 MHz`) is 13.5 MHz -> ±10 MHz uniquely
 /// distinguishes every HBM rung.
 pub const HBM_CLOCK_TOL_MHZ: f32 = 10.0;
+/// Grace window (10 s, well beyond the driver's 1 Hz quiescent HBM apply tick) after submitting
+/// an unconfirmed crash-recovery HBM target before an idle GPU still sitting at its pre-apply
+/// baseline clock is settled and treated as backed off / refused.
+const PENDING_CONFIRM_HBM_GRACE_US: u64 = 10_000_000;
 /// Half of the smallest GV100 GPC rung gap (`184 - 180 = 30 MHz`) is 15 MHz -> ±12 MHz uniquely
 /// distinguishes every GPC rung.
 pub const GPC_CLOCK_TOL_MHZ: f32 = 12.0;
+
+fn hbm_clock_matches_target(family: GpuFamily, live_mhz: u32, target_ndiv: u16) -> bool {
+    let expected = family.hbm_ndiv_to_mhz(target_ndiv);
+    (live_mhz as f32 - expected).abs() <= HBM_CLOCK_TOL_MHZ
+}
 
 /// Returns true if `gpu` matches an optional `--gpu <bdf|id>` CLI filter.
 pub fn matches_gpu_filter(gpu: &DiscoveredGpu, filter: Option<&str>) -> bool {
@@ -318,11 +327,10 @@ impl TuneBackend for LinuxBackend {
             ClockDomain::Hbm => {
                 // GV100 applies live HBM map writes on its next quiescent 1 Hz tick; poll hwmon
                 // up to `settle_duration` so we catch the applied clock without wasting time.
-                let expected = gpu.family.hbm_ndiv_to_mhz(target_ndiv);
                 let deadline = Instant::now() + self.settle_duration;
                 while Instant::now() < deadline {
                     if let Some(mhz) = self.read_hwmon(&gpu.bdf).mem_clock_mhz {
-                        if (mhz as f32 - expected).abs() <= HBM_CLOCK_TOL_MHZ {
+                        if hbm_clock_matches_target(gpu.family, mhz, target_ndiv) {
                             break;
                         }
                     }
@@ -746,12 +754,22 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     let mut applied = 0usize;
     let mut store_dirty = false;
     let mut pre_write_dirty = false;
+    #[derive(Clone, Copy)]
+    enum ConfirmHbmPostCommit {
+        None,
+        Clear,
+        Stamp {
+            baseline_ndiv: u16,
+            require_commit: bool,
+        },
+    }
     struct ClearedMarkers {
         gpu_id: String,
         clear_hbm_restore: bool,
         clear_gpc_restore: bool,
         clear_sync_hbm: bool,
         clear_sync_gpc: bool,
+        confirm_hbm: ConfirmHbmPostCommit,
         hbm_param: Option<&'static str>,
     }
     let mut cleared_markers: Vec<ClearedMarkers> = Vec::new();
@@ -874,6 +892,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
         let mut clear_gpc_restore = false;
         let mut clear_sync_hbm = false;
         let mut clear_sync_gpc = false;
+        let mut confirm_hbm = ConfirmHbmPostCommit::None;
         let mut gpu_applied = false;
 
         if let Some(hbm_param) = gpu.family.hbm_map_param() {
@@ -887,9 +906,29 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                     match effective_restore {
                         RestoreTarget::Remove => {
                             map.remove_exact(&gpu.bdf);
+                            if prof.pending_confirm_hbm {
+                                confirm_hbm = ConfirmHbmPostCommit::Clear;
+                            }
                         }
                         RestoreTarget::Set(v) => {
                             map.set_exact(&gpu.bdf, v)?;
+                            if prof.pending_confirm_hbm {
+                                if v == 0 {
+                                    confirm_hbm = ConfirmHbmPostCommit::Clear;
+                                } else {
+                                    let baseline_ndiv = backend
+                                        .read_hwmon(&gpu.bdf)
+                                        .mem_clock_mhz
+                                        .and_then(|mhz| {
+                                            gpu.family.hbm_rung_for_mhz(mhz, HBM_CLOCK_TOL_MHZ)
+                                        })
+                                        .unwrap_or(0);
+                                    confirm_hbm = ConfirmHbmPostCommit::Stamp {
+                                        baseline_ndiv,
+                                        require_commit: false,
+                                    };
+                                }
+                            }
                         }
                     }
                     // Never force a rewrite of an identical shared HBM map during a filtered
@@ -908,24 +947,101 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                     let cur_effective = initial_maps
                         .get(hbm_param)
                         .and_then(|m| m.effective_value(&gpu.bdf));
-                    // Detect autonomous driver backoff ONLY when the kernel's effective sysfs map
+                    // Detect autonomous driver backoff when the kernel's effective sysfs map
                     // entry (last matching selector, matching `hbm_clock.rs`) is at or above
-                    // `prof.hbm_ndiv` AND the target is not still awaiting first hardware
-                    // confirmation (`pending_confirm_hbm`, e.g. after crash recovery stepped down
-                    // before the driver's quiescent tick applied the new rung).
+                    // `prof.hbm_ndiv`. While `pending_confirm_hbm` is active (crash recovery
+                    // stepped down to an untested rung), require two-sided confirmation before
+                    // clearing protection, but still end protection and allow backoff if the
+                    // live clock moved off its pre-apply baseline to a rung below target or
+                    // remained below target after an idle settle past the apply grace window.
                     let mut observed_backoff = false;
+                    let mut allow_backoff_check = !prof.pending_confirm_hbm;
+                    let mut sampled_live_mhz: Option<u32> = None;
                     if prof.pending_confirm_hbm {
-                        if let Some(live_mhz) = backend.read_hwmon(&gpu.bdf).mem_clock_mhz {
-                            let expected = gpu.family.hbm_ndiv_to_mhz(prof.hbm_ndiv);
-                            if (live_mhz as f32) >= expected - HBM_CLOCK_TOL_MHZ {
-                                prof.pending_confirm_hbm = false;
+                        sampled_live_mhz = backend.read_hwmon(&gpu.bdf).mem_clock_mhz;
+                        if let Some(live_mhz) = sampled_live_mhz {
+                            if hbm_clock_matches_target(gpu.family, live_mhz, prof.hbm_ndiv) {
+                                prof.clear_pending_confirm_hbm();
                                 store_dirty = true;
+                            } else if cur_effective == Some(prof.hbm_ndiv) {
+                                let expected = gpu.family.hbm_ndiv_to_mhz(prof.hbm_ndiv);
+                                if (live_mhz as f32) < expected - HBM_CLOCK_TOL_MHZ {
+                                    let live_rung =
+                                        gpu.family.hbm_rung_for_mhz(live_mhz, HBM_CLOCK_TOL_MHZ);
+                                    let moved_off_baseline = live_rung.is_some_and(|r| {
+                                        r < prof.hbm_ndiv
+                                            && if prof.pending_confirm_hbm_baseline != 0 {
+                                                r != prof.pending_confirm_hbm_baseline
+                                            } else {
+                                                r > gpu.family.stock_hbm_ndiv()
+                                            }
+                                    });
+                                    if moved_off_baseline {
+                                        prof.clear_pending_confirm_hbm();
+                                        store_dirty = true;
+                                        allow_backoff_check = true;
+                                    } else if !backend.is_gpu_busy(gpu) {
+                                        let cur_boot = backend.current_boot_id();
+                                        let cur_ts = backend.current_kmsg_ts_us();
+                                        let has_valid_cur_clock =
+                                            cur_boot.as_deref().is_some_and(|b| !b.is_empty())
+                                                && cur_ts.is_some();
+                                        if has_valid_cur_clock
+                                            && (prof.pending_confirm_hbm_boot_id.is_none()
+                                                || prof.pending_confirm_hbm_ts_us.is_none()
+                                                || prof.pending_confirm_hbm_boot_id.as_deref()
+                                                    != cur_boot.as_deref())
+                                        {
+                                            prof.stamp_pending_confirm_hbm(
+                                                live_rung
+                                                    .unwrap_or(prof.pending_confirm_hbm_baseline),
+                                                cur_boot,
+                                                cur_ts,
+                                            );
+                                            store_dirty = true;
+                                        } else if prof.pending_confirm_hbm_grace_elapsed(
+                                            cur_boot.as_deref(),
+                                            cur_ts,
+                                            PENDING_CONFIRM_HBM_GRACE_US,
+                                        ) {
+                                            backend.settle_clock_change(
+                                                gpu,
+                                                ClockDomain::Hbm,
+                                                prof.hbm_ndiv,
+                                            );
+                                            sampled_live_mhz =
+                                                backend.read_hwmon(&gpu.bdf).mem_clock_mhz;
+                                            if let Some(after_mhz) = sampled_live_mhz {
+                                                if hbm_clock_matches_target(
+                                                    gpu.family,
+                                                    after_mhz,
+                                                    prof.hbm_ndiv,
+                                                ) {
+                                                    prof.clear_pending_confirm_hbm();
+                                                    store_dirty = true;
+                                                } else if !backend.is_gpu_busy(gpu)
+                                                    && (after_mhz as f32)
+                                                        < expected - HBM_CLOCK_TOL_MHZ
+                                                {
+                                                    prof.clear_pending_confirm_hbm();
+                                                    store_dirty = true;
+                                                    allow_backoff_check = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                    } else if cur_effective.is_some_and(|cur| {
-                        cur == prof.hbm_ndiv || (prof.pending_sync_hbm && cur >= prof.hbm_ndiv)
-                    }) {
-                        if let Some(live_mhz) = backend.read_hwmon(&gpu.bdf).mem_clock_mhz {
+                    }
+                    if allow_backoff_check
+                        && cur_effective.is_some_and(|cur| {
+                            cur == prof.hbm_ndiv || (prof.pending_sync_hbm && cur >= prof.hbm_ndiv)
+                        })
+                    {
+                        let live_mhz_opt =
+                            sampled_live_mhz.or_else(|| backend.read_hwmon(&gpu.bdf).mem_clock_mhz);
+                        if let Some(live_mhz) = live_mhz_opt {
                             let expected = gpu.family.hbm_ndiv_to_mhz(prof.hbm_ndiv);
                             if (live_mhz as f32) < expected - HBM_CLOCK_TOL_MHZ {
                                 observed_backoff = true;
@@ -971,6 +1087,15 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                     if !observed_backoff {
                         let map = pending_maps.get_mut(hbm_param).expect("loaded above");
                         map.set_exact(&gpu.bdf, prof.hbm_ndiv)?;
+                        if prof.pending_confirm_hbm && cur_effective != Some(prof.hbm_ndiv) {
+                            let baseline_ndiv = sampled_live_mhz
+                                .and_then(|mhz| gpu.family.hbm_rung_for_mhz(mhz, HBM_CLOCK_TOL_MHZ))
+                                .unwrap_or(0);
+                            confirm_hbm = ConfirmHbmPostCommit::Stamp {
+                                baseline_ndiv,
+                                require_commit: true,
+                            };
+                        }
                         if prof.pending_sync_hbm {
                             if can_force_write_hbm(filter_gpu, map, &gpu.bdf) {
                                 force_write_params.insert(hbm_param);
@@ -1021,13 +1146,19 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
         if gpu_applied {
             applied += 1;
         }
-        if clear_hbm_restore || clear_gpc_restore || clear_sync_hbm || clear_sync_gpc {
+        if clear_hbm_restore
+            || clear_gpc_restore
+            || clear_sync_hbm
+            || clear_sync_gpc
+            || !matches!(confirm_hbm, ConfirmHbmPostCommit::None)
+        {
             cleared_markers.push(ClearedMarkers {
                 gpu_id: gpu.id.clone(),
                 clear_hbm_restore,
                 clear_gpc_restore,
                 clear_sync_hbm,
                 clear_sync_gpc,
+                confirm_hbm,
                 hbm_param: gpu.family.hbm_map_param(),
             });
         }
@@ -1178,6 +1309,33 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
             if m.clear_sync_gpc {
                 prof.pending_sync_gpc = false;
                 store_dirty = true;
+            }
+            match m.confirm_hbm {
+                ConfirmHbmPostCommit::None => {}
+                ConfirmHbmPostCommit::Clear => {
+                    if m.clear_hbm_restore {
+                        prof.clear_pending_confirm_hbm();
+                        store_dirty = true;
+                    }
+                }
+                ConfirmHbmPostCommit::Stamp {
+                    baseline_ndiv,
+                    require_commit,
+                } => {
+                    let ready = if require_commit {
+                        m.hbm_param.is_some_and(|p| committed_params.contains(p))
+                    } else {
+                        m.clear_hbm_restore
+                    };
+                    if ready {
+                        prof.stamp_pending_confirm_hbm(
+                            baseline_ndiv,
+                            backend.current_boot_id(),
+                            backend.current_kmsg_ts_us(),
+                        );
+                        store_dirty = true;
+                    }
+                }
             }
         }
     }
@@ -1688,6 +1846,7 @@ fn probe_domain_ladder<B: TuneBackend>(
                             prof.hbm_ndiv = ndiv;
                             prof.hbm_bw_gbps = metric;
                             prof.pending_restore_hbm = None;
+                            prof.clear_pending_confirm_hbm();
                         }
                         ClockDomain::Gpc => {
                             prof.gpc_ndiv = ndiv;
@@ -1726,6 +1885,7 @@ fn probe_domain_ladder<B: TuneBackend>(
                             prof.record_bad_hbm(ndiv);
                             if prof.hbm_ndiv != 0 && !prof.is_hbm_allowed(prof.hbm_ndiv) {
                                 prof.hbm_ndiv = 0;
+                                prof.clear_pending_confirm_hbm();
                             }
                             let fallback = restore_target_from_opt(
                                 prior_entry.filter(|&v| v == 0 || prof.is_hbm_allowed(v)),
@@ -1808,6 +1968,7 @@ fn probe_domain_ladder<B: TuneBackend>(
                 ClockDomain::Hbm => {
                     prof.hbm_ndiv = chosen;
                     prof.pending_restore_hbm = None;
+                    prof.clear_pending_confirm_hbm();
                     if chosen_metric > 0.0 {
                         prof.hbm_bw_gbps = chosen_metric;
                     }
@@ -1837,6 +1998,7 @@ fn probe_domain_ladder<B: TuneBackend>(
             ClockDomain::Hbm => {
                 prof.hbm_ndiv = 0;
                 prof.pending_restore_hbm = revert_res.is_err().then_some(RestoreTarget::Remove);
+                prof.clear_pending_confirm_hbm();
             }
             ClockDomain::Gpc => {
                 prof.gpc_ndiv = 0;
@@ -4454,5 +4616,141 @@ mod tests {
         assert!(final_store.pending_reset_bdfs.is_empty());
 
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn pending_confirm_hbm_requires_two_sided_match_and_detects_stopped_backoff() {
+        // 1. Two-sided confirmation: hardware still at old NDIV 82 (1107 MHz) after crash recovery
+        //    submitted NDIV 78 (1053 MHz) MUST NOT clear `pending_confirm_hbm`.
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x1060, 82, 190);
+        let mut hbm_map = BdfClockMap::default();
+        hbm_map.set_exact("0000:81:00.0", 82).unwrap();
+        backend.maps.insert("v100_hbm_ndiv_map".into(), hbm_map);
+        backend.hwmon.insert(
+            "0000:81:00.0".into(),
+            HwmonSample {
+                mem_clock_mhz: Some(1107),
+                gpc_clock_mhz: Some(1290),
+                gpu_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                temp_c: Some(40),
+                power_mw: Some(50_000),
+            },
+        );
+
+        let mut store = ProfileStore::new();
+        let mut prof = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof.status = ProfileStatus::Probing;
+        prof.testing_domain = ClockDomain::Hbm;
+        prof.testing_ndiv = 82;
+        store.profiles.insert(prof.id.clone(), prof);
+
+        // Run 1: crash recovery submits 78 and stamps pre-apply baseline = 82.
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p1 = store.profiles.get("dsn:0000000000001060").unwrap();
+        assert_eq!(p1.hbm_ndiv, 78);
+        assert!(p1.pending_confirm_hbm);
+        assert_eq!(p1.pending_confirm_hbm_baseline, 82);
+
+        // Run 2: hardware is STILL at 1107 MHz (54 MHz above 1053 MHz) -> must stay pending!
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p2 = store.profiles.get("dsn:0000000000001060").unwrap();
+        assert!(
+            p2.pending_confirm_hbm,
+            "1107 MHz must not clear pending_confirm_hbm for target 78 (1053 MHz)"
+        );
+        assert_eq!(p2.hbm_ndiv, 78);
+
+        // Run 3: driver applied 78 then backed off to 74 (999 MHz) while tuner was stopped ->
+        // even without advancing monotonic clock, moving off baseline 82 to 74 (< 78) MUST end
+        // confirmation protection and demote 78 -> 74.
+        backend.hwmon.get_mut("0000:81:00.0").unwrap().mem_clock_mhz = Some(999);
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p3 = store.profiles.get("dsn:0000000000001060").unwrap();
+        assert!(!p3.pending_confirm_hbm);
+        assert_eq!(p3.hbm_min_bad_ndiv, 78);
+        assert_eq!(p3.hbm_ndiv, 74);
+        assert_eq!(
+            backend
+                .maps
+                .get("v100_hbm_ndiv_map")
+                .and_then(|m| m.effective_value("0000:81:00.0")),
+            Some(74)
+        );
+    }
+
+    #[test]
+    fn pending_confirm_hbm_detects_full_backoff_to_stock_after_idle_grace_and_probe_pass_clears() {
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x1061, 78, 190);
+        let mut hbm_map = BdfClockMap::default();
+        hbm_map.set_exact("0000:81:00.0", 82).unwrap();
+        backend.maps.insert("v100_hbm_ndiv_map".into(), hbm_map);
+        backend.hwmon.insert(
+            "0000:81:00.0".into(),
+            HwmonSample {
+                mem_clock_mhz: Some(877),
+                gpc_clock_mhz: Some(1290),
+                gpu_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                temp_c: Some(40),
+                power_mw: Some(50_000),
+            },
+        );
+
+        let mut store = ProfileStore::new();
+        let mut prof = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof.status = ProfileStatus::Probing;
+        prof.testing_domain = ClockDomain::Hbm;
+        prof.testing_ndiv = 82;
+        store.profiles.insert(prof.id.clone(), prof);
+
+        // Run 1: crash recovery submits 78 with pre-apply stock baseline = 65 at t=1s.
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p1 = store.profiles.get("dsn:0000000000001061").unwrap();
+        assert!(p1.pending_confirm_hbm);
+        assert_eq!(p1.pending_confirm_hbm_baseline, 65);
+
+        // Busy GPU past grace window (t=30s) still at stock 877 MHz -> MUST stay pending (driver
+        // defers HBM switches while busy).
+        backend.kmsg_clock_us = Some(30_000_000);
+        backend.busy_bdfs.push("0000:81:00.0".into());
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p_busy = store.profiles.get("dsn:0000000000001061").unwrap();
+        assert!(p_busy.pending_confirm_hbm);
+        assert_eq!(p_busy.hbm_ndiv, 78);
+
+        // Idle GPU past grace window still at stock 877 MHz after settle -> driver applied 78 and
+        // backed off to stock 65 (or refused 78): MUST demote 78 -> 65 and clear pending_confirm.
+        backend.busy_bdfs.clear();
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p_backoff = store.profiles.get("dsn:0000000000001061").unwrap();
+        assert!(!p_backoff.pending_confirm_hbm);
+        assert_eq!(p_backoff.hbm_min_bad_ndiv, 78);
+        assert_eq!(p_backoff.hbm_ndiv, 65);
+        assert_eq!(
+            backend
+                .maps
+                .get("v100_hbm_ndiv_map")
+                .and_then(|m| m.effective_value("0000:81:00.0")),
+            Some(65)
+        );
+
+        // Passed HBM probe MUST clear `pending_confirm_hbm` and its baseline/boot/ts metadata.
+        let mut store_cal = ProfileStore::new();
+        let mut prof_cal = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof_cal.status = ProfileStatus::Demoted;
+        prof_cal.hbm_ndiv = 78;
+        prof_cal.stamp_pending_confirm_hbm(65, Some("mock-boot-1".into()), Some(1_000_000));
+        store_cal.profiles.insert(prof_cal.id.clone(), prof_cal);
+        // Set hwmon to 1107 MHz so apply_saved_profiles inside calibrate_gpus does not clear it
+        // first; the passed HBM probe itself must clear `pending_confirm_hbm`.
+        backend.hwmon.get_mut("0000:81:00.0").unwrap().mem_clock_mhz = Some(1107);
+        calibrate_gpus(&mut backend, &mut store_cal, None, None, true).unwrap();
+        let p_cal = store_cal.profiles.get("dsn:0000000000001061").unwrap();
+        assert_eq!(p_cal.hbm_ndiv, 78);
+        assert!(!p_cal.pending_confirm_hbm);
+        assert_eq!(p_cal.pending_confirm_hbm_baseline, 0);
+        assert_eq!(p_cal.pending_confirm_hbm_boot_id, None);
+        assert_eq!(p_cal.pending_confirm_hbm_ts_us, None);
     }
 }
