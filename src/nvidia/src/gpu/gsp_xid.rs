@@ -50,13 +50,76 @@ pub const EMPTY_LOG_HOLD_NS: u64 = 10_000_000;
 
 /// `rpc_rc_triggered_v17_02`: `nv2080EngineType` +0x00, `chid` +0x04, `gfid` +0x08, `exceptLevel` +0x0c,
 /// `exceptType` +0x10, `scope` +0x14, `partitionAttributionId` +0x18, `mmuFaultAddrLo` +0x1c, `mmuFaultAddrHi` +0x20.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RcTriggered {
     pub engine: u32,
     pub chid: u32,
     pub gfid: u32,
     pub xid: u32,
+    /// `RC_NOTIFIER_SCOPE_CHANNEL` (0) or `RC_NOTIFIER_SCOPE_TSG` (1).
+    pub scope: u32,
+    pub partition: u16,
     pub fault_va: u64,
+}
+
+/// `RC_NOTIFIER_SCOPE_TSG`.
+pub const RC_SCOPE_TSG: u32 = 1;
+/// RC notifications the deferred event pass has still to deliver ([`RcPending`]).
+pub const RC_PENDING: usize = 32;
+
+/// The client side of `_kgspRpcRCTriggered` (580.178.04): the MSGQ handler queues each RC here, and the deferred
+/// event pass, which holds the RM API node's lock, wakes the channel's listeners and posts the subdevice event
+/// (`krcErrorSendEventNotifications_KERNEL`). A fast-path RC is not queued: it owes GSP-RM the
+/// `ECC_NOTIFIER_WRITE_ACK`, sent after the RCs queued before it were delivered. The all-zero value is empty.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RcPending {
+    ring: [RcTriggered; RC_PENDING],
+    head: u8,
+    count: u8,
+    /// Set by a fast-path RC; cleared by [`Self::take_ack`].
+    ack_owed: bool,
+    /// RCs lost to a full ring.
+    pub dropped: u32,
+}
+
+impl RcPending {
+    /// Queues `rc`, or records the owed ack for a fast-path RC. `false` when the ring was full and `rc` was dropped.
+    pub fn push(&mut self, rc: &RcTriggered) -> bool {
+        if rc.xid == XID_FAST_PATH {
+            self.ack_owed = true;
+            return true;
+        }
+        if usize::from(self.count) == RC_PENDING {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        self.ring[(usize::from(self.head) + usize::from(self.count)) % RC_PENDING] = *rc;
+        self.count += 1;
+        true
+    }
+
+    pub fn pop(&mut self) -> Option<RcTriggered> {
+        if self.count == 0 {
+            return None;
+        }
+        let rc = self.ring[usize::from(self.head)];
+        self.head = ((usize::from(self.head) + 1) % RC_PENDING) as u8;
+        self.count -= 1;
+        Some(rc)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 && !self.ack_owed
+    }
+
+    /// Whether the ack is owed, once every RC queued before it has been popped; clears it.
+    pub fn take_ack(&mut self) -> bool {
+        let owed = self.ack_owed && self.count == 0;
+        if owed {
+            self.ack_owed = false;
+        }
+        owed
+    }
 }
 
 impl RcTriggered {
@@ -67,6 +130,8 @@ impl RcTriggered {
             chid: get::u32(p, 0x04)?,
             gfid: get::u32(p, 0x08)?,
             xid: get::u32(p, 0x10)?,
+            scope: get::u32(p, 0x14)?,
+            partition: get::u16(p, 0x18)?,
             fault_va: u64::from(get::u32(p, 0x20)?) << 32 | u64::from(get::u32(p, 0x1c)?),
         })
     }

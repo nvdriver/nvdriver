@@ -589,6 +589,28 @@ impl Ga10xGpu {
         }
     }
 
+    /// Pops the next queued `EVENT_RC_TRIGGERED` client notification ([`nv_rs_core::gpu::gsp_xid::RcPending`]).
+    pub(crate) fn take_gsp_rc(&mut self) -> Option<nv_rs_core::gpu::gsp_xid::RcTriggered> {
+        if self.gsp.is_null() {
+            None
+        } else {
+            unsafe { (*self.gsp).rc_pending.pop() }
+        }
+    }
+
+    /// Sends the `ECC_NOTIFIER_WRITE_ACK` a fast-path RC owes, once the RCs queued before it were taken.
+    pub(crate) fn ack_gsp_fast_path_rc(&mut self) {
+        if self.gsp.is_null() {
+            return;
+        }
+        let gsp = unsafe { &mut *self.gsp };
+        if gsp.rc_pending.take_ack()
+            && let Err(e) = gsp.send_ecc_notifier_write_ack()
+        {
+            ga10x_gsp::error(self.pci, b"GSP-RM: ECC notifier write ack not sent (errno)\0", e as u64, 0, 0, 0);
+        }
+    }
+
     /// Prints the stock `NVRM: Xid` line of each Xid GSP-RM raised since the last call (`krcReportXid_IMPL`), with the
     /// pid and name of the process that allocated the channel (`KernelChannel::ProcessID`), the name as captured then
     /// ([`ChannelProcess`]). The lines are rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]). An

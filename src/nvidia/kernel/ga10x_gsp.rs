@@ -787,6 +787,8 @@ pub(crate) struct Ga10xGsp {
     posted_count: u16,
     /// Xids from `EVENT_OS_ERROR_LOG` / `EVENT_RC_TRIGGERED`, printed by `Ga10xGpu::log_gsp_xids`.
     pub(crate) xid: gsp_xid::XidQueue,
+    /// `EVENT_RC_TRIGGERED` client notifications, delivered by `gsp_route::deliver_gsp_rcs`.
+    pub(crate) rc_pending: gsp_xid::RcPending,
     /// Records read while `posted_events` was full (only an RPC `wait()` reads past a full ring), oldest at
     /// `posted_spill_head`. They come after every ring record, and the overflow is empty whenever the ring has room.
     /// The records already taken are dropped from the front before it grows ([`Self::reserve_spill_slot`]).
@@ -2563,6 +2565,17 @@ impl Ga10xGsp {
                     if self.xid.push_rc_triggered(&rc) {
                         self.xids_later();
                     }
+                    if self.rc_pending.push(&rc) {
+                        unsafe { nv_rs_rmapi_engine_events_later() };
+                    } else {
+                        self.error(
+                            b"GSP-RM: RC notification ring full, clients not woken (engine, chid, type, dropped)\0",
+                            u64::from(rc.engine),
+                            u64::from(rc.chid),
+                            u64::from(rc.xid),
+                            u64::from(self.rc_pending.dropped),
+                        );
+                    }
                     if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
                         self.scrub_rc = true;
                     }
@@ -3312,6 +3325,19 @@ impl Ga10xGsp {
     #[allow(dead_code)]
     pub fn dma_closed(&self) -> bool {
         !self.dma_open
+    }
+
+    /// `rpcEccNotifierWriteAck_v23_05`: tells GSP-RM the clients of the RCs before its fast-path RC were notified.
+    /// Header only, sent without waiting (`_issueRpcAsync`).
+    pub(crate) fn send_ecc_notifier_write_ack(&mut self) -> Result<(), i32> {
+        if !self.running {
+            return Err(ENODEV);
+        }
+        if self.gmc {
+            // the 580 framing only (`send`)
+            return Err(EOPNOTSUPP);
+        }
+        self.send(nv_rs_core::gpu::gsp_rpc_codec::function::ECC_NOTIFIER_WRITE_ACK, &[])
     }
 
     /// A request whose reply is not waited for (it is dropped when it comes).

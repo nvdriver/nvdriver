@@ -231,6 +231,46 @@ fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::R
     if all_delivered { 0 } else { ST_NO_MEMORY }
 }
 
+/// The client side of each queued `EVENT_RC_TRIGGERED` (`_kgspRpcRCTriggered` ->
+/// `krcErrorSendEventNotifications_KERNEL`, 580.178.04): GSP-RM already wrote the error notifiers,
+/// so this only wakes the index-0 listeners of the channel's error ContextDma, or of every channel
+/// in its TSG for `RC_NOTIFIER_SCOPE_TSG`. Then sends the `ECC_NOTIFIER_WRITE_ACK` a fast-path RC
+/// owes. Not yet: the subdevice event `NV2080_NOTIFIERS_RC_ERROR` (needs the subdevices'
+/// `notifyActions` on the host, nvd-avl.27) and 620's CPU-side notifier write (nvd-avl.28).
+#[inline(never)]
+fn deliver_gsp_rcs<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+) {
+    while let Some(rc) = g.take_gsp_rc() {
+        // only a PF RC names a channel of ours (`IS_GFID_PF`)
+        if rc.gfid != 0 {
+            continue;
+        }
+        let mut st = 0u32;
+        let g_ref: &Ga10xGpu = g;
+        let tsg = rc.scope == nv_rs_core::gpu::gsp_xid::RC_SCOPE_TSG;
+        let found = objs::rc_channels(g_ref, rc.chid, tsg, |client, err_ctxdma, err_ctxdma_id| {
+            let s = notify_error_notifier_listeners(g_ref, gpu, classes, client, err_ctxdma, err_ctxdma_id);
+            if st == 0 {
+                st = s;
+            }
+        });
+        if !found || st != 0 {
+            crate::ga10x_gsp::error(
+                g.pci,
+                b"GSP-RM RC: listeners not woken (chid, type, channel found, status)\0",
+                u64::from(rc.chid),
+                u64::from(rc.xid),
+                u64::from(found),
+                u64::from(st),
+            );
+        }
+    }
+    g.ack_gsp_fast_path_rc();
+}
+
 const CLASS_ROOT: u32 = 0;
 const ST_BUSY_RETRY: u32 = 0x03;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
@@ -11454,6 +11494,7 @@ unsafe fn gpu_events(
                     }
                 }
             }
+            deliver_gsp_rcs(g, gpu, &node.classes);
             g.log_gsp_xids(gpu);
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
                 let awaken_win = g.ev.take_awaken_win();
@@ -16808,6 +16849,68 @@ mod tests {
             })
             .unwrap();
         classes.context_dma_object_id(client, handle).unwrap()
+    }
+
+    #[test]
+    fn gsp_rc_wakes_the_error_ctxdma_listeners_of_its_tsg() {
+        use nv_rs_core::gpu::gsp_xid::{RcTriggered, RC_SCOPE_TSG, XID_FAST_PATH};
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT, FLAG_WITHOUT_EVENT_DATA};
+
+        let gpu = 1u32;
+        let client = 0xc1d0_0001u32;
+        let tsg = 0xa06c_0001u32;
+        let (ctxdma_a, ctxdma_b) = (0x2000_0001u32, 0x2000_0002u32);
+        let (file_a, file_b) = (0xaaaa_0001u64, 0xaaaa_0002u64);
+
+        let mut node = Node::new();
+        let id_a = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma_a);
+        let id_b = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma_b);
+        let lookup_source = |_src: u32| Some((Source::Notifier, gpu));
+        for (fd, file, h, ctxdma) in [(10u32, file_a, 0xe000_0001u32, ctxdma_a), (11, file_b, 0xe000_0002, ctxdma_b)] {
+            let mut esc = [0u8; 16];
+            wr(&mut esc, 0, client);
+            wr(&mut esc, 4, 0x0080_0001);
+            wr(&mut esc, 8, fd);
+            node.classes.events.alloc_os_event(file, &mut esc).unwrap();
+            let mut p = [0u8; 24];
+            wr(&mut p, 0, client);
+            wr(&mut p, 4, ctxdma);
+            wr(&mut p, 8, CLASS_OS_EVENT);
+            wr(&mut p, 12, FLAG_WITHOUT_EVENT_DATA);
+            p[16..20].copy_from_slice(&fd.to_le_bytes());
+            let req = &mut Request {
+                client,
+                handle: h,
+                class: CLASS_OS_EVENT,
+                kernel: false,
+                kernel_cb_ex: None,
+                params: &mut p,
+            };
+            assert_eq!(node.classes.events.construct(req, &lookup_source).0, 0);
+        }
+
+        let _ = take_posted_files();
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            let rc = |chid, xid, scope| RcTriggered { chid, xid, scope, ..RcTriggered::default() };
+            assert!(gsp.rc_pending.push(&rc(7, 31, 0)));
+            assert!(gsp.rc_pending.push(&rc(8, 31, RC_SCOPE_TSG)));
+            // no channel holds ChID 99: nothing woken
+            assert!(gsp.rc_pending.push(&rc(99, 31, 0)));
+            // a VF RC names no channel of ours
+            assert!(gsp.rc_pending.push(&RcTriggered { gfid: 1, ..rc(7, 31, 0) }));
+            assert!(gsp.rc_pending.push(&rc(0, XID_FAST_PATH, 0)));
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.objs.test_add_chan(0, client, tsg, 7, ctxdma_a, id_a, 10);
+                g.objs.test_add_chan(1, client, tsg, 8, ctxdma_b, id_b, 20);
+                deliver_gsp_rcs(g, gpu, &node.classes);
+                // ChID 7 alone, then ChID 8's whole TSG in list order
+                assert_eq!(take_posted_files(), std::vec![file_a, file_a, file_b]);
+                assert!(g.take_gsp_rc().is_none());
+            });
+            // the ack was taken (its send fails on this transport and is logged)
+            assert!(gsp.rc_pending.is_empty());
+        });
     }
 
     #[test]

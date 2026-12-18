@@ -42,6 +42,8 @@ fn rc_payload(xid: u32, chid: u32, gfid: u32) -> Vec<u8> {
     set::u32(&mut p, 0x08, gfid);
     set::u32(&mut p, 0x0c, 2);
     set::u32(&mut p, 0x10, xid);
+    set::u32(&mut p, 0x14, RC_SCOPE_TSG);
+    set::u16(&mut p, 0x18, 3);
     set::u32(&mut p, 0x1c, 0xadbe_0000);
     set::u32(&mut p, 0x20, 0xde);
     p
@@ -76,6 +78,8 @@ fn rc_triggered_decodes_the_observed_tu117_mmu_fault() {
             chid: 8,
             gfid: 0,
             xid: 31,
+            scope: RC_SCOPE_TSG,
+            partition: 3,
             fault_va: 0xde_adbe_0000,
         }
     );
@@ -939,4 +943,46 @@ fn freed_channel_line_names_the_process_its_allocation_captured() {
     // a full 16-byte name without its NUL is printed whole
     let long = process(1, b"0123456789abcdef");
     assert_eq!(long.owner().unwrap().name, b"0123456789abcdef");
+}
+
+fn rc(xid: u32, chid: u32) -> RcTriggered {
+    RcTriggered {
+        xid,
+        chid,
+        ..RcTriggered::default()
+    }
+}
+
+#[test]
+fn rc_pending_keeps_order_and_counts_drops() {
+    let mut q = RcPending::default();
+    assert!(q.is_empty());
+    for chid in 0..RC_PENDING as u32 {
+        assert!(q.push(&rc(31, chid)));
+    }
+    assert!(!q.push(&rc(31, 99)));
+    assert_eq!(q.dropped, 1);
+    for chid in 0..RC_PENDING as u32 {
+        assert_eq!(q.pop().map(|r| r.chid), Some(chid));
+    }
+    assert_eq!(q.pop(), None);
+    // wraps
+    assert!(q.push(&rc(43, 7)));
+    assert_eq!(q.pop().map(|r| (r.xid, r.chid)), Some((43, 7)));
+    assert!(q.is_empty());
+}
+
+#[test]
+fn rc_pending_fast_path_owes_the_ack_after_earlier_rcs() {
+    let mut q = RcPending::default();
+    assert!(q.push(&rc(31, 1)));
+    assert!(q.push(&rc(XID_FAST_PATH, 0)));
+    assert!(!q.is_empty());
+    // the RC queued before the fast path is delivered first
+    assert!(!q.take_ack());
+    assert_eq!(q.pop().map(|r| r.chid), Some(1));
+    assert_eq!(q.pop(), None);
+    assert!(q.take_ack());
+    assert!(!q.take_ack());
+    assert!(q.is_empty());
 }

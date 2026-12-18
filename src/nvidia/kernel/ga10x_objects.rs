@@ -399,6 +399,50 @@ impl Objects {
             .map(|c| c.process)
     }
 
+    /// A live channel in `slot` for host tests outside this module.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn test_add_chan(
+        &mut self,
+        slot: usize,
+        client: u32,
+        tsg: u32,
+        chid: u32,
+        err_ctxdma: u32,
+        err_ctxdma_id: u64,
+        alloc_seq: u64,
+    ) {
+        let c = &mut self.chan[slot];
+        c.client = client;
+        c.handle = 0xc36f_0000 + chid;
+        c.parent = tsg;
+        c.tsg = tsg;
+        c.chid = chid;
+        c.err_ctxdma = err_ctxdma;
+        c.err_ctxdma_id = err_ctxdma_id;
+        c.alloc_seq = alloc_seq;
+        self.note_chan_used(slot);
+    }
+
+    /// The live TSG member of `(client, tsg)` allocated next after `prev_seq` (`alloc_seq`), as
+    /// `(alloc_seq, slot)`: walking from `0` visits the members in stock's `pChanList` order
+    /// (`kfifoChannelListAppend`).
+    fn next_tsg_member(&self, client: u32, tsg: u32, prev_seq: u64) -> Option<(u64, usize)> {
+        let mut next: Option<(u64, usize)> = None;
+        for (i, member) in self.chan[..self.chan_end].iter().enumerate() {
+            if member.handle != 0
+                && !member.host_retired
+                && member.client == client
+                && member.tsg == tsg
+                && member.alloc_seq > prev_seq
+                && next.is_none_or(|(best_seq, _)| member.alloc_seq < best_seq)
+            {
+                next = Some((member.alloc_seq, i));
+            }
+        }
+        next
+    }
+
     pub(crate) fn chid_used(&self, i: usize) -> bool {
         i < CHIDS && self.chids[i / 64] >> (i % 64) & 1 != 0
     }
@@ -2807,23 +2851,7 @@ fn set_error_notifier_with(
         // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
         let mut prev_seq = 0u64;
         let mut notify_err = 0u32;
-        loop {
-            let mut next: Option<(u64, usize)> = None;
-            for i in 0..g.objs.chan_end {
-                let member = &g.objs.chan[i];
-                if member.handle != 0
-                    && !member.host_retired
-                    && member.client == ch_client
-                    && member.tsg == ch_tsg
-                    && member.alloc_seq > prev_seq
-                    && next.is_none_or(|(best_seq, _)| member.alloc_seq < best_seq)
-                {
-                    next = Some((member.alloc_seq, i));
-                }
-            }
-            let Some((seq, idx)) = next else {
-                break;
-            };
+        while let Some((seq, idx)) = g.objs.next_tsg_member(ch_client, ch_tsg, prev_seq) {
             let member = &g.objs.chan[idx];
             // Stock `krcErrorSetNotifier_IMPL` invokes the notifier writer per TSG member,
             // sampling PTIMER independently inside each member's write (`method_notification.c`).
@@ -2849,6 +2877,39 @@ fn set_error_notifier_with(
         }
         st
     }
+}
+
+/// The channels whose error-notifier listeners an `EVENT_RC_TRIGGERED` wakes
+/// (`krcErrorSendEventNotificationsCtxDma_FWCLIENT`, 580.178.04): the live channel holding `chid`, or
+/// with `tsg_scope` every member of its TSG in `pChanList` order. GSP-RM already wrote the
+/// notifiers, so `on_channel` only gets each channel's client and error ContextDma (handle, id).
+/// `false` when no live channel holds `chid` (stock: `NV_ERR_INVALID_CHANNEL`, nothing notified).
+#[inline(never)]
+pub(crate) fn rc_channels(
+    g: &Ga10xGpu,
+    chid: u32,
+    tsg_scope: bool,
+    mut on_channel: impl FnMut(u32, u32, u64),
+) -> bool {
+    let objs = &g.objs;
+    let Some(c) = objs.chan[..objs.chan_end]
+        .iter()
+        .position(|c| c.handle != 0 && !c.host_retired && c.chid == chid)
+    else {
+        return false;
+    };
+    let ch = &objs.chan[c];
+    if tsg_scope && ch.tsg != 0 {
+        let mut prev_seq = 0u64;
+        while let Some((seq, idx)) = objs.next_tsg_member(ch.client, ch.tsg, prev_seq) {
+            let m = &objs.chan[idx];
+            on_channel(m.client, m.err_ctxdma, m.err_ctxdma_id);
+            prev_seq = seq;
+        }
+    } else {
+        on_channel(ch.client, ch.err_ctxdma, ch.err_ctxdma_id);
+    }
+    true
 }
 
 /// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`): CPU-RM only on GSP-RM
@@ -3677,6 +3738,40 @@ mod tests {
         o.vas[5].retained = false;
         o.shrink_vas_end();
         assert_eq!(o.active_vas().len(), 0);
+    }
+
+    #[test]
+    fn rc_channels_finds_the_chid_and_walks_its_tsg_in_list_order() {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                let client = 0xc1d0_0001;
+                let tsg = 0xa06c_0001;
+                for (slot, chid, err_ctxdma, alloc_seq, host_retired) in [
+                    (2usize, 7u32, 0x2001u32, 10u64, false),
+                    (0, 8, 0x2002, 20, false),
+                    (1, 9, 0, 30, false),
+                    (3, 10, 0x2004, 15, true),
+                ] {
+                    g.objs.test_add_chan(slot, client, tsg, chid, err_ctxdma, u64::from(err_ctxdma), alloc_seq);
+                    g.objs.chan[slot].host_retired = host_retired;
+                }
+                let walk = |chid: u32, tsg_scope: bool| {
+                    let mut seen = std::vec::Vec::new();
+                    let found = rc_channels(g, chid, tsg_scope, |c, ctxdma, id| {
+                        assert_eq!((c, id), (client, u64::from(ctxdma)));
+                        seen.push(ctxdma);
+                    });
+                    (found, seen)
+                };
+                assert_eq!(walk(8, false), (true, std::vec![0x2002]));
+                // TSG scope: alloc_seq order, the retired member skipped, a member without a ContextDma passed as 0
+                assert_eq!(walk(8, true), (true, std::vec![0x2001, 0x2002, 0]));
+                // no live channel holds the ChID: stock's NV_ERR_INVALID_CHANNEL, nothing notified
+                assert_eq!(walk(10, true), (false, std::vec![]));
+                assert_eq!(walk(99, false), (false, std::vec![]));
+            });
+        });
     }
 
     #[test]
