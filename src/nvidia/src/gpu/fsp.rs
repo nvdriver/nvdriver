@@ -168,7 +168,7 @@ pub fn write_cot_packet(
     wr64(p, 852, args_dma)
 }
 
-/// Writes `GSP_FMC_BOOT_PARAMS`: where the FMC finds `GspFwWprMeta` and where GSP-RM finds its LibOS arguments.
+/// Writes `GSP_FMC_BOOT_PARAMS` (R580 layout): where the FMC finds `GspFwWprMeta` and where GSP-RM finds its LibOS arguments.
 pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<()> {
     let out = span_mut(out, 0, FMC_ARGS_BYTES)?;
     zero(out);
@@ -180,6 +180,34 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
                        // gspRmParams
     wr32(out, 40, DMA_TARGET_COHERENT_SYSTEM)?;
     wr64(out, 48, libos_dma)
+}
+
+/// Writes `GSP_FMC_BOOT_PARAMS` (R620 / GMCAPI layout, 256 bytes, `gspifpub.h`):
+/// includes `magic = 'FMC '` (`0x20434d46`), `size = 256`, `bootGspRmParams` at +64,
+/// `gspRmParams` at +128, and `gspRmMemParams.flushSysmemAddrValLo/Hi` at +192.
+pub fn write_fmc_args_gmc(
+    out: &mut [u8],
+    wpr_meta_dma: u64,
+    libos_dma: u64,
+    sysmem_flush_dma: u64,
+) -> Result<()> {
+    const FMC_ARGS_GMC_BYTES: usize = 256;
+    const MAGIC_FMC: u32 = 0x2043_4d46; // (' ' << 24 | 'C' << 16 | 'M' << 8 | 'F')
+    let out = span_mut(out, 0, FMC_ARGS_GMC_BYTES)?;
+    zero(out);
+    wr32(out, 0, MAGIC_FMC)?;
+    wr32(out, 4, FMC_ARGS_GMC_BYTES as u32)?;
+    // bootGspRmParams (+64)
+    wr32(out, 64, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr32(out, 68, 256)?; // sizeof(GspFwWprMeta)
+    wr64(out, 72, wpr_meta_dma)?;
+    wr32(out, 92, 1)?; // bIsGspRmBoot
+                       // gspRmParams (+128)
+    wr32(out, 128, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr64(out, 136, libos_dma)?;
+    // gspRmMemParams (+192)
+    wr32(out, 192, sysmem_flush_dma as u32)?;
+    wr32(out, 196, (sysmem_flush_dma >> 32) as u32)
 }
 
 /// `kmemsysProgramSysmemFlushBuffer_GB10B`.
