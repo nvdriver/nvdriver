@@ -85,8 +85,9 @@ unsafe extern "C" {
 /// the +0x318 bundle getter for HAL chip words 0x1a/0x1b/0x1c (c8a46e — GM200, GM206,
 /// GP100) while GM204's path (c8ab08) installs `_nv052093rm`, which returns 0/NULL,
 /// and the +0x378 signature getter is guarded by bits 26,27 only (c8a52f). `wpr=2`
-/// selects the 580's PMU-RTOS WPR image; on GM204 stock never builds one, so the
-/// direct image plus an armed golden is the only wpr!=0 path there.
+/// selects the 580's PMU-RTOS WPR image; on GM204 stock never builds one (no LS
+/// records, RESULTS.md 2b), so the ACR/RTOS path stays a GM200-family experiment and
+/// GM204 runs the non-LS direct image at stock parity (wpr=0).
 fn pmu_rtos_chip(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     matches!(chip, ChipId::Gm200 | ChipId::Gm206 | ChipId::Gp100)
@@ -94,12 +95,13 @@ fn pmu_rtos_chip(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
 
 /// Whether the GR golden arms on this chip/wpr combination. GM200/GM206/GP100 via the
 /// PMU LS RTOS image (wpr=2: the ACR bootstraps the PMU, which loads FECS/GPCCS
-/// lazily); GM204 at any wpr != 0 via the direct image (the ACR bootstraps FECS/GPCCS
-/// itself and the golden talks to them directly).
+/// lazily). GM204 always: stock never light-secures FECS/GPCCS on this chip (no LS
+/// records, RESULTS.md 2b), so there is no ACR image to build at any wpr; the falcons
+/// load non-secure and the golden talks to them directly — stock parity is wpr=0.
 fn golden_chip(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId, wpr: u32) -> bool {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     match chip {
-        ChipId::Gm204 => wpr != 0,
+        ChipId::Gm204 => true,
         ChipId::Gm200 | ChipId::Gm206 | ChipId::Gp100 => wpr == 2,
         _ => false,
     }
@@ -2871,11 +2873,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 }
                                 None
                             } else {
-                                // Cold open: load GR (netlist non-context list)
-                                // before FECS starts — before the PMU RTOS loads it
-                                // (the RTOS path) or before the ACR bootstraps it
-                                // directly (GM204's direct image).
-                                if golden_chip(profile.id, unsafe { nv_rs_maxwell_wpr() }) {
+                                // Cold open on the RTOS path only: load GR (netlist
+                                // non-context list) before the PMU RTOS starts FECS —
+                                // stock's order there. GM204 skips it: the 2026-12-18
+                                // A/B (wpr=1, VM-cycle-reset GPU) — module 39ea22f8
+                                // with this load active (S94 marks in the journal) and
+                                // module 2a32f1b6 with it skipped — BOTH hit ACR
+                                // mailbox0=0xb, so the cold load was never the cause;
+                                // the REA root cause is that GM204 has no FECS/GPCCS
+                                // LS records (RESULTS.md 2b), so stock never builds
+                                // the LS image this ACR rejects. Stock-parity GM204
+                                // (wpr=0) loads the falcons non-secure and the golden
+                                // does the GR setup afterward.
+                                if unsafe { nv_rs_maxwell_wpr() } == 2
+                                    && pmu_rtos_chip(profile.id)
+                                {
                                     let netlist = netlist_descriptor_for(profile.id)
                                         .and_then(|d| gm200_netlist(&pack, d));
                                     if let Some(list) = netlist.as_ref().and_then(|n| {
@@ -3083,11 +3095,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             nv_rs_stage_mark(pci, 70, 0);
             // GM200 with the PMU RTOS: golden context creation (fail closed).
             // The golden arms per chip (`golden_chip`): GM200/GM206/GP100 through the
-            // PMU LS RTOS (wpr=2), GM204 through the direct image at any wpr != 0.
-            // The run-11 refusal (NOT_SUPPORTED at STEP_PREPARE, wpr=1, GM204) was the
-            // OLD port's fixed tile-map tables + GM200 netlist descriptor, both since
-            // replaced (the generic `_nv033211rm` builder + the GM204 netlist
-            // 0x114_7fb8); the GM204 golden now arms at wpr=1 too.
+            // PMU LS RTOS (wpr=2), GM204 always (non-LS direct image; stock parity
+            // wpr=0). The run-11 refusal (NOT_SUPPORTED at STEP_PREPARE, wpr=1, GM204)
+            // was the OLD port's fixed tile-map tables + GM200 netlist descriptor, both
+            // since replaced (the generic `_nv033211rm` builder + the GM204 netlist
+            // 0x114_7fb8); the GM204 golden now arms at any wpr.
             let gm200_golden = golden_chip(profile.id, nv_rs_maxwell_wpr());
             let mut netlist = if gm200_golden {
                 crate::devinit_bringup::HeapBuf::alloc(
