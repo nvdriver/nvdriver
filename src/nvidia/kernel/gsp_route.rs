@@ -1536,10 +1536,14 @@ fn invalidate_cache_for_control(
     if matches!(cmd, 0x2080_0174 | 0x2080_0176 | 0x2080_0183) {
         // NV2080_CTRL_CMD_GPU_{SET_PARTITIONS, CONFIGURE_PARTITION, SET_PARTITIONING_MODE}.
         cache.note_mig_active();
-    } else if matches!(cmd, 0x2080_e0af | 0x2080_206f) {
-        // `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2` (locked GPC clocks) and its
-        // reset companion `0x2080_206f` change the active clock/p-state range: drop the
-        // cached virtual P-state info (`0x2080_a026`), which carries the effective MCLK.
+    } else if matches!(
+        cmd,
+        0x2080_e0af | 0x2080_206f | 0x2080_d031 | 0x2080_d073 | 0x2080_f219
+    ) {
+        // Locked GPC clocks (`0x2080_e0af`/`0x2080_206f`), clock-domain VF offsets
+        // (`0x2080_d031`), VF-point edits (`0x2080_d073`), and voltage-rail/policy writes
+        // (`0x2080_f219`) change the active V/F curve or clock range: drop the cached virtual
+        // P-state info (`0x2080_a026`) so subsequent queries reflect the updated curve.
         cache.invalidate_large(0x2080_a026);
     }
 }
@@ -1938,16 +1942,39 @@ fn gsp_clock_lock_control(cmd: u32) -> bool {
     matches!(cmd, 0x2080_e0af | 0x2080_206f)
 }
 
+/// The GSP-RM V/F-point and voltage-policy controls used by undervolting / curve editors
+/// (e.g. LACT v0.9+/v0.10, NVAPI):
+/// - `NV2080_CTRL_CMD_CLK_CLK_VF_POINTS_{GET_INFO,GET_STATUS,GET_CONTROL,SET_CONTROL}`
+///   (`0x2080_9070`, `0x2080_9071`, `0x2080_9072`, `0x2080_d073`)
+/// - `NV2080_CTRL_CMD_VOLT_VOLT_POLICIES_{GET_STATUS,GET_CONTROL,SET_CONTROL}` /
+///   client voltage rail controls (`0x2080_b217`, `0x2080_b218`, `0x2080_f219`).
+#[inline]
+fn gsp_vf_voltage_control(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x2080_9070
+            | 0x2080_9071
+            | 0x2080_9072
+            | 0x2080_d073
+            | 0x2080_b217
+            | 0x2080_b218
+            | 0x2080_f219
+    )
+}
+
 /// A GSP-RM `NV_ERR_NOT_SUPPORTED` that is final (no CPU-RM fallback): the hardware PMGR
 /// power policy/monitor controls (except `0x2080_a613`, which can use CPU-RM's recorded
-/// live-power responder), the clock-domain VF offset controls and the clock-lock controls.
-/// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; a local NOT_SUPPORTED
-/// for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
-/// status or copyback.
+/// live-power responder), the clock-domain VF offset controls, the V/F-point & voltage
+/// controls, and the clock-lock controls. The pre-GSP answers are GV100-only defaults
+/// (300 W; `INVALID_STATE`; a local NOT_SUPPORTED for `0x2080_e0af`; a local OK for the
+/// 12-byte `0x2080_206f`) and must not replace GSP-RM's status or copyback.
 #[inline]
 fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
     ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
-        || (class == 0x2080 && (gsp_clock_offset_control(cmd) || gsp_clock_lock_control(cmd)))
+        || (class == 0x2080
+            && (gsp_clock_offset_control(cmd)
+                || gsp_clock_lock_control(cmd)
+                || gsp_vf_voltage_control(cmd)))
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
@@ -18275,8 +18302,14 @@ mod tests {
         for (class, cmd, expect_invalidated) in [
             (0x2080u32, 0x2080_e0afu32, true),
             (0x2080, 0x2080_206f, true),
+            (0x2080, 0x2080_d031, true),
+            (0x2080, 0x2080_d073, true),
+            (0x2080, 0x2080_f219, true),
+            (0x2080, 0x2080_9070, false),
+            (0x2080, 0x2080_b217, false),
             (0x2080, 0x2080_a02f, false),
             (0x0080, 0x2080_206f, false),
+            (0x0080, 0x2080_d073, false),
         ] {
             seed_a026(&mut cache);
             assert!(has_a026(&cache));
@@ -18287,6 +18320,56 @@ mod tests {
                 "class {class:#x} cmd {cmd:#x}"
             );
         }
+    }
+
+    #[test]
+    fn vf_point_and_voltage_controls_forward_flat_enforce_admin_and_keep_gsp_status() {
+        use nv_rs_core::gpu::gsp_pointer_controls::{ga10x_route_forwards_flat, holds_user_pointer};
+        use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
+
+        for (cmd, size, flags, privileged) in [
+            (0x2080_9070u32, 28_600u32, 0x48u32, false),
+            (0x2080_9071, 4_116, 0x48, false),
+            (0x2080_9072, 14_316, 0x48, false),
+            (0x2080_d073, 14_316, 0x44, true),
+            (0x2080_b217, 5_140, 0x48, false),
+            (0x2080_b218, 9_220, 0x48, false),
+            (0x2080_f219, 9_220, 0x44, true),
+        ] {
+            let m = nv_rs_core::rmapi::server::control_info(cmd).expect("in 580 table");
+            assert_eq!(m.param_size, size, "{cmd:#x} param size");
+            assert_eq!(m.flags, flags, "{cmd:#x} flags");
+            assert!(gsp_vf_voltage_control(cmd));
+            assert!(!gsp_clock_offset_control(cmd));
+            assert!(!gsp_clock_lock_control(cmd));
+            assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(cmd));
+            for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+                assert!(
+                    !holds_user_pointer(abi, cmd),
+                    "{cmd:#x} must not hold a pointer"
+                );
+            }
+            assert!(ga10x_route_forwards_flat(cmd, true));
+            assert!(!ga10x_route_forwards_flat(cmd, false));
+            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(
+                validate(cmd, size as usize + 4, true, false),
+                Err(ST_INVALID_ARGUMENT)
+            );
+            let non_admin = if privileged {
+                Err(ST_INSUFFICIENT_PERMISSIONS)
+            } else {
+                Ok(())
+            };
+            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert!(gsp_not_supported_is_final(0x2080, cmd));
+            assert!(!gsp_not_supported_is_final(0x0080, cmd));
+        }
+        // Nearby unenumerated controls stay off the VF/voltage list.
+        assert!(!gsp_vf_voltage_control(0x2080_9074));
+        assert!(!gsp_vf_voltage_control(0x2080_b216));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_9074));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_b216));
     }
 
     #[test]
