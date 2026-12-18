@@ -187,6 +187,15 @@ const LOGS_GMC: [(&[u8], u64); 8] = [
     (b"LOGRMON", 0x1000),
     (b"LOGKRNL", 0x1_0000),
 ];
+/// 580: the LibOS log regions of `kgspSetupLibosInitArgs` in `logs` order; LOGINTR is LibOS3 only.
+const LOGS_TU: [&[u8]; 2] = [b"LOGINIT", b"LOGRM"];
+const LOGS_580: [&[u8]; 3] = [b"LOGINIT", b"LOGINTR", b"LOGRM"];
+/// Host copy of each LibOS log ring, as many GSP rings long: one 64 KiB LOGRM ring holds about one modeset
+/// burst, so the records are copied out at stock's `kgspDumpGspLogs` points (the RPC wait loop, event drains).
+/// shortcut: fixed 128 rings (8 MiB per ring), make it a module parameter if that proves too small or large.
+/// Stock divergence SD-13 (stock decodes into the RM log).
+const LOG_MIRROR_RINGS: u64 = 128;
+const LOG_MIRROR_BYTES: usize = (LOG_MIRROR_RINGS * (fw::LIBOS_LOG_BYTES - 8) + 8) as usize;
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.
 const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// 615: deferred event passes (`nv_rs_rmapi_engine_events_later`, about 1 ms apart) that still retry a status record
@@ -297,6 +306,41 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
         }
         busy_us(1);
     }
+}
+
+/// Copies log qwords `[from, to)` (absolute ring indices, after each ring's `put` qword) from `ring` into
+/// `mirror`, or zeroes them there when `ring` is `None`; each side wraps at its own capacity.
+fn mirror_span(mirror: &mut [u8], ring: Option<&[u8]>, mut j: u64, to: u64) {
+    let mirror_cap = (mirror.len() / 8 - 1) as u64;
+    let ring_cap = ring.map_or(u64::MAX, |r| (r.len() / 8 - 1) as u64);
+    while j < to {
+        let (h, g) = (j % mirror_cap, j % ring_cap);
+        let n = (to - j).min(mirror_cap - h).min(ring_cap - g);
+        let d = &mut mirror[(8 + h * 8) as usize..(8 + (h + n) * 8) as usize];
+        match ring {
+            Some(r) => nv_rs_core::le::idx::copy(d, &r[(8 + g * 8) as usize..(8 + (g + n) * 8) as usize]),
+            None => nv_rs_core::le::idx::zero(d),
+        }
+        j += n;
+    }
+}
+
+/// First ring qword of a copied span `[from, put)` that GSP-RM cannot have overwritten while it was copied, given
+/// `put_after`, read after the copy: everything below `put_after - cap`, plus one record that may be in flight
+/// (its slots written before `put` moves), may hold a newer record. Stock samples `put` once and does not check
+/// (`libosExtractLogs`); stock divergence SD-13.
+fn log_intact_from(from: u64, put: u64, put_after: u64, cap: u64) -> u64 {
+    const RECORD_MAX_QWORDS: u64 = nv_rs_core::gpu::gsp_boot::LIBOS_LOG_MAX_ARGS as u64 + 2;
+    from.max(put.min(put_after.saturating_add(RECORD_MAX_QWORDS).saturating_sub(cap)))
+}
+
+/// After a ring's `[from, put)` was copied into `mirror`: zeroes the qwords from `seen` on that GSP-RM overwrote
+/// before or during the copy (those still in the mirror's window below `put`), and returns how many were lost.
+fn log_commit_lost(mirror: &mut [u8], seen: u64, from: u64, put: u64, put_after: u64, ring_cap: u64) -> u64 {
+    let intact = log_intact_from(from, put, put_after, ring_cap);
+    let mirror_cap = (mirror.len() / 8 - 1) as u64;
+    mirror_span(mirror, None, seen.max(put.saturating_sub(mirror_cap)), intact);
+    intact - seen
 }
 
 /// Uncontended busy-spin ceiling for GSP-RM RPC polling (200 us).
@@ -729,6 +773,11 @@ pub(crate) struct Ga10xGsp {
     wpr_meta: DmaBuf,
     libos: DmaBuf,
     logs: [DmaBuf; 8],
+    /// Per ring: the host copy (`put`, then `LOG_MIRROR_RINGS` rings of qwords at the same absolute indices; null
+    /// = none), the `put` copied up to, and the qwords GSP-RM overwrote before they were copied.
+    log_mirror: [*mut u8; 8],
+    log_seen: [u64; 8],
+    log_lost: [u64; 8],
     /// 615: `kgspAllocRmStateMonitorBuffer` (4 KiB, `GSP_ARGUMENTS_CACHED.rmStateMonitorBufferArgs`).
     rm_state_monitor: DmaBuf,
     /// R620 OOMRPT input: retained with the firmware DMA context until quiescence.
@@ -938,6 +987,121 @@ impl Ga10xGsp {
     /// Turing falcons, Booters, LibOS2 and a V2 FWSEC: Turing and GA100 (`fw::uses_tu_falcons`).
     fn tu_falcons(&self) -> bool {
         fw::uses_tu_falcons(self.fw_family)
+    }
+
+    fn log_name(&self, i: usize) -> Option<&'static [u8]> {
+        if self.gmc {
+            LOGS_GMC.get(i).map(|l| l.0)
+        } else if self.tu_falcons() {
+            LOGS_TU.get(i).copied()
+        } else {
+            LOGS_580.get(i).copied()
+        }
+    }
+
+    /// Copies the log records GSP-RM wrote since the last call into the host mirrors (`kgspDumpGspLogs`).
+    /// Records it overwrote first, before or during the copy, are counted in `log_lost` and their slots zeroed,
+    /// so a decoder stops there. A slot below the mirror's `put` does not change until the mirror laps it or
+    /// GSP-RM boots again.
+    #[inline(never)]
+    fn drain_logs(&mut self) {
+        for i in 0..self.logs.len() {
+            let m = self.log_mirror[i];
+            if m.is_null() || !self.logs[i].live {
+                continue;
+            }
+            let log = &self.logs[i];
+            // SAFETY: the ring is live (mapped) and the pointer is dropped before this iteration ends.
+            let Ok((cpu, bytes)) = (unsafe { self.dma.shared_cpu_ptr(&log.backing, &log.mapping) }) else {
+                continue;
+            };
+            // SAFETY: the mapping is `bytes` long and 8-byte aligned (page-aligned DMA allocation); GSP writes it
+            // concurrently, so `put` is read volatile and the slots only after a `dma_rmb` (`sync_cpu_shared`).
+            let read_put = || unsafe { u64::from_le(core::ptr::read_volatile(cpu.cast::<u64>())) };
+            // SAFETY: as above; the mirror is a live `LOG_MIRROR_BYTES` allocation only this GPU's lock reaches.
+            let (ring, mirror) = unsafe {
+                (core::slice::from_raw_parts(cpu.cast_const(), bytes), core::slice::from_raw_parts_mut(m, LOG_MIRROR_BYTES))
+            };
+            let put = read_put();
+            let mut seen = self.log_seen[i];
+            if put == seen || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_err() {
+                continue;
+            }
+            if put < seen {
+                // the ring started over (GSP-RM booted again)
+                nv_rs_core::le::idx::zero(&mut mirror[8..]);
+                seen = 0;
+            }
+            let cap = (bytes / 8 - 1) as u64;
+            let from = seen.max(put.saturating_sub(cap));
+            mirror_span(mirror, Some(ring), from, put);
+            // `put` again, ordered after the copy: GSP-RM may have lapped part of what was copied
+            if self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, 8).is_err() {
+                continue;
+            }
+            let put_after = read_put();
+            if put_after < put {
+                continue; // booted again during the copy; the next drain starts over
+            }
+            self.log_lost[i] += log_commit_lost(mirror, seen, from, put, put_after, cap);
+            let _ = fw::wr64(mirror, 0, put);
+            self.log_seen[i] = put;
+        }
+    }
+
+    /// Reads `dst.len()` bytes at `off` of the `gsp_logs` debugfs stream: per log ring a 24-byte header (name
+    /// NUL-padded to 8 bytes, then the byte size of what follows and the qwords lost before they were copied,
+    /// both LE) and the ring: the host mirror when there is one (it outlives GSP-RM), else the live ring (no
+    /// mirror: a GMC profile, or its allocation failed; SD-13). Decoding is left to the host
+    /// (`tools/gsp_log_decode.py`): the format strings live in `gsp_log_*.bin`, which is not shipped. Returns the
+    /// bytes copied, 0 past the end.
+    ///
+    /// Only a read at offset 0 drains the rings, so the chunks of one capture do not move the mirror under it
+    /// themselves. RPC waits and event drains still copy into it between chunks; that changes only slots past the
+    /// `put` the capture read, which alias its oldest ones once a mirror has wrapped. A reader that needs every
+    /// record intact reads `put` again after its slots and drops those it lapped.
+    #[inline(never)]
+    pub(crate) fn log_read(&mut self, off: u64, dst: &mut [u8]) -> usize {
+        if off == 0 {
+            self.drain_logs();
+        }
+        let mut pos = 0u64;
+        let mut done = 0usize;
+        for i in 0..self.logs.len() {
+            let Some(name) = self.log_name(i) else {
+                continue;
+            };
+            let log = &self.logs[i];
+            let ring: &[u8] = if !self.log_mirror[i].is_null() {
+                unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), LOG_MIRROR_BYTES) }
+            } else if log.live
+                // SAFETY: the ring is live (mapped) for the rest of this call, which holds `&mut self`.
+                && let Ok((cpu, bytes)) = (unsafe { self.dma.shared_cpu_ptr(&log.backing, &log.mapping) })
+                && self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_ok()
+            {
+                // SAFETY: `cpu` maps `bytes` bytes; GSP-RM may still write them (a live ring is a best-effort view).
+                unsafe { core::slice::from_raw_parts(cpu.cast_const(), bytes) }
+            } else {
+                continue;
+            };
+            let mut hdr = [0u8; 24];
+            nv_rs_core::le::idx::copy(&mut hdr[..8], name);
+            if fw::wr64(&mut hdr, 8, ring.len() as u64).is_err() || fw::wr64(&mut hdr, 16, self.log_lost[i]).is_err() {
+                continue;
+            }
+            for seg in [&hdr[..], ring] {
+                let end = pos + seg.len() as u64;
+                let at = off + done as u64;
+                if at >= pos && at < end && done < dst.len() {
+                    let from = (at - pos) as usize;
+                    let n = (seg.len() - from).min(dst.len() - done);
+                    nv_rs_core::le::idx::copy(&mut dst[done..done + n], &seg[from..from + n]);
+                    done += n;
+                }
+                pos = end;
+            }
+        }
+        done
     }
 
     // ---- Turing falcons (580.178.04 kernel_falcon_tu102.c, kernel_gsp_falcon_tu102.c, kernel_gsp_booter_tu102.c) ----
@@ -1827,15 +1991,13 @@ impl Ga10xGsp {
         self.libos.alloc_into(&mut self.dma, GSP_PAGE)?;
         // kgspSetupLibosInitArgs: the logs of the LibOS version (`nv_firmware_get_task_log_infos`: LOGINTR is
         // LibOS3 only), then RMARGS
-        let names: &[&[u8]] = if self.tu_falcons() {
-            &[b"LOGINIT", b"LOGRM"]
-        } else {
-            &[b"LOGINIT", b"LOGINTR", b"LOGRM"]
-        };
+        let names: &[&[u8]] = if self.tu_falcons() { &LOGS_TU } else { &LOGS_580 };
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let args = &mut elem[..GSP_PAGE as usize];
         fw::zero(args);
         if self.gmc {
+            // No host mirrors here (8 MiB per ring, 64 MiB for the eight): debugfs serves the live rings, which
+            // hold only the last ring's worth and go with GSP-RM at teardown (SD-13).
             // _setupLogBufferBaremetal: a zeroed contiguous buffer whose word 1 holds its own address
             let zero_page = unsafe {
                 core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
@@ -1858,6 +2020,11 @@ impl Ga10xGsp {
                 break;
             }
             self.logs[i].alloc_into(&mut self.dma, fw::LIBOS_LOG_BYTES)?;
+            // a mirror that cannot be had leaves debugfs serving the live ring
+            if self.log_mirror[i].is_null() {
+                self.log_mirror[i] = alloc_zeroed(LOG_MIRROR_BYTES);
+            }
+            self.log_seen[i] = 0;
             let log_dma = self.logs[i].addr();
             fw::write_libos_arg(args, i, fw::libos_id8(name), log_dma, fw::LIBOS_LOG_BYTES)
                 .map_err(fw_errno)?;
@@ -2322,6 +2489,7 @@ impl Ga10xGsp {
     ) -> Result<(u32, usize), i32> {
         let end = now_ns() + timeout_ms * 1_000_000;
         loop {
+            self.drain_logs();
             let left = end.saturating_sub(now_ns()) / 1000;
             if left == 0 {
                 // which side stalled: GSP-RM not consuming commands, or replies not arriving
@@ -2930,6 +3098,7 @@ impl Ga10xGsp {
         if !self.running {
             return 0;
         }
+        self.drain_logs();
         if self.gmc {
             return self.drain_events_gmc();
         }
@@ -4648,6 +4817,10 @@ impl Ga10xGsp {
         if !self.elem.is_null() {
             unsafe { nv_rs_clock_store_free(self.elem.cast()) };
             self.elem = ptr::null_mut();
+        }
+        for m in self.log_mirror.iter_mut() {
+            free(*m);
+            *m = ptr::null_mut();
         }
     }
 
@@ -6645,5 +6818,76 @@ mod tests {
         assert!(!rpc_spin_should_continue(199_999, true));
         assert!(!rpc_spin_should_continue(200_000, false));
         assert!(!rpc_spin_should_continue(200_000, true));
+    }
+}
+
+#[cfg(test)]
+mod log_mirror_tests {
+    use super::mirror_span;
+
+    fn ring(cap: usize, words: &[(u64, u64)]) -> std::vec::Vec<u8> {
+        let mut r = std::vec![0u8; 8 + cap * 8];
+        for &(i, w) in words {
+            let at = 8 + (i as usize % cap) * 8;
+            r[at..at + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        r
+    }
+
+    fn word(m: &[u8], i: u64) -> u64 {
+        let cap = (m.len() / 8 - 1) as u64;
+        let at = (8 + (i % cap) * 8) as usize;
+        u64::from_le_bytes(m[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn copies_across_both_wraps_at_absolute_indices() {
+        // GSP ring of 4 qwords holding absolute indices 6..10; mirror of 7 qwords
+        let src = ring(4, &[(6, 0x66), (7, 0x77), (8, 0x88), (9, 0x99)]);
+        let mut m = std::vec![0u8; 8 + 7 * 8];
+        mirror_span(&mut m, Some(&src), 6, 10);
+        for (i, w) in [(6, 0x66), (7, 0x77), (8, 0x88), (9, 0x99)] {
+            assert_eq!(word(&m, i), w);
+        }
+    }
+
+    #[test]
+    fn intact_from_drops_slots_lapped_during_the_copy() {
+        use super::log_intact_from;
+        // ring of 100 qwords; [0, 100) copied
+        assert_eq!(log_intact_from(0, 100, 100, 100), 22); // the oldest record may be overwritten in flight
+        assert_eq!(log_intact_from(0, 100, 102, 100), 24); // GSP-RM wrote 100, 101 into slots 0, 1 meanwhile
+        assert_eq!(log_intact_from(0, 50, 50, 100), 0); // a ring that never filled loses nothing
+        assert_eq!(log_intact_from(40, 60, 60, 100), 40); // no lap: everything copied is intact
+        assert_eq!(log_intact_from(40, 60, 500, 100), 60); // lapped completely
+    }
+
+    #[test]
+    fn commit_keeps_a_copy_after_a_gap_longer_than_the_mirror() {
+        use super::log_commit_lost;
+        // GSP ring of 30 qwords, mirror of 40: 100 qwords written since the last drain at 0, 70..100 still there
+        let words: std::vec::Vec<(u64, u64)> = (70..100).map(|i| (i, 0x1000 + i)).collect();
+        let src = ring(30, &words);
+        let mut m = std::vec![0xffu8; 8 + 40 * 8];
+        mirror_span(&mut m, Some(&src), 70, 100);
+        assert_eq!(log_commit_lost(&mut m, 0, 70, 100, 100, 30), 92);
+        // 70..92 may have been overwritten in flight (one record); 92..100 survive the zeroing
+        assert!((60..92).all(|i| word(&m, i) == 0));
+        assert!((92..100).all(|i| word(&m, i) == 0x1000 + i));
+        // a gap inside the mirror's window: the gap is zeroed, the copy kept
+        let mut m = std::vec![0xffu8; 8 + 200 * 8];
+        let src = ring(100, &[(150, 0x150), (199, 0x199)]);
+        mirror_span(&mut m, Some(&src), 100, 200);
+        assert_eq!(log_commit_lost(&mut m, 90, 100, 200, 200, 100), 32);
+        assert_eq!((word(&m, 90), word(&m, 121), word(&m, 122)), (0, 0, 0));
+        assert_eq!((word(&m, 150), word(&m, 199), word(&m, 89)), (0x150, 0x199, u64::MAX));
+    }
+
+    #[test]
+    fn zero_span_clears_a_gap_that_wraps() {
+        let mut m = std::vec![0xffu8; 8 + 5 * 8];
+        mirror_span(&mut m, None, 3, 7); // slots 3, 4, 0, 1
+        let cleared: std::vec::Vec<u64> = (0..5).map(|i| word(&m, i)).collect();
+        assert_eq!(cleared, [0, 0, u64::MAX, 0, 0]);
     }
 }
