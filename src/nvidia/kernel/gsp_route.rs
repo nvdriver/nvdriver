@@ -296,6 +296,19 @@ fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::R
     if all_delivered { 0 } else { ST_NO_MEMORY }
 }
 
+/// The GPU of `client`'s subdevice `object`: from its GSP-RM mirror, else from nvidia_rs's own object table. A
+/// subdevice of a kernel client (nvidia-modeset's) has no mirror, yet CPU-RM keeps its notification actions like any
+/// other subdevice's (`subdeviceCtrlCmdEventSetNotification_IMPL`) and `notify_subdevices` finds it in the table.
+fn subdevice_gpu(node: &Node, client: u32, object: u32) -> Option<u32> {
+    if let Some(m) = find(client, object) {
+        return (m.class == 0x2080).then_some(m.gpu);
+    }
+    node.classes
+        .find(client, object)
+        .filter(|en| en.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice)
+        .map(|en| en.gpu_id)
+}
+
 /// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` for a host-side non-stall engine notifier (an `NV01_EVENT_NONSTALL_INTR`
 /// event of `client` on subdevice `object` with that index): nvidia_rs answers it without GSP-RM.
 fn set_notification_is_host_nonstall(node: &Node, client: u32, object: u32, ev_idx: u32) -> bool {
@@ -4457,11 +4470,10 @@ pub(crate) fn post(
             if cmd == 0x2080_0301 && st == 0 && params.len() >= 8 {
                 let (client, object) = (rd(top, 0), rd(top, 4));
                 let ev_idx = rd(params, 0);
-                if let Some(m) = find(client, object)
-                    && m.class == 0x2080
+                if let Some(gpu) = subdevice_gpu(node, client, object)
                     && !set_notification_is_host_nonstall(node, client, object, ev_idx)
                 {
-                    let st = record_subdevice_action(m.gpu, client, object, ev_idx, rd(params, 4));
+                    let st = record_subdevice_action(gpu, client, object, ev_idx, rd(params, 4));
                     if st != 0 {
                         wr(top, 28, st);
                     }
