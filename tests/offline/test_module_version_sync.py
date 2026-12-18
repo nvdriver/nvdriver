@@ -3,6 +3,7 @@
 
 import pathlib
 import re
+import shlex
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -14,17 +15,26 @@ SEMVER_RE = re.compile(
 )
 
 
-def _read_dkms_version() -> str:
-    text = (REPO_ROOT / "dkms.conf").read_text(encoding="utf-8")
-    matches = re.findall(r'^PACKAGE_VERSION="([^"]+)"$', text, re.MULTILINE)
+def _parse_dkms_version(text: str) -> str:
+    matches: list[str] = []
+    for raw_line in text.splitlines():
+        tokens = shlex.split(raw_line, comments=True, posix=True)
+        for token in tokens:
+            for part in token.split(";"):
+                if part.startswith("PACKAGE_VERSION="):
+                    matches.append(part.split("=", 1)[1])
     if len(matches) != 1:
         raise AssertionError(f"expected 1 PACKAGE_VERSION in dkms.conf, found {matches!r}")
     return matches[0]
 
 
+def _read_dkms_version() -> str:
+    return _parse_dkms_version((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
+
+
 def _read_module_version() -> str:
     text = (REPO_ROOT / "kernel-open/nvidia/diagnostic.c").read_text(encoding="utf-8")
-    matches = re.findall(r'^MODULE_VERSION\("([^"]+)"\);$', text, re.MULTILINE)
+    matches = re.findall(r'^\s*MODULE_VERSION\(\s*"([^"]+)"\s*\)\s*;', text, re.MULTILINE)
     if len(matches) != 1:
         raise AssertionError(
             f"expected 1 MODULE_VERSION in kernel-open/nvidia/diagnostic.c, found {matches!r}"
@@ -40,6 +50,20 @@ class ModuleVersionSyncTests(unittest.TestCase):
         for invalid in ("01.4.0", "0.4.0-..", "0.4.0-01", "0.4.0-", "0.4.0+", "0.4"):
             with self.subTest(invalid=invalid):
                 self.assertNotRegex(invalid, SEMVER_RE)
+
+    def test_parse_dkms_version_handles_comments_and_rejects_duplicates(self) -> None:
+        self.assertEqual(
+            _parse_dkms_version('PACKAGE_VERSION="0.4.0" # release\n'),
+            "0.4.0",
+        )
+        self.assertEqual(
+            _parse_dkms_version("# PACKAGE_VERSION=\"0.3.2\"\nPACKAGE_VERSION='0.4.0'\n"),
+            "0.4.0",
+        )
+        with self.assertRaises(AssertionError):
+            _parse_dkms_version('PACKAGE_VERSION="0.4.0"\nPACKAGE_VERSION="0.4.1" # release\n')
+        with self.assertRaises(AssertionError):
+            _parse_dkms_version('PACKAGE_VERSION="0.4.0"; PACKAGE_VERSION=0.4.1\n')
 
     def test_dkms_and_module_version_match(self) -> None:
         dkms_version = _read_dkms_version()
