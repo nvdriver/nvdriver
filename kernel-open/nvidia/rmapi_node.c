@@ -114,6 +114,8 @@ extern int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu);
 extern int nv_rs_rmapi_gpu_remove(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_minor(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_uuid(void *node, u32 gpu_id, u8 *out_uuid);
+extern int nv_rs_rmapi_gpu_vbios_version(void *node, u32 gpu_id, u32 *out_revision, u32 *out_oem);
+extern const char *nv_rs_device_name(u16 device, u16 subvendor, u16 subdevice, size_t *out_len);
 extern int nv_rs_rmapi_prepare(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u64 *address, size_t *length, int *result);
@@ -1446,7 +1448,13 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     bool is_platform = false;
     bool have_pdev = false;
     bool have_uuid = false;
+    bool have_vbios = false;
     u8 uuid[16] = { 0 };
+    u32 vbios_revision = 0, vbios_oem = 0;
+    /* stock rm_get_vbios_version: "??.??.??.??.??" unless BIOS_GET_INFO_V2 answers NV_OK */
+    char vbios[15] = "??.??.??.??.??";
+    const char *model;
+    size_t model_len = 0;
 
     (void)v;
     if (node) {
@@ -1478,12 +1486,17 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     if (have_pdev && nv_rs_rmapi_state) {
         nv_rs_rmapi_lock_acquire();
         if (nv_rs_rmapi_state &&
+            nv_rs_rmapi_gpu_vbios_version(nv_rs_rmapi_state, gpu_id, &vbios_revision, &vbios_oem) == 1)
+            have_vbios = true;
+        if (nv_rs_rmapi_state &&
             nv_rs_rmapi_gpu_uuid(nv_rs_rmapi_state, gpu_id, uuid) == 1)
             have_uuid = true;
         mutex_unlock(&nv_rs_rmapi_lock);
     }
 
-    seq_printf(m, "Model: \t\t NVIDIA GPU (0x%04x)\n", did);
+    /* stock nv_procfs_read_gpu_info: rm_get_device_name(device, subsystem vendor, subsystem device) */
+    model = nv_rs_device_name(did, svid, sdid, &model_len);
+    seq_printf(m, "Model: \t\t %.*s\n", (int)model_len, model);
     seq_printf(m, "IRQ:   \t\t %u\n", irq);
     if (have_pdev) {
         if (!have_uuid) {
@@ -1518,7 +1531,11 @@ static int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v)
     } else {
         seq_puts(m, "GPU UUID: \t GPU-????????-????-????-????-????????????\n");
     }
-    seq_puts(m, "Video BIOS: \t ??.??.??.??.??\n");
+    if (have_vbios)
+        snprintf(vbios, sizeof(vbios), "%02x.%02x.%02x.%02x.%02x", vbios_revision >> 24,
+                 (vbios_revision >> 16) & 0xff, (vbios_revision >> 8) & 0xff, vbios_revision & 0xff,
+                 vbios_oem);
+    seq_printf(m, "Video BIOS: \t %s\n", vbios);
     seq_printf(m, "Bus Type: \t %s\n", is_platform ? "Platform" : (is_pcie ? "PCIe" : "PCI"));
     seq_printf(m, "DMA Size: \t %u bits\n", (unsigned int)hweight64(dma_mask));
     seq_printf(m, "DMA Mask: \t 0x%llx\n", (unsigned long long)dma_mask);
@@ -9876,6 +9893,12 @@ static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *node,
     for (index = 0; index < count; index++) {
         bool optional = false;
         u32 offset = nv_rs_rmapi_attach_register(nv_rs_rmapi_state, gpu, index, &optional);
+        if (offset == U32_MAX) {
+            /* This attach fact does not apply to this GPU (e.g. the Maxwell/Pascal
+             * VGX fuse on a GV100/GSP GPU). Publish no reading for the slot. */
+            values[index] = U32_MAX;
+            continue;
+        }
         if (node->read32(node->cookie, offset, &values[index])) {
             if (!optional)
                 return;
@@ -12853,11 +12876,18 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
         return 0;
     }
     if (deferred) {
-        /* Deferred PGRAPH recovery runs on system_unbound_wq; omit current->pid/comm so the
+        /* Deferred RC recovery runs on system_unbound_wq; omit current->pid/comm so the
          * worker thread is never misattributed as the faulting userspace client. */
-        pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
-               bdf, xid_code, chid, tsg_id, (unsigned long long)fault_info, warp_esr,
-               (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+        if (xid_code == 32u) {
+            pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, PBDMA error pbdma_mask=0x%x intr0=0x%x intr1=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+                   bdf, xid_code, chid, tsg_id, warp_esr,
+                   (u32)(fault_info >> 32), (u32)fault_info,
+                   (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+        } else {
+            pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+                   bdf, xid_code, chid, tsg_id, (unsigned long long)fault_info, warp_esr,
+                   (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
+        }
     } else if (xid_code == 13u) {
         pr_err("NVRM: Xid (PCI:%s): %u, pid=%d, name=%s, Channel %08x, TSG %u, ExDetail 0x%llx warp_esr=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                bdf, xid_code, task_pid_nr(current), current->comm,
@@ -12972,6 +13002,11 @@ static void nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot,
                                        u32 ex_mask, u32 detail, u32 warp_esr)
 {
     slot->ex_mask |= ex_mask;
+    if (slot->xid_code == 32u) {
+        slot->detail |= detail;
+        slot->warp_esr |= warp_esr;
+        return;
+    }
     if (!slot->detail)
         slot->detail = detail;
     if (!slot->warp_esr)
@@ -13260,11 +13295,19 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 
         if (have_diag) {
-            pr_err_ratelimited(
-                "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH fatal exception without valid FECS_CURRENT_CTX (ex=0x%x detail=0x%x warp_esr=0x%x)\n",
-                (diag_req.gpu_id >> 16) & 0xffffu, (diag_req.gpu_id >> 8) & 0xffu,
-                diag_req.gpu_id & 0xffu, diag_req.xid_code, diag_req.ex_mask,
-                diag_req.detail, diag_req.warp_esr);
+            if (diag_req.xid_code == 32u) {
+                pr_err_ratelimited(
+                    "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PBDMA fatal error without valid PBDMA channel context (pbdma_mask=0x%x intr0=0x%x intr1=0x%x)\n",
+                    (diag_req.gpu_id >> 16) & 0xffffu, (diag_req.gpu_id >> 8) & 0xffu,
+                    diag_req.gpu_id & 0xffu, diag_req.xid_code, diag_req.warp_esr,
+                    diag_req.ex_mask, diag_req.detail);
+            } else {
+                pr_err_ratelimited(
+                    "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH fatal exception without valid FECS_CURRENT_CTX (ex=0x%x detail=0x%x warp_esr=0x%x)\n",
+                    (diag_req.gpu_id >> 16) & 0xffffu, (diag_req.gpu_id >> 8) & 0xffu,
+                    diag_req.gpu_id & 0xffu, diag_req.xid_code, diag_req.ex_mask,
+                    diag_req.detail, diag_req.warp_esr);
+            }
         }
         if (dropped > 0) {
             pr_err_ratelimited(
