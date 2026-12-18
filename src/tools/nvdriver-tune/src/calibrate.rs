@@ -754,7 +754,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     enum ConfirmHbmPostCommit {
         None,
         Clear,
-        Stamp,
+        Stamp { pre_baseline_ndiv: u16 },
     }
     struct ClearedMarkers {
         gpu_id: String,
@@ -912,7 +912,14 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                                 if v == 0 {
                                     confirm_hbm = ConfirmHbmPostCommit::Clear;
                                 } else {
-                                    confirm_hbm = ConfirmHbmPostCommit::Stamp;
+                                    let pre_baseline_ndiv = backend
+                                        .read_hwmon(&gpu.bdf)
+                                        .mem_clock_mhz
+                                        .and_then(|mhz| {
+                                            gpu.family.hbm_rung_for_mhz(mhz, HBM_CLOCK_TOL_MHZ)
+                                        })
+                                        .unwrap_or(0);
+                                    confirm_hbm = ConfirmHbmPostCommit::Stamp { pre_baseline_ndiv };
                                 }
                             }
                         }
@@ -955,29 +962,30 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                                         gpu.family.hbm_rung_for_mhz(live_mhz, HBM_CLOCK_TOL_MHZ);
                                     let cur_boot = backend.current_boot_id();
                                     if prof.pending_confirm_hbm_same_boot(cur_boot.as_deref()) {
-                                        // Only treat a same-boot departure below target as backoff
-                                        // of `prof.hbm_ndiv` when the recorded baseline was already
-                                        // strictly below `prof.hbm_ndiv` (e.g. stock 65 -> driver
-                                        // applied 78 -> backed off to 74). If the baseline was
-                                        // above target (e.g. still at crashed 82), a drop below 78
-                                        // may be a pre-apply backoff from 82, so re-baseline
-                                        // without blacklisting `prof.hbm_ndiv`.
-                                        let moved_off_lower_baseline = prof
+                                        // Only treat a same-boot live clock below target as
+                                        // backoff of `prof.hbm_ndiv` when it rose strictly above
+                                        // the recorded baseline (`baseline < live < target`, e.g.
+                                        // stock 65 -> driver applied 78 -> backed off to 74). A
+                                        // drop below `baseline` (e.g. 74 -> 65 DBE cancellation
+                                        // or 82 -> 65 before 78 ran) cannot be attributed to
+                                        // `prof.hbm_ndiv`, so lower the baseline without
+                                        // blacklisting `prof.hbm_ndiv`.
+                                        let climbed_then_backed_off = prof
                                             .pending_confirm_hbm_baseline
                                             != 0
                                             && prof.pending_confirm_hbm_baseline < prof.hbm_ndiv
                                             && live_rung.is_some_and(|r| {
-                                                r < prof.hbm_ndiv
-                                                    && r != prof.pending_confirm_hbm_baseline
+                                                r > prof.pending_confirm_hbm_baseline
+                                                    && r < prof.hbm_ndiv
                                             });
-                                        if moved_off_lower_baseline {
+                                        if climbed_then_backed_off {
                                             prof.clear_pending_confirm_hbm();
                                             store_dirty = true;
                                             allow_backoff_check = true;
-                                        } else if prof.pending_confirm_hbm_baseline == 0
-                                            || prof.pending_confirm_hbm_baseline >= prof.hbm_ndiv
-                                        {
-                                            if let Some(rung) = live_rung {
+                                        } else if let Some(rung) = live_rung {
+                                            if prof.pending_confirm_hbm_baseline == 0
+                                                || rung < prof.pending_confirm_hbm_baseline
+                                            {
                                                 prof.pending_confirm_hbm_baseline = rung;
                                                 store_dirty = true;
                                             }
@@ -1050,7 +1058,10 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                         let map = pending_maps.get_mut(hbm_param).expect("loaded above");
                         map.set_exact(&gpu.bdf, prof.hbm_ndiv)?;
                         if prof.pending_confirm_hbm && cur_effective != Some(prof.hbm_ndiv) {
-                            confirm_hbm = ConfirmHbmPostCommit::Stamp;
+                            let pre_baseline_ndiv = sampled_live_mhz
+                                .and_then(|mhz| gpu.family.hbm_rung_for_mhz(mhz, HBM_CLOCK_TOL_MHZ))
+                                .unwrap_or(0);
+                            confirm_hbm = ConfirmHbmPostCommit::Stamp { pre_baseline_ndiv };
                         }
                         if prof.pending_sync_hbm {
                             if can_force_write_hbm(filter_gpu, map, &gpu.bdf) {
@@ -1291,11 +1302,10 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                             store_dirty = true;
                         }
                     }
-                    ConfirmHbmPostCommit::Stamp => {
+                    ConfirmHbmPostCommit::Stamp { pre_baseline_ndiv } => {
                         // Mirror `HbmWriteTracker::observe`: only stamp this GPU when the
                         // committed map actually targeted it (its effective entry changed, OR
-                        // the full map was an explicit identical rewrite rather than a sibling
-                        // GPU mutation).
+                        // the kernel's order- and format-independent map hash stayed identical).
                         let hbm_targeted_gpu = m.hbm_param.is_some_and(|p| {
                             if !committed_params.contains(p) {
                                 return false;
@@ -1305,7 +1315,11 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                             let orig_eff = orig_map.and_then(|map| map.effective_value(&m.gpu_bdf));
                             let new_eff = new_map.and_then(|map| map.effective_value(&m.gpu_bdf));
                             orig_eff != new_eff
-                                || orig_map.is_some_and(|o| new_map.is_some_and(|n| o == n))
+                                || orig_map.is_some_and(|o| {
+                                    new_map.is_some_and(|n| {
+                                        o.same_kernel_hbm_hash_for_bdf(n, &m.gpu_bdf)
+                                    })
+                                })
                         });
                         if hbm_targeted_gpu {
                             let post_mhz = backend.read_hwmon(&m.gpu_bdf).mem_clock_mhz;
@@ -1315,11 +1329,20 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                             }) {
                                 prof.clear_pending_confirm_hbm();
                             } else {
-                                let baseline_ndiv = post_mhz
+                                // Keep the lower of pre-submit and post-submit rungs so a
+                                // completed `65 -> 78 -> 74` backoff before `post_mhz` does not
+                                // overwrite baseline 65 with 74, while a pre-write `82 -> 65`
+                                // drop still re-baselines down to 65.
+                                let post_rung = post_mhz
                                     .and_then(|mhz| {
                                         m.gpu_family.hbm_rung_for_mhz(mhz, HBM_CLOCK_TOL_MHZ)
                                     })
                                     .unwrap_or(0);
+                                let baseline_ndiv = match (pre_baseline_ndiv, post_rung) {
+                                    (0, p) => p,
+                                    (pre, 0) => pre,
+                                    (pre, p) => pre.min(p),
+                                };
                                 prof.stamp_pending_confirm_hbm(
                                     baseline_ndiv,
                                     backend.current_boot_id(),
@@ -1335,9 +1358,17 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
 
     if let Some(err) = first_write_err {
         // Persist any partial progress (e.g. HBM succeeded before GPC failed) before returning
-        // the write error so retry does not re-issue already-acknowledged map requests.
+        // the write error so retry does not re-issue already-acknowledged map requests; if that
+        // save also fails, report both errors.
         if store_dirty {
-            let _ = save_if_enabled(store, state_path);
+            if let Err(save_err) = save_if_enabled(store, state_path) {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "{err}; additionally failed to save partial sysfs acknowledgment: {save_err}"
+                    ),
+                ));
+            }
         }
         return Err(err);
     }
@@ -4663,8 +4694,18 @@ mod tests {
         );
         assert_eq!(p2.hbm_ndiv, 78);
 
-        // Run 3: if 82 backed off directly to stock 65 (877 MHz) before 78 ran, baseline was
-        // still >= target (82), so we MUST re-baseline to 65 without blacklisting 78!
+        // Run 3: if 82 backed off to 74 (999 MHz) before 78 ran, baseline was >= target (82), so
+        // re-baseline to 74 without blacklisting 78. Then if a DBE cancels queued 78 and drops
+        // 74 -> stock 65 (877 MHz), 65 < 74 cannot be attributed to 78 -> re-baseline to 65
+        // without blacklisting 78!
+        backend.hwmon.get_mut("0000:81:00.0").unwrap().mem_clock_mhz = Some(999);
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p3a = store.profiles.get("dsn:0000000000001060").unwrap();
+        assert!(p3a.pending_confirm_hbm);
+        assert_eq!(p3a.hbm_min_bad_ndiv, 82);
+        assert_eq!(p3a.hbm_ndiv, 78);
+        assert_eq!(p3a.pending_confirm_hbm_baseline, 74);
+
         backend.hwmon.get_mut("0000:81:00.0").unwrap().mem_clock_mhz = Some(877);
         reconcile_and_apply(&mut backend, &mut store, None).unwrap();
         let p3 = store.profiles.get("dsn:0000000000001060").unwrap();
@@ -4673,9 +4714,9 @@ mod tests {
         assert_eq!(p3.hbm_ndiv, 78);
         assert_eq!(p3.pending_confirm_hbm_baseline, 65);
 
-        // Run 4: now that baseline is strictly below target (65 < 78), observing 74 (999 MHz)
-        // proves the driver applied 78 and backed off to 74 while the tuner was stopped -> MUST
-        // end confirmation protection and demote 78 -> 74.
+        // Run 4: now that baseline is 65 (< 78), observing 74 (999 MHz, 65 < 74 < 78) proves the
+        // driver applied 78 and backed off to 74 while the tuner was stopped -> MUST end
+        // confirmation protection and demote 78 -> 74.
         backend.hwmon.get_mut("0000:81:00.0").unwrap().mem_clock_mhz = Some(999);
         reconcile_and_apply(&mut backend, &mut store, None).unwrap();
         let p4 = store.profiles.get("dsn:0000000000001060").unwrap();
@@ -4922,5 +4963,115 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn order_independent_map_hash_and_fast_post_write_backoff_preserve_baseline() {
+        // 1. Reordering GPU B's exact `82` past wildcard `82:00.0=78` preserves the kernel's
+        //    order-independent map hash, so the kernel treats the commit as an explicit request
+        //    for unchanged GPU A as well -> GPU A MUST be stamped.
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x1065, 78, 190);
+        backend.gpus.push(DiscoveredGpu {
+            bdf: "0000:82:00.0".into(),
+            id: "dsn:0000000000001066".into(),
+            dsn: Some(0x1066),
+            uuid: None,
+            minor: Some(1),
+            pci_device: 0x1db5,
+            family: GpuFamily::Gv100,
+        });
+        let map = BdfClockMap::parse("0000:81:00.0=78,0000:82:00.0=82,82:00.0=78");
+        backend.maps.insert("v100_hbm_ndiv_map".into(), map);
+        let sample_stock = HwmonSample {
+            mem_clock_mhz: Some(877),
+            gpc_clock_mhz: Some(1290),
+            gpu_util_pct: Some(0),
+            mem_util_pct: Some(0),
+            temp_c: Some(40),
+            power_mw: Some(50_000),
+        };
+        backend.hwmon.insert("0000:81:00.0".into(), sample_stock);
+        backend.hwmon.insert("0000:82:00.0".into(), sample_stock);
+
+        let mut store = ProfileStore::new();
+        let mut prof_a = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof_a.status = ProfileStatus::Demoted;
+        prof_a.hbm_ndiv = 78;
+        prof_a.pending_restore_hbm = Some(RestoreTarget::Set(78));
+        prof_a.pending_confirm_hbm = true;
+        let mut prof_b = GpuProfile::new_for_gpu(&backend.gpus[1]);
+        prof_b.status = ProfileStatus::Calibrated;
+        prof_b.hbm_ndiv = 82;
+        store.profiles.insert(prof_a.id.clone(), prof_a);
+        store.profiles.insert(prof_b.id.clone(), prof_b);
+
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let pa = store.profiles.get("dsn:0000000000001065").unwrap();
+        assert_eq!(
+            pa.pending_confirm_hbm_baseline, 65,
+            "order-independent kernel hash matched, so GPU A must be stamped"
+        );
+        assert_eq!(
+            pa.pending_confirm_hbm_boot_id.as_deref(),
+            Some("mock-boot-1")
+        );
+
+        // 2. If `65 -> 78 -> 74` completes between the pre-submit read (877 MHz) and the
+        //    post-submit read (999 MHz), baseline MUST remain 65 (not 74) so the next apply
+        //    demotes 78 -> 74.
+        let mut backend2 = MockBackend::with_v100("0000:81:00.0", 0x1067, 78, 190);
+        let mut map2 = BdfClockMap::default();
+        map2.set_exact("0000:81:00.0", 82).unwrap();
+        backend2.maps.insert("v100_hbm_ndiv_map".into(), map2);
+        backend2.hwmon.insert(
+            "0000:81:00.0".into(),
+            HwmonSample {
+                mem_clock_mhz: Some(999),
+                gpc_clock_mhz: Some(1290),
+                gpu_util_pct: Some(0),
+                mem_util_pct: Some(0),
+                temp_c: Some(40),
+                power_mw: Some(50_000),
+            },
+        );
+        backend2.hwmon_seq.borrow_mut().insert(
+            "0000:81:00.0".into(),
+            VecDeque::from([
+                HwmonSample {
+                    mem_clock_mhz: Some(877),
+                    gpc_clock_mhz: Some(1290),
+                    gpu_util_pct: Some(0),
+                    mem_util_pct: Some(0),
+                    temp_c: Some(40),
+                    power_mw: Some(50_000),
+                },
+                HwmonSample {
+                    mem_clock_mhz: Some(999),
+                    gpc_clock_mhz: Some(1290),
+                    gpu_util_pct: Some(0),
+                    mem_util_pct: Some(0),
+                    temp_c: Some(40),
+                    power_mw: Some(50_000),
+                },
+            ]),
+        );
+
+        let mut store2 = ProfileStore::new();
+        let mut prof2 = GpuProfile::new_for_gpu(&backend2.gpus[0]);
+        prof2.status = ProfileStatus::Probing;
+        prof2.testing_domain = ClockDomain::Hbm;
+        prof2.testing_ndiv = 82;
+        store2.profiles.insert(prof2.id.clone(), prof2);
+
+        reconcile_and_apply(&mut backend2, &mut store2, None).unwrap();
+        let p_fast = store2.profiles.get("dsn:0000000000001067").unwrap();
+        assert_eq!(p_fast.pending_confirm_hbm_baseline, 65);
+
+        // Next apply reads 999 MHz (74) -> 65 < 74 < 78 -> demotes 78 -> 74.
+        reconcile_and_apply(&mut backend2, &mut store2, None).unwrap();
+        let p_demoted = store2.profiles.get("dsn:0000000000001067").unwrap();
+        assert!(!p_demoted.pending_confirm_hbm);
+        assert_eq!(p_demoted.hbm_ndiv, 74);
+        assert_eq!(p_demoted.hbm_min_bad_ndiv, 78);
     }
 }

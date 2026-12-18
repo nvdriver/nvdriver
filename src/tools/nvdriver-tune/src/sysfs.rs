@@ -138,6 +138,33 @@ impl BdfClockMap {
         matched
     }
 
+    /// True if `self` and `other` hash identically under the kernel's order- and
+    /// format-independent map hash for `canonical_bdf`'s PCI domain (matching
+    /// `hbm_clock::hash_bdf_clock_map_bytes_for_domain`).
+    pub fn same_kernel_hbm_hash_for_bdf(&self, other: &Self, canonical_bdf: &str) -> bool {
+        let default_dom = parse_bdf_parts(canonical_bdf)
+            .and_then(|p| p.0)
+            .unwrap_or(0);
+        let canonical = |map: &Self| {
+            let mut items: Vec<(u16, u8, u8, u8, u8)> = map
+                .entries
+                .iter()
+                .map(|(sel, val)| {
+                    (
+                        sel.domain.unwrap_or(default_dom),
+                        sel.bus,
+                        sel.dev,
+                        sel.func,
+                        (*val).min(255) as u8,
+                    )
+                })
+                .collect();
+            items.sort_unstable();
+            items
+        };
+        canonical(self) == canonical(other)
+    }
+
     /// Returns the last explicit-domain entry for `canonical_bdf` (ignoring domainless wildcards).
     pub fn exact_value(&self, canonical_bdf: &str) -> Option<u16> {
         let mut matched = None;
