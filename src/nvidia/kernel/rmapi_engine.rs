@@ -14705,7 +14705,7 @@ impl LiveEngine {
     fn record_non_gr_sched_orig(&mut self, rl_bit: u32, sched: u32) {
         if (self.pending_non_gr_sched_restore_mask & rl_bit) == 0 {
             self.pending_non_gr_sched_restore_mask |= rl_bit;
-            if (sched & rl_bit) != 0 {
+            if (sched & rl_bit) != 0 && (self.hbm_sched_pause_owned() & rl_bit) == 0 {
                 self.pending_non_gr_sched_restore_vals |= rl_bit;
             } else {
                 self.pending_non_gr_sched_restore_vals &= !rl_bit;
@@ -14713,10 +14713,65 @@ impl LiveEngine {
         }
     }
 
+    fn non_gr_rollback_blocked_mask(&self) -> u32 {
+        let mut blocked = 0u32;
+        for rec in self.pending_promote_rollbacks.as_slice() {
+            if rec.runlist != 0 && rec.runlist < 32 {
+                blocked |= 1u32 << rec.runlist;
+            }
+        }
+        blocked
+    }
+
+    /// Confirms that non-GR runlist `runlist` is paused in `SCHED_DISABLE_REG` (recording
+    /// its original disable bit if not already tracked) and preempted in `RUNLIST_PREEMPT_REG`
+    /// before replaying a deferred video context/WFI pointer rollback.
+    #[inline(never)]
+    fn confirm_runlist_paused_and_preempted(&mut self, runlist: u8) -> bool {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        if runlist == 0 || runlist >= 32 {
+            return false;
+        }
+        let rl_bit = 1u32 << runlist;
+        let Ok(cur) = self.pci_read32_checked(SCHED_DISABLE_REG) else {
+            return false;
+        };
+        if is_pri_fault_word(cur) {
+            return false;
+        }
+        self.record_non_gr_sched_orig(rl_bit, cur);
+        if (cur & rl_bit) == 0
+            && self
+                .pci_write32_checked(SCHED_DISABLE_REG, cur | rl_bit)
+                .is_err()
+        {
+            return false;
+        }
+        if self
+            .pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit)
+            .is_err()
+        {
+            return false;
+        }
+        for _ in 0..50_000 {
+            if let Ok(word) = self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
+                if !is_pri_fault_word(word) && (word & rl_bit) == 0 {
+                    return true;
+                }
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        false
+    }
+
     #[inline(never)]
     fn restore_non_gr_sched_mask(&mut self, mask: u32) -> Result<(), NvStatus> {
         use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
-        let todo = self.pending_non_gr_sched_restore_mask & mask;
+        // Never resume any non-GR runlist while an unresolved pointer rollback record
+        // remains pending for that runlist; keep its restore bit pending until the last
+        // rollback on that runlist is confirmed.
+        let blocked = self.non_gr_rollback_blocked_mask();
+        let todo = self.pending_non_gr_sched_restore_mask & mask & !blocked;
         if todo == 0 {
             return Ok(());
         }
@@ -14764,12 +14819,7 @@ impl LiveEngine {
         if self.pending_non_gr_sched_restore_mask == 0 {
             return;
         }
-        let mut blocked = exclude_sched_mask;
-        for rec in self.pending_promote_rollbacks.as_slice() {
-            if rec.runlist != 0 && rec.runlist < 32 {
-                blocked |= 1u32 << rec.runlist;
-            }
-        }
+        let blocked = exclude_sched_mask | self.non_gr_rollback_blocked_mask();
         let ready = self.pending_non_gr_sched_restore_mask & !blocked;
         if ready != 0 {
             let _ = self.restore_non_gr_sched_mask(ready);
@@ -14815,10 +14865,24 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return;
         }
+        let mut preempted_mask = 0u32;
         let mut i = 0usize;
         while i < self.pending_promote_rollbacks.len() {
             let rec = self.pending_promote_rollbacks.as_slice()[i];
-            if self.try_apply_promote_rollback(rec) {
+            let can_replay = if rec.runlist != 0 && rec.runlist < 32 {
+                let rl_bit = 1u32 << rec.runlist;
+                if (preempted_mask & rl_bit) != 0 {
+                    true
+                } else if self.confirm_runlist_paused_and_preempted(rec.runlist) {
+                    preempted_mask |= rl_bit;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if can_replay && self.try_apply_promote_rollback(rec) {
                 let last = self.pending_promote_rollbacks.len() - 1;
                 self.pending_promote_rollbacks.as_mut_slice().swap(i, last);
                 let _ = self.pending_promote_rollbacks.pop();
@@ -16066,11 +16130,18 @@ impl Engine for LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         if runlist == 0
-            && (!self.pending_promote_rollbacks.is_empty()
+            && (self.has_pending_gr0_promote_rollback()
                 || self.pending_zcull_rollback.is_some()
                 || self.pending_gr0_sched_restore.is_some())
         {
             let _ = self.resolve_pending_gr0_sched_restore();
+        } else if runlist != 0
+            && runlist < 32
+            && ((self.pending_non_gr_sched_restore_mask | self.non_gr_rollback_blocked_mask())
+                & (1u32 << runlist))
+                != 0
+        {
+            self.drain_pending_promote_rollbacks();
         }
         if let Err(st) = self.flush_bus_checked() {
             return st;
@@ -16634,20 +16705,7 @@ impl Engine for LiveEngine {
             // untracked live pointers; if pause or rollback fails, retain a pending rollback
             // record alongside `pending_non_gr_sched_restore_mask` and mark the runlist live
             // so teardown preempts and recovers both.
-            let paused_again = self.pci_read32_checked(SCHED_DISABLE_REG).is_ok_and(|cur| {
-                !is_pri_fault_word(cur)
-                    && ((cur & rl_bit) != 0
-                        || self.pci_write32_checked(SCHED_DISABLE_REG, cur | rl_bit).is_ok())
-            }) && self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit).is_ok()
-                && (0..50_000).any(|_| {
-                    if let Ok(word) = self.pci_read32_checked(RUNLIST_PREEMPT_REG) {
-                        if !is_pri_fault_word(word) && (word & rl_bit) == 0 {
-                            return true;
-                        }
-                    }
-                    unsafe { nv_rs_os_busy_us(1) };
-                    false
-                });
+            let paused_again = self.confirm_runlist_paused_and_preempted(runlist as u8);
             let rolled_back = if paused_again {
                 self.rollback_promote_ctx_with_eng(
                     instance.address,
@@ -19012,12 +19070,23 @@ impl LiveEnginePool {
         if !eng.active || eng.pci.is_null() {
             return;
         }
-        if (!eng.pending_promote_rollbacks.is_empty()
+        let mut need_poll = false;
+        if !eng.pending_promote_rollbacks.is_empty() {
+            eng.drain_pending_promote_rollbacks();
+        }
+        if (eng.has_pending_gr0_promote_rollback()
             || eng.pending_zcull_rollback.is_some()
             || eng.pending_gr0_sched_restore.is_some())
             && eng.resolve_pending_gr0_sched_restore().is_err()
-            && eng.gpu_id != 0
         {
+            need_poll = true;
+        }
+        eng.restore_unblocked_non_gr_sched(0);
+        let non_gr_pending = eng.pending_non_gr_sched_restore_mask & !eng.hbm_sched_held();
+        if non_gr_pending != 0 || eng.non_gr_rollback_blocked_mask() != 0 {
+            need_poll = true;
+        }
+        if need_poll && eng.gpu_id != 0 {
             unsafe { nv_rs_rmapi_pgraph_rc_request_poll(eng.gpu_id) };
         }
     }
@@ -19030,15 +19099,19 @@ impl LiveEnginePool {
     ) -> (bool, bool) {
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             let mut sched_restore_ok = true;
-            if eng.active
-                && !eng.pci.is_null()
-                && (!eng.pending_promote_rollbacks.is_empty()
+            if eng.active && !eng.pci.is_null() {
+                if !eng.pending_promote_rollbacks.is_empty() {
+                    eng.drain_pending_promote_rollbacks();
+                }
+                if (eng.has_pending_gr0_promote_rollback()
                     || eng.pending_zcull_rollback.is_some()
                     || eng.pending_gr0_sched_restore.is_some())
-                && eng.resolve_pending_gr0_sched_restore().is_err()
-                && (eng.hbm_sched_held() & 1) == 0
-            {
-                sched_restore_ok = false;
+                    && eng.resolve_pending_gr0_sched_restore().is_err()
+                    && (eng.hbm_sched_held() & 1) == 0
+                {
+                    sched_restore_ok = false;
+                }
+                eng.restore_unblocked_non_gr_sched(0);
             }
             let mut ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
             let mut pbdma_res = eng.drain_pfifo_pbdma_checked();
