@@ -7,6 +7,196 @@
 
 use crate::gpu::gv100::load::access::PciAddress;
 
+/// Maximum merged DWORD entries sent to GSP-RM (`SET_REGISTRY` or GMCAPI `SystemInfo::registry`).
+pub const MAX_MERGED_ENTRIES: usize = 64;
+/// Maximum registry key name length without trailing NUL (well within `gsp_gmc::REGKEY_NAME_MAX_LEN = 256`).
+pub const MAX_MERGED_KEY_LEN: usize = 128;
+/// Backing byte arena for whitespace-stripped NUL-terminated key names inside [`MergedDwordTable`].
+pub const MERGED_NAME_ARENA_BYTES: usize = 3072;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MergedSlot {
+    off: u16,
+    /// Byte length including trailing NUL.
+    len: u16,
+    value: u32,
+    from_user: u8,
+    _pad: [u8; 3],
+}
+
+impl MergedSlot {
+    const ZERO: Self = Self {
+        off: 0,
+        len: 0,
+        value: 0,
+        from_user: 0,
+        _pad: [0; 3],
+    };
+}
+
+/// Deduplicated, case-insensitive DWORD registry table for GSP-RM boot (`SET_REGISTRY` and
+/// 615/620 GMCAPI `SystemInfo::registry`).
+///
+/// The all-zero bit pattern is valid so kernel callers can heap-allocate it via
+/// `Heap::<MergedDwordTable>::zeroed()` without placing ~3.8 KiB on the kernel stack.
+pub struct MergedDwordTable {
+    names: [u8; MERGED_NAME_ARENA_BYTES],
+    name_used: usize,
+    entries: [MergedSlot; MAX_MERGED_ENTRIES],
+    len: usize,
+    skipped: usize,
+}
+
+fn before_nul(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().position(|&b| b == 0) {
+        Some(pos) => &bytes[..pos],
+        None => bytes,
+    }
+}
+
+impl Default for MergedDwordTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MergedDwordTable {
+    pub const fn new() -> Self {
+        Self {
+            names: [0; MERGED_NAME_ARENA_BYTES],
+            name_used: 0,
+            entries: [MergedSlot::ZERO; MAX_MERGED_ENTRIES],
+            len: 0,
+            skipped: 0,
+        }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Number of user-supplied entries skipped due to oversize key name or table/arena limits.
+    pub const fn skipped(&self) -> usize {
+        self.skipped
+    }
+
+    /// Number of distinct entries added or overridden by user module options.
+    pub fn user_entries(&self) -> usize {
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < self.len {
+            if self.entries[i].from_user != 0 {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// NUL-terminated key name for entry `index`.
+    pub fn name_nul(&self, index: usize) -> &[u8] {
+        let slot = self.entries[index];
+        let start = slot.off as usize;
+        &self.names[start..start + slot.len as usize]
+    }
+
+    /// DWORD value for entry `index`.
+    pub const fn value(&self, index: usize) -> u32 {
+        self.entries[index].value
+    }
+
+    /// Exact `PACKED_REGISTRY_TABLE` byte length matching stock `_nv000813rm`.
+    pub fn packed_size(&self) -> usize {
+        let mut size = 8 + self.len * 16;
+        let mut i = 0usize;
+        while i < self.len {
+            size += self.entries[i].len as usize;
+            i += 1;
+        }
+        size
+    }
+
+    /// Inserts or updates a built-in boot registry key (case-insensitively).
+    pub fn push_builtin(&mut self, name: &[u8], value: u32) -> bool {
+        self.upsert(name, value, false)
+    }
+
+    /// Applies global `NVreg_RegistryDwords` and BDF-matched `NVreg_RegistryDwordsPerDevice`
+    /// on top of any built-in keys already in the table.
+    ///
+    /// Later entries override earlier entries of the same key (case-insensitively), matching
+    /// stock `RmWriteRegistryDword` + `RmPackageRegistry` precedence (per-device > global > built-in).
+    pub fn apply_user_options(&mut self, global: &[u8], per_device: &[u8], device: PciAddress) {
+        for_each_device_dword(global, per_device, device, |name, value| {
+            if !self.upsert(name, value, true) {
+                self.skipped += 1;
+            }
+        });
+    }
+
+    fn matches_slot(&self, slot: &MergedSlot, stripped_len: usize, trimmed_src: &[u8]) -> bool {
+        if slot.len as usize != stripped_len + 1 {
+            return false;
+        }
+        let start = slot.off as usize;
+        let stored = &self.names[start..start + stripped_len];
+        let mut it = strip_spaces(trimmed_src);
+        for &b in stored {
+            let Some(c) = it.next() else {
+                return false;
+            };
+            if b.to_ascii_lowercase() != c.to_ascii_lowercase() {
+                return false;
+            }
+        }
+        it.next().is_none()
+    }
+
+    fn upsert(&mut self, raw_name: &[u8], value: u32, from_user: bool) -> bool {
+        let trimmed = before_nul(raw_name);
+        let stripped_len = strip_spaces(trimmed).count();
+        if stripped_len == 0 || stripped_len > MAX_MERGED_KEY_LEN {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < self.len {
+            if self.matches_slot(&self.entries[i], stripped_len, trimmed) {
+                self.entries[i].value = value;
+                if from_user {
+                    self.entries[i].from_user = 1;
+                }
+                return true;
+            }
+            i += 1;
+        }
+        let needed = stripped_len + 1;
+        if self.len >= MAX_MERGED_ENTRIES || self.name_used + needed > MERGED_NAME_ARENA_BYTES {
+            return false;
+        }
+        let off = self.name_used;
+        let mut cursor = off;
+        for byte in strip_spaces(trimmed) {
+            self.names[cursor] = byte;
+            cursor += 1;
+        }
+        self.names[cursor] = 0;
+        self.name_used = off + needed;
+        self.entries[self.len] = MergedSlot {
+            off: off as u16,
+            len: needed as u16,
+            value,
+            from_user: u8::from(from_user),
+            _pad: [0; 3],
+        };
+        self.len += 1;
+        true
+    }
+}
+
 /// Iterates bytes of `input` with ASCII whitespace (`isspace`: space and `\t`..=`\r`)
 /// removed, matching stock `rm_remove_spaces`.
 pub fn strip_spaces(input: &[u8]) -> impl Iterator<Item = u8> + Clone + '_ {
@@ -195,5 +385,90 @@ mod tests {
                 (b"RMSlcg".to_vec(), 3),
             ]
         );
+    }
+
+    #[test]
+    fn merged_table_deduplicates_case_insensitively_with_stock_precedence() {
+        let mut table = MergedDwordTable::new();
+        assert!(table.push_builtin(b"RMSecBusResetEnable\0", 1));
+        assert!(table.push_builtin(b"RmLogonRC\0", 1));
+        assert!(table.push_builtin(b"EnableResizableBar\0", 1));
+        assert_eq!(table.user_entries(), 0);
+
+        table.apply_user_options(
+            b"rmlogonrc=0; RMBlcg=0x2; R M E l c g = 0x2; RMBlcg=0x4",
+            b"pci=1a:0; enablereSizablebar=0; rmblcg=0x1; RMSlcg=0x2; pci=1a:00.1; RMSlcg=99",
+            DEV,
+        );
+
+        assert_eq!(table.skipped(), 0);
+        assert_eq!(table.len(), 6);
+        assert_eq!(table.user_entries(), 5);
+        // Canonical built-in names are kept when overridden in place.
+        assert_eq!(table.name_nul(0), b"RMSecBusResetEnable\0");
+        assert_eq!(table.value(0), 1);
+        assert_eq!(table.name_nul(1), b"RmLogonRC\0");
+        assert_eq!(table.value(1), 0);
+        assert_eq!(table.name_nul(2), b"EnableResizableBar\0");
+        assert_eq!(table.value(2), 0);
+        assert_eq!(table.name_nul(3), b"RMBlcg\0");
+        assert_eq!(table.value(3), 1);
+        assert_eq!(table.name_nul(4), b"RMElcg\0");
+        assert_eq!(table.value(4), 2);
+        assert_eq!(table.name_nul(5), b"RMSlcg\0");
+        assert_eq!(table.value(5), 2);
+
+        let expected_size = 8
+            + 6 * 16
+            + b"RMSecBusResetEnable\0".len()
+            + b"RmLogonRC\0".len()
+            + b"EnableResizableBar\0".len()
+            + b"RMBlcg\0".len()
+            + b"RMElcg\0".len()
+            + b"RMSlcg\0".len();
+        assert_eq!(table.packed_size(), expected_size);
+    }
+
+    #[test]
+    fn merged_table_enforces_key_len_entry_cap_and_arena_bounds() {
+        let mut table = MergedDwordTable::new();
+        let mut long_opt = std::vec![b'K'; MAX_MERGED_KEY_LEN + 1];
+        long_opt.extend_from_slice(b"=1");
+        table.apply_user_options(&long_opt, b"", DEV);
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.skipped(), 1);
+
+        // Fill all MAX_MERGED_ENTRIES slots, then verify the next distinct key is skipped
+        // while updating an existing key still succeeds in place.
+        for i in 0..MAX_MERGED_ENTRIES {
+            let key = std::format!("Key{i}=1");
+            table.apply_user_options(key.as_bytes(), b"", DEV);
+        }
+        assert_eq!(table.len(), MAX_MERGED_ENTRIES);
+        assert_eq!(table.skipped(), 1);
+
+        table.apply_user_options(b"OverflowKey=7; key0=42", b"", DEV);
+        assert_eq!(table.len(), MAX_MERGED_ENTRIES);
+        assert_eq!(table.skipped(), 2);
+        assert_eq!(table.value(0), 42);
+
+        // Arena exhaustion: 100-byte keys (101 B with NUL) fit 30 times in 3072 B; 31st skips.
+        let mut arena_table = MergedDwordTable::new();
+        for i in 0..32usize {
+            let key = std::format!("A{i:02}{}=1", "x".repeat(97));
+            arena_table.apply_user_options(key.as_bytes(), b"", DEV);
+        }
+        assert_eq!(arena_table.len(), 30);
+        assert_eq!(arena_table.skipped(), 2);
+    }
+
+    #[test]
+    fn merged_table_default_is_empty() {
+        let table = MergedDwordTable::default();
+        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
+        assert_eq!(table.skipped(), 0);
+        assert_eq!(table.user_entries(), 0);
+        assert_eq!(table.packed_size(), 8);
     }
 }
