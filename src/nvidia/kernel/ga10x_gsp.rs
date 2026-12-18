@@ -3791,6 +3791,7 @@ impl Ga10xGsp {
             enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
             disable_ecc: unsafe { nv_rs_disable_ecc() },
+            ..fw::BootRegistryOptions::default()
         };
         if reg_opts.disable_ecc {
             self.note(

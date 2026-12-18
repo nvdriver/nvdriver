@@ -539,6 +539,20 @@ mod tests {
         assert!(buf[..n as usize * 8]
             .windows(10)
             .any(|w| w == b"RmLogonRC\0"));
+
+        let mut ro_buf = [0u8; 4096];
+        let ro_n = encode_system_info(
+            &mut ro_buf,
+            &full_system_info(&[], &[], &BOOT_REGISTRY_RELAXED_ORDERING),
+        )
+        .unwrap();
+        assert!(ro_n > n);
+        assert!(ro_buf[..ro_n as usize * 8]
+            .windows(b"EnablePCIERelaxedOrderingMode\0".len())
+            .any(|w| w == b"EnablePCIERelaxedOrderingMode\0"));
+        assert!(ro_buf[..ro_n as usize * 8]
+            .windows(b"RmSetPCIERelaxedOrdering\0".len())
+            .any(|w| w == b"RmSetPCIERelaxedOrdering\0"));
     }
 
     #[test]
@@ -821,22 +835,37 @@ pub struct RegEntry<'a> {
     pub value: RegValue<'a>,
 }
 
+const fn reg_dword(e: (&'static [u8], u32)) -> RegEntry<'static> {
+    RegEntry {
+        name: e.0,
+        value: RegValue::Dword(e.1),
+    }
+}
+
 /// The registry the 615 `GSP_INIT` sends in [`SystemInfo::registry`]: the 580 path's base
 /// [`crate::gpu::ga10x_gsp::REGISTRY`] keys and [`crate::gpu::ga10x_gsp::LOGON_RC`], which the 580 path sends in
 /// `SET_REGISTRY` and stock CPU-RM sends with its other `nv-reg.h` defaults.
 pub const BOOT_REGISTRY: [RegEntry<'static>; 4] = {
     use crate::gpu::ga10x_gsp::{LOGON_RC, REGISTRY};
-    const fn dword(e: (&'static [u8], u32)) -> RegEntry<'static> {
-        RegEntry {
-            name: e.0,
-            value: RegValue::Dword(e.1),
-        }
-    }
     [
-        dword(REGISTRY[0]),
-        dword(REGISTRY[1]),
-        dword(REGISTRY[2]),
-        dword(LOGON_RC),
+        reg_dword(REGISTRY[0]),
+        reg_dword(REGISTRY[1]),
+        reg_dword(REGISTRY[2]),
+        reg_dword(LOGON_RC),
+    ]
+};
+
+/// [`BOOT_REGISTRY`] plus the two stock `osRmInitRm` PCIe Relaxed Ordering keys sent when
+/// `NVreg_EnablePCIERelaxedOrderingMode != 0`.
+pub const BOOT_REGISTRY_RELAXED_ORDERING: [RegEntry<'static>; 6] = {
+    use crate::gpu::ga10x_gsp::PCIE_RELAXED_ORDERING_REGISTRY;
+    [
+        BOOT_REGISTRY[0],
+        BOOT_REGISTRY[1],
+        BOOT_REGISTRY[2],
+        BOOT_REGISTRY[3],
+        reg_dword(PCIE_RELAXED_ORDERING_REGISTRY[0]),
+        reg_dword(PCIE_RELAXED_ORDERING_REGISTRY[1]),
     ]
 };
 
@@ -958,14 +987,29 @@ fn flag(field: crate::profile::gmc_keys::Field, on: bool) -> u64 {
     field.num64(u64::from(on))
 }
 
-/// Populates `table` with [`BOOT_REGISTRY`] before merging user `NVreg_RegistryDwords` and
-/// `NVreg_RegistryDwordsPerDevice` for 615/620 GMCAPI `SystemInfo::registry`.
-pub fn populate_boot_registry(table: &mut crate::gpu::registry_options::MergedDwordTable) {
-    for entry in BOOT_REGISTRY.iter() {
+/// Populates `table` with [`BOOT_REGISTRY`] (plus PCIe Relaxed Ordering keys when enabled)
+/// before merging user `NVreg_RegistryDwords` and `NVreg_RegistryDwordsPerDevice` for
+/// 615/620 GMCAPI `SystemInfo::registry`.
+pub fn populate_boot_registry_with_options(
+    table: &mut crate::gpu::registry_options::MergedDwordTable,
+    enable_pcie_relaxed_ordering: bool,
+) {
+    let entries: &[RegEntry<'static>] = if enable_pcie_relaxed_ordering {
+        &BOOT_REGISTRY_RELAXED_ORDERING
+    } else {
+        &BOOT_REGISTRY
+    };
+    for entry in entries.iter() {
         if let RegValue::Dword(v) = entry.value {
             let _ = table.push_builtin(entry.name, v);
         }
     }
+}
+
+/// Populates `table` with [`BOOT_REGISTRY`] before merging user `NVreg_RegistryDwords` and
+/// `NVreg_RegistryDwordsPerDevice` for 615/620 GMCAPI `SystemInfo::registry`.
+pub fn populate_boot_registry(table: &mut crate::gpu::registry_options::MergedDwordTable) {
+    populate_boot_registry_with_options(table, false);
 }
 
 fn encode_reg_entry(

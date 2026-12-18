@@ -3563,6 +3563,14 @@ pub const REGISTRY: [(&[u8], u32); 3] = [
 /// `RmLogonRC = 1`, which both boot paths send after [`REGISTRY`] (see [`write_registry_with_options`]).
 pub const LOGON_RC: (&[u8], u32) = (b"RmLogonRC\0", 1);
 
+/// Stock 580 `osRmInitRm` (`nv-reg.h:700-716`) registry keys enabled when
+/// `NVreg_EnablePCIERelaxedOrderingMode != 0`:
+/// `RmSetPCIERelaxedOrdering = 1` (`NV_REG_STR_RM_SET_PCIE_TLP_RELAXED_ORDERING_FORCE_ENABLE`).
+pub const PCIE_RELAXED_ORDERING_REGISTRY: [(&[u8], u32); 2] = [
+    (b"EnablePCIERelaxedOrderingMode\0", 1),
+    (b"RmSetPCIERelaxedOrdering\0", 1),
+];
+
 /// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootRegistryOptions {
@@ -3570,6 +3578,7 @@ pub struct BootRegistryOptions {
     pub enable_dyn_bar1_p2p: bool,
     pub unpriv_profiling: bool,
     pub disable_ecc: bool,
+    pub enable_pcie_relaxed_ordering: bool,
 }
 
 impl Default for BootRegistryOptions {
@@ -3579,6 +3588,7 @@ impl Default for BootRegistryOptions {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: false,
+            enable_pcie_relaxed_ordering: false,
         }
     }
 }
@@ -3612,6 +3622,11 @@ fn for_each_boot_registry_entry<F: FnMut(&'static [u8], u32)>(
     if opts.disable_ecc {
         f(b"RMEnableEcc\0", 0);
     }
+    if opts.enable_pcie_relaxed_ordering {
+        for &(name, val) in PCIE_RELAXED_ORDERING_REGISTRY.iter() {
+            f(name, val);
+        }
+    }
 }
 
 /// Populates `table` with [`REGISTRY`], [`LOGON_RC`], and enabled [`BootRegistryOptions`] keys
@@ -3633,7 +3648,7 @@ pub fn populate_boot_registry(
 /// with every other module parameter (`os_registry_init` -> `RmPackageRegistry`); GSP-RM reads it before it reports
 /// Xids through `EVENT_OS_ERROR_LOG` (see [`crate::gpu::gsp_xid`]).
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
-    let mut entries: [(&[u8], u32); 10] = [(b"\0", 0); 10];
+    let mut entries: [(&[u8], u32); 12] = [(b"\0", 0); 12];
     let mut n = 0usize;
     for_each_boot_registry_entry(opts, |name, val| {
         entries[n] = (name, val);
@@ -5376,6 +5391,7 @@ mod tests {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: true,
+            enable_pcie_relaxed_ordering: false,
         };
         let mut full = [0u8; 512];
         let full_len = write_registry_with_options(&mut full, &opts).unwrap();
@@ -5423,6 +5439,40 @@ mod tests {
             write_registry_with_options(&mut small, &opts),
             Err(Error::Truncated)
         );
+
+        // Opt-in PCIe Relaxed Ordering appends stock osRmInitRm keys and stays within 512 B.
+        let ro_opts = BootRegistryOptions {
+            enable_pcie_relaxed_ordering: true,
+            ..opts
+        };
+        let mut ro_buf = [0u8; 512];
+        let ro_len = write_registry_with_options(&mut ro_buf, &ro_opts).unwrap();
+        assert_eq!(rd32(&ro_buf, 0).unwrap() as usize, ro_len);
+        assert_eq!(rd32(&ro_buf, 4).unwrap(), 12);
+        assert!(ro_len <= 512);
+        let mut saw_mode = false;
+        let mut saw_force = false;
+        for i in 0..12usize {
+            let e = 8 + i * 16;
+            let name_off = rd32(&ro_buf, e).unwrap() as usize;
+            let val = rd32(&ro_buf, e + 8).unwrap();
+            let nul = ro_buf[name_off..ro_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            match &ro_buf[name_off..name_off + nul] {
+                b"EnablePCIERelaxedOrderingMode" => {
+                    assert_eq!(val, 1);
+                    saw_mode = true;
+                }
+                b"RmSetPCIERelaxedOrdering" => {
+                    assert_eq!(val, 1);
+                    saw_force = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_mode && saw_force);
     }
 
     #[test]
