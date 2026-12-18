@@ -26,16 +26,25 @@ if [ -f "$OUT/nv-kernel.o_binary" ] && check "$OUT/nv-kernel.o_binary"; then
     exit 0
 fi
 for tool in zstd tar sha256sum; do
-    command -v "$tool" >/dev/null 2>&1 || { echo "missing tool: $tool" >&2; exit 2; }
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "missing tool: $tool" >&2
+        exit 2
+    }
 done
 
 if [ -n "${RUN_FILE:-}" ]; then
     RUN=$RUN_FILE
-    [ -f "$RUN" ] || { echo "RUN_FILE not found: $RUN" >&2; exit 2; }
+    [ -f "$RUN" ] || {
+        echo "RUN_FILE not found: $RUN" >&2
+        exit 2
+    }
 else
     RUN=$OUT/$RUN_NAME
     if [ ! -f "$RUN" ]; then
-        command -v curl >/dev/null 2>&1 || { echo "missing tool: curl (or set RUN_FILE)" >&2; exit 2; }
+        command -v curl >/dev/null 2>&1 || {
+            echo "missing tool: curl (or set RUN_FILE)" >&2
+            exit 2
+        }
         echo "downloading $URL"
         curl -fL --retry 3 -o "$RUN.part" "$URL"
         mv "$RUN.part" "$RUN"
@@ -44,14 +53,23 @@ fi
 
 # The makeself header states how many lines precede the archive ("skip=<n>": archive starts at line n).
 skip=$(head -n 40 "$RUN" | sed -n 's/^skip=\([0-9][0-9]*\)$/\1/p' | head -n 1)
-[ -n "$skip" ] || { echo "$RUN: no skip=<n> line in the header; not a makeself installer?" >&2; exit 3; }
+[ -n "$skip" ] || {
+    echo "$RUN: no skip=<n> line in the header; not a makeself installer?" >&2
+    exit 3
+}
 
 tmp=$(mktemp -d "$OUT/unpack.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 tail -n +"$skip" "$RUN" | zstd -dc | tar -x -C "$tmp" --no-same-owner "$MEMBER" ||
-    { echo "$RUN: could not unpack $MEMBER" >&2; exit 3; }
+    {
+        echo "$RUN: could not unpack $MEMBER" >&2
+        exit 3
+    }
 check "$tmp/$MEMBER" ||
-    { echo "$RUN: $MEMBER is not the $VERSION object the firmware extractor expects" >&2; exit 4; }
+    {
+        echo "$RUN: $MEMBER is not the $VERSION object the firmware extractor expects" >&2
+        exit 4
+    }
 mv "$tmp/$MEMBER" "$OUT/nv-kernel.o_binary"
 echo "$OUT/nv-kernel.o_binary verified (sha256 $DIGEST)"
 echo "next: python3 tools/extract_gv100_firmware.py --rm-object $OUT/nv-kernel.o_binary --family all"
