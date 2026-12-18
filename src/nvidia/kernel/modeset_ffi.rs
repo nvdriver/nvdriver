@@ -327,6 +327,10 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
             let _guard = LockGuard::acquire();
             let existed = reg_mut().gpu_info(gpu_id).is_some();
             let ok = reg_mut().register_gpu(info);
+            if ok && !existed && !track_modeset_register(gpu_id) {
+                let _ = reg_mut().unregister_gpu(gpu_id);
+                return false;
+            }
             let probe_fn = if ok && !existed {
                 reg_mut().callbacks().map_or(0, |cb| cb.probe)
             } else {
@@ -348,6 +352,7 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_gpu(gpu_id: u32) -> bool {
         let (removed, remove_fn) = {
             let _guard = LockGuard::acquire();
             let removed = reg_mut().unregister_gpu(gpu_id);
+            track_modeset_unregister(gpu_id);
             let remove_fn = if removed {
                 reg_mut().callbacks().map_or(0, |cb| cb.remove)
             } else {
@@ -632,36 +637,128 @@ pub unsafe extern "C" fn nv_rs_modeset_enumerate_gpus(gpu_info: *mut NvGpuInfo) 
     }
 }
 
-/// Tracks the RMAPI slot generation recorded on each active modeset GPU open
-/// (guarded by `LockGuard` alongside `reg_mut()`) so a stalled close across removal
-/// and same-BDF re-probe cannot release the replacement GPU's RM open or PM hold.
-static mut MODESET_OPEN_GENS: [(u32, u32, bool); NV_MAX_GPUS] = [(0, 0, false); NV_MAX_GPUS];
+/// Per-registered-GPU modeset open tracker (guarded by `LockGuard` alongside `reg_mut()`):
+/// - Reclaimed on `nv_rs_modeset_unregister_gpu` so repeated hot-unplugs cannot exhaust the table.
+/// - `reg_epoch` detects removal + same-BDF re-probe between `nv_rs_rmapi_kernel_open_gpu_gen()`
+///   and `reg_mut().open_gpu()` so a replacement GPU is never opened without its own RMAPI/PM hold.
+/// - `open_count` retains `rmapi_gen` across counted opens until the last matched close.
+#[derive(Clone, Copy)]
+struct ModesetGpuTrack {
+    gpu_id: u32,
+    reg_epoch: u32,
+    rmapi_gen: u32,
+    open_count: u32,
+    in_use: bool,
+}
 
-unsafe fn record_modeset_open_gen(gpu_id: u32, generation: u32) {
+impl ModesetGpuTrack {
+    const EMPTY: Self = Self {
+        gpu_id: 0,
+        reg_epoch: 0,
+        rmapi_gen: 0,
+        open_count: 0,
+        in_use: false,
+    };
+}
+
+static mut MODESET_GPU_TRACK: [ModesetGpuTrack; NV_MAX_GPUS] = [ModesetGpuTrack::EMPTY; NV_MAX_GPUS];
+static mut MODESET_NEXT_REG_EPOCH: u32 = 1;
+
+unsafe fn track_modeset_register(gpu_id: u32) -> bool {
     unsafe {
-        let slots = &mut *ptr::addr_of_mut!(MODESET_OPEN_GENS);
+        let epoch_ptr = ptr::addr_of_mut!(MODESET_NEXT_REG_EPOCH);
+        let mut next = *epoch_ptr;
+        if next == 0 {
+            next = 1;
+        }
+        *epoch_ptr = next.wrapping_add(1);
+        let slots = &mut *ptr::addr_of_mut!(MODESET_GPU_TRACK);
         for slot in slots.iter_mut() {
-            if slot.2 && slot.0 == gpu_id {
-                slot.1 = generation;
-                return;
+            if slot.in_use && slot.gpu_id == gpu_id {
+                *slot = ModesetGpuTrack {
+                    gpu_id,
+                    reg_epoch: next,
+                    rmapi_gen: 0,
+                    open_count: 0,
+                    in_use: true,
+                };
+                return true;
             }
         }
         for slot in slots.iter_mut() {
-            if !slot.2 {
-                *slot = (gpu_id, generation, true);
-                return;
+            if !slot.in_use {
+                *slot = ModesetGpuTrack {
+                    gpu_id,
+                    reg_epoch: next,
+                    rmapi_gen: 0,
+                    open_count: 0,
+                    in_use: true,
+                };
+                return true;
+            }
+        }
+        false
+    }
+}
+
+unsafe fn track_modeset_unregister(gpu_id: u32) {
+    unsafe {
+        let slots = &mut *ptr::addr_of_mut!(MODESET_GPU_TRACK);
+        for slot in slots.iter_mut() {
+            if slot.in_use && slot.gpu_id == gpu_id {
+                *slot = ModesetGpuTrack::EMPTY;
             }
         }
     }
 }
 
-unsafe fn take_modeset_open_gen(gpu_id: u32) -> Option<u32> {
+unsafe fn track_modeset_epoch(gpu_id: u32) -> Option<u32> {
     unsafe {
-        let slots = &mut *ptr::addr_of_mut!(MODESET_OPEN_GENS);
+        let slots = &*ptr::addr_of!(MODESET_GPU_TRACK);
+        for slot in slots.iter() {
+            if slot.in_use && slot.gpu_id == gpu_id {
+                return Some(slot.reg_epoch);
+            }
+        }
+        None
+    }
+}
+
+unsafe fn track_modeset_open_commit(
+    gpu_id: u32,
+    expected_epoch: u32,
+    generation: u32,
+) -> Result<(), i32> {
+    unsafe {
+        let slots = &mut *ptr::addr_of_mut!(MODESET_GPU_TRACK);
         for slot in slots.iter_mut() {
-            if slot.2 && slot.0 == gpu_id {
-                let slot_gen = slot.1;
-                *slot = (0, 0, false);
+            if slot.in_use && slot.gpu_id == gpu_id {
+                if slot.reg_epoch != expected_epoch {
+                    return Err(-19); // -ENODEV: GPU was removed and re-probed mid-open
+                }
+                if slot.open_count > 0 && slot.rmapi_gen != generation {
+                    return Err(-19);
+                }
+                let next_count = slot.open_count.checked_add(1).ok_or(-12)?;
+                slot.rmapi_gen = generation;
+                slot.open_count = next_count;
+                return Ok(());
+            }
+        }
+        Err(-19)
+    }
+}
+
+unsafe fn track_modeset_close_gen(gpu_id: u32) -> Option<u32> {
+    unsafe {
+        let slots = &mut *ptr::addr_of_mut!(MODESET_GPU_TRACK);
+        for slot in slots.iter_mut() {
+            if slot.in_use && slot.gpu_id == gpu_id && slot.open_count > 0 {
+                let slot_gen = slot.rmapi_gen;
+                slot.open_count -= 1;
+                if slot.open_count == 0 {
+                    slot.rmapi_gen = 0;
+                }
                 return Some(slot_gen);
             }
         }
@@ -672,6 +769,13 @@ unsafe fn take_modeset_open_gen(gpu_id: u32) -> Option<u32> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) -> i32 {
     unsafe {
+        let expected_epoch = {
+            let _guard = LockGuard::acquire();
+            match track_modeset_epoch(gpu_id) {
+                Some(epoch) => epoch,
+                None => return -19,
+            }
+        };
         let mut generation: u32 = 0;
         let rc = nv_rs_rmapi_kernel_open_gpu_gen(gpu_id, &mut generation);
         if rc != 0 {
@@ -679,14 +783,23 @@ pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi
         }
         let open_res = {
             let _guard = LockGuard::acquire();
-            let res = reg_mut().open_gpu(gpu_id);
-            if res.is_ok() {
-                record_modeset_open_gen(gpu_id, generation);
+            if track_modeset_epoch(gpu_id) != Some(expected_epoch) {
+                Err(-19)
+            } else {
+                match reg_mut().open_gpu(gpu_id) {
+                    Ok(_) => match track_modeset_open_commit(gpu_id, expected_epoch, generation) {
+                        Ok(()) => Ok(()),
+                        Err(errno) => {
+                            let _ = reg_mut().close_gpu(gpu_id);
+                            Err(errno)
+                        }
+                    },
+                    Err(errno) => Err(errno),
+                }
             }
-            res
         };
         match open_res {
-            Ok(_) => 0,
+            Ok(()) => 0,
             Err(errno) => {
                 nv_rs_rmapi_kernel_close_gpu_gen(gpu_id, generation);
                 errno
@@ -701,7 +814,7 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ff
         let close_gen = {
             let _guard = LockGuard::acquire();
             if reg_mut().close_gpu(gpu_id).is_ok() {
-                take_modeset_open_gen(gpu_id)
+                track_modeset_close_gen(gpu_id)
             } else {
                 None
             }
