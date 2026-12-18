@@ -1,6 +1,6 @@
 import unittest
 
-from tools.check_workflow_policy import violations
+from tools.check_workflow_policy import references_secrets, violations
 
 
 class WorkflowPolicyTests(unittest.TestCase):
@@ -58,6 +58,12 @@ jobs:
     def test_bad_structure_fails(self):
         with self.assertRaises(ValueError):
             self.check("on: push\njobs: []")
+
+    def test_expression_identifiers_and_large_unclosed_input(self):
+        self.assertFalse(references_secrets("${{ contains(github.ref, 'secrets') }}"))
+        self.assertFalse(references_secrets("${{ steps.scan.outputs.secrets }}"))
+        self.assertFalse(references_secrets("${{ " * 20000))
+        self.assertTrue(references_secrets("${{ toJSON(secrets) }}"))
 
     def test_alias_cycles_and_secret_forms(self):
         for secret in ("${{ secrets['TOKEN'] }}", "${{ secrets.TOKEN }}", "${{ toJSON(secrets) }}"):

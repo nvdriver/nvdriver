@@ -30,6 +30,17 @@ def strings(value, seen=None):
             yield from strings(item, seen)
 
 
+def references_secrets(value):
+    if re.search(r"\bsecrets\s*[.\[]", value, re.I):
+        return True
+    for chunk in value.split("${{")[1:]:
+        expression = chunk.split("}", 1)[0]
+        expression = re.sub(r"'(?:''|[^'])*'", "''", expression)
+        if re.search(r"(?<![\w.])secrets\b", expression, re.I):
+            return True
+    return False
+
+
 def violations(path, text):
     workflow = yaml.safe_load(text)
     if not isinstance(workflow, dict):
@@ -46,10 +57,7 @@ def violations(path, text):
     if not isinstance(jobs, dict):
         raise ValueError(f"{path}: jobs must be a mapping")
     if "pull_request" in events and (
-        any(
-            re.search(r"\bsecrets\s*[.\[]|\$\{\{[^}]*\bsecrets\b", value, re.I)
-            for value in strings(workflow)
-        )
+        any(references_secrets(value) for value in strings(workflow))
         or any(isinstance(job, dict) and "secrets" in job for job in jobs.values())
     ):
         findings.append(f"{path}: pull_request secrets")
