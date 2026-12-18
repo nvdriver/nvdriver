@@ -71,12 +71,44 @@ impl DriverProfile {
         }
         acc
     }
+
+    /// GMCAPI admission for `family`: [`Firmware::admits`] with this profile's [`Layout::fmc`].
+    pub fn boots(&self, family: crate::gpu::gsp_boot::GspFirmwareChipFamily) -> bool {
+        self.firmware.admits(family, &self.layout.fmc)
+    }
 }
 
 /// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
+///
+/// `gsp_fmc_gb20x` / `gsp_bootloader_gb20x` are the GB20x FSP/FMC names (`nvidia/gb202/gsp/...`). Empty when the
+/// release has no GB20x FMC path; callers must fail rather than invent a path.
 pub struct Firmware {
     pub gsp_ga10x: &'static [u8],
     pub ucodes_ga10x: &'static [u8],
+    pub gsp_fmc_gb20x: &'static [u8],
+    pub gsp_bootloader_gb20x: &'static [u8],
+}
+
+impl Firmware {
+    /// Whether a GMCAPI profile with this firmware and FMC layout may boot `family` (AD10x always; GB20x needs
+    /// non-empty FMC/bootloader names and a usable `fmc` (`bytes != 0`), so a 615 profile cannot receive a 620 FMC
+    /// layout).
+    pub fn admits(
+        &self,
+        family: crate::gpu::gsp_boot::GspFirmwareChipFamily,
+        fmc: &FmcLayout,
+    ) -> bool {
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+        match family {
+            F::Ad10x => true,
+            F::Gb20x => {
+                !self.gsp_fmc_gb20x.is_empty()
+                    && !self.gsp_bootloader_gb20x.is_empty()
+                    && fmc.bytes != 0
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Structure layouts and constants the GMCAPI path reads or fills (`tools/gmc_facts.py` `PROFILE_FACTS`).
