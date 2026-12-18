@@ -351,18 +351,24 @@ impl Objects {
             && self.chan_mem_buckets[chan_mem_bucket(client, memory)] != 0
     }
 
-    fn find_channel_using_memory(&self, client: u32, memory: u32) -> Option<(u32, u32)> {
+    fn find_channel_using_memory(&self, client: u32, memory: u32) -> Option<ChannelMemoryUser> {
         if !self.chan_mem_may_exist(client, memory) {
             return None;
         }
-        self.active_channels()
-            .iter()
-            .find(|c| {
-                c.handle != 0
-                    && c.client == client
-                    && (c.userd_mem == memory || c.err_mem == memory)
-            })
-            .map(|c| (c.handle, c.parent))
+        let mut live = None;
+        for c in self.active_channels() {
+            if c.client != client || (c.userd_mem != memory && c.err_mem != memory) {
+                continue;
+            }
+            // Refuse the free before tearing down a sibling sharing the same buffer.
+            if c.lost_handle != 0 {
+                return Some(ChannelMemoryUser::Unconfirmed);
+            }
+            if c.handle != 0 && live.is_none() {
+                live = Some(ChannelMemoryUser::Live(c.handle, c.parent));
+            }
+        }
+        live
     }
 
     /// Returns `true` if any live or retained `Vas` entry for `client` occupies `handle` either
@@ -1652,6 +1658,8 @@ fn record_channel_backing(
     inst: u64,
     own_mthd: u64,
     mthd_size: u32,
+    userd_mem: u32,
+    err_mem: u32,
     reply: Result<u32, (i32, bool)>,
 ) -> Result<u32, i32> {
     let lost = match reply {
@@ -1671,12 +1679,18 @@ fn record_channel_backing(
     c.inst = inst;
     c.own_mthd = own_mthd;
     c.own_mthd_size = if own_mthd != 0 { mthd_size } else { 0 };
+    c.userd_mem = userd_mem;
+    c.err_mem = err_mem;
     c.host_retired = lost.is_some();
     if lost.is_some() {
         c.lost_handle = object;
     } else {
         c.handle = object;
     }
+    // Firmware can use both buffers as soon as it consumes ALLOC, even
+    // when the reply is lost. chan_release removes both references.
+    g.objs.chan_mem_add(client, userd_mem);
+    g.objs.chan_mem_add(client, err_mem);
     g.objs.note_chan_used(slot);
     g.objs.chid_set(chid as usize, true);
     // Events queued before ALLOC returned belong to the previous channel.
@@ -1823,7 +1837,11 @@ pub(crate) fn channel_alloc(
     unsafe { nv_rs_current_comm(process.name.as_mut_ptr(), process.name.len()) };
     fw::wr32(p, l.process_id, process.pid).map_err(e)?;
     let reply = g.rm_alloc_staged(client, parent, object, class, p);
-    let st = record_channel_backing(g, slot, client, object, chid, inst, own_mthd, mthd_size, reply)?;
+    let userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
+    let bound_err_mem = if err_pa != 0 { err_mem } else { 0 };
+    let st = record_channel_backing(
+        g, slot, client, object, chid, inst, own_mthd, mthd_size, userd_mem, bound_err_mem, reply,
+    )?;
     if st != 0 {
         return Ok(st);
     }
@@ -1876,10 +1894,6 @@ pub(crate) fn channel_alloc(
         c.err_size = if err_pa != 0 { err_size } else { 0 };
         c.notif_index = 1;
         c.userd_pa = userd_pa;
-        let userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
-        let bound_err_mem = if err_pa != 0 { err_mem } else { 0 };
-        c.userd_mem = userd_mem;
-        c.err_mem = bound_err_mem;
         c.err_ctxdma = if err_pa != 0 { err_ctxdma } else { 0 };
         c.err_ctxdma_id = if err_pa != 0 && err_ctxdma != 0 {
             err_ctxdma_id
@@ -1889,13 +1903,25 @@ pub(crate) fn channel_alloc(
         c.alloc_seq = alloc_seq;
         c.privileged = admin;
         c.process = process;
-        g.objs.chan_mem_add(client, userd_mem);
-        g.objs.chan_mem_add(client, bound_err_mem);
     }
     if user.len() >= l.cid + 4 {
         fw::wr32(user, l.cid, chid).map_err(e)?;
     }
     Ok(0)
+}
+
+#[cfg(test)]
+pub(crate) fn test_record_channel_backing(
+    g: &mut Ga10xGpu,
+    client: u32,
+    slot: usize,
+    userd: u32,
+    notifier: u32,
+    reply: Result<u32, (i32, bool)>,
+) -> Result<u32, i32> {
+    let chid = (CHID_MIN + slot) as u32;
+    record_channel_backing(g, slot, client, 42 + slot as u32, chid,
+        0x1000 * (slot as u64 + 1), 0, 0, userd, notifier, reply)
 }
 
 /// The `NV_CHANNEL_ALLOC_PARAMS` layout GSP-RM speaks (and the client sent): 615.71.09's with `ga10x_gsp_rm=615`.
@@ -2682,8 +2708,15 @@ pub(crate) fn media_object_alloc(
 }
 
 // ---- channel queries and controls the kernel side answers ----
-/// A channel of `client` whose USERD or error notifier is the client's memory object `memory`: `(channel, group)`.
-pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<(u32, u32)> {
+/// Only a confirmed allocation supplies a handle and parent for an individual FREE.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChannelMemoryUser {
+    Live(u32, u32),
+    Unconfirmed,
+}
+
+/// A channel whose USERD or error notifier uses the client's memory object.
+pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<ChannelMemoryUser> {
     g.objs.find_channel_using_memory(client, memory)
 }
 
@@ -3476,7 +3509,13 @@ mod tests {
                 let id = g.objs.free_chid(CHID_MIN).unwrap();
                 for published in [false, true] {
                     assert_eq!(record_channel_backing(g, 0, 3, 42, id as u32, 0x1000,
-                        0, 0x2000, Err((-5, published))), Err(-5));
+                        0, 0x2000, 0x1001, 0x1002, Err((-5, published))), Err(-5));
+                    assert_eq!(g.objs.chan_mem_count, if published { 2 } else { 0 });
+                    for mem in [0x1001, 0x1002] {
+                        assert_eq!(channel_using_memory(g, 3, mem),
+                            published.then_some(ChannelMemoryUser::Unconfirmed));
+                        assert!(channel_using_memory(g, 4, mem).is_none());
+                    }
                     assert_eq!(g.objs.client_has_channels(3), published);
                     assert_eq!(g.objs.free_chid(CHID_MIN) == Some(id), !published);
                 }
@@ -3486,8 +3525,13 @@ mod tests {
                 assert!(g.objs.live_chan(3, 42).is_none());
                 assert!(!g.objs.space_idle(7));
                 client_free(g, 4);
+                obj_free(g, 3, 42);
                 assert!(g.objs.client_has_channels(3));
+                assert_eq!(g.objs.chan_mem_count, 2);
                 client_free(g, 3);
+                assert_eq!(g.objs.chan_mem_count, 0);
+                assert!(channel_using_memory(g, 3, 0x1001).is_none());
+                assert!(channel_using_memory(g, 3, 0x1002).is_none());
                 assert_eq!(g.objs.chan_end, 0);
                 assert_eq!(g.objs.free_chid(CHID_MIN), Some(id));
                 assert_eq!(g.objs.chan[0].inst, 0);
@@ -3725,11 +3769,11 @@ mod tests {
         assert!(o.chan_mem_may_exist(0xc1, 0x1002));
         assert_eq!(
             o.find_channel_using_memory(0xc1, 0x1001),
-            Some((0x5000, 0x6000))
+            Some(ChannelMemoryUser::Live(0x5000, 0x6000))
         );
         assert_eq!(
             o.find_channel_using_memory(0xc1, 0x1002),
-            Some((0x5000, 0x6000))
+            Some(ChannelMemoryUser::Live(0x5000, 0x6000))
         );
         // Unattached allocations miss in O(1).
         assert!(o.find_channel_using_memory(0xc1, 0x9999).is_none());

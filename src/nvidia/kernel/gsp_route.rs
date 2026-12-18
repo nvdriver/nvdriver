@@ -6674,7 +6674,12 @@ fn free_memory_users(
     }
     for &gpu in &gpus[..n] {
         let Some(g) = ga10x::get(gpu) else { continue };
-        while let Some((chan, tsg)) = objs::channel_using_memory(g, client, object) {
+        while let Some(user) = objs::channel_using_memory(g, client, object) {
+            // An unanswered ALLOC has no published channel handle. Keep the
+            // memory until confirmed client retirement releases the reservation.
+            let objs::ChannelMemoryUser::Live(chan, tsg) = user else {
+                return Some(ST_INVALID_STATE);
+            };
             let r = g.rm_free(client, tsg, chan);
             trace(
                 b"free channel before its memory (channel, memory, status)\0",
@@ -14126,6 +14131,43 @@ mod tests {
             })
         });
         let _ = result;
+    }
+
+    #[test]
+    fn lost_channel_reply_blocks_buffer_free() {
+        let gpu = 0x0007_0003;
+        let client = 0xc1e0_0003;
+        let owner = 0xfeed_1001;
+        let mut nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    used: true, gpu, owner, client, parent: client, object: client,
+                    class: CLASS_ROOT, ..EMPTY
+                }));
+                let g = ga10x::get(gpu).unwrap();
+                // Rejection consumes no references. A live sibling shares only USERD.
+                assert_eq!(objs::test_record_channel_backing(g, client, 0, 11, 12, Ok(31)), Ok(31));
+                assert!(objs::channel_using_memory(g, client, 11).is_none());
+                assert_eq!(objs::test_record_channel_backing(g, client, 0, 11, 0, Ok(0)), Ok(0));
+                assert_eq!(objs::channel_using_memory(g, client, 11),
+                    Some(objs::ChannelMemoryUser::Live(42, 0)));
+                assert_eq!(objs::test_record_channel_backing(g, client, 1, 11, 12,
+                    Err((-5, true))), Err(-5));
+                for mem in [11, 12] {
+                    assert_eq!(free_memory_users(&mut nice, client, owner + 1, mem), None);
+                    assert_eq!(free_memory_users(&mut nice, client, owner, mem), Some(ST_INVALID_STATE));
+                }
+                assert_eq!(free_memory_users(&mut nice, client, owner, 13), None);
+                let g = ga10x::get(gpu).unwrap();
+                assert!(g.objs.tracks_channel(client, 42));
+                objs::client_free(g, client);
+                for mem in [11, 12] {
+                    assert_eq!(free_memory_users(&mut nice, client, owner, mem), None);
+                }
+                drop_client(gpu, client);
+            });
+        });
     }
 
     #[test]
