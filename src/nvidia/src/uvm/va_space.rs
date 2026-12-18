@@ -871,18 +871,13 @@ pub struct VaSpace<const R: usize, const C: usize> {
     init_flags_mask: u64,
 }
 
-/// Most bytes one semaphore pool or one managed mmap may take. Both allocate every 4K kernel
-/// page at once, under the RM node lock and the UVM lock.
-pub const EAGER_MAX_BYTES: u64 = 256 << 20;
-
 /// Whether `request` more bytes of eagerly allocated UVM kernel pages (semaphore pools, managed
-/// mmap ranges) may be taken while `in_use` bytes of them are live: one request is at most
-/// `EAGER_MAX_BYTES`, and all of them together at most `budget` (a share of host RAM).
+/// mmap ranges) may be taken while `in_use` bytes of them are live: all of them together at most
+/// `budget` (a share of host RAM). There is no per-request cap: stock `nvidia-uvm` imposes no
+/// 256 MiB mapping cap, and a large managed mmap is bounded by this budget and its own
+/// allocation/rollback (see `managed_map_cpu_gpu`).
 #[inline]
 pub const fn eager_pages_admit(in_use: u64, request: u64, budget: u64) -> bool {
-    if request > EAGER_MAX_BYTES {
-        return false;
-    }
     match in_use.checked_add(request) {
         Some(total) => total <= budget,
         None => false,

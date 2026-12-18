@@ -4628,8 +4628,9 @@ fn next_closed_owner() -> u16 {
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
 
 /// Semaphore pools and managed ranges allocate all their kernel pages at once. Admit
-/// `request` bytes only under the per-request cap and the host-RAM budget, counting the live
-/// pools and ranges (pending frees still hold their pages). Callers hold the UVM lock.
+/// `request` bytes under the host-RAM budget, counting the live pools and ranges (pending
+/// frees still hold their pages); there is no per-request cap (stock `uvm_mmap` has none).
+/// Callers hold the UVM lock.
 #[inline(never)]
 fn eager_pages_admit_now(request: u64) -> bool {
     let pools = unsafe { &*ptr::addr_of!(SEM_POOLS) };

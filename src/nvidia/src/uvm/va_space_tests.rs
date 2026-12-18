@@ -5783,29 +5783,24 @@ fn ranges_stay_sorted_through_a_managed_split_and_vma_close() {
 }
 
 #[test]
-fn eager_uvm_kernel_pages_have_a_request_cap_and_a_host_budget() {
+fn eager_uvm_kernel_pages_have_a_host_budget() {
     const G: u64 = 1 << 30;
     let budget = 64 * G; // half of a 128 GiB host
-                         // ordinary pools and managed ranges fit
+                         // ordinary pools and managed ranges fit, including a large single managed mmap (> 256 MiB)
     assert!(eager_pages_admit(0, 0x1000, budget));
-    assert!(eager_pages_admit(G, EAGER_MAX_BYTES, budget));
-    // path 1: one 64 GiB UVM_ALLOC_SEMAPHORE_POOL
+    assert!(eager_pages_admit(G, 256 << 20, budget));
+    assert!(eager_pages_admit(0, 4 * G, budget), "4 GiB managed mmap");
+    assert!(eager_pages_admit(G, 8 * G, budget), "8 GiB managed mmap");
+    // a single request may use the whole budget but no more
+    assert!(eager_pages_admit(0, 64 * G, budget));
     assert!(
-        !eager_pages_admit(0, 64 * G, budget),
-        "64 GiB pool admitted"
+        !eager_pages_admit(0, 64 * G + 0x1000, budget),
+        "over budget"
     );
+    // many mmaps: the live total stops at the budget
+    assert!(eager_pages_admit(budget - 4 * G, 4 * G, budget));
     assert!(
-        !eager_pages_admit(0, EAGER_MAX_BYTES + 0x1000, budget),
-        "request cap"
-    );
-    // path 2: many 256 MiB mmaps; the live total stops at the budget
-    assert!(eager_pages_admit(
-        budget - EAGER_MAX_BYTES,
-        EAGER_MAX_BYTES,
-        budget
-    ));
-    assert!(
-        !eager_pages_admit(budget - EAGER_MAX_BYTES + 0x1000, EAGER_MAX_BYTES, budget),
+        !eager_pages_admit(budget - 4 * G + 0x1000, 4 * G, budget),
         "budget"
     );
     assert!(
