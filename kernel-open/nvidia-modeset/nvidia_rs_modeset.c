@@ -281,7 +281,8 @@ extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handl
 					 u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,
-				  u64 grant_file_id, u32 perm_type, const u8 *payload);
+				  u64 grant_file_id, u32 perm_type, const u8 *payload,
+				  u8 from_sub_owner);
 extern int nv_rs_nvkms_perm_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_id);
 extern int nv_rs_nvkms_perm_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
 				    u32 acquirer_rm_device_id, u64 grant_file_id,
@@ -9898,7 +9899,7 @@ static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 	}
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	rc = nv_rs_nvkms_perm_grant(owner_id, owner_dev_handle, rm_dev_id,
-				    (u64)(uintptr_t)grant_f, perm_type, payload);
+				    (u64)(uintptr_t)grant_f, perm_type, payload, 0u);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc)
 		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH);
@@ -11404,6 +11405,7 @@ static long nv_rs_modeset_grant_permissions(struct nv_rs_modeset_file *f,
 	struct nv_rs_modeset_file *grant_f;
 	struct nv_rs_kms_device_slot *dev;
 	bool authorized = false;
+	bool via_sub_owner = false;
 	int rc;
 
 	if (!p->address || p->size != 144u)
@@ -11470,12 +11472,15 @@ static long nv_rs_modeset_grant_permissions(struct nv_rs_modeset_file *f,
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_device_locked(f, dev_handle);
 	authorized = false;
+	via_sub_owner = false;
 	if (dev) {
 		if (nv_rs_modeset_is_owner_locked(f, dev))
 			authorized = true;
 		else if ((perm_type == 1u || perm_type == 2u) &&
-			 nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u))
+			 nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u)) {
 			authorized = true;
+			via_sub_owner = true;
+		}
 	}
 	if (!dev) {
 		rc = -EINVAL;
@@ -11483,7 +11488,8 @@ static long nv_rs_modeset_grant_permissions(struct nv_rs_modeset_file *f,
 		rc = -EPERM;
 	} else {
 		rc = nv_rs_nvkms_perm_grant((u64)(uintptr_t)f, dev_handle, dev->rm_device_id,
-					    (u64)(uintptr_t)grant_f, perm_type, req_buf + 0x0c);
+					    (u64)(uintptr_t)grant_f, perm_type, req_buf + 0x0c,
+					    via_sub_owner ? 1u : 0u);
 	}
 	if (rc == 0)
 		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_GRANT_PERM);

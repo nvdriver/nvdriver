@@ -3491,19 +3491,21 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_grant(
     grant_file_id: u64,
     perm_type: u32,
     payload: *const u8,
+    from_sub_owner: u8,
 ) -> i32 {
     if payload.is_null() {
         return nv_rs_core::nvkms::EINVAL;
     }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
     let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.grant(
+    match tbl.grant_with_authority(
         owner_file_id,
         owner_device_handle,
         rm_device_id,
         grant_file_id,
         perm_type,
         pay,
+        from_sub_owner != 0,
     ) {
         Ok(()) => 0,
         Err(e) => e,
