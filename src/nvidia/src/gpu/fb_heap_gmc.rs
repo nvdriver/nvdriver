@@ -118,6 +118,23 @@ pub const fn turing_total_from_usable(usable: u64, display: bool) -> u64 {
     }
 }
 
+/// Caps the client heap extent `[client_base, client_last]` to `total` bytes when its extent is larger, keeping the
+/// stock CPU-RM's heap size (what CUDA calls total memory and `NV2080_CTRL_CMD_FB_GET_INFO_V2` reports as
+/// `HEAP_SIZE`): the stock reserved heap is unavailable to clients, so the kernel-side pool and the unused part of
+/// the reservation sit outside the client range instead of enlarging it. Returns `client_last` unchanged when there
+/// is no stock total (`0`) or the client extent is already within it.
+pub const fn cap_client_extent(client_base: u64, client_last: u64, total: u64) -> u64 {
+    if total == 0 || client_last < client_base {
+        return client_last;
+    }
+    let extent = client_last - client_base + 1;
+    if extent > total {
+        client_base + total - 1
+    } else {
+        client_last
+    }
+}
+
 /// `GF100_BUS_INSTANCEBLOCK_SIZE`
 const INSTANCE_BLOCK: u64 = 0x1000;
 /// `RM_PAGE_SIZE`

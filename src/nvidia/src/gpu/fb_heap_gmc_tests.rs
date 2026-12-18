@@ -272,4 +272,20 @@ fn turing_580_total_matches_stock_quadro_rtx_6000_and_tu117() {
     );
     // A usable range that the CPU-RM reservation alone fills has no total.
     assert_eq!(turing_total_from_usable(0x3_0000, true), 0);
+    // The client heap is capped to that total: the TU102's old client last 0x5ec3fffff shrinks so HEAP_FREE and the
+    // allocator match stock instead of exceeding HEAP_SIZE by the 95 MiB difference.
+    let total = turing_total_from_usable(usable, true);
+    let base = 0x8f4_0000;
+    let old_last = 0x5ec3_fffff;
+    let capped = cap_client_extent(base, old_last, total);
+    assert_eq!(capped, base + total - 1);
+    assert_eq!(capped - base + 1, total);
+    assert!(capped < old_last);
+    assert_eq!(cap_client_extent(base, old_last, 0), old_last);
+    assert_eq!(
+        cap_client_extent(base, old_last, old_last - base + 1),
+        old_last
+    );
+    // A smaller VRAM limit cap is kept (total larger than the client extent).
+    assert_eq!(cap_client_extent(base, old_last, u64::MAX), old_last);
 }

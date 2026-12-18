@@ -2076,6 +2076,9 @@ impl Ga10xGpu {
         // still follows from its heap range and `turing_total_from_usable`.
         self.mem.turing_580_total = self.mem.info.pma == Default::default()
             && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+        if self.mem.turing_580_total {
+            self.mem.cap_client_to_stock_total();
+        }
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if r580_pma {
             self.mem.access_map = r580_access_map;
