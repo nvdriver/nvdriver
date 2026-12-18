@@ -38,9 +38,18 @@ if [ -n "${NV_CAPTURE_PCI_BUS_ID:-}" ]; then
     exit 2
 fi
 GOLDEN=captures/golden/stock-620.73.04.json
-[ -f "$GOLDEN" ] || { echo "missing golden capture: $GOLDEN" >&2; exit 2; }
-[ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
-[ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
+[ -f "$GOLDEN" ] || {
+    echo "missing golden capture: $GOLDEN" >&2
+    exit 2
+}
+[ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || {
+    echo "dev_health pre failed; not replaying"
+    exit 1
+}
+[ -d /sys/module/nvidia_rs ] || {
+    echo "nvidia_rs is not loaded"
+    exit 1
+}
 mkdir -p captures/ours captures/baseline
 command -v flock >/dev/null 2>&1 || {
     echo "flock is required to serialize live replay in one checkout" >&2
