@@ -227,8 +227,8 @@ pub fn assignments(input: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
 
 fn digit(byte: u8) -> Option<u32> {
     match byte.to_ascii_lowercase() {
-        b'0'..=b'9' => Some(u32::from(byte - b'0')),
-        b'a'..=b'f' => Some(u32::from(byte - b'a') + 10),
+        b @ b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b @ b'a'..=b'f' => Some(u32::from(b - b'a') + 10),
         _ => None,
     }
 }
@@ -460,6 +460,29 @@ mod tests {
         }
         assert_eq!(arena_table.len(), 30);
         assert_eq!(arena_table.skipped(), 2);
+    }
+
+    #[test]
+    fn uppercase_hex_digits_parse_without_underflow_in_both_sources() {
+        let mut seen: Vec<(Vec<u8>, u32)> = Vec::new();
+        for_each_device_dword(
+            b"RMBlcg=0xA; RMElcg=0XDEADbeef; Wrap=0x10000000F",
+            b"pci=0000:1A:00.0; RMBlcg=0xCAFE; RMSlcg=0X0F",
+            DEV,
+            |name, value| {
+                seen.push((strip_spaces(name).collect(), value));
+            },
+        );
+        assert_eq!(
+            seen,
+            std::vec![
+                (b"RMBlcg".to_vec(), 0xA),
+                (b"RMElcg".to_vec(), 0xDEAD_BEEF),
+                (b"Wrap".to_vec(), 0xF),
+                (b"RMBlcg".to_vec(), 0xCAFE),
+                (b"RMSlcg".to_vec(), 0x0F),
+            ]
+        );
     }
 
     #[test]
