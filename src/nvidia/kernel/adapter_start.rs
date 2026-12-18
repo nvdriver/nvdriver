@@ -2804,6 +2804,65 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 vram_bytes,
                 userd_eligible,
             )?;
+            if profile.id == ChipId::Gm200 {
+                if let Ok(mut g) = lease.lock_register_io() {
+                    // If an earlier stop failed to restore GM200 clocks, qualify identity and
+                    // retry restoring the retained pre-boost baseline before any new boost.
+                    let mut ready_for_boost = true;
+                    match g.try_load_retained_gm200_clocks() {
+                        Err(()) => {
+                            // A pending snapshot exists at this BDF, but device identity could
+                            // not be read yet: preserve the snapshot and skip boosting.
+                            ready_for_boost = false;
+                        }
+                        Ok(Some(mut pending)) => {
+                            if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                                &mut g,
+                                &mut pending,
+                                |us| {
+                                    nv_rs_os_busy_us(us);
+                                },
+                            )
+                            .is_ok()
+                            {
+                                g.clear_retained_gm200_clocks();
+                            } else {
+                                g.retain_gm200_clocks(pending);
+                                ready_for_boost = false;
+                            }
+                        }
+                        Ok(None) => {}
+                    }
+                    if ready_for_boost && g.reserve_gm200_clock_recovery() {
+                        if let Some(saved) = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks(
+                            &mut g,
+                            |us| {
+                                nv_rs_os_busy_us(us);
+                            },
+                        ) {
+                            if saved.needs_restore() {
+                                g.retain_gm200_clocks(saved);
+                            } else {
+                                g.clear_retained_gm200_clocks();
+                            }
+                        } else {
+                            g.clear_retained_gm200_clocks();
+                        }
+                    }
+                }
+            }
+            let sample_gm200_mclk_override = |lease: &GpuLease| -> u32 {
+                if profile.id != ChipId::Gm200 {
+                    return 0;
+                }
+                lease
+                    .lock_register_io()
+                    .ok()
+                    .and_then(|mut g| {
+                        nv_rs_core::gpu::gm200_clock_boost::verified_onesrc_mclk_khz(&mut g)
+                    })
+                    .unwrap_or(0)
+            };
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
                 None => {
@@ -2835,7 +2894,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             };
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
+            crate::rmapi_node::update_live_telemetry(
+                pci,
+                sample_gm200_mclk_override(lease),
+                None,
+                init_power_mw,
+                None,
+            );
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             let mut park_err: Option<i32> = None;
             loop {
@@ -2852,7 +2917,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 LegacyIna3221Poll::Unavailable { .. } => None,
                             }
                         });
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
+                        crate::rmapi_node::update_live_telemetry(
+                            pci,
+                            sample_gm200_mclk_override(lease),
+                            None,
+                            hw_power_mw,
+                            None,
+                        );
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
@@ -2867,6 +2938,41 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // producer never leaves a stale reading in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             let mut restore_err: Option<i32> = None;
+            if profile.id == ChipId::Gm200 {
+                match lease.lock_register_io() {
+                    Ok(mut g) => {
+                        if let Some(mut saved) = g.retained_gm200_clocks() {
+                            if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                                &mut g,
+                                &mut saved,
+                                |us| {
+                                    nv_rs_os_busy_us(us);
+                                },
+                            )
+                            .is_ok()
+                            {
+                                g.clear_retained_gm200_clocks();
+                            } else {
+                                g.retain_gm200_clocks(saved);
+                                restore_err = Some(-5);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        restore_err = Some(err);
+                    }
+                }
+                // Refresh stored clock telemetry after releasing the register guard so passive
+                // readers see the restored (or fallback-routed) clock rather than the pre-restore
+                // boosted sample.
+                crate::rmapi_node::update_live_telemetry(
+                    pci,
+                    sample_gm200_mclk_override(lease),
+                    None,
+                    None,
+                    None,
+                );
+            }
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
                     Ok(mut g) => {
