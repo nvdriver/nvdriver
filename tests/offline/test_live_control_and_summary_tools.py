@@ -77,6 +77,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                         mock.patch.object(live, "_init_cwd_in_root", return_value=cwd), \
                         mock.patch.object(live.os, "uname", return_value=mock.Mock(release=release)), \
                         mock.patch.object(live, "_firmware_suffixes", return_value=([""], [])), \
+                        mock.patch.object(live, "_in_initial_pid_namespace", return_value=True), \
                         mock.patch.object(live, "_firmware_class_path", return_value=custom):
                     return live._gsp_firmware_installed("580.196.07")
 
@@ -94,6 +95,9 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             self.assertIsNone(installed("7.3.1", "", init_root=Path(tmp, "missing")))
             # firmware_class.path whose source cannot be told: only the custom directory is unknown
             self.assertIs(installed("7.3.1", None), True)
+            # in a nested PID namespace /proc/1 is not the loader's init: unknown
+            with mock.patch.object(live, "_in_initial_pid_namespace", return_value=False):
+                self.assertIsNone(live._gsp_firmware_installed("580.196.07"))
             # a regular file at the parameter's path in init's root is not sysfs: the adapter takes the path as unset
             param = root / "sys/module/firmware_class/parameters/path"
             param.parent.mkdir(parents=True)

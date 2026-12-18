@@ -109,9 +109,10 @@ def _open_in_init_root(root_fd, path, flags):
 
 
 def _is_file_in_init_root(root_fd, path):
-    """Whether `path` names a regular file inside init's root ([`_open_in_init_root`]). True or False, or None when the
-    lookup cannot be reproduced (no openat2, or refused)."""
-    fd = _open_in_init_root(root_fd, path, os.O_PATH)
+    """Whether `path` is an installed image as the adapter decides it: opened for reading (non-blocking) inside init's
+    root ([`_open_in_init_root`]) and a regular file. True or False, or None when the lookup cannot be reproduced (no
+    openat2, or an open refused to this process that the adapter's may not be)."""
+    fd = _open_in_init_root(root_fd, path, os.O_RDONLY | os.O_NONBLOCK)
     if fd < 0:
         return False if -fd in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) else None
     try:
@@ -127,7 +128,10 @@ _FIRMWARE_CLASS_PATH = '/sys/module/firmware_class/parameters/path'
 def _sysfs_text(fd):
     """The text of an open file when it is on sysfs (fstatfs f_type, as the adapter's SYSFS_MAGIC check), else None."""
     buf = ctypes.create_string_buffer(256)
-    if _LIBC.fstatfs(fd, buf) != 0 or ctypes.c_long.from_buffer(buf).value != _SYSFS_MAGIC:
+    if _LIBC.fstatfs(fd, buf) != 0:
+        # the file system could not be told (fstatfs refused): unknown, not "not sysfs"
+        raise OSError(ctypes.get_errno(), 'fstatfs')
+    if ctypes.c_long.from_buffer(buf).value != _SYSFS_MAGIC:
         return None
     return os.read(fd, 4096).decode('utf-8', 'replace').strip()
 
@@ -163,6 +167,9 @@ def _gsp_firmware_installed(version):
     # True or False when known; None when only images of unknown loader support are present, or when this process
     # cannot reproduce the loader's lookup (then its own view does not decide).
     release = os.uname().release
+    if not _in_initial_pid_namespace():
+        # /proc/1 is then this namespace's init, not the one whose fs the adapter's loader uses
+        return None
     try:
         root_fd = os.open(_INIT_ROOT, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
@@ -171,6 +178,15 @@ def _gsp_firmware_installed(version):
         return _gsp_firmware_installed_in(root_fd, release, version)
     finally:
         os.close(root_fd)
+
+
+def _in_initial_pid_namespace():
+    """Whether this process runs in the initial PID namespace, where /proc/1 is the init whose fs the firmware loader
+    uses (NSpid of /proc/self/status has one entry there, one per nesting level otherwise). False when unknown."""
+    for line in _read_optional_text(pathlib.Path('/proc/self/status'), '').splitlines():
+        if line.startswith('NSpid:'):
+            return len(line.split()) == 2
+    return False
 
 
 def _gsp_firmware_installed_in(root_fd, release, version):
