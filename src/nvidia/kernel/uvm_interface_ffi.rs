@@ -798,7 +798,12 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
     }
 }
 
-#[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_swap_pending_backings(pending: bool) -> bool {
+    HAS_PENDING_BACKINGS.swap(pending, Ordering::Relaxed)
+}
+
+#[cfg(all(not(nv_rs_edu_guest), any(test, not(feature = "host"))))]
 pub(crate) fn notify_backing_retirement() {
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
         queue_backing_reclaim();
@@ -829,7 +834,7 @@ std::thread_local! {
         const { core::cell::Cell::new(0) };
 }
 
-fn schedule_retirement_retry(pending: bool) {
+pub(crate) fn schedule_retirement_retry(pending: bool) {
     #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
     if pending {
         schedule_backing_reclaim(true);
@@ -855,8 +860,10 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         }
         reclaim_backings(iface_mut(), true);
     }
-    schedule_retirement_retry(retry_unpins || crate::gsp_bringup::retry_access_bits_buf_frees());
+    let access_bits_pending = crate::gsp_bringup::retry_access_bits_buf_frees();
     finish_retiring_parents();
+    let roots_pending = crate::gsp_route::retry_orphaned_roots();
+    schedule_retirement_retry(retry_unpins || access_bits_pending || roots_pending);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -2701,6 +2708,28 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 }
                 #[cfg(nv_rs_edu_guest)]
                 let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let expected_gpu = iface.vas_hw_info(va_space).map(|(gid, _, _, _)| gid);
+                    let (retained_gpu_id, retained_instance_id) =
+                        if let Some((gsp_gpu, inst_id)) = crate::gsp_route::ga10x_channel_identity(
+                            expected_gpu,
+                            user_client,
+                            user_channel,
+                        ) {
+                            (Some(gsp_gpu), inst_id)
+                        } else if ch_lookup.is_some() {
+                            (
+                                crate::rmapi_node::channel_gpu_id(user_client, user_channel)
+                                    .ok()
+                                    .or(expected_gpu),
+                                0,
+                            )
+                        } else {
+                            (expected_gpu, 0)
+                        };
+                    iface.set_retained_channel_identity(h, retained_gpu_id, retained_instance_id);
+                }
                 let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
                     ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
                 let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
@@ -2825,6 +2854,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
     immediate: bool,
 ) -> u32 {
     unsafe {
+        let stop_identity = core::cell::Cell::new((None, 0u64));
         run_teardown(
             &mut TeardownLockSet,
             || {
@@ -2833,6 +2863,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
                     .retained_channel_va_space(retained_channel)
                     .and_then(|va_space| iface.vas_hw_info(va_space))
                     .map_or(0, |(id, _, _, _)| id);
+                if let Some((_, _, gpu_id, instance_id)) =
+                    iface.retained_channel_stop_info(retained_channel)
+                {
+                    stop_identity.set((gpu_id, instance_id));
+                }
                 let mut handles = None;
                 let _ = iface.retained_channel_info(retained_channel, |owner, client, handle| {
                     handles = Some((owner, client, handle, gpu));
@@ -2844,12 +2879,19 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
                 if crate::rmapi_node::uvm_bridge_same_object(owner, client, handle, gpu)
                     == NvStatus::OK
                 {
+                    let (stop_gpu_id, stop_instance_id) = stop_identity.get();
                     // Forward stock UVM's bImmediate as nvGpuOpsStopChannel does
                     // (nv_gpu_ops.c:10960). nvUvmInterfaceStopChannel returns void.
                     #[cfg(not(nv_rs_edu_guest))]
-                    let _ = crate::rmapi_node::stop_channel_context(client, handle, immediate);
+                    let _ = crate::rmapi_node::stop_channel_context(
+                        client,
+                        handle,
+                        stop_gpu_id,
+                        stop_instance_id,
+                        immediate,
+                    );
                     #[cfg(nv_rs_edu_guest)]
-                    let _ = (client, handle);
+                    let _ = (client, handle, stop_gpu_id, stop_instance_id);
                 }
             },
             || iface_mut().stop_channel(retained_channel, immediate).0,
@@ -4928,6 +4970,7 @@ mod gsp_root_recovery_tests {
 
     #[test]
     fn worker_gsp_root_recovery_resumes_and_wraps_after_two_attempts() {
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
         let _pool = crate::rmapi_node::lock_test_engine_pool();
         let _guard = unsafe { LockGuard::acquire() };
         let base = u64::MAX - 5;

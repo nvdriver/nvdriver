@@ -320,9 +320,62 @@ struct nv_rs_ga10x_pci_info {
     u32 pcie_atomics_cpl_dev_cap_mask;
     u32 pad3;
     u64 pcie_atomics_op_mask;
+    u32 total_vfs;
+    u32 first_vf_offset;
+    u64 vf_bar[3];
+    u8 vf_bar_64b[3];
+    u8 pad4[5];
 };
-static_assert(sizeof(struct nv_rs_ga10x_pci_info) == 200,
-              "struct nv_rs_ga10x_pci_info must match Rust PciInfo (200 bytes)");
+static_assert(sizeof(struct nv_rs_ga10x_pci_info) == 240,
+              "struct nv_rs_ga10x_pci_info must match Rust PciInfo (240 bytes)");
+
+/* kbifCacheVFInfo_TU102: TotalVFs, First VF Offset and the first VF's BAR0, BAR1 and BAR2 from
+ * the PF's SR-IOV capability, which the GA10x reveal exposes during PCI discovery. */
+static void nv_rs_ga10x_vf_info(struct pci_dev *pdev, struct nv_rs_ga10x_pci_info *out)
+{
+    int pos = pdev->is_physfn ? pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV) : 0;
+    u32 lo, hi;
+    u16 total_vfs, first_vf_offset;
+    int bar_off = PCI_SRIOV_BAR;
+    int i;
+
+    if (!pos)
+        return;
+    if (pci_read_config_word(pdev, pos + PCI_SRIOV_TOTAL_VF, &total_vfs) || total_vfs == U16_MAX)
+        return;
+    if (pci_read_config_word(pdev, pos + PCI_SRIOV_VF_OFFSET, &first_vf_offset) || first_vf_offset == U16_MAX)
+        return;
+    for (i = 0; i < 3; i++) {
+        bool wide;
+
+        if (bar_off > PCI_SRIOV_BAR + 20)
+            goto fail;
+        if (pci_read_config_dword(pdev, pos + bar_off, &lo) || lo == U32_MAX)
+            goto fail;
+        wide = (lo & PCI_BASE_ADDRESS_SPACE) == PCI_BASE_ADDRESS_SPACE_MEMORY &&
+               (lo & PCI_BASE_ADDRESS_MEM_TYPE_MASK) == PCI_BASE_ADDRESS_MEM_TYPE_64;
+        hi = 0;
+        if (wide) {
+            if (bar_off + 4 > PCI_SRIOV_BAR + 20)
+                goto fail;
+            if (pci_read_config_dword(pdev, pos + bar_off + 4, &hi) || hi == U32_MAX)
+                goto fail;
+            bar_off += 8;
+        } else {
+            bar_off += 4;
+        }
+        out->vf_bar[i] = ((u64)hi << 32) | (lo & PCI_BASE_ADDRESS_MEM_MASK);
+        out->vf_bar_64b[i] = wide;
+    }
+    out->total_vfs = total_vfs;
+    out->first_vf_offset = first_vf_offset;
+    return;
+fail:
+    out->total_vfs = 0;
+    out->first_vf_offset = 0;
+    memset(out->vf_bar, 0, sizeof(out->vf_bar));
+    memset(out->vf_bar_64b, 0, sizeof(out->vf_bar_64b));
+}
 
 /* Match 580.178.04 hypervisor.c:_hypervisorDetection_HVM & nv-hypervisor.h:
  * 0 = XEN, 1 = VMWARE, 2 = HYPERV, 3 = KVM, 4 = OS_HYPERVISOR_UNKNOWN (bare metal). */
@@ -508,6 +561,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
         out->is_passthru = gsp_passthru != 0;
     out->primary_vga = nv_rs_rmapi_primary_vga(pdev) ? 1u : 0u;
     out->console_fb_size = nv_rs_rmapi_console_size(pdev);
+    nv_rs_ga10x_vf_info(pdev, out);
     return 0;
 }
 

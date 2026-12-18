@@ -4,6 +4,25 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-X. GA106 vGPU host mode and per-guest plugin boot (2026-12-10 UTC, branch `split/14f-vgpu-profiles`)
+
+- **Derived `[D]`/`[A]`:** GSP-RM 580.178.04 (`gsp_ga10x.bin`) sets `bSriovEnabled` (GPU +0x4eb0, the first gate of
+  the 0x20804001 handler) only from registry `RMSetSriovMode == 1` on an SR-IOV-capable chip, then forces plugin
+  offload (+0x4fce). Stock CPU-RM with offload sizes the WPR heap at 581 MiB unclamped (`_nv041332rm` ->
+  `_nv041440rm`) and writes 32 VF partitions at WPR +0xf0 (`_nv041392rm`). The host wrapper `_nv040185rm` builds the
+  6,616-byte bootload request.
+- **Change:** an SR-IOV PF sends `RMSetSriovMode=1`, `gspVFInfo` (system info +0x358) and the vGPU WPR layout;
+  VF provisioning sends the plugin bootload (one FB segment, heap, three logs, control buffer, ChID base on every
+  non-SW engine) and retires the VF on refusal.
+- **Hardware result (single-GPU GA106 workstation, user-approved remove + rescan):** the reveal populated SR-IOV
+  state on rescan, and an empty-bus rescan let the kernel grow the root port windows for the VF BARs. GSP-RM booted
+  with the 581 MiB vGPU heap and three VFs took 2/4/1 GiB profiles. The GFID 1 bootload reached GSP but never
+  completed: GSP-RM stopped consuming commands (`-110`, no NV status), and SEC2 Booter Unload then timed out, leaving
+  WPR2 up. Stock refuses to boot over WPR2, so the GPU needs a reset (reboot) before the stock driver returns.
+- **Next:** REA of the 0x20804001 handler past the GFID-active write and of the plugin task boot, to find what it
+  waits on, before any further hardware run.
+
+
 ## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
 
 - **Forensic evidence (`/var/lib/systemd/pstore/7717404619948687363/dmesg.txt`, `/var/lib/systemd/pstore/7717418011656716291/dmesg.txt`, live-fsynced `reports/vfio-guest-0000_08_00_0-rust.log`, GV100 PMU ucode `gv100.fw` rec 66, stock `580.196.07` `0x2080b205`/`0x2080b202`):**
