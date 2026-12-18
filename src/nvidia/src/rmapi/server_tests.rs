@@ -1291,6 +1291,322 @@ fn global_control_index_preserves_first_match_and_misses() {
     }
 }
 
+std::thread_local! {
+    /// The most entries a [`LimitedVec`] of this test thread may grow to: lowering it makes allocation fail from then
+    /// on, while room already reserved stays.
+    static VEC_LIMIT: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+}
+
+/// Vector storage that keeps the room it reserved and grows no further than [`VEC_LIMIT`].
+struct LimitedVec<T> {
+    items: Vec<T>,
+    room: usize,
+}
+impl<T> LimitedVec<T> {
+    fn grow_to(&mut self, min: usize) -> bool {
+        if min <= self.room {
+            return true;
+        }
+        if min > VEC_LIMIT.with(|limit| limit.get()) {
+            return false;
+        }
+        self.room = min;
+        true
+    }
+}
+impl<T> super::slab::VecStorage<T> for LimitedVec<T> {
+    const EMPTY: Self = Self {
+        items: Vec::new(),
+        room: 0,
+    };
+    fn as_slice(&self) -> &[T] {
+        self.items.as_slice()
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self.items.as_mut_slice()
+    }
+    fn clear(&mut self) {
+        self.items.clear();
+    }
+    fn try_push(&mut self, value: T) -> bool {
+        if !self.grow_to(self.items.len() + 1) {
+            return false;
+        }
+        self.items.push(value);
+        true
+    }
+    fn pop(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+    fn reserve_total(&mut self, min_cap: usize) -> bool {
+        self.grow_to(min_cap)
+    }
+}
+struct LimitedAlloc;
+impl super::slab::RmAlloc for LimitedAlloc {
+    type Slots<T> = Vec<Option<T>>;
+    type Vec<T> = LimitedVec<T>;
+}
+
+/// A resource is inserted only with room for it in the pending-free list, so every later free (a subtree below the
+/// client, then the client) frees all of its resources, children first, even once nothing can be allocated any more;
+/// a resource the list has no room for is refused, and the client's handle and resource handles can be reused after.
+#[test]
+fn frees_need_no_allocation_and_leave_nothing_behind() {
+    type LimitedServer = Server<4, 64, LimitedAlloc>;
+    let mut server = std::boxed::Box::new(LimitedServer::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let alloc_root = |server: &mut LimitedServer, objects: &mut AnyClass, handle: u32| {
+        let mut request = Alloc {
+            root: handle,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let st = server.alloc(&CALLER, &mut request, false, &mut [], objects);
+        (st, request.new)
+    };
+    let alloc_child = |server: &mut LimitedServer,
+                       objects: &mut AnyClass,
+                       root: u32,
+                       (handle, class, parent): (u32, u32, u32)| {
+        let size = resources::parameter_size(class, true).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let mut request = Alloc {
+            root,
+            parent: if parent == 0 { root } else { parent },
+            new: handle,
+            class,
+            flags: 0,
+        };
+        server.alloc(&CALLER, &mut request, true, &mut params, objects)
+    };
+    let tree = [
+        (0x100u32, 0x80u32, 0u32),
+        (0x101, 0x2080, 0x100),
+        (0x120, 0x40, 0x100),
+    ];
+    let channel = (0x121u32, 0x3eu32, 0x100u32);
+
+    // Without room in the pending-free list a resource is refused and leaves nothing.
+    VEC_LIMIT.with(|limit| limit.set(0));
+    let (st, root) = alloc_root(&mut server, &mut objects, 0);
+    assert_eq!(st, status::OK);
+    assert_eq!(
+        alloc_child(&mut server, &mut objects, root, tree[0]),
+        status::INSUFFICIENT_RESOURCES
+    );
+    assert!(server.object(root, tree[0].0).is_none());
+    assert_eq!(server.resource_count(), 0);
+
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    for entry in tree.into_iter().chain([channel]) {
+        assert_eq!(
+            alloc_child(&mut server, &mut objects, root, entry),
+            status::OK,
+            "{:#x}",
+            entry.0
+        );
+    }
+    assert_eq!(server.resource_count(), tree.len() + 1);
+
+    // Nothing can be allocated now; a free of the device (not the client) still frees its whole subtree.
+    VEC_LIMIT.with(|limit| limit.set(0));
+    let freed = server.free(&CALLER, root, 0x100, &mut objects);
+    assert_eq!((freed.status, freed.client), (status::OK, false));
+    assert_eq!(server.resource_count(), 0);
+    let at = |objects: &AnyClass, handle: u32| {
+        objects.destroyed.iter().position(|h| *h == handle).unwrap()
+    };
+    assert!(at(&objects, 0x101) < at(&objects, 0x100) && at(&objects, 0x120) < at(&objects, 0x100));
+
+    // The same with the client: rebuilt, then freed with nothing to allocate.
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    for entry in tree {
+        assert_eq!(
+            alloc_child(&mut server, &mut objects, root, entry),
+            status::OK,
+            "{:#x}",
+            entry.0
+        );
+    }
+    VEC_LIMIT.with(|limit| limit.set(0));
+    objects.destroyed.clear();
+    let freed = server.free(&CALLER, root, root, &mut objects);
+    assert_eq!((freed.status, freed.client), (status::OK, true));
+    assert_eq!((server.client_count(), server.resource_count()), (0, 0));
+    assert!(at(&objects, 0x101) < at(&objects, 0x100) && at(&objects, 0x120) < at(&objects, 0x100));
+
+    // The client handle again: nothing of the old client is visible, and its handles are free.
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    let (st, again) = alloc_root(&mut server, &mut objects, root);
+    assert_eq!((st, again), (status::OK, root));
+    for (handle, ..) in tree {
+        assert!(server.object(root, handle).is_none(), "{handle:#x}");
+    }
+    for entry in tree.into_iter().chain([channel]) {
+        assert_eq!(
+            alloc_child(&mut server, &mut objects, root, entry),
+            status::OK,
+            "{:#x}",
+            entry.0
+        );
+    }
+}
+
+/// A constructor that asks for internal children (`Scope::internal`) on its object.
+struct WithChildren {
+    children: usize,
+    granted: Vec<u32>,
+}
+impl Objects for WithChildren {
+    fn construct(
+        &mut self,
+        object: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        self.granted.clear();
+        if object.class != 0x80 {
+            return status::OK;
+        }
+        for _ in 0..self.children {
+            let Some(handle) = (scope.internal)(object.handle, 0x2080) else {
+                return status::INSUFFICIENT_RESOURCES;
+            };
+            self.granted.push(handle);
+        }
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+}
+
+/// Every internal child a constructor is granted is in the table once the allocation succeeds: room for it (a table
+/// slot and its pending-free-list entry) is held before the constructor runs, and without that room the constructor is
+/// refused the child, so the allocation fails and leaves nothing. Checked for every growth limit of the list.
+#[test]
+fn granted_internal_children_are_always_inserted() {
+    type LimitedServer = Server<4, 64, LimitedAlloc>;
+    let (mut succeeded, mut refused) = (0, 0);
+    for room in 0..32 {
+        let mut server = std::boxed::Box::new(LimitedServer::new());
+        let mut objects = WithChildren {
+            children: 3,
+            granted: Vec::new(),
+        };
+        VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+        let mut request = Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+            status::OK
+        );
+        let root = request.new;
+
+        VEC_LIMIT.with(|limit| limit.set(room));
+        let size = resources::parameter_size(0x80, true).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let mut request = Alloc {
+            root,
+            parent: root,
+            new: 0x100,
+            class: 0x80,
+            flags: 0,
+        };
+        let st = server.alloc(&CALLER, &mut request, true, &mut params, &mut objects);
+        if st == status::OK {
+            succeeded += 1;
+            assert_eq!(objects.granted.len(), 3, "room {room}");
+            for handle in &objects.granted {
+                let child = server.object(root, *handle);
+                assert!(
+                    child.is_some_and(|child| child.parent == 0x100),
+                    "room {room}: {handle:#x}"
+                );
+            }
+            assert_eq!(server.resource_count(), 4, "room {room}");
+        } else {
+            refused += 1;
+            assert_eq!(st, status::INSUFFICIENT_RESOURCES, "room {room}");
+            assert!(objects.granted.is_empty(), "room {room}");
+            assert_eq!(server.resource_count(), 0, "room {room}");
+        }
+    }
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    assert!(succeeded > 0 && refused > 0, "{succeeded} {refused}");
+}
+
+/// Allocates a device whose constructor asks for three internal children in a table of `R` resource slots; returns the
+/// status and how many children the constructor was granted.
+fn device_with_children_in<const R: usize>() -> (NvStatus, usize) {
+    let mut server = std::boxed::Box::new(Server::<4, R>::new());
+    let mut objects = WithChildren {
+        children: 3,
+        granted: Vec::new(),
+    };
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = request.new;
+    let size = resources::parameter_size(0x80, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    let mut request = Alloc {
+        root,
+        parent: root,
+        new: 0x100,
+        class: 0x80,
+        flags: 0,
+    };
+    let st = server.alloc(&CALLER, &mut request, true, &mut params, &mut objects);
+    (st, objects.granted.len())
+}
+
+/// Internal children are granted all or nothing: a table with room for some but not all that one constructor may ask
+/// for refuses the first request, so a constructor never holds an earlier grant when a later one is refused (it would
+/// have changed existing objects on the strength of it).
+#[test]
+fn internal_children_are_granted_all_or_nothing() {
+    // The device's slot plus two or three empty ones: room for the three asked for, not for INTERNAL_PER_REQUEST.
+    assert_eq!(
+        device_with_children_in::<3>(),
+        (status::INSUFFICIENT_RESOURCES, 0)
+    );
+    assert_eq!(
+        device_with_children_in::<4>(),
+        (status::INSUFFICIENT_RESOURCES, 0)
+    );
+    assert_eq!(
+        device_with_children_in::<{ INTERNAL_PER_REQUEST }>(),
+        (status::INSUFFICIENT_RESOURCES, 0)
+    );
+    // The device's slot and INTERNAL_PER_REQUEST empty ones: every child is granted.
+    assert_eq!(
+        device_with_children_in::<{ INTERNAL_PER_REQUEST + 1 }>(),
+        (status::OK, 3)
+    );
+    assert_eq!(device_with_children_in::<64>(), (status::OK, 3));
+}
+
 const FLAG_PRIVILEGED: u32 = 0x4;
 const FLAG_NON_PRIVILEGED: u32 = 0x8;
 

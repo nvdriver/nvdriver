@@ -235,6 +235,8 @@ pub(crate) struct Events {
     /// Consecutive level-triggered stall fires without hardware source ack; masks slot at 8 to prevent IRQ storms.
     unhandled_gsp: AtomicU32,
     unhandled_disp: AtomicU32,
+    /// Times the hard IRQ masked `SLOT_DISP` after unacknowledged fires (diagnostic, read by `set_vblank_intr`).
+    disp_masked: AtomicU32,
 }
 
 const INTR: u32 = 0xb8_0000;
@@ -279,7 +281,216 @@ const PDISP_HEAD_TIMING_VBLANK_BIT: u32 = 0x2;
 const PDISP_HEAD_TIMING_RG_VBLANK_BIT: u32 = 0x4;
 const PDISP_HEAD_TIMING_RG_LINE_MASK: u32 = 0x60;
 const PDISP_HEAD_TIMING_RG_SEM_MASK: u32 = 0x003f_0000;
-const MAX_DISP_HEADS: u32 = 4;
+pub(crate) const MAX_DISP_HEADS: u32 = 4;
+
+/// Vblank edges of one GPU's heads, counted in hard IRQ before the head's bit is set in `Events::vblank_pending`.
+struct VblankEdges {
+    /// The GPU id plus one; 0 while the entry is free.
+    key: AtomicU32,
+    edges: [AtomicU64; MAX_DISP_HEADS as usize],
+}
+
+/// Vblank edge counts by GPU, read by a dispatch outside the RM locks without the GPU object. Only a vblank
+/// registration claims its GPU's entry, and the GPU gives it back when its interrupt is closed (`stop`); claims and
+/// releases both run under the RM API node lock, so one GPU never holds two entries. A GPU holds an entry only while it
+/// is a published GA10x GPU, and there are more entries than GA10x slots, so a live GPU always finds one: how many
+/// GPUs came and went before does not matter, and neither does unregistering. The counts are never reset: they only
+/// grow, so a registration on the entry's next GPU arms at whatever count it finds.
+///
+/// A vblank registration claims its GPU's entry and notes its head's count when it is installed, then the count each
+/// of its notifications read; it is notified only once the count has moved past that
+/// (`nv_rs_core::gpu::display::vblank_edge_reaches`). An edge counted before it was installed (queued or not) is
+/// therefore never its own, and edges one notification covered are not notified again by a later dispatch. A GPU
+/// without an entry has no registration: its dispatches notify nobody.
+struct VblankEdgeTable<const N: usize>([VblankEdges; N]);
+
+impl<const N: usize> VblankEdgeTable<N> {
+    const fn new() -> Self {
+        Self(
+            [const {
+                VblankEdges {
+                    key: AtomicU32::new(0),
+                    edges: [const { AtomicU64::new(0) }; MAX_DISP_HEADS as usize],
+                }
+            }; N],
+        )
+    }
+
+    /// The entry of `gpu_id`; with `claim` (under the RM API node lock), a free entry is claimed for it when it has
+    /// none. `None` when it has none (and, with `claim`, none is free).
+    fn entry(&self, gpu_id: u32, claim: bool) -> Option<&VblankEdges> {
+        let key = gpu_id.wrapping_add(1);
+        if key == 0 {
+            return None;
+        }
+        if let Some(entry) = self.0.iter().find(|entry| entry.key.load(Ordering::Acquire) == key) {
+            return Some(entry);
+        }
+        if !claim {
+            return None;
+        }
+        self.0.iter().find(|entry| {
+            match entry.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => true,
+                Err(current) => current == key,
+            }
+        })
+    }
+
+    /// Counts a vblank edge of `head` of `gpu_id`. Without an entry for the GPU the edge is not counted: no
+    /// registration of the GPU exists then, and one claiming the entry later arms at a count that excludes this edge,
+    /// which came before it.
+    fn count(&self, gpu_id: u32, head: u32) {
+        if let Some(edges) = self.entry(gpu_id, false).and_then(|entry| entry.edges.get(head as usize)) {
+            edges.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// For a registration being installed: claims the GPU's entry and returns the head's count. `None` (the
+    /// registration is refused) when no entry can be had or `head` is out of range.
+    fn arm(&self, gpu_id: u32, head: u32) -> Option<u64> {
+        let edges = self.entry(gpu_id, true)?.edges.get(head as usize)?;
+        Some(edges.load(Ordering::Acquire))
+    }
+
+    /// For a dispatch: the head's count, `None` when the GPU has no entry (then it has no registration).
+    fn edges(&self, gpu_id: u32, head: u32) -> Option<u64> {
+        let edges = self.entry(gpu_id, false)?.edges.get(head as usize)?;
+        Some(edges.load(Ordering::Acquire))
+    }
+
+    /// Gives `gpu_id`'s entry back (under the RM API node lock, once the GPU's interrupt is closed, so no edge of it is
+    /// counted any more). A dispatch for the GPU then finds no entry and notifies nobody.
+    fn release(&self, gpu_id: u32) {
+        let key = gpu_id.wrapping_add(1);
+        if key == 0 {
+            return;
+        }
+        for entry in self.0.iter() {
+            let _ = entry.key.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
+const VBLANK_EDGE_ENTRIES: usize = 32;
+const _: () = assert!(VBLANK_EDGE_ENTRIES >= crate::ga10x::MAX_GPUS);
+static VBLANK_EDGES: VblankEdgeTable<VBLANK_EDGE_ENTRIES> = VblankEdgeTable::new();
+
+/// Counts a vblank edge of `head` of `gpu_id` (hard IRQ, before the head's bit is set in `vblank_pending`).
+fn count_vblank_edge(gpu_id: u32, head: u32) {
+    VBLANK_EDGES.count(gpu_id, head);
+}
+
+/// See [`VblankEdgeTable::arm`].
+pub(crate) fn vblank_edges_arm(gpu_id: u32, head: u32) -> Option<u64> {
+    VBLANK_EDGES.arm(gpu_id, head)
+}
+
+/// See [`VblankEdgeTable::edges`].
+pub(crate) fn vblank_edges(gpu_id: u32, head: u32) -> Option<u64> {
+    VBLANK_EDGES.edges(gpu_id, head)
+}
+
+/// See [`VblankEdgeTable::release`].
+fn release_vblank_edges(gpu_id: u32) {
+    VBLANK_EDGES.release(gpu_id);
+}
+
+#[cfg(test)]
+mod vblank_edge_tests {
+    use super::*;
+    use nv_rs_core::gpu::display::vblank_dispatch_reaches;
+
+    /// Every entry held by other GPUs: a registration of another GPU is refused, its edges are not counted, and its
+    /// dispatches notify nobody (no bypass of the filter).
+    #[test]
+    fn a_full_table_refuses_the_registration_and_notifies_nobody() {
+        let table = VblankEdgeTable::<2>::new();
+        assert_eq!(table.arm(0x100, 0), Some(0));
+        table.count(0x100, 0);
+        assert_eq!(table.arm(0x200, 0), Some(0));
+        assert_eq!(table.arm(0x300, 0), None);
+        table.count(0x300, 0);
+        assert_eq!(table.edges(0x300, 0), None);
+        assert!(!vblank_dispatch_reaches(table.edges(0x300, 0), 0));
+        // the GPUs with an entry are unaffected
+        assert_eq!(table.edges(0x100, 0), Some(1));
+        assert_eq!(table.edges(0x200, 0), Some(0));
+    }
+
+    /// The GPU's first edge and its first registration in either order: an edge before the registration (no entry yet,
+    /// so not counted) is not delivered to it, one counted after (the registration claimed the entry) is, once.
+    #[test]
+    fn the_first_edge_reaches_only_a_registration_installed_before_it() {
+        let table = VblankEdgeTable::<4>::new();
+        // IRQ first: the GPU has no entry, so the edge is not counted; the registration then claims it at 0.
+        table.count(0x100, 1);
+        assert_eq!(table.edges(0x100, 1), None);
+        let seen = table.arm(0x100, 1).unwrap();
+        assert_eq!(seen, 0);
+        assert!(!vblank_dispatch_reaches(table.edges(0x100, 1), seen));
+
+        // Registration first: it claims the entry at 0, then the IRQ counts edge 1 in the same entry.
+        let mut seen = table.arm(0x200, 1).unwrap();
+        assert_eq!(seen, 0);
+        table.count(0x200, 1);
+        let edges = table.edges(0x200, 1);
+        assert!(vblank_dispatch_reaches(edges, seen));
+        seen = edges.unwrap();
+        // the same edge read again by a later dispatch does not notify it again
+        assert!(!vblank_dispatch_reaches(table.edges(0x200, 1), seen));
+    }
+
+    /// The IRQ counting while the registration claims the GPU's entry: one entry is taken, edges before the claim are
+    /// not counted, and the registration is notified exactly when an edge was counted after its arm.
+    #[test]
+    fn the_irq_racing_the_claim_counts_only_into_the_claimed_entry() {
+        for _ in 0..200 {
+            let table = std::boxed::Box::leak(std::boxed::Box::new(VblankEdgeTable::<4>::new()));
+            let table: &'static VblankEdgeTable<4> = table;
+            let irq = std::thread::spawn(move || {
+                for _ in 0..16 {
+                    table.count(0x100, 0);
+                }
+            });
+            let seen = table.arm(0x100, 0).unwrap();
+            irq.join().unwrap();
+            let claimed = table.0.iter().filter(|entry| entry.key.load(Ordering::Acquire) != 0).count();
+            assert_eq!(claimed, 1);
+            let edges = table.edges(0x100, 0).unwrap();
+            assert!(seen <= edges && edges <= 16);
+            assert_eq!(vblank_dispatch_reaches(Some(edges), seen), seen < edges);
+        }
+    }
+
+    /// More GPUs over time than entries: each removed GPU gives its entry back, so the next GPU can register, while
+    /// the removed one is neither counted nor notified. A GPU that only had edges (no registration) holds no entry.
+    #[test]
+    fn a_removed_gpu_gives_its_entry_back() {
+        let table = VblankEdgeTable::<2>::new();
+        for gpu in 0..64u32 {
+            table.count(0x1000 + gpu, 0);
+        }
+        assert!(table.0.iter().all(|entry| entry.key.load(Ordering::Acquire) == 0));
+        let mut live = [0x100u32, 0x200];
+        for gpu in live {
+            assert!(table.arm(gpu, 0).is_some());
+        }
+        for next in 0x300..0x340u32 {
+            assert_eq!(table.arm(next, 0), None);
+            let gone = live[0];
+            table.release(gone);
+            table.count(gone, 0);
+            assert_eq!(table.edges(gone, 0), None);
+            assert!(!vblank_dispatch_reaches(table.edges(gone, 0), 0));
+            let seen = table.arm(next, 0).unwrap();
+            assert!(!vblank_dispatch_reaches(table.edges(next, 0), seen));
+            table.count(next, 0);
+            assert!(vblank_dispatch_reaches(table.edges(next, 0), seen));
+            live = [live[1], next];
+        }
+    }
+}
 
 impl Events {
     fn leaf_bits(&self, leaf: u32) -> u32 {
@@ -939,6 +1150,7 @@ impl Ga10xTopBus for EventsTopBus<'_> {
             if vb_last != 0 {
                 clr |= vb_last;
                 vblank_heads |= 1 << head;
+                count_vblank_edge(self.e.gpu.load(Ordering::Relaxed), head);
             }
             let vb_rg = s & PDISP_HEAD_TIMING_RG_VBLANK_BIT;
             if vb_rg != 0 {
@@ -969,6 +1181,7 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         } else if self.e.unhandled_disp.fetch_add(1, Ordering::Relaxed) >= 7 {
             // Unacknowledged display vector: mask its leaf bit so it cannot storm.
             self.e.mask_slot(SLOT_DISP);
+            self.e.disp_masked.fetch_add(1, Ordering::Relaxed);
             masked_storm = true;
         }
         if !masked_storm && self.e.msi_policy.should_retrigger_disp() {
@@ -1190,12 +1403,16 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
 }
 
 /// A non-stall event was registered on a subdevice of the GPU: the interrupts go on (once).
+/// Returns whether they are on: false without an interrupt vector or when arming it failed.
 #[inline(never)]
-pub(crate) fn arm(g: &mut Ga10xGpu) {
+pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
     let e = &g.ev;
     let irq = e.irq.load(Ordering::Acquire);
-    if irq.is_null() || e.armed.load(Ordering::Acquire) {
-        return;
+    if irq.is_null() {
+        return false;
+    }
+    if e.armed.load(Ordering::Acquire) {
+        return true;
     }
     e.gpu.store(g.gpu_id, Ordering::Relaxed);
     e.kcb.start();
@@ -1214,6 +1431,7 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
         u64::from(rd(g.pci, INTR + 0x1608)),
         0,
     );
+    rc == 0
 }
 
 /// At teardown: the enables off, the handler and the vector freed.
@@ -1272,21 +1490,24 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
         e.hotplug_plug_pending.store(0, Ordering::Release);
         e.hotplug_unplug_pending.store(0, Ordering::Release);
         e.armed.store(false, Ordering::Release);
+        // no edge of the GPU is counted any more: its vblank edge entry goes back for the next GPU
+        release_vblank_edges(g.gpu_id);
     }
 }
 
 /// Enables or disables hardware head VBLANK timing interrupts for `head` (0..4) on a GA10x+ GPU:
 /// `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(head)` (`0x611d80 + 4*head`, `v04_00..v05_01`) or
 /// `NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING(head)` (`0x611ef0 + 4*head`, `v05_02+` Blackwell).
+/// Returns false when the head has no such interrupt or the register could not be read (nothing written).
 #[inline(never)]
-pub(crate) fn set_vblank_intr(g: &mut Ga10xGpu, head: u32, enable: bool) {
+pub(crate) fn set_vblank_intr(g: &mut Ga10xGpu, head: u32, enable: bool) -> bool {
     if head >= MAX_DISP_HEADS || g.ev.pci.is_null() {
-        return;
+        return false;
     }
     let en_reg = g.ev.msi_policy.vblank_intr_en_reg(head);
     let cur = rd(g.ev.pci, en_reg);
     if cur == u32::MAX {
-        return;
+        return false;
     }
     if enable {
         // Clear stale VBLANK status in W1C `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (`0x611800 + 4*head`,
@@ -1307,6 +1528,21 @@ pub(crate) fn set_vblank_intr(g: &mut Ga10xGpu, head: u32, enable: bool) {
     } else {
         wr(g.ev.pci, en_reg, cur & !PDISP_HEAD_TIMING_VBLANK_BIT);
     }
+    crate::gsp_route::trace(
+        b"vblank intr (head, enable, EN before, EN after)\0",
+        head,
+        u32::from(enable),
+        cur,
+        rd(g.ev.pci, en_reg),
+    );
+    crate::gsp_route::trace(
+        b"vblank intr state (DISP seen, unhandled DISP, DISP masked, armed)\0",
+        g.ev.seen[SLOT_DISP].load(Ordering::Relaxed) as u32,
+        g.ev.unhandled_disp.load(Ordering::Relaxed),
+        g.ev.disp_masked.load(Ordering::Relaxed),
+        u32::from(g.ev.armed.load(Ordering::Acquire)),
+    );
+    true
 }
 
 /// The deferred retry (rmapi_node.c's work item, under the RM API node's lock): every slot still pending on a GA10x
@@ -1459,6 +1695,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     busy: AtomicU64::new(0),
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
+    disp_masked: AtomicU32::new(0),
 });
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;
