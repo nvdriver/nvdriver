@@ -271,13 +271,64 @@ fw_file_exists() { # fw_file_exists KVER RELATIVE_PATH
     return 1
 }
 
+# The GSP firmware container of PCI_BDF's chip by PCI device ID (nv-firmware.h): tu10x for TU10x/TU11x and GA100
+# (0x1e00-0x21ff), ga10x from GA10x on (0x2200 and up); nothing when the device is unreadable or older.
+nv_rs_fw_container() { # nv_rs_fw_container PCI_BDF
+    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$1/device" dev
+    [ -r "${dev_file}" ] || return 0
+    dev=$(( $(cat "${dev_file}" 2>/dev/null || echo 0) ))
+    if [ "${dev}" -ge $((0x1e00)) ] && [ "${dev}" -le $((0x21ff)) ]; then
+        echo tu10x
+    elif [ "${dev}" -ge $((0x2200)) ]; then
+        echo ga10x
+    fi
+}
+
+# The GSP firmware family of a PCI device ID (decimal or 0x hex; nv-firmware.h): tu10x (TU10x/TU11x), ga100, ad10x,
+# gb20x, or "other" for any other chip.
+nv_rs_chip_family() { # nv_rs_chip_family DEVICE_ID
+    local dev=$(($1))
+    if [ "${dev}" -ge $((0x2080)) ] && [ "${dev}" -le $((0x20ff)) ]; then
+        echo ga100
+    elif [ "${dev}" -ge $((0x1e00)) ] && [ "${dev}" -le $((0x21ff)) ]; then
+        echo tu10x
+    elif [ "${dev}" -ge $((0x2680)) ] && [ "${dev}" -le $((0x28ff)) ]; then
+        echo ad10x
+    elif { [ "${dev}" -ge $((0x2b80)) ] && [ "${dev}" -le $((0x2dff)) ]; } ||
+         { [ "${dev}" -ge $((0x2f00)) ] && [ "${dev}" -le $((0x2fff)) ]; }; then
+        echo gb20x
+    else
+        echo other
+    fi
+}
+
+# 0 when GMCAPI RELEASE's driver profile boots a chip of FAMILY (nv_rs_chip_family), from the records the profile
+# is generated from (analysis/driver-profiles/<release>/: facts.json, gb20x-firmware.json). Mirrors
+# Firmware::admits (src/nvidia/src/profile.rs): AD10x always, TU10x/TU11x with a Booter set, GB20x with an FSP/FMC
+# pair and a usable FMC layout, nothing else; a release without a profile boots nothing.
+nv_rs_gmcapi_admits() { # nv_rs_gmcapi_admits REPO_ROOT RELEASE FAMILY
+    python3 -I -c 'import json, sys
+from pathlib import Path
+data, family = Path(sys.argv[1]), sys.argv[2]
+try:
+    facts = json.loads((data / "facts.json").read_text())
+except OSError:
+    sys.exit(1)
+pair = data / "gb20x-firmware.json"
+fmc = json.loads(pair.read_text()) if pair.is_file() else {}
+ok = {"ad10x": True, "tu10x": bool(facts.get("tu_booters")),
+      "gb20x": bool(fmc.get("bootloader") and fmc.get("fmc") and facts["profile"].get("layout.fmc.bytes"))}
+sys.exit(0 if ok.get(family) else 1)' "$1/analysis/driver-profiles/$2" "$3"
+}
+
 # Prints the firmware files of the release that are missing (empty for 580: its files are checked per chip by
-# the callers). 615: GSP-RM and its ucodes, both required on AD10x (src/nvidia/kernel/ga10x_gsp.rs,
-# RmFetchGspRmImages), installed by the 615 driver itself.
-nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE
-    local fw
+# the callers). 615 form: GSP-RM and its ucodes of PCI_BDF's container (ga10x when the device is not known), both
+# required (src/nvidia/kernel/ga10x_gsp.rs, RmFetchGspRmImages), installed by the release's driver itself.
+nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE PCI_BDF
+    local fw container
     [ "$2" = 615 ] || return 0
-    for fw in gsp_ga10x.bin ucodes_ga10x.bin; do
+    container="$(nv_rs_fw_container "$4")"
+    for fw in "gsp_${container:-ga10x}.bin" "ucodes_${container:-ga10x}.bin"; do
         nv_rs_fw_problem "$1" "nvidia/$3/${fw}" "nvidia/$3/${fw}"
     done
 }
@@ -303,28 +354,57 @@ nv_rs_fw_problem() { # nv_rs_fw_problem KVER RELATIVE... LABEL
     fi
 }
 
-# Checks the 580 boot ucodes a cold boot of PCI_BDF's chip needs, whatever the release (the AD10x SEC2 scrubber with
-# the GSP bootloader and booters, the Blackwell GSP-FMC; src/nvidia/kernel/ga10x_gsp.rs). Prints what is missing and
-# how to extract it and fails, unless NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next.
-# NV_RS_PCI_SYSFS overrides the PCI device directory (the offline tests).
+# The GB20x FSP/FMC firmware paths (bootloader, then FMC) a GMCAPI RELEASE boots with, from the record the driver
+# profile is generated from (analysis/driver-profiles/<release>/gb20x-firmware.json, tools/driver_profile.py;
+# Firmware::gsp_fmc_gb20x / gsp_bootloader_gb20x). Prints nothing when the release has none.
+nv_rs_gb20x_fw_names() { # nv_rs_gb20x_fw_names REPO_ROOT RELEASE
+    local json="$1/analysis/driver-profiles/$2/gb20x-firmware.json"
+    [ -r "${json}" ] || return 0
+    python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+if d.get("bootloader") and d.get("fmc"):
+    print(d["bootloader"], d["fmc"])' "${json}"
+}
+
+# Checks that PCI_BDF's chip can cold-boot: on a GMCAPI release, that the release's driver profile boots the chip at
+# all (nv_rs_gmcapi_admits; the kernel refuses it at first open otherwise, after the desktop is gone), which always
+# fails; then the boot ucodes it needs: the 580 ones on 580 (the AD10x SEC2 scrubber with the GSP bootloader and
+# booters, the Blackwell GSP-FMC; src/nvidia/kernel/ga10x_gsp.rs), and on a GMCAPI release the release's own GB20x
+# FSP/FMC pair, which the kernel loads there instead of 580's. Prints what is missing and how to get it and fails,
+# unless NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next. NV_RS_PCI_SYSFS overrides the PCI device
+# directory (the offline tests).
 nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT WHAT
-    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex dev chip kind what missing="" fw hint
+    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex family chip kind what missing="" fw hint
+    local gmcapi=0
     [ -r "${dev_file}" ] || return 0
     dev_hex="$(cat "${dev_file}" 2>/dev/null || echo 0)"
-    dev=$((dev_hex))
-    if [ "${dev}" -ge $((0x2680)) ] && [ "${dev}" -le $((0x28ff)) ]; then
+    family="$(nv_rs_chip_family "${dev_hex}")"
+    if [ "${3#580.}" = "$3" ]; then
+        gmcapi=1
+        if ! nv_rs_gmcapi_admits "$4" "$3" "${family}"; then
+            echo "error: GPU ($2, dev=${dev_hex}, family ${family}) cannot boot under driver release $3: its driver" \
+                "profile does not boot this chip (AD10x; TU10x/TU11x with a Booter set; GB20x with an FSP/FMC pair)" >&2
+            return 1
+        fi
+    fi
+    if [ "${family}" = ad10x ]; then
         chip=ad102 kind="Ada Lovelace" what="GSP boot/scrubber"
         for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin; do
             missing+="$(nv_rs_fw_problem "$1" "nvidia/ad102/gsp/${fw}" "${fw}")"
         done
         missing+="$(nv_rs_fw_problem "$1" nvidia/ad102/gsp/scrubber-580.bin nvidia/ad102/sec2/scrubber-580.bin \
             scrubber-580.bin)"
-    elif { [ "${dev}" -ge $((0x2b80)) ] && [ "${dev}" -le $((0x2dff)) ]; } ||
-         { [ "${dev}" -ge $((0x2f00)) ] && [ "${dev}" -le $((0x2fff)) ]; }; then
+    elif [ "${family}" = gb20x ]; then
         chip=gb202 kind="Blackwell" what="GSP-FMC"
-        for fw in bootloader-580.bin fmc-580.bin; do
-            missing+="$(nv_rs_fw_problem "$1" "nvidia/gb202/gsp/${fw}" "${fw}")"
-        done
+        if [ "${gmcapi}" = 1 ]; then
+            for fw in $(nv_rs_gb20x_fw_names "$4" "$3"); do
+                missing+="$(nv_rs_fw_problem "$1" "${fw}" "${fw##*/}")"
+            done
+        else
+            for fw in bootloader-580.bin fmc-580.bin; do
+                missing+="$(nv_rs_fw_problem "$1" "nvidia/gb202/gsp/${fw}" "${fw}")"
+            done
+        fi
     fi
     [ -n "${missing}" ] || return 0
     hint="/usr/src/nvidia-$3/nvidia/nv-kernel.o_binary"
@@ -333,8 +413,12 @@ nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT 
         [ -n "${hint}" ] || hint="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
     fi
     echo "error: ${kind} GPU ($2, dev=${dev_hex}) cannot use its cold-boot ucode in /lib/firmware/nvidia/${chip}/:${missing}" >&2
-    echo "       Extract the 580 ${kind} ${what} ucode before $5:" >&2
-    echo "         sudo python3 $4/tools/extract_gsp_boot_ucode.py --rm-object \"${hint}\" --chip ${chip} --out-dir /lib/firmware/nvidia" >&2
+    if [ "${gmcapi}" = 1 ]; then
+        echo "       The $3 driver package installs them; install its firmware before $5." >&2
+    else
+        echo "       Extract the 580 ${kind} ${what} ucode before $5:" >&2
+        echo "         sudo python3 $4/tools/extract_gsp_boot_ucode.py --rm-object \"${hint}\" --chip ${chip} --out-dir /lib/firmware/nvidia" >&2
+    fi
     if [ "${NV_RS_ALLOW_MISSING_FW:-0}" = 1 ]; then
         echo "       NV_RS_ALLOW_MISSING_FW=1: going on without it" >&2
         return 0
@@ -416,7 +500,7 @@ nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
 # (`580.196.07` for 580.196.07 except GA100 whose bundled Booters are 580.178.04-only, and
 # `580.178.04` for all other 580.x releases; see ga10x_gsp.rs and gsp_ucode.rs).
 nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
-    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 name rc unknown=0
+    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 name rc unknown=0 container
     local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/${bdf}/device"
     local names=(gsp_ga10x.bin gsp_tu10x.bin)
     case "${ver}" in
@@ -425,15 +509,12 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
     esac
     if [ -r "${dev_file}" ]; then
         dev_id=$(( $(cat "${dev_file}" 2>/dev/null || echo 0) ))
-        if [ "${dev_id}" -ge $((0x2080)) ] && [ "${dev_id}" -le $((0x20ff)) ]; then
-            names=(gsp_tu10x.bin)
-            [ "${fw_ver}" = "580.196.07" ] && fw_ver="580.178.04"
-        elif [ "${dev_id}" -ge $((0x1e00)) ] && [ "${dev_id}" -le $((0x21ff)) ]; then
-            names=(gsp_tu10x.bin)
-        elif [ "${dev_id}" -ge $((0x2200)) ]; then
-            names=(gsp_ga10x.bin)
+        if [ "$(nv_rs_chip_family "${dev_id}")" = ga100 ] && [ "${fw_ver}" = "580.196.07" ]; then
+            fw_ver="580.178.04"
         fi
     fi
+    container="$(nv_rs_fw_container "${bdf}")"
+    [ -n "${container}" ] && names=("gsp_${container}.bin")
     for name in "${names[@]}"; do
         rc=0
         fw_file_exists "${kver}" "nvidia/${fw_ver}/${name}" || rc=$?

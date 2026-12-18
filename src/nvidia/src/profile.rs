@@ -17,13 +17,14 @@
 //!
 //! Selection API: [`request`] parses a `ga10x_gsp_rm` value (`580` keeps the 580.178.04 path, no profile;
 //! `<release>` an exact profile, `<major>` the newest profile of that major, `auto` the newest profile whose
-//! firmware is installed, which the caller checks) and [`select`] makes the result the profile in effect
+//! GA10x firmware pair is installed, which the caller checks) and [`select`] makes the result the profile in effect
 //! ([`active`]). The kernel calls [`select`] once at module load from the `ga10x_gsp_rm` module parameter
 //! (`nv_rs_profile_select`); without one no profile is active and the module runs the 580.178.04 path.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::gpu::class_list_gmc::Eng;
+use crate::gpu::gsp_image::{FirmwareContainer, GspFwRelease};
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::abi::Identity;
 use crate::rmapi::control_table::ControlMethod;
@@ -44,7 +45,7 @@ pub struct DriverProfile {
     pub layout: Layout,
     pub keys: &'static gmc_keys::Keys,
     pub tables: Tables,
-    /// The CPU-RM class database per AD10x chip (`gpuBuildClassDB`).
+    /// The CPU-RM class database per chip (`gpuBuildClassDB`).
     pub class_db: &'static [ChipClasses],
     pub uvm: Uvm,
     pub rusd: Rusd,
@@ -71,12 +72,92 @@ impl DriverProfile {
         }
         acc
     }
+
+    /// GMCAPI admission for the GPU `boot` names: [`Firmware::admits`] for its firmware family with this profile's
+    /// [`Layout::fmc`]. Rubin (GR10x) is refused: it shares the GB20x firmware family, but its heap base
+    /// (`GSP_FW_HEAP_PARAM_BASE_RM_SIZE_GR10X`, 32 MiB) is not a profile fact, and the GB20x one would undersize it.
+    pub fn boots(&self, boot: &crate::gpu::chip_arch::BootId) -> bool {
+        !matches!(
+            boot.arch_family(),
+            Some(crate::gpu::chip_arch::ArchFamily::Rubin)
+        ) && self.firmware.admits(
+            crate::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(boot),
+            &self.layout.fmc,
+        )
+    }
 }
 
-/// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
+/// GSP-RM image and boot ucodes of one firmware container (NUL-terminated, for `request_firmware`).
+pub struct FirmwareSet {
+    pub gsp: &'static [u8],
+    pub ucodes: &'static [u8],
+}
+
+/// Bundled Turing Booter image set (`tools/extract_gsp_bindata.py::turing_booters_match`).
+///
+/// Named after the OGKM bindata release whose Load/Unload bytes the profile's Booters equal — not the
+/// GSP-RM container release.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BooterSet {
+    /// Bundled 580.178.04 TU102/TU116 Booters (615.71.09).
+    Bundled580_178_04 = 1,
+    /// Bundled 580.196.07 TU102/TU116 Booters (620.73.04 / 620.85.02 / 621.73.03).
+    Bundled580_196_07 = 2,
+}
+
+impl BooterSet {
+    /// The [`GspFwRelease`] variant that names the same bundled images.
+    pub const fn gsp_fw_release(self) -> GspFwRelease {
+        match self {
+            Self::Bundled580_178_04 => GspFwRelease::V580_178_04,
+            Self::Bundled580_196_07 => GspFwRelease::V580_196_07,
+        }
+    }
+}
+
+/// Per-container and GB20x FSP/FMC firmware path names for one release.
+///
+/// `gsp_fmc_gb20x` / `gsp_bootloader_gb20x` are the GB20x FSP/FMC names (`nvidia/gb202/gsp/...`). Empty when the
+/// release has no GB20x FMC path; callers must fail rather than invent a path.
 pub struct Firmware {
-    pub gsp_ga10x: &'static [u8],
-    pub ucodes_ga10x: &'static [u8],
+    pub tu10x: FirmwareSet,
+    pub ga10x: FirmwareSet,
+    pub gsp_fmc_gb20x: &'static [u8],
+    pub gsp_bootloader_gb20x: &'static [u8],
+    /// Bundled Booter set whose TU102/TU116 Load/Unload equal this release's OGKM images
+    /// (`tools/extract_gsp_bindata.py::turing_booters_match`). `None` → a Turing GPU cannot boot the profile.
+    pub tu_booters: Option<BooterSet>,
+}
+
+impl Firmware {
+    pub const fn for_container(&self, container: FirmwareContainer) -> &FirmwareSet {
+        match container {
+            FirmwareContainer::Tu10x => &self.tu10x,
+            FirmwareContainer::Ga10x => &self.ga10x,
+        }
+    }
+
+    /// Whether a GMCAPI profile with this firmware and FMC layout may boot `family` (Turing needs a Booter set;
+    /// AD10x always; GB20x needs non-empty FMC/bootloader names and a usable `fmc` (`bytes != 0`), so a 615 profile
+    /// cannot receive a 620 FMC layout).
+    pub fn admits(
+        &self,
+        family: crate::gpu::gsp_boot::GspFirmwareChipFamily,
+        fmc: &FmcLayout,
+    ) -> bool {
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+        match family {
+            F::Ad10x => true,
+            F::Gb20x => {
+                !self.gsp_fmc_gb20x.is_empty()
+                    && !self.gsp_bootloader_gb20x.is_empty()
+                    && fmc.bytes != 0
+            }
+            F::Tu10x | F::Tu11x => self.tu_booters.is_some(),
+            _ => false,
+        }
+    }
 }
 
 /// Structure layouts and constants the GMCAPI path reads or fills (`tools/gmc_facts.py` `PROFILE_FACTS`).
@@ -86,6 +167,40 @@ pub struct Layout {
     pub gmc: Gmc,
     pub hs: HsParams,
     pub rm: RmLayout,
+    /// `_kgspCalculateFwHeapSize` inputs from `gsp_fw_heap.h` (carveout / base / reclaim / min-max).
+    pub fw_heap: FwHeap,
+    /// `GSP_OOM_REPORT_BUFFER_SIZE` (`gsp_oom_report.h`); 0 when the header is absent (615).
+    pub oom_report_bytes: u32,
+    /// `GSP_FMC_BOOT_PARAMS` sizeof/offsetof; `bytes == 0` → release has no usable R620-shaped layout.
+    pub fmc: FmcLayout,
+}
+
+/// `GSP_FMC_BOOT_PARAMS` (`gspifpub.h`) — 0-byte means the GMCAPI GB20x writer must not run.
+pub struct FmcLayout {
+    pub bytes: u32,
+    pub boot_gsp_rm_params: u32,
+    pub gsp_rm_params: u32,
+    pub gsp_rm_mem_params: u32,
+    pub gsp_tdisp_params: u32,
+}
+
+/// GSP-RM WPR heap sizing macros of one release (`gsp_fw_heap.h` / `fwHeapParam*`).
+///
+/// Chip HAL picks among these: LibOS2 (TU/GA100) vs LibOS3 carveout and min, TU10x vs GH100 base,
+/// TU10x vs GA10x ucode reclaim (0 when the release has no reclaim term, e.g. 615.71.09).
+pub struct FwHeap {
+    pub os_size_libos2: u32,
+    pub os_size_libos3_baremetal: u32,
+    pub base_rm_size_tu10x: u32,
+    pub base_rm_size_gh100: u32,
+    pub size_per_gb: u32,
+    pub client_alloc_size: u32,
+    pub ucode_reclaim_tu10x: u32,
+    pub ucode_reclaim_ga10x: u32,
+    pub libos2_min_mb: u32,
+    pub libos2_max_mb: u32,
+    pub libos3_baremetal_min_mb: u32,
+    pub libos3_baremetal_max_mb: u32,
 }
 
 /// The GSP message queues (`message_queue_cpu.c` `GspMsgQueuesInit`).
@@ -251,13 +366,33 @@ pub struct Defaults {
     pub timeout_us_compute_mode: u32,
 }
 
+// BEGIN r580_fw_heap (generated by tools/driver_profile.py from analysis/r580_fw_heap.json; do not edit)
+/// 580.178.04 `gsp_fw_heap.h` macros — the no-profile / `ga10x_gsp_rm=580` heap inputs.
+pub const R580_FW_HEAP: FwHeap = FwHeap {
+    base_rm_size_gh100: 0xe00000,
+    base_rm_size_tu10x: 0x800000,
+    client_alloc_size: 0x6000000,
+    libos2_max_mb: 0x100,
+    libos2_min_mb: 0x40,
+    libos3_baremetal_max_mb: 0x118,
+    libos3_baremetal_min_mb: 0x58,
+    os_size_libos2: 0x0,
+    os_size_libos3_baremetal: 0x1600000,
+    size_per_gb: 0x18000,
+    ucode_reclaim_ga10x: 0x0,
+    ucode_reclaim_tu10x: 0x0,
+};
+// END r580_fw_heap
+
 // BEGIN profiles (generated by tools/driver_profile.py; do not edit)
 // the compiled-in profiles, oldest first
 pub mod v615_71_09;
+pub mod v620_73_04;
 pub mod v620_85_02;
 pub mod v621_73_03;
-pub static PROFILES: [&DriverProfile; 3] = [
+pub static PROFILES: [&DriverProfile; 4] = [
     &v615_71_09::PROFILE,
+    &v620_73_04::PROFILE,
     &v620_85_02::PROFILE,
     &v621_73_03::PROFILE,
 ];
@@ -266,7 +401,7 @@ pub static PROFILES: [&DriverProfile; 3] = [
 #[cfg(test)]
 macro_rules! with_profiles {
     ($m:ident) => {
-        $m!(v615_71_09, v620_85_02, v621_73_03);
+        $m!(v615_71_09, v620_73_04, v620_85_02, v621_73_03);
     };
 }
 #[cfg(test)]
