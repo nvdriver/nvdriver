@@ -125,13 +125,12 @@ def _gsp_firmware_installed(version):
     # firmware_class.path in the loader's view (init's root), as nv_rs_firmware_installed reads it
     param = 'sys/module/firmware_class/parameters/path'
     custom = _read_optional_text(pathlib.Path(_INIT_ROOT) / param, None)
-    if custom is None:
-        custom = _read_optional_text(pathlib.Path('/') / param, '')
-    custom = custom.rstrip('\n/')
     dirs = [f'/lib/firmware/updates/{release}', '/lib/firmware/updates', f'/lib/firmware/{release}', '/lib/firmware']
-    # a relative custom directory this process cannot place (init's working directory unknown) leaves only that one
-    # directory unknown: the standard ones are still searched, and an image found there decides
-    custom_unknown = False
+    # a custom directory this process cannot establish (the parameter not readable in init's view, or a relative one
+    # whose base, init's working directory, is unknown) leaves only that one directory unknown: the standard ones are
+    # still searched, and an image found there decides
+    custom_unknown = custom is None
+    custom = (custom or '').rstrip('\n/')
     if custom:
         if custom.startswith('/') or not _kernel_opens_firmware_with_init_cwd(release):
             dirs.insert(0, custom)

@@ -8,6 +8,7 @@
 #include <linux/fs_struct.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
+#include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/namei.h>
@@ -86,8 +87,10 @@ const char *nv_rs_ga10x_gsp_rm(void)
 #define NV_RS_FW_SCOPED_INIT_FS 1
 #endif
 
-/* Opens `full` read-only as the firmware loader opens a path: filp_open() under scoped_with_init_fs() from 7.3,
- * else file_open_root() on `root` (the loader's own calls in kernel_read_file_from_path_initns). */
+/* Opens `full` read-only where the firmware loader opens a path: filp_open() under scoped_with_init_fs() from 7.3,
+ * else file_open_root() on `root` (the loader's own calls in kernel_read_file_from_path_initns). O_NONBLOCK: a
+ * presence check must not wait on a FIFO that happens to have a candidate's name (the loader would; the caller here
+ * only asks whether a regular file is there). */
 static struct file *nv_rs_fw_open(const struct path *root, const char *full)
 {
 #if defined(NV_RS_FW_SCOPED_INIT_FS)
@@ -95,10 +98,10 @@ static struct file *nv_rs_fw_open(const struct path *root, const char *full)
 
     (void)root;
     scoped_with_init_fs()
-        f = filp_open(full, O_RDONLY, 0);
+        f = filp_open(full, O_RDONLY | O_NONBLOCK, 0);
     return f;
 #else
-    return file_open_root(root, full, O_RDONLY, 0);
+    return file_open_root(root, full, O_RDONLY | O_NONBLOCK, 0);
 #endif
 }
 
@@ -115,17 +118,25 @@ static bool nv_rs_fw_file_exists(const struct path *root, const char *full)
 }
 
 /* firmware_class.path (the loader's custom first search directory, empty when unset) into buf; false when unset or
- * unreadable. Read in the loader's view (`root`), as the images are, not through the caller's /sys: a process in
- * another root could see another file there. */
+ * unreadable. The parameter is the kernel's own, whoever reads it, as long as the file is sysfs's: it is read in the
+ * loader's view (`root`), else, when init has no /sys there, through the caller's; either way only from a file on
+ * sysfs (SYSFS_MAGIC), never from a file a process put at that path in another root. */
 static bool nv_rs_fw_custom_path(const struct path *root, char *buf, size_t len)
 {
+    static const char param[] = "/sys/module/firmware_class/parameters/path";
     struct file *f;
     loff_t pos = 0;
     ssize_t n;
 
-    f = nv_rs_fw_open(root, "/sys/module/firmware_class/parameters/path");
+    f = nv_rs_fw_open(root, param);
+    if (IS_ERR(f))
+        f = filp_open(param, O_RDONLY | O_NONBLOCK, 0);
     if (IS_ERR(f))
         return false;
+    if (file_inode(f)->i_sb->s_magic != SYSFS_MAGIC) {
+        filp_close(f, NULL);
+        return false;
+    }
     n = kernel_read(f, buf, len - 1, &pos);
     filp_close(f, NULL);
     if (n <= 0)
