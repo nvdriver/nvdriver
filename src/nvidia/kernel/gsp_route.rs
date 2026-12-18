@@ -6666,17 +6666,27 @@ fn free_memory_users(
 ) -> Option<u32> {
     let mut gpus = [u32::MAX; 8];
     let mut n = 0;
+    // Preflight every owned GPU before the first destructive FREE. A lost
+    // ALLOC on a later GPU keeps the shared memory and its live users intact
+    // until confirmed client retirement releases the reservation.
     for r in active_roots() {
-        if r.used && r.client == client && r.owner == owner && n < gpus.len() {
-            gpus[n] = r.gpu;
-            n += 1;
+        if !r.used || r.client != client || r.owner != owner {
+            continue;
+        }
+        let Some(g) = ga10x::get(r.gpu) else { continue };
+        match objs::channel_using_memory(g, client, object) {
+            None => continue,
+            Some(objs::ChannelMemoryUser::Unconfirmed) => return Some(ST_INVALID_STATE),
+            Some(objs::ChannelMemoryUser::Live(..)) => {
+                let Some(slot) = gpus.get_mut(n) else { return Some(ST_INVALID_STATE) };
+                *slot = r.gpu;
+                n += 1;
+            }
         }
     }
     for &gpu in &gpus[..n] {
-        let Some(g) = ga10x::get(gpu) else { continue };
+        let Some(g) = ga10x::get(gpu) else { return Some(ST_INVALID_STATE) };
         while let Some(user) = objs::channel_using_memory(g, client, object) {
-            // An unanswered ALLOC has no published channel handle. Keep the
-            // memory until confirmed client retirement releases the reservation.
             let objs::ChannelMemoryUser::Live(chan, tsg) = user else {
                 return Some(ST_INVALID_STATE);
             };
@@ -14139,12 +14149,19 @@ mod tests {
         let client = 0xc1e0_0003;
         let owner = 0xfeed_1001;
         let mut nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
-        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
-            ga10x::with_test_control_gpu(gpu, gsp, || {
-                assert!(add(Mirror {
-                    used: true, gpu, owner, client, parent: client, object: client,
-                    class: CLASS_ROOT, ..EMPTY
-                }));
+        let first = gpu - 1;
+        // The only channel FREE must come after retirement of the ambiguous client.
+        let free_reply = [0u8; 16];
+        crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &free_reply)], |gsp| {
+            ga10x::with_two_test_control_gpus(first, gpu, gsp, || {
+                for gpu in [first, gpu] {
+                    assert!(add(Mirror {
+                        used: true, gpu, owner, client, parent: client, object: client,
+                        class: CLASS_ROOT, ..EMPTY
+                    }));
+                }
+                let other = ga10x::get(first).unwrap();
+                assert_eq!(objs::test_record_channel_backing(other, client, 0, 11, 0, Ok(0)), Ok(0));
                 let g = ga10x::get(gpu).unwrap();
                 // Rejection consumes no references. A live sibling shares only USERD.
                 assert_eq!(objs::test_record_channel_backing(g, client, 0, 11, 12, Ok(31)), Ok(31));
@@ -14159,12 +14176,15 @@ mod tests {
                     assert_eq!(free_memory_users(&mut nice, client, owner, mem), Some(ST_INVALID_STATE));
                 }
                 assert_eq!(free_memory_users(&mut nice, client, owner, 13), None);
+                assert!(ga10x::get(first).unwrap().objs.tracks_channel(client, 42));
                 let g = ga10x::get(gpu).unwrap();
                 assert!(g.objs.tracks_channel(client, 42));
                 objs::client_free(g, client);
                 for mem in [11, 12] {
                     assert_eq!(free_memory_users(&mut nice, client, owner, mem), None);
                 }
+                assert!(!ga10x::get(first).unwrap().objs.tracks_channel(client, 42));
+                drop_client(first, client);
                 drop_client(gpu, client);
             });
         });
