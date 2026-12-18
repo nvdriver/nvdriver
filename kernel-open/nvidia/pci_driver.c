@@ -1066,8 +1066,6 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
      * held across a sleeping DMA-BUF map on an unrelated GPU pair. */
     nv_rs_gpu_owner_set_aer_recovering(owner, true);
     pci_clear_master(pdev);
-    peer_live = nv_rs_peer_block_endpoint(pdev);
-    dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
     if (owner) {
         if (nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
             nv_rs_gpu_owner_unlock_diagnostic_open(owner);
@@ -1078,8 +1076,13 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
             nv_rs_pci_put(lease);
             nv_rs_gpu_pm_mark_suspend_teardown_skipped(nv_rs_pdev_gpu_id(pdev));
         }
-        worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
+    /* Revoke an active diagnostic boot's lease before the gate as well.
+     * Otherwise it could set bus master again while a peer map sleeps. */
+    peer_live = nv_rs_peer_block_endpoint(pdev);
+    dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
+    if (owner)
+        worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     /* An in-flight bring-up may have enabled bus mastering again. */
     pci_clear_master(pdev);
     if (peer_live || state == pci_channel_io_perm_failure)

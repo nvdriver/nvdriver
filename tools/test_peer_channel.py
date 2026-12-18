@@ -62,13 +62,14 @@ mod fw {
  pub fn wr32(b:&mut [u8],i:usize,v:u32)->Result<(),()>{crate::ioctl::put32(b,i,v);Ok(())}
  pub fn rd32(b:&[u8],i:usize)->Result<u32,()>{Ok(u32::from_le_bytes(b.get(i..i+4).ok_or(())?.try_into().unwrap()))}
 }
-#[derive(Copy,Clone)] struct Chan{lost_handle:u32,client:u32,peer_space_id:u64,handle:u32,tsg:u32,engine:u32}
+#[derive(Copy,Clone)] struct Chan{stop_refused:bool,lost_handle:u32,client:u32,peer_space_id:u64,handle:u32,tsg:u32,engine:u32}
 impl Chan {""" + function(objs,'fn occupied(') + r"""}
 struct Objects{chan:[Chan;1],tsg:[Chan;1]}
 impl Objects {
+ fn active_channels(&self)->&[Chan]{&self.chan}
  fn chan(&self,_:u32,h:u32)->Option<usize>{(self.chan[0].handle==h).then_some(0)}
  fn chan_tsg(&self,_:usize)->Option<usize>{None}
-""" + function(objs,'fn no_live_channels(') + function(objs,'fn tracks_channel(') + function(objs,'fn space_idle(') + r"""}
+""" + function(objs,'fn has_stop_refusal(') + function(objs,'fn no_live_channels(') + function(objs,'fn tracks_channel(') + function(objs,'fn space_idle(') + r"""}
 struct Golden{held:bool}
 struct Ga10xGpu{golden_held:Golden,gpu_id:u32,objs:Objects,scratch:*mut u8,rpc:Result<(u32,usize),i32>,status:u32,published:bool,pci:u32,stop:Reply,evict:Reply}
 impl Ga10xGpu {
@@ -84,7 +85,7 @@ mod ga10x {
  use super::*;
  pub static HELD:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
  pub fn get(gpu_id:u32)->Option<Box<Ga10xGpu>>{
- let c=Chan{lost_handle:0,client:0,peer_space_id:0,handle:0,tsg:0,engine:1};
+ let c=Chan{stop_refused:false,lost_handle:0,client:0,peer_space_id:0,handle:0,tsg:0,engine:1};
  Some(Box::new(Ga10xGpu{golden_held:Golden{held:HELD.load(std::sync::atomic::Ordering::SeqCst)},gpu_id,objs:Objects{chan:[c],tsg:[c]},scratch:std::ptr::null_mut(),rpc:Ok((0,16)),status:0,published:true,pci:0,stop:Ok(0),evict:Ok(0)}))}
 }
 mod objs {use super::*;pub const ST_OBJECT_NOT_FOUND:u32=0x57;pub fn obj_free(g:&mut Ga10xGpu,_:u32,_:u32){g.objs.chan[0].handle=0;}}
@@ -147,7 +148,7 @@ mod gsp_route {
  struct Node{gpus:nv_rs_core::rmapi::system::GpuTable,gpu_nice:nv_rs_core::gpu_nice::GpuNiceTable}
  static CALLS:std::sync::Mutex<Vec<u32>>=std::sync::Mutex::new(Vec::new());
  pub fn record_rpc(object:u32){CALLS.lock().unwrap().push(object)}
- fn retry_native_drain(){record_rpc(0)}
+ pub fn retry_native_drain(){record_rpc(0)}
  // Model the upstream single-object RPC. A successful group FREE also
  // sweeps its children through the real drop_subtree orphan check.
  type Staged=Result<u32,(i32,bool)>;
@@ -434,7 +435,17 @@ fn check(g:u32,good:bool){
 #[test] fn stops(){
  for (id,s,e,good) in [(11,Ok(0),Ok(0),true),(12,Err(-110),Ok(0),false),(13,Ok(9),Ok(0),false),(14,Ok(0),Err(-110),false),(15,Ok(0),Ok(8),false),(16,Err(-110),Err(-110),false),(17,Ok(0),Ok(0),false)]{
  let mut g=ga10x::get(id).unwrap();g.stop=s;g.evict=e;if id!=17{g.objs.chan[0].handle=42;}
- let _=stop_channel(&mut g,1,2,42,false);g.objs.chan[0].handle=0;check(id,good);
+ let outcome=stop_channel(&mut g,1,2,42,false);
+ if id==17 {assert!(outcome==ChannelStop::Unconfirmed);}
+ if matches!(id,13|15){
+    assert!(g.objs.has_stop_refusal());
+    g.stop=Ok(0);g.evict=Ok(0);
+    let _=stop_channel(&mut g,1,2,42,false);
+    assert!(!g.objs.has_stop_refusal());
+    check(id,true);
+ } else {
+    g.objs.chan[0].handle=0;check(id,good);
+ }
  }}
 """
 with tempfile.TemporaryDirectory() as d:

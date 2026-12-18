@@ -158,6 +158,8 @@ struct Chan {
     /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
     /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
     host_retired: bool,
+    /// An answered STOP or EVICT refusal blocks drain until retry or retirement.
+    stop_refused: bool,
 }
 
 impl Chan {
@@ -258,6 +260,16 @@ impl Objects {
 
     pub(crate) fn tracks_channel(&self, client: u32, handle: u32) -> bool {
         self.chan.iter().any(|c| c.handle == handle && c.client == client && handle != 0)
+    }
+
+    pub(crate) fn has_stop_refusal(&self) -> bool {
+        self.active_channels().iter().any(|c| c.stop_refused)
+    }
+
+    pub(crate) fn has_channel_reservation(&self, client: u32, handle: u32) -> bool {
+        handle != 0 && self.active_channels().iter().any(|c| {
+            c.client == client && (c.handle == handle || c.lost_handle == handle)
+        })
     }
 
     pub(crate) fn client_has_channels(&self, client: u32) -> bool {
@@ -361,7 +373,9 @@ impl Objects {
                 continue;
             }
             // Refuse the free before tearing down a sibling sharing the same buffer.
-            if c.lost_handle != 0 {
+            if c.lost_handle != 0 || c.host_retired
+                || crate::gsp_route::channel_free_reply_lost(client, c.handle)
+            {
                 return Some(ChannelMemoryUser::Unconfirmed);
             }
             if c.handle != 0 && live.is_none() {
@@ -1357,6 +1371,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.alloc_seq = 0;
     c.privileged = false;
     c.host_retired = false;
+    c.stop_refused = false;
     c.userd_mem = 0;
     c.err_mem = 0;
     c.process = ChannelProcess::NONE;
@@ -1734,8 +1749,7 @@ pub(crate) fn channel_alloc(
     if object == 0 {
         return Ok(ST_INVALID_ARGUMENT);
     }
-    if g.objs.active_channels().iter().any(|c|
-        c.client == client && (c.handle == object || c.lost_handle == object)) {
+    if g.objs.has_channel_reservation(client, object) {
         return Ok(ST_INSERT_DUPLICATE_NAME);
     }
     if err_pa != 0 && err_size < 32 {
@@ -2055,7 +2069,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         golden_release(g, t);
     } else {
         let freed = g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT);
-        if freed == Ok(0) {
+        if crate::gsp_route::rm_free_confirmed(freed) {
             golden_release(g, t);
         } else {
             ga10x_gsp::error(
@@ -3038,8 +3052,7 @@ pub(crate) fn work_submit_token(
 ///
 /// `Unconfirmed` when neither control was answered: nothing shows that GSP-RM finished the stop, and the integrated
 /// UVM then keeps the channel's GPU VA space instead of unmapping it (`VaSpace::remove_gpu_va_space`). Logged once
-/// here. A channel the kernel side no longer has was freed in GSP-RM (`obj_free` runs only after GSP-RM freed it):
-/// `Stopped`.
+/// here. A GSP mirror without a matching channel record cannot prove a stop either.
 #[inline(never)]
 pub(crate) fn stop_channel(
     g: &mut Ga10xGpu,
@@ -3050,7 +3063,7 @@ pub(crate) fn stop_channel(
 ) -> ChannelStop {
     let Some(c) = g.objs.chan(client, handle) else {
         crate::gsp_route::channel_uncertain(g.gpu_id);
-        return ChannelStop::Stopped;
+        return ChannelStop::Unconfirmed;
     };
     let ch = g.objs.chan[c];
     let engine = if ch.tsg != 0 {
@@ -3089,10 +3102,16 @@ pub(crate) fn stop_channel(
             0,
         );
     }
-    // Keep UVM's answer-based outcome; peer retirement needs successful
-    // controls, not merely an ordered reply after a STOP timeout.
-    if r.stop != Ok(0) || (engine == 1 && r.evict != Some(Ok(0))) {
+    // Keep UVM's answer-based outcome. A missing reply or required
+    // eviction loses evidence independently of any later channel retry.
+    if r.stop.is_err() || (engine == 1 && !matches!(r.evict, Some(Ok(_)))) {
         crate::gsp_route::channel_uncertain(g.gpu_id);
+    } else {
+        let refused = st != 0 || st2 != 0;
+        g.objs.chan[c].stop_refused = refused;
+        if ch.stop_refused && !refused {
+            crate::gsp_route::retry_native_drain();
+        }
     }
     let outcome = r.outcome();
     if outcome == ChannelStop::Unconfirmed {

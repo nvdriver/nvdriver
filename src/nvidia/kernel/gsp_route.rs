@@ -1139,6 +1139,10 @@ fn find(client: u32, object: u32) -> Option<Mirror> {
     find_slot(client, object).map(|idx| table()[idx])
 }
 
+pub(crate) fn channel_free_reply_lost(client: u32, handle: u32) -> bool {
+    find(client, handle).is_some_and(|m| m.free_reply_lost && is_gsp_channel_class(m.class))
+}
+
 fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
     let i = find_root_slot(gpu, client)?;
     let r = active_roots()[i];
@@ -6673,7 +6677,7 @@ fn free_memory_users(
         if !r.used || r.client != client || r.owner != owner {
             continue;
         }
-        let Some(g) = ga10x::get(r.gpu) else { continue };
+        let Some(g) = ga10x::get(r.gpu) else { return Some(ST_INVALID_STATE) };
         match objs::channel_using_memory(g, client, object) {
             None => continue,
             Some(objs::ChannelMemoryUser::Unconfirmed) => return Some(ST_INVALID_STATE),
@@ -11820,17 +11824,20 @@ pub(crate) fn ga10x_stop_channel(
     handle: u32,
     immediate: bool,
 ) -> Option<nv_rs_core::uvm::channel_stop::ChannelStop> {
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
     let Some(m) = find(client, handle).filter(|m| is_gsp_channel_class(m.class)) else {
+        let mut retained = false;
         ga10x::each_active(|g| {
-            if g.objs.channel_tsg(client, handle).is_some() {
+            if g.objs.has_channel_reservation(client, handle) {
                 channel_uncertain(g.gpu_id);
+                retained = true;
             }
         });
-        return None;
+        return retained.then_some(ChannelStop::Unconfirmed);
     };
     let Some(g) = ga10x::get(m.gpu) else {
         channel_uncertain(m.gpu);
-        return None;
+        return Some(ChannelStop::Unconfirmed);
     };
     let sub = subdevice_of(client, m.gpu).unwrap_or(0);
     Some(objs::stop_channel(g, client, sub, handle, immediate))
@@ -11925,7 +11932,7 @@ pub(crate) fn channel_evidence_intact(gpu: u32) -> bool {
 pub(crate) fn peer_evidence_ready(gpu: u32) -> bool {
     if !channel_evidence_intact(gpu) { return false; }
     let g = ga10x::get(gpu);
-    !g.as_ref().is_some_and(|g| g.golden_held.held)
+    !g.as_ref().is_some_and(|g| g.golden_held.held || g.objs.has_stop_refusal())
         && table()[..mirror_hi()].iter().all(|m| {
             !m.used || m.gpu != gpu || !is_gsp_channel_class(m.class)
                 || g.as_ref().is_some_and(|g| g.objs.tracks_channel(m.client, m.object))
@@ -14144,7 +14151,33 @@ mod tests {
     }
 
     #[test]
+    fn retained_gsp_stop_is_unconfirmed() {
+        use nv_rs_core::uvm::channel_stop::ChannelStop;
+        let gpu = 0x7401;
+        let client = 0xc1e0_7401;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert_eq!(ga10x_stop_channel(client, 42, false), None);
+                let g = ga10x::get(gpu).unwrap();
+                g.objs.test_seed_chan(0, client, 7, 42, 8);
+                assert_eq!(ga10x_stop_channel(client, 42, false), Some(ChannelStop::Unconfirmed));
+                assert!(add(Mirror {
+                    used: true, gpu: gpu + 1, client, parent: 7, object: 43, class: 0xc46f, ..EMPTY
+                }));
+                assert_eq!(ga10x_stop_channel(client, 43, false), Some(ChannelStop::Unconfirmed));
+                drop_client(gpu + 1, client);
+            });
+        });
+    }
+
+    #[test]
     fn lost_channel_reply_blocks_buffer_free() {
+        for lost_alloc in [true, false] {
+            check_unconfirmed_memory_user(lost_alloc);
+        }
+    }
+
+    fn check_unconfirmed_memory_user(lost_alloc: bool) {
         let gpu = 0x0007_0003;
         let client = 0xc1e0_0003;
         let owner = 0xfeed_1001;
@@ -14169,8 +14202,16 @@ mod tests {
                 assert_eq!(objs::test_record_channel_backing(g, client, 0, 11, 0, Ok(0)), Ok(0));
                 assert_eq!(objs::channel_using_memory(g, client, 11),
                     Some(objs::ChannelMemoryUser::Live(42, 0)));
-                assert_eq!(objs::test_record_channel_backing(g, client, 1, 11, 12,
-                    Err((-5, true))), Err(-5));
+                if lost_alloc {
+                    assert_eq!(objs::test_record_channel_backing(g, client, 1, 11, 12,
+                        Err((-5, true))), Err(-5));
+                } else {
+                    assert_eq!(objs::test_record_channel_backing(g, client, 1, 11, 12, Ok(0)), Ok(0));
+                    assert!(add(Mirror {
+                        used: true, gpu, owner, client, parent: client, object: 43,
+                        class: 0xc46f, free_reply_lost: true, ..EMPTY
+                    }));
+                }
                 for mem in [11, 12] {
                     assert_eq!(free_memory_users(&mut nice, client, owner + 1, mem), None);
                     assert_eq!(free_memory_users(&mut nice, client, owner, mem), Some(ST_INVALID_STATE));
