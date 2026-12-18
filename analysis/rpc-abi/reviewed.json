@@ -1,0 +1,53 @@
+{
+  "rpcAllocObject": {
+    "note": "Guest HAL. Bare metal sends GSP_RM_ALLOC (rpc_gsp_rm_alloc_v03_00), whose header is unchanged across these releases."
+  },
+  "rpcRmApiControl": {
+    "note": "Guest HAL thunks share rpcRmApiControl_wrapper. Bare metal sends rpc_gsp_rm_control_v03_00 from rpcRmApiControl_GSP; that header is unchanged."
+  },
+  "rpcUnmapMemoryDma": {
+    "note": "No kernel sender. ga10x unmaps locally. vgpu_mediator parses the v2C_05 shape (48 bytes)."
+  },
+  "rpcCtrlGpuGetInfoV2": {
+    "note": "Guest RPC. Bare metal sends 0x20800102 as GSP_RM_CONTROL. r620_translate maps the 588-byte 620 params onto the 564-byte 580 layout when the GSP is not GMC."
+  },
+  "rpcPerfGetLevelInfo": {
+    "note": "Guest RPC. Perf controls are GSP_RM_CONTROL commands, not this opcode."
+  },
+  "rpcGetStaticData": {
+    "note": "Guest RPC. Not sent on the bare-metal TU104 path."
+  },
+  "rpcSetGuestSystemInfoExt": {
+    "note": "Guest RPC. GMC system info is gsp_gmc::encode_system_info from the profile's NVKV keys."
+  },
+  "rpcCtrlInternalMemsysSetZbcReferenced": {
+    "note": "Guest RPC. Not sent from the kernel GSP path."
+  },
+  "rpcCtrlExecPartitionsCreate": {
+    "note": "Guest RPC. Not sent from the kernel GSP path."
+  },
+  "rpcCtrlExecPartitionsExport": {
+    "note": "Guest RPC. Not sent from the kernel GSP path."
+  },
+  "rpcCtrlFifoVgpuSwrunlistChannelUpdate": {
+    "note": "Guest RPC. Unassigned on 580. Not sent from the kernel GSP path."
+  },
+  "rpcCtrlFifoVgpuSwrunlistSubmit": {
+    "note": "Guest RPC. Unassigned on 580. Not sent from the kernel GSP path."
+  },
+  "rpcCtrlGetNvlinkStatus": {
+    "note": "Guest RPC. Not sent from the kernel GSP path."
+  },
+  "rpcCtrlGpuSetMigrationBlock": {
+    "note": "Guest RPC. Unassigned on 580. Not sent from the kernel GSP path."
+  },
+  "rpcSendGuestStunCompletion": {
+    "note": "Guest RPC. Unassigned on 580 and 615. Not sent from the kernel GSP path."
+  },
+  "ctrl:0x2080853a": {
+    "note": "NV2080 thermal channel info, 1456 bytes, matching the 580 method table. poll_hwmon returns immediately when gmc(), so 615+ never forwards this size."
+  },
+  "ctrl:0x2080a613": {
+    "note": "NV2080 PMGR power-monitor status, 16916 bytes, matching the 580 method table. poll_telemetry_locked returns immediately when gmc(), so 615+ never forwards this size."
+  }
+}

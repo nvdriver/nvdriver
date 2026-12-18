@@ -997,37 +997,15 @@ pub struct AllocMemoryHeader {
 }
 
 impl AllocMemoryHeader {
-    /// Encodes header + PTE descriptor + `page_addrs` (physical addresses shifted right by 12,
-    /// matching `_nv013889rm` `*(u64*)(pbVar5 + i*8 + 8) = pa[i] >> 12`).
+    /// Encodes the `v13_01` header. The layout a release actually sends is
+    /// [`crate::gpu::rpc_layout::encode_alloc`] of [`crate::profile::rpc_abi`].
     pub fn encode(&self, page_addrs: &[u64], out: &mut [u8]) -> Result<usize, Error> {
-        if self.page_count as usize != page_addrs.len() || page_addrs.len() > u16::MAX as usize {
-            return Err(Error::BadLength);
-        }
-        let pte_bytes = page_addrs.len().checked_mul(8).ok_or(Error::BadLength)?;
-        let total = ALLOC_MEMORY_HEADER_BYTES
-            .checked_add(pte_bytes)
-            .ok_or(Error::BadLength)?;
-        if out.len() < total {
-            return Err(Error::BufferTooSmall);
-        }
-        idx::zero(&mut out[..ALLOC_MEMORY_HEADER_BYTES]);
-        idx::put_u32(out, 0x00, self.client);
-        idx::put_u32(out, 0x04, self.device);
-        idx::put_u32(out, 0x08, self.memory);
-        idx::put_u32(out, 0x0c, self.class);
-        idx::put_u32(out, 0x10, self.flags);
-        idx::put_u32(out, 0x14, self.pte_adjust);
-        idx::put_u32(out, 0x18, self.format);
-        idx::put_u64(out, 0x20, self.length);
-        idx::put_u32(out, 0x28, self.page_count);
-        // PTE descriptor at +0x30 (RPC +0x50): idr=0 (& 0xfc), numPtes at +0x32 (u16).
-        let num_ptes = (page_addrs.len() as u16).to_le_bytes();
-        out[0x32] = num_ptes[0];
-        out[0x33] = num_ptes[1];
-        for (i, &pa) in page_addrs.iter().enumerate() {
-            idx::put_u64(out, ALLOC_MEMORY_HEADER_BYTES + i * 8, pa >> 12);
-        }
-        Ok(total)
+        crate::gpu::rpc_layout::encode_alloc(
+            crate::gpu::rpc_layout::AllocMemoryId::V13_01,
+            self,
+            page_addrs,
+            out,
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {

@@ -210,6 +210,8 @@ pub mod rom_source;
 pub mod rom_tail;
 pub mod rom_transform;
 pub mod rom_validate;
+pub mod rpc_abi_gen;
+pub mod rpc_layout;
 pub mod rtd3_pm;
 pub mod sriov_vgpu;
 pub mod stage;
