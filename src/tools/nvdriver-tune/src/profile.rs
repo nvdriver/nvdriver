@@ -127,6 +127,9 @@ pub struct GpuProfile {
     pub pending_restore_gpc: Option<RestoreTarget>,
     /// True when an HBM demotion was persisted durably before sysfs application succeeded.
     pub pending_sync_hbm: bool,
+    /// True when a crash-recovered HBM target has not yet been confirmed on live hardware;
+    /// skips autonomous backoff detection until hardware reaches `hbm_ndiv` or reports a fault.
+    pub pending_confirm_hbm: bool,
     /// True when a GPC demotion was persisted durably before sysfs application succeeded.
     pub pending_sync_gpc: bool,
     /// Old PCI BDFs whose kernel map entries must be retired after this card moved slots;
@@ -157,6 +160,7 @@ impl GpuProfile {
             pending_restore_hbm: None,
             pending_restore_gpc: None,
             pending_sync_hbm: false,
+            pending_confirm_hbm: false,
             pending_sync_gpc: false,
             pending_retire_bdfs: Vec::new(),
             demotions: 0,
@@ -227,15 +231,17 @@ impl GpuProfile {
                     match self.family.next_lower_hbm(bad) {
                         Some(next) if self.is_hbm_allowed(next) => {
                             self.hbm_ndiv = next;
-                            // Route crash-recovery step-down through `pending_restore_hbm` rather
-                            // than `pending_sync_hbm` so applying the untested lower rung never
-                            // mistakes a stale higher map entry + stock clock for autonomous
-                            // backoff on `next`.
+                            // Route crash-recovery step-down through `pending_restore_hbm` +
+                            // `pending_confirm_hbm` so applying the untested lower rung never
+                            // mistakes a stale map/stock clock for autonomous backoff on `next`
+                            // before the driver's quiescent tick actually applies it.
                             self.pending_restore_hbm = Some(RestoreTarget::Set(next));
+                            self.pending_confirm_hbm = true;
                         }
                         _ => {
                             self.hbm_ndiv = 0;
                             self.pending_restore_hbm = Some(RestoreTarget::Remove);
+                            self.pending_confirm_hbm = false;
                             exhausted = true;
                         }
                     }
@@ -318,6 +324,7 @@ impl GpuProfile {
                 self.hbm_ndiv = next;
                 // A newer non-terminal HBM demotion supersedes any stale interrupted-probe restore.
                 self.pending_restore_hbm = None;
+                self.pending_confirm_hbm = false;
                 self.status = ProfileStatus::Demoted;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -330,6 +337,7 @@ impl GpuProfile {
                 }
                 self.hbm_ndiv = 0;
                 self.pending_restore_hbm = Some(RestoreTarget::Remove);
+                self.pending_confirm_hbm = false;
                 self.status = ProfileStatus::Failed;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -524,13 +532,14 @@ impl ProfileStore {
     }
 
     /// Returns the effective monotonic `/dev/kmsg` reset timestamp boundary (us) for `gpu_id`
-    /// when `current_boot_id` matches `self.reset_boot_id`.
+    /// ONLY when a known `current_boot_id` matches `self.reset_boot_id`.
     pub fn effective_reset_ts_us(
         &self,
         gpu_id: &str,
         current_boot_id: Option<&str>,
     ) -> Option<u64> {
-        if self.reset_boot_id.as_deref() != current_boot_id {
+        let cur_boot = current_boot_id.filter(|s| !s.is_empty())?;
+        if self.reset_boot_id.as_deref() != Some(cur_boot) {
             return None;
         }
         let key = canonicalize_hardware_id(gpu_id);
@@ -544,32 +553,39 @@ impl ProfileStore {
         (ts > 0).then_some(ts)
     }
 
-    fn sync_reset_boot_id(&mut self, current_boot_id: Option<&str>) {
-        if self.reset_boot_id.as_deref() != current_boot_id {
-            self.reset_boot_id = current_boot_id.map(str::to_string);
+    fn sync_reset_boot_id(&mut self, known_boot_id: &str) {
+        if self.reset_boot_id.as_deref() != Some(known_boot_id) {
+            self.reset_boot_id = Some(known_boot_id.to_string());
             self.global_reset_ts_us = 0;
             self.gpu_reset_ts_us.clear();
         }
     }
 
-    /// Advances `reset_gen` and marks all GPUs as reset at the new generation and kmsg boundary.
+    /// Advances `reset_gen` and marks all GPUs as reset at the new generation (and records the
+    /// kmsg timestamp boundary only when a known `boot_id` is available).
     pub fn record_global_reset(&mut self, boot_id: Option<&str>, kmsg_ts_us: Option<u64>) {
         self.reset_gen = self.reset_gen.saturating_add(1);
         self.global_reset_gen = self.reset_gen;
-        if let Some(ts) = kmsg_ts_us.filter(|&t| t > 0) {
-            self.sync_reset_boot_id(boot_id);
+        if let (Some(known_boot), Some(ts)) = (
+            boot_id.filter(|s| !s.is_empty()),
+            kmsg_ts_us.filter(|&t| t > 0),
+        ) {
+            self.sync_reset_boot_id(known_boot);
             self.global_reset_ts_us = self.global_reset_ts_us.max(ts);
         }
     }
 
-    /// Advances `reset_gen` once and records it (and the optional kmsg timestamp boundary) for
-    /// each valid, canonicalized GPU hardware ID.
+    /// Advances `reset_gen` once and records it for each valid, canonicalized GPU hardware ID
+    /// (recording kmsg timestamp boundaries only when a known `boot_id` is available).
     pub fn record_gpu_resets<'a>(
         &mut self,
         gpu_ids: impl IntoIterator<Item = &'a str>,
         boot_id: Option<&str>,
         kmsg_ts_us: Option<u64>,
     ) {
+        let valid_ts = boot_id
+            .filter(|s| !s.is_empty())
+            .zip(kmsg_ts_us.filter(|&t| t > 0));
         let mut bumped = false;
         for raw_id in gpu_ids {
             let Some(id) = canonicalize_hardware_id(raw_id) else {
@@ -578,12 +594,12 @@ impl ProfileStore {
             if !bumped {
                 self.reset_gen = self.reset_gen.saturating_add(1);
                 bumped = true;
-                if kmsg_ts_us.is_some_and(|t| t > 0) {
-                    self.sync_reset_boot_id(boot_id);
+                if let Some((known_boot, _)) = valid_ts {
+                    self.sync_reset_boot_id(known_boot);
                 }
             }
             self.gpu_reset_gens.insert(id.clone(), self.reset_gen);
-            if let Some(ts) = kmsg_ts_us.filter(|&t| t > 0) {
+            if let Some((_, ts)) = valid_ts {
                 let entry = self.gpu_reset_ts_us.entry(id).or_insert(0);
                 *entry = (*entry).max(ts);
             }
@@ -675,6 +691,7 @@ impl ProfileStore {
                         pending_restore_hbm: None,
                         pending_restore_gpc: None,
                         pending_sync_hbm: false,
+                        pending_confirm_hbm: false,
                         pending_sync_gpc: false,
                         pending_retire_bdfs: Vec::new(),
                         demotions: 0,
@@ -937,6 +954,10 @@ impl ProfileStore {
                 "pending_sync_hbm" => {
                     prof.pending_sync_hbm = parse_bool_field(val, line_no, "pending_sync_hbm")?;
                 }
+                "pending_confirm_hbm" => {
+                    prof.pending_confirm_hbm =
+                        parse_bool_field(val, line_no, "pending_confirm_hbm")?;
+                }
                 "pending_sync_gpc" => {
                     prof.pending_sync_gpc = parse_bool_field(val, line_no, "pending_sync_gpc")?;
                 }
@@ -1102,6 +1123,9 @@ impl ProfileStore {
             }
             if p.pending_sync_hbm {
                 out.push_str("pending_sync_hbm = true\n");
+            }
+            if p.pending_confirm_hbm {
+                out.push_str("pending_confirm_hbm = true\n");
             }
             if p.pending_sync_gpc {
                 out.push_str("pending_sync_gpc = true\n");

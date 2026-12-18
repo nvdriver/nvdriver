@@ -319,6 +319,18 @@ pub fn parse_modprobe_overrides(text: &str) -> ManualOverrides {
     out
 }
 
+/// Parses an unsigned integer parameter using Linux kernel `kstrtouint(s, 0, ...)` syntax
+/// (decimal, `0x`/`0X` hexadecimal, or leading-`0` octal).
+fn parse_kernel_uint(val: &str) -> Option<u32> {
+    if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+        (!hex.is_empty()).then(|| u32::from_str_radix(hex, 16).ok())?
+    } else if let Some(oct) = val.strip_prefix('0').filter(|s| !s.is_empty()) {
+        u32::from_str_radix(oct, 8).ok()
+    } else {
+        val.parse::<u32>().ok()
+    }
+}
+
 fn parse_modprobe_logical_line(line: &str, out: &mut ManualOverrides) {
     let mut tokens = line.split_whitespace();
     if tokens.next() != Some("options") {
@@ -337,16 +349,16 @@ fn parse_modprobe_logical_line(line: &str, out: &mut ManualOverrides) {
         let val = raw_val.trim_matches(['"', '\'']);
         match key {
             "v100_hbm_ndiv" | "p100_hbm_ndiv" | "ga100_hbm_ndiv" => {
-                // Any explicit admin setting in modprobe.d — including `0` (stock HBM clocks,
-                // as documented in the README) — locks HBM auto-tuning.
-                if val.parse::<u32>().is_ok() && !out.global_params.iter().any(|p| p == key) {
+                // Any explicit admin setting in modprobe.d — including `0` / `0x0` (stock HBM
+                // clocks, as documented in the README) — locks HBM auto-tuning.
+                if parse_kernel_uint(val).is_some() && !out.global_params.iter().any(|p| p == key) {
                     out.global_params.push(key.to_string());
                 }
             }
             "v100_p0_gpc_ndiv" => {
-                // `511` (`AUTO_VBIOS_GPC_NDIV`) is the kernel default; `0` explicitly disables
-                // normal P0 GPC boost (boot 555 MHz), so any concrete value != 511 locks tuning.
-                if val.parse::<u32>().is_ok_and(|n| n != 511)
+                // `511` (`AUTO_VBIOS_GPC_NDIV`) is the kernel default; `0` / `0x0` explicitly
+                // disables normal P0 GPC boost (boot 555 MHz), so any value != 511 locks tuning.
+                if parse_kernel_uint(val).is_some_and(|n| n != 511)
                     && !out.global_params.iter().any(|p| p == key)
                 {
                     out.global_params.push(key.to_string());
@@ -601,11 +613,18 @@ options nvidia_rs runtime_engines=1 \
             "0000:82:00.0"
         ));
 
-        // Explicit `v100_p0_gpc_ndiv=0` and `v100_hbm_ndiv=0` (stock HBM) MUST both lock tuning.
+        // Explicit `v100_p0_gpc_ndiv=0` and `v100_hbm_ndiv=0`/`0x0` (stock HBM) MUST lock tuning.
         let conf_zero = "options nvidia_rs v100_p0_gpc_ndiv=0 v100_hbm_ndiv=0\n";
         let ov_zero = parse_modprobe_overrides(conf_zero);
         assert!(ov_zero.is_locked(Some("v100_p0_gpc_ndiv"), None, "0000:82:00.0"));
         assert!(ov_zero.is_locked(Some("v100_hbm_ndiv"), None, "0000:82:00.0"));
+
+        let conf_hex_zero =
+            "options nvidia_rs v100_hbm_ndiv=0x0 p100_hbm_ndiv=0X0 ga100_hbm_ndiv=00\n";
+        let ov_hex_zero = parse_modprobe_overrides(conf_hex_zero);
+        assert!(ov_hex_zero.is_locked(Some("v100_hbm_ndiv"), None, "0000:82:00.0"));
+        assert!(ov_hex_zero.is_locked(Some("p100_hbm_ndiv"), None, "0000:82:00.0"));
+        assert!(ov_hex_zero.is_locked(Some("ga100_hbm_ndiv"), None, "0000:82:00.0"));
 
         let conf2 = "options nvidia_rs v100_hbm_ndiv=80 v100_p0_gpc_ndiv=172\n";
         let ov2 = parse_modprobe_overrides(conf2);

@@ -40,6 +40,9 @@ pub fn matches_gpu_filter(gpu: &DiscoveredGpu, filter: Option<&str>) -> bool {
     if gpu.id == target || gpu.bdf == target {
         return true;
     }
+    if canonicalize_hardware_id(target).is_some_and(|cid| cid.eq_ignore_ascii_case(&gpu.id)) {
+        return true;
+    }
     normalize_bdf(target).is_some_and(|b| b == gpu.bdf)
 }
 
@@ -58,7 +61,9 @@ pub fn matches_profile_filter(
     let Some(target) = filter else {
         return true;
     };
-    if prof.id == target {
+    if prof.id == target
+        || canonicalize_hardware_id(target).is_some_and(|cid| cid.eq_ignore_ascii_case(&prof.id))
+    {
         return true;
     }
     if let Some(norm_bdf) = normalize_bdf(target) {
@@ -905,13 +910,19 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                         .and_then(|m| m.effective_value(&gpu.bdf));
                     // Detect autonomous driver backoff ONLY when the kernel's effective sysfs map
                     // entry (last matching selector, matching `hbm_clock.rs`) is at or above
-                    // `prof.hbm_ndiv`: on normal reconciliation (`cur == prof.hbm_ndiv`) or when
-                    // retrying a deferred `pending_sync_hbm` while the map still carries a higher
-                    // effective entry (`cur >= prof.hbm_ndiv`). When `cur_effective` is `None` or
-                    // lower, apply the stored ceiling without mistaking stock/lower clocks for a
-                    // backoff.
+                    // `prof.hbm_ndiv` AND the target is not still awaiting first hardware
+                    // confirmation (`pending_confirm_hbm`, e.g. after crash recovery stepped down
+                    // before the driver's quiescent tick applied the new rung).
                     let mut observed_backoff = false;
-                    if cur_effective.is_some_and(|cur| {
+                    if prof.pending_confirm_hbm {
+                        if let Some(live_mhz) = backend.read_hwmon(&gpu.bdf).mem_clock_mhz {
+                            let expected = gpu.family.hbm_ndiv_to_mhz(prof.hbm_ndiv);
+                            if (live_mhz as f32) >= expected - HBM_CLOCK_TOL_MHZ {
+                                prof.pending_confirm_hbm = false;
+                                store_dirty = true;
+                            }
+                        }
+                    } else if cur_effective.is_some_and(|cur| {
                         cur == prof.hbm_ndiv || (prof.pending_sync_hbm && cur >= prof.hbm_ndiv)
                     }) {
                         if let Some(live_mhz) = backend.read_hwmon(&gpu.bdf).mem_clock_mhz {
@@ -4102,6 +4113,10 @@ mod tests {
         assert_eq!(p.hbm_min_bad_ndiv, 82, "only crashed 82 may be blacklisted");
         assert_eq!(p.hbm_ndiv, 78, "78 must be applied, not falsely demoted");
         assert_eq!(p.pending_restore_hbm, None);
+        assert!(
+            p.pending_confirm_hbm,
+            "78 must remain pending confirmation until live hardware reaches 1053 MHz"
+        );
         assert_eq!(
             backend
                 .maps
@@ -4109,6 +4124,104 @@ mod tests {
                 .and_then(|m| m.effective_value("0000:81:00.0")),
             Some(78)
         );
+
+        // A second apply BEFORE the driver's quiescent tick still sees stock 877 MHz ->
+        // MUST NOT blacklist 78 or demote to 65!
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p2 = store.profiles.get("dsn:0000000000001030").unwrap();
+        assert_eq!(p2.hbm_min_bad_ndiv, 82);
+        assert_eq!(p2.hbm_ndiv, 78);
+        assert!(p2.pending_confirm_hbm);
+
+        // Once hardware actually reaches 1053 MHz (NDIV 78), confirmation clears.
+        backend.hwmon.get_mut("0000:81:00.0").unwrap().mem_clock_mhz = Some(1053);
+        reconcile_and_apply(&mut backend, &mut store, None).unwrap();
+        let p3 = store.profiles.get("dsn:0000000000001030").unwrap();
+        assert!(!p3.pending_confirm_hbm);
+        assert_eq!(p3.hbm_ndiv, 78);
+    }
+
+    #[test]
+    fn unpadded_dsn_selector_clears_profile_and_missing_boot_id_preserves_other_boundaries() {
+        let state_path = std::env::temp_dir().join(format!(
+            "nvdriver_tune_unpadded_dsn_test_{}.conf",
+            crate::sys::current_pid()
+        ));
+        let _ = std::fs::remove_file(&state_path);
+
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x1050, 82, 190);
+        backend.gpus.push(DiscoveredGpu {
+            bdf: "0000:82:00.0".into(),
+            id: "dsn:0000000000001051".into(),
+            dsn: Some(0x1051),
+            uuid: None,
+            minor: Some(1),
+            pci_device: 0x1db5,
+            family: GpuFamily::Gv100,
+        });
+        let mut hbm_map = BdfClockMap::default();
+        hbm_map.set_exact("0000:81:00.0", 82).unwrap();
+        hbm_map.set_exact("0000:82:00.0", 82).unwrap();
+        backend.maps.insert("v100_hbm_ndiv_map".into(), hbm_map);
+
+        let mut store = ProfileStore::new();
+        let mut prof_a = GpuProfile::new_for_gpu(&backend.gpus[0]);
+        prof_a.hbm_ndiv = 82;
+        let mut prof_b = GpuProfile::new_for_gpu(&backend.gpus[1]);
+        prof_b.hbm_ndiv = 82;
+        store.profiles.insert(prof_a.id.clone(), prof_a);
+        store.profiles.insert(prof_b.id.clone(), prof_b);
+        store.save_atomic(&state_path).unwrap();
+
+        // Reset GPU B with a known boot ID first -> records B's kmsg timestamp boundary.
+        backend.kmsg_clock_us = Some(3_000_000);
+        assert_eq!(
+            reset_profiles(
+                &mut backend,
+                &mut store,
+                Some(&state_path),
+                Some("dsn:1051"),
+            )
+            .unwrap(),
+            1,
+            "unpadded dsn:1051 must clear the padded dsn:0000000000001051 profile"
+        );
+        assert_eq!(
+            backend
+                .maps
+                .get("v100_hbm_ndiv_map")
+                .and_then(|m| m.exact_value("0000:82:00.0")),
+            None
+        );
+
+        // Now simulate missing boot_id during targeted reset of GPU A (`dsn:1050`):
+        // MUST clear A's profile & advance A's reset_gen WITHOUT erasing B's timestamp boundary!
+        backend.boot_id = None;
+        let mut store2 = ProfileStore::load(&state_path).unwrap();
+        assert_eq!(
+            reset_profiles(
+                &mut backend,
+                &mut store2,
+                Some(&state_path),
+                Some("dsn:1050"),
+            )
+            .unwrap(),
+            1
+        );
+        let reloaded = ProfileStore::load(&state_path).unwrap();
+        assert!(reloaded.profiles.is_empty());
+        assert_eq!(
+            reloaded.effective_reset_ts_us("dsn:0000000000001051", Some("mock-boot-1")),
+            Some(3_000_000),
+            "missing boot_id on GPU A reset must not erase GPU B's kmsg boundary"
+        );
+        assert_eq!(
+            reloaded.effective_reset_ts_us("dsn:0000000000001050", None),
+            None,
+            "timestamp boundary must never match when boot_id is None"
+        );
+
+        let _ = std::fs::remove_file(&state_path);
     }
 
     #[test]
