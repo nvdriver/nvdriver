@@ -34,8 +34,7 @@ def references_secrets(value):
     if re.search(r"\bsecrets\s*[.\[]", value, re.I):
         return True
     for chunk in value.split("${{")[1:]:
-        expression = chunk.split("}", 1)[0]
-        expression = re.sub(r"'(?:''|[^'])*'", "''", expression)
+        expression = re.sub(r"'(?:''|[^'])*'", "''", chunk).split("}", 1)[0]
         if re.search(r"(?<![\w.])secrets\b", expression, re.I):
             return True
     return False
