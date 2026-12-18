@@ -607,6 +607,6 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
 
 u32 nv_rs_gpc_clk_max_mhz(void) { return 0; }
 u32 nv_rs_gsp_clk_override_gen(void) { return 0; }
-size_t nv_rs_gpc_clk_offset_map_copy(u8 *out, size_t cap) { (void)out; (void)cap; return 0; }
-size_t nv_rs_mem_clk_offset_map_copy(u8 *out, size_t cap) { (void)out; (void)cap; return 0; }
-size_t nv_rs_gpc_clk_max_map_copy(u8 *out, size_t cap) { (void)out; (void)cap; return 0; }
+size_t nv_rs_gpc_clk_offset_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+size_t nv_rs_mem_clk_offset_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+size_t nv_rs_gpc_clk_max_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }

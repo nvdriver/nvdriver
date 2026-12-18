@@ -478,3 +478,13 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
         -19
     }
 }
+
+/// Synchronizes live sysfs GSP-RM clock offsets and GPC clock ceiling onto all active GA10x+ GPUs.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sync_clock_overrides() {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::sync_clock_overrides();
+    }
+}

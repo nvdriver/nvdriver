@@ -244,7 +244,14 @@ pub fn patch_control_offsets(
     gpc_offset_mhz: i32,
     mem_offset_mhz: i32,
 ) -> AppliedOffsets {
-    patch_control_offsets_with_reset(domains, control, gpc_offset_mhz, mem_offset_mhz, false, false)
+    patch_control_offsets_with_reset(
+        domains,
+        control,
+        gpc_offset_mhz,
+        mem_offset_mhz,
+        false,
+        false,
+    )
 }
 
 /// Encodes `0x2080_e0af` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 B) to apply or

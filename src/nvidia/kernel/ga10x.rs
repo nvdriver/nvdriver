@@ -52,6 +52,14 @@ unsafe extern "C" {
     fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_pci_bdf(
+        pci: *mut c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        dev: *mut u8,
+        func: *mut u8,
+    ) -> bool;
+    #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gpc_clk_offset_mhz() -> i32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_mem_clk_offset_mhz() -> i32;
@@ -61,6 +69,16 @@ unsafe extern "C" {
     fn nv_rs_hwmon_poll_ms() -> u32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_hwmon_bound_pin_source(gpu_id: u32) -> u8;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gpc_clk_max_mhz() -> u32;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gsp_clk_override_gen() -> u32;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gpc_clk_offset_map_copy(out: *mut u8, cap: usize) -> usize;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_mem_clk_offset_map_copy(out: *mut u8, cap: usize) -> usize;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gpc_clk_max_map_copy(out: *mut u8, cap: usize) -> usize;
 }
 
 #[inline]
@@ -105,15 +123,82 @@ fn hwmon_bound_pin_source(gpu_id: u32) -> u8 {
     }
 }
 
-#[inline]
-fn boot_clk_offsets_mhz() -> (i32, i32) {
+#[inline(never)]
+fn read_clock_override_targets(
+    pci: *mut c_void,
+) -> (u32, nv_rs_core::gpu::gsp_clk_offset::ClockOverrideTargets) {
+    use nv_rs_core::gpu::gsp_clk_offset as co;
     #[cfg(not(any(test, feature = "host")))]
-    unsafe {
-        (nv_rs_gpc_clk_offset_mhz(), nv_rs_mem_clk_offset_mhz())
+    {
+        // SAFETY: read-only atomic generation counter and module parameter accessors.
+        let override_gen = unsafe { nv_rs_gsp_clk_override_gen() };
+        // SAFETY: scalar `READ_ONCE` module parameter accessors.
+        let global_gpc = unsafe { nv_rs_gpc_clk_offset_mhz() };
+        // SAFETY: scalar `READ_ONCE` module parameter accessors.
+        let global_mem = unsafe { nv_rs_mem_clk_offset_mhz() };
+        // SAFETY: scalar `READ_ONCE` module parameter accessors.
+        let global_max = unsafe { nv_rs_gpc_clk_max_mhz() };
+
+        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+        // SAFETY: `pci` is a live `struct nv_rs_pci` owned by this `Ga10xGpu`; out pointers
+        // are valid stack locals.
+        let has_bdf = !pci.is_null()
+            && unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
+        if !has_bdf {
+            return (
+                override_gen,
+                co::ClockOverrideTargets {
+                    gpc_offset_mhz: global_gpc,
+                    mem_offset_mhz: global_mem,
+                    gpc_max_mhz: co::clamp_gpc_clk_max_mhz(global_max),
+                },
+            );
+        }
+
+        // Reuse one uninitialized 256-byte scratch buffer across all three map copies to keep
+        // stack frames small and prevent LLVM from lowering `[0u8; 256]` into a `memset` call.
+        let mut map_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        let ptr = map_buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `ptr` points to 256 writable bytes; the helper writes `n_gpc <= 256` bytes.
+        let n_gpc = unsafe { nv_rs_gpc_clk_offset_map_copy(ptr, map_buf.len()) }.min(map_buf.len());
+        // SAFETY: `nv_rs_gpc_clk_offset_map_copy` initialized the first `n_gpc` bytes.
+        let gpc_slice = unsafe { core::slice::from_raw_parts(ptr.cast_const(), n_gpc) };
+        let gpc_offset_mhz = nv_rs_core::gpu::hbm_clock::parse_bdf_signed_override_bytes(
+            gpc_slice, domain, bus, dev, func,
+        )
+        .unwrap_or(global_gpc);
+
+        // SAFETY: `ptr` points to 256 writable bytes; the helper writes `n_mem <= 256` bytes.
+        let n_mem = unsafe { nv_rs_mem_clk_offset_map_copy(ptr, map_buf.len()) }.min(map_buf.len());
+        // SAFETY: `nv_rs_mem_clk_offset_map_copy` initialized the first `n_mem` bytes.
+        let mem_slice = unsafe { core::slice::from_raw_parts(ptr.cast_const(), n_mem) };
+        let mem_offset_mhz = nv_rs_core::gpu::hbm_clock::parse_bdf_signed_override_bytes(
+            mem_slice, domain, bus, dev, func,
+        )
+        .unwrap_or(global_mem);
+
+        // SAFETY: `ptr` points to 256 writable bytes; the helper writes `n_max <= 256` bytes.
+        let n_max = unsafe { nv_rs_gpc_clk_max_map_copy(ptr, map_buf.len()) }.min(map_buf.len());
+        // SAFETY: `nv_rs_gpc_clk_max_map_copy` initialized the first `n_max` bytes.
+        let max_slice = unsafe { core::slice::from_raw_parts(ptr.cast_const(), n_max) };
+        let raw_max = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
+            max_slice, domain, bus, dev, func,
+        )
+        .unwrap_or(global_max);
+
+        (
+            override_gen,
+            co::ClockOverrideTargets {
+                gpc_offset_mhz,
+                mem_offset_mhz,
+                gpc_max_mhz: co::clamp_gpc_clk_max_mhz(raw_max),
+            },
+        )
     }
     #[cfg(any(test, feature = "host"))]
     {
-        (0, 0)
+        let _ = pci;
+        (0, co::ClockOverrideTargets::default())
     }
 }
 
@@ -404,8 +489,12 @@ pub(crate) struct Ga10xGpu {
     pub rusd_linked: bool,
     /// Client subdevices holding overflow NVENC resource locks (`0x2080_8163`) beyond GSP-RM's consumer cap.
     nvenc_overflow: [NvencOverflowSlot; 64],
-    /// Boot-time `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` already applied to this GSP-RM session.
-    boot_clk_offsets_applied: bool,
+    /// Live GSP-RM clock offset & ceiling sync state (all-zero valid for `Heap::zeroed()`).
+    clk_overrides_initialized: bool,
+    clk_override_gen: u32,
+    applied_gpc_offset_mhz: i32,
+    applied_mem_offset_mhz: i32,
+    applied_gpc_max_mhz: u32,
     /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
     ce_mthd_buf_size: u32,
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
@@ -515,44 +604,46 @@ impl Ga10xGpu {
         }
     }
 
-    /// Applies opt-in `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM's
-    /// `0x2080_9029` -> `0x2080_9030` -> `0x2080_d031` sequence, clamped to VBIOS bounds. GSP-RM 615
-    /// (`gmc`) takes the same sequence and sizes: its own NVML sends these three controls at 904 and
-    /// 1544 bytes for `nvmlDeviceSetGpcClkVfOffset` / `nvmlDeviceSetMemClkVfOffset`.
+    #[inline]
+    fn ctrl_size_matches(&self, cmd: u32, bytes: usize) -> bool {
+        // The 615 export table lists none of the GSS-legacy clock/perf controls (its NVML calls
+        // reach GSP-RM through the gmc pass-through): there an absent entry uses the observed
+        // size, while a listed one must still match.
+        match nv_rs_core::rmapi::server::control_info(cmd) {
+            Some(m) => m.param_size as usize == bytes,
+            None => self.gmc(),
+        }
+    }
+
+    /// Applies changed `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM's
+    /// `0x2080_9029` -> `0x2080_9030` -> `0x2080_d031` sequence, clamped to VBIOS bounds.
+    /// Returns `true` if no retry is needed (succeeded, clamped no-op, or permanently unsupported).
     #[inline(never)]
-    fn apply_boot_clock_offsets_locked(&mut self) {
+    fn apply_clock_offsets_locked(
+        &mut self,
+        client: u32,
+        subdev: u32,
+        gpc_mhz: i32,
+        mem_mhz: i32,
+    ) -> bool {
         use nv_rs_core::gpu::gsp_clk_offset as co;
 
-        if self.boot_clk_offsets_applied {
-            return;
+        let need_gpc = gpc_mhz != self.applied_gpc_offset_mhz;
+        let need_mem = mem_mhz != self.applied_mem_offset_mhz;
+        if !need_gpc && !need_mem {
+            return true;
         }
-        let (gpc_mhz, mem_mhz) = boot_clk_offsets_mhz();
-        if gpc_mhz == 0 && mem_mhz == 0 {
-            self.boot_clk_offsets_applied = true;
-            return;
-        }
-        // The 615 export table lists none of the three (its NVML calls reach GSP-RM through the gmc
-        // pass-through): there an absent entry is the observed size, a listed one must still match.
-        let gmc = self.gmc();
-        let size_is = |cmd: u32, bytes: usize| match nv_rs_core::rmapi::server::control_info(cmd) {
-            Some(m) => m.param_size as usize == bytes,
-            None => gmc,
-        };
-        let sizes_ok = size_is(co::CMD_CLK_DOMAINS_GET_INFO, co::GET_INFO_BYTES)
-            && size_is(co::CMD_CLK_DOMAINS_GET_CONTROL, co::CONTROL_BYTES)
-            && size_is(co::CMD_CLK_DOMAINS_SET_CONTROL, co::CONTROL_BYTES);
+        let sizes_ok = self.ctrl_size_matches(co::CMD_CLK_DOMAINS_GET_INFO, co::GET_INFO_BYTES)
+            && self.ctrl_size_matches(co::CMD_CLK_DOMAINS_GET_CONTROL, co::CONTROL_BYTES)
+            && self.ctrl_size_matches(co::CMD_CLK_DOMAINS_SET_CONTROL, co::CONTROL_BYTES);
         if !sizes_ok {
-            self.boot_clk_offsets_applied = true;
-            return;
-        }
-        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
-        if client == 0 || subdev == 0 {
-            return;
+            return true;
         }
         let raw = ga10x_gsp::alloc_zeroed(co::CONTROL_BYTES);
         if raw.is_null() {
-            return;
+            return false;
         }
+        // SAFETY: `alloc_zeroed` succeeded and returned `co::CONTROL_BYTES` writable zeroed bytes.
         let buf = unsafe { core::slice::from_raw_parts_mut(raw, co::CONTROL_BYTES) };
         let domains = match self.rm_control_with_copyback(
             client,
@@ -563,28 +654,68 @@ impl Ga10xGpu {
             Ok((0, true)) => co::parse_prog_domains(&buf[..co::GET_INFO_BYTES]),
             _ => None,
         };
+        let mut completed = false;
         if let Some(domains) = domains {
-            for (tag, d) in [
-                (&b"GSP clock VBIOS bounds gpc (min_khz, max_khz, index)\0"[..], domains.gpc),
-                (&b"GSP clock VBIOS bounds mclk (min_khz, max_khz, index)\0"[..], domains.mclk),
-            ] {
-                if let Some(d) = d {
-                    ga10x_gsp::note(self.pci, tag, d.min_khz as u32 as u64, d.max_khz as u32 as u64, u64::from(d.index), 0);
+            if !self.clk_overrides_initialized {
+                for (tag, d) in [
+                    (
+                        &b"GSP clock VBIOS bounds gpc (min_khz, max_khz, index)\0"[..],
+                        domains.gpc,
+                    ),
+                    (
+                        &b"GSP clock VBIOS bounds mclk (min_khz, max_khz, index)\0"[..],
+                        domains.mclk,
+                    ),
+                ] {
+                    if let Some(d) = d {
+                        ga10x_gsp::note(
+                            self.pci,
+                            tag,
+                            d.min_khz as u32 as u64,
+                            d.max_khz as u32 as u64,
+                            u64::from(d.index),
+                            0,
+                        );
+                    }
                 }
             }
             co::prepare_get_control(&domains, buf);
             if matches!(
-                self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_CONTROL, buf),
+                self.rm_control_with_copyback(
+                    client,
+                    subdev,
+                    co::CMD_CLK_DOMAINS_GET_CONTROL,
+                    buf
+                ),
                 Ok((0, true))
             ) {
-                let applied = co::patch_control_offsets(&domains, buf, gpc_mhz, mem_mhz);
+                let req_gpc = if need_gpc { gpc_mhz } else { 0 };
+                let req_mem = if need_mem { mem_mhz } else { 0 };
+                let force_gpc_zero = need_gpc && gpc_mhz == 0;
+                let force_mem_zero = need_mem && mem_mhz == 0;
+                let applied = co::patch_control_offsets_with_reset(
+                    &domains,
+                    buf,
+                    req_gpc,
+                    req_mem,
+                    force_gpc_zero,
+                    force_mem_zero,
+                );
                 if applied.patched_mask == 0 {
-                    self.boot_clk_offsets_applied = true;
+                    completed = true;
                 } else {
-                    let res = self.rm_control(client, subdev, co::CMD_CLK_DOMAINS_SET_CONTROL, buf);
+                    let res =
+                        self.rm_control(client, subdev, co::CMD_CLK_DOMAINS_SET_CONTROL, buf);
                     let st = match res {
                         Ok(0) => {
-                            self.boot_clk_offsets_applied = true;
+                            if (applied.patched_mask & 1) != 0 {
+                                self.applied_gpc_offset_mhz = gpc_mhz;
+                            }
+                            if (applied.patched_mask & 2) != 0 {
+                                self.applied_mem_offset_mhz = mem_mhz;
+                            }
+                            self.rm_ctrl_cache.invalidate_large(0x2080_a026);
+                            completed = true;
                             0
                         }
                         Ok(s) => u64::from(s),
@@ -602,6 +733,106 @@ impl Ga10xGpu {
             }
         }
         ga10x_gsp::free(raw);
+        completed
+    }
+
+    /// Applies or clears `gpc_clk_max_mhz` via `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) and
+    /// companion `0x2080_206f` reset when clearing back to `0`.
+    /// Returns `true` if no retry is needed.
+    #[inline(never)]
+    fn apply_gpc_clk_max_locked(&mut self, client: u32, subdev: u32, max_mhz: u32) -> bool {
+        use nv_rs_core::gpu::gsp_clk_offset as co;
+
+        if max_mhz == self.applied_gpc_max_mhz {
+            return true;
+        }
+        if !self.ctrl_size_matches(
+            co::CMD_PERF_LIMITS_SET_STATUS_V2,
+            co::PERF_LIMITS_SET_STATUS_V2_BYTES,
+        ) {
+            return true;
+        }
+        let raw = ga10x_gsp::alloc_zeroed(co::PERF_LIMITS_SET_STATUS_V2_BYTES);
+        if raw.is_null() {
+            return false;
+        }
+        // SAFETY: `alloc_zeroed` returned `co::PERF_LIMITS_SET_STATUS_V2_BYTES` writable bytes.
+        let buf =
+            unsafe { core::slice::from_raw_parts_mut(raw, co::PERF_LIMITS_SET_STATUS_V2_BYTES) };
+        let freq_khz = match co::encode_gpc_clk_max_ceiling(buf, max_mhz) {
+            Some(khz) => khz,
+            None => {
+                ga10x_gsp::free(raw);
+                return true;
+            }
+        };
+        let res = self.rm_control(client, subdev, co::CMD_PERF_LIMITS_SET_STATUS_V2, buf);
+        ga10x_gsp::free(raw);
+
+        let mut reset_st = 0u64;
+        let mut completed = false;
+        let st = match res {
+            Ok(0) => {
+                if max_mhz == 0
+                    && self.ctrl_size_matches(
+                        co::CMD_PERF_LOCKED_CLOCKS_RESET,
+                        co::PERF_LOCKED_CLOCKS_RESET_BYTES,
+                    )
+                {
+                    let mut rst = [0u8; co::PERF_LOCKED_CLOCKS_RESET_BYTES];
+                    co::encode_gpc_clk_lock_reset(&mut rst);
+                    reset_st = match self.rm_control(
+                        client,
+                        subdev,
+                        co::CMD_PERF_LOCKED_CLOCKS_RESET,
+                        &mut rst,
+                    ) {
+                        Ok(s) => u64::from(s),
+                        Err(e) => e as u64,
+                    };
+                }
+                self.applied_gpc_max_mhz = max_mhz;
+                self.rm_ctrl_cache.invalidate_large(0x2080_a026);
+                completed = true;
+                0
+            }
+            Ok(s) => u64::from(s),
+            Err(e) => e as u64,
+        };
+        ga10x_gsp::note(
+            self.pci,
+            b"GSP clock ceiling (max_mhz, freq_khz, status, reset_status)\0",
+            u64::from(max_mhz),
+            u64::from(freq_khz),
+            st,
+            reset_st,
+        );
+        completed
+    }
+
+    /// Synchronizes opt-in `gpc_clk_offset_mhz`, `mem_clk_offset_mhz`, `gpc_clk_max_mhz`,
+    /// and their per-BDF map overrides onto this GSP-RM session (at boot and on live sysfs writes).
+    #[inline(never)]
+    pub(crate) fn sync_clock_overrides_locked(&mut self) {
+        let (override_gen, targets) = read_clock_override_targets(self.pci);
+        if self.clk_overrides_initialized && override_gen == self.clk_override_gen {
+            return;
+        }
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        if client == 0 || subdev == 0 {
+            return;
+        }
+        let offsets_ok = self.apply_clock_offsets_locked(
+            client,
+            subdev,
+            targets.gpc_offset_mhz,
+            targets.mem_offset_mhz,
+        );
+        let ceiling_ok = self.apply_gpc_clk_max_locked(client, subdev, targets.gpc_max_mhz);
+        if offsets_ok && ceiling_ok {
+            self.clk_overrides_initialized = true;
+            self.clk_override_gen = override_gen;
+        }
     }
 
     /// Records `chid` as the CE scrubber channel. A later RC event for it sets `scrub_rc`.
@@ -3389,6 +3620,23 @@ pub(crate) fn set_aux_power_state(
     finish_power_control(res, out_aux_state, out_has_aux)
 }
 
+/// Synchronizes live sysfs clock offset / ceiling parameters onto all active GSP-RM GPUs.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn sync_clock_overrides() {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ACTIVE {
+            let p = s.gpu.load(Ordering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: caller holds `nv_rs_rmapi_node_lock`, matching `get()`, so the
+                // ACTIVE slot's `Ga10xGpu` remains live and exclusively accessed.
+                let g = unsafe { &mut *p };
+                g.sync_clock_overrides_locked();
+            }
+        }
+    }
+}
+
 /// Module parameter `ga10x_gsp` (default on): off sends a GA10x GPU down gsp_bringup's own path.
 pub(crate) fn gsp_enabled() -> bool {
     unsafe { nv_rs_ga10x_gsp_enabled() }
@@ -3755,7 +4003,7 @@ fn publish_facts(gpu_id: u32) {
     let bar1_state = publish_heap_locked(gpu_id);
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
-        g.apply_boot_clock_offsets_locked();
+        g.sync_clock_overrides_locked();
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
