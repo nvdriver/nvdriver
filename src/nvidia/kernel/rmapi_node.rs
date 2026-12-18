@@ -4934,10 +4934,25 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
             };
+            let try_rd = |off: u64| -> Option<u32> {
+                let mut v = 0u32;
+                if nv_rs_pci_read32(pci, off, &mut v) != 0 {
+                    return None;
+                }
+                Some(v)
+            };
             if matches!(facts.arch()[0], 0x110 | 0x120 | 0x130) {
-                let mut mask = if let Some(vid) = nv_rs_core::gpu::legacy_hal::fifo::ptop_video_runlists(
-                    (0u64..64).map(|i| rd(0x2_2700 + i * 4)),
-                ) {
+                let mut ptop_io_ok = true;
+                let ptop_vid = nv_rs_core::gpu::legacy_hal::fifo::ptop_video_runlists(
+                    (0u64..64).map(|i| match try_rd(0x2_2700 + i * 4) {
+                        Some(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => v,
+                        _ => {
+                            ptop_io_ok = false;
+                            0u32
+                        }
+                    }),
+                );
+                let mut mask = if let Some(vid) = ptop_vid.filter(|_| ptop_io_ok) {
                     let mut m = 0u32;
                     if vid.nvdec0.is_none() {
                         m |= nv_rs_core::rmapi::providers::class_db::STUBBED_NVDEC_BIT;
@@ -4969,13 +4984,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 facts.absent_video_mask = mask;
             }
-            let try_rd = |off: u64| -> Option<u32> {
-                let mut v = 0u32;
-                if nv_rs_pci_read32(pci, off, &mut v) != 0 {
-                    return None;
-                }
-                Some(v)
-            };
             let raw_disp_fuse = facts
                 .display_fuse
                 .map(|d| d.fuse)
