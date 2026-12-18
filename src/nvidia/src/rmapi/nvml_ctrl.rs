@@ -417,9 +417,21 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
 /// 1,803,000 kHz result remains a GPC2CLK hypothesis, not a hardware measurement. This function
 /// returns the table value; downstream CUDA-facing scaling is separate.
 ///
-/// Returns `None` for any other version, on a header that is not exactly the 1.0 layout,
-/// when the selected entry's P-state byte is not in `0x01..=0x0f`, the declared table falls
-/// outside the PROM, or its clock is outside the GPU range.
+/// Header size: Maxwell ships `0x17` (older builds) and `0x18` (GM200 `84.00.45`/`84.00.4B`,
+/// GM204 `84.04.88`, GM206 `84.06.3D` and later). [O] In 11 of 260 GM20x images (maintainer
+/// comments on PR #1366) the `0x18` header has the same byte positions, byte 23 is `0xff`, rows
+/// start at `table + 0x18` and the table ends at the next BIT 'P' table. [A] Static REA of
+/// 580.178.04 `_nv000272rm` (`0x063f15b0`) accepts sizes from `0x10`, reads 23 bytes for `0x17`
+/// and 24 for larger sizes, and starts rows at table + the declared size, so header byte
+/// positions (byte 16 -> slot `0x12`) do not move with the size. Byte 23 only comes from the
+/// ROM for `0x18`+ and does not feed `0x400`. [D] This decoder accepts only `0x17` and `0x18`
+/// and starts rows at the declared size; other sizes are not guessed. Offline ROM structure
+/// only, no hardware run: [O] the ASUS GTX 980 Ti (`84.00.4B.00.03`, header `0x18`) row 0 holds
+/// 2582 MHz, i.e. 1,291,000 kHz, the value stock reports.
+///
+/// Returns `None` for any other version or header size, on a header that is not the 1.0
+/// layout, when the selected entry's P-state byte is not in `0x01..=0x0f`, the declared table
+/// falls outside the PROM, or its clock is outside the GPU range.
 #[inline(never)]
 fn prom_vpstate_v10_boost_khz(
     rd32: &mut impl FnMut(u64) -> u32,
@@ -427,7 +439,10 @@ fn prom_vpstate_v10_boost_khz(
     image0_end: u32,
     expansion_delta: u32,
 ) -> Option<u32> {
-    const HEADER_BYTES: u32 = 0x17;
+    /// Declared header sizes this decoder accepts; rows start at `table + size`.
+    const HEADER_SIZES: [u32; 2] = [0x17, 0x18];
+    /// Shortest accepted header: every byte this decoder reads lies inside it.
+    const MIN_HEADER_BYTES: u32 = 0x17;
     /// Header byte holding the zero-based Table 1.0 row index for slot `0x12` (`0x400`).
     const BOOST_ROW_BYTE: u32 = 16;
     const ENTRY_STRIDE: u32 = 7;
@@ -435,13 +450,16 @@ fn prom_vpstate_v10_boost_khz(
     let vptr = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta)?;
     // Check the version before reading anything else: a failed page fetch for another table's
     // bytes would discard the result of the 2.0 decoder.
-    if vptr.checked_add(HEADER_BYTES)? > PROM_BYTES || prom_u8(rd32, vptr) != 0x10 {
+    if vptr.checked_add(MIN_HEADER_BYTES)? > PROM_BYTES || prom_u8(rd32, vptr) != 0x10 {
+        return None;
+    }
+    let header_bytes = u32::from(prom_u8(rd32, vptr + 1));
+    if !HEADER_SIZES.contains(&header_bytes) || vptr.checked_add(header_bytes)? > PROM_BYTES {
         return None;
     }
     let entry_count = u32::from(prom_u8(rd32, vptr + 5));
     let boost_row = u32::from(prom_u8(rd32, vptr + BOOST_ROW_BYTE));
-    if u32::from(prom_u8(rd32, vptr + 1)) != HEADER_BYTES
-        || u32::from(prom_u8(rd32, vptr + 2)) != 5
+    if u32::from(prom_u8(rd32, vptr + 2)) != 5
         || u32::from(prom_u8(rd32, vptr + 3)) != 2
         || u32::from(prom_u8(rd32, vptr + 4)) != 1
         || entry_count == 0
@@ -449,7 +467,7 @@ fn prom_vpstate_v10_boost_khz(
     {
         return None;
     }
-    let entries = vptr.checked_add(HEADER_BYTES)?;
+    let entries = vptr.checked_add(header_bytes)?;
     let table_end = entries.checked_add(entry_count.checked_mul(ENTRY_STRIDE)?)?;
     if table_end > PROM_BYTES {
         return None;
@@ -5212,7 +5230,7 @@ mod tests {
     /// 0x300, a virtual P-state table pointer at BIT `'P'`+0x38 of 0x500, and the given
     /// Virtual P-state Table 1.0 header bytes / clock entries there. Only these synthetic
     /// bytes are written, at the offsets in the header itself.
-    fn prom_with_vpstate_v10(header: &[u8; 0x17], entries: &[[u8; 7]]) -> [u8; 0x800] {
+    fn prom_with_vpstate_v10(header: &[u8], entries: &[[u8; 7]]) -> [u8; 0x800] {
         let mut prom = [0u8; 0x800];
         bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
         prom[0x10c] = 0x50; // 'P' v2
@@ -5233,6 +5251,83 @@ mod tests {
         0x10, 0x17, 0x05, 0x02, 0x01, 0x29, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff,
         0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0xff, 0x01,
     ];
+
+    /// Synthetic `0x18`-byte header (GM20x later builds): the `0x17` bytes plus an `0xff` byte 23.
+    fn vpstate_v10_header_0x18(rows: u8) -> [u8; 0x18] {
+        let mut h = [0u8; 0x18];
+        h[..0x17].copy_from_slice(&VPSTATE_V10_HEADER);
+        h[1] = 0x18;
+        h[5] = rows;
+        h[23] = 0xff;
+        h
+    }
+
+    /// A `0x18` header starts rows at `table + 0x18`: row 0 of 2582 MHz gives 1,291,000 kHz, and
+    /// the selector byte keeps its position (byte 16).
+    #[test]
+    fn read_prom_vbios_p0_clocks_reads_vpstate_v10_header_0x18() {
+        let row0 = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x16, 0x0a]; // 0x0a16 = 2582
+        let row1 = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x01]; // 270
+        let prom = prom_with_vpstate_v10(&vpstate_v10_header_0x18(3), &[row0, row1]);
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(1_291_000)
+        );
+        let mut h = vpstate_v10_header_0x18(3);
+        h[16] = 1;
+        let prom = prom_with_vpstate_v10(&h, &[row0, row1]);
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(135_000)
+        );
+        // Rows read from table + 0x17 would start with the 0xff pad, not a P-state.
+        let mut prom = prom_with_vpstate_v10(&vpstate_v10_header_0x18(1), &[row0]);
+        assert_eq!(prom[0x517], 0xff);
+        prom[0x517] = 0x0f; // a stray row at the 0x17 offset must not be used
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(1_291_000)
+        );
+    }
+
+    /// Header sizes other than `0x17`/`0x18` are rejected, and a `0x18` table is bounds-checked
+    /// with its declared size.
+    #[test]
+    fn read_prom_vbios_p0_clocks_rejects_bad_vpstate_v10_header_size() {
+        let row0 = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x16, 0x0a];
+        for size in [0x00u8, 0x10, 0x16, 0x19, 0x20, 0xff] {
+            let mut h = vpstate_v10_header_0x18(1);
+            h[1] = size;
+            let prom = prom_with_vpstate_v10(&h, &[row0]);
+            assert_eq!(
+                read_prom_vbios_clocks(prom_reader(&prom)),
+                None,
+                "{size:#x}"
+            );
+        }
+        // 0x18 header whose one row ends 1 byte past the PROM (a 0x17 header would just fit).
+        extern crate std;
+        let mut prom = std::vec![0u8; PROM_BYTES as usize];
+        prom[..0x800].copy_from_slice(&prom_with_vpstate_v10(&vpstate_v10_header_0x18(1), &[row0]));
+        let table = PROM_BYTES as usize - 0x18 - 6;
+        prom[0x300 + 0x38..0x300 + 0x3c].copy_from_slice(&(table as u32).to_le_bytes());
+        prom[table..table + 0x18].copy_from_slice(&vpstate_v10_header_0x18(1));
+        assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);
+    }
+
+    /// The `0x17` path is unchanged: rows start at `table + 0x17`.
+    #[test]
+    fn read_prom_vbios_p0_clocks_keeps_vpstate_v10_header_0x17() {
+        let prom = prom_with_vpstate_v10(
+            &VPSTATE_V10_HEADER,
+            &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x16, 0x0a]],
+        );
+        assert_eq!(prom[0x500 + 1], 0x17);
+        assert_eq!(
+            read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+            Some(1_291_000)
+        );
+    }
 
     /// Maxwell's Virtual P-state Table 1.0 supplies the 0x400 boost clock on its own; the other
     /// three fields stay 0 (not provided) for the caller's architecture defaults.
