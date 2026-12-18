@@ -2124,21 +2124,60 @@ pub struct OsDescPin {
     pub status: u32,
     pub writable: bool,
     pub taken: bool,
+    /// Unique instance of the completed NVOS32 allocation, for failed copyout.
+    pub created_id: u64,
 }
 
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<OsDescPin>() == 32);
+    assert!(size_of::<OsDescPin>() == 40);
     assert!(offset_of!(OsDescPin, address) == 0);
     assert!(offset_of!(OsDescPin, pages) == 8);
     assert!(offset_of!(OsDescPin, token) == 16);
     assert!(offset_of!(OsDescPin, status) == 24);
     assert!(offset_of!(OsDescPin, writable) == 28);
     assert!(offset_of!(OsDescPin, taken) == 29);
+    assert!(offset_of!(OsDescPin, created_id) == 32);
 };
 
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
 pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
+    // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
+    // Only accept a complete virtual-address request for cached PCI memory.
+    if escape == super::escape::RM_VID_HEAP_CONTROL {
+        if top.len() != 0xb8 || word(top, 8) != 27 || word(top, 0x50) != 0 {
+            return None;
+        }
+        let attr = word(top, 0x34);
+        let attr2 = word(top, 0x38);
+        let address = quad(top, 0x40);
+        let limit = quad(top, 0x48);
+        if address == 0
+            || address & (PAGE_4K - 1) != 0
+            || limit == 0
+            || (attr >> 25) & 3 != 1
+            || !matches!(attr >> 29, 1 | 5)
+            || (attr >> 27) & 3 == 2
+        {
+            return None;
+        }
+        let pages = 1 + limit / PAGE_4K;
+        address.checked_add(pages.checked_mul(PAGE_4K)?)?;
+        // Pin for writing unless both CPU and GPU access are read-only.
+        let protection = (attr2 >> 22) & 3;
+        if protection == 1 {
+            return None;
+        }
+        return Some(OsDescriptor {
+            address,
+            pages,
+            writable: protection & 1 == 0,
+            gpu_cacheable: (attr2 >> 2) & 3 == 1,
+            unprotected: (attr2 >> 25) & 3 == 2,
+            pages_accepted: true,
+            empty: false,
+        });
+    }
     if escape != super::escape::RM_ALLOC_MEMORY
         || top.len() < 40
         || word(top, 12) != CLASS_OS_DESCRIPTOR
