@@ -332,9 +332,14 @@ fn keep_rpc_spinning(now: u64, start: u64) -> bool {
 /// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 200 us
 /// (capped at 50 us when `nv_rs_rmapi_lock` is contended) so fast GSP-RM RPCs complete without
 /// scheduler sleep latency while contended stalls fall back to `sleep_us(20)`.
-pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
+pub(crate) fn poll_sleep(us: u64, cond: impl FnMut() -> bool) -> bool {
+    poll_sleep_until(now_ns().saturating_add(us.saturating_mul(1000)), cond)
+}
+
+/// [`poll_sleep`] until the absolute time `end` (ns): `cond` is checked at least once, and once more after `end`, so a
+/// condition already met (or met while the thread was not running) is not reported as a timeout.
+pub(crate) fn poll_sleep_until(end: u64, mut cond: impl FnMut() -> bool) -> bool {
     let start = now_ns();
-    let end = start + us * 1000;
     loop {
         if cond() {
             return true;
@@ -3304,11 +3309,10 @@ impl Ga10xGsp {
     /// `NV_PGC6_BSI_SECURE_SCRATCH_14_BOOT_STAGE_3_HANDOFF`, SEC2 mailbox0 must be 0, `FALCON_OS` = the bootloader's
     /// `appVersion` (0), RISC-V active.
     ///
-    /// `end` is the caller's absolute deadline (ns, `u64::MAX`: none). The handoff wait gets `timeout_us`, capped to
-    /// what is left until `end` when the wait starts (after the reset and the SEC2 start); a passed deadline is a
-    /// timeout. The reset itself keeps its fixed waits and is not capped.
+    /// The handoff wait gets `timeout_us` once SEC2 is started, and the reset keeps its fixed waits: a caller with a
+    /// deadline checks it before calling (`GspHs::core_resume`).
     #[inline(never)]
-    fn core_resume(&mut self, timeout_us: u64, end: u64) -> Result<(), i32> {
+    fn core_resume(&mut self, timeout_us: u64) -> Result<(), i32> {
         self.reset_riscv()?;
         self.fwr(GSP, 0x040, self.libos.addr() as u32);
         self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
@@ -3317,12 +3321,9 @@ impl Ga10xGsp {
         } else {
             self.fwr(SEC2, 0x100, 2);
         }
-        let now = now_ns();
-        if now >= end {
-            return Err(ETIMEDOUT);
-        }
-        let us = timeout_us.min((end - now) / 1000);
-        if !poll_sleep(us, || self.rd(0x11_80f8) & 0x0400_0000 != 0) {
+        // SEC2 runs now: the handoff wait keeps its own `timeout_us` whatever deadline the caller has, as stock's
+        // (GPU_TIMEOUT_DEFAULT): giving up on a started handoff would end the transport though GSP-RM may come up
+        if !poll_sleep(timeout_us, || self.rd(0x11_80f8) & 0x0400_0000 != 0) {
             return Err(ETIMEDOUT);
         }
         if self.frd(SEC2, 0x040) != 0 {
@@ -3440,7 +3441,7 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreResume => {
-                    self.core_resume(2_000_000, u64::MAX)?;
+                    self.core_resume(2_000_000)?;
                     counts[3] += 1;
                 }
             }
@@ -4803,13 +4804,29 @@ const ELEM_GMC_DATA: usize = ELEM_PAYLOAD + nv_rs_core::gpu::gsp_rpc::GMCAPI_HEA
 struct GspHs<'a>(&'a mut Ga10xGsp, u64);
 
 impl GspHs<'_> {
-    /// The wait budget in microseconds: `GPU_TIMEOUT_US`, capped to what is left until the drain deadline.
-    fn budget(&self) -> Result<u64, u32> {
+    /// The absolute end (ns) of one wait: `GPU_TIMEOUT_US` from now, capped to the drain deadline; once the deadline
+    /// has passed, now (the wait checks its condition and ends).
+    fn wait_end(&self) -> u64 {
         let now = now_ns();
-        if now >= self.1 {
-            return Err(NV_ERR_TIMEOUT);
+        self.1.min(now.saturating_add(GPU_TIMEOUT_US.saturating_mul(1000))).max(now)
+    }
+
+    /// A step that starts something (a reset, the core resume) does not begin past the drain deadline.
+    fn may_start(&self) -> Result<(), u32> {
+        if now_ns() >= self.1 {
+            Err(NV_ERR_TIMEOUT)
+        } else {
+            Ok(())
         }
-        Ok(GPU_TIMEOUT_US.min((self.1 - now) / 1000))
+    }
+
+    /// One capped wait for `cond` ([`Self::wait_end`]).
+    fn wait(&self, cond: impl FnMut() -> bool) -> Result<(), u32> {
+        if poll_sleep_until(self.wait_end(), cond) {
+            Ok(())
+        } else {
+            Err(NV_ERR_TIMEOUT)
+        }
     }
 }
 
@@ -4821,26 +4838,16 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         self.0.wr(addr, value)
     }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> Result<(), u32> {
-        let us = self.budget()?;
         let g = &*self.0;
-        if poll_sleep(us, || g.rd(addr) & mask == value) {
-            Ok(())
-        } else {
-            Err(NV_ERR_TIMEOUT)
-        }
+        self.wait(|| g.rd(addr) & mask == value)
     }
     fn wait_processor_suspend(&mut self) -> Result<(), u32> {
-        let us = self.budget()?;
         let g = &*self.0;
-        if poll_sleep(us, || g.gsp_suspended()) {
-            Ok(())
-        } else {
-            Err(NV_ERR_TIMEOUT)
-        }
+        self.wait(|| g.gsp_suspended())
     }
     fn falcon_reset(&mut self) -> Result<(), u32> {
         // as in `core_resume`: a deadline that has already passed fails before the reset, whose own waits are fixed
-        self.budget()?;
+        self.may_start()?;
         self.0.flcn_reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
     }
     fn start_cpu(&mut self) {
@@ -4851,19 +4858,14 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         }
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
-        let us = self.budget()?;
         let g = &*self.0;
-        if poll_sleep(us, || g.frd(GSP, 0x100) & 0x10 != 0) {
-            Ok(())
-        } else {
-            Err(NV_ERR_TIMEOUT)
-        }
+        self.wait(|| g.frd(GSP, 0x100) & 0x10 != 0)
     }
     fn core_resume(&mut self) -> Result<(), u32> {
-        // a deadline that has already passed fails before the reset; the handoff wait itself is capped to what is
-        // left when it starts
-        self.budget()?;
-        self.0.core_resume(GPU_TIMEOUT_US, self.1).map_err(|e| {
+        // a deadline that has already passed fails before the reset; once SEC2 is started the handoff wait keeps its
+        // own GPU_TIMEOUT_US, so a handoff GSP-RM completes is never reported as failed for want of drain time
+        self.may_start()?;
+        self.0.core_resume(GPU_TIMEOUT_US).map_err(|e| {
             if e == ETIMEDOUT {
                 NV_ERR_TIMEOUT
             } else {
