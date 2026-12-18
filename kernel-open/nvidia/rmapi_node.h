@@ -109,5 +109,7 @@ u32 nv_rs_rmapi_os_ns_pid(u32 pid);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
+int nv_rs_rmapi_kernel_open_gpu_gen(u32 gpu_id, u32 *gen_out);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
+void nv_rs_rmapi_kernel_close_gpu_gen(u32 gpu_id, u32 generation);
 #endif

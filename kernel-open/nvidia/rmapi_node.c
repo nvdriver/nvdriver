@@ -12886,8 +12886,8 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
                                     PCI_SLOT(pdev->devfn), pdev);
 }
 
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
+int nv_rs_rmapi_kernel_open_gpu_gen(u32 gpu_id, u32 *gen_out);
+int nv_rs_rmapi_kernel_open_gpu_gen(u32 gpu_id, u32 *gen_out)
 {
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
@@ -12952,6 +12952,8 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     } else {
         result = nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor);
         if (!result) {
+            if (gen_out)
+                *gen_out = (u32)node->generation;
             nv_rs_rmapi_read_attach_registers(node, (u32)minor);
             if (pm_pci) {
                 if (node->kernel_pm_refs == 0) {
@@ -12970,8 +12972,13 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     return result;
 }
 
-void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
-void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
+{
+    return nv_rs_rmapi_kernel_open_gpu_gen(gpu_id, NULL);
+}
+
+static void nv_rs_rmapi_kernel_close_gpu_impl(u32 gpu_id, bool check_gen, u32 generation)
 {
     u32 domain = (gpu_id >> 16) & 0xffffU;
     u8 bus = (u8)((gpu_id >> 8) & 0xffU);
@@ -12985,12 +12992,14 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];
-        nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);
-        if (node->kernel_pm_refs > 0) {
-            node->kernel_pm_refs--;
-            if (node->kernel_pm_refs == 0) {
-                drop_pci = node->kernel_pm_pci;
-                node->kernel_pm_pci = NULL;
+        if (!check_gen || (node->live && node->generation == generation)) {
+            nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);
+            if (node->kernel_pm_refs > 0) {
+                node->kernel_pm_refs--;
+                if (node->kernel_pm_refs == 0) {
+                    drop_pci = node->kernel_pm_pci;
+                    node->kernel_pm_pci = NULL;
+                }
             }
         }
     }
@@ -12999,6 +13008,18 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
         nv_rs_pci_power_put_autosuspend(drop_pci);
         nv_rs_pci_put(drop_pci);
     }
+}
+
+void nv_rs_rmapi_kernel_close_gpu_gen(u32 gpu_id, u32 generation);
+void nv_rs_rmapi_kernel_close_gpu_gen(u32 gpu_id, u32 generation)
+{
+    nv_rs_rmapi_kernel_close_gpu_impl(gpu_id, true, generation);
+}
+
+void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
+void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
+{
+    nv_rs_rmapi_kernel_close_gpu_impl(gpu_id, false, 0);
 }
 
 #ifndef NV_RS_PCI_TEST_EDU

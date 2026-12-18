@@ -22,8 +22,8 @@ unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_trylock() -> bool;
     fn nv_rs_rm_api_unlock();
-    fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
-    fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
+    fn nv_rs_rmapi_kernel_open_gpu_gen(gpu_id: u32, gen_out: *mut u32) -> i32;
+    fn nv_rs_rmapi_kernel_close_gpu_gen(gpu_id: u32, generation: u32);
     fn nv_rs_rmapi_os_free_pages(token: u64);
 }
 
@@ -632,21 +632,63 @@ pub unsafe extern "C" fn nv_rs_modeset_enumerate_gpus(gpu_info: *mut NvGpuInfo) 
     }
 }
 
+/// Tracks the RMAPI slot generation recorded on each active modeset GPU open
+/// (guarded by `LockGuard` alongside `reg_mut()`) so a stalled close across removal
+/// and same-BDF re-probe cannot release the replacement GPU's RM open or PM hold.
+static mut MODESET_OPEN_GENS: [(u32, u32, bool); NV_MAX_GPUS] = [(0, 0, false); NV_MAX_GPUS];
+
+unsafe fn record_modeset_open_gen(gpu_id: u32, generation: u32) {
+    unsafe {
+        let slots = &mut *ptr::addr_of_mut!(MODESET_OPEN_GENS);
+        for slot in slots.iter_mut() {
+            if slot.2 && slot.0 == gpu_id {
+                slot.1 = generation;
+                return;
+            }
+        }
+        for slot in slots.iter_mut() {
+            if !slot.2 {
+                *slot = (gpu_id, generation, true);
+                return;
+            }
+        }
+    }
+}
+
+unsafe fn take_modeset_open_gen(gpu_id: u32) -> Option<u32> {
+    unsafe {
+        let slots = &mut *ptr::addr_of_mut!(MODESET_OPEN_GENS);
+        for slot in slots.iter_mut() {
+            if slot.2 && slot.0 == gpu_id {
+                let slot_gen = slot.1;
+                *slot = (0, 0, false);
+                return Some(slot_gen);
+            }
+        }
+        None
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) -> i32 {
     unsafe {
-        let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id);
+        let mut generation: u32 = 0;
+        let rc = nv_rs_rmapi_kernel_open_gpu_gen(gpu_id, &mut generation);
         if rc != 0 {
             return rc;
         }
         let open_res = {
             let _guard = LockGuard::acquire();
-            reg_mut().open_gpu(gpu_id)
+            let res = reg_mut().open_gpu(gpu_id);
+            if res.is_ok() {
+                record_modeset_open_gen(gpu_id, generation);
+            }
+            res
         };
         match open_res {
             Ok(_) => 0,
             Err(errno) => {
-                nv_rs_rmapi_kernel_close_gpu(gpu_id);
+                nv_rs_rmapi_kernel_close_gpu_gen(gpu_id, generation);
                 errno
             }
         }
@@ -656,12 +698,16 @@ pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) {
     unsafe {
-        let was_open = {
+        let close_gen = {
             let _guard = LockGuard::acquire();
-            reg_mut().close_gpu(gpu_id).is_ok()
+            if reg_mut().close_gpu(gpu_id).is_ok() {
+                take_modeset_open_gen(gpu_id)
+            } else {
+                None
+            }
         };
-        if was_open {
-            nv_rs_rmapi_kernel_close_gpu(gpu_id);
+        if let Some(generation) = close_gen {
+            nv_rs_rmapi_kernel_close_gpu_gen(gpu_id, generation);
         }
     }
 }

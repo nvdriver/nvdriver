@@ -21,6 +21,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/version.h>
@@ -658,7 +659,24 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
             kfree(priv);
             return ERR_PTR(-EAGAIN);
         }
-        priv->pm_held = pm_rc > 0;
+#ifdef CONFIG_PM
+        if (pm_rc < 0) {
+            /* If runtime PM is enabled on this PCI device, route recoverable errors
+             * through the unlocked wake-and-retry path rather than exporting unprotected. */
+            if (pm_runtime_enabled(&pdev->dev)) {
+                kvfree(priv->pins);
+                kvfree(priv->extents);
+                mutex_destroy(&priv->lock);
+                kfree(priv);
+                return ERR_PTR(-EAGAIN);
+            }
+            priv->pm_held = false;
+        } else {
+            priv->pm_held = true;
+        }
+#else
+        priv->pm_held = false;
+#endif
     }
     priv->pdev = pci_dev_get(pdev);
     priv->owner = owner;
