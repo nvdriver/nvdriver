@@ -7810,6 +7810,77 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.find_space_entry(client, handle)
             .and_then(|entry| entry.directory)
     }
+
+    /// True when `(client, handle)` selects the device-default VA space (`handle == 0`
+    /// or an index-3 `Constructed::DeviceDefault` alias).
+    pub fn is_device_default_space(&self, client: u32, handle: u32) -> bool {
+        handle == 0
+            || matches!(
+                self.find_space_entry(client, handle).map(|e| e.space),
+                Some(Constructed::DeviceDefault(_))
+            )
+    }
+
+    /// True when the target hardware page directory (`space_pdb == 0` for the shared
+    /// device-default directory or `DeviceDefault` aliases; `space_pdb != 0` for an
+    /// explicit SplitVAS directory) currently hosts a live RM-managed GR object or a
+    /// retained per-TSG GR context in `engine`.
+    /// Retries pending release of quarantined RM-managed TSG GR contexts when the
+    /// target page directory currently reports one, then returns whether the global
+    /// GR circular-buffer VA range remains active in that directory.
+    pub fn retry_and_check_rm_gr_global_va(
+        &self,
+        engine: &mut dyn Engine,
+        client: u32,
+        va_space_handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+    ) -> bool {
+        let target_is_default =
+            space_pdb == 0 && self.is_device_default_space(client, va_space_handle);
+        if (space_pdb != 0 || target_is_default)
+            && engine.has_retained_rm_gr_ctx_in_pdb(gpu, space_pdb)
+        {
+            engine.retry_retained_rm_gr_ctxs(gpu, &self.channels);
+        }
+        self.has_active_rm_gr_global_va(engine, client, va_space_handle, gpu, space_pdb)
+    }
+
+    pub fn has_active_rm_gr_global_va(
+        &self,
+        engine: &dyn Engine,
+        client: u32,
+        va_space_handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+    ) -> bool {
+        let target_is_default =
+            space_pdb == 0 && self.is_device_default_space(client, va_space_handle);
+        if (space_pdb != 0 || target_is_default)
+            && engine.has_retained_rm_gr_ctx_in_pdb(gpu, space_pdb)
+        {
+            return true;
+        }
+        self.channels
+            .has_rm_gr_object_matching(gpu, |obj_client, ch_space| {
+                if self
+                    .space(obj_client, ch_space)
+                    .is_some_and(|s| s.externally_owned)
+                {
+                    return false;
+                }
+                if obj_client == client && ch_space == va_space_handle {
+                    return true;
+                }
+                if target_is_default && self.is_device_default_space(obj_client, ch_space) {
+                    return true;
+                }
+                space_pdb != 0
+                    && self
+                        .space_directory(obj_client, ch_space)
+                        .is_some_and(|dir| !dir.sysmem && dir.address == space_pdb)
+            })
+    }
     /// Resolves the SplitVAS/default page directory and owning GPU for `(client, va_space_handle)`,
     /// preserving `PageDir::sysmem` so callers never pass a sysmem root to VRAM walkers.
     ///
@@ -8340,6 +8411,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         loop {
             let cand_end = cand.saturating_add(len - 1);
             let mut next_cand: Option<u64> = None;
+            if cand <= 0x0000_00ff_ffff_ffff && cand_end >= 0x0000_00f0_0000_0000 {
+                let bumped = (0x0000_0100_0000_0000u64.saturating_add(align - 1)) & !(align - 1);
+                if bumped > cand {
+                    next_cand = Some(bumped);
+                }
+            }
             for rec in self.dma_maps.iter().flatten() {
                 if dma_record_matches_space(rec, gpu, space_pdb, space_id) && rec.size != 0 {
                     let r_end = rec.va.saturating_add(rec.size - 1);
@@ -10009,11 +10086,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             && req_offset == GUARD_PAGE_VA
             && req_size != 0
             && req_size <= GUARD_PAGE_MAX_SIZE;
-        let is_gsp_rm = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|f| f.uses_gsp_rm() || f.is_gsp_rm());
-        if is_gsp_rm
+        let (is_gsp_rm, reserves_kernel_ctx_va) =
+            self.gpus
+                .facts_mut(device.gpu_id)
+                .map_or((false, false), |f| {
+                    let gsp = f.uses_gsp_rm() || f.is_gsp_rm();
+                    (gsp, gsp || f.is_gv100() || f.arch()[0] >= 0x130)
+                });
+        if reserves_kernel_ctx_va
             && !space.externally_owned
             && !is_guard_page_reservation
             && space.start >= KERNEL_CTX_VA_START
@@ -10033,15 +10113,30 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+        let target_space_pdb =
+            self.classes
+                .resolve_space_pdb(object.client, handle, device.handle, 0);
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
                 last: 0x1_1fff_ffff,
             })
+        } else if reserves_kernel_ctx_va && !space.externally_owned {
+            let _ = self.classes.retry_and_check_rm_gr_global_va(
+                self.engine,
+                object.client,
+                handle,
+                device.gpu_id,
+                target_space_pdb,
+            );
+            Some(memory::Extent {
+                base: 0x1_0000_0000,
+                last: 0x1_01ff_ffff,
+            })
         } else {
             None
         };
-        let kernel_ctx_reserved = if is_gsp_rm && !space.externally_owned {
+        let kernel_ctx_reserved = if reserves_kernel_ctx_va && !space.externally_owned {
             Some(memory::Extent {
                 base: KERNEL_CTX_VA_START,
                 last: if is_guard_page_reservation {
@@ -10053,9 +10148,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
-        let target_space_pdb =
-            self.classes
-                .resolve_space_pdb(object.client, handle, device.handle, 0);
         let (target_explicit_new, target_space_id) = if handle != 0 {
             self.classes
                 .find_space_entry(object.client, handle)

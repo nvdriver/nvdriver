@@ -1212,6 +1212,16 @@ pub fn first_fit(
 
 /// The scan with `PMA_ALLOCATE_REVERSE_ALLOC` (request flag FORCE_REVERSE_ALLOC): the
 /// highest such address.
+fn fit_dma_va_excluding_kernel_ctx(gap_lo: u64, gap_hi: u64, align: u64, span: u64) -> Option<u64> {
+    let mut cand = gap_lo.checked_add(align - 1)? & !(align - 1);
+    let mut end = cand.checked_add(span - 1)?;
+    if cand <= 0x0000_00ff_ffff_ffff && end >= 0x0000_00f0_0000_0000 {
+        cand = 0x0000_0100_0000_0000u64.checked_add(align - 1)? & !(align - 1);
+        end = cand.checked_add(span - 1)?;
+    }
+    (end <= gap_hi).then_some(cand)
+}
+
 pub fn last_fit(
     first: u64,
     last: u64,
@@ -6130,15 +6140,7 @@ impl<A: RmAlloc> Table<A> {
             DYN_VA_LIMIT,
             &self.scratch.as_slice()[..merged_len],
             false,
-            |gap_lo, gap_hi| {
-                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
-                let end = cand.checked_add(span - 1)?;
-                if end <= gap_hi {
-                    Some(cand)
-                } else {
-                    None
-                }
-            },
+            |gap_lo, gap_hi| fit_dma_va_excluding_kernel_ctx(gap_lo, gap_hi, align, span),
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {
@@ -6212,15 +6214,7 @@ impl<A: RmAlloc> Table<A> {
             DYN_VA_LIMIT,
             &self.scratch.as_slice()[..merged_len],
             false,
-            |gap_lo, gap_hi| {
-                let cand = gap_lo.checked_add(align - 1)? & !(align - 1);
-                let end = cand.checked_add(span - 1)?;
-                if end <= gap_hi {
-                    Some(cand)
-                } else {
-                    None
-                }
-            },
+            |gap_lo, gap_hi| fit_dma_va_excluding_kernel_ctx(gap_lo, gap_hi, align, span),
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {

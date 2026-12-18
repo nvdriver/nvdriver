@@ -3940,7 +3940,21 @@ impl Backend for KernelUvmBackend {
             };
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
-        out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
+        // Pin the authorized pre-GSP channel lifetime in `Table::uvm_pins` under a collision-free
+        // `(pin_id << 32)` token (low 32 bits 0, distinct from every `(client << 32) | object`
+        // pair where `object != 0`) so `bind_channel`, `stop_channel`, and `release_channel`
+        // track the exact pinned `(client, handle, gpu, instance)` even across `retire_pending`
+        // or wrapping `cid` reuse.
+        #[cfg(not(nv_rs_edu_guest))]
+        let retained_tok = match unsafe {
+            rmapi_node::uvm_pin_native_channel(channel.client, channel.object)
+        } {
+            Ok(tok) => tok,
+            Err(st) => return Ok(st),
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let retained_tok = (u64::from(channel.client) << 32) | u64::from(channel.object);
+        out.token = retained_tok;
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
         if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
@@ -4019,8 +4033,21 @@ impl Backend for KernelUvmBackend {
         channel: u64,
         resources: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
-        let client = (channel >> 32) as u32;
-        let handle = channel as u32;
+        let (client, handle) = if (channel as u32) == 0 && (channel >> 32) != 0 {
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                match unsafe { rmapi_node::channel_handles_by_uvm_pin(channel) } {
+                    Ok((c, h, _)) => (c, h),
+                    Err(st) => return Ok(st),
+                }
+            }
+            #[cfg(nv_rs_edu_guest)]
+            {
+                ((channel >> 32) as u32, channel as u32)
+            }
+        } else {
+            ((channel >> 32) as u32, channel as u32)
+        };
         if let Ok(gpu_id) = unsafe { rmapi_node::channel_gpu_id(client, handle) }
             && let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id)
             && let Err(st) = tree.ensure_ready()
@@ -4058,12 +4085,20 @@ impl Backend for KernelUvmBackend {
     }
 
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if (channel as u32) == 0 && (channel >> 32) != 0 {
+            return Ok(unsafe { rmapi_node::stop_channel_context_by_uvm_pin(channel, immediate) });
+        }
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
     }
 
-    fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+    fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if (channel as u32) == 0 && (channel >> 32) != 0 {
+            unsafe { rmapi_node::uvm_unpin_channel(channel) };
+        }
         Ok(())
     }
 
