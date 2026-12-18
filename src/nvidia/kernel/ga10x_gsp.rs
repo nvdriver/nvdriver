@@ -80,6 +80,7 @@ unsafe extern "C" {
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
     fn nv_rs_pci_relaxed_ordering_mode() -> u32;
+    fn nv_rs_pci_relaxed_ordering_active(pci: *mut c_void) -> bool;
     fn nv_rs_ga100_hbm_ndiv() -> u32;
     fn nv_rs_ga100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_arch_log(
@@ -3787,14 +3788,16 @@ impl Ga10xGsp {
             );
         }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
-        // SAFETY: read-only module parameter accessor returning `NVreg_EnablePCIERelaxedOrderingMode`.
+        // SAFETY: `self.pci` is a live `struct nv_rs_pci` owned for the duration of GSP boot;
+        // only send firmware relaxed-ordering keys when this specific device was authorized.
+        let ro_active = unsafe { nv_rs_pci_relaxed_ordering_active(self.pci) };
         let ro_mode = unsafe { nv_rs_pci_relaxed_ordering_mode() };
         let reg_opts = fw::BootRegistryOptions {
             enable_resizable_bar: true,
             enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
             disable_ecc: unsafe { nv_rs_disable_ecc() },
-            enable_pcie_relaxed_ordering: ro_mode != 0,
+            enable_pcie_relaxed_ordering: ro_active,
         };
         if reg_opts.disable_ecc {
             self.note(
@@ -3805,9 +3808,9 @@ impl Ga10xGsp {
                 0,
             );
         }
-        if ro_mode != 0 {
+        if ro_active {
             self.note(
-                b"SET_REGISTRY: RmSetPCIERelaxedOrdering=1 requested (mode)\0",
+                b"SET_REGISTRY: RmSetPCIERelaxedOrdering=1 enabled for device (mode)\0",
                 u64::from(ro_mode),
                 0,
                 0,
@@ -5603,18 +5606,21 @@ impl Ga10xGsp {
             b.get()[0x380] != 0
         };
         let s = Self::build_system_info_gmc(&info, &self.boot_id, self.fw_family, primary);
-        // SAFETY: read-only module parameter accessor returning `NVreg_EnablePCIERelaxedOrderingMode`.
-        let ro_mode = unsafe { nv_rs_pci_relaxed_ordering_mode() };
-        if ro_mode != 0 {
+        // SAFETY: `self.pci` is a live `struct nv_rs_pci` owned for the duration of GSP boot;
+        // only send firmware relaxed-ordering keys when this specific device was authorized.
+        let ro_active = unsafe { nv_rs_pci_relaxed_ordering_active(self.pci) };
+        if ro_active {
+            // SAFETY: read-only module parameter accessor returning `NVreg_EnablePCIERelaxedOrderingMode`.
+            let ro_mode = unsafe { nv_rs_pci_relaxed_ordering_mode() };
             self.note(
-                b"gmc: RmSetPCIERelaxedOrdering=1 requested (mode)\0",
+                b"gmc: RmSetPCIERelaxedOrdering=1 enabled for device (mode)\0",
                 u64::from(ro_mode),
                 0,
                 0,
                 0,
             );
         }
-        let table = self.build_merged_registry(&info, None, ro_mode != 0)?;
+        let table = self.build_merged_registry(&info, None, ro_active)?;
         // The 580 path's automatic feature-unlock switches (`disable_ecc`, `dyn_bar1_p2p`,
         // `unpriv_profiling`) are not auto-injected on GMCAPI because open GMC trees do not
         // verify those keys; explicitly passed `NVreg_RegistryDwords` /

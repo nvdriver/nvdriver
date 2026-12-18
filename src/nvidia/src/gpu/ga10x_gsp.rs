@@ -5475,8 +5475,8 @@ mod tests {
         assert!(saw_mode && saw_force);
 
         let gsp = include_str!("../../kernel/ga10x_gsp.rs");
-        assert!(gsp.contains("nv_rs_pci_relaxed_ordering_mode"));
-        assert!(gsp.contains("BOOT_REGISTRY_RELAXED_ORDERING"));
+        assert!(gsp.contains("nv_rs_pci_relaxed_ordering_active"));
+        assert!(gsp.contains("gsp_gmc::populate_boot_registry_with_options("));
     }
 
     #[test]

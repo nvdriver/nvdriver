@@ -594,3 +594,9 @@ u32 nv_rs_pci_relaxed_ordering_mode(void)
 {
     return 0;
 }
+
+bool nv_rs_pci_relaxed_ordering_active(void *pci)
+{
+    (void)pci;
+    return false;
+}
