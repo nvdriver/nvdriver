@@ -2,7 +2,7 @@
 # Cleanly removes all nvidia_rs normal-boot desktop integration installed by install_desktop_boot.sh.
 set -euo pipefail
 
-if (( $(id -u) != 0 )); then
+if (( EUID != 0 )); then
     echo "error: run with sudo: sudo bash $0" >&2
     exit 1
 fi
