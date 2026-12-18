@@ -514,6 +514,12 @@ static bool v100_pmu_volt = true;
 module_param(v100_pmu_volt, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_volt, "GV100: enable automatic PMU VOLT dynamic V/F scaling from VBIOS tables (default 1; 0 disables automatic V/F selection, keeping boot rail & 1290 MHz cap unless explicit v100_p0_volt_uv override is set, #543/#853)");
 bool nv_rs_v100_pmu_volt(void) { return v100_pmu_volt; }
+
+static bool v100_hbm_temperature;
+module_param(v100_hbm_temperature, bool, 0444);
+MODULE_PARM_DESC(v100_hbm_temperature, "GV100: sample V100-SXM2-16GB HBM2 via PMU THERM (default off, requires PMU board power and v100_pmu_volt=0, no voltage override)");
+bool nv_rs_v100_hbm_temperature(void) { return v100_hbm_temperature; }
+
 /* #136: live board power + `nvidia-smi -pl` on GV100 boards whose PMU PMGR groups are
  * otherwise never populated (seen on SXM2-to-PCIe adapter boards). Builds the nine
  * PERF/PMGR board-object groups from the card's own VBIOS, sends them to the PMU, then

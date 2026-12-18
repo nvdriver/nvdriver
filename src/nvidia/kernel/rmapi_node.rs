@@ -505,63 +505,88 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-struct LivePstateLowPowerSlot {
+struct LiveTelemetrySlot {
     gpu_id: core::sync::atomic::AtomicU32,
     low_power: core::sync::atomic::AtomicBool,
+    hbm: core::sync::atomic::AtomicU64,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-impl LivePstateLowPowerSlot {
+impl LiveTelemetrySlot {
     const fn empty() -> Self {
         Self {
             gpu_id: core::sync::atomic::AtomicU32::new(u32::MAX),
             low_power: core::sync::atomic::AtomicBool::new(false),
+            hbm: core::sync::atomic::AtomicU64::new(0),
         }
     }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-static LIVE_PSTATE_LOW_POWER_SLOTS: [LivePstateLowPowerSlot; 32] =
-    [const { LivePstateLowPowerSlot::empty() }; 32];
+static LIVE_TELEMETRY_SLOTS: [LiveTelemetrySlot; 32] =
+    [const { LiveTelemetrySlot::empty() }; 32];
 
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_PSTATE_LOW_POWER_DIRTY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(nv_rs_edu_guest))]
+fn live_telemetry_slot(gpu_id: u32) -> Option<&'static LiveTelemetrySlot> {
+    if gpu_id == u32::MAX {
+        return None;
+    }
+    for slot in &LIVE_TELEMETRY_SLOTS {
+        let owner = slot.gpu_id.load(Ordering::Acquire);
+        if owner == gpu_id {
+            return Some(slot);
+        }
+        if owner == u32::MAX {
+            match slot.gpu_id.compare_exchange(u32::MAX, gpu_id, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(slot),
+                Err(existing) if existing == gpu_id => return Some(slot),
+                Err(_) => {}
+            }
+        }
+    }
+    None
+}
 
 /// Publishes whether the GPU's idle P-state governor is currently holding a P8 low-power state
 /// without blocking on `nv_rs_rmapi_node_lock` (which `RM_FREE` may hold while waiting on the
 /// runtime worker to service a GR reset).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn set_live_pstate_low_power(gpu_id: u32, low_power: bool) {
-    use core::sync::atomic::Ordering;
-    if gpu_id == u32::MAX {
-        return;
+    if let Some(slot) = live_telemetry_slot(gpu_id) {
+        slot.low_power.store(low_power, Ordering::Release);
+        LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
     }
-    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
-        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
-            slot.low_power.store(low_power, Ordering::Release);
-            LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
-            return;
-        }
+}
+
+/// The PMU worker must never take the node lock. Only the RM control
+/// path below writes GpuFacts, with the normal RM serialization held.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn publish_hbm_temperature(gpu_id: u32, celsius: u8) {
+    if let Some(slot) = live_telemetry_slot(gpu_id) {
+        let value = nv_rs_core::gpu::gv100_hbm_therm::pack(
+            celsius,
+            crate::clock::LinuxClock.monotonic_ns(),
+        );
+        slot.hbm.store(value, Ordering::Release);
     }
-    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
-        match slot.gpu_id.compare_exchange(
-            u32::MAX,
-            gpu_id,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                slot.low_power.store(low_power, Ordering::Release);
-                LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
-                return;
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn sync_hbm_temperature(node: &mut Node) {
+    let now = crate::clock::LinuxClock.monotonic_ns();
+    for slot in &LIVE_TELEMETRY_SLOTS {
+        let gpu_id = slot.gpu_id.load(Ordering::Acquire);
+        if gpu_id != u32::MAX {
+            if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                f.live_hbm_temp_celsius = nv_rs_core::gpu::gv100_hbm_therm::fresh(
+                    slot.hbm.load(Ordering::Acquire),
+                    now,
+                );
             }
-            Err(existing) if existing == gpu_id => {
-                slot.low_power.store(low_power, Ordering::Release);
-                LIVE_PSTATE_LOW_POWER_DIRTY.store(true, Ordering::Release);
-                return;
-            }
-            Err(_) => {}
         }
     }
 }
@@ -574,7 +599,7 @@ fn sync_live_pstate_low_power(node: &mut Node) {
     if !LIVE_PSTATE_LOW_POWER_DIRTY.swap(false, Ordering::AcqRel) {
         return;
     }
-    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
+    for slot in &LIVE_TELEMETRY_SLOTS {
         let gpu_id = slot.gpu_id.load(Ordering::Acquire);
         if gpu_id == u32::MAX {
             continue;
@@ -7521,6 +7546,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         sync_live_pstate_low_power(&mut *node);
         ptr::write(build_major, 0);
         let top = block(top, top_length);
+        #[cfg(not(nv_rs_edu_guest))]
+        if escape == nv_rs_core::rmapi::escape::RM_CONTROL && top.len() >= 32
+            && matches!(nv_rs_core::le::idx::u32(top, 8),
+                nv_rs_core::rmapi::gpu::CMD_THERMAL_CHANNEL_GET_INFO |
+                nv_rs_core::rmapi::gpu::CMD_THERMAL_CHANNEL_GET_STATUS)
+        {
+            sync_hbm_temperature(&mut *node);
+        }
         #[cfg(not(nv_rs_edu_guest))]
         let caller_pid = {
             unsafe extern "C" {

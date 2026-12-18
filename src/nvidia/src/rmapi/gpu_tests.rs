@@ -14240,9 +14240,9 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
 /// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
 /// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
 /// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
-/// only. GV100 keeps its tables and its memory channel.
+/// only. GV100 keeps the thermal policy and reports HBM only with a sample.
 #[test]
-fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
+fn gp100_thermal_has_no_policy_and_gv100_requires_hbm_sample() {
     let mut p100 = Gp100Subdevice::new();
     let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     for (cmd, size) in [(0x2080_852a, 1784), (0x2080_852c, 1440)] {
@@ -14259,8 +14259,42 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert!(params[0x500..0x528].iter().all(|&b| b == 0));
     let mut params = std::vec![0u8; 1456];
     assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0x004), 0x3);
+    assert_eq!(params[0x027], 0xff);
+    v100.facts().temp_celsius = 52;
+    let mut values = std::vec![0u8; 1832];
+    crate::le::set::u32(&mut values, 4, 0x1000_0000);
+    assert_eq!(
+        v100.control(0x2080_853b, &mut values),
+        status::NOT_SUPPORTED.0
+    );
+    v100.facts().live_hbm_temp_celsius = 57;
+    assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
     assert_eq!(word(&params, 0x004), 0x1000_0003);
     assert_eq!(params[0x027], 0x1c);
+    crate::le::set::u32(&mut values, 4, 0x1000_0003);
+    assert_eq!(v100.control(0x2080_853b, &mut values), status::OK.0);
+    assert_eq!(word(&values, 0x2c), 52 << 8);
+    assert_eq!(word(&values, 0x64c), 57 << 8);
+    v100.facts().live_hbm_temp_celsius = 0;
+    assert_eq!(v100.control(0x2080_853b, &mut values), status::OK.0);
+    assert_eq!(word(&values, 4), 3);
+    assert_eq!(word(&values, 0x64c), 0);
+    // A missing core sample must not make a valid HBM-only query fail.
+    v100.facts().temp_celsius = 0;
+    v100.facts().live_hbm_temp_celsius = 61;
+    crate::le::set::u32(&mut values, 4, 0x1000_0000);
+    assert_eq!(v100.control(0x2080_853b, &mut values), status::OK.0);
+    assert_eq!(word(&values, 4), 0x1000_0000);
+    assert_eq!(word(&values, 0x2c), 0);
+    assert_eq!(word(&values, 0x64c), 61 << 8);
+    v100.facts().live_hbm_temp_celsius = 126;
+    assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
+    assert_eq!(params[0x027], 0xff);
+    assert_eq!(
+        v100.control(0x2080_853b, &mut values),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 mod pr10_tests {

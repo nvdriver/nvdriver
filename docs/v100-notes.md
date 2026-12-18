@@ -72,6 +72,26 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 
 ---
 
+## HBM2 temperature on V100-SXM2-16GB
+
+GV100 reports the primary memory channel only while an independent PMU
+reading is available. The experimental reader defaults to off. It was
+tested on one `10de:1db1` with 16 active FB partitions and a working PMU
+board power path, using the 580.178.04 firmware.
+
+Use `v100_hbm_temperature=1` with `v100_pmu_volt=0` and no
+`v100_p0_volt_uv` override. This combination leaves the voltage rail at
+boot settings and keeps the voltage controller from owning the THERM
+groups. It does not require any HBM clock override. Check with
+`nvidia-smi --query-gpu=temperature.gpu,temperature.memory --format=csv`.
+
+The runtime worker polls four stacks and the firmware maximum at about
+1 Hz. Channel 28 reports the maximum only when all five readings validate
+and agree. A mismatch suppresses the sample. A failed command stops
+polling for this session. Missing samples expire after three seconds.
+Software that caches the channel list may need to reopen NVML.
+The value is for monitoring and does not add a thermal shutdown policy.
+
 ## Sibling `GV100` Cards & Remaining Items
 
 - **Quadro GV100 32GB (`10de:1dba`):** Verified live across **6× physical Quadro GV100 32GB** alongside 2× Tesla V100-PCIe-16GB (8/8 GPUs simultaneously): VGA class `0x030000`, display-aware VRAM placement, `PDISP` preserve, NVDEC VPR scrub via fuse `0x2167c`, 256 MiB BAR1 partial PDE0, NVLink 2.0, `nvidia-smi`, `hwmon`, CUDA SAXPY + 27.46 GiB full-VRAM sweeps, and clean `rmmod`/reload.

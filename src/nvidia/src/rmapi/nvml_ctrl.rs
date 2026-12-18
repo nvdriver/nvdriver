@@ -2001,27 +2001,52 @@ pub fn perf_get_perf_decrease_info_a014(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x2080853b `_nv058639rm` (`NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS`, 1832 bytes).
+/// 0x2080853b `_nv058639rm` (NV2080_CTRL_CMD_THERMAL_CHANNEL_GET_STATUS).
+/// GV100 supplies an independent PMU reading for primary channel 28.
+/// Other families retain the legacy response for all requested channels.
 #[inline(never)]
 pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    write_thermal_channels(temp_celsius, None, params)
+}
+
+pub fn gv100_thermal_channel_status(core_c: i32, hbm_c: u8, params: &mut [u8]) -> NvStatus {
+    write_thermal_channels(core_c, Some(hbm_c), params)
+}
+
+#[inline(never)]
+fn write_thermal_channels(core_c: i32, gv100_hbm: Option<u8>, params: &mut [u8]) -> NvStatus {
     if params.len() < 1832 {
         return status::INVALID_PARAM_STRUCT;
     }
-    if temp_celsius <= 0 {
+    let requested = get(params, 4);
+    let mut mask = requested;
+    if let Some(hbm_c) = gv100_hbm {
+        let core = if core_c > 0 { 3 } else { 0 };
+        let memory = if crate::gpu::gv100_hbm_therm::valid(hbm_c) {
+            1 << 28
+        } else {
+            0
+        };
+        mask &= core | memory;
+        if mask == 0 && (requested != 0 || core_c <= 0) {
+            zero_slice(params);
+            return status::NOT_SUPPORTED;
+        }
+    } else if core_c <= 0 {
         return status::NOT_SUPPORTED;
     }
-    let req_mask = get(params, 4);
     zero_slice(params);
     put(params, 0, 0x1);
-    put(params, 4, req_mask);
-    let temp_fxp = (temp_celsius as u32) << 8;
+    put(params, 4, mask);
     for ch in 0..32usize {
-        if (req_mask & (1u32 << ch)) != 0 {
+        if (mask & (1u32 << ch)) != 0 {
             let base = 0x28 + ch * 0x38;
-            if base + 8 <= params.len() {
-                put(params, base, 0x1); // valid
-                put(params, base + 4, temp_fxp);
-            }
+            let celsius = match (ch, gv100_hbm) {
+                (28, Some(c)) => u32::from(c),
+                _ => core_c as u32,
+            };
+            put(params, base, 0x1); // valid
+            put(params, base + 4, celsius << 8);
         }
     }
     status::OK

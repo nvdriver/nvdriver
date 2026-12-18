@@ -161,6 +161,7 @@ unsafe extern "C" {
     );
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
     fn nv_rs_v100_pmu_power() -> bool;
+    fn nv_rs_v100_hbm_temperature() -> bool;
     fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32);
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
@@ -2980,6 +2981,7 @@ fn run_runtime_engines(
                                     gpc_step.applied,
                                     live_volt_uv,
                                 );
+                                let mut hbm_therm = HbmTherm::start(io, init_gpu_id, xve_id);
                                 // SAFETY: `Persist.tick_aux` was initialized by
                                 // `runtime_init_tick_aux` above and is accessed exclusively
                                 // through `tick_aux` for the remainder of `run_runtime_engines`.
@@ -3009,6 +3011,15 @@ fn run_runtime_engines(
                                     } else {
                                         reported_pl_mw
                                     };
+                                    if is_1hz_tick {
+                                    if hbm_therm.running {
+                                        let mut pio = PmuIo {
+                                            registers: &mut *regs,
+                                            parts: unsafe { &mut *parts_ptr },
+                                        };
+                                        hbm_therm.poll(&mut pio, this_gpu_id);
+                                    }
+                                    }
                                     if is_1hz_tick || lock_changed {
                                     // Live sysfs & voltage-cap P0 retuning: only run while the
                                     // idle governor is Active so a LowPower idle GPU (555 MHz /
@@ -4557,6 +4568,9 @@ fn run_runtime_engines(
                                         &mut on_tick,
                                         &mut on_hshub_update,
                                     );
+                                }
+                                if hbm_therm.running {
+                                    crate::rmapi_node::publish_hbm_temperature(init_gpu_id, 0);
                                 }
                                 if nvlink_ready {
                                     nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
@@ -6655,6 +6669,134 @@ fn pmu_exec_volt_grp_rpc(
     )
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+struct HbmTherm {
+    running: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl HbmTherm {
+    /// Only the unharvested 1db1 topology and PMU power path have been
+    /// verified. Do not replace a THERM configuration owned by VOLT.
+    #[inline(never)]
+    fn start(io: &mut PmuIo<'_, '_>, gpu_id: u32, xve_id: u32) -> Self {
+        let mut result = Self { running: false };
+        if !unsafe { nv_rs_v100_hbm_temperature() }
+            || xve_id != 0x1db1_10de
+            || unsafe { nv_rs_v100_pmu_volt() || nv_rs_v100_p0_volt_uv() != 0 }
+            || field!(io, status_shape).is_none()
+            || io.registers.read32(0x2243c) != Ok(16)
+            || io.registers.read32(0x22458) != Ok(2)
+            || io.registers.read32(0x21c18) != Ok(0)
+        {
+            return result;
+        }
+        let saved = *field!(io, budget);
+        *field!(io, budget) = None;
+        let rc = runtime_pmu_therm_load(io, gpu_id, true);
+        *field!(io, budget) = saved;
+        if rc == 0 {
+            // Seed the cache before first-open returns: NVML may cache
+            // THERMAL_CHANNEL_GET_INFO for the lifetime of its handle.
+            result.running = true;
+            result.poll(io, gpu_id);
+        } else {
+            unsafe { nv_rs_pmu_power_log(gpu_id, 81, rc, 0, 0) };
+        }
+        result
+    }
+
+    #[inline(never)]
+    fn sample(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> Result<[u8; 5], u32> {
+        use nv_rs_core::gpu::{gv100_hbm_therm as h, pmu_volt as v};
+        let mut hdr = [0; v::THERM_CHANNEL_HDR_BYTES];
+        v::write_therm_channel_grp_hdr(&mut hdr, h::SENSOR_MASK);
+        // Clear the destination including all requested entries each time.
+        if !pmu_stage_volt_group(
+            io,
+            h::STATUS_OFFSET,
+            h::STATUS_BYTES,
+            &hdr,
+            &[],
+        ) {
+            return Err(0x501);
+        }
+        let rc = pmu_exec_unit_grp_rpc(
+            io,
+            gpu_id,
+            v::UNIT_THERM,
+            v::CLASS_THERM_CHANNEL,
+            true,
+            h::STATUS_ENTRY,
+        );
+        if rc != 0 {
+            return Err(0x600 | rc);
+        }
+        let mut samples = [0; 5];
+        for (i, value) in samples.iter_mut().enumerate() {
+            let offset = h::STATUS_START + ((i + h::CH_FIRST) * h::STATUS_ENTRY) as u32;
+            let mut rec = [0; h::STATUS_ENTRY];
+            let address = io.surface_at(offset, rec.len()).map_err(|_| 0x701u32)?;
+            io.bar2_read_bytes(address, &mut rec)
+                .map_err(|_| 0x702u32)?;
+            *value = h::decode(&rec).ok_or(0x710 | i as u32)?;
+        }
+        Ok(samples)
+    }
+
+    #[inline(never)]
+    fn poll(&mut self, io: &mut PmuIo<'_, '_>, gpu_id: u32) {
+        let saved = *field!(io, budget);
+        *field!(io, budget) = None;
+        let result = if field!(io, status_shape).is_some() {
+            Self::sample(io, gpu_id)
+        } else {
+            Err(0x500)
+        };
+        *field!(io, budget) = saved;
+        let celsius = match result {
+            // The independent maximum may straddle a temperature transition.
+            // Suppress that sample, then try again on the next tick.
+            Ok(data) => nv_rs_core::gpu::gv100_hbm_therm::validate(data).unwrap_or(0),
+            Err(code) => {
+                self.running = false;
+                unsafe { nv_rs_pmu_power_log(gpu_id, 84, code, 0, 0) };
+                0
+            }
+        };
+        crate::rmapi_node::publish_hbm_temperature(gpu_id, celsius);
+    }
+}
+
+/// Serialize a sparse group one object at a time. The channel SET buffer
+/// would otherwise consume several KiB of kernel stack.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stage_therm_entries<const N: usize>(
+    io: &mut PmuIo<'_, '_>,
+    start: u32,
+    mask: u32,
+    entry: fn(usize, &mut [u8; N]) -> bool,
+) -> bool {
+    let mut buf = [0; N];
+    let mut remaining = mask;
+    while remaining != 0 {
+        let slot = remaining.trailing_zeros();
+        remaining &= remaining - 1;
+        if !entry(slot as usize, &mut buf) {
+            return false;
+        }
+        let off = start + slot * N as u32;
+        if io.surface_at(off, N)
+            .and_then(|at| io.bar2_bytes(at, N, |i| black_box(buf[i])))
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Uploads `THERM_DEVICE[0]` (internal GPU TSENSE, `0x22`) and `THERM_CHANNEL[0..16]`
 /// (`0x23`, bound to `THERM_DEVICE[0]`) to `RM_PMU_UNIT_THERM` (`0x14`).
 ///
@@ -6664,9 +6806,11 @@ fn pmu_exec_volt_grp_rpc(
 /// which halts at `0x19b80` if `Therm.thermChannels[thermChannelIdx]` is absent.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
+fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32, hbm: bool) -> u32 {
+    use nv_rs_core::gpu::gv100_hbm_therm as h;
     let mut td_hdr = [0u8; pmu_volt::THERM_DEVICE_HDR_BYTES];
-    pmu_volt::write_therm_device_grp_hdr(&mut td_hdr, 0x01);
+    let devices = if hbm { h::DEVICE_MASK } else { 1 };
+    pmu_volt::write_therm_device_grp_hdr(&mut td_hdr, devices);
     let mut td_ent = [0u8; pmu_volt::THERM_DEVICE_ENTRY_BYTES];
     pmu_volt::write_therm_device_gpu_entry(&mut td_ent);
     if !pmu_stage_volt_group(
@@ -6675,6 +6819,14 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         pmu_volt::SS_SIZE_THERM_DEVICE_SET,
         &td_hdr,
         &td_ent,
+    ) {
+        return 0x86;
+    }
+    if hbm && !stage_therm_entries(
+        io,
+        pmu_volt::SS_OFF_THERM_DEVICE_SET + td_hdr.len() as u32,
+        devices & !1, // device 0 is already staged
+        h::device_entry,
     ) {
         return 0x86;
     }
@@ -6690,7 +6842,7 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         return td_st;
     }
 
-    let mask = (1u32 << pmu_volt::THERM_CHANNEL_SLOTS) - 1;
+    let mask = if hbm { h::CHANNEL_MASK } else { h::CORE_MASK };
     let mut tc_hdr = [0u8; pmu_volt::THERM_CHANNEL_HDR_BYTES];
     pmu_volt::write_therm_channel_grp_hdr(&mut tc_hdr, mask);
     if !pmu_stage_volt_group(
@@ -6702,21 +6854,13 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
     ) {
         return 0x87;
     }
-    let mut tc_ent = [0u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES];
-    pmu_volt::write_therm_channel_device_entry(&mut tc_ent, 0);
-    let mut slot = 0usize;
-    while slot < pmu_volt::THERM_CHANNEL_SLOTS {
-        let off = pmu_volt::SS_OFF_THERM_CHANNEL_SET
-            + (pmu_volt::THERM_CHANNEL_HDR_BYTES + slot * pmu_volt::THERM_CHANNEL_ENTRY_BYTES)
-                as u32;
-        let ok = io
-            .surface_at(off, tc_ent.len())
-            .and_then(|at| io.bar2_bytes(at, tc_ent.len(), |i| black_box(tc_ent[i])))
-            .is_ok();
-        if !ok {
-            return 0x87;
-        }
-        slot += 1;
+    if !stage_therm_entries(
+        io,
+        pmu_volt::SS_OFF_THERM_CHANNEL_SET + tc_hdr.len() as u32,
+        mask,
+        h::channel_entry,
+    ) {
+        return 0x87;
     }
     pmu_exec_unit_grp_rpc(
         io,
@@ -6958,7 +7102,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     // Upload THERM_DEVICE[0] (GPU TSENSE) + THERM_CHANNEL[0..16] before VOLT_LOAD so
     // PMGR's BA14HW / PWR_EQUATION_LEAKAGE evaluator (`0x19b72`) never halts after a
     // live voltage change.
-    let therm_st = runtime_pmu_therm_load(io, gpu_id);
+    let therm_st = runtime_pmu_therm_load(io, gpu_id, false);
     if therm_st != 0 {
         return (therm_st, 0x0800_0000 | (therm_st & 0xff));
     }

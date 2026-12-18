@@ -2727,6 +2727,8 @@ pub struct GpuFacts {
     /// GPU core temperature in whole degrees Celsius, 0 when unknown
     /// (`thermal_power::die_temperature_celsius`).
     pub temp_celsius: i32,
+    /// Verified PMU HBM2 MAX. Zero indicates no usable reading.
+    pub live_hbm_temp_celsius: u8,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,
     /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`)
@@ -3067,6 +3069,7 @@ impl GpuFacts {
             // 0 = unknown until a valid live hardware thermal reading arrives (#141 fail-safe:
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
+            live_hbm_temp_celsius: 0,
             gpu_initialized: false,
             uuid: [0; 16],
             gpu_name: [0; 64],
@@ -12879,7 +12882,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_INFO | CMD_THERMAL_POLICY_GET_CONTROL if gpu.is_gp100() => {
                 status::NOT_SUPPORTED
             }
-            CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
+            CMD_THERMAL_CHANNEL_GET_INFO
+                if gpu.is_gp100()
+                    || (gpu.is_gv100()
+                        && !crate::gpu::gv100_hbm_therm::valid(gpu.live_hbm_temp_celsius)) =>
+            {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
             }
             CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
@@ -12888,6 +12895,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info(params),
             CMD_THERMAL_CHANNEL_GET_INFO => crate::rmapi::nvml_ctrl::thermal_channel_info(params),
+            CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
+                crate::rmapi::nvml_ctrl::gv100_thermal_channel_status(
+                    gpu.temp_celsius,
+                    gpu.live_hbm_temp_celsius,
+                    params,
+                )
+            }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
             }
