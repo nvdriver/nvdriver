@@ -451,11 +451,13 @@ mod tests {
                 assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc0b7));
                 continue;
             }
-            if matches!(
-                profile.family,
-                crate::gpu::chip_arch::ArchFamily::Maxwell1
-                    | crate::gpu::chip_arch::ArchFamily::Maxwell2
-            ) {
+            if boot42_arch == 0x12 {
+                let want_nvdec = if boot42_impl == 6 { 0xb6b0 } else { 0xb0b0 };
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(want_nvdec));
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xd0b7));
+                continue;
+            }
+            if matches!(profile.family, crate::gpu::chip_arch::ArchFamily::Maxwell1) {
                 assert_eq!(map_class_for_arch(arch, 0xc3b0), None);
                 assert_eq!(map_class_for_arch(arch, 0xc3b7), None);
                 continue;
