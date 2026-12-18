@@ -149,7 +149,7 @@ impl MergedDwordTable {
             let Some(c) = it.next() else {
                 return false;
             };
-            if b.to_ascii_lowercase() != c.to_ascii_lowercase() {
+            if !b.eq_ignore_ascii_case(&c) {
                 return false;
             }
         }
