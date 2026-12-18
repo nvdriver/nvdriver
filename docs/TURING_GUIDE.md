@@ -45,11 +45,19 @@ Notes:
   TU102 for TU102/TU104/TU106 and TU116 for TU116/TU117. On the default `ga10x_gsp=1` path no external
   booter file is required. The `nvidia/tu102/gsp/booter_load-580.bin`-style paths belong to the non-default
   `gsp_bringup` path (`ga10x_gsp=0`).
-- **R580 only on Turing:** `gsp_abi` selects the wire protocol for the `gsp_bringup` path and is not read by
-  the default `ga10x_gsp=1` path; the GMCAPI `ga10x_gsp_rm` profiles (`615.71.09`, `620.x`) are AD10x-only
-  profiles. Turing `620` GSP-RM is not wired today — keep `ga10x_gsp=1 ga10x_gsp_rm=580` and use the R580
-  firmware. Trying `ga10x_gsp=0 gsp_abi=620` on a Turing card fails first open (for example `ETIMEDOUT` after
-  stage 2 on TU102); see [docs/DRIVER_PROFILES.md](DRIVER_PROFILES.md).
+- **R580 on the current tree:** `gsp_abi` selects the wire protocol for the `gsp_bringup` path and is not
+  read by the default `ga10x_gsp=1` path; the GMCAPI `ga10x_gsp_rm` profiles (`615.71.09`, `620.x`) are
+  AD10x-only on `master`. Turing `620` GSP-RM is not selectable on `master` — keep
+  `ga10x_gsp=1 ga10x_gsp_rm=580` and use the R580 firmware. Trying `ga10x_gsp=0 gsp_abi=620` on a Turing card
+  fails first open (for example `ETIMEDOUT` after stage 2 on TU102); see
+  [docs/DRIVER_PROFILES.md](DRIVER_PROFILES.md).
+- **Upstream #1818 GMCAPI stack (unmerged):** the upstream PR
+  [#1818](https://github.com/nvdriver/nvdriver/pull/1818) stack adds Turing GMCAPI profiles. On that stack,
+  `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` with the 620.73.04 Turing firmware and its bundled 580.196.07 booters
+  completed first open on a Quadro RTX 6000 (TU102) in a VFIO guest (GSP-RM 620.73.04 up, 24 GiB and
+  256 MiB BAR1 visible, BAR1 identity check pass, clean unbind/rmmod). 620.73.04 userspace (`nvidia-smi -L`,
+  CUDA, telemetry), unload/reload and soak were not yet tested, so treat Turing 620 as unvalidated until the
+  stack lands and those runs are recorded.
 - **Pass-through guests:** `gsp_passthru` / `gsp_primary` are auto-detected by default; VFIO guests need no
   special value.
 
@@ -183,7 +191,7 @@ load-time options (set them at `insmod` or in `/etc/modprobe.d/nvdriver.conf`).
 | `pci_target` | `*` | PCI address(es) the driver may bind (`0000:bb:dd.f`). Set one address during bring-up. |
 | `runtime_engines` | `1` | Runs the first-open bring-up and keeps the runtime engines live for `nvidia-smi`, CUDA and UVM. |
 | `ga10x_gsp` | `1` | Turing's GSP-RM path. Keep `1`; `0` selects the diagnostic `gsp_bringup` path. |
-| `ga10x_gsp_rm` | `580` | GMCAPI profiles are AD10x-only; keep `580` on Turing. |
+| `ga10x_gsp_rm` | `580` | GMCAPI profiles are AD10x-only on `master`; keep `580` on Turing there. On the unmerged #1818 stack, `620.73.04` selects the Turing 620 profile (see Section 2). |
 | `driver_version` | `auto` | On the default `ga10x_gsp=1` path this selects the GSP-RM release (`580.178.04` or `580.196.07`) and the reported NVIDIA version. Pin it to match your installed userspace. |
 | `gsp_abi` | `620` | Wire-protocol selector for the `gsp_bringup` path only; the default Turing path does not read it. |
 | `uvm_sysfs_compat` | `0` | With `1`, links `/sys/module/nvidia_uvm` when `nvidia_rs` owns major-195 nodes so CUDA's UVM presence probe succeeds (see Section 4). |
@@ -198,8 +206,9 @@ Turing-specific notes:
   pre-GSP Volta machinery and do **not** apply to Turing. On Turing, clocks, V/F and power are owned by
   GSP-RM firmware; the host-side clock surface is the VBIOS-clamped offset pair above plus routed NVML
   controls.
-- The Turing GMCAPI driver profiles (`ga10x_gsp_rm=615...`/`620...`) apply to AD10x only; on Turing they are
-  refused (for example `gmc: a GMCAPI driver profile is for AD10x only`). Keep the default 580 release.
+- On `master` the GMCAPI driver profiles (`ga10x_gsp_rm=615...`/`620...`) apply to AD10x only and are
+  refused on Turing (for example `gmc: a GMCAPI driver profile is for AD10x only`); keep the default 580
+  release. The unmerged upstream #1818 stack adds a Turing `620.73.04` profile (Section 2).
 - Other options listed in the README (`disable_ecc`, `force_p2p`, `unlock_tensor_fp32_acc`,
   `vram_limit_mb`, etc.) are documented there; this guide only lists the ones exercised on Turing.
 
@@ -303,9 +312,12 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
 
 ## 8. Known limitations on the current tree
 
-- **Turing `620` GSP-RM is not supported.** Use the default R580 path (`580.178.04`, or `580.196.07` with
-  `driver_version=580.196.07`). The `ga10x_gsp=0 gsp_abi=620` attempt fails first open with `ETIMEDOUT` on
-  TU102; `ga10x_gsp_rm` profiles are AD10x-only.
+- **Turing `620` GSP-RM is not selectable on current `master`.** Use the default R580 path (`580.178.04`, or
+  `580.196.07` with `driver_version=580.196.07`). The old `ga10x_gsp=0 gsp_abi=620` arm fails first open
+  with `ETIMEDOUT` on TU102, and `ga10x_gsp_rm` profiles are AD10x-only on `master`. The unmerged upstream
+  #1818 GMCAPI stack boots GSP-RM 620.73.04 on TU102 through `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` with
+  580.196.07 booters (Section 2); full 620.73.04 userspace, CUDA, telemetry, reload and soak validation is
+  still pending, so do not treat 620 on Turing as supported.
 - **Single managed allocations above 256 MiB fail** on Turing at the time of the CUDA matrix run: a
   `cuMemAllocManaged` request of 256 MiB + 4 KiB, 512 MiB, 1 GiB or 4 GiB returns CUDA error 999 with
   `rt UVM mmap ... rc=-12`, while 64/256 MiB succeed. Eager managed mappings are capped per request on that
@@ -351,7 +363,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
 | `Failed to initialize NVML: GPU access blocked by the operating system` | The NVIDIA userspace library did not see `/sys/module/nvidia/initstate == "live"`, usually because `nvidia_rs` does not own `/dev/nvidia*` or stock `nvidia` reloaded. Follow the namespace-launcher / modprobe steps in [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | Manual `insmod nvidia_rs.ko` fails with `File exists`, or your parameters were ignored | A `/dev/nvidia*` open auto-modprobed `nvidia_rs` with default options (after `install.sh` wrote the char-major alias). Stop holders, use `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF`, check `/sys/module/nvidia_rs/parameters/`, or temporarily add `install nvidia_rs /bin/false` to modprobe.d for manual loads. |
 | `rmmod nvidia_rs` reports the module is in use | A process still holds `/dev/nvidia*` (CUDA, `nvidia-smi`, containers, or a session node). Stop it, unbind the GPU first (`echo <bdf> > /sys/bus/pci/drivers/nvidia_rs/unbind`), then `rmmod nvidia_rs`. |
-| First open with `ga10x_gsp=0 gsp_abi=620` stops after stage 2 with `ETIMEDOUT`; or `ga10x_gsp_rm=615` is refused | Turing 620 GSP-RM is not wired and GMCAPI profiles are AD10x-only. Use the default `ga10x_gsp=1 ga10x_gsp_rm=580` with a 580 GSP-RM image. |
+| First open with `ga10x_gsp=0 gsp_abi=620` stops after stage 2 with `ETIMEDOUT`; or `ga10x_gsp_rm=615` is refused | The `gsp_bringup` 620 arm is not wired and GMCAPI profiles are AD10x-only on `master`. Use the default `ga10x_gsp=1 ga10x_gsp_rm=580` with a 580 GSP-RM image; the unmerged #1818 stack uses `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` instead (Section 2). |
 | `RM_MAP_MEMORY ... status=0x1f` during a second context or concurrent encoder | A video object was placed above the 256 MiB static BAR1 window. One context per process works; see Section 8 for the limitation and current workaround status. |
 | Cold boot halts with `booter-load ... mbox0 = 0xb` on a laptop/MX Turing part | Open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252) (reported on TU117M/TU116/TU106M). Desktop cards did not show it in the TU117 report. |
 | Any `Xid`, `Oops`, `BUG:` or hang | Stop the load, save `dmesg`, unload or reboot the guest, and report with the details from [docs/GPU_BRINGUP_GUIDE.md](GPU_BRINGUP_GUIDE.md) Section 6 (GPU PCI ID, kernel, userspace version, driver commit, logs). |
