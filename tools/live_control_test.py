@@ -180,13 +180,17 @@ def _gsp_firmware_installed(version):
         os.close(root_fd)
 
 
+# PROC_PID_INIT_INO (include/linux/proc_ns.h): the inode of the initial PID namespace, the same on every kernel
+_PROC_PID_INIT_INO = 0xEFFFFFFC
+
+
 def _in_initial_pid_namespace():
-    """Whether this process runs in the initial PID namespace, where /proc/1 is the init whose fs the firmware loader
-    uses (NSpid of /proc/self/status has one entry there, one per nesting level otherwise). False when unknown."""
-    for line in _read_optional_text(pathlib.Path('/proc/self/status'), '').splitlines():
-        if line.startswith('NSpid:'):
-            return len(line.split()) == 2
-    return False
+    """Whether /proc/1 is the init whose fs the firmware loader uses: the procfs mounted here shows that init only when
+    its PID 1 is in the initial PID namespace, and this process is there too. False when unknown."""
+    try:
+        return all(os.stat(f'/proc/{pid}/ns/pid').st_ino == _PROC_PID_INIT_INO for pid in ('1', 'self'))
+    except OSError:
+        return False
 
 
 def _gsp_firmware_installed_in(root_fd, release, version):
