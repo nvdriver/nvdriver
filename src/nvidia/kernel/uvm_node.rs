@@ -8846,6 +8846,7 @@ mod tests {
                     0x0080,
                     0xe0ac20,
                     false,
+                    &|_| false,
                 )
             }
             .is_ok()
@@ -9327,6 +9328,7 @@ mod tests {
                     0x0080,
                     0xe0ac20,
                     false,
+                    &|_| false,
                 )
             }
             .is_ok()
@@ -9551,6 +9553,7 @@ mod tests {
                     0x0080,
                     0xe0ac20,
                     false,
+                    &|_| false,
                 )
             }
             .is_ok()
@@ -9568,6 +9571,7 @@ mod tests {
                     nv_rs_core::rmapi::memory::CLASS_VIDEO,
                     0xed948f,
                     false,
+                    &|_| false,
                 )
             }
             .is_ok()
@@ -9802,6 +9806,7 @@ mod tests {
                     0x0080,
                     0xe0ac20,
                     false,
+                    &|_| false,
                 )
             }
             .is_ok()
@@ -9834,6 +9839,7 @@ mod tests {
                         nv_rs_core::rmapi::memory::CLASS_VIDEO,
                         0xed948f,
                         false,
+                        &|_| false,
                     )
                 }
                 .is_ok()

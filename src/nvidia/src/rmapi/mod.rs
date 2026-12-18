@@ -93,3 +93,6 @@ mod replay_tests;
 mod scrub_glue_tests;
 #[cfg(test)]
 mod server_tests;
+
+#[cfg(test)]
+mod semsurf_tests;

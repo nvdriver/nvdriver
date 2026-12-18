@@ -319,9 +319,8 @@ pub fn classify_mm_map_result(res: Result<(), (NvStatus, bool)>) -> Result<bool,
     }
 }
 
-/// Advances the FIFO after a successful `SEMAPHORE_SIGNAL` and defers on `BUSY_RETRY`
-/// or a synthetic `NO_MEMORY` input. `write_semsurf_value_in` preserves `BUSY_RETRY`
-/// from OS accesses and reports other failures as terminal `INVALID_STATE`.
+/// Advances the FIFO after a successful `SEMAPHORE_SIGNAL`, defers on transient
+/// semaphore errors, and reports a terminal error for an uncompletable signal.
 #[inline]
 pub fn classify_mm_signal_result(res: Result<(), NvStatus>) -> Result<bool, u32> {
     match res {

@@ -925,6 +925,14 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn supports_semsurf_callbacks(&self, _gpu: u32) -> bool {
+        !crate::ga10x_events::SEMSURF_KCB.is_stopped()
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn schedule_semsurf_work(&mut self) {
+        unsafe { crate::gsp_route::nv_rs_rmapi_engine_events_later() };
+    }
     fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
         read_kernel_callback_ex_ptr(addr)
     }
