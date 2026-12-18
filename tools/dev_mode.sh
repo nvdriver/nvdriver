@@ -16,7 +16,10 @@ fi
 
 case "${1:-status}" in
 on)
-    [ -f "$SRC_RULE" ] || { echo "missing udev rule: $SRC_RULE" >&2; exit 1; }
+    [ -f "$SRC_RULE" ] || {
+        echo "missing udev rule: $SRC_RULE" >&2
+        exit 1
+    }
     sudo install -m 644 "$SRC_RULE" "$RULE"
     sudo udevadm control --reload
     echo "development mode on (nodes become root-only at the next module load or boot)"
