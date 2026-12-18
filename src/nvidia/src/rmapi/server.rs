@@ -16,6 +16,7 @@ use crate::rmapi::abi;
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
 use crate::rmapi::control_access::PrivLevel;
 use crate::rmapi::control_table::ControlMethod;
+use crate::rmapi::ctrl_ext10;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
@@ -2213,6 +2214,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 version_store,
                 negotiated_version,
             );
+        }
+        // `embeddedParamCopyIn` checks NVENC UPDATE_INFO's timestamp buffer before the handle lookup and
+        // skips kernel callers and serialized requests.
+        if request.cmd == ctrl_ext10::CMD_CLS_A0BC_0101
+            && !caller.is_kernel()
+            && request.flags & CONTROL_FLAG_SERIALIZED == 0
+            && ctrl_ext10::nvenc_update_info_entries(params).is_none()
+        {
+            return status::INVALID_ARGUMENT;
         }
         let object = match self.control_target(request.client, request.object) {
             Ok(object) => object,

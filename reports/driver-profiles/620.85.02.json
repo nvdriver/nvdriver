@@ -357,7 +357,7 @@
   {
    "section": "functions",
    "id": "function:embeddedParamCopyIn",
-   "text": "`embeddedParamCopyIn` body changed (src/nvidia/src/kernel/rmapi/embedded_param_copy.c); cited in src/nvidia/src/gpu/gsp_pointer_controls.rs",
+   "text": "`embeddedParamCopyIn` body changed (src/nvidia/src/kernel/rmapi/embedded_param_copy.c); cited in src/nvidia/src/gpu/gsp_pointer_controls.rs, src/nvidia/src/rmapi/gpu_tests.rs, src/nvidia/src/rmapi/node.rs, src/nvidia/src/rmapi/server.rs",
    "blocking": true,
    "detail": "",
    "evidence": "613819df306d95fe"
