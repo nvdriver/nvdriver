@@ -4179,6 +4179,7 @@ impl Ga10xGsp {
                     self.pci,
                     &mut io,
                     nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen4,
+                    false,
                     sleep_us,
                 )
             {
