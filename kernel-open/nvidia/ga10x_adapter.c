@@ -70,27 +70,6 @@ const char *nv_rs_ga10x_gsp_rm(void)
     return want;
 }
 
-/* firmware_class.path (the loader's custom first search directory, empty when unset) into buf; false when unset or
- * unreadable */
-static bool nv_rs_fw_custom_path(char *buf, size_t len)
-{
-    struct file *f;
-    loff_t pos = 0;
-    ssize_t n;
-
-    f = filp_open("/sys/module/firmware_class/parameters/path", O_RDONLY, 0);
-    if (IS_ERR(f))
-        return false;
-    n = kernel_read(f, buf, len - 1, &pos);
-    filp_close(f, NULL);
-    if (n <= 0)
-        return false;
-    buf[n] = '\0';
-    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '/'))
-        buf[--n] = '\0';
-    return n > 0;
-}
-
 /* Whether a firmware file (path below the firmware directory, NUL-terminated) is installed, for
  * ga10x_gsp_rm=auto, without loading it. The directories are the ones request_firmware() reads directly, in its
  * order (fw_path[] of drivers/base/firmware_loader/main.c): firmware_class.path when set, then
@@ -107,24 +86,54 @@ static bool nv_rs_fw_custom_path(char *buf, size_t len)
 #define NV_RS_FW_SCOPED_INIT_FS 1
 #endif
 
-static bool nv_rs_fw_file_exists(const struct path *root, const char *full)
+/* Opens `full` read-only as the firmware loader opens a path: filp_open() under scoped_with_init_fs() from 7.3,
+ * else file_open_root() on `root` (the loader's own calls in kernel_read_file_from_path_initns). */
+static struct file *nv_rs_fw_open(const struct path *root, const char *full)
 {
-    struct path path;
-    bool found = false;
-    int err;
-
 #if defined(NV_RS_FW_SCOPED_INIT_FS)
+    struct file *f;
+
     (void)root;
     scoped_with_init_fs()
-        err = kern_path(full, LOOKUP_FOLLOW, &path);
+        f = filp_open(full, O_RDONLY, 0);
+    return f;
 #else
-    err = vfs_path_lookup(root->dentry, root->mnt, full, LOOKUP_FOLLOW, &path);
+    return file_open_root(root, full, O_RDONLY, 0);
 #endif
-    if (err == 0) {
-        found = d_is_reg(path.dentry);
-        path_put(&path);
-    }
+}
+
+static bool nv_rs_fw_file_exists(const struct path *root, const char *full)
+{
+    struct file *f = nv_rs_fw_open(root, full);
+    bool found;
+
+    if (IS_ERR(f))
+        return false;
+    found = S_ISREG(file_inode(f)->i_mode);
+    filp_close(f, NULL);
     return found;
+}
+
+/* firmware_class.path (the loader's custom first search directory, empty when unset) into buf; false when unset or
+ * unreadable. Read in the loader's view (`root`), as the images are, not through the caller's /sys: a process in
+ * another root could see another file there. */
+static bool nv_rs_fw_custom_path(const struct path *root, char *buf, size_t len)
+{
+    struct file *f;
+    loff_t pos = 0;
+    ssize_t n;
+
+    f = nv_rs_fw_open(root, "/sys/module/firmware_class/parameters/path");
+    if (IS_ERR(f))
+        return false;
+    n = kernel_read(f, buf, len - 1, &pos);
+    filp_close(f, NULL);
+    if (n <= 0)
+        return false;
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '/'))
+        buf[--n] = '\0';
+    return n > 0;
 }
 
 bool nv_rs_firmware_installed(const u8 *name);
@@ -155,10 +164,8 @@ bool nv_rs_firmware_installed(const u8 *name)
         kfree(custom);
         return false;
     }
-    if (!nv_rs_fw_custom_path(custom, PATH_MAX))
-        custom[0] = '\0';
 #if defined(NV_RS_FW_SCOPED_INIT_FS)
-    /* nv_rs_fw_file_exists() resolves under scoped_with_init_fs() */
+    /* nv_rs_fw_open() resolves under scoped_with_init_fs() */
 #elif defined(NV_RS_HAVE_USERSPACE_INIT_FS)
     get_fs_root(userspace_init_fs, &root);
 #else
@@ -166,6 +173,8 @@ bool nv_rs_firmware_installed(const u8 *name)
     get_fs_root(init_task.fs, &root);
     task_unlock(&init_task);
 #endif
+    if (!nv_rs_fw_custom_path(&root, custom, PATH_MAX))
+        custom[0] = '\0';
     for (i = 0; i < 5 && !found; i++) {
         for (j = 0; j < ARRAY_SIZE(suffixes) && !found; j++) {
             int n;

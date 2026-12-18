@@ -122,16 +122,25 @@ def _gsp_firmware_installed(version):
     # True or False when known; None when only images of unknown loader support are present, or when this process
     # cannot reproduce the loader's lookup (then its own view does not decide).
     release = os.uname().release
-    custom = _read_optional_text(pathlib.Path('/sys/module/firmware_class/parameters/path'), '').rstrip('\n/')
+    # firmware_class.path in the loader's view (init's root), as nv_rs_firmware_installed reads it
+    param = 'sys/module/firmware_class/parameters/path'
+    custom = _read_optional_text(pathlib.Path(_INIT_ROOT) / param, None)
+    if custom is None:
+        custom = _read_optional_text(pathlib.Path('/') / param, '')
+    custom = custom.rstrip('\n/')
     dirs = [f'/lib/firmware/updates/{release}', '/lib/firmware/updates', f'/lib/firmware/{release}', '/lib/firmware']
+    # a relative custom directory this process cannot place (init's working directory unknown) leaves only that one
+    # directory unknown: the standard ones are still searched, and an image found there decides
+    custom_unknown = False
     if custom:
         if custom.startswith('/') or not _kernel_opens_firmware_with_init_cwd(release):
             dirs.insert(0, custom)
         else:
             cwd = _init_cwd_in_root()
             if cwd is None:
-                return None
-            dirs.insert(0, f"{cwd.rstrip('/')}/{custom}")
+                custom_unknown = True
+            else:
+                dirs.insert(0, f"{cwd.rstrip('/')}/{custom}")
     names = [f'{ns}/{version}/gsp_{chip}.bin' for ns in ('nvidia', 'nvdriver') for chip in ('ga10x', 'tu10x')]
     supported, unknown = _firmware_suffixes()
     try:
@@ -153,6 +162,8 @@ def _gsp_firmware_installed(version):
         found = present(supported)
         if found is not False:
             return found
+        if custom_unknown:
+            return None
         return None if present(unknown) is not False else False
     finally:
         os.close(root_fd)
@@ -201,7 +212,14 @@ def main():
         struct.pack_into('<I', b, 0, ord('2'))
         call(fd, 210, b)
         exp_ver = bytes(b[8:]).split(b'\0')[0]
-        check(checks, 'version query', exp_ver in exp_vers)
+        if len(exp_vers) == 1:
+            check(checks, 'version query', exp_ver in exp_vers)
+        else:
+            # which default the driver must answer could not be established (firmware lookup not reproducible here):
+            # the answer is one of the candidates, but the exact version is not certified
+            names = '/'.join(v.decode() for v in exp_vers)
+            check(checks, f'version query (exact version indeterminate: {names})', exp_ver in exp_vers)
+            checks[-1]['indeterminate'] = True
         bad = bytearray(72)
         bad[8:12] = b'bad\0'
         expect_errno(checks, 'mismatched version EINVAL', lambda: call(fd, 210, bad), errno.EINVAL)
@@ -271,6 +289,8 @@ def main():
     report = {
         'scope': 'Live execution of isolated Rust control module, not GPU/CUDA behavior. No proprietary kernel implementation used by these ioctls.',
         'passed': bool(checks) and all(c['passed'] for c in checks),
+        # checks that passed without certifying their exact expectation
+        'indeterminate': [c['check'] for c in checks if c.get('indeterminate')],
         'checks': checks,
         'module_sha256': mod_sha,
         'loaded_module_version': _read_optional_text(pathlib.Path('/sys/module/nvidia_rs/version'), 'unknown'),

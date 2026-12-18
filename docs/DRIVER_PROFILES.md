@@ -43,8 +43,9 @@ Module parameter `ga10x_gsp_rm` (string; it needs `ga10x_gsp=1`, without which t
 - `<major>`, e.g. `615`: the newest compiled-in profile of that major.
 - `auto`: the newest compiled-in profile whose `nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin` are
   installed (looked up where `request_firmware()` reads directly: `firmware_class.path` when set,
-  `/lib/firmware/updates[/<kernel release>]`, `/lib/firmware[/<kernel release>]`, from the root of userspace's init;
-  the files are not loaded).
+  `/lib/firmware/updates[/<kernel release>]`, `/lib/firmware[/<kernel release>]`, as the loader opens them: absolute
+  paths from the root of userspace's init; from Linux 7.3 a relative `firmware_class.path` from init's working
+  directory; the files are not loaded).
 
 A release without a profile keeps the 580 path and logs the pipeline command. The selected profile is logged at
 load (`nvidia_rs: ga10x_gsp_rm=...: driver profile <release>`), with a warning when its report still has open items
