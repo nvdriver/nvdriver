@@ -1896,6 +1896,15 @@ pub enum GspBootMode {
     Fmc,
 }
 
+/// Which GMCAPI falcon command a chip family implements (`kgspLoadAndExecute*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GmcFalconCommand {
+    /// `EXEC_GENERIC_BOOTLOADER` — TU10x/TU11x/GA100.
+    GenericBl,
+    /// `EXEC_HS_BINARY` — GA10x/AD10x and later.
+    HsBinary,
+}
+
 impl GspFirmwareChipFamily {
     /// Returns the hardware boot mechanism for this GSP-RM family, or `None` for `Null`.
     pub const fn boot_mode(self) -> Option<GspBootMode> {
@@ -1926,6 +1935,24 @@ impl GspFirmwareChipFamily {
     /// `bScrubberUcodeSupported` (ogkm `g_kernel_gsp_nvoc.c`): AD102–AD107 only in 580/615/620.
     pub const fn scrubber_ucode(self) -> bool {
         matches!(self, Self::Ad10x)
+    }
+
+    /// LibOS major for GMCAPI log region tables: 2 on Turing/GA100, 3 elsewhere.
+    pub const fn libos_version(self) -> u8 {
+        if self.libos2() {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// GMCAPI falcon command this family runs: GenericBl on LibOS2 falcons, HsBinary otherwise.
+    pub const fn gmc_falcon_command(self) -> GmcFalconCommand {
+        if self.libos2() {
+            GmcFalconCommand::GenericBl
+        } else {
+            GmcFalconCommand::HsBinary
+        }
     }
 
     /// Resolves the 580.178.04 `nv_firmware_chip_family_t` from a decoded [`super::chip_arch::BootId`].

@@ -2125,8 +2125,8 @@ impl Ga10xGpu {
                 let mut p = [0u8; 24];
                 let _ = fw::wr64(&mut p, 0x00, pa);
                 let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-                let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
-                let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
+                let _ = fw::wr32(&mut p, 0x10, nv_rs_core::gpu::kchan::ADDR_FBMEM);
+                let _ = fw::wr32(&mut p, 0x14, nv_rs_core::gpu::kchan::MEMORY_UNCACHED);
                 let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
                 let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
                 let note_rc = match rc {

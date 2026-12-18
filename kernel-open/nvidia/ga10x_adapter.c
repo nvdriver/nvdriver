@@ -44,9 +44,9 @@ MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored 
 static char *ga10x_gsp_rm = "580";
 module_param(ga10x_gsp_rm, charp, 0444);
 MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178.04, default); a release with a "
-                 "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_ga10x.bin); "
-                 "its major (615: the newest profile of it); or auto (the newest profile whose firmware is "
-                 "installed). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
+                 "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_{ga10x,tu10x}.bin); "
+                 "its major (615: the newest profile of it); or auto (the newest profile whose GA10x pair is "
+                 "installed; Turing needs an explicit release). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
 
 bool nv_rs_ga10x_gsp_enabled(void);
 bool nv_rs_ga10x_gsp_enabled(void)

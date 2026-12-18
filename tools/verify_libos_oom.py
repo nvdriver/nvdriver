@@ -19,12 +19,17 @@ def main():
     fixture = root / 'tests/file-cleanup/libos_oom_fixture.rs'
     text = source.read_text()
     method = re.search(r'^    fn libos_init\([^{}]*\{.*?^    \}', text, re.M | re.S)
-    logs = re.search(r'^const LOGS_GMC:.*?^\];', text, re.M | re.S)
-    if method is None or logs is None:
-        raise RuntimeError('Actual native LibOS method/log table missing')
+    # the per-LibOS-version log tables (each ends at the first line ending in `;`) and their selector
+    logs = [re.search(rf'^const {name}:.*?;$', text, re.M | re.S) for name in ('LOGS_GMC_LIBOS2', 'LOGS_GMC_LIBOS3')]
+    # the methods libos_init calls besides the fixture's stand-ins
+    helpers = [re.search(rf'^    fn {name}\(.*?^    \}}', text, re.M | re.S)
+               for name in ('logs_gmc', 'stat_queue_offset_gmc')]
+    if method is None or None in logs or None in helpers:
+        raise RuntimeError('Actual native LibOS method/log tables/helpers missing')
     extra = re.search(r'^    fn append_oom_report\([^{}]*\{.*?^    \}', text, re.M | re.S)
     # Absence is allowed only to execute the original missing-buffer regression.
-    code = logs[0] + '\nimpl Ga10xGsp {\n' + method[0] + '\n' + (extra[0] if extra else '') + '\n}\n'
+    code = ('\n'.join(m[0] for m in logs) + '\nimpl Ga10xGsp {\n' + '\n'.join(m[0] for m in helpers) + '\n'
+            + method[0] + '\n' + (extra[0] if extra else '') + '\n}\n')
     build = subprocess.run(['cargo', 'build', '--offline', '-p', 'nv-rs-core', '--message-format=json'],
                            cwd=root, text=True, capture_output=True)
     print(build.stderr, end='')

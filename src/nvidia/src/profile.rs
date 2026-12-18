@@ -17,13 +17,14 @@
 //!
 //! Selection API: [`request`] parses a `ga10x_gsp_rm` value (`580` keeps the 580.178.04 path, no profile;
 //! `<release>` an exact profile, `<major>` the newest profile of that major, `auto` the newest profile whose
-//! firmware is installed, which the caller checks) and [`select`] makes the result the profile in effect
+//! GA10x firmware pair is installed, which the caller checks) and [`select`] makes the result the profile in effect
 //! ([`active`]). The kernel calls [`select`] once at module load from the `ga10x_gsp_rm` module parameter
 //! (`nv_rs_profile_select`); without one no profile is active and the module runs the 580.178.04 path.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::gpu::class_list_gmc::Eng;
+use crate::gpu::gsp_image::{FirmwareContainer, GspFwRelease};
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::abi::Identity;
 use crate::rmapi::control_table::ControlMethod;
@@ -44,7 +45,7 @@ pub struct DriverProfile {
     pub layout: Layout,
     pub keys: &'static gmc_keys::Keys,
     pub tables: Tables,
-    /// The CPU-RM class database per AD10x chip (`gpuBuildClassDB`).
+    /// The CPU-RM class database per chip (`gpuBuildClassDB`).
     pub class_db: &'static [ChipClasses],
     pub uvm: Uvm,
     pub rusd: Rusd,
@@ -78,21 +79,60 @@ impl DriverProfile {
     }
 }
 
-/// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
+/// GSP-RM image and boot ucodes of one firmware container (NUL-terminated, for `request_firmware`).
+pub struct FirmwareSet {
+    pub gsp: &'static [u8],
+    pub ucodes: &'static [u8],
+}
+
+/// Bundled Turing Booter image set (`tools/extract_gsp_bindata.py::turing_booters_match`).
+///
+/// Named after the OGKM bindata release whose Load/Unload bytes the profile's Booters equal — not the
+/// GSP-RM container release.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BooterSet {
+    /// Bundled 580.178.04 TU102/TU116 Booters (615.71.09).
+    Bundled580_178_04 = 1,
+    /// Bundled 580.196.07 TU102/TU116 Booters (620.73.04 / 620.85.02 / 621.73.03).
+    Bundled580_196_07 = 2,
+}
+
+impl BooterSet {
+    /// The [`GspFwRelease`] variant that names the same bundled images.
+    pub const fn gsp_fw_release(self) -> GspFwRelease {
+        match self {
+            Self::Bundled580_178_04 => GspFwRelease::V580_178_04,
+            Self::Bundled580_196_07 => GspFwRelease::V580_196_07,
+        }
+    }
+}
+
+/// Per-container and GB20x FSP/FMC firmware path names for one release.
 ///
 /// `gsp_fmc_gb20x` / `gsp_bootloader_gb20x` are the GB20x FSP/FMC names (`nvidia/gb202/gsp/...`). Empty when the
 /// release has no GB20x FMC path; callers must fail rather than invent a path.
 pub struct Firmware {
-    pub gsp_ga10x: &'static [u8],
-    pub ucodes_ga10x: &'static [u8],
+    pub tu10x: FirmwareSet,
+    pub ga10x: FirmwareSet,
     pub gsp_fmc_gb20x: &'static [u8],
     pub gsp_bootloader_gb20x: &'static [u8],
+    /// Bundled Booter set whose TU102/TU116 Load/Unload equal this release's OGKM images
+    /// (`tools/extract_gsp_bindata.py::turing_booters_match`). `None` → a Turing GPU cannot boot the profile.
+    pub tu_booters: Option<BooterSet>,
 }
 
 impl Firmware {
-    /// Whether a GMCAPI profile with this firmware and FMC layout may boot `family` (AD10x always; GB20x needs
-    /// non-empty FMC/bootloader names and a usable `fmc` (`bytes != 0`), so a 615 profile cannot receive a 620 FMC
-    /// layout).
+    pub const fn for_container(&self, container: FirmwareContainer) -> &FirmwareSet {
+        match container {
+            FirmwareContainer::Tu10x => &self.tu10x,
+            FirmwareContainer::Ga10x => &self.ga10x,
+        }
+    }
+
+    /// Whether a GMCAPI profile with this firmware and FMC layout may boot `family` (Turing needs a Booter set;
+    /// AD10x always; GB20x needs non-empty FMC/bootloader names and a usable `fmc` (`bytes != 0`), so a 615 profile
+    /// cannot receive a 620 FMC layout).
     pub fn admits(
         &self,
         family: crate::gpu::gsp_boot::GspFirmwareChipFamily,
@@ -106,6 +146,7 @@ impl Firmware {
                     && !self.gsp_bootloader_gb20x.is_empty()
                     && fmc.bytes != 0
             }
+            F::Tu10x | F::Tu11x => self.tu_booters.is_some(),
             _ => false,
         }
     }

@@ -271,13 +271,27 @@ fw_file_exists() { # fw_file_exists KVER RELATIVE_PATH
     return 1
 }
 
+# The GSP firmware container of PCI_BDF's chip by PCI device ID (nv-firmware.h): tu10x for TU10x/TU11x and GA100
+# (0x1e00-0x21ff), ga10x from GA10x on (0x2200 and up); nothing when the device is unreadable or older.
+nv_rs_fw_container() { # nv_rs_fw_container PCI_BDF
+    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$1/device" dev
+    [ -r "${dev_file}" ] || return 0
+    dev=$(( $(cat "${dev_file}" 2>/dev/null || echo 0) ))
+    if [ "${dev}" -ge $((0x1e00)) ] && [ "${dev}" -le $((0x21ff)) ]; then
+        echo tu10x
+    elif [ "${dev}" -ge $((0x2200)) ]; then
+        echo ga10x
+    fi
+}
+
 # Prints the firmware files of the release that are missing (empty for 580: its files are checked per chip by
-# the callers). 615: GSP-RM and its ucodes, both required on AD10x (src/nvidia/kernel/ga10x_gsp.rs,
-# RmFetchGspRmImages), installed by the 615 driver itself.
-nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE
-    local fw
+# the callers). 615 form: GSP-RM and its ucodes of PCI_BDF's container (ga10x when the device is not known), both
+# required (src/nvidia/kernel/ga10x_gsp.rs, RmFetchGspRmImages), installed by the release's driver itself.
+nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE PCI_BDF
+    local fw container
     [ "$2" = 615 ] || return 0
-    for fw in gsp_ga10x.bin ucodes_ga10x.bin; do
+    container="$(nv_rs_fw_container "$4")"
+    for fw in "gsp_${container:-ga10x}.bin" "ucodes_${container:-ga10x}.bin"; do
         nv_rs_fw_problem "$1" "nvidia/$3/${fw}" "nvidia/$3/${fw}"
     done
 }
@@ -416,7 +430,7 @@ nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
 # (`580.196.07` for 580.196.07 except GA100 whose bundled Booters are 580.178.04-only, and
 # `580.178.04` for all other 580.x releases; see ga10x_gsp.rs and gsp_ucode.rs).
 nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
-    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 name rc unknown=0
+    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 name rc unknown=0 container
     local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/${bdf}/device"
     local names=(gsp_ga10x.bin gsp_tu10x.bin)
     case "${ver}" in
@@ -425,15 +439,13 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
     esac
     if [ -r "${dev_file}" ]; then
         dev_id=$(( $(cat "${dev_file}" 2>/dev/null || echo 0) ))
-        if [ "${dev_id}" -ge $((0x2080)) ] && [ "${dev_id}" -le $((0x20ff)) ]; then
-            names=(gsp_tu10x.bin)
-            [ "${fw_ver}" = "580.196.07" ] && fw_ver="580.178.04"
-        elif [ "${dev_id}" -ge $((0x1e00)) ] && [ "${dev_id}" -le $((0x21ff)) ]; then
-            names=(gsp_tu10x.bin)
-        elif [ "${dev_id}" -ge $((0x2200)) ]; then
-            names=(gsp_ga10x.bin)
+        # GA100
+        if [ "${dev_id}" -ge $((0x2080)) ] && [ "${dev_id}" -le $((0x20ff)) ] && [ "${fw_ver}" = "580.196.07" ]; then
+            fw_ver="580.178.04"
         fi
     fi
+    container="$(nv_rs_fw_container "${bdf}")"
+    [ -n "${container}" ] && names=("gsp_${container}.bin")
     for name in "${names[@]}"; do
         rc=0
         fw_file_exists "${kver}" "nvidia/${fw_ver}/${name}" || rc=$?

@@ -232,7 +232,7 @@ pub fn can_send(io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus
 /// `kfspSendPacket_GH100`: writes one packet into the FSP's EMEM and rings the queue.
 pub fn send(io: &mut impl RegisterIo, packet: &[u8]) -> core::result::Result<(), NvStatus> {
     if packet.is_empty() || packet.len() > CHANNEL_BYTES || !packet.len().is_multiple_of(4) {
-        return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
+        return Err(NvStatus::INVALID_ARGUMENT);
     }
     io.write32(EMEMC, EMEMC_AINCW)?;
     for w in packet.as_chunks::<4>().0 {

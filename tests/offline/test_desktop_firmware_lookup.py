@@ -106,7 +106,7 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
     """The callers keep fw_file_exists' distinction: a firmware present only compressed, with unknown support, is
     reported as such in their final message, not as missing."""
 
-    def run_checks(self, files, script):
+    def run_checks(self, files, script, device="0x2684"):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "firmware").mkdir()
@@ -114,7 +114,7 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
                 (work / "firmware" / relative).parent.mkdir(parents=True, exist_ok=True)
                 (work / "firmware" / relative).touch()
             (work / "pci/0000:01:00.0").mkdir(parents=True)
-            (work / "pci/0000:01:00.0/device").write_text("0x2684\n")
+            (work / "pci/0000:01:00.0/device").write_text(device + "\n")
             return subprocess.run(
                 ["bash", "-c", '. "$1"; export NV_RS_FIRMWARE_DIR="$2/firmware" NV_RS_FW_CLASS_PATH="" '
                  'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + script, "x",
@@ -122,10 +122,17 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
 
     def test_release_firmware(self):
         result = self.run_checks(["nvidia/615.71.09/gsp_ga10x.bin.zst"],
-                                 'nv_rs_release_fw_missing 0.0.0-x 615 615.71.09')
+                                 'nv_rs_release_fw_missing 0.0.0-x 615 615.71.09 0000:01:00.0')
         self.assertIn("nvidia/615.71.09/gsp_ga10x.bin (only compressed", result.stdout)
         self.assertIn("nvidia/615.71.09/ucodes_ga10x.bin (missing)", result.stdout)
         self.assertNotIn("gsp_ga10x.bin (missing)", result.stdout)
+
+    def test_release_firmware_of_the_turing_container(self):
+        """A Turing target (TU104, 10de:1e87) needs the TU10x pair; the AD10x pair does not stand in for it."""
+        files = ["nvidia/620.73.04/gsp_ga10x.bin", "nvidia/620.73.04/ucodes_ga10x.bin",
+                 "nvidia/620.73.04/gsp_tu10x.bin"]
+        result = self.run_checks(files, 'nv_rs_release_fw_missing 0.0.0-x 615 620.73.04 0000:01:00.0', "0x1e87")
+        self.assertEqual(result.stdout, " nvidia/620.73.04/ucodes_tu10x.bin (missing)")
 
     def test_cold_boot_ucode(self):
         ucode = ["nvidia/ad102/gsp/" + n for n in ("bootloader-580.bin.zst", "booter_load-580.bin",

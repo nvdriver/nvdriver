@@ -1,7 +1,7 @@
 //! Execute the actual native LibOS builder against dirty, faultable CPU backing.
 extern crate nv_rs_core;
 use nv_rs_core::dma::BackendError as Errno;
-use nv_rs_core::gpu::{ga10x_gsp as fw, gsp_gmc};
+use nv_rs_core::gpu::{ga10x_gsp as fw, gsp_boot::GspFirmwareChipFamily, gsp_gmc};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ptr;
@@ -82,16 +82,17 @@ struct Ga10xGsp {
     shm_bytes: usize,
     queues: fw::Queues,
     gmc: bool,
-    turing: bool,
+    fw_family: GspFirmwareChipFamily,
 }
 impl Ga10xGsp {
-    fn tu_falcons(&self) -> bool { self.turing }
+    fn tu_falcons(&self) -> bool { fw::uses_tu_falcons(self.fw_family) }
     fn queues_init_gmc(&mut self) -> Result<(), i32> { self.dma.step() }
     fn note(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
 }
 include!("libos_oom_production.inc");
 
-fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
+fn run(profile: Option<usize>, fw_family: GspFirmwareChipFamily, fail: usize) -> usize {
+    let turing = fw::is_turing(fw_family);
     nv_rs_core::profile::select(profile);
     let state = Rc::new(RefCell::new(State { fail, ..Default::default() }));
     let mut scratch = vec![0x5a; fw::MAX_ELEMENT_BYTES];
@@ -99,7 +100,7 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
         dma: LinuxDma(state.clone()), libos: DmaBuf::default(), logs: [DmaBuf::default(); 8],
         shm: DmaBuf::default(), rmargs: DmaBuf::default(), oom_report: DmaBuf::default(),
         elem: scratch.as_mut_ptr(), shm_cpu: ptr::null_mut(), shm_bytes: 0,
-        queues: fw::Queues::new(QUEUE_BYTES), gmc: profile.is_some(), turing,
+        queues: fw::Queues::new(QUEUE_BYTES), gmc: profile.is_some(), fw_family,
     };
     let result = g.libos_init();
     let s = state.borrow();
@@ -109,7 +110,8 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
     } else {
         assert_eq!(result, Ok(()));
         let args = &s.pages[&g.libos.addr()];
-        let logs = if profile.is_some() { LOGS_GMC.len() } else if turing { 2 } else { 3 };
+        // LibOS2 (Turing): LOGINIT, LOGRM; LibOS3: the 580 path's three, a GMCAPI profile's eight
+        let logs = if turing { 2 } else if profile.is_some() { 8 } else { 3 };
         let rmarg = &args[logs * 32..(logs + 1) * 32];
         assert_eq!(fw::rd64(rmarg, 0).unwrap(), fw::libos_id8(b"RMARGS"));
         assert_eq!(fw::rd64(rmarg, 8).unwrap(), g.rmargs.addr());
@@ -135,10 +137,10 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
 fn main() {
     let mut runs = 0;
     for profile in core::iter::once(None).chain((0..nv_rs_core::profile::PROFILES.len()).map(Some)) {
-        for turing in [false, true] {
-            let calls = run(profile, turing, 0);
+        for family in [GspFirmwareChipFamily::Ad10x, GspFirmwareChipFamily::Tu10x] {
+            let calls = run(profile, family, 0);
             runs += 1;
-            for fail in 1..=calls { run(profile, turing, fail); runs += 1; }
+            for fail in 1..=calls { run(profile, family, fail); runs += 1; }
         }
     }
     nv_rs_core::profile::select(None);
