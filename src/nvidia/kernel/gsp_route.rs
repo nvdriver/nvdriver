@@ -2798,7 +2798,14 @@ pub(crate) fn pre(
             wr(top, 28, st);
             return Some(0);
         }
-        0x2080_3d03 | 0x2080_3d07 => {
+        0x2080_3d03 => {
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS (`0x2080_3d07`, 1 B): stock
+        // `_nv058352rm` zeroes the status byte and returns OK (like `zero_and_return(1)`).
+        0x2080_3d07 if !params.is_empty() => {
+            params[0] = 0;
             wr(top, 28, 0);
             return Some(0);
         }
@@ -19681,5 +19688,118 @@ mod tests {
             assert_eq!(rd(&sent, 16), size as u32);
             assert_eq!(&sent[H..], &want_params[..]);
         }
+    }
+
+    /// Host-side `NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS` (`0x2080_3d07`, 1 B):
+    /// stock's CPU-RM handler `_nv058352rm` zeroes the reply byte and returns OK
+    /// (`ctrl_ext7::CMD_SUBDEV_3D07` -> `zero_and_return(params, 1, OK)`). The GSP-RM route
+    /// answers this OS_UNIX control on the host (GSP-RM never handles it) and must publish
+    /// the same 0 status instead of leaving the caller's byte untouched.
+    #[test]
+    fn os_unix_vidmem_persistence_status_zeroes_reply_byte() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0011u32;
+        let owner = 0x7711u64;
+        let client = 0xc1e0_0011u32;
+        let subdev = 0x2080_0011u32;
+        let mut node = Node::new();
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, 0x2080_3d07);
+        wr(&mut top, 24, 1);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut params = [0xffu8; 1];
+        let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let r = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut params,
+                    &mut [],
+                );
+                drop_client(gpu, client);
+                r
+            })
+        });
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0);
+        assert_eq!(params, [0], "persistence status reply byte must be zeroed");
+    }
+
+    /// `0x2080_3d03` is an OK-only host-side control (no output): its caller byte stays as sent.
+    #[test]
+    fn os_unix_3d03_keeps_caller_byte() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0012u32;
+        let owner = KERNEL_MODESET_OWNER;
+        let client = 0xc1e0_0012u32;
+        let subdev = 0x2080_0012u32;
+        let mut node = Node::new();
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, 0x2080_3d03);
+        wr(&mut top, 24, 1);
+        let mut params = [0xffu8; 1];
+        let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let r = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut params,
+                    &mut [],
+                );
+                drop_client(gpu, client);
+                r
+            })
+        });
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0);
+        assert_eq!(params, [0xff]);
     }
 }
