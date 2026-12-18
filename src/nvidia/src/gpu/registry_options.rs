@@ -14,6 +14,11 @@ pub const MAX_MERGED_KEY_LEN: usize = 128;
 /// Backing byte arena for whitespace-stripped NUL-terminated key names inside [`MergedDwordTable`].
 pub const MERGED_NAME_ARENA_BYTES: usize = 3072;
 
+const PREC_BUILTIN: u8 = 0;
+const PREC_GLOBAL: u8 = 1;
+const PREC_PER_DEVICE: u8 = 2;
+const PREC_ENFORCED: u8 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MergedSlot {
     off: u16,
@@ -21,7 +26,8 @@ struct MergedSlot {
     len: u16,
     value: u32,
     from_user: u8,
-    _pad: [u8; 3],
+    precedence: u8,
+    _pad: [u8; 2],
 }
 
 impl MergedSlot {
@@ -30,7 +36,8 @@ impl MergedSlot {
         len: 0,
         value: 0,
         from_user: 0,
-        _pad: [0; 3],
+        precedence: 0,
+        _pad: [0; 2],
     };
 }
 
@@ -122,17 +129,51 @@ impl MergedDwordTable {
 
     /// Inserts or updates a built-in boot registry key (case-insensitively).
     pub fn push_builtin(&mut self, name: &[u8], value: u32) -> bool {
-        self.upsert(name, value, false)
+        self.upsert(name, value, false, PREC_BUILTIN)
+    }
+
+    /// Enforces a driver-policy built-in key after user options are merged (for example,
+    /// keeping `RMEnableEcc=0` authoritative when `disable_ecc=1` is enabled so `SET_REGISTRY`,
+    /// RMAPI attach, and UVM cannot disagree).
+    ///
+    /// Returns `Some(previous_value)` when a user-supplied assignment had requested a different
+    /// value for the same key.
+    pub fn enforce_builtin(&mut self, name: &[u8], value: u32) -> Option<u32> {
+        let trimmed = before_nul(name);
+        let stripped_len = strip_spaces(trimmed).count();
+        if stripped_len == 0 || stripped_len > MAX_MERGED_KEY_LEN {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < self.len {
+            if self.matches_slot(&self.entries[i], stripped_len, trimmed) {
+                let overridden = (self.entries[i].from_user != 0 && self.entries[i].value != value)
+                    .then_some(self.entries[i].value);
+                self.entries[i].value = value;
+                self.entries[i].from_user = 0;
+                self.entries[i].precedence = PREC_ENFORCED;
+                return overridden;
+            }
+            i += 1;
+        }
+        let _ = self.upsert(name, value, false, PREC_ENFORCED);
+        None
     }
 
     /// Applies global `NVreg_RegistryDwords` and BDF-matched `NVreg_RegistryDwordsPerDevice`
     /// on top of any built-in keys already in the table.
     ///
-    /// Later entries override earlier entries of the same key (case-insensitively), matching
-    /// stock `RmWriteRegistryDword` + `RmPackageRegistry` precedence (per-device > global > built-in).
+    /// Per-device assignments are inserted ahead of global assignments so matching per-device
+    /// entries cannot be crowded out by a large global option list while preserving stock
+    /// precedence (per-device > global > built-in, and later entries within the same tier win).
     pub fn apply_user_options(&mut self, global: &[u8], per_device: &[u8], device: PciAddress) {
-        for_each_device_dword(global, per_device, device, |name, value| {
-            if !self.upsert(name, value, true) {
+        for_each_matching_per_device_dword(per_device, device, |name, value| {
+            if !self.upsert(name, value, true, PREC_PER_DEVICE) {
+                self.skipped += 1;
+            }
+        });
+        for_each_global_dword(global, |name, value| {
+            if !self.upsert(name, value, true, PREC_GLOBAL) {
                 self.skipped += 1;
             }
         });
@@ -156,7 +197,7 @@ impl MergedDwordTable {
         it.next().is_none()
     }
 
-    fn upsert(&mut self, raw_name: &[u8], value: u32, from_user: bool) -> bool {
+    fn upsert(&mut self, raw_name: &[u8], value: u32, from_user: bool, precedence: u8) -> bool {
         let trimmed = before_nul(raw_name);
         let stripped_len = strip_spaces(trimmed).count();
         if stripped_len == 0 || stripped_len > MAX_MERGED_KEY_LEN {
@@ -165,7 +206,13 @@ impl MergedDwordTable {
         let mut i = 0usize;
         while i < self.len {
             if self.matches_slot(&self.entries[i], stripped_len, trimmed) {
+                if self.entries[i].precedence > precedence {
+                    // A higher-precedence tier (e.g. per-device or enforced policy) already set
+                    // this key; ignore lower-precedence overwrites without counting as dropped.
+                    return true;
+                }
                 self.entries[i].value = value;
+                self.entries[i].precedence = precedence;
                 if from_user {
                     self.entries[i].from_user = 1;
                 }
@@ -190,7 +237,8 @@ impl MergedDwordTable {
             len: needed as u16,
             value,
             from_user: u8::from(from_user),
-            _pad: [0; 3],
+            precedence,
+            _pad: [0; 2],
         };
         self.len += 1;
         true
@@ -306,20 +354,18 @@ pub fn parse_pci_address(input: &[u8]) -> Option<PciAddress> {
     })
 }
 
-/// Iterates every user-supplied `(raw_name, dword_value)` applying to `device`:
-/// first all valid global `NVreg_RegistryDwords`, then BDF-matched entries from
-/// `NVreg_RegistryDwordsPerDevice` (skipping `pci=...` selectors and resetting the
-/// active target on any malformed, empty, invalid, or non-matching `pci` selector).
-pub fn for_each_device_dword<F: FnMut(&[u8], u32)>(
-    global: &[u8],
-    per_device: &[u8],
-    device: PciAddress,
-    mut visit: F,
-) {
+fn for_each_global_dword<F: FnMut(&[u8], u32)>(global: &[u8], mut visit: F) {
     for (name, option) in assignments(global) {
         let value = parse_number(&mut strip_spaces(option).peekable(), 0).0;
         visit(name, value);
     }
+}
+
+fn for_each_matching_per_device_dword<F: FnMut(&[u8], u32)>(
+    per_device: &[u8],
+    device: PciAddress,
+    mut visit: F,
+) {
     let mut matches_device = false;
     for token in per_device.split(|&byte| byte == b';') {
         let mut parts = token.split(|&byte| byte == b'=');
@@ -349,6 +395,20 @@ pub fn for_each_device_dword<F: FnMut(&[u8], u32)>(
             visit(name, value);
         }
     }
+}
+
+/// Iterates every user-supplied `(raw_name, dword_value)` applying to `device`:
+/// first all valid global `NVreg_RegistryDwords`, then BDF-matched entries from
+/// `NVreg_RegistryDwordsPerDevice` (skipping `pci=...` selectors and resetting the
+/// active target on any malformed, empty, invalid, or non-matching `pci` selector).
+pub fn for_each_device_dword<F: FnMut(&[u8], u32)>(
+    global: &[u8],
+    per_device: &[u8],
+    device: PciAddress,
+    mut visit: F,
+) {
+    for_each_global_dword(global, &mut visit);
+    for_each_matching_per_device_dword(per_device, device, visit);
 }
 
 #[cfg(test)]
@@ -424,18 +484,19 @@ mod tests {
         assert_eq!(table.skipped(), 0);
         assert_eq!(table.len(), 6);
         assert_eq!(table.user_entries(), 5);
-        // Canonical built-in names are kept when overridden in place.
+        // Canonical built-in names are kept when overridden in place; per-device entries
+        // are inserted ahead of global-only entries so per-device keys reserve table capacity.
         assert_eq!(table.name_nul(0), b"RMSecBusResetEnable\0");
         assert_eq!(table.value(0), 1);
         assert_eq!(table.name_nul(1), b"RmLogonRC\0");
         assert_eq!(table.value(1), 0);
         assert_eq!(table.name_nul(2), b"EnableResizableBar\0");
         assert_eq!(table.value(2), 0);
-        assert_eq!(table.name_nul(3), b"RMBlcg\0");
+        assert_eq!(table.name_nul(3), b"rmblcg\0");
         assert_eq!(table.value(3), 1);
-        assert_eq!(table.name_nul(4), b"RMElcg\0");
+        assert_eq!(table.name_nul(4), b"RMSlcg\0");
         assert_eq!(table.value(4), 2);
-        assert_eq!(table.name_nul(5), b"RMSlcg\0");
+        assert_eq!(table.name_nul(5), b"RMElcg\0");
         assert_eq!(table.value(5), 2);
 
         let expected_size = 8
@@ -443,10 +504,52 @@ mod tests {
             + b"RMSecBusResetEnable\0".len()
             + b"RmLogonRC\0".len()
             + b"EnableResizableBar\0".len()
-            + b"RMBlcg\0".len()
-            + b"RMElcg\0".len()
-            + b"RMSlcg\0".len();
+            + b"rmblcg\0".len()
+            + b"RMSlcg\0".len()
+            + b"RMElcg\0".len();
         assert_eq!(table.packed_size(), expected_size);
+    }
+
+    #[test]
+    fn per_device_entries_reserve_capacity_before_global_overflow() {
+        let mut table = MergedDwordTable::new();
+        assert!(table.push_builtin(b"RmLogonRC\0", 1));
+
+        let mut global = std::string::String::new();
+        for i in 0..(MAX_MERGED_ENTRIES + 4) {
+            if !global.is_empty() {
+                global.push(';');
+            }
+            global.push_str(&std::format!("GlobalKey{i}=1"));
+        }
+        table.apply_user_options(
+            global.as_bytes(),
+            b"pci=1a:0; PerDevAlpha=0x11; PerDevBeta=0x22; PerDevAlpha=0x33",
+            DEV,
+        );
+
+        assert_eq!(table.len(), MAX_MERGED_ENTRIES);
+        // 1 built-in + 2 distinct per-device + 61 global fit; 7 remaining global keys are skipped.
+        assert_eq!(table.skipped(), 7);
+        assert_eq!(table.name_nul(1), b"PerDevAlpha\0");
+        assert_eq!(table.value(1), 0x33);
+        assert_eq!(table.name_nul(2), b"PerDevBeta\0");
+        assert_eq!(table.value(2), 0x22);
+    }
+
+    #[test]
+    fn enforce_builtin_keeps_disable_ecc_authoritative_over_user_dwords() {
+        let mut table = MergedDwordTable::new();
+        assert!(table.push_builtin(b"RMEnableEcc\0", 0));
+        table.apply_user_options(b"RMEnableEcc=1; RMBlcg=2", b"", DEV);
+        assert_eq!(table.value(0), 1);
+        assert_eq!(table.user_entries(), 2);
+
+        assert_eq!(table.enforce_builtin(b"RMEnableEcc\0", 0), Some(1));
+        assert_eq!(table.value(0), 0);
+        assert_eq!(table.user_entries(), 1);
+        // Re-enforcing with matching value reports no conflict.
+        assert_eq!(table.enforce_builtin(b"RMEnableEcc\0", 0), None);
     }
 
     #[test]
