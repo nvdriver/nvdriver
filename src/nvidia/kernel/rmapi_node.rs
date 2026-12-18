@@ -219,6 +219,7 @@ pub(crate) unsafe fn ga10x_facts(
     uuid: Option<[u8; 16]>,
     mobile: bool,
     gcx: nv_rs_core::gpu::ga10x_gsp::GcxSupport,
+    bar1_mappable_end: u64,
 ) {
     unsafe {
         nv_rs_rmapi_set_gcx_support(gpu_id, gcx.gc6(), gcx.gcoff());
@@ -233,6 +234,10 @@ pub(crate) unsafe fn ga10x_facts(
                 facts.uuid = uuid;
             }
         }
+        (*node_ptr)
+            .classes
+            .memory
+            .set_bar1_mappable_end(gpu_id, bar1_mappable_end);
         (*node_ptr).gpus.set_mobile(gpu_id, mobile);
     }
 }
@@ -6000,6 +6005,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
+        (&mut *node).classes.memory.set_bar1_mappable_end(gpu_id, 0);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,
