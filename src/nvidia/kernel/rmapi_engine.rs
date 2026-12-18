@@ -4332,6 +4332,26 @@ impl LiveEngine {
                 let value = nv_rs_core::gpu::gr_golden::Io::read32(self, reg);
                 nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT + 1 + i as u32, value);
             }
+            // Post-load falcon state (0x474f0010..7): FECS CPUCTL, MAILBOX0/1,
+            // the IMEM capacity word, HWCFG, the falcon2 reset register, and
+            // the GPCCS CPUCTL/alias. Decodes whether the direct load started
+            // the CPU or left it held in reset.
+            for (i, reg) in [
+                nv_rs_core::gpu::gr_fecs_direct::FECS_CPUCTL,
+                0x40_9800,
+                0x40_9804,
+                nv_rs_core::gpu::gr_fecs_direct::FECS_IMEM_CAPACITY,
+                0x40_9108,
+                nv_rs_core::gpu::gr_fecs_direct::FECS2_RESET,
+                nv_rs_core::gpu::gr_fecs_direct::GPCCS_CPUCTL,
+                nv_rs_core::gpu::gr_fecs_direct::GPCCS_CPUCTL_ALIAS,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let value = nv_rs_core::gpu::gr_golden::Io::read32(self, reg);
+                nv_rs_bringup_note(pci, 0x474f_0010 + i as u32, value);
+            }
             nv_rs_bringup_note(
                 pci,
                 0x474f_000a,
