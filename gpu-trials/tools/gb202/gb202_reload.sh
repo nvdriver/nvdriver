@@ -180,7 +180,7 @@ wait_nodes() {
 
 pin_state() {
     r=$(cat "$SYS/module/nvidia_rs/refcnt" 2>/dev/null)
-    h=$(ls "$SYS/module/nvidia_rs/holders" 2>/dev/null | tr '\n' ',')
+    h=$(find "$SYS/module/nvidia_rs/holders" -mindepth 1 -maxdepth 1 -exec basename {} \; | tr '\n' ',')
     h=${h%,}
     echo "refcnt=${r:-unknown} holders=${h:-none}"
 }
@@ -193,7 +193,7 @@ unload() {
     "$RMMOD" nvidia_rs && return
     rc=$?
     echo "nvidia_rs still pinned after the unbind: $(pin_state)"
-    return $rc
+    return "$rc"
 }
 
 sysfs_write() {
@@ -253,7 +253,7 @@ foreign_write() {
     "$PY" "$HELPER" pramin "$PCIDEV/resource0" "0x$base" "$((N * MIB + 64))" "$N"
     rc=$?
     sysfs_write 0 "$PCIDEV/enable"
-    return $rc
+    return "$rc"
 }
 
 if [ "${RELOAD_STEP_MODE:-0}" = 1 ]; then
