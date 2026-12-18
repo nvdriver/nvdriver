@@ -39,12 +39,18 @@ secure_capture_file() { # restrict an existing capture artifact without changing
         exit 2
     fi
     [ -e "$1" ] || return 0
-    chmod 600 "$1" || { echo "cannot secure capture file '$1'" >&2; exit 2; }
+    chmod 600 "$1" || {
+        echo "cannot secure capture file '$1'" >&2
+        exit 2
+    }
 }
 
 private_capture_file() { # create/truncate one capture artifact and restrict its mode
     secure_capture_file "$1"
-    : > "$1" || { echo "cannot create capture file '$1'" >&2; exit 2; }
+    : > "$1" || {
+        echo "cannot create capture file '$1'" >&2
+        exit 2
+    }
     secure_capture_file "$1"
 }
 
@@ -53,7 +59,10 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
     "$@" &
     pid=$!
     i=0
-    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$t" ]; do sleep 1; i=$((i + 1)); done
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$t" ]; do
+        sleep 1
+        i=$((i + 1))
+    done
     if kill -0 "$pid" 2>/dev/null; then
         echo "'$*' did not return after ${t}s (pid $pid left running); stopping here."
         return 1
@@ -63,21 +72,33 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
 
 case "${1:-}" in
 swap)
-    [ "$#" -eq 1 ] || { echo "usage: $0 swap"; exit 2; }
+    [ "$#" -eq 1 ] || {
+        echo "usage: $0 swap"
+        exit 2
+    }
     # Opt-in: the swap unbinds a GPU from nvidia_rs and loads the stock modules. Name the one device.
     CAPTURE_BDF=${NV_RS_CAPTURE_BDF:-}
     case "$CAPTURE_BDF" in
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
     *) echo "refusing: set NV_RS_CAPTURE_BDF=<domain:bus:dev.fn> (lowercase hex, the one GPU the swap may unbind)"; exit 2 ;;
     esac
-    [ -d "/sys/bus/pci/devices/$CAPTURE_BDF" ] || { echo "refusing: PCI device $CAPTURE_BDF does not exist"; exit 2; }
+    [ -d "/sys/bus/pci/devices/$CAPTURE_BDF" ] || {
+        echo "refusing: PCI device $CAPTURE_BDF does not exist"
+        exit 2
+    }
     for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
         [ -e "$d" ] || continue
-        [ "${d##*/}" = "$CAPTURE_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}"; exit 2; }
+        [ "${d##*/}" = "$CAPTURE_BDF" ] || {
+            echo "refusing: nvidia_rs is also bound to ${d##*/}"
+            exit 2
+        }
     done
     [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre || exit 1
     for m in nvidia.ko nvidia-uvm.ko; do
-        [ -f "$STOCK_SRC/$m" ] || { echo "missing $STOCK_SRC/$m"; exit 2; }
+        [ -f "$STOCK_SRC/$m" ] || {
+            echo "missing $STOCK_SRC/$m"
+            exit 2
+        }
     done
     sudo systemctl stop nvidia-persistenced 2>/dev/null
     for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
@@ -94,14 +115,22 @@ swap)
     ls -l /dev/nvidia* && cat /proc/driver/nvidia/version
     ;;
 run)
-    [ "$#" -ge 2 ] || { echo "usage: $0 run NAME -- CMD..."; exit 2; }
+    [ "$#" -ge 2 ] || {
+        echo "usage: $0 run NAME -- CMD..."
+        exit 2
+    }
     name=$2; shift 2
     [ "${1:-}" = "--" ] && shift
     case "$name" in
     ""|/*|*/|..|../*|*/..|*/../*|*[![:alnum:]._/-]*)
-        echo "invalid capture name: $name"; exit 2 ;;
+        echo "invalid capture name: $name"
+        exit 2
+        ;;
     esac
-    [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
+    [ "$#" -gt 0 ] || {
+        echo "missing command for capture '$name'"
+        exit 2
+    }
     mkdir -p "$CAPTURE_ROOT" "$BUILD_ROOT"
     SHIM_DIR=$(mktemp -d "$BUILD_ROOT/run.XXXXXX") || {
         echo "could not create a private preload build directory" >&2
@@ -118,12 +147,14 @@ run)
     trap 'exit 143' 15
     chmod 700 "$SHIM_DIR" || exit 2
     case "$SHIM_DIR" in
-    *:*|*[[:space:]]*|*\$*)
-        echo "loader-incompatible capture build path: $SHIM_DIR" >&2
-        echo "the checkout path must contain no whitespace, colon, or dollar sign" >&2
-        exit 2 ;;
+        *:*|*[[:space:]]*|*\$*)
+            echo "loader-incompatible capture build path: $SHIM_DIR" >&2
+            echo "the checkout path must contain no whitespace, colon, or dollar sign" >&2
+            exit 2
+            ;;
     esac
-    gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
+    gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" \
+                tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
     out=$CAPTURE_ROOT/$name.jsonl
     stdout=$CAPTURE_ROOT/$name.stdout
     stderr=$CAPTURE_ROOT/$name.stderr
@@ -146,7 +177,8 @@ run)
     case "$timeout_s" in
     ""|*[!0-9]*)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
-        exit 2 ;;
+        exit 2
+        ;;
     esac
     if printf '%s\n' "$timeout_s" | grep -Eq '^0+$'; then
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
@@ -195,15 +227,22 @@ run)
     exit "$rc"
     ;;
 restore)
-    [ "$#" -eq 1 ] || { echo "usage: $0 restore"; exit 2; }
+    [ "$#" -eq 1 ] || {
+        echo "usage: $0 restore"
+        exit 2
+    }
     if [ -n "${NV_RS_CAPTURE_BDF:-}" ]; then
         case "$NV_RS_CAPTURE_BDF" in
-        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
-        *) echo "refusing: invalid NV_RS_CAPTURE_BDF=$NV_RS_CAPTURE_BDF"; exit 2 ;;
+            [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
+            *)
+                echo "refusing: invalid NV_RS_CAPTURE_BDF=$NV_RS_CAPTURE_BDF"
+                exit 2
+                ;;
         esac
     fi
     # Prepare memory on every restore, including retries with a loaded core.
-    sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
+    sync
+    sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
     # On a restore retry the replacement may already own the device aliases
     # and compatibility modules. Leave them intact if dev_reload refuses.
     if [ ! -e /sys/module/nvidia_rs ]; then
@@ -243,5 +282,7 @@ restore)
     exit "$trigger_rc"
     ;;
 *)
-    echo "usage: $0 swap | run NAME -- CMD... | restore"; exit 2 ;;
+    echo "usage: $0 swap | run NAME -- CMD... | restore"
+    exit 2
+    ;;
 esac
