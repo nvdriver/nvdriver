@@ -170,6 +170,9 @@ struct nv_rs_kms_memory {
 	u8  compressible;
 	u8  is_vidmem;
 	u8  no_scanout;
+	/* Vidmem of an in-kernel DRM client (fbdev): it may hold a kernel BAR1 vmap, so the
+	 * runtime BAR1 revoke keeps its mapping; GPU removal unplugs the client first. */
+	u8  kernel_map;
 	u64 vram_offset;
 	u64 vram_token;
 	u64 bar1_phys;
@@ -272,6 +275,9 @@ struct nv_rs_kms_ops {
 				    struct module *release_owner);
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
+	/* Gives vidmem a BAR1 address (`bar1_phys`, maybe an arena `bar1_cookie`) before a
+	 * CPU mapping; 0 when it has one. */
+	int (*map_bar1)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);

@@ -2427,6 +2427,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
     height: u32,
     layout: u32,
     format: u32,
+    iso_type: u32,
     backing_token: u64,
     out_surface_handle: *mut u32,
 ) -> i32 {
@@ -2444,6 +2445,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
         height,
         layout,
         format,
+        iso_type,
         backing_token,
     ) {
         Ok(h) => {

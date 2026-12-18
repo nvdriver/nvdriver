@@ -589,6 +589,15 @@ static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
  * GEM / PRIME / DMA-BUF / mmap Operations
  * ========================================================================= */
 
+/* Vidmem has no BAR1 address until the CPU maps it (kms_map_bar1 in nvidia_rs_modeset).
+ * The mapping stays until free (stock divergence SD-3). */
+static int nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_memory *mem)
+{
+	if (!nv_dev || !nv_dev->kms_dev)
+		return -ENODEV;
+	return nv_kms.map_bar1(nv_dev->kms_dev, mem);
+}
+
 static void nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
 {
 	struct nv_rs_gem_object *nv_gem =
@@ -629,8 +638,7 @@ static void nv_rs_gem_attach_bar1_revoker_fn(
 	struct nv_rs_gem_object *nv_gem,
 	void (*revoke_fn)(struct nv_rs_kms_bar1_revoker *))
 {
-	if (!nv_gem || !nv_gem->kms_mem ||
-	    !(nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys))
+	if (!nv_gem || !nv_gem->kms_mem || !nv_gem->kms_mem->is_vidmem)
 		return;
 	INIT_LIST_HEAD(&nv_gem->bar1_revoker.link);
 	nv_gem->bar1_revoker.revoke = revoke_fn;
@@ -742,12 +750,29 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem) {
 		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
 
-		if (mem->is_vidmem && mem->bar1_phys) {
+		if (mem->is_vidmem) {
 			/* Linux dma_buf_vmap() has no kernel-level revocation callback, so
 			 * disallow direct BAR1 kernel vmaps for both static and dynamic BAR1
 			 * to prevent unrevocable ioremap pointers from outliving GPU removal
-			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops. */
-			return -EOPNOTSUPP;
+			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops.
+			 * In-kernel client buffers are the exception (see kernel_map);
+			 * kms_free_memory_entry() iounmaps kmap_addr. */
+			int rc;
+
+			if (!mem->kernel_map)
+				return -EOPNOTSUPP;
+			rc = nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem);
+			if (rc)
+				return rc;
+			mutex_lock(&mem->bar1_lock);
+			if (!mem->kmap_addr && !mem->bar1_revoked && mem->bar1_phys)
+				mem->kmap_addr = (void __force *)ioremap_wc(mem->bar1_phys,
+									    mem->size);
+			mutex_unlock(&mem->bar1_lock);
+			if (!mem->kmap_addr)
+				return -ENOMEM;
+			iosys_map_set_vaddr_iomem(map, (void __iomem __force *)mem->kmap_addr);
+			return 0;
 		}
 		if (mem->pages) {
 			if (!mem->kmap_addr) {
@@ -871,11 +896,15 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 	if (nv_gem->kind == NV_RS_GEM_NVKMS) {
 		if (!nv_gem->kms_mem)
 			return -EINVAL;
-		if (nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys) {
+		if (nv_gem->kms_mem->is_vidmem) {
 			unsigned long node_start = drm_vma_node_start(&obj->vma_node);
 			unsigned long rel_pgoff;
 			unsigned long size = vma->vm_end - vma->vm_start;
 			u64 off_bytes;
+			int rc = nv_rs_kms_mem_bar1(nv_gem->nv_dev, nv_gem->kms_mem);
+
+			if (rc)
+				return rc;
 
 			if (vma->vm_pgoff < node_start)
 				return -EINVAL;
@@ -2417,7 +2446,14 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	nv_gem->kind = NV_RS_GEM_PRIME_FENCE_CTX;
 	nv_gem->kms_mem = mem;
 
-	if (mem->is_vidmem && mem->bar1_phys) {
+	if (mem->is_vidmem) {
+		ret = nv_rs_kms_mem_bar1(nv_dev, mem);
+		if (ret) {
+			kfree(nv_gem);
+			goto err_free_mem;
+		}
+	}
+	if (mem->is_vidmem) {
 		void __iomem *io;
 
 		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_prime_fence_revoke_bar1);
@@ -3221,11 +3257,20 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	size = PAGE_ALIGN(pitch * args->height);
 
 	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
-	 * file_priv->filp == NULL) require kernel vmap(); back them with scannable
-	 * page-backed sysmem since direct BAR1 kernel vmaps return -EOPNOTSUPP (#1525). */
-	nv_gem = nv_rs_gem_create_nvkms(
-		nv_dev, size, 0, 0,
-		(!file_priv || !file_priv->filp) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
+	 * file_priv->filp == NULL) need a kernel vmap(). Like stock (SCANOUT vidmem +
+	 * nvKms->mapMemory) back them with video memory marked kernel_map; page-backed
+	 * sysmem is the fallback (pre-C9 it scans out only when DMA-contiguous, which a
+	 * 4K console never is). */
+	nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, 0U);
+	if (!IS_ERR(nv_gem) && (!file_priv || !file_priv->filp)) {
+		if (nv_gem->kms_mem->is_vidmem) {
+			nv_gem->kms_mem->kernel_map = 1;
+		} else {
+			drm_gem_object_put(&nv_gem->base);
+			nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0,
+							NV_RS_KMS_ALLOC_FORCE_SYSMEM);
+		}
+	}
 	if (IS_ERR(nv_gem))
 		return PTR_ERR(nv_gem);
 
@@ -3371,6 +3416,14 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
+	/* Stock refuses every sysmem fb here (pSurface NULL); we only refuse sysmem whose
+	 * ContextDma failed (stock divergence SD-23). */
+	if (to_nv_fb(new_state->fb)->nv_gem && to_nv_fb(new_state->fb)->nv_gem->kms_mem &&
+	    to_nv_fb(new_state->fb)->nv_gem->kms_mem->no_scanout) {
+		pr_warn_ratelimited("nvidia_rs_drm: plane %u: fb %u memory cannot be scanned out\n",
+				    plane->base.id, new_state->fb->base.id);
+		return -EINVAL;
+	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;

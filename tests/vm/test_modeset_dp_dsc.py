@@ -32,6 +32,8 @@ typedef int64_t s64;
 #define NV_KMS_H_NVDISPLAY   0x0000c770U
 #define pr_info(...) ((void)0)
 #define pr_warn(...) ((void)0)
+#define pr_warn_ratelimited(...) ((void)0)
+#define kms_fail(rc, fmt, ...) ({ (void)(fmt); (rc); })
 #define msleep(ms) (sleep_calls++, last_sleep_ms = (ms))
 
 extern int nv_rs_modeset_calc_dp_sst_watermark(const u8 *dp_caps_raw, u32 dp_caps_len,
@@ -1791,7 +1793,6 @@ struct nv_rs_kms_head_state {
     struct nv_rs_dp_dsc_plan hw_dsc_plan;
     u64  hw_cursor_handle_id;
     u32  hw_cursor_w;
-    u32  hw_fb_format;
     struct nv_rs_kms_mode_timings hw_mode;
     bool crc_notifier_ready;
 };
@@ -2090,7 +2091,7 @@ fn main() {{
         needs_modeset_stmt = extract_block(
             commit_fn,
             "\tneeds_modeset = !hs->hw_active ||",
-            "nvdisp_fourcc_is_10bpc(hs->hw_fb_format));",
+            "sizeof(hs->hw_mode)) != 0;",
         )
         harness = f"""
 {DISABLE_ORDER_HEADER}
@@ -2126,7 +2127,6 @@ int main(void) {{
     dev.core_pb.cpu_va = &dummy_pb;
     dev.heads[0].hw_active = true;
     dev.heads[0].hw_dpy_id = 0x2000U;
-    dev.heads[0].hw_fb_format = 10U;
     dev.heads[0].hw_mode.dummy = 42U;
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dsc_plan.dsc_enabled = 1U;
@@ -2177,7 +2177,6 @@ int main(void) {{
     dev.heads[0].hw_dsc_enabled = false;
     dev.heads[0].hw_detach_pending = false;
     dev.heads[0].hw_disable_cleanup_pending = false;
-    dev.heads[0].hw_fb_format = 10U;
     dev.heads[0].hw_mode.dummy = 42U;
     assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
     assert(kickoff_calls == 3U && teardown_calls == 2U && pwr_off_calls == 2U);
@@ -3614,6 +3613,8 @@ typedef int32_t s32;
 #endif
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
+#define pr_info(...) ((void)0)
+#define kms_fail(rc, fmt, ...) ({{ (void)(fmt); (rc); }})
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
@@ -3622,14 +3623,15 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
-struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct page;
+struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem, no_scanout; u64 vram_offset; u32 rm_mem_handle, rm_ctxdma_handle; struct page **pages; }};
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
-    u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
@@ -4107,6 +4109,8 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define U32_MAX 0xffffffffU
 #define pr_warn(...) ((void)0)
+#define pr_warn_ratelimited(...) ((void)0)
+#define kms_fail(rc, fmt, ...) ({{ (void)(fmt); (rc); }})
 #define GFP_KERNEL 0
 /* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, eDP=3). */
 #define NV_RS_KMS_CONN_DP    1U

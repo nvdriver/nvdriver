@@ -64,6 +64,7 @@ HARNESS_PREFIX = r"""
 #include <stdint.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
@@ -85,14 +86,17 @@ enum drm_plane_type {
 
 #define DRM_PLANE_NO_SCALING (1 << 16)
 
-struct drm_framebuffer { u32 width, height; };
-struct nv_rs_drm_fb { struct drm_framebuffer base; bool has_unscannable_import; };
+struct drm_framebuffer { u32 width, height; struct { u32 id; } base; };
+struct nv_rs_kms_memory { u8 no_scanout; };
+struct nv_rs_gem_object { struct nv_rs_kms_memory *kms_mem; };
+struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; bool has_unscannable_import; };
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
 }
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
-struct drm_plane { enum drm_plane_type type; };
+struct drm_plane { enum drm_plane_type type; struct { u32 id; } base; };
+#define pr_warn_ratelimited(...) ((void)0)
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;
