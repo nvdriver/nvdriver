@@ -392,17 +392,30 @@ impl GpuProfile {
     }
 }
 
+/// Durable reset cleanup target persisted across interrupted or failed live sysfs clears.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingReset {
+    pub family: GpuFamily,
+    pub bdf: String,
+    pub gpu_id: Option<String>,
+}
+
 /// Collection of per-GPU profiles persisted in `profiles.conf`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfileStore {
     pub schema_version: u32,
     /// Monotonic counter bumped on every `reset` so deferred pre-reset fault retries cannot
-    /// recreate a deleted profile after `reset` cleared it.
+    /// recreate or demote a profile after `reset` cleared it.
     pub reset_gen: u64,
+    /// Highest `reset_gen` from an unfiltered (all-GPU) `reset`.
+    pub global_reset_gen: u64,
+    /// Per-GPU (`gpu_id -> reset_gen`) reset generations persisted independently of `profiles`
+    /// so targeted resets affect only that GPU and survive subsequent recalibration.
+    pub gpu_reset_gens: BTreeMap<String, u64>,
     pub profiles: BTreeMap<String, GpuProfile>,
-    /// Durable reset intents `(family, canonical_bdf)` whose live sysfs entries still need to be
-    /// cleared after a `reset` committed profile deletion before live cleanup completed.
-    pub pending_reset_bdfs: Vec<(GpuFamily, String)>,
+    /// Durable reset intents whose live sysfs entries still need to be cleared after a `reset`
+    /// committed profile deletion before live cleanup completed.
+    pub pending_reset_bdfs: Vec<PendingReset>,
 }
 
 fn parse_err(line_no: usize, msg: impl std::fmt::Display) -> io::Error {
@@ -437,23 +450,65 @@ impl ProfileStore {
         Self {
             schema_version: SCHEMA_VERSION,
             reset_gen: 0,
+            global_reset_gen: 0,
+            gpu_reset_gens: BTreeMap::new(),
             profiles: BTreeMap::new(),
             pending_reset_bdfs: Vec::new(),
         }
     }
 
-    /// Records a durable reset cleanup target (canonicalizing BDF and deduplicating).
-    pub fn record_pending_reset(&mut self, family: GpuFamily, raw_bdf: &str) {
+    /// Returns the effective reset generation for `gpu_id`, combining global resets and
+    /// GPU-specific targeted resets.
+    pub fn effective_reset_gen(&self, gpu_id: &str) -> u64 {
+        self.global_reset_gen
+            .max(self.gpu_reset_gens.get(gpu_id).copied().unwrap_or(0))
+    }
+
+    /// Advances `reset_gen` and marks all GPUs as reset at the new generation.
+    pub fn record_global_reset(&mut self) {
+        self.reset_gen = self.reset_gen.saturating_add(1);
+        self.global_reset_gen = self.reset_gen;
+    }
+
+    /// Advances `reset_gen` once and records it for each targeted GPU hardware ID.
+    pub fn record_gpu_resets<'a>(&mut self, gpu_ids: impl IntoIterator<Item = &'a str>) {
+        let mut bumped = false;
+        for id in gpu_ids {
+            if id.is_empty() {
+                continue;
+            }
+            if !bumped {
+                self.reset_gen = self.reset_gen.saturating_add(1);
+                bumped = true;
+            }
+            self.gpu_reset_gens.insert(id.to_string(), self.reset_gen);
+        }
+    }
+
+    /// Records a durable reset cleanup target (canonicalizing BDF, deduplicating, and preserving
+    /// any known hardware ID so offline `--gpu <id>` retries match directly).
+    pub fn record_pending_reset(&mut self, family: GpuFamily, raw_bdf: &str, gpu_id: Option<&str>) {
         let Some(bdf) = normalize_bdf(raw_bdf) else {
             return;
         };
-        if !self
+        let clean_id = gpu_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(existing) = self
             .pending_reset_bdfs
-            .iter()
-            .any(|(f, b)| *f == family && b == &bdf)
+            .iter_mut()
+            .find(|e| e.family == family && e.bdf == bdf)
         {
-            self.pending_reset_bdfs.push((family, bdf));
+            if existing.gpu_id.is_none() {
+                if let Some(id) = clean_id {
+                    existing.gpu_id = Some(id.to_string());
+                }
+            }
+            return;
         }
+        self.pending_reset_bdfs.push(PendingReset {
+            family,
+            bdf,
+            gpu_id: clean_id.map(str::to_string),
+        });
     }
 
     /// Loads `profiles.conf`, returning an empty store ONLY for `ErrorKind::NotFound`.
@@ -547,13 +602,63 @@ impl ProfileStore {
                         .map_err(|_| parse_err(line_no, format!("invalid reset_gen: {val:?}")))?;
                     continue;
                 }
+                if key == "global_reset_gen" {
+                    store.global_reset_gen = val.parse::<u64>().map_err(|_| {
+                        parse_err(line_no, format!("invalid global_reset_gen: {val:?}"))
+                    })?;
+                    continue;
+                }
+                if key == "gpu_reset_gens" {
+                    for part in val.split(',') {
+                        let entry = part.trim();
+                        if entry.is_empty() || entry == "none" {
+                            continue;
+                        }
+                        let (id_str, gen_str) = entry.split_once('=').ok_or_else(|| {
+                            parse_err(line_no, format!("invalid gpu_reset_gens entry: {entry:?}"))
+                        })?;
+                        let id = id_str.trim();
+                        if id.is_empty() {
+                            return Err(parse_err(
+                                line_no,
+                                format!("empty gpu_reset_gens id: {entry:?}"),
+                            ));
+                        }
+                        let g = gen_str.trim().parse::<u64>().map_err(|_| {
+                            parse_err(
+                                line_no,
+                                format!("invalid gpu_reset_gens value: {gen_str:?}"),
+                            )
+                        })?;
+                        store.gpu_reset_gens.insert(id.to_string(), g);
+                        if g > store.reset_gen {
+                            store.reset_gen = g;
+                        }
+                    }
+                    continue;
+                }
                 if key == "pending_reset_bdfs" {
                     for part in val.split(',') {
                         let entry = part.trim();
                         if entry.is_empty() || entry == "none" {
                             continue;
                         }
-                        let (fam_str, bdf_str) = entry.split_once(':').ok_or_else(|| {
+                        let (slot_part, gpu_id) = match entry.split_once('|') {
+                            Some((slot, id)) => {
+                                let id = id.trim();
+                                if id.is_empty() {
+                                    return Err(parse_err(
+                                        line_no,
+                                        format!(
+                                            "empty pending_reset_bdfs gpu_id in entry: {entry:?}"
+                                        ),
+                                    ));
+                                }
+                                (slot.trim(), Some(id))
+                            }
+                            None => (entry, None),
+                        };
+                        let (fam_str, bdf_str) = slot_part.split_once(':').ok_or_else(|| {
                             parse_err(
                                 line_no,
                                 format!("invalid pending_reset_bdfs entry: {entry:?}"),
@@ -571,7 +676,7 @@ impl ProfileStore {
                                 format!("invalid pending_reset_bdfs bdf: {bdf_str:?}"),
                             )
                         })?;
-                        store.record_pending_reset(family, &bdf);
+                        store.record_pending_reset(family, &bdf, gpu_id);
                     }
                     continue;
                 }
@@ -714,10 +819,14 @@ impl ProfileStore {
         if saw_content && !saw_schema {
             return Err(parse_err(1, "missing required schema_version header"));
         }
+        if store.global_reset_gen > store.reset_gen {
+            store.reset_gen = store.global_reset_gen;
+        }
         // Cross-field breadcrumb validation: reject half-populated breadcrumbs in all schemas,
-        // and require a complete (domain, ndiv) pair for `status=probing` in schema >= 2 while
-        // still accepting schema-1 files written by earlier versions after clearing breadcrumbs.
-        for prof in store.profiles.values() {
+        // require a complete (domain, ndiv) pair for `status=probing` in schema >= 2, and migrate
+        // legacy schema-1 `status=probing` records with empty breadcrumbs to `Unprofiled` so
+        // rewriting the store as schema 2 never emits an unparseable file.
+        for prof in store.profiles.values_mut() {
             let has_domain = prof.testing_domain != ClockDomain::None;
             let has_ndiv = prof.testing_ndiv != 0;
             if has_domain != has_ndiv {
@@ -731,14 +840,17 @@ impl ProfileStore {
                     ),
                 ));
             }
-            if store.schema_version >= 2 && prof.status == ProfileStatus::Probing && !has_domain {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "profiles.conf [{}]: status=probing requires non-empty testing_domain and testing_ndiv",
-                        prof.id
-                    ),
-                ));
+            if prof.status == ProfileStatus::Probing && !has_domain {
+                if store.schema_version >= 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "profiles.conf [{}]: status=probing requires non-empty testing_domain and testing_ndiv",
+                            prof.id
+                        ),
+                    ));
+                }
+                prof.status = ProfileStatus::Unprofiled;
             }
         }
         Ok(store)
@@ -751,15 +863,37 @@ impl ProfileStore {
         if self.reset_gen > 0 {
             out.push_str(&format!("reset_gen = {}\n", self.reset_gen));
         }
+        if self.global_reset_gen > 0 {
+            out.push_str(&format!("global_reset_gen = {}\n", self.global_reset_gen));
+        }
+        if !self.gpu_reset_gens.is_empty() {
+            let formatted: Vec<String> = self
+                .gpu_reset_gens
+                .iter()
+                .map(|(id, g)| format!("{id}={g}"))
+                .collect();
+            out.push_str(&format!("gpu_reset_gens = {}\n", formatted.join(",")));
+        }
         if !self.pending_reset_bdfs.is_empty() {
             let formatted: Vec<String> = self
                 .pending_reset_bdfs
                 .iter()
-                .map(|(f, b)| format!("{}:{b}", f.as_str()))
+                .map(|e| match &e.gpu_id {
+                    Some(id) => format!("{}:{}|{id}", e.family.as_str(), e.bdf),
+                    None => format!("{}:{}", e.family.as_str(), e.bdf),
+                })
                 .collect();
             out.push_str(&format!("pending_reset_bdfs = {}\n", formatted.join(",")));
         }
         for p in self.profiles.values() {
+            let status = if p.status == ProfileStatus::Probing
+                && p.testing_domain == ClockDomain::None
+                && p.testing_ndiv == 0
+            {
+                ProfileStatus::Unprofiled
+            } else {
+                p.status
+            };
             out.push('\n');
             out.push_str(&format!("[{}]\n", p.id));
             out.push_str(&format!("family = {}\n", p.family.as_str()));
@@ -768,7 +902,7 @@ impl ProfileStore {
             if let Some(u) = &p.uuid {
                 out.push_str(&format!("uuid = {u}\n"));
             }
-            out.push_str(&format!("status = {}\n", p.status.as_str()));
+            out.push_str(&format!("status = {}\n", status.as_str()));
             out.push_str(&format!("hbm_ndiv = {}\n", p.hbm_ndiv));
             out.push_str(&format!("hbm_min_bad_ndiv = {}\n", p.hbm_min_bad_ndiv));
             out.push_str(&format!("gpc_ndiv = {}\n", p.gpc_ndiv));
@@ -945,15 +1079,27 @@ mod tests {
         prof.pending_sync_hbm = true;
         prof.pending_retire_bdfs = vec!["0000:80:00.0".into(), "0000:81:00.0".into()];
         prof.demotions = 2;
-        store.record_pending_reset(GpuFamily::Gv100, "0000:82:0.0");
+        store.record_pending_reset(
+            GpuFamily::Gv100,
+            "0000:82:0.0",
+            Some("dsn:0123456789abcdef"),
+        );
+        store.record_gpu_resets(["dsn:0123456789abcdef"]);
         store.profiles.insert(prof.id.clone(), prof.clone());
 
         let text = store.serialize();
         let parsed = ProfileStore::parse(&text).unwrap();
         assert_eq!(parsed.schema_version, SCHEMA_VERSION);
+        assert_eq!(parsed.reset_gen, 1);
+        assert_eq!(parsed.effective_reset_gen("dsn:0123456789abcdef"), 1);
+        assert_eq!(parsed.effective_reset_gen("dsn:other"), 0);
         assert_eq!(
             parsed.pending_reset_bdfs,
-            vec![(GpuFamily::Gv100, "0000:82:00.0".to_string())]
+            vec![PendingReset {
+                family: GpuFamily::Gv100,
+                bdf: "0000:82:00.0".to_string(),
+                gpu_id: Some("dsn:0123456789abcdef".to_string()),
+            }]
         );
         let p2 = parsed.profiles.get(&prof.id).unwrap();
         assert_eq!(p2.hbm_ndiv, 78);
@@ -1004,6 +1150,59 @@ mod tests {
         assert_eq!(
             ProfileStore::parse(half_breadcrumb).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+        let legacy_half_breadcrumb = "schema_version = 1\n[dsn:1]\nstatus = probing\ntesting_domain = hbm\ntesting_ndiv = 0\n";
+        assert_eq!(
+            ProfileStore::parse(legacy_half_breadcrumb)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn legacy_schema1_empty_probing_migrates_cleanly_to_schema2() {
+        let legacy = "\
+schema_version = 1
+
+[dsn:0000000000000001]
+family = gv100
+pci_device = 0x1db5
+last_bdf = 0000:81:00.0
+status = probing
+hbm_ndiv = 78
+testing_domain = none
+testing_ndiv = 0
+
+[dsn:0000000000000002]
+family = gv100
+pci_device = 0x1db5
+last_bdf = 0000:82:00.0
+status = probing
+testing_domain = hbm
+testing_ndiv = 82
+";
+        let loaded = ProfileStore::parse(legacy).unwrap();
+        assert_eq!(
+            loaded.profiles["dsn:0000000000000001"].status,
+            ProfileStatus::Unprofiled
+        );
+        assert_eq!(
+            loaded.profiles["dsn:0000000000000002"].status,
+            ProfileStatus::Probing
+        );
+        // Re-serializing as schema 2 and reloading must succeed without rejecting the migrated record.
+        let saved = loaded.serialize();
+        let reloaded = ProfileStore::parse(&saved).unwrap();
+        assert_eq!(reloaded.schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            reloaded.profiles["dsn:0000000000000001"].status,
+            ProfileStatus::Unprofiled
+        );
+        assert_eq!(reloaded.profiles["dsn:0000000000000001"].hbm_ndiv, 78);
+        assert_eq!(
+            reloaded.profiles["dsn:0000000000000002"].status,
+            ProfileStatus::Probing
         );
     }
 
