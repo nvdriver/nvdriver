@@ -361,8 +361,8 @@ pub fn unregister(io: &mut impl BufferIo) -> Unregistered {
 pub const INSTANCE_TABLE_ENTRIES: usize = 512;
 
 /// The fault handler's instance table of one GPU (`parent_gpu->instance_ptr_table`): every retained channel's
-/// [`InstanceEntry`] (its `va_space` is the PDB of its GPU VA space's page tree), keyed by the channel's token. Valid
-/// all-zero (empty); large, so it lives on the heap in the kernel.
+/// [`InstanceEntry`] (its `va_space` the [`va_space_key`] of its GPU VA space's page tree), keyed by the channel's
+/// token. Valid all-zero (empty); large, so it lives on the heap in the kernel.
 #[derive(Clone, Copy, Debug)]
 pub struct InstanceTable {
     pub tokens: [u64; INSTANCE_TABLE_ENTRIES],
@@ -514,19 +514,20 @@ impl InstanceTable {
     }
 
     /// Every entry of the GPU VA space whose page tree is rooted at `pdb` leaves (a tree destroyed with channels still
-    /// entered); how many.
-    pub fn remove_pdb(&mut self, pdb: u64) -> u32 {
-        let mut n = 0;
+    /// entered); how many, and whether one of them ran on GR.
+    pub fn remove_pdb(&mut self, pdb: u64) -> (u32, bool) {
+        let (mut n, mut gr) = (0, false);
         let mut i = 0;
         while i < self.len as usize {
             if self.entries[i].va_space == pdb {
+                gr |= self.gr[i];
                 self.swap_remove(i);
                 n += 1;
             } else {
                 i += 1;
             }
         }
-        n
+        (n, gr)
     }
 
     /// Every channel of the RM client `client` leaves (tokens are `client << 32 | object`): RM freed the client, and with
@@ -624,9 +625,27 @@ pub const REENABLE_PREFETCH_FAULTS_LAPSE_MS: u64 = 1000;
 /// failure continues without counting a batch, uvm_gpu_replayable_faults.c:3026-3027). Deviation (bounded): stock's
 /// bottom half loops while such flushes keep finding entries; here the pass ends and the next one continues.
 pub const MAX_FETCHES_PER_PASS: u32 = 4 * MAX_BATCHES_PER_SERVICE;
-/// The aperture of UVM's page directories on the R620 GPU: its page trees are in coherent system memory
-/// (`uvm_channel::invalidate_pdb`), as the cancel's PDB needs it (uvm_turing_host.c:623-628).
-pub const PDB_APERTURE: PhysAperture = PhysAperture::Sys;
+/// The name a GPU VA space has in the instance table and the servicer ([`InstanceEntry::va_space`]): the PDB of its
+/// page tree, address and aperture. A cancel names the PDB with both (`uvm_page_tree_pdb_address`,
+/// uvm_gpu_replayable_faults.c:443; `TLB_INVALIDATE_PDB_APERTURE` VID_MEM or SYS_MEM_COHERENT,
+/// uvm_turing_host.c:620-628), and a tree's root is in video memory or system memory
+/// (`uvm_page_tree_init`, uvm_mmu.c:1064-1125). The PDB is 4 KiB aligned (uvm_turing_host.c:629), so bit 0 holds the
+/// aperture: set for video memory.
+pub const fn va_space_key(pdb: Phys) -> u64 {
+    pdb.address | matches!(pdb.aperture, PhysAperture::Vid) as u64
+}
+
+/// The PDB a [`va_space_key`] names.
+pub const fn va_space_pdb(key: u64) -> Phys {
+    Phys {
+        address: key & !1,
+        aperture: if key & 1 != 0 {
+            PhysAperture::Vid
+        } else {
+            PhysAperture::Sys
+        },
+    }
+}
 
 /// A push the servicer asks of the UVM kernel channel, for the kernel side's notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1092,10 +1111,7 @@ fn cancel_va(
     idx: usize,
 ) -> Result<(), ServiceError> {
     let f = &w.batch.faults[idx];
-    let pdb = Phys {
-        address: w.pdb[idx],
-        aperture: PDB_APERTURE,
-    };
+    let pdb = va_space_pdb(w.pdb[idx]);
     let mut offset = 0;
     while offset < super::r620_faults::PAGE_SIZE {
         io.cancel_va(

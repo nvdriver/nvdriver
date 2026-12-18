@@ -712,6 +712,19 @@ impl SysmemPageTree {
         self.pages.as_slice().first().is_some_and(PtPage::vid)
     }
 
+    /// The GPU VA space's name in `uvm_r620`'s instance table: the root's address and aperture.
+    fn va_space_key(&self) -> u64 {
+        use nv_rs_core::uvm::r620_service::{va_space_key, Phys, PhysAperture};
+        va_space_key(Phys {
+            address: self.root_phys,
+            aperture: if self.root_vid() {
+                PhysAperture::Vid
+            } else {
+                PhysAperture::Sys
+            },
+        })
+    }
+
     fn init(&mut self, token: u64, gpu_id: u32, rm_space_id: u64) -> bool {
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
@@ -811,6 +824,10 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
+        if self.active && self.root_phys != 0 {
+            // the GPU VA space's channels leave the fault handler's instance table with its tree
+            r620_table::va_space_gone(self.gpu_id, self.va_space_key());
+        }
         self.release_reserved_pages();
         for &pin in self.deferred_external_pins.iter() {
             unsafe { rmapi_node::uvm_unpin_memory(pin) };
@@ -4018,7 +4035,7 @@ impl Backend for KernelUvmBackend {
 
     fn retain_channel_into(
         &mut self,
-        _gpu_va_space: u64,
+        gpu_va_space: u64,
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
@@ -4031,6 +4048,15 @@ impl Backend for KernelUvmBackend {
         // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
         #[cfg(not(nv_rs_edu_guest))]
         if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
+            // the fault handler's instance table, keyed by the GPU VA space's page tree
+            if let Some(tree) = find_tree(gpu_va_space) {
+                r620_table::retained(
+                    channel.client,
+                    channel.object,
+                    tree.gpu_id,
+                    tree.va_space_key(),
+                );
+            }
             return Ok(status::OK);
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
@@ -4166,7 +4192,8 @@ impl Backend for KernelUvmBackend {
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
     }
 
-    fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+    fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+        r620_table::released(channel);
         Ok(())
     }
 
@@ -5240,6 +5267,30 @@ fn r620_poll() -> u32 {
 #[cfg(nv_rs_edu_guest)]
 fn r620_poll() -> u32 {
     0
+}
+
+/// `uvm_r620`'s instance table: a channel UVM retained (in the GPU VA space named `va_space`), released, and a GPU VA
+/// space's page tree gone. None in the EDU guest.
+#[cfg(not(nv_rs_edu_guest))]
+mod r620_table {
+    pub(super) fn retained(client: u32, object: u32, gpu_id: u32, va_space: u64) {
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            crate::uvm_r620::channel_retained(g, client, object, va_space);
+        }
+    }
+    pub(super) fn released(token: u64) {
+        crate::uvm_r620::channel_released(token);
+    }
+    pub(super) fn va_space_gone(gpu_id: u32, va_space: u64) {
+        crate::uvm_r620::va_space_gone(gpu_id, va_space);
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+mod r620_table {
+    pub(super) fn retained(_: u32, _: u32, _: u32, _: u64) {}
+    pub(super) fn released(_: u64) {}
+    pub(super) fn va_space_gone(_: u32, _: u64) {}
 }
 
 #[unsafe(no_mangle)]

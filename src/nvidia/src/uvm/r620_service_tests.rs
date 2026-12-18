@@ -353,7 +353,7 @@ fn the_instance_table_keys_by_token_and_instance() {
     assert!(!t.has_pdb(0xb000));
     assert_eq!(t.remove(3), None);
     assert_eq!(t.remove(4), Some((entry(0x12_0000, 0xc000), true)));
-    assert_eq!(t.remove_pdb(0xa000), 2);
+    assert_eq!(t.remove_pdb(0xa000).0, 2);
     assert!(t.entries().is_empty());
     for i in 0..INSTANCE_TABLE_ENTRIES as u64 {
         assert!(t.insert(i + 1, entry(0x100_0000 + (i << 12), 0xd000), false));
@@ -1996,4 +1996,26 @@ fn poller_safe_accepts_only_poller_locks() {
     ] {
         assert!(!poller_safe(&[l]), "{l:?}");
     }
+}
+
+#[test]
+fn a_va_space_key_names_its_pdb_with_the_aperture() {
+    for aperture in [PhysAperture::Vid, PhysAperture::Sys] {
+        let pdb = Phys {
+            address: 0x5_e95a_d000,
+            aperture,
+        };
+        let key = va_space_key(pdb);
+        assert_eq!(va_space_pdb(key), pdb);
+    }
+    // the same address in the two apertures is two VA spaces
+    let at = |aperture| {
+        va_space_key(Phys {
+            address: 0x1000,
+            aperture,
+        })
+    };
+    assert_ne!(at(PhysAperture::Vid), at(PhysAperture::Sys));
+    // a system-memory root keeps its address as its name, as the table's callers had it
+    assert_eq!(at(PhysAperture::Sys), 0x1000);
 }

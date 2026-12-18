@@ -156,6 +156,10 @@ struct Chan {
     /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
     /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
     host_retired: bool,
+    /// Allocated in its TSG with one of the TSG's `FERMI_CONTEXT_SHARE_A` (`hContextShare`): it runs in subcontext
+    /// (VEID) `subctx`, the share's id (`pKernelCtxShareApi->pShareData->subctxId`).
+    in_subctx: bool,
+    subctx: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1276,6 +1280,8 @@ pub(crate) fn keep_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
     let c = g.objs.chan[i];
+    // out of UVM's instance table before the instance block can be another channel's
+    crate::uvm_r620::channel_gone(g, (u64::from(c.client) << 32) | u64::from(c.handle));
     g.xid_channel_freed(c.chid, c.process);
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
@@ -1326,6 +1332,8 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.process = ChannelProcess::NONE;
     c.err_ctxdma = 0;
     c.err_ctxdma_id = 0;
+    c.in_subctx = false;
+    c.subctx = 0;
     g.objs.chan_mem_remove(old_client, old_userd_mem);
     g.objs.chan_mem_remove(old_client, old_err_mem);
     g.objs.shrink_chan_end();
@@ -1767,15 +1775,18 @@ pub(crate) fn channel_alloc(
     }
     {
         let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
-        let share_vas = if h_ctxshare != 0 {
+        let share = if h_ctxshare != 0 {
             g.objs
                 .active_shares()
                 .iter()
                 .find(|s| s.handle == h_ctxshare && s.client == client)
-                .map_or(0, |s| s.vas)
+                .copied()
         } else {
-            0
+            None
         };
+        let share_vas = share.map_or(0, |s| s.vas);
+        // a share of the channel's own (client) TSG
+        let subctx = share.filter(|s| tsg_idx.is_some() && s.tsg == parent).map(|s| s.id);
         let chan_vas = if share_vas != 0 {
             share_vas
         } else if chan_vas_key != 0 {
@@ -1827,6 +1838,8 @@ pub(crate) fn channel_alloc(
         c.privileged = admin;
         c.process = process;
         c.host_retired = false;
+        c.in_subctx = subctx.is_some();
+        c.subctx = subctx.unwrap_or(0);
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
     }
@@ -3065,6 +3078,42 @@ pub(crate) fn channel_info(
         }
     }
     Some((runlist, t as u32, k))
+}
+
+/// UVM_REGISTER_CHANNEL: the channel as UVM's fault handler keys it (`nvGpuOpsRetainChannel` and its helpers,
+/// nv_gpu_ops.c:10179-10346 of 615.71.09): its instance block (in video memory), runlist and group, ChID. In a
+/// subcontext only a GR channel allocated with a context share of its own TSG (`nvGpuOpsGetChannelSubctxInfo`,
+/// :10287-10346), with the TSG's subcontext count GR reports (`kfifoChannelGroupGetLocalMaxSubcontext`, no MIG:
+/// `MAX_SUBCONTEXT_COUNT`); SMC VEID offset 0 (no MIG, `nvGpuOpsGetChannelSmcInfo`). `va_space` is the caller's.
+/// Also whether the channel runs on GR (`UVM_GPU_CHANNEL_ENGINE_TYPE_GR`).
+#[inline(never)]
+pub(crate) fn uvm_instance(
+    g: &mut Ga10xGpu,
+    client: u32,
+    handle: u32,
+) -> Option<(nv_rs_core::uvm::r620_faults::InstanceEntry, bool)> {
+    let c = g.objs.chan(client, handle)?;
+    let t = g.objs.chan_tsg(c)?;
+    let engine = chan_engine_nv2080(g, c).unwrap_or(1);
+    // NV2080_ENGINE_TYPE_GR0..GR7
+    let gr = (1..=8).contains(&engine);
+    let tsg = g.objs.tsg[t];
+    let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
+    let ch = g.objs.chan[c];
+    let in_subctx = gr && ch.in_subctx;
+    let entry = nv_rs_core::uvm::r620_faults::InstanceEntry {
+        aperture: nv_rs_core::uvm::r620_faults::Aperture::Vid,
+        inst_ptr: ch.inst,
+        runlist,
+        tsg_id: t as u32,
+        in_subctx,
+        subctx_id: if in_subctx { ch.subctx } else { 0 },
+        tsg_max_subctx: g.gr_max_subctx,
+        smc_ve_id_offset: 0,
+        va_space: 0,
+        chid: ch.chid,
+    };
+    Some((entry, gr))
 }
 
 /// The binding: PROMOTE_CTX with each buffer's GPU VA (bInitialize 0, bNonmapped 0) on the client's subdevice, as

@@ -13,8 +13,13 @@
 //!   retains the GPU; it goes before GSP-RM does.
 //! - The service lock is the RM API node lock: the pass runs from the fault poll worker (`uvm_node.c`), which holds it,
 //!   as every other caller here does. Faults are polled, not taken from the replayable-fault interrupt.
-//! - No channel is entered in the instance table yet: every fault finds no VA space and is cancelled globally by its
-//!   instance block, as stock does for a fault of a channel it does not know (`push_cancel_on_gpu_global`).
+//! - The instance table holds every channel UVM registered on a GPU with a registered buffer
+//!   ([`channel_retained`]); a fault of one is cancelled in its VA space (`cancel_fault_precise_va`), any other
+//!   globally by its instance block, as stock does for a fault of a channel it does not know
+//!   (`push_cancel_on_gpu_global`). A channel leaves when UVM releases it or when RM frees it first (nvidia_rs keeps
+//!   no RM reference for UVM's retain), and the buffer is flushed then for a GR channel, before its instance block can
+//!   be another channel's (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2068); a GPU VA space's channels
+//!   leave with its page tree.
 //!
 //! Off by default (`uvm_r620_faults=0`); 2 registers and services; 1 and 3 are not implemented here (1 is treated as
 //! 0, 3 as 2, both noted). Needs `uvm_kchan=1`.
@@ -35,18 +40,19 @@ use nv_rs_core::uvm::r620_faults::{
     VF_PAGE_FAULT_CTRL,
 };
 use nv_rs_core::uvm::r620_service::{
-    self as rs, BufferIo, CancelVaMode, Event, Lock, Phys, PhysAperture, RegisterFail, Replay,
-    ServiceIo, ServiceLock, ServiceState, Unregistered, Work,
+    self as rs, BufferIo, CancelVaMode, Event, InstanceTable, Lock, Phys, PhysAperture,
+    RegisterFail, Replay, ServiceIo, ServiceLock, ServiceState, Unregistered, Work,
 };
 
 unsafe extern "C" {
     fn nv_rs_uvm_r620_faults_param() -> u32;
 }
 
-/// The servicer's state and its batch, on the heap (both are large). Valid all-zero.
+/// The servicer's state, its batch and the GPU's instance table, on the heap (all large). Valid all-zero.
 pub(crate) struct Service {
     st: ServiceState,
     work: Work,
+    table: InstanceTable,
 }
 
 /// One GPU's buffer. Valid all-zero (none).
@@ -413,21 +419,14 @@ pub(crate) fn poll_all() -> u32 {
             &lock,
             &mut svc.st,
             &mut svc.work,
-            &[],
+            svc.table.entries(),
         );
         fetched = fetched.saturating_add(pass.fetched);
         if let Err(e) = pass.result {
-            let (kind, v) = match e {
-                rs::ServiceError::Push(errno) => (1, errno as u64),
-                rs::ServiceError::SpinGaveUp => (2, 0),
-            };
-            ga10x_gsp::error(
-                g.pci,
+            service_error(
+                g,
                 b"uvm r620: service pass ended early (kind 1 push 2 spin, errno)\0",
-                kind,
-                v,
-                0,
-                0,
+                e,
             );
         }
     });
@@ -477,6 +476,103 @@ pub(crate) fn unlink(g: &mut Ga10xGpu) {
     if !svc.is_null() {
         drop(unsafe { Heap::from_raw(svc) });
     }
+}
+
+/// UVM_REGISTER_CHANNEL of `client`'s channel `object` in the GPU VA space named `va_space`
+/// ([`rs::va_space_key`] of its page tree's root): the channel enters the GPU's instance table
+/// (`uvm_parent_gpu_add_user_channel`, uvm_user_channel.c:684), when the GPU has a registered buffer.
+#[inline(never)]
+pub(crate) fn channel_retained(g: &mut Ga10xGpu, client: u32, object: u32, va_space: u64) {
+    let svc = g.uvm_r620.svc;
+    if svc.is_null() {
+        return;
+    }
+    let Some((mut entry, gr)) = crate::ga10x_objects::uvm_instance(g, client, object) else {
+        return;
+    };
+    entry.va_space = va_space;
+    let token = (u64::from(client) << 32) | u64::from(object);
+    if !unsafe { &mut (*svc).table }.insert(token, entry, gr) {
+        ga10x_gsp::error(
+            g.pci,
+            b"uvm r620: instance table full, channel not entered (client, channel)\0",
+            u64::from(client),
+            u64::from(object),
+            0,
+            0,
+        );
+    }
+}
+
+/// UVM released the channel `token` (`uvm_user_channel_detach` and its deferred free): out of every GPU's table.
+#[inline(never)]
+pub(crate) fn channel_released(token: u64) {
+    crate::ga10x::each_active(|g| channel_gone(g, token));
+}
+
+/// The channel `token` leaves `g`'s instance table (`uvm_parent_gpu_remove_user_channel`,
+/// uvm_user_channel.c:815-821); for a GR channel the replayable buffer is flushed then
+/// (`uvm_gpu_replayable_buffer_flush` in `uvm_deferred_free_object_channel`, uvm_va_space.c:2056-2061).
+#[inline(never)]
+pub(crate) fn channel_gone(g: &mut Ga10xGpu, token: u64) {
+    let svc = g.uvm_r620.svc;
+    if svc.is_null() {
+        return;
+    }
+    if let Some((_, true)) = unsafe { &mut (*svc).table }.remove(token) {
+        flush_buffer(g, svc);
+    }
+}
+
+/// The GPU VA space named `va_space` lost its page tree on the GPU `gpu_id`: its channels leave the table
+/// (`destroy_gpu_va_space` detaches them first, uvm_va_space.c:500-512), the buffer flushed when one ran on GR.
+#[inline(never)]
+pub(crate) fn va_space_gone(gpu_id: u32, va_space: u64) {
+    let Some(g) = crate::ga10x::get(gpu_id) else {
+        return;
+    };
+    let svc = g.uvm_r620.svc;
+    if svc.is_null() {
+        return;
+    }
+    if unsafe { &mut (*svc).table }.remove_pdb(va_space).1 {
+        flush_buffer(g, svc);
+    }
+}
+
+/// `uvm_gpu_replayable_buffer_flush` under the service lock, when GSP-RM writes the buffer and the UVM kernel channel
+/// can push the replay.
+fn flush_buffer(g: &mut Ga10xGpu, svc: *mut Service) {
+    if !g.uvm_r620.gsp_holds || !crate::uvm_kchan::ready(g) {
+        return;
+    }
+    let lock = ServiceLock::taken();
+    let svc = unsafe { &mut *svc };
+    let flushed = rs::buffer_flush(
+        &mut Hw {
+            g,
+            spins: SPIN_BUDGET,
+        },
+        &lock,
+        &mut svc.st,
+        &mut svc.work,
+    );
+    if let Err(e) = flushed {
+        service_error(
+            g,
+            b"uvm r620: buffer flush at a channel's release failed (kind 1 push 2 spin, errno)\0",
+            e,
+        );
+    }
+}
+
+/// A servicer error in the klog: `what` with its kind (1 a push failed, with its errno; 2 a spin gave up).
+fn service_error(g: &Ga10xGpu, what: &'static [u8], e: rs::ServiceError) {
+    let (kind, v) = match e {
+        rs::ServiceError::Push(errno) => (1, errno as u64),
+        rs::ServiceError::SpinGaveUp => (2, 0),
+    };
+    ga10x_gsp::error(g.pci, what, kind, v, 0, 0);
 }
 
 /// Once GSP-RM is confirmed stopped: pages it may still have held go too.
