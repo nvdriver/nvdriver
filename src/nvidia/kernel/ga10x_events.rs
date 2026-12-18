@@ -400,6 +400,12 @@ impl Events {
     }
 }
 
+#[cfg(not(any(test, feature = "host")))]
+unsafe extern "C" {
+    fn nv_rs_kcb_lock_acquire() -> usize;
+    fn nv_rs_kcb_lock_release(flags: usize);
+}
+
 /// Serialized ring of deferred `0x78`/`0x7e` kernel callbacks.
 ///
 /// Reused both per-GPU inside [`Events`] (for GSP hardware event callbacks) and in the
@@ -410,6 +416,7 @@ pub(crate) struct KcbQueue<const N: usize> {
     head: AtomicU32,
     tail: AtomicU32,
     reserved: AtomicU32,
+    #[cfg(any(test, feature = "host"))]
     lock: AtomicBool,
     draining: AtomicBool,
     stopped: AtomicBool,
@@ -443,6 +450,7 @@ impl<const N: usize> KcbQueue<N> {
             head: AtomicU32::new(0),
             tail: AtomicU32::new(0),
             reserved: AtomicU32::new(0),
+            #[cfg(any(test, feature = "host"))]
             lock: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -453,20 +461,40 @@ impl<const N: usize> KcbQueue<N> {
         }
     }
 
+    // A high-priority IRQ thread may acquire this lock while retiring
+    // a semaphore waiter. Use the kernel's preemption-aware lock, keeping
+    // the portable implementation only for the host test harness.
     #[inline(always)]
-    fn lock_kcb(&self) {
-        while self
-            .lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+    #[must_use]
+    fn lock_kcb(&self) -> usize {
+        #[cfg(not(any(test, feature = "host")))]
+        unsafe {
+            nv_rs_kcb_lock_acquire()
+        }
+        #[cfg(any(test, feature = "host"))]
         {
-            core::hint::spin_loop();
+            while self
+                .lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            0
         }
     }
 
     #[inline(always)]
-    fn unlock_kcb(&self) {
-        self.lock.store(false, Ordering::Release);
+    fn unlock_kcb(&self, flags: usize) {
+        #[cfg(not(any(test, feature = "host")))]
+        unsafe {
+            nv_rs_kcb_lock_release(flags);
+        }
+        #[cfg(any(test, feature = "host"))]
+        {
+            let _ = flags;
+            self.lock.store(false, Ordering::Release);
+        }
     }
 
     /// Remaining unreserved free slots in the deferred `0x78`/`0x7e` kernel callback ring.
@@ -474,12 +502,12 @@ impl<const N: usize> KcbQueue<N> {
         if self.stopped.load(Ordering::Acquire) {
             return 0;
         }
-        self.lock_kcb();
+        let flags = self.lock_kcb();
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Relaxed);
         let used = tail.wrapping_sub(head) as usize;
         let reserved = self.reserved.load(Ordering::Relaxed) as usize;
-        self.unlock_kcb();
+        self.unlock_kcb(flags);
         N.saturating_sub(used.saturating_add(reserved))
     }
 
@@ -492,9 +520,9 @@ impl<const N: usize> KcbQueue<N> {
     /// unreserved slots for RM-serialized producers. Guarantees that [`Self::queue_reserved`]
     /// can never fail on normal completion or GPU teardown, even across repeated slot reuses.
     pub(crate) fn try_reserve(&self, headroom: usize) -> bool {
-        self.lock_kcb();
+        let flags = self.lock_kcb();
         if self.stopped.load(Ordering::Acquire) {
-            self.unlock_kcb();
+            self.unlock_kcb(flags);
             return false;
         }
         let tail = self.tail.load(Ordering::Relaxed);
@@ -507,47 +535,48 @@ impl<const N: usize> KcbQueue<N> {
             .saturating_add(headroom)
             > N
         {
-            self.unlock_kcb();
+            self.unlock_kcb(flags);
             return false;
         }
-        self.reserved.store((reserved + 1) as u32, Ordering::Relaxed);
-        self.unlock_kcb();
+        self.reserved
+            .store((reserved + 1) as u32, Ordering::Relaxed);
+        self.unlock_kcb(flags);
         true
     }
 
     /// Releases a previously reserved slot when a waiter retires without queueing to this ring.
     pub(crate) fn release_reserve(&self) {
-        self.lock_kcb();
+        let flags = self.lock_kcb();
         let reserved = self.reserved.load(Ordering::Relaxed);
         if reserved > 0 {
             self.reserved.store(reserved - 1, Ordering::Relaxed);
         }
-        self.unlock_kcb();
+        self.unlock_kcb(flags);
     }
 
     /// Consumes a previously reserved slot and queues `cb` atomically (`reserved -= 1`, `used += 1`),
     /// preserving `used + reserved <= N` so delivery cannot fail on a full ring.
     pub(crate) fn queue_reserved(&self, cb: PendingKernelCb) -> bool {
-        self.lock_kcb();
+        let flags = self.lock_kcb();
         let reserved = self.reserved.load(Ordering::Relaxed);
         if reserved > 0 {
             self.reserved.store(reserved - 1, Ordering::Relaxed);
         }
         if self.stopped.load(Ordering::Acquire) {
-            self.unlock_kcb();
+            self.unlock_kcb(flags);
             return false;
         }
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Relaxed);
         if tail.wrapping_sub(head) as usize >= N {
-            self.unlock_kcb();
+            self.unlock_kcb(flags);
             return false;
         }
         unsafe {
             *self.ring[(tail as usize) % N].get() = cb;
         }
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
-        self.unlock_kcb();
+        self.unlock_kcb(flags);
         true
     }
 
@@ -558,9 +587,9 @@ impl<const N: usize> KcbQueue<N> {
 
     /// Queues `cb` into unreserved capacity while leaving at least `reserve` unreserved slots.
     pub(crate) fn queue_with_reserve(&self, cb: PendingKernelCb, reserve: usize) -> bool {
-        self.lock_kcb();
+        let flags = self.lock_kcb();
         if self.stopped.load(Ordering::Acquire) {
-            self.unlock_kcb();
+            self.unlock_kcb(flags);
             return false;
         }
         let tail = self.tail.load(Ordering::Relaxed);
@@ -568,14 +597,14 @@ impl<const N: usize> KcbQueue<N> {
         let used = tail.wrapping_sub(head) as usize;
         let reserved = self.reserved.load(Ordering::Relaxed) as usize;
         if used.saturating_add(reserved).saturating_add(reserve) >= N {
-            self.unlock_kcb();
+            self.unlock_kcb(flags);
             return false;
         }
         unsafe {
             *self.ring[(tail as usize) % N].get() = cb;
         }
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
-        self.unlock_kcb();
+        self.unlock_kcb(flags);
         true
     }
 
@@ -596,7 +625,7 @@ impl<const N: usize> KcbQueue<N> {
                 Some(list) => list.iter().any(|&g| g == gpu),
             }
         };
-        self.lock_kcb();
+        let flags = self.lock_kcb();
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Relaxed);
         let mut idx = head;
@@ -614,15 +643,15 @@ impl<const N: usize> KcbQueue<N> {
             && self.exec_client.load(Ordering::Relaxed) == client
             && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
             && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
-        self.unlock_kcb();
+        self.unlock_kcb(flags);
         while wait {
             core::hint::spin_loop();
-            self.lock_kcb();
+            let flags = self.lock_kcb();
             wait = self.exec_active.load(Ordering::Acquire)
                 && self.exec_client.load(Ordering::Relaxed) == client
                 && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
                 && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
-            self.unlock_kcb();
+            self.unlock_kcb(flags);
         }
     }
 
@@ -643,30 +672,30 @@ impl<const N: usize> KcbQueue<N> {
                 return;
             }
             loop {
-                self.lock_kcb();
+                let flags = self.lock_kcb();
                 if self.stopped.load(Ordering::Acquire) {
                     let tail = self.tail.load(Ordering::Relaxed);
                     self.head.store(tail, Ordering::Release);
-                    self.unlock_kcb();
+                    self.unlock_kcb(flags);
                     break;
                 }
                 let head = self.head.load(Ordering::Relaxed);
                 let tail = self.tail.load(Ordering::Relaxed);
                 if head == tail {
-                    self.unlock_kcb();
+                    self.unlock_kcb(flags);
                     break;
                 }
                 let cb = unsafe { *self.ring[(head as usize) % N].get() };
                 self.head.store(head.wrapping_add(1), Ordering::Release);
                 if cb.callback_fn == 0 {
-                    self.unlock_kcb();
+                    self.unlock_kcb(flags);
                     continue;
                 }
                 self.exec_gpu.store(cb.gpu, Ordering::Relaxed);
                 self.exec_client.store(cb.client, Ordering::Relaxed);
                 self.exec_handle.store(cb.h_event, Ordering::Relaxed);
                 self.exec_active.store(true, Ordering::Release);
-                self.unlock_kcb();
+                self.unlock_kcb(flags);
                 unsafe {
                     if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK {
                         let f: extern "C" fn(*mut c_void) =
@@ -710,11 +739,11 @@ impl<const N: usize> KcbQueue<N> {
     }
 
     pub(crate) fn stop_drain(&self) {
-        self.lock_kcb();
+        let flags = self.lock_kcb();
         let tail = self.tail.load(Ordering::Relaxed);
         self.head.store(tail, Ordering::Release);
         self.reserved.store(0, Ordering::Relaxed);
-        self.unlock_kcb();
+        self.unlock_kcb(flags);
         while self.draining.load(Ordering::Acquire) || self.exec_active.load(Ordering::Acquire) {
             core::hint::spin_loop();
         }

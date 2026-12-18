@@ -371,6 +371,24 @@ void nv_rs_fast_semsurf_lock_release(void)
 {
     spin_unlock(&nv_rs_fast_semsurf_lock);
 }
+/* The threaded GPU IRQ can preempt a process submitting a KCB on this
+ * same CPU. A bare atomic flag then lets the IRQ spin on its own victim.
+ * Leaf only: queue bookkeeping, never callback execution or RM entry.
+ * Lock order: fast_semsurf_lock -> kcb_lock, never the reverse. */
+static DEFINE_SPINLOCK(nv_rs_kcb_lock);
+unsigned long nv_rs_kcb_lock_acquire(void);
+unsigned long nv_rs_kcb_lock_acquire(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_kcb_lock, flags);
+    return flags;
+}
+void nv_rs_kcb_lock_release(unsigned long flags);
+void nv_rs_kcb_lock_release(unsigned long flags)
+{
+    spin_unlock_irqrestore(&nv_rs_kcb_lock, flags);
+}
 /* Leaf mutex serializing GLOBAL_VERSION_STORE reads/writes so preemptible and PREEMPT_RT
  * kernels cannot livelock a same-CPU reader against a preempted writer. Zero inner locks. */
 static DEFINE_MUTEX(nv_rs_version_lock_mtx);
