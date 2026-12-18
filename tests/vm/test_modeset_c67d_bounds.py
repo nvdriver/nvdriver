@@ -18,6 +18,9 @@ struct nv_rs_kms_device { struct { u32 core_channel_class; } caps; u32 core_pb, 
 struct memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
 struct nv_rs_kms_head_commit { struct memory *cursor_mem; u32 cursor_w; };
 static u32 payload[0x3000 / 4];
+static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
+    return dev->caps.core_channel_class >= 0xc97dU;
+}
 static void nvdisp_pb_push1(u32 *pb, u32 *put, u32 method, u32 word) {
     (void)pb; (void)put;
     payload[method / 4] = word;
@@ -44,7 +47,9 @@ class CoreBoundsTests(unittest.TestCase):
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
         self.assertEqual(len(selected), 4)
-        selects = "\n".join(line for line in commit.splitlines() if "bool is_c67d_plus =" in line)
+        selects = "\n".join(
+            line for line in commit.splitlines() if "bool is_c57d_plus =" in line
+        )
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
@@ -81,5 +86,5 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
                     with self.subTest(core=hex(core), size=size):
                         self.assertEqual(run(core, 1920, size, 0), 0x800000cf | (index << 8))
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
-                                     (0x2030, 4), (0x209c, 0), (0, 0)]:
+                                     (0x2030, 0x24), (0x209c, 0), (0, 0)]:
                 self.assertEqual(run(0xc37d, 1920, 0, method), expected)

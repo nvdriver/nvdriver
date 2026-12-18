@@ -53,6 +53,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
@@ -68,6 +69,7 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_prime.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
@@ -3604,6 +3606,16 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 		return 0;
 	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
 		return -EINVAL;
+	/* Stock color_mgmt_config_copy_lut: a LUT must have exactly NVKMS_LUT_ARRAY_SIZE entries. */
+	if (crtc_state->color_mgmt_changed &&
+	    ((crtc_state->degamma_lut &&
+	      drm_color_lut_size(crtc_state->degamma_lut) != NV_RS_KMS_LUT_SIZE) ||
+	     (crtc_state->gamma_lut &&
+	      drm_color_lut_size(crtc_state->gamma_lut) != NV_RS_KMS_LUT_SIZE))) {
+		drm_dbg_atomic(crtc->dev, "[CRTC:%d] LUT size is not %u\n", crtc->base.id,
+			       NV_RS_KMS_LUT_SIZE);
+		return -EINVAL;
+	}
 	if (!crtc_state->enable)
 		return 0;
 	if (crtc_state->active &&
@@ -3830,6 +3842,12 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
+		/* A modeset resends the colour state: the modeset module may hold a previous client's. */
+		commit.color_changed = crtc_state->color_mgmt_changed ||
+				       drm_atomic_crtc_needs_modeset(crtc_state);
+		commit.degamma = crtc_state->degamma_lut ? crtc_state->degamma_lut->data : NULL;
+		commit.ctm = crtc_state->ctm ? crtc_state->ctm->data : NULL;
+		commit.gamma = crtc_state->gamma_lut ? crtc_state->gamma_lut->data : NULL;
 
 		/* Resolve active connector's dpy_id, signal type, and SOR index. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
@@ -4233,6 +4251,12 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (ret)
 			goto err_cleanup;
 		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
+		/* Stock nv_drm_crtc_create: DEGAMMA_LUT, CTM and GAMMA_LUT of NVKMS_LUT_ARRAY_SIZE. */
+		drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE, true,
+					   NV_RS_KMS_LUT_SIZE);
+		ret = drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE);
+		if (ret)
+			goto err_cleanup;
 	}
 
 	ret = drm_vblank_init(dev, nv_dev->num_heads);

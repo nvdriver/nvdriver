@@ -168,9 +168,8 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
     g_last_hbase = hbase;
     g_cursor_push_calls++;
 }
-static void nvdisp_pb_push1(struct nv_rs_kms_pb *pb, u32 *put, u32 method, u32 val) {
-    (void)pb; (void)method; (void)val;
-    (*put)++;
+static void nvdisp_core_update(struct nv_rs_kms_device *dev, u32 update, u32 win_mask) {
+    (void)dev; (void)update; (void)win_mask;
 }
 static void nvdisp_pb_kickoff(void *ctrl, u32 put) {
     (void)ctrl; (void)put;

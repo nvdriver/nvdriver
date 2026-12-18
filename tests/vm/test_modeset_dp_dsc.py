@@ -1533,7 +1533,7 @@ struct drm_format_info { u32 format; };
 struct drm_framebuffer { const struct drm_format_info *format; };
 struct drm_plane_state { struct drm_framebuffer *fb; };
 struct drm_plane { struct drm_plane_state *state; };
-struct drm_crtc { struct drm_device *dev; struct drm_plane *primary; };
+struct drm_crtc { struct drm_device *dev; struct drm_plane *primary; struct { int id; } base; };
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
 struct drm_display_mode {
@@ -1544,13 +1544,23 @@ struct drm_display_mode {
 };
 enum drm_mode_status { MODE_OK = 0, MODE_CLOCK_HIGH = 1, MODE_CLOCK_LOW = 2 };
 #define NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST 1
+#define NV_RS_KMS_LUT_SIZE 1024
+struct drm_property_blob { void *data; };
 struct drm_crtc_state {
     bool enable;
     bool active;
     bool async_flip;
     bool needs_modeset;
+    bool color_mgmt_changed;
+    struct drm_property_blob *degamma_lut;
+    struct drm_property_blob *gamma_lut;
     struct drm_display_mode adjusted_mode;
 };
+static int drm_color_lut_size(const struct drm_property_blob *blob) {
+    (void)blob;
+    return NV_RS_KMS_LUT_SIZE;
+}
+#define drm_dbg_atomic(...) ((void)0)
 typedef struct drm_crtc_state nv_rs_drm_atomic_state_t;
 
 struct nv_rs_kms_device { int dummy; };
