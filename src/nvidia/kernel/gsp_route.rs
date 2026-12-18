@@ -105,7 +105,7 @@ fn disable_cuda_p2() -> bool {
     }
     #[cfg(test)]
     {
-        false
+        tests::disable_cuda_p2()
     }
 }
 
@@ -13676,6 +13676,100 @@ mod tests {
     }
 
     #[test]
+    fn cuda_limit_disable_p2_ignores_device_control_without_refcount_or_forward() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::status;
+
+        let gpu = 0x0e00u32;
+        let owner = 0x77aau64;
+        let client = 0xc1d0_0e00u32;
+        let dev = 0x0080_0e00u32;
+
+        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                drop_client(gpu, client);
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: dev,
+                    class: 0x80,
+                    cuda_limit_refcnt: 2,
+                    ..EMPTY
+                }));
+                let slot = find_slot(client, dev).expect("device mirror present");
+                let mut node = Node::new();
+
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, dev);
+                wr(&mut top, 8, 0x0080_1909);
+                wr(&mut top, 16, 0x1000);
+                wr(&mut top, 24, 1);
+
+                {
+                    let _guard = DisableCudaP2Guard::set(true);
+                    assert!(disable_cuda_p2());
+
+                    // Enabling the CUDA limit is acknowledged without forwarding to GSP-RM
+                    // and without moving the stock refcount mirror.
+                    let mut enable = [1u8; 1];
+                    assert_eq!(
+                        pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut enable,
+                            &mut [],
+                        ),
+                        Some(0)
+                    );
+                    assert_eq!(rd(&top, 28), status::OK.0);
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 2);
+                    assert!(!table()[slot].cuda_limit_desynced);
+
+                    // The matching context teardown is also ignored; stock's refcount-0
+                    // INVALID_REQUEST does not leak to the caller.
+                    table()[slot].cuda_limit_refcnt = 0;
+                    let mut disable = [0u8; 1];
+                    assert_eq!(
+                        pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut disable,
+                            &mut [],
+                        ),
+                        Some(0)
+                    );
+                    assert_eq!(rd(&top, 28), status::OK.0);
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+                    assert!(!table()[slot].cuda_limit_desynced);
+                }
+                assert!(!disable_cuda_p2());
+
+                drop_client(gpu, client);
+            })
+        });
+        let _ = result;
+    }
+
+    #[test]
     fn info_v2_skips_host_fast_path_for_device_class() {
         let mut v2 = [0u8; 12];
         wr(&mut v2, 0, 1);
@@ -16439,10 +16533,29 @@ mod tests {
             const { std::cell::RefCell::new(std::vec::Vec::new()) };
         static EVENT_DATA_QUEUE_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static EVENTS_LATER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static DISABLE_CUDA_P2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     pub(super) fn event_data_queue_fail() -> bool {
         EVENT_DATA_QUEUE_FAIL.with(|f| f.get())
+    }
+
+    pub(super) fn disable_cuda_p2() -> bool {
+        DISABLE_CUDA_P2.with(|f| f.get())
+    }
+
+    struct DisableCudaP2Guard(bool);
+
+    impl DisableCudaP2Guard {
+        fn set(enabled: bool) -> Self {
+            Self(DISABLE_CUDA_P2.with(|f| f.replace(enabled)))
+        }
+    }
+
+    impl Drop for DisableCudaP2Guard {
+        fn drop(&mut self) {
+            DISABLE_CUDA_P2.with(|f| f.set(self.0));
+        }
     }
 
     pub(super) fn record_posted_file(owner: u64) {
