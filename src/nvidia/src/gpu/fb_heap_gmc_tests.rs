@@ -245,3 +245,31 @@ fn cpu_rm_reserved_goes_off_the_last_unprotected_region_64k_aligned() {
     prot[0].protected = true;
     assert_eq!(PmaRegions::of(&prot).unwrap().cpu_rm_carve(0x3_0000), 0);
 }
+
+#[test]
+fn turing_580_total_matches_stock_quadro_rtx_6000_and_tu117() {
+    // TU102 Quadro RTX 6000 (10de:1e30) under stock 580.178.04: GSP-RM heap 0x8f40000..0x5f3b6ffff, CUDA total
+    // memory 25,188,630,528 B = usable - CPU-RM reserved 0x30000 - reserved heap 0xd640000 [O].
+    let usable = 0x5f3b_6ffffu64 - 0x8f4_0000 + 1;
+    assert_eq!(usable, 0x5_eac3_0000);
+    assert_eq!(cpu_rm_reserved(true, false), 0x3_0000);
+    assert_eq!(
+        reserved_heap_turing(usable - 0x3_0000, TURING_ACCESS_MAP),
+        0xd64_0000
+    );
+    assert_eq!(turing_total_from_usable(usable, true), 25_188_630_528);
+    // TU117: usable 0xf2ef0000, stock total 3,895,132,160 B = usable - 0x30000 - 0xac10000 [O].
+    assert_eq!(
+        reserved_heap_turing(0xf2ef_0000 - 0x3_0000, TURING_ACCESS_MAP),
+        0xac1_0000
+    );
+    assert_eq!(turing_total_from_usable(0xf2ef_0000, true), 3_895_132_160);
+    // Headless: no 64 KiB display instance memory in the CPU-RM reservation.
+    assert_eq!(cpu_rm_reserved(false, false), 0x2_0000);
+    assert_eq!(
+        turing_total_from_usable(usable, false),
+        usable - 0x2_0000 - reserved_heap_turing(usable - 0x2_0000, TURING_ACCESS_MAP)
+    );
+    // A usable range that the CPU-RM reservation alone fills has no total.
+    assert_eq!(turing_total_from_usable(0x3_0000, true), 0);
+}

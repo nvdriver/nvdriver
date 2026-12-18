@@ -4017,10 +4017,11 @@ fn patch_fb_info_v2_heap(
     } else {
         (0, 0)
     };
-    // HEAP_SIZE: the stock CPU-RM's PMA total for GSP-RM's region table (CUDA's total memory) where the boot decoded
-    // a modeled region table. The kernel-side pool counts as in use, as the stock RM's own
-    // PMA allocations do: HEAP_FREE stays what the client allocator can still hand out. A VRAM limit (`vram_limit_mb`)
-    // caps it as it caps RAM_SIZE and the client region.
+    // HEAP_SIZE: the stock CPU-RM's total for GSP-RM's region table (CUDA's total memory): the PMA total
+    // where the boot decoded a modeled region table, or on the 580 Turing path the heap range less its
+    // reserved heap (`Ga10xMem::pma_total`; 0 otherwise). The kernel-side pool counts as in use, as the
+    // stock RM's own PMA allocations do: HEAP_FREE stays what the client allocator can still hand out.
+    // A VRAM limit (`vram_limit_mb`) caps it as it caps RAM_SIZE and the client region.
     let pma_total = match g.mem.vram_limit_bytes {
         0 => g.mem.pma_total(),
         limit => g.mem.pma_total().min(limit),

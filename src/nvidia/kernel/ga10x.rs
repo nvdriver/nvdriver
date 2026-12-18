@@ -2072,6 +2072,10 @@ impl Ga10xGpu {
         };
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+        // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
+        // still follows from its heap range and `turing_total_from_usable`.
+        self.mem.turing_580_total = self.mem.info.pma == Default::default()
+            && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if r580_pma {
             self.mem.access_map = r580_access_map;
