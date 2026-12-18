@@ -605,6 +605,9 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 
 #define NVDISP_NOTIFIER_SIZE     0x1000U
 #define NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER 0x0208U
+/* NVC37D_SET_NOTIFIER_CONTROL: OFFSET 11:4 (16-byte units), NOTIFY 12:12, MODE 0:0 (WRITE = 0). */
+#define NVDISP_CORE_SET_NOTIFIER_CONTROL 0x020CU
+#define NVDISP_NOTIFIER_CONTROL_NOTIFY_ENABLE (1U << 12)
 /* Blackwell C9+ Core channel notifier surface address: the same surface the C3..C7 classes take as
  * a ctxdma handle is a 64-bit address split over two methods
  * (EvoSetCoreNotifierSurfaceAddressAndControlC9), the split CoreEncoder::set_notifier() in
@@ -854,6 +857,7 @@ struct nv_rs_kms_head_state {
 	struct nv_rs_modeset_dma_buf crc_notifier_buf;
 	u32 crc_notifier_ctxdma;
 	bool crc_notifier_ready;
+	bool crc_stop_pending;	/* a CRC stop update did not latch; capture may still be armed */
 	/* Per-head HDMI/DP HDA audio ELD state (nvkms-hdmi.c). */
 	bool hw_audio_active;
 	u32  hw_audio_dpy_id;
@@ -1405,6 +1409,12 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 	return dev->caps.core_channel_class >= 0xc97dU;
 }
 
+/* Core channel method base of `head`: heads are 0x800 apart from C97D on, 0x400 before. */
+static inline u32 nvdisp_head_base(const struct nv_rs_kms_device *dev, u32 head)
+{
+	return NVDISP_CORE_HEAD_BASE + head * (nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U);
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -1491,14 +1501,15 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	/* Notifier ctxdma: nouveau corec57d_init() programs SET_CONTEXT_DMA_NOTIFIER
 	 * first, before any window/head method; without it the engine rejects the
 	 * channel's methods (Xid 56, runlist/chid = 0xffffffff).
-	 * The notifier buffer keeps the VIDMEM class (0x0040), unlike the core and
-	 * window push buffers below: the front end writes this buffer itself, and
-	 * registering it as SYSMEM (0x003e) halved flip event delivery on TU106
-	 * (30 fps instead of 59 fps at 1080p60). */
+	 * The buffer is sysmem, so it is registered as SYSMEM (0x003e) like stock's
+	 * core notifier (nvRmAllocEvoDma, NISO sysmem): with the VIDMEM class the
+	 * ctxdma targets VRAM, and a completion notification lands in VRAM at the
+	 * buffer's DMA address. It is the target only while kms_core_update_sync()
+	 * asks for a notification; otherwise the handle stays 0. */
 	if (dev->caps.display_present &&
 	    nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE, &dev->notify_pb) == 0 &&
 	    nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-					   NV_KMS_H_SYNC_PB_MEM, 0x0040U,
+					   NV_KMS_H_SYNC_PB_MEM, 0x003eU,
 					   dev->notify_pb.dma_addr, dev->notify_pb.size,
 					   0, 0) == 0 &&
 	    nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
@@ -1667,7 +1678,7 @@ win_crc_notifier:
 							u32 h_crc_ctx = NV_KMS_H_CRC_CTX_BASE + h;
 
 							memset(dev->heads[h].crc_notifier_buf.cpu_va,
-							       0, PAGE_SIZE);
+							       0, dev->heads[h].crc_notifier_buf.size);
 							if (nv_rs_modeset_gsp_register_mem(
 								    dev->gpu_id, h_client,
 								    NV_KMS_H_DEVICE, h_crc_mem,
@@ -2872,6 +2883,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				dev->heads[i].crc_notifier_ready = false;
 				dev->heads[i].crc_notifier_ctxdma = 0;
+				dev->heads[i].crc_stop_pending = false;
 				if (dev->heads[i].crc_notifier_buf.os_handle)
 					nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
 				if (dev->win_pb[i].os_handle)
@@ -2897,6 +2909,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				dev->heads[i].crc_notifier_ready = false;
 				dev->heads[i].crc_notifier_ctxdma = 0;
+				dev->heads[i].crc_stop_pending = false;
 				if (dev->heads[i].crc_notifier_buf.os_handle ||
 				    dev->win_pb[i].os_handle)
 					has_unconfirmed = true;
@@ -5893,7 +5906,7 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
  * DP sink DSC / GPU FEC link controls. */
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 {
-	u32 head_stride, hbase, win = head;
+	u32 hbase, win = head;
 	void __iomem *core_ctrl;
 	struct nv_rs_kms_head_state *hs;
 
@@ -5901,8 +5914,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	    !dev->disp_bar0 || !dev->core_pb.cpu_va)
 		return false;
 
-	head_stride = (dev->caps.core_channel_class >= 0xc97dU) ? 0x800U : 0x400U;
-	hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
+	hbase = nvdisp_head_base(dev, head);
 	core_ctrl = dev->disp_bar0;
 	hs = &dev->heads[head];
 
@@ -6373,8 +6385,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      u32 *out_wait_win_put)
 {
 	u32 head = commit->head;
-	u32 head_stride = nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U;
-	u32 hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
+	u32 hbase = nvdisp_head_base(dev, head);
 	u32 win = head;
 	void __iomem *core_ctrl = dev->disp_bar0;
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
@@ -6758,23 +6769,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				hbase + NVDISP_HEAD_SET_VP_OUT_ADJUST, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_VP_SIZE_OUT, vp);
-		if (hs->crc_notifier_ready && hs->crc_notifier_ctxdma != 0) {
-			/* Arm NVC37D/NVC77D_HEAD_SET_CONTEXT_DMA_CRC + HEAD_SET_CRC_CONTROL:
-			 * DP_A/DP_B use PRIMARY_CRC_SF (0x30), while TMDS/HDMI_FRL use
-			 * PRIMARY_CRC_SOR(sor) (0x50 + sor) (EvoStartHeadCRC32CaptureC3).
-			 * CONTROLLING_CHANNEL bits [4:0] = head's Window channel index. */
-			u32 crc_src = (sor_proto == NVDISP_SOR_PROTO_DP_A ||
-				       sor_proto == NVDISP_SOR_PROTO_DP_B) ?
-				      0x30U : (0x50U + (sor & 0x7U));
-
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC,
-					hs->crc_notifier_ctxdma);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CRC_CONTROL,
-					(crc_src << 12) | (win & 0x1fU));
-		}
-
 		kms_hw_push_dsc_core(dev, hbase, &hs->pending_dsc_plan);
 		kms_hw_push_cursor_core(dev, hbase, commit);
 
@@ -7024,13 +7018,151 @@ static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
+/* Waits up to 3 s (NV_EVO_NOTIFIER_SHORT_TIMEOUT_USEC, EvoCheckNotifier) until `done` holds for
+ * word 0 of a notifier the display engine writes; false on timeout (the caller reports it). */
+static bool kms_notifier_wait(volatile u32 *word, bool (*done)(u32))
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(3000);
+
+	while (!done(READ_ONCE(word[0]))) {
+		if (time_after(jiffies, deadline))
+			return false;
+		usleep_range(1000, 2000);
+	}
+	return true;
+}
+
+/* NV_DISP_NOTIFIER__0_STATUS (31:30) FINISHED. */
+static bool kms_core_notifier_finished(u32 w)
+{
+	return (w >> 30) == 2U;
+}
+
+/* NVC37D_NOTIFIER_CRC_STATUS_0_DONE (0:0). */
+static bool kms_crc_notifier_done(u32 w)
+{
+	return w & 1U;
+}
+
+/* Stock EvoUpdateAndKickOffWithNotifier(sync) on C3..C7 (nvEvoSetNotifierC3,
+ * nvEvoWaitForCompNotifierC3): mark the core notifier NOT_BEGUN, point SET_CONTEXT_DMA_NOTIFIER at
+ * it with SET_NOTIFIER_CONTROL NOTIFY_ENABLE for this one update, kick off, wait for STATUS
+ * FINISHED, then put handle 0 back (HW bug 1945716). The push buffer draining only means the
+ * engine took the methods; FINISHED means the update latched. Caller holds commit_lock and has
+ * made 72 bytes of ring room. */
+static bool kms_core_update_sync(struct nv_rs_kms_device *dev)
+{
+	volatile u32 *notifier = (volatile u32 *)dev->notify_pb.cpu_va;
+	bool finished;
+
+	WRITE_ONCE(notifier[0], 0U);
+	wmb();
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+			NV_KMS_H_SYNC_PB_CTX);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_CONTROL,
+			NVDISP_NOTIFIER_CONTROL_NOTIFY_ENABLE);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_UPDATE, 0x1U);
+	nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+	finished = kms_notifier_wait(notifier, kms_core_notifier_finished);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER, 0U);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_CONTROL, 0U);
+	nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+	return finished;
+}
+
+/* EvoStopHeadCRC32CaptureC3 (unselect the output, drop the CRC ctxdma) and a synchronous core
+ * update; false when the update did not latch in 3 s. */
+static bool kms_crc_stop(struct nv_rs_kms_device *dev, u32 hbase)
+{
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CRC_CONTROL, 0U);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC, 0U);
+	return kms_core_update_sync(dev);
+}
+
+/* Stock nvReadCRC32Evo: point the head at the CRC notifier and select the output
+ * (EvoStartHeadCRC32CaptureC3), one synchronous core update (it produces one entry), then
+ * unselect it and drop the notifier (EvoStopHeadCRC32CaptureC3) with a second synchronous update,
+ * and wait up to 3 s for STATUS_0 DONE before copying 336 words out. The engine writes STATUS_0
+ * only when capture stops, and on nvdisplay it appends one 32-byte entry per frame with no cap
+ * for as long as capture stays armed, past the end of the notifier (nvd-0ri.13); both updates
+ * must therefore complete, a drained push buffer is not enough. C97D+ has no CRC ctxdma method.
+ * Caller holds commit_lock. */
+static int kms_capture_crc32(struct nv_rs_kms_device *dev, u32 head, u32 *words)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	u32 hbase = nvdisp_head_base(dev, head);
+	volatile u32 *src;
+	u32 crc_src;
+	bool started, stopped;
+	int i;
+
+	if (nvdisp_core_is_c9_plus(dev))
+		return -EOPNOTSUPP;
+	if (!dev->disp_bar0 || !dev->hw_channels_ready || !dev->core_pb.cpu_va ||
+	    !dev->notify_ready || !hs->hw_active || !hs->crc_notifier_ready ||
+	    !hs->crc_notifier_ctxdma || !hs->crc_notifier_buf.cpu_va)
+		return -ENODEV;
+	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 224U))
+		{
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u: no core ring space for CRC capture\n", head);
+		return -EBUSY;
+	}
+	/* Stock divergence: stock logs a lost notification and frees its per-query notifier
+	 * (EvoCheckNotifier, nvReadCRC32Evo). Ours is per head and reused, so an unconfirmed stop
+	 * is retried here, and capture is not armed again or the notifier cleared until it latches. */
+	if (hs->crc_stop_pending) {
+		if (!kms_crc_stop(dev, hbase)) {
+			pr_warn_ratelimited("nvidia_rs_modeset: head %u: pending CRC stop still not FINISHED; not capturing\n",
+					head);
+			return -ETIMEDOUT;
+		}
+		hs->crc_stop_pending = false;
+	}
+	src = (volatile u32 *)hs->crc_notifier_buf.cpu_va;
+	memset(hs->crc_notifier_buf.cpu_va, 0, hs->crc_notifier_buf.size);
+	wmb();
+	/* PRIMARY_CRC_SF (0x30) for DP, PRIMARY_CRC_SOR(sor) (0x50 + sor) otherwise;
+	 * CONTROLLING_CHANNEL = the head's window (win = head). */
+	crc_src = (hs->hw_sor_proto == NVDISP_SOR_PROTO_DP_A ||
+		   hs->hw_sor_proto == NVDISP_SOR_PROTO_DP_B) ?
+		  0x30U : (0x50U + (hs->hw_sor & 0x7U));
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC, hs->crc_notifier_ctxdma);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_CRC_CONTROL, (crc_src << 12) | (head & 0x1fU));
+	started = kms_core_update_sync(dev);
+	/* Stop even when the start did not complete: an armed head never stops writing. */
+	stopped = kms_crc_stop(dev, hbase);
+	hs->crc_stop_pending = !stopped;
+	if (!started)
+		{
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u: CRC start update not FINISHED in 3 s\n", head);
+		return -ETIMEDOUT;
+	}
+	if (!stopped)
+		{
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u: CRC stop update not FINISHED in 3 s; capture may still run\n",
+				head);
+		return -ETIMEDOUT;
+	}
+	if (!kms_notifier_wait(src, kms_crc_notifier_done))
+		{
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u: CRC notifier not DONE after 3 s (status 0x%08x)\n",
+				head, READ_ONCE(src[0]));
+		return -ETIMEDOUT;
+	}
+	rmb();
+	for (i = 0; i < 336; i++)
+		words[i] = READ_ONCE(src[i]);
+	return 0;
+}
+
 static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 			 u32 *comp_crc, u32 *rg_crc, u32 *out_crc)
 {
 	struct nv_rs_kms_head_state *hs;
-	const u32 *src;
 	u32 *words;
-	int i, rc;
+	int rc;
 
 	if (!dev || head >= dev->num_heads)
 		return -EINVAL;
@@ -7041,17 +7173,14 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (out_crc)
 		*out_crc = 0;
 	hs = &dev->heads[head];
-	if (!dev->disp_bar0 || !dev->hw_channels_ready ||
-	    !hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
-		return -ENODEV;
 	words = kmalloc_array(336u, sizeof(u32), GFP_KERNEL);
 	if (!words)
 		return -ENOMEM;
-	src = (const u32 *)hs->crc_notifier_buf.cpu_va;
-	rmb();
-	for (i = 0; i < 336; i++)
-		words[i] = READ_ONCE(src[i]);
-	rc = nv_rs_nvkms_decode_crc32_notifier(words, comp_crc, rg_crc, out_crc);
+	mutex_lock(&dev->commit_lock);
+	rc = kms_capture_crc32(dev, head, words);
+	mutex_unlock(&dev->commit_lock);
+	if (rc == 0)
+		rc = nv_rs_nvkms_decode_crc32_notifier(words, comp_crc, rg_crc, out_crc);
 	kfree(words);
 	return rc;
 }
