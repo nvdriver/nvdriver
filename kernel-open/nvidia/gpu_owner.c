@@ -23,6 +23,7 @@
 #include <crypto/hash.h>
 #include "firmware_store.h"
 #include "clock_store_adapter.h"
+#include "nv_rs_wq.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
@@ -721,14 +722,137 @@ static bool disable_cuda_p2;
 module_param(disable_cuda_p2, bool, 0444);
 MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock control (0x00801909) on GSP-RM GPUs to keep full P0 memory clocks during CUDA compute (default: 0)");
 bool nv_rs_disable_cuda_p2(void) { return disable_cuda_p2; }
+#define NV_RS_GSP_CLK_MAX_MIN_MHZ 210u
+#define NV_RS_GSP_CLK_MAX_MAX_MHZ 5000u
+
 static int gpc_clk_offset_mhz;
-module_param(gpc_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (default: 0)");
-int nv_rs_gpc_clk_offset_mhz(void) { return gpc_clk_offset_mhz; }
 static int mem_clk_offset_mhz;
-module_param(mem_clk_offset_mhz, int, 0444);
-MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (default: 0)");
-int nv_rs_mem_clk_offset_mhz(void) { return mem_clk_offset_mhz; }
+static unsigned int gpc_clk_max_mhz;
+static char gpc_clk_offset_map[256] = "";
+static char mem_clk_offset_map[256] = "";
+static char gpc_clk_max_map[256] = "";
+static atomic_t gsp_clk_override_gen = ATOMIC_INIT(0);
+static atomic_t gsp_clk_exiting = ATOMIC_INIT(0);
+
+static void nv_rs_gsp_clk_override_bump(void)
+{
+    smp_wmb();
+    atomic_inc(&gsp_clk_override_gen);
+}
+
+static int gsp_clk_int_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_int(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+
+static const struct kernel_param_ops gsp_clk_int_ops = {
+    .set = gsp_clk_int_set,
+    .get = param_get_int,
+};
+
+static int gsp_clk_max_mhz_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int ret = kstrtouint(val, 0, &parsed);
+    if (ret != 0)
+        return ret;
+    if (parsed != 0 &&
+        (parsed < NV_RS_GSP_CLK_MAX_MIN_MHZ || parsed > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
+    nv_rs_gsp_clk_override_bump();
+    return 0;
+}
+
+static const struct kernel_param_ops gsp_clk_max_mhz_ops = {
+    .set = gsp_clk_max_mhz_set,
+    .get = param_get_uint,
+};
+
+static int gsp_clk_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0)
+        nv_rs_gsp_clk_override_bump();
+    return ret;
+}
+
+static const struct kernel_param_ops gsp_clk_map_ops = {
+    .set = gsp_clk_map_set,
+    .get = param_get_string,
+};
+
+static struct kparam_string gpc_clk_offset_map_kps = {
+    .maxlen = sizeof(gpc_clk_offset_map),
+    .string = gpc_clk_offset_map,
+};
+static struct kparam_string mem_clk_offset_map_kps = {
+    .maxlen = sizeof(mem_clk_offset_map),
+    .string = mem_clk_offset_map,
+};
+static struct kparam_string gpc_clk_max_map_kps = {
+    .maxlen = sizeof(gpc_clk_max_map),
+    .string = gpc_clk_max_map,
+};
+
+module_param_cb(gpc_clk_offset_mhz, &gsp_clk_int_ops, &gpc_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(gpc_clk_offset_mhz, "Opt-in GSP-RM GPU core (GPCCLK) VF offset in MHz, clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+module_param_cb(mem_clk_offset_mhz, &gsp_clk_int_ops, &mem_clk_offset_mhz, 0644);
+MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
+module_param_cb(gpc_clk_max_mhz, &gsp_clk_max_mhz_ops, &gpc_clk_max_mhz, 0644);
+MODULE_PARM_DESC(gpc_clk_max_mhz, "Opt-in GSP-RM GPU core (GPCCLK) frequency ceiling in MHz via 0x2080_e0af (0=unlocked default; 210..5000 MHz, runtime-writable via sysfs)");
+module_param_cb(gpc_clk_offset_map, &gsp_clk_map_ops, &gpc_clk_offset_map_kps, 0644);
+MODULE_PARM_DESC(gpc_clk_offset_map, "Optional per-PCI-BDF GSP-RM GPCCLK VF offset overrides in MHz, e.g. '0000:01:00.0=+180,02:00.0=-100' (runtime-writable via sysfs)");
+module_param_cb(mem_clk_offset_map, &gsp_clk_map_ops, &mem_clk_offset_map_kps, 0644);
+MODULE_PARM_DESC(mem_clk_offset_map, "Optional per-PCI-BDF GSP-RM effective MCLK VF offset overrides in MHz, e.g. '0000:01:00.0=500,02:00.0=0' (runtime-writable via sysfs)");
+module_param_cb(gpc_clk_max_map, &gsp_clk_map_ops, &gpc_clk_max_map_kps, 0644);
+MODULE_PARM_DESC(gpc_clk_max_map, "Optional per-PCI-BDF GSP-RM GPCCLK frequency ceiling overrides in MHz, e.g. '0000:01:00.0=2550,02:00.0=0' (runtime-writable via sysfs)");
+
+static size_t nv_rs_copy_param_string(const char *src, size_t src_cap, u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || !cap)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(src, src_cap);
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)src[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+
+int nv_rs_gpc_clk_offset_mhz(void) { return READ_ONCE(gpc_clk_offset_mhz); }
+int nv_rs_mem_clk_offset_mhz(void) { return READ_ONCE(mem_clk_offset_mhz); }
+u32 nv_rs_gpc_clk_max_mhz(void) { return READ_ONCE(gpc_clk_max_mhz); }
+u32 nv_rs_gsp_clk_override_gen(void)
+{
+    u32 gen = (u32)atomic_read(&gsp_clk_override_gen);
+    smp_rmb();
+    return gen;
+}
+size_t nv_rs_gpc_clk_offset_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_string(gpc_clk_offset_map, sizeof(gpc_clk_offset_map), out, cap);
+}
+size_t nv_rs_mem_clk_offset_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_string(mem_clk_offset_map, sizeof(mem_clk_offset_map), out, cap);
+}
+size_t nv_rs_gpc_clk_max_map_copy(u8 *out, size_t cap)
+{
+    return nv_rs_copy_param_string(gpc_clk_max_map, sizeof(gpc_clk_max_map), out, cap);
+}
+void nv_rs_gsp_clk_override_exit(void)
+{
+    atomic_set(&gsp_clk_exiting, 1);
+}
 static bool dyn_bar1_p2p = true;
 module_param(dyn_bar1_p2p, bool, 0444);
 MODULE_PARM_DESC(dyn_bar1_p2p, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");
