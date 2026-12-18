@@ -65,7 +65,7 @@ static const u32 nv_rs_hwmon_live_bits[NV_RS_HWMON_LIVE_COUNT] = {
     NV_RS_HWMON_VALID_MEM_UTIL, NV_RS_HWMON_VALID_PSTATE,
 };
 
-static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
+static_assert(sizeof(struct nv_rs_hwmon_sample) == 64,
               "nv_rs_hwmon_sample ABI mismatch with Rust HwmonSample");
 
 /*
