@@ -10979,7 +10979,6 @@ impl LiveEngine {
         if let Some(binding) = &mut self.pascal_userd_bar1 {
             binding.ready = true;
         }
-        self.arm_maxwell_irq()?;
         Ok(())
     }
 
@@ -14946,17 +14945,31 @@ impl LiveEngine {
     /// `target_pdb` when a specific custom PDB is being freed).
     #[inline(never)]
     fn drain_quarantined_video_ctx_blocks(&mut self, target_pdb: Option<u64>, max_attempts: usize) {
+        if self.video_ctx_blocks.is_empty() || max_attempts == 0 {
+            return;
+        }
+        if max_attempts == usize::MAX {
+            // Full teardown / PDB-free sweep: start at 0 and advance only when the
+            // current element remains in place so swap-removal never skips any entry.
+            let mut idx = 0usize;
+            while idx < self.video_ctx_blocks.len() {
+                let entry = self.video_ctx_blocks.as_slice()[idx];
+                if !entry.quarantined || target_pdb.is_some_and(|pdb| entry.pdb != pdb) {
+                    idx += 1;
+                    continue;
+                }
+                if !self.try_retire_video_ctx_block_at(idx) {
+                    idx += 1;
+                }
+            }
+            self.video_ctx_drain_cursor = 0;
+            return;
+        }
         let mut attempts = 0usize;
         let mut scanned = 0usize;
-        let mut idx = if self.video_ctx_blocks.is_empty() {
-            0
-        } else {
-            self.video_ctx_drain_cursor % self.video_ctx_blocks.len()
-        };
-        while !self.video_ctx_blocks.is_empty()
-            && scanned < self.video_ctx_blocks.len()
-            && attempts < max_attempts
-        {
+        let total = self.video_ctx_blocks.len();
+        let mut idx = self.video_ctx_drain_cursor % total;
+        while !self.video_ctx_blocks.is_empty() && scanned < total && attempts < max_attempts {
             if idx >= self.video_ctx_blocks.len() {
                 idx = 0;
             }
@@ -19114,6 +19127,11 @@ impl LiveEnginePool {
                     sched_restore_ok = false;
                 }
                 eng.restore_unblocked_non_gr_sched(0);
+                if (eng.pending_non_gr_sched_restore_mask & !eng.hbm_sched_held()) != 0
+                    || eng.non_gr_rollback_blocked_mask() != 0
+                {
+                    sched_restore_ok = false;
+                }
             }
             let mut ctxsw_ok = eng.service_maxwell_ctxsw_timeout(batch);
             let mut pbdma_res = eng.drain_pfifo_pbdma_checked();

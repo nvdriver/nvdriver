@@ -4077,18 +4077,24 @@ pub(crate) unsafe fn activate_legacy_runtime(
             total_vram,
             legacy_bar1_size,
         );
-        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
-            && crate::evo_display::has_gpu(gpu_id)
-        {
-            let userd_res = if let Some(engine) =
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+            let has_evo = crate::evo_display::has_gpu(gpu_id);
+            let setup_res = if let Some(engine) =
                 (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)
             {
-                engine.init_maxwell_userd_bar1()
+                let userd_res = if has_evo {
+                    engine.init_maxwell_userd_bar1()
+                } else {
+                    Ok(())
+                };
+                userd_res.and_then(|()| engine.arm_maxwell_irq())
             } else {
                 Err(-19)
             };
-            if let Err(err) = userd_res {
-                crate::evo_display::unregister_pre_gsp_display(gpu_id);
+            if let Err(err) = setup_res {
+                if has_evo {
+                    crate::evo_display::unregister_pre_gsp_display(gpu_id);
+                }
                 let _ = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
