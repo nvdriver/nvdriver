@@ -154,31 +154,9 @@ impl pramin::Registers for Pramin<'_> {
         self.guard.read(offset).map_err(|_| NvStatus(0xffff))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        let result = self
-            .guard
+        self.guard
             .write(offset, value)
-            .map_err(|_| NvStatus(0xffff));
-        if result.is_ok() {
-            let pci = self.guard.pci_token();
-            match offset {
-                PMU_CPUCTL if value & 2 != 0 => {
-                    let readback = self.guard.read(offset).unwrap_or(u32::MAX);
-                    mark(pci, 0xf8, readback);
-                }
-                PMU_CPUCTL_ALIAS if value & 2 != 0 => {
-                    let readback = self.guard.read(offset).unwrap_or(u32::MAX);
-                    mark(pci, 0xf9, readback);
-                }
-                PMU_BOOTVEC => {
-                    mark(pci, 0xfa, self.guard.read(offset).unwrap_or(u32::MAX));
-                }
-                PMU_OS => {
-                    mark(pci, 0xfb, self.guard.read(offset).unwrap_or(u32::MAX));
-                }
-                _ => {}
-            }
-        }
-        result
+            .map_err(|_| NvStatus(0xffff))
     }
 }
 
@@ -242,9 +220,31 @@ impl pmu_ls_start::Io for StartIo<'_> {
         self.guard.read(offset).map_err(|_| NvStatus(0xffff))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.guard
+        let result = self
+            .guard
             .write(offset, value)
-            .map_err(|_| NvStatus(0xffff))
+            .map_err(|_| NvStatus(0xffff));
+        if result.is_ok() {
+            let pci = self.guard.pci_token();
+            match offset {
+                PMU_CPUCTL if value & 2 != 0 => {
+                    let readback = self.guard.read(offset).unwrap_or(u32::MAX);
+                    mark(pci, 0xf8, readback);
+                }
+                PMU_CPUCTL_ALIAS if value & 2 != 0 => {
+                    let readback = self.guard.read(offset).unwrap_or(u32::MAX);
+                    mark(pci, 0xf9, readback);
+                }
+                PMU_BOOTVEC => {
+                    mark(pci, 0xfa, self.guard.read(offset).unwrap_or(u32::MAX));
+                }
+                PMU_OS => {
+                    mark(pci, 0xfb, self.guard.read(offset).unwrap_or(u32::MAX));
+                }
+                _ => {}
+            }
+        }
+        result
     }
     fn timeout_start(&mut self) -> Result<u64, NvStatus> {
         Ok(deadline())
@@ -516,6 +516,7 @@ fn wait_for_init(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), ()> {
             mark(pci, 0xf5, tail);
             mark(pci, 0xf6, guard.read(0x0010_a004).unwrap_or(u32::MAX));
             mark(pci, 0xf7, guard.read(0x0010_a0dc).unwrap_or(u32::MAX));
+            mark(pci, 0xfc, guard.read(0x0010_aff0).unwrap_or(u32::MAX));
             mark(
                 pci,
                 ST_FAIL,
