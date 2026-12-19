@@ -201,6 +201,10 @@ const GMC_RX_STALL_RETRIES: u8 = 8;
 const GMC_HEAD_READ_RETRIES: u32 = 3;
 /// `GPU_TIMEOUT_DEFAULT` on bare-metal graphics GPUs.
 pub(crate) const GPU_TIMEOUT_US: u64 = 4_000_000;
+/// How long a heavy-secure ucode (Booter, FWSEC) may run before it halts. `kgspExecuteHsFalcon_GA102` (`0x20ecd0` in
+/// 580.178.04 `kernel-open` `nv-kernel.o_binary`) calls `kflcnWaitForHalt` with timeout 0, the GPU's default. On an
+/// AD107, Booter Load halts after 0.12 s on a fresh GPU but takes 1.07 s on every load after an unload (#720).
+const HS_HALT_TIMEOUT_US: u64 = GPU_TIMEOUT_US;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
@@ -1035,7 +1039,7 @@ impl Ga10xGsp {
         } else {
             self.fwr(b, 0x100, 2);
         }
-        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.frd(b, 0x100) & 0x10 != 0);
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[usize::from(which.min(3))],
@@ -1234,7 +1238,7 @@ impl Ga10xGsp {
         }
         self.fwr(b, 0x104, u.boot_addr);
         self.fwr(b, 0x100, 2);
-        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.frd(b, 0x100) & 0x10 != 0);
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[name],
