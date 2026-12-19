@@ -123,12 +123,36 @@ fn subtract_dpy_mask_with_change(
     (payload_is_zero(payload), changed)
 }
 
-fn subtract_dpy_mask(
-    perm_type: u32,
+fn sub_scope(payload: &[u8; PERM_PAYLOAD_BYTES], cap: u32) -> u32 {
+    if payload_is_zero(payload) {
+        cap
+    } else {
+        u32_le_at(payload, 0) & cap
+    }
+}
+
+// Return (empty, changed). A zero SUB_OWNERSHIP payload denotes the entire cap.
+// A nonzero payload narrowed to zero must never turn into that wildcard.
+fn narrow_display_rights(
+    kind: u32,
     payload: &mut [u8; PERM_PAYLOAD_BYTES],
-    dpy_mask: u32,
-) -> bool {
-    subtract_dpy_mask_with_change(perm_type, payload, dpy_mask).0
+    cap: &mut u32,
+    removed: u32,
+    cascade: bool,
+) -> (bool, bool) {
+    let old = *cap;
+    let wildcard = kind == PERM_TYPE_SUB_OWNERSHIP && payload_is_zero(payload);
+    if cascade || wildcard {
+        *cap &= !removed;
+    }
+    if wildcard || (cascade && kind == PERM_TYPE_FLIPPING) {
+        return (*cap == 0, old != *cap);
+    }
+    let (empty, changed) = subtract_dpy_mask_with_change(kind, payload, removed);
+    (
+        empty || *cap == 0 || (kind == PERM_TYPE_SUB_OWNERSHIP && sub_scope(payload, *cap) == 0),
+        changed,
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -523,14 +547,49 @@ impl PermissionTable {
                 && a.perm_type == PERM_TYPE_SUB_OWNERSHIP
             {
                 found = true;
-                if payload_is_zero(&a.payload) {
-                    mask |= a.dpy_scope_mask;
-                } else {
-                    mask |= u32_le_at(&a.payload, 0) & a.dpy_scope_mask;
-                }
+                mask |= sub_scope(&a.payload, a.dpy_scope_mask);
             }
         }
         found.then_some(mask)
+    }
+
+    // Propagate only bits reachable from exclusive owners. Cycles cannot
+    // bootstrap their own authority. Each pass adds a hop to every path.
+    #[inline(never)]
+    fn rooted_scope(&self, file: u64, device: u32) -> u32 {
+        let mut supported = [0u32; MAX_PERM_ACQUIRES];
+        let mut result = 0;
+        for _ in 0..MAX_PERM_ACQUIRES {
+            let mut changed = false;
+            for (i, a) in self.acquires.iter().enumerate() {
+                if !a.in_use
+                    || a.pending_commit
+                    || a.rm_device_id != device
+                    || a.perm_type != PERM_TYPE_SUB_OWNERSHIP
+                {
+                    continue;
+                }
+                let mut bits = sub_scope(&a.payload, a.dpy_scope_mask);
+                if a.from_sub_owner {
+                    let mut parent = 0;
+                    for (j, p) in self.acquires.iter().enumerate() {
+                        if p.acquirer_file_id == a.owner_file_id {
+                            parent |= supported[j];
+                        }
+                    }
+                    bits &= parent;
+                }
+                changed |= supported[i] != bits;
+                supported[i] = bits;
+                if a.acquirer_file_id == file {
+                    result |= bits;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        result
     }
 
     fn cascade_sub_owner_revoke(
@@ -543,9 +602,9 @@ impl PermissionTable {
         let mut curr_sub = sub_owner_file_id;
         let mut curr_removed = removed_scope;
         loop {
-            let remaining_scope = self.sub_owner_dpy_scope(curr_sub, rm_device_id);
-            let clear_all = remaining_scope.is_none();
-            let lost_dpy_mask = curr_removed & !remaining_scope.unwrap_or(0);
+            let remaining_scope = self.rooted_scope(curr_sub, rm_device_id);
+            let clear_all = remaining_scope == 0;
+            let lost_dpy_mask = curr_removed & !remaining_scope;
             if clear_all || lost_dpy_mask != 0 {
                 for g in &mut self.grants {
                     if g.in_use
@@ -554,24 +613,18 @@ impl PermissionTable {
                         && g.rm_device_id == rm_device_id
                         && (PERM_TYPE_FLIPPING..=PERM_TYPE_SUB_OWNERSHIP).contains(&g.perm_type)
                     {
-                        if clear_all {
+                        if clear_all
+                            || narrow_display_rights(
+                                g.perm_type,
+                                &mut g.payload,
+                                &mut g.dpy_scope_mask,
+                                lost_dpy_mask,
+                                true,
+                            )
+                            .0
+                        {
                             g.in_use = false;
                             g.pending_commit = false;
-                        } else {
-                            g.dpy_scope_mask &= !lost_dpy_mask;
-                            let empty_payload = match g.perm_type {
-                                PERM_TYPE_MODESET => {
-                                    subtract_dpy_mask(g.perm_type, &mut g.payload, lost_dpy_mask)
-                                }
-                                PERM_TYPE_SUB_OWNERSHIP if !payload_is_zero(&g.payload) => {
-                                    subtract_dpy_mask(g.perm_type, &mut g.payload, lost_dpy_mask)
-                                }
-                                _ => false,
-                            };
-                            if g.dpy_scope_mask == 0 || empty_payload {
-                                g.in_use = false;
-                                g.pending_commit = false;
-                            }
                         }
                     }
                 }
@@ -586,41 +639,19 @@ impl PermissionTable {
                     {
                         let was_committed_sub =
                             a.perm_type == PERM_TYPE_SUB_OWNERSHIP && !a.pending_commit;
-                        let prev_effective = if payload_is_zero(&a.payload) {
-                            a.dpy_scope_mask
-                        } else {
-                            u32_le_at(&a.payload, 0) & a.dpy_scope_mask
-                        };
+                        let prev_effective = sub_scope(&a.payload, a.dpy_scope_mask);
                         let enqueue_child = if clear_all {
                             a.in_use = false;
                             a.pending_commit = false;
                             was_committed_sub
                         } else {
-                            let prev_scope = a.dpy_scope_mask;
-                            a.dpy_scope_mask &= !lost_dpy_mask;
-                            let (empty_payload, narrowed_payload) = match a.perm_type {
-                                PERM_TYPE_MODESET => subtract_dpy_mask_with_change(
-                                    a.perm_type,
-                                    &mut a.payload,
-                                    lost_dpy_mask,
-                                ),
-                                PERM_TYPE_SUB_OWNERSHIP if !payload_is_zero(&a.payload) => {
-                                    subtract_dpy_mask_with_change(
-                                        a.perm_type,
-                                        &mut a.payload,
-                                        lost_dpy_mask,
-                                    )
-                                }
-                                _ => (false, false),
-                            };
-                            let narrowed = match a.perm_type {
-                                PERM_TYPE_MODESET => narrowed_payload,
-                                PERM_TYPE_SUB_OWNERSHIP if !payload_is_zero(&a.payload) => {
-                                    narrowed_payload
-                                }
-                                _ => a.dpy_scope_mask != prev_scope,
-                            };
-                            let empty_after = a.dpy_scope_mask == 0 || empty_payload;
+                            let (empty_after, narrowed) = narrow_display_rights(
+                                a.perm_type,
+                                &mut a.payload,
+                                &mut a.dpy_scope_mask,
+                                lost_dpy_mask,
+                                true,
+                            );
                             if empty_after || (a.pending_commit && narrowed) {
                                 a.in_use = false;
                                 a.pending_commit = false;
@@ -663,7 +694,16 @@ impl PermissionTable {
                 && g.rm_device_id == rm_device_id
                 && ((type_mask & (1u32 << g.perm_type)) != 0)
             {
-                if dpy_mask == 0 || subtract_dpy_mask(g.perm_type, &mut g.payload, dpy_mask) {
+                if dpy_mask == 0
+                    || narrow_display_rights(
+                        g.perm_type,
+                        &mut g.payload,
+                        &mut g.dpy_scope_mask,
+                        dpy_mask,
+                        false,
+                    )
+                    .0
+                {
                     g.in_use = false;
                     g.pending_commit = false;
                 }
@@ -687,13 +727,14 @@ impl PermissionTable {
                 }
                 let clear_row = if dpy_mask == 0 {
                     true
-                } else if a.perm_type == PERM_TYPE_SUB_OWNERSHIP && payload_is_zero(&a.payload) {
-                    let prev_scope = a.dpy_scope_mask;
-                    a.dpy_scope_mask &= !dpy_mask;
-                    a.dpy_scope_mask == 0 || (a.pending_commit && a.dpy_scope_mask != prev_scope)
                 } else {
-                    let (empty, narrowed) =
-                        subtract_dpy_mask_with_change(a.perm_type, &mut a.payload, dpy_mask);
+                    let (empty, narrowed) = narrow_display_rights(
+                        a.perm_type,
+                        &mut a.payload,
+                        &mut a.dpy_scope_mask,
+                        dpy_mask,
+                        false,
+                    );
                     empty || (a.pending_commit && narrowed)
                 };
                 if clear_row {
@@ -770,11 +811,7 @@ impl PermissionTable {
                     if payload_is_zero(&a.payload) && a.dpy_scope_mask == u32::MAX {
                         return true;
                     }
-                    let dpy_bits = if payload_is_zero(&a.payload) {
-                        a.dpy_scope_mask
-                    } else {
-                        u32_le_at(&a.payload, 0) & a.dpy_scope_mask
-                    };
+                    let dpy_bits = sub_scope(&a.payload, a.dpy_scope_mask);
                     if head_dpy_mask != 0 && (dpy_bits & head_dpy_mask) != 0 {
                         return true;
                     }
@@ -3252,5 +3289,52 @@ mod tests {
         );
         assert!(!perms.has_head_layer_permission(4, 0, 0, 0, 0x02, 0));
         assert!(!perms.has_head_layer_permission(5, 0, 0, 0, 0x02, 0));
+        assert!(!perms.has_permission(5, 0, PERM_TYPE_MODESET));
+    }
+
+    #[test]
+    fn nested_scope_requires_a_root_and_an_effective_display() {
+        let mut p = PermissionTable::new();
+        let mut out = [0; PERM_PAYLOAD_BYTES];
+        let kind = PERM_TYPE_SUB_OWNERSHIP;
+        for (owner, user, fd, mask, delegated) in [
+            (1, 2, 101, 3, false),
+            (2, 3, 102, 3, true),
+            (3, 2, 103, 3, true),
+            (4, 3, 104, 2, false),
+            (2, 5, 105, 5, true),
+        ] {
+            let mut payload = [0; PERM_PAYLOAD_BYTES];
+            payload[0] = mask;
+            p.grant_with_authority(owner, 1, 0, fd, kind, &payload, delegated)
+                .unwrap();
+            let (_, token) = p.acquire(user, 1, 0, fd, &mut out).unwrap();
+            assert!(p.commit_acquire(fd, token));
+        }
+        p.revoke(1, 0, 1 << kind, 1).unwrap();
+        assert!(!p.has_permission(5, 0, kind));
+        p.revoke(1, 0, 1 << kind, 0).unwrap();
+        for user in [2, 3] {
+            assert_eq!(p.sub_owner_dpy_scope(user, 0), Some(2));
+        }
+        p.revoke(4, 0, 1 << kind, 0).unwrap();
+        for user in [2, 3] {
+            assert!(!p.has_permission(user, 0, kind));
+        }
+    }
+
+    #[test]
+    fn wildcard_grant_survives_partial_revoke_during_acquire() {
+        let mut p = PermissionTable::new();
+        let mut out = [0; PERM_PAYLOAD_BYTES];
+        let kind = PERM_TYPE_SUB_OWNERSHIP;
+        p.grant_with_authority(1, 1, 0, 101, kind, &out, false)
+            .unwrap();
+        let (_, token) = p.acquire(2, 1, 0, 101, &mut out).unwrap();
+        p.revoke(1, 0, 1 << kind, 1).unwrap();
+        assert!(!p.commit_acquire(101, token));
+        let (_, retry) = p.acquire(2, 1, 0, 101, &mut out).unwrap();
+        assert!(p.commit_acquire(101, retry));
+        assert_eq!(p.sub_owner_dpy_scope(2, 0), Some(!1));
     }
 }
