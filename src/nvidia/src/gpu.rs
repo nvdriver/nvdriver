@@ -196,6 +196,7 @@ pub mod pmu_task_stack;
 pub mod pmu_unload;
 pub mod pmu_volt;
 pub mod pmu_wait;
+pub mod pstate40_table;
 pub mod rc_recovery;
 pub mod rc_watchdog;
 pub mod registry_options;
