@@ -3434,11 +3434,18 @@ fn forward_r620_resized_gsp(
         target_len as u32,
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
+    let mut r620_pwr_rails = None;
     let st = match fw::route_control_reply(r) {
-        Some(Ok(v580)) => match r620::decode_single_reply(cmd, v580, params) {
-            Ok(()) => 0,
-            Err(st) => st,
-        },
+        Some(Ok(v580)) => {
+            if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
+                r620_pwr_rails =
+                    Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
+            }
+            match r620::decode_single_reply(cmd, v580, params) {
+                Ok(()) => 0,
+                Err(st) => st,
+            }
+        }
         Some(Err(st)) => st,
         None => {
             // Only fall back to native handlers that explicitly understand R620 buffer layouts.
@@ -3451,6 +3458,9 @@ fn forward_r620_resized_gsp(
             ST_NOT_SUPPORTED
         }
     };
+    if let Some(rails) = r620_pwr_rails {
+        g.record_hwmon_pwr_rails(rails);
+    }
     wr(top, 28, st);
     Some(0)
 }

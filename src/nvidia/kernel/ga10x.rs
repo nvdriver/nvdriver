@@ -352,6 +352,8 @@ pub(crate) struct Ga10xGpu {
     hwmon_i2c_port: u8,
     hwmon_i2c_addr_7bit: u8,
     hwmon_i2c_reg_base: u8,
+    hwmon_i2c_backoff: u8,
+    hwmon_i2c_skip: u8,
     hwmon_i2c_handle: u32,
     pci_device_id: u16,
     pci_subsys_vendor: u16,
@@ -1579,32 +1581,44 @@ impl Ga10xGpu {
     }
 
     /// Returns PMGR multi-rail channels eligible for zero-extra-RPC NVML mirroring.
-    /// Returns `None` when `hwmon_12vhpwr_pins == 0` or when a dedicated 12V-2x6 I2C monitor is
-    /// active or still probing (preventing PMGR rail mirrors from clobbering 12V-2x6 pin labels).
+    /// Returns `None` when `hwmon_12vhpwr_pins == 0` or once a dedicated 12V-2x6 I2C monitor has
+    /// bound (`PROBE_READY`), so passive mode (`hwmon_poll_ms=0`) can still mirror PMGR rails and
+    /// an active 12V-2x6 monitor cannot be clobbered by PMGR mirrors.
     pub(crate) fn hwmon_pwr_rails_for_mirror(
         &self,
     ) -> Option<&nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap> {
-        use nv_rs_core::gpu::hwmon_12vhpwr as p12;
         use nv_rs_core::gpu::hwmon_telemetry as ht;
 
-        let mode = hwmon_12vhpwr_pins_mode();
-        if mode == 0 || self.hwmon_pwr_rails.is_empty() {
-            return None;
-        }
-        if self.hwmon_i2c_state == ht::PROBE_READY {
-            return None;
-        }
-        let board_eligible = mode == 2
-            || p12::lookup_12vhpwr_board(
-                self.pci_device_id,
-                self.pci_subsys_vendor,
-                self.pci_subsys_device,
-            )
-            .is_some();
-        if board_eligible && self.hwmon_i2c_state == ht::PROBE_PENDING {
+        if hwmon_12vhpwr_pins_mode() == 0
+            || self.hwmon_pwr_rails.is_empty()
+            || self.hwmon_i2c_state == ht::PROBE_READY
+        {
             return None;
         }
         Some(&self.hwmon_pwr_rails)
+    }
+
+    fn bump_hwmon_i2c_backoff(&mut self) {
+        let next = if self.hwmon_i2c_backoff == 0 {
+            1
+        } else {
+            self.hwmon_i2c_backoff.saturating_mul(2).min(32)
+        };
+        self.hwmon_i2c_backoff = next;
+        self.hwmon_i2c_skip = next;
+    }
+
+    fn release_hwmon_i2c_handle(&mut self, client: u32, subdev: u32) -> bool {
+        let handle = self.hwmon_i2c_handle;
+        if handle == 0 {
+            return true;
+        }
+        if matches!(self.rm_free(client, subdev, handle), Ok(0)) {
+            self.hwmon_i2c_handle = 0;
+            true
+        } else {
+            false
+        }
     }
 
     /// Lazily allocates `NV40_I2C` (`0x402c`) under the internal subdevice and probes for an
@@ -1617,6 +1631,10 @@ impl Ga10xGpu {
         const HWMON_I2C_HANDLE: u32 = 0x5c00_402c;
 
         if self.hwmon_i2c_state != ht::PROBE_PENDING {
+            return true;
+        }
+        if self.hwmon_i2c_skip > 0 {
+            self.hwmon_i2c_skip -= 1;
             return true;
         }
         let profile = if mode == 2 {
@@ -1632,6 +1650,8 @@ impl Ga10xGpu {
             p
         } else {
             self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+            self.hwmon_i2c_backoff = 0;
+            self.hwmon_i2c_skip = 0;
             return true;
         };
 
@@ -1644,9 +1664,14 @@ impl Ga10xGpu {
                 Ok(0) => self.hwmon_i2c_handle = HWMON_I2C_HANDLE,
                 Ok(st) if ht::is_permanent_unsupported_rm_status(st) => {
                     self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+                    self.hwmon_i2c_backoff = 0;
+                    self.hwmon_i2c_skip = 0;
                     return true;
                 }
-                Ok(_) => return true,
+                Ok(_) => {
+                    self.bump_hwmon_i2c_backoff();
+                    return true;
+                }
                 Err(_) => return false,
             }
         }
@@ -1660,16 +1685,24 @@ impl Ga10xGpu {
         ) {
             Ok(rsp) => p12::parse_i2c_usable_port_mask(rsp),
             Err(SubdevCtrlErr::RmPermanent) => {
-                let _ = self.rm_free(client, subdev, handle);
-                self.hwmon_i2c_handle = 0;
-                self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+                if self.release_hwmon_i2c_handle(client, subdev) {
+                    self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+                    self.hwmon_i2c_backoff = 0;
+                    self.hwmon_i2c_skip = 0;
+                } else {
+                    self.bump_hwmon_i2c_backoff();
+                }
                 return true;
             }
-            Err(SubdevCtrlErr::RmTransient) => return true,
+            Err(SubdevCtrlErr::RmTransient) => {
+                self.bump_hwmon_i2c_backoff();
+                return true;
+            }
             Err(SubdevCtrlErr::Transport) => return false,
         };
 
         let mut raw24 = [0u8; p12::IT8915FN_DATA_LEN];
+        let mut saw_transient = false;
         let mut port = 0u8;
         while port < 16 {
             if (port_mask & (1u16 << port)) != 0 {
@@ -1698,6 +1731,8 @@ impl Ga10xGpu {
                             self.hwmon_i2c_addr_7bit = profile.i2c_addr_7bit;
                             self.hwmon_i2c_reg_base = profile.reg_base;
                             self.hwmon_i2c_state = ht::PROBE_READY;
+                            self.hwmon_i2c_backoff = 0;
+                            self.hwmon_i2c_skip = 0;
                             ga10x_gsp::note(
                                 self.pci,
                                 b"hwmon 12VHPWR I2C monitor bound (port, addr7, reg, mode)\0",
@@ -1710,14 +1745,23 @@ impl Ga10xGpu {
                         }
                     }
                     Err(SubdevCtrlErr::Transport) => return false,
-                    Err(_) => {}
+                    Err(SubdevCtrlErr::RmTransient) => {
+                        saw_transient = true;
+                    }
+                    Err(SubdevCtrlErr::RmPermanent) => {}
                 }
             }
             port += 1;
         }
-        let _ = self.rm_free(client, subdev, handle);
-        self.hwmon_i2c_handle = 0;
-        self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+        if saw_transient {
+            self.bump_hwmon_i2c_backoff();
+        } else if self.release_hwmon_i2c_handle(client, subdev) {
+            self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+            self.hwmon_i2c_backoff = 0;
+            self.hwmon_i2c_skip = 0;
+        } else {
+            self.bump_hwmon_i2c_backoff();
+        }
         true
     }
 
@@ -2835,6 +2879,8 @@ impl Ga10xGpu {
             let _ = self.rm_free(c, s, self.hwmon_i2c_handle);
             self.hwmon_i2c_handle = 0;
             self.hwmon_i2c_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_PENDING;
+            self.hwmon_i2c_backoff = 0;
+            self.hwmon_i2c_skip = 0;
         }
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
