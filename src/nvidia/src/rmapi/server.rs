@@ -165,6 +165,13 @@ pub trait Objects {
     fn client_control(&mut self, _client: u32, _cmd: u32, _params: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// After a constructor failed: whether `child`, an internal child it was granted, still exists. Stock allocates
+    /// internal children through `pRmApi->Alloc`, so they are RM objects of their own, and one under an object that
+    /// outlives the failed constructor stays (the SYNC and ASYNC shares `kchangrpapiSetLegacyMode` adds to an
+    /// existing channel group, which stays in legacy mode whatever happens to the channel afterwards).
+    fn keeps_internal_child(&self, _child: &ObjectRef) -> bool {
+        false
+    }
 }
 
 /// No class other than the client is available: constructors and controls answer
@@ -1026,7 +1033,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             *dst_handle
         };
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
@@ -1093,7 +1100,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             *dst_handle
         };
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let res = Resource {
@@ -1215,7 +1222,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             *dst_handle
         };
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
@@ -1518,9 +1525,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             request.new
         };
         request.new = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        // The constructor's internal children (`Scope::internal`) are granted only while an empty table slot and its
+        // pending-free-list entry are already held for each one: both are taken here, before the constructor runs,
+        // so every child it is granted can be inserted once it has succeeded. Without room for all it may ask for it is
+        // refused its first child, as for a full table.
+        let child_room = self.reserve_internal_children();
         let resource = Resource {
             instance_id: 0,
             client: request.root,
@@ -1564,10 +1576,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let count = core::cell::Cell::new(0usize);
         let resources = &self.resources;
         let res_index = &self.res_index;
-        let free_slots = resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
         let max_tries = resources.len() + INTERNAL_PER_REQUEST + 1;
         let internal = |parent: u32, class: u32| {
-            if count.get() >= INTERNAL_PER_REQUEST || count.get() + 1 >= free_slots {
+            if count.get() >= child_room {
                 return None;
             }
             let mut tries = 0;
@@ -1614,23 +1625,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             entry.generator = generator;
         }
         if constructed != status::OK {
-            return constructed;
-        }
-        self.insert_resource_at(slot, resource);
-        for (handle, parent, class) in pending.iter().take(count) {
-            let Some(descriptor) = resources::lookup(*class) else {
-                continue;
-            };
-            if let Some(child_slot) = self.resources.alloc_slot() {
+            // An internal child the failed constructor left in place under an object that exists (not the failed
+            // object, nor a child of it) is recorded as on success: its handle stays taken and its parent frees it.
+            for (child, parent, class) in pending.iter().take(count) {
+                let Some(descriptor) = resources::lookup(*class) else {
+                    continue;
+                };
+                let child = ObjectRef {
+                    client: request.root,
+                    handle: *child,
+                    parent: *parent,
+                    class: *class,
+                    internal_class: descriptor.internal_class,
+                };
+                if *parent == handle
+                    || !self.object_exists(request.root, *parent)
+                    || !objects.keeps_internal_child(&child)
+                {
+                    continue;
+                }
+                // Room was held for every granted child, so a slot after the hint is free; without one the child is
+                // destroyed rather than left without a record.
+                let Some(child_slot) = self.resources.alloc_slot() else {
+                    objects.destruct(&child);
+                    continue;
+                };
                 self.insert_resource_at(
                     child_slot,
                     Resource {
                         instance_id: 0,
                         client: request.root,
-                        handle: *handle,
-                        parent: *parent,
-                        class: *class,
-                        internal_class: descriptor.internal_class,
+                        handle: child.handle,
+                        parent: child.parent,
+                        class: child.class,
+                        internal_class: child.internal_class,
                         high_priority: descriptor.free_priority != 0,
                         invalidated: false,
                         shared_all: false,
@@ -1639,8 +1667,58 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     },
                 );
             }
+            return constructed;
+        }
+        self.insert_resource_at(slot, resource);
+        for (handle, parent, class) in pending.iter().take(count) {
+            // Room was held for every granted child; a class without a record (no constructor asks for one) or a
+            // slot gone missing is not skipped: the new object and the children inserted so far are freed again,
+            // its destructor undoing what the constructor did, and the allocation fails.
+            let child = resources::lookup(*class).zip(self.resources.alloc_slot());
+            let Some((descriptor, child_slot)) = child else {
+                self.build_free_order(request.root, Some(slot), objects);
+                self.destroy_listed(Some(slot), objects);
+                return status::INSUFFICIENT_RESOURCES;
+            };
+            self.insert_resource_at(
+                child_slot,
+                Resource {
+                    instance_id: 0,
+                    client: request.root,
+                    handle: *handle,
+                    parent: *parent,
+                    class: *class,
+                    internal_class: descriptor.internal_class,
+                    high_priority: descriptor.free_priority != 0,
+                    invalidated: false,
+                    shared_all: false,
+                    shared_pid: 0,
+                    child_count: 0,
+                },
+            );
         }
         status::OK
+    }
+
+    /// Holds room for the internal children of the constructor about to run: [`INTERNAL_PER_REQUEST`] empty table slots
+    /// after the slab's free hint (the ones `alloc_slot` takes next, without growing), and the pending-free list for as
+    /// many entries as the table then has slots (the invariant of [`Self::alloc_resource_slot`]). The list room for the
+    /// table as it will be is taken first, so the table grows only with its list room held and a failure changes
+    /// nothing later allocations depend on. All or nothing: `INTERNAL_PER_REQUEST` children (the most one constructor
+    /// asks for) when that room is held, else 0, so a constructor that needs none is never refused for want of it.
+    /// A constructor is therefore either granted every child it asks for or refused at its first request, before it has
+    /// changed any existing object on the strength of an earlier grant (a channel that turned an existing group legacy
+    /// with two shares and was then refused its physical channel would leave the group holding shares nobody recorded).
+    fn reserve_internal_children(&mut self) -> usize {
+        let need = INTERNAL_PER_REQUEST;
+        let grow = need - self.resources.free_after_hint(need);
+        if !self.order.reserve_total(self.resources.len() + grow) {
+            return 0;
+        }
+        if !self.resources.grow_after_hint(need) {
+            return 0;
+        }
+        need
     }
 
     /// Inserts a lightweight mirror `Resource` for an object that GSP-RM already allocated
@@ -1680,7 +1758,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.object_exists(root, handle) {
             return status::INSERT_DUPLICATE_NAME;
         }
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
         self.insert_resource_at(
@@ -1700,6 +1778,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             },
         );
         status::OK
+    }
+
+    /// A free slot for a new resource, with room in the pending-free list for as many entries as the resource table
+    /// then has slots (the list only grows; `build_free_order` clears it without freeing). A pending-free list holds each live resource at most once, so every later free (a subtree, a
+    /// client) builds its whole list without allocating: stock prepends list nodes that already exist and its free
+    /// cannot omit one for want of memory, and neither can this one. The list room is taken before the table may grow
+    /// (`alloc_slot` appends at most one slot), so the table never gets longer than its list covers; without room for
+    /// one more, an empty slot the list already covers is still taken. `None` (the allocation fails with
+    /// `NV_ERR_INSUFFICIENT_RESOURCES`, as for a full table) when neither can be had; nothing changes then.
+    fn alloc_resource_slot(&mut self) -> Option<usize> {
+        if self.order.reserve_total(self.resources.len() + 1) {
+            return self.resources.alloc_slot();
+        }
+        if !self.order.reserve_total(self.resources.len()) {
+            return None;
+        }
+        self.resources.alloc_slot_in_place()
     }
 
     fn list_len(&self) -> usize {
@@ -1976,8 +2071,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     fn free_client<O: Objects>(&mut self, client_slot: usize, objects: &mut O) {
         let client = self.clients[client_slot].expect("client slot is live");
+        // The list has room for every resource (`alloc_resource_slot`); the sweep after it destroys what the walk's
+        // depth limit left out.
         self.build_free_order(client.handle, None, objects);
         self.destroy_listed(None, objects);
+        self.destroy_unlisted(client.handle, objects);
         objects.destruct(&ObjectRef {
             client: client.handle,
             handle: client.handle,
@@ -1986,6 +2084,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: CLIENT_CLASS_ID,
         });
         self.clients[client_slot] = None;
+    }
+
+    /// Destroys the resources of `client` that are still in the table after its listed free: the walk that builds
+    /// the list stops 16 levels deep, which no RM object tree reaches. Leaves go first; a resource whose children are
+    /// counted but cannot be found goes once no leaf is left. Without this, a later client with the same handle would
+    /// see them.
+    fn destroy_unlisted<O: Objects>(&mut self, client: u32, objects: &mut O) {
+        loop {
+            let mut any = None;
+            let mut leaf = None;
+            for (slot, entry) in self.resources.iter().enumerate() {
+                let Some(resource) = entry else {
+                    continue;
+                };
+                if resource.client != client {
+                    continue;
+                }
+                any.get_or_insert(slot);
+                if resource.child_count == 0 {
+                    leaf = Some(slot);
+                    break;
+                }
+            }
+            let Some(slot) = leaf.or(any) else {
+                return;
+            };
+            if let Some(resource) = self.remove_resource_at(slot) {
+                objects.destruct(&resource.object());
+            }
+        }
     }
 
     /// Frees `handle` of `client` and its subtree whoever asks: the adapter of the GPU the

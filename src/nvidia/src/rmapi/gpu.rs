@@ -12520,6 +12520,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             })
     }
 
+    fn keeps_internal_child(&self, child: &ObjectRef) -> bool {
+        // `kchangrpapiSetLegacyMode`'s shares: the group keeps them when the channel that made it legacy fails later
+        child.class == channel::CLASS_SHARE
+            && self
+                .classes
+                .channels
+                .share(child.client, child.handle)
+                .is_some()
+    }
+
     fn nested_free(&self, object: &ObjectRef) -> Option<u32> {
         let channels = &self.classes.channels;
         if object.class == channel::CLASS_GROUP_CONTEXT {

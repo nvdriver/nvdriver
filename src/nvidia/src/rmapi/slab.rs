@@ -337,12 +337,7 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         let len = self.slots.as_slice().len();
         let hint = self.free_hint.min(len);
         self.since_search += 1;
-        if let Some(rel) = self.slots.as_slice()[hint..]
-            .iter()
-            .position(Option::is_none)
-        {
-            let idx = hint + rel;
-            self.free_hint = idx + 1;
+        if let Some(idx) = self.free_from(hint) {
             return Some(idx);
         }
         // Slots that were cleared in place (`*slot = None`) are behind the hint. Looking for them costs up to `len`, so
@@ -405,6 +400,49 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         let idx = self.alloc_slot()?;
         self.slots.as_mut_slice()[idx] = Some(value);
         Some(idx)
+    }
+
+    /// A free slot among the existing ones, never growing the slab (the hint first, then behind it).
+    pub fn alloc_slot_in_place(&mut self) -> Option<usize> {
+        let hint = self.free_hint.min(self.slots.as_slice().len());
+        self.free_from(hint).or_else(|| self.free_before(hint))
+    }
+
+    /// The first free slot at or after `hint`, which then moves past it.
+    fn free_from(&mut self, hint: usize) -> Option<usize> {
+        let rel = self.slots.as_slice()[hint..]
+            .iter()
+            .position(Option::is_none)?;
+        let idx = hint + rel;
+        self.free_hint = idx + 1;
+        Some(idx)
+    }
+
+    /// Empty slots at or after the free hint, counted up to `max`: the ones the next [`Self::alloc_slot`] calls take, in
+    /// order, without growing the slab or searching behind the hint. O(`max`) while the slots after the hint are free.
+    pub fn free_after_hint(&self, max: usize) -> usize {
+        let slots = self.slots.as_slice();
+        slots[self.free_hint.min(slots.len())..]
+            .iter()
+            .filter(|slot| slot.is_none())
+            .take(max)
+            .count()
+    }
+
+    /// Appends empty slots until [`Self::free_after_hint`] reaches `extra`. False when `CAP` or an allocation stops it;
+    /// the slots appended so far stay.
+    pub fn grow_after_hint(&mut self, extra: usize) -> bool {
+        let mut free = self.free_after_hint(extra);
+        while free < extra {
+            if CAP != 0 && self.slots.as_slice().len() >= CAP {
+                return false;
+            }
+            if self.slots.push_none().is_none() {
+                return false;
+            }
+            free += 1;
+        }
+        true
     }
 
     /// Ensures at least `extra` free (`None`) slots exist in the slab before mutating state.
@@ -740,5 +778,43 @@ mod tests {
         slab[1] = None;
         assert_eq!(slab.insert(5), Some(1));
         assert_eq!(slab.insert(6), None);
+    }
+
+    #[test]
+    fn room_after_the_hint_is_what_alloc_slot_takes_without_growing() {
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..8 {
+            slab.insert(value).unwrap();
+        }
+        assert_eq!(slab.free_after_hint(4), 0);
+        assert!(slab.grow_after_hint(4));
+        assert_eq!((slab.len(), slab.free_after_hint(8)), (12, 4));
+        // already there: nothing more appended
+        assert!(slab.grow_after_hint(4));
+        assert_eq!(slab.len(), 12);
+        for _ in 0..4 {
+            let idx = slab.alloc_slot().unwrap();
+            assert!(idx >= 8);
+            slab[idx] = Some(0);
+        }
+        assert_eq!(slab.len(), 12);
+        // a capped slab stops at its cap and keeps what it appended
+        let mut capped: Slab<u32, 3> = Slab::new();
+        capped.insert(0).unwrap();
+        assert!(!capped.grow_after_hint(4));
+        assert_eq!((capped.len(), capped.free_after_hint(4)), (3, 2));
+    }
+
+    #[test]
+    fn alloc_slot_in_place_never_grows() {
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..4 {
+            slab.insert(value).unwrap();
+        }
+        assert_eq!(slab.alloc_slot_in_place(), None);
+        assert_eq!(slab.len(), 4);
+        slab.clear_slot(1);
+        assert_eq!(slab.alloc_slot_in_place(), Some(1));
+        assert_eq!(slab.len(), 4);
     }
 }
