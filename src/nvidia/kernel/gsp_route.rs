@@ -17303,12 +17303,7 @@ mod tests {
                 loop {
                     passes += 1;
                     assert!(passes <= 8, "overflowed callbacks did not drain in time");
-                    let mut modeset_out = [crate::ga10x_events::PendingModeset {
-                        gpu_id: 0,
-                        vblank_heads: 0,
-                        plug_mask: 0,
-                        unplug_mask: 0,
-                    }; 4];
+                    let mut modeset_out = [crate::ga10x_events::PendingModeset::default(); 4];
                     // Drive retry() with g.ev.on == false (no post_now IRQ pass) to verify
                     // overflowed callbacks still flush and dispatch outside RM locks.
                     let count = crate::ga10x_events::retry(

@@ -811,7 +811,10 @@ pub struct DispIrqCallback {
     pub user_data: usize,
 }
 
-pub const MAX_DISP_IRQ_CALLBACKS: usize = 16;
+// Sized for all NV_RS_KMS_MAX_GPUS (32) x (1 hotplug + NV_RS_KMS_MAX_HEADS (4) vblank) = 160
+// slots so multi-GPU systems (4+ GPUs x 4 heads) never exhaust the display IRQ callback table.
+// Fits inside IrqDispatchItem.slot (`u8`).
+pub const MAX_DISP_IRQ_CALLBACKS: usize = 160;
 
 /// Zero-allocation display IRQ callback table for hotplug, vblank, and RG-line events.
 #[derive(Clone, Copy, Debug)]
@@ -3991,6 +3994,44 @@ mod tests {
             irqs.collect_matching(DispIrqEventKind::Vblank, 0xb300, 1, &mut out),
             0
         );
+
+        // Multi-GPU capacity: 32 GPUs x (1 hotplug + 4 vblank heads) = 160 slots all succeed,
+        // and slot 161 fails cleanly with NV_ERR_GENERIC until a slot is unregistered.
+        let mut slots = [0usize; MAX_DISP_IRQ_CALLBACKS];
+        let mut idx = 0usize;
+        for gpu in 0u32..32 {
+            let gpu_id = 0x1000 + gpu;
+            slots[idx] = irqs
+                .register(
+                    DispIrqEventKind::Hotplug,
+                    gpu_id,
+                    0xffff_ffff,
+                    0,
+                    0x2000 + idx,
+                    idx,
+                )
+                .expect("hotplug IRQ slot");
+            idx += 1;
+            for head in 0u32..4 {
+                slots[idx] = irqs
+                    .register(DispIrqEventKind::Vblank, gpu_id, head, 0, 0x3000 + idx, idx)
+                    .expect("vblank IRQ slot");
+                idx += 1;
+            }
+        }
+        assert_eq!(idx, MAX_DISP_IRQ_CALLBACKS);
+        assert_eq!(
+            irqs.register(DispIrqEventKind::Vblank, 0x9999, 0, 0, 0x4000, 0),
+            Err(NV_ERR_GENERIC)
+        );
+        // Fourth GPU (index 3) head 3 has a live vblank callback.
+        assert_eq!(
+            irqs.collect_matching(DispIrqEventKind::Vblank, 0x1003, 3, &mut out),
+            1
+        );
+        for s in slots {
+            assert!(irqs.unregister(s));
+        }
     }
 
     #[test]

@@ -428,10 +428,16 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
             let _node_guard = RmapiNodeLockGuard::acquire();
             if let Some(g) = crate::ga10x::get(gpu_id) {
+                crate::ga10x_events::arm(g);
                 if ev == DispIrqEventKind::Vblank {
+                    if !crate::ga10x_events::is_armed(g)
+                        || !crate::ga10x_events::disp_vector_available(g)
+                    {
+                        irqs_mut().unregister(slot as usize);
+                        return -19; // -ENODEV: hardware vblank IRQ unavailable (e.g. ga10x_events=0 or missing DISP vector)
+                    }
                     crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
                 }
-                crate::ga10x_events::arm(g);
             }
         }
         slot
@@ -474,16 +480,29 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
     }
 }
 
-/// Dispatches hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callbacks
-/// without holding `nv_rs_rm_api_lock` during callback invocation.
-/// Process/workqueue entry point. IRQ threads use `try_dispatch_irq`.
+/// Returns the hard-IRQ captured hardware vblank sequence for `(gpu_id, head)`,
+/// or `0` if the GPU is not active in the GA10x event table.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_hw_vblank_seq(gpu_id: u32, head: u32) -> u64 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            return g.ev.vblank_capture_seq(head);
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, head);
+    0
+}
+
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
+unsafe fn dispatch_irq_inner(
     kind: u32,
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
+    capture_seq: u64,
 ) -> u32 {
     let Some(ev) = DispIrqEventKind::from_u32(kind) else {
         return 0;
@@ -495,6 +514,7 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
             gpu_id,
             head_or_dpy,
             extra_unplug_mask,
+            capture_seq,
         )
     }
 }
@@ -505,12 +525,20 @@ pub(crate) fn try_dispatch_irq(
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
+    capture_seq: u64,
 ) -> bool {
     unsafe {
         let Some(guard) = LockGuard::try_acquire() else {
             return false;
         };
-        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask);
+        dispatch_irq_locked(
+            guard,
+            ev,
+            gpu_id,
+            head_or_dpy,
+            extra_unplug_mask,
+            capture_seq,
+        );
         true
     }
 }
@@ -522,6 +550,7 @@ unsafe fn dispatch_irq_locked(
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
+    capture_seq: u64,
 ) -> u32 {
     unsafe {
         let mut batch = [IrqDispatchItem::default(); 4];
@@ -587,8 +616,8 @@ unsafe fn dispatch_irq_locked(
         let mut i = 0;
         while i < count {
             if batch[i].callback_fn != 0 {
-                let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
-                cb(batch[i].user_data, head_or_dpy);
+                let cb: extern "C" fn(usize, u32, u64) = core::mem::transmute(batch[i].callback_fn);
+                cb(batch[i].user_data, head_or_dpy, capture_seq);
             }
             IRQ_SLOT_INFLIGHT[batch[i].slot as usize].fetch_sub(1, Ordering::Release);
             i += 1;
@@ -605,6 +634,24 @@ unsafe fn dispatch_irq_locked(
         }
         (count + vb_count) as u32
     }
+}
+
+/// Dispatches a hardware-captured VBLANK IRQ callback carrying the hard-IRQ capture sequence.
+pub(crate) unsafe fn dispatch_vblank_irq(gpu_id: u32, head: u32, capture_seq: u64) -> u32 {
+    unsafe { dispatch_irq_inner(2, gpu_id, head, 0, capture_seq) }
+}
+
+/// Dispatches hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callbacks
+/// without holding `nv_rs_rm_api_lock` during callback invocation.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
+    kind: u32,
+    gpu_id: u32,
+    head_or_dpy: u32,
+    extra_unplug_mask: u32,
+) -> u32 {
+    unsafe { dispatch_irq_inner(kind, gpu_id, head_or_dpy, extra_unplug_mask, 0) }
 }
 
 #[unsafe(no_mangle)]

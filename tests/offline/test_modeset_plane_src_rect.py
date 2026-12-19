@@ -85,14 +85,32 @@ enum drm_plane_type {
 
 #define DRM_PLANE_NO_SCALING (1 << 16)
 
-struct drm_framebuffer { u32 width, height; };
-struct nv_rs_drm_fb { struct drm_framebuffer base; bool has_unscannable_import; };
+struct drm_device { void *dev_private; };
+struct nv_rs_drm_device {
+    struct { bool display_present; u32 window_channel_class; } caps;
+};
+static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
+    return d ? (struct nv_rs_drm_device *)d->dev_private : NULL;
+}
+struct scatterlist { u64 dma; };
+struct sg_table { u32 nents; struct scatterlist *sgl; };
+static inline u64 sg_dma_address(struct scatterlist *sg) { return sg ? sg->dma : 0ULL; }
+struct nv_rs_kms_memory { bool no_scanout; bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
+#define NV_RS_GEM_DMABUF 1
+struct nv_rs_gem_object {
+    int kind;
+    struct sg_table *import_sgt;
+    struct sg_table *fbdev_sgt;
+    struct nv_rs_kms_memory *kms_mem;
+};
+struct drm_framebuffer { u32 width, height; u32 offsets[4]; };
+struct nv_rs_drm_fb { struct drm_framebuffer base; bool has_unscannable_import; struct nv_rs_gem_object *nv_gem; };
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
 }
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
-struct drm_plane { enum drm_plane_type type; };
+struct drm_plane { struct drm_device *dev; enum drm_plane_type type; };
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;
@@ -170,7 +188,7 @@ int main(void) {
     /* 5. nv_rs_plane_atomic_check: integer cropped primary plane passes. */
     struct drm_crtc crtc = { 0 };
     struct drm_crtc_state cs = { 0 };
-    struct nv_rs_drm_fb fb = { .base = { 3840, 1080 }, .has_unscannable_import = false };
+    struct nv_rs_drm_fb fb = { .base = { .width = 3840, .height = 1080 }, .has_unscannable_import = false };
     struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base,

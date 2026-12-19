@@ -111,6 +111,7 @@ struct nv_rs_kms_device {
     bool cursor_ready[4];
     struct nv_rs_kms_pb core_pb;
     u32 core_put;
+    u64 core_pb_lap;
     u32 num_heads;
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_head_state heads[4];

@@ -305,6 +305,7 @@ static void drm_mode_config_cleanup(struct drm_device *d) { (void)d; }
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { (void)nv_dev; return 0; }
 static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; }
 static void nv_rs_drm_setup_fbdev(struct drm_device *dev) { (void)dev; }
+static void nv_rs_drm_drain_pending_quiesce_fbs(struct nv_rs_drm_device *nv_dev) { (void)nv_dev; }
 """
 
 HARNESS_MAIN = r"""

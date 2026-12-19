@@ -347,10 +347,15 @@ class TestNodeLockOrder(unittest.TestCase):
         closed = re.search(r"\bif\s+closed\s*\{", stop[close.end():])
         self.assertIsNotNone(closed, "stop() must check that IRQ teardown succeeded")
         cleanup = block_body(stop, close.end() + closed.end())
-        masks = ("vblank_pending", "hotplug_plug_pending", "hotplug_unplug_pending")
+        masks = ("hotplug_plug_pending", "hotplug_unplug_pending")
         missing = [mask for mask in masks if not re.search(
             rf"\be\.{mask}\s*\.store\(\s*0\s*,\s*Ordering::\w+\s*\)\s*;", cleanup
         )]
+        if not re.search(
+            r"\bfor\s+(\w+)\s+in\s+(?:&?\s*e\.vblank_pending_seq|e\.vblank_pending_seq\.iter\(\s*\))\s*\{\s*\1\s*\.store\(\s*0\s*,\s*Ordering::\w+\s*\)\s*;\s*\}",
+            cleanup,
+        ):
+            missing.append("vblank_pending_seq")
         self.assertFalse(missing, "stop() must clear after successful nv_rs_irq_close: " + ", ".join(missing))
 
     def test_bridge_rpc_holds_node_mutex(self):

@@ -12096,6 +12096,7 @@ struct nv_rs_pending_modeset {
     u32 vblank_heads;
     u32 plug_mask;
     u32 unplug_mask;
+    u64 vblank_seqs[4];
 };
 
 static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);

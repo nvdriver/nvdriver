@@ -2130,6 +2130,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
+                extract_function(source, "static void kms_free_memory_entry_impl("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
@@ -2265,6 +2266,7 @@ struct nv_rs_kms_mem_entry {
     bool exported;
     void *sysmem_dma_sgt;
     void *sysmem_dma_dev;
+    struct list_head retained_scanout_link;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
@@ -2272,8 +2274,8 @@ struct nv_rs_kms_device {
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
-    struct list_head retained_mem_list;
     int retained_mem_lock;
+    struct list_head retained_mem_list;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
