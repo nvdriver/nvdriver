@@ -256,20 +256,20 @@ fn repeated_emitted_class_skips_redundant_engine_queries() {
 }
 
 #[test]
-fn local_class_route_matches_previous_gate_for_all_boot42_tuples() {
+fn local_class_route_matches_the_admission_gate_for_all_boot42_tuples() {
     for profile in crate::profile::PROFILES {
         for arch in 0..64u32 {
             for implementation in 0..16u32 {
-                let old = if arch == 0x19 {
+                let expected = if LOCAL_CLASS_CHIPS.contains(&(arch << 4 | implementation)) {
                     profile
                         .class_db
                         .iter()
-                        .find(|r| r.chip_id == 0x190 | implementation)
+                        .find(|r| r.chip_id == (arch << 4) | implementation)
                         .map(|r| r.classes)
                 } else {
                     None
                 };
-                assert_eq!(local_class_db(profile, arch << 4, implementation), old);
+                assert_eq!(local_class_db(profile, arch << 4, implementation), expected);
             }
         }
     }

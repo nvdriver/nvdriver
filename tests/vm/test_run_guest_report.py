@@ -51,9 +51,11 @@ class GuestReportTests(unittest.TestCase):
         self.report.parent.mkdir()
         self.report.write_text('{"passed": true, "from_previous_run": true}\n', encoding="utf-8")
 
-    def run_fixture(self, launch):
+    def run_fixture(self, launch, extra_argv=(), expect_exit=1):
+        suffix = "-iommu" if "--iommu" in extra_argv else ""
+        report_path = self.report.with_name(f"vm-adapter{suffix}-validation.json")
         with (
-            patch.object(sys, "argv", [str(self.runner)]),
+            patch.object(sys, "argv", [str(self.runner), *extra_argv]),
             patch.object(os, "access", return_value=True),
             patch.object(subprocess, "run", launch),
             contextlib.redirect_stdout(io.StringIO()),
@@ -61,8 +63,8 @@ class GuestReportTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as exit_status:
                 runpy.run_path(str(self.runner), run_name="__main__")
 
-        self.assertEqual(exit_status.exception.code, 1)
-        result = json.loads(self.report.read_text(encoding="utf-8"))
+        self.assertEqual(exit_status.exception.code, expect_exit)
+        result = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertIs(result["passed"], False)
         self.assertNotIn("from_previous_run", result)
         return result["validation_errors"]
@@ -226,6 +228,48 @@ class GuestReportTests(unittest.TestCase):
             env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_iommu_emulates_an_amd_iommu_and_forces_a_translated_domain(self):
+        import run_vfio_guest
+
+        def launch(command, **kwargs):
+            self.assertIn("amd-iommu,dma-remap=on", command)
+            self.assertNotIn("intel-iommu", command)
+            append = command[command.index("-append") + 1]
+            self.assertIn("iommu.passthrough=0", append)  # overrides CONFIG_IOMMU_DEFAULT_PASSTHROUGH
+            self.assertNotIn("intel_iommu=on", append)
+            raise OSError("fixture stopped after checking the command")
+
+        with patch.object(run_vfio_guest, "host_kernel_config", lambda: "CONFIG_AMD_IOMMU=y\n"):
+            self.run_fixture(launch, extra_argv=("--iommu",))
+
+    def test_iommu_is_refused_before_qemu_when_the_kernel_lacks_amd_iommu(self):
+        import run_vfio_guest
+
+        launch = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        with patch.object(run_vfio_guest, "host_kernel_config", lambda: "CONFIG_AMD_IOMMU=m\n"), \
+                patch.object(sys, "argv", [str(self.runner), "--iommu"]), \
+                patch.object(os, "access", return_value=True), \
+                patch.object(subprocess, "run", launch), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as exit_status:
+                runpy.run_path(str(self.runner), run_name="__main__")
+        self.assertIn("CONFIG_AMD_IOMMU=y", str(exit_status.exception.code))
+        launch.assert_not_called()  # refused before QEMU is launched
+
+
+class EduIommuKernelTests(unittest.TestCase):
+    """--iommu emulates an AMD-Vi IOMMU; the guest runs the host kernel, which must carry
+    CONFIG_AMD_IOMMU=y (built in) or the emulated IOMMU is never driven."""
+
+    def test_refusal_requires_the_built_in_amd_iommu(self):
+        import run_guest
+        with patch.object(run_guest, "host_kernel_config", lambda: "CONFIG_AMD_IOMMU=y\n"):
+            self.assertIsNone(run_guest.edu_iommu_kernel_refusal())
+        with patch.object(run_guest, "host_kernel_config", lambda: "CONFIG_AMD_IOMMU=m\n"):
+            self.assertIn("CONFIG_AMD_IOMMU=y", run_guest.edu_iommu_kernel_refusal())
+        with patch.object(run_guest, "host_kernel_config", lambda: None):
+            self.assertIn("could not be read", run_guest.edu_iommu_kernel_refusal())
 
 
 if __name__ == "__main__":

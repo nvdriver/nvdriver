@@ -1754,6 +1754,61 @@ unlock:
     mutex_unlock(&p->access);
     return error;
 }
+
+/*
+ * Full-chip reset (FLR when the function supports it, else the Linux PCI
+ * subsystem fallback). A prior GSP boot latches the SEC2/GSP RISC-V priv
+ * lockdown and leaves the FB/PRI MMU block write-protected; only a full-chip
+ * reset clears it, which is why FWSEC-FRTS declines to carve WPR2 on a card
+ * that has already been booted once. Mirrors kbifDoFullChipReset_GA100.
+ */
+int nv_rs_pci_full_chip_reset(struct nv_rs_pci *p)
+{
+    if (!p) return -EINVAL;
+    mutex_lock(&p->access);
+    int error;
+    if (nv_rs_pci_is_removed(p)) { error = -ENODEV; goto unlock; }
+    pci_clear_master(p->pdev);
+    error = pci_reset_function(p->pdev);
+    if (error == 0) {
+        /* Re-enable bus mastering the way nv_rs_pci_bus_master_locked does. */
+        pci_set_master(p->pdev);
+    }
+unlock:
+    mutex_unlock(&p->access);
+    return error;
+}
+
+/*
+ * Cold power-cycle: drop the function to D3cold (cuts the rail on cards that
+ * support it) and back to D0. This is the last-resort recovery for a card
+ * latched by a prior GSP boot whose FLR does not reach the physical device.
+ * Best-effort: a device that cannot reach D3cold still gets a D3hot cycle.
+ */
+int nv_rs_pci_cold_reset(struct nv_rs_pci *p)
+{
+    if (!p) return -EINVAL;
+    mutex_lock(&p->access);
+    int error;
+    if (nv_rs_pci_is_removed(p)) { error = -ENODEV; goto unlock; }
+    pci_clear_master(p->pdev);
+    if (pci_is_enabled(p->pdev))
+        pci_disable_device(p->pdev);
+    error = pci_set_power_state(p->pdev, PCI_D3cold);
+    if (error || READ_ONCE(p->pdev->current_state) != PCI_D3cold) {
+        /* D3cold unsupported or refused; fall back to a D3hot cycle. */
+        error = pci_set_power_state(p->pdev, PCI_D3hot);
+    }
+    if (error == 0)
+        error = pci_set_power_state(p->pdev, PCI_D0);
+    if (error == 0 && pci_enable_device(p->pdev))
+        error = -EIO;
+    if (error == 0)
+        pci_set_master(p->pdev);
+unlock:
+    mutex_unlock(&p->access);
+    return error;
+}
 static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {
     int error = 0;

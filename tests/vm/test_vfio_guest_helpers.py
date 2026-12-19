@@ -652,6 +652,24 @@ class HostApertureTests(unittest.TestCase):
             self.assertIsNone(vfio.host_iommu_aperture_bits(["0000:41:00.0"], sys_class=cls, sysfs=pci))
 
 
+class GuestIommuKernelTests(unittest.TestCase):
+    """--guest-iommu emulates an AMD-Vi IOMMU; the guest runs the host kernel, which must carry
+    CONFIG_AMD_IOMMU=y (built in) or the emulated IOMMU is never driven."""
+
+    def test_amd_iommu_builtin_requires_the_built_in_symbol(self) -> None:
+        self.assertTrue(vfio.amd_iommu_builtin("CONFIG_AMD_IOMMU=y\n"))
+        self.assertFalse(vfio.amd_iommu_builtin("CONFIG_AMD_IOMMU=m\n"))  # modular: the initramfs stages no AMD IOMMU module
+        self.assertFalse(vfio.amd_iommu_builtin("# CONFIG_AMD_IOMMU is not set\n"))
+
+    def test_refusal_reports_a_missing_or_unreadable_config(self) -> None:
+        with mock.patch.object(vfio, "host_kernel_config", lambda: "CONFIG_AMD_IOMMU=m\n"):
+            self.assertIn("CONFIG_AMD_IOMMU=y", vfio.guest_iommu_kernel_refusal())
+        with mock.patch.object(vfio, "host_kernel_config", lambda: None):
+            self.assertIn("could not be read", vfio.guest_iommu_kernel_refusal())
+        with mock.patch.object(vfio, "host_kernel_config", lambda: "CONFIG_AMD_IOMMU=y\n"):
+            self.assertIsNone(vfio.guest_iommu_kernel_refusal())
+
+
 class BuildQemuCmdTests(unittest.TestCase):
     """QEMU argument assembly is pure, so its shape can be asserted without a GPU."""
 
@@ -1850,6 +1868,23 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertIn("also as a companion", err.getvalue())
         self.assertEqual((qemu_ran, steps), (False, []))
         self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
+
+    def test_guest_iommu_is_recorded_and_refused_without_a_built_in_amd_iommu(self) -> None:
+        # The guest runs the host kernel, so --guest-iommu needs CONFIG_AMD_IOMMU=y in the host config.
+        with mock.patch.object(vfio, "host_kernel_config", lambda: "CONFIG_AMD_IOMMU=y\n"):
+            rc, report, drivers, qemu_ran, steps = self._run(extra_argv=("--guest-iommu",))
+        self.assertEqual(rc, 0, report)
+        self.assertTrue(qemu_ran)
+        self.assertTrue(report["config"]["guest_iommu"])  # the report shows the effective setting
+        # A modular driver (=m) would not suffice: the initramfs stages no AMD IOMMU module.
+        err = io.StringIO()
+        with mock.patch.object(vfio, "host_kernel_config", lambda: "CONFIG_AMD_IOMMU=m\n"), \
+                contextlib.redirect_stderr(err):
+            rc, report, drivers, qemu_ran, steps = self._run(extra_argv=("--guest-iommu",))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("CONFIG_AMD_IOMMU=y", err.getvalue())
+        self.assertEqual((qemu_ran, steps), (False, []))  # refused before any lock or unbind
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
 
     def test_a_rust_module_rebuilt_after_staging_is_refused_before_any_lock_or_unbind(self) -> None:
         live = {**vfio.ignored_inputs(Path(tempfile.mkdtemp())), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"

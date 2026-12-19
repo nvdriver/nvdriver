@@ -53,9 +53,13 @@ FS = OUT / "root"
 INITRAMFS = OUT / "initramfs.cpio.gz"
 
 # Only needed when --extra-blk is used; missing (built-in) entries are skipped.
+# Dependency order (modinfo depends): virtio_ring -> virtio -> virtio_pci_modern_dev
+# -> virtio_pci; virtio_blk needs virtio+virtio_ring. Kernels that build these in
+# skip them; modular ones (e.g. Gentoo) need them staged in this order.
 OPTIONAL_KMODS = [
-    ("virtio", "kernel/drivers/virtio/virtio.ko"),
     ("virtio_ring", "kernel/drivers/virtio/virtio_ring.ko"),
+    ("virtio", "kernel/drivers/virtio/virtio.ko"),
+    ("virtio_pci_modern_dev", "kernel/drivers/virtio/virtio_pci_modern_dev.ko"),
     ("virtio_pci", "kernel/drivers/virtio/virtio_pci.ko"),
     ("virtio_blk", "kernel/drivers/block/virtio_blk.ko"),
 ]
@@ -1879,6 +1883,20 @@ def build_initramfs(
     builtin_file = kbase / "modules.builtin"
     builtin_lines = set(builtin_file.read_text().splitlines()) if builtin_file.exists() else set()
     staged_kmods: List[str] = []
+    # The guest's 9p mounts ride the virtio transport on every run; distro kernels
+    # build it in, modular ones (e.g. Gentoo CONFIG_VIRTIO=m) need it staged and
+    # loaded before 9pnet_virtio resolves its virtqueue symbols. Absent on kernels
+    # that build these in, which is why each is best-effort. Staged first so the
+    # transport is insmoded before the 9p modules below; virtio_blk is only needed
+    # for --extra-blk and keeps its insmod in the caller's mount_block.
+    for mod_name, rel in OPTIONAL_KMODS:
+        if mod_name == "virtio_blk" and not stage_virtio:
+            continue
+        kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
+        if kind not in ("builtin", "missing") and src is not None:
+            stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
+            if mod_name != "virtio_blk":
+                staged_kmods.append(f"{mod_name}.ko")
     for mod_name, rel, required in KMODS_ORDER:
         kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
         if kind == "builtin":
@@ -1899,14 +1917,6 @@ def build_initramfs(
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
-    if stage_virtio:
-        # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
-        # Absent on kernels that build these in, which is why each is best-effort.
-        for mod_name, rel in OPTIONAL_KMODS:
-            kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
-            if kind not in ("builtin", "missing") and src is not None:
-                stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
-
     shutil.copyfile(f"/boot/vmlinuz-{kver}", vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
@@ -2183,6 +2193,52 @@ def guest_cpu(*, ram_mb: int = 4096, hole64_gb: int = 64) -> str:
     return f"host,host-phys-bits=on,host-phys-bits-limit={limit_bits}"
 
 
+def amd_iommu_builtin(cfg: str) -> bool:
+    """Whether a kernel config carries CONFIG_AMD_IOMMU=y (built in). A modular driver (=m)
+    would not suffice: the guest initramfs stages no AMD IOMMU module."""
+    return any(line.strip() == "CONFIG_AMD_IOMMU=y" for line in cfg.splitlines())
+
+
+def host_kernel_config() -> Optional[str]:
+    """The config of the kernel the guest runs: the host kernel, copied unchanged from
+    /boot/vmlinuz-$(uname -r). Read from the installed config, the kernel build tree, or
+    /proc/config.gz; None when none of them is available."""
+    kver = os.uname().release
+    for cand in (Path(f"/boot/config-{kver}"), Path(f"/lib/modules/{kver}/config"),
+                 Path(f"/usr/lib/modules/{kver}/config")):
+        if cand.is_file():
+            return cand.read_text(errors="ignore")
+    build = Path(os.environ.get("KERNEL_OUTPUT", f"/lib/modules/{kver}/build")) / ".config"
+    if build.is_file():
+        return build.read_text(errors="ignore")
+    gz = Path("/proc/config.gz")
+    if gz.is_file():
+        try:
+            return gzip.decompress(gz.read_bytes()).decode("utf-8", "ignore")
+        except OSError:
+            pass
+    return None
+
+
+def guest_iommu_kernel_refusal() -> Optional[str]:
+    """--guest-iommu emulates an AMD-Vi IOMMU and forces a translated DMA domain. The guest
+    runs the host kernel; without CONFIG_AMD_IOMMU=y the emulated IOMMU is not driven and the
+    swiotlb-exhaustion path stays active while the run proceeds. Returns the refusal message,
+    or None when the guest kernel carries CONFIG_AMD_IOMMU=y."""
+    cfg = host_kernel_config()
+    if cfg is None:
+        return ("--guest-iommu needs the guest kernel's config, which could not be read "
+                f"(looked in /boot/config-{os.uname().release}, /lib/modules, the kernel build "
+                "tree, and /proc/config.gz)")
+    if not amd_iommu_builtin(cfg):
+        return ("--guest-iommu emulates an AMD-Vi IOMMU, but the guest kernel "
+                f"({os.uname().release}) does not carry CONFIG_AMD_IOMMU=y; the emulated IOMMU "
+                "would not be driven and the swiotlb-exhaustion path stays active. The guest "
+                "initramfs stages no AMD IOMMU module, so a modular driver (=m) would not "
+                "suffice: build the guest kernel with CONFIG_AMD_IOMMU=y.")
+    return None
+
+
 def build_qemu_cmd(
     bdfs: list[str],
     *,
@@ -2200,6 +2256,7 @@ def build_qemu_cmd(
     companions: Optional[Dict[str, List[str]]] = None,
     qemu: str = "qemu-system-x86_64",
     pidfile: Optional[Path] = None,
+    guest_iommu: bool = False,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable.
 
@@ -2253,6 +2310,14 @@ def build_qemu_cmd(
                 "-device", rp_arg,
             ]
             qemu_cmd += vfio_slot_device_args(bdf, comps, rp_id, rombar_off=rombar_off, romfile=romfile)
+    if guest_iommu:
+        # The guest kernel here carries CONFIG_AMD_IOMMU (not Intel), so emulate the AMD-Vi
+        # IOMMU and force a translated DMA domain: dma_map then programs the IOMMU instead of
+        # bounce-buffering high memory through swiotlb, which a 32-bit-mask boot path exhausts.
+        qemu_cmd += ["-device", "amd-iommu,dma-remap=on"]
+        append_iommu = " iommu.passthrough=0"
+    else:
+        append_iommu = ""
     qemu_cmd += [
         # Read-only on the QEMU side AND in the guest mount: the guest alone could remount rw.
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none,readonly=on",
@@ -2260,7 +2325,7 @@ def build_qemu_cmd(
         *extra_args,
         "-kernel", str(vmlinuz),
         "-initrd", str(initramfs),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc ignore_loglevel printk.devkmsg=on",
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc ignore_loglevel printk.devkmsg=on" + append_iommu,
     ]
     return qemu_cmd
 
@@ -2857,6 +2922,12 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         default=DEFAULT_GUEST_CMD,
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
+    ap.add_argument(
+        "--guest-iommu",
+        action="store_true",
+        help="Emulate an AMD-Vi IOMMU in the guest and force a translated DMA domain "
+        "(iommu.passthrough=0), so a 32-bit-mask boot path does not exhaust swiotlb",
+    )
     args = ap.parse_args()
     if args.timeout <= 0:
         ap.error("--timeout must be a positive number of seconds")
@@ -3011,6 +3082,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if args.romfile:
         rom_copy = out_dir / "vbios.rom"
         rom_sha256 = stage_rom(args.romfile, rom_copy)
+    if args.guest_iommu:
+        why = guest_iommu_kernel_refusal()
+        if why:
+            ap.error(why)
     cpu_effective = cpu_override or guest_cpu(ram_mb=ram_mb, hole64_gb=hole64_gb)
     pcie_switch = use_pcie_switch(bdfs)
     qemu_cmd = build_qemu_cmd(
@@ -3028,6 +3103,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         acpi_ssdt=acpi_ssdt,
         companions=companions,
         pidfile=pidfile,
+        guest_iommu=args.guest_iommu,
     )
     flag.check()
 
@@ -3048,6 +3124,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
             "pass_audio": bool(args.pass_audio),
+            "guest_iommu": bool(args.guest_iommu),  # whether the guest ran a translated (AMD-Vi) DMA domain
             "rombar_off": bool(args.rombar_off),
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given

@@ -138,5 +138,45 @@
  "vectors:sysinfo.rs": {
   "evidence": "3fc6b6b1eebf844a",
   "note": "d3742889: the only change is the DEFAULT_TIMEOUT_US SEQ32_3U after HOST_PAGE_SIZE; encode_system_info ported, and system_info_follows_reference_call_sequence now replays every profile's vectors/sysinfo.rs under that profile"
+ },
+ "hardware:class-db:GA102": {
+  "evidence": "3d5d9c19d9f8a9a4",
+  "note": "GA10x CPU-RM class database (GA102-GA107) extracted from the 620.85.02 tree via tools/gmc_class_db.py; the five chips share one identical database in the stock gpuGetNoEngClassList/gpuGetEngClassDescriptorList and the AD10x rows are unchanged. Admitted in LOCAL_CLASS_CHIPS so the GMCAPI class-list route serves GA10x."
+ },
+ "hardware:class-db:GA103": {
+  "evidence": "3d5d9c19d9f8a9a4",
+  "note": "GA10x CPU-RM class database (GA102-GA107) extracted from the 620.85.02 tree via tools/gmc_class_db.py; the five chips share one identical database in the stock gpuGetNoEngClassList/gpuGetEngClassDescriptorList and the AD10x rows are unchanged. Admitted in LOCAL_CLASS_CHIPS so the GMCAPI class-list route serves GA10x."
+ },
+ "hardware:class-db:GA104": {
+  "evidence": "3d5d9c19d9f8a9a4",
+  "note": "GA10x CPU-RM class database (GA102-GA107) extracted from the 620.85.02 tree via tools/gmc_class_db.py; the five chips share one identical database in the stock gpuGetNoEngClassList/gpuGetEngClassDescriptorList and the AD10x rows are unchanged. Admitted in LOCAL_CLASS_CHIPS so the GMCAPI class-list route serves GA10x."
+ },
+ "hardware:class-db:GA106": {
+  "evidence": "3d5d9c19d9f8a9a4",
+  "note": "GA10x CPU-RM class database (GA102-GA107) extracted from the 620.85.02 tree via tools/gmc_class_db.py; the five chips share one identical database in the stock gpuGetNoEngClassList/gpuGetEngClassDescriptorList and the AD10x rows are unchanged. Admitted in LOCAL_CLASS_CHIPS so the GMCAPI class-list route serves GA10x."
+ },
+ "hardware:class-db:GA107": {
+  "evidence": "3d5d9c19d9f8a9a4",
+  "note": "GA10x CPU-RM class database (GA102-GA107) extracted from the 620.85.02 tree via tools/gmc_class_db.py; the five chips share one identical database in the stock gpuGetNoEngClassList/gpuGetEngClassDescriptorList and the AD10x rows are unchanged. Admitted in LOCAL_CLASS_CHIPS so the GMCAPI class-list route serves GA10x."
+ },
+ "hardware:chip-id:GA102": {
+  "evidence": "6780e001c1706be8",
+  "note": "GA102 chip id 0x172 (PMC_BOOT_42 architecture 0x17, implementation 2) from the stock HAL; admitted in LOCAL_CLASS_CHIPS."
+ },
+ "hardware:chip-id:GA103": {
+  "evidence": "caa022499b8fc854",
+  "note": "GA103 chip id 0x173 (PMC_BOOT_42 architecture 0x17, implementation 3) from the stock HAL; admitted in LOCAL_CLASS_CHIPS."
+ },
+ "hardware:chip-id:GA104": {
+  "evidence": "86cd8ea5fa149133",
+  "note": "GA104 chip id 0x174 (PMC_BOOT_42 architecture 0x17, implementation 4) from the stock HAL; admitted in LOCAL_CLASS_CHIPS."
+ },
+ "hardware:chip-id:GA106": {
+  "evidence": "cf6d2ec280b5e941",
+  "note": "GA106 chip id 0x176 (PMC_BOOT_42 architecture 0x17, implementation 6) from the stock HAL; admitted in LOCAL_CLASS_CHIPS."
+ },
+ "hardware:chip-id:GA107": {
+  "evidence": "59ede8c4d5f73e17",
+  "note": "GA107 chip id 0x177 (PMC_BOOT_42 architecture 0x17, implementation 7) from the stock HAL; admitted in LOCAL_CLASS_CHIPS."
  }
 }

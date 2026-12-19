@@ -40,7 +40,7 @@
       "gpu_cleanup_retries": 1,
       "gpu_register_checks": 11,
       "gpu_operation_checks": 22,
-      "dma_poll_reads": 23,
+      "dma_poll_reads": 22,
       "host_os_checks": 9,
       "host_irq_checks": 8,
       "thread_state_checks": 12,
@@ -88,19 +88,19 @@
     "-device",
     "edu,addr=01.0,dma_mask=4294967295",
     "-kernel",
-    "/mnt/fast-storage/projects/nvdriver-contrib.PcQwGl/headless-guest-sandbox/rmapi-page-batch-production-d8839439/target/vm/vmlinuz",
+    "/home/arab/src/ai/nvdriver/target/vm/edu-vmlinuz",
     "-initrd",
-    "/mnt/fast-storage/projects/nvdriver-contrib.PcQwGl/headless-guest-sandbox/rmapi-page-batch-production-d8839439/target/vm/initramfs.cpio.gz",
+    "/home/arab/src/ai/nvdriver/target/vm/initramfs.cpio.gz",
     "-append",
-    "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel intel_iommu=on iommu.strict=1",
+    "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel printk.devkmsg=on iommu.passthrough=0 iommu.strict=1",
     "-device",
-    "intel-iommu,intremap=off,caching-mode=on"
+    "amd-iommu,dma-remap=on"
   ],
   "scope": "Real Linux PCI/MMIO/coherent-DMA/IRQ adapters and Rust-backed unpublished GV100-format page tables and coherent instance blocks in QEMU EDU, not NVIDIA hardware or CUDA parity. Production adapter sources use guest-only EDU admission macro.",
   "inputs": {
-    "target/vm/vmlinuz": "f464286ec94db4bfb112a60250eee25630131305a0478c01ee7e9ea46e240130",
-    "target/vm/initramfs.cpio.gz": "e63ab1dd72824960356b9208b850a9aedd5757038683fffa23102f43fdd1489f",
-    "target/vm-module/nv_rs_edu_test.ko": "1a054cee8c5be28f33a7c680b1d3568b7c3f0d6b385b55f303ea09fd00e6b0ce"
+    "target/vm/edu-vmlinuz": "bdfb3f244deb6898e8b9a237e5586755e6c72e365a8329d9e134e7358df34efa",
+    "target/vm/initramfs.cpio.gz": "a36b12cb4f6e6194b1cd1693cfd74c72f6d5f3773213304dc4fcf417e241dd77",
+    "target/vm-module/nv_rs_edu_test.ko": "72dc80f0f7e44052c0450b505683fc7ff4251b15aeee2bbb9f847483318622fd"
   },
   "specification": "https://www.qemu.org/docs/master/specs/edu.html"
 }

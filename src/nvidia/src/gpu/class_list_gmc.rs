@@ -249,7 +249,12 @@ pub fn chip_db(
 /// Exact chips whose existing local class-list route is retained. This
 /// records dispatch policy, not a physical qualification certificate. New
 /// entries require review of class/report semantics and normal validation.
-pub const LOCAL_CLASS_CHIPS: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
+/// GA10x (Ampere) joins where the profile carries its class database; GA100
+/// stays on the 580 path (it carries no GMCAPI booters).
+pub const LOCAL_CLASS_CHIPS: &[u32] = &[
+    0x172, 0x173, 0x174, 0x176, 0x177, // GA102, GA103, GA104, GA106, GA107
+    0x192, 0x193, 0x194, 0x196, 0x197, // AD102, AD103, AD104, AD106, AD107
+];
 
 /// Metadata and dispatch permission are intentionally separate. The caller
 /// supplies the reviewed allowlist; no chip is admitted by metadata alone.

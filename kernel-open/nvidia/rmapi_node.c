@@ -12475,7 +12475,10 @@ u64 nv_rs_rmapi_console_size(struct pci_dev *pdev)
     for (i = 0; i < 2; i++) {
         const struct resource *res = pdev->resource[bars[i]].child;
         size_t len;
-        if (!res || !res->name || !nv_rs_rmapi_console_mapped(pdev, res->start))
+        /* A GPU with no connected output can leave the FB/IMEM BAR's child resource
+         * unset or stale; only follow a child that is a real kernel pointer. */
+        if (!res || (unsigned long)res < (unsigned long)-4095UL ||
+            !res->name || !nv_rs_rmapi_console_mapped(pdev, res->start))
             continue;
         len = strlen(res->name);
         if (len > 2 && !strcasecmp(res->name + len - 2, "fb"))

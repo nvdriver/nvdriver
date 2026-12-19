@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from emulated_qemu import qemu_command
 from guest_results import validate_guest_results
+from run_vfio_guest import amd_iommu_builtin, host_kernel_config
 
 
 def _decode_stream(chunk):
@@ -30,6 +31,24 @@ def _parse_ram_mb(raw):
     if value <= 0:
         raise SystemExit(f"invalid NV_RS_VM_RAM_MB={raw!r}: positive integer expected")
     return str(value)
+
+
+def edu_iommu_kernel_refusal() -> str | None:
+    """--iommu emulates an AMD-Vi IOMMU; the guest runs the host kernel, which must carry
+    CONFIG_AMD_IOMMU=y (built in) or the emulated IOMMU is never driven. Returns the refusal
+    message, or None when the guest kernel carries CONFIG_AMD_IOMMU=y."""
+    cfg = host_kernel_config()
+    if cfg is None:
+        return ("--iommu needs the guest kernel's config, which could not be read "
+                f"(looked in /boot/config-{os.uname().release}, /lib/modules, the kernel build "
+                "tree, and /proc/config.gz)")
+    if not amd_iommu_builtin(cfg):
+        return ("--iommu emulates an AMD-Vi IOMMU, but the guest kernel "
+                f"({os.uname().release}) does not carry CONFIG_AMD_IOMMU=y; the emulated IOMMU "
+                "would not be driven and the EDU device would get no DMA domain. The guest "
+                "initramfs stages no AMD IOMMU module, so a modular driver (=m) would not "
+                "suffice: build the guest kernel with CONFIG_AMD_IOMMU=y.")
+    return None
 
 
 def main(argv=None):
@@ -77,8 +96,14 @@ def run_guest(R, O, options, build_busy=False):
         "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr ignore_loglevel printk.devkmsg=on",
     ]
     if options.iommu:
-        args[args.index("-append") + 1] += " intel_iommu=on iommu.strict=1"
-        args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
+        why = edu_iommu_kernel_refusal()
+        if why:
+            raise SystemExit(why)
+        # The guest kernel carries CONFIG_AMD_IOMMU (not Intel), so emulate the AMD-Vi IOMMU and
+        # force a translated DMA domain: iommu.passthrough=0 overrides the kernel's
+        # CONFIG_IOMMU_DEFAULT_PASSTHROUGH so dma_map programs the IOMMU instead of bouncing.
+        args[args.index("-append") + 1] += " iommu.passthrough=0 iommu.strict=1"
+        args += ["-device", "amd-iommu,dma-remap=on"]
     suffix = "-iommu" if options.iommu else ""
     timeout = False
     stderr = ""

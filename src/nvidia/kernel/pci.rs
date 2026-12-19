@@ -45,6 +45,8 @@ unsafe extern "C" {
     fn nv_rs_pci_negotiate_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, expected_gen: u64) -> i32;
+    fn nv_rs_pci_full_chip_reset(pci: *mut c_void) -> i32;
+    fn nv_rs_pci_cold_reset(pci: *mut c_void) -> i32;
     pub(crate) fn nv_rs_pci_suspend_dma_gen(pci: *mut c_void) -> u64;
     pub(crate) fn nv_rs_pci_store_u32_release_for_gen(
         pci: *mut c_void,
@@ -843,6 +845,26 @@ pub(crate) unsafe fn boot_dma_invalidated_for(pci: *mut c_void, generation: u64)
         let revoked = nv_rs_pci_is_suspend_dma_revoked(pci);
         boot_dma_invalidated(generation, nv_rs_pci_suspend_dma_gen(pci), revoked)
     }
+}
+
+/// Full-chip reset (FLR when the function supports it). Clears the post-boot
+/// SEC2/GSP RISC-V priv lockdown and the FB/PRI MMU write protection that makes
+/// FWSEC-FRTS decline to carve WPR2. Best-effort: callers treat a non-zero
+/// result as "lock may persist" and let the FWSEC-FRTS report the real outcome.
+/// # Safety
+/// `pci` must be a live lease token with the device quiesced of DMA/IRQ work.
+pub(crate) unsafe fn full_chip_reset(pci: *mut c_void) -> i32 {
+    unsafe { nv_rs_pci_full_chip_reset(pci) }
+}
+
+/// Cold power-cycle (D3cold->D0, D3hot fallback). Last-resort recovery for a
+/// card latched by a prior GSP boot whose FLR does not reach the device. The
+/// caller treats a non-zero result as "latch may persist" and lets the
+/// FWSEC-FRTS report the real outcome.
+/// # Safety
+/// `pci` must be a live lease token with the device quiesced of DMA/IRQ work.
+pub(crate) unsafe fn cold_reset(pci: *mut c_void) -> i32 {
+    unsafe { nv_rs_pci_cold_reset(pci) }
 }
 
 #[derive(Default)]
