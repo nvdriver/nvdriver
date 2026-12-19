@@ -3630,6 +3630,7 @@ impl Backend for KernelUvmBackend {
             Ok(attrs) => attrs,
             Err(st) => return Ok(st),
         };
+        cached &= backing.allows_cache_on(tree.gpu_id);
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): always uncached in local L2 (`VOL=1`),
             // even if the caller passes `caching_type=2` (`ForceCached`).

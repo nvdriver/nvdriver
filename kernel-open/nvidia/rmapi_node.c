@@ -13789,6 +13789,14 @@ static void nv_rs_rmapi_probe_cpu_info(void *state)
 #endif
 }
 
+static void nv_rs_ext_release_wq_destroy(void)
+{
+    if (nv_rs_ext_release_wq) {
+        destroy_workqueue(nv_rs_ext_release_wq);
+        nv_rs_ext_release_wq = NULL;
+    }
+}
+
 int nv_rs_rmapi_node_init(void)
 {
     void *state;
@@ -13813,8 +13821,7 @@ int nv_rs_rmapi_node_init(void)
 #endif
     result = nv_rs_rmapi_init(state);
     if (result) {
-        destroy_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_wq_destroy();
         kvfree(state);
         return result;
     }
@@ -13899,10 +13906,7 @@ int nv_rs_rmapi_node_init(void)
     if (result) {
         nv_rs_pat_pool_exit();
         nv_rs_rmapi_state = NULL;
-        if (nv_rs_ext_release_wq) {
-            destroy_workqueue(nv_rs_ext_release_wq);
-            nv_rs_ext_release_wq = NULL;
-        }
+        nv_rs_ext_release_wq_destroy();
         kvfree(state);
     } else {
         if (compat_chardev_major) {
@@ -14117,8 +14121,16 @@ void nv_rs_rmapi_node_exit(void)
      * pages before returning from module exit (even if engine retirement was unconfirmed). */
     nv_rs_pat_pool_exit();
     if (status) {
-        pr_err("nvidia_rs: RMAPI node shutdown refused, engine retirement unconfirmed (%d)\n",
+        pr_err("nvidia_rs: RMAPI allocation drain skipped, engine retirement or page writeback unconfirmed (%d)\n",
                status);
+        nv_rs_ext_release_wq_destroy();
+        nv_rs_rmapi_trim_page_pools_impl(0, true);
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        mutex_lock(&nv_rs_sysmem_pool_lock);
+        if (!nv_rs_pool_claims[NV_RS_POOL_WB] && !nv_rs_sysmem_pool_len())
+            nv_rs_sysmem_pool_release_storage();
+        mutex_unlock(&nv_rs_sysmem_pool_lock);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return;
     }
     /* Every file is released by now, and with it every client and its memory objects: the
@@ -14145,10 +14157,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_alloc_reg_release_storage();
         nv_rs_rmapi_shared_release_storage();
     }
-    if (nv_rs_ext_release_wq) {
-        destroy_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
-    }
+    nv_rs_ext_release_wq_destroy();
     /* every dma-buf is released (each holds the module); drop the pins the last ones handed back */
     nv_rs_dmabuf_flush_unpins();
     nv_rs_rmapi_trim_page_pools(0);

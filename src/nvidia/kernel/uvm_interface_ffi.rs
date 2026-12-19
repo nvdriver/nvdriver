@@ -3201,6 +3201,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         Ok(attrs) => attrs,
                         Err(st) => return st.0,
                     };
+                    cached &= backing.allows_cache_on(vas_gpu_id);
                     let peer_id = if is_peer_vram {
                         let Some(pid) =
                             crate::rmapi_node::ensure_p2p_peer_id(vas_gpu_id, mem_gpu_id)

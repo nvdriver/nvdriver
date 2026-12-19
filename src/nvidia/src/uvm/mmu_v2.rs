@@ -470,6 +470,26 @@ mod tests {
             .0;
         assert!(map.contains("backing.gpu_cacheable"));
         assert!(ptes.contains("backing.gpu_cacheable"));
+        assert!(map.contains("cached &= backing.allows_cache_on(tree.gpu_id)"));
+        assert!(ptes.contains("cached &= backing.allows_cache_on(vas_gpu_id)"));
+    }
+
+    #[test]
+    fn user_pte_cache_requires_a_writeback_owner() {
+        use crate::rmapi::memory::user_page_cache_allowed;
+        for (owner, target, eligible) in [(1, 1, true), (1, 2, false), (1, 0, false), (0, 0, false)]
+        {
+            for default in [false, true] {
+                for policy in [0, 1, 2] {
+                    let (_, cached) =
+                        external_mapping_attributes(0, policy, false, default).unwrap();
+                    assert_eq!(
+                        cached && user_page_cache_allowed(owner, target, default),
+                        eligible && default && policy != 1,
+                    );
+                }
+            }
+        }
     }
 
     #[test]

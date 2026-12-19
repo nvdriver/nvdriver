@@ -33,7 +33,6 @@ pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAllo
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
-#[cfg(not(nv_rs_edu_guest))]
 const EBUSY: i32 = -16;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
@@ -1465,6 +1464,15 @@ pub(crate) struct ExternalMemory {
     pub pte_kind: u8,
     pub device_read_only: bool,
     pub gpu_cacheable: bool,
+    user_pages: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl ExternalMemory {
+    pub(crate) fn allows_cache_on(&self, target: u32) -> bool {
+        !self.user_pages
+            || nv_rs_core::rmapi::memory::user_page_cache_allowed(self.gpu, target, self.gpu_cacheable)
+    }
 }
 
 /// Cross-node lookup of a `0x3e` sysmem, `0x40` video, or `0x71` OS-descriptor memory object
@@ -1481,8 +1489,8 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
                 ..
             } => (false, pages, 0, false, gpu_cacheable),
             Backing::UserPages {
-                pages, writable, ..
-            } => (false, pages, 0, !writable, false),
+                pages, writable, gpu_cacheable, ..
+            } => (false, pages, 0, !writable, gpu_cacheable),
             Backing::Video {
                 offset, pte_kind, ..
             } => (true, offset, pte_kind, false, true),
@@ -1496,6 +1504,7 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
             pte_kind,
             device_read_only: obj.device_read_only || read_only,
             gpu_cacheable,
+            user_pages: matches!(obj.backing, Backing::UserPages { .. }),
         })
     }
 }
@@ -2188,9 +2197,27 @@ pub(crate) unsafe fn rollback_gsp_device_mirror(client: u32, object: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
+pub(crate) unsafe fn on_ga10x_dma_quiesced(
+    gpu_id: u32,
+    retiring_regs: Option<crate::ga10x_gsp::Regs>,
+    suspending: bool,
+) {
     unsafe {
         if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            if let Some(regs) = retiring_regs {
+                node.retire_user_page_cache(gpu_id, || {
+                    if !memory_os::flush_retiring_user_pages(gpu_id, regs) {
+                        return false;
+                    }
+                    if suspending {
+                        // Only permanent retirement clears the mapping preference.
+                        // A suspended GPU can reuse the same descriptors on resume.
+                        memory_os::confirm_suspended_cache(gpu_id);
+                        return false;
+                    }
+                    true
+                });
+            }
             node.recover_mem_mapper_map_pins(
                 &mut KernelOs,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -8514,6 +8541,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 RMAPI_NODE_PTR = ptr::null_mut();
             }
             ptr::drop_in_place(node);
+            // The C exit path only drains the registry after a clean
+            // shutdown. Never turn a quarantined page into a normal unpin.
+            if memory_os::user_pins_quarantined() {
+                return EBUSY;
+            }
             return 0;
         }
         #[cfg(not(nv_rs_edu_guest))]
