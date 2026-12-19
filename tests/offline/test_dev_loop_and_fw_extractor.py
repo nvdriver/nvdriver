@@ -65,7 +65,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         start_status=0, verify_status=0, insmod_status=0,
                         fresh=False, display_status=None, restore_health_status=0,
                         start_timeout=False, settle_status=0, restore_state="live",
-                        load_state="loaded", activity=None, stop_status=0):
+                        load_state="loaded", activity=None, stop_status=0, bridges=(),
+                        missing_bridge_ko=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -87,6 +88,12 @@ class TestDevLoopScripts(unittest.TestCase):
                 module, status = display_failure
                 (root / "sys/module" / module).mkdir()
                 (root / f"{module}.ko").touch()
+            for bridge in bridges:
+                (root / "sys/module" / bridge).mkdir(parents=True)
+                sub = "uvm_bridge" if bridge == "nvidia_rs_uvm_bridge" else "modeset_bridge"
+                if not missing_bridge_ko:
+                    (root / sub).mkdir(exist_ok=True)
+                    (root / sub / f"{bridge}.ko").touch()
             (root / "driver.ko").touch()
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
@@ -165,7 +172,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
-            return proc, (root / "services.log").read_text()
+            log = root / "services.log"
+            return proc, log.read_text() if log.exists() else ""
 
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
         proc, calls = self.exercise_reload()
@@ -176,6 +184,27 @@ class TestDevLoopScripts(unittest.TestCase):
                          ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
         self.assertIn("health:post", calls)
+
+    def test_dev_reload_unloads_and_restores_installed_bridges(self):
+        bridges = ("nvidia_rs_uvm_bridge", "nvidia_rs_modeset_bridge")
+        proc, calls = self.exercise_reload(bridges=bridges)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        sudo = [line for line in proc.stderr.splitlines() if line.startswith("sudo:")]
+        rmmod = [line.split()[1] for line in sudo if line.startswith("sudo:rmmod")]
+        # Both bridges go before the core they hold a reference on.
+        self.assertEqual(rmmod, [*bridges, "nvidia_rs"])
+        insmod = [line.split()[1] for line in sudo if line.startswith("sudo:insmod")]
+        self.assertEqual(insmod, ["driver.ko", "./uvm_bridge/nvidia_rs_uvm_bridge.ko",
+                                  "./modeset_bridge/nvidia_rs_modeset_bridge.ko"])
+        self.assertIn("health:post", calls)
+
+    def test_dev_reload_refuses_loaded_bridge_without_rebuilt_module(self):
+        proc, calls = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), missing_bridge_ko=True)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("needed to reload loaded nvidia_rs_uvm_bridge", proc.stdout)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+            self.assertNotIn(action, proc.stdout + proc.stderr)
+        self.assertNotIn("service:", calls)
 
     def test_persistence_must_be_stoppable_before_teardown(self):
         for options in ({"load_state": "masked"}, {"load_state": "not-found"}, {"load_state": "error"},

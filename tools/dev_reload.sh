@@ -43,6 +43,13 @@ STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
 
+bridge_ko() {
+    case "$1" in
+    nvidia_rs_uvm_bridge) echo "$KO_DIR/uvm_bridge/$1.ko" ;;
+    nvidia_rs_modeset_bridge) echo "$KO_DIR/modeset_bridge/$1.ko" ;;
+    esac
+}
+
 RELOAD_MODESET=0
 RELOAD_DRM=0
 MODESET_ARGS=""
@@ -81,6 +88,16 @@ if [ -e /sys/module/nvidia_rs_drm ]; then
         [ -n "$v" ] && DRM_ARGS="$DRM_ARGS $p=$v"
     done
 fi
+
+# install.sh also loads the optional UVM/modeset bridges. Each holds a reference on nvidia_rs,
+# so the core cannot be removed while one is loaded: unload them before teardown starts and
+# load the rebuilt ones after the new core is in.
+BRIDGES=
+for b in nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge; do
+    [ -e "/sys/module/$b" ] || continue
+    [ -f "$(bridge_ko "$b")" ] || { echo "missing $(bridge_ko "$b") (needed to reload loaded $b)"; exit 2; }
+    BRIDGES="$BRIDGES $b"
+done
 
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
 
@@ -202,6 +219,22 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence || :
         exit 1
     fi
+    REMOVED_BRIDGES=
+    for b in $BRIDGES; do
+        rmmod_rc=0
+        rmmod_wait "$b" || rmmod_rc=$?
+        if [ "$rmmod_rc" -ne 0 ]; then
+            # A user of the bridge (e.g. a stock nvidia-uvm/nvidia-modeset) keeps it loaded.
+            [ "$rmmod_rc" -ne 124 ] || exit 1
+            for r in $REMOVED_BRIDGES; do
+                sudo insmod "$(bridge_ko "$r")" || echo "failed to restore $r after $b rmmod failure" >&2
+            done
+            [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
+            restore_persistence || :
+            exit 1
+        fi
+        REMOVED_BRIDGES="$REMOVED_BRIDGES $b"
+    done
     if [ "$RELOAD_DRM" -ne 0 ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_drm || rmmod_rc=$?
@@ -258,6 +291,9 @@ restore_persistence_on_exit() {
     exit "$reload_rc"
 }
 trap restore_persistence_on_exit 0
+for b in $BRIDGES; do
+    sudo insmod "$(bridge_ko "$b")" || { echo "insmod $(bridge_ko "$b") failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+done
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
