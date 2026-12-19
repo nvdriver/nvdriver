@@ -1560,13 +1560,12 @@ fn reconcile_gsp_control_mutation(
     g: &mut Ga10xGpu,
     class: u32,
     cmd: u32,
-    ext_clk_mask: u8,
+    ext_clk: crate::ga10x::ExternalClockClass,
     confirmed: bool,
-    ext_clk_gen: u32,
 ) {
     invalidate_cache_for_control(&mut g.rm_ctrl_cache, class, cmd);
-    if class == 0x2080 && ext_clk_mask != 0 {
-        g.on_external_clock_control(ext_clk_mask, confirmed, ext_clk_gen);
+    if class == 0x2080 && ext_clk.any() {
+        g.on_external_clock_control(ext_clk, confirmed);
     }
 }
 
@@ -1660,14 +1659,14 @@ fn pass_through_gmc(
             // `len < RM_CONTROL_HEADER_BYTES`) surfaces as `Err(EIO)` instead of a synthetic
             // `Ok((0x40, false))`, ensuring `finish_gmc_pass_through` invalidates mutating
             // controls (e.g. `0x2080_e0af`) while still returning `ST_INVALID_STATE` (`0x40`).
-            let (ext_clk_mask, ext_clk_gen) = if class == 0x2080 {
+            let ext_clk = if class == 0x2080 {
                 g.classify_external_clock_control(cmd, params)
             } else {
-                (0, 0)
+                crate::ga10x::ExternalClockClass::default()
             };
             let staged = g.rm_control_with_copyback_staged(client, object, cmd, params);
-            if ext_clk_mask != 0 && control_reply_may_mutate(staged) {
-                g.on_external_clock_control(ext_clk_mask, matches!(staged, Ok((0, _))), ext_clk_gen);
+            if ext_clk.any() && control_reply_may_mutate(staged) {
+                g.on_external_clock_control(ext_clk, matches!(staged, Ok((0, _))));
             }
             let r = staged.map_err(|(e, _)| e);
             finish_gmc_pass_through(
@@ -3229,10 +3228,10 @@ pub(crate) fn pre(
         }
     }
     let cache_key_before = g.rm_ctrl_cache.pre_key(m.class, cmd, params);
-    let (ext_clk_mask, ext_clk_gen) = if m.class == 0x2080 {
+    let ext_clk = if m.class == 0x2080 {
         g.classify_external_clock_control(cmd, params)
     } else {
-        (0, 0)
+        crate::ga10x::ExternalClockClass::default()
     };
     let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     let mut remapped_policy_idx = None;
@@ -3305,9 +3304,8 @@ pub(crate) fn pre(
                     g,
                     m.class,
                     cmd,
-                    ext_clk_mask,
+                    ext_clk,
                     matches!(r, Ok((0, _))),
-                    ext_clk_gen,
                 );
             }
             reconcile_cuda_limit(cuda_limit_rollback, r);
@@ -3322,7 +3320,7 @@ pub(crate) fn pre(
     if cmd == 0x2080_0130 && m.class == 0x2080 {
         sync_compute_mode_rules(g, params);
     } else {
-        reconcile_gsp_control_mutation(g, m.class, cmd, ext_clk_mask, true, ext_clk_gen);
+        reconcile_gsp_control_mutation(g, m.class, cmd, ext_clk, true);
     }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon

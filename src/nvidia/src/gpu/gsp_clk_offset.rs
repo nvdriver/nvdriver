@@ -210,11 +210,20 @@ pub fn patch_control_offsets_with_reset(
         if let Some(gpc) = domains.gpc {
             let idx = usize::from(gpc.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
-                let khz = gpc.clamp_khz(i64::from(gpc_offset_mhz).saturating_mul(1000));
-                if khz != 0 || force_gpc_zero {
-                    set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
-                    out.gpc_khz = khz;
-                    out.patched_mask |= 1;
+                if gpc_offset_mhz == 0 {
+                    // Explicit zero reset: write 0 only if firmware's reported range admits 0.
+                    if gpc.min_khz <= 0 && 0 <= gpc.max_khz {
+                        set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, 0);
+                        out.gpc_khz = 0;
+                        out.patched_mask |= 1;
+                    }
+                } else {
+                    let khz = gpc.clamp_khz(i64::from(gpc_offset_mhz).saturating_mul(1000));
+                    if khz != 0 || force_gpc_zero {
+                        set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
+                        out.gpc_khz = khz;
+                        out.patched_mask |= 1;
+                    }
                 }
             }
         }
@@ -223,11 +232,19 @@ pub fn patch_control_offsets_with_reset(
         if let Some(mclk) = domains.mclk {
             let idx = usize::from(mclk.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
-                let khz = mclk.clamp_khz(i64::from(mem_offset_mhz).saturating_mul(500));
-                if khz != 0 || force_mem_zero {
-                    set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
-                    out.mclk_khz = khz;
-                    out.patched_mask |= 2;
+                if mem_offset_mhz == 0 {
+                    if mclk.min_khz <= 0 && 0 <= mclk.max_khz {
+                        set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, 0);
+                        out.mclk_khz = 0;
+                        out.patched_mask |= 2;
+                    }
+                } else {
+                    let khz = mclk.clamp_khz(i64::from(mem_offset_mhz).saturating_mul(500));
+                    if khz != 0 || force_mem_zero {
+                        set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
+                        out.mclk_khz = khz;
+                        out.patched_mask |= 2;
+                    }
                 }
             }
         }
@@ -370,8 +387,8 @@ pub struct ClkDomainTracker {
     overflow: bool,
     attempt_len: u8,
     attempts_khz: [i32; 4],
-    yielded_valid: bool,
-    yielded_gen: u32,
+    suppressed_valid: bool,
+    suppressed_target_mhz: i32,
 }
 
 impl ClkDomainTracker {
@@ -381,23 +398,28 @@ impl ClkDomainTracker {
         self.applied_mhz != 0 || self.uncertain
     }
 
-    /// True when a sysfs sync needs to write `target_mhz` to this domain.
+    /// True when a sysfs sync needs to write `target_mhz` to this domain (respecting per-domain
+    /// target suppression latched by a confirmed external write).
     #[inline]
     pub const fn needs_sync(&self, target_mhz: i32) -> bool {
+        if self.suppresses_target(target_mhz) {
+            return false;
+        }
         self.uncertain || target_mhz != self.applied_mhz
     }
 
-    /// True when an external takeover superseded sysfs generation `gen_id`.
+    /// True when `target_mhz` (nonzero) matches the unchanged per-GPU effective target that was
+    /// superseded by a confirmed external write on this domain.
     #[inline]
-    pub const fn is_yielded_for(&self, gen_id: u32) -> bool {
-        self.yielded_valid && self.yielded_gen == gen_id
+    pub const fn suppresses_target(&self, target_mhz: i32) -> bool {
+        self.suppressed_valid && target_mhz != 0 && self.suppressed_target_mhz == target_mhz
     }
 
-    /// Clears a prior external-takeover yield once a newer sysfs write advances `gen_id`.
+    /// Clears target suppression once this GPU's effective target for this domain actually changes.
     #[inline]
-    pub fn clear_yield_if_newer(&mut self, gen_id: u32) {
-        if self.yielded_valid && self.yielded_gen != gen_id {
-            self.yielded_valid = false;
+    pub fn clear_suppression_if_target_changed(&mut self, target_mhz: i32) {
+        if self.suppressed_valid && self.suppressed_target_mhz != target_mhz {
+            self.suppressed_valid = false;
         }
     }
 
@@ -409,7 +431,7 @@ impl ClkDomainTracker {
         self.uncertain = false;
         self.overflow = false;
         self.attempt_len = 0;
-        self.yielded_valid = false;
+        self.suppressed_valid = false;
     }
 
     /// Records an ambiguous sysfs write (`ST_TIMEOUT` or post-publication transport error),
@@ -454,7 +476,7 @@ impl ClkDomainTracker {
         }
     }
 
-    /// Yields sysfs ownership without latching a generation (e.g. domain absent in `GET_INFO`).
+    /// Yields sysfs ownership without suppressing a target (e.g. domain absent in `GET_INFO`).
     #[inline]
     pub fn yield_ownership(&mut self) {
         self.applied_mhz = 0;
@@ -464,20 +486,36 @@ impl ClkDomainTracker {
         self.attempt_len = 0;
     }
 
-    /// Yields sysfs ownership after a confirmed `Ok(0)` external write changed this domain and
-    /// suppresses retries of stale sysfs generation `gen_before` until a newer sysfs write arrives.
+    /// Suppresses replaying nonzero `target_mhz` on retries or unrelated sweeps while keeping any
+    /// existing ownership/clear obligation intact (used when overflow reconciliation failed).
     #[inline]
-    pub fn yield_ownership_at(&mut self, gen_before: u32) {
-        self.yield_ownership();
-        self.yielded_valid = true;
-        self.yielded_gen = gen_before;
+    pub fn suppress_replay_for_target(&mut self, target_mhz: i32) {
+        if target_mhz != 0 {
+            self.suppressed_valid = true;
+            self.suppressed_target_mhz = target_mhz;
+        }
     }
 
-    /// Classifies an external `SET_CONTROL` writing `delta_khz` against every firmware state sysfs
-    /// could currently hold (confirmed or uncertain candidate).
+    /// Yields sysfs ownership after a confirmed `Ok(0)` external write changed this domain and
+    /// suppresses replaying the unchanged per-GPU `target_mhz` until that domain's target changes.
     #[inline]
-    pub fn classify_external_delta(&self, delta_khz: i32) -> ExternalDeltaMatch {
+    pub fn yield_ownership_for_target(&mut self, target_mhz: i32) {
+        self.yield_ownership();
+        self.suppress_replay_for_target(target_mhz);
+    }
+
+    /// Classifies an external `SET_CONTROL` writing `delta_khz` against sysfs's owned state (or
+    /// pending nonzero target `pending_target_mhz` before the first SET has completed).
+    #[inline]
+    pub fn classify_external_delta(
+        &self,
+        delta_khz: i32,
+        pending_target_mhz: i32,
+    ) -> ExternalDeltaMatch {
         if !self.is_owned() {
+            if pending_target_mhz != 0 && !self.suppresses_target(pending_target_mhz) {
+                return ExternalDeltaMatch::Changed;
+            }
             return ExternalDeltaMatch::Unchanged;
         }
         if delta_khz == self.applied_khz {
@@ -808,18 +846,21 @@ mod tests {
         assert!(t.is_owned());
         assert!(t.needs_sync(0));
         // Echoing baseline (0), first ambiguous (+100 MHz), or latest (+200 MHz) keeps ownership.
-        assert_eq!(t.classify_external_delta(0), ExternalDeltaMatch::Unchanged);
         assert_eq!(
-            t.classify_external_delta(100_000),
+            t.classify_external_delta(0, 200),
             ExternalDeltaMatch::Unchanged
         );
         assert_eq!(
-            t.classify_external_delta(200_000),
+            t.classify_external_delta(100_000, 200),
+            ExternalDeltaMatch::Unchanged
+        );
+        assert_eq!(
+            t.classify_external_delta(200_000, 200),
             ExternalDeltaMatch::Unchanged
         );
         // A genuinely different external delta is detected as a domain change.
         assert_eq!(
-            t.classify_external_delta(150_000),
+            t.classify_external_delta(150_000, 200),
             ExternalDeltaMatch::Changed
         );
 
@@ -828,11 +869,11 @@ mod tests {
         assert!(!t.needs_sync(100));
         assert!(t.needs_sync(0));
         assert_eq!(
-            t.classify_external_delta(100_000),
+            t.classify_external_delta(100_000, 100),
             ExternalDeltaMatch::Unchanged
         );
         assert_eq!(
-            t.classify_external_delta(200_000),
+            t.classify_external_delta(200_000, 100),
             ExternalDeltaMatch::Changed
         );
 
@@ -842,28 +883,42 @@ mod tests {
         assert!(t.needs_sync(0));
         assert!(t.needs_sync(100));
 
-        // Confirmed external takeover yields ownership and suppresses stale generation retries.
-        t.yield_ownership_at(7);
+        // Confirmed external takeover yields ownership and suppresses unchanged target (+100 MHz)
+        // across unrelated sweeps, while a new target (+150 MHz) reclaims ownership.
+        t.yield_ownership_for_target(100);
         assert!(!t.is_owned());
+        assert!(!t.needs_sync(100));
         assert!(!t.needs_sync(0));
-        assert!(t.is_yielded_for(7));
-        assert!(!t.is_yielded_for(8));
-        t.clear_yield_if_newer(8);
-        assert!(!t.is_yielded_for(7));
+        assert!(t.suppresses_target(100));
+        t.clear_suppression_if_target_changed(100);
+        assert!(t.suppresses_target(100));
+        t.clear_suppression_if_target_changed(150);
+        assert!(!t.suppresses_target(150));
+        assert!(t.needs_sync(150));
+
+        // Unowned domain with a pending nonzero target still detects external writes.
+        let unowned = ClkDomainTracker::default();
+        assert_eq!(
+            unowned.classify_external_delta(50_000, 100),
+            ExternalDeltaMatch::Changed
+        );
 
         // Overflowing 4+ distinct uncertain attempts keeps known echoes Unchanged and flags
-        // unknown external values Inconclusive so the caller reconciles against firmware state.
+        // unknown external values Inconclusive; suppressing replay preserves explicit zero clear.
         for k in [10_000, 20_000, 30_000, 40_000, 50_000] {
             t.record_ambiguous(k);
         }
         assert_eq!(
-            t.classify_external_delta(10_000),
+            t.classify_external_delta(10_000, 50),
             ExternalDeltaMatch::Unchanged
         );
         assert_eq!(
-            t.classify_external_delta(60_000),
+            t.classify_external_delta(60_000, 50),
             ExternalDeltaMatch::Inconclusive
         );
+        t.suppress_replay_for_target(50);
+        assert!(!t.needs_sync(50));
+        assert!(t.needs_sync(0));
         t.record_confirmed(0, 0);
         assert!(!t.is_owned());
     }
@@ -898,5 +953,20 @@ mod tests {
         let noop = patch_control_offsets_with_reset(&domains, &mut ctrl2, 100, 100, false, false);
         assert_eq!(noop.patched_mask, 0);
         assert_eq!(get::u32(&ctrl2, 0x0010), Some((-100_000i32) as u32));
+
+        // Explicit zero reset must never clamp 0 into a nonzero positive min_khz.
+        let mut pos_info = rtx4060_info_fixture();
+        set::u32(&mut pos_info, 0x18, 100_000);
+        set::u32(&mut pos_info, 0x1c, 10_000);
+        set::u32(&mut pos_info, 0x34, 100_000);
+        set::u32(&mut pos_info, 0x38, 10_000);
+        let pos_domains = parse_prog_domains(&pos_info).expect("valid positive-only bounds");
+        let mut ctrl3 = rtx4060_ctrl_fixture();
+        set::u32(&mut ctrl3, 0x0010, 50_000);
+        set::u32(&mut ctrl3, 0x0040, 50_000);
+        let unavail = patch_control_offsets_with_reset(&pos_domains, &mut ctrl3, 0, 0, true, true);
+        assert_eq!(unavail.patched_mask, 0);
+        assert_eq!(get::u32(&ctrl3, 0x0010), Some(50_000));
+        assert_eq!(get::u32(&ctrl3, 0x0040), Some(50_000));
     }
 }

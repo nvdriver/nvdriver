@@ -1073,11 +1073,6 @@ static size_t nv_rs_copy_param_string_locked(const char *src, size_t src_cap, u8
 int nv_rs_gpc_clk_offset_mhz(void) { return READ_ONCE(gpc_clk_offset_mhz); }
 int nv_rs_mem_clk_offset_mhz(void) { return READ_ONCE(mem_clk_offset_mhz); }
 u32 nv_rs_gpc_clk_max_mhz(void) { return READ_ONCE(gpc_clk_max_mhz); }
-u32 nv_rs_gsp_clk_override_gen(void)
-{
-    return (u32)atomic_read(&gsp_clk_override_gen);
-}
-
 void nv_rs_gsp_clk_override_snapshot(struct nv_rs_gsp_clk_snapshot *out)
 {
     if (!out)
