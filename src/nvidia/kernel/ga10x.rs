@@ -42,6 +42,15 @@ struct GspClkSnapshot {
     max_map: [u8; 256],
 }
 
+#[cfg(not(any(test, feature = "host")))]
+#[repr(C)]
+struct LaptopTgpSnapshot {
+    gen_id: u32,
+    target_mw: u32,
+    allow_override: u8,
+    _pad: [u8; 3],
+}
+
 unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
@@ -87,6 +96,45 @@ unsafe extern "C" {
     fn nv_rs_gsp_clk_override_snapshot(out: *mut GspClkSnapshot);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gsp_clk_override_schedule_retry();
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_laptop_tgp_snapshot(out: *mut LaptopTgpSnapshot);
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_laptop_tgp_schedule_retry();
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_acpi_is_ac_online() -> bool;
+}
+
+#[inline]
+fn read_laptop_tgp_snapshot() -> (u32, bool, u32) {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        let mut snap = LaptopTgpSnapshot {
+            gen_id: 0,
+            target_mw: 0,
+            allow_override: 0,
+            _pad: [0; 3],
+        };
+        // SAFETY: `snap` is a valid writable stack local of `LaptopTgpSnapshot` matching C layout.
+        unsafe { nv_rs_laptop_tgp_snapshot(&mut snap) };
+        (snap.gen_id, snap.allow_override != 0, snap.target_mw)
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        (0, false, 0)
+    }
+}
+
+#[inline]
+fn acpi_is_ac_online() -> bool {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: `nv_rs_acpi_is_ac_online` evaluates ACPI `_PSR` and fails closed to `false`.
+        unsafe { nv_rs_acpi_is_ac_online() }
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        false
+    }
 }
 
 #[inline]
@@ -542,6 +590,14 @@ pub(crate) struct Ga10xGpu {
     pub zbc_mutated: bool,
     /// Per-GPU cache of immutable RM controls and `GET_INFO` indices (`rmapi_cache.c`).
     pub rm_ctrl_cache: nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
+    /// Opt-in laptop OEM TGP override safety guard and discovered VBIOS envelope (all-zero valid).
+    laptop_tgp_guard: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+    laptop_tgp_env: nv_rs_core::gpu::nvpcf::TgpPolicyEnvelope,
+    laptop_tgp_env_state: u8,
+    /// Accepted PMGR policy index encoded as `idx + 1` (`0` = unset).
+    laptop_tgp_eff_policy_idx: u8,
+    laptop_tgp_gen_synced: u32,
+    laptop_tgp_initialized: bool,
     /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
     #[cfg(test)]
     pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
@@ -3846,11 +3902,298 @@ impl Ga10xGpu {
         )
     }
 
+    #[inline(never)]
+    fn probe_laptop_tgp_envelope_locked(&mut self) -> Result<bool, ()> {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::gpu::nvpcf;
+
+        if self.laptop_tgp_env_state == ht::PROBE_READY {
+            return Ok(true);
+        }
+        if self.laptop_tgp_env_state == ht::PROBE_UNSUPPORTED {
+            return Ok(false);
+        }
+        if self.gmc() {
+            self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+            return Ok(false);
+        }
+        match self.scratch_subdev_control_status(
+            nvpcf::CMD_PMGR_PWR_POLICY_GET_INFO,
+            nvpcf::LEN_PMGR_PWR_POLICY_GET_INFO,
+            |_| {},
+        ) {
+            Ok(rsp) => {
+                if let Some(env) = nvpcf::parse_tgp_policy_envelope(rsp) {
+                    self.laptop_tgp_env = env;
+                    self.laptop_tgp_env_state = ht::PROBE_READY;
+                    Ok(true)
+                } else {
+                    self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+                    Ok(false)
+                }
+            }
+            Err(SubdevCtrlErr::RmPermanent) => {
+                self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+                Ok(false)
+            }
+            Err(SubdevCtrlErr::RmTransient | SubdevCtrlErr::Transport) => Err(()),
+        }
+    }
+
+    /// Sends a 12-byte PMGR arbiter control (`0x2080_a61d` or `0x2080_e61e`) using the discovered
+    /// TGP policy index, retrying laptop fallback policy indices (`table_slot`, `0x08`, `0x03`)
+    /// on `NV_ERR_NOT_SUPPORTED` (`0x56`) matching `try_remap_pmgr_legacy_policy`.
+    #[inline(never)]
+    fn send_laptop_tgp_arb_cmd(
+        &mut self,
+        cmd: u32,
+        buf: &mut [u8; 12],
+    ) -> Result<(u32, bool), (i32, bool)> {
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        let primary = if self.laptop_tgp_eff_policy_idx > 0 {
+            self.laptop_tgp_eff_policy_idx - 1
+        } else {
+            self.laptop_tgp_env.arb_policy_idx
+        };
+        let saved = *buf;
+        buf[0] = primary;
+        let res = self.rm_control_with_copyback_staged(client, subdev, cmd, buf);
+        if matches!(res, Ok((0, _))) {
+            self.laptop_tgp_eff_policy_idx = primary.saturating_add(1);
+            return res;
+        }
+        if !matches!(res, Ok((0x56, _))) || self.laptop_tgp_eff_policy_idx != 0 {
+            return res;
+        }
+        for cand in [self.laptop_tgp_env.table_slot, 0x08u8, 0x03u8] {
+            if cand == primary || cand >= 0x13 {
+                continue;
+            }
+            *buf = saved;
+            buf[0] = cand;
+            let retry = self.rm_control_with_copyback_staged(client, subdev, cmd, buf);
+            if !matches!(retry, Ok((0x56, _))) {
+                if matches!(retry, Ok((0, _))) {
+                    self.laptop_tgp_eff_policy_idx = cand.saturating_add(1);
+                }
+                return retry;
+            }
+        }
+        res
+    }
+
+    /// Enforces the opt-in AC-only VBIOS-clamped laptop TGP override (or restores the original
+    /// saved arbiter limit on DC unplug, clear to `0`, or opt-in off). Returns `true` when settled
+    /// and `false` when a bounded retry should be scheduled.
+    #[inline(never)]
+    pub(crate) fn sync_laptop_tgp_override_locked(
+        &mut self,
+        ac_online_override: Option<bool>,
+    ) -> bool {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::gpu::nvpcf::{self, LaptopTgpAction};
+
+        if !self.mem.info.is_mobile {
+            return true;
+        }
+        let (gen_id, allow_override, target_mw) = read_laptop_tgp_snapshot();
+        if !allow_override && !self.laptop_tgp_guard.is_active() {
+            return true;
+        }
+        if ac_online_override.is_none()
+            && self.laptop_tgp_initialized
+            && gen_id == self.laptop_tgp_gen_synced
+            && !self.laptop_tgp_guard.is_active()
+            && target_mw == 0
+        {
+            return true;
+        }
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        if client == 0 || subdev == 0 {
+            return true;
+        }
+        match self.probe_laptop_tgp_envelope_locked() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.laptop_tgp_initialized = true;
+                self.laptop_tgp_gen_synced = gen_id;
+                return true;
+            }
+            Err(()) => return false,
+        }
+        let ac_online = ac_online_override.unwrap_or_else(acpi_is_ac_online);
+        let action = self.laptop_tgp_guard.plan(
+            allow_override,
+            self.mem.info.is_mobile,
+            ac_online,
+            target_mw,
+            self.laptop_tgp_env,
+        );
+        match action {
+            LaptopTgpAction::Noop => {
+                self.laptop_tgp_initialized = true;
+                self.laptop_tgp_gen_synced = gen_id;
+                true
+            }
+            LaptopTgpAction::Apply { target_mw: clamped } => {
+                if !self.laptop_tgp_guard.has_saved_orig() {
+                    let mut get_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+                    let _ = nvpcf::encode_arb_input_get_req(
+                        &mut get_buf,
+                        self.laptop_tgp_env.arb_policy_idx,
+                    );
+                    match self.send_laptop_tgp_arb_cmd(
+                        nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_GET,
+                        &mut get_buf,
+                    ) {
+                        Ok((0, true)) => {
+                            let orig = nvpcf::decode_arb_input_mw(&get_buf)
+                                .unwrap_or(nvpcf::PMGR_LIMIT_RESET_MW);
+                            self.laptop_tgp_guard.record_orig_limit(orig);
+                        }
+                        Ok((st, _)) if ht::is_permanent_unsupported_rm_status(st) => {
+                            self.laptop_tgp_guard
+                                .record_orig_limit(nvpcf::PMGR_LIMIT_RESET_MW);
+                        }
+                        _ => return false,
+                    }
+                }
+                let mut set_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+                let _ = nvpcf::encode_arb_input_set_req(
+                    &mut set_buf,
+                    self.laptop_tgp_env.arb_policy_idx,
+                    clamped,
+                );
+                let res = self.send_laptop_tgp_arb_cmd(
+                    nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_SET,
+                    &mut set_buf,
+                );
+                let st = match res {
+                    Ok((0, _)) => {
+                        self.laptop_tgp_guard.on_apply_ok(clamped);
+                        self.laptop_tgp_initialized = true;
+                        self.laptop_tgp_gen_synced = gen_id;
+                        self.poll_telemetry_locked(false);
+                        ga10x_gsp::note(
+                            self.pci,
+                            b"laptop TGP override applied (target_mw, min_mw, max_mw, status)\0",
+                            u64::from(clamped),
+                            u64::from(self.laptop_tgp_env.limit_min_mw),
+                            u64::from(self.laptop_tgp_env.limit_max_mw),
+                            0,
+                        );
+                        return true;
+                    }
+                    Ok((0x65, _)) | Err((_, true)) => {
+                        self.laptop_tgp_guard.on_ambiguous_write();
+                        return false;
+                    }
+                    Ok((s, _)) if ht::is_permanent_unsupported_rm_status(s) => {
+                        self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+                        self.laptop_tgp_initialized = true;
+                        self.laptop_tgp_gen_synced = gen_id;
+                        return true;
+                    }
+                    Ok((s, _)) => u64::from(s),
+                    Err((e, _)) => e as u64,
+                };
+                ga10x_gsp::note(
+                    self.pci,
+                    b"laptop TGP override deferred (target_mw, ac_online, status)\0",
+                    u64::from(clamped),
+                    u64::from(ac_online),
+                    st,
+                    0,
+                );
+                false
+            }
+            LaptopTgpAction::Restore { restore_mw } => {
+                let mut set_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+                let _ = nvpcf::encode_arb_input_set_req(
+                    &mut set_buf,
+                    self.laptop_tgp_env.arb_policy_idx,
+                    restore_mw,
+                );
+                match self.send_laptop_tgp_arb_cmd(
+                    nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_SET,
+                    &mut set_buf,
+                ) {
+                    Ok((0, _)) => {
+                        self.laptop_tgp_guard.on_restore_ok();
+                        self.laptop_tgp_initialized = true;
+                        self.laptop_tgp_gen_synced = gen_id;
+                        self.poll_telemetry_locked(false);
+                        ga10x_gsp::note(
+                            self.pci,
+                            b"laptop TGP override restored (restore_mw, ac_online, status)\0",
+                            u64::from(restore_mw),
+                            u64::from(ac_online),
+                            0,
+                            0,
+                        );
+                        true
+                    }
+                    Ok((0x65, _)) | Err((_, true)) => {
+                        self.laptop_tgp_guard.on_ambiguous_write();
+                        false
+                    }
+                    Ok((s, _)) if ht::is_permanent_unsupported_rm_status(s) => {
+                        self.laptop_tgp_guard.on_restore_ok();
+                        self.laptop_tgp_initialized = true;
+                        self.laptop_tgp_gen_synced = gen_id;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// Restores any active opt-in laptop TGP override before GSP-RM tears down (suspend, RTD3,
+    /// remove, or unload).
+    #[inline(never)]
+    fn restore_laptop_tgp_override_locked(&mut self) {
+        use nv_rs_core::gpu::nvpcf::{self, LaptopTgpAction};
+
+        let LaptopTgpAction::Restore { restore_mw } = self.laptop_tgp_guard.plan_teardown() else {
+            return;
+        };
+        if self.mem.info.client == 0 || self.mem.info.subdevice == 0 {
+            return;
+        }
+        let mut set_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+        let _ = nvpcf::encode_arb_input_set_req(
+            &mut set_buf,
+            self.laptop_tgp_env.arb_policy_idx,
+            restore_mw,
+        );
+        let res = self.send_laptop_tgp_arb_cmd(
+            nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_SET,
+            &mut set_buf,
+        );
+        if matches!(res, Ok((0, _))) {
+            self.laptop_tgp_guard.on_restore_ok();
+        }
+        let st = match res {
+            Ok((s, _)) => u64::from(s),
+            Err((e, _)) => e as u64,
+        };
+        ga10x_gsp::note(
+            self.pci,
+            b"laptop TGP override teardown restore (restore_mw, status)\0",
+            u64::from(restore_mw),
+            st,
+            0,
+            0,
+        );
+    }
+
     /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
     /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        self.restore_laptop_tgp_override_locked();
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
         // only logged); the buffer itself is the RM API node's, released when the GPU goes
         if self.rusd_linked {
@@ -4141,8 +4484,45 @@ pub(crate) fn set_power_source(
     let Some(g) = get(gpu_id) else {
         return ENODEV;
     };
-    let res = g.set_power_source_locked(on_battery != 0);
+    let on_batt = on_battery != 0;
+    let mut tgp_ok = true;
+    if on_batt {
+        // Immediately roll back any active laptop TGP override before transitioning to battery.
+        tgp_ok = g.sync_laptop_tgp_override_locked(Some(false));
+    }
+    let res = g.set_power_source_locked(on_batt);
+    if !on_batt {
+        tgp_ok = g.sync_laptop_tgp_override_locked(Some(true));
+    }
+    #[cfg(not(any(test, feature = "host")))]
+    if !tgp_ok {
+        // SAFETY: `nv_rs_laptop_tgp_schedule_retry` takes only `kernel_param_lock(THIS_MODULE)`
+        // (leaf lock below `psr_state_lock -> rmapi_node_lock`) to enqueue bounded delayed retry.
+        unsafe { nv_rs_laptop_tgp_schedule_retry() };
+    }
+    #[cfg(any(test, feature = "host"))]
+    let _ = tgp_ok;
     finish_power_control(res, out_aux_state, out_has_aux)
+}
+
+/// Synchronizes live sysfs laptop TGP override target onto all active mobile GA10x+ GPUs.
+/// Returns `true` when every active GPU settled cleanly; `false` if a retry is needed.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn sync_laptop_tgp_overrides() -> bool {
+    let mut all_ok = true;
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ACTIVE {
+            let p = s.gpu.load(Ordering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: caller holds `nv_rs_rmapi_node_lock`, matching `get()`, so the
+                // ACTIVE slot's `Ga10xGpu` remains live and exclusively accessed.
+                let g = unsafe { &mut *p };
+                all_ok &= g.sync_laptop_tgp_override_locked(None);
+            }
+        }
+    }
+    all_ok
 }
 
 /// Applies ACPI D-notifier aux power state (`0x2080_2092`, `0..=4 = P0..=P4`) on an active GA10x+
@@ -4552,9 +4932,11 @@ fn publish_facts(gpu_id: u32) {
     unsafe { nv_rs_rmapi_node_lock() };
     let bar1_state = publish_heap_locked(gpu_id);
     let mut clk_sync_ok = true;
+    let mut tgp_ok = true;
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
         clk_sync_ok = g.sync_clock_overrides_locked();
+        tgp_ok = g.sync_laptop_tgp_override_locked(None);
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
@@ -4566,6 +4948,13 @@ fn publish_facts(gpu_id: u32) {
     }
     #[cfg(any(test, feature = "host"))]
     let _ = clk_sync_ok;
+    #[cfg(not(any(test, feature = "host")))]
+    if !tgp_ok {
+        // SAFETY: `nv_rs_rmapi_node_lock` is released; schedules bounded retry under param lock.
+        unsafe { nv_rs_laptop_tgp_schedule_retry() };
+    }
+    #[cfg(any(test, feature = "host"))]
+    let _ = tgp_ok;
     if let Some((dyn_active, static_end)) = bar1_state {
         if dyn_active {
             // SAFETY: `nv_rs_rmapi_node_lock` is released; `g.dyn_bar1` is active and live.
