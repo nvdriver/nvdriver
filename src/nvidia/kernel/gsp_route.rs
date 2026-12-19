@@ -1662,7 +1662,7 @@ fn pass_through_gmc(
             let ext_clk = if class == 0x2080 {
                 match g.classify_external_clock_control(cmd, params) {
                     Ok(c) => c,
-                    Err(()) => return Some(ST_NO_MEMORY),
+                    Err(err_st) => return Some(err_st),
                 }
             } else {
                 crate::ga10x::ExternalClockClass::default()
@@ -3234,8 +3234,8 @@ pub(crate) fn pre(
     let ext_clk = if m.class == 0x2080 {
         match g.classify_external_clock_control(cmd, params) {
             Ok(c) => c,
-            Err(()) => {
-                wr(top, 28, ST_NO_MEMORY);
+            Err(err_st) => {
+                wr(top, 28, err_st);
                 return Some(0);
             }
         }
