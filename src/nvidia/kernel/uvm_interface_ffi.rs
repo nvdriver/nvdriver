@@ -2806,6 +2806,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     // the doorbell; the EDU guest cfg has no BAR0 by design and keeps cell-only publication.
                     if bar0 == 0 && !token.is_null() && !cfg!(nv_rs_edu_guest) {
                         let _ = iface.release_channel(h);
+                        // The channel was pinned above; releasing only the
+                        // registry slot would leak that pin, which stock UVM
+                        // can no longer release once retained_out is cleared.
+                        // The node guard is already held on this path, so
+                        // unpin directly instead of the deferred-release helper.
+                        #[cfg(not(nv_rs_edu_guest))]
+                        crate::rmapi_node::uvm_unpin_channel(h);
                         *retained_out = 0;
                         return NvStatus(0x40).0;
                     }

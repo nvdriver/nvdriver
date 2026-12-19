@@ -175,9 +175,27 @@ static atomic_t g_uvm_ops_valid = ATOMIC_INIT(0);
 /* Stock UVM ABI learned at registration: -1 unseen, 0 = 580, 1 = 620.
  * RegisterUvmEvents exists only in R620 stock, so seeing it is conclusive
  * (sticky 1); a direct RegisterUvmCallbacks fills 580 only while unseen.
- * RetainChannel refuses a mismatch instead of writing this build's
- * UvmGpuChannelInstanceInfo layout into the other release's buffer. */
+ * Entry points that write this build's ABI-sized structs into caller
+ * buffers (RegisterGpu, SessionCreate, RetainChannel) refuse a mismatch
+ * instead of writing e.g. the 620 UvmPlatformInfo layout into the smaller
+ * 580 buffer. */
 static atomic_t g_consumer_abi = ATOMIC_INIT(-1);
+
+static bool bridge_consumer_abi_ok(const char *op)
+{
+	const int consumer_abi = atomic_read(&g_consumer_abi);
+#ifdef NV_RS_UVM_ABI_620
+	const int bridge_abi = 1;
+#else
+	const int bridge_abi = 0;
+#endif
+	if (consumer_abi >= 0 && consumer_abi != bridge_abi) {
+		pr_err("nv_rs_uvm_bridge: %s refused: stock UVM ABI %d, bridge ABI %d; load the matching pair\n",
+		       op, consumer_abi, bridge_abi);
+		return false;
+	}
+	return true;
+}
 
 static void bridge_pbdma_poll_fn(struct work_struct *w);
 static DECLARE_DELAYED_WORK(g_pbdma_work, bridge_pbdma_poll_fn);
@@ -565,6 +583,8 @@ NV_STATUS nvUvmInterfaceRegisterGpu(const NvProcessorUuid *gpuUuid, UvmGpuPlatfo
 
 	if (!gpuUuid || !gpuInfo)
 		return NV_ERR_INVALID_ARGUMENT;
+	if (!bridge_consumer_abi_ok("RegisterGpu"))
+		return NV_ERR_INVALID_STATE;
 	st = nv_rs_uvm_iface_register_gpu(gpuUuid->uuid, gpuInfo);
 	if (st == NV_OK) {
 		if (gpuInfo->pci_dev && gpuInfo->dma_addressable_limit > DMA_BIT_MASK(32))
@@ -639,6 +659,8 @@ NV_STATUS nvUvmInterfaceSessionCreate(uvmGpuSessionHandle *session, UvmPlatformI
 
 	if (!session || !platformInfo)
 		return NV_ERR_INVALID_ARGUMENT;
+	if (!bridge_consumer_abi_ok("SessionCreate"))
+		return NV_ERR_INVALID_STATE;
 	st = nv_rs_uvm_iface_session_create(&h, platformInfo);
 	if (st == NV_OK)
 		*session = (uvmGpuSessionHandle)u2h(h);
@@ -1521,19 +1543,8 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 
 	if (!retainedChannel || !channelInstanceInfo)
 		return NV_ERR_INVALID_ARGUMENT;
-	{
-		const int consumer_abi = atomic_read(&g_consumer_abi);
-#ifdef NV_RS_UVM_ABI_620
-		const int bridge_abi = 1;
-#else
-		const int bridge_abi = 0;
-#endif
-		if (consumer_abi >= 0 && consumer_abi != bridge_abi) {
-			pr_err("nv_rs_uvm_bridge: RetainChannel refused: stock UVM ABI %d, bridge ABI %d; load the matching pair\n",
-			       consumer_abi, bridge_abi);
-			return NV_ERR_INVALID_STATE;
-		}
-	}
+	if (!bridge_consumer_abi_ok("RetainChannel"))
+		return NV_ERR_INVALID_STATE;
 	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
 					    &inst_base, &runlist, &chid, &tsg_id,
 					    &engine_type, &ctx_vram, &ctx_size, uuid,
