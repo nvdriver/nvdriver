@@ -2173,17 +2173,21 @@ fn run_legacy_acr_hs_falcon(
 
         // `_nv052043rm` binds the PMU address space (`_nv052272rm`) before it
         // writes the descriptor and loader: ITFEN |= 1, DEBUG1 |= 0x10000,
-        // INSTANCE = 0x40000000 | (physical >> 12), then the GM200 bind wait
-        // (`_nv052282rm`: 0x30e at 0x10a200, status 0x10a20c bit 1, ack 1/2 at
-        // 0x10a058 for status field 14:12 = 2/5). The instance block is the
-        // PMU memory page at 0xc0000, which `maxwell_pmu::start` later zeroes
-        // and binds again through `pmu_ls_start`.
+        // `_nv052277rm` writes the instance word to INSTANCE = 0x10a480 for
+        // the Falcon/RISC-V helper states other than 2/3 (GM200/GM204), then
+        // the GM200 bind wait (`_nv052282rm`: 0x30e at 0x10a200, status
+        // 0x10a20c bit 1, ack 1/2 at 0x10a058 for status field 14:12 = 2/5).
+        // The 0x10a054 write in `_nv052272rm` is the alternate path gated by
+        // GPU+4de4 && obj+0x80, skipped on this dGPU (`pmu_ls_start::bind`
+        // writes the same INSTANCE 0x10a480 for GM200). The instance block is
+        // the PMU memory page at 0xc0000, which `maxwell_pmu::start` later
+        // zeroes and binds again through `pmu_ls_start`.
         let itfen = guard.read(falcon_base + 0x48)?;
         guard.write(falcon_base + 0x48, itfen | 1)?;
         let debug1 = guard.read(falcon_base + 0x90)?;
         guard.write(falcon_base + 0x90, debug1 | 0x1_0000)?;
         guard.write(
-            falcon_base + 0x54,
+            falcon_base + 0x480,
             0x4000_0000 | ((GM204_PMU_INSTANCE >> 12) & 0x0fff_ffff) as u32,
         )?;
         let mut bound = false;
