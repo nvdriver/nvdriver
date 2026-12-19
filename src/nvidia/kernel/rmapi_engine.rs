@@ -14712,6 +14712,15 @@ impl LiveEngine {
         }
     }
 
+    fn request_non_gr_recovery_poll_if_needed(&self) {
+        if self.gpu_id != 0
+            && ((self.pending_non_gr_sched_restore_mask & !self.hbm_sched_held()) != 0
+                || self.non_gr_rollback_blocked_mask() != 0)
+        {
+            unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+        }
+    }
+
     fn non_gr_rollback_blocked_mask(&self) -> u32 {
         let mut blocked = 0u32;
         for rec in self.pending_promote_rollbacks.as_slice() {
@@ -16418,9 +16427,10 @@ impl Engine for LiveEngine {
             Err(st) => return st,
         };
         self.record_non_gr_sched_orig(rl_bit, sched);
-        if let Err(st) = self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit) {
-            return st;
-        }
+        let res = (|| -> NvStatus {
+            if let Err(st) = self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit) {
+                return st;
+            }
         if let Err(st) = self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit) {
             let _ = self.restore_non_gr_sched_mask(rl_bit);
             return st;
@@ -16750,6 +16760,11 @@ impl Engine for LiveEngine {
             self.maxwell_video_live_runlists |= 1u8 << runlist;
         }
         status::OK
+        })();
+        if res != status::OK {
+            self.request_non_gr_recovery_poll_if_needed();
+        }
+        res
     }
 
     #[inline(never)]
