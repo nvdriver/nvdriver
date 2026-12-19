@@ -2229,14 +2229,67 @@ unsafe fn resume_supervisor(pci: *mut c_void) {
     }
 }
 
+/// Powers down a detached Maxwell2 SOR once no active or pending-detach head owns it.
+/// Returns `0` when powered down (or no longer eligible / re-owned), or `1` when power-down
+/// failed so callers can keep a retry flag without invalidating the confirmed Core detach.
+#[inline(never)]
+unsafe fn try_power_down_detached_sor(
+    pci: *mut c_void,
+    topo: &PreGspDisplayTopology,
+    sor: u32,
+) -> i32 {
+    unsafe {
+        if sor >= 4 || topo.family != ArchFamily::Maxwell2 {
+            return 0;
+        }
+        let mut sor_still_in_use = topo.sor_assign[sor as usize] != 0;
+        if !sor_still_in_use && !topo.has_sor_crossbar() {
+            let mut h = 0usize;
+            while h < topo.head_dpy.len() {
+                let dpy = topo.head_dpy[h] | topo.head_pending_detach_dpy[h];
+                if dpy != 0 {
+                    if let Some((_, out)) = topo.board.output_for_dpy_id(dpy) {
+                        if !out.is_crt()
+                            && !out.is_wfd()
+                            && out.entry.or_mask != 0
+                            && out.entry.or_mask.trailing_zeros() == sor
+                        {
+                            sor_still_in_use = true;
+                            break;
+                        }
+                    }
+                }
+                h += 1;
+            }
+        }
+        if sor_still_in_use {
+            return 0;
+        }
+        let mut io = EvoPciBar0 { pci };
+        let mut delay = |us: u32| delay_us(us);
+        if let Err(st) = evo_sor_set_power(&mut io, &mut delay, sor, false) {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_EVO_SOR_DPMS_ERR,
+                (sor << 24) | (st & 0x00ff_ffff),
+            );
+            return 1;
+        }
+        0
+    }
+}
+
 /// Synchronously pumps EVO v02_05 Supervisor interrupts SV1 -> SV2 -> SV3 after a Core `UPDATE`.
 /// `enable_word`:
 /// - bits `[7:0]` (`enable_mode`): `0` = flip/ISO-only SV service (keep active state),
 ///   `1` = head enable (program VPLL + SOR TMDS and mark head active; requires SV2+SV3),
-///   `2` = head disable/detach (mark head inactive).
+///   `2` = head disable/detach (mark head inactive; returns `1` if SOR power-down needs retry),
+///   `3` = fast flip SV check,
+///   `4` = retry Maxwell2 detached SOR power-down without re-running Core SV.
 /// - bits `[15:8]` (`sor_proto`): optional `NV957D` SOR protocol (`1=SINGLE_TMDS_A`,
 ///   `2=SINGLE_TMDS_B`, `5=DUAL_TMDS`); falls back to DCB output protocol when 0.
-/// Returns `0` on completion, `-22` (`-EINVAL`) for out-of-range pixel clocks, or `-110` (`-ETIMEDOUT`).
+/// Returns `0` on completion, `1` when Core detach succeeded but SOR power-down needs retry,
+/// `-22` (`-EINVAL`) for out-of-range pixel clocks, or `-110` (`-ETIMEDOUT`).
 #[inline(never)]
 pub(crate) unsafe fn service_supervisor(
     gpu_id: u32,
@@ -2258,6 +2311,9 @@ pub(crate) unsafe fn service_supervisor(
         }
         let enable_mode = enable_word & 0xff;
         let proto_hint = (enable_word >> 8) & 0xff;
+        if enable_mode == 4 {
+            return try_power_down_detached_sor(slot.pci, &slot.topo, sor);
+        }
         if enable_mode == 3 {
             // Fast check for handle-only flips: verify no supervisor stage is pending
             // (fall through to the supervisor loop to service any pending SV stage)
@@ -2459,39 +2515,7 @@ pub(crate) unsafe fn service_supervisor(
                 slot.topo.set_head_active(head, submitted_dpy, true);
             } else if enable_mode == 2 {
                 slot.topo.set_head_active(head, 0, false);
-                // Power down the detached SOR (lanes + SOR_PWR -> PD) for DPMS standby once
-                // no active or pending-detach head still owns this SOR.
-                let mut sor_still_in_use = slot.topo.sor_assign[sor as usize] != 0;
-                if !sor_still_in_use && !slot.topo.has_sor_crossbar() {
-                    let mut h = 0usize;
-                    while h < slot.topo.head_dpy.len() {
-                        let dpy = slot.topo.head_dpy[h] | slot.topo.head_pending_detach_dpy[h];
-                        if dpy != 0 {
-                            if let Some((_, out)) = slot.topo.board.output_for_dpy_id(dpy) {
-                                if !out.is_crt()
-                                    && !out.is_wfd()
-                                    && out.entry.or_mask != 0
-                                    && out.entry.or_mask.trailing_zeros() == sor
-                                {
-                                    sor_still_in_use = true;
-                                    break;
-                                }
-                            }
-                        }
-                        h += 1;
-                    }
-                }
-                if !sor_still_in_use && slot.topo.family == ArchFamily::Maxwell2 {
-                    let mut io = EvoPciBar0 { pci };
-                    let mut delay = |us: u32| delay_us(us);
-                    if let Err(st) = evo_sor_set_power(&mut io, &mut delay, sor, false) {
-                        nv_rs_bringup_note(
-                            pci,
-                            NOTE_EVO_SOR_DPMS_ERR,
-                            (sor << 24) | (st & 0x00ff_ffff),
-                        );
-                    }
-                }
+                rc = try_power_down_detached_sor(pci, &slot.topo, sor);
             }
         } else if enable_mode == 1 {
             slot.topo.clear_head_active_keep_sor(head, submitted_dpy, sor);
