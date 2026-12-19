@@ -7750,6 +7750,15 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             );
         }
         #[cfg(not(nv_rs_edu_guest))]
+        if value == 0 && escape == 0x29 && top.len() >= 16 {
+            let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+            let object = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+            let st = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+            if st == 0 && client != 0 && object == client {
+                crate::gsp_bringup::remove_client_tracking(client);
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         publish_e0af_locked_range(&mut *node, escape, top, params, value, prev_locked_gpc_range);
         #[cfg(nv_rs_edu_guest)]
         let _ = value;
@@ -8149,6 +8158,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 owner,
                 value,
             );
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if value == 0 && escape == 0x29 && top.len() >= 16 {
+            let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+            let object = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+            let st = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
+            if st == 0 && client != 0 && object == client {
+                crate::gsp_bringup::remove_client_tracking(client);
+            }
         }
         #[cfg(not(nv_rs_edu_guest))]
         if value == 0 {
