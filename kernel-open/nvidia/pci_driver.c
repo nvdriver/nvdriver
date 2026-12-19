@@ -1264,6 +1264,7 @@ int nv_rs_pci_driver_register(void)
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
         nv_rs_gpu_owner_queue_destroy();
+        nv_rs_pci_ro_exit();
     }
     return error;
 }

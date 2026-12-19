@@ -71,6 +71,8 @@ static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
 struct device {u64 mask,stream;bool locked;};
+static inline void device_lock(struct device *d)
+{ assert(!d->locked); d->locked = true; }
 static inline bool device_trylock(struct device *d)
 { if (d->locked) return false; d->locked = true; return true; }
 static inline void device_unlock(struct device *d)

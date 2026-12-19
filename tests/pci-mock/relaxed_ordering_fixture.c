@@ -300,11 +300,30 @@ int main(void)
         CHECK(devs[39].devctl_clears == 1);
         CHECK(devs[39].device_control == 0x0020);
 
-        /* Module unload drains the remaining 39 pending entries and drops their pci_dev refs. */
+        /* Module unload retries unbound devices, skips devices claimed by another driver,
+         * and drops every pinned pci_dev reference cleanly. */
+        devs[0].driver = NULL;
+        devs[0].devctl_write_error = 0;
+        devs[0].devctl_clears = 0;
+        devs[1].driver = &own; /* simulated other driver now owns devs[1] */
+        devs[1].devctl_write_error = 0;
+        devs[1].devctl_clears = 0;
         nv_rs_pci_ro_exit();
+        CHECK(devs[0].devctl_clears == 1 && devs[0].device_control == 0x0020);
+        CHECK(devs[1].devctl_clears == 0 && (devs[1].device_control & PCI_EXP_DEVCTL_RELAX_EN));
         for (i = 0; i < 40; i++)
             CHECK(devs[i].references == 1);
     }
+
+    /* 17. All-ones (0xffff) DEVCTL config readback is treated as unreadable, not active RO. */
+    enable_pcie_relaxed_ordering = 1;
+    p = base_pcie_gpu();
+    p.device_control = 0xffff;
+    reset_counters();
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(!nv_rs_pci_relaxed_ordering_active(lease));
+    CHECK(p.devctl_sets == 0 && dev_warns == 1);
+    nv_rs_pci_put(lease);
 
     CHECK(allocations == 0);
     printf("{\"production_relaxed_ordering_checks\":%u,\"physical_device_access\":false}\n", checks);

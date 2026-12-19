@@ -341,6 +341,8 @@ static struct nv_rs_ro_pending *nv_rs_pci_ro_pending_take(struct pci_dev *pdev)
     return found;
 }
 
+static int nv_rs_pci_clear_relaxed_ordering_with_retry(struct pci_dev *pdev);
+
 void nv_rs_pci_ro_exit(void)
 {
     struct nv_rs_ro_pending *head;
@@ -351,7 +353,29 @@ void nv_rs_pci_ro_exit(void)
     mutex_unlock(&ro_pending_lock);
     while (head) {
         struct nv_rs_ro_pending *next = head->next;
+        struct pci_dev *pdev = head->pdev;
 
+        if (pdev) {
+            device_lock(&pdev->dev);
+            if (pdev->driver != NULL) {
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: skipping unload PCI_EXP_DEVCTL_RELAX_EN restore because another driver owns device\n");
+            } else if (!pci_is_pcie(pdev) || pci_dev_is_disconnected(pdev)) {
+                dev_warn(&pdev->dev,
+                         "nvidia_rs: skipping unload PCI_EXP_DEVCTL_RELAX_EN restore on disconnected/non-PCIe device\n");
+            } else {
+                int rc = nv_rs_pci_clear_relaxed_ordering_with_retry(pdev);
+                if (rc == 0) {
+                    dev_info(&pdev->dev,
+                             "nvidia_rs: restored deferred PCI_EXP_DEVCTL_RELAX_EN on module unload\n");
+                } else {
+                    dev_warn(&pdev->dev,
+                             "nvidia_rs: final unload PCI_EXP_DEVCTL_RELAX_EN restore failed (%d); dropping reference\n",
+                             rc);
+                }
+            }
+            device_unlock(&pdev->dev);
+        }
         nv_rs_pci_ro_pending_drop(head);
         head = next;
     }
@@ -443,12 +467,12 @@ static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p)
         return;
     }
     rc = pcie_capability_read_word(pdev, PCI_EXP_DEVCTL, &devctl);
-    if (rc != 0) {
+    if (rc != 0 || devctl == 0xffffu) {
         if (pending)
             nv_rs_pci_ro_pending_push(pending);
         dev_warn(&pdev->dev,
-                 "nvidia_rs: failed to read PCI_EXP_DEVCTL for Relaxed Ordering (%d)\n",
-                 rc);
+                 "nvidia_rs: failed to read PCI_EXP_DEVCTL for Relaxed Ordering (%d, devctl=0x%04x)\n",
+                 rc, devctl);
         return;
     }
     if (devctl & PCI_EXP_DEVCTL_RELAX_EN) {
@@ -496,15 +520,16 @@ static void nv_rs_pci_configure_relaxed_ordering(struct nv_rs_pci *p)
         return;
     }
     rc = pcie_capability_read_word(pdev, PCI_EXP_DEVCTL, &readback);
-    if (rc != 0) {
-        /* Set succeeded but readback failed: retain restoration responsibility so release
-         * still clears RELAX_EN if config access recovers, without claiming confirmed active. */
+    if (rc != 0 || readback == 0xffffu) {
+        /* Set succeeded but readback failed or returned all-ones: retain restoration
+         * responsibility so release still clears RELAX_EN if config access recovers,
+         * without claiming confirmed active. */
         p->ro_pending_slot = pending;
         p->relaxed_ordering_changed = true;
         p->relaxed_ordering_was_enabled = false;
         dev_warn(&pdev->dev,
-                 "nvidia_rs: PCI_EXP_DEVCTL_RELAX_EN set succeeded but verification read failed (%d); will restore on release\n",
-                 rc);
+                 "nvidia_rs: PCI_EXP_DEVCTL_RELAX_EN set succeeded but verification read failed (%d, devctl=0x%04x); will restore on release\n",
+                 rc, readback);
         return;
     }
     if (readback & PCI_EXP_DEVCTL_RELAX_EN) {
