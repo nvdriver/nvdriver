@@ -3280,6 +3280,7 @@ pub(crate) fn pre(
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
     if cmd == 0x2080_e61e && m.class == 0x2080 && matches!(r, Ok((0, _))) {
+        g.on_external_power_limit_set();
         let from_remap = remapped_policy_idx.is_some();
         let eff_idx =
             remapped_policy_idx.unwrap_or_else(|| params.first().copied().unwrap_or(0xff));

@@ -805,4 +805,52 @@ mod tests {
         ));
         assert_eq!(get::u32(&arb, 4), Some(140_000));
     }
+
+    #[test]
+    fn parses_v10_power_mode_table_and_fallback_policy_indices() {
+        let mut params = [0u8; LEN_NVPCF_GET_POWER_MODE_INFO_580];
+        let mut s_in = [0u8; NVPCF_DSM_SCRATCH_BYTES];
+        let mut s_out = [0u8; NVPCF_DSM_SCRATCH_BYTES];
+        set::u32(&mut params, 0x10, NVPCF_SUBFUNC_GET_POWER_MODE_INFO);
+        let st = handle_nvpcf_013b(&mut params, true, &mut s_in, &mut s_out, |_, _, out| {
+            out[0..4].copy_from_slice(&[0x10, 4, 17, 2]);
+            out[4] = 100;
+            set::u32(out, 5, 130_000);
+            set::u32(out, 9, 25_000);
+            set::u32(out, 13, 15_000);
+            set::u32(out, 17, 7);
+            out[21] = 75;
+            set::u32(out, 22, 95_000);
+            Some(4 + 34)
+        });
+        assert_eq!(st, status::OK);
+        assert_eq!(params[0x35c], 0);
+        assert_eq!(params[0x35d], 0x10);
+        assert_eq!(get::u32(&params, 0x58), Some(2));
+        assert_eq!(get::u32(&params, 0x5c + 0x04), Some(130_000));
+        assert_eq!(get::u32(&params, 0x5c + 0x08), Some(25_000));
+        assert_eq!(get::u32(&params, 0x5c + 0x0c), Some(15_000));
+        assert_eq!(get::u32(&params, 0x5c + 0x10), Some(7));
+
+        let mut info = [0u8; LEN_PMGR_PWR_POLICY_GET_INFO];
+        info[0x28] = 0xff;
+        info[0x2a] = 2;
+        info[0x47] = 5;
+        let base2 = PWR_POLICY_TABLE_OFFSET + 2 * PWR_POLICY_ENTRY_STRIDE;
+        set::u32(&mut info, base2 + 0x08, 45_000);
+        set::u32(&mut info, base2 + 0x0c, 100_000);
+        set::u32(&mut info, base2 + 0x10, 125_000);
+        let env2 = parse_tgp_policy_envelope(&info).expect("policyIdxs[2] fallback");
+        assert_eq!(env2.arb_policy_idx, 0x08);
+        assert_eq!(env2.table_slot, 2);
+
+        info[0x2a] = 0xff;
+        let base5 = PWR_POLICY_TABLE_OFFSET + 5 * PWR_POLICY_ENTRY_STRIDE;
+        set::u32(&mut info, base5 + 0x08, 30_000);
+        set::u32(&mut info, base5 + 0x0c, 80_000);
+        set::u32(&mut info, base5 + 0x10, 95_000);
+        let env5 = parse_tgp_policy_envelope(&info).expect("policyIdxMap[3] fallback");
+        assert_eq!(env5.arb_policy_idx, 0x03);
+        assert_eq!(env5.table_slot, 5);
+    }
 }

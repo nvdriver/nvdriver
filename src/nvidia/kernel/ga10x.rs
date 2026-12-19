@@ -4149,6 +4149,12 @@ impl Ga10xGpu {
         }
     }
 
+    /// Yields laptop TGP override ownership when an external RMAPI/NVML caller writes
+    /// `0x2080_e61e` (`nvidia-smi -pl`) directly so AC unplug or teardown does not clobber it.
+    pub(crate) fn on_external_power_limit_set(&mut self) {
+        self.laptop_tgp_guard.on_restore_ok();
+    }
+
     /// Restores any active opt-in laptop TGP override before GSP-RM tears down (suspend, RTD3,
     /// remove, or unload).
     #[inline(never)]
