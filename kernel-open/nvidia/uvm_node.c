@@ -26,7 +26,9 @@
 #include "rmapi_node.h"
 #include "uvm_node.h"
 
+#define NV_RS_UVM_INITIALIZE 0x30000001u
 #define NV_RS_UVM_MAP_EXTERNAL_ALLOCATION 0x21
+#define NV_RS_UVM_MIGRATE 0x33u
 struct nv_rs_external_map_diagnostic {
     const char *stage;
     s32 gpu_minor;
@@ -66,6 +68,7 @@ static DEFINE_MUTEX(nv_rs_uvm_lock);
  * pages before acquiring the RM node lock. The stock UVM bridge waits for the node lock
  * during page directory unset and channel stop with both rm_api and nv_rs_uvm_lock released. */
 void nv_rs_rmapi_node_lock(void);
+int nv_rs_rmapi_node_lock_interruptible(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
@@ -767,36 +770,118 @@ out:
 }
 
 /*
- * Returns false ONLY for UVM ioctls that are strictly host VA-space metadata
- * operations and never touch RM handles, GSP-RM, GPU teardown, page tables,
- * or rmapi_node state (protected by nv_rs_uvm_lock alone, while
- * drain_deferred_tlb_and_frees(false) uses non-blocking flush_gpu_tlb_trylock
- * to prevent lock-order inversion).
+ * Returns false ONLY for UVM ioctls that either:
+ * (a) are strictly host VA-space metadata/query operations and never touch RM
+ *     handles, GSP-RM, GPU teardown, page tables, or rmapi_node state (protected
+ *     by nv_rs_uvm_lock alone, while drain_deferred_tlb_and_frees(false) skips
+ *     the table scan when nothing is pending, tries non-blocking
+ *     flush_gpu_tlb_trylock otherwise, and returns 1 to escalate through the
+ *     two-phase RM-lock path if TLB_FLUSH_PENDING still could not be cleared so
+ *     no UVM ioctl returns with stale GPU TLB entries from a prior mmap/munmap), or
+ * (b) use the two-phase try_ioctl_without_rm() fast path (0x1f, 0x22, 0x42),
+ *     which completes RM-free cases (empty UVM_FREE after UVM_UNMAP_EXTERNAL,
+ *     no-op/invalid UVM_UNMAP_EXTERNAL, migratable UVM_SET_RANGE_GROUP) under
+ *     nv_rs_uvm_lock alone and returns 1 with zero state mutation when RM lock
+ *     is needed (so nv_rs_uvm_ioctl drops nv_rs_uvm_lock and re-acquires
+ *     nv_rs_rmapi_node_lock_interruptible -> nv_rs_uvm_lock in canonical order).
  *
- * [S] 580.178.04 OGKM evidence (zero uvm_rm_locked_call / uvm_va_space_down_read_rm /
- * nvUvmInterface* calls; hold only uvm_va_space_down_write or down_read):
- * - 0x2a UVM_SET_PREFERRED_LOCATION:   uvm_policy.c:322-454  (va_space.rs: ManagedPolicy only)
- * - 0x2b UVM_UNSET_PREFERRED_LOCATION: uvm_policy.c:456-501  (va_space.rs: ManagedPolicy only)
- * - 0x2c UVM_ENABLE_READ_DUPLICATION:  uvm_policy.c:949-954  (va_space.rs: ManagedPolicy only)
- * - 0x2d UVM_DISABLE_READ_DUPLICATION: uvm_policy.c:956-961  (va_space.rs: ManagedPolicy only)
- * - 0x2f UVM_UNSET_ACCESSED_BY:        uvm_policy.c:692-697  (va_space.rs: set_bit=false, no prefetch)
- * - 0x48 UVM_VALIDATE_VA_RANGE:        uvm_va_range.c:762-776 (va_space.rs: &self lookup only)
+ * [S] 580.178.04 & 620.73.04 OGKM evidence (zero uvm_rm_locked_call /
+ * uvm_va_space_down_read_rm / nvUvmInterface* calls; va_space lock only):
+ * - 0x30000001 UVM_INITIALIZE / 0x4b UVM_MM_INITIALIZE: uvm.c:1003-1004
+ * - 0x17/0x18/0x28/0x29 range-group metadata: uvm_range_group.c:88,140,470
+ * - 0x27/0x46 pageable mem access: uvm.c:989, uvm_gpu.c:3848
+ * - 0x2a..0x2d, 0x2f policy updates: uvm_policy.c:322-501, 692-697, 949-961
+ * - 0x36/0x37 system-wide atomics: uvm_policy.c:963 (va_space.rs: gpu flag only)
+ * - 0x45 clean up zombie resources: uvm_va_range.c:745 (va_space.rs: no-op)
+ * - 0x47 populate pageable: uvm_populate_pageable.c:183 (va_space.rs: bounds check)
+ * - 0x48 validate VA range: uvm_va_range.c:762-776
+ * - 0x49 create external range: uvm_map_external.c:590-626 (va_space.rs: insert only)
+ * - 0x4a map external sparse: uvm_map_external.c:1171 (va_space.rs: range/gpu check)
+ * - 0x50 discard (flags != 1): uvm_policy.c:1059 (no GPU PTE unmap when flags != 1)
+ * - 0x51 query residency: 620.73.04 uvm_va_range.c:1215 (va_space / no RM calls)
+ * - 0x33 migrate (length == 0): uvm_migrate.c:878 (validation + host semaphore only)
+ * - 0x01..0x14, 0x23, 0x38..0x40, 0x43, 0x4c, 0x4d, 0x4f, 0x7ff: tools/MPS/legacy VA
  *
- * All other opcodes — including 0x2e (UVM_SET_ACCESSED_BY -> managed_prefetch_gpu),
- * 0x17/0x18/0x28/0x29 (range groups), 0x49 (UVM_CREATE_EXTERNAL_RANGE),
- * 0x4e (UVM_ALLOC_DEVICE_P2P -> stock uvm_va_range_device_p2p.c:515 calls RM),
- * and 0x51 (R615+ query residency) — keep nv_rs_rmapi_node_lock held.
+ * RM/GPU/page-table opcodes — 0x19..0x1e, 0x21, 0x25, 0x26, 0x2e, 0x33 (length > 0),
+ * 0x35, 0x41, 0x44, 0x4e (stock uvm_va_range_device_p2p.c:515 calls RM), 0x50 (flags == 1),
+ * and 0x52..0x55 (dma-buf) — always acquire nv_rs_rmapi_node_lock up front.
  */
-static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd)
+static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t size)
 {
     switch (cmd) {
+    case NV_RS_UVM_INITIALIZE:
+    case NV_RS_UVM_MM_INITIALIZE:
+    case 0x01: /* UVM_RESERVE_VA */
+    case 0x02: /* UVM_RELEASE_VA */
+    case 0x03: /* UVM_REGION_COMMIT */
+    case 0x04: /* UVM_REGION_DECOMMIT */
+    case 0x05: /* UVM_REGION_SET_STREAM */
+    case 0x06: /* UVM_SET_STREAM_RUNNING */
+    case 0x07: /* UVM_SET_STREAM_STOPPED */
+    case 0x09: /* UVM_RUN_TEST */
+    case 0x0a: /* UVM_ADD_SESSION */
+    case 0x0b: /* UVM_REMOVE_SESSION */
+    case 0x0c: /* UVM_ENABLE_COUNTERS */
+    case 0x0d: /* UVM_MAP_COUNTER */
+    case 0x0e: /* UVM_CREATE_EVENT_QUEUE */
+    case 0x0f: /* UVM_REMOVE_EVENT_QUEUE */
+    case 0x10: /* UVM_MAP_EVENT_QUEUE */
+    case 0x11: /* UVM_EVENT_CTRL */
+    case 0x12: /* UVM_REGISTER_MPS_SERVER */
+    case 0x13: /* UVM_REGISTER_MPS_CLIENT */
+    case 0x14: /* UVM_GET_GPU_UUID_TABLE */
+    case 0x17: /* UVM_CREATE_RANGE_GROUP */
+    case 0x18: /* UVM_DESTROY_RANGE_GROUP */
+    case 0x1f: /* UVM_SET_RANGE_GROUP (two-phase: escalates if non-migratable) */
+    case 0x22: /* UVM_FREE (two-phase: escalates if active maps/sempool/sked) */
+    case 0x23: /* UVM_MEM_MAP */
+    case 0x27: /* UVM_PAGEABLE_MEM_ACCESS */
+    case 0x28: /* UVM_PREVENT_MIGRATION_RANGE_GROUPS */
+    case 0x29: /* UVM_ALLOW_MIGRATION_RANGE_GROUPS */
     case 0x2a: /* UVM_SET_PREFERRED_LOCATION */
     case 0x2b: /* UVM_UNSET_PREFERRED_LOCATION */
     case 0x2c: /* UVM_ENABLE_READ_DUPLICATION */
     case 0x2d: /* UVM_DISABLE_READ_DUPLICATION */
     case 0x2f: /* UVM_UNSET_ACCESSED_BY (never calls RM / managed_prefetch_gpu) */
+    case 0x36: /* UVM_ENABLE_SYSTEM_WIDE_ATOMICS */
+    case 0x37: /* UVM_DISABLE_SYSTEM_WIDE_ATOMICS */
+    case 0x38: /* UVM_TOOLS_INIT_EVENT_TRACKER */
+    case 0x39: /* UVM_TOOLS_SET_NOTIFICATION_THRESHOLD */
+    case 0x3a: /* UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS */
+    case 0x3b: /* UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS */
+    case 0x3c: /* UVM_TOOLS_ENABLE_COUNTERS */
+    case 0x3d: /* UVM_TOOLS_DISABLE_COUNTERS */
+    case 0x3e: /* UVM_TOOLS_READ_PROCESS_MEMORY */
+    case 0x3f: /* UVM_TOOLS_WRITE_PROCESS_MEMORY */
+    case 0x40: /* UVM_TOOLS_GET_PROCESSOR_UUID_TABLE */
+    case 0x42: /* UVM_UNMAP_EXTERNAL (two-phase: escalates if maps overlap) */
+    case 0x43: /* UVM_TOOLS_FLUSH_EVENTS */
+    case 0x45: /* UVM_CLEAN_UP_ZOMBIE_RESOURCES */
+    case 0x46: /* UVM_PAGEABLE_MEM_ACCESS_ON_GPU */
+    case 0x47: /* UVM_POPULATE_PAGEABLE */
     case 0x48: /* UVM_VALIDATE_VA_RANGE */
+    case 0x49: /* UVM_CREATE_EXTERNAL_RANGE */
+    case 0x4a: /* UVM_MAP_EXTERNAL_SPARSE */
+    case 0x4c: /* UVM_TOOLS_INIT_EVENT_TRACKER_V2 */
+    case 0x4d: /* UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 */
+    case 0x4f: /* UVM_CLEAR_ALL_ACCESS_COUNTERS */
+    case 0x51: /* UVM_QUERY_RESIDENCY */
+    case 0x7ff: /* UVM_IS_8_SUPPORTED */
         return false;
+    case NV_RS_UVM_MIGRATE:
+        if (size >= 16) {
+            u64 len;
+            memcpy(&len, buf + 8, sizeof(len));
+            return len != 0;
+        }
+        return true;
+    case 0x50: /* UVM_DISCARD: only flags==1 (UVM_DISCARD_FLAGS_UNMAP) touches GPU PTEs */
+        if (size >= 24) {
+            u64 flags;
+            memcpy(&flags, buf + 16, sizeof(flags));
+            return flags == 1;
+        }
+        return true;
     default:
         return true;
     }
@@ -845,20 +930,30 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 mm_other = other->state;
         }
     }
-    need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
-    if (need_rm_lock)
-        nv_rs_rmapi_node_lock();
+    need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd, buf, size);
+    if (need_rm_lock && nv_rs_rmapi_node_lock_interruptible())
+        goto out_interrupted;
     if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
         if (need_rm_lock)
             nv_rs_rmapi_node_unlock();
-        if (target_file)
-            fput(target_file);
-        if (buf != stack_buf)
-            kvfree(buf);
-        return -ERESTARTSYS;
+        goto out_interrupted;
     }
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
                               &diagnostic, need_rm_lock);
+    if (rc == 1 && !need_rm_lock) {
+        /* Two-phase escalation: drop nv_rs_uvm_lock before taking
+         * nv_rs_rmapi_node_lock to preserve strict RM -> UVM lock order. */
+        mutex_unlock(&nv_rs_uvm_lock);
+        if (nv_rs_rmapi_node_lock_interruptible())
+            goto out_interrupted;
+        need_rm_lock = true;
+        if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
+            nv_rs_rmapi_node_unlock();
+            goto out_interrupted;
+        }
+        rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
+                                  &diagnostic, true);
+    }
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
     if (log_runtime)
@@ -903,6 +998,13 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     if (buf != stack_buf)
         kvfree(buf);
     return rc;
+
+out_interrupted:
+    if (target_file)
+        fput(target_file);
+    if (buf != stack_buf)
+        kvfree(buf);
+    return -ERESTARTSYS;
 }
 
 #ifdef CONFIG_COMPAT

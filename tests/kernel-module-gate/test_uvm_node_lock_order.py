@@ -653,6 +653,104 @@ class TestNodeLockOrder(unittest.TestCase):
                 "User memory access may take mmap_lock under the node mutex",
             )
 
+    def test_uvm_ioctl_two_phase_drops_uvm_lock_before_rm_lock(self):
+        uvm_c = without_comments((ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8"))
+        body = c_body(uvm_c, "nv_rs_uvm_ioctl")
+        self.assertNotRegex(
+            body,
+            r"\bnv_rs_rmapi_node_lock\s*\(",
+            "nv_rs_uvm_ioctl must use nv_rs_rmapi_node_lock_interruptible()",
+        )
+        esc = re.search(r"\bif\s*\(\s*rc\s*==\s*1\s*&&\s*!\s*need_rm_lock\s*\)\s*\{", body)
+        self.assertIsNotNone(esc, "Missing two-phase escalation block in nv_rs_uvm_ioctl")
+        esc_body = block_body(body, esc.end())
+        ops = re.findall(
+            r"\b(mutex_unlock\s*\(\s*&nv_rs_uvm_lock\s*\)"
+            r"|nv_rs_rmapi_node_lock_interruptible\s*\(\s*\)"
+            r"|mutex_lock_interruptible\s*\(\s*&nv_rs_uvm_lock\s*\)"
+            r"|nv_rs_rmapi_node_unlock\s*\(\s*\))",
+            esc_body,
+        )
+        normalized = [re.sub(r"\s+", "", op) for op in ops]
+        self.assertEqual(
+            normalized,
+            [
+                "mutex_unlock(&nv_rs_uvm_lock)",
+                "nv_rs_rmapi_node_lock_interruptible()",
+                "mutex_lock_interruptible(&nv_rs_uvm_lock)",
+                "nv_rs_rmapi_node_unlock()",
+            ],
+            f"Two-phase escalation must drop nv_rs_uvm_lock before taking RM lock: {normalized}",
+        )
+        # Runtime diagnostic pr_info_ratelimited must run strictly after unlocking both locks.
+        last_uvm_unlock = list(re.finditer(r"\bmutex_unlock\s*\(\s*&nv_rs_uvm_lock\s*\)", body))[-1]
+        last_rm_unlock = list(re.finditer(r"\bnv_rs_rmapi_node_unlock\s*\(\s*\)", body))[-1]
+        for log_call in re.finditer(r"\bpr_info_ratelimited\s*\(", body):
+            self.assertGreater(log_call.start(), last_uvm_unlock.end())
+            self.assertGreater(log_call.start(), last_rm_unlock.end())
+
+    def test_uvm_cmd_needs_rm_lock_guards_rm_and_two_phase_opcodes(self):
+        uvm_c = without_comments((ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8"))
+        fn = c_body(uvm_c, "nv_rs_uvm_cmd_needs_rm_lock")
+        # RM/GPU/page-table opcodes must never appear in the unconditional return-false list.
+        false_block = fn.split("return false;", 1)[0]
+        for rm_op in (
+            "0x19", "0x1a", "0x1b", "0x1c", "0x1d", "0x1e",
+            "0x21", "0x25", "0x26", "0x2e", "0x35", "0x41",
+            "0x44", "0x4e", "0x52", "0x53", "0x54", "0x55",
+        ):
+            self.assertNotRegex(
+                false_block,
+                rf"\bcase\s+{rm_op}\b",
+                f"RM/GPU opcode {rm_op} must require nv_rs_rmapi_node_lock",
+            )
+        # Conditional opcodes must inspect their payload.
+        self.assertRegex(fn, r"(?s)\bcase\s+0x50\s*:.*?flags\s*==\s*1", "UVM_DISCARD flags==1 must hold RM lock")
+        self.assertRegex(fn, r"(?s)\bcase\s+NV_RS_UVM_MIGRATE\s*:.*?len\s*!=\s*0", "UVM_MIGRATE len!=0 must hold RM lock")
+        # Two-phase opcodes in C must match KernelFile::try_ioctl_without_rm in Rust.
+        va_space = (ROOT / "src/nvidia/src/uvm/va_space.rs").read_text(encoding="utf-8")
+        try_fn = dict(rust_functions(without_comments(va_space))).get("try_ioctl_without_rm", "")
+        for sym in ("UVM_FREE", "UVM_UNMAP_EXTERNAL", "UVM_SET_RANGE_GROUP"):
+            self.assertIn(sym, try_fn, f"Missing two-phase handler for {sym}")
+
+    def test_release_drops_node_mutex_before_alloc_put(self):
+        body = c_body(self.rmapi, "nv_rs_rmapi_release")
+        unlock = NODE_UNLOCK.search(body)
+        put = re.search(r"\bnv_rs_rmapi_alloc_put\s*\(", body)
+        self.assertIsNotNone(unlock)
+        self.assertIsNotNone(put)
+        self.assertGreater(
+            put.start(),
+            unlock.end(),
+            "nv_rs_rmapi_alloc_put must run after unlocking nv_rs_rmapi_lock",
+        )
+
+    def test_drain_deferred_tlb_fast_path_checks_atomic_before_ranges(self):
+        uvm_rs = without_comments((ROOT / "src/nvidia/kernel/uvm_node.rs").read_text(encoding="utf-8"))
+        funcs = dict(rust_functions(uvm_rs))
+        drain = funcs["drain_deferred_tlb_and_frees"]
+        ranges_access = drain.index("MANAGED_RANGES")
+        self.assertLess(drain.index("TLB_FLUSH_PENDING.load("), ranges_access)
+        free_slot = funcs["free_managed_range_slot"]
+        self.assertLess(
+            free_slot.index("slot.pending_free = true;"),
+            free_slot.index("TLB_FLUSH_PENDING.store(true"),
+            "slot.pending_free must be stored before releasing TLB_FLUSH_PENDING",
+        )
+        helper = funcs["drain_deferred_tlb_or_escalate"]
+        self.assertRegex(
+            helper,
+            r"(?s)drain_deferred_tlb_and_frees\s*\(\s*rm_lock_held\s*\)\s*;.*?"
+            r"!rm_lock_held\s*&&\s*TLB_FLUSH_PENDING\.load\(",
+            "drain_deferred_tlb_or_escalate must check TLB_FLUSH_PENDING after trylock drain",
+        )
+        file_ioctl = funcs["nv_rs_uvm_file_ioctl"]
+        self.assertRegex(
+            file_ioctl,
+            r"(?s)if\s+drain_deferred_tlb_or_escalate\s*\(\s*rm_lock_held\s*\)\s*\{\s*return\s+1\s*;\s*\}.*?try_ioctl_without_rm",
+            "nv_rs_uvm_file_ioctl must escalate (return 1) before try_ioctl_without_rm when TLB_FLUSH_PENDING remains set",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
