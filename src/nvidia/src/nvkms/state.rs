@@ -86,6 +86,14 @@ fn u32_le_at(p: &[u8; PERM_PAYLOAD_BYTES], off: usize) -> u32 {
         | (u32::from(p[off + 3]) << 24)
 }
 
+fn display_mask_slots(perm_type: u32) -> usize {
+    if perm_type == PERM_TYPE_MODESET {
+        PERM_PAYLOAD_BYTES / 4
+    } else {
+        1
+    }
+}
+
 fn subtract_dpy_mask_with_change(
     perm_type: u32,
     payload: &mut [u8; PERM_PAYLOAD_BYTES],
@@ -95,11 +103,7 @@ fn subtract_dpy_mask_with_change(
     let b1 = ((dpy_mask >> 8) & 0xff) as u8;
     let b2 = ((dpy_mask >> 16) & 0xff) as u8;
     let b3 = ((dpy_mask >> 24) & 0xff) as u8;
-    let slots = if perm_type == PERM_TYPE_MODESET {
-        PERM_PAYLOAD_BYTES / 4
-    } else {
-        1
-    };
+    let slots = display_mask_slots(perm_type);
     let mut changed = false;
     let mut slot = 0;
     while slot < slots {
@@ -321,8 +325,12 @@ impl PermissionTable {
             {
                 return Err(EPERM);
             }
-            if perm_type == PERM_TYPE_MODESET && allowed_dpy != u32::MAX {
-                let slots = PERM_PAYLOAD_BYTES / 4;
+            // Acquire copies the original payload. No display bit outside the
+            // delegation cap may be advertised, even in a partly valid mask.
+            if matches!(perm_type, PERM_TYPE_MODESET | PERM_TYPE_SUB_OWNERSHIP)
+                && allowed_dpy != u32::MAX
+            {
+                let slots = display_mask_slots(perm_type);
                 let mut slot = 0;
                 while slot < slots {
                     if (u32_le_at(payload, slot * 4) & !allowed_dpy) != 0 {
@@ -3309,13 +3317,22 @@ mod tests {
             (2, 3, 102, 3, true),
             (3, 2, 103, 3, true),
             (4, 3, 104, 2, false),
-            (2, 5, 105, 5, true),
+            (2, 5, 105, 1, true),
         ] {
             let mut payload = [0; PERM_PAYLOAD_BYTES];
+            if user == 5 {
+                // The parent holds 0x03. A mixed mask must not reach acquire.
+                payload[0] = 0x05;
+                assert_eq!(
+                    p.grant_with_authority(owner, 1, 0, fd, kind, &payload, delegated),
+                    Err(EPERM)
+                );
+            }
             payload[0] = mask;
             p.grant_with_authority(owner, 1, 0, fd, kind, &payload, delegated)
                 .unwrap();
             let (_, token) = p.acquire(user, 1, 0, fd, &mut out).unwrap();
+            assert_eq!(out[0], mask);
             assert!(p.commit_acquire(fd, token));
         }
         p.revoke(1, 0, 1 << kind, 1).unwrap();
