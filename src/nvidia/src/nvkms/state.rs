@@ -199,6 +199,17 @@ struct PermAcquireEntry {
     payload: [u8; PERM_PAYLOAD_BYTES],
 }
 
+impl PermAcquireEntry {
+    fn committed_sub_scope(&self, file: u64, device: u32) -> Option<u32> {
+        (self.in_use
+            && !self.pending_commit
+            && self.acquirer_file_id == file
+            && self.rm_device_id == device
+            && self.perm_type == PERM_TYPE_SUB_OWNERSHIP)
+            .then(|| sub_scope(&self.payload, self.dpy_scope_mask))
+    }
+}
+
 pub struct PermissionTable {
     next_pending_token: u64,
     grants: [PermGrantEntry; MAX_PERM_GRANTS],
@@ -537,56 +548,44 @@ impl PermissionTable {
     /// Returns the union display mask held by `file_id` via committed `SUB_OWNERSHIP` acquires
     /// on `rm_device_id` (`Some(u32::MAX)` for device-wide sub-ownership, `None` if not a sub-owner).
     fn sub_owner_dpy_scope(&self, file_id: u64, rm_device_id: u32) -> Option<u32> {
-        let mut found = false;
-        let mut mask = 0u32;
-        for a in &self.acquires {
-            if a.in_use
-                && !a.pending_commit
-                && a.acquirer_file_id == file_id
-                && a.rm_device_id == rm_device_id
-                && a.perm_type == PERM_TYPE_SUB_OWNERSHIP
-            {
-                found = true;
-                mask |= sub_scope(&a.payload, a.dpy_scope_mask);
-            }
-        }
-        found.then_some(mask)
+        self.acquires
+            .iter()
+            .filter_map(|a| a.committed_sub_scope(file_id, rm_device_id))
+            .reduce(|mask, scope| mask | scope)
     }
 
-    // Propagate only bits reachable from exclusive owners. Cycles cannot
-    // bootstrap their own authority. Each pass adds a hop to every path.
+    // Walk each display back to an exclusive grant. The 64-bit visited set
+    // bounds cycles without a kernel-stack array or a memset libcall.
     #[inline(never)]
     fn rooted_scope(&self, file: u64, device: u32) -> u32 {
-        let mut supported = [0u32; MAX_PERM_ACQUIRES];
+        let mut candidates = self.sub_owner_dpy_scope(file, device).unwrap_or(0);
         let mut result = 0;
-        for _ in 0..MAX_PERM_ACQUIRES {
-            let mut changed = false;
-            for (i, a) in self.acquires.iter().enumerate() {
-                if !a.in_use
-                    || a.pending_commit
-                    || a.rm_device_id != device
-                    || a.perm_type != PERM_TYPE_SUB_OWNERSHIP
-                {
-                    continue;
-                }
-                let mut bits = sub_scope(&a.payload, a.dpy_scope_mask);
-                if a.from_sub_owner {
-                    let mut parent = 0;
-                    for (j, p) in self.acquires.iter().enumerate() {
-                        if p.acquirer_file_id == a.owner_file_id {
-                            parent |= supported[j];
-                        }
+        while candidates != 0 {
+            let bit = 1u32 << candidates.trailing_zeros();
+            candidates &= candidates - 1;
+            let mut visited = 0u64;
+            let mut pending = 0u64;
+            let mut current = file;
+            'search: loop {
+                for (i, a) in self.acquires.iter().enumerate() {
+                    let row = 1u64 << i;
+                    if visited & row != 0
+                        || a.committed_sub_scope(current, device).unwrap_or(0) & bit == 0
+                    {
+                        continue;
                     }
-                    bits &= parent;
+                    if !a.from_sub_owner {
+                        result |= bit;
+                        break 'search;
+                    }
+                    visited |= row;
+                    pending |= row;
                 }
-                changed |= supported[i] != bits;
-                supported[i] = bits;
-                if a.acquirer_file_id == file {
-                    result |= bits;
+                if pending == 0 {
+                    break;
                 }
-            }
-            if !changed {
-                break;
+                current = self.acquires[pending.trailing_zeros() as usize].owner_file_id;
+                pending &= pending - 1;
             }
         }
         result
