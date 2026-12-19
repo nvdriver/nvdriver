@@ -1779,10 +1779,7 @@ impl Ga10xGpu {
         // (e.g. after passive mode or an earlier runtime's fallback), stay on PMGR rails rather
         // than probing an I2C source the registration would reject.
         if hwmon_bound_pin_source(self.gpu_id) == p12::PIN_SOURCE_PMGR_RAIL {
-            self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
-            self.hwmon_i2c_backoff = 0;
-            self.hwmon_i2c_skip = 0;
-            return true;
+            return self.retire_hwmon_i2c_as_unsupported(client, subdev);
         }
         let profile = if mode == 2 {
             p12::PinBoardProfile {
@@ -1882,23 +1879,31 @@ impl Ga10xGpu {
                     Ok(rsp) => {
                         if p12::decode_i2c_buffer_read_finn(rsp, &mut raw24)
                             == Some(p12::IT8915FN_DATA_LEN)
-                            && p12::probe_it8915fn_pins(&raw24)
                         {
-                            self.hwmon_i2c_port = port;
-                            self.hwmon_i2c_addr_7bit = profile.i2c_addr_7bit;
-                            self.hwmon_i2c_reg_base = profile.reg_base;
-                            self.hwmon_i2c_state = ht::PROBE_READY;
-                            self.hwmon_i2c_backoff = 0;
-                            self.hwmon_i2c_skip = 0;
-                            ga10x_gsp::note(
-                                self.pci,
-                                b"hwmon 12VHPWR I2C monitor bound (port, addr7, reg, mode)\0",
-                                u64::from(port),
-                                u64::from(profile.i2c_addr_7bit),
-                                u64::from(profile.reg_base),
-                                u64::from(mode),
-                            );
-                            return true;
+                            if let Some(snap) = p12::decode_it8915fn_pins(&raw24) {
+                                if p12::is_healthy_it8915fn_probe(&snap) {
+                                    self.hwmon_i2c_port = port;
+                                    self.hwmon_i2c_addr_7bit = profile.i2c_addr_7bit;
+                                    self.hwmon_i2c_reg_base = profile.reg_base;
+                                    self.hwmon_i2c_state = ht::PROBE_READY;
+                                    self.hwmon_i2c_backoff = 0;
+                                    self.hwmon_i2c_skip = 0;
+                                    ga10x_gsp::note(
+                                        self.pci,
+                                        b"hwmon 12VHPWR I2C monitor bound (port, addr7, reg, mode)\0",
+                                        u64::from(port),
+                                        u64::from(profile.i2c_addr_7bit),
+                                        u64::from(profile.reg_base),
+                                        u64::from(mode),
+                                    );
+                                    return true;
+                                }
+                                // A valid IT8915FN-shaped frame decoded with live 12V rail(s),
+                                // but one or more pins fell outside healthy discovery bounds
+                                // (e.g., temporary open contact or >25 A overcurrent). Keep
+                                // discovery retryable with backoff instead of retiring forever.
+                                saw_transient = true;
+                            }
                         }
                     }
                     Err(SubdevCtrlErr::Transport) => return false,

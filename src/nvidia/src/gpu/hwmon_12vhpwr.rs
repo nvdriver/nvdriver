@@ -313,13 +313,9 @@ pub fn decode_it8915fn_pins(raw: &[u8]) -> Option<PinTelemetrySnapshot> {
     Some(snap)
 }
 
-/// Strict probe validator used during initial I2C bus discovery: requires every pin in the
-/// 24-byte `IT8915FN` frame to sit within nominal healthy 12V-2x6 bounds (`5000..=16000 mV`,
-/// `0..=25000 mA`) so an unrelated I2C slave is never misidentified.
-pub fn probe_it8915fn_pins(raw: &[u8]) -> bool {
-    let Some(snap) = decode_it8915fn_pins(raw) else {
-        return false;
-    };
+/// Returns `true` when every pin in a decoded `IT8915FN` snapshot sits within nominal healthy
+/// 12V-2x6 discovery bounds (`5000..=16000 mV`, `0..=25000 mA`).
+pub fn is_healthy_it8915fn_probe(snap: &PinTelemetrySnapshot) -> bool {
     let mut i = 0usize;
     while i < PIN_COUNT {
         if !(IT8915FN_MIN_VOLT_MV..=IT8915FN_MAX_VOLT_MV).contains(&snap.volt_mv[i])
@@ -330,6 +326,13 @@ pub fn probe_it8915fn_pins(raw: &[u8]) -> bool {
         i += 1;
     }
     true
+}
+
+/// Strict probe validator used during initial I2C bus discovery: requires every pin in the
+/// 24-byte `IT8915FN` frame to sit within nominal healthy 12V-2x6 bounds (`5000..=16000 mV`,
+/// `0..=25000 mA`) so an unrelated I2C slave is never misidentified.
+pub fn probe_it8915fn_pins(raw: &[u8]) -> bool {
+    decode_it8915fn_pins(raw).is_some_and(|snap| is_healthy_it8915fn_probe(&snap))
 }
 
 /// Parses usable logical I2C ports from a 16-byte `0x402c_0101` (`I2C_GET_PORT_INFO`) reply.
