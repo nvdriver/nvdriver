@@ -351,18 +351,7 @@ impl RpcHeader {
         if bytes.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            header_version: rd(0),
-            signature: rd(4),
-            length: rd(8),
-            function: rd(12),
-            rpc_result: rd(16),
-            rpc_result_private: rd(20),
-            sequence: rd(24),
-            cpu_rm_gfid: rd(28),
-        };
+        let hdr = Self::read(bytes);
         if hdr.header_version != RPC_HEADER_VERSION {
             return Err(Error::BadVersion);
         }
@@ -373,6 +362,22 @@ impl RpcHeader {
             return Err(Error::BadLength);
         }
         Ok(hdr)
+    }
+
+    /// The header's fields as stored, without [`Self::decode`]'s checks; panics when `bytes` is shorter
+    /// than [`RPC_HEADER_BYTES`]. Stock's status queue (`GspMsgQueueReceiveStatus`, `_nv000342rm`) and
+    /// `_kgspRpcDrainOneEvent` never look at `header_version` or `signature` of a received message.
+    pub fn read(bytes: &[u8]) -> Self {
+        Self {
+            header_version: idx::u32(bytes, 0),
+            signature: idx::u32(bytes, 4),
+            length: idx::u32(bytes, 8),
+            function: idx::u32(bytes, 12),
+            rpc_result: idx::u32(bytes, 16),
+            rpc_result_private: idx::u32(bytes, 20),
+            sequence: idx::u32(bytes, 24),
+            cpu_rm_gfid: idx::u32(bytes, 28),
+        }
     }
 
     pub const fn status(&self) -> NvStatus {
