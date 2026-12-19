@@ -316,7 +316,9 @@ impl PermissionTable {
             let allowed_dpy = self
                 .sub_owner_dpy_scope(owner_file_id, rm_device_id)
                 .ok_or(EPERM)?;
-            if allowed_dpy == 0 {
+            if allowed_dpy == 0
+                || (perm_type == PERM_TYPE_SUB_OWNERSHIP && sub_scope(payload, allowed_dpy) == 0)
+            {
                 return Err(EPERM);
             }
             if perm_type == PERM_TYPE_MODESET && allowed_dpy != u32::MAX {
@@ -3262,6 +3264,12 @@ mod tests {
         // 2. Two-level SUB_OWNERSHIP chain A(1) -> B(2) -> E(4) -> F(5): revoking B also
         // narrows E's SUB_OWNERSHIP and F's downstream MODESET.
         let mut sub_be = [0u8; PERM_PAYLOAD_BYTES];
+        // Display 1 was revoked. A disjoint grant must not reserve the grant fd.
+        sub_be[0] = 0x01;
+        assert_eq!(
+            perms.grant_with_authority(2, 20, 0, 702, PERM_TYPE_SUB_OWNERSHIP, &sub_be, true),
+            Err(EPERM)
+        );
         sub_be[0] = 0x02;
         assert_eq!(
             perms.grant_with_authority(2, 20, 0, 702, PERM_TYPE_SUB_OWNERSHIP, &sub_be, true),
