@@ -146,6 +146,16 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_capable_nice() -> bool;
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_runtime_publish_ready(pci: *mut c_void) -> i32;
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_runtime_wait_stop(pci: *mut c_void);
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_is_runtime_worker(pci: *mut c_void) -> bool;
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
 }
 
 struct LoadedGspFirmware {
@@ -1397,7 +1407,7 @@ impl GspRpcEngine {
 
     /// `_nv054434rm`: `ALLOC_ROOT` (`0x02`, 108-byte payload).
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn alloc_root<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1435,7 +1445,7 @@ impl GspRpcEngine {
     /// so callers can distinguish pre-publication validation/ring-full errors from post-publication
     /// receive/reply failures.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn rm_control_staged<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1468,7 +1478,7 @@ impl GspRpcEngine {
     /// `_nv054869rm`: `rpcRmApiControl` (`GSP_RM_CONTROL` `0x4c`) returning `(rm_status, copied_back)`
     /// so callers can verify that GSP-RM returned the full parameter block before reading output words.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     pub fn rm_control_with_copyback<H: SequencerHost>(
         &mut self,
@@ -1507,7 +1517,7 @@ impl GspRpcEngine {
 
     /// `_nv054869rm`: `rpcRmApiControl` (`GSP_RM_CONTROL` `0x4c`).
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn rm_control<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1530,7 +1540,7 @@ impl GspRpcEngine {
     /// `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`) returning `(rm_status, copied_back)`
     /// so callers can verify the reply parameter length before reading output metadata.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     pub fn rm_alloc_with_copyback<H: SequencerHost>(
         &mut self,
@@ -1567,7 +1577,7 @@ impl GspRpcEngine {
 
     /// `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`).
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn rm_alloc<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1656,7 +1666,7 @@ impl GspRpcEngine {
 
     /// `_nv054887rm`: `rpcRmApiDupObject` (`DUP_OBJECT` `0x15`).
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn rm_dup_object<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1685,7 +1695,7 @@ impl GspRpcEngine {
 
     /// `_nv054844rm`: `rpcMapMemoryDma` (`MAP_MEMORY_DMA` `0x0e`).
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn map_memory_dma<H: SequencerHost>(
         &mut self,
         host: &mut H,
@@ -1755,6 +1765,36 @@ impl GspRpcEngine {
 }
 
 /// Persistent live GSP-RM RPC session for one Turing–Blackwell GPU.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientRootState {
+    Empty,
+    /// Root allocation confirmed on GSP-RM; usable for device/share mirroring.
+    Confirmed,
+    /// Root allocation reply was lost/ambiguous after publication; must be reconciled
+    /// before reuse or freed on close.
+    PendingAlloc,
+    /// Root free failed or timed out; not usable as a live root, retried on later calls/closes.
+    Retiring,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClientRootSlot {
+    client: u32,
+    state: ClientRootState,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl ClientRootSlot {
+    const fn empty() -> Self {
+        Self {
+            client: 0,
+            state: ClientRootState::Empty,
+        }
+    }
+}
+
 struct LiveGspSession {
     active: AtomicU32,
     gpu_id: u32,
@@ -1778,6 +1818,12 @@ struct LiveGspSession {
     /// Tracked `(client, 0x2080 subdevice)` allocations forwarded through `forward_escape`.
     #[cfg(not(nv_rs_edu_guest))]
     subdevices: [(u32, u32); 32],
+    /// Client root handles lazily mirrored onto GSP-RM via `GSP_RM_ALLOC(class=0x0000)`.
+    #[cfg(not(nv_rs_edu_guest))]
+    client_roots: [ClientRootSlot; 64],
+    /// Rotating cursor for bounded retries of unrelated `Retiring` client roots.
+    #[cfg(not(nv_rs_edu_guest))]
+    client_root_retry_cursor: usize,
     /// Monotonic non-zero session generation assigned on `GspSessionPool::install`.
     session_gen: u64,
     /// Tracked `(handle, client)` owners for GSP-RM `0xc763`/`0xc863` access-bit buffers so
@@ -1793,6 +1839,11 @@ struct LiveGspSession {
     /// `SCRUB_CE_CLIENT`; readiness predicates gate dispatch so uninitialized sessions are
     /// never treated as active scrubbers.
     ce_scrub: ce_scrub::GspBar1CeScrubState,
+    /// Persistent GA102/GA106 R620 runtime session (`SysmemGspQueue` + HS-Falcon teardown).
+    /// When `Some`, all runtime RPCs, DMA access, and teardown route through this session
+    /// instead of `engine`/`dma`/`cmdq_dma`/`msgq_dma`.
+    #[cfg(not(nv_rs_edu_guest))]
+    ga102_runtime: Option<ga102_boot::Ga102RuntimeSession>,
 }
 
 impl LiveGspSession {
@@ -1819,13 +1870,372 @@ impl LiveGspSession {
             bootloader_dma: None,
             #[cfg(not(nv_rs_edu_guest))]
             subdevices: [(0, 0); 32],
+            #[cfg(not(nv_rs_edu_guest))]
+            client_roots: [const { ClientRootSlot::empty() }; 64],
+            #[cfg(not(nv_rs_edu_guest))]
+            client_root_retry_cursor: 0,
             session_gen: 0,
             #[cfg(not(nv_rs_edu_guest))]
             access_bits_owners: [(0, 0); ACCESS_BITS_OWNER_SLOTS],
             #[cfg(not(nv_rs_edu_guest))]
             access_bits_pending_free: 0,
             ce_scrub: ce_scrub::GspBar1CeScrubState::empty(),
+            #[cfg(not(nv_rs_edu_guest))]
+            ga102_runtime: None,
         }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    pub(crate) fn dma_mut(&mut self) -> Option<&mut LinuxDma> {
+        if let Some(ref mut rt) = self.ga102_runtime {
+            return rt.dma_mut();
+        }
+        self.dma.as_deref_mut()
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rpc_call_staged(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        function: u32,
+        tx_payload: &[u8],
+        rx_out: &mut [u8],
+        expected_rx_len: usize,
+    ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(ref mut rt) = self.ga102_runtime {
+            return rt.rpc_call_staged(function, tx_payload, rx_out, expected_rx_len);
+        }
+        let queue = match (
+            self.dma.as_mut(),
+            self.cmdq_dma.as_ref(),
+            self.msgq_dma.as_ref(),
+        ) {
+            (Some(dma), Some(cmdq_buf), Some(msgq_buf)) => Some(GspQueueDma {
+                dma,
+                cmdq: cmdq_buf,
+                msgq: msgq_buf,
+            }),
+            _ => None,
+        };
+        let mut host = GspPciHost {
+            pci: self.pci,
+            reg_save_area: [0; 8],
+            queue,
+        };
+        self.engine.rpc_call_with_abi_staged(
+            &mut host,
+            cmdq,
+            msgq,
+            scratch,
+            function,
+            tx_payload,
+            rx_out,
+            expected_rx_len,
+            gsp_abi(),
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rm_free_staged(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        object: u32,
+    ) -> Result<NvStatus, (NvStatus, bool)> {
+        let payload = FreePayload {
+            client,
+            parent: 0,
+            object,
+            status: 0,
+        };
+        let n = payload
+            .encode(tx_buf)
+            .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
+        let (st, _) = self.rpc_call_staged(
+            cmdq,
+            msgq,
+            scratch,
+            func::FREE,
+            &tx_buf[..n],
+            rx_buf,
+            FREE_PAYLOAD_BYTES,
+        )?;
+        Ok(st)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rm_control_staged(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, (NvStatus, bool)> {
+        let total =
+            put_rm_control(tx_buf, rx_buf.len(), client, object, cmd, params).map_err(|st| (st, false))?;
+        let (st, rx_len) = self.rpc_call_staged(
+            cmdq,
+            msgq,
+            scratch,
+            func::GSP_RM_CONTROL,
+            &tx_buf[..total],
+            rx_buf,
+            total,
+        )?;
+        copy_back_rm_control(rx_buf, rx_len, params);
+        Ok(st)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn rm_control_with_copyback(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<(NvStatus, usize), NvStatus> {
+        let total = put_rm_control(tx_buf, rx_buf.len(), client, object, cmd, params)?;
+        let (st, rx_len) = self
+            .rpc_call_staged(
+                cmdq,
+                msgq,
+                scratch,
+                func::GSP_RM_CONTROL,
+                &tx_buf[..total],
+                rx_buf,
+                total,
+            )
+            .map_err(|(s, _)| s)?;
+        let copied_back = if st == NvStatus::OK {
+            copy_back_rm_control(rx_buf, rx_len, params)
+        } else {
+            0
+        };
+        Ok((st, copied_back))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rm_control(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        self.rm_control_staged(
+            cmdq, msgq, scratch, tx_buf, rx_buf, client, object, cmd, params,
+        )
+        .map_err(|(st, _)| st)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn rm_alloc_with_copyback_staged(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
+        let total = put_rm_alloc(tx_buf, rx_buf.len(), client, parent, object, class, params)
+            .map_err(|st| (st, false))?;
+        let (st, rx_len) = self.rpc_call_staged(
+            cmdq,
+            msgq,
+            scratch,
+            func::GSP_RM_ALLOC,
+            &tx_buf[..total],
+            rx_buf,
+            total,
+        )?;
+        let copied_back = if st == NvStatus::OK {
+            copy_back_rm_alloc(rx_buf, rx_len, params)
+        } else {
+            0
+        };
+        Ok((st, copied_back))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rm_alloc_staged(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, (NvStatus, bool)> {
+        let total = put_rm_alloc(tx_buf, rx_buf.len(), client, parent, object, class, params)
+            .map_err(|st| (st, false))?;
+        let (st, rx_len) = self.rpc_call_staged(
+            cmdq,
+            msgq,
+            scratch,
+            func::GSP_RM_ALLOC,
+            &tx_buf[..total],
+            rx_buf,
+            total,
+        )?;
+        copy_back_rm_alloc(rx_buf, rx_len, params);
+        Ok(st)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rm_alloc(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        self.rm_alloc_staged(
+            cmdq, msgq, scratch, tx_buf, rx_buf, client, parent, object, class, params,
+        )
+        .map_err(|(s, _)| s)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_root(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+        process_id: u32,
+        name: &[u8],
+    ) -> Result<NvStatus, NvStatus> {
+        if tx_buf.len() < ALLOC_ROOT_PAYLOAD_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        idx::zero(&mut tx_buf[..ALLOC_ROOT_PAYLOAD_BYTES]);
+        idx::put_u32(tx_buf, 0x00, client);
+        idx::put_u32(tx_buf, 0x04, process_id);
+        let copy_len = name.len().min(99);
+        idx::copy(&mut tx_buf[0x08..0x08 + copy_len], &name[..copy_len]);
+        let (st, _) = self
+            .rpc_call_staged(
+                cmdq,
+                msgq,
+                scratch,
+                func::ALLOC_ROOT,
+                &tx_buf[..ALLOC_ROOT_PAYLOAD_BYTES],
+                rx_buf,
+                ALLOC_ROOT_PAYLOAD_BYTES,
+            )
+            .map_err(|(s, _)| s)?;
+        Ok(st)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rm_dup_object(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        payload: DupObjectPayload,
+    ) -> Result<NvStatus, NvStatus> {
+        let n = payload
+            .encode(tx_buf)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let (st, _) = self
+            .rpc_call_staged(
+                cmdq,
+                msgq,
+                scratch,
+                func::DUP_OBJECT,
+                &tx_buf[..n],
+                rx_buf,
+                DUP_OBJECT_PAYLOAD_BYTES,
+            )
+            .map_err(|(s, _)| s)?;
+        Ok(st)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn map_memory_dma(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        payload: &mut MapMemoryDmaPayload,
+    ) -> Result<NvStatus, NvStatus> {
+        let n = payload
+            .encode(tx_buf)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let (st, rx_len) = self
+            .rpc_call_staged(
+                cmdq,
+                msgq,
+                scratch,
+                func::MAP_MEMORY_DMA,
+                &tx_buf[..n],
+                rx_buf,
+                MAP_MEMORY_DMA_PAYLOAD_BYTES,
+            )
+            .map_err(|(s, _)| s)?;
+        if st == NvStatus::OK && rx_len >= MAP_MEMORY_DMA_PAYLOAD_BYTES {
+            if let Ok(decoded) = MapMemoryDmaPayload::decode(&rx_buf[..rx_len]) {
+                payload.dma_offset = decoded.dma_offset;
+            }
+        }
+        Ok(st)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -1833,6 +2243,10 @@ impl LiveGspSession {
         for slot in self.subdevices.iter_mut() {
             slot.0 = core::hint::black_box(0);
             slot.1 = core::hint::black_box(0);
+        }
+        for root in self.client_roots.iter_mut() {
+            root.client = core::hint::black_box(0);
+            root.state = core::hint::black_box(ClientRootState::Empty);
         }
         for owner in self.access_bits_owners.iter_mut() {
             owner.0 = core::hint::black_box(0);
@@ -1842,12 +2256,246 @@ impl LiveGspSession {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    fn has_confirmed_client_root(&self, client: u32) -> bool {
+        client != 0
+            && self
+                .client_roots
+                .iter()
+                .any(|s| s.client == client && s.state == ClientRootState::Confirmed)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn set_client_root_state(&mut self, client: u32, state: ClientRootState) -> bool {
+        if client == 0 {
+            return false;
+        }
+        if let Some(slot) = self
+            .client_roots
+            .iter_mut()
+            .find(|s| s.state != ClientRootState::Empty && s.client == client)
+        {
+            slot.state = state;
+            return true;
+        }
+        if let Some(slot) = self
+            .client_roots
+            .iter_mut()
+            .find(|s| s.state == ClientRootState::Empty)
+        {
+            slot.client = client;
+            slot.state = state;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn clear_client_root_slot(&mut self, client: u32) {
+        if client == 0 {
+            return;
+        }
+        for slot in self.client_roots.iter_mut() {
+            if slot.state != ClientRootState::Empty && slot.client == client {
+                *slot = ClientRootSlot::empty();
+            }
+        }
+    }
+
+    /// Returns `true` if GSP-RM's `FREE` reply confirms the object/client no longer exists in firmware.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn is_free_status_confirmed(status: NvStatus) -> bool {
+        use nv_rs_core::rmapi::status;
+        matches!(
+            status,
+            NvStatus::OK
+                | status::INVALID_CLIENT
+                | status::INVALID_OBJECT_HANDLE
+                | status::OBJECT_NOT_FOUND
+        )
+    }
+
+    /// Returns `true` if GSP-RM's `FREE` RPC result confirms `client` no longer exists in firmware.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn is_root_free_confirmed(res: Result<NvStatus, (NvStatus, bool)>) -> bool {
+        matches!(res, Ok(st) if Self::is_free_status_confirmed(st))
+    }
+
+    /// Maximum number of unrelated `Retiring` client roots retried per operation so a stalled
+    /// firmware queue cannot hold `nv_rs_rmapi_node_lock` for 64 full RPC timeout budgets.
+    #[cfg(not(nv_rs_edu_guest))]
+    const CLIENT_ROOT_RETRY_BUDGET: usize = 2;
+
+    /// Attempts to free `target_client` first (if present) and then up to `unrelated_budget`
+    /// unrelated `Retiring` client roots using a rotating cursor, keeping any unconfirmed roots
+    /// in `Retiring` for later retries.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn drain_retiring_client_roots_with(
+        &mut self,
+        target_client: Option<u32>,
+        unrelated_budget: usize,
+        mut free_fn: impl FnMut(&mut Self, u32) -> Result<NvStatus, (NvStatus, bool)>,
+    ) {
+        if let Some(target) = target_client {
+            if let Some(idx) = self
+                .client_roots
+                .iter()
+                .position(|s| s.state != ClientRootState::Empty && s.client == target)
+            {
+                let res = free_fn(self, target);
+                if Self::is_root_free_confirmed(res) {
+                    self.client_roots[idx] = ClientRootSlot::empty();
+                } else {
+                    self.client_roots[idx].state = ClientRootState::Retiring;
+                }
+            }
+        }
+        if unrelated_budget == 0 {
+            return;
+        }
+        let n = self.client_roots.len();
+        let start = self.client_root_retry_cursor % n;
+        let mut attempts = 0usize;
+        for step in 0..n {
+            if attempts >= unrelated_budget {
+                break;
+            }
+            let idx = (start + step) % n;
+            let slot = self.client_roots[idx];
+            if slot.state != ClientRootState::Retiring || target_client == Some(slot.client) {
+                continue;
+            }
+            let res = free_fn(self, slot.client);
+            self.client_root_retry_cursor = (idx + 1) % n;
+            attempts += 1;
+            if Self::is_root_free_confirmed(res) {
+                self.client_roots[idx] = ClientRootSlot::empty();
+            }
+        }
+    }
+
+    /// Lazily allocates `client` as a root (`class = 0x0000`, `NV0000_ALLOC_PARAMETERS`) on
+    /// GSP-RM before forwarding its first device (`0x0080`) allocation, preserving ambiguous
+    /// post-publication failures as `PendingAlloc` so cleanup still frees them.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn ensure_client_root_with<F>(&mut self, client: u32, mut rpc_fn: F) -> Result<(), NvStatus>
+    where
+        F: FnMut(&mut Self, bool, u32, &mut [u8]) -> Result<NvStatus, (NvStatus, bool)>,
+    {
+        if client == 0 {
+            return Err(nv_rs_core::rmapi::status::INVALID_CLIENT);
+        }
+        // Fast path: already confirmed on this session; avoid unrelated retry work under lock.
+        if let Some(slot) = self
+            .client_roots
+            .iter()
+            .find(|s| s.state != ClientRootState::Empty && s.client == client)
+            .copied()
+        {
+            match slot.state {
+                ClientRootState::Confirmed => return Ok(()),
+                ClientRootState::Retiring => {
+                    // Try reconciling this retiring client first before refusing reuse.
+                    let mut empty = [0u8; 0];
+                    let fres = rpc_fn(self, false, client, &mut empty);
+                    if !Self::is_root_free_confirmed(fres) {
+                        return Err(match fres {
+                            Ok(st) => st,
+                            Err((st, _)) => st,
+                        });
+                    }
+                    self.clear_client_root_slot(client);
+                    self.remove_client_subdevices(client);
+                }
+                ClientRootState::PendingAlloc => {
+                    // Previous alloc or forwarded free reply was lost after publish: reconcile by freeing first.
+                    let mut empty = [0u8; 0];
+                    let fres = rpc_fn(self, false, client, &mut empty);
+                    if !Self::is_root_free_confirmed(fres) {
+                        let _ = self.set_client_root_state(client, ClientRootState::Retiring);
+                        return Err(match fres {
+                            Ok(st) => st,
+                            Err((st, _)) => st,
+                        });
+                    }
+                    self.clear_client_root_slot(client);
+                    self.remove_client_subdevices(client);
+                }
+                ClientRootState::Empty => {}
+            }
+        }
+        // If no free slot is available, spend a bounded rotating budget retrying unrelated Retiring roots.
+        if !self
+            .client_roots
+            .iter()
+            .any(|s| s.state == ClientRootState::Empty)
+        {
+            let mut empty = [0u8; 0];
+            self.drain_retiring_client_roots_with(None, Self::CLIENT_ROOT_RETRY_BUDGET, |s, c| {
+                rpc_fn(s, false, c, &mut empty)
+            });
+        }
+        if !self
+            .client_roots
+            .iter()
+            .any(|s| s.state == ClientRootState::Empty)
+        {
+            return Err(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES);
+        }
+        let mut root_params = [0u8; 120];
+        idx::put_u32(&mut root_params, 0, client);
+        idx::put_u32(&mut root_params, 4, u32::MAX);
+        idx::copy(&mut root_params[8..17], b"nvidia_rs");
+        match rpc_fn(self, true, client, &mut root_params) {
+            Ok(NvStatus::OK) => {
+                let _ = self.set_client_root_state(client, ClientRootState::Confirmed);
+                Ok(())
+            }
+            Ok(NvStatus(0x65)) => {
+                let _ = self.set_client_root_state(client, ClientRootState::PendingAlloc);
+                Err(NvStatus(0x65))
+            }
+            Ok(st) => Err(st),
+            Err((st, published)) => {
+                if published {
+                    let _ = self.set_client_root_state(client, ClientRootState::PendingAlloc);
+                }
+                Err(st)
+            }
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn ensure_client_root(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+    ) -> Result<(), NvStatus> {
+        self.ensure_client_root_with(client, |s, is_alloc, c, params| {
+            if is_alloc {
+                s.rm_alloc_staged(
+                    cmdq, msgq, scratch, tx_buf, rx_buf, c, 0, c, 0x0000, params,
+                )
+            } else {
+                s.rm_free_staged(cmdq, msgq, scratch, tx_buf, rx_buf, c, c)
+            }
+        })
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
     fn free_access_bits(
         &mut self,
         generation: u64,
         handle: u32,
         retiring: bool,
-        send: impl FnMut(&mut Self, u32, u32) -> NvStatus,
+        send: impl FnMut(&mut Self, u32, u32) -> Result<NvStatus, NvStatus>,
     ) -> NvStatus {
         if generation == 0 || self.session_gen != generation {
             return NvStatus::OK;
@@ -1865,15 +2513,18 @@ impl LiveGspSession {
     fn free_access_bits_owner(
         &mut self,
         index: usize,
-        mut send: impl FnMut(&mut Self, u32, u32) -> NvStatus,
+        mut send: impl FnMut(&mut Self, u32, u32) -> Result<NvStatus, NvStatus>,
     ) -> NvStatus {
         let (handle, client) = self.access_bits_owners[index];
-        let status = send(self, client, handle);
-        if status == NvStatus::OK {
-            self.access_bits_owners[index] = (0, 0);
-            self.access_bits_pending_free &= !(1 << index);
+        match send(self, client, handle) {
+            Ok(st) if Self::is_free_status_confirmed(st) => {
+                self.access_bits_owners[index] = (0, 0);
+                self.access_bits_pending_free &= !(1 << index);
+                NvStatus::OK
+            }
+            Ok(st) => st,
+            Err(st) => st,
         }
-        status
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -1963,6 +2614,47 @@ impl LiveGspSession {
     #[inline(never)]
     fn teardown(&mut self) -> bool {
         let was_active = self.is_active();
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.ga102_runtime.is_some() {
+            if was_active && !self.workspace.is_null() && self.ce_scrub.scrub_ce.client != 0 {
+                let sc_client = self.ce_scrub.scrub_ce.client;
+                self.ce_scrub.scrub_ce.active = false;
+                self.ce_scrub.scrub_ce.client = 0;
+                let ws = unsafe { &mut *self.workspace };
+                let _ = self.rm_free_staged(
+                    &mut ws.cmdq,
+                    &mut ws.msgq,
+                    &mut ws.scratch,
+                    &mut ws.tx_payload,
+                    &mut ws.rx_payload,
+                    sc_client,
+                    sc_client,
+                );
+            }
+            let rt = self.ga102_runtime.take().unwrap();
+            let ctrl_dma = &mut self.ce_scrub.scrub_ce.ctrl_dma;
+            let clean = rt.teardown(|dma| {
+                if let Some(b) = ctrl_dma.take() {
+                    b.release(dma);
+                }
+            });
+            self.clear_dma_descriptors();
+            self.ce_scrub.reset();
+            if !self.workspace.is_null() {
+                let raw = self.workspace;
+                self.workspace = ptr::null_mut();
+                let _ = unsafe { nv_rs_clock_store_free(raw.cast()) };
+            }
+            if was_active {
+                unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id) };
+            }
+            self.clear_subdevices();
+            self.active.store(0, Ordering::Release);
+            self.session_gen = 0;
+            self.gpu_id = 0;
+            self.pci = ptr::null_mut();
+            return clean;
+        }
         if was_active && !self.pci.is_null() && !self.workspace.is_null() {
             let queue = match (
                 self.dma.as_mut(),
@@ -2094,6 +2786,10 @@ impl LiveGspSession {
     #[inline(never)]
     fn quarantine_skipped(&mut self) {
         let was_active = self.is_active();
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(rt) = self.ga102_runtime.take() {
+            rt.quarantine_skipped();
+        }
         if let Some(dma) = self.dma.take() {
             dma.retire();
         }
@@ -2274,6 +2970,76 @@ impl GspSessionPool {
         slot.msgq_dma = Some(msgq_dma);
         let error = unsafe {
             crate::pci::nv_rs_pci_store_u32_release_for_gen(pci, slot.active.as_ptr(), 1, suspend_gen)
+        };
+        if error != 0 {
+            slot.quarantine_skipped();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    #[inline(never)]
+    fn install_ga102_runtime(
+        &mut self,
+        runtime: ga102_boot::Ga102RuntimeSession,
+    ) -> Result<(), i32> {
+        let gpu_id = runtime.gpu_id();
+        let pci = runtime.pci();
+        let family = runtime.family();
+        let suspend_gen = runtime.suspend_gen();
+        if let Some(existing) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.is_active() && s.gpu_id == gpu_id)
+        {
+            if !existing.teardown() {
+                NATIVE_DMA_QUARANTINE.record(gpu_id);
+            }
+        }
+        let quarantined = NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id);
+        let invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
+        let slot_opt = if quarantined || invalidated {
+            None
+        } else {
+            self.sessions.iter_mut().find(|s| !s.is_active())
+        };
+        let Some(slot) = slot_opt else {
+            if !runtime.teardown(|_| {}) {
+                NATIVE_DMA_QUARANTINE.record(gpu_id);
+            }
+            return Err(if quarantined {
+                -16
+            } else if invalidated {
+                -5
+            } else {
+                -12
+            });
+        };
+        let mut workspace = match HeapWorkspace::allocate() {
+            Ok(ws) => ws,
+            Err(e) => {
+                if !runtime.teardown(|_| {}) {
+                    NATIVE_DMA_QUARANTINE.record(gpu_id);
+                }
+                return Err(e);
+            }
+        };
+        workspace.as_mut().legacy_objects.clear();
+        slot.gpu_id = gpu_id;
+        slot.pci = pci;
+        slot.family = family;
+        slot.session_gen = next_gsp_session_gen();
+        slot.clear_subdevices();
+        slot.workspace = workspace.into_raw();
+        slot.ga102_runtime = Some(runtime);
+        let error = unsafe {
+            crate::pci::nv_rs_pci_store_u32_release_for_gen(
+                pci,
+                slot.active.as_ptr(),
+                1,
+                suspend_gen,
+            )
         };
         if error != 0 {
             slot.quarantine_skipped();
@@ -2620,26 +3386,13 @@ pub(crate) fn access_bits_buf_alloc(
     let Some(owner_slot) = session.access_bits_owners.iter().position(|&(h, _)| h == 0) else {
         return Err(NvStatus(0x1a));
     };
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
-    let mut host = GspPciHost {
-        pci: session.pci,
-        reg_save_area: [0; 8],
-        queue,
-    };
     let ws = unsafe { &mut *session.workspace };
-    let alloc_params =
-        unsafe { &mut (&mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH))[..NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES] };
+    let alloc_params = unsafe {
+        &mut (&mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH))[..NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES]
+    };
     idx::zero(alloc_params);
     session.access_bits_owners[owner_slot] = (handle, client);
-    let (st, copied_back) = match session.engine.rm_alloc_with_copyback(
-        &mut host,
+    let (st, copied_back) = match session.rm_alloc_with_copyback_staged(
         &mut ws.cmdq,
         &mut ws.msgq,
         &mut ws.scratch,
@@ -2652,12 +3405,12 @@ pub(crate) fn access_bits_buf_alloc(
         alloc_params,
     ) {
         Ok(res) => res,
-        Err(st) => {
-            if st == NvStatus(0x65) {
-                // Best-effort cleanup of a timed-out post-publication allocation so the
-                // GSP-RM object and owner slot are not leaked.
-                let _ = session.engine.rm_free_staged(
-                    &mut host,
+        Err((st, published)) => {
+            if published {
+                // Best-effort cleanup of a post-publication failure; keep owner_slot marked
+                // pending-free unless firmware confirms destruction so retry_access_bits_frees
+                // can reclaim any leaked object.
+                let free_res = session.rm_free_staged(
                     &mut ws.cmdq,
                     &mut ws.msgq,
                     &mut ws.scratch,
@@ -2666,8 +3419,16 @@ pub(crate) fn access_bits_buf_alloc(
                     client,
                     handle,
                 );
+                if LiveGspSession::is_root_free_confirmed(free_res) {
+                    session.access_bits_owners[owner_slot] = (0, 0);
+                    session.access_bits_pending_free &= !(1 << owner_slot);
+                } else {
+                    session.access_bits_pending_free |= 1 << owner_slot;
+                    crate::uvm_interface_ffi::schedule_retirement_retry(true);
+                }
+            } else {
+                session.access_bits_owners[owner_slot] = (0, 0);
             }
-            session.access_bits_owners[owner_slot] = (0, 0);
             return Err(st);
         }
     };
@@ -2676,8 +3437,7 @@ pub(crate) fn access_bits_buf_alloc(
         return Err(st);
     }
     if copied_back < NV_VIDMEM_ACCESS_BIT_ALLOC_BYTES {
-        let _ = session.engine.rm_free_staged(
-            &mut host,
+        let free_res = session.rm_free_staged(
             &mut ws.cmdq,
             &mut ws.msgq,
             &mut ws.scratch,
@@ -2686,7 +3446,13 @@ pub(crate) fn access_bits_buf_alloc(
             client,
             handle,
         );
-        session.access_bits_owners[owner_slot] = (0, 0);
+        if LiveGspSession::is_root_free_confirmed(free_res) {
+            session.access_bits_owners[owner_slot] = (0, 0);
+            session.access_bits_pending_free &= !(1 << owner_slot);
+        } else {
+            session.access_bits_pending_free |= 1 << owner_slot;
+            crate::uvm_interface_ffi::schedule_retirement_retry(true);
+        }
         return Err(NV_ERR_INVALID_STATE);
     }
     if let Some(d) = dirty_out {
@@ -2754,44 +3520,33 @@ pub(crate) fn access_bits_buf_free_for_session(
 
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 #[inline(never)]
-fn send_access_bits_free(session: &mut LiveGspSession, client: u32, handle: u32) -> NvStatus {
+fn send_access_bits_free(
+    session: &mut LiveGspSession,
+    client: u32,
+    handle: u32,
+) -> Result<NvStatus, NvStatus> {
     if session.pci.is_null() || session.workspace.is_null() {
-        return NV_ERR_INVALID_STATE;
+        return Err(NV_ERR_INVALID_STATE);
     }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
-    let mut host = GspPciHost {
-        pci: session.pci,
-        reg_save_area: [0; 8],
-        queue,
-    };
     let ws = unsafe { &mut *session.workspace };
-    match session.engine.rm_free_staged(
-        &mut host,
-        &mut ws.cmdq,
-        &mut ws.msgq,
-        &mut ws.scratch,
-        &mut ws.tx_payload,
-        &mut ws.rx_payload,
-        client,
-        handle,
-    ) {
-        Ok(st) => st,
-        Err((st, _)) => st,
-    }
+    session
+        .rm_free_staged(
+            &mut ws.cmdq,
+            &mut ws.msgq,
+            &mut ws.scratch,
+            &mut ws.tx_payload,
+            &mut ws.rx_payload,
+            client,
+            handle,
+        )
+        .map_err(|(st, _)| st)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 fn retry_access_bits_frees(
     sessions: &mut [LiveGspSession],
     cursor: &mut usize,
-    mut send: impl FnMut(&mut LiveGspSession, u32, u32) -> NvStatus,
+    mut send: impl FnMut(&mut LiveGspSession, u32, u32) -> Result<NvStatus, NvStatus>,
 ) -> bool {
     let slots = sessions.len() * ACCESS_BITS_OWNER_SLOTS;
     let mut attempts = 0;
@@ -2862,9 +3617,10 @@ impl TestAccessBitsSessionState {
 pub(crate) fn set_test_access_bits_session(state: Option<TestAccessBitsSessionState>) {
     TEST_ACCESS_BITS_SESSION.with_borrow_mut(|previous| {
         *previous = state.map(|state| {
-            let retained = previous.take().map(|(session, _, cursor)| (session, cursor)).filter(|(s, _)| {
-                s.gpu_id == state.gpu_id && s.session_gen == state.session_gen
-            });
+            let retained = previous
+                .take()
+                .map(|(session, _, cursor)| (session, cursor))
+                .filter(|(s, _)| s.gpu_id == state.gpu_id && s.session_gen == state.session_gen);
             let (session, cursor) = retained.unwrap_or_else(|| {
                 let mut session = LiveGspSession::empty();
                 session.active.store(1, Ordering::Relaxed);
@@ -2893,10 +3649,15 @@ pub(crate) fn access_bits_buf_free_for_session(
     retiring: bool,
 ) -> NvStatus {
     TEST_ACCESS_BITS_SESSION.with_borrow_mut(|slot| {
-        let Some((session, state, _)) = slot.as_mut().filter(|(session, _, _)| session.gpu_id == gpu_id) else {
+        let Some((session, state, _)) = slot
+            .as_mut()
+            .filter(|(session, _, _)| session.gpu_id == gpu_id)
+        else {
             return NvStatus::OK;
         };
-        session.free_access_bits(session_gen, handle, retiring, |s, c, h| state.send_free(s, c, h))
+        session.free_access_bits(session_gen, handle, retiring, |s, c, h| {
+            Ok(state.send_free(s, c, h))
+        })
     })
 }
 
@@ -2904,7 +3665,9 @@ pub(crate) fn access_bits_buf_free_for_session(
 pub(crate) fn retry_access_bits_buf_frees() -> bool {
     TEST_ACCESS_BITS_SESSION.with_borrow_mut(|slot| {
         slot.as_mut().is_some_and(|(session, state, cursor)| {
-            retry_access_bits_frees(core::slice::from_mut(session), cursor, |s, c, h| state.send_free(s, c, h))
+            retry_access_bits_frees(core::slice::from_mut(session), cursor, |s, c, h| {
+                Ok(state.send_free(s, c, h))
+            })
         })
     })
 }
@@ -2939,26 +3702,12 @@ pub(crate) fn access_bits_buf_dump(
     else {
         return Err(NvStatus(0x3a)); // NV_ERR_INVALID_OBJECT_HANDLE
     };
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
-    let mut host = GspPciHost {
-        pci: session.pci,
-        reg_save_area: [0; 8],
-        queue,
-    };
     let ws = unsafe { &mut *session.workspace };
     let params = unsafe { &mut *ptr::addr_of_mut!(ACCESS_BITS_DUMP_SCRATCH) };
     idx::zero(params);
     // `ctrlc763.h`: +0x00 bMetadata (0), +0x04 op_enum (mode).
     idx::put_u32(params, 0x04, mode);
-    let (st, copied_back) = session.engine.rm_control_with_copyback(
-        &mut host,
+    let (st, copied_back) = session.rm_control_with_copyback(
         &mut ws.cmdq,
         &mut ws.msgq,
         &mut ws.scratch,
@@ -3034,18 +3783,40 @@ pub(crate) fn is_live_subdevice(client: u32, gpu_id: u32, handle: u32) -> bool {
 /// GSP sessions when the owning RMAPI file closes.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn remove_client_tracking(client: u32) {
+    remove_client_tracking_except(client, None);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn remove_client_tracking_except(client: u32, skip_gpu_id: Option<u32>) {
     if client == 0 {
         return;
     }
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for session in pool.sessions.iter_mut() {
-        if !session.is_active() {
+        if !session.is_active() || skip_gpu_id == Some(session.gpu_id) {
             continue;
         }
         session.remove_client_subdevices(client);
         if !session.workspace.is_null() {
             let ws = unsafe { &mut *session.workspace };
             ws.legacy_objects.remove_client(client);
+            if !session.pci.is_null() {
+                session.drain_retiring_client_roots_with(
+                    Some(client),
+                    LiveGspSession::CLIENT_ROOT_RETRY_BUDGET,
+                    |s, c| {
+                        s.rm_free_staged(
+                            &mut ws.cmdq,
+                            &mut ws.msgq,
+                            &mut ws.scratch,
+                            &mut ws.tx_payload,
+                            &mut ws.rx_payload,
+                            c,
+                            c,
+                        )
+                    },
+                );
+            }
         }
     }
 }
@@ -3250,15 +4021,95 @@ fn is_ambiguous_rm_control_result(res: &Result<NvStatus, (NvStatus, bool)>) -> b
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+trait RmControlCaller {
+    fn rm_control_staged(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, (NvStatus, bool)>;
+
+    fn rm_control(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        self.rm_control_staged(client, object, cmd, params)
+            .map_err(|(st, _)| st)
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+struct EngineControlCaller<'a, H: SequencerHost> {
+    engine: &'a mut GspRpcEngine,
+    host: &'a mut H,
+    cmdq: &'a mut [u8],
+    msgq: &'a mut [u8],
+    scratch: &'a mut [u8],
+    tx_payload: &'a mut [u8],
+    rx_payload: &'a mut [u8],
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+impl<H: SequencerHost> RmControlCaller for EngineControlCaller<'_, H> {
+    fn rm_control_staged(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, (NvStatus, bool)> {
+        self.engine.rm_control_staged(
+            self.host,
+            self.cmdq,
+            self.msgq,
+            self.scratch,
+            self.tx_payload,
+            self.rx_payload,
+            client,
+            object,
+            cmd,
+            params,
+        )
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct SessionControlCaller<'a> {
+    session: &'a mut LiveGspSession,
+    ws: &'a mut GspWorkspace,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RmControlCaller for SessionControlCaller<'_> {
+    fn rm_control_staged(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<NvStatus, (NvStatus, bool)> {
+        self.session.rm_control_staged(
+            &mut self.ws.cmdq,
+            &mut self.ws.msgq,
+            &mut self.ws.scratch,
+            &mut self.ws.tx_payload,
+            &mut self.ws.rx_payload,
+            client,
+            object,
+            cmd,
+            params,
+        )
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[allow(clippy::too_many_arguments)]
-fn apply_tsg_policy_with_host<H: SequencerHost>(
-    engine: &mut GspRpcEngine,
-    host: &mut H,
-    cmdq: &mut [u8],
-    msgq: &mut [u8],
-    scratch: &mut [u8],
-    tx_payload: &mut [u8],
-    rx_payload: &mut [u8],
+fn apply_tsg_policy_with_caller(
+    caller: &mut impl RmControlCaller,
     client: u32,
     tsg_handle: u32,
     policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
@@ -3275,13 +4126,7 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
     let mut sched_outcome = SchedSyncOutcome::Applied;
     if sched_now {
         let mut il = (policy.interleave as u32).to_le_bytes();
-        let r_il = engine.rm_control_staged(
-            host,
-            cmdq,
-            msgq,
-            scratch,
-            tx_payload,
-            rx_payload,
+        let r_il = caller.rm_control_staged(
             client,
             tsg_handle,
             nv_rs_core::gpu_nice::CMD_TSG_SET_INTERLEAVE_LEVEL,
@@ -3328,13 +4173,7 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
 
         if sched_outcome == SchedSyncOutcome::Applied {
             let mut ts = policy.timeslice_us.to_le_bytes();
-            let r_ts = engine.rm_control(
-                host,
-                cmdq,
-                msgq,
-                scratch,
-                tx_payload,
-                rx_payload,
+            let r_ts = caller.rm_control(
                 client,
                 tsg_handle,
                 nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
@@ -3387,13 +4226,7 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
                 pr[1] = 1; // bManualTimeout = NV_TRUE
                 idx::put_u32(&mut pr, 4, 5_000);
             }
-            let r_pr = engine.rm_control_staged(
-                host,
-                cmdq,
-                msgq,
-                scratch,
-                tx_payload,
-                rx_payload,
+            let r_pr = caller.rm_control_staged(
                 client,
                 tsg_handle,
                 nv_rs_core::gpu_nice::CMD_TSG_PREEMPT,
@@ -3421,12 +4254,54 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
     (sched_outcome, preempt_outcome, false)
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[allow(clippy::too_many_arguments)]
+fn apply_tsg_policy_with_host<H: SequencerHost>(
+    engine: &mut GspRpcEngine,
+    host: &mut H,
+    cmdq: &mut [u8],
+    msgq: &mut [u8],
+    scratch: &mut [u8],
+    tx_payload: &mut [u8],
+    rx_payload: &mut [u8],
+    client: u32,
+    tsg_handle: u32,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    sched_now: bool,
+    preempt_now: bool,
+    preempt_wait: bool,
+    note_err: impl FnMut(u32),
+) -> (
+    nv_rs_core::gpu_nice::SchedSyncOutcome,
+    nv_rs_core::gpu_nice::PreemptSyncOutcome,
+    bool,
+) {
+    let mut caller = EngineControlCaller {
+        engine,
+        host,
+        cmdq,
+        msgq,
+        scratch,
+        tx_payload,
+        rx_payload,
+    };
+    apply_tsg_policy_with_caller(
+        &mut caller,
+        client,
+        tsg_handle,
+        policy,
+        sched_now,
+        preempt_now,
+        preempt_wait,
+        note_err,
+    )
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn apply_tsg_policy_gsp_session(
-    engine: &mut GspRpcEngine,
-    host: &mut GspPciHost,
+    session: &mut LiveGspSession,
     ws: &mut GspWorkspace,
     client: u32,
     tsg_handle: u32,
@@ -3439,15 +4314,10 @@ fn apply_tsg_policy_gsp_session(
     nv_rs_core::gpu_nice::PreemptSyncOutcome,
     bool,
 ) {
-    let pci = host.pci;
-    apply_tsg_policy_with_host(
-        engine,
-        host,
-        &mut ws.cmdq,
-        &mut ws.msgq,
-        &mut ws.scratch,
-        &mut ws.tx_payload,
-        &mut ws.rx_payload,
+    let pci = session.pci;
+    let mut caller = SessionControlCaller { session, ws };
+    apply_tsg_policy_with_caller(
+        &mut caller,
         client,
         tsg_handle,
         policy,
@@ -3460,14 +4330,8 @@ fn apply_tsg_policy_gsp_session(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(clippy::too_many_arguments)]
-fn apply_channel_preempt_mode_with_host<H: SequencerHost>(
-    engine: &mut GspRpcEngine,
-    host: &mut H,
-    cmdq: &mut [u8],
-    msgq: &mut [u8],
-    scratch: &mut [u8],
-    tx_payload: &mut [u8],
-    rx_payload: &mut [u8],
+fn apply_channel_preempt_mode_with_caller(
+    caller: &mut impl RmControlCaller,
     client: u32,
     subdevice_handle: u32,
     channel_handle: u32,
@@ -3497,13 +4361,7 @@ fn apply_channel_preempt_mode_with_host<H: SequencerHost>(
         idx::put_u32(&mut p, 0, 1); // CILP_SET
         idx::put_u32(&mut p, 4, channel_handle);
         idx::put_u32(&mut p, 12, policy.compute_preempt_mode as u32);
-        let r = engine.rm_control_staged(
-            host,
-            cmdq,
-            msgq,
-            scratch,
-            tx_payload,
-            rx_payload,
+        let r = caller.rm_control_staged(
             client,
             subdevice_handle,
             nv_rs_core::gpu_nice::CMD_GR_SET_CTXSW_PREEMPTION_MODE,
@@ -3547,13 +4405,7 @@ fn apply_channel_preempt_mode_with_host<H: SequencerHost>(
         idx::put_u32(&mut p, 0, 2); // GFXP_SET
         idx::put_u32(&mut p, 4, channel_handle);
         idx::put_u32(&mut p, 8, policy.gfx_preempt_mode as u32);
-        let r = engine.rm_control_staged(
-            host,
-            cmdq,
-            msgq,
-            scratch,
-            tx_payload,
-            rx_payload,
+        let r = caller.rm_control_staged(
             client,
             subdevice_handle,
             nv_rs_core::gpu_nice::CMD_GR_SET_CTXSW_PREEMPTION_MODE,
@@ -3592,12 +4444,58 @@ fn apply_channel_preempt_mode_with_host<H: SequencerHost>(
     (gfx_res, compute_res, false)
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+#[allow(clippy::too_many_arguments)]
+fn apply_channel_preempt_mode_with_host<H: SequencerHost>(
+    engine: &mut GspRpcEngine,
+    host: &mut H,
+    cmdq: &mut [u8],
+    msgq: &mut [u8],
+    scratch: &mut [u8],
+    tx_payload: &mut [u8],
+    rx_payload: &mut [u8],
+    client: u32,
+    subdevice_handle: u32,
+    channel_handle: u32,
+    applied_gfx: Option<nv_rs_core::gpu_nice::GfxPreemptMode>,
+    applied_compute: Option<nv_rs_core::gpu_nice::ComputePreemptMode>,
+    applied_gfx_unknown: bool,
+    applied_compute_unknown: bool,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    note_err: impl FnMut(u32),
+) -> (
+    Option<nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::GfxPreemptMode>>,
+    Option<nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::ComputePreemptMode>>,
+    bool,
+) {
+    let mut caller = EngineControlCaller {
+        engine,
+        host,
+        cmdq,
+        msgq,
+        scratch,
+        tx_payload,
+        rx_payload,
+    };
+    apply_channel_preempt_mode_with_caller(
+        &mut caller,
+        client,
+        subdevice_handle,
+        channel_handle,
+        applied_gfx,
+        applied_compute,
+        applied_gfx_unknown,
+        applied_compute_unknown,
+        policy,
+        note_err,
+    )
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn apply_channel_preempt_mode_gsp_session(
-    engine: &mut GspRpcEngine,
-    host: &mut GspPciHost,
+    session: &mut LiveGspSession,
     ws: &mut GspWorkspace,
     client: u32,
     subdevice_handle: u32,
@@ -3612,15 +4510,10 @@ fn apply_channel_preempt_mode_gsp_session(
     Option<nv_rs_core::gpu_nice::ChannelModeWriteResult<nv_rs_core::gpu_nice::ComputePreemptMode>>,
     bool,
 ) {
-    let pci = host.pci;
-    apply_channel_preempt_mode_with_host(
-        engine,
-        host,
-        &mut ws.cmdq,
-        &mut ws.msgq,
-        &mut ws.scratch,
-        &mut ws.tx_payload,
-        &mut ws.rx_payload,
+    let pci = session.pci;
+    let mut caller = SessionControlCaller { session, ws };
+    apply_channel_preempt_mode_with_caller(
+        &mut caller,
         client,
         subdevice_handle,
         channel_handle,
@@ -3664,24 +4557,10 @@ pub(crate) fn apply_gpu_nice_sync(
             false,
         );
     }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
-    let mut host = GspPciHost {
-        pci: session.pci,
-        reg_save_area: [0; 8],
-        queue,
-    };
     let ws = unsafe { &mut *session.workspace };
     if action.free_pending {
         let mut probe = [0u8; 8];
-        let probe_res = session.engine.rm_control_staged(
-            &mut host,
+        let probe_res = session.rm_control_staged(
             &mut ws.cmdq,
             &mut ws.msgq,
             &mut ws.scratch,
@@ -3730,8 +4609,7 @@ pub(crate) fn apply_gpu_nice_sync(
     }
     let (sched_outcome, preempt_outcome, timed_out) = if action.sched_now || action.preempt_now {
         apply_tsg_policy_gsp_session(
-            &mut session.engine,
-            &mut host,
+            session,
             ws,
             action.client,
             action.handle,
@@ -3789,8 +4667,7 @@ pub(crate) fn apply_gpu_nice_sync(
                     if needs_ch {
                         let (gfx_res, compute_res, ch_timed_out) =
                             apply_channel_preempt_mode_gsp_session(
-                                &mut session.engine,
-                                &mut host,
+                                session,
                                 ws,
                                 action.client,
                                 action.subdevice_handle,
@@ -3850,29 +4727,17 @@ pub fn forward_escape(
     if !session.is_active() || session.pci.is_null() || session.workspace.is_null() {
         return None;
     }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
-    let mut host = GspPciHost {
-        pci: session.pci,
-        reg_save_area: [0; 8],
-        queue,
-    };
     let ws = unsafe { &mut *session.workspace };
     #[cfg_attr(nv_rs_edu_guest, allow(unused_mut))]
     let mut needs_nice_drain = false;
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut retire_sibling_client: Option<u32> = None;
     let status = match escape {
         // NV_ESC_RM_FREE (0x29, 0x10 bytes: hRoot, hObjectParent, hObjectOld, status)
         0x29 if top.len() >= 0x10 => {
             let client = idx::u32(top, 0);
             let object = idx::u32(top, 8);
-            let rpc_res = session.engine.rm_free_staged(
-                &mut host,
+            let rpc_res = session.rm_free_staged(
                 &mut ws.cmdq,
                 &mut ws.msgq,
                 &mut ws.scratch,
@@ -3885,9 +4750,11 @@ pub fn forward_escape(
             match &rpc_res {
                 Ok(NvStatus::OK) => {
                     if object == client {
+                        session.clear_client_root_slot(client);
                         session.remove_client_subdevices(client);
                         ws.legacy_objects.remove_client(client);
                         unsafe { crate::rmapi_node::on_gsp_client_free(client) };
+                        retire_sibling_client = Some(client);
                     } else {
                         ws.legacy_objects
                             .remove_subtree(client, object, |obj, _cls| {
@@ -3900,6 +4767,12 @@ pub fn forward_escape(
                 }
                 res if is_ambiguous_rm_control_result(res) => {
                     if object == client {
+                        // Forwarded root FREE may have destroyed the root in firmware; mark it
+                        // PendingAlloc so a subsequent device alloc reconciles before reuse.
+                        if session.has_confirmed_client_root(client) {
+                            let _ = session
+                                .set_client_root_state(client, ClientRootState::PendingAlloc);
+                        }
                         unsafe { crate::rmapi_node::on_gsp_client_free_pending(client) };
                     } else {
                         ws.legacy_objects
@@ -3955,8 +4828,7 @@ pub fn forward_escape(
                         let mut p = eff_level.to_le_bytes();
                         #[cfg(not(nv_rs_edu_guest))]
                         let st = {
-                            let rpc_res = session.engine.rm_control_staged(
-                                &mut host,
+                            let rpc_res = session.rm_control_staged(
                                 &mut ws.cmdq,
                                 &mut ws.msgq,
                                 &mut ws.scratch,
@@ -3994,9 +4866,7 @@ pub fn forward_escape(
                         };
                         #[cfg(nv_rs_edu_guest)]
                         let st = session
-                            .engine
                             .rm_control(
-                                &mut host,
                                 &mut ws.cmdq,
                                 &mut ws.msgq,
                                 &mut ws.scratch,
@@ -4016,8 +4886,7 @@ pub fn forward_escape(
                     u64::from(idx::u32(params, 0)) | (u64::from(idx::u32(params, 4)) << 32);
                 #[cfg(not(nv_rs_edu_guest))]
                 let st = {
-                    let rpc_res = session.engine.rm_control_staged(
-                        &mut host,
+                    let rpc_res = session.rm_control_staged(
                         &mut ws.cmdq,
                         &mut ws.msgq,
                         &mut ws.scratch,
@@ -4048,9 +4917,7 @@ pub fn forward_escape(
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let st = session
-                    .engine
                     .rm_control(
-                        &mut host,
                         &mut ws.cmdq,
                         &mut ws.msgq,
                         &mut ws.scratch,
@@ -4070,8 +4937,7 @@ pub fn forward_escape(
                     let h_channel = idx::u32(params, 4);
                     let gfxp_mode = idx::u32(params, 8);
                     let cilp_mode = idx::u32(params, 12);
-                    let rpc_res = session.engine.rm_control_staged(
-                        &mut host,
+                    let rpc_res = session.rm_control_staged(
                         &mut ws.cmdq,
                         &mut ws.msgq,
                         &mut ws.scratch,
@@ -4113,9 +4979,7 @@ pub fn forward_escape(
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let st = session
-                    .engine
                     .rm_control(
-                        &mut host,
                         &mut ws.cmdq,
                         &mut ws.msgq,
                         &mut ws.scratch,
@@ -4130,9 +4994,7 @@ pub fn forward_escape(
                 st
             } else {
                 session
-                    .engine
                     .rm_control(
-                        &mut host,
                         &mut ws.cmdq,
                         &mut ws.msgq,
                         &mut ws.scratch,
@@ -4157,9 +5019,7 @@ pub fn forward_escape(
             let status_off = if top.len() >= 0x30 { 40 } else { 28 };
             let st = if class == 0x0000 || class == 0x0041 {
                 session
-                    .engine
                     .alloc_root(
-                        &mut host,
                         &mut ws.cmdq,
                         &mut ws.msgq,
                         &mut ws.scratch,
@@ -4203,6 +5063,23 @@ pub fn forward_escape(
                 } else {
                     false
                 };
+                #[cfg(not(nv_rs_edu_guest))]
+                if class == 0x0080 {
+                    if let Err(st) = session.ensure_client_root(
+                        &mut ws.cmdq,
+                        &mut ws.msgq,
+                        &mut ws.scratch,
+                        &mut ws.tx_payload,
+                        &mut ws.rx_payload,
+                        client,
+                    ) {
+                        if device_mirror_inserted {
+                            unsafe { crate::rmapi_node::rollback_gsp_device_mirror(client, object) };
+                        }
+                        idx::put_u32(top, status_off, st.0);
+                        return Some(st);
+                    }
+                }
                 // When an R580 GSP-RM session receives a 376-byte R620 `NV_CHANNEL_ALLOC_PARAMS`,
                 // translate it into the 368-byte R580 layout in `ws.payload_page` (unused after
                 // boot) and map the returned `cid` back to R620 +0x8c. R620 GSP-RM sessions and
@@ -4210,7 +5087,47 @@ pub fn forward_escape(
                 let translate_r620_channel = gsp_abi() == GspAbiVersion::R580
                     && nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
                     && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
-                let st = if translate_r620_channel {
+                let st = if class == 0x0080 && params.len() >= 16 {
+                    // NV0080_ALLOC_PARAMETERS: GSP-RM has one device (deviceId = 0); clear
+                    // cross-client share/target handles not mirrored on this GSP session.
+                    let n = params.len().min(ws.payload_page.len());
+                    let dev_p = &mut ws.payload_page[..n];
+                    idx::copy(dev_p, &params[..n]);
+                    idx::put_u32(dev_p, 0, 0);
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        let h_share = idx::u32(dev_p, 4);
+                        if h_share != 0
+                            && h_share != client
+                            && !session.has_confirmed_client_root(h_share)
+                        {
+                            idx::put_u32(dev_p, 4, 0);
+                        }
+                        let h_tgt_cli = idx::u32(dev_p, 8);
+                        if h_tgt_cli != 0 && !session.has_confirmed_client_root(h_tgt_cli) {
+                            idx::put_u32(dev_p, 8, 0);
+                            idx::put_u32(dev_p, 12, 0);
+                        }
+                    }
+                    let st = session
+                        .rm_alloc(
+                            &mut ws.cmdq,
+                            &mut ws.msgq,
+                            &mut ws.scratch,
+                            &mut ws.tx_payload,
+                            &mut ws.rx_payload,
+                            client,
+                            parent,
+                            object,
+                            class,
+                            dev_p,
+                        )
+                        .unwrap_or_else(|e| e);
+                    if st == NvStatus::OK {
+                        idx::copy(&mut params[..n], dev_p);
+                    }
+                    st
+                } else if translate_r620_channel {
                     let v580 = &mut ws.payload_page
                         [..nv_rs_core::rmapi::r620_translate::SIZE_580_CHANNEL_ALLOC];
                     match nv_rs_core::rmapi::r620_translate::channel_alloc_r620_to_580(params, v580)
@@ -4218,9 +5135,7 @@ pub fn forward_escape(
                         Err(code) => NvStatus(code),
                         Ok(()) => {
                             let st = session
-                                .engine
                                 .rm_alloc(
-                                    &mut host,
                                     &mut ws.cmdq,
                                     &mut ws.msgq,
                                     &mut ws.scratch,
@@ -4244,9 +5159,7 @@ pub fn forward_escape(
                     }
                 } else {
                     session
-                        .engine
                         .rm_alloc(
-                            &mut host,
                             &mut ws.cmdq,
                             &mut ws.msgq,
                             &mut ws.scratch,
@@ -4297,8 +5210,7 @@ pub fn forward_escape(
                             )
                         } {
                             let (sched_outcome, _, _) = apply_tsg_policy_gsp_session(
-                                &mut session.engine,
-                                &mut host,
+                                session,
                                 ws,
                                 client,
                                 object,
@@ -4342,8 +5254,7 @@ pub fn forward_escape(
                                 };
                                 let (gfx_res, compute_res, _) =
                                     apply_channel_preempt_mode_gsp_session(
-                                        &mut session.engine,
-                                        &mut host,
+                                        session,
                                         ws,
                                         client,
                                         subdev,
@@ -4392,9 +5303,7 @@ pub fn forward_escape(
                 return Some(st);
             }
             let st = session
-                .engine
                 .rm_dup_object(
-                    &mut host,
                     &mut ws.cmdq,
                     &mut ws.msgq,
                     &mut ws.scratch,
@@ -4435,9 +5344,7 @@ pub fn forward_escape(
                 dma_offset: idx::u64(top, 0x28),
             };
             let st = session
-                .engine
                 .map_memory_dma(
-                    &mut host,
                     &mut ws.cmdq,
                     &mut ws.msgq,
                     &mut ws.scratch,
@@ -4454,6 +5361,10 @@ pub fn forward_escape(
         }
         _ => None,
     };
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(client) = retire_sibling_client {
+        remove_client_tracking_except(client, Some(gpu_id));
+    }
     #[cfg(not(nv_rs_edu_guest))]
     if needs_nice_drain {
         unsafe { crate::rmapi_node::drain_pending_gpu_nice_sync() };
@@ -4490,9 +5401,8 @@ fn diagnostic_boot_result(result: Result<(), i32>, dma_released: bool) -> Result
 enum Ga102R620Route {
     /// Run the GA102/GA106 R620 diagnostic bring-up & teardown path (`level < 9`).
     Diagnostic,
-    /// Reject runtime mode (`level >= 9`) because the diagnostic path tears down its
-    /// session and does not install a persistent live `GspRpcSession`.
-    RejectRuntime,
+    /// Boot GA102/GA106 R620 and install a persistent runtime `LiveGspSession` (`level >= 9`).
+    Runtime,
     /// Use the native `boot_gsp_rm` path.
     Native,
 }
@@ -4505,7 +5415,7 @@ const fn ga102_r620_route(
 ) -> Ga102R620Route {
     if matches!(fw_family, GspFirmwareChipFamily::Ga10x) && matches!(abi, GspAbiVersion::R620) {
         if level >= 9 {
-            Ga102R620Route::RejectRuntime
+            Ga102R620Route::Runtime
         } else {
             Ga102R620Route::Diagnostic
         }
@@ -4520,38 +5430,182 @@ enum OpenPrecheck {
     ContinueNative,
 }
 
+/// Per-GPU in-flight boot ownership set (`u64::from(gpu_id) + 1`, `0` = free).
+/// Serializes cold boot across concurrent direct `/dev/nvidia-rs-<bdf>` opens and the
+/// dedicated `nvidia_rs_rtN` runtime worker so two callers never boot the same GPU concurrently.
+#[cfg(not(nv_rs_edu_guest))]
+struct BootInProgressSlot {
+    entries: [AtomicU64; MAX_GSP_SESSIONS],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl BootInProgressSlot {
+    const fn new() -> Self {
+        Self {
+            entries: [const { AtomicU64::new(0) }; MAX_GSP_SESSIONS],
+        }
+    }
+
+    fn try_claim(&self, gpu_id: u32) -> Result<usize, i32> {
+        let key = u64::from(gpu_id) + 1;
+        if self
+            .entries
+            .iter()
+            .any(|e| e.load(Ordering::Acquire) == key)
+        {
+            return Err(-16); // -EBUSY: boot already in progress for this GPU
+        }
+        for (idx, slot) in self.entries.iter().enumerate() {
+            if slot
+                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(idx);
+            }
+        }
+        Err(-16)
+    }
+
+    fn release(&self, idx: usize) {
+        if let Some(slot) = self.entries.get(idx) {
+            slot.store(0, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static GA102_BOOT_IN_PROGRESS: BootInProgressSlot = BootInProgressSlot::new();
+
+#[cfg(not(nv_rs_edu_guest))]
+struct Ga102BootClaim(usize);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for Ga102BootClaim {
+    fn drop(&mut self) {
+        GA102_BOOT_IN_PROGRESS.release(self.0);
+    }
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[inline(never)]
+fn park_ga102_runtime_worker_and_teardown(
+    pci: *mut c_void,
+    gpu_id: u32,
+    boot_claim: Option<Ga102BootClaim>,
+) -> Result<(), i32> {
+    {
+        let _node_guard = NodeLockGuard::acquire();
+        if !has_session_for(gpu_id) {
+            drop(boot_claim);
+            return Err(-5);
+        }
+        let ready_rc = unsafe { nv_rs_runtime_publish_ready(pci) };
+        if ready_rc != 0 {
+            let revoked =
+                unsafe { nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci) };
+            if revoked {
+                let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                if let Some(session) = pool.by_gpu_mut(gpu_id) {
+                    session.quarantine_skipped();
+                    NATIVE_DMA_QUARANTINE.record(gpu_id);
+                }
+            } else {
+                let _ = teardown_gsp_rm(gpu_id);
+            }
+            drop(boot_claim);
+            return Err(ready_rc);
+        }
+        // Session is installed and readiness published; release boot ownership before parking.
+        drop(boot_claim);
+    }
+    // Direct VFS opens (`/dev/nvidia-rs-<bdf>`) leave the installed session live
+    // until PCI remove / PM suspend; only the dedicated `nvidia_rs_rtN` kthread parks
+    // here and tears down when woken by `nv_rs_gpu_owner_runtime_stop`.
+    if !unsafe { nv_rs_is_runtime_worker(pci) } {
+        return Ok(());
+    }
+    unsafe { nv_rs_runtime_wait_stop(pci) };
+    let pm_lost = unsafe { nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci) };
+    if pm_lost {
+        nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+        return Err(-5);
+    }
+    let clean = {
+        let _node_guard = NodeLockGuard::acquire();
+        teardown_gsp_rm(gpu_id)
+    };
+    if clean { Ok(()) } else { Err(-5) }
+}
+
 fn check_quarantine_and_dispatch_ga102_r620(
     gpu_id: u32,
     fw_family: GspFirmwareChipFamily,
     abi: GspAbiVersion,
     level: u32,
     diagnostic_boot: impl FnOnce() -> Result<(), i32>,
+    #[cfg(not(nv_rs_edu_guest))] runtime_boot: impl FnOnce(
+        bool,
+        Option<Ga102BootClaim>,
+    ) -> Result<(), i32>,
+    #[cfg(nv_rs_edu_guest)] runtime_boot: impl FnOnce(bool) -> Result<(), i32>,
 ) -> OpenPrecheck {
     if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
         return OpenPrecheck::Done(Err(-16)); // -EBUSY
     }
-    #[cfg(not(test))]
+    #[cfg(not(nv_rs_edu_guest))]
+    let route = ga102_r620_route(fw_family, abi, level);
+
+    // Check quarantine + already_live + claim per-GPU cold-boot ownership atomically under
+    // `NodeLockGuard` so a direct VFS open and the runtime worker cannot both start a cold boot.
+    #[cfg(not(nv_rs_edu_guest))]
+    let (already_live, boot_claim) = {
+        #[cfg(not(test))]
+        let _node_guard = NodeLockGuard::acquire();
+        if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+            return OpenPrecheck::Done(Err(-16));
+        }
+        let live = level >= 9 && has_session_for(gpu_id);
+        let claim = match route {
+            Ga102R620Route::Diagnostic => match GA102_BOOT_IN_PROGRESS.try_claim(gpu_id) {
+                Ok(idx) => Some(Ga102BootClaim(idx)),
+                Err(e) => return OpenPrecheck::Done(Err(e)),
+            },
+            Ga102R620Route::Runtime if !live => match GA102_BOOT_IN_PROGRESS.try_claim(gpu_id) {
+                Ok(idx) => Some(Ga102BootClaim(idx)),
+                Err(e) => return OpenPrecheck::Done(Err(e)),
+            },
+            _ => None,
+        };
+        (live, claim)
+    };
+    #[cfg(nv_rs_edu_guest)]
     let already_live = {
+        #[cfg(not(test))]
         let _node_guard = NodeLockGuard::acquire();
         if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
             return OpenPrecheck::Done(Err(-16));
         }
         level >= 9 && has_session_for(gpu_id)
     };
-    #[cfg(test)]
-    let already_live = level >= 9 && has_session_for(gpu_id);
-    if already_live {
-        return OpenPrecheck::Done(Ok(()));
-    }
 
     #[cfg(not(nv_rs_edu_guest))]
-    match ga102_r620_route(fw_family, abi, level) {
-        Ga102R620Route::Diagnostic => return OpenPrecheck::Done(diagnostic_boot()),
-        Ga102R620Route::RejectRuntime => return OpenPrecheck::Done(Err(-95)),
+    match route {
+        Ga102R620Route::Diagnostic => {
+            let res = diagnostic_boot();
+            drop(boot_claim);
+            return OpenPrecheck::Done(res);
+        }
+        Ga102R620Route::Runtime => {
+            return OpenPrecheck::Done(runtime_boot(already_live, boot_claim));
+        }
         Ga102R620Route::Native => {}
     }
     #[cfg(nv_rs_edu_guest)]
-    let _ = (fw_family, abi, diagnostic_boot);
+    let _ = (fw_family, abi, diagnostic_boot, runtime_boot);
+
+    if already_live {
+        return OpenPrecheck::Done(Ok(()));
+    }
 
     OpenPrecheck::ContinueNative
 }
@@ -4599,8 +5653,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // just created, publishing a session whose engine is stopped. Never reuse or re-boot a
     // GPU whose prior session is DMA-quarantined.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    if let OpenPrecheck::Done(result) =
-        check_quarantine_and_dispatch_ga102_r620(gpu_id, fw_family, gsp_abi(), level, || {
+    if let OpenPrecheck::Done(result) = check_quarantine_and_dispatch_ga102_r620(
+        gpu_id,
+        fw_family,
+        gsp_abi(),
+        level,
+        || {
             #[cfg(all(not(nv_rs_edu_guest), not(test)))]
             {
                 ga102_boot::boot_ga102_r620_diagnostic(lease, boot_id, level)
@@ -4609,8 +5667,31 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             {
                 Err(-95)
             }
-        })
-    {
+        },
+        #[cfg(not(nv_rs_edu_guest))]
+        |already_live, boot_claim| {
+            #[cfg(not(test))]
+            {
+                if !already_live {
+                    let runtime = ga102_boot::boot_ga102_r620_runtime(lease, boot_id, level)?;
+                    let _node_guard = NodeLockGuard::acquire();
+                    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                    pool.install_ga102_runtime(runtime)?;
+                }
+                park_ga102_runtime_worker_and_teardown(pci, gpu_id, boot_claim)
+            }
+            #[cfg(test)]
+            {
+                let _ = (already_live, boot_claim);
+                Err(-95)
+            }
+        },
+        #[cfg(nv_rs_edu_guest)]
+        |already_live| {
+            let _ = already_live;
+            Err(-95)
+        },
+    ) {
         return result;
     }
 
@@ -4961,12 +6042,27 @@ mod tests {
             let pending = retry_access_bits_frees(&mut sessions, &mut cursor, |session, client, actual| {
                 assert_eq!((session.gpu_id, client, actual), (gpu, gpu + 1, handle));
                 calls += 1;
-                if index == 0 { nv_rs_core::rmapi::status::TIMEOUT } else { NvStatus::OK }
+                if index == 0 {
+                    Ok(nv_rs_core::rmapi::status::TIMEOUT)
+                } else if index == 4 {
+                    // Confirming absence (INVALID_OBJECT_HANDLE) also retires the pending slot.
+                    Ok(nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE)
+                } else {
+                    Ok(NvStatus::OK)
+                }
             });
             assert_eq!(calls, 1);
             assert_eq!(pending, index < 4);
         }
         assert!(sessions.iter().all(|session| session.access_bits_owners.iter().all(|&owner| owner == (0, 0))));
+        // Transport error with INVALID_OBJECT_HANDLE status must NOT clear the slot.
+        sessions[0].access_bits_owners[0] = (99, 1);
+        sessions[0].access_bits_pending_free = 1;
+        let still_pending = retry_access_bits_frees(&mut sessions, &mut cursor, |_, _, _| {
+            Err(nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE)
+        });
+        assert!(still_pending);
+        assert_eq!(sessions[0].access_bits_owners[0], (99, 1));
     }
 
     /// Pure mock BAR0 + sequencer host for unit-testing `GspRpcEngine` round-trips.
@@ -6205,11 +7301,11 @@ mod tests {
         }
         assert_eq!(
             ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R620, 9),
-            Ga102R620Route::RejectRuntime
+            Ga102R620Route::Runtime
         );
         assert_eq!(
             ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R620, 10),
-            Ga102R620Route::RejectRuntime
+            Ga102R620Route::Runtime
         );
         assert_eq!(
             ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R580, 8),
@@ -6237,36 +7333,257 @@ mod tests {
         let gpu_id = 0x0003_0001u32;
 
         // Clean GPU at diagnostic level invokes the GA10x/R620 diagnostic callback.
-        let mut called = false;
+        let mut diag_called = false;
+        let mut rt_called = false;
         let clean_res = check_quarantine_and_dispatch_ga102_r620(
             gpu_id,
             GspFirmwareChipFamily::Ga10x,
             GspAbiVersion::R620,
             8,
             || {
-                called = true;
+                diag_called = true;
+                Ok(())
+            },
+            |_already_live, _claim| {
+                rt_called = true;
                 Ok(())
             },
         );
         assert_eq!(clean_res, OpenPrecheck::Done(Ok(())));
-        assert!(called);
+        assert!(diag_called);
+        assert!(!rt_called);
 
-        // Quarantined GPU at the same diagnostic level returns -EBUSY without calling it.
+        // Clean GPU at runtime level (>= 9) invokes the GA10x/R620 runtime callback with
+        // already_live=false and holds the per-GPU boot claim so a concurrent opener gets -EBUSY.
+        let mut diag_called_rt = false;
+        let mut rt_seen_already_live = None;
+        let mut concurrent_res = None;
+        let runtime_res = check_quarantine_and_dispatch_ga102_r620(
+            gpu_id,
+            GspFirmwareChipFamily::Ga10x,
+            GspAbiVersion::R620,
+            9,
+            || {
+                diag_called_rt = true;
+                Ok(())
+            },
+            |already_live, claim| {
+                rt_seen_already_live = Some(already_live);
+                assert!(claim.is_some());
+                // Concurrent open while boot_claim is held must fail with -EBUSY.
+                concurrent_res = Some(check_quarantine_and_dispatch_ga102_r620(
+                    gpu_id,
+                    GspFirmwareChipFamily::Ga10x,
+                    GspAbiVersion::R620,
+                    9,
+                    || Ok(()),
+                    |_, _| Ok(()),
+                ));
+                drop(claim);
+                Ok(())
+            },
+        );
+        assert_eq!(runtime_res, OpenPrecheck::Done(Ok(())));
+        assert!(!diag_called_rt);
+        assert_eq!(rt_seen_already_live, Some(false));
+        assert_eq!(concurrent_res, Some(OpenPrecheck::Done(Err(-16))));
+
+        // When a session is already live (e.g. from a direct VFS open), the GA10x/R620 runtime
+        // callback is still invoked with already_live=true and no boot claim so a runtime worker
+        // can publish readiness and park without rebooting GSP-RM.
+        unsafe {
+            let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
+            pool.sessions[0].active.store(1, Ordering::Relaxed);
+            pool.sessions[0].gpu_id = gpu_id;
+        }
+        let mut reuse_seen = None;
+        let mut reuse_claim_present = None;
+        let reuse_res = check_quarantine_and_dispatch_ga102_r620(
+            gpu_id,
+            GspFirmwareChipFamily::Ga10x,
+            GspAbiVersion::R620,
+            9,
+            || Ok(()),
+            |already_live, claim| {
+                reuse_seen = Some(already_live);
+                reuse_claim_present = Some(claim.is_some());
+                Ok(())
+            },
+        );
+        unsafe {
+            let pool = &mut *ptr::addr_of_mut!(GSP_SESSIONS);
+            pool.sessions[0].active.store(0, Ordering::Relaxed);
+            pool.sessions[0].gpu_id = 0;
+        }
+        assert_eq!(reuse_res, OpenPrecheck::Done(Ok(())));
+        assert_eq!(reuse_seen, Some(true));
+        assert_eq!(reuse_claim_present, Some(false));
+
+        // Quarantined GPU at either diagnostic or runtime level returns -EBUSY without calling it.
         mark_native_quarantine_for_test(gpu_id);
-        let mut quarantined_called = false;
+        let mut diag_quarantined_called = false;
+        let mut rt_quarantined_called = false;
         let blocked_res = check_quarantine_and_dispatch_ga102_r620(
             gpu_id,
             GspFirmwareChipFamily::Ga10x,
             GspAbiVersion::R620,
             8,
             || {
-                quarantined_called = true;
+                diag_quarantined_called = true;
+                Ok(())
+            },
+            |_, _| {
+                rt_quarantined_called = true;
                 Ok(())
             },
         );
         assert_eq!(blocked_res, OpenPrecheck::Done(Err(-16)));
-        assert!(!quarantined_called);
+        assert!(!diag_quarantined_called);
+        assert!(!rt_quarantined_called);
+
+        let blocked_rt = check_quarantine_and_dispatch_ga102_r620(
+            gpu_id,
+            GspFirmwareChipFamily::Ga10x,
+            GspAbiVersion::R620,
+            9,
+            || {
+                diag_quarantined_called = true;
+                Ok(())
+            },
+            |_, _| {
+                rt_quarantined_called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(blocked_rt, OpenPrecheck::Done(Err(-16)));
+        assert!(!diag_quarantined_called);
+        assert!(!rt_quarantined_called);
 
         reset_native_quarantine_for_test();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn client_root_tracking_reconciles_ambiguous_alloc_and_retries_failed_free() {
+        use nv_rs_core::rmapi::status;
+
+        // Verify named status classification for root FREE confirmation.
+        assert!(LiveGspSession::is_root_free_confirmed(Ok(NvStatus::OK)));
+        assert!(LiveGspSession::is_root_free_confirmed(Ok(
+            status::INVALID_CLIENT
+        )));
+        assert!(LiveGspSession::is_root_free_confirmed(Ok(
+            status::INVALID_OBJECT_HANDLE
+        )));
+        assert!(LiveGspSession::is_root_free_confirmed(Ok(
+            status::OBJECT_NOT_FOUND
+        )));
+        assert!(!LiveGspSession::is_root_free_confirmed(Ok(
+            status::INVALID_PARAM_STRUCT
+        )));
+        assert!(!LiveGspSession::is_root_free_confirmed(Ok(NvStatus(0x65))));
+        assert!(!LiveGspSession::is_root_free_confirmed(Err((
+            NvStatus(0x65),
+            true
+        ))));
+
+        let mut session = LiveGspSession::empty();
+        let c1 = 0xc1d0_0001u32;
+
+        // 1. Pre-publication alloc failure leaves slot untracked.
+        let pre_err = session.ensure_client_root_with(c1, |_, is_alloc, _, _| {
+            if is_alloc {
+                Err((NvStatus(0x28), false))
+            } else {
+                Ok(NvStatus::OK)
+            }
+        });
+        assert_eq!(pre_err, Err(NvStatus(0x28)));
+        assert!(!session.has_confirmed_client_root(c1));
+        assert!(session
+            .client_roots
+            .iter()
+            .all(|s| s.state == ClientRootState::Empty));
+
+        // 2. Post-publication timeout records PendingAlloc (not reusable as Confirmed).
+        let post_err = session.ensure_client_root_with(c1, |_, is_alloc, _, _| {
+            if is_alloc {
+                Err((NvStatus(0x65), true))
+            } else {
+                Ok(NvStatus::OK)
+            }
+        });
+        assert_eq!(post_err, Err(NvStatus(0x65)));
+        assert!(!session.has_confirmed_client_root(c1));
+        assert!(session
+            .client_roots
+            .iter()
+            .any(|s| s.client == c1 && s.state == ClientRootState::PendingAlloc));
+
+        // 3. Retry of same client reconciles PendingAlloc by freeing first, clears stale
+        //    subdevice tracking, and confirms alloc.
+        session.record_subdevice(c1, 0x50b0_0001);
+        assert_eq!(session.subdevice_of(c1), Some(0x50b0_0001));
+        let mut freed = std::vec::Vec::new();
+        let ok_res = session.ensure_client_root_with(c1, |_, is_alloc, c, _| {
+            if !is_alloc {
+                freed.push(c);
+            }
+            Ok(NvStatus::OK)
+        });
+        assert_eq!(ok_res, Ok(()));
+        assert_eq!(freed, std::vec![c1]);
+        assert!(session.has_confirmed_client_root(c1));
+        assert_eq!(session.subdevice_of(c1), None);
+
+        // 4. Failed FREE (including INVALID_PARAM_STRUCT) keeps slot in Retiring (not Confirmed)
+        //    and propagating reconciliation returns the actual error status (not TIMEOUT).
+        session
+            .drain_retiring_client_roots_with(Some(c1), 0, |_, _| Ok(status::INVALID_PARAM_STRUCT));
+        assert!(!session.has_confirmed_client_root(c1));
+        assert!(session
+            .client_roots
+            .iter()
+            .any(|s| s.client == c1 && s.state == ClientRootState::Retiring));
+        let recon_err = session.ensure_client_root_with(c1, |_, is_alloc, _, _| {
+            assert!(!is_alloc);
+            Ok(status::INVALID_PARAM_STRUCT)
+        });
+        assert_eq!(recon_err, Err(status::INVALID_PARAM_STRUCT));
+        assert!(session
+            .client_roots
+            .iter()
+            .any(|s| s.client == c1 && s.state == ClientRootState::Retiring));
+
+        // 5. Rotating retry budget caps unrelated Retiring retries per call and rotates across slots.
+        let c2 = 0xc1d0_0002u32;
+        let c3 = 0xc1d0_0003u32;
+        let c4 = 0xc1d0_0004u32;
+        assert!(session.set_client_root_state(c2, ClientRootState::Retiring));
+        assert!(session.set_client_root_state(c3, ClientRootState::Retiring));
+        assert!(session.set_client_root_state(c4, ClientRootState::Retiring));
+        let mut batch1 = std::vec::Vec::new();
+        session.drain_retiring_client_roots_with(None, 2, |_, c| {
+            batch1.push(c);
+            Ok(status::INVALID_CLIENT)
+        });
+        assert_eq!(batch1, std::vec![c1, c2]);
+        assert!(!session
+            .client_roots
+            .iter()
+            .any(|s| s.client == c1 || s.client == c2));
+        assert!(session.client_roots.iter().any(|s| s.client == c3));
+        assert!(session.client_roots.iter().any(|s| s.client == c4));
+
+        let mut batch2 = std::vec::Vec::new();
+        session.drain_retiring_client_roots_with(None, 2, |_, c| {
+            batch2.push(c);
+            Ok(status::OBJECT_NOT_FOUND)
+        });
+        assert_eq!(batch2, std::vec![c3, c4]);
+        assert!(session
+            .client_roots
+            .iter()
+            .all(|s| s.state == ClientRootState::Empty));
     }
 }

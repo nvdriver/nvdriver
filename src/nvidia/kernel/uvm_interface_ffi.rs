@@ -829,7 +829,7 @@ std::thread_local! {
         const { core::cell::Cell::new(0) };
 }
 
-fn schedule_retirement_retry(pending: bool) {
+pub(crate) fn schedule_retirement_retry(pending: bool) {
     #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
     if pending {
         schedule_backing_reclaim(true);

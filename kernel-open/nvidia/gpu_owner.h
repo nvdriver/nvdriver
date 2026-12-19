@@ -134,6 +134,7 @@ int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);
 void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci);
+bool nv_rs_is_runtime_worker(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci);
 bool nv_rs_runtime_gr_reset_in_flight(struct nv_rs_pci *pci);

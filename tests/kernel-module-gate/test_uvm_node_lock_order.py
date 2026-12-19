@@ -395,7 +395,7 @@ class TestNodeLockOrder(unittest.TestCase):
             if name not in names:
                 continue
             # The free sends its RPC through `session.free_access_bits(.., send_access_bits_free)`.
-            call = re.search(r"\bengine\s*\.\s*rm_\w+\s*\("
+            call = re.search(r"\b(?:engine|session)\s*\.\s*rm_\w+\s*\("
                              r"|\bsession\s*\.\s*free_access_bits\s*\([^()]*\bsend_access_bits_free\s*\)", body)
             if call:
                 checked.add(name)
