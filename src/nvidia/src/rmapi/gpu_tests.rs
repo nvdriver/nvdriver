@@ -14090,16 +14090,36 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
         (status::OK.0, 4, 1)
     );
 
-    // The 12 GB P100, GV100 and GP102 answer the same bytes with an InfoROM in their facts.
-    for (boot0, pci) in [
-        (0x1300_00a1, 0x15f7_10de),
-        (0x1400_00a1, 0x1db5_10de),
-        (0x1320_00a1, 0x1b06_10de),
+    // Unmounted Pascal, GV100 and GP102 keep the old answers. A validated RI mount
+    // supplies the block-FS answers on Pascal only; a manually supplied GV100 reference
+    // must not change its previous dispatch behavior.
+    for (boot0, pci, uses_ri) in [
+        (0x1300_00a1, 0x15f7_10de, true),
+        (0x1400_00a1, 0x1db5_10de, false),
+        (0x1320_00a1, 0x1b06_10de, false),
     ] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
-        let mut other = Gp100Subdevice::with_chip(boot0, pci);
-        other.facts().gp100_inforom = Some(gp100_test_inforom());
-        assert_eq!(answers(&mut other), before, "{pci:#x}");
+        if uses_ri {
+            let mut other = Gp100Subdevice::with_chip(boot0, pci);
+            other.facts().gp100_inforom = Some(gp100_test_inforom());
+            assert_ne!(answers(&mut other), before, "{pci:#x}");
+            assert_eq!(object(&mut other, b"ECC"), (status::OK.0, 4, 1));
+        } else {
+            assert_eq!(before.0, status::NOT_SUPPORTED.0);
+            assert_eq!(
+                object(&mut Gp100Subdevice::with_chip(boot0, pci), b"ECC").1,
+                5
+            );
+            if boot0 == 0x1400_00a1 {
+                let mut injected = Gp100Subdevice::with_chip(boot0, pci);
+                injected.facts().gp100_inforom = Some(gp100_test_inforom());
+                assert_eq!(
+                    answers(&mut injected),
+                    before,
+                    "GV100 dispatch remains unchanged"
+                );
+            }
+        }
     }
 }
 

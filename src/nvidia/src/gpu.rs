@@ -136,6 +136,7 @@ pub mod host_time;
 pub mod hwmon_12vhpwr;
 pub mod hwmon_telemetry;
 pub mod hwpm;
+pub mod inforom_locate;
 pub mod inforom_spi;
 pub mod instances;
 pub mod intr_init;

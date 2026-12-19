@@ -2734,10 +2734,10 @@ pub struct GpuFacts {
     pub uuid: [u8; 16],
     /// Marketing GPU name populated from GSP-RM static config (NUL-terminated ASCII).
     pub gpu_name: [u8; 64],
-    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the InfoROM read out of its flash file system
-    /// (`gpu::gp100_inforom`) by the Maxwell/Pascal activation; `None` elsewhere or when no
-    /// file system was found, which keeps the InfoROM answers of every other GPU. The object
-    /// lives in a per-GPU static of the kernel crate; the facts only hold the reference.
+    /// Mounted block-filesystem InfoROM (`gpu::gp100_inforom`), read during Pascal
+    /// activation. The Tesla P100 PCIe 16 GB uses its existing magic scan; RI-bearing boards
+    /// use the VBIOS descriptor locator. The object lives in a per-GPU kernel static; facts
+    /// only hold the reference. `None` preserves the existing control answers.
     pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
@@ -3274,13 +3274,12 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
-    /// The InfoROM read from the flash file system, on a Tesla P100 PCIe 16 GB (GP100,
-    /// 10de:15f8) only; `None` on every other chip and board, or when it was not found.
-    pub fn gp100_pcie_16gb_inforom(
-        &self,
-    ) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
+    /// A found Pascal InfoROM in the shared slot. RI-backed GP10x boards use the validated
+    /// VBIOS RI location and block-filesystem reader; P100 (`10de:15f8`) retains its existing
+    /// PROM magic scan. `None` on other architectures or when the reader found no InfoROM.
+    pub fn block_fs_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
         self.gp100_inforom
-            .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
+            .filter(|ir| self.arch()[0] == 0x130 && ir.found)
     }
     /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
@@ -12807,24 +12806,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
             }
-            // Tesla P100 PCIe 16 GB: board info, InfoROM image and object versions from the
-            // InfoROM flash file system [O], which the flat-object scan below does not read.
-            // Other chips and boards, and a P100 whose file system was not found, keep the
-            // answers below.
-            CMD_GPU_GET_OEM_BOARD_INFO if gpu.gp100_pcie_16gb_inforom().is_some() => {
-                crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.gp100_pcie_16gb_inforom(), params)
+            // RI-backed GP10x boards and P100 (`10de:15f8`) use these Pascal InfoROM controls;
+            // P100 keeps its existing PROM magic scan. Other chips and boards, or a reader that
+            // found no InfoROM, keep the fallback answers below.
+            CMD_GPU_GET_OEM_BOARD_INFO if gpu.block_fs_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.block_fs_inforom(), params)
             }
-            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
+            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.block_fs_inforom().is_some() => {
                 crate::rmapi::nvml_ctrl::gp100_inforom_object_version(
-                    gpu.gp100_pcie_16gb_inforom(),
+                    gpu.block_fs_inforom(),
                     params,
                 )
             }
-            CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
-                crate::rmapi::nvml_ctrl::gp100_inforom_image_version(
-                    gpu.gp100_pcie_16gb_inforom(),
-                    params,
-                )
+            CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.block_fs_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_image_version(gpu.block_fs_inforom(), params)
             }
             CMD_GPU_GET_OEM_BOARD_INFO => {
                 if params.len() < 136 {

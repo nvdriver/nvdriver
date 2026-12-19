@@ -1,6 +1,31 @@
 //! Original DCB header decoder `_nv000066rm` and signature gate `_nv000071rm`.
 use super::rom_validate::SafetyError;
 use nv_rs_abi::NvStatus;
+
+/// Stock `_nv000059rm` enters the InfoROM SPI setup path for header versions >= 0x40.
+pub const INFOROM_MIN_VERSION: u8 = 0x40;
+
+/// Whether stock's DCB version gate admits the InfoROM SPI setup path.
+pub const fn admits_inforom(version: u8) -> bool {
+    version >= INFOROM_MIN_VERSION
+}
+
+/// Reads the legacy DCB pointer and version through the caller's bounded image reader.
+///
+/// A pointer below `0x40` (including zero) is refused as nvdriver's fail-closed choice;
+/// stock behavior for that malformed or absent pointer is not established. Reader errors
+/// (including truncated images) propagate to the caller, which must fail closed.
+pub fn inforom_version<E>(
+    read: &mut impl FnMut(u32, u32) -> Result<u32, E>,
+) -> Result<Option<u8>, E> {
+    let dcb_offset = read(0x36, 2)?;
+    if dcb_offset < 0x40 {
+        return Ok(None);
+    }
+    let version = read(dcb_offset, 1)? as u8;
+    Ok(admits_inforom(version).then_some(version))
+}
+
 fn put(output: &mut [u8; 60], index: usize, value: u32) {
     output[index..index + 4].copy_from_slice(&value.to_le_bytes());
 }
