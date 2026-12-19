@@ -32,8 +32,11 @@ pub(super) fn dword(data: &[u8], offset: u32) -> Result<u32, SafetyError> {
     Ok(u32::from_le_bytes(read(data, offset)?))
 }
 /// An expansion-image signature stock accepts: `55 AA`, `56 4E`, `77 BB`.
-pub(super) fn is_image_signature(word: u32) -> bool {
+pub fn is_image_signature(word: u32) -> bool {
     [0xaa55, 0x4e56, 0xbb77].contains(&word)
+}
+pub(super) fn is_header_signature(signature: u32) -> bool {
+    [0x52494350, 0x5344504e, 0x53494752].contains(&signature)
 }
 fn put(record: &mut [u8; 0x58], offset: usize, value: u32) {
     record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -113,7 +116,7 @@ pub fn validate(
             .checked_add(u32::from(word(data, offset + 0x18)?))
             .ok_or(SafetyError::Bounds)?;
         let signature = dword(data, header)?;
-        if ![0x52494350, 0x5344504e, 0x53494752].contains(&signature) {
+        if !is_header_signature(signature) {
             result.diagnostics[0] = 0x25;
             put(&mut result.diagnostics, 0x54, signature);
             break;
@@ -197,6 +200,73 @@ pub fn validate(
         result.status = NvStatus(0xffff);
     }
     Ok(result)
+}
+
+/// Walks the PCI expansion ROM (and optional NVIDIA `NPDE`) image chain from
+/// offset 0 and returns the total declared byte extent once a terminal image
+/// (`last != 0`) is reached and every image's declared range fits in `data`.
+///
+/// Unlike [`validate`], this continues across UEFI (`code_type == 3`) images
+/// so multi-image VBIOSes (`x86 -> UEFI -> NVFW`) are accepted only when every
+/// chained image—including complete non-4 KiB-aligned tails—is present.
+pub fn declared_extent(data: &[u8]) -> Option<usize> {
+    if data.is_empty() || data.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut offset = 0u32;
+    let mut max_end = 0usize;
+    loop {
+        if !is_image_signature(u32::from(word(data, offset).ok()?)) {
+            return None;
+        }
+        if (data.len() as u64) < u64::from(offset) + 0x200 {
+            return None;
+        }
+        let header_rel = u32::from(word(data, offset.checked_add(0x18)?).ok()?);
+        let header = offset.checked_add(header_rel)?;
+        if !is_header_signature(dword(data, header).ok()?) {
+            return None;
+        }
+        let blocks = u32::from(word(data, header.checked_add(0x10)?).ok()?);
+        let original_bytes = blocks.checked_mul(0x200)?;
+        let original_end = offset.checked_add(original_bytes)?;
+        if (original_end as usize) > data.len() {
+            return None;
+        }
+        let last = byte(data, header.checked_add(0x15)?).ok()? >> 7;
+        let pcir_len = u32::from(word(data, header.checked_add(0x0a)?).ok()?);
+        let (next_blocks, last) = match header
+            .checked_add(pcir_len)
+            .and_then(|n| n.checked_add(0x0f))
+            .map(|n| n & !0x0f)
+        {
+            Some(ext)
+                if ext
+                    .checked_add(4)
+                    .is_some_and(|e| (e as usize) <= data.len()) =>
+            {
+                let (nb, nl, _) = npde(data, header, blocks, last).ok()?;
+                (nb, nl)
+            }
+            _ => (blocks, last),
+        };
+        let next_bytes = next_blocks.checked_mul(0x200)?;
+        let next_end = offset.checked_add(next_bytes)?;
+        if next_bytes == 0 || (next_end as usize) > data.len() {
+            return None;
+        }
+        let header_end = header.checked_add(0x16)?;
+        if header_end > original_end && header_end > next_end {
+            return None;
+        }
+        max_end = max_end.max(original_end as usize).max(next_end as usize);
+        if last != 0 {
+            return Some(max_end);
+        }
+        // `next_bytes > 0` guarantees `next_end > offset`, bounding iterations
+        // by `data.len() / 512`.
+        offset = next_end;
+    }
 }
 
 #[cfg(test)]
@@ -326,5 +396,62 @@ pub(super) mod tests {
             validate(&data[..512], 0, 0, false, [0; 88]),
             Err(SafetyError::NonProgressing)
         );
+    }
+
+    #[test]
+    fn declared_extent_validates_complete_chains_and_rejects_truncated_prefixes() {
+        extern crate std;
+        let mut rom = std::vec![0u8; 4096 * 2 + 2048 + 512]; // 10,752 B = 21 * 512
+                                                             // Image 0 (x86, 4096 B = 8 blocks, last=0)
+        put16(&mut rom, 0x00, 0xaa55);
+        put16(&mut rom, 0x18, 0x40);
+        put32(&mut rom, 0x40, 0x5249_4350); // PCIR
+        put16(&mut rom, 0x4a, 0x18);
+        put16(&mut rom, 0x50, 8);
+        rom[0x54] = 0x00;
+        rom[0x55] = 0x00;
+        // Image 1 (UEFI code_type=3, 4096 B = 8 blocks, PCIR last=1 overridden by NPDE last=0)
+        let img1 = 4096;
+        put16(&mut rom, img1, 0xaa55);
+        put16(&mut rom, img1 + 0x18, 0x40);
+        put32(&mut rom, img1 + 0x40, 0x5249_4350); // PCIR
+        put16(&mut rom, img1 + 0x4a, 0x18);
+        put16(&mut rom, img1 + 0x50, 8);
+        rom[img1 + 0x54] = 0x03; // UEFI
+        rom[img1 + 0x55] = 0x80; // PCIR marks last, NPDE clears it to continue to Image 2
+        put32(&mut rom, img1 + 0x60, 0x4544_504e); // NPDE
+        put16(&mut rom, img1 + 0x64, 0x0100);
+        put16(&mut rom, img1 + 0x66, 0x000c);
+        put16(&mut rom, img1 + 0x68, 8);
+        rom[img1 + 0x6a] = 0x00; // NPDE last=0
+                                 // Image 2 (NVFW, 2560 B = 5 blocks, non-4K tail, last=1)
+        let img2 = 8192;
+        put16(&mut rom, img2, 0xaa55);
+        put16(&mut rom, img2 + 0x18, 0x40);
+        put32(&mut rom, img2 + 0x40, 0x5249_4350); // PCIR
+        put16(&mut rom, img2 + 0x4a, 0x18);
+        put16(&mut rom, img2 + 0x50, 5);
+        rom[img2 + 0x54] = 0xe0;
+        rom[img2 + 0x55] = 0x80;
+
+        // Truncated prefixes at 4K, 8K (missing NVFW after UEFI+NPDE), and 10K must be rejected.
+        assert_eq!(declared_extent(&rom[..512]), None);
+        assert_eq!(declared_extent(&rom[..4096]), None);
+        assert_eq!(declared_extent(&rom[..8192]), None);
+        assert_eq!(declared_extent(&rom[..10240]), None);
+        // Complete non-4K-aligned image and 4K-padded buffer both resolve to exact declared extent.
+        assert_eq!(declared_extent(&rom), Some(10752));
+        let mut padded = rom.clone();
+        padded.resize(12288, 0xff);
+        assert_eq!(declared_extent(&padded), Some(10752));
+        // Zero-length terminal image is rejected.
+        let mut zero_blocks = std::vec![0u8; 512];
+        put16(&mut zero_blocks, 0x00, 0xaa55);
+        put16(&mut zero_blocks, 0x18, 0x40);
+        put32(&mut zero_blocks, 0x40, 0x5249_4350);
+        put16(&mut zero_blocks, 0x4a, 0x18);
+        put16(&mut zero_blocks, 0x50, 0);
+        zero_blocks[0x55] = 0x80;
+        assert_eq!(declared_extent(&zero_blocks), None);
     }
 }
