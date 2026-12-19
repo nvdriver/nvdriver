@@ -3360,7 +3360,7 @@ mod tests {
         //    and lets the replacement `rm_alloc` succeed with 0x00.
         let mut free_reply = [0u8; 16];
         fw::wr32(&mut free_reply, 12, ST_OBJECT_NOT_FOUND).unwrap();
-        let mut alloc_reply = [0u8; 24];
+        let mut alloc_reply = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
         fw::wr32(&mut alloc_reply, 16, 0).unwrap();
 
         let (res, entry_cleared) = crate::ga10x_gsp::with_test_rm_replies(
