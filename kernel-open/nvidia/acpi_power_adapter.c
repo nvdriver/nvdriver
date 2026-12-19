@@ -27,6 +27,7 @@ extern int nv_rs_ga10x_set_aux_power_state(u32 gpu_id,
                                            u32 aux_state,
                                            u32 *out_aux_state,
                                            bool *out_has_aux);
+extern void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate);
 
 #define NV_RS_ACPI_MAX_GPUS 32
 #define NV_RS_PSR_RETRY_MS  250u
@@ -400,6 +401,7 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
     int post_count = 0;
     u32 ac_plugged = 0;
     bool need_retry = false;
+    bool skipped_dc_tgp = false;
     int i;
 
     if (atomic_read(&psr_exiting))
@@ -421,6 +423,8 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
                 need_retry = true;
             }
             mutex_unlock(&psr_state_lock);
+            /* Fail closed: an unreadable _PSR must roll back any active laptop TGP override. */
+            nv_rs_laptop_tgp_on_power_transition(!is_retry, true);
             if (need_retry && !atomic_read(&psr_exiting))
                 queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
                                    msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
@@ -433,6 +437,8 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
         psr_logged = true;
         psr_logged_ac = ac_plugged;
         pr_info("nvidia_rs: AC power source %s\n", ac_plugged ? "online" : "offline");
+        /* Give each new AC/DC power-source transition its own bounded laptop TGP retry budget. */
+        nv_rs_laptop_tgp_on_power_transition(true, false);
     }
 
     for (i = 0; i < NV_RS_ACPI_MAX_GPUS; i++) {
@@ -456,6 +462,10 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
             if (!already_synced && !retry_exhausted) {
                 gpu_id = acpi_slots[i].gpu_id;
                 pdev = pci_dev_get(acpi_slots[i].pdev);
+            } else if (already_synced && ac_plugged == 0) {
+                /* A brief AC blip could have applied a laptop TGP override while psr_last_ac
+                 * stayed DC; reconcile TGP without re-sending a duplicate PMU power-source RPC. */
+                skipped_dc_tgp = true;
             }
         }
         mutex_unlock(&acpi_slots_lock);
@@ -474,6 +484,9 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
         }
     }
     mutex_unlock(&psr_state_lock);
+
+    if (skipped_dc_tgp)
+        nv_rs_laptop_tgp_on_power_transition(!is_retry, true);
 
     for (i = 0; i < post_count; i++) {
         nv_rs_acpi_post_cb_for_pdev(post_pdevs[i], post_aux[i]);

@@ -83,6 +83,7 @@ struct nv_rs_laptop_tgp_snapshot {
 };
 void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out);
 void nv_rs_laptop_tgp_schedule_retry(void);
+void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate);
 void nv_rs_laptop_tgp_exit(void);
 u32 nv_rs_v100_hbm_ndiv(void);
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);

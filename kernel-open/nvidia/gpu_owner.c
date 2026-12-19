@@ -1172,6 +1172,7 @@ MODULE_PARM_DESC(allow_laptop_tgp_override, "Opt-in safety gate enabling AC-only
 
 static unsigned int laptop_tgp_target_mw;
 static atomic_t laptop_tgp_override_gen = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_request_seq = ATOMIC_INIT(0);
 static atomic_t laptop_tgp_exiting = ATOMIC_INIT(0);
 static atomic_t laptop_tgp_retry_count = ATOMIC_INIT(0);
 
@@ -1209,29 +1210,47 @@ void nv_rs_laptop_tgp_schedule_retry(void)
     kernel_param_unlock(THIS_MODULE);
 }
 
+void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate)
+{
+    if (!allow_laptop_tgp_override)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    if (reset_budget) {
+        atomic_inc(&laptop_tgp_request_seq);
+        atomic_set(&laptop_tgp_retry_count, 0);
+    }
+    if (queue_immediate && nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting)) {
+        if (reset_budget)
+            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+        else
+            nv_rs_laptop_tgp_queue_retry_locked();
+    }
+    kernel_param_unlock(THIS_MODULE);
+}
+
 static void nv_rs_laptop_tgp_work_fn(struct work_struct *work)
 {
-    int gen_before;
+    int req_before;
     bool ok = true;
 
     (void)work;
     if (atomic_read(&laptop_tgp_exiting))
         return;
-    gen_before = atomic_read(&laptop_tgp_override_gen);
+    req_before = atomic_read(&laptop_tgp_request_seq);
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_rmapi_node_lock();
     if (!atomic_read(&laptop_tgp_exiting))
         ok = nv_rs_ga10x_sync_laptop_tgp_overrides();
     nv_rs_rmapi_node_unlock();
 #endif
-    if (ok) {
-        atomic_set(&laptop_tgp_retry_count, 0);
-        return;
-    }
-    /* Serialize retry scheduling with nv_rs_laptop_tgp_exit() and sysfs writes. */
+    /* Serialize retry scheduling with nv_rs_laptop_tgp_exit(), transitions, and sysfs writes. */
     kernel_param_lock(THIS_MODULE);
-    if (atomic_read(&laptop_tgp_override_gen) == gen_before)
-        nv_rs_laptop_tgp_queue_retry_locked();
+    if (atomic_read(&laptop_tgp_request_seq) == req_before) {
+        if (ok)
+            atomic_set(&laptop_tgp_retry_count, 0);
+        else
+            nv_rs_laptop_tgp_queue_retry_locked();
+    }
     kernel_param_unlock(THIS_MODULE);
 }
 
@@ -1249,6 +1268,7 @@ static int laptop_tgp_target_mw_set(const char *val, const struct kernel_param *
     WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
     smp_wmb();
     atomic_inc(&laptop_tgp_override_gen);
+    atomic_inc(&laptop_tgp_request_seq);
     atomic_set(&laptop_tgp_retry_count, 0);
     if (nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting))
         mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
