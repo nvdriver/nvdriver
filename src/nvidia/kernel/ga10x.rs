@@ -631,6 +631,11 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }
     }
 
+    /// An `ECC_NOTIFIER_WRITE_ACK` is still owed to GSP-RM (`Ga10xGsp::ecc_ack_owed`): a deferred pass sends it.
+    pub(crate) fn ecc_ack_owed(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).ecc_ack_owed() }
+    }
+
     /// True if GSP-RM's message queue currently has unread pages.
     pub(crate) fn has_pending_gsp_msgq(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_pending_msgq() }

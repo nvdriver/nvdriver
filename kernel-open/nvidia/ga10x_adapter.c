@@ -279,6 +279,23 @@ void nv_rs_ga10x_xid(const u8 *line, u32 len)
         pr_err("%.*s\n", (int)min_t(u32, len, 512), (const char *)line);
 }
 
+/*
+ * GSP-RM's TRIGGER_BUGCHECK (615.71.09 and later): osBugCheck -> os_bug_check (os-interface.c) panics the kernel with
+ * the bug code's text (OS_BUG_CHECK_BUGCODE_STR of the release, passed by the caller, at most 64 bytes).
+ */
+void nv_rs_ga10x_bug_check(struct nv_rs_pci *pci, u32 code, const u8 *text, u32 len);
+void nv_rs_ga10x_bug_check(struct nv_rs_pci *pci, u32 code, const u8 *text, u32 len)
+{
+    char why[65];
+    u32 n = text ? min_t(u32, len, sizeof(why) - 1) : 0;
+
+    if (n)
+        memcpy(why, text, n);
+    why[n] = '\0';
+    nv_rs_ga10x_error(pci, "GSP-RM: bugcheck requested (bug code)", code, 0, 0, 0);
+    panic("%s", why);
+}
+
 /* process context only */
 void nv_rs_os_sleep_us(u32 us);
 void nv_rs_os_sleep_us(u32 us)

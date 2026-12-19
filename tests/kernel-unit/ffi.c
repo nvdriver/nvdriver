@@ -398,6 +398,7 @@ void nv_rs_uvm_schedule_deferred_drain(void) {}
 
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_tgid, void)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_bug_check, void *, u32, const uint8_t *, u32)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_current_start_time, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
