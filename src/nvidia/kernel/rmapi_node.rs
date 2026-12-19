@@ -3580,22 +3580,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 // (their BIT tokens do not require the `0x42` version token) unless the ACPI
                 // `_ROM` fallback succeeds and provides them.
                 if let Some(mut page) = crate::devinit_bringup::HeapBuf::alloc(4096) {
-                    unsafe extern "C" {
-                        fn nv_rs_rom_acpi_read(
-                            pci: *mut core::ffi::c_void,
-                            offset: u32,
-                            bytes: u32,
-                            destination: *mut core::ffi::c_void,
-                            status: *mut u32,
-                        ) -> i32;
-                    }
                     let mut acpi_cache =
                         nv_rs_core::rmapi::nvml_ctrl::CachedPromPage::new(page.as_mut_slice());
                     let acpi_fetch = |pg: u32, dst: &mut [u8]| {
-                        let mut st = 0xffffu32;
-                        let rc =
-                            nv_rs_rom_acpi_read(pci, pg, 4096, dst.as_mut_ptr().cast(), &mut st);
-                        rc == 0 && st == 0
+                        // SAFETY: `pci` is the live owned PCI token for this probe; `dst` is valid.
+                        crate::rom_acquire::read_acpi_rom_chunk(pci, pg, dst).is_ok()
                     };
                     let acpi_bver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
                         acpi_cache.read32(addr, acpi_fetch)

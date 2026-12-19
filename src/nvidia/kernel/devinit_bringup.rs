@@ -23,7 +23,12 @@ use nv_rs_core::{
 };
 
 use crate::gpu::DevinitProgress;
-use crate::{dma::LinuxDma, firmware_pack::LoadedPack, gpu::LockedGpuRegisters};
+use crate::{
+    dma::LinuxDma,
+    firmware_pack::LoadedPack,
+    gpu::LockedGpuRegisters,
+    rom_acquire::{AcpiRomReadError, read_acpi_rom_chunk},
+};
 
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
@@ -37,6 +42,7 @@ const NOTE_STAGE: u32 = 0x4449_0001;
 const NOTE_POST_REG: u32 = 0x4449_0002;
 const NOTE_FB_RANGE: u32 = 0x4449_0003;
 const NOTE_STATUS: u32 = 0x4449_0004;
+const NOTE_ROM_SOURCE: u32 = 0x4449_0005;
 
 const DMA_BUF_BYTES: usize = 0x8000;
 const SCRATCH_BYTES: usize = 0x2000;
@@ -741,14 +747,82 @@ fn reconcile_gp104_bus(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     Ok(())
 }
 
-#[inline(never)]
-fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<HeapBuf, i32> {
-    let mut prom = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES).ok_or(-12)?;
-    for (index, word) in prom.as_mut_slice().chunks_exact_mut(4).enumerate() {
-        let value = guard.read(rom::PROM_BASE + index as u32 * 4)?;
-        word.copy_from_slice(&value.to_le_bytes());
+/// Captured VBIOS image backing (`BAR0 PROM` or `ACPI _ROM`) with exact valid byte length.
+struct CapturedRom {
+    buf: HeapBuf,
+    len: usize,
+}
+
+impl CapturedRom {
+    fn as_slice(&self) -> &[u8] {
+        &self.buf.as_slice()[..self.len]
     }
-    Ok(prom)
+}
+
+/// Captures the VBIOS image from BAR0 PROM (`0x300000`) when its first word carries the
+/// `0xaa55` PCI expansion ROM signature, or falls back to ACPI `_ROM` (`rom_acpi::CAPACITY`,
+/// 512 KiB) for Optimus mobile GPUs whose VBIOS is not mapped in BAR0 PROM.
+///
+/// Steps the ACPI `_ROM` chunk size down (`4096 -> 2048 -> 1024 -> 512`) on `_ROM` short-read
+/// EOF (`0xffff`) so non-4 KiB-aligned tails are preserved without truncation, while immediately
+/// propagating PCI transport errors (e.g. `-ENODEV` on removal) and non-EOF statuses (`0x1f`,
+/// `0x3d`, `0x56`). Returns `(rom, from_acpi)`.
+fn capture_rom_prom_or_acpi(
+    mut read_prom32: impl FnMut(u32) -> Result<u32, i32>,
+    mut read_acpi_chunk: impl FnMut(u32, &mut [u8]) -> Result<(), AcpiRomReadError>,
+) -> Result<(CapturedRom, bool), i32> {
+    let first = read_prom32(rom::PROM_BASE)?;
+    if (first & 0xffff) == 0xaa55 {
+        let mut buf = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES).ok_or(-12)?;
+        let dst = buf.as_mut_slice();
+        nv_rs_core::le::idx::put_u32(dst, 0, first);
+        let mut index = 1usize;
+        while index * 4 < dst.len() {
+            let value = read_prom32(rom::PROM_BASE + (index as u32) * 4)?;
+            nv_rs_core::le::idx::put_u32(dst, index * 4, value);
+            index += 1;
+        }
+        return Ok((
+            CapturedRom {
+                buf,
+                len: GV100_DEVINIT_PROM_BYTES,
+            },
+            false,
+        ));
+    }
+    let mut buf = HeapBuf::alloc(nv_rs_core::gpu::rom_acpi::CAPACITY).ok_or(-12)?;
+    let dst = buf.as_mut_slice();
+    let mut off = 0usize;
+    let mut step = 4096usize;
+    while off < dst.len() && step >= 512 {
+        let len = step.min(dst.len() - off);
+        let off_u32 = u32::try_from(off).map_err(|_| -22)?;
+        match read_acpi_chunk(off_u32, &mut dst[off..off + len]) {
+            Ok(()) => off += len,
+            Err(AcpiRomReadError::Transport(rc)) => return Err(rc),
+            Err(AcpiRomReadError::Status(0x1f | 0x3d | 0x56)) => return Err(-5),
+            Err(AcpiRomReadError::Status(_)) => step >>= 1,
+        }
+    }
+    if off >= 2 && dst[0] == 0x55 && dst[1] == 0xaa {
+        return Ok((CapturedRom { buf, len: off }, true));
+    }
+    Err(-5)
+}
+
+#[inline(never)]
+fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<CapturedRom, i32> {
+    let pci = guard.pci_token();
+    let (rom, from_acpi) = capture_rom_prom_or_acpi(
+        |reg| guard.read(reg),
+        |off, dst| {
+            // SAFETY: `pci` is the live PCI token held by `guard`; `dst` is writable.
+            unsafe { read_acpi_rom_chunk(pci, off, dst) }
+        },
+    )?;
+    // SAFETY: diagnostic note on live PCI token held by `guard`.
+    unsafe { nv_rs_bringup_note(pci, NOTE_ROM_SOURCE, if from_acpi { 2 } else { 1 }) };
+    Ok(rom)
 }
 
 /// The discrete GP104 first-open Devinit path verified on Tesla P4.
@@ -854,6 +928,138 @@ mod pascal_devinit_chip_tests {
         assert_eq!(pascal_devinit_chip(0x1cb3, Some(0x1340_00a1)), None);
         assert_eq!(pascal_devinit_chip(0x1b81, Some(0x1370_00a1)), None);
         assert_eq!(pascal_devinit_chip(0x1234, Some(0x1370_00a1)), None);
+    }
+
+    #[test]
+    fn prom_with_aa55_signature_reads_bar0_without_calling_acpi() {
+        use super::{capture_rom_prom_or_acpi, rom, GV100_DEVINIT_PROM_BYTES};
+
+        let mut acpi_calls = 0u32;
+        let (captured, from_acpi) = capture_rom_prom_or_acpi(
+            |reg| {
+                let off = (reg - rom::PROM_BASE) as usize;
+                Ok(if off == 0 {
+                    0x0002_aa55
+                } else {
+                    0x1000_0000 | (off as u32)
+                })
+            },
+            |_, _| {
+                acpi_calls += 1;
+                Err(crate::rom_acquire::AcpiRomReadError::Status(0x56))
+            },
+        )
+        .expect("PROM path must succeed");
+        assert!(!from_acpi);
+        assert_eq!(acpi_calls, 0);
+        assert_eq!(captured.as_slice().len(), GV100_DEVINIT_PROM_BYTES);
+        assert_eq!(&captured.as_slice()[..4], &[0x55, 0xaa, 0x02, 0x00]);
+        assert_eq!(
+            u32::from_le_bytes(captured.as_slice()[4..8].try_into().unwrap()),
+            0x1000_0004
+        );
+    }
+
+    #[test]
+    fn prom_without_signature_falls_back_to_acpi_and_steps_down_non_4k_tail() {
+        use super::capture_rom_prom_or_acpi;
+        use crate::rom_acquire::AcpiRomReadError;
+
+        // 10 KiB + 512 B = 10,752 bytes -> exercises 4096, 4096, 2048, 512 chunk step-down.
+        let mut fake_rom = std::vec![0u8; 4096 * 2 + 2048 + 512];
+        fake_rom[0] = 0x55;
+        fake_rom[1] = 0xaa;
+        for (i, b) in fake_rom.iter_mut().enumerate().skip(2) {
+            *b = ((i * 31) ^ 0x5a) as u8;
+        }
+        let mut req_sizes = std::vec::Vec::new();
+        let (captured, from_acpi) = capture_rom_prom_or_acpi(
+            |_| Ok(0),
+            |off, dst| {
+                req_sizes.push(dst.len());
+                let start = off as usize;
+                let end = start + dst.len();
+                if end > fake_rom.len() {
+                    return Err(AcpiRomReadError::Status(0xffff));
+                }
+                dst.copy_from_slice(&fake_rom[start..end]);
+                Ok(())
+            },
+        )
+        .expect("ACPI _ROM fallback must capture full non-4K-aligned image");
+        assert!(from_acpi);
+        assert_eq!(captured.as_slice(), fake_rom.as_slice());
+        // After two 4096-byte reads (8192), 4096 fails EOF -> 2048 succeeds (10240) ->
+        // 2048 fails -> 1024 fails -> 512 succeeds (10752) -> 512 fails -> loop exits.
+        assert_eq!(req_sizes, [4096, 4096, 4096, 2048, 2048, 1024, 512, 512]);
+    }
+
+    #[test]
+    fn acpi_transport_error_and_non_eof_status_fail_instead_of_truncating() {
+        use super::capture_rom_prom_or_acpi;
+        use crate::rom_acquire::AcpiRomReadError;
+
+        // PCI removal (`-19` / `-ENODEV`) after first chunk must propagate, never return truncated ROM.
+        let err = capture_rom_prom_or_acpi(
+            |_| Ok(0xffff_ffff),
+            |off, dst| {
+                if off == 0 {
+                    dst[0] = 0x55;
+                    dst[1] = 0xaa;
+                    Ok(())
+                } else {
+                    Err(AcpiRomReadError::Transport(-19))
+                }
+            },
+        );
+        assert_eq!(err.err(), Some(-19));
+
+        // Non-EOF status (`0x56` unsupported / atomic context) after first chunk must also fail.
+        let err_status = capture_rom_prom_or_acpi(
+            |_| Ok(0xbadf_1000),
+            |off, dst| {
+                if off == 0 {
+                    dst[0] = 0x55;
+                    dst[1] = 0xaa;
+                    Ok(())
+                } else {
+                    Err(AcpiRomReadError::Status(0x56))
+                }
+            },
+        );
+        assert_eq!(err_status.err(), Some(-5));
+    }
+
+    #[test]
+    fn missing_signature_and_prom_read_errors_fail_cleanly() {
+        use super::capture_rom_prom_or_acpi;
+        use crate::rom_acquire::AcpiRomReadError;
+
+        // BAR0 read error propagates immediately without touching ACPI _ROM.
+        let mut acpi_calls = 0u32;
+        let prom_err = capture_rom_prom_or_acpi(
+            |_| Err(-19),
+            |_, _| {
+                acpi_calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(prom_err.err(), Some(-19));
+        assert_eq!(acpi_calls, 0);
+
+        // Missing `0xaa55` signature in both BAR0 PROM and ACPI `_ROM` fails with `-5`.
+        let no_sig = capture_rom_prom_or_acpi(
+            |_| Ok(0),
+            |off, dst| {
+                if off == 0 {
+                    dst.fill(0);
+                    Ok(())
+                } else {
+                    Err(AcpiRomReadError::Status(0xffff))
+                }
+            },
+        );
+        assert_eq!(no_sig.err(), Some(-5));
     }
 }
 
