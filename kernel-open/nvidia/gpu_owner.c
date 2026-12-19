@@ -794,6 +794,173 @@ static const struct kernel_param_ops gsp_clk_max_mhz_ops = {
     .get = param_get_uint,
 };
 
+static bool gsp_clk_is_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static void gsp_clk_trim(const char **p, size_t *len)
+{
+    while (*len > 0 && gsp_clk_is_space((*p)[0])) {
+        (*p)++;
+        (*len)--;
+    }
+    while (*len > 0 && gsp_clk_is_space((*p)[*len - 1]))
+        (*len)--;
+}
+
+static bool gsp_clk_parse_hex_u16(const char *s, size_t len, u16 *out)
+{
+    u32 acc = 0;
+    size_t i;
+
+    if (len == 0)
+        return false;
+    for (i = 0; i < len; i++) {
+        u32 d;
+        char c = s[i];
+        if (c >= '0' && c <= '9')
+            d = (u32)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            d = (u32)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            d = (u32)(c - 'A' + 10);
+        else
+            return false;
+        acc = (acc << 4) | d;
+        if (acc > 0xffffu)
+            return false;
+    }
+    *out = (u16)acc;
+    return true;
+}
+
+static bool gsp_clk_parse_dec_u32(const char *s, size_t len, u32 *out)
+{
+    u64 acc = 0;
+    size_t i;
+
+    if (len == 0)
+        return false;
+    for (i = 0; i < len; i++) {
+        char c = s[i];
+        if (c < '0' || c > '9')
+            return false;
+        acc = acc * 10ULL + (u64)(c - '0');
+        if (acc > 0xffffffffULL)
+            return false;
+    }
+    *out = (u32)acc;
+    return true;
+}
+
+static bool gsp_clk_parse_bdf_prefix(const char *s, size_t len)
+{
+    const char *dot = NULL;
+    const char *c1 = NULL;
+    const char *c2 = NULL;
+    size_t i;
+    size_t dev_len;
+    u16 dom = 0, bus = 0, dev = 0, func = 0;
+
+    for (i = len; i > 0; i--) {
+        if (s[i - 1] == '.') {
+            dot = s + (i - 1);
+            break;
+        }
+    }
+    if (!dot)
+        return false;
+    if (!gsp_clk_parse_hex_u16(dot + 1, (size_t)((s + len) - (dot + 1)), &func) || func > 0xffu)
+        return false;
+    dev_len = (size_t)(dot - s);
+    for (i = 0; i < dev_len; i++) {
+        if (s[i] == ':') {
+            if (!c1)
+                c1 = s + i;
+            else if (!c2)
+                c2 = s + i;
+            else
+                return false;
+        }
+    }
+    if (!c1)
+        return false;
+    if (c2) {
+        if (!gsp_clk_parse_hex_u16(s, (size_t)(c1 - s), &dom))
+            return false;
+        if (!gsp_clk_parse_hex_u16(c1 + 1, (size_t)(c2 - (c1 + 1)), &bus) || bus > 0xffu)
+            return false;
+        if (!gsp_clk_parse_hex_u16(c2 + 1, (size_t)(dot - (c2 + 1)), &dev) || dev > 0xffu)
+            return false;
+    } else {
+        if (!gsp_clk_parse_hex_u16(s, (size_t)(c1 - s), &bus) || bus > 0xffu)
+            return false;
+        if (!gsp_clk_parse_hex_u16(c1 + 1, (size_t)(dot - (c1 + 1)), &dev) || dev > 0xffu)
+            return false;
+    }
+    return true;
+}
+
+static bool gsp_clk_max_map_valid(const char *val)
+{
+    const char *p;
+    const char *end;
+    size_t total_len;
+
+    if (!val)
+        return false;
+    p = val;
+    total_len = strlen(val);
+    gsp_clk_trim(&p, &total_len);
+    if (total_len == 0)
+        return true;
+    end = p + total_len;
+    while (p < end) {
+        const char *comma = p;
+        const char *entry = p;
+        const char *eq = NULL;
+        const char *bdf;
+        const char *v;
+        size_t entry_len, bdf_len, v_len, i;
+        u32 mhz = 0;
+
+        while (comma < end && *comma != ',')
+            comma++;
+        entry_len = (size_t)(comma - entry);
+        gsp_clk_trim(&entry, &entry_len);
+        if (entry_len == 0)
+            return false;
+        for (i = 0; i < entry_len; i++) {
+            if (entry[i] == '=') {
+                eq = entry + i;
+                break;
+            }
+        }
+        if (!eq)
+            return false;
+        bdf = entry;
+        bdf_len = (size_t)(eq - entry);
+        v = eq + 1;
+        v_len = (size_t)((entry + entry_len) - (eq + 1));
+        gsp_clk_trim(&bdf, &bdf_len);
+        gsp_clk_trim(&v, &v_len);
+        if (!gsp_clk_parse_bdf_prefix(bdf, bdf_len))
+            return false;
+        if (!gsp_clk_parse_dec_u32(v, v_len, &mhz))
+            return false;
+        if (mhz != 0 &&
+            (mhz < NV_RS_GSP_CLK_MAX_MIN_MHZ || mhz > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+            return false;
+        if (comma == end)
+            break;
+        p = comma + 1;
+        if (p == end)
+            return false;
+    }
+    return true;
+}
+
 static int gsp_clk_map_set(const char *val, const struct kernel_param *kp)
 {
     int ret = param_set_copystring(val, kp);
@@ -802,8 +969,20 @@ static int gsp_clk_map_set(const char *val, const struct kernel_param *kp)
     return ret;
 }
 
+static int gsp_clk_max_map_set(const char *val, const struct kernel_param *kp)
+{
+    if (!gsp_clk_max_map_valid(val))
+        return -EINVAL;
+    return gsp_clk_map_set(val, kp);
+}
+
 static const struct kernel_param_ops gsp_clk_map_ops = {
     .set = gsp_clk_map_set,
+    .get = param_get_string,
+};
+
+static const struct kernel_param_ops gsp_clk_max_map_ops = {
+    .set = gsp_clk_max_map_set,
     .get = param_get_string,
 };
 
@@ -830,7 +1009,7 @@ module_param_cb(gpc_clk_offset_map, &gsp_clk_map_ops, &gpc_clk_offset_map_kps, 0
 MODULE_PARM_DESC(gpc_clk_offset_map, "Optional per-PCI-BDF GSP-RM GPCCLK VF offset overrides in MHz, e.g. '0000:01:00.0=+180,02:00.0=-100' (runtime-writable via sysfs)");
 module_param_cb(mem_clk_offset_map, &gsp_clk_map_ops, &mem_clk_offset_map_kps, 0644);
 MODULE_PARM_DESC(mem_clk_offset_map, "Optional per-PCI-BDF GSP-RM effective MCLK VF offset overrides in MHz, e.g. '0000:01:00.0=500,02:00.0=0' (runtime-writable via sysfs)");
-module_param_cb(gpc_clk_max_map, &gsp_clk_map_ops, &gpc_clk_max_map_kps, 0644);
+module_param_cb(gpc_clk_max_map, &gsp_clk_max_map_ops, &gpc_clk_max_map_kps, 0644);
 MODULE_PARM_DESC(gpc_clk_max_map, "Optional per-PCI-BDF GSP-RM GPCCLK frequency ceiling overrides in MHz, e.g. '0000:01:00.0=2550,02:00.0=0' (runtime-writable via sysfs)");
 
 static size_t nv_rs_copy_param_string(const char *src, size_t src_cap, u8 *out, size_t cap)
