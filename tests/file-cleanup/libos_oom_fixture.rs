@@ -81,6 +81,8 @@ struct Ga10xGsp {
     shm_cpu: *mut u8,
     shm_bytes: usize,
     queues: fw::Queues,
+    fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
+    zero_fb_heap: DmaBuf,
     gmc: bool,
     turing: bool,
 }
@@ -99,7 +101,9 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
         dma: LinuxDma(state.clone()), libos: DmaBuf::default(), logs: [DmaBuf::default(); 8],
         shm: DmaBuf::default(), rmargs: DmaBuf::default(), oom_report: DmaBuf::default(),
         elem: scratch.as_mut_ptr(), shm_cpu: ptr::null_mut(), shm_bytes: 0,
-        queues: fw::Queues::new(QUEUE_BYTES), gmc: profile.is_some(), turing,
+        queues: fw::Queues::new(QUEUE_BYTES),
+        fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Null,
+        zero_fb_heap: DmaBuf::default(), gmc: profile.is_some(), turing,
     };
     let result = g.libos_init();
     let s = state.borrow();

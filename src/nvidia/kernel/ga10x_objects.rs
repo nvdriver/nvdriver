@@ -124,6 +124,7 @@ struct Chan {
     flcn_ctx_pa: u64,
     flcn_ctx_va: u64,
     flcn_ctx_size: u64,
+    flcn_ctx_promoted: bool,
     /// The error notifier's system-memory allocation (nvdriver's OS token), 0 = none.
     err: u64,
     /// Byte offset inside the error notifier allocation (non-zero when bound via `NV01_CONTEXT_DMA`).
@@ -1290,6 +1291,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.flcn_ctx_pa = 0;
     c.flcn_ctx_va = 0;
     c.flcn_ctx_size = 0;
+    c.flcn_ctx_promoted = false;
     c.err = 0;
     c.err_off = 0;
     c.err_vram = false;
@@ -1349,7 +1351,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     if ctx_map_root != 0 {
         unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
     }
-    if ctx_promoted {
+    if ctx_promoted || ctx != [0; 3] {
         g.mem.retire_channel_pages(&[
             (ctx[0], ctx_size[0]), (ctx[1], ctx_size[1]), (ctx[2], ctx_size[2]),
         ]);
@@ -1728,24 +1730,7 @@ pub(crate) fn channel_alloc(
     process.pid = unsafe { nv_rs_os_tgid() };
     unsafe { nv_rs_current_comm(process.name.as_mut_ptr(), process.name.len()) };
     fw::wr32(p, l.process_id, process.pid).map_err(e)?;
-    let st = match g.rm_alloc(client, parent, object, class, p) {
-        Ok(st) => st,
-        Err(err) => {
-            g.mem.free(inst, 0x1000);
-            if own_mthd != 0 {
-                g.sys.free(own_mthd, u64::from(mthd_size));
-            }
-            return Err(err);
-        }
-    };
-    if st != 0 {
-        g.mem.free(inst, 0x1000);
-        if own_mthd != 0 {
-            g.sys.free(own_mthd, u64::from(mthd_size));
-        }
-        return Ok(st);
-    }
-    {
+    let record_channel = |g: &mut Ga10xGpu| {
         let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
         let share_vas = if h_ctxshare != 0 {
             g.objs
@@ -1782,6 +1767,7 @@ pub(crate) fn channel_alloc(
         c.flcn_ctx_pa = 0;
         c.flcn_ctx_va = 0;
         c.flcn_ctx_size = 0;
+        c.flcn_ctx_promoted = false;
         c.err = if err_pa != 0 && !err_vram {
             err_token
         } else {
@@ -1809,9 +1795,38 @@ pub(crate) fn channel_alloc(
         c.host_retired = false;
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
+        g.objs.note_chan_used(slot);
+        g.objs.chid_set(chid as usize, true);
+    };
+    let st = match g.rm_alloc_staged(client, parent, object, class, p) {
+        Ok(st) => st,
+        Err((err, false)) => {
+            g.mem.free(inst, 0x1000);
+            if own_mthd != 0 {
+                g.sys.free(own_mthd, u64::from(mthd_size));
+            }
+            return Err(err);
+        }
+        Err((err, true)) => {
+            if matches!(g.rm_free(client, parent, object), Ok(0 | ST_OBJECT_NOT_FOUND)) {
+                g.mem.retire_channel_pages(&[(inst, 0x1000)]);
+                if own_mthd != 0 {
+                    g.sys.free(own_mthd, u64::from(mthd_size));
+                }
+            } else {
+                record_channel(g);
+            }
+            return Err(err);
+        }
+    };
+    if st != 0 {
+        g.mem.free(inst, 0x1000);
+        if own_mthd != 0 {
+            g.sys.free(own_mthd, u64::from(mthd_size));
+        }
+        return Ok(st);
     }
-    g.objs.note_chan_used(slot);
-    g.objs.chid_set(chid as usize, true);
+    record_channel(g);
     // events GSP-RM sent before this allocation returned were of the ChID's earlier channel
     g.xid_channel_allocated(chid);
     if user.len() >= l.cid + 4 {
@@ -2297,6 +2312,9 @@ pub(crate) fn gr_object_alloc(
         }
     }
     if !g.objs.tsg[t].ctx_promoted {
+        if g.objs.tsg[t].ctx != [0; 3] {
+            return Err(-16); // -EBUSY: prior published promote timed out; backing still retained
+        }
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
@@ -2448,21 +2466,56 @@ pub(crate) fn gr_object_alloc(
             }
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
-        let st = g.rm_control(client, subdevice, 0x2080_012b, p);
-        if st != Ok(0) {
-            ga10x_gsp::error(
-                g.pci,
-                b"gr_object_alloc: promote failed (class, n, vas, status)\0",
-                u64::from(class),
-                n as u64,
-                u64::from(ch_vas),
-                u64::from(st.unwrap_or(u32::MAX)),
-            );
-            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-            for k in 0..3 {
-                g.mem.free(pa[k], ctx[k]);
+        match g.rm_control_staged(client, subdevice, 0x2080_012b, p) {
+            Ok(0) => {}
+            Ok(st) => {
+                ga10x_gsp::error(
+                    g.pci,
+                    b"gr_object_alloc: promote failed (class, n, vas, status)\0",
+                    u64::from(class),
+                    n as u64,
+                    u64::from(ch_vas),
+                    u64::from(st),
+                );
+                unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                for k in 0..3 {
+                    g.mem.free(pa[k], ctx[k]);
+                }
+                return Ok(st);
             }
-            return st;
+            Err((err, false)) => {
+                ga10x_gsp::error(
+                    g.pci,
+                    b"gr_object_alloc: promote failed (class, n, vas, status)\0",
+                    u64::from(class),
+                    n as u64,
+                    u64::from(ch_vas),
+                    err as u64,
+                );
+                unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                for k in 0..3 {
+                    g.mem.free(pa[k], ctx[k]);
+                }
+                return Err(err);
+            }
+            Err((err, true)) => {
+                // Published request lost its reply: retain context pages until TSG/GPU stop
+                // instead of returning them to the ZERO_FB pool without L2 eviction.
+                ga10x_gsp::error(
+                    g.pci,
+                    b"gr_object_alloc: promote published timeout (class, n, vas, errno)\0",
+                    u64::from(class),
+                    n as u64,
+                    u64::from(ch_vas),
+                    err as u64,
+                );
+                g.objs.tsg[t].ctx = pa;
+                g.objs.tsg[t].ctx_size = ctx;
+                g.objs.tsg[t].ctx_map_root = mapped_root;
+                g.objs.tsg[t].ctx_map_va = mapped_va;
+                g.objs.tsg[t].ctx_map_len = mapped_len;
+                return Err(err);
+            }
         }
         g.gr_global_init = true;
         g.objs.tsg[t].ctx_promoted = true;
@@ -2530,29 +2583,69 @@ pub(crate) fn media_object_alloc(
     params: &mut [u8],
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
-    let (chid, eng_type, chan_vas, has_ctx) = {
+    let (chid, eng_type, chan_vas, has_ctx_backing, ctx_promoted) = {
         let ch = &g.objs.chan[c];
-        (ch.chid, ch.engine, ch.vas, ch.flcn_ctx_pa != 0)
+        (
+            ch.chid,
+            ch.engine,
+            ch.vas,
+            ch.flcn_ctx_pa != 0,
+            ch.flcn_ctx_promoted,
+        )
     };
     let eng_desc = media_eng_desc(eng_type);
     let ctx_size = match eng_desc {
         Some(d) => falcon_ctx_buffer_size(g, d)?,
         None => 0,
     };
-    if ctx_size != 0 && !has_ctx {
+    if ctx_size != 0 && !ctx_promoted {
         let sz = fw::align_up(u64::from(ctx_size), 0x1000);
         if sz > FLCN_CTX_VA_STRIDE {
             return Ok(ST_OUT_OF_RANGE);
         }
-        let Some(pa) = g.mem.alloc(sz, 0x1000) else {
-            return Ok(ST_NO_MEMORY);
-        };
         let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
-        let mut va = 0u64;
+        let retrying_retained = has_ctx_backing;
+        let (pa, va, sz) = if retrying_retained {
+            let ch = &g.objs.chan[c];
+            (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size)
+        } else {
+            let Some(pa) = g.mem.alloc(sz, 0x1000) else {
+                return Ok(ST_NO_MEMORY);
+            };
+            let mut va = 0u64;
+            if vas_root != 0 {
+                va = FLCN_CTX_VA_BASE + (u64::from(chid) * FLCN_CTX_VA_STRIDE);
+                let mut off = 0u64;
+                while off < sz {
+                    if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, g.mem.zero_fb) {
+                        let mut u = 0u64;
+                        while u < off {
+                            g.mem.unmap4k(vas_root, va + u);
+                            u += 0x1000;
+                        }
+                        g.mem.free(pa, sz);
+                        return Err(err);
+                    }
+                    off += 0x1000;
+                }
+                let _ = g.mem.tlb_invalidate(vas_root);
+            }
+            (pa, va, sz)
+        };
         let mut pb = match crate::ga10x_mem::params(0x230) {
             Ok(b) => b,
             Err(e) => {
-                g.mem.free(pa, sz);
+                if !retrying_retained {
+                    if va != 0 && vas_root != 0 {
+                        let mut off = 0u64;
+                        while off < sz {
+                            g.mem.unmap4k(vas_root, va + off);
+                            off += 0x1000;
+                        }
+                        let _ = g.mem.tlb_invalidate(vas_root);
+                    }
+                    g.mem.free(pa, sz);
+                }
                 return Err(e);
             }
         };
@@ -2564,22 +2657,7 @@ pub(crate) fn media_object_alloc(
         fw::wr32(p, 0x0c, client).map_err(e)?;
         fw::wr32(p, 0x10, parent).map_err(e)?;
         fw::wr64(p, 0x20, u64::from(ctx_size)).map_err(e)?;
-        if vas_root != 0 {
-            va = FLCN_CTX_VA_BASE + (u64::from(chid) * FLCN_CTX_VA_STRIDE);
-            let mut off = 0u64;
-            while off < sz {
-                if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, g.mem.zero_fb) {
-                    let mut u = 0u64;
-                    while u < off {
-                        g.mem.unmap4k(vas_root, va + u);
-                        u += 0x1000;
-                    }
-                    g.mem.free(pa, sz);
-                    return Err(err);
-                }
-                off += 0x1000;
-            }
-            let _ = g.mem.tlb_invalidate(vas_root);
+        if va != 0 {
             fw::wr64(p, 0x18, va).map_err(e)?;
             fw::wr32(p, 0x28, 0).map_err(e)?;
         } else {
@@ -2591,25 +2669,51 @@ pub(crate) fn media_object_alloc(
             fw::wr8(p, 0x4e, 1).map_err(e)?;
             fw::wr8(p, 0x4f, 1).map_err(e)?;
         }
-        let st = g.rm_control(client, subdevice, 0x2080_012b, p);
-        if st != Ok(0) {
-            if vas_root != 0 {
-                let mut off = 0u64;
-                while off < sz {
-                    g.mem.unmap4k(vas_root, va + off);
-                    off += 0x1000;
-                }
-                let _ = g.mem.tlb_invalidate(vas_root);
+        match g.rm_control_staged(client, subdevice, 0x2080_012b, p) {
+            Ok(0) => {
+                let ch = &mut g.objs.chan[c];
+                ch.flcn_ctx_pa = pa;
+                ch.flcn_ctx_va = va;
+                ch.flcn_ctx_size = sz;
+                ch.flcn_ctx_promoted = true;
             }
-            g.mem.free(pa, sz);
-            return st;
+            Ok(st) => {
+                if !retrying_retained {
+                    if va != 0 && vas_root != 0 {
+                        let mut off = 0u64;
+                        while off < sz {
+                            g.mem.unmap4k(vas_root, va + off);
+                            off += 0x1000;
+                        }
+                        let _ = g.mem.tlb_invalidate(vas_root);
+                    }
+                    g.mem.free(pa, sz);
+                }
+                return Ok(st);
+            }
+            Err((err, false)) => {
+                if !retrying_retained {
+                    if va != 0 && vas_root != 0 {
+                        let mut off = 0u64;
+                        while off < sz {
+                            g.mem.unmap4k(vas_root, va + off);
+                            off += 0x1000;
+                        }
+                        let _ = g.mem.tlb_invalidate(vas_root);
+                    }
+                    g.mem.free(pa, sz);
+                }
+                return Err(err);
+            }
+            Err((err, true)) => {
+                let ch = &mut g.objs.chan[c];
+                ch.flcn_ctx_pa = pa;
+                ch.flcn_ctx_va = va;
+                ch.flcn_ctx_size = sz;
+                ch.flcn_ctx_promoted = false;
+                return Err(err);
+            }
         }
-        // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
-        // because GSP-RM now holds the promoted context reference for the channel's lifetime.
-        let ch = &mut g.objs.chan[c];
-        ch.flcn_ctx_pa = pa;
-        ch.flcn_ctx_va = va;
-        ch.flcn_ctx_size = sz;
     }
     g.rm_alloc(client, parent, object, class, params)
 }

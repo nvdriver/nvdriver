@@ -234,11 +234,15 @@ pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str 
     {
         return name;
     }
-    POST_580_PRODUCTS
-        .iter()
-        .find(|p| p.device == device)
-        .map(|p| p.name)
-        .unwrap_or("Unknown")
+    if let Some(p) = POST_580_PRODUCTS.iter().find(|p| p.device == device) {
+        return p.name;
+    }
+    // Shipping DGX Spark P4242 reports 10de:2e12 with subsystem 10de:0000 while keeping
+    // pinned 580.178.04 lookup vectors (such as 0xffff:0xffff -> "Unknown") intact.
+    if device == 0x2e12 && subvendor == 0x10de && subdevice == 0 {
+        return "NVIDIA GB10";
+    }
+    "Unknown"
 }
 
 /// Product listing is scope metadata, not proof the replacement can drive this GPU.
@@ -887,6 +891,7 @@ mod tests {
         let spark = product(0x2e12, 0x10de, 0x0000).expect("GB10 subsystem 0x0000 fallback");
         assert_eq!(spark.name, "NVIDIA GB10");
         assert_eq!(spark.route, Route::OpenOnly);
+        assert_eq!(device_name(0x2e12, 0x10de, 0), "NVIDIA GB10");
         assert!(pci_admitted(3, 0, 0x10de, 0x2e12, 0x10de, 0x0000));
         // The pinned 10de:21ec row still takes precedence when matched.
         let matrix = product(0x2e12, 0x10de, 0x21ec).expect("GB10 matrix row");
