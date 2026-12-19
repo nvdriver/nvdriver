@@ -11461,22 +11461,25 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			return -EPERM;
 		if (!kms_dev)
 			return -ENODEV;
-		/* Serialize DPMS ON/OFF + cancellation with kms_hw_commit_head()
-		 * pending power-off cleanups (lock order: commit_lock -> kms_lock). */
+		/* Serialize DPMS ON/OFF + cancellation + attribute-store update under
+		 * commit_lock so GET_DPY_ATTRIBUTE(29) always reflects the last
+		 * successful hardware command (lock order: commit_lock -> owner_lock / kms_lock). */
 		mutex_lock(&kms_dev->commit_lock);
 		rc = kms_set_monitor_power_gsp(kms_dev, req.dpy_id, req.value == 0);
-		if (rc == 0 && req.value == 0) {
-			mutex_lock(&nv_rs_kms_lock);
-			kms_dp_cancel_pending_power_off_locked(kms_dev, req.dpy_id);
-			mutex_unlock(&nv_rs_kms_lock);
+		if (rc == 0) {
+			if (req.value == 0) {
+				mutex_lock(&nv_rs_kms_lock);
+				kms_dp_cancel_pending_power_off_locked(kms_dev, req.dpy_id);
+				mutex_unlock(&nv_rs_kms_lock);
+			}
+			mutex_lock(&nv_rs_modeset_owner_lock);
+			(void)nv_rs_nvkms_dpy_attr_set(rm_dev_id, req.dpy_id, 29u, req.value);
+			mutex_unlock(&nv_rs_modeset_owner_lock);
 		}
 		mutex_unlock(&kms_dev->commit_lock);
 		kms_close_device(kms_dev);
 		if (rc)
 			return rc;
-		mutex_lock(&nv_rs_modeset_owner_lock);
-		(void)nv_rs_nvkms_dpy_attr_set(rm_dev_id, req.dpy_id, 29u, req.value);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
 		if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &zero, sizeof(zero)))
 			return -EFAULT;
 		return 0;
