@@ -2302,17 +2302,23 @@ impl LiveGspSession {
         }
     }
 
-    /// Returns `true` if GSP-RM's `FREE` reply confirms `client` no longer exists in firmware.
+    /// Returns `true` if GSP-RM's `FREE` reply confirms the object/client no longer exists in firmware.
     #[cfg(not(nv_rs_edu_guest))]
-    fn is_root_free_confirmed(res: Result<NvStatus, (NvStatus, bool)>) -> bool {
+    fn is_free_status_confirmed(status: NvStatus) -> bool {
         use nv_rs_core::rmapi::status;
         matches!(
-            res,
-            Ok(NvStatus::OK)
-                | Ok(status::INVALID_CLIENT)
-                | Ok(status::INVALID_OBJECT_HANDLE)
-                | Ok(status::OBJECT_NOT_FOUND)
+            status,
+            NvStatus::OK
+                | status::INVALID_CLIENT
+                | status::INVALID_OBJECT_HANDLE
+                | status::OBJECT_NOT_FOUND
         )
+    }
+
+    /// Returns `true` if GSP-RM's `FREE` RPC result confirms `client` no longer exists in firmware.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn is_root_free_confirmed(res: Result<NvStatus, (NvStatus, bool)>) -> bool {
+        matches!(res, Ok(st) if Self::is_free_status_confirmed(st))
     }
 
     /// Maximum number of unrelated `Retiring` client roots retried per operation so a stalled
@@ -2395,9 +2401,13 @@ impl LiveGspSession {
                     let mut empty = [0u8; 0];
                     let fres = rpc_fn(self, false, client, &mut empty);
                     if !Self::is_root_free_confirmed(fres) {
-                        return Err(NvStatus(0x65));
+                        return Err(match fres {
+                            Ok(st) => st,
+                            Err((st, _)) => st,
+                        });
                     }
                     self.clear_client_root_slot(client);
+                    self.remove_client_subdevices(client);
                 }
                 ClientRootState::PendingAlloc => {
                     // Previous alloc or forwarded free reply was lost after publish: reconcile by freeing first.
@@ -2411,6 +2421,7 @@ impl LiveGspSession {
                         });
                     }
                     self.clear_client_root_slot(client);
+                    self.remove_client_subdevices(client);
                 }
                 ClientRootState::Empty => {}
             }
@@ -2484,7 +2495,7 @@ impl LiveGspSession {
         generation: u64,
         handle: u32,
         retiring: bool,
-        send: impl FnMut(&mut Self, u32, u32) -> NvStatus,
+        send: impl FnMut(&mut Self, u32, u32) -> Result<NvStatus, NvStatus>,
     ) -> NvStatus {
         if generation == 0 || self.session_gen != generation {
             return NvStatus::OK;
@@ -2502,15 +2513,18 @@ impl LiveGspSession {
     fn free_access_bits_owner(
         &mut self,
         index: usize,
-        mut send: impl FnMut(&mut Self, u32, u32) -> NvStatus,
+        mut send: impl FnMut(&mut Self, u32, u32) -> Result<NvStatus, NvStatus>,
     ) -> NvStatus {
         let (handle, client) = self.access_bits_owners[index];
-        let status = send(self, client, handle);
-        if status == NvStatus::OK {
-            self.access_bits_owners[index] = (0, 0);
-            self.access_bits_pending_free &= !(1 << index);
+        match send(self, client, handle) {
+            Ok(st) if Self::is_free_status_confirmed(st) => {
+                self.access_bits_owners[index] = (0, 0);
+                self.access_bits_pending_free &= !(1 << index);
+                NvStatus::OK
+            }
+            Ok(st) => st,
+            Err(st) => st,
         }
-        status
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -3410,6 +3424,7 @@ pub(crate) fn access_bits_buf_alloc(
                     session.access_bits_pending_free &= !(1 << owner_slot);
                 } else {
                     session.access_bits_pending_free |= 1 << owner_slot;
+                    crate::uvm_interface_ffi::schedule_retirement_retry(true);
                 }
             } else {
                 session.access_bits_owners[owner_slot] = (0, 0);
@@ -3436,6 +3451,7 @@ pub(crate) fn access_bits_buf_alloc(
             session.access_bits_pending_free &= !(1 << owner_slot);
         } else {
             session.access_bits_pending_free |= 1 << owner_slot;
+            crate::uvm_interface_ffi::schedule_retirement_retry(true);
         }
         return Err(NV_ERR_INVALID_STATE);
     }
@@ -3504,30 +3520,33 @@ pub(crate) fn access_bits_buf_free_for_session(
 
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 #[inline(never)]
-fn send_access_bits_free(session: &mut LiveGspSession, client: u32, handle: u32) -> NvStatus {
+fn send_access_bits_free(
+    session: &mut LiveGspSession,
+    client: u32,
+    handle: u32,
+) -> Result<NvStatus, NvStatus> {
     if session.pci.is_null() || session.workspace.is_null() {
-        return NV_ERR_INVALID_STATE;
+        return Err(NV_ERR_INVALID_STATE);
     }
     let ws = unsafe { &mut *session.workspace };
-    match session.rm_free_staged(
-        &mut ws.cmdq,
-        &mut ws.msgq,
-        &mut ws.scratch,
-        &mut ws.tx_payload,
-        &mut ws.rx_payload,
-        client,
-        handle,
-    ) {
-        Ok(st) => st,
-        Err((st, _)) => st,
-    }
+    session
+        .rm_free_staged(
+            &mut ws.cmdq,
+            &mut ws.msgq,
+            &mut ws.scratch,
+            &mut ws.tx_payload,
+            &mut ws.rx_payload,
+            client,
+            handle,
+        )
+        .map_err(|(st, _)| st)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 fn retry_access_bits_frees(
     sessions: &mut [LiveGspSession],
     cursor: &mut usize,
-    mut send: impl FnMut(&mut LiveGspSession, u32, u32) -> NvStatus,
+    mut send: impl FnMut(&mut LiveGspSession, u32, u32) -> Result<NvStatus, NvStatus>,
 ) -> bool {
     let slots = sessions.len() * ACCESS_BITS_OWNER_SLOTS;
     let mut attempts = 0;
@@ -3637,7 +3656,7 @@ pub(crate) fn access_bits_buf_free_for_session(
             return NvStatus::OK;
         };
         session.free_access_bits(session_gen, handle, retiring, |s, c, h| {
-            state.send_free(s, c, h)
+            Ok(state.send_free(s, c, h))
         })
     })
 }
@@ -3647,7 +3666,7 @@ pub(crate) fn retry_access_bits_buf_frees() -> bool {
     TEST_ACCESS_BITS_SESSION.with_borrow_mut(|slot| {
         slot.as_mut().is_some_and(|(session, state, cursor)| {
             retry_access_bits_frees(core::slice::from_mut(session), cursor, |s, c, h| {
-                state.send_free(s, c, h)
+                Ok(state.send_free(s, c, h))
             })
         })
     })
@@ -6023,12 +6042,27 @@ mod tests {
             let pending = retry_access_bits_frees(&mut sessions, &mut cursor, |session, client, actual| {
                 assert_eq!((session.gpu_id, client, actual), (gpu, gpu + 1, handle));
                 calls += 1;
-                if index == 0 { nv_rs_core::rmapi::status::TIMEOUT } else { NvStatus::OK }
+                if index == 0 {
+                    Ok(nv_rs_core::rmapi::status::TIMEOUT)
+                } else if index == 4 {
+                    // Confirming absence (INVALID_OBJECT_HANDLE) also retires the pending slot.
+                    Ok(nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE)
+                } else {
+                    Ok(NvStatus::OK)
+                }
             });
             assert_eq!(calls, 1);
             assert_eq!(pending, index < 4);
         }
         assert!(sessions.iter().all(|session| session.access_bits_owners.iter().all(|&owner| owner == (0, 0))));
+        // Transport error with INVALID_OBJECT_HANDLE status must NOT clear the slot.
+        sessions[0].access_bits_owners[0] = (99, 1);
+        sessions[0].access_bits_pending_free = 1;
+        let still_pending = retry_access_bits_frees(&mut sessions, &mut cursor, |_, _, _| {
+            Err(nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE)
+        });
+        assert!(still_pending);
+        assert_eq!(sessions[0].access_bits_owners[0], (99, 1));
     }
 
     /// Pure mock BAR0 + sequencer host for unit-testing `GspRpcEngine` round-trips.
@@ -7486,7 +7520,10 @@ mod tests {
             .iter()
             .any(|s| s.client == c1 && s.state == ClientRootState::PendingAlloc));
 
-        // 3. Retry of same client reconciles PendingAlloc by freeing first, then confirms alloc.
+        // 3. Retry of same client reconciles PendingAlloc by freeing first, clears stale
+        //    subdevice tracking, and confirms alloc.
+        session.record_subdevice(c1, 0x50b0_0001);
+        assert_eq!(session.subdevice_of(c1), Some(0x50b0_0001));
         let mut freed = std::vec::Vec::new();
         let ok_res = session.ensure_client_root_with(c1, |_, is_alloc, c, _| {
             if !is_alloc {
@@ -7497,11 +7534,22 @@ mod tests {
         assert_eq!(ok_res, Ok(()));
         assert_eq!(freed, std::vec![c1]);
         assert!(session.has_confirmed_client_root(c1));
+        assert_eq!(session.subdevice_of(c1), None);
 
-        // 4. Failed FREE (including INVALID_PARAM_STRUCT) keeps slot in Retiring (not Confirmed).
+        // 4. Failed FREE (including INVALID_PARAM_STRUCT) keeps slot in Retiring (not Confirmed)
+        //    and propagating reconciliation returns the actual error status (not TIMEOUT).
         session
             .drain_retiring_client_roots_with(Some(c1), 0, |_, _| Ok(status::INVALID_PARAM_STRUCT));
         assert!(!session.has_confirmed_client_root(c1));
+        assert!(session
+            .client_roots
+            .iter()
+            .any(|s| s.client == c1 && s.state == ClientRootState::Retiring));
+        let recon_err = session.ensure_client_root_with(c1, |_, is_alloc, _, _| {
+            assert!(!is_alloc);
+            Ok(status::INVALID_PARAM_STRUCT)
+        });
+        assert_eq!(recon_err, Err(status::INVALID_PARAM_STRUCT));
         assert!(session
             .client_roots
             .iter()
