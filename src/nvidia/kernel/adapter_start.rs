@@ -3113,12 +3113,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let _api = ApiGuard::acquire();
             nv_rs_stage_mark(pci, 70, 0);
             // GM200 with the PMU RTOS: golden context creation (fail closed).
-            // The golden arms per chip (`golden_chip`): GM200/GM206/GP100 through the
-            // PMU LS RTOS (wpr=2), GM204 always (non-LS direct image; stock parity
-            // wpr=0). The run-11 refusal (NOT_SUPPORTED at STEP_PREPARE, wpr=1, GM204)
-            // was the OLD port's fixed tile-map tables + GM200 netlist descriptor, both
-            // since replaced (the generic `_nv033211rm` builder + the GM204 netlist
-            // 0x114_7fb8); the GM204 golden now arms at any wpr.
+            // The golden arms per chip (`golden_chip`): every LS chip — GM200,
+            // GM204, GM206, GP100 — through the PMU LS RTOS at wpr=2 only. (The
+            // earlier "GM204 arms at any wpr / non-LS direct image" came from the
+            // GM108 misattribution; GM204 is HAL 0x1b and has its own LS records.)
             let gm200_golden = golden_chip(profile.id, nv_rs_maxwell_wpr());
             let mut netlist = if gm200_golden {
                 crate::devinit_bringup::HeapBuf::alloc(
@@ -3808,7 +3806,8 @@ mod pm_verify_tests {
 }
 
 /// The GR netlist descriptor the chip's getters select: GM200 `0x114_82b8`
-/// (`_nv032818rm`), GM204 `0x114_7fb8` (`_nv032805rm`). `None` where the golden/netlist
+/// (`_nv032818rm`, HAL 0x1a), GM204 `0x114_7fd0` (`_nv032806rm`, HAL 0x1b; the
+/// old `0x114_7fb8` is `_nv032805rm`, GM108's). `None` where the golden/netlist
 /// path is not implemented: GM206's getter (`_nv032829rm`) is unverified in this pack.
 fn netlist_descriptor_for(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> Option<u32> {
     use nv_rs_core::gpu::golden_run_gm200::{NETLIST_DESCRIPTOR, NETLIST_DESCRIPTOR_GM204};

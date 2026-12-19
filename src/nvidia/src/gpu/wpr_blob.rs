@@ -713,45 +713,57 @@ pub mod gm200 {
     pub const NETLIST_SLOT: u32 = 2;
 }
 
-/// GM204 (HAL chip `0x19`) records in `gm20x.fw`; see `legacy_hal::pre_gsp_boot::gm204_gr_ls`.
-/// The PMU records are shared with GM200 (`gm200_pmu_ls` is selected for HAL chips 0x19 and
-/// 0x1a alike), and the PMU argument-block size is core-dependent, not chip-dependent.
+/// GM204 (HAL chip `0x1b`) records in `gm20x.fw`; see `legacy_hal::pre_gsp_boot::gm204_gr_ls`.
+/// The PMU records are shared with GM200 (`gm200_pmu_ls` is selected for HAL chips 0x1a and
+/// 0x1b alike), and the PMU argument-block size is core-dependent, not chip-dependent.
 pub mod gm204 {
     pub use super::gm200::PMU_ARGUMENT_BYTES;
     pub use crate::gpu::legacy_hal::pre_gsp_boot::gm200_pmu_ls::{
         DESCRIPTOR as PMU_DESCRIPTOR, IMAGE as PMU_IMAGE, SIGNATURE as PMU_SIGNATURE,
     };
     pub use crate::gpu::legacy_hal::pre_gsp_boot::gm204_gr_ls::*;
-    /// The netlist slot the graphics engine selects on GM204. CHIP CORRECTION
-    /// (2026-12-19): the 970 is HAL `0x1b`; `0x1b` selects `_nv032806rm` →
-    /// `0x1147fd0` (decoded 0x121c0, stored 0x6c70 — not yet in the pack).
-    /// The record below (`0x1147fb8`, slot 1) is GM108's; see `gm204_gr_ls`.
+    /// The netlist slot the graphics engine selects on GM204: the `_nv005889rm`
+    /// 0x1b branch writes the same manager660[] field (`+0x12a8`) the 0x19
+    /// branch uses, so the slot value is unchanged from GM108's.
     pub const NETLIST_SLOT: u32 = 1;
 }
 
-/// The pack records that differ between the two gm20x GR chips: the netlist descriptor and
-/// the slot its regions are read from. Everything else (signatures, bootloaders, metadata,
-/// the PMU) is shared, so the composer is parameterised by this selection only.
+/// The pack records that differ between the gm20x GR chips: the netlist
+/// descriptor, the slot its regions are read from, and the FECS/GPCCS LS
+/// signature records (the `_nv005875rm`/`_nv005879rm` sig getters install
+/// per-chip records — GM200 `0x1148ac8`/`0x1149c80`, GM204 `0x1148810`/
+/// `0x11499c8`). Bootloaders, metadata and the PMU stay shared, so the
+/// composer is parameterised by this selection only.
 #[derive(Clone, Copy)]
 pub struct NetlistSelection {
     /// `Pack::descriptor` key of the compressed GR netlist record.
     pub descriptor: u32,
     /// Netlist slot `Images::from_selected` reads the FECS/GPCCS regions from.
     pub slot: u32,
+    /// `Pack::descriptor` key of the chip's FECS LS signature (192 B raw).
+    pub fecs_signature: u32,
+    /// `Pack::descriptor` key of the chip's GPCCS LS signature (192 B raw).
+    pub gpccs_signature: u32,
 }
 
-/// GM200: netlist `0x11482b8` (`_nv032818rm`), slot 2.
+/// GM200: netlist `0x11482b8` (`_nv032818rm`), slot 2; sigs `0x1148ac8`/`0x1149c80`.
 pub const GM200_NETLIST: NetlistSelection = NetlistSelection {
     descriptor: gm200::NETLIST,
     slot: gm200::NETLIST_SLOT,
+    fecs_signature: gm200::FECS_SIGNATURE,
+    gpccs_signature: gm200::GPCCS_SIGNATURE,
 };
 
-/// GM204: netlist `0x1147fd0` (`_nv032806rm`, HAL 0x1b), slot 1 — pending the
-/// pack rebuild; the value below still selects GM108's `0x1147fb8` (decoded
-/// 0x117a8, sha256 85b312fc…), see `gm204_gr_ls` for the full correction.
+/// GM204: netlist `0x1147fd0` (`_nv032806rm`, HAL 0x1b), slot 1 — the 0x1b
+/// branch of `_nv005889rm` writes the same manager660[] field (`+0x12a8`) the
+/// 0x19 branch uses, so the slot value is unchanged from GM108's. Sigs are
+/// the 0x1b records (`_nv027424rm`/`_nv029686rm` via the `cmp $0x1b`
+/// branches), not GM200's.
 pub const GM204_NETLIST: NetlistSelection = NetlistSelection {
     descriptor: gm204::NETLIST,
     slot: gm204::NETLIST_SLOT,
+    fecs_signature: gm204::FECS_SIGNATURE,
+    gpccs_signature: gm204::GPCCS_SIGNATURE,
 };
 
 /// The GR netlist a chip selects, or `None` when this bring-up path does not run on it.
@@ -910,7 +922,11 @@ fn compose_gm200_with(
         Assets {
             bootloader: fecs_bootloader,
             metadata: stored(pack, gm200::FECS_METADATA, 24)?,
-            signature: stored(pack, gm200::FECS_SIGNATURE, 192)?,
+            // The LS signature records are per-chip (`_nv005875rm` installs
+            // GM200's getter at +0xb8 on the `cmp $0x1a` branch, GM204's at
+            // +0xa8 on the `cmp $0x1b` branch); the bootloader and metadata
+            // getters install on the common feature-bit path and stay shared.
+            signature: stored(pack, selection.fecs_signature, 192)?,
         },
     )
     .map_err(Error::Image)?;
@@ -920,7 +936,7 @@ fn compose_gm200_with(
         Assets {
             bootloader: gpccs_bootloader,
             metadata: stored(pack, gm200::GPCCS_METADATA, 24)?,
-            signature: stored(pack, gm200::GPCCS_SIGNATURE, 192)?,
+            signature: stored(pack, selection.gpccs_signature, 192)?,
         },
     )
     .map_err(Error::Image)?;

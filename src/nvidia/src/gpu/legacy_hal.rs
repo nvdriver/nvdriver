@@ -1372,11 +1372,21 @@ pub mod pre_gsp_boot {
     /// The signature, boot-loader and metadata getters shared with GM200 (same
     /// GM200 slot values) still re-export from `gm200_gr_ls`.
     pub mod gm204_gr_ls {
-        /// GR netlist; regions 0/1 FECS data/inst, 2/3 GPCCS data/inst (same layout).
-        pub const NETLIST: u32 = 0x0114_7fb8;
+        /// GR netlist; regions 0/1 FECS data/inst, 2/3 GPCCS data/inst (same
+        /// layout). HAL 0x1b selects `_nv032806rm` → this record; the
+        /// `_nv005889rm` 0x1b branch writes the same manager660[] field the
+        /// 0x19 branch uses (`+0x12a8` = slot 1, (offset−0x12a0)/8).
+        pub const NETLIST: u32 = 0x0114_7fd0;
+        /// GM204 has its own LS signature records: `_nv005875rm`'s
+        /// `cmp $0x1b` branch (c19ea5) installs `+0xa8 = _nv027424rm` →
+        /// `0x1148810`, and `_nv005879rm`'s `cmp $0x1b` (c1cc0e) installs
+        /// `+0xb8 = _nv029686rm` → `0x11499c8`. They are NOT GM200's
+        /// `0x1148ac8`/`0x1149c80` — those belong to the 0x1a branch only.
+        pub const FECS_SIGNATURE: u32 = 0x0114_8810;
+        pub const GPCCS_SIGNATURE: u32 = 0x0114_99c8;
         pub use super::gm200_gr_ls::{
-            FECS_BOOT_LOADER, FECS_METADATA, FECS_SIGNATURE, GPCCS_BOOT_LOADER, GPCCS_METADATA,
-            GPCCS_SIGNATURE, SIGNATURE_BYTES, SIGNATURE_FALCON_ID_OFFSET,
+            FECS_BOOT_LOADER, FECS_METADATA, GPCCS_BOOT_LOADER, GPCCS_METADATA, SIGNATURE_BYTES,
+            SIGNATURE_FALCON_ID_OFFSET,
         };
     }
 

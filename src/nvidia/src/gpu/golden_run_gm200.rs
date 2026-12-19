@@ -37,16 +37,12 @@ pub const PTOP_SCAL_NUM_GPCS: u32 = 0x2_2430;
 pub const BIG_PAGE_SHIFT: u8 = 16;
 /// The 580 netlist descriptor GM200 selects (`_nv005889rm` slot 0x12b0).
 pub const NETLIST_DESCRIPTOR: u32 = 0x114_82b8;
-/// CHIP-ATTRIBUTION CORRECTION (2026-12-19, handoff 1797625535): the 970 is
-/// HAL chip **0x1b**, not 0x19 — `4c470001 = 0x1b` is `profile.hal_index` and
-/// `4c470005 = 0x19` was the 25-record pack count misread as the chip word.
-/// This constant still selects `0x1147fb8` = `_nv032805rm` = the **GM108**
-/// netlist record (decoded 0x117a8, sha256 85b312fc…), taken from the HAL-0x19
-/// branch of `_nv005889rm`. The real GM204 (0x1b) netlist is `0x1147fd0`
-/// (`_nv032806rm` branch, c06710/c0671c; decoded 0x121c0, stored 0x6c70) and
-/// is NOT yet in the pack — flip this constant only together with the pack
-/// rebuild. The golden KEYS below are still the GM200 topology.
-pub const NETLIST_DESCRIPTOR_GM204: u32 = 0x114_7fb8;
+/// The 580 netlist descriptor the 970 (GM204, HAL 0x1b) selects:
+/// `_nv032806rm` → this record (decoded 0x121c0, stored 0x6c70 in the
+/// corrected pack). The earlier 0x1147fb8 value was GM108's record via the
+/// 0x19 branch (pack-count misread); 0x1147fb8 stays in the pack for the
+/// GM108 path. The golden KEYS below are still the GM200 topology.
+pub const NETLIST_DESCRIPTOR_GM204: u32 = 0x114_7fd0;
 /// Room for the decoded GM200 netlist (74,120 bytes in 580.178.04).
 pub const NETLIST_BYTES: usize = 0x2_0000;
 pub const MMU_INVALIDATE_PDB: u32 = 0x10_0cb8;

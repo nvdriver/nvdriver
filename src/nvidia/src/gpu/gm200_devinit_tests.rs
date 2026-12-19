@@ -594,20 +594,25 @@ fn gm200_rtos_wpr_composes_from_pack_if_available() {
     }
 }
 
-/// The GR netlist a chip selects (`wpr_blob::netlist_selection`): GM204 slot 1
-/// (`0x114_7fb8`), GM200 slot 2 (`0x114_82b8`), and nothing for GM206 whose getter
-/// (`_nv032829rm`) is unverified in this pack.
+/// The GR netlist a chip selects (`wpr_blob::netlist_selection`): GM204 (HAL
+/// 0x1b) slot 1 netlist `0x114_7fd0` with its own LS sigs `0x114_8810`/`0x114_99c8`,
+/// GM200 (HAL 0x1a) slot 2 netlist `0x114_82b8` with `0x114_8ac8`/`0x114_9c80`,
+/// and nothing for GM206 whose getter (`_nv032829rm`) is unverified in this pack.
 #[test]
 fn netlist_selection_follows_the_chip() {
     use crate::gpu::legacy_hal::chip::ChipId;
     use crate::gpu::wpr_blob::{netlist_selection, GM200_NETLIST, GM204_NETLIST};
     let gm204 = netlist_selection(ChipId::Gm204).expect("GM204 selection");
     assert_eq!(gm204.descriptor, GM204_NETLIST.descriptor);
-    assert_eq!(gm204.descriptor, 0x0114_7fb8);
+    assert_eq!(gm204.descriptor, 0x0114_7fd0);
+    assert_eq!(gm204.fecs_signature, 0x0114_8810);
+    assert_eq!(gm204.gpccs_signature, 0x0114_99c8);
     assert_eq!(gm204.slot, 1);
     let gm200 = netlist_selection(ChipId::Gm200).expect("GM200 selection");
     assert_eq!(gm200.descriptor, GM200_NETLIST.descriptor);
     assert_eq!(gm200.descriptor, 0x0114_82b8);
+    assert_eq!(gm200.fecs_signature, 0x0114_8ac8);
+    assert_eq!(gm200.gpccs_signature, 0x0114_9c80);
     assert_eq!(gm200.slot, 2);
     assert!(
         netlist_selection(ChipId::Gm206).is_none(),
@@ -616,12 +621,11 @@ fn netlist_selection_follows_the_chip() {
     assert!(netlist_selection(ChipId::Gm107).is_none());
 }
 
-/// Checks an extracted `gm20x.fw` (`NV_RS_GM20X_FW`) carries the GR netlist this
-/// build selects (`0x114_7fb8` = `_nv032805rm`, slot 1) and that its regions select from
-/// slot 1 with the shared FECS/GPCCS region ids. CHIP CORRECTION (2026-12-19): that
-/// record is GM108's (HAL 0x19 branch); decoded 0x117a8, sha256 85b312fc… are GM108
-/// numbers. The GM204 (HAL 0x1b) netlist is `0x1147fd0` (decoded 0x121c0, stored
-/// 0x6c70) and is not in the pack yet — the constant flip lands with the rebuild.
+/// Checks an extracted `gm20x.fw` (`NV_RS_GM20X_FW`) carries the GM204 (HAL 0x1b)
+/// netlist `0x114_7fd0` (`_nv032806rm`, slot 1; decoded 0x121c0, stored sha
+/// 02453daf…) with its regions 0..3 as FECS/GPCCS data/inst, its own LS signature
+/// records `0x114_8810`/`0x114_99c8` (192 B raw each), and still keeps the GM108
+/// record `0x114_7fb8` byte-identical.
 #[test]
 fn gm20x_pack_has_gm204_gr_netlist_if_available() {
     use crate::gpu::{
@@ -636,19 +640,22 @@ fn gm20x_pack_has_gm204_gr_netlist_if_available() {
     };
     let bytes = std::fs::read(path).expect("read gm20x.fw");
     let pack = Pack::parse(&bytes).expect("parse gm20x.fw");
+
+    // The GM204 (HAL 0x1b) selection: netlist `0x1147fd0` decoded 0x121c0,
+    // stored sha 02453daf… (packed sha table verified against the extracted
+    // object); slot 1 (the 0x1b branch writes the same `+0x12a8` field the
+    // 0x19 branch uses). Its regions 0..3 are the FECS/GPCCS data/inst.
     let rec = pack
         .descriptor(GM204_NETLIST.descriptor)
         .expect("GM204 netlist descriptor");
     let n = rec.header.decoded_size as usize;
-    assert_eq!(n, 0x117a8, "decoded size (handoff [E])");
-    // Pins the record bytes: SHA-256 of the stored (LZ-compressed) payload, verified
-    // against the rebuilt pack; the decoded payload hashes to 85b312fc… (handoff [E]).
+    assert_eq!(n, 0x121c0, "decoded size (2f REA)");
     assert_eq!(
         rec.stored_sha256[..],
         [
-            0xf8, 0xc2, 0x62, 0x7a, 0x96, 0x2a, 0x4a, 0x02, 0xb6, 0xbb, 0xe8, 0xa8, 0x95, 0xe4,
-            0x39, 0x7d, 0xad, 0x1b, 0x9d, 0xfe, 0xb1, 0x66, 0xb9, 0xa1, 0x7e, 0x8e, 0x48, 0x8d,
-            0x5e, 0x55, 0x9e, 0x5a,
+            0x02, 0x45, 0x3d, 0xaf, 0x56, 0x46, 0x32, 0x07, 0xa9, 0x90, 0xb9, 0xb6, 0x4d, 0x70,
+            0x3f, 0xdf, 0x69, 0x0e, 0xa3, 0x1e, 0x13, 0xa5, 0xbb, 0xa4, 0x3f, 0xe8, 0x61, 0x06,
+            0xd5, 0x24, 0x6b, 0x56,
         ][..],
         "GM204 netlist stored bytes"
     );
@@ -681,47 +688,52 @@ fn gm20x_pack_has_gm204_gr_netlist_if_available() {
     assert_eq!(images.gpccs.instructions.region.id, 3, "GPCCS code region");
     assert_eq!(images.gpccs.data.region.id, 2, "GPCCS data region");
 
-    // CHIP CORRECTION follow-up (2026-12-19): the real GM204 (HAL 0x1b) records,
-    // verified from the 580 object via the `cmp $0x1b` getter branches and added
-    // to the pack: netlist `0x1147fd0` (decoded 0x121c0), FECS LS signature
-    // `0x1148810` (192 B raw), GPCCS LS signature `0x11499c8` (192 B raw).
-    // The netlist slot for 0x1b is still R2 — only decode/parse is asserted here.
-    let Some(gm204) = pack.descriptor(0x114_7fd0) else {
-        return; // pack predates the rebuild
-    };
-    assert_eq!(gm204.header.decoded_size, 0x121c0, "GM204 netlist size");
-    let n = gm204.header.decoded_size as usize;
-    let mut out = std::vec![0u8; n];
-    let mut ws = std::boxed::Box::new(Workspace::new());
-    firmware_unpack::unpack(
-        gm204.header,
-        gm204.stored,
-        &mut out,
-        &mut ws,
-        Limits {
-            max_output: n,
-            max_blocks: 4096,
-            max_symbols: 1 << 24,
-        },
-    )
-    .expect("unpack GM204 (0x1b) netlist");
-    let netlist = Netlist::parse(
-        &out,
-        gr_netlist::Limits {
-            max_bytes: n,
-            max_regions: 4096,
-        },
-    )
-    .expect("parse GM204 (0x1b) netlist");
-    let _ = &netlist;
-    for (name, descriptor) in [("FECS LS sig", 0x114_8810), ("GPCCS LS sig", 0x114_99c8)] {
+    // GM204's own LS signatures (the 0x1b getter branches), 192 B raw each.
+    for (name, descriptor, sha) in [
+        (
+            "FECS LS sig",
+            0x114_8810,
+            [
+                0xde, 0x2f, 0xb0, 0xc9, 0x29, 0x1e, 0x9e, 0xc1, 0xab, 0x99, 0x3e, 0xc3, 0xcf,
+                0x74, 0xf0, 0x29, 0x85, 0xa0, 0x14, 0xc3, 0xde, 0xf1, 0x27, 0xf2, 0xbd, 0xde,
+                0x1f, 0x5a, 0x8f, 0x85, 0x2b, 0x50,
+            ],
+        ),
+        (
+            "GPCCS LS sig",
+            0x114_99c8,
+            [
+                0x25, 0xd3, 0x45, 0x00, 0x22, 0xd0, 0xbc, 0xc9, 0xe6, 0xab, 0x3b, 0x6d, 0x5c,
+                0x10, 0x90, 0xef, 0x6d, 0x80, 0x9e, 0x67, 0xc6, 0x7e, 0xc1, 0x14, 0x6c, 0x90,
+                0x08, 0xeb, 0xa7, 0xe3, 0x93, 0xb5,
+            ],
+        ),
+    ] {
         let rec = pack
             .descriptor(descriptor)
             .unwrap_or_else(|| panic!("{name} descriptor"));
         assert_eq!(rec.header.decoded_size, 0xc0, "{name} is 192 B");
         assert_eq!(rec.header.flags & 1, 0, "{name} stored raw");
         assert_eq!(rec.stored.len(), 0xc0, "{name} stored bytes");
+        assert_eq!(rec.stored_sha256[..], sha[..], "{name} stored bytes");
     }
+
+    // Historical: the GM108 record (`0x1147fb8`, decoded 0x117a8, sha
+    // f8c2627a…) that this build wrongly shipped as "GM204" before the chip
+    // correction — still in the pack, byte-identical to the original build.
+    let Some(gm108) = pack.descriptor(0x114_7fb8) else {
+        return; // pack predates the rebuild
+    };
+    assert_eq!(gm108.header.decoded_size, 0x117a8, "GM108 netlist size");
+    assert_eq!(
+        gm108.stored_sha256[..],
+        [
+            0xf8, 0xc2, 0x62, 0x7a, 0x96, 0x2a, 0x4a, 0x02, 0xb6, 0xbb, 0xe8, 0xa8, 0x95, 0xe4,
+            0x39, 0x7d, 0xad, 0x1b, 0x9d, 0xfe, 0xb1, 0x66, 0xb9, 0xa1, 0x7e, 0x8e, 0x48, 0x8d,
+            0x5e, 0x55, 0x9e, 0x5a,
+        ][..],
+        "GM108 netlist stored bytes"
+    );
 }
 
 /// Composes the GM204 WPR image (the GTX 970's chip) from an extracted `gm20x.fw`
@@ -772,6 +784,30 @@ fn gm204_wpr_composes_from_pack_if_available() {
         assert_eq!(w(lsb + 72), w(h), "LSB signature falcon id");
     }
     assert_eq!(ids, [3, 2], "GPCCS then FECS");
+    // The LSB headers must carry the GM204 signature records (0x114_8810 FECS,
+    // 0x114_99c8 GPCCS), not the GM200 ones (0x114_8ac8 / 0x114_9c80) — bytes
+    // 24..192 of each 240-byte LSB header are the signature record verbatim
+    // (words 0..24 are header fields overwritten by `write_headers`).
+    let gm204_gpccs = pack.descriptor(0x114_99c8).expect("GM204 GPCCS sig").stored;
+    let gm204_fecs = pack.descriptor(0x114_8810).expect("GM204 FECS sig").stored;
+    let gm200_gpccs = pack.descriptor(0x114_9c80).expect("GM200 GPCCS sig").stored;
+    let gm200_fecs = pack.descriptor(0x114_8ac8).expect("GM200 FECS sig").stored;
+    for (slot, sig, other) in [
+        (0usize, gm204_gpccs, gm200_gpccs),
+        (1usize, gm204_fecs, gm200_fecs),
+    ] {
+        let lsb = w(slot * 24 + 4) as usize;
+        assert_eq!(
+            &output[lsb + 24..lsb + 192],
+            &sig[24..192],
+            "slot {slot} LSB carries the GM204 signature record"
+        );
+        assert_ne!(
+            &output[lsb + 24..lsb + 192],
+            &other[24..192],
+            "slot {slot} LSB must not carry GM200's signature"
+        );
+    }
     for placed in composed.clients.iter().flatten() {
         assert!(placed.boot_descriptor);
         std::eprintln!(

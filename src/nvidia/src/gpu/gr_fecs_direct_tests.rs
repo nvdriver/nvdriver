@@ -275,10 +275,12 @@ fn gm204_netlist_regions_load() {
         .expect("slot 1 images");
     assert!(!images.fecs.instructions.region.bytes.is_empty());
     assert!(!images.fecs.data.region.bytes.is_empty());
-    // The images are word-aligned in practice; the loader's padding is a
-    // safety net, not a path the real netlist takes.
-    assert_eq!(images.fecs.instructions.region.bytes.len() % 4, 0);
-    assert_eq!(images.fecs.data.region.bytes.len() % 4, 0);
-    assert_eq!(images.gpccs.instructions.region.bytes.len() % 4, 0);
-    assert_eq!(images.gpccs.data.region.bytes.len() % 4, 0);
+    // GM204's real regions are NOT all word multiples: FECS code is 16478 B
+    // (2 mod 4), GPCCS code 10103 B (3 mod 4) — so the loader's padding path
+    // is real on this chip, not just a safety net (the GM108 record was the
+    // source of the earlier "word-aligned in practice" note).
+    assert_eq!(images.fecs.instructions.region.bytes.len(), 16478);
+    assert_eq!(images.fecs.data.region.bytes.len(), 1972);
+    assert_eq!(images.gpccs.instructions.region.bytes.len(), 10103);
+    assert_eq!(images.gpccs.data.region.bytes.len(), 2056);
 }
