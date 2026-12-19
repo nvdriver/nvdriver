@@ -88,6 +88,9 @@ const PMU_CLOCK_KHZ: u32 = 540_000;
 const WAIT_NS: u64 = 2_000_000_000;
 const PMU_HWCFG: u32 = 0x10a108;
 const PMU_CPUCTL: u32 = 0x10a100;
+const PMU_BOOTVEC: u32 = 0x10a104;
+const PMU_OS: u32 = 0x10a080;
+const PMU_CPUCTL_ALIAS: u32 = 0x10a130;
 const PMU_MAILBOX0: u32 = 0x10a040;
 const PMU_MESSAGE_HEAD: u32 = 0x10a4c8;
 const PMU_MESSAGE_TAIL: u32 = 0x10a4cc;
@@ -151,9 +154,31 @@ impl pramin::Registers for Pramin<'_> {
         self.guard.read(offset).map_err(|_| NvStatus(0xffff))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.guard
+        let result = self
+            .guard
             .write(offset, value)
-            .map_err(|_| NvStatus(0xffff))
+            .map_err(|_| NvStatus(0xffff));
+        if result.is_ok() {
+            let pci = self.guard.pci_token();
+            match offset {
+                PMU_CPUCTL if value & 2 != 0 => {
+                    let readback = self.guard.read(offset).unwrap_or(u32::MAX);
+                    mark(pci, 0xf8, readback);
+                }
+                PMU_CPUCTL_ALIAS if value & 2 != 0 => {
+                    let readback = self.guard.read(offset).unwrap_or(u32::MAX);
+                    mark(pci, 0xf9, readback);
+                }
+                PMU_BOOTVEC => {
+                    mark(pci, 0xfa, self.guard.read(offset).unwrap_or(u32::MAX));
+                }
+                PMU_OS => {
+                    mark(pci, 0xfb, self.guard.read(offset).unwrap_or(u32::MAX));
+                }
+                _ => {}
+            }
+        }
+        result
     }
 }
 
@@ -400,6 +425,27 @@ pub(crate) fn start(
             if outcome.status != NvStatus::OK {
                 return fail(pci, 3, outcome.status.0);
             }
+            macro_rules! dump {
+                ($stage:expr, $reg:expr) => {
+                    mark(pci, $stage, guard.read($reg).unwrap_or(u32::MAX));
+                };
+            }
+            dump!(0xe0, PMU_CPUCTL);
+            dump!(0xe1, PMU_BOOTVEC);
+            dump!(0xe2, PMU_OS);
+            dump!(0xe3, PMU_HWCFG);
+            dump!(0xe4, 0x0010_a0d0);
+            dump!(0xe5, 0x0010_a0b0);
+            dump!(0xe6, PMU_CPUCTL_ALIAS);
+            dump!(0xe7, 0x0010_a048);
+            dump!(0xe8, 0x0010_a090);
+            dump!(0xe9, 0x0010_a480);
+            dump!(0xea, PMU_MAILBOX0);
+            dump!(0xeb, 0x0010_a044);
+            dump!(0xec, 0x0010_a10c);
+            dump!(0xed, PMU_MESSAGE_HEAD);
+            dump!(0xee, PMU_MESSAGE_TAIL);
+            dump!(0xef, 0x0010_a004);
         }
         Err(status) => return fail(pci, 3, 0x10_0000 | status.0),
     }
@@ -462,6 +508,14 @@ fn wait_for_init(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), ()> {
             let cpuctl = guard.read(PMU_CPUCTL).unwrap_or(u32::MAX);
             let mailbox = guard.read(PMU_MAILBOX0).unwrap_or(u32::MAX);
             mark(pci, ST_INIT_QUEUE, (head & 0xffff) << 16 | (tail & 0xffff));
+            mark(pci, 0xf0, cpuctl);
+            mark(pci, 0xf1, mailbox);
+            mark(pci, 0xf2, guard.read(0x0010_a0d0).unwrap_or(u32::MAX));
+            mark(pci, 0xf3, guard.read(0x0010_a0b0).unwrap_or(u32::MAX));
+            mark(pci, 0xf4, head);
+            mark(pci, 0xf5, tail);
+            mark(pci, 0xf6, guard.read(0x0010_a004).unwrap_or(u32::MAX));
+            mark(pci, 0xf7, guard.read(0x0010_a0dc).unwrap_or(u32::MAX));
             mark(
                 pci,
                 ST_FAIL,
