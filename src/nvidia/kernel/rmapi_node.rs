@@ -443,6 +443,61 @@ unsafe extern "C" {
         out_page_count: *mut u32,
         out_pin_token: *mut u64,
     ) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_acpi_nvpcf_present() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_acpi_eval_nvpcf_dsm(
+        subfunc: u32,
+        in_buf: *const u8,
+        in_len: u16,
+        out_buf: *mut u8,
+        inout_len: *mut u16,
+    ) -> i32;
+}
+
+/// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
+/// backed by ACPI `\_SB.NPCF._DSM` when present on laptop platforms.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn handle_host_nvpcf_013b(node: &Node, params: &mut [u8]) -> nv_rs_abi::NvStatus {
+    use nv_rs_core::gpu::nvpcf;
+    use nv_rs_core::rmapi::status;
+
+    const LEN_NVPCF_620: usize = 896;
+    if params.len() != nvpcf::LEN_NVPCF_GET_POWER_MODE_INFO_580 && params.len() != LEN_NVPCF_620 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let gpu_id = nv_rs_core::le::idx::u32(params, 4);
+    let gpu_present = node.gpus.facts(gpu_id).is_some();
+    let scratch_bytes = 2 * nvpcf::NVPCF_DSM_SCRATCH_BYTES;
+    let raw = crate::ga10x_gsp::alloc_zeroed(scratch_bytes);
+    if raw.is_null() {
+        return status::INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `alloc_zeroed` returned `scratch_bytes` exclusively owned writable bytes.
+    let scratch = unsafe { core::slice::from_raw_parts_mut(raw, scratch_bytes) };
+    let (s_in, s_out) = scratch.split_at_mut(nvpcf::NVPCF_DSM_SCRATCH_BYTES);
+    let st = nvpcf::handle_nvpcf_013b(params, gpu_present, s_in, s_out, |subfunc, inp, out| {
+        let mut len = out.len().min(u16::MAX as usize) as u16;
+        let in_ptr = if inp.is_empty() {
+            core::ptr::null()
+        } else {
+            inp.as_ptr()
+        };
+        let in_len = inp.len().min(u16::MAX as usize) as u16;
+        // SAFETY: `in_ptr` is null when `in_len == 0` or points to `in_len` readable bytes;
+        // `out.as_mut_ptr()` points to `len` writable bytes; `len` is a valid stack local.
+        let rc = unsafe {
+            nv_rs_acpi_eval_nvpcf_dsm(subfunc, in_ptr, in_len, out.as_mut_ptr(), &mut len)
+        };
+        if rc == 0 && usize::from(len) <= out.len() {
+            Some(usize::from(len))
+        } else {
+            None
+        }
+    });
+    crate::ga10x_gsp::free(raw);
+    st
 }
 
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
@@ -7915,7 +7970,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     &caller,
                 )
             {
-                let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                let client = nv_rs_core::le::idx::u32(top, 0);
+                let object = nv_rs_core::le::idx::u32(top, 4);
+                let cmd = nv_rs_core::le::idx::u32(top, 8);
+                if cmd == nv_rs_core::gpu::nvpcf::CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO
+                    && client == object
+                    && nv_rs_acpi_nvpcf_present()
+                {
+                    let st = handle_host_nvpcf_013b(&*node, params_slice);
+                    nv_rs_core::le::idx::put_u32(top, 28, st.0);
+                    return 0;
+                }
                 if cmd != 0x2080_1702 {
                     if let Some(target_gpu) =
                         (&*node).escape_target_gpu_id(escape, top, params_slice)
