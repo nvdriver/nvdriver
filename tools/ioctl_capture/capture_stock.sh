@@ -102,6 +102,10 @@ run)
         echo "invalid capture name: $name"; exit 2 ;;
     esac
     [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
+    case "$CAPTURE_ROOT" in
+    *%*) # the shim expands %p/%c in NV_CAPTURE_OUT; this script counts the literal file
+        echo "NV_CAPTURE_ROOT must not contain '%': $CAPTURE_ROOT"; exit 2 ;;
+    esac
     mkdir -p "$CAPTURE_ROOT" "$BUILD_ROOT"
     SHIM_DIR=$(mktemp -d "$BUILD_ROOT/run.XXXXXX") || {
         echo "could not create a private preload build directory" >&2

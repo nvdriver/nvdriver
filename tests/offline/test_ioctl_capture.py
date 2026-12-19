@@ -365,6 +365,52 @@ int main(void) {
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
 
+    def test_output_path_expansion_refuses_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "expand.c", root / "expand"
+            # The shim's helpers are static: compile them into the probe.
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "int main(void) { open_capture_out(); return out ? 0 : 3; }\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+
+            def run(path: str) -> subprocess.CompletedProcess:
+                return subprocess.run([str(probe_bin)], env=dict(os.environ, NV_CAPTURE_OUT=path), capture_output=True, text=True)
+
+            fits = run(str(root / "cap-%p.jsonl"))
+            self.assertEqual(fits.returncode, 0, fits.stderr)
+            self.assertEqual(len(list(root.glob("cap-*.jsonl"))), 1)
+            # 4092 bytes + "%c" ("expand") is 4098 > 4095: refused, not opened as a prefix.
+            base = str(root) + "/"
+            over = run(base + "d" * (4092 - len(base) - 1) + "/%c")
+            self.assertEqual(over.returncode, 3)
+            self.assertIn("expands past 4095 bytes", over.stderr)
+
+    def test_capture_stream_is_close_on_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "cloexec.c", root / "cloexec"
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "#include <fcntl.h>\n"
+                "int main(void) {\n"
+                "    open_capture_out();\n"
+                "    if (!out) return 3;\n"
+                "    int flags = fcntl(fileno(out), F_GETFD);\n"
+                "    return (flags >= 0 && (flags & FD_CLOEXEC)) ? 0 : 4;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = subprocess.run(
+                [str(probe_bin)],
+                env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out.jsonl")),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
         expected = (ROOT / "captures" / "golden" / "controls.tsv").read_text()
