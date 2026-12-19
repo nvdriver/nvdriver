@@ -346,6 +346,121 @@ pub fn encode_gpc_clk_lock_reset(buf: &mut [u8]) -> bool {
     true
 }
 
+/// Tracks sysfs clock-offset ownership and all uncertain attempted kHz values for one clock
+/// domain so read-modify-write external `SET_CONTROL` calls that echo any prior sysfs candidate
+/// never clear sysfs ownership (all-zero valid for `Heap::zeroed()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClkDomainTracker {
+    pub applied_mhz: i32,
+    pub applied_khz: i32,
+    pub uncertain: bool,
+    overflow: bool,
+    attempt_len: u8,
+    attempts_khz: [i32; 4],
+}
+
+impl ClkDomainTracker {
+    /// True when sysfs owns this domain (nonzero confirmed offset or unsettled uncertain state).
+    #[inline]
+    pub const fn is_owned(&self) -> bool {
+        self.applied_mhz != 0 || self.uncertain
+    }
+
+    /// True when a sysfs sync needs to write `target_mhz` to this domain.
+    #[inline]
+    pub const fn needs_sync(&self, target_mhz: i32) -> bool {
+        self.uncertain || target_mhz != self.applied_mhz
+    }
+
+    /// Records a confirmed `Ok(0)` sysfs write, settling all uncertain candidates.
+    #[inline]
+    pub fn record_confirmed(&mut self, mhz: i32, khz: i32) {
+        self.applied_mhz = mhz;
+        self.applied_khz = khz;
+        self.uncertain = false;
+        self.overflow = false;
+        self.attempt_len = 0;
+    }
+
+    /// Records an ambiguous sysfs write (`ST_TIMEOUT` or post-publication transport error),
+    /// retaining every distinct attempted kHz candidate until a confirmed reply settles it.
+    #[inline]
+    pub fn record_ambiguous(&mut self, attempted_khz: i32) {
+        self.uncertain = true;
+        if attempted_khz == self.applied_khz {
+            return;
+        }
+        let len = self.attempt_len as usize;
+        let mut i = 0usize;
+        while i < len {
+            if self.attempts_khz[i] == attempted_khz {
+                return;
+            }
+            i += 1;
+        }
+        if len < self.attempts_khz.len() {
+            self.attempts_khz[len] = attempted_khz;
+            self.attempt_len = (len + 1) as u8;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    /// Clears unsettled state without altering confirmed applied offset (e.g. clamped no-op).
+    #[inline]
+    pub fn clear_uncertain(&mut self) {
+        self.uncertain = false;
+        self.overflow = false;
+        self.attempt_len = 0;
+    }
+
+    /// Handles an ambiguous external write targeting this domain: preserves sysfs ownership and
+    /// candidate values so a subsequent sysfs clear-to-zero still resets the old offset if GSP-RM
+    /// never executed the external request.
+    #[inline]
+    pub fn mark_external_ambiguous(&mut self) {
+        if self.is_owned() {
+            self.uncertain = true;
+        }
+    }
+
+    /// Yields sysfs ownership after a confirmed `Ok(0)` external write changed this domain.
+    #[inline]
+    pub fn yield_ownership(&mut self) {
+        self.applied_mhz = 0;
+        self.applied_khz = 0;
+        self.uncertain = false;
+        self.overflow = false;
+        self.attempt_len = 0;
+    }
+
+    /// True if an external `SET_CONTROL` writing `delta_khz` changes this domain away from
+    /// every firmware state sysfs could currently hold (confirmed or uncertain candidate).
+    #[inline]
+    pub fn external_delta_changes_domain(&self, delta_khz: i32) -> bool {
+        if !self.is_owned() {
+            return false;
+        }
+        if delta_khz == self.applied_khz {
+            return false;
+        }
+        if self.uncertain {
+            if self.overflow {
+                return false;
+            }
+            let len = self.attempt_len as usize;
+            let mut i = 0usize;
+            while i < len {
+                if self.attempts_khz[i] == delta_khz {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,5 +756,49 @@ mod tests {
         assert!(!perf_limits_mentions_gpc_max(&lim));
         set::u32(&mut lim, 8, nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX);
         assert!(perf_limits_mentions_gpc_max(&lim));
+    }
+
+    #[test]
+    fn domain_tracker_keeps_all_uncertain_candidates_and_survives_ambiguous_external_writes() {
+        let mut t = ClkDomainTracker::default();
+        assert!(!t.is_owned());
+
+        // Two sequential ambiguous sysfs writes (+100 MHz, then +200 MHz) retain both candidates.
+        t.record_ambiguous(100_000);
+        t.record_ambiguous(200_000);
+        assert!(t.is_owned());
+        assert!(t.needs_sync(0));
+        // Echoing baseline (0), first ambiguous (+100 MHz), or latest (+200 MHz) keeps ownership.
+        assert!(!t.external_delta_changes_domain(0));
+        assert!(!t.external_delta_changes_domain(100_000));
+        assert!(!t.external_delta_changes_domain(200_000));
+        // A genuinely different external delta is detected as a domain change.
+        assert!(t.external_delta_changes_domain(150_000));
+
+        // Confirmed sysfs apply settles all prior uncertain candidates.
+        t.record_confirmed(100, 100_000);
+        assert!(!t.needs_sync(100));
+        assert!(t.needs_sync(0));
+        assert!(!t.external_delta_changes_domain(100_000));
+        assert!(t.external_delta_changes_domain(200_000));
+
+        // Ambiguous external write to a different value keeps sysfs clear obligation intact.
+        t.mark_external_ambiguous();
+        assert!(t.is_owned());
+        assert!(t.needs_sync(0));
+        assert!(t.needs_sync(100));
+
+        // Only a confirmed external takeover yields ownership.
+        t.yield_ownership();
+        assert!(!t.is_owned());
+        assert!(!t.needs_sync(0));
+
+        // Overflowing 4+ distinct uncertain attempts conservatively retains ownership until settled.
+        for k in [10_000, 20_000, 30_000, 40_000, 50_000] {
+            t.record_ambiguous(k);
+        }
+        assert!(!t.external_delta_changes_domain(999_000));
+        t.record_confirmed(0, 0);
+        assert!(!t.is_owned());
     }
 }
