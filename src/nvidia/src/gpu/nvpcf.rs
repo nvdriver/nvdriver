@@ -695,13 +695,21 @@ impl LaptopTgpGuard {
     }
 
     /// Returns `true` ONLY when a live `0x2080_a61d` readback `cur_mw` matches the external
-    /// request `ext_requested_mw` AND cannot be explained by any value this driver may have
+    /// request `ext_requested_mw` (including firmware normalizing `PMGR_LIMIT_RESET_MW` to the
+    /// VBIOS rated limit `rated_mw`) AND cannot be explained by any value this driver may have
     /// programmed (`applied_mw`, `restore_target_mw()`, or any unconfirmed driver candidate).
     /// When the writers cannot be distinguished (including same-value external writes or an
     /// overflowed candidate set), returns `false` so the rollback baseline stays protected.
     #[inline]
-    pub fn readback_proves_external_takeover(&self, cur_mw: u32, ext_requested_mw: u32) -> bool {
-        if cur_mw == 0 || cur_mw != ext_requested_mw || self.driver_candidates_overflowed {
+    pub fn readback_proves_external_takeover(
+        &self,
+        cur_mw: u32,
+        ext_requested_mw: u32,
+        rated_mw: u32,
+    ) -> bool {
+        let matches_ext = cur_mw == ext_requested_mw
+            || (ext_requested_mw == PMGR_LIMIT_RESET_MW && rated_mw != 0 && cur_mw == rated_mw);
+        if cur_mw == 0 || !matches_ext || self.driver_candidates_overflowed {
             return false;
         }
         if cur_mw == self.applied_mw || cur_mw == self.restore_target_mw() {
@@ -1124,24 +1132,27 @@ mod tests {
         guard.on_apply_ok(120_000);
 
         // Same-value external request cannot be distinguished from our active override.
-        assert!(!guard.readback_proves_external_takeover(120_000, 120_000));
+        assert!(!guard.readback_proves_external_takeover(120_000, 120_000, 110_000));
         // Baseline readback cannot prove external takeover.
-        assert!(!guard.readback_proves_external_takeover(100_000, 100_000));
+        assert!(!guard.readback_proves_external_takeover(100_000, 100_000, 110_000));
         // Distinct external request that did not land (readback still at applied) is not a takeover.
-        assert!(!guard.readback_proves_external_takeover(120_000, 125_000));
+        assert!(!guard.readback_proves_external_takeover(120_000, 125_000, 110_000));
         // Distinct external request that read back identically proves takeover.
-        assert!(guard.readback_proves_external_takeover(125_000, 125_000));
+        assert!(guard.readback_proves_external_takeover(125_000, 125_000, 110_000));
+        // External reset normalized to VBIOS rated limit proves takeover if distinct from driver values.
+        assert!(guard.readback_proves_external_takeover(110_000, PMGR_LIMIT_RESET_MW, 110_000));
+        assert!(!guard.readback_proves_external_takeover(100_000, PMGR_LIMIT_RESET_MW, 100_000));
 
         // Ambiguous driver apply target is tracked as a driver candidate, not an external takeover.
         guard.on_ambiguous_apply(130_000);
-        assert!(!guard.readback_proves_external_takeover(130_000, 130_000));
-        assert!(guard.readback_proves_external_takeover(128_000, 128_000));
+        assert!(!guard.readback_proves_external_takeover(130_000, 130_000, 110_000));
+        assert!(guard.readback_proves_external_takeover(128_000, 128_000, 110_000));
 
         // Overflowed driver candidate table conservatively refuses takeover classification.
         guard.on_ambiguous_apply(131_000);
         guard.on_ambiguous_apply(132_000);
         guard.on_ambiguous_apply(133_000);
         guard.on_ambiguous_apply(134_000);
-        assert!(!guard.readback_proves_external_takeover(128_000, 128_000));
+        assert!(!guard.readback_proves_external_takeover(128_000, 128_000, 110_000));
     }
 }

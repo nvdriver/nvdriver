@@ -4491,10 +4491,11 @@ impl Ga10xGpu {
                     return Err(());
                 };
                 self.laptop_tgp_ext_ambiguous = false;
-                if self
-                    .laptop_tgp_guard
-                    .readback_proves_external_takeover(cur_mw, self.laptop_tgp_ext_ambiguous_mw)
-                {
+                if self.laptop_tgp_guard.readback_proves_external_takeover(
+                    cur_mw,
+                    self.laptop_tgp_ext_ambiguous_mw,
+                    self.laptop_tgp_env.limit_rated_mw,
+                ) {
                     self.laptop_tgp_guard.on_restore_ok();
                     if let Some(key) = self.tgp_device_key() {
                         release_pending_tgp_restore(key);
@@ -4700,35 +4701,9 @@ impl Ga10xGpu {
                             _ => return self.bump_laptop_tgp_apply_retry(restored_this_call),
                         }
                     }
-                    // Evaluate live fail-closed ACPI `_PSR` FIRST and then read the parameter
-                    // snapshot AFTER `_PSR` returns so any sysfs clear-to-zero, target update,
-                    // AC->DC unplug, or `_PSR` read failure arriving during ACPI evaluation is
-                    // rejected before sending the override SET.
-                    let ac_now = ac_online_override.unwrap_or_else(acpi_is_ac_online);
-                    let (gen_now, allow_now, target_now, epoch_now, _) = read_laptop_tgp_snapshot();
-                    let epoch_changed = epoch_now != self.laptop_tgp_acked_failclosed_epoch;
-                    if !ac_now || epoch_changed || !allow_now || target_now == 0 || gen_now != gen_id
-                    {
-                        self.laptop_tgp_guard.clear_unused_orig();
-                        if !ac_now || !allow_now || target_now == 0 {
-                            return if self.laptop_tgp_guard.is_active() {
-                                LaptopTgpSyncOutcome::RetryRestore
-                            } else {
-                                LaptopTgpSyncOutcome::Settled
-                            };
-                        }
-                        if epoch_changed && self.laptop_tgp_guard.is_active() {
-                            return LaptopTgpSyncOutcome::RetryRestore;
-                        }
-                        return if restored_this_call {
-                            LaptopTgpSyncOutcome::RetryApplyFresh
-                        } else {
-                            LaptopTgpSyncOutcome::RetryApply
-                        };
-                    }
-                    // Pre-reserve recovery storage and a `THIS_MODULE` pin BEFORE sending `SET`
-                    // so teardown can never suffer OOM, evict another GPU, or discard an
-                    // unconfirmed restore on unload.
+                    // Pre-reserve recovery storage and a `THIS_MODULE` pin BEFORE the final
+                    // `_PSR`/snapshot check and `SET` so teardown can never suffer OOM, evict
+                    // another GPU, or discard an unconfirmed restore on unload.
                     let reserved_fresh = !self.laptop_tgp_guard.is_active();
                     let restore_mw = self.laptop_tgp_guard.restore_target_mw();
                     if !reserve_pending_tgp_restore(
@@ -4740,30 +4715,28 @@ impl Ga10xGpu {
                         self.laptop_tgp_guard.clear_unused_orig();
                         return self.bump_laptop_tgp_apply_retry(restored_this_call);
                     }
-                    // Re-check parameter snapshot after reservation (which may allocate overflow
-                    // storage) so a concurrent clear-to-zero or target update arriving during
-                    // reservation is rejected before sending the override SET.
-                    let (gen_recheck, allow_recheck, target_recheck, epoch_recheck, _) =
-                        read_laptop_tgp_snapshot();
-                    let epoch_recheck_changed =
-                        epoch_recheck != self.laptop_tgp_acked_failclosed_epoch;
-                    if gen_recheck != gen_id
-                        || !allow_recheck
-                        || target_recheck == 0
-                        || epoch_recheck_changed
+                    // Immediately before sending `SET` (and after reservation/allocation), recheck
+                    // live fail-closed ACPI `_PSR` FIRST and then the parameter snapshot AFTER
+                    // `_PSR` returns so any AC->DC unplug, `_PSR` read failure, clear-to-zero, or
+                    // target update arriving during probe, GET, reservation, or ACPI evaluation
+                    // aborts before issuing the override SET.
+                    let ac_now = ac_online_override.unwrap_or_else(acpi_is_ac_online);
+                    let (gen_now, allow_now, target_now, epoch_now, _) = read_laptop_tgp_snapshot();
+                    let epoch_changed = epoch_now != self.laptop_tgp_acked_failclosed_epoch;
+                    if !ac_now || epoch_changed || !allow_now || target_now == 0 || gen_now != gen_id
                     {
                         self.laptop_tgp_guard.clear_unused_orig();
                         if reserved_fresh && !self.laptop_tgp_guard.is_active() {
                             release_pending_tgp_restore(device_key);
                         }
-                        if !allow_recheck || target_recheck == 0 {
+                        if !ac_now || !allow_now || target_now == 0 {
                             return if self.laptop_tgp_guard.is_active() {
                                 LaptopTgpSyncOutcome::RetryRestore
                             } else {
                                 LaptopTgpSyncOutcome::Settled
                             };
                         }
-                        if epoch_recheck_changed && self.laptop_tgp_guard.is_active() {
+                        if epoch_changed && self.laptop_tgp_guard.is_active() {
                             return LaptopTgpSyncOutcome::RetryRestore;
                         }
                         return LaptopTgpSyncOutcome::RetryApplyFresh;
