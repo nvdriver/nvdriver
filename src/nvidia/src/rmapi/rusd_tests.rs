@@ -601,3 +601,150 @@ fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
         assert_eq!((p.shadow(2312), p.shadow(2320)), (SEQ_START + 2, 0x2e00));
     }
 }
+
+#[test]
+fn kernel_mask_persists_across_link_and_object_free_reconcile() {
+    let mut t = Table::<DefaultAlloc>::new();
+    let d = poll_interval_default_ms();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    t.set_kernel_mask_pending(GPU, POLL_HWMON);
+
+    // link() sends stock init (0, default) then immediately arms kernel_mask (POLL_HWMON, default).
+    let mut sent = Vec::new();
+    let st = t.link(GPU, |g, req| {
+        assert_eq!(g, GPU);
+        sent.push(req);
+        status::OK
+    });
+    assert_eq!(st, status::OK);
+    assert_eq!(
+        sent,
+        vec![
+            PollRequest {
+                mask: 0,
+                interval_ms: d
+            },
+            PollRequest {
+                mask: POLL_HWMON,
+                interval_ms: d
+            },
+        ]
+    );
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, POLL_HWMON);
+
+    // User 0xde client adds POLL_PCI -> union includes both POLL_HWMON and POLL_PCI.
+    assert_eq!(t.add_object(GPU, 10, 100), status::OK);
+    sent.clear();
+    assert_eq!(
+        t.alloc_poll(10, 100, POLL_PCI, |_, req| {
+            sent.push(req);
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(
+        sent,
+        vec![PollRequest {
+            mask: POLL_HWMON | POLL_PCI,
+            interval_ms: d
+        }]
+    );
+
+    // Freeing the user 0xde object + reconcile() drops POLL_PCI but keeps POLL_HWMON active!
+    t.remove_object(10, 100);
+    assert!(t.needs_reconcile());
+    sent.clear();
+    t.reconcile(|_, req| {
+        sent.push(req);
+        status::OK
+    });
+    assert_eq!(
+        sent,
+        vec![PollRequest {
+            mask: POLL_HWMON,
+            interval_ms: d
+        }]
+    );
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, POLL_HWMON);
+
+    // Updating kernel_mask post-link reconciles immediately and marks dirty on failure.
+    sent.clear();
+    let st_fail = t.set_kernel_mask(GPU, POLL_HWMON | POLL_FAN, |_, req| {
+        sent.push(req);
+        REFUSED
+    });
+    assert_eq!(st_fail, REFUSED);
+    assert!(t.needs_reconcile());
+    assert!(
+        !t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN),
+        "refused poll mask update must not report confirmed"
+    );
+    assert_eq!(
+        sent,
+        vec![PollRequest {
+            mask: POLL_HWMON | POLL_FAN,
+            interval_ms: d
+        }]
+    );
+
+    // UNCONFIRMED (transport timeout) also leaves kernel_mask_confirmed false until retried.
+    assert_eq!(
+        t.set_kernel_mask(GPU, POLL_HWMON | POLL_FAN, |_, _| UNCONFIRMED),
+        UNCONFIRMED
+    );
+    assert!(!t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN));
+
+    // A subsequent confirmed RPC flips kernel_mask_confirmed to true.
+    assert_eq!(
+        t.set_kernel_mask(GPU, POLL_HWMON | POLL_FAN, |_, _| status::OK),
+        status::OK
+    );
+    assert!(t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN));
+
+    // Disarming kernel_mask to 0 after a transient RPC failure must still retry on an explicit
+    // second set_kernel_mask(0) call (even though kernel_mask is already 0), and once confirmed
+    // a third set_kernel_mask(0) sends zero redundant RPCs.
+    sent.clear();
+    assert_eq!(
+        t.set_kernel_mask(GPU, 0, |_, req| {
+            sent.push(req);
+            REFUSED
+        }),
+        REFUSED
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].mask, 0);
+    sent.clear();
+    assert_eq!(
+        t.set_kernel_mask(GPU, 0, |_, req| {
+            sent.push(req);
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].mask, 0);
+    sent.clear();
+    assert_eq!(
+        t.set_kernel_mask(GPU, 0, |_, req| {
+            sent.push(req);
+            status::OK
+        }),
+        status::OK
+    );
+    assert!(
+        sent.is_empty(),
+        "confirmed redundant disarm sends zero RPCs"
+    );
+}
+
+#[test]
+fn read_block_words_ts_returns_producer_timestamp_with_payload() {
+    let mut words = [0u64; 4];
+    words[0] = 0x1234_5678_0000_0002;
+    words[1] = 0xdead_beef_cafe_babe;
+    assert_eq!(
+        read_block_words_ts::<1>(&|off| words[off / 8], 0),
+        Some((0x1234_5678_0000_0002, [0xdead_beef_cafe_babe]))
+    );
+}

@@ -99,6 +99,31 @@ pub const TIMESTAMP_INVALID: u64 = 0;
 pub const TIMESTAMP_WRITE_IN_PROGRESS: u64 = u64::MAX;
 pub const SEQ_START: u64 = 0xff00_0000_0000_0000;
 
+/// `NV00DE_RUSD_POLL_*` polling mask bits (`cl00de.h`, both 580 and 615/620/621).
+pub const POLL_CLOCK: u64 = 0x01;
+pub const POLL_PERF: u64 = 0x02;
+pub const POLL_MEMORY: u64 = 0x04;
+pub const POLL_POWER: u64 = 0x08;
+pub const POLL_THERMAL: u64 = 0x10;
+pub const POLL_PCI: u64 = 0x20;
+pub const POLL_FAN: u64 = 0x40;
+pub const POLL_PROC_UTIL: u64 = 0x80;
+/// RUSD poll mask covering every `/sys/class/hwmon` live channel (`clocks`, `util`/`pstate`, `power`/`cap`, `temp`).
+pub const POLL_HWMON: u64 = POLL_CLOCK | POLL_PERF | POLL_POWER | POLL_THERMAL;
+
+/// Byte offsets of the telemetry blocks inside 615/620/621 `NV00DE_SHARED_DATA` (`3184` B, `cl00de.h`).
+pub const OFF_620_CLK_PUBLIC_DOMAIN_INFOS: usize = 72;
+pub const OFF_620_PERF_DEV_UTIL: usize = 1992;
+pub const OFF_620_PERF_CURRENT_PSTATE: usize = 2280;
+pub const OFF_620_POWER_LIMIT_GPU: usize = 2296;
+pub const OFF_620_TEMP_GPU: usize = 2312;
+pub const OFF_620_AVG_POWER_USAGE: usize = 2472;
+pub const OFF_620_INST_POWER_USAGE: usize = 2496;
+pub const OFF_620_POWER_POLICY_STATUS: usize = 2520;
+
+/// `RUSD_READ_DATA` default retry count (`cl00de.h`).
+pub const RUSD_READ_ATTEMPTS: u32 = 10;
+
 /// `RUSD_SEQ_DATA_VALID` (580.178.04) / `RusdIsSeqValid` (620.73.04): a timestamp below `RUSD_SEQ_START` other than
 /// 0, or an even sequence number at or above it (odd: a write is in progress).
 pub fn seq_valid(seq: u64) -> bool {
@@ -109,32 +134,75 @@ pub fn seq_valid(seq: u64) -> bool {
     }
 }
 
+/// Lock-free `RUSD_READ_DATA` (`cl00de.h`): snapshots the block's `lastModifiedTimestamp`
+/// seqlock value at `block_offset` together with `WORDS` 8-byte payload words starting at
+/// `block_offset + 8`. Returns `None` if the block is unwritten (`TIMESTAMP_INVALID`) or
+/// stays in-progress across [`RUSD_READ_ATTEMPTS`] attempts.
+pub fn read_block_words_ts<const WORDS: usize>(
+    load: &impl Fn(usize) -> u64,
+    block_offset: usize,
+) -> Option<(u64, [u64; WORDS])> {
+    use core::sync::atomic::{fence, Ordering};
+    for _ in 0..RUSD_READ_ATTEMPTS {
+        let ts0 = load(block_offset);
+        if ts0 == TIMESTAMP_INVALID {
+            return None;
+        }
+        if !seq_valid(ts0) {
+            continue;
+        }
+        fence(Ordering::Acquire);
+        let mut out = [0u64; WORDS];
+        let mut i = 0;
+        while i < WORDS {
+            out[i] = load(block_offset + 8 + i * 8);
+            i += 1;
+        }
+        fence(Ordering::Acquire);
+        if load(block_offset) == ts0 {
+            return Some((ts0, out));
+        }
+    }
+    None
+}
+
+/// Lock-free `RUSD_READ_DATA` (`cl00de.h`): snapshots `WORDS` 8-byte payload words starting at
+/// `block_offset + 8` under the block's `lastModifiedTimestamp` seqlock at `block_offset`.
+/// Returns `None` if the block is unwritten (`TIMESTAMP_INVALID`) or stays in-progress across
+/// [`RUSD_READ_ATTEMPTS`] attempts.
+pub fn read_block_words<const WORDS: usize>(
+    load: &impl Fn(usize) -> u64,
+    block_offset: usize,
+) -> Option<[u64; WORDS]> {
+    read_block_words_ts(load, block_offset).map(|(_, words)| words)
+}
+
 /// The blocks of `NV00DE_SHARED_DATA` whose type is the same in 580.178.04 and 620.73.04: `(580 offset, 620 offset,
 /// bytes)`, each starting with its `lastModifiedTimestamp`. Offsets and sizes are `offsetof`/`sizeof` of the two
 /// releases' `cl00de.h` (`[A]`; `RUSD_ECC_INFO`'s `ctrl2080ecc.h` structures are unchanged between them). Not here,
 /// so they keep timestamp 0 and readers use the controls: `clkPublicDomainInfos` (620 adds `actualClkKHz`, which 580
 /// does not provide), and the 620-only `memBankRemap` and `procUtil`.
 pub const SHADOW_BLOCKS: [(usize, usize, usize); 20] = [
-    (0, 0, 16),        // bar1MemoryInfo
-    (16, 16, 24),      // pmaMemoryInfo
-    (40, 40, 16),      // shadowErrCont
-    (56, 56, 16),      // grInfo
-    (96, 112, 1880),   // clkThrottleInfo (620 adds reason bits 9 and 10 only)
-    (1976, 1992, 48),  // perfDevUtil
-    (2024, 2040, 240), // memEcc
-    (2264, 2280, 16),  // perfCurrentPstate
-    (2280, 2296, 16),  // powerLimitGpu
-    (2296, 2312, 16),  // temperatures[GPU]
-    (2312, 2328, 16),  // temperatures[MEMORY]
-    (2328, 2344, 16),  // temperatures[BOARD]
-    (2344, 2360, 16),  // temperatures[POWER_SUPPLY]
-    (2360, 2376, 16),  // temperatures[HBM]
-    (2376, 2392, 48),  // memRowRemap
-    (2424, 2472, 24),  // avgPowerUsage
-    (2448, 2496, 24),  // instPowerUsage
-    (2472, 2520, 16),  // powerPolicyStatus
-    (2488, 2536, 48),  // pciBusData
-    (2536, 2584, 72),  // fanCoolerStatus
+    (0, 0, 16),                              // bar1MemoryInfo
+    (16, 16, 24),                            // pmaMemoryInfo
+    (40, 40, 16),                            // shadowErrCont
+    (56, 56, 16),                            // grInfo
+    (96, 112, 1880),                         // clkThrottleInfo (620 adds reason bits 9 and 10 only)
+    (1976, OFF_620_PERF_DEV_UTIL, 48),       // perfDevUtil
+    (2024, 2040, 240),                       // memEcc
+    (2264, OFF_620_PERF_CURRENT_PSTATE, 16), // perfCurrentPstate
+    (2280, OFF_620_POWER_LIMIT_GPU, 16),     // powerLimitGpu
+    (2296, OFF_620_TEMP_GPU, 16),            // temperatures[GPU]
+    (2312, 2328, 16),                        // temperatures[MEMORY]
+    (2328, 2344, 16),                        // temperatures[BOARD]
+    (2344, 2360, 16),                        // temperatures[POWER_SUPPLY]
+    (2360, 2376, 16),                        // temperatures[HBM]
+    (2376, 2392, 48),                        // memRowRemap
+    (2424, OFF_620_AVG_POWER_USAGE, 24),     // avgPowerUsage
+    (2448, OFF_620_INST_POWER_USAGE, 24),    // instPowerUsage
+    (2472, OFF_620_POWER_POLICY_STATUS, 16), // powerPolicyStatus
+    (2488, 2536, 48),                        // pciBusData
+    (2536, 2584, 72),                        // fanCoolerStatus
 ];
 
 /// 8-byte loads and stores into a shadow buffer (`SHADOW_PAGES` pages, the GSP-RM page included). The kernel's
@@ -233,6 +301,9 @@ pub struct Buffer {
     /// `lastPolledDataMask` and `pollingIntervalMs`: what GSP-RM last accepted.
     pub last_mask: u64,
     pub interval_ms: u32,
+    /// Permanent kernel-side poll mask (e.g. [`POLL_HWMON`] for `/sys/class/hwmon` on GMCAPI GSP-RM),
+    /// ORed into every aggregate poll mask just like stock `permanentPolledDataMask` (`gpu_user_shared_data.c`).
+    pub kernel_mask: u64,
     /// An object went since the last [`Table::reconcile`].
     dirty: bool,
     /// A request may have reached GSP-RM without its answer ([`UNCONFIRMED`]): `last_mask`/`interval_ms` are
@@ -363,6 +434,7 @@ impl<A: RmAlloc> Table<A> {
                 default_interval_ms: interval,
                 last_mask: 0,
                 interval_ms: interval,
+                kernel_mask: 0,
                 dirty: false,
                 unconfirmed: false,
                 reconcile_failures: 0,
@@ -700,14 +772,50 @@ impl<A: RmAlloc> Table<A> {
         self.buffers.iter().flatten().any(|b| b.dirty)
     }
 
-    /// `_handlePollMaskHelper` without a permanent mask: the union of the objects' masks and the minimum of their
-    /// intervals, starting from the default (`_gpushareddataGetPollDataUnion`).
+    /// Records the permanent kernel-side poll mask for `gpu` without sending an RPC (used before [`Self::link`]).
+    pub fn set_kernel_mask_pending(&mut self, gpu: u32, mask: u64) {
+        if let Some(b) = self.buffer_mut(gpu) {
+            b.kernel_mask = mask;
+        }
+    }
+
+    /// True when `mask` is both requested in `kernel_mask` and confirmed armed in GSP-RM
+    /// (`last_mask` includes `mask` and the latest poll RPC was not left unconfirmed).
+    pub fn kernel_mask_confirmed(&self, gpu: u32, mask: u64) -> bool {
+        self.buffer(gpu).is_some_and(|b| {
+            (b.kernel_mask & mask) == mask && (b.last_mask & mask) == mask && !b.unconfirmed
+        })
+    }
+
+    /// Updates the permanent kernel-side poll mask for `gpu` and reconciles it with GSP-RM immediately.
+    /// If the RPC fails, marks the buffer dirty so [`Self::reconcile`] retries it.
+    pub fn set_kernel_mask(
+        &mut self,
+        gpu: u32,
+        mask: u64,
+        send: impl FnMut(u32, PollRequest) -> NvStatus,
+    ) -> NvStatus {
+        let Some(b) = self.buffer_mut(gpu) else {
+            return status::NOT_SUPPORTED;
+        };
+        b.kernel_mask = mask;
+        let st = self.helper(gpu, send);
+        if st != status::OK {
+            if let Some(b) = self.buffer_mut(gpu) {
+                b.dirty = true;
+            }
+        }
+        st
+    }
+
+    /// `_handlePollMaskHelper`: the union of the permanent kernel mask and all `0xde` objects' masks, and the
+    /// minimum of their intervals starting from the default (`_gpushareddataGetPollDataUnion`).
     fn helper(&mut self, gpu: u32, mut send: impl FnMut(u32, PollRequest) -> NvStatus) -> NvStatus {
         let Some(b) = self.buffer(gpu) else {
             return status::NOT_SUPPORTED;
         };
         let mut req = PollRequest {
-            mask: 0,
+            mask: b.kernel_mask,
             interval_ms: b.default_interval_ms,
         };
         for o in self.objects.iter().flatten().filter(|o| o.gpu == gpu) {

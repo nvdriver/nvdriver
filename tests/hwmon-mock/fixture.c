@@ -29,9 +29,118 @@ static void (*mock_on_poll)(void);
 
 static int mock_rmapi_lock_calls;
 static int mock_rmapi_lock_depth;
+static int mock_rmapi_trylock_calls;
+static int mock_rmapi_trylock_fail;
+static int mock_rusd_read_calls;
+static int mock_rusd_read_rc;
+static struct nv_rs_hwmon_sample mock_rusd_sample;
+static u64 mock_rusd_ts;
+static int mock_rusd_ts_auto_bump;
+static u64 mock_rusd_cap_ts;
+static u8 mock_rusd_power_src;
+static void (*mock_on_rusd_read)(void);
+static void (*mock_on_rmapi_lock)(void);
+static void (*mock_on_rmapi_trylock)(void);
+static int mock_disarm_rusd_calls;
+static int mock_disarm_rusd_rc;
+static u32 mock_disarm_rusd_last_gpu;
+static int mock_volt_poll_calls;
+static int mock_volt_poll_rc;
+static u32 mock_volt_mv;
+static void (*mock_on_volt_poll)(void);
+static int mock_limits_retry_calls;
+static int mock_limits_retry_rc;
+static u32 mock_limits_retry_temp_max_c;
+static u32 mock_limits_retry_temp_crit_c;
 
-void nv_rs_rmapi_node_lock(void) { mock_rmapi_lock_calls++; mock_rmapi_lock_depth++; }
+void nv_rs_rmapi_node_lock(void)
+{
+    mock_rmapi_lock_calls++;
+    mock_rmapi_lock_depth++;
+    if (mock_on_rmapi_lock)
+        mock_on_rmapi_lock();
+}
+int nv_rs_rmapi_node_trylock(void)
+{
+    mock_rmapi_trylock_calls++;
+    if (mock_rmapi_trylock_fail)
+        return 0;
+    mock_rmapi_lock_depth++;
+    if (mock_on_rmapi_trylock)
+        mock_on_rmapi_trylock();
+    return 1;
+}
 void nv_rs_rmapi_node_unlock(void) { assert(mock_rmapi_lock_depth > 0); mock_rmapi_lock_depth--; }
+
+int nv_rs_hwmon_read_rusd_620(const void *kaddr, u32 len,
+                              struct nv_rs_hwmon_sample *out,
+                              u64 *stamps_out,
+                              u8 *power_src_out,
+                              u64 *power_cap_ts_out)
+{
+    int i;
+
+    assert(kaddr != NULL && len >= 3184u && out != NULL);
+    /* Lock-free fast path invariant: must NEVER hold nv_rs_rmapi_node_lock. */
+    assert(mock_rmapi_lock_depth == 0);
+    mock_rusd_read_calls++;
+    if (mock_on_rusd_read)
+        mock_on_rusd_read();
+    if (mock_rusd_read_rc == 0) {
+        *out = mock_rusd_sample;
+        if (stamps_out) {
+            if (mock_rusd_ts_auto_bump)
+                mock_rusd_ts += 2;
+            for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
+                if (nv_rs_hwmon_channel_is_rusd(i) &&
+                    (mock_rusd_sample.valid_mask & nv_rs_hwmon_live_bits[i]))
+                    stamps_out[i] = mock_rusd_ts;
+                else
+                    stamps_out[i] = 0;
+            }
+        }
+        if (power_src_out) {
+            *power_src_out = (mock_rusd_sample.valid_mask & NV_RS_HWMON_VALID_POWER)
+                             ? mock_rusd_power_src : 0;
+        }
+        if (power_cap_ts_out) {
+            *power_cap_ts_out = (mock_rusd_sample.valid_mask & NV_RS_HWMON_VALID_POWER_CAP)
+                                ? mock_rusd_cap_ts : 0;
+        }
+    }
+    return mock_rusd_read_rc;
+}
+
+int nv_rs_ga10x_hwmon_disarm_rusd(u32 gpu_id)
+{
+    assert(mock_rmapi_lock_depth > 0);
+    mock_disarm_rusd_calls++;
+    mock_disarm_rusd_last_gpu = gpu_id;
+    return mock_disarm_rusd_rc;
+}
+
+int nv_rs_ga10x_hwmon_poll_volt(u32 gpu_id, u32 *volt_mv_out)
+{
+    (void)gpu_id;
+    assert(mock_rmapi_lock_depth > 0);
+    assert(volt_mv_out != NULL);
+    mock_volt_poll_calls++;
+    if (mock_on_volt_poll)
+        mock_on_volt_poll();
+    if (mock_volt_poll_rc == 0)
+        *volt_mv_out = mock_volt_mv;
+    return mock_volt_poll_rc;
+}
+
+int nv_rs_ga10x_hwmon_retry_limits(u32 gpu_id)
+{
+    assert(mock_rmapi_lock_depth > 0);
+    mock_limits_retry_calls++;
+    if (mock_limits_retry_temp_max_c || mock_limits_retry_temp_crit_c)
+        nv_rs_hwmon_set_limits(gpu_id, 0, mock_limits_retry_temp_max_c,
+                               mock_limits_retry_temp_crit_c);
+    return mock_limits_retry_rc;
+}
 
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
 {
@@ -122,6 +231,13 @@ static long read_power_cap(void)
     return rc ? rc : val;
 }
 
+static long read_volt(void)
+{
+    long val = 0;
+    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 0, &val);
+    return rc ? rc : val;
+}
+
 static void sample_temp(int mc)
 {
     memset(&mock_sample, 0, sizeof(mock_sample));
@@ -150,7 +266,33 @@ static void reset_slot(void)
     mock_on_poll = NULL;
     mock_rmapi_lock_calls = 0;
     mock_rmapi_lock_depth = 0;
+    mock_rmapi_trylock_calls = 0;
+    mock_rmapi_trylock_fail = 0;
+    mock_rusd_read_calls = 0;
+    mock_rusd_read_rc = 0;
+    memset(&mock_rusd_sample, 0, sizeof(mock_rusd_sample));
+    mock_rusd_ts = 100;
+    mock_rusd_ts_auto_bump = 1;
+    mock_rusd_cap_ts = 200;
+    mock_rusd_power_src = 1;
+    mock_on_rusd_read = NULL;
+    mock_on_rmapi_lock = NULL;
+    mock_on_rmapi_trylock = NULL;
+    mock_disarm_rusd_calls = 0;
+    mock_disarm_rusd_rc = 0;
+    mock_disarm_rusd_last_gpu = 0;
+    mock_pr_warn_calls = 0;
+    nv_rs_hwmon_exit();
     mock_set_hwmon_poll_ms(500);
+    nv_rs_hwmon_init();
+    mock_volt_poll_calls = 0;
+    mock_volt_poll_rc = 0;
+    mock_volt_mv = 0;
+    mock_on_volt_poll = NULL;
+    mock_limits_retry_calls = 0;
+    mock_limits_retry_rc = 0;
+    mock_limits_retry_temp_max_c = 0;
+    mock_limits_retry_temp_crit_c = 0;
     sample_temp(40000);
 }
 
@@ -779,6 +921,169 @@ static void test_custom_poll_callback_live_gpc_clock(void)
           "unregister drains poll_lock and clears poll_fn/poll_cookie before freeing slot");
 }
 
+static int saw_rusd_lock_held;
+static void verify_rusd_lock_during_read(void)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
+    if (slot && slot->rusd_lock.locked)
+        saw_rusd_lock_held = 1;
+}
+
+static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
+{
+    static const u64 fake_rusd_buf[400]; /* >= 3184 bytes, 8-byte aligned */
+    char buf[64];
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 40) == 0, "register rusd slot");
+    CHECK(nv_rs_hwmon_poll_enabled(), "poll_enabled reflects default hwmon_poll_ms");
+
+    /* Attach RUSD coherent mapping: an invalid/uninitialized snapshot (valid_mask=0)
+     * returns -ENODATA lock-free and leaves rusd_obs_valid=false so the next valid
+     * snapshot still requires fresh producer progress before publishing. */
+    nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u, true);
+    mock_jiffies += 1000;
+    CHECK(read_temp() == -ENODATA, "uninitialized RUSD returns -ENODATA");
+    CHECK(mock_rusd_read_calls == 1 && mock_rmapi_lock_calls == 0 && mock_poll_calls == 0,
+          "RUSD fast path takes zero rmapi_node_lock and zero ga10x_hwmon_poll calls");
+
+    /* Populate all 8 RUSD channels + static thermal limits: first valid observation
+     * after an invalid observation records a baseline (-ENODATA), an unchanged stamp
+     * stays -ENODATA, and producer progress within 2 s publishes lock-free. */
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP |
+                                  NV_RS_HWMON_VALID_POWER |
+                                  NV_RS_HWMON_VALID_POWER_CAP |
+                                  NV_RS_HWMON_VALID_GPC_CLK |
+                                  NV_RS_HWMON_VALID_MEM_CLK |
+                                  NV_RS_HWMON_VALID_GPU_UTIL |
+                                  NV_RS_HWMON_VALID_MEM_UTIL |
+                                  NV_RS_HWMON_VALID_PSTATE;
+    mock_rusd_sample.temp_mc = 46250;
+    mock_rusd_sample.power_uw = 16090000ULL;
+    mock_rusd_sample.power_cap_uw = 450000000ULL;
+    mock_rusd_sample.gpc_mhz = 2520;
+    mock_rusd_sample.mem_mhz = 10501;
+    mock_rusd_sample.gpu_util_pct = 0;
+    mock_rusd_sample.mem_util_pct = 17;
+    mock_rusd_sample.pstate = 8;
+    nv_rs_hwmon_set_limits(40, 0, 84, 92);
+
+    mock_rusd_ts_auto_bump = 0;
+    mock_jiffies += 600;
+    saw_rusd_lock_held = 0;
+    mock_on_rusd_read = verify_rusd_lock_during_read;
+    CHECK(read_temp() == -ENODATA, "first valid read after invalid RUSD observation records baseline");
+    CHECK(saw_rusd_lock_held == 1, "rusd_lock is held across nv_rs_hwmon_read_rusd_620");
+    mock_on_rusd_read = NULL;
+    mock_jiffies += 600;
+    CHECK(read_temp() == -ENODATA, "unchanged producer stamp after invalid observation stays -ENODATA");
+
+    mock_rusd_ts_auto_bump = 1;
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "RUSD temp1_input in mC");
+    CHECK(read_power() == 16090000L, "RUSD power1_average in uW");
+    CHECK(read_power_cap() == 450000000L, "RUSD power1_cap in uW");
+    CHECK(read_temp_max() == 84000, "static temp1_max preserved");
+    CHECK(read_temp_crit() == 92000, "static temp1_crit preserved");
+    CHECK(read_gpc_clock_mhz() == 2520, "RUSD gpc_clock_mhz");
+    CHECK(mem_clock_mhz_show(&mock_dev, &dev_attr_mem_clock_mhz, buf) > 0 &&
+          strcmp(buf, "10501\n") == 0, "RUSD mem_clock_mhz");
+    CHECK(gpu_util_pct_show(&mock_dev, &dev_attr_gpu_util_pct, buf) > 0 &&
+          strcmp(buf, "0\n") == 0, "RUSD gpu_util_pct allows 0%");
+    CHECK(mem_util_pct_show(&mock_dev, &dev_attr_mem_util_pct, buf) > 0 &&
+          strcmp(buf, "17\n") == 0, "RUSD mem_util_pct");
+    CHECK(pstate_show(&mock_dev, &dev_attr_pstate, buf) > 0 &&
+          strcmp(buf, "P8\n") == 0, "RUSD pstate");
+    CHECK(mock_rmapi_lock_calls == 0 && mock_poll_calls == 0 && mock_rmapi_trylock_calls == 0,
+          "reading all 10 non-volt channels never touches rmapi_node_lock or trylock");
+
+    /* Reading in0_input uses non-blocking trylock; contended trylock never blocks. */
+    mock_volt_mv = 865;
+    mock_rmapi_trylock_fail = 1;
+    CHECK(read_volt() == -ENODATA, "contended trylock returns -ENODATA without blocking");
+    CHECK(mock_rmapi_lock_calls == 0 && mock_rmapi_trylock_calls == 1 && mock_volt_poll_calls == 0,
+          "contended volt poll skips RPC cleanly");
+
+    /* Uncontended trylock populates in0_input, and subsequent RUSD refresh preserves it. */
+    mock_rmapi_trylock_fail = 0;
+    CHECK(read_volt() == 865, "uncontended volt poll returns mV");
+    CHECK(mock_volt_poll_calls == 1 && mock_rmapi_lock_calls == 0,
+          "volt poll uses trylock only");
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "subsequent RUSD refresh succeeds");
+    mock_rmapi_trylock_fail = 1; /* block new volt poll to prove cached volt survived RUSD */
+    CHECK(read_volt() == 865, "RUSD refresh does not wipe valid cached in0_input");
+    mock_rmapi_trylock_fail = 0;
+
+    /* Detach clears live channels, power1_cap, and static thermal limits across handoff. */
+    nv_rs_hwmon_detach_rusd(40);
+    CHECK(read_temp() == -ENODATA, "detach invalidated temp1_input");
+    CHECK(read_power() == -ENODATA, "detach invalidated remaining live channels");
+    CHECK(read_power_cap() == -ENODATA, "detach invalidated RUSD power1_cap");
+    CHECK(read_temp_max() == -ENODATA, "detach invalidated static temp1_max across handoff");
+    CHECK(read_temp_crit() == -ENODATA, "detach invalidated static temp1_crit across handoff");
+
+    /* Re-attach requires fresh producer progress within 2 s before publishing. */
+    nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u, true);
+    CHECK(read_temp() == -ENODATA, "first read after attach establishes baseline without serving unproven snapshot");
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "re-attach publishes once producer advances within 2 s window");
+
+    /* Power source block switch (avg -> inst): different timestamp on a different block
+     * must reset baseline and require fresh progress on the new block before publishing. */
+    mock_rusd_ts_auto_bump = 0;
+    mock_rusd_power_src = 2; /* switched to instPowerUsage fallback */
+    mock_rusd_ts += 2;       /* inst block has a different (possibly stale) timestamp */
+    mock_jiffies += 600;
+    CHECK(read_power() == -ENODATA, "power source block switch resets baseline instead of treating diff ts as progress");
+    mock_jiffies += 600;
+    CHECK(read_power() == -ENODATA, "stalled fallback power block stays -ENODATA");
+    mock_rusd_ts += 2;       /* fallback block itself advances within 2 s */
+    mock_jiffies += 600;
+    CHECK(read_power() == 16090000L, "fallback power block publishes once it advances");
+    mock_rusd_power_src = 1;
+    mock_rusd_ts_auto_bump = 1;
+
+    /* Supported long hwmon_poll_ms (>= 2000 ms): lightweight RUSD observations still run
+     * within the 2 s window so healthy RUSD data publishes without extending served-age. */
+    mock_set_hwmon_poll_ms(2000);
+    mock_jiffies += 5000; /* simulate idle gap */
+    CHECK(read_temp() == -ENODATA, "hwmon_poll_ms=2000 after gap records baseline");
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "hwmon_poll_ms=2000 publishes healthy RUSD on second observation within 2 s");
+    mock_set_hwmon_poll_ms(500);
+
+    /* Producer timestamp freshness: equal values stay valid while producer timestamp
+     * advances, but a frozen RUSD timestamp expires past 2 s from obs_jiffies and
+     * recovers immediately once producer advances again. */
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "equal temp stays fresh when RUSD producer ts advances");
+    mock_rusd_ts_auto_bump = 0; /* freeze GSP producer timestamp */
+    mock_jiffies += 1000;
+    CHECK(read_temp() == 46250, "frozen RUSD ts still valid within 2 s of obs_jiffies");
+    mock_jiffies += 1000;
+    CHECK(read_temp() == -ENODATA, "frozen RUSD ts expires to -ENODATA past 2 s bound");
+    mock_jiffies += 600;
+    CHECK(read_temp() == -ENODATA, "frozen RUSD ts stays -ENODATA until producer advances");
+    mock_rusd_ts += 2; /* GSP publishes a fresh snapshot */
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "advancing RUSD producer ts recovers immediately");
+
+    /* Delayed observation gap (>= 2 s idle): a changed timestamp alone cannot prove
+     * freshness; require fresh producer progress within 2 s before serving. */
+    mock_rusd_ts += 2; /* firmware wrote B right after last read, then stalled */
+    mock_jiffies += 5000;
+    CHECK(read_temp() == -ENODATA, "delayed observation after >= 2 s gap refuses unproven snapshot");
+    mock_jiffies += 600;
+    CHECK(read_temp() == -ENODATA, "stalled producer stays -ENODATA after gap baseline");
+    mock_rusd_ts += 2; /* firmware advances to C within 2 s of baseline */
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "fresh producer progress after gap recovers immediately");
+    mock_rusd_ts_auto_bump = 1;
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 static long read_temp_ch(int channel)
 {
     long v = -999999;
@@ -861,6 +1166,464 @@ static void test_hotspot_and_vram_temp_channels(void)
     CHECK(read_temp_ch(2) == 84000, "fresher mirror mem remains valid");
 
     nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static long concurrent_rusd_temp_result;
+static long concurrent_limit_read_result;
+static long concurrent_volt_read_result;
+static void read_temp_during_volt_rpc(void)
+{
+    /* Temporarily drop rmapi lock depth to simulate another thread calling read_temp(),
+     * read_temp_max(), and read_volt() concurrently while volt_lock is held by the
+     * in-flight voltage RPC: read_temp() must not contend on poll_lock, and both
+     * read_temp_max() and read_volt() must skip via mutex_trylock(&slot->volt_lock). */
+    int saved_depth = mock_rmapi_lock_depth;
+    mock_rmapi_lock_depth = 0;
+    mock_jiffies += 600;
+    concurrent_rusd_temp_result = read_temp();
+    concurrent_limit_read_result = read_temp_max();
+    concurrent_volt_read_result = read_volt();
+    mock_rmapi_lock_depth = saved_depth;
+}
+
+static void test_rusd_volt_lock_isolation_and_limit_retry(void)
+{
+    static const u64 fake_rusd_buf[400];
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 41) == 0, "register rusd isolation slot");
+    nv_rs_hwmon_attach_rusd(41, fake_rusd_buf, 3184u, false);
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_rusd_sample.temp_mc = 51000;
+    mock_jiffies += 1000;
+    CHECK(read_temp() == -ENODATA, "first read records baseline on pre-populated RUSD");
+    mock_jiffies += 600;
+    CHECK(read_temp() == 51000, "initial RUSD temp before volt RPC");
+
+    /* Reading temp1_input, temp1_max, and in0_input while volt_lock is held must not block. */
+    mock_volt_mv = 910;
+    concurrent_rusd_temp_result = -1;
+    concurrent_limit_read_result = 0;
+    concurrent_volt_read_result = 0;
+    mock_on_volt_poll = read_temp_during_volt_rpc;
+    CHECK(read_volt() == 910, "volt RPC completes");
+    CHECK(concurrent_rusd_temp_result == 51000,
+          "non-voltage RUSD read runs independently of volt_lock");
+    CHECK(concurrent_limit_read_result == -ENODATA,
+          "limit retry skips without blocking while volt_lock is held");
+    CHECK(concurrent_volt_read_result == -ENODATA,
+          "concurrent volt read skips without blocking while volt_lock is held");
+    CHECK(mock_limits_retry_calls == 0 && mock_volt_poll_calls == 1,
+          "contended volt_lock skips limit retry and duplicate volt RPC");
+    mock_on_volt_poll = NULL;
+
+    /* Even when a passive 0x0d fallback already populated temp1_max (92 C), unsettled
+     * discovery must keep retrying until authoritative limits settle (86 C / 95 C). */
+    nv_rs_hwmon_set_limits(41, 0, 92, 0);
+    mock_limits_retry_rc = 1;
+    CHECK(read_temp_max() == 92000, "unsettled temp1_max serves fallback during transient failure");
+    CHECK(mock_limits_retry_calls == 1, "temp1_max read invoked thermal limit retry despite fallback");
+
+    mock_limits_retry_rc = 0;
+    mock_limits_retry_temp_max_c = 86;
+    mock_limits_retry_temp_crit_c = 95;
+    mock_jiffies += 600;
+    CHECK(read_temp_max() == 86000, "retried temp1_max replaces fallback with authoritative limit");
+    CHECK(read_temp_crit() == 95000, "retried temp1_crit discovered and published");
+    CHECK(mock_limits_retry_calls == 2, "second retry settled pending limits");
+
+    /* Once settled, further reads never invoke retry_limits again. */
+    mock_jiffies += 600;
+    CHECK(read_temp_max() == 86000, "settled temp1_max stays cached");
+    CHECK(mock_limits_retry_calls == 2, "settled limits trigger zero additional retries");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static const u64 lazy_arm_rusd_buf[400];
+static void lazy_arm_attach_in_poll(void)
+{
+    /* Simulates ga10x_rusd_arm_hwmon attaching RUSD on the first poll after
+     * hwmon_poll_ms is enabled post-boot, returning an empty sample. */
+    nv_rs_hwmon_attach_rusd(42, lazy_arm_rusd_buf, 3184u, true);
+    memset(&mock_sample, 0, sizeof(mock_sample));
+}
+
+static void test_rusd_lazy_arm_routes_through_baseline(void)
+{
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 42) == 0, "register lazy-arm slot");
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_rusd_sample.temp_mc = 53000;
+    mock_rusd_ts_auto_bump = 0; /* pre-populated snapshot with no producer progress yet */
+    mock_on_poll = lazy_arm_attach_in_poll;
+    mock_jiffies += 1000;
+    CHECK(read_temp() == -ENODATA, "lazy-arm read routes through RUSD baseline and refuses pre-populated snapshot");
+    CHECK(mock_poll_calls == 1 && mock_rusd_read_calls == 1,
+          "lazy-arm invoked ga10x_hwmon_poll once then baseline RUSD read once");
+    mock_on_poll = NULL;
+    mock_jiffies += 600;
+    CHECK(read_temp() == -ENODATA, "stalled producer stays -ENODATA after lazy arm");
+    mock_rusd_ts += 2;
+    mock_jiffies += 600;
+    CHECK(read_temp() == 53000, "fresh producer progress after lazy arm publishes lock-free");
+    CHECK(mock_poll_calls == 1, "subsequent reads after lazy arm never re-enter ga10x_hwmon_poll");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static void mirror_cap_during_rusd_read(void)
+{
+    struct nv_rs_hwmon_sample mirror;
+    memset(&mirror, 0, sizeof(mirror));
+    mirror.power_cap_uw = 350000000ULL;
+    mirror.valid_mask = NV_RS_HWMON_VALID_POWER_CAP;
+    nv_rs_hwmon_update_sample(43, &mirror);
+}
+
+static void run_rusd_obs_work_until(struct nv_rs_hwmon_slot *slot, unsigned long target_jiffies)
+{
+    while (slot->rusd_obs_work.pending &&
+           !time_after(slot->rusd_obs_work.due_jiffies, target_jiffies)) {
+        mock_jiffies = slot->rusd_obs_work.due_jiffies;
+        slot->rusd_obs_work.pending = 0;
+        slot->rusd_obs_work.work.func(&slot->rusd_obs_work.work);
+    }
+    mock_jiffies = target_jiffies;
+}
+
+static void disable_poll_during_rmapi_lock(void)
+{
+    mock_set_hwmon_poll_ms(0);
+}
+
+static void stall_2500ms_during_volt_rpc(void)
+{
+    mock_jiffies += 2500;
+}
+
+static void run_disarm_work(void)
+{
+    if (nv_rs_hwmon_disarm_work.pending) {
+        if (time_after(nv_rs_hwmon_disarm_work.due_jiffies, mock_jiffies))
+            mock_jiffies = nv_rs_hwmon_disarm_work.due_jiffies;
+        nv_rs_hwmon_disarm_work.pending = 0;
+        nv_rs_hwmon_disarm_work.work.func(&nv_rs_hwmon_disarm_work.work);
+    }
+}
+
+static void test_rusd_periodic_observer_and_nonblocking_unattached_volt(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+    struct nv_rs_hwmon_sample mirror;
+
+    /* 1. Background rusd_obs_work keeps healthy telemetry available to monitors that
+     *    sample only every 2 s or 5 s (without extending the 2 s served-age bound). */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 43) == 0, "register periodic-observer slot");
+    slot = dev_get_drvdata(&mock_dev);
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_rusd_sample.temp_mc = 49000;
+    nv_rs_hwmon_attach_rusd(43, lazy_arm_rusd_buf, 3184u, true);
+    CHECK(slot->rusd_obs_work.pending == 1, "attach_rusd schedules immediate observer work");
+
+    /* Advance 2000 ms with NO sysfs reads (only background 500 ms observer ticks). */
+    run_rusd_obs_work_until(slot, mock_jiffies + 2000);
+    CHECK(read_temp() == 49000, "2 s cadence monitor gets healthy RUSD temp on first read");
+
+    /* Advance another 5000 ms (5 s monitor cadence) while producer stays healthy. */
+    run_rusd_obs_work_until(slot, mock_jiffies + 5000);
+    CHECK(read_temp() == 49000, "5 s cadence monitor gets healthy RUSD temp");
+
+    /* Concurrent mirror power1_cap during RUSD read must beat older 450 W RUSD snapshot,
+     * AND reset the cap baseline so even an unobserved RUSD advance (ts=200 -> 202) before
+     * the post-mirror read only establishes a post-mirror baseline without overwriting 350 W! */
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER_CAP;
+    mock_rusd_sample.power_cap_uw = 450000000ULL;
+    mock_rusd_cap_ts = 200;
+    mock_on_rusd_read = mirror_cap_during_rusd_read;
+    run_rusd_obs_work_until(slot, mock_jiffies + 500);
+    mock_on_rusd_read = NULL;
+    CHECK(read_power_cap() == 350000000L, "concurrent mirrored power1_cap wins over older RUSD snapshot");
+    /* First post-mirror read sees an unobserved pre-mirror RUSD update (ts=202, 450 W):
+     * establishes post-mirror baseline and MUST keep 350 W. */
+    mock_rusd_cap_ts = 202;
+    run_rusd_obs_work_until(slot, mock_jiffies + 500);
+    CHECK(read_power_cap() == 350000000L, "unobserved pre-mirror RUSD cap advance does not overwrite newer mirror");
+    /* Next observation with SAME post-mirror baseline (ts=202, 450 W) still keeps 350 W. */
+    run_rusd_obs_work_until(slot, mock_jiffies + 500);
+    CHECK(read_power_cap() == 350000000L, "unchanged RUSD cap block does not overwrite newer mirrored power1_cap");
+    /* Subsequent producer progress past the post-mirror baseline (ts=204, 400 W) transfers ownership back to RUSD. */
+    mock_rusd_cap_ts = 204;
+    mock_rusd_sample.power_cap_uw = 400000000ULL;
+    run_rusd_obs_work_until(slot, mock_jiffies + 500);
+    CHECK(read_power_cap() == 400000000L, "post-mirror RUSD cap producer progress updates power1_cap");
+
+    /* Passive-mirrored power1_cap resets baseline so an unobserved RUSD advance (ts=206)
+     * establishes a new post-mirror baseline and keeps 350 W; snapshots without cap keep 350 W too. */
+    memset(&mirror, 0, sizeof(mirror));
+    mirror.power_cap_uw = 350000000ULL;
+    mirror.valid_mask = NV_RS_HWMON_VALID_POWER_CAP;
+    nv_rs_hwmon_update_sample(43, &mirror);
+    mock_rusd_cap_ts = 206;
+    mock_rusd_sample.power_cap_uw = 450000000ULL;
+    run_rusd_obs_work_until(slot, mock_jiffies + 500);
+    CHECK(read_power_cap() == 350000000L, "passive-mirrored power1_cap resets baseline against unobserved RUSD advance");
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    run_rusd_obs_work_until(slot, mock_jiffies + 500);
+    CHECK(read_power_cap() == 350000000L, "passive-mirrored power1_cap survives RUSD snapshot without cap");
+
+    /* Passively mirrored temp2_input (hotspot), static temp1_max, and opt-in PMGR rail
+     * telemetry survive RUSD refreshes intact (non-RUSD channels keep their own freshness). */
+    nv_rs_hwmon_set_limits(43, 0, 84, 92);
+    memset(&mirror, 0, sizeof(mirror));
+    mirror.temp_hotspot_mc = 71500;
+    mirror.valid_mask = NV_RS_HWMON_VALID_TEMP_HOTSPOT | NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mirror.pin_valid_mask = 0x01;
+    mirror.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+    mirror.curr_pin_ma[0] = 4123;
+    mirror.in_pin_mv[0] = 12150;
+    nv_rs_hwmon_update_sample(43, &mirror);
+    run_rusd_obs_work_until(slot, mock_jiffies + 500);
+    CHECK(read_temp_ch(1) == 71500, "RUSD refresh preserves passively mirrored temp2_input (hotspot)");
+    {
+        long pin_v = 0;
+        CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &pin_v) == 0 &&
+              pin_v == 4123,
+              "RUSD refresh preserves passively mirrored PMGR pin telemetry");
+    }
+
+    /* Switching hwmon_poll_ms -> 0 MUST NOT take rmapi_node_lock synchronously inside
+     * param_lock (avoids AB-BA deadlock with V100 HBM bring-up); instead it queues
+     * nv_rs_hwmon_disarm_work, which disarms firmware POLL_HWMON under rmapi_node_lock
+     * and pauses RUSD without wiping same-session static limits or mirrored telemetry! */
+    {
+        int locks_before = mock_rmapi_lock_calls;
+        mock_set_hwmon_poll_ms(0);
+        CHECK(mock_rmapi_lock_calls == locks_before && nv_rs_hwmon_disarm_work.pending == 1,
+              "hwmon_poll_ms=0 queues deferred disarm work without taking rmapi_node_lock inside param_lock");
+        run_disarm_work();
+        CHECK(mock_disarm_rusd_calls == 1 && mock_disarm_rusd_last_gpu == 43 &&
+              mock_rmapi_lock_calls == locks_before + 1,
+              "deferred disarm work reconciles firmware POLL_HWMON under rmapi_node_lock");
+        CHECK(slot->rusd_kaddr == NULL && slot->rusd_obs_work.pending == 0 && slot->is_gmc,
+              "deferred disarm pauses RUSD and cancels observer while preserving is_gmc");
+        CHECK(read_temp_max() == 84000 && read_temp_crit() == 92000 &&
+              read_power_cap() == 350000000L && read_temp_ch(1) == 71500,
+              "deferred disarm preserves same-session static limits and independent mirrored readings");
+    }
+    mock_set_hwmon_poll_ms(500);
+    nv_rs_hwmon_attach_rusd(43, lazy_arm_rusd_buf, 3184u, true);
+    run_rusd_obs_work_until(slot, mock_jiffies + 1000);
+    CHECK(read_temp() == 49000, "re-enabling hwmon_poll_ms restores RUSD telemetry");
+
+    /* Freeze producer: background ticks stop renewing live_stamps -> expires after 2 s. */
+    mock_rusd_ts_auto_bump = 0;
+    run_rusd_obs_work_until(slot, mock_jiffies + 2500);
+    CHECK(read_temp() == -ENODATA, "2 s cadence monitor observes -ENODATA once firmware stalls past 2 s");
+    mock_rusd_ts_auto_bump = 1;
+
+    nv_rs_hwmon_detach_rusd(43);
+    CHECK(slot->rusd_obs_work.pending == 0, "detach_rusd cancels periodic observer work");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    CHECK(slot->rusd_obs_work.pending == 0, "unregister_dev cancels periodic observer work");
+
+    /* 2. Unattached GMC in0_input read never blocks on contended rmapi_node_lock,
+     *    and lazily arms + fetches voltage once uncontended. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 42) == 0, "register unattached-volt slot");
+    nv_rs_hwmon_set_gmc(42, true);
+    mock_volt_mv = 885;
+    mock_on_poll = lazy_arm_attach_in_poll;
+    mock_rmapi_trylock_fail = 1;
+    CHECK(read_volt() == -ENODATA, "unattached GMC in0_input skips without blocking when rmapi_node_lock contended");
+    CHECK(mock_rmapi_lock_calls == 0 && mock_poll_calls == 0,
+          "unattached GMC in0_input never calls blocking nv_rs_rmapi_node_lock");
+    mock_rmapi_trylock_fail = 0;
+    CHECK(read_volt() == 885, "uncontended unattached GMC in0_input lazily arms RUSD and reads voltage");
+    CHECK(mock_rmapi_lock_calls == 0 && mock_poll_calls == 1 && mock_volt_poll_calls == 1,
+          "unattached GMC in0_input armed and fetched voltage via trylock only");
+    mock_on_poll = NULL;
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 3. Legacy 580 slot (is_gmc == false, no RUSD) keeps blocking refresh path for in0_input
+     *    even when trylock would have failed. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 44) == 0, "register legacy 580 slot");
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_VOLT;
+    mock_sample.volt_mv = 925;
+    mock_poll_rc = 0;
+    mock_rmapi_trylock_fail = 1;
+    CHECK(read_volt() == 925, "legacy 580 in0_input keeps blocking refresh path");
+    CHECK(mock_rmapi_lock_calls == 1 && mock_rmapi_trylock_calls == 0 && mock_poll_calls == 1,
+          "legacy 580 in0_input takes blocking rmapi_node_lock instead of trylock");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 4. Obsolete lazy-arm read that cached nonzero hwmon_poll_ms before hwmon_poll_ms
+     *    flipped to 0 must recheck under rmapi_node_lock and skip ga10x_hwmon_poll. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 45) == 0, "register obsolete-arm slot");
+    nv_rs_hwmon_set_gmc(45, true);
+    mock_on_rmapi_lock = disable_poll_during_rmapi_lock;
+    mock_on_poll = lazy_arm_attach_in_poll;
+    CHECK(read_temp() == -ENODATA, "obsolete read returns -ENODATA once hwmon_poll_ms flipped to 0");
+    CHECK(mock_poll_calls == 0, "obsolete lazy-arm read skipped ga10x_hwmon_poll under rmapi_node_lock");
+    mock_on_rmapi_lock = NULL;
+    mock_on_poll = NULL;
+    nv_rs_hwmon_exit();
+    CHECK(nv_rs_hwmon_disarm_work.pending == 0, "nv_rs_hwmon_exit cancels deferred disarm work");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 5. Load-time parameter parsing guard: setting hwmon_poll_ms=0 before nv_rs_hwmon_init()
+     *    (or after nv_rs_hwmon_exit()) must NOT queue disarm work, so a subsequent invalid
+     *    load parameter or early init failure leaves zero pending module work. */
+    reset_slot();
+    nv_rs_hwmon_exit();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_disarm_work.pending == 0,
+          "load-time hwmon_poll_ms=0 before nv_rs_hwmon_init never queues disarm work");
+    {
+        struct kernel_param kp = { .arg = &hwmon_poll_ms };
+        CHECK(nv_rs_hwmon_poll_ms_ops.set("bad", &kp) == -EINVAL &&
+              nv_rs_hwmon_disarm_work.pending == 0,
+              "invalid load-time hwmon_poll_ms rejects without leaving pending disarm work");
+    }
+    nv_rs_hwmon_init();
+    CHECK(nv_rs_hwmon_disarm_work.pending == 1 &&
+          nv_rs_hwmon_disarm_work.due_jiffies == mock_jiffies,
+          "nv_rs_hwmon_init reconciles hwmon_poll_ms=0 once module init commits");
+    run_disarm_work();
+    CHECK(nv_rs_hwmon_disarm_work.pending == 0, "post-init disarm reconciliation drains cleanly");
+    nv_rs_hwmon_exit();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_disarm_work.pending == 0,
+          "post-exit hwmon_poll_ms=0 never queues disarm work");
+
+    /* 6. Failed firmware disarm retries with bounded backoff, warns, recovers on retry,
+     *    exhausts cleanly on persistent failure, and does not retry -ENODEV. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 46) == 0, "register disarm-retry slot");
+    slot = dev_get_drvdata(&mock_dev);
+    nv_rs_hwmon_attach_rusd(46, lazy_arm_rusd_buf, 3184u, true);
+    mock_disarm_rusd_rc = -ENODATA;
+    mock_set_hwmon_poll_ms(0);
+    run_disarm_work();
+    CHECK(slot->rusd_kaddr == NULL && slot->is_gmc,
+          "transient disarm failure still pauses RUSD while preserving is_gmc for retry");
+    CHECK(nv_rs_hwmon_disarm_work.pending == 1 &&
+          nv_rs_hwmon_disarm_work.due_jiffies ==
+              mock_jiffies + msecs_to_jiffies(NV_RS_HWMON_DISARM_RETRY_MS) &&
+          mock_pr_warn_calls == 1,
+          "transient disarm failure logs warning and schedules delayed retry");
+    /* Next retry succeeds: resets retry counter and stops rescheduling. */
+    mock_disarm_rusd_rc = 0;
+    run_disarm_work();
+    CHECK(mock_disarm_rusd_calls == 2 && nv_rs_hwmon_disarm_work.pending == 0 &&
+          nv_rs_hwmon_disarm_retries == 0,
+          "successful delayed disarm retry clears retry state and stops rescheduling");
+
+    /* Persistent transient failure exhausts after NV_RS_HWMON_DISARM_MAX_RETRIES retries. */
+    mock_disarm_rusd_calls = 0;
+    mock_pr_warn_calls = 0;
+    mock_disarm_rusd_rc = -ENODATA;
+    mock_set_hwmon_poll_ms(0);
+    {
+        unsigned int step;
+        for (step = 0; step <= NV_RS_HWMON_DISARM_MAX_RETRIES + 2; step++)
+            run_disarm_work();
+    }
+    CHECK(mock_disarm_rusd_calls == (int)(NV_RS_HWMON_DISARM_MAX_RETRIES + 1) &&
+          nv_rs_hwmon_disarm_work.pending == 0 &&
+          mock_pr_warn_calls == (int)(NV_RS_HWMON_DISARM_MAX_RETRIES + 1),
+          "persistent disarm failure retries bounded count, reports exhaustion, and stops");
+
+    /* Fresh hwmon_poll_ms=0 write preempts a pending delayed retry immediately with fresh budget. */
+    mock_disarm_rusd_calls = 0;
+    mock_pr_warn_calls = 0;
+    mock_disarm_rusd_rc = -ENODATA;
+    mock_set_hwmon_poll_ms(0);
+    run_disarm_work();
+    CHECK(nv_rs_hwmon_disarm_work.pending == 1 && nv_rs_hwmon_disarm_retries == 1,
+          "first failure arms retry 1");
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_disarm_work.pending == 1 &&
+          nv_rs_hwmon_disarm_work.due_jiffies == mock_jiffies &&
+          nv_rs_hwmon_disarm_retries == 0,
+          "fresh hwmon_poll_ms=0 resets retry budget and reschedules immediately");
+    /* -ENODEV is terminal: no retry and no warning. */
+    mock_pr_warn_calls = 0;
+    mock_disarm_rusd_rc = -ENODEV;
+    run_disarm_work();
+    CHECK(nv_rs_hwmon_disarm_work.pending == 0 && mock_pr_warn_calls == 0,
+          "-ENODEV disarm stops without retry or warning");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 7. Passive-mode fence: voltage and thermal-limit reads already admitted under nonzero
+     *    hwmon_poll_ms must skip GMC RPCs if hwmon_poll_ms flipped to 0 before trylock succeeds. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 47) == 0, "register passive-fence slot");
+    nv_rs_hwmon_attach_rusd(47, lazy_arm_rusd_buf, 3184u, false);
+    mock_volt_mv = 900;
+    mock_on_rmapi_trylock = disable_poll_during_rmapi_lock;
+    CHECK(read_volt() == -ENODATA && mock_volt_poll_calls == 0,
+          "admitted voltage read skips GMC RPC once hwmon_poll_ms flips to 0");
+    mock_set_hwmon_poll_ms(500);
+    CHECK(read_temp_max() == -ENODATA && mock_limits_retry_calls == 0,
+          "admitted thermal-limit retry skips GMC RPC once hwmon_poll_ms flips to 0");
+    mock_on_rmapi_trylock = NULL;
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 8. Voltage aging uses acquisition timestamp (pre-RPC), so > 2 s descheduling
+     *    after the RPC returns expires cleanly rather than serving stale voltage. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 48) == 0, "register volt-age slot");
+    nv_rs_hwmon_attach_rusd(48, lazy_arm_rusd_buf, 3184u, true);
+    mock_volt_mv = 905;
+    mock_on_volt_poll = stall_2500ms_during_volt_rpc;
+    CHECK(read_volt() == -ENODATA && mock_volt_poll_calls == 1,
+          "voltage delayed >2s after acquisition is rejected as stale");
+    mock_on_volt_poll = NULL;
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 9. Quick disable (0) -> observer stops -> re-enable (500) before disarm runs
+     *    restarts rusd_obs_work via deferred reconciliation without taking rmapi_node_lock. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 49) == 0, "register observer-resume slot");
+    slot = dev_get_drvdata(&mock_dev);
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_rusd_sample.temp_mc = 50000;
+    nv_rs_hwmon_attach_rusd(49, lazy_arm_rusd_buf, 3184u, true);
+    run_rusd_obs_work_until(slot, mock_jiffies + 600);
+    CHECK(slot->rusd_obs_work.pending == 1, "attached slot has active observer before toggle");
+    {
+        int locks_before = mock_rmapi_lock_calls;
+        mock_set_hwmon_poll_ms(0);
+        /* Observer fires while poll_ms == 0 and stops without requeueing. */
+        run_rusd_obs_work_until(slot, slot->rusd_obs_work.due_jiffies);
+        CHECK(slot->rusd_obs_work.pending == 0, "observer stops cleanly while hwmon_poll_ms=0");
+        /* Re-enable polling before deferred disarm worker runs. */
+        mock_set_hwmon_poll_ms(500);
+        CHECK(nv_rs_hwmon_disarm_work.pending == 1 && mock_rmapi_lock_calls == locks_before,
+              "re-enable queues deferred reconciliation without taking rmapi_node_lock");
+        run_disarm_work();
+        CHECK(slot->rusd_kaddr != NULL && slot->rusd_obs_work.pending == 1 &&
+              mock_disarm_rusd_calls == 0 && mock_rmapi_lock_calls == locks_before,
+              "deferred reconciliation restarts stopped observer on still-attached slot");
+    }
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 10. Slotless GMC GPU (e.g. failed hwmon_register) still gets firmware POLL_HWMON
+     *     disarmed on hwmon_poll_ms=0, and detach_rusd clears slotless tracking. */
+    reset_slot();
+    nv_rs_hwmon_set_gmc(99, true);
+    mock_set_hwmon_poll_ms(0);
+    run_disarm_work();
+    CHECK(mock_disarm_rusd_calls == 1 && mock_disarm_rusd_last_gpu == 99,
+          "slotless GMC GPU is disarmed on hwmon_poll_ms=0");
+    nv_rs_hwmon_detach_rusd(99);
+    mock_disarm_rusd_calls = 0;
+    mock_set_hwmon_poll_ms(0);
+    run_disarm_work();
+    CHECK(mock_disarm_rusd_calls == 0, "detach_rusd removes slotless GMC GPU from disarm list");
 }
 
 static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
@@ -1074,6 +1837,9 @@ static void test_disabled_hwmon_stubs(void)
     memset(&m, 0, sizeof(m));
     memset(&mock_hwmon, 0, sizeof(mock_hwmon));
     CHECK(nv_rs_hwmon_12vhpwr_pins() == 0, "disabled hwmon reports hwmon_12vhpwr_pins=0");
+    CHECK(nv_rs_hwmon_poll_ms() == 0, "disabled hwmon reports hwmon_poll_ms=0");
+    CHECK(nv_rs_hwmon_bound_pin_source(77) == NV_RS_HWMON_PIN_SRC_NONE,
+          "disabled hwmon reports bound pin source NONE");
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 77) == 0, "disabled register_dev succeeds as no-op");
     CHECK(nv_rs_hwmon_register_dev_poll(&mock_dev, 77, NULL, NULL) == 0,
           "disabled register_dev_poll succeeds as no-op");
@@ -1081,6 +1847,12 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_attach_rusd(77, &m, 3184u, true);
+    nv_rs_hwmon_detach_rusd(77);
+    nv_rs_hwmon_set_gmc(77, true);
+    CHECK(!nv_rs_hwmon_poll_enabled(), "disabled poll_enabled returns false");
+    nv_rs_hwmon_init();
+    nv_rs_hwmon_exit();
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
@@ -1118,6 +1890,10 @@ int main(void)
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
+    test_rusd_lock_free_fast_path_and_volt_trylock();
+    test_rusd_volt_lock_isolation_and_limit_retry();
+    test_rusd_lazy_arm_routes_through_baseline();
+    test_rusd_periodic_observer_and_nonblocking_unattached_volt();
     test_hotspot_and_vram_temp_channels();
     test_12vhpwr_pin_and_pmgr_rail_channels();
 #else

@@ -92,6 +92,18 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);
 
+/* Bind/unbind a GPU's DMA-coherent 620-layout RUSD buffer for lock-free hwmon reads. */
+void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len, bool limits_settled);
+void nv_rs_hwmon_detach_rusd(u32 gpu_id);
+void nv_rs_hwmon_set_gmc(u32 gpu_id, bool is_gmc);
+
+/* Returns true when active hwmon polling (hwmon_poll_ms != 0) is enabled. */
+bool nv_rs_hwmon_poll_enabled(void);
+
+/* Enable/disable deferred hwmon parameter disarm work across module init/exit. */
+void nv_rs_hwmon_init(void);
+void nv_rs_hwmon_exit(void);
+
 /* Opt-in 12VHPWR/12V-2x6 per-pin & PMGR multi-rail mode (0=off, 1=allowlisted+PMGR, 2=force-probe). */
 u32 nv_rs_hwmon_12vhpwr_pins(void);
 u32 nv_rs_hwmon_poll_ms(void);
