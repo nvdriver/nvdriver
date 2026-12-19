@@ -23,9 +23,17 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
         self.source = MODESET_C.read_text(encoding="utf-8")
 
     def test_teardown_saves_before_clearing(self) -> None:
-        put_fn = extract_function(self.source, "static void kms_put_device_locked(")
-        save_pos = put_fn.find("kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before)")
-        clear_pos = put_fn.find("writel(0U, dev->disp_fe + 0x10010U)")
+        # This branch splits the heavy teardown out of kms_put_device_locked
+        # (kms_teardown_display_hw_locked); the save-then-clear sequence lives
+        # there, not inline in the put.  The signature spans two lines, so the
+        # slice runs from it to the put that follows.
+        source = self.source
+        start = source.find("static void kms_teardown_display_hw_locked(")
+        end = source.find("/* Called with nv_rs_kms_open_lock held throughout close or open rollback. */")
+        teardown_fn = source[start:end]
+        self.assertGreater(start, 0, "teardown function not found")
+        save_pos = teardown_fn.find("kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before)")
+        clear_pos = teardown_fn.find("writel(0U, dev->disp_fe + 0x10010U)")
         self.assertGreater(save_pos, 0, "teardown must keep the pointer it is about to clear")
         self.assertGreater(clear_pos, save_pos, "the pointer is kept before the FE registers are cleared")
 
