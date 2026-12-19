@@ -7982,8 +7982,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let client = nv_rs_core::le::idx::u32(top, 0);
                 let object = nv_rs_core::le::idx::u32(top, 4);
                 let cmd = nv_rs_core::le::idx::u32(top, 8);
+                let serialized = nv_rs_core::le::idx::u32(top, 12) & 0x4 != 0;
                 if cmd == nv_rs_core::gpu::nvpcf::CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO
                     && client == object
+                    && !serialized
                     && nv_rs_acpi_nvpcf_present()
                 {
                     let st = handle_host_nvpcf_013b(&*node, caller.admin, params_slice);

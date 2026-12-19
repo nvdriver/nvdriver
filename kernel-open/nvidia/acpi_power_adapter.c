@@ -104,6 +104,7 @@ static DEFINE_MUTEX(psr_state_lock);
 static bool psr_logged;
 static u32 psr_logged_ac;
 static u8 psr_read_retries;
+static bool psr_failed_tgp;
 static atomic_t psr_exiting = ATOMIC_INIT(0);
 
 static DEFINE_MUTEX(nvpcf_lock);
@@ -395,9 +396,24 @@ static void nv_rs_acpi_deliver_psr_slot_locked(struct nv_rs_acpi_slot *slot,
     *out_rc = rc;
 }
 
+/* Shared fail-closed `_PSR` read-error handler; caller must hold `psr_state_lock`. */
+static bool nv_rs_acpi_record_psr_err_locked(int psr_rc, bool reset_budget)
+{
+    bool need_retry = false;
+
+    psr_failed_tgp = true;
+    if (psr_rc == -EIO && psr_read_retries < NV_RS_PSR_MAX_RETRIES) {
+        psr_read_retries++;
+        need_retry = true;
+    }
+    /* Fail closed under psr_state_lock so error publication is strictly ordered with
+     * subsequent healthy _PSR samples. */
+    nv_rs_laptop_tgp_on_power_transition(reset_budget, true, true);
+    return need_retry;
+}
+
 static void nv_rs_acpi_psr_sync_all(bool is_retry)
 {
-    static bool psr_failed_tgp;
     struct pci_dev *post_pdevs[NV_RS_ACPI_MAX_GPUS];
     u32 post_aux[NV_RS_ACPI_MAX_GPUS];
     int post_count = 0;
@@ -421,14 +437,7 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
     {
         int psr_rc = nv_rs_acpi_get_powersource(&ac_plugged);
         if (psr_rc != 0) {
-            psr_failed_tgp = true;
-            if (psr_rc == -EIO && psr_read_retries < NV_RS_PSR_MAX_RETRIES) {
-                psr_read_retries++;
-                need_retry = true;
-            }
-            /* Fail closed under psr_state_lock so error publication is strictly ordered with
-             * subsequent healthy _PSR samples. */
-            nv_rs_laptop_tgp_on_power_transition(!is_retry, true, true);
+            need_retry = nv_rs_acpi_record_psr_err_locked(psr_rc, !is_retry);
             mutex_unlock(&psr_state_lock);
             if (need_retry && !atomic_read(&psr_exiting))
                 queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
@@ -578,10 +587,11 @@ int nv_rs_acpi_power_init(void)
     psr_logged = false;
     psr_logged_ac = 0;
     psr_read_retries = 0;
+    psr_failed_tgp = false;
     mutex_unlock(&psr_state_lock);
 
-    psr_device_handle = NULL;
-    psr_handler_installed = false;
+    WRITE_ONCE(psr_device_handle, NULL);
+    WRITE_ONCE(psr_handler_installed, false);
 
     ast = acpi_walk_namespace(ACPI_TYPE_DEVICE, ACPI_ROOT_OBJECT,
                               ACPI_UINT32_MAX, nv_rs_acpi_find_psr_cb,
@@ -592,7 +602,7 @@ int nv_rs_acpi_power_init(void)
         ast = acpi_install_notify_handler(psr_device_handle, ACPI_ALL_NOTIFY,
                                           nv_rs_acpi_psr_notify, NULL);
         if (ACPI_SUCCESS(ast))
-            psr_handler_installed = true;
+            WRITE_ONCE(psr_handler_installed, true);
         else
             pr_warn("nvidia_rs: failed to install ACPI _PSR notifier (0x%x)\n", ast);
     }
@@ -632,14 +642,14 @@ void nv_rs_acpi_power_exit(void)
     if (nvpcf_installed && nvpcf_handle)
         acpi_remove_notify_handler(nvpcf_handle, ACPI_DEVICE_NOTIFY, nv_rs_acpi_nvpcf_notify);
 
-    if (psr_handler_installed && psr_device_handle) {
+    if (READ_ONCE(psr_handler_installed) && psr_device_handle) {
         acpi_remove_notify_handler(psr_device_handle, ACPI_ALL_NOTIFY,
                                    nv_rs_acpi_psr_notify);
-        psr_handler_installed = false;
+        WRITE_ONCE(psr_handler_installed, false);
     }
     cancel_work_sync(&psr_work);
     cancel_delayed_work_sync(&psr_retry_work);
-    psr_device_handle = NULL;
+    WRITE_ONCE(psr_device_handle, NULL);
 }
 
 int nv_rs_acpi_power_register(struct pci_dev *pdev)
@@ -815,10 +825,7 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
     psr_read_retries = 0;
     psr_rc = nv_rs_acpi_get_powersource(&ac_plugged);
     if (psr_rc != 0) {
-        if (psr_rc == -EIO && psr_read_retries < NV_RS_PSR_MAX_RETRIES) {
-            psr_read_retries++;
-            need_retry = true;
-        }
+        need_retry = nv_rs_acpi_record_psr_err_locked(psr_rc, true);
         mutex_unlock(&psr_state_lock);
         if (need_retry && !atomic_read(&psr_exiting))
             queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work, msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
@@ -826,6 +833,10 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
         return;
     }
     psr_read_retries = 0;
+    if (psr_failed_tgp) {
+        psr_failed_tgp = false;
+        nv_rs_laptop_tgp_on_power_transition(true, true, false);
+    }
 
     nv_rs_acpi_deliver_psr_slot_locked(slot, pdev_ref, gpu_id, ac_plugged,
                                        &need_retry, &post_aux, &has_aux, &rc);
@@ -949,7 +960,8 @@ bool nv_rs_acpi_is_ac_online(void)
     acpi_handle psr;
     u32 ac_plugged = 0;
 
-    if (atomic_read(&psr_exiting))
+    /* Fail closed when exiting or when ACPI AC unplug notifications are unavailable. */
+    if (atomic_read(&psr_exiting) || !READ_ONCE(psr_handler_installed))
         return false;
     psr = READ_ONCE(psr_device_handle);
     if (!psr)
