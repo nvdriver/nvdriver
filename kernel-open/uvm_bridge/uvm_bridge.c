@@ -178,7 +178,10 @@ static atomic_t g_uvm_ops_valid = ATOMIC_INIT(0);
  * Entry points that write this build's ABI-sized structs into caller
  * buffers (RegisterGpu, SessionCreate, RetainChannel) refuse a mismatch
  * instead of writing e.g. the 620 UvmPlatformInfo layout into the smaller
- * 580 buffer. */
+ * 580 buffer. Unseen (-1) keeps legacy behavior: stock registers its
+ * callbacks/events during module init, before sessions are created or
+ * GPUs registered, and rejecting unknown would break a matching consumer
+ * that calls before registration. */
 static atomic_t g_consumer_abi = ATOMIC_INIT(-1);
 
 static bool bridge_consumer_abi_ok(const char *op)
