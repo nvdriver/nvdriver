@@ -508,3 +508,20 @@ pub extern "C" fn nv_rs_ga10x_sync_laptop_tgp_overrides() -> bool {
         true
     }
 }
+
+/// Invalidates any pending DSN-less laptop TGP teardown baseline keyed by the retiring
+/// `struct nv_rs_pci *` binding (and clears the stale PCI token from DSN-keyed records)
+/// before the PCI binding is released, even if the GA10x runtime already stopped.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_invalidate_pci_token(pci: *mut core::ffi::c_void) {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        #[cfg(not(test))]
+        let _node_guard = gsp_bringup::NodeLockGuard::acquire();
+        ga10x::invalidate_pending_tgp_pci_token(pci as usize);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = pci;
+    }
+}

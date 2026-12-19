@@ -393,39 +393,58 @@ impl TgpPolicyEnvelope {
     }
 }
 
+/// Parses all valid VBIOS TGP power policy descriptors (`0x01`, `0x08`, `0x03`) from an
+/// 8,620-byte `0x2080_a618` (`PMGR_PWR_POLICY_GET_INFO`) reply, pairing each semantic arbiter
+/// index with its own table slot and `[limitMin, limitRated, limitMax]` envelope.
+#[inline(never)]
+pub fn parse_tgp_policy_envelopes(info: &[u8]) -> ([TgpPolicyEnvelope; 3], usize) {
+    let mut out = [TgpPolicyEnvelope::default(); 3];
+    let mut count = 0usize;
+    if info.len() < LEN_PMGR_PWR_POLICY_GET_INFO {
+        return (out, 0);
+    }
+    let slots = [
+        (0x28usize, 0x01u8),
+        (0x2ausize, 0x08u8),
+        (0x47usize, 0x03u8),
+    ];
+    let mut i = 0usize;
+    while i < slots.len() {
+        let (off, arb_policy_idx) = slots[i];
+        let table_slot = info[off];
+        if table_slot < PWR_POLICY_MAX_SLOTS as u8 {
+            let base = PWR_POLICY_TABLE_OFFSET + usize::from(table_slot) * PWR_POLICY_ENTRY_STRIDE;
+            if let (Some(limit_min_mw), Some(limit_rated_mw), Some(limit_max_mw)) = (
+                get::u32(info, base + 0x08),
+                get::u32(info, base + 0x0c),
+                get::u32(info, base + 0x10),
+            ) {
+                if limit_min_mw >= MIN_VALID_TGP_MW
+                    && limit_min_mw <= limit_max_mw
+                    && limit_max_mw <= MAX_VALID_TGP_MW
+                {
+                    out[count] = TgpPolicyEnvelope {
+                        arb_policy_idx,
+                        table_slot,
+                        limit_min_mw,
+                        limit_rated_mw,
+                        limit_max_mw,
+                    };
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    (out, count)
+}
+
 /// Parses the primary TGP policy index and VBIOS `[limitMin, limitRated, limitMax]` envelope
 /// from an 8,620-byte `0x2080_a618` (`PMGR_PWR_POLICY_GET_INFO`) reply.
 #[inline(never)]
 pub fn parse_tgp_policy_envelope(info: &[u8]) -> Option<TgpPolicyEnvelope> {
-    if info.len() < LEN_PMGR_PWR_POLICY_GET_INFO {
-        return None;
-    }
-    let (arb_policy_idx, table_slot) = if info[0x28] < PWR_POLICY_MAX_SLOTS as u8 {
-        (0x01u8, info[0x28])
-    } else if info[0x2a] < PWR_POLICY_MAX_SLOTS as u8 {
-        (0x08u8, info[0x2a])
-    } else if info[0x47] < PWR_POLICY_MAX_SLOTS as u8 {
-        (0x03u8, info[0x47])
-    } else {
-        return None;
-    };
-    let base = PWR_POLICY_TABLE_OFFSET + usize::from(table_slot) * PWR_POLICY_ENTRY_STRIDE;
-    let limit_min_mw = get::u32(info, base + 0x08)?;
-    let limit_rated_mw = get::u32(info, base + 0x0c)?;
-    let limit_max_mw = get::u32(info, base + 0x10)?;
-    if limit_min_mw < MIN_VALID_TGP_MW
-        || limit_min_mw > limit_max_mw
-        || limit_max_mw > MAX_VALID_TGP_MW
-    {
-        return None;
-    }
-    Some(TgpPolicyEnvelope {
-        arb_policy_idx,
-        table_slot,
-        limit_min_mw,
-        limit_rated_mw,
-        limit_max_mw,
-    })
+    let (envs, count) = parse_tgp_policy_envelopes(info);
+    (count > 0).then_some(envs[0])
 }
 
 /// Encodes a 12-byte `0x2080_a61d` (`PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`) request.
@@ -986,5 +1005,28 @@ mod tests {
         let env5 = parse_tgp_policy_envelope(&info).expect("policyIdxMap[3] fallback");
         assert_eq!(env5.arb_policy_idx, 0x03);
         assert_eq!(env5.table_slot, 5);
+
+        // Distinct VBIOS slots must keep their own bounds when parsed together.
+        info[0x28] = 4;
+        info[0x2a] = 2;
+        info[0x47] = 5;
+        let base4 = PWR_POLICY_TABLE_OFFSET + 4 * PWR_POLICY_ENTRY_STRIDE;
+        set::u32(&mut info, base4 + 0x08, 35_000);
+        set::u32(&mut info, base4 + 0x0c, 115_000);
+        set::u32(&mut info, base4 + 0x10, 140_000);
+        let (envs, count) = parse_tgp_policy_envelopes(&info);
+        assert_eq!(count, 3);
+        assert_eq!(
+            (envs[0].arb_policy_idx, envs[0].limit_max_mw),
+            (0x01, 140_000)
+        );
+        assert_eq!(
+            (envs[1].arb_policy_idx, envs[1].limit_max_mw),
+            (0x08, 125_000)
+        );
+        assert_eq!(
+            (envs[2].arb_policy_idx, envs[2].limit_max_mw),
+            (0x03, 95_000)
+        );
     }
 }

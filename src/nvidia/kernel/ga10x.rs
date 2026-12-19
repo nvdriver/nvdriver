@@ -399,7 +399,7 @@ fn clear_pending_tgp_restore(pci: usize, dsn: u64) {
     }
 }
 
-fn invalidate_pending_tgp_pci_token(pci: usize) {
+pub(crate) fn invalidate_pending_tgp_pci_token(pci: usize) {
     if pci == 0 {
         return;
     }
@@ -4043,32 +4043,50 @@ impl Ga10xGpu {
             self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
             return Ok(false);
         }
-        match self.scratch_subdev_control_status(
+        let (envs, count) = match self.scratch_subdev_control_status(
             nvpcf::CMD_PMGR_PWR_POLICY_GET_INFO,
             nvpcf::LEN_PMGR_PWR_POLICY_GET_INFO,
             |_| {},
         ) {
-            Ok(rsp) => {
-                if let Some(env) = nvpcf::parse_tgp_policy_envelope(rsp) {
-                    self.laptop_tgp_env = env;
-                    self.laptop_tgp_env_state = ht::PROBE_READY;
-                    Ok(true)
-                } else {
-                    self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
-                    Ok(false)
-                }
-            }
+            Ok(rsp) => nvpcf::parse_tgp_policy_envelopes(rsp),
             Err(SubdevCtrlErr::RmPermanent) => {
                 self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
-                Ok(false)
+                return Ok(false);
             }
-            Err(SubdevCtrlErr::RmTransient | SubdevCtrlErr::Transport) => Err(()),
+            Err(SubdevCtrlErr::RmTransient | SubdevCtrlErr::Transport) => return Err(()),
+        };
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        let mut i = 0usize;
+        while i < count {
+            let env = envs[i];
+            let mut get_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+            let _ = nvpcf::encode_arb_input_get_req(&mut get_buf, env.arb_policy_idx);
+            match self.rm_control_with_copyback_staged(
+                client,
+                subdev,
+                nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_GET,
+                &mut get_buf,
+            ) {
+                Ok((0, true)) => {
+                    if nvpcf::decode_arb_input_mw(&get_buf).is_some() {
+                        self.laptop_tgp_env = env;
+                        self.laptop_tgp_eff_policy_idx = env.arb_policy_idx.saturating_add(1);
+                        self.laptop_tgp_env_state = ht::PROBE_READY;
+                        return Ok(true);
+                    }
+                }
+                Ok((st, _)) if ht::is_permanent_unsupported_rm_status(st) => {}
+                _ => return Err(()),
+            }
+            i += 1;
         }
+        self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+        Ok(false)
     }
 
-    /// Sends a 12-byte PMGR arbiter control (`0x2080_a61d` or `0x2080_e61e`) using the discovered
-    /// TGP policy index, retrying laptop fallback policy indices (`table_slot`, `0x08`, `0x03`)
-    /// on `NV_ERR_NOT_SUPPORTED` (`0x56`) matching `try_remap_pmgr_legacy_policy`.
+    /// Sends a 12-byte PMGR arbiter control (`0x2080_a61d` or `0x2080_e61e`) strictly to the
+    /// verified VBIOS-backed TGP policy index paired with `self.laptop_tgp_env` (or carried over
+    /// from an unconfirmed teardown baseline).
     #[inline(never)]
     fn send_laptop_tgp_arb_cmd(
         &mut self,
@@ -4076,36 +4094,11 @@ impl Ga10xGpu {
         buf: &mut [u8; 12],
     ) -> Result<(u32, bool), (i32, bool)> {
         let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
-        let primary = if self.laptop_tgp_eff_policy_idx > 0 {
-            self.laptop_tgp_eff_policy_idx - 1
-        } else {
-            self.laptop_tgp_env.arb_policy_idx
-        };
-        let saved = *buf;
-        buf[0] = primary;
-        let res = self.rm_control_with_copyback_staged(client, subdev, cmd, buf);
-        if matches!(res, Ok((0, _))) {
-            self.laptop_tgp_eff_policy_idx = primary.saturating_add(1);
-            return res;
-        }
-        if !matches!(res, Ok((0x56, _))) || self.laptop_tgp_eff_policy_idx != 0 {
-            return res;
-        }
-        for cand in [self.laptop_tgp_env.table_slot, 0x08u8, 0x03u8] {
-            if cand == primary || cand >= 0x13 {
-                continue;
-            }
-            *buf = saved;
-            buf[0] = cand;
-            let retry = self.rm_control_with_copyback_staged(client, subdev, cmd, buf);
-            if !matches!(retry, Ok((0x56, _))) {
-                if matches!(retry, Ok((0, _))) {
-                    self.laptop_tgp_eff_policy_idx = cand.saturating_add(1);
-                }
-                return retry;
-            }
-        }
-        res
+        let eff_policy = self
+            .effective_laptop_tgp_policy_idx()
+            .unwrap_or(self.laptop_tgp_env.arb_policy_idx);
+        buf[0] = eff_policy;
+        self.rm_control_with_copyback_staged(client, subdev, cmd, buf)
     }
 
     /// Returns the concrete PMGR arbiter policy index used by this GPU's laptop TGP override, if known.
@@ -4276,6 +4269,13 @@ impl Ga10xGpu {
                             _ => return false,
                         }
                     }
+                    // Recheck under `kernel_param_lock` immediately before issuing the override SET
+                    // so a concurrent `_PSR` fail-closed rollback or sysfs update that raced with
+                    // the envelope probe or original-limit GET is not overwritten by a stale target.
+                    let (gen_now, allow_now, target_now, rollback_now) = read_laptop_tgp_snapshot();
+                    if rollback_now || !allow_now || target_now == 0 || gen_now != gen_id {
+                        return false;
+                    }
                     let mut set_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
                     let _ = nvpcf::encode_arb_input_set_req(&mut set_buf, eff_policy, clamped);
                     let res = self.send_laptop_tgp_arb_cmd(
@@ -4427,7 +4427,15 @@ impl Ga10xGpu {
             .unwrap_or(self.laptop_tgp_env.arb_policy_idx);
         let eff_plus_1 = eff_policy.saturating_add(1);
         let (pci, dsn) = self.tgp_device_key();
-        if self.mem.info.client == 0 || self.mem.info.subdevice == 0 || self.gsp.is_null() {
+        // SAFETY: `self.pci` is a live `struct nv_rs_pci *` or null; both helpers accept null.
+        let transport_dead = unsafe {
+            nv_rs_pci_is_suspend_dma_revoked(self.pci) || nv_rs_pci_is_removed(self.pci)
+        };
+        if self.mem.info.client == 0
+            || self.mem.info.subdevice == 0
+            || self.gsp.is_null()
+            || transport_dead
+        {
             save_pending_tgp_restore(pci, dsn, eff_plus_1, restore_mw);
             return;
         }
