@@ -215,15 +215,18 @@ pub struct ExpansionRomWalk {
     pub declared_extent: Option<usize>,
 }
 
-/// Walks the PCI expansion ROM (and optional NVIDIA `NPDE`) image chain from
-/// offset 0, tracking `(img0_len, uefi_skip)` for Devinit logical-to-ROM
-/// translation and recording `declared_extent` only once a terminal image
-/// (`last != 0`) is reached with every image's declared range inside `data`.
+/// Walks the PCI expansion ROM image chain from offset 0, tracking
+/// `(img0_len, uefi_skip)` for Devinit logical-to-ROM translation.
 ///
-/// Unlike [`validate`], this continues across UEFI (`code_type == 3`) images
-/// so multi-image VBIOSes (`x86 -> UEFI -> NVFW`) are accepted only when every
-/// chained image—including complete non-4 KiB-aligned tails—is present.
-pub fn walk_expansion_rom(data: &[u8]) -> ExpansionRomWalk {
+/// - When `honor_npde` is `false` (legacy raw BAR0 PROM path), matches the
+///   pre-existing PCIR-only `_nv059989rm` stride and termination walk without
+///   consulting `NPDE` extensions or requiring full-chain completeness.
+/// - When `honor_npde` is `true` (ACPI `_ROM` capture and ACPI Devinit parsing),
+///   enforces full declared image bounds across `PCIR`/`NPDS`/`RGIS` and
+///   optional `NPDE` overrides (continuing across UEFI `code_type == 3` images)
+///   and populates `declared_extent` only once a terminal image (`last != 0`)
+///   is reached with every image and NPDE metadata block inside `data`.
+pub fn walk_expansion_rom(data: &[u8], honor_npde: bool) -> ExpansionRomWalk {
     let mut walk = ExpansionRomWalk {
         img0_len: 0,
         uefi_skip: 0,
@@ -235,12 +238,15 @@ pub fn walk_expansion_rom(data: &[u8]) -> ExpansionRomWalk {
     let mut offset = 0u32;
     let mut max_end = 0usize;
     let mut idx = 0usize;
-    let mut complete_valid = true;
     while let Ok(sig) = word(data, offset) {
-        if !is_image_signature(u32::from(sig)) {
-            break;
-        }
-        if (data.len() as u64) < u64::from(offset) + 0x200 {
+        if honor_npde {
+            if !is_image_signature(u32::from(sig)) {
+                break;
+            }
+            if (data.len() as u64) < u64::from(offset) + 0x200 {
+                break;
+            }
+        } else if sig != 0xaa55 || (data.len() as u64) < u64::from(offset) + 0x1a {
             break;
         }
         let Some(header_off) = offset.checked_add(0x18) else {
@@ -255,23 +261,25 @@ pub fn walk_expansion_rom(data: &[u8]) -> ExpansionRomWalk {
         let Ok(header_sig) = dword(data, header) else {
             break;
         };
-        if !is_header_signature(header_sig) {
+        if honor_npde {
+            if !is_header_signature(header_sig) {
+                break;
+            }
+        } else if header_sig != 0x5249_4350 {
             break;
         }
-        let (Some(blocks_off), Some(ctype_off), Some(last_off), Some(len_off), Some(header_end)) = (
+        let (Some(blocks_off), Some(ctype_off), Some(last_off), Some(header_end)) = (
             header.checked_add(0x10),
             header.checked_add(0x14),
             header.checked_add(0x15),
-            header.checked_add(0x0a),
             header.checked_add(0x16),
         ) else {
             break;
         };
-        let (Ok(blocks_u16), Ok(ctype), Ok(last_byte), Ok(pcir_len_u16)) = (
+        let (Ok(blocks_u16), Ok(ctype), Ok(last_byte)) = (
             word(data, blocks_off),
             byte(data, ctype_off),
             byte(data, last_off),
-            word(data, len_off),
         ) else {
             break;
         };
@@ -279,27 +287,46 @@ pub fn walk_expansion_rom(data: &[u8]) -> ExpansionRomWalk {
         let Some(original_bytes) = blocks.checked_mul(0x200) else {
             break;
         };
+        let pcir_last = last_byte >> 7;
+        if !honor_npde {
+            if idx == 0 {
+                walk.img0_len = original_bytes as usize;
+            } else if ctype == 3 {
+                walk.uefi_skip = walk.uefi_skip.saturating_add(original_bytes as usize);
+            }
+            if original_bytes == 0 || pcir_last != 0 {
+                break;
+            }
+            let Some(next_off) = offset.checked_add(original_bytes) else {
+                break;
+            };
+            offset = next_off;
+            idx += 1;
+            continue;
+        }
         let Some(original_end) = offset.checked_add(original_bytes) else {
             break;
         };
         if (original_end as usize) > data.len() {
             break;
         }
+        let Some(len_off) = header.checked_add(0x0a) else {
+            break;
+        };
+        let Ok(pcir_len_u16) = word(data, len_off) else {
+            break;
+        };
         let Some(pcir_end) = header.checked_add(u32::from(pcir_len_u16)) else {
             break;
         };
+        if original_bytes != 0 && pcir_end > original_end {
+            break;
+        }
         let Some(npde_ext) = pcir_end.checked_add(0x0f).map(|n| n & !0x0f) else {
             break;
         };
-        let pcir_last = last_byte >> 7;
         let (next_blocks, last) = if original_bytes != 0 {
-            if pcir_end > original_end {
-                // Disqualify ACPI completeness so an unread NPDE past `original_end`
-                // can never mark a prefix complete, while preserving raw PCIR
-                // `(img0_len, uefi_skip)` translation for existing BAR0 callers.
-                complete_valid = false;
-                (blocks, pcir_last)
-            } else if npde_ext.checked_add(4).is_some_and(|e| e <= original_end) {
+            if npde_ext.checked_add(4).is_some_and(|e| e <= original_end) {
                 let Ok((nb, nl, _)) =
                     npde(&data[..original_end as usize], header, blocks, pcir_last)
                 else {
@@ -346,9 +373,7 @@ pub fn walk_expansion_rom(data: &[u8]) -> ExpansionRomWalk {
         }
         max_end = max_end.max(original_end as usize).max(next_end as usize);
         if last != 0 {
-            if complete_valid {
-                walk.declared_extent = Some(max_end);
-            }
+            walk.declared_extent = Some(max_end);
             break;
         }
         // `next_bytes > 0` guarantees `next_end > offset`, bounding iterations
@@ -362,7 +387,7 @@ pub fn walk_expansion_rom(data: &[u8]) -> ExpansionRomWalk {
 /// Returns the total declared byte extent of `data` when its PCI/NPDE expansion
 /// ROM chain reaches a terminal image (`last != 0`) and fits within `data`.
 pub fn declared_extent(data: &[u8]) -> Option<usize> {
-    walk_expansion_rom(data).declared_extent
+    walk_expansion_rom(data, true).declared_extent
 }
 
 #[cfg(test)]
@@ -536,21 +561,29 @@ pub(super) mod tests {
         assert_eq!(declared_extent(&rom[..8192]), None);
         assert_eq!(declared_extent(&rom[..10240]), None);
         // Complete non-4K-aligned image and 4K-padded buffer resolve to exact declared extent
-        // and carry the NPDE-derived UEFI skip (`4096`, not PCIR's `3072`).
-        let walk = walk_expansion_rom(&rom);
+        // and carry the NPDE-derived UEFI skip (`4096`), while legacy PCIR-only mode (`false`)
+        // preserves PCIR's own stride (`3072`) without consulting NPDE.
         assert_eq!(
-            walk,
+            walk_expansion_rom(&rom, true),
             ExpansionRomWalk {
                 img0_len: 4096,
                 uefi_skip: 4096,
                 declared_extent: Some(10752),
             }
         );
+        assert_eq!(
+            walk_expansion_rom(&rom, false),
+            ExpansionRomWalk {
+                img0_len: 4096,
+                uefi_skip: 3072,
+                declared_extent: None,
+            }
+        );
         let mut padded = rom.clone();
         padded.resize(12288, 0xff);
         assert_eq!(declared_extent(&padded), Some(10752));
-        // Out-of-image `pcir_len` disqualifies ACPI completeness (`declared_extent = None`)
-        // while preserving raw PCIR `(img0_len, uefi_skip)` translation for BAR0 callers.
+        // Out-of-image `pcir_len` fails ACPI NPDE validation (`true`) while legacy PCIR-only
+        // mode (`false`) still extracts `(img0_len, uefi_skip)` for raw BAR0 callers.
         let mut unread_npde = std::vec![0u8; 8192];
         put16(&mut unread_npde, 0x00, 0xaa55);
         put16(&mut unread_npde, 0x18, 0x40);
@@ -565,8 +598,9 @@ pub(super) mod tests {
         put16(&mut unread_npde, 4096 + 0x50, 8);
         unread_npde[4096 + 0x54] = 0x03; // UEFI
         unread_npde[4096 + 0x55] = 0x80;
+        assert_eq!(declared_extent(&unread_npde), None);
         assert_eq!(
-            walk_expansion_rom(&unread_npde),
+            walk_expansion_rom(&unread_npde, false),
             ExpansionRomWalk {
                 img0_len: 4096,
                 uefi_skip: 4096,
@@ -588,7 +622,7 @@ pub(super) mod tests {
         put16(&mut zero_npde_past, 0x208, 1);
         zero_npde_past[0x20a] = 0x80;
         assert_eq!(
-            walk_expansion_rom(&zero_npde_past),
+            walk_expansion_rom(&zero_npde_past, true),
             ExpansionRomWalk {
                 img0_len: 0,
                 uefi_skip: 0,
@@ -613,8 +647,8 @@ pub(super) mod tests {
             uefi_skip: 0,
             declared_extent: Some(512),
         };
-        assert_eq!(walk_expansion_rom(&zero_npde_ok), expected_ok);
-        assert_eq!(walk_expansion_rom(&zero_npde_ok[..512]), expected_ok);
+        assert_eq!(walk_expansion_rom(&zero_npde_ok, true), expected_ok);
+        assert_eq!(walk_expansion_rom(&zero_npde_ok[..512], true), expected_ok);
         // Zero-length terminal image is rejected.
         let mut zero_blocks = std::vec![0u8; 512];
         put16(&mut zero_blocks, 0x00, 0xaa55);

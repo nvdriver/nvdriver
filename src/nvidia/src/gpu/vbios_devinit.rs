@@ -198,13 +198,11 @@ fn rd32(b: &[u8], off: usize) -> Result<u32, Error> {
     crate::le::get::u32(b, off).ok_or(Error::Truncated)
 }
 
-/// Computes `(image0_len, uefi_skip)` using the shared PCI/NPDE expansion ROM
-/// walker (`rom_validate::walk_expansion_rom`, `_nv059989rm`) so capture
-/// validation and Devinit offset translation agree on NPDE strides and UEFI skips.
+/// Computes `(image0_len, uefi_skip)` via [`rom_validate::walk_expansion_rom`].
 /// Logical offsets `< image0_len` live in image 0; logical offsets `>= image0_len`
 /// live in the NVIDIA firmware image after any UEFI (`code_type == 3`) image.
-fn expansion_rom_map(rom: &[u8]) -> (usize, usize) {
-    let walk = super::rom_validate::walk_expansion_rom(rom);
+fn expansion_rom_map(rom: &[u8], honor_npde: bool) -> (usize, usize) {
+    let walk = super::rom_validate::walk_expansion_rom(rom, honor_npde);
     (walk.img0_len, walk.uefi_skip)
 }
 
@@ -216,9 +214,21 @@ fn logical_to_rom(logical: usize, img0_len: usize, uefi_skip: usize) -> usize {
     }
 }
 
-/// Parses the GV100 PMU Devinit HS ucode, tables, and scripts from raw PROM bytes
-/// (`_nv037435rm` + `_nv000287rm`).
+/// Parses the GV100/Pascal PMU Devinit HS ucode, tables, and scripts from raw
+/// BAR0 PROM bytes (`_nv037435rm` + `_nv000287rm`), preserving the legacy
+/// PCIR-only expansion ROM map for existing BAR0 callers.
 pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
+    parse_devinit_from_rom_impl(rom, false)
+}
+
+/// Parses the PMU Devinit HS ucode, tables, and scripts from an ACPI `_ROM`
+/// capture validated by [`rom_validate::declared_extent`], honoring the same
+/// PCI + `NPDE` image strides and termination rules.
+pub fn parse_devinit_from_acpi_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
+    parse_devinit_from_rom_impl(rom, true)
+}
+
+fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitImage, Error> {
     let bit_pos = rom
         .windows(6)
         .position(|w| w == b"\xff\xb8BIT\x00")
@@ -247,7 +257,7 @@ pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
         }
     }
     let ucode_tbl_logical = ucode_tbl_logical.ok_or(Error::NoFalconDataToken)?;
-    let (img0_len, uefi_skip) = expansion_rom_map(rom);
+    let (img0_len, uefi_skip) = expansion_rom_map(rom, honor_npde);
     let tbl_off = logical_to_rom(ucode_tbl_logical, img0_len, uefi_skip);
     if tbl_off.checked_add(6).is_none_or(|e| e > rom.len()) {
         return Err(Error::NoPmuLookupTable);

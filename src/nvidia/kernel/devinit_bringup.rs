@@ -747,15 +747,22 @@ fn reconcile_gp104_bus(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     Ok(())
 }
 
-/// Captured VBIOS image backing (`BAR0 PROM` or `ACPI _ROM`) with exact valid byte length.
+/// Captured VBIOS image backing (`BAR0 PROM` or `ACPI _ROM`) with exact valid byte length
+/// and source tag so Devinit parsing applies NPDE rules strictly to ACPI captures while
+/// keeping legacy PCIR-only translation for raw BAR0 PROM reads.
 struct CapturedRom {
     buf: HeapBuf,
     len: usize,
+    from_acpi: bool,
 }
 
 impl CapturedRom {
     fn as_slice(&self) -> &[u8] {
         &self.buf.as_slice()[..self.len]
+    }
+
+    fn from_acpi(&self) -> bool {
+        self.from_acpi
     }
 }
 
@@ -786,6 +793,7 @@ fn read_prom_image(
     Ok(CapturedRom {
         buf,
         len: GV100_DEVINIT_PROM_BYTES,
+        from_acpi: false,
     })
 }
 
@@ -829,7 +837,14 @@ fn capture_rom_prom_or_acpi(
                         break;
                     }
                     if let Some(extent) = rom_validate::declared_extent(&dst[..off]) {
-                        return Ok((CapturedRom { buf, len: extent }, true));
+                        return Ok((
+                            CapturedRom {
+                                buf,
+                                len: extent,
+                                from_acpi: true,
+                            },
+                            true,
+                        ));
                     }
                 }
                 Err(AcpiRomReadError::Transport(rc)) => return Err(rc),
@@ -872,7 +887,7 @@ fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<CapturedRom, i32
 fn gp104_cold_post(
     guard: &mut LockedGpuRegisters,
     firmware: &LoadedPack,
-    prom: &[u8],
+    prom: &CapturedRom,
     chip: PascalDevinitChip,
 ) -> Result<(), i32> {
     let pci = guard.pci_token();
@@ -882,12 +897,22 @@ fn gp104_cold_post(
         return Err(-5);
     }
     let pack = firmware.pack().map_err(|_| -22)?;
-    let image = vbios_devinit::parse_devinit_from_rom(prom).map_err(|_| -22)?;
+    let prom_bytes = prom.as_slice();
+    let image = if prom.from_acpi() {
+        vbios_devinit::parse_devinit_from_acpi_rom(prom_bytes)
+    } else {
+        vbios_devinit::parse_devinit_from_rom(prom_bytes)
+    }
+    .map_err(|_| -22)?;
     let mut code = HeapBuf::alloc(vbios_devinit::MAX_DEVINIT_DMA_BYTES).ok_or(-12)?;
     let mut data = HeapBuf::alloc(vbios_devinit::MAX_DEVINIT_DMA_BYTES).ok_or(-12)?;
-    let packed =
-        vbios_devinit::pack_devinit_buffers(prom, &image, code.as_mut_slice(), data.as_mut_slice())
-            .map_err(|_| -22)?;
+    let packed = vbios_devinit::pack_devinit_buffers(
+        prom_bytes,
+        &image,
+        code.as_mut_slice(),
+        data.as_mut_slice(),
+    )
+    .map_err(|_| -22)?;
     let scratch_bytes = acr_unload::loader_scratch_bytes(&pack).map_err(|_| -22)?;
     let mut scratch = HeapBuf::alloc(scratch_bytes).ok_or(-12)?;
     let workspace = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
@@ -1313,13 +1338,17 @@ mod pascal_devinit_chip_tests {
         )
         .expect("multi-image NPDE ACPI _ROM capture must succeed");
         assert!(from_acpi);
-        let parsed = vbios_devinit::parse_devinit_from_rom(captured.as_slice())
-            .expect("captured NPDE multi-image ROM must parse with vbios_devinit");
+        assert!(captured.from_acpi());
+        let parsed = vbios_devinit::parse_devinit_from_acpi_rom(captured.as_slice())
+            .expect("captured NPDE multi-image ACPI ROM must parse with parse_devinit_from_acpi_rom");
         assert_eq!(parsed.ucode_rom_offset, 0x2230);
         assert_eq!(parsed.tables_rom_off, 0x2400);
         assert_eq!(parsed.scripts_rom_off, 0x2440);
         assert_eq!(parsed.tables_size, 0x40);
         assert_eq!(parsed.scripts_size, 0x40);
+        // Raw BAR0 parser (`parse_devinit_from_rom`) keeps legacy PCIR-only stride (`3072`),
+        // so it must not apply NPDE (`4096`) to existing raw BAR0 captures.
+        assert!(vbios_devinit::parse_devinit_from_rom(captured.as_slice()).is_err());
     }
 }
 
@@ -1377,7 +1406,7 @@ pub(crate) fn gp104_runtime_vram(
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let prom = capture_gp104_prom(guard)?;
-        gp104_cold_post(guard, firmware, prom.as_slice(), chip)?;
+        gp104_cold_post(guard, firmware, &prom, chip)?;
     } else {
         reconcile_gp104_bus(guard)?;
     }
