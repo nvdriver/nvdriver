@@ -2148,12 +2148,12 @@ mod tests {
             0x2_0000,
             32 << 30,
         );
-        // Blackwell SoC GB20B (arch 0x1b, impl 0xb) -> gsp_ga10x.bin, 0 VGA workspace (`_nv041390rm`)
+        // Blackwell SoC GB20B (arch 0x1b, impl 0xb) -> gsp_ga10x.bin, `.fwsignature_gb20y`, 0 VGA workspace (`_nv041390rm`)
         run_arch_boot_and_rm_control_loopback(
             0x1bb0_00a1,
             0x1bb0_0000,
             "nvidia/580.178.04/gsp_ga10x.bin",
-            ".fwsignature_gb20x",
+            ".fwsignature_gb20y",
             0,
             32 << 30,
         );

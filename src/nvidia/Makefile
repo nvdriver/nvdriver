@@ -28,7 +28,7 @@ KERNEL_SRC := $(shell find kernel -name '*.rs')
 .PHONY: all rlibs clean
 all: $(OUT)/nv-rust.o_binary
 rlibs: $(RLIB_DIR)/libnv_rs_abi.rlib $(RLIB_DIR)/libnv_rs_core.rlib
-$(RLIB_DIR)/libnv_rs_abi.rlib: $(ABI_SRC) Makefile $(ROOT)/utils.mk
+$(RLIB_DIR)/libnv_rs_abi.rlib: $(ABI_SRC) Makefile $(ROOT)/utils.mk $(NV_RS_ARM_SYSROOT_READY)
 	@mkdir -p $(RLIB_DIR); \
 	tmp="$@.tmp.$$$$"; \
 	"$(RUSTC)" $(RUST_COMMON) --crate-name nv_rs_abi --crate-type=rlib $< -o "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }

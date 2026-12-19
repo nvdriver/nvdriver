@@ -218,6 +218,7 @@ pub(crate) unsafe fn ga10x_facts(
     last: u64,
     uuid: Option<[u8; 16]>,
     mobile: bool,
+    zero_fb_display: Option<bool>,
     gcx: nv_rs_core::gpu::ga10x_gsp::GcxSupport,
 ) {
     unsafe {
@@ -234,6 +235,7 @@ pub(crate) unsafe fn ga10x_facts(
             }
         }
         (*node_ptr).gpus.set_mobile(gpu_id, mobile);
+        (*node_ptr).gpus.set_zero_fb(gpu_id, zero_fb_display);
     }
 }
 
