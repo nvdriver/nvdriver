@@ -1,0 +1,11 @@
+{
+  "name": "nvdriver-install-wizard",
+  "private": true,
+  "type": "module",
+  "description": "Interactive helper around ./install.sh for GeForce RTX 50 (GB20x) compute cards. No dependencies, no build step.",
+  "engines": { "node": ">=23.6" },
+  "scripts": {
+    "wizard": "node wizard.ts",
+    "test": "node --test"
+  }
+}
