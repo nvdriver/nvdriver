@@ -146,6 +146,16 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_capable_nice() -> bool;
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_runtime_publish_ready(pci: *mut c_void) -> i32;
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_runtime_wait_stop(pci: *mut c_void);
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_is_runtime_worker(pci: *mut c_void) -> bool;
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn nv_rs_pci_is_suspend_dma_revoked(pci: *mut c_void) -> bool;
 }
 
 struct LoadedGspFirmware {
@@ -1778,6 +1788,9 @@ struct LiveGspSession {
     /// Tracked `(client, 0x2080 subdevice)` allocations forwarded through `forward_escape`.
     #[cfg(not(nv_rs_edu_guest))]
     subdevices: [(u32, u32); 32],
+    /// Client root handles lazily mirrored onto GSP-RM via `GSP_RM_ALLOC(class=0x0000)`.
+    #[cfg(not(nv_rs_edu_guest))]
+    client_roots: [u32; 64],
     /// Monotonic non-zero session generation assigned on `GspSessionPool::install`.
     session_gen: u64,
     /// Tracked `(handle, client)` owners for GSP-RM `0xc763`/`0xc863` access-bit buffers so
@@ -1824,6 +1837,8 @@ impl LiveGspSession {
             bootloader_dma: None,
             #[cfg(not(nv_rs_edu_guest))]
             subdevices: [(0, 0); 32],
+            #[cfg(not(nv_rs_edu_guest))]
+            client_roots: [0; 64],
             session_gen: 0,
             #[cfg(not(nv_rs_edu_guest))]
             access_bits_owners: [(0, 0); ACCESS_BITS_OWNER_SLOTS],
@@ -2173,11 +2188,95 @@ impl LiveGspSession {
             slot.0 = core::hint::black_box(0);
             slot.1 = core::hint::black_box(0);
         }
+        for root in self.client_roots.iter_mut() {
+            *root = core::hint::black_box(0);
+        }
         for owner in self.access_bits_owners.iter_mut() {
             owner.0 = core::hint::black_box(0);
             owner.1 = core::hint::black_box(0);
         }
         self.access_bits_pending_free = 0;
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn has_client_root(&self, client: u32) -> bool {
+        client != 0 && self.client_roots.contains(&client)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn record_client_root(&mut self, client: u32) -> bool {
+        if client == 0 {
+            return false;
+        }
+        if self.client_roots.contains(&client) {
+            return true;
+        }
+        if let Some(slot) = self.client_roots.iter_mut().find(|c| **c == 0) {
+            *slot = client;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn remove_client_root(&mut self, client: u32) -> bool {
+        if client == 0 {
+            return false;
+        }
+        let mut removed = false;
+        for slot in self.client_roots.iter_mut() {
+            if *slot == client {
+                *slot = 0;
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    /// Lazily allocates `client` as a root (`class = 0x0000`, `NV0000_ALLOC_PARAMETERS`) on
+    /// GSP-RM before forwarding its first device (`0x0080`) allocation.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn ensure_client_root(
+        &mut self,
+        cmdq: &mut [u8],
+        msgq: &mut [u8],
+        scratch: &mut [u8],
+        tx_buf: &mut [u8],
+        rx_buf: &mut [u8],
+        client: u32,
+    ) -> Result<(), NvStatus> {
+        if client == 0 {
+            return Err(NvStatus(0x3a));
+        }
+        if self.has_client_root(client) {
+            return Ok(());
+        }
+        if !self.client_roots.iter().any(|&c| c == 0) {
+            return Err(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES);
+        }
+        let mut root_params = [0u8; 120];
+        idx::put_u32(&mut root_params, 0, client);
+        idx::put_u32(&mut root_params, 4, u32::MAX);
+        idx::copy(&mut root_params[8..17], b"nvidia_rs");
+        let st = self.rm_alloc(
+            cmdq,
+            msgq,
+            scratch,
+            tx_buf,
+            rx_buf,
+            client,
+            0,
+            client,
+            0x0000,
+            &mut root_params,
+        )?;
+        if st != NvStatus::OK {
+            return Err(st);
+        }
+        let _ = self.record_client_root(client);
+        Ok(())
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -3452,10 +3551,22 @@ pub(crate) fn remove_client_tracking(client: u32) {
         if !session.is_active() {
             continue;
         }
+        let had_root = session.remove_client_root(client);
         session.remove_client_subdevices(client);
         if !session.workspace.is_null() {
             let ws = unsafe { &mut *session.workspace };
             ws.legacy_objects.remove_client(client);
+            if had_root && !session.pci.is_null() {
+                let _ = session.rm_free_staged(
+                    &mut ws.cmdq,
+                    &mut ws.msgq,
+                    &mut ws.scratch,
+                    &mut ws.tx_payload,
+                    &mut ws.rx_payload,
+                    client,
+                    client,
+                );
+            }
         }
     }
 }
@@ -4387,6 +4498,7 @@ pub fn forward_escape(
             match &rpc_res {
                 Ok(NvStatus::OK) => {
                     if object == client {
+                        let _ = session.remove_client_root(client);
                         session.remove_client_subdevices(client);
                         ws.legacy_objects.remove_client(client);
                         unsafe { crate::rmapi_node::on_gsp_client_free(client) };
@@ -4692,6 +4804,23 @@ pub fn forward_escape(
                 } else {
                     false
                 };
+                #[cfg(not(nv_rs_edu_guest))]
+                if class == 0x0080 {
+                    if let Err(st) = session.ensure_client_root(
+                        &mut ws.cmdq,
+                        &mut ws.msgq,
+                        &mut ws.scratch,
+                        &mut ws.tx_payload,
+                        &mut ws.rx_payload,
+                        client,
+                    ) {
+                        if device_mirror_inserted {
+                            unsafe { crate::rmapi_node::rollback_gsp_device_mirror(client, object) };
+                        }
+                        idx::put_u32(top, status_off, st.0);
+                        return Some(st);
+                    }
+                }
                 // When an R580 GSP-RM session receives a 376-byte R620 `NV_CHANNEL_ALLOC_PARAMS`,
                 // translate it into the 368-byte R580 layout in `ws.payload_page` (unused after
                 // boot) and map the returned `cid` back to R620 +0x8c. R620 GSP-RM sessions and
@@ -4699,7 +4828,44 @@ pub fn forward_escape(
                 let translate_r620_channel = gsp_abi() == GspAbiVersion::R580
                     && nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
                     && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
-                let st = if translate_r620_channel {
+                let st = if class == 0x0080 && params.len() >= 16 {
+                    // NV0080_ALLOC_PARAMETERS: GSP-RM has one device (deviceId = 0); clear
+                    // cross-client share/target handles not mirrored on this GSP session.
+                    let n = params.len().min(ws.payload_page.len());
+                    let dev_p = &mut ws.payload_page[..n];
+                    idx::copy(dev_p, &params[..n]);
+                    idx::put_u32(dev_p, 0, 0);
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        let h_share = idx::u32(dev_p, 4);
+                        if h_share != 0 && h_share != client && !session.has_client_root(h_share) {
+                            idx::put_u32(dev_p, 4, 0);
+                        }
+                        let h_tgt_cli = idx::u32(dev_p, 8);
+                        if h_tgt_cli != 0 && !session.has_client_root(h_tgt_cli) {
+                            idx::put_u32(dev_p, 8, 0);
+                            idx::put_u32(dev_p, 12, 0);
+                        }
+                    }
+                    let st = session
+                        .rm_alloc(
+                            &mut ws.cmdq,
+                            &mut ws.msgq,
+                            &mut ws.scratch,
+                            &mut ws.tx_payload,
+                            &mut ws.rx_payload,
+                            client,
+                            parent,
+                            object,
+                            class,
+                            dev_p,
+                        )
+                        .unwrap_or_else(|e| e);
+                    if st == NvStatus::OK {
+                        idx::copy(&mut params[..n], dev_p);
+                    }
+                    st
+                } else if translate_r620_channel {
                     let v580 = &mut ws.payload_page
                         [..nv_rs_core::rmapi::r620_translate::SIZE_580_CHANNEL_ALLOC];
                     match nv_rs_core::rmapi::r620_translate::channel_alloc_r620_to_580(params, v580)
@@ -5097,9 +5263,45 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             #[cfg(all(not(nv_rs_edu_guest), not(test)))]
             {
                 let runtime = ga102_boot::boot_ga102_r620_runtime(lease, boot_id, level)?;
-                let _node_guard = NodeLockGuard::acquire();
-                let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-                pool.install_ga102_runtime(runtime)
+                {
+                    let _node_guard = NodeLockGuard::acquire();
+                    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+                    pool.install_ga102_runtime(runtime)?;
+                    let ready_rc = unsafe { nv_rs_runtime_publish_ready(pci) };
+                    if ready_rc != 0 {
+                        let revoked = unsafe {
+                            nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci)
+                        };
+                        if revoked {
+                            if let Some(session) = pool.by_gpu_mut(gpu_id) {
+                                session.quarantine_skipped();
+                                NATIVE_DMA_QUARANTINE.record(gpu_id);
+                            }
+                        } else {
+                            let _ = teardown_gsp_rm(gpu_id);
+                        }
+                        return Err(ready_rc);
+                    }
+                }
+                // Direct VFS opens (`/dev/nvidia-rs-<bdf>`) leave the installed session live
+                // until PCI remove / PM suspend; only the dedicated `nvidia_rs_rtN` kthread parks
+                // here and tears down when woken by `nv_rs_gpu_owner_runtime_stop`.
+                if !unsafe { nv_rs_is_runtime_worker(pci) } {
+                    return Ok(());
+                }
+                unsafe { nv_rs_runtime_wait_stop(pci) };
+                let pm_lost = unsafe {
+                    nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci)
+                };
+                if pm_lost {
+                    nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+                    return Err(-5);
+                }
+                let clean = {
+                    let _node_guard = NodeLockGuard::acquire();
+                    teardown_gsp_rm(gpu_id)
+                };
+                if clean { Ok(()) } else { Err(-5) }
             }
             #[cfg(any(nv_rs_edu_guest, test))]
             {
