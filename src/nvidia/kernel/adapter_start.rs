@@ -3885,15 +3885,14 @@ fn gm200_boot_acr_and_fecs(
     // before any new upload. Do not mark `*wpr1_locked` when a fresh open's WPR1 probe fails
     // before any ACR start attempt and no prior recovery is pending.
     let prior_recovery_pending = gm200_acr_recovery_pending(pci);
-    let stale_wpr1_locked = match gm200_read_wpr1_locked(guard) {
-        Ok(locked) => locked,
-        Err(err) => {
-            if prior_recovery_pending {
-                *wpr1_locked = true;
-            }
-            return Err(err);
-        }
-    };
+    if prior_recovery_pending {
+        // Carry the unknown Falcon halt state into rollback BEFORE the WPR1 probe can fail
+        // so an unlocked snapshot on rollback can never clear the prior recovery obligation
+        // without running verified ACR unload.
+        *wpr1_locked = true;
+        *acr_falcon_halted = false;
+    }
+    let stale_wpr1_locked = gm200_read_wpr1_locked(guard)?;
     if prior_recovery_pending || stale_wpr1_locked {
         *wpr1_locked = true;
         *acr_falcon_halted = false;
@@ -5688,11 +5687,19 @@ static RETAINED_GDDR5X_BASELINES: [RetainedGddr5xBaseline; 16] = [EMPTY_RETAINED
 /// Per-GPU GM200 ACR quiescence recovery obligation: set when an ACR `STARTCPU` was attempted
 /// and rollback/teardown could not confirm Falcon quiescence, and cleared only after verified
 /// ACR unload (or confirmed halted + unlocked WPR1) succeeds on a subsequent open/rollback.
+#[repr(C)]
+struct Gm200AcrOverflowNode {
+    key: u64,
+    next: *mut Gm200AcrOverflowNode,
+}
+
 static GM200_ACR_RECOVERY_LOCK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-static GM200_ACR_RECOVERY_KEYS: [core::sync::atomic::AtomicU64; 16] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 16];
-static GM200_ACR_RECOVERY_OVERFLOW: core::sync::atomic::AtomicBool =
+static GM200_ACR_RECOVERY_KEYS: [core::sync::atomic::AtomicU64; crate::gpu_registry::MAX_GPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::gpu_registry::MAX_GPUS];
+static GM200_ACR_RECOVERY_OVERFLOW_HEAD: core::sync::atomic::AtomicPtr<Gm200AcrOverflowNode> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static GM200_ACR_RECOVERY_OOM_FALLBACK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 fn lock_gm200_acr_recovery() {
@@ -5709,14 +5716,31 @@ fn unlock_gm200_acr_recovery() {
     GM200_ACR_RECOVERY_LOCK.store(false, core::sync::atomic::Ordering::Release);
 }
 
+fn gm200_acr_recovery_has_key_locked(key: u64) -> bool {
+    use core::sync::atomic::Ordering;
+    if GM200_ACR_RECOVERY_KEYS
+        .iter()
+        .any(|slot| slot.load(Ordering::Relaxed) == key)
+    {
+        return true;
+    }
+    let mut cur = GM200_ACR_RECOVERY_OVERFLOW_HEAD.load(Ordering::Relaxed);
+    while !cur.is_null() {
+        let node = unsafe { &*cur };
+        if node.key == key {
+            return true;
+        }
+        cur = node.next;
+    }
+    false
+}
+
 fn gm200_acr_recovery_pending(pci: *mut core::ffi::c_void) -> bool {
     use core::sync::atomic::Ordering;
     let key = gddr5x_pci_key(pci);
     lock_gm200_acr_recovery();
-    let pending = GM200_ACR_RECOVERY_OVERFLOW.load(Ordering::Relaxed)
-        || GM200_ACR_RECOVERY_KEYS
-            .iter()
-            .any(|slot| slot.load(Ordering::Relaxed) == key);
+    let pending = GM200_ACR_RECOVERY_OOM_FALLBACK.load(Ordering::Relaxed)
+        || gm200_acr_recovery_has_key_locked(key);
     unlock_gm200_acr_recovery();
     pending
 }
@@ -5725,9 +5749,7 @@ fn gm200_set_acr_recovery_pending(pci: *mut core::ffi::c_void) {
     use core::sync::atomic::Ordering;
     let key = gddr5x_pci_key(pci);
     lock_gm200_acr_recovery();
-    let mut placed = GM200_ACR_RECOVERY_KEYS
-        .iter()
-        .any(|slot| slot.load(Ordering::Relaxed) == key);
+    let mut placed = gm200_acr_recovery_has_key_locked(key);
     if !placed {
         for slot in GM200_ACR_RECOVERY_KEYS.iter() {
             if slot.load(Ordering::Relaxed) == 0 {
@@ -5737,22 +5759,81 @@ fn gm200_set_acr_recovery_pending(pci: *mut core::ffi::c_void) {
             }
         }
     }
-    if !placed {
-        GM200_ACR_RECOVERY_OVERFLOW.store(true, Ordering::Relaxed);
+    unlock_gm200_acr_recovery();
+    if placed {
+        return;
+    }
+    unsafe extern "C" {
+        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+        fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+    }
+    let node_ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<Gm200AcrOverflowNode>()) }
+        .cast::<Gm200AcrOverflowNode>();
+    let mut free_unused = false;
+    lock_gm200_acr_recovery();
+    if gm200_acr_recovery_has_key_locked(key) {
+        free_unused = !node_ptr.is_null();
+    } else if let Some(slot) = GM200_ACR_RECOVERY_KEYS
+        .iter()
+        .find(|slot| slot.load(Ordering::Relaxed) == 0)
+    {
+        slot.store(key, Ordering::Relaxed);
+        free_unused = !node_ptr.is_null();
+    } else if !node_ptr.is_null() {
+        let head = GM200_ACR_RECOVERY_OVERFLOW_HEAD.load(Ordering::Relaxed);
+        unsafe {
+            (*node_ptr).key = key;
+            (*node_ptr).next = head;
+        }
+        GM200_ACR_RECOVERY_OVERFLOW_HEAD.store(node_ptr, Ordering::Relaxed);
+    } else {
+        GM200_ACR_RECOVERY_OOM_FALLBACK.store(true, Ordering::Relaxed);
     }
     unlock_gm200_acr_recovery();
+    if free_unused {
+        let _ = unsafe { nv_rs_clock_store_free(node_ptr.cast()) };
+    }
 }
 
 fn gm200_clear_acr_recovery_pending(pci: *mut core::ffi::c_void) {
     use core::sync::atomic::Ordering;
     let key = gddr5x_pci_key(pci);
+    let mut freed_head: *mut Gm200AcrOverflowNode = core::ptr::null_mut();
     lock_gm200_acr_recovery();
     for slot in GM200_ACR_RECOVERY_KEYS.iter() {
         if slot.load(Ordering::Relaxed) == key {
             slot.store(0, Ordering::Relaxed);
         }
     }
+    let mut prev: *mut Gm200AcrOverflowNode = core::ptr::null_mut();
+    let mut cur = GM200_ACR_RECOVERY_OVERFLOW_HEAD.load(Ordering::Relaxed);
+    while !cur.is_null() {
+        let next = unsafe { (*cur).next };
+        if unsafe { (*cur).key } == key {
+            if prev.is_null() {
+                GM200_ACR_RECOVERY_OVERFLOW_HEAD.store(next, Ordering::Relaxed);
+            } else {
+                unsafe { (*prev).next = next };
+            }
+            unsafe { (*cur).next = freed_head };
+            freed_head = cur;
+        } else {
+            prev = cur;
+        }
+        cur = next;
+    }
     unlock_gm200_acr_recovery();
+    if !freed_head.is_null() {
+        unsafe extern "C" {
+            fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+        }
+        let mut cur = freed_head;
+        while !cur.is_null() {
+            let next = unsafe { (*cur).next };
+            let _ = unsafe { nv_rs_clock_store_free(cur.cast()) };
+            cur = next;
+        }
+    }
 }
 
 fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {
