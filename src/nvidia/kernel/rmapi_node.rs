@@ -5340,12 +5340,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     legacy_bar1_size,
                 );
             }
-            let userd_res = if crate::evo_display::has_bar1_slot(gpu_id) {
+            let setup_res = if crate::evo_display::has_bar1_slot(gpu_id) {
                 let _userd_guard = RmapiNodeLockGuard::acquire();
                 if let Some(engine) =
                     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)
                 {
-                    let res = engine.init_maxwell_userd_bar1();
+                    let res = engine
+                        .init_maxwell_userd_bar1()
+                        .and_then(|()| engine.arm_maxwell_irq());
                     if res.is_ok() {
                         pascal_userd_va_base = engine
                             .has_pascal_userd_bar1()
@@ -5358,7 +5360,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             } else {
                 Err(-5)
             };
-            if let Err(err) = userd_res {
+            if let Err(err) = setup_res {
                 crate::evo_display::unregister_pre_gsp_display(gpu_id);
                 publish_vbios_thermal_device(node_ptr, gpu_id, None);
                 let _ = deactivate_runtime(pci);
