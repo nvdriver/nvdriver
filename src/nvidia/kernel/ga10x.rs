@@ -505,6 +505,8 @@ pub(crate) struct Ga10xGpu {
     applied_mem_offset_mhz: i32,
     applied_gpc_khz: i32,
     applied_mem_khz: i32,
+    attempted_gpc_khz: i32,
+    attempted_mem_khz: i32,
     applied_gpc_max_mhz: u32,
     /// Discovered `0x2080_9029` domain slot indices encoded as `index + 1` (`0` = unknown).
     clk_gpc_domain_slot: u8,
@@ -552,6 +554,7 @@ fn external_offset_domain_touched(
     domain_slot: u8,
     applied_mhz: i32,
     applied_khz: i32,
+    attempted_khz: i32,
     uncertain: bool,
 ) -> bool {
     if applied_mhz == 0 && !uncertain {
@@ -561,7 +564,7 @@ fn external_offset_domain_touched(
         return true;
     }
     match nv_rs_core::gpu::gsp_clk_offset::read_control_domain_delta_khz(params, domain_slot - 1) {
-        Some(delta_khz) => uncertain || delta_khz != applied_khz,
+        Some(delta_khz) => delta_khz != applied_khz && (!uncertain || delta_khz != attempted_khz),
         None => false,
     }
 }
@@ -781,6 +784,12 @@ impl Ga10xGpu {
                         buf,
                     );
                     if rm_staged_write_ambiguous(res) {
+                        if (patched & CLK_DOMAIN_GPC_BIT) != 0 {
+                            self.attempted_gpc_khz = applied.gpc_khz;
+                        }
+                        if (patched & CLK_DOMAIN_MEM_BIT) != 0 {
+                            self.attempted_mem_khz = applied.mclk_khz;
+                        }
                         self.clk_offsets_uncertain_mask |= patched;
                         self.rm_ctrl_cache.invalidate_large(0x2080_a026);
                     }
@@ -789,10 +798,12 @@ impl Ga10xGpu {
                             if (patched & CLK_DOMAIN_GPC_BIT) != 0 {
                                 self.applied_gpc_offset_mhz = gpc_mhz;
                                 self.applied_gpc_khz = applied.gpc_khz;
+                                self.attempted_gpc_khz = 0;
                             }
                             if (patched & CLK_DOMAIN_MEM_BIT) != 0 {
                                 self.applied_mem_offset_mhz = mem_mhz;
                                 self.applied_mem_khz = applied.mclk_khz;
+                                self.attempted_mem_khz = 0;
                             }
                             self.clk_offsets_uncertain_mask &= !patched;
                             self.rm_ctrl_cache.invalidate_large(0x2080_a026);
@@ -951,6 +962,7 @@ impl Ga10xGpu {
                 self.clk_gpc_domain_slot,
                 self.applied_gpc_offset_mhz,
                 self.applied_gpc_khz,
+                self.attempted_gpc_khz,
                 (self.clk_offsets_uncertain_mask & CLK_DOMAIN_GPC_BIT) != 0,
             ) {
                 mask |= CLK_DOMAIN_GPC_BIT;
@@ -960,6 +972,7 @@ impl Ga10xGpu {
                 self.clk_mem_domain_slot,
                 self.applied_mem_offset_mhz,
                 self.applied_mem_khz,
+                self.attempted_mem_khz,
                 (self.clk_offsets_uncertain_mask & CLK_DOMAIN_MEM_BIT) != 0,
             ) {
                 mask |= CLK_DOMAIN_MEM_BIT;
@@ -981,11 +994,13 @@ impl Ga10xGpu {
         if (ext_mask & CLK_DOMAIN_GPC_BIT) != 0 {
             self.applied_gpc_offset_mhz = 0;
             self.applied_gpc_khz = 0;
+            self.attempted_gpc_khz = 0;
             self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_GPC_BIT;
         }
         if (ext_mask & CLK_DOMAIN_MEM_BIT) != 0 {
             self.applied_mem_offset_mhz = 0;
             self.applied_mem_khz = 0;
+            self.attempted_mem_khz = 0;
             self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_MEM_BIT;
         }
         if (ext_mask & CLK_CEILING_BIT) != 0 {
