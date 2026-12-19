@@ -302,6 +302,7 @@ Key module parameters:
 - `disable_cuda_p2=0` *(opt-in)*: Ignores CUDA Force-P2 memory downclocking (`0x00801909`) on GSP-RM GPUs to keep full factory P0 memory clocks during CUDA compute.
 - `gpc_clk_offset_mhz=0` / `mem_clk_offset_mhz=0` *(opt-in)*: GSP-RM core and effective memory VF offsets in MHz, clamped to VBIOS safety bounds.
 - `dmabuf_p2p_dynamic=0` *(opt-in)*: Enables dynamic `move_notify` `dma-buf` P2P importers.
+- `pascal_cold_post_unverified=0` *(opt-in, read-only `0400`)*: Enable VBIOS cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400. GP102 and GTX 1080 remain refused. The sequence is selected from `PMC_BOOT_0`; unsupported architectures and unreadable/invalid identity remain refused.
 - `unlock_ada_tensor=0` *(alias `unlock_tensor_fp32_acc=0`, opt-in)*: Multi-gen SM Speed-Select FP32-accumulate Tensor Core unlock (PLM-guarded).
 - `dyn_bar1_p2p=1` *(default)*: Enables Dynamic BAR1 P2P (`RMDynBar1P2PEnable=1` + `RMDisableFeatureDisablement=1` + `RMForceP2PType=2`) in the GSP-RM registry alongside `EnableResizableBar=1`.
 - `unpriv_profiling=1` *(default)*: Allows non-root CUPTI / `ncu` / `nsys` hardware performance counters (`RMRestrictProfilingToAdminUsers=0`).
