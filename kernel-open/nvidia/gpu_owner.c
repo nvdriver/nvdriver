@@ -1188,7 +1188,6 @@ static atomic_t laptop_tgp_retry_count = ATOMIC_INIT(0);
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
 extern u32 nv_rs_ga10x_sync_laptop_tgp_overrides(void);
-extern void nv_rs_ga10x_cleanup_pending_tgp_restores(void);
 #endif
 
 static void nv_rs_laptop_tgp_work_fn(struct work_struct *work);
@@ -1351,10 +1350,10 @@ void nv_rs_laptop_tgp_exit(void)
     kernel_param_lock(THIS_MODULE);
     atomic_set(&laptop_tgp_exiting, 1);
     kernel_param_unlock(THIS_MODULE);
+    /* Every active or unconfirmed laptop TGP restore baseline holds a `THIS_MODULE` pin via
+     * `nv_rs_gpu_module_get`, so `module_exit` cannot enter while any restore obligation remains
+     * unresolved. */
     cancel_delayed_work_sync(&laptop_tgp_override_work);
-#ifndef NV_RS_PCI_TEST_EDU
-    nv_rs_ga10x_cleanup_pending_tgp_restores();
-#endif
 }
 void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, u32 safe_mask,
                            u32 cmd0_pll, u32 cmd0_phy)

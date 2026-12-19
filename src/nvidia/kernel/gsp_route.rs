@@ -1667,21 +1667,27 @@ fn pass_through_gmc(
             } else {
                 crate::ga10x::ExternalClockClass::default()
             };
-            let tgp_gen_before = if class == 0x2080 && cmd == 0x2080_e61e {
-                g.laptop_tgp_override_gen()
+            let (tgp_gen_before, tgp_ext_mw) = if class == 0x2080 && cmd == 0x2080_e61e {
+                (g.laptop_tgp_override_gen(), rd(params, 4))
             } else {
-                0
+                (0, 0)
             };
             let staged = g.rm_control_with_copyback_staged(client, object, cmd, params);
             if ext_clk.any() && control_reply_may_mutate(staged) {
                 g.on_external_clock_control(ext_clk, matches!(staged, Ok((0, _))));
             }
-            let r = staged.map_err(|(e, _)| e);
-            if class == 0x2080 && cmd == 0x2080_e61e && matches!(r, Ok((0, _))) {
+            if class == 0x2080 && cmd == 0x2080_e61e && control_reply_may_mutate(staged) {
                 let eff_idx = params.first().copied().unwrap_or(0xff);
                 let client_idx = params.get(1).copied().unwrap_or(0xff);
-                g.on_external_power_limit_set(eff_idx, client_idx, tgp_gen_before);
+                g.on_external_power_limit_set(
+                    eff_idx,
+                    client_idx,
+                    tgp_gen_before,
+                    matches!(staged, Ok((0, _))),
+                    tgp_ext_mw,
+                );
             }
+            let r = staged.map_err(|(e, _)| e);
             finish_gmc_pass_through(
                 &mut g.rm_ctrl_cache,
                 class,
@@ -3252,10 +3258,10 @@ pub(crate) fn pre(
     } else {
         crate::ga10x::ExternalClockClass::default()
     };
-    let tgp_gen_before = if m.class == 0x2080 && cmd == 0x2080_e61e {
-        g.laptop_tgp_override_gen()
+    let (tgp_gen_before, tgp_ext_mw) = if m.class == 0x2080 && cmd == 0x2080_e61e {
+        (g.laptop_tgp_override_gen(), rd(params, 4))
     } else {
-        0
+        (0, 0)
     };
     let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     let mut remapped_policy_idx = None;
@@ -3294,16 +3300,19 @@ pub(crate) fn pre(
         params.len() as u32,
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
-    if cmd == 0x2080_e61e && m.class == 0x2080 && matches!(r, Ok((0, _))) {
+    if cmd == 0x2080_e61e && m.class == 0x2080 && control_reply_may_mutate(r) {
         let from_remap = remapped_policy_idx.is_some();
         let eff_idx =
             remapped_policy_idx.unwrap_or_else(|| params.first().copied().unwrap_or(0xff));
         let client_idx = params.get(1).copied().unwrap_or(0xff);
-        g.on_external_power_limit_set(eff_idx, client_idx, tgp_gen_before);
-        sync_hwmon_after_power_limit_set(node, m.gpu, g, client, object, eff_idx, from_remap);
-        if matches!(r, Ok((0, false))) {
-            wr(top, 28, 0);
-            return Some(0);
+        let confirmed = matches!(r, Ok((0, _)));
+        g.on_external_power_limit_set(eff_idx, client_idx, tgp_gen_before, confirmed, tgp_ext_mw);
+        if confirmed {
+            sync_hwmon_after_power_limit_set(node, m.gpu, g, client, object, eff_idx, from_remap);
+            if matches!(r, Ok((0, false))) {
+                wr(top, 28, 0);
+                return Some(0);
+            }
         }
     }
     // The info lists whose entries are completed below require a reply so the request's data fields

@@ -569,7 +569,12 @@ impl LaptopTgpGuard {
     }
 
     #[inline]
-    fn restore_value(&self) -> u32 {
+    pub const fn applied_mw(&self) -> u32 {
+        self.applied_mw
+    }
+
+    #[inline]
+    pub const fn restore_target_mw(&self) -> u32 {
         if self.saved_orig_mw != 0 {
             self.saved_orig_mw
         } else {
@@ -589,13 +594,13 @@ impl LaptopTgpGuard {
     ) -> LaptopTgpAction {
         if self.carried_restore_pending {
             return LaptopTgpAction::Restore {
-                restore_mw: self.restore_value(),
+                restore_mw: self.restore_target_mw(),
             };
         }
         if !allow_override || !is_mobile || !ac_online || requested_mw == 0 {
             if self.is_active() {
                 return LaptopTgpAction::Restore {
-                    restore_mw: self.restore_value(),
+                    restore_mw: self.restore_target_mw(),
                 };
             }
             return LaptopTgpAction::Noop;
@@ -614,7 +619,7 @@ impl LaptopTgpGuard {
     pub fn plan_teardown(&self) -> LaptopTgpAction {
         if self.is_active() {
             LaptopTgpAction::Restore {
-                restore_mw: self.restore_value(),
+                restore_mw: self.restore_target_mw(),
             }
         } else {
             LaptopTgpAction::Noop

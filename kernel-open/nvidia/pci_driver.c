@@ -37,7 +37,6 @@ extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
-extern void nv_rs_ga10x_invalidate_pci_token(struct nv_rs_pci *pci);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
@@ -367,7 +366,6 @@ static void nv_rs_remove(struct pci_dev *pdev)
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
         if (lease) {
-            nv_rs_ga10x_invalidate_pci_token(lease);
             if (!nv_rs_rmapi_defer_pci_dma_unmap(lease))
                 nv_rs_rmapi_unmap_pci_dma(lease);
             nv_rs_pci_put(lease);
