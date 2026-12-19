@@ -1537,6 +1537,156 @@ fn frees_need_no_allocation_and_leave_nothing_behind() {
     }
 }
 
+/// A constructor that asks for internal children (`Scope::internal`) on its object.
+struct WithChildren {
+    children: usize,
+    granted: Vec<u32>,
+}
+impl Objects for WithChildren {
+    fn construct(
+        &mut self,
+        object: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        self.granted.clear();
+        if object.class != 0x80 {
+            return status::OK;
+        }
+        for _ in 0..self.children {
+            let Some(handle) = (scope.internal)(object.handle, 0x2080) else {
+                return status::INSUFFICIENT_RESOURCES;
+            };
+            self.granted.push(handle);
+        }
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+}
+
+/// Every internal child a constructor is granted is in the table once the allocation succeeds: room for it (a table
+/// slot and its pending-free-list entry) is held before the constructor runs, and without that room the constructor is
+/// refused the child, so the allocation fails and leaves nothing. Checked for every growth limit of the list.
+#[test]
+fn granted_internal_children_are_always_inserted() {
+    type LimitedServer = Server<4, 64, LimitedAlloc>;
+    let (mut succeeded, mut refused) = (0, 0);
+    for room in 0..32 {
+        let mut server = std::boxed::Box::new(LimitedServer::new());
+        let mut objects = WithChildren {
+            children: 3,
+            granted: Vec::new(),
+        };
+        VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+        let mut request = Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+            status::OK
+        );
+        let root = request.new;
+
+        VEC_LIMIT.with(|limit| limit.set(room));
+        let size = resources::parameter_size(0x80, true).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let mut request = Alloc {
+            root,
+            parent: root,
+            new: 0x100,
+            class: 0x80,
+            flags: 0,
+        };
+        let st = server.alloc(&CALLER, &mut request, true, &mut params, &mut objects);
+        if st == status::OK {
+            succeeded += 1;
+            assert_eq!(objects.granted.len(), 3, "room {room}");
+            for handle in &objects.granted {
+                let child = server.object(root, *handle);
+                assert!(
+                    child.is_some_and(|child| child.parent == 0x100),
+                    "room {room}: {handle:#x}"
+                );
+            }
+            assert_eq!(server.resource_count(), 4, "room {room}");
+        } else {
+            refused += 1;
+            assert_eq!(st, status::INSUFFICIENT_RESOURCES, "room {room}");
+            assert!(objects.granted.is_empty(), "room {room}");
+            assert_eq!(server.resource_count(), 0, "room {room}");
+        }
+    }
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    assert!(succeeded > 0 && refused > 0, "{succeeded} {refused}");
+}
+
+/// Allocates a device whose constructor asks for three internal children in a table of `R` resource slots; returns the
+/// status and how many children the constructor was granted.
+fn device_with_children_in<const R: usize>() -> (NvStatus, usize) {
+    let mut server = std::boxed::Box::new(Server::<4, R>::new());
+    let mut objects = WithChildren {
+        children: 3,
+        granted: Vec::new(),
+    };
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = request.new;
+    let size = resources::parameter_size(0x80, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    let mut request = Alloc {
+        root,
+        parent: root,
+        new: 0x100,
+        class: 0x80,
+        flags: 0,
+    };
+    let st = server.alloc(&CALLER, &mut request, true, &mut params, &mut objects);
+    (st, objects.granted.len())
+}
+
+/// Internal children are granted all or nothing: a table with room for some but not all that one constructor may ask
+/// for refuses the first request, so a constructor never holds an earlier grant when a later one is refused (it would
+/// have changed existing objects on the strength of it).
+#[test]
+fn internal_children_are_granted_all_or_nothing() {
+    // The device's slot plus two or three empty ones: room for the three asked for, not for INTERNAL_PER_REQUEST.
+    assert_eq!(
+        device_with_children_in::<3>(),
+        (status::INSUFFICIENT_RESOURCES, 0)
+    );
+    assert_eq!(
+        device_with_children_in::<4>(),
+        (status::INSUFFICIENT_RESOURCES, 0)
+    );
+    assert_eq!(
+        device_with_children_in::<{ INTERNAL_PER_REQUEST }>(),
+        (status::INSUFFICIENT_RESOURCES, 0)
+    );
+    // The device's slot and INTERNAL_PER_REQUEST empty ones: every child is granted.
+    assert_eq!(
+        device_with_children_in::<{ INTERNAL_PER_REQUEST + 1 }>(),
+        (status::OK, 3)
+    );
+    assert_eq!(device_with_children_in::<64>(), (status::OK, 3));
+}
+
 const FLAG_PRIVILEGED: u32 = 0x4;
 const FLAG_NON_PRIVILEGED: u32 = 0x8;
 
