@@ -899,6 +899,8 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
     reset_slot();
     mock_pin_guard_warns = 0;
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 32) == 0, "register 12vhpwr slot");
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "unbound slot reports PIN_SRC_NONE");
     CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 0, &label) == 0 &&
           strcmp(label, "pwr_ch1") == 0,
           "generic label before first sample");
@@ -948,14 +950,21 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
     CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 0, &label) == 0 &&
           strcmp(label, "12vhpwr_pin1") == 0,
           "12VHPWR-bound slot rejects PMGR rail source flip");
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_12VHPWR,
+          "bound pin source stays 12VHPWR");
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 9650,
           "12VHPWR-bound slot keeps connector pin reading intact");
 
     /* 4. PMGR multi-rail source on a separate GPU registration: pwr_railN labels, absent -ENODATA, crit -ENODATA. */
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 32) == 0, "re-register slot for PMGR rails");
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "re-registered slot resets bound pin source");
     mock_set_hwmon_poll_ms(0); /* passive mirror only */
+    CHECK(nv_rs_hwmon_poll_ms() == 0, "hwmon_poll_ms accessor reflects passive mode");
     nv_rs_hwmon_update_sample(32, &m);
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_PMGR_RAIL,
+          "PMGR mirror binds pin source to PMGR_RAIL");
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 3210,
           "PMGR rail1 current served");
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 2, &v) == 0 && v == 750,

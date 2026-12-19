@@ -94,5 +94,7 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id);
 
 /* Opt-in 12VHPWR/12V-2x6 per-pin & PMGR multi-rail mode (0=off, 1=allowlisted+PMGR, 2=force-probe). */
 u32 nv_rs_hwmon_12vhpwr_pins(void);
+u32 nv_rs_hwmon_poll_ms(void);
+u8 nv_rs_hwmon_bound_pin_source(u32 gpu_id);
 
 #endif

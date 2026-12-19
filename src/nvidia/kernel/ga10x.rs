@@ -57,6 +57,10 @@ unsafe extern "C" {
     fn nv_rs_mem_clk_offset_mhz() -> i32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_hwmon_12vhpwr_pins() -> u32;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_hwmon_poll_ms() -> u32;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_hwmon_bound_pin_source(gpu_id: u32) -> u8;
 }
 
 #[inline]
@@ -69,6 +73,34 @@ fn hwmon_12vhpwr_pins_mode() -> u32 {
     }
     #[cfg(any(test, feature = "host"))]
     {
+        0
+    }
+}
+
+#[inline]
+fn hwmon_poll_ms_val() -> u32 {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: `nv_rs_hwmon_poll_ms` reads the module parameter via `READ_ONCE`.
+        unsafe { nv_rs_hwmon_poll_ms() }
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        0
+    }
+}
+
+#[inline]
+fn hwmon_bound_pin_source(gpu_id: u32) -> u8 {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: `nv_rs_hwmon_bound_pin_source` takes only `slot->sample_lock` (leaf spinlock
+        // below `rmapi_node_lock`) and returns a plain `u8` pin source enum.
+        unsafe { nv_rs_hwmon_bound_pin_source(gpu_id) }
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        let _ = gpu_id;
         0
     }
 }
@@ -1615,12 +1647,22 @@ impl Ga10xGpu {
             .is_some()
     }
 
-    /// True when `curr1..6` / `in1..6` channels are reserved for dedicated 12V-2x6 connector pins
-    /// (bound or awaiting probe on an eligible board) so PMGR rails never flip channel semantics.
+    /// True when `curr1..6` / `in1..6` channels are reserved for dedicated 12V-2x6 connector pins:
+    /// respects any already-bound hwmon registration source across firmware restarts, and avoids
+    /// reserving pending probes when `hwmon_poll_ms == 0` prevents active I2C probing from running.
     fn hwmon_pin_channels_reserved_for_i2c(&self, mode: u32) -> bool {
+        use nv_rs_core::gpu::hwmon_12vhpwr as p12;
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        self.hwmon_i2c_state == ht::PROBE_READY
-            || (self.hwmon_i2c_state == ht::PROBE_PENDING && self.hwmon_i2c_probe_eligible(mode))
+        match hwmon_bound_pin_source(self.gpu_id) {
+            p12::PIN_SOURCE_PMGR_RAIL => false,
+            p12::PIN_SOURCE_12VHPWR_PIN => true,
+            _ => {
+                self.hwmon_i2c_state == ht::PROBE_READY
+                    || (self.hwmon_i2c_state == ht::PROBE_PENDING
+                        && hwmon_poll_ms_val() != 0
+                        && self.hwmon_i2c_probe_eligible(mode))
+            }
+        }
     }
 
     /// Returns PMGR multi-rail channels eligible for zero-extra-RPC NVML mirroring.
@@ -1732,6 +1774,15 @@ impl Ga10xGpu {
                     return false;
                 }
             }
+        }
+        // If the surviving hwmon registration is already permanently bound to PMGR rails
+        // (e.g. after passive mode or an earlier runtime's fallback), stay on PMGR rails rather
+        // than probing an I2C source the registration would reject.
+        if hwmon_bound_pin_source(self.gpu_id) == p12::PIN_SOURCE_PMGR_RAIL {
+            self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+            self.hwmon_i2c_backoff = 0;
+            self.hwmon_i2c_skip = 0;
+            return true;
         }
         let profile = if mode == 2 {
             p12::PinBoardProfile {

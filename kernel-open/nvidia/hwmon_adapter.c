@@ -122,6 +122,11 @@ u32 nv_rs_hwmon_12vhpwr_pins(void)
     return mode <= 2u ? (u32)mode : 0u;
 }
 
+u32 nv_rs_hwmon_poll_ms(void)
+{
+    return (u32)READ_ONCE(hwmon_poll_ms);
+}
+
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
 extern int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out);
@@ -1213,6 +1218,27 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
     }
 }
 
+u8 nv_rs_hwmon_bound_pin_source(u32 gpu_id)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                u8 src;
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                src = slot->pin_source;
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return src;
+            }
+        }
+    }
+    return NV_RS_HWMON_PIN_SRC_NONE;
+}
+
 void nv_rs_hwmon_set_limits(u32 gpu_id,
                             u32 power_cap_mw,
                             u32 temp_max_c,
@@ -1303,6 +1329,17 @@ void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 te
 u32 nv_rs_hwmon_12vhpwr_pins(void)
 {
     return 0;
+}
+
+u32 nv_rs_hwmon_poll_ms(void)
+{
+    return 0;
+}
+
+u8 nv_rs_hwmon_bound_pin_source(u32 gpu_id)
+{
+    (void)gpu_id;
+    return NV_RS_HWMON_PIN_SRC_NONE;
 }
 
 #endif /* IS_ENABLED(CONFIG_HWMON) */
