@@ -39,7 +39,7 @@ pub const NVPCF_DSM_FUNC_GET_DYNAMIC_PARAMS: u32 = 2;
 pub const NVPCF_DSM_FUNC_GET_POWER_MODE_INFO: u32 = 8;
 pub const NVPCF_DSM_FUNC_SET_POWER_MODE: u32 = 9;
 
-/// Minimum scratch buffer capacity (`>= 255` B) required for NVPCF DSM exchanges.
+/// Minimum scratch buffer capacity (`>= 256` B) required for NVPCF DSM exchanges.
 pub const NVPCF_DSM_SCRATCH_BYTES: usize = 256;
 
 const NVPCF_DSM_DYNAMIC_LEN: usize = 0xf5; // 245 B
@@ -94,6 +94,7 @@ fn rd_i16_scaled_125(buf: &[u8], off: usize) -> Option<u32> {
 pub fn handle_nvpcf_013b<F>(
     params: &mut [u8],
     gpu_present: bool,
+    caller_is_admin: bool,
     scratch_in: &mut [u8],
     scratch_out: &mut [u8],
     mut dsm_eval: F,
@@ -250,9 +251,6 @@ where
                 return status::INVALID_STATE;
             }
             let ver = scratch_out[0];
-            set::u32(params, 0x360, 1);
-            params[0x35d] = ver;
-            params[0x35c] = u8::from(ver > 0x1f);
             let hdr_sz = usize::from(scratch_out[1]);
             let entry_sz = usize::from(scratch_out[2]);
             let count = usize::from(scratch_out[3]);
@@ -333,9 +331,15 @@ where
                 prev = pct;
                 i += 1;
             }
+            params[0x35d] = ver;
+            params[0x35c] = u8::from(ver > 0x1f);
+            set::u32(params, 0x360, 1);
             status::OK
         }
         NVPCF_SUBFUNC_SET_POWER_MODE => {
+            if !caller_is_admin {
+                return status::INSUFFICIENT_PERMISSIONS;
+            }
             idx::zero(&mut scratch_in[..NVPCF_DSM_SET_MODE_LEN]);
             idx::zero(&mut scratch_out[..NVPCF_DSM_SET_MODE_LEN]);
             scratch_in[0] = 0x10;
@@ -593,50 +597,79 @@ mod tests {
 
         // Absent GPU -> INVALID_REQUEST (0x3f), matching 580.178.04.
         assert_eq!(
-            handle_nvpcf_013b(&mut params, false, &mut s_in, &mut s_out, |_, _, _| None),
+            handle_nvpcf_013b(
+                &mut params,
+                false,
+                true,
+                &mut s_in,
+                &mut s_out,
+                |_, _, _| None
+            ),
             status::INVALID_REQUEST
         );
 
         // Unsupported subfunc -> NOT_SUPPORTED (0x56).
         set::u32(&mut params, 0x10, 99);
         assert_eq!(
-            handle_nvpcf_013b(&mut params, true, &mut s_in, &mut s_out, |_, _, _| None),
+            handle_nvpcf_013b(&mut params, true, true, &mut s_in, &mut s_out, |_, _, _| {
+                None
+            }),
             status::NOT_SUPPORTED
         );
 
         // Subfunc 2 (GET_SUPPORTED -> DSM 0): requires bit 0 set and length 4.
         set::u32(&mut params, 0x10, NVPCF_SUBFUNC_GET_SUPPORTED);
         assert_eq!(
-            handle_nvpcf_013b(&mut params, true, &mut s_in, &mut s_out, |fn_id, _, out| {
-                assert_eq!(fn_id, NVPCF_DSM_FUNC_GET_SUPPORTED);
-                set::u32(out, 0, 0x0000_0307);
-                Some(4)
-            }),
+            handle_nvpcf_013b(
+                &mut params,
+                true,
+                false,
+                &mut s_in,
+                &mut s_out,
+                |fn_id, _, out| {
+                    assert_eq!(fn_id, NVPCF_DSM_FUNC_GET_SUPPORTED);
+                    set::u32(out, 0, 0x0000_0307);
+                    Some(4)
+                }
+            ),
             status::OK
         );
         assert_eq!(get::u32(&params, 0x00), Some(0x0000_0307));
 
         // Subfunc 4 (GET_STATIC_CONFIG_TABLES -> DSM 1): verifies zero-sum checksum.
         set::u32(&mut params, 0x10, NVPCF_SUBFUNC_GET_STATIC_CONFIG_TABLES);
-        let bad_st =
-            handle_nvpcf_013b(&mut params, true, &mut s_in, &mut s_out, |fn_id, _, out| {
+        let bad_st = handle_nvpcf_013b(
+            &mut params,
+            true,
+            false,
+            &mut s_in,
+            &mut s_out,
+            |fn_id, _, out| {
                 assert_eq!(fn_id, NVPCF_DSM_FUNC_GET_STATIC_CONFIG_TABLES);
                 out[0..5].copy_from_slice(&[0x20, 0x03, 0x01, 0x25, 0x01]); // bad sum
                 Some(5)
-            });
+            },
+        );
         assert_eq!(bad_st, status::NOT_SUPPORTED);
 
-        let ok_st = handle_nvpcf_013b(&mut params, true, &mut s_in, &mut s_out, |fn_id, _, out| {
-            assert_eq!(fn_id, NVPCF_DSM_FUNC_GET_STATIC_CONFIG_TABLES);
-            // 4-byte outer table + 9-byte subtable (ver 0x24, hdr 4, ent 5, count 1, type 2) + checksum
-            let body = [
-                0x20u8, 0x03, 0x01, 0x25, 0x24, 0x04, 0x05, 0x01, 0x02, 0, 0, 0, 0,
-            ];
-            let sum = body.iter().fold(0u8, |a, &b| a.wrapping_add(b));
-            out[..body.len()].copy_from_slice(&body);
-            out[body.len()] = sum.wrapping_neg();
-            Some(body.len() + 1)
-        });
+        let ok_st = handle_nvpcf_013b(
+            &mut params,
+            true,
+            false,
+            &mut s_in,
+            &mut s_out,
+            |fn_id, _, out| {
+                assert_eq!(fn_id, NVPCF_DSM_FUNC_GET_STATIC_CONFIG_TABLES);
+                // 4-byte outer table + 9-byte subtable (ver 0x24, hdr 4, ent 5, count 1, type 2) + checksum
+                let body = [
+                    0x20u8, 0x03, 0x01, 0x25, 0x24, 0x04, 0x05, 0x01, 0x02, 0, 0, 0, 0,
+                ];
+                let sum = body.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+                out[..body.len()].copy_from_slice(&body);
+                out[body.len()] = sum.wrapping_neg();
+                Some(body.len() + 1)
+            },
+        );
         assert_eq!(ok_st, status::OK);
         assert_eq!(params[0x53], 0x5);
         assert_eq!(params[0x54], 0x2);
@@ -648,6 +681,7 @@ mod tests {
         let dyn_st = handle_nvpcf_013b(
             &mut params,
             true,
+            false,
             &mut s_in,
             &mut s_out,
             |fn_id, inp, out| {
@@ -679,17 +713,24 @@ mod tests {
 
         // Subfunc 5 (GET_POWER_MODE_INFO -> DSM 8): v0x20 monotonic table + reject non-monotonic.
         set::u32(&mut params, 0x10, NVPCF_SUBFUNC_GET_POWER_MODE_INFO);
-        let pm_ok = handle_nvpcf_013b(&mut params, true, &mut s_in, &mut s_out, |fn_id, _, out| {
-            assert_eq!(fn_id, NVPCF_DSM_FUNC_GET_POWER_MODE_INFO);
-            out[0..4].copy_from_slice(&[0x20, 4, 9, 2]);
-            out[4] = 100;
-            set::u32(out, 5, 175_000);
-            set::u32(out, 9, 1);
-            out[13] = 80;
-            set::u32(out, 14, 140_000);
-            set::u32(out, 18, 2);
-            Some(4 + 18)
-        });
+        let pm_ok = handle_nvpcf_013b(
+            &mut params,
+            true,
+            false,
+            &mut s_in,
+            &mut s_out,
+            |fn_id, _, out| {
+                assert_eq!(fn_id, NVPCF_DSM_FUNC_GET_POWER_MODE_INFO);
+                out[0..4].copy_from_slice(&[0x20, 4, 9, 2]);
+                out[4] = 100;
+                set::u32(out, 5, 175_000);
+                set::u32(out, 9, 1);
+                out[13] = 80;
+                set::u32(out, 14, 140_000);
+                set::u32(out, 18, 2);
+                Some(4 + 18)
+            },
+        );
         assert_eq!(pm_ok, status::OK);
         assert_eq!(get::u32(&params, 0x58), Some(2));
         assert_eq!(params[0x5c], 100);
@@ -699,23 +740,49 @@ mod tests {
         assert_eq!(params[0x35d], 0x20);
         assert_eq!(get::u32(&params, 0x360), Some(1));
 
-        let pm_bad = handle_nvpcf_013b(&mut params, true, &mut s_in, &mut s_out, |_, _, out| {
-            out[0..4].copy_from_slice(&[0x20, 4, 9, 2]);
-            out[4] = 100;
-            out[13] = 100; // non-decreasing -> INVALID_STATE
-            Some(4 + 18)
-        });
+        // Invalid power mode table must leave bValid clear (0).
+        set::u32(&mut params, 0x360, 0);
+        let pm_bad = handle_nvpcf_013b(
+            &mut params,
+            true,
+            false,
+            &mut s_in,
+            &mut s_out,
+            |_, _, out| {
+                out[0..4].copy_from_slice(&[0x20, 4, 9, 2]);
+                out[4] = 100;
+                out[13] = 100; // non-decreasing -> INVALID_STATE
+                Some(4 + 18)
+            },
+        );
         assert_eq!(pm_bad, status::INVALID_STATE);
+        assert_eq!(get::u32(&params, 0x360), Some(0));
 
-        // Subfunc 6 (SET_POWER_MODE -> DSM 9): 7-byte header [0x10, 0x03, 0x04] + mode u32.
+        // Subfunc 6 (SET_POWER_MODE -> DSM 9): requires CAP_SYS_ADMIN before calling DSM.
         set::u32(&mut params, 0x10, NVPCF_SUBFUNC_SET_POWER_MODE);
         set::u32(&mut params, 0x364, 3);
-        let set_ok =
-            handle_nvpcf_013b(&mut params, true, &mut s_in, &mut s_out, |fn_id, inp, _| {
+        let set_unpriv = handle_nvpcf_013b(
+            &mut params,
+            true,
+            false,
+            &mut s_in,
+            &mut s_out,
+            |_, _, _| panic!("DSM must not be evaluated for unprivileged SET_POWER_MODE"),
+        );
+        assert_eq!(set_unpriv, status::INSUFFICIENT_PERMISSIONS);
+
+        let set_ok = handle_nvpcf_013b(
+            &mut params,
+            true,
+            true,
+            &mut s_in,
+            &mut s_out,
+            |fn_id, inp, _| {
                 assert_eq!(fn_id, NVPCF_DSM_FUNC_SET_POWER_MODE);
                 assert_eq!(inp, &[0x10, 0x03, 0x04, 3, 0, 0, 0]);
                 Some(7)
-            });
+            },
+        );
         assert_eq!(set_ok, status::OK);
     }
 
@@ -812,17 +879,24 @@ mod tests {
         let mut s_in = [0u8; NVPCF_DSM_SCRATCH_BYTES];
         let mut s_out = [0u8; NVPCF_DSM_SCRATCH_BYTES];
         set::u32(&mut params, 0x10, NVPCF_SUBFUNC_GET_POWER_MODE_INFO);
-        let st = handle_nvpcf_013b(&mut params, true, &mut s_in, &mut s_out, |_, _, out| {
-            out[0..4].copy_from_slice(&[0x10, 4, 17, 2]);
-            out[4] = 100;
-            set::u32(out, 5, 130_000);
-            set::u32(out, 9, 25_000);
-            set::u32(out, 13, 15_000);
-            set::u32(out, 17, 7);
-            out[21] = 75;
-            set::u32(out, 22, 95_000);
-            Some(4 + 34)
-        });
+        let st = handle_nvpcf_013b(
+            &mut params,
+            true,
+            false,
+            &mut s_in,
+            &mut s_out,
+            |_, _, out| {
+                out[0..4].copy_from_slice(&[0x10, 4, 17, 2]);
+                out[4] = 100;
+                set::u32(out, 5, 130_000);
+                set::u32(out, 9, 25_000);
+                set::u32(out, 13, 15_000);
+                set::u32(out, 17, 7);
+                out[21] = 75;
+                set::u32(out, 22, 95_000);
+                Some(4 + 34)
+            },
+        );
         assert_eq!(st, status::OK);
         assert_eq!(params[0x35c], 0);
         assert_eq!(params[0x35d], 0x10);

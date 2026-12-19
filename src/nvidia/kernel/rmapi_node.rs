@@ -459,12 +459,15 @@ unsafe extern "C" {
 /// backed by ACPI `\_SB.NPCF._DSM` when present on laptop platforms.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn handle_host_nvpcf_013b(node: &Node, params: &mut [u8]) -> nv_rs_abi::NvStatus {
+fn handle_host_nvpcf_013b(
+    node: &Node,
+    caller_is_admin: bool,
+    params: &mut [u8],
+) -> nv_rs_abi::NvStatus {
     use nv_rs_core::gpu::nvpcf;
     use nv_rs_core::rmapi::status;
 
-    const LEN_NVPCF_620: usize = 896;
-    if params.len() != nvpcf::LEN_NVPCF_GET_POWER_MODE_INFO_580 && params.len() != LEN_NVPCF_620 {
+    if params.len() != nvpcf::LEN_NVPCF_GET_POWER_MODE_INFO_580 {
         return status::INVALID_PARAM_STRUCT;
     }
     let gpu_id = nv_rs_core::le::idx::u32(params, 4);
@@ -477,7 +480,13 @@ fn handle_host_nvpcf_013b(node: &Node, params: &mut [u8]) -> nv_rs_abi::NvStatus
     // SAFETY: `alloc_zeroed` returned `scratch_bytes` exclusively owned writable bytes.
     let scratch = unsafe { core::slice::from_raw_parts_mut(raw, scratch_bytes) };
     let (s_in, s_out) = scratch.split_at_mut(nvpcf::NVPCF_DSM_SCRATCH_BYTES);
-    let st = nvpcf::handle_nvpcf_013b(params, gpu_present, s_in, s_out, |subfunc, inp, out| {
+    let st = nvpcf::handle_nvpcf_013b(
+        params,
+        gpu_present,
+        caller_is_admin,
+        s_in,
+        s_out,
+        |subfunc, inp, out| {
         let mut len = out.len().min(u16::MAX as usize) as u16;
         let in_ptr = if inp.is_empty() {
             core::ptr::null()
@@ -7977,7 +7986,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     && client == object
                     && nv_rs_acpi_nvpcf_present()
                 {
-                    let st = handle_host_nvpcf_013b(&*node, params_slice);
+                    let st = handle_host_nvpcf_013b(&*node, caller.admin, params_slice);
                     nv_rs_core::le::idx::put_u32(top, 28, st.0);
                     return 0;
                 }
