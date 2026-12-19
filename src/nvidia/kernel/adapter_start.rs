@@ -2131,7 +2131,7 @@ fn run_legacy_acr_hs_falcon(
         guard.write(falcon_base + 0x90, debug1 | 0x1_0000)?;
         const GM204_PMU_INSTANCE: u64 = 0x000c_0000;
         guard.write(
-            falcon_base + 0x480,
+            falcon_base + 0x54,
             0x4000_0000 | ((GM204_PMU_INSTANCE >> 12) & 0x0fff_ffff) as u32,
         )?;
         let mut bound = false;

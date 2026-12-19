@@ -494,7 +494,7 @@ to IMEM, and starts the PMU; the bootloader loads the ACR image.
   `arg7 = 1` it skips the `_nv052291rm` block (`0x10a10c &= ~1` and the
   `0x10ae24 |= 0x80` write), but it always calls `_nv052272rm` first: PMU
   address-space bind (`ITFEN |= 1`, `DEBUG1 |= 0x10000`,
-  `0x10a480 = 0x40000000 | phys>>12`, then the GM200 bind wait at
+  `0x10a054 (falcon+0x54) = 0x40000000 | phys>>12`, then the GM200 bind wait at
   0x10a200 = 0x30e / 0x10a20c bit 1, ack 1/2 at 0x10a058).
 - **Loader.** The bootloader comes from bundle **0x1143330**
   (`_nv052064rm`, GM20x PMU HS): tag 0x12 (24-byte metadata
