@@ -446,7 +446,6 @@ impl PcieBifState {
             // Up to 11 speed-change attempts (`0x107023..0x1070f4`).
             let trigger =
                 (desired & !XP_LINK_CFG0_DIRECTIVE_MASK) | XP_LINK_CFG0_DIRECTIVE_CHANGE_SPEED;
-            let mut last_speed = before_speed;
             for _ in 0..11 {
                 io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
                 let mut settled = false;
@@ -463,9 +462,9 @@ impl PcieBifState {
                     continue;
                 }
                 let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-                if lcs != u32::MAX && (lcs >> 20) != 0xbad {
+                if lcs != u32::MAX && (lcs >> 20) != 0xbad && (lcs & LINK_STATUS_TRAINING_BIT) == 0
+                {
                     if let Some(cur) = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8) {
-                        last_speed = cur;
                         if cur == target {
                             return Ok((before_speed, cur));
                         }
@@ -473,19 +472,46 @@ impl PcieBifState {
                 }
             }
 
-            // Re-sync `MAX_LINK_RATE` to the actual negotiated speed (`0x1070fa..0x10714b`),
-            // skipping the write if `0x8c040` is unreadable (`0xbad*` or `0xffff_ffff`).
+            // Re-sync `MAX_LINK_RATE` to the freshly read negotiated speed (`0x1070fa..0x10714b`),
+            // skipping the write if either `0x8c040` or `NV_XVE_LINK_CONTROL_STATUS` is unreadable
+            // (`0xbad*` / `0xffff_ffff`) or still busy/training.
             if let Ok(cur_cfg0) = io.read32(NV_XP_PL_LINK_CONFIG_0) {
-                if (cur_cfg0 >> 20) != 0xbad && cur_cfg0 != u32::MAX {
-                    let sync_rate = match last_speed {
-                        PcieSpeed::Gen2 => XP_LINK_CFG0_MAX_RATE_GEN2,
-                        PcieSpeed::Gen3 => XP_LINK_CFG0_MAX_RATE_GEN3,
-                        _ => XP_LINK_CFG0_MAX_RATE_GEN1,
-                    };
-                    let _ = io.write32(
-                        NV_XP_PL_LINK_CONFIG_0,
-                        (cur_cfg0 & !XP_LINK_CFG0_MAX_RATE_MASK) | sync_rate,
-                    );
+                if (cur_cfg0 >> 20) != 0xbad
+                    && cur_cfg0 != u32::MAX
+                    && (cur_cfg0 & XP_LINK_CFG0_BUSY_MASK) == 0
+                {
+                    if let Ok(cur_lcs) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
+                        if (cur_lcs >> 20) != 0xbad
+                            && cur_lcs != u32::MAX
+                            && (cur_lcs & LINK_STATUS_TRAINING_BIT) == 0
+                        {
+                            if let Some(cur_speed) =
+                                PcieSpeed::from_raw(((cur_lcs >> 16) & 0xf) as u8)
+                            {
+                                if cur_speed == target {
+                                    if (cur_cfg0 & XP_LINK_CFG0_MAX_RATE_MASK) != rate_bits {
+                                        io.write32(
+                                            NV_XP_PL_LINK_CONFIG_0,
+                                            (cur_cfg0 & !XP_LINK_CFG0_MAX_RATE_MASK) | rate_bits,
+                                        )?;
+                                    }
+                                    return Ok((before_speed, cur_speed));
+                                }
+                                let sync_rate = match cur_speed {
+                                    PcieSpeed::Gen1 => Some(XP_LINK_CFG0_MAX_RATE_GEN1),
+                                    PcieSpeed::Gen2 => Some(XP_LINK_CFG0_MAX_RATE_GEN2),
+                                    PcieSpeed::Gen3 => Some(XP_LINK_CFG0_MAX_RATE_GEN3),
+                                    _ => None,
+                                };
+                                if let Some(sync_rate) = sync_rate {
+                                    let _ = io.write32(
+                                        NV_XP_PL_LINK_CONFIG_0,
+                                        (cur_cfg0 & !XP_LINK_CFG0_MAX_RATE_MASK) | sync_rate,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Err(NvStatus(0xffff))
@@ -1185,5 +1211,84 @@ mod tests {
             Err(NvStatus(0x40))
         );
         assert_eq!(bad_width.writes, 0);
+    }
+
+    #[test]
+    fn change_bus_speed_xp_recovery_resamples_settled_speed_after_last_timeout() {
+        // Every speed-change attempt times out (200 busy polls), then the link settles
+        // at Gen2 just before the recovery read. Recovery must program MAX_LINK_RATE=Gen2
+        // from the fresh LCS sample rather than stale entry Gen1.
+        struct LateGen2SettleRegs {
+            lcs: u32,
+            gate: u32,
+            cfg0: u32,
+            triggers: u32,
+            busy_polls_this_attempt: u32,
+            recovery_write: Option<u32>,
+        }
+        impl RegisterIo for LateGen2SettleRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XP_SPEED_CHANGE_GATE => self.gate,
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if self.triggers > 0 && self.busy_polls_this_attempt < 200 {
+                            self.busy_polls_this_attempt += 1;
+                            self.cfg0 | XP_LINK_CFG0_DIRECTIVE_CHANGE_SPEED
+                        } else if self.triggers == 11 {
+                            // Link settles at Gen2 right before the recovery read.
+                            self.lcs = (8 << 20) | (2 << 16);
+                            self.cfg0 & !XP_LINK_CFG0_BUSY_MASK
+                        } else {
+                            self.cfg0
+                        }
+                    }
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XP_SPEED_CHANGE_GATE => self.gate = value,
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if (value & XP_LINK_CFG0_DIRECTIVE_MASK)
+                            == XP_LINK_CFG0_DIRECTIVE_CHANGE_SPEED
+                        {
+                            self.triggers += 1;
+                            self.busy_polls_this_attempt = 0;
+                        } else if self.triggers == 11 {
+                            self.recovery_write = Some(value);
+                            self.cfg0 = value;
+                        } else {
+                            self.cfg0 = value;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut regs = LateGen2SettleRegs {
+            lcs: (8 << 20) | (1 << 16), // Gen1 x8 on entry
+            gate: 0x10,
+            cfg0: XP_LINK_CFG0_MAX_RATE_GEN1 | (4 << 20),
+            triggers: 0,
+            busy_polls_this_attempt: 0,
+            recovery_write: None,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        assert_eq!(
+            bif.change_bus_speed_xp(&mut regs, PcieSpeed::Gen3, |_| {}),
+            Err(NvStatus(0xffff))
+        );
+        assert_eq!(regs.triggers, 11);
+        let written = regs
+            .recovery_write
+            .expect("expected recovery MAX_LINK_RATE write");
+        assert_eq!(
+            written & XP_LINK_CFG0_MAX_RATE_MASK,
+            XP_LINK_CFG0_MAX_RATE_GEN2
+        );
+        assert_eq!(regs.gate, 0x10);
     }
 }

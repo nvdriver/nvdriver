@@ -1819,7 +1819,7 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
                     note_val(2, before, effective, xp_final.map_or(0, |s| s as u32)),
                 );
             }
-            return xp_final.map(|cur| (before, effective, cur));
+            return None;
         }
         unsafe {
             nv_rs_bringup_note(
