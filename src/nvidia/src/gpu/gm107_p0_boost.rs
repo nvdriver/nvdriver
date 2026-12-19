@@ -12,7 +12,15 @@
 
 use super::hbm_clock::is_bus_error;
 use super::registers::RegisterIo;
+use super::thermal_power::{die_temperature_celsius, DieSensor};
 use nv_rs_abi::NvStatus;
+
+/// Highest on-die temperature (whole °C, from the chip's die sensor) at which `boost_gm107_p0`
+/// starts. This is
+/// our policy, not a stock value: stock has no boost of this kind. It is a conservative limit
+/// (the qualification runner's own start limit) until a thermal policy gives one with its
+/// source.
+pub const BOOST_ADMIT_MAX_C: i32 = 70;
 
 const BOOT0: u32 = 0x000000;
 const PWM_PERIOD: u32 = 0x020340;
@@ -466,6 +474,8 @@ fn disable_pll(
 /// The recovery result reports whether the fallback routes, GPC cleanup,
 /// and restored PWM setting were confirmed after a transition failure.
 /// Failed recovery returns the state needed to retry restore on the same GPU.
+/// The temperature is read after the entry state is admitted and before the first write,
+/// with the same register access; no other or earlier reading is used.
 pub fn boost_gm107_p0(
     io: &mut impl RegisterIo,
     device_id: u16,
@@ -473,11 +483,44 @@ pub fn boost_gm107_p0(
     mut delay_us: impl FnMut(u32),
 ) -> Result<SavedGraphicsClock, BoostError> {
     let mut saved = capture(io, device_id, subsystem_id).map_err(BoostError::Preflight)?;
+    admit_temperature(io).map_err(BoostError::Preflight)?;
     if let Err(cause) = boost(io, &mut saved, &mut delay_us) {
         let recovery = restore_gm107_p0(io, saved, &mut delay_us);
         return Err(BoostError::Transition { cause, recovery });
     }
     Ok(saved)
+}
+
+/// Refuses the boost unless the chip's die sensor (`DieSensor::for_pmc_boot0`; `0x200f8` on
+/// GM107) gives a reading (`die_temperature_celsius`) at or below `BOOST_ADMIT_MAX_C`. A chip
+/// without a modelled sensor is refused with its `BOOT0` word; an invalid reading is refused
+/// with the sensor register and its raw word.
+fn admit_temperature(io: &mut impl RegisterIo) -> Result<(), ClockError> {
+    let boot0 = read(io, BOOT0)?;
+    let Some(sensor) = DieSensor::for_pmc_boot0(boot0) else {
+        return Err(ClockError::Readback {
+            offset: BOOT0,
+            value: boot0,
+        });
+    };
+    let offset = sensor.register();
+    let raw = read(io, offset)?;
+    match die_temperature_celsius(Some(sensor), |_| raw) {
+        Some(celsius) if celsius <= BOOST_ADMIT_MAX_C => Ok(()),
+        _ => Err(ClockError::Readback { offset, value: raw }),
+    }
+}
+
+/// Read-only: confirms by read-back that the board presents an entry state
+/// `boost_gm107_p0` admits (fallback routes, idle PLLs, boot voltage setting).
+/// Writes nothing. This is the admission of `boost_gm107_p0`, for a caller that
+/// must know the clocks are not boosted without holding a valid saved state.
+pub fn verify_gm107_p0_entry(
+    io: &mut impl RegisterIo,
+    device_id: u16,
+    subsystem_id: u32,
+) -> Result<(), ClockError> {
+    capture(io, device_id, subsystem_id).map(drop)
 }
 
 /// Confirms the pre-boost routes and GPC cleanup before restoring the

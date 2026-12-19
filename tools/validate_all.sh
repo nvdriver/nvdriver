@@ -89,6 +89,7 @@ optional_step gpu_clock_gating_gm200 clock_gating_oracle 0x1a
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
+step test_gm107_boost_precheck_order python3 tests/offline/test_gm107_boost_precheck_order.py
 step board_reference python3 tests/offline/test_board_reference.py
 step hda_audio_probe python3 tests/offline/test_hda_audio_probe.py
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
