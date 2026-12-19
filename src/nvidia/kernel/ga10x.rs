@@ -354,6 +354,8 @@ pub(crate) struct Ga10xGpu {
     hwmon_i2c_reg_base: u8,
     hwmon_i2c_backoff: u8,
     hwmon_i2c_skip: u8,
+    hwmon_i2c_free_pending: bool,
+    hwmon_i2c_alloc_uncertain: bool,
     hwmon_i2c_handle: u32,
     /// Monotonic timestamp (ns) of the last successful dedicated 12V-2x6 I2C pin reading (`0` = none).
     hwmon_i2c_last_ok_ns: u64,
@@ -809,6 +811,47 @@ impl Ga10xGpu {
         gsp.rpc_inplace_staged(function, s, tx_len)
     }
 
+    /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`): staged variant returning `Err((errno, published))`
+    /// so callers can retain and reconcile handles whose allocation request was published before a
+    /// transport error. Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying
+    /// `(client, object)` before creating a new firmware object of any class under that key.
+    #[inline(never)]
+    pub fn rm_alloc_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
+        if object != 0 {
+            crate::ga10x_objects::reconcile_retained_vas(self, client, object)
+                .map_err(|e| (e, false))?;
+        }
+        let h = RM_ALLOC_HEADER_BYTES;
+        let len = params.len();
+        let b = self.scratch(h + len).map_err(|e| (e, false))?;
+        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
+        w(b, 0, client)?;
+        w(b, 4, parent)?;
+        w(b, 8, object)?;
+        w(b, 12, class)?;
+        w(b, 20, len as u32)?;
+        fw::copy(&mut b[h..], params);
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_ALLOC, h + len)?;
+        // SAFETY: `self.scratch` is exclusively owned for `SCRATCH_BYTES` bytes.
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        let st = if res != 0 {
+            res
+        } else {
+            fw::rd32(b, 16).unwrap_or(0x40)
+        };
+        if len > 0 && n >= h + len {
+            fw::copy(params, &b[h..h + len]);
+        }
+        Ok(st)
+    }
+
     /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`): the RM status, with the parameters GSP-RM wrote back.
     /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying `(client, object)`
     /// before creating a new firmware object of any class under that key.
@@ -821,30 +864,8 @@ impl Ga10xGpu {
         class: u32,
         params: &mut [u8],
     ) -> Result<u32, i32> {
-        if object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, client, object)?;
-        }
-        let h = RM_ALLOC_HEADER_BYTES;
-        let len = params.len();
-        let b = self.scratch(h + len)?;
-        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| EINVAL);
-        w(b, 0, client)?;
-        w(b, 4, parent)?;
-        w(b, 8, object)?;
-        w(b, 12, class)?;
-        w(b, 20, len as u32)?;
-        fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch(function::GSP_RM_ALLOC, h + len)?;
-        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let st = if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 16).unwrap_or(0x40)
-        };
-        if len > 0 && n >= h + len {
-            fw::copy(params, &b[h..h + len]);
-        }
-        Ok(st)
+        self.rm_alloc_staged(client, parent, object, class, params)
+            .map_err(|(e, _)| e)
     }
 
     #[inline(never)]
@@ -1618,16 +1639,48 @@ impl Ga10xGpu {
         self.hwmon_i2c_skip = next;
     }
 
-    fn release_hwmon_i2c_handle(&mut self, client: u32, subdev: u32) -> bool {
+    /// Retires `hwmon_i2c_handle` in GSP-RM, treating `NV_OK` (`0`) or `OBJECT_NOT_FOUND` (`0x57`)
+    /// as confirmed absence. Returns `Ok(true)` if retired, `Ok(false)` on retryable RM status,
+    /// or `Err(())` on GSP transport error; retains `hwmon_i2c_handle` until retirement succeeds.
+    fn release_hwmon_i2c_handle(&mut self, client: u32, subdev: u32) -> Result<bool, ()> {
         let handle = self.hwmon_i2c_handle;
         if handle == 0 {
-            return true;
+            self.hwmon_i2c_free_pending = false;
+            self.hwmon_i2c_alloc_uncertain = false;
+            return Ok(true);
         }
-        if matches!(self.rm_free(client, subdev, handle), Ok(0)) {
-            self.hwmon_i2c_handle = 0;
-            true
-        } else {
-            false
+        match self.rm_free(client, subdev, handle) {
+            Ok(0 | crate::ga10x_objects::ST_OBJECT_NOT_FOUND) => {
+                self.hwmon_i2c_handle = 0;
+                self.hwmon_i2c_free_pending = false;
+                self.hwmon_i2c_alloc_uncertain = false;
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// Retires `hwmon_i2c_handle` and marks dedicated 12V-2x6 probing unsupported once confirmed,
+    /// or latches `hwmon_i2c_free_pending` with backoff so subsequent polls retry only `rm_free`.
+    fn retire_hwmon_i2c_as_unsupported(&mut self, client: u32, subdev: u32) -> bool {
+        match self.release_hwmon_i2c_handle(client, subdev) {
+            Ok(true) => {
+                self.hwmon_i2c_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_UNSUPPORTED;
+                self.hwmon_i2c_backoff = 0;
+                self.hwmon_i2c_skip = 0;
+                true
+            }
+            Ok(false) => {
+                self.hwmon_i2c_free_pending = true;
+                self.bump_hwmon_i2c_backoff();
+                true
+            }
+            Err(()) => {
+                self.hwmon_i2c_free_pending = true;
+                self.bump_hwmon_i2c_backoff();
+                false
+            }
         }
     }
 
@@ -1639,6 +1692,7 @@ impl Ga10xGpu {
         use nv_rs_core::gpu::hwmon_12vhpwr as p12;
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         const HWMON_I2C_HANDLE: u32 = 0x5c00_402c;
+        const RM_STATUS_TIMEOUT: u32 = 0x65;
 
         if self.hwmon_i2c_state != ht::PROBE_PENDING {
             return true;
@@ -1646,6 +1700,28 @@ impl Ga10xGpu {
         if self.hwmon_i2c_skip > 0 {
             self.hwmon_i2c_skip -= 1;
             return true;
+        }
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        if client == 0 || subdev == 0 {
+            return true;
+        }
+        // Finish retiring an unconfirmed handle directly without issuing controls on it.
+        if self.hwmon_i2c_free_pending {
+            return self.retire_hwmon_i2c_as_unsupported(client, subdev);
+        }
+        // Reconcile an uncertain published `rm_alloc` before attempting another allocation.
+        if self.hwmon_i2c_alloc_uncertain {
+            match self.release_hwmon_i2c_handle(client, subdev) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.bump_hwmon_i2c_backoff();
+                    return true;
+                }
+                Err(()) => {
+                    self.bump_hwmon_i2c_backoff();
+                    return false;
+                }
+            }
         }
         let profile = if mode == 2 {
             p12::PinBoardProfile {
@@ -1665,13 +1741,24 @@ impl Ga10xGpu {
             return true;
         };
 
-        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
-        if client == 0 || subdev == 0 {
-            return true;
-        }
         if self.hwmon_i2c_handle == 0 {
-            match self.rm_alloc(client, subdev, HWMON_I2C_HANDLE, p12::CLASS_NV40_I2C, &mut []) {
-                Ok(0) => self.hwmon_i2c_handle = HWMON_I2C_HANDLE,
+            match self.rm_alloc_staged(
+                client,
+                subdev,
+                HWMON_I2C_HANDLE,
+                p12::CLASS_NV40_I2C,
+                &mut [],
+            ) {
+                Ok(0) => {
+                    self.hwmon_i2c_handle = HWMON_I2C_HANDLE;
+                    self.hwmon_i2c_alloc_uncertain = false;
+                }
+                Ok(RM_STATUS_TIMEOUT) => {
+                    self.hwmon_i2c_handle = HWMON_I2C_HANDLE;
+                    self.hwmon_i2c_alloc_uncertain = true;
+                    self.bump_hwmon_i2c_backoff();
+                    return true;
+                }
                 Ok(st) if ht::is_permanent_unsupported_rm_status(st) => {
                     self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
                     self.hwmon_i2c_backoff = 0;
@@ -1682,7 +1769,13 @@ impl Ga10xGpu {
                     self.bump_hwmon_i2c_backoff();
                     return true;
                 }
-                Err(_) => return false,
+                Err((_, true)) => {
+                    self.hwmon_i2c_handle = HWMON_I2C_HANDLE;
+                    self.hwmon_i2c_alloc_uncertain = true;
+                    self.bump_hwmon_i2c_backoff();
+                    return false;
+                }
+                Err((_, false)) => return false,
             }
         }
         let handle = self.hwmon_i2c_handle;
@@ -1695,14 +1788,7 @@ impl Ga10xGpu {
         ) {
             Ok(rsp) => p12::parse_i2c_usable_port_mask(rsp),
             Err(SubdevCtrlErr::RmPermanent) => {
-                if self.release_hwmon_i2c_handle(client, subdev) {
-                    self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
-                    self.hwmon_i2c_backoff = 0;
-                    self.hwmon_i2c_skip = 0;
-                } else {
-                    self.bump_hwmon_i2c_backoff();
-                }
-                return true;
+                return self.retire_hwmon_i2c_as_unsupported(client, subdev);
             }
             Err(SubdevCtrlErr::RmTransient) => {
                 self.bump_hwmon_i2c_backoff();
@@ -1765,14 +1851,9 @@ impl Ga10xGpu {
         }
         if saw_transient {
             self.bump_hwmon_i2c_backoff();
-        } else if self.release_hwmon_i2c_handle(client, subdev) {
-            self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
-            self.hwmon_i2c_backoff = 0;
-            self.hwmon_i2c_skip = 0;
-        } else {
-            self.bump_hwmon_i2c_backoff();
+            return true;
         }
-        true
+        self.retire_hwmon_i2c_as_unsupported(client, subdev)
     }
 
     /// Reads 6-pin 12V-2x6 telemetry from the discovered `NV40_I2C` port in one GSP-RM RPC.
@@ -2920,6 +3001,8 @@ impl Ga10xGpu {
             self.hwmon_i2c_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_PENDING;
             self.hwmon_i2c_backoff = 0;
             self.hwmon_i2c_skip = 0;
+            self.hwmon_i2c_free_pending = false;
+            self.hwmon_i2c_alloc_uncertain = false;
             self.hwmon_i2c_last_ok_ns = 0;
         }
         crate::ga10x_events::stop(self, true);
