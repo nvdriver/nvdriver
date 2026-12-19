@@ -48,7 +48,7 @@ struct Nvos61VblankCb {
     p_parm2: usize,
 }
 
-const MAX_NVOS61_VBLANK_CBS: usize = 16;
+pub(crate) const MAX_NVOS61_VBLANK_CBS: usize = 16;
 /// Ancestors kept per callback: its parent is a device or a subdevice (`resource_list.h`), so at most subdevice and
 /// device lie between it and the client root.
 const VBLANK_CB_ANCESTORS: usize = 3;
@@ -324,6 +324,7 @@ unsafe fn vblank_cb_add(
                 }
             }
             let Some(idx) = slot else {
+                crate::ga10x_events::vblank_edges_unhold(gpu_id);
                 vblank_trace(b"vblank cb add refused: no slot (client, head)\0", h_client, head, 0, 0);
                 return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
             };
@@ -351,6 +352,7 @@ unsafe fn vblank_cb_add(
                 if intr_on && !any_vblank_listener(gpu_id, head) {
                     crate::ga10x_events::set_vblank_intr(g, head, false);
                 }
+                crate::ga10x_events::vblank_edges_unhold(gpu_id);
                 vblank_trace(
                     b"vblank cb add refused: VBLANK setup failed (client, head, intr on, armed)\0",
                     h_client,
@@ -387,11 +389,15 @@ unsafe fn vblank_cb_retire(idx: usize) {
             VBLANK_DISPATCHES.load(Ordering::Relaxed),
         );
         #[cfg(not(nv_rs_edu_guest))]
-        if !any_vblank_listener(gpu_id, head) {
+        {
             let _node_guard = RmapiNodeLockGuard::acquire();
-            if let Some(g) = crate::ga10x::get(gpu_id) {
+            if !any_vblank_listener(gpu_id, head)
+                && let Some(g) = crate::ga10x::get(gpu_id)
+            {
                 crate::ga10x_events::set_vblank_intr(g, head, false);
             }
+            // the registration's hold on its GPU's vblank edge entry (`vblank_edges_arm` in `vblank_cb_add`)
+            crate::ga10x_events::vblank_edges_unhold(gpu_id);
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = (gpu_id, head);
@@ -776,6 +782,18 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
     let Some(ev) = DispIrqEventKind::from_u32(kind) else {
         return 0;
     };
+    dispatch_irq(ev, gpu_id, head_or_dpy, extra_unplug_mask, None)
+}
+
+/// [`nv_rs_modeset_dispatch_irq`] for a taken batch: `vblank_edges` is the head's edge count the batch carries
+/// (`ga10x_events::PendingModeset::vblank_edges`, 0: none counted); `None` reads the head's current count.
+pub(crate) fn dispatch_irq(
+    ev: DispIrqEventKind,
+    gpu_id: u32,
+    head_or_dpy: u32,
+    extra_unplug_mask: u32,
+    vblank_edges: Option<u64>,
+) -> u32 {
     unsafe {
         dispatch_irq_locked(
             LockGuard::acquire(),
@@ -783,6 +801,7 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
             gpu_id,
             head_or_dpy,
             extra_unplug_mask,
+            vblank_edges,
         )
     }
 }
@@ -793,12 +812,13 @@ pub(crate) fn try_dispatch_irq(
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
+    vblank_edges: Option<u64>,
 ) -> bool {
     unsafe {
         let Some(guard) = LockGuard::try_acquire() else {
             return false;
         };
-        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask);
+        dispatch_irq_locked(guard, ev, gpu_id, head_or_dpy, extra_unplug_mask, vblank_edges);
         true
     }
 }
@@ -810,6 +830,7 @@ unsafe fn dispatch_irq_locked(
     gpu_id: u32,
     head_or_dpy: u32,
     extra_unplug_mask: u32,
+    vblank_edges: Option<u64>,
 ) -> u32 {
     unsafe {
         let mut batch = [IrqDispatchItem::default(); 4];
@@ -827,12 +848,21 @@ unsafe fn dispatch_irq_locked(
                     let _ = irqs_mut().increment_vblank(head_or_dpy);
                     // Only the registrations with an edge of the head counted after the last one they were notified
                     // for (or installed at): an edge counted before a registration existed is not delivered to it,
-                    // and each notification consumes the edges counted up to the count read here. A GPU without an
-                    // edge entry has no registration (`vblank_edges_arm` refuses one), so nobody is notified.
+                    // and each notification consumes the edges counted up to the count used here: the one the taken
+                    // batch carries (a later edge is its own batch's), or the current one without a batch. A GPU
+                    // without an edge entry has no registration (`vblank_edges_arm` refuses one), so nobody is
+                    // notified.
                     #[cfg(not(nv_rs_edu_guest))]
-                    let edges = crate::ga10x_events::vblank_edges(gpu_id, head_or_dpy);
+                    let edges = match vblank_edges {
+                        Some(0) => None,
+                        Some(edges) => Some(edges),
+                        None => crate::ga10x_events::vblank_edges(gpu_id, head_or_dpy),
+                    };
                     #[cfg(nv_rs_edu_guest)]
-                    let edges: Option<u64> = None;
+                    let edges: Option<u64> = {
+                        let _ = vblank_edges;
+                        None
+                    };
                     let mut listeners = 0u32;
                     for (slot, cb) in vblank_cbs_mut().iter_mut().enumerate() {
                         if cb.active {
