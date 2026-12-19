@@ -335,6 +335,9 @@ struct Slot {
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
     pending_hbm_baseline: AtomicU32,
+    /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
+    /// the hwmon adapter, so it lives in the slot, which is never freed.
+    rusd_session: AtomicU32,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -346,8 +349,11 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
+    rusd_session: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+/// The last RUSD session handed out: unique across links and GPUs, so a value read in one never matches another.
+static RUSD_SESSIONS: AtomicU32 = AtomicU32::new(0);
 
 /// Permanent physical GPU identity for opt-in laptop TGP rollback records.
 /// Prefers the 128-bit silicon GPU UUID from `GET_GSP_STATIC_INFO` (present even on DSN-less
@@ -973,6 +979,9 @@ pub(crate) struct Ga10xGpu {
     /// Records the unchanged per-GPU `gpc_clk_max_mhz` target superseded by an external `0x2080_e0af`.
     clk_max_yielded_valid: bool,
     clk_max_yielded_target_mhz: u32,
+    /// When each RUSD section the hwmon sample reads last changed (`hwmon_telemetry::RusdFreshness`); reset whenever
+    /// the buffer is linked to a GSP-RM.
+    pub rusd_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdFreshness,
     /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
     ce_mthd_buf_size: u32,
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
@@ -3242,10 +3251,10 @@ impl Ga10xGpu {
     #[inline(never)]
     pub(crate) fn poll_hwmon(&mut self) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        // as at bring-up: the PMGR/CLK/PERF/thermal controls are not sent to a GMCAPI-release GSP-RM (their layouts
-        // there are not verified); the sample stays empty, so no hwmon value is valid
+        // a GMCAPI-release GSP-RM is not sent the PMGR/CLK/PERF/thermal controls (their layouts there are not
+        // verified): its sample comes from the RUSD sections GSP-RM writes (`gsp_route::rusd_hwmon_sample`)
         if self.gmc() {
-            return ht::HwmonSample::default();
+            return unsafe { crate::rmapi_node::ga10x_rusd_hwmon_sample(self) };
         }
         let transport_ok = if self.hwmon_disc.should_probe() {
             self.probe_hwmon_static()
@@ -4995,6 +5004,7 @@ impl Ga10xGpu {
             let _ =
                 self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
             self.rusd_linked = false;
+            rusd_session_end(self.gpu_id);
         }
         // GSP-RM teardown (`gsp.fini()`) tears down the entire internal client; reset only local
         // tracking state here to avoid adding a blocking synchronous `rm_free` wait on suspend.
@@ -5119,6 +5129,39 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// A new RUSD session for `gpu_id`: its buffer was just linked to a GSP-RM, whose values replace any earlier ones.
+/// Called under the RM API node's lock, as the hwmon poll that reads the buffer.
+pub(crate) fn rusd_session_begin(gpu_id: u32) {
+    let session = loop {
+        let n = RUSD_SESSIONS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if n != 0 {
+            break n;
+        }
+    };
+    set_rusd_session(gpu_id, session);
+}
+
+/// `gpu_id`'s buffer is no longer linked: no session.
+pub(crate) fn rusd_session_end(gpu_id: u32) {
+    set_rusd_session(gpu_id, 0);
+}
+
+fn set_rusd_session(gpu_id: u32, session: u32) {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) != FREE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            s.rusd_session.store(session, Ordering::Release);
+        }
+    }
+}
+
+/// `gpu_id`'s RUSD session, 0 when it has none or is not published. Needs no lock (the hwmon adapter's reads).
+pub(crate) fn rusd_session(gpu_id: u32) -> u32 {
+    SLOTS
+        .iter()
+        .find(|s| s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
+        .map_or(0, |s| s.rusd_session.load(Ordering::Acquire))
+}
+
 /// Whether `gpu_id` is an active GSP-RM GPU with dynamic BAR1 VA management enabled.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn has_dynamic_bar1(gpu_id: u32) -> bool {
@@ -5229,7 +5272,7 @@ pub(crate) fn hwmon_poll(
     let Some(g) = get(gpu_id) else {
         return -19; // -ENODEV
     };
-    // a GMCAPI-release GPU gets an empty sample (`poll_hwmon`)
+    // a GMCAPI-release GPU: from its RUSD buffer (`poll_hwmon`)
     let sample = g.poll_hwmon();
     unsafe { core::ptr::write(out, sample) };
     0

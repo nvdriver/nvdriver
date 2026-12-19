@@ -410,6 +410,21 @@ pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
     }
 }
 
+/// The hwmon sample of a GMCAPI-release GPU from its RUSD buffer (`gsp_route::rusd_hwmon_sample`); empty without
+/// the RM API node. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
+    g: &mut crate::ga10x::Ga10xGpu,
+) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+        }
+        crate::gsp_route::rusd_hwmon_sample(&mut *node_ptr, &mut KernelOs, g)
+    }
+}
+
 // hwmon and RM API power-cap publication (`kernel-open/nvidia`): one declaration for every caller in this module.
 unsafe extern "C" {
     fn nv_rs_hwmon_update_sample(

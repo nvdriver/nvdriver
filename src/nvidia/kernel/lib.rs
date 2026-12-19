@@ -439,6 +439,21 @@ pub extern "C" fn nv_rs_ga10x_hwmon_poll(
     }
 }
 
+/// The RUSD session of `gpu_id` (0: none): the hwmon adapter serves a value it read from the buffer only while the
+/// session it was read in is the current one. Needs no lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_hwmon_session(gpu_id: u32) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::rusd_session(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
 /// Applies AC/battery power-source state (`0x2080_205b`) on an active GA10x+ GPU.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
