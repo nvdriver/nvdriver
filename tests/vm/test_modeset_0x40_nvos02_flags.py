@@ -50,7 +50,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
         cookies, and leaks zero handles, slots, or BAR1 cookies."""
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         alloc_fn = extract_function(
-            source, "static struct nv_rs_kms_memory *kms_alloc_memory("
+            source, "static struct nv_rs_kms_memory *\nkms_alloc_memory_internal("
         )
         self.assertNotIn("0x00008000U", alloc_fn)
         self.assertIn("u32 alloc_flags = 0U;", alloc_fn)
@@ -75,6 +75,9 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
+                extract_function(
+                    source, "static struct nv_rs_kms_memory *\nkms_alloc_memory_internal("
+                ),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
                 extract_function(source, "static void kms_free_memory("),
             ]
@@ -161,8 +164,14 @@ static inline void ida_free(struct ida *ida, unsigned int id) {
     }
 }
 
+#define pr_warn(...) do { } while (0)
+
 struct page { int dummy; };
 struct sg_table { int dummy; };
+struct nv_rs_modeset_parked_vram {
+    u32 gpu_id; u32 h_client; u64 token; struct list_head link;
+};
+struct nv_rs_modeset_parked_sysmem { int dummy; };
 struct device { int dummy; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
@@ -187,6 +196,8 @@ struct nv_rs_kms_mem_entry {
     u32 unconfirmed_ctxdma_handle;
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
+    struct nv_rs_modeset_parked_vram *vram_park;
+    struct nv_rs_modeset_parked_sysmem *sysmem_park;
     bool exported;
 };
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
@@ -198,6 +209,7 @@ struct nv_rs_kms_device {
     struct list_head mem_list;
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head retained_vram_list;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
 };
@@ -427,6 +439,7 @@ int run_tests(void) {
     memset(&dev, 0, sizeof(dev));
     INIT_LIST_HEAD(&dev.mem_list);
     INIT_LIST_HEAD(&dev.retained_mem_list);
+    INIT_LIST_HEAD(&dev.retained_vram_list);
     ida_init(&dev.fb_slot_ida);
     dev.gpu_id = 0x2900U;
     dev.h_client = 0xc1d00001U;

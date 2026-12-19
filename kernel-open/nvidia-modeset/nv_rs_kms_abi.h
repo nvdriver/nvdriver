@@ -18,8 +18,15 @@ struct module;
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NV_RS_KMS_LUT_MAX_ENTRIES 1024U
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define NV_RS_KMS_ELD_MAX_BYTES    96U
+#define NV_RS_KMS_ABI_VERSION      2U
+#define NV_RS_KMS_OPS_ABI_VERSION  NV_RS_KMS_ABI_VERSION
+
+/* Bitmask returned by nv_rs_kms_ops::get_head_features(). */
+#define NV_RS_KMS_HEAD_FEAT_COLOR_MGMT (1U << 0)
+#define NV_RS_KMS_HEAD_FEAT_VRR        (1U << 1)
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {
@@ -95,12 +102,21 @@ enum nv_rs_kms_connector_type {
 	NV_RS_KMS_CONN_VIRTUAL = 6,
 };
 
+/* Values for nv_rs_kms_connector_info.dp_msa_timing_par_ignored (DPCD 0x00007[6]):
+ * 0 = confirmed false (or non-DP / disconnected), 1 = confirmed true,
+ * 2 = DP/eDP AUX read failed (unknown; DRM preserves last confirmed value while connected). */
+#define NV_RS_KMS_DP_MSA_FALSE   0U
+#define NV_RS_KMS_DP_MSA_TRUE    1U
+#define NV_RS_KMS_DP_MSA_UNKNOWN 2U
+
 struct nv_rs_kms_connector_info {
 	u32 dpy_id;           /* NV0073 display ID bitmask */
 	u32 physical_index;   /* RM connector index or U32_MAX if unavailable */
 	u32 sor_index;
 	u32 possible_heads;   /* Bitmask of heads able to drive this connector */
-	u32 type;             /* enum nv_rs_kms_connector_type */
+	u8  type;             /* enum nv_rs_kms_connector_type */
+	u8  dp_msa_timing_par_ignored; /* NV_RS_KMS_DP_MSA_* (DPCD 0x00007 bit 6) */
+	u8  reserved[2];
 	u8  connected;
 	u8  is_dp_mst;
 	u8  internal;
@@ -142,6 +158,63 @@ struct nv_rs_modeset_dma_buf {
 	 * to the pool only once the buffer is really freed: on a clean teardown, or on a later reclaim
 	 * after the firmware confirmed the client is gone. */
 	bool  retained;
+};
+
+/* Core-owned parking record for an allocator-backed VRAM token whose RM
+ * teardown did not confirm before nvidia_rs_modeset.ko unloads.
+ * Pre-allocated before acquiring a VRAM token so parking at module exit
+ * requires zero allocation and cannot fail even under OOM. */
+struct nv_rs_modeset_parked_vram {
+	u32 gpu_id;
+	u32 h_client;
+	u64 token;
+	struct list_head link;
+};
+
+/* Core-owned parking record for retained sysmem scanout/RM-mirrored backing
+ * (pages, pin token, DMA scatter-gather mapping, and PCI device reference)
+ * whose RM teardown did not confirm before nvidia_rs_modeset.ko unloads.
+ * Pre-allocated per sysmem memory entry so parking at module exit requires
+ * zero allocation and cannot fail even under OOM. */
+struct nv_rs_modeset_parked_sysmem {
+	u32 gpu_id;
+	u32 h_client;
+	struct page **pages;
+	u32 page_count;
+	u64 sysmem_pin_token;
+	struct sg_table *sysmem_dma_sgt;
+	struct device *sysmem_dma_dev;
+	struct list_head link;
+};
+
+/* Core-owned parking record for an unresolved VRR/DSC/power-off display cleanup
+ * parked in nvidia_rs.ko across nvidia_rs_modeset.ko unload/reload when module
+ * exit cannot complete monitor-side teardown (or an unconfirmed RM root still
+ * gates it). Pre-allocated per device cleanup slot so parking at module exit
+ * requires zero allocation and cannot fail even under OOM. */
+struct nv_rs_modeset_parked_root {
+	u32 gpu_id;
+	u32 h_client;
+	struct list_head link;
+};
+
+struct nv_rs_modeset_parked_vrr {
+	u32 gpu_id;
+	u32 h_client; /* 0 = quiesced & ready to adopt/retry; nonzero = gated */
+	u32 head;
+	u32 vrr_head;
+	u32 dpy_id;
+	u32 sor_proto;
+	u8  vrr_pending;
+	u8  power_off_pending;
+	u8  has_vrr_head;
+	u8  vrr_steps;
+	u32 dsc_sink_mask;
+	u32 dsc_fec_mask;
+	u32 dsc_fec_ready_mask;
+	u32 dsc_power_off_mask;
+	struct nv_rs_kms_mode_timings mode;
+	struct list_head link;
 };
 
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
@@ -187,6 +260,8 @@ struct nv_rs_kms_memory {
 	u32 refcount;
 };
 
+struct nv_rs_kms_color_state;
+
 struct nv_rs_kms_head_commit {
 	u32 head;
 	u32 dpy_id;
@@ -194,7 +269,11 @@ struct nv_rs_kms_head_commit {
 	u32 sor_index;
 	u8  enable;
 	u8  tearing;
-	u8  pad[2];
+	u8  vrr_enabled;
+	u8  out_applied;          /* Set to 1 by commit_head iff HW Core/Window work submitted */
+	u8  out_scanout_applied;  /* Set to 1 by commit_head iff effective head state applied (Window commit when primary flip requested, or active head state on Core-only/no-op commits) */
+	u8  out_color_applied;    /* Set to 1 by commit_head iff commit->color was staged and submitted with this commit */
+	u16 vrr_min_hz;           /* Connector EDID VRR min refresh (Hz), 0 if unset */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -217,6 +296,28 @@ struct nv_rs_kms_head_commit {
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	const struct nv_rs_kms_color_state *color;
+};
+
+/* Layout-identical to Linux UAPI struct drm_color_lut (4 x u16 = 8 bytes). */
+struct nv_rs_kms_lut_entry {
+	u16 red;
+	u16 green;
+	u16 blue;
+	u16 reserved;
+};
+
+struct nv_rs_kms_color_state {
+	u32 head;
+	u8  degamma_enabled;
+	u8  gamma_enabled;
+	u8  ctm_enabled;
+	u8  pad;
+	u32 degamma_len;
+	u32 gamma_len;
+	const struct nv_rs_kms_lut_entry *degamma_lut;
+	const struct nv_rs_kms_lut_entry *gamma_lut;
+	s32 ctm_csc[3][4];    /* S15.16 3x4 CSC matrix (column 3 zeroed) */
 };
 
 struct nv_rs_kms_device;
@@ -239,6 +340,9 @@ struct nv_rs_kms_drm_callbacks {
 };
 
 struct nv_rs_kms_ops {
+	u32 abi_version;
+	u32 ops_size;
+
 	u32 (*enumerate_gpus)(u32 *gpu_ids, u32 max_gpus);
 	int (*set_drm_callbacks)(const struct nv_rs_kms_drm_callbacks *cb);
 
@@ -278,7 +382,7 @@ struct nv_rs_kms_ops {
 			    struct nv_rs_kms_memory *mem);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
-			   const struct nv_rs_kms_head_commit *commit);
+			   struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,
@@ -313,12 +417,14 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	u32 (*get_head_features)(struct nv_rs_kms_device *dev, u32 head);
+	int (*set_lut)(struct nv_rs_kms_device *dev,
+		       const struct nv_rs_kms_color_state *color);
+	int (*poll_win_idle)(struct nv_rs_kms_device *dev, u32 head);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
-
-#define NV_RS_KMS_ABI_VERSION      2U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

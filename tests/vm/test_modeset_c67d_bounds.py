@@ -44,7 +44,7 @@ class CoreBoundsTests(unittest.TestCase):
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
         self.assertEqual(len(selected), 4)
-        selects = "\n".join(line for line in commit.splitlines() if "bool is_c67d_plus =" in line)
+        selects = "\n".join(line for line in commit.splitlines() if "bool is_c57d_plus =" in line)
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
@@ -62,7 +62,10 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
 }
 """
         disabled = "static u32 nvdisp_cursor_ctrl_disabled("
-        program = "\n".join((MOCK, defines, function(source, "static u32 nvdisp_cursor_size_code("),
+        c9_plus = "static inline bool nvdisp_core_is_c9_plus("
+        program = "\n".join((MOCK, defines,
+                             function(source, c9_plus) if c9_plus in source else "",
+                             function(source, "static u32 nvdisp_cursor_size_code("),
                              function(source, disabled) if disabled in source else "", cursor, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "record.so"
@@ -71,7 +74,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
             run = ctypes.CDLL(str(lib)).run
             run.argtypes = [ctypes.c_uint32] * 4
             run.restype = ctypes.c_uint32
-            for core in (0xc67d, 0xc77d):
+            for core in (0xc57d, 0xc67d, 0xc77d):
                 for width in (640, 1920, 3840, 16384):
                     for method, expected in [(0x1004, 0x0e), (0x1010, 0x10110000 | (width + 22)),
                                              (0x2030, 0x1014), (0x209c, 0xcf), (0, 0xcf)]:

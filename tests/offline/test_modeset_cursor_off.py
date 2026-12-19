@@ -99,6 +99,7 @@ struct nv_rs_kms_gpu_caps {
 
 struct nv_rs_kms_head_state {
     bool hw_active;
+    bool hw_vrr_enabled;
     u32 cursor_surface_handle;
     u64 hw_cursor_handle_id;
     u32 hw_cursor_w;
@@ -176,9 +177,10 @@ static void nvdisp_pb_kickoff(void *ctrl, u32 put) {
     (void)ctrl; (void)put;
     g_core_kickoffs++;
 }
-static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y) {
-    (void)dev; (void)head; (void)x; (void)y;
+static bool kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y, bool release_elv) {
+    (void)dev; (void)head; (void)x; (void)y; (void)release_elv;
     g_cursor_moves++;
+    return true;
 }
 """
 

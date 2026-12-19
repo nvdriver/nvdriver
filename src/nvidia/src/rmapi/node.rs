@@ -546,7 +546,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// first: the caller must own `hClient` (word 0), and for `NV_ESC_RM_DUP_OBJECT` the
     /// source client must pass the share policy of `Server::dup_resource`. A refused escape
     /// goes through `execute_full`, which returns the status for it.
-    pub fn gsp_forward_allowed(&self, caller: &Caller, escape: u32, top: &[u8]) -> bool {
+    /// Same as [`Self::gsp_forward_allowed`], verifying PID-scoped share grants against
+    /// the calling process's monotonic start time.
+    pub fn gsp_forward_allowed_with_start_time(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        escape: u32,
+        top: &[u8],
+    ) -> bool {
         if top.len() < 4 || !self.server.client_owned_by(word(top, 0), caller) {
             return false;
         }
@@ -554,18 +562,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             0x2a => !(top.len() >= 12 && server::gsp_forwarder_keeps_host_side(word(top, 8))),
             0x34 => {
                 top.len() >= 20
-                    && self
-                        .server
-                        .may_dup_from(caller, word(top, 12), word(top, 16))
+                    && self.server.may_dup_from_with_start_time(
+                        caller,
+                        caller_start_time,
+                        word(top, 12),
+                        word(top, 16),
+                    )
             }
             _ => true,
         }
     }
 
     /// The UVM bridge for stock `nvidia-uvm.ko` names an RM object by handle only: stock passes no control file
-    /// (its "Bug 1624521" TODO). The object gets the RM dup share policy of `Server::may_share` with no control
-    /// file, and it must be on the UVM device's GPU `gpu_id` (0: not known) as `nvGpuOpsDupAddressSpace` and
-    /// `nvGpuOpsVerifyChannel` require (`OTHER_DEVICE_FOUND`).
+    /// (its "Bug 1624521" TODO). The object gets the RM dup share policy of `Server::may_share_with_start_time`
+    /// with no control file, and it must be on the UVM device's GPU `gpu_id` (0: not known) as
+    /// `nvGpuOpsDupAddressSpace` and `nvGpuOpsVerifyChannel` require (`OTHER_DEVICE_FOUND`).
+    #[inline(never)]
+    pub fn uvm_bridge_may_use_with_start_time(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> NvStatus {
+        if let Err(st) =
+            self.server
+                .may_share_with_start_time(caller, caller_start_time, client, handle)
+        {
+            return st;
+        }
+        self.uvm_bridge_on_gpu(client, handle, gpu_id)
+    }
+
     #[inline(never)]
     pub fn uvm_bridge_may_use(
         &self,
@@ -574,10 +603,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if let Err(st) = self.server.may_share(caller, client, handle) {
-            return st;
-        }
-        self.uvm_bridge_on_gpu(client, handle, gpu_id)
+        self.uvm_bridge_may_use_with_start_time(caller, 0, client, handle, gpu_id)
     }
 
     fn uvm_bridge_on_gpu(&self, client: u32, handle: u32, gpu_id: u32) -> NvStatus {
@@ -588,8 +614,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
-    /// `uvm_bridge_may_use` at dup time, and the identity the bridge stores with the handle: the caller and
-    /// the creator pid of `client`.
+    /// `uvm_bridge_may_use_with_start_time` at dup time, and the identity the bridge stores with
+    /// the handle: the caller `(pid, start_time, admin)` and the creator `(pid, start_time)` of
+    /// `client`.
+    #[inline(never)]
+    pub fn uvm_bridge_owner_with_start_time(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> Result<crate::uvm::interface_dispatch::BridgeOwner, NvStatus> {
+        let st = self.uvm_bridge_may_use_with_start_time(
+            caller,
+            caller_start_time,
+            client,
+            handle,
+            gpu_id,
+        );
+        if st != status::OK {
+            return Err(st);
+        }
+        let (client_pid, client_start_time) =
+            self.server.client_pid_identity(client).unwrap_or((0, 0));
+        Ok(crate::uvm::interface_dispatch::BridgeOwner {
+            pid: caller.pid,
+            start_time: caller_start_time,
+            admin: caller.admin,
+            client_pid,
+            client_start_time,
+            object_id: self
+                .server
+                .resource_instance_id(client, handle)
+                .unwrap_or(0),
+        })
+    }
+
     #[inline(never)]
     pub fn uvm_bridge_owner(
         &self,
@@ -598,24 +659,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> Result<crate::uvm::interface_dispatch::BridgeOwner, NvStatus> {
-        let st = self.uvm_bridge_may_use(caller, client, handle, gpu_id);
-        if st != status::OK {
-            return Err(st);
-        }
-        Ok(crate::uvm::interface_dispatch::BridgeOwner {
-            pid: caller.pid,
-            admin: caller.admin,
-            client_pid: self.server.client_pid(client).unwrap_or(0),
-            object_id: self
-                .server
-                .resource_instance_id(client, handle)
-                .unwrap_or(0),
-        })
+        self.uvm_bridge_owner_with_start_time(caller, 0, client, handle, gpu_id)
     }
 
     /// The re-check at each later use of a stored bridge handle. The client may have been freed and
-    /// its handles re-created by another user, so the client must still have the dup-time creator pid, and
-    /// the dup-time caller must still pass `uvm_bridge_may_use`.
+    /// its handles re-created by another user or reused PID, so the client must still have the
+    /// dup-time creator `(pid, start_time)`, and the dup-time caller must still pass
+    /// `uvm_bridge_may_use_with_start_time`.
     #[inline(never)]
     pub fn uvm_bridge_recheck(
         &self,
@@ -624,7 +674,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if self.server.client_pid(client) != Some(owner.client_pid) {
+        if self.server.client_pid_identity(client)
+            != Some((owner.client_pid, owner.client_start_time))
+        {
             return status::OBJECT_NOT_FOUND;
         }
         if owner.object_id != 0
@@ -639,12 +691,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_access: 0,
             pinned: false,
         };
-        self.uvm_bridge_may_use(&caller, client, handle, gpu_id)
+        self.uvm_bridge_may_use_with_start_time(&caller, owner.start_time, client, handle, gpu_id)
     }
 
     /// Teardown (unset page directory, stop channel): the stored handle must still name the same
-    /// object (dup-time creator pid of the client, object on `gpu_id`). The share policy is not checked: a
-    /// revoked share must not stop UVM from undoing what it did to that object.
+    /// object (dup-time creator `(pid, start_time)` of the client, object on `gpu_id`). The share
+    /// policy is not checked: a revoked share must not stop UVM from undoing what it did to that
+    /// object.
     #[inline(never)]
     pub fn uvm_bridge_same_object(
         &self,
@@ -653,7 +706,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if self.server.client_pid(client) != Some(owner.client_pid) {
+        if self.server.client_pid_identity(client)
+            != Some((owner.client_pid, owner.client_start_time))
+        {
             return status::OBJECT_NOT_FOUND;
         }
         if owner.object_id != 0
@@ -662,6 +717,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::OBJECT_NOT_FOUND;
         }
         self.uvm_bridge_on_gpu(client, handle, gpu_id)
+    }
+
+    pub fn gsp_forward_allowed(&self, caller: &Caller, escape: u32, top: &[u8]) -> bool {
+        self.gsp_forward_allowed_with_start_time(caller, 0, escape, top)
     }
 
     /// The driver's active version store: the isolated one of a unit test, else the global one.
@@ -1357,6 +1416,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let dst_parent_in_classes = self.classes.find(dst_client, dst_parent).is_some();
         let validated = match self.server.validate_dup(
             caller,
+            os.current_process_start_time(),
             dst_client,
             dst_parent,
             dst_parent_in_classes,
@@ -1452,8 +1512,72 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Authorizes `req_caller` (the requesting userspace process) against RM's
+    /// ownership/sharing policy (`Server::may_share`) and atomically duplicates a
+    /// `Kind::SemaphoreSurface` (`0x00da`) handle `(src_client, src_handle)` into
+    /// the kernel modeset client `(dst_client, dst_parent, dst_handle)`.
+    ///
+    /// Evaluating `req_caller` before invoking `dup_object` as `KERNEL_MODESET_OWNER`
+    /// prevents render-node callers from aliasing another process's live semaphore
+    /// surface by guessing numeric `(hClient, hObject)` handles, and eliminates any
+    /// TOCTOU gap between authorization and duplication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dup_semsurf_for_modeset(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        req_caller: &Caller,
+        gpu_id: u32,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> NvStatus {
+        if dst_client == 0
+            || dst_parent == 0
+            || dst_handle == 0
+            || src_client == 0
+            || src_handle == 0
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        let req_start_time = os.current_process_start_time();
+        if let Err(st) = self.server.may_share_with_start_time(
+            req_caller,
+            req_start_time,
+            src_client,
+            src_handle,
+        ) {
+            return st;
+        }
+        let Some(src_entry) = self.classes.find(src_client, src_handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if src_entry.kind != Kind::SemaphoreSurface {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        if gpu_id != 0 && src_entry.gpu_id != 0 && src_entry.gpu_id != gpu_id {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        let mut top = [0u8; 28];
+        set_word(&mut top, 0, dst_client);
+        set_word(&mut top, 4, dst_parent);
+        set_word(&mut top, 8, dst_handle);
+        set_word(&mut top, 12, src_client);
+        set_word(&mut top, 16, src_handle);
+        let modeset_caller = Caller {
+            owner: super::server::KERNEL_MODESET_OWNER,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        self.dup_object(os, engine, &modeset_caller, &mut top)
+    }
+
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`, NVOS57_PARAMETERS): records/validates share policy.
-    fn share_object(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
+    fn share_object(&mut self, os: &dyn OsMemory, caller: &Caller, top: &[u8]) -> NvStatus {
         let client = word(top, 0);
         let handle = word(top, 4);
         // RS_SHARE_POLICY at offset +8: target (u32 @ +8), accessMask (u32 @ +12),
@@ -1462,8 +1586,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
         let action = ((type_action >> 16) & 0xff) as u16;
-        self.server
-            .share_resource(caller, client, handle, target, share_type, action)
+        let target_start_time = if share_type == 4 && (action & 0x1) == 0 && target != 0 {
+            os.pid_start_time(target)
+        } else {
+            Some(0)
+        };
+        self.server.share_resource_with_start_time(
+            caller,
+            client,
+            handle,
+            target,
+            target_start_time,
+            share_type,
+            action,
+        )
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
@@ -4874,7 +5010,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             escape::RM_DUP_OBJECT => self.dup_object(os, engine, caller, top),
-            escape::RM_SHARE => self.share_object(caller, top),
+            escape::RM_SHARE => self.share_object(os, caller, top),
             escape::RM_MAP_MEMORY => self.map_memory(os, caller, top),
             escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top),
             0x57 => self.map_memory_dma(os, engine, caller, top),

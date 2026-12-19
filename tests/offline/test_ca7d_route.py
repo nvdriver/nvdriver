@@ -62,7 +62,7 @@ struct nv_rs_kms_device {
     void *disp_bar0;
     bool hw_channels_ready, dp_uhbr_capable, unplugged;
     u32 num_heads;
-    struct {bool hw_active, hw_detach_pending; u32 hw_dpy_id;} heads[4];
+    struct {bool hw_active, hw_detach_pending, hw_boot_route_restored; u32 hw_dpy_id;} heads[4];
 };
 static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *dev, u32 dpy)
 {
@@ -105,6 +105,9 @@ int main(void)
             d.heads[head].hw_detach_pending = true;
             assert(ca_check_route(&d, BIT(24), side) == -EINVAL);
             d.heads[head].hw_detach_pending = false;
+            d.heads[head].hw_boot_route_restored = true;
+            assert(ca_check_route(&d, BIT(24), side) == -EINVAL);
+            d.heads[head].hw_boot_route_restored = false;
             d.heads[head].hw_active = false;
             d.unplugged = true;
             assert(ca_check_route(&d, BIT(24), side) == 0);
@@ -133,6 +136,9 @@ int main(void)
     d.heads[3].hw_detach_pending = true;
     assert(!ca_can_switch_sst(&d));
     d.heads[3].hw_detach_pending = false;
+    d.heads[3].hw_boot_route_restored = true;
+    assert(!ca_can_switch_sst(&d));
+    d.heads[3].hw_boot_route_restored = false;
     r[0x300/4] = 0x801;
     assert(!ca_can_switch_sst(&d));
     r[0x320/4] = 0x902;

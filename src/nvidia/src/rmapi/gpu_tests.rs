@@ -8935,8 +8935,21 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: u64,
         sem_buf: [u8; 4096],
         unmapped_io: u32,
+        cur_start_time: u64,
+        pid_starts: [(u32, u64); 4],
     }
     impl OsMemory for TestOs {
+        fn current_process_start_time(&self) -> u64 {
+            self.cur_start_time
+        }
+        fn pid_start_time(&self, pid: u32) -> Option<u64> {
+            for &(p, st) in &self.pid_starts {
+                if p == pid && st != 0 {
+                    return Some(st);
+                }
+            }
+            None
+        }
         fn alloc_pages(
             &mut self,
             _: u32,
@@ -9093,6 +9106,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: 0,
         sem_buf: [0u8; 4096],
         unmapped_io: 0,
+        cur_start_time: 100,
+        pid_starts: [(4242, 1001), (9999, 3003), (0, 0), (0, 0)],
     };
     let mut engine = NoEngine;
     let mut writes = UserWrites::default();
@@ -9266,6 +9281,426 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         &mut writes,
     );
     assert_eq!(u32::from_le_bytes(dup_top[24..28].try_into().unwrap()), 0);
+
+    // Verify `dup_semsurf_for_modeset` enforces requester RM ownership/sharing policy
+    // bound to process instance `(pid, start_time)` across TGID reuse:
+    let owner_proc = Caller {
+        owner: 77,
+        pid: 4242,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    os.cur_start_time = 1001;
+    let mut oclient_top = [0u8; 32];
+    oclient_top[12..16].copy_from_slice(&escape::ROOT_CLIENT_CLASS.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        owner_proc,
+        escape::RM_ALLOC,
+        &mut oclient_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(oclient_top[28..32].try_into().unwrap()),
+        0
+    );
+    let oclient = u32::from_le_bytes(oclient_top[8..12].try_into().unwrap());
+    let mut odev_p = device_block(oclient);
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            oclient,
+            oclient,
+            0x301,
+            CLASS_DEVICE,
+            &mut odev_p,
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            oclient,
+            0x301,
+            0x302,
+            CLASS_SUBDEVICE,
+            &mut [0; 4],
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            oclient,
+            0x301,
+            0x303,
+            memory::CLASS_SYSTEM,
+            &mut sys_p,
+            &mut writes
+        ),
+        0
+    );
+    let mut oss_p = [0u8; 16];
+    oss_p[0..4].copy_from_slice(&0x303u32.to_le_bytes());
+    oss_p[4..8].copy_from_slice(&0x303u32.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            oclient,
+            0x302,
+            0x304,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut oss_p,
+            &mut writes
+        ),
+        0
+    );
+    let other_proc = Caller {
+        owner: u64::MAX,
+        pid: 9999,
+        admin: false,
+        gpu_access: 0,
+        pinned: false,
+    };
+    let same_pid_req = Caller {
+        owner: u64::MAX,
+        pid: 4242,
+        admin: false,
+        gpu_access: 0,
+        pinned: false,
+    };
+    // 1. Unprivileged different-PID caller is denied and no modeset handle is created.
+    os.cur_start_time = 3003;
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &other_proc,
+            0x0100,
+            kclient,
+            0x202,
+            0x250,
+            oclient,
+            0x304
+        ),
+        status::INSUFFICIENT_PERMISSIONS
+    );
+    assert!(node.classes.find(kclient, 0x250).is_none());
+    // 1b. Reused allocator TGID (pid=4242, new start_time=2002 != 1001) is denied!
+    os.cur_start_time = 2002;
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &same_pid_req,
+            0x0100,
+            kclient,
+            0x202,
+            0x250,
+            oclient,
+            0x304
+        ),
+        status::INSUFFICIENT_PERMISSIONS
+    );
+    assert!(node.classes.find(kclient, 0x250).is_none());
+    // 2. Non-SemaphoreSurface handle (0x303 Memory) and wrong GPU ID are rejected.
+    os.cur_start_time = 1001;
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &same_pid_req,
+            0x0100,
+            kclient,
+            0x202,
+            0x250,
+            oclient,
+            0x303
+        ),
+        status::INVALID_OBJECT_HANDLE
+    );
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &same_pid_req,
+            0x0200,
+            kclient,
+            0x202,
+            0x250,
+            oclient,
+            0x304
+        ),
+        status::INVALID_OBJECT_HANDLE
+    );
+    // 3. Original allocating process instance (pid=4242, start_time=1001) succeeds cleanly.
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &same_pid_req,
+            0x0100,
+            kclient,
+            0x202,
+            0x250,
+            oclient,
+            0x304
+        ),
+        status::OK
+    );
+    assert!(node.classes.find(kclient, 0x250).is_some());
+    // 4a. Sharing to a dead/absent PID (7777 not in os.pid_starts) is rejected.
+    let mut dead_share = [0u8; 24];
+    dead_share[0..4].copy_from_slice(&oclient.to_le_bytes());
+    dead_share[4..8].copy_from_slice(&0x304u32.to_le_bytes());
+    dead_share[8..12].copy_from_slice(&7777u32.to_le_bytes());
+    dead_share[16..18].copy_from_slice(&4u16.to_le_bytes());
+    dead_share[18] = 0;
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        owner_proc,
+        escape::RM_SHARE,
+        &mut dead_share,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(dead_share[20..24].try_into().unwrap()),
+        status::INVALID_ARGUMENT.0
+    );
+    // 4b. After explicit NV_ESC_RM_SHARE (PID=9999, live start_time=3003), live grantee succeeds,
+    // while a later process reusing PID=9999 with start_time=4004 is denied!
+    let mut share_top = [0u8; 24];
+    share_top[0..4].copy_from_slice(&oclient.to_le_bytes());
+    share_top[4..8].copy_from_slice(&0x304u32.to_le_bytes());
+    share_top[8..12].copy_from_slice(&9999u32.to_le_bytes()); // target PID
+    share_top[16..18].copy_from_slice(&4u16.to_le_bytes()); // RS_SHARE_TYPE_PID
+    share_top[18] = 0; // action 0 = plain share (RS_SHARE_ACTION_FLAG_REVOKE = bit 0)
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        owner_proc,
+        escape::RM_SHARE,
+        &mut share_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(share_top[20..24].try_into().unwrap()), 0);
+    os.cur_start_time = 4004; // Reused TGID 9999 after original grantee exited
+    os.pid_starts[1] = (9999, 4004);
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &other_proc,
+            0x0100,
+            kclient,
+            0x202,
+            0x251,
+            oclient,
+            0x304
+        ),
+        status::INSUFFICIENT_PERMISSIONS
+    );
+    assert!(node.classes.find(kclient, 0x251).is_none());
+    os.cur_start_time = 3003; // Original grantee process instance
+    os.pid_starts[1] = (9999, 3003);
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &other_proc,
+            0x0100,
+            kclient,
+            0x202,
+            0x251,
+            oclient,
+            0x304
+        ),
+        status::OK
+    );
+    assert!(node.classes.find(kclient, 0x251).is_some());
+    // Free temporary auth-test handles so the remainder of the test has full slot capacity.
+    for (who, cli, par, h) in [
+        (kern, kclient, 0x202u32, 0x251u32),
+        (kern, kclient, 0x202u32, 0x250u32),
+        (owner_proc, oclient, 0u32, oclient),
+    ] {
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cli.to_le_bytes());
+        free_top[4..8].copy_from_slice(&par.to_le_bytes());
+        free_top[8..12].copy_from_slice(&h.to_le_bytes());
+        exec(
+            &mut node,
+            &mut os,
+            &mut engine,
+            who,
+            escape::RM_FREE,
+            &mut free_top,
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(u32::from_le_bytes(free_top[12..16].try_into().unwrap()), 0);
+    }
+
+    // 5. Clients allocated via NV_ESC_RM_ALLOC_OBJECT (0x28, NVOS05_PARAMETERS, class 0x41)
+    // ALSO bind pid_start_time at creation so reused TGIDs are denied cleanly.
+    os.cur_start_time = 5005;
+    let mut obj_cli_top = [0u8; 20];
+    obj_cli_top[12..16].copy_from_slice(&escape::ROOT_CLIENT_CLASS.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        owner_proc,
+        escape::RM_ALLOC_OBJECT,
+        &mut obj_cli_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(obj_cli_top[16..20].try_into().unwrap()),
+        0
+    );
+    let obj_client = u32::from_le_bytes(obj_cli_top[8..12].try_into().unwrap());
+    let mut obj_dev_p = device_block(obj_client);
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            obj_client,
+            obj_client,
+            0x401,
+            CLASS_DEVICE,
+            &mut obj_dev_p,
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            obj_client,
+            0x401,
+            0x402,
+            CLASS_SUBDEVICE,
+            &mut [0; 4],
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            obj_client,
+            0x401,
+            0x403,
+            memory::CLASS_SYSTEM,
+            &mut sys_p,
+            &mut writes
+        ),
+        0
+    );
+    let mut obj_ss_p = [0u8; 16];
+    obj_ss_p[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+    obj_ss_p[4..8].copy_from_slice(&0x403u32.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            obj_client,
+            0x402,
+            0x404,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut obj_ss_p,
+            &mut writes
+        ),
+        0
+    );
+    // Reused TGID (pid=4242, start_time=6006 != 5005) is denied:
+    os.cur_start_time = 6006;
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &same_pid_req,
+            0x0100,
+            kclient,
+            0x202,
+            0x252,
+            obj_client,
+            0x404
+        ),
+        status::INSUFFICIENT_PERMISSIONS
+    );
+    // Original allocating instance (pid=4242, start_time=5005) succeeds:
+    os.cur_start_time = 5005;
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &same_pid_req,
+            0x0100,
+            kclient,
+            0x202,
+            0x252,
+            obj_client,
+            0x404
+        ),
+        status::OK
+    );
+    assert!(node.classes.find(kclient, 0x252).is_some());
+    for (who, cli, par, h) in [
+        (kern, kclient, 0x202u32, 0x252u32),
+        (owner_proc, obj_client, 0u32, obj_client),
+    ] {
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cli.to_le_bytes());
+        free_top[4..8].copy_from_slice(&par.to_le_bytes());
+        free_top[8..12].copy_from_slice(&h.to_le_bytes());
+        exec(
+            &mut node,
+            &mut os,
+            &mut engine,
+            who,
+            escape::RM_FREE,
+            &mut free_top,
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(u32::from_le_bytes(free_top[12..16].try_into().unwrap()), 0);
+    }
 
     let mut ctrl_top = [0u8; 32];
     ctrl_top[0..4].copy_from_slice(&kclient.to_le_bytes());
@@ -13594,8 +14029,10 @@ fn uvm_bridge_recheck_refuses_a_reused_client_handle() {
         owner,
         BridgeOwner {
             pid: 77,
+            start_time: 0,
             admin: false,
             client_pid: 77,
+            client_start_time: 0,
             object_id: node.server.resource_instance_id(client, device).unwrap(),
         }
     );
@@ -13709,8 +14146,10 @@ fn uvm_bridge_teardown_check_survives_a_revoked_share() {
     let orig_id = node.server.resource_instance_id(client, device).unwrap();
     let revoked = BridgeOwner {
         pid: 99,
+        start_time: 0,
         admin: false,
         client_pid: 77,
+        client_start_time: 0,
         object_id: orig_id,
     };
     assert_ne!(
@@ -13778,6 +14217,190 @@ fn uvm_bridge_teardown_check_survives_a_revoked_share() {
         node.uvm_bridge_same_object(revoked, client, device, gpu),
         status::OBJECT_NOT_FOUND,
         "teardown must reject a same-creator replacement object reusing the handle"
+    );
+}
+
+#[test]
+fn uvm_bridge_owner_preserves_nonzero_start_time_and_rejects_reused_pid() {
+    use crate::rmapi::{channel, memory};
+    use nv_rs_abi::NvStatus;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let gpu = v100(0).card.gpu_id;
+    let user_a = Caller {
+        pid: 77,
+        ..caller(31, false, 1)
+    };
+    let bridge = |pid, admin| Caller {
+        owner: u64::MAX,
+        pid,
+        admin,
+        gpu_access: 0,
+        pinned: false,
+    };
+    let mut engine = channel::NoEngine;
+    // Allocate a client with a nonzero process start time (matching real Linux tasks).
+    struct TimedOs(u64);
+    impl memory::OsMemory for TimedOs {
+        fn current_process_start_time(&self) -> u64 {
+            self.0
+        }
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: memory::OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: memory::OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: memory::OsToken) {}
+        fn user_map(
+            &mut self,
+            _: memory::OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: memory::OsToken, _: u64) {}
+        fn match_offset(&mut self, _: memory::OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &memory::MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: bool,
+        ) -> Result<memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: memory::OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: memory::OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn map_video_scatter(
+            &mut self,
+            _: u32,
+            _: &[memory::Extent],
+            _: i32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
+    let start_a = 987_654_321u64;
+    let mut timed = TimedOs(start_a);
+    let mut req = [0u8; 0x30];
+    assert_eq!(
+        node.execute_full(
+            &mut timed,
+            &mut engine,
+            &Call {
+                caller: user_a,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &mut req,
+            &mut [],
+            &mut [],
+            &mut crate::rmapi::client::UserWrites::default(),
+        ),
+        0
+    );
+    assert_eq!(word(&req, 40), 0);
+    let client = word(&req, 8);
+    let mut dev_params = device_block(client);
+    let mut dev_req = [0u8; 0x30];
+    dev_req[0..4].copy_from_slice(&client.to_le_bytes());
+    dev_req[4..8].copy_from_slice(&client.to_le_bytes());
+    dev_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    dev_req[16..24].copy_from_slice(&(dev_params.as_mut_ptr() as u64).to_le_bytes());
+    dev_req[24..28].copy_from_slice(&(dev_params.len() as u32).to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut timed,
+            &mut engine,
+            &Call {
+                caller: user_a,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &mut dev_req,
+            &mut dev_params,
+            &mut [],
+            &mut crate::rmapi::client::UserWrites::default(),
+        ),
+        0
+    );
+    assert_eq!(word(&dev_req, 40), 0);
+    let device = word(&dev_req, 8);
+
+    // Zero start time (stale wrapper) or reused PID with a different start time must fail.
+    assert_eq!(
+        node.uvm_bridge_owner_with_start_time(&bridge(77, false), 0, client, device, gpu),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        node.uvm_bridge_owner_with_start_time(&bridge(77, false), start_a + 1, client, device, gpu),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // Exact same process instance succeeds at dup time and on later recheck/teardown.
+    let owner = node
+        .uvm_bridge_owner_with_start_time(&bridge(77, false), start_a, client, device, gpu)
+        .expect("matching process start_time must authorize UVM bridge import");
+    assert_eq!(owner.start_time, start_a);
+    assert_eq!(owner.client_start_time, start_a);
+    assert_eq!(
+        node.uvm_bridge_recheck(owner, client, device, gpu),
+        status::OK
+    );
+    assert_eq!(
+        node.uvm_bridge_same_object(owner, client, device, gpu),
+        status::OK
+    );
+    // Mutating stored client_start_time fails both recheck and teardown.
+    let wrong_client_start = crate::uvm::interface_dispatch::BridgeOwner {
+        client_start_time: start_a + 1,
+        ..owner
+    };
+    assert_eq!(
+        node.uvm_bridge_recheck(wrong_client_start, client, device, gpu),
+        status::OBJECT_NOT_FOUND
+    );
+    assert_eq!(
+        node.uvm_bridge_same_object(wrong_client_start, client, device, gpu),
+        status::OBJECT_NOT_FOUND
     );
 }
 

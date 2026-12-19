@@ -269,15 +269,16 @@ static void __exit nvidia_rs_exit(void)
     nv_rs_pci_driver_unregister();
     nv_rs_sriov_reveal_exit();
     nv_rs_uvm_node_exit();
+    /* The PCI devices and their GSP-RM sessions are gone and their stop verdicts are
+     * recorded; drain parked display DMA buffers and VRAM tokens while RMAPI node state
+     * is still live so nv_rs_modeset_vram_free() can release quiesced VRAM allocations. */
+    nv_rs_modeset_dma_drain();
     nv_rs_rmapi_node_exit();
     nv_rs_event_workqueue_destroy();
     /* No retained delayed item can coexist with module exit: each owns a pin.
      * Join a last worker that has put its pin but has not returned yet. */
     nv_rs_file_cleanup_queue_destroy(&nv_rs_file_cleanup_queue);
     drain_software_manager();
-    /* The GPU and its GSP-RM sessions are gone by now, so a parked notifier buffer can no longer
-     * be owned by the firmware: this is the point where the last of them goes back. */
-    nv_rs_modeset_dma_drain();
     kfree(nv_rs_device_state);
     /* Read after teardown: healthy contexts have closed and returned their
      * tokens, so a non-zero count is exactly what no longer has an owner. */

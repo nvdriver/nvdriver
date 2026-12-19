@@ -630,8 +630,10 @@ pub enum UvmChannelState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BridgeOwner {
     pub pid: u32,
+    pub start_time: u64,
     pub admin: bool,
     pub client_pid: u32,
+    pub client_start_time: u64,
     /// Monotonic RM resource `instance_id` captured at dup time so handle reuse
     /// (even by the same creator process) cannot match a replacement object.
     pub object_id: u64,
@@ -4249,8 +4251,10 @@ mod tests {
         let other = reg.device_create(session, &uuid).unwrap();
         let owner = BridgeOwner {
             pid: 41,
+            start_time: 0,
             admin: false,
             client_pid: 27,
+            client_start_time: 0,
             object_id: 0,
         };
         let (client, object, pin) = (0x123, 0x234, 0x345);
@@ -5860,8 +5864,10 @@ mod tests {
         let d0 = reg.device_create(sess, &uuid0).unwrap();
         let owner = BridgeOwner {
             pid: 77,
+            start_time: 0,
             admin: false,
             client_pid: 77,
+            client_start_time: 0,
             object_id: 0,
         };
         let refused = crate::uvm::status::OTHER_DEVICE_FOUND;

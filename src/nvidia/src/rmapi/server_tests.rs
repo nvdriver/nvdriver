@@ -789,10 +789,58 @@ fn may_share_follows_the_dup_share_policy() {
         server.may_share(&stranger, root, 0x200),
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
-    // Invalid action, zero-PID share, and unsupported share_type must never fall through to shared_all.
+    // Process-instance binding across TGID reuse (allocator + RS_SHARE_TYPE_PID):
+    server.set_client_pid_start_time(root, 1_000_000);
+    assert_eq!(
+        server.may_share_with_start_time(&same_pid, 1_000_000, root, 0x200),
+        Ok(())
+    );
+    // Different start time with the same numeric TGID (reused after allocator exited) is denied.
+    assert_eq!(
+        server.may_share_with_start_time(&same_pid, 2_000_000, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // Sharing to a non-existent/dead PID (start_time = None) is rejected.
+    assert_eq!(
+        server.share_resource_with_start_time(&CALLER, root, 0x200, 99, None, 4, 0),
+        status::INVALID_ARGUMENT
+    );
+    // Sharing to a live PID binds the grant to its start_time; TGID reuse is denied.
+    assert_eq!(
+        server.share_resource_with_start_time(&CALLER, root, 0x200, 99, Some(3_000_000), 4, 0),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share_with_start_time(&stranger, 3_000_000, root, 0x200),
+        Ok(())
+    );
+    assert_eq!(
+        server.may_share_with_start_time(&stranger, 4_000_000, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share_with_start_time(&stranger, 3_000_000, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // Restore default start_time=0 for remaining legacy checks below.
+    server.set_client_pid_start_time(root, 0);
+    // Invalid action, zero-PID share, and unsupported share_type must never fall through to shared_all
+    // or install a PID grant with a zero start_time.
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 0, 1, 8),
         status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource_with_start_time(&CALLER, root, 0x200, 99, None, 4, 8),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.may_share(&stranger, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
     );
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 0, 4, 0),
@@ -1373,4 +1421,79 @@ fn lce_shim_info_needs_no_administrator_under_the_580_interface_only() {
     set_thread_override(Some(Abi::Gmc));
     assert!(!unprivileged_since_r615(LCE_SHIM_INFO));
     set_thread_override(None);
+}
+
+#[test]
+fn debugger_alloc_matches_caller_start_time_and_rejects_reused_pid() {
+    struct TimedObjects(u64);
+    impl Objects for TimedObjects {
+        fn current_process_start_time(&self) -> u64 {
+            self.0
+        }
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, _: &ObjectRef) {}
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::OK
+        }
+    }
+
+    let mut server = Server::<4, 64>::new();
+    let mut objects = TimedObjects(11_111);
+    let client_a = Caller {
+        owner: 10,
+        pid: 4242,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let client_b = Caller {
+        owner: 11,
+        pid: 4242,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let app = subdevice_tree(&mut server, &mut objects, &client_a);
+    let dbg_client = subdevice_tree(&mut server, &mut objects, &client_b);
+    let mut params = [0u8; 12];
+    params[4..8].copy_from_slice(&app.to_le_bytes());
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+
+    // Same process instance (same PID + same nonzero start time) across two control clients succeeds.
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &client_b,
+        (dbg_client, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::OK);
+
+    // Reused PID with a different process start time is refused.
+    objects.0 = 22_222;
+    let reused_pid_caller = Caller {
+        owner: 12,
+        pid: 4242,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let reused_client = subdevice_tree(&mut server, &mut objects, &reused_pid_caller);
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &reused_pid_caller,
+        (reused_client, 0x100, 0x201, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::INSUFFICIENT_PERMISSIONS);
+    assert!(server.object(reused_client, 0x201).is_none());
 }

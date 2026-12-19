@@ -19827,8 +19827,10 @@ mod tests {
             }
             nv_rs_core::uvm::interface_dispatch::BridgeOwner {
                 pid: 0,
+                start_time: 0,
                 admin: true,
                 client_pid: 0,
+                client_start_time: 0,
                 object_id: 0,
             }
         }

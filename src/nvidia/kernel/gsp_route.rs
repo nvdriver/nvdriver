@@ -9573,7 +9573,7 @@ fn schedule_engine_events_now() {
 /// Registers a KMS-owned `0x00da` SemaphoreSurface handle into the lock-decoupled fast table.
 /// Caller holds `nv_rs_rmapi_lock`.
 #[inline(never)]
-fn register_fast_semsurf(node: &Node, client: u32, handle: u32) {
+pub(crate) fn register_fast_semsurf(node: &Node, client: u32, handle: u32) {
     if client == 0 || handle == 0 {
         return;
     }
@@ -10847,9 +10847,7 @@ pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
     );
 }
 
-/// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read` (wired once PR #1233 merges).
-#[cfg(test)]
-#[allow(dead_code)]
+/// Lock-decoupled fast path for `nv_rs_modeset_read_semsurf`.
 #[inline(never)]
 pub(crate) fn fast_semsurf_read(
     h_client: u32,
@@ -10859,7 +10857,6 @@ pub(crate) fn fast_semsurf_read(
     fast_semsurf_read_with(h_client, h_semsurf, index, &mut AllocLockedSemMem)
 }
 
-#[cfg(test)]
 #[inline(never)]
 fn fast_semsurf_read_with(
     h_client: u32,
