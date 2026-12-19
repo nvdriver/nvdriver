@@ -239,6 +239,7 @@ where
             status::OK
         }
         NVPCF_SUBFUNC_GET_POWER_MODE_INFO => {
+            set::u32(params, 0x360, 0);
             idx::zero(&mut scratch_out[..NVPCF_DSM_POWER_MODE_LEN]);
             let Some(out_len) = dsm_eval(
                 NVPCF_DSM_FUNC_GET_POWER_MODE_INFO,
@@ -493,17 +494,25 @@ pub struct LaptopTgpGuard {
     applied_mw: u32,
     /// True if a prior `0x2080_e61e` write had an ambiguous post-publication outcome.
     uncertain: bool,
+    /// True when an unconfirmed teardown baseline was carried over and must be restored before
+    /// any new override target is applied on this runtime.
+    carried_restore_pending: bool,
 }
 
 impl LaptopTgpGuard {
     #[inline]
     pub const fn is_active(&self) -> bool {
-        self.applied_mw != 0 || self.uncertain
+        self.applied_mw != 0 || self.uncertain || self.carried_restore_pending
     }
 
     #[inline]
     pub const fn has_saved_orig(&self) -> bool {
         self.saved_orig_mw != 0
+    }
+
+    #[inline]
+    pub const fn has_carried_restore(&self) -> bool {
+        self.carried_restore_pending
     }
 
     /// Records the original arbiter limit read before the first override write.
@@ -518,8 +527,8 @@ impl LaptopTgpGuard {
         }
     }
 
-    /// Marks an uncertain active override with a pre-existing baseline carried over across a
-    /// teardown whose restore could not be confirmed, ensuring the next bring-up restores it.
+    /// Marks a pending restore of a pre-existing baseline carried over across a teardown whose
+    /// rollback could not be confirmed; forces confirmed restoration before any new apply.
     #[inline]
     pub fn restore_carried_baseline(&mut self, orig_mw: u32) {
         self.saved_orig_mw = if orig_mw != 0 {
@@ -528,6 +537,7 @@ impl LaptopTgpGuard {
             PMGR_LIMIT_RESET_MW
         };
         self.uncertain = true;
+        self.carried_restore_pending = true;
     }
 
     #[inline]
@@ -549,6 +559,11 @@ impl LaptopTgpGuard {
         requested_mw: u32,
         envelope: TgpPolicyEnvelope,
     ) -> LaptopTgpAction {
+        if self.carried_restore_pending {
+            return LaptopTgpAction::Restore {
+                restore_mw: self.restore_value(),
+            };
+        }
         if !allow_override || !is_mobile || !ac_online || requested_mw == 0 {
             if self.is_active() {
                 return LaptopTgpAction::Restore {
@@ -589,6 +604,7 @@ impl LaptopTgpGuard {
         self.applied_mw = 0;
         self.saved_orig_mw = 0;
         self.uncertain = false;
+        self.carried_restore_pending = false;
     }
 
     #[inline]
@@ -752,8 +768,8 @@ mod tests {
         assert_eq!(params[0x35d], 0x20);
         assert_eq!(get::u32(&params, 0x360), Some(1));
 
-        // Invalid power mode table must leave bValid clear (0).
-        set::u32(&mut params, 0x360, 0);
+        // Reusing params with bValid=1 on an invalid power mode table must clear bValid to 0.
+        assert_eq!(get::u32(&params, 0x360), Some(1));
         let pm_bad = handle_nvpcf_013b(
             &mut params,
             true,
@@ -870,11 +886,19 @@ mod tests {
             }
         );
 
-        // Carried-over baseline from an unconfirmed teardown forces restore even when opted out.
+        // Carried-over baseline from an unconfirmed teardown forces Restore FIRST even on AC
+        // with opt-in and a nonzero target, then allows Apply after restore confirms.
         let mut carried = LaptopTgpGuard::default();
         carried.restore_carried_baseline(115_000);
         assert!(carried.is_active());
         assert!(carried.has_saved_orig());
+        assert!(carried.has_carried_restore());
+        assert_eq!(
+            carried.plan(true, true, true, 140_000, env),
+            LaptopTgpAction::Restore {
+                restore_mw: 115_000
+            }
+        );
         assert_eq!(
             carried.plan(false, true, true, 0, env),
             LaptopTgpAction::Restore {
@@ -886,6 +910,12 @@ mod tests {
             LaptopTgpAction::Restore {
                 restore_mw: 115_000
             }
+        );
+        carried.on_restore_ok();
+        assert!(!carried.has_carried_restore());
+        assert_eq!(
+            carried.plan(true, true, true, 140_000, env),
+            LaptopTgpAction::Apply { target_mw: 140_000 }
         );
 
         // Arbiter request/reply codecs.
