@@ -54,6 +54,7 @@ use crate::{
 
 unsafe extern "C" {
     fn nv_rs_stage_mark(pci: *mut c_void, stage: u32, detail: u32);
+    fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
 }
 
@@ -88,6 +89,10 @@ const PMU_CLOCK_KHZ: u32 = 540_000;
 const WAIT_NS: u64 = 2_000_000_000;
 const PMU_HWCFG: u32 = 0x10a108;
 const PMU_CPUCTL: u32 = 0x10a100;
+const PMU_CODE_INDEX: u32 = 0x10a180;
+const PMU_CODE_DATA: u32 = 0x10a184;
+const PMU_DMEMC: u32 = 0x10a1c0;
+const PMU_DMEMD: u32 = 0x10a1c4;
 const PMU_BOOTVEC: u32 = 0x10a104;
 const PMU_OS: u32 = 0x10a080;
 const PMU_CPUCTL_ALIAS: u32 = 0x10a130;
@@ -484,6 +489,42 @@ fn init_error_detail(error: pmu_init::Error) -> u32 {
     }
 }
 
+/// Reads one DMEM word through the Falcon data port (no auto-increment).
+fn dmem_word(guard: &mut LockedGpuRegisters, offset: u32) -> u32 {
+    let _ = guard.write(PMU_DMEMC, offset & 0x00ff_fffc);
+    guard.read(PMU_DMEMD).unwrap_or(u32::MAX)
+}
+
+/// Dumps, through bring-up notes (keys 0x4c47_0200..), the state the RTOS booted
+/// from and left behind: the ACR boot descriptor at DMEM 0, the argument block at
+/// the top of DMEM, the queue area and RTOS globals, and IMEM words at 0 and the
+/// boot vector. Run at the INIT-wait timeout, with the PMU halted.
+#[inline(never)]
+fn dump_pmu_boot(guard: &mut LockedGpuRegisters) {
+    let pci = guard.pci_token();
+    let mut key = 0x4c47_0200u32;
+    let mut note = |value: u32| {
+        unsafe { nv_rs_bringup_note(pci, key, value) };
+        key += 1;
+    };
+    for offset in (0..0x60).step_by(4) {
+        note(dmem_word(guard, offset));
+    }
+    for offset in (0x9fd0..0xa000).step_by(4) {
+        note(dmem_word(guard, offset));
+    }
+    for offset in (0x9600..0x9640).step_by(4) {
+        note(dmem_word(guard, offset));
+    }
+    for offset in (0x100..0x140).step_by(4) {
+        note(dmem_word(guard, offset));
+    }
+    for offset in [0x0u32, 0x4, 0x5e00, 0x5e04] {
+        let _ = guard.write(PMU_CODE_INDEX, offset & 0x00ff_fffc);
+        note(guard.read(PMU_CODE_DATA).unwrap_or(u32::MAX));
+    }
+}
+
 /// Waits until the queue holds a whole INIT frame and its pointers have stopped moving:
 /// the RTOS moves the head before the frame is in DMEM.
 fn wait_for_init(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), ()> {
@@ -505,6 +546,7 @@ fn wait_for_init(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), ()> {
             }
         }
         if past(until) {
+            dump_pmu_boot(guard);
             let cpuctl = guard.read(PMU_CPUCTL).unwrap_or(u32::MAX);
             let mailbox = guard.read(PMU_MAILBOX0).unwrap_or(u32::MAX);
             mark(pci, ST_INIT_QUEUE, (head & 0xffff) << 16 | (tail & 0xffff));
