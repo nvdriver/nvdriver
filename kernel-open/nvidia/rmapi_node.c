@@ -3363,7 +3363,8 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
         pool->shrinker.scan_objects = nv_rs_ho_shrinker_scan;
         pool->shrinker.seeks = pool->cfg->seeks;
         pool->shrinker.batch = 512;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0) || \
+    (defined(RHEL_RELEASE_CODE) && RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9, 8))
         shrinker_rc = register_shrinker(&pool->shrinker, "%s", pool->cfg->name);
 #else
         shrinker_rc = register_shrinker(&pool->shrinker);
@@ -11844,7 +11845,8 @@ static size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
     char cand[32];
     size_t found_len = 0;
     bool ambiguous = false;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || \
+    (defined(RHEL_RELEASE_CODE) && RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9, 8))
     VMA_ITERATOR(vmi, mm, 0);
 #endif
 
@@ -11852,7 +11854,8 @@ static size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
         return 0;
 
     mmap_read_lock(mm);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || \
+    (defined(RHEL_RELEASE_CODE) && RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9, 8))
     for_each_vma(vmi, vma) {
 #else
     for (vma = mm->mmap; vma; vma = vma->vm_next) {
