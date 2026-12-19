@@ -70,8 +70,11 @@ static bool nvpcf_present;
 static bool nv_rs_acpi_nvpcf_present(void) { return nvpcf_present; }
 struct nv_rs_laptop_tgp_snapshot {
     u32 gen;
-    u32 allow_override;
     u32 target_mw;
+    u32 failclosed_epoch;
+    u8 allow_override;
+    u8 psr_unhealthy;
+    u8 _pad[2];
 };
 static struct nv_rs_laptop_tgp_snapshot laptop_tgp_snap;
 static void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)

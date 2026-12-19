@@ -546,6 +546,15 @@ impl LaptopTgpGuard {
         }
     }
 
+    /// Discards an unused pre-SET saved baseline if the apply was abandoned before activating,
+    /// so the next first apply re-reads a fresh baseline from firmware.
+    #[inline]
+    pub fn clear_unused_orig(&mut self) {
+        if !self.is_active() {
+            self.saved_orig_mw = 0;
+        }
+    }
+
     /// Marks a pending restore of a pre-existing baseline carried over across a teardown whose
     /// rollback could not be confirmed; forces confirmed restoration before any new apply.
     #[inline]

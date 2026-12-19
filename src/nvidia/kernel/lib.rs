@@ -495,17 +495,18 @@ pub extern "C" fn nv_rs_ga10x_sync_clock_overrides() -> bool {
 }
 
 /// Synchronizes live sysfs opt-in laptop TGP target onto all active mobile GA10x+ GPUs.
-/// Returns `true` when every active GPU settled cleanly, or `false` if a bounded retry is needed.
+/// Returns `0` when settled, `1` when only an apply retry is needed (bounded), or `2` when an
+/// unconfirmed rollback/restore still requires retrying until confirmed.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_sync_laptop_tgp_overrides() -> bool {
+pub extern "C" fn nv_rs_ga10x_sync_laptop_tgp_overrides() -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
         ga10x::sync_laptop_tgp_overrides()
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        true
+        0
     }
 }
 

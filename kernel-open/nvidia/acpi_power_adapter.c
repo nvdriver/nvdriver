@@ -440,11 +440,13 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
     recovered_from_psr_err = psr_failed_tgp;
     psr_failed_tgp = false;
 
-    if (!psr_logged || psr_logged_ac != ac_plugged) {
-        psr_logged = true;
-        psr_logged_ac = ac_plugged;
-        pr_info("nvidia_rs: AC power source %s\n", ac_plugged ? "online" : "offline");
-        /* Give each new AC/DC power-source transition its own bounded laptop TGP retry budget. */
+    if (!psr_logged || psr_logged_ac != ac_plugged || recovered_from_psr_err) {
+        if (!psr_logged || psr_logged_ac != ac_plugged) {
+            psr_logged = true;
+            psr_logged_ac = ac_plugged;
+            pr_info("nvidia_rs: AC power source %s\n", ac_plugged ? "online" : "offline");
+        }
+        /* Clear unhealthy _PSR state and give each new AC/DC transition its own retry budget. */
         nv_rs_laptop_tgp_on_power_transition(true, false, false);
     }
 
