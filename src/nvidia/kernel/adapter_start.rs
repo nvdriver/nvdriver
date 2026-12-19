@@ -2474,6 +2474,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     use nv_rs_core::gpu::legacy_hal::{mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
     let pci = lease.pci_token();
+    if gpu_acr_failed(pci) {
+        // A previous open's ACR/PMU-LS attempt failed on this GPU in this module
+        // load; do not touch a register again (see ACR_FAILED_GPUS).
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01a7, 1) };
+        return Err(-5);
+    }
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
@@ -2506,11 +2512,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // stage 0x3c read is good (`dc2df1e1`) on some activations and reset-default-like
     // (`c0013020`) on others; these snapshots show whether the divergence predates the
     // driver's bring-up or appears during it.
+    let pmc_enable_probe = guard.read(0x0000_0200).unwrap_or(0xdead_beef);
     unsafe {
-        nv_rs_bringup_note(pci, 0x4c47_0190, guard.read(0x0000_0200).unwrap_or(0xdead_beef));
+        nv_rs_bringup_note(pci, 0x4c47_0190, pmc_enable_probe);
         nv_rs_bringup_note(pci, 0x4c47_018e, guard.read(0x0000_0140).unwrap_or(0xdead_beef));
         nv_rs_bringup_note(pci, 0x4c47_0195, guard.read(0x0000_0000).unwrap_or(0xdead_beef));
         nv_rs_bringup_note(pci, 0x4c47_0196, guard.read(0x0000_0a00).unwrap_or(0xdead_beef));
+    }
+    // Fail closed on a bus-dead device: a live NV_PMC_ENABLE never reads all ones
+    // (reset/default values seen on this board: dc2df1e1, c0013020).
+    if pmc_enable_probe == u32::MAX {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01a7, 2) };
+        return Err(-5);
     }
 
     // Opt-in Maxwell Gen2 cold POST (nouveau-derived, not REA parity): run the VBIOS DEVINIT
@@ -2635,6 +2648,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let back_word = u32::from_le_bytes(back);
         let _ = pramin_win.write(&mut guard, probe, &0u32.to_le_bytes());
         unsafe { nv_rs_bringup_note(pci, 0x4c47_0175, back_word) };
+        // Fail closed: a live device reads the canary back (or a faulted read gives
+        // `dead_beef`); all ones after writing the canary means the bus is dead
+        // (PCIe completion timeouts, the 2026-12-19 16:07 freeze). Abort before the
+        // bring-up's register writes.
+        if read.is_ok() && back_word == u32::MAX {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01a7, 3) };
+            return Err(-5);
+        }
         if read.is_err() || back_word != canary {
             // Drop the undecodable top segment instead of the whole heap: a flat 512 MiB
             // ceiling leaves too little for the golden context plus UVM page tables and
@@ -2673,6 +2694,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             let _ = pramin_win.write(&mut guard, at, &0u32.to_le_bytes());
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0180 + index as u32, word) };
+            if word == u32::MAX {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01a7, 0x8000_0000 | index as u32) };
+                return Err(-5);
+            }
         }
     }
     // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
@@ -2959,6 +2984,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         // A prepared WPR needs the ACR to have run; an execution error (PMU
                         // reset, FBIF write) is not the already-established case.
                         if wpr.is_some() && !matches!(acr_run, Ok(Some(_))) {
+                            mark_gpu_acr_failed(pci);
                             unsafe { nv_rs_stage_mark(pci, 36, 1 << 30); }
                             return Err(-5);
                         }
@@ -2977,6 +3003,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             unsafe { nv_rs_stage_mark(pci, 35, acr.cpuctl); }
                             if !acr.ok() {
                                 // Stage 36: ACR failed; bit 31 set when the Falcon never halted.
+                                mark_gpu_acr_failed(pci);
                                 let detail = if acr.halted { acr.mailbox0 & 0x7fff_ffff } else { 1 << 31 };
                                 unsafe { nv_rs_stage_mark(pci, 36, detail); }
                                 return Err(-5);
@@ -2986,6 +3013,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             if let Some(region) = &wpr {
                                 if unsafe { nv_rs_maxwell_wpr() } == 2 && pmu_rtos_chip(profile.id) {
                                     if crate::maxwell_pmu::start(&mut guard, &pack, region).is_err() {
+                                        mark_gpu_acr_failed(pci);
                                         crate::maxwell_wpr::report_status(&mut guard, region, 3);
                                         return Err(-5);
                                     }
@@ -3427,6 +3455,45 @@ fn load_retained_gddr5x_baseline(
         }
     }
     None
+}
+
+/// GPUs on which a WPR/ACR attempt failed during this module load. Later opens on
+/// the same BDF return `Err(-5)` before touching any register: the 2026-12-19
+/// 16:07 ACR attempt left the 970 unresponsive on PCIe (mailbox0=0x1, Falcon
+/// never halted, AER CmpltTO, `ffffffff` reads) and the next open's bring-up
+/// froze the host at STAGE 60. Clearing needs a VM-cycle (vfio-pci reset) and a
+/// fresh module load — no in-kernel path resets this flag.
+static ACR_FAILED_GPUS: [core::sync::atomic::AtomicU64; 8] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn mark_gpu_acr_failed(pci: *mut core::ffi::c_void) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    if key == 0 {
+        return;
+    }
+    for slot in ACR_FAILED_GPUS.iter() {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == key {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+fn gpu_acr_failed(pci: *mut core::ffi::c_void) -> bool {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    key != 0
+        && ACR_FAILED_GPUS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == key)
 }
 
 fn clear_retained_gddr5x_baseline(pci: *mut core::ffi::c_void) {
