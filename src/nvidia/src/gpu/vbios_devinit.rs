@@ -164,6 +164,30 @@ fn prepare_devinit<I: RegisterIo>(io: &mut I, gpu_4de4: bool, gp107: bool) -> Re
 
 /// PMU+310 (`_nv051954rm`) with the GP104 bus, VBIOS and PMU callbacks.
 pub fn gp104_preos<I: flcn::Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
+    preos_with_hook(io, |io| {
+        // GP104's PMU+2f0 hook (_nv052401rm) returns immediately. The
+        // surrounding callback still reads PMU CPUCTL through _nv028552rm.
+        io.read32(PMU_BASE + flcn::CPUCTL)?;
+        Ok(NvStatus::OK)
+    })
+}
+
+/// PMU+310 (`_nv051954rm`) and the GV100 PMU+2f0 hook (`_nv052403rm`).
+/// Its PMU+a00 child waits on `_nv028552rm`: after the GV100 Falcon
+/// constructors and parent initialisation, `+0x548=0x10a000`, `+0x558=0`,
+/// and `+0x581=1`, so it reads `0x10a100` and accepts bit 4.
+pub fn gv100_preos<I: super::acr_load::Services>(io: &mut I) -> Result<NvStatus, NvStatus> {
+    preos_with_hook(io, |io| match super::acr_load::pmu_slot_2f0(io) {
+        Ok(status) => Ok(status),
+        Err(super::acr_load::Error::Provider(status)) => Err(status),
+        Err(_) => Err(super::acr_load::GENERIC),
+    })
+}
+
+fn preos_with_hook<I: flcn::Io>(
+    io: &mut I,
+    hook: impl FnOnce(&mut I) -> Result<NvStatus, NvStatus>,
+) -> Result<NvStatus, NvStatus> {
     if io.read32(0x1728)? & 1 != 0 || io.read32(0x1724)? & (1 << 30) == 0 {
         return Ok(NvStatus::OK);
     }
@@ -179,9 +203,10 @@ pub fn gp104_preos<I: flcn::Io>(io: &mut I) -> Result<NvStatus, NvStatus> {
         match (io.read32(0x1598)? >> 12) & 0xf {
             0 => status = io.timeout_check(&mut timeout, 0x62)?,
             1 => {
-                // _nv028552rm reads CPUCTL. The GP104 callback selected for
-                // a running Falcon (_nv052401rm) returns immediately.
-                io.read32(PMU_BASE + flcn::CPUCTL)?;
+                let hook_status = hook(io)?;
+                if hook_status != NvStatus::OK {
+                    return Ok(hook_status);
+                }
                 break;
             }
             _ => break,
@@ -1406,6 +1431,43 @@ mod tests {
     }
 
     #[test]
+    fn gv100_preos_propagates_the_pmu_a00_wait_timeout() {
+        use crate::gpu::acr_load::tests::model;
+
+        let mut io = model(
+            "fail= vreal=1",
+            "1728=0 1724=40000000 1594=5000 1598=1000 1584=0 10a100=0",
+            "",
+            &[],
+        );
+        io.checks.push(NvStatus(0x65).0);
+        assert_eq!(gv100_preos(&mut io), Ok(NvStatus(0x65)));
+        assert_eq!(
+            io.trace.join(" "),
+            "r:1728:0 r:1724:40000000 ts:249f0:0 r:1594:5000 r:1598:1000 \
+             r:1584:0 w:1584:200 ts:2710:0 r:10a100:0 tc:101:65 r:10a100:0 pd"
+        );
+    }
+
+    #[test]
+    fn gv100_preos_waits_for_only_bit_four_at_the_derived_register() {
+        use crate::gpu::acr_load::tests::model;
+
+        let mut io = model(
+            "fail= vreal=1",
+            "1728=0 1724=40000000 1594=5000 1598=1000 1584=0 10a100=20,10",
+            "",
+            &[],
+        );
+        assert_eq!(gv100_preos(&mut io), Ok(NvStatus::OK));
+        assert_eq!(
+            io.trace.join(" "),
+            "r:1728:0 r:1724:40000000 ts:249f0:0 r:1594:5000 r:1598:1000 \
+             r:1584:0 w:1584:200 ts:2710:0 r:10a100:20 tc:101:0 r:10a100:10"
+        );
+    }
+
+    #[test]
     #[ignore = "requires the captured Tesla P4 board PROM"]
     fn packs_gp104_devinit_like_the_original() {
         use crate::gpu::wpr_blob::tests::sha256;
@@ -1687,5 +1749,20 @@ mod tests {
         assert_eq!(decode_devinit_posted_word(u32::MAX), None);
         assert_eq!(decode_devinit_posted_word(0xbadf_3002), None);
         assert_eq!(decode_devinit_posted_word(0xbad0_0002), None);
+    }
+
+    #[test]
+    fn devinit_post_check_requires_the_completed_bit() {
+        use crate::gpu::acr_load::tests::model;
+
+        for (word, posted) in [
+            (0, false),
+            (DEVINIT_COMPLETED_BIT, true),
+            (0xbadf_3002, false),
+        ] {
+            let mut io = model("fail=", &std::format!("2240c={word:x}"), "", &[]);
+            assert_eq!(is_gpu_posted(&mut io), Ok(posted));
+            assert_eq!(io.trace, [std::format!("r:2240c:{word:x}")]);
+        }
     }
 }

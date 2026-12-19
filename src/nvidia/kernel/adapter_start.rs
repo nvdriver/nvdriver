@@ -1131,7 +1131,8 @@ fn teardown_bar2(
 /// `level = 9`) executes the real GV100 hardware bring-up stages through the
 /// faithful unicast stage pipeline:
 /// - `stage::pre_init` (`_nv031503rm`): sanity gate, cold-POST VBIOS PMU
-///   Devinit (`_nv031121rm` / `_nv000283rm`) if `0x2240c` bit 1 is clear,
+///   Devinit (`_nv031121rm` / `_nv000283rm`) on the normal path when scratch
+///   0 bit 0 and `0x2240c` bit 1 are both clear,
 ///   PMC/BUS register save, and pre-stage engine reset (`_nv043609rm`,
 ///   level >= 3).
 /// - `stage::init` (`_nv031501rm`): `OBJMC` engine enable (`mc_load::load`)
@@ -1240,19 +1241,27 @@ impl<'a> StageOwner<'a> {
         self.pci_token = guard.pci_token();
         // Original _nv000790rm pre-stage order:
         // 1. PTIMER InitLocked (line 649) so PTIMER ticks for Devinit delays.
-        // 2. Cold-POST via VBIOS PMU Devinit (_nv000283rm, line 741) if 0x2240c bit 1 is clear.
+        // 2. Cold-POST via VBIOS PMU Devinit when the normal-path scratch-0
+        //    and 0x2240c posted bits are both clear.
         // 3. Engine reset (_nv043609rm, step 15 A.4).
         #[cfg(not(nv_rs_edu_guest))]
         {
+            // Stock _nv060180rm normally reads scratch 0 (BAR0 0x1580) before
+            // _nv000790rm tests 0x2240c. This mirrors only the live scratch
+            // bit. On a later call after _nv059933rm sets OBJVBIOS+0x1728,
+            // stock instead uses cached GPU+0x929: cached 1 with live bit 0
+            // clear can make stock skip while this path launches; that cache
+            // is set only after the first _nv000790rm gate, so this mismatch is
+            // not reachable on ordinary first open. The display refinement
+            // can only clear a live 1, so omitting it can only refuse where
+            // stock launches. No hardware report has observed 0x1580 on a
+            // cold card.
+            let scratch0 = guard.read(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE);
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
             let verified_cold_reset =
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
-            let needs_cold_post = matches!(
-                pre_devinit
-                    .ok()
-                    .and_then(nv_rs_core::gpu::vbios_devinit::decode_devinit_posted_word),
-                Some(false)
-            );
+            let needs_cold_post =
+                crate::devinit_bringup::cold_post_needed(scratch0, pre_devinit);
             if needs_cold_post {
                 let _ = timer_init_locked(self.lease, guard);
                 crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
