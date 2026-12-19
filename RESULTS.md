@@ -428,3 +428,38 @@ the corrected pack before any conclusion; it may still fail 0xb for a genuine
 GM204 reason. The KEYS REA (`docs/gm204-keys-rea.md`) is likewise 0x19-based;
 its chip-independent findings (dead accessors, runtime topology) need an 0x1b
 re-trace (R2).
+
+## Phase 2g — first 0x1b RTOS ACR attempt: mailbox0=0x1, falcon never halted, GPU bus dead → host freeze (2026-12-19 16:07)
+
+After the GM204 selection flip (4f9b552f) and the `maxwell_wpr::prepare`
+chip check corrected to `pmu_rtos_chip` (the old guard still excluded GM204 and
+rejected wpr=2 at STAGE 0x39 detail=7 in the 16:02 run), a wpr=2 run on the
+970 finally composed the PMU-RTOS image and let the ACR execute it. Evidence
+from `journalctl -b -1` (the boot that froze; its /tmp log is gone):
+
+- Compose: STAGE 55 (`0x37`) detail `00030000`, STAGE 56 (`0x38`) primary>>16
+  = 8 (`primary=0x80000`, shadow `0x40000`); descriptor check ok (STAGE 60
+  `0x3c` = 1), Falcon reset STAGE 62 (`0x3e`) = `0x3000` ok, FBIF STAGE 63
+  (`0x3f`) = `040190` (ctl 0x190, t0 4, dmactl 0).
+- After the ACR: STAGE 61 (`0x3d`) marks `00900100` (EXCI) and `1` (WPR1
+  bounds match); WPR header status reads STAGE 0x3a/0x3b/0x5b = `ffffffff`;
+  **`4c470006 = 0x00000001`** (ACR mailbox0 = **1**, was `0xb` on the GM108
+  image), S33=1, S34=0 (mailbox1), S35=0 (CPUCTL), **S36=80000000** (ACR
+  failed and the Falcon never halted).
+- The PCIe root port `0000:00:1b.4` then logged AER `CmpltTO` (Uncorrectable
+  Non-Fatal) and repeated correctable errors from `0000:06:00.0`.
+- A later open on the same boot saw `4c470175=ffffffff`,
+  `4c470180..4c470188=ffffffff` (PBUS/window test words; they were 5a5a1234
+  before), then `4c470192/193=dc2df1e1`, STAGE 30, `4c470003=0010a000`,
+  STAGE 31/32, `4c470197=124020a1`, `4c470198=124a1002`, **STAGE 60
+  detail=dc2df1e1** and the host hard-froze (kernel log ends, no oops), ~26
+  min before the user's reboot.
+
+Freeze cause: the 16:07 hardware run itself — the composed PMU-RTOS image's ACR
+left the GPU unresponsive on PCIe (mailbox0=1, no halt, `ffffffff` register
+reads, AER completion timeouts), and the next bring-up on the dead device hung
+the machine. Post-reboot (16:34) the host is golden again (llama-vm running,
+970 on vfio-pci, 3060 on nvidia_rs, `/health` ok). **Do not re-run until the
+module fails closed on `0xffffffff` identity reads and refuses a second
+bring-up after a failed ACR in the same boot**; a VM-cycle (vfio-pci) reset is
+required to recover the card after an ACR failure.
