@@ -2003,6 +2003,27 @@ fn run_legacy_acr_hs_falcon(
         unsafe { nv_rs_os_busy_us(1) };
     }
 
+    if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm204
+        && falcon_base == 0x0010_a000
+        && wpr.is_some()
+    {
+        // `_nv052194rm` reset assert/release via RESET (0x3c0), gated by
+        // RESET_ALLOWED bit 4 (0x3c4). `pmu_falcon_reset` above only toggles
+        // PMC_ENABLE; without this the Falcon can stay held in reset and
+        // CPUCTL reads as zero.
+        if (guard.read(falcon_base + 0x3c4)? & 0x10) == 0 {
+            return Err(-5);
+        }
+        guard.write(falcon_base + 0x3c0, 1)?;
+        for _ in 0..10 {
+            let _ = guard.read(falcon_base + 0x3c0)?;
+        }
+        guard.write(falcon_base + 0x3c0, 0)?;
+        for _ in 0..10 {
+            let _ = guard.read(falcon_base + 0x3c0)?;
+        }
+    }
+
     if wpr.is_some() {
         // Physical DMA without a context, as nouveau `gm200_flcn_fw_load` does when the
         // Falcon has no instance block: FBIF_CTL allow-physical-no-ctx, DMACTL = 0.
@@ -2041,6 +2062,7 @@ fn run_legacy_acr_hs_falcon(
     {
         const GM204_PMU_LOADER_BUNDLE: u32 = 0x0114_3330;
         const ACR_IMAGE_VRAM_OFFSET: u64 = 0x3_d000;
+        const GM204_PMU_INSTANCE: u64 = 0x000c_0000;
         let loader_hdr_rec = pack.tagged(GM204_PMU_LOADER_BUNDLE, 0x12).ok_or(-2)?;
         let loader_code_rec = pack.tagged(GM204_PMU_LOADER_BUNDLE, 0x23).ok_or(-2)?;
         let loader_hdr_len = firmware_unpack::unpack(
@@ -2098,22 +2120,53 @@ fn run_legacy_acr_hs_falcon(
             return Err(-5);
         }
 
+        // `_nv052043rm` maps the image allocation into the PMU address space
+        // (`_nv052341rm`/`_nv052399rm`) before binding it; the descriptor's
+        // +0x24/+0x28 hold the resulting PMU VA, and +0x40 is that VA plus
+        // layout[2]. The PMU space lives in the 0xc0000 region after the WPR
+        // primary (already unused until `maxwell_pmu::start` rebuilds it).
+        crate::maxwell_pmu::zero_fill(guard, GM204_PMU_INSTANCE, 0x3_0000).map_err(|_| -5)?;
+        let Ok(mut space) = nv_rs_core::gpu::pmu_vaspace_v1::Space::new(
+            nv_rs_core::gpu::pmu_vaspace_v1::Layout {
+                big_page_shift: 16,
+                instance_block: GM204_PMU_INSTANCE,
+                directory: GM204_PMU_INSTANCE + 0x1_000,
+                table: GM204_PMU_INSTANCE + 0x1_0000,
+            },
+        ) else {
+            return Err(-5);
+        };
+        let image_va = space
+            .map(
+                ACR_IMAGE_VRAM_OFFSET,
+                rounded as u64,
+                nv_rs_core::gpu::pmu_vaspace_v1::Backing::Video,
+            )
+            .map_err(|_| -5)?;
+        space
+            .writes(|address, value| crate::maxwell_pmu::fb_write(guard, address, value))
+            .map_err(|_| -5)?;
+        for (address, value) in space.instance_words() {
+            crate::maxwell_pmu::fb_write(guard, address, value).map_err(|_| -5)?;
+        }
+        crate::maxwell_pmu::fb_flush(guard).map_err(|_| -5)?;
+
         // 0x54 boot descriptor, layout from `_nv016741rm` / `_nv016905rm`:
         // +0x20 = 1, +0x24/+0x28 = mapped image buffer address (low/high),
         // +0x2c..+0x38 = layout[0],layout[1],layout[5],layout[6],
-        // +0x40 = image address + layout[2] (OS data offset), +0x48 = layout[3].
+        // +0x40 = mapped image address + layout[2] (OS data offset), +0x48 = layout[3].
         let mut desc = [0u32; 0x54 / 4];
         desc[8] = 1;
-        desc[9] = ACR_IMAGE_VRAM_OFFSET as u32;
-        desc[10] = (ACR_IMAGE_VRAM_OFFSET >> 32) as u32;
+        desc[9] = image_va as u32;
+        desc[10] = (image_va >> 32) as u32;
         desc[11] = layout_words[0];
         desc[12] = layout_words[1];
         desc[13] = layout_words[5];
         desc[14] = layout_words[6];
         desc[15] = 0;
-        let data_phys = ACR_IMAGE_VRAM_OFFSET + u64::from(layout_words[2]);
-        desc[16] = data_phys as u32;
-        desc[17] = (data_phys >> 32) as u32;
+        let data_va = image_va + u64::from(layout_words[2]);
+        desc[16] = data_va as u32;
+        desc[17] = (data_va >> 32) as u32;
         desc[18] = layout_words[3];
         desc[19] = 0;
         desc[20] = 0;
@@ -2129,7 +2182,6 @@ fn run_legacy_acr_hs_falcon(
         guard.write(falcon_base + 0x48, itfen | 1)?;
         let debug1 = guard.read(falcon_base + 0x90)?;
         guard.write(falcon_base + 0x90, debug1 | 0x1_0000)?;
-        const GM204_PMU_INSTANCE: u64 = 0x000c_0000;
         guard.write(
             falcon_base + 0x54,
             0x4000_0000 | ((GM204_PMU_INSTANCE >> 12) & 0x0fff_ffff) as u32,

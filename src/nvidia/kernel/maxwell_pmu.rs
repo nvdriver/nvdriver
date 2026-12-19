@@ -166,7 +166,7 @@ fn past(deadline: u64) -> bool {
 }
 
 /// One 32-bit framebuffer write through PRAMIN.
-fn fb_write(guard: &mut LockedGpuRegisters, address: u64, value: u32) -> Result<(), NvStatus> {
+pub(crate) fn fb_write(guard: &mut LockedGpuRegisters, address: u64, value: u32) -> Result<(), NvStatus> {
     let mut window = pramin::Window::new();
     let mut io = Pramin { guard };
     let bytes = value.to_le_bytes();
@@ -178,7 +178,7 @@ fn fb_write(guard: &mut LockedGpuRegisters, address: u64, value: u32) -> Result<
 }
 
 /// `_nv039553rm`-style framebuffer flush: 0x70000 = 1, wait for bit 1 to clear.
-fn fb_flush(guard: &mut LockedGpuRegisters) -> Result<(), NvStatus> {
+pub(crate) fn fb_flush(guard: &mut LockedGpuRegisters) -> Result<(), NvStatus> {
     guard.write(FB_FLUSH, 1).map_err(|_| NvStatus(0xffff))?;
     let until = deadline();
     loop {
@@ -301,7 +301,7 @@ struct Route {
 }
 
 /// Zero-fills `bytes` of framebuffer at `base` through PRAMIN.
-fn zero_fill(guard: &mut LockedGpuRegisters, base: u64, bytes: u64) -> Result<(), NvStatus> {
+pub(crate) fn zero_fill(guard: &mut LockedGpuRegisters, base: u64, bytes: u64) -> Result<(), NvStatus> {
     let Some(zero) = HeapBuf::alloc(0x1_0000) else {
         return Err(NvStatus(0x51));
     };

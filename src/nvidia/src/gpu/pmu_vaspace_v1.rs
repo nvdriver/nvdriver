@@ -121,6 +121,9 @@ const fn aligned(address: u64) -> bool {
 }
 
 impl Space {
+    // Inline so callers construct the struct in place; an out-of-line return
+    // copies the 232-byte `Space` through `memcpy`, which the module gate forbids.
+    #[inline(always)]
     pub fn new(layout: Layout) -> Result<Self, NvStatus> {
         let shift = layout.big_page_shift;
         if shift != 16 && shift != 17 {
