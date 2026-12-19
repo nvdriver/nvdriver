@@ -463,3 +463,82 @@ the machine. Post-reboot (16:34) the host is golden again (llama-vm running,
 module fails closed on `0xffffffff` identity reads and refuses a second
 bring-up after a failed ACR in the same boot**; a VM-cycle (vfio-pci) reset is
 required to recover the card after an ACR failure.
+
+## Phase 2h — REA of the stock 0x1b ACR path and the stock-bootloader fix (2026-12-19)
+
+Read-only REA of `nv-kernel.o_binary` (580.178.04) resolved why the direct
+IMEM/DMEM upload produced mailbox0=1 and no halt. The stock GM204 ACR does not
+execute the signed image directly: it copies the image to framebuffer, writes
+a 0x54-byte boot descriptor to PMU DMEM, uploads the GM20x PMU HS bootloader
+to IMEM, and starts the PMU; the bootloader loads the ACR image.
+
+- **Type select (`_nv016931rm`).** With `OBJACR+0x37f = 0` (the default;
+  `RMAcrExecuteOnSec2` is unset), `+0x388 = 0`, `+0x391 = 0`, the type is 0
+  when `byte[gpu+0x4de4] = 0` (dGPU), else 3. The GM20x ACR bundle has no
+  type-3 records, so a discrete 970 takes type 0.
+- **Record selection (`_nv016905rm`).** Type 0 first asks the image bundle
+  `[OBJACR+0x1e0]` (= `_nv016827rm` -> 0x11432b8) for the production/debug
+  tags 0x26/0x24 and 0x1a/0x19. That bundle has neither, so the lookup falls
+  back to tags **0x23** (ACR image, decoded 12032 bytes) and **0x18** (36-byte
+  layout `[0,0x100,0x1800,0xf00,1,0x100,0x1700,1,0]`) — exactly the records
+  our pack already used. The signature bundle `[OBJACR+0x1e8]` (0x1143248)
+  supplies tags 0x3d/0x39 (16-byte signatures), 0x3b (patch offset 0x2610)
+  and 0x3a. This resolves the earlier 0x26/0x1a tag discrepancy: it is a
+  fallback, not a different bundle.
+- **Descriptor (`_nv016741rm`).** The 0x54 bytes are `+0x20 = 1`;
+  `+0x24/+0x28` = mapped image DMA address (low/high); `+0x2c = layout[0]`,
+  `+0x30 = layout[1]`, `+0x34 = layout[5]`, `+0x38 = layout[6]`;
+  `+0x40 = image address + layout[2]`; `+0x48 = layout[3]`; the rest zero.
+  The launcher `_nv052043rm` (PMU+0x2e0) is called with `ecx=1, r8d=2,
+  r9d=1, arg7=1, arg8=1, arg9=type=0, arg10=image buffer, arg11=0`. For
+  `arg7 = 1` it skips the `_nv052291rm` block (`0x10a10c &= ~1` and the
+  `0x10ae24 |= 0x80` write), but it always calls `_nv052272rm` first: PMU
+  address-space bind (`ITFEN |= 1`, `DEBUG1 |= 0x10000`,
+  `0x10a480 = 0x40000000 | phys>>12`, then the GM200 bind wait at
+  0x10a200 = 0x30e / 0x10a20c bit 1, ack 1/2 at 0x10a058).
+- **Loader.** The bootloader comes from bundle **0x1143330**
+  (`_nv052064rm`, GM20x PMU HS): tag 0x12 (24-byte metadata
+  `[0x100,0,0,0x200,0x200,0x100]`; entry 0x100, upload 0x200 bytes) and tag
+  0x23 (768-byte code). The loader is written to IMEM at
+  `((HWCFG & 0x1ff) - (bytes>>8)) << 8`, line tag = entry, then
+  `BOOTVEC = entry<<8`, `CPUCTL |= STARTCPU`.
+- **Verifier (`_nv016730rm`).** After the launch stock reads PMU mailbox0
+  (0x10a040); zero is success, anything else becomes failure 0xffff. The old
+  direct path never involved the bootloader and read mailbox0=1 with
+  CPUCTL=0 (never halted), which matches a boot that never started the stock
+  way.
+
+The fix is in `run_legacy_acr_hs_falcon` (`adapter_start.rs`), gated to
+`ChipId::Gm204`, `falcon_base = 0x10a000`, `wpr = Some(..)`; every other
+chip/mode keeps the old path:
+
+- The full 9-word layout from tag 0x18 is passed to `patch_wpr` (was zeros
+  for words 4..8); the signature patch at absolute tag-0x3b offset is
+  unchanged.
+- Unpack bundle 0x1143330 tags 0x12/0x23 into scratch; round the image up to
+  0x100 and zero-pad it with `black_box(0)` (avoids the forbidden memset);
+  write it to framebuffer at **0x3d000**, just below the WPR shadow at
+  0x40000 (0x2f00 bytes, ends 0x3ff00). Identity physical address.
+- Build the 0x54 descriptor with `+0x20=1`, image base at `+0x24/+0x28`,
+  layout words at `+0x2c/+0x30/+0x34/+0x38`, `+0x40 = base + layout[2]`,
+  `+0x48 = layout[3]`.
+- Perform the `_nv052272rm` bind against the PMU memory page at 0xc0000
+  (`maxwell_pmu::start` later zeroes and re-binds the same base), with a
+  bounded 100000-iteration bind wait; a timeout fails closed.
+- Write the descriptor to PMU DMEM offset 0, upload the bootloader to IMEM,
+  set `BOOTVEC = entry<<8`, start CPUCTL, poll HALTED, write IRQSCLR 0x10 on
+  halt, and return the mailbox/CPUCTL result as before. The guards and the
+  per-GPU ACR failure latch are untouched.
+
+Offline verification: `make modules` succeeds, `tools/check_kernel_module.py`
+passes (`largest_stack 1016`, no memcpy/memset/memmove calls), and
+`cargo test --offline -p nv-rs-core --lib` with the installed gm20x.fw gives
+2192 passed, 0 failed, 158 ignored.
+
+Not yet measured on hardware. The remaining assumptions are explicit: the
+970 is a dGPU (`byte[gpu+0x4de4] = 0`), the bind handshake completes in the
+same state stock calls it, and the GM204 PMU clock (540 MHz in
+`maxwell_pmu`) is still unverified. The next run is a VM-cycled card with
+`maxwell_wpr=2`, and the 16:07 failure means a failed ACR must be recovered
+by vfio-pci reset, not by a second bring-up.
+

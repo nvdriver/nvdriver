@@ -1807,6 +1807,8 @@ struct LegacyAcrScratch {
     ws: nv_rs_core::gpu::firmware_unpack::Workspace,
     image: [u8; LEGACY_ACR_MAX_IMAGE],
     meta: [u8; 64],
+    loader: [u8; 1024],
+    loader_meta: [u8; 32],
 }
 
 /// Loads and runs the REA-verified Maxwell/Pascal ACR HS Falcon binary from the packed
@@ -1913,12 +1915,18 @@ fn run_legacy_acr_hs_falcon(
     let rd32 = |buf: &[u8], off: usize| -> u32 {
         u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
     };
-    let os_code_off = rd32(&scratch.meta, 0) as usize;
-    let os_code_sz = rd32(&scratch.meta, 4) as usize;
-    let os_data_off = rd32(&scratch.meta, 8) as usize;
-    let os_data_sz = rd32(&scratch.meta, 12) as usize;
-    let app_code_off = rd32(&scratch.meta, 20) as usize;
-    let app_code_sz = rd32(&scratch.meta, 24) as usize;
+    // Complete nine-word ACR image layout from tag 0x18 (stock `_nv016905rm` record+0x30):
+    // [os_code_off, os_code_sz, os_data_off, os_data_sz, ?, app_code_off, app_code_sz, ?, ?].
+    let mut layout_words = [0u32; 9];
+    for (i, word) in layout_words.iter_mut().enumerate() {
+        *word = rd32(&scratch.meta, i * 4);
+    }
+    let os_code_off = layout_words[0] as usize;
+    let os_code_sz = layout_words[1] as usize;
+    let os_data_off = layout_words[2] as usize;
+    let os_data_sz = layout_words[3] as usize;
+    let app_code_off = layout_words[5] as usize;
+    let app_code_sz = layout_words[6] as usize;
 
     // Patch 16-byte HS signature (prod tag 0x3d when SCP debug-mode bit is clear, else dbg 0x39).
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
@@ -1945,19 +1953,12 @@ fn run_legacy_acr_hs_falcon(
     // Opt-in GM200 WPR (`maxwell_wpr`): fill the 580 ACR descriptor at data+0x200
     // (`_nv016753rm` layout, shared with GP106/GV100; `gp106_acr::patch_wpr`).
     if let Some(region) = wpr {
-        let layout = nv_rs_core::gpu::nvdec_hs_run::Layout([
-            os_code_off as u32,
-            os_code_sz as u32,
-            os_data_off as u32,
-            os_data_sz as u32,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
-        nv_rs_core::gpu::gp106_acr::patch_wpr(&mut scratch.image[..img_len], layout, region)
-            .map_err(|_| -22)?;
+        nv_rs_core::gpu::gp106_acr::patch_wpr(
+            &mut scratch.image[..img_len],
+            nv_rs_core::gpu::nvdec_hs_run::Layout(layout_words),
+            region,
+        )
+        .map_err(|_| -22)?;
         // Confirm the descriptor the ACR will actually consume names the region we
         // allocated; the descriptor is only in this scratch image, not in the WPR blob.
         let _ = crate::maxwell_wpr::note_acr_descriptor(
@@ -2026,6 +2027,181 @@ fn run_legacy_acr_hs_falcon(
         unsafe {
             nv_rs_stage_mark(pci, 0x3f, (ctl & 0xffff) | ((t0 & 0xff) << 16) | ((dmactl & 0xff) << 24))
         };
+    }
+
+    // GM204 (HAL 0x1b) stock ACR path (REA `_nv016931rm` type 0 → `_nv016741rm` →
+    // `_nv052043rm`): copy the signed image (with its WPR descriptor) to framebuffer,
+    // build the 0x54 boot descriptor, upload the GM20x PMU HS bootloader from bundle
+    // 0x1143330 (tags 0x12 metadata, 0x23 code), start the Falcon and read mailbox0.
+    // The previous direct IMEM/DMEM image upload bypassed this bootloader and produced
+    // mailbox0=1 with no halt (RESULTS.md 2g/2h).
+    if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm204
+        && falcon_base == 0x0010_a000
+        && wpr.is_some()
+    {
+        const GM204_PMU_LOADER_BUNDLE: u32 = 0x0114_3330;
+        const ACR_IMAGE_VRAM_OFFSET: u64 = 0x3_d000;
+        let loader_hdr_rec = pack.tagged(GM204_PMU_LOADER_BUNDLE, 0x12).ok_or(-2)?;
+        let loader_code_rec = pack.tagged(GM204_PMU_LOADER_BUNDLE, 0x23).ok_or(-2)?;
+        let loader_hdr_len = firmware_unpack::unpack(
+            loader_hdr_rec.header,
+            loader_hdr_rec.stored,
+            &mut scratch.loader_meta,
+            &mut scratch.ws,
+            Limits {
+                max_output: 32,
+                max_blocks: 32,
+                max_symbols: 4096,
+            },
+        )
+        .map_err(|_| -22)?
+        .bytes();
+        if loader_hdr_len < 16 {
+            return Err(-22);
+        }
+        let loader_code_len = firmware_unpack::unpack(
+            loader_code_rec.header,
+            loader_code_rec.stored,
+            &mut scratch.loader,
+            &mut scratch.ws,
+            Limits {
+                max_output: 1024,
+                max_blocks: 1024,
+                max_symbols: 1_000_000,
+            },
+        )
+        .map_err(|_| -22)?
+        .bytes();
+        let entry = rd32(&scratch.loader_meta, 0);
+        let loader_bytes = rd32(&scratch.loader_meta, 12) as usize;
+        if loader_bytes == 0
+            || (loader_bytes & 0xff) != 0
+            || loader_bytes > loader_code_len
+            || loader_bytes > scratch.loader.len()
+        {
+            return Err(-22);
+        }
+
+        let rounded = (img_len + 0xff) & !0xff;
+        if rounded > LEGACY_ACR_MAX_IMAGE {
+            return Err(-22);
+        }
+        for b in scratch.image[img_len..rounded].iter_mut() {
+            *b = core::hint::black_box(0);
+        }
+        let pci = guard.pci_token();
+        if !crate::bar1_bringup::write_vram(
+            pci,
+            ACR_IMAGE_VRAM_OFFSET,
+            &scratch.image[..rounded],
+        ) {
+            return Err(-5);
+        }
+
+        // 0x54 boot descriptor, layout from `_nv016741rm` / `_nv016905rm`:
+        // +0x20 = 1, +0x24/+0x28 = mapped image buffer address (low/high),
+        // +0x2c..+0x38 = layout[0],layout[1],layout[5],layout[6],
+        // +0x40 = image address + layout[2] (OS data offset), +0x48 = layout[3].
+        let mut desc = [0u32; 0x54 / 4];
+        desc[8] = 1;
+        desc[9] = ACR_IMAGE_VRAM_OFFSET as u32;
+        desc[10] = (ACR_IMAGE_VRAM_OFFSET >> 32) as u32;
+        desc[11] = layout_words[0];
+        desc[12] = layout_words[1];
+        desc[13] = layout_words[5];
+        desc[14] = layout_words[6];
+        desc[15] = 0;
+        let data_phys = ACR_IMAGE_VRAM_OFFSET + u64::from(layout_words[2]);
+        desc[16] = data_phys as u32;
+        desc[17] = (data_phys >> 32) as u32;
+        desc[18] = layout_words[3];
+        desc[19] = 0;
+        desc[20] = 0;
+
+        // `_nv052043rm` binds the PMU address space (`_nv052272rm`) before it
+        // writes the descriptor and loader: ITFEN |= 1, DEBUG1 |= 0x10000,
+        // INSTANCE = 0x40000000 | (physical >> 12), then the GM200 bind wait
+        // (`_nv052282rm`: 0x30e at 0x10a200, status 0x10a20c bit 1, ack 1/2 at
+        // 0x10a058 for status field 14:12 = 2/5). The instance block is the
+        // PMU memory page at 0xc0000, which `maxwell_pmu::start` later zeroes
+        // and binds again through `pmu_ls_start`.
+        let itfen = guard.read(falcon_base + 0x48)?;
+        guard.write(falcon_base + 0x48, itfen | 1)?;
+        let debug1 = guard.read(falcon_base + 0x90)?;
+        guard.write(falcon_base + 0x90, debug1 | 0x1_0000)?;
+        const GM204_PMU_INSTANCE: u64 = 0x000c_0000;
+        guard.write(
+            falcon_base + 0x480,
+            0x4000_0000 | ((GM204_PMU_INSTANCE >> 12) & 0x0fff_ffff) as u32,
+        )?;
+        let mut bound = false;
+        for _ in 0..100_000 {
+            guard.write(falcon_base + 0x200, 0x30e)?;
+            let status = guard.read(falcon_base + 0x20c)?;
+            match (status >> 12) & 7 {
+                2 => guard.write(falcon_base + 0x58, 1)?,
+                5 => guard.write(falcon_base + 0x58, 2)?,
+                _ => {}
+            }
+            if (status & 2) != 0 {
+                bound = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        if !bound {
+            return Err(-5);
+        }
+
+        // Boot descriptor into PMU DMEM offset 0 (`_nv028452rm` / `acr_load::dmem`).
+        guard.write(falcon_base + 0x1c0, 0x0100_0000)?;
+        for word in desc {
+            guard.write(falcon_base + 0x1c4, word)?;
+        }
+
+        // Bootloader code to the top of IMEM: destination =
+        // ((HWCFG & 0x1ff) - (bytes >> 8)) << 8, line tag = entry, port 0.
+        let hwcfg = guard.read(falcon_base + 0x108)?;
+        let pages = hwcfg & 0x1ff;
+        let needed = (loader_bytes >> 8) as u32;
+        let dst = pages.checked_sub(needed).ok_or(-22)? * 0x100;
+        guard.write(falcon_base + 0x180, (dst & 0xfffc) | 0x0100_0000)?;
+        let mut tag = entry;
+        let mut off = 0usize;
+        while off < loader_bytes {
+            if (off & 0xff) == 0 {
+                guard.write(falcon_base + 0x188, tag & 0xffff)?;
+                tag = tag.wrapping_add(1);
+            }
+            guard.write(falcon_base + 0x184, rd32(&scratch.loader, off))?;
+            off += 4;
+        }
+
+        // BOOTVEC (`_nv052043rm` writes 0x10a104 = entry<<8), then
+        // `_nv052256rm`: CPUCTL |= STARTCPU and poll HALTED.
+        guard.write(falcon_base + 0x104, entry << 8)?;
+        let cpuctl_before = guard.read(falcon_base + 0x100)?;
+        guard.write(falcon_base + 0x100, cpuctl_before | 0x2)?;
+        let mut cpuctl = 0u32;
+        let mut halted = false;
+        for _ in 0..2_000_000 {
+            cpuctl = guard.read(falcon_base + 0x100)?;
+            if (cpuctl & 0x10) != 0 {
+                halted = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        if halted {
+            // `_nv052647rm` wait success clears IRQSCLR bit 0x10.
+            let _ = guard.write(falcon_base + 0x04, 0x10);
+        }
+        return Ok(Some(LegacyAcrResult {
+            mailbox0: guard.read(falcon_base + 0x040)?,
+            mailbox1: guard.read(falcon_base + 0x044)?,
+            cpuctl,
+            halted,
+        }));
     }
 
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
