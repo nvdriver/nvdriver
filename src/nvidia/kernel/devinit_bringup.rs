@@ -802,9 +802,12 @@ fn read_prom_image(
 /// ACPI `_ROM` (`rom_acpi::CAPACITY`, 512 KiB) for Optimus mobile GPUs whose VBIOS is
 /// not mapped in BAR0 PROM.
 ///
-/// Steps the ACPI `_ROM` chunk size down (`4096 -> 2048 -> 1024 -> 512`) on `_ROM`
-/// `0xffff` responses so complete non-4 KiB-aligned tails are captured without truncation,
-/// and validates declared PCI/NPDE image extents via [`rom_validate::declared_extent`]
+/// Steps the ACPI `_ROM` chunk size down (`4096 -> 2048 -> 1024 -> 512`) only on
+/// `NvStatus(0xffff)` (`NV_ERR_GENERIC`, which stock `_nv049576rm` /
+/// `nv_rs_rom_acpi_read` returns for short-read tails as well as `_ROM` evaluation
+/// failures and malformed outputs) so complete non-4 KiB-aligned tails are captured
+/// without truncation while every other `NvStatus` exits immediately without retry.
+/// Declared PCI/NPDE image extents are validated via [`rom_validate::declared_extent`]
 /// before accepting the capture (never treating `0xffff` alone as proof of EOF).
 ///
 /// PCI transport errors (e.g. `-ENODEV` on removal) propagate immediately. If ACPI `_ROM`
@@ -848,8 +851,8 @@ fn capture_rom_prom_or_acpi(
                     }
                 }
                 Err(AcpiRomReadError::Transport(rc)) => return Err(rc),
-                Err(AcpiRomReadError::Status(0x1f | 0x3d | 0x56)) => break,
-                Err(AcpiRomReadError::Status(_)) => step >>= 1,
+                Err(AcpiRomReadError::Status(0xffff)) => step >>= 1,
+                Err(AcpiRomReadError::Status(_)) => break,
             }
         }
     }
@@ -1184,19 +1187,38 @@ mod pascal_devinit_chip_tests {
         );
         assert_eq!(err.err(), Some(-19));
 
-        // Non-EOF status (`0x56` unsupported / atomic context) after first chunk must also fail.
-        let err_status = capture_rom_prom_or_acpi(
-            |_| Ok(0xbadf_1000),
-            |off, dst| {
-                if off == 0 {
-                    dst.copy_from_slice(&fake_rom[..dst.len()]);
-                    Ok(())
-                } else {
-                    Err(AcpiRomReadError::Status(0x56))
-                }
+        // Non-0xffff statuses (`0x1f`, `0x3d`, `0x56`, or any other unexpected NvStatus)
+        // exit immediately on the first error without halving `step` or retrying.
+        for status in [0x1fu32, 0x3d, 0x56, 0x25] {
+            let mut calls = 0u32;
+            let err_status = capture_rom_prom_or_acpi(
+                |_| Ok(0xbadf_1000),
+                |off, dst| {
+                    calls += 1;
+                    if off == 0 {
+                        dst.copy_from_slice(&fake_rom[..dst.len()]);
+                        Ok(())
+                    } else {
+                        Err(AcpiRomReadError::Status(status))
+                    }
+                },
+            );
+            assert_eq!(err_status.err(), Some(-5));
+            assert_eq!(calls, 2, "status {status:#x} must not retry or halve step");
+        }
+
+        // Immediate ACPI `_ROM` evaluation failure (`0xffff` at offset 0) is bounded to
+        // four halvings (`4096 -> 2048 -> 1024 -> 512`) and returns `-5` on unmapped BAR0.
+        let mut eval_fail_sizes = std::vec::Vec::new();
+        let eval_fail = capture_rom_prom_or_acpi(
+            |_| Ok(0),
+            |_, dst| {
+                eval_fail_sizes.push(dst.len());
+                Err(AcpiRomReadError::Status(0xffff))
             },
         );
-        assert_eq!(err_status.err(), Some(-5));
+        assert_eq!(eval_fail.err(), Some(-5));
+        assert_eq!(eval_fail_sizes, [4096, 2048, 1024, 512]);
     }
 
     #[test]

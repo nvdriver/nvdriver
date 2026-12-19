@@ -18,8 +18,10 @@ unsafe extern "C" {
 pub(crate) enum AcpiRomReadError {
     /// Transport or PCI device error (`rc != 0`, e.g. `-ENODEV` on removal).
     Transport(i32),
-    /// ACPI `_ROM` returned a non-zero `NvStatus` (`0xffff` past EOF, `0x1f` missing
-    /// handle / invalid argument, `0x56` unsupported or atomic context).
+    /// ACPI `_ROM` returned a non-zero `NvStatus` (`0xffff` `NV_ERR_GENERIC` for
+    /// short reads / `_ROM` evaluation failures / malformed output per stock
+    /// `_nv049576rm`, `0x1f` missing handle / invalid argument, `0x3d` invalid
+    /// pointer, `0x56` unsupported or atomic context).
     Status(u32),
 }
 
