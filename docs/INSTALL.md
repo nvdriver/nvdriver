@@ -4,6 +4,8 @@ This step-by-step guide walks through building, installing, verifying, and (if n
 
 > **Before you start:** `nvdriver` is a Linux **kernel driver** replacement. You still need the standard NVIDIA **userspace** libraries (`libcuda.so`, `nvidia-smi`, etc. — 580.178.04 is the primary verified baseline) installed from your distribution. Check [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md) to confirm your GPU's current support status before installing on a primary desktop machine.
 
+> **GeForce RTX 50 (GB20x) compute cards:** [INSTALL-RTX50-CACHYOS.md](INSTALL-RTX50-CACHYOS.md) adds what this guide leaves out for them (the 580.178.04 GSP-RM image and GB20x boot firmware that `install.sh` does not stage, and `install.sh` settings for a compute-only trial), and `tools/install-wizard/` walks through each step.
+
 ---
 
 ## Step 1 — Install Build Prerequisites (Choose Your Distro)

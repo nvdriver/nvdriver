@@ -40,9 +40,9 @@ node tools/install-wizard/wizard.ts verify      # first open, GSP-RM boot result
 node tools/install-wizard/wizard.ts rollback    # uninstall and return to the stock driver
 ```
 
-`node tools/install-wizard/wizard.ts` without a step shows where you are and offers the next step. Add
-`--dry-run` to any step to see what it would do. Every run writes a log under `target/rtx50-wizard/logs/`,
-line by line, so it survives a hang.
+`node tools/install-wizard/wizard.ts` (or `./tools/install-wizard/wizard.ts`) without a step shows where you are
+and offers the next step. Add `--dry-run` to any step to see what it would do. Every run writes a log under
+`target/rtx50-wizard/logs/`, line by line, so it survives a hang.
 
 ## Step 1: doctor
 
