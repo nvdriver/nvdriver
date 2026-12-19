@@ -434,7 +434,7 @@ original callbacks inside the original passes. `tools/validate_all.sh` was not r
 | More callbacks | **new**: `gpu/engine_bodies_more.rs`, `MoreEngines` = `FirstEngines` + OBJTMR PreInitLocked `_nv059666rm`, InitUnlocked `_nv059664rm`, Load `_nv059665rm`, and the constant leaves OBJHSHUBMANAGER InitLocked `_nv035792rm`, VirtMemAllocator PostLoad `_nv026119rm`, OBJSEC2 PostLoad `_nv055934rm`, KernelFifo Load `_nv040425rm`, OBJDPAUX Load `_nv026431rm` [A: REA listings, evidence ids in the module header] |
 | Live oracle | **new**: `tools/check_gpu_engine_live_binary.py` → `target/gpu-stage/original-engine-live.txt`. The 23 connected callbacks run as original instructions in their place inside `_nv031220rm`, `_nv031215rm`, `_nv031217rm` over the constructed GPU; register reads come from the physical transcript (per-callback windows); every callee, register access, changed byte and status is recorded [E] |
 | Rust comparison | `gpu::engine_bodies_more::tests::the_connected_bodies_do_what_the_original_does_inside_the_passes`: the Rust passes over `Dispatcher<MoreEngines>`, starting from `engine_construct::gv100`, replay all 23: same accesses, callees, state bytes, status, lock state; same walk of 189 callbacks |
-| Survey | **new**: `tools/check_gpu_engine_live_binary.py SURVEY` → `reports/gv100-engine-callback-survey.json`: each of the 146 class-slots alone as original code (119 complete on the constructed state). Planning evidence |
+| Survey | **new**: `tools/check_gpu_engine_live_binary.py SURVEY` → `reports/gv100-engine-callback-survey.json`: each target with earlier same-class callbacks as context (current generated report: 105 complete on the constructed state; 3 worker timeouts, with context unknown). Planning evidence |
 | Coverage and ranking | **new**: `tools/first_open_coverage.py` → `reports/first-open-coverage.json` |
 
 Corrections to earlier sections. Section 2 rows 6 and 37 (OBJTMR PreInitLocked, InitUnlocked),
@@ -458,9 +458,12 @@ the owner of queued events for Load, Unload and StateDestroy.
 | **Total** | **146** | **192** | **23** | **6** | **8** | **155** |
 
 "verified, blocked": a verified Rust body exists but its inputs are state that constructors or
-callbacks without a complete body produce. Run alone on the constructed state [E: survey] the
-original OBJFIFO Load and Pmu Load return 0x1f, Graphics Load stops in a MemorySystem callee,
-OBJACR Load and OBJSEC2 Load do not end within 240 s, OBJACR InitLocked returns 0.
+callbacks without a complete body produce. In the context-assisted survey on the constructed
+state [E: survey], OBJFIFO Load and Pmu Load return 0x1f, Graphics Load stops in a MemorySystem
+callee, and OBJACR InitLocked returns 0. The MemorySystem Load, MemorySystem PostLoad and
+OBJACR Load workers time out at 240 s without returning a worker record. Their callback
+progress and earlier-callback context are unknown; these incomplete rows do not show that
+the callbacks reached or waited at a particular operation.
 
 | callback | body | Rust | blocked by | inputs |
 |---|---|---|---|---|
@@ -472,6 +475,16 @@ OBJACR Load and OBJSEC2 Load do not end within 240 s, OBJACR InitLocked returns 
 | OBJFIFO Load | `_nv028309rm` | fifo/load.rs | OBJFIFO ConstructEngine; OBJFIFO InitLocked; KernelFifo ConstructEngine; KernelFifo InitLocked | the KernelFifo engine table and PBDMA count, the channel-id managers and runlist owner buffers of OBJFIFO InitLocked, the context-switch timeout of the constructor, the GPU override table GPU+6a38 (pre-stage) |
 
 ### 6.3 What the live oracle shows against the physical transcript [E vs T]
+
+The callback ranges below are the live harness windows; map segment boundaries do not widen them.
+Segment 12 (37591-37596) lies wholly inside OBJBUS PreInitLocked's observed window and the
+harness comment records that the KernelGmmu fault-buffer reads are reached through the
+OBJBUS-to-KernelBus callee path. Segment 13 (37597-37609) crosses the end of that window;
+its 37604-37609 tail is separately map-attributed to KernelBus and is not OBJBUS execution
+window evidence. Segment 34 (107705-107727) crosses the start of OBJBUS InitLocked's
+107714-107727 window; lines 107705-107713 are separately map-attributed to KernelGmmu and
+are not OBJBUS execution-window evidence. The same segment membership alone does not prove
+a callback executed those lines.
 
 | Callback | Lines | Result |
 |---|---|---|
@@ -493,36 +506,32 @@ the first callback without a body): verified callback instances of compute-path 
 dispatched after it. Sizes are the body symbol's and the static call tree's
 (`reports/gv100-engine-call-trees.json`, decompiler-derived [D]); register counts are that
 tree's and the survey run's [E]; transcript lines are the segment map's attribution with its
-confidence. First 25 of 62; the rest and the full register lists are in
-`reports/first-open-coverage.json` (`ranking`).
+confidence only as segment-map candidates; observed callback windows govern trace comparison.
+The complete current ranking and full register lists are generated by
+`python3 tools/first_open_coverage.py --markdown` and recorded in
+`reports/first-open-coverage.json` (`ranking`). The survey summary above lists every timed-out
+job, including those absent from this ranking.
 
-| rank | missing body | symbol | bytes (body / tree) | blocks | later in walk | registers (static tree; survey run: reads / writes / callees) | transcript lines | survey [E] |
+| rank | missing body | symbol | bytes (body / tree) | blocks | later in walk | registers (static tree; survey run: reads / writes / callees) | segment-map candidate lines | survey [E] |
 |---|---|---|---|---|---|---|---|---|
-| 1 | OBJACR ConstructEngine | `_nv016731rm` | 2277 / 17151 | 4 | - | r 0 / w 0; - | - | not a stage callback |
-| 2 | OBJLSFM ConstructEngine | `_nv043185rm` | 393 / 1882 | 4 | - | r 0 / w 0; - | - | not a stage callback |
-| 3 | OBJSEC2 ConstructEngine | `_nv055607rm` | 2054 / 7669 | 4 | - | r 0 / w 0; - | - | not a stage callback |
-| 4 | OBJTMR ConstructEngine | `_nv059547rm` | 198 / 1383 | 4 | - | r 0 / w 0; - | - | not a stage callback |
-| 5 | OBJLSFM PreInitLocked (part) | `_nv043239rm` | 116 / 179 | 4 | 22 | r 0 / w 0; r 2 / w 0 / c 1 | - | completes, status 0 |
-| 6 | OBJACR PreInitLocked | `_nv016961rm` | 145 / 78898 | 4 | 22 | r 3 / w 3; r 5 / w 4 / c 4 | 37713-37722 (verified_disassembly) | completes, status 1f |
-| 7 | MemoryManager InitLocked | `_nv044120rm` | 2879 / 119644 | 4 | 15 | r 0 / w 2; r 0 / w 0 / c 3 | 73938-74913 (inferred_register_meaning) | completes, status 1f |
-| 8 | OBJLSFM InitLocked (part) | `_nv043236rm` | 1896 / 90385 | 4 | 14 | r 0 / w 2; r 13 / w 0 / c 36 | - | completes, status 0 |
-| 9 | OBJSEC2 InitUnlocked | `_nv055926rm` | 512 / 76733 | 4 | 13 | r 1 / w 4; r 0 / w 0 / c 5 | 138782-138793 (inferred_register_meaning) | completes, status 0 |
-| 10 | Pmu ConstructEngine | `_nv051982rm` | 1661 / - | 3 | - | -; - | - | not a stage callback |
-| 11 | KernelBus InitLocked (part) | `_nv039595rm` | 695 / 148559 | 3 | 14 | r 7 / w 8; r 0 / w 0 / c 2 | 74914-138650 (inferred_register_meaning, matched_pseudocode) | stops: Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1014e859 _nv039592rm |
-| 12 | KernelFifo ConstructEngine | `_nv040243rm` | 457 / 910 | 2 | - | r 0 / w 0; - | - | not a stage callback |
-| 13 | Pmu InitLocked (part) | `_nv051858rm` | 2121 / - | 2 | 13 | -; r 0 / w 0 / c 1 | - | stops: Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x1004b474 _nv034563rm |
-| 14 | KernelFifo InitLocked | `_nv040424rm` | 413 / 15245 | 2 | 13 | r 0 / w 0; r 1 / w 0 / c 6 | 138782-138793 (inferred_register_meaning) | completes, status 0 |
-| 15 | Graphics ConstructEngine | `_nv031719rm` | 2181 / 55606 | 1 | - | r 0 / w 0; - | - | not a stage callback |
-| 16 | OBJFIFO ConstructEngine | `_nv027761rm` | 905 / 5324 | 1 | - | r 0 / w 0; - | - | not a stage callback |
-| 17 | Graphics PreInitLocked (part) | `_nv033667rm` | 717 / 16211 | 1 | 22 | r 1 / w 0; r 2 / w 31 / c 9 | 37610-37712 (verified_disassembly) | completes, status 0 |
-| 18 | Pmu PreInitLocked | `_nv052516rm` | 123 / - | 1 | 22 | -; r 0 / w 0 / c 0 | - | completes, status 0 |
-| 19 | GraphicsManager InitLocked | `_nv034082rm` | 1632 / 8869 | 1 | 14 | r 0 / w 0; r 0 / w 0 / c 26 | - | completes, status 0 |
-| 20 | Graphics InitLocked (part) | `_nv033663rm` | 869 / 85198 | 1 | 14 | r 7 / w 12; r 1 / w 1 / c 3 | - | stops: register 0x1070 has no transcript value |
-| 21 | KernelGraphics InitLocked | `_nv041066rm` | 386 / 5301 | 1 | 14 | r 0 / w 0; r 0 / w 0 / c 2 | - | completes, status 0 |
-| 22 | OBJFIFO InitLocked | `_nv028307rm` | 577 / 12347 | 1 | 13 | r 1 / w 0; r 1 / w 2 / c 2 | 138782-138793 (inferred_register_meaning) | stops: Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105112c0 _nv040234rm |
-| 23 | Pmu PostLoad | `_nv051861rm` | 417 / - | 1 | 1 | -; r 0 / w 0 / c 0 | - | completes, status 0 |
-| 24 | KernelFifo PostLoad | `_nv040427rm` | 747 / 171190 | 1 | 0 | r 11 / w 23; r 0 / w 0 / c 1 | 167098-167361 (inferred_register_meaning) | stops: Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x105112c0 _nv040234rm |
-| 25 | OBJFIFO PostLoad | `_nv028310rm` | 436 / 20113 | 1 | 0 | r 0 / w 0; r 0 / w 0 / c 3 | 167098-167361 (inferred_register_meaning) | completes, status 51 |
+| 1 | OBJLSFM ConstructEngine | `_nv043185rm` | 393 / 1882 | 7 | - | r 0 / w 0; - | - | not a stage callback |
+| 2 | Pmu ConstructEngine | `_nv051982rm` | 1661 / - | 6 | - | -; - | - | not a stage callback |
+| 3 | KernelBus ConstructEngine | `_nv039327rm` | 1114 / 3860 | 5 | - | r 0 / w 0; - | - | not a stage callback |
+| 4 | KernelMemorySystem ConstructEngine | `_nv041583rm` | 485 / 102040 | 5 | - | r 1 / w 4; - | - | not a stage callback |
+| 5 | MemorySystem ConstructEngine | `_nv044436rm` | 477 / 3810 | 5 | - | r 1 / w 0; - | - | not a stage callback |
+| 6 | OBJACR ConstructEngine | `_nv016731rm` | 2277 / 17151 | 5 | - | r 0 / w 0; - | - | not a stage callback |
+| 7 | OBJSEC2 ConstructEngine | `_nv055607rm` | 2054 / 7669 | 5 | - | r 0 / w 0; - | - | not a stage callback |
+| 8 | MemorySystem Load (part) | `_nv045893rm` | 1068 / 106090 | 5 | 26 | r 24 / w 14; - | 139260-140404 (inferred_register_meaning, matched_pseudocode) | incomplete (timeout; earlier-callback context not returned): no end within 240 s; worker record not returned |
+| 9 | KernelFifo ConstructEngine | `_nv040243rm` | 457 / 910 | 4 | - | r 0 / w 0; - | - | not a stage callback |
+| 10 | MemoryManager ConstructEngine | `_nv043850rm` | 426 / 1904 | 4 | - | r 0 / w 0; - | - | not a stage callback |
+| 11 | OBJTMR ConstructEngine | `_nv059547rm` | 198 / 1383 | 4 | - | r 0 / w 0; - | - | not a stage callback |
+| 12 | Graphics ConstructEngine | `_nv031719rm` | 2181 / 55606 | 3 | - | r 0 / w 0; - | - | not a stage callback |
+| 13 | KernelGmmu ConstructEngine | `_nv040666rm` | 1304 / 4756 | 3 | - | r 0 / w 0; - | - | not a stage callback |
+| 14 | OBJFIFO ConstructEngine | `_nv027761rm` | 905 / 5324 | 3 | - | r 0 / w 0; - | - | not a stage callback |
+| 15 | OBJGMMU ConstructEngine | `_nv029403rm` | 162 / 458 | 3 | - | r 0 / w 0; - | - | not a stage callback |
+| 16 | GraphicsManager ConstructEngine | `_nv033946rm` | 579 / 722 | 2 | - | r 0 / w 0; - | - | not a stage callback |
+| 17 | KernelGraphics ConstructEngine | `_nv041005rm` | 922 / 1718 | 2 | - | r 0 / w 0; - | - | not a stage callback |
+| 18 | KernelGraphics PostLoad (part) | `_nv041068rm` | 231 / 93630 | 2 | 3 | r 1 / w 3; r 41 / w 0 / c 1 | 166380-167097 (matched_pseudocode) | stops after earlier same-class callbacks as context: Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662dfb _nv032933rm |
 
 In dispatch order the first missing callbacks of compute-path engines are MemorySystem
 PreInitUnlocked `_nv045897rm` and PreInitLocked `_nv045895rm`, KernelMemorySystem PreInitLocked

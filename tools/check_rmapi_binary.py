@@ -39,8 +39,10 @@ constructor, and trees deeper than client -> child cannot be built here; the fre
 for such trees is not covered by this oracle (see the implementation notes).
 """
 import json
+import os
 import struct
 import sys
+from pathlib import Path
 
 
 def _require(condition, message=None):
@@ -754,7 +756,12 @@ CE_STAGES = ("objce-preinit", "kce-init", "objce-init", "objce-preload", "kce-lo
 STAGE_FIXTURES = {"os_delay_us": lambda a: 0,
                   "os_get_monotonic_tick_resolution_ns": lambda a: 1000000}
 BAR0 = 0x7000000000
-TRANSCRIPT = ROOT / "target/trace/b3-bar0.txt"
+TRANSCRIPT = Path(os.environ["NV_RS_TRACE_TRANSCRIPT"]) if os.environ.get(
+    "NV_RS_TRACE_TRANSCRIPT") else ROOT / "target/trace/b3-bar0.txt"
+if "NV_RS_TRACE_TRANSCRIPT" not in os.environ and not TRANSCRIPT.is_file():
+    # Source checkouts keep the sealed input under reports; target/ is an optional
+    # local-worktree copy used by earlier oracle runs.
+    TRANSCRIPT = ROOT / "reports/original-mmiotrace-b3-first/b3-bar0.txt"
 # Registers the attach reads, by reader (see the implementation notes, slice 2).
 ATTACH_REGISTERS = (0x0, 0x4, 0xa00, 0x88000, 0x88008, 0x8802c, 0x88084, 0x1373a0, 0x21c04,
                     0x21434, 0x10ac08, 0x15f8, 0x140)

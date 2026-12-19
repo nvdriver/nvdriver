@@ -52,6 +52,47 @@
   "part": 2,
   "none": 4
  },
+ "survey_worker_results": {
+  "totals": {
+   "requested": 146,
+   "returned_identity_verified": 143,
+   "timed_out": 3,
+   "harness_error": 0,
+   "timeout_seconds_per_job": 240,
+   "timeout_cause": "unknown; no partial worker diagnostics are returned"
+  },
+  "completion_totals": {
+   "callbacks": 146,
+   "completed": 105,
+   "completed_ok": 98,
+   "completed_and_trace_backed": 4,
+   "completed_with_fixtures": 4
+  },
+  "timeouts": [
+   {
+    "class": "MemorySystem",
+    "slot": "Load",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   },
+   {
+    "class": "MemorySystem",
+    "slot": "PostLoad",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   },
+   {
+    "class": "OBJACR",
+    "slot": "Load",
+    "stopped": "no end within 240 s; worker record not returned",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false
+   }
+  ],
+  "timeout_visibility": "All timed-out survey jobs are listed here, including jobs outside the missing-body ranking."
+ },
  "connected": [
   "OBJVBIOS PreInitLocked _nv060193rm",
   "OBJBIF PreInitLocked _nv017796rm",
@@ -2096,8 +2137,14 @@
    },
    "survey": {
     "completed": false,
+    "incomplete": true,
+    "worker_result_state": "timeout",
+    "context_state": "not_returned",
+    "transcript_identity_verified": false,
+    "mode": "context",
     "statuses": null,
-    "stopped": "no end within 240 s (a wait the fixtures never satisfy)",
+    "stopped": "no end within 240 s; worker record not returned",
+    "earlier_callbacks_context": null,
     "reads": null,
     "writes": null,
     "callee_calls": null,
@@ -2106,6 +2153,7 @@
     "registers_written": null
    },
    "transcript": {
+    "attribution": "segment_map_candidate",
     "first_line": 139260,
     "last_line": 140404,
     "segments": [
@@ -2398,8 +2446,53 @@
    },
    "survey": {
     "completed": false,
+    "incomplete": false,
+    "worker_result_state": "returned",
+    "context_state": "returned",
+    "transcript_identity_verified": true,
+    "mode": "context",
     "statuses": [],
-    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662df1 _nv032933rm",
+    "stopped": "Invalid memory read (UC_ERR_READ_UNMAPPED) at 0x10662dfb _nv032933rm",
+    "earlier_callbacks_context": [
+     {
+      "descriptor": "ea3fa900",
+      "slot": "InitLocked",
+      "wrapper": 3845,
+      "body": 41066,
+      "locked": "1",
+      "status": "0",
+      "reads": 0,
+      "writes": 0,
+      "register_reads": [],
+      "register_writes": [],
+      "register_accesses": [],
+      "read_provenance_counts": {
+       "transcript": 0,
+       "transcript-fallback": 0,
+       "fixture": 0,
+       "other": 0
+      }
+     },
+     {
+      "descriptor": "ea3fa900",
+      "slot": "Load",
+      "wrapper": 3846,
+      "body": 41067,
+      "locked": "1",
+      "status": "0",
+      "reads": 0,
+      "writes": 0,
+      "register_reads": [],
+      "register_writes": [],
+      "register_accesses": [],
+      "read_provenance_counts": {
+       "transcript": 0,
+       "transcript-fallback": 0,
+       "fixture": 0,
+       "other": 0
+      }
+     }
+    ],
     "reads": 41,
     "writes": 0,
     "callee_calls": 1,
@@ -2432,6 +2525,7 @@
     "registers_written": []
    },
    "transcript": {
+    "attribution": "segment_map_candidate",
     "first_line": 166380,
     "last_line": 167097,
     "segments": [

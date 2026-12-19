@@ -7,7 +7,8 @@ Inputs (all on disk; no emulation here):
                                               the constructed GPU and the class slot tables
                                               (tools/check_gpu_engine_live_binary.py)
   src/nvidia/src/gpu/engine_bodies_more.rs    `CONNECTED`: what the dispatcher answers
-  reports/gv100-engine-callback-survey.json   each callback run alone as original code
+  reports/gv100-engine-callback-survey.json   each target callback with earlier same-class
+                                              callbacks as context
   reports/gv100-engine-call-trees.json        static call trees (decompiler-derived)
   reports/original-trace-b3-segment-map.json  transcript segments
   the original object's symbol table (nm)     body sizes
@@ -24,7 +25,8 @@ Statuses of a callback:
 restate the module headers under src/nvidia/src and
 analysis/closed-driver-580/first-open-integration-plan.md section 2; the compute path is the
 plan's level table (section 3.1) plus the engines whose state those bodies take; the
-transcript lines are the segment map's attribution (its confidence is carried along).
+segment-map candidate lines are label evidence, not proof of callback execution. The survey's
+recorded callback windows determine whether the candidate can be used for a comparison.
 
 Ranking. A missing body m (a stage callback up to PostLoad, or a ConstructEngine without a
 verified Rust constructor) of a compute-path engine blocks a verified callback v when
@@ -89,8 +91,9 @@ VERIFIED_CONSTRUCTORS = {"OBJMC": "gpu/mc_init.rs::construct_engine",
                          "OBJBUS": "gpu/bus_stage.rs::construct_engine"}
 
 # Verified bodies that cannot be connected yet: module, oracle report, and the producers of
-# their inputs that have no (complete) body. `survey` restates what the original callback
-# does when run alone on the constructed state (reports/gv100-engine-callback-survey.json).
+# their inputs that have no (complete) body. `survey` restates what the original target
+# callback does after earlier same-class callbacks as context on the constructed state
+# (reports/gv100-engine-callback-survey.json).
 BLOCKED = {
     ("OBJFIFO", "Load"): {
         "rust": "fifo/load.rs", "oracle": "gpu-fifo-load-validation.json",
@@ -247,14 +250,34 @@ def sizes():
             if len(fields) == 4}
 
 
+def survey_row_incomplete(observed):
+    """A missing worker context/record is incomplete, even without a worker-state marker."""
+    return bool(observed.get("incomplete") or
+                observed.get("earlier_callbacks_context") is None or
+                observed.get("worker_result_state") in
+                    ("timeout", "harness_error", "missing_identity"))
+
+
+def survey_incomplete_projection(observed):
+    """Project the shared incomplete-row rule into the coverage JSON schema."""
+    return {"incomplete": survey_row_incomplete(observed)}
+
+
 def build():
     spine = json.loads(SPINE_PATH.read_text())
     names = {child["class_id"]: child["name"] for child in spine["children"]}
     callbacks, classes = walk()
     answered = connected()
     size = sizes()
-    survey = {(entry["class"], entry["slot"]): entry for entry in json.loads(
-        (ROOT / "reports/gv100-engine-callback-survey.json").read_text())["callbacks"]}
+    survey_report = json.loads(
+        (ROOT / "reports/gv100-engine-callback-survey.json").read_text())
+    survey = {(entry["class"], entry["slot"]): entry
+              for entry in survey_report["callbacks"]}
+    timeout_rows = [{key: entry.get(key) for key in
+                     ("class", "slot", "stopped", "context_state",
+                      "transcript_identity_verified")}
+                    for entry in survey_report["callbacks"]
+                    if entry.get("worker_result_state") == "timeout"]
     trees = json.loads((ROOT / "reports/gv100-engine-call-trees.json").read_text())["classes"]
     segments = {segment["id"]: segment for segment in json.loads(
         (ROOT / "reports/original-trace-b3-segment-map.json").read_text())["segments"]}
@@ -368,15 +391,23 @@ def build():
                           "unresolved_hal_slots": tree.get("unresolved_hal_slots")}
             if tree else None,
             "survey": {"completed": observed.get("completed"),
+                       **survey_incomplete_projection(observed),
+                       "worker_result_state": observed.get("worker_result_state"),
+                       "context_state": observed.get("context_state"),
+                       "transcript_identity_verified": observed.get(
+                           "transcript_identity_verified"),
+                       "mode": observed.get("mode"),
                        "statuses": observed.get("statuses"),
                        "stopped": observed.get("stopped"),
+                       "earlier_callbacks_context": observed.get("earlier_callbacks_context"),
                        "reads": observed.get("reads"), "writes": observed.get("writes"),
                        "callee_calls": observed.get("callee_calls"),
                        "body_state_changes": observed.get("body_state_changes"),
                        "registers_read": observed.get("registers_read"),
                        "registers_written": observed.get("registers_written")}
             if observed else None,
-            "transcript": {"first_line": window[0], "last_line": window[1],
+            "transcript": {"attribution": "segment_map_candidate",
+                           "first_line": window[0], "last_line": window[1],
                            "segments": list(window[2]),
                            "confidence": sorted({segments[number]["confidence"]
                                                  for number in window[2]})}
@@ -397,6 +428,12 @@ def build():
         "walk": "target/gpu-stage/original-engine-live.txt (189 callbacks on the emulated "
                 "attach) plus KernelNvlink's three on a physical V100",
         "counts_by_pass": counts, "total": total,
+        "survey_worker_results": {
+            "totals": survey_report.get("worker_result_totals", {}),
+            "completion_totals": survey_report.get("completion_totals", {}),
+            "timeouts": timeout_rows,
+            "timeout_visibility": "All timed-out survey jobs are listed here, including jobs "
+                                   "outside the missing-body ranking."},
         "connected": [f"{row['class']} {row['slot']} {row['body']}" for row in rows.values()
                       if row["status"] == "connected"],
         "verified_blocked": [rows[key] for key in order
@@ -415,7 +452,33 @@ def build():
 
 
 def markdown(report):
-    lines = ["| Pass | rows | dispatched | connected | verified, blocked | part | no body |",
+    worker_results = report.get("survey_worker_results", {})
+    worker_totals = worker_results.get("totals", {})
+    completion = worker_results.get("completion_totals", {})
+    timeout_limit = worker_totals.get("timeout_seconds_per_job", "unknown")
+    returned = worker_totals.get("returned_identity_verified", 0)
+    completed = completion.get("completed", 0)
+    returned_stopped = max(0, returned - completed)
+    lines = [f"Survey workers: {worker_totals.get('requested', 'unknown')} requested; "
+             f"{completed} completed; "
+             f"{worker_totals.get('returned_identity_verified', 'unknown')} returned "
+             f"identity-verified; {worker_totals.get('timed_out', 'unknown')} timed out "
+             f"at {timeout_limit} s per job; "
+             f"{worker_totals.get('harness_error', 'unknown')} harness errors; "
+             f"{returned_stopped} returned jobs did not complete their target callback.",
+             f"Timeout cause: {worker_totals.get('timeout_cause', 'unknown')}; callback progress "
+             "is unknown because no partial worker diagnostics are returned.", ""]
+    timeouts = worker_results.get("timeouts", [])
+    if timeouts:
+        lines.extend(["Timed-out survey jobs (all, including jobs outside the ranking):",
+                      "| class | slot | worker result | context | identity verified |",
+                      "|---|---|---|---|---|"])
+        for row in timeouts:
+            lines.append(f"| {row['class']} | {row['slot']} | timed out at {timeout_limit} s; "
+                         f"no worker record returned | {row['context_state']} | "
+                         f"{str(row['transcript_identity_verified']).lower()} |")
+        lines.append("")
+    lines += ["| Pass | rows | dispatched | connected | verified, blocked | part | no body |",
              "|---|---|---|---|---|---|---|"]
     for name in ("PreInit", "Init", "PreLoad", "Load", "PostLoad"):
         entry = report["counts_by_pass"][name]
@@ -431,7 +494,7 @@ def markdown(report):
                      f"{'; '.join(row['blocked_by'])} | {row['inputs']} |")
     lines += ["", "| rank | missing body | symbol | bytes (body / tree) | blocks | later in "
               "walk | registers (static tree; survey run: reads / writes / callees) | "
-              "transcript lines | survey [E] |",
+              "segment-map candidate lines | survey [E] |",
               "|---|---|---|---|---|---|---|---|---|"]
     for entry in report["ranking"]:
         tree = entry["call_tree"] or {}
@@ -447,10 +510,26 @@ def markdown(report):
                       f"({', '.join(window['confidence'])})" if window else "-")
         if not observed:
             outcome = "not a stage callback" if entry["slot"] == "ConstructEngine" else "-"
+        elif survey_row_incomplete(observed):
+            context = observed.get("earlier_callbacks_context")
+            state = observed.get("worker_result_state")
+            detail = ("timeout" if state == "timeout" else state
+                      if state in ("harness_error", "missing_identity") else
+                      "context unknown" if context is None else
+                      state or "worker record incomplete")
+            outcome = (f"incomplete ({detail}; earlier-callback context not returned): "
+                       + (observed.get("stopped") or "")[:70])
         elif observed.get("completed"):
-            outcome = "completes, status " + ",".join(observed.get("statuses") or [])
+            context = observed.get("earlier_callbacks_context") or []
+            qualifier = (" with earlier same-class callbacks as context" if context else
+                         " without earlier same-class callbacks")
+            outcome = "completes" + qualifier + ", status " + ",".join(
+                observed.get("statuses") or [])
         else:
-            outcome = "stops: " + (observed.get("stopped") or "")[:70]
+            context = observed.get("earlier_callbacks_context")
+            qualifier = (" after earlier same-class callbacks as context" if context else
+                         " without earlier same-class callbacks")
+            outcome = "stops" + qualifier + ": " + (observed.get("stopped") or "")[:70]
         lines.append(
             f"| {entry['rank']} | {entry['class']} {entry['slot']}"
             + (" (part)" if entry["part"] else "")
