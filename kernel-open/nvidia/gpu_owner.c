@@ -945,7 +945,29 @@ static bool gsp_clk_parse_bdf_prefix(const char *s, size_t len)
     return true;
 }
 
-static bool gsp_clk_max_map_valid(const char *val)
+static bool gsp_clk_parse_dec_i32(const char *s, size_t len)
+{
+    bool neg = false;
+    u32 mag = 0;
+
+    if (len == 0)
+        return false;
+    if (s[0] == '-') {
+        neg = true;
+        s++;
+        len--;
+    } else if (s[0] == '+') {
+        s++;
+        len--;
+    }
+    if (!gsp_clk_parse_dec_u32(s, len, &mag))
+        return false;
+    if (neg)
+        return mag <= 0x80000000u;
+    return mag <= 0x7fffffffu;
+}
+
+static bool gsp_clk_map_valid(const char *val, bool is_signed)
 {
     const char *p;
     const char *end;
@@ -990,11 +1012,16 @@ static bool gsp_clk_max_map_valid(const char *val)
         gsp_clk_trim(&v, &v_len);
         if (!gsp_clk_parse_bdf_prefix(bdf, bdf_len))
             return false;
-        if (!gsp_clk_parse_dec_u32(v, v_len, &mhz))
-            return false;
-        if (mhz != 0 &&
-            (mhz < NV_RS_GSP_CLK_MAX_MIN_MHZ || mhz > NV_RS_GSP_CLK_MAX_MAX_MHZ))
-            return false;
+        if (is_signed) {
+            if (!gsp_clk_parse_dec_i32(v, v_len))
+                return false;
+        } else {
+            if (!gsp_clk_parse_dec_u32(v, v_len, &mhz))
+                return false;
+            if (mhz != 0 &&
+                (mhz < NV_RS_GSP_CLK_MAX_MIN_MHZ || mhz > NV_RS_GSP_CLK_MAX_MAX_MHZ))
+                return false;
+        }
         if (comma == end)
             break;
         p = comma + 1;
@@ -1012,15 +1039,22 @@ static int gsp_clk_map_set(const char *val, const struct kernel_param *kp)
     return ret;
 }
 
-static int gsp_clk_max_map_set(const char *val, const struct kernel_param *kp)
+static int gsp_clk_offset_map_set(const char *val, const struct kernel_param *kp)
 {
-    if (!gsp_clk_max_map_valid(val))
+    if (!gsp_clk_map_valid(val, true))
         return -EINVAL;
     return gsp_clk_map_set(val, kp);
 }
 
-static const struct kernel_param_ops gsp_clk_map_ops = {
-    .set = gsp_clk_map_set,
+static int gsp_clk_max_map_set(const char *val, const struct kernel_param *kp)
+{
+    if (!gsp_clk_map_valid(val, false))
+        return -EINVAL;
+    return gsp_clk_map_set(val, kp);
+}
+
+static const struct kernel_param_ops gsp_clk_offset_map_ops = {
+    .set = gsp_clk_offset_map_set,
     .get = param_get_string,
 };
 
@@ -1048,9 +1082,9 @@ module_param_cb(mem_clk_offset_mhz, &gsp_clk_int_ops, &mem_clk_offset_mhz, 0644)
 MODULE_PARM_DESC(mem_clk_offset_mhz, "Opt-in GSP-RM memory (MCLK) effective VF offset in MHz matching NVML nvmlDeviceSetMemClkVfOffset (1000 = +500 MHz real GDDR6), clamped to VBIOS bounds (runtime-writable via sysfs; default: 0)");
 module_param_cb(gpc_clk_max_mhz, &gsp_clk_max_mhz_ops, &gpc_clk_max_mhz, 0644);
 MODULE_PARM_DESC(gpc_clk_max_mhz, "Opt-in GSP-RM GPU core (GPCCLK) frequency ceiling in MHz via 0x2080_e0af (0=unlocked default; 210..5000 MHz, runtime-writable via sysfs)");
-module_param_cb(gpc_clk_offset_map, &gsp_clk_map_ops, &gpc_clk_offset_map_kps, 0644);
+module_param_cb(gpc_clk_offset_map, &gsp_clk_offset_map_ops, &gpc_clk_offset_map_kps, 0644);
 MODULE_PARM_DESC(gpc_clk_offset_map, "Optional per-PCI-BDF GSP-RM GPCCLK VF offset overrides in MHz, e.g. '0000:01:00.0=+180,02:00.0=-100' (runtime-writable via sysfs)");
-module_param_cb(mem_clk_offset_map, &gsp_clk_map_ops, &mem_clk_offset_map_kps, 0644);
+module_param_cb(mem_clk_offset_map, &gsp_clk_offset_map_ops, &mem_clk_offset_map_kps, 0644);
 MODULE_PARM_DESC(mem_clk_offset_map, "Optional per-PCI-BDF GSP-RM effective MCLK VF offset overrides in MHz, e.g. '0000:01:00.0=500,02:00.0=0' (runtime-writable via sysfs)");
 module_param_cb(gpc_clk_max_map, &gsp_clk_max_map_ops, &gpc_clk_max_map_kps, 0644);
 MODULE_PARM_DESC(gpc_clk_max_map, "Optional per-PCI-BDF GSP-RM GPCCLK frequency ceiling overrides in MHz, e.g. '0000:01:00.0=2550,02:00.0=0' (runtime-writable via sysfs)");
