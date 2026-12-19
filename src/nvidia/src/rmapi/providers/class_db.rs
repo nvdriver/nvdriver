@@ -34,6 +34,14 @@ pub const ENGINE_INVALID: u32 = 0xb33b_1500;
 pub const ENGINE_KERNEL_DISPLAY: u32 = 0x5595_2e00;
 /// Engine descriptor of copy engine 0 (`ENG_CE(0)`); the instance is the low byte.
 pub const ENGINE_COPY: u32 = 0x793c_eb00;
+/// Engine descriptor of NVDEC 0 (`ENG_NVDEC(0)`).
+pub const ENGINE_NVDEC: u32 = 0x8f99_e100;
+/// Engine descriptor of NVENC 0 (`ENG_NVENC(0)`); the instance is the low byte.
+pub const ENGINE_NVENC: u32 = 0xe97b_6c00;
+/// Bit shift inside `Stage::Loaded(_, stubbed)` for absent NVENC instances (bits 24..27).
+pub const STUBBED_NVENC_SHIFT: u32 = 24;
+/// Bit inside `Stage::Loaded(_, stubbed)` for absent NVDEC0 (bit 28).
+pub const STUBBED_NVDEC_BIT: u32 = 1 << 28;
 /// Register the Jtag function `_nv039060rm` reads before every fuse word.
 pub const JTAG_REGISTER: u32 = 0x13_73a0;
 /// Fuse word of id 0xff00003b: fuse block 0x21000 + 0xc04.
@@ -81,7 +89,13 @@ impl Stage {
             Stage::Swept(fuse) => engine == ENGINE_KERNEL_DISPLAY && !fuse.display_present(),
             Stage::Loaded(fuse, stubbed) => {
                 (engine == ENGINE_KERNEL_DISPLAY && !fuse.display_present())
-                    || (engine & !0xff == ENGINE_COPY && (*stubbed >> (engine & 0xff)) & 1 != 0)
+                    || (engine & !0xff == ENGINE_COPY
+                        && (engine & 0xff) < 24
+                        && (*stubbed >> (engine & 0xff)) & 1 != 0)
+                    || (engine & !0xff == ENGINE_NVENC
+                        && (engine & 0xff) < 4
+                        && (*stubbed >> (STUBBED_NVENC_SHIFT + (engine & 0xff))) & 1 != 0)
+                    || (engine == ENGINE_NVDEC && (*stubbed & STUBBED_NVDEC_BIT) != 0)
             }
         }
     }
@@ -135,6 +149,13 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
+        // Stock 580.178.04 on GM20x lists NVB0B0 (GM200/GM204) / NVB6B0 (GM206) decoder and
+        // NVD0B7 encoder (2 instances on GM200/GM204, 1 instance on GM206).
+        0xc3b0 if arch[0] == 0x120 && arch[1] == 6 => Some(0xb6b0),
+        0xc3b0 if arch[0] == 0x120 => Some(0xb0b0),
+        0xc3b7 if arch[0] == 0x120 => Some(0xd0b7),
+        // Other Maxwell1 (e.g. GM108) video objects are unimplemented; do not advertise them.
+        0xc3b0 | 0xc3b7 if matches!(family, ArchFamily::Maxwell1) => None,
         0xc3b0 => Some(MediaEngineProfile::for_chip(family, arch[1]).nvdec_class),
         0xc3b7 => MediaEngineProfile::for_chip(family, arch[1]).nvenc_class,
         other => Some(other),
@@ -148,12 +169,14 @@ pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item 
     } else {
         &DESCRIPTORS
     };
-    // GM107 has a single NVENC; the GV100 list has three.
-    let gm107 = matches!(arch, [0x110, 7, _]);
+    // GM107 and GM206 have 1 NVENC; GM200/GM204 have 2 NVENCs; GV100 has 3.
+    let one_nvenc = matches!(arch, [0x110, 7, _] | [0x120, 6, _]);
+    let two_nvenc = arch[0] == 0x120 && arch[1] != 6;
     descriptors.iter().copied().filter(move |(class, engine)| {
         *class != u32::MAX
             && *engine != ENGINE_INVALID
-            && !(gm107 && matches!(*engine, 0xe97b_6c01 | 0xe97b_6c02))
+            && !(one_nvenc && matches!(*engine, 0xe97b_6c01 | 0xe97b_6c02))
+            && !(two_nvenc && *engine == 0xe97b_6c02)
             && !stage.removed(*engine)
     })
 }
@@ -415,6 +438,17 @@ mod tests {
                 assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc0b7));
                 continue;
             }
+            if boot42_arch == 0x12 {
+                let want_nvdec = if boot42_impl == 6 { 0xb6b0 } else { 0xb0b0 };
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(want_nvdec));
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xd0b7));
+                continue;
+            }
+            if matches!(profile.family, crate::gpu::chip_arch::ArchFamily::Maxwell1) {
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), None);
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), None);
+                continue;
+            }
             let media = MediaEngineProfile::for_chip(profile.family, boot42_impl);
             assert_eq!(
                 map_class_for_arch(arch, 0xc3b0),
@@ -551,6 +585,52 @@ mod tests {
         assert_eq!(engines(0xc0b7), [0xe97b_6c00]);
         assert!(engines(0xc3b0).is_empty());
         assert!(engines(0xc3b7).is_empty());
+    }
+
+    #[test]
+    fn gm200_and_gm206_media_classes_match_580_178_04() {
+        let gm200: Vec<_> = records_for_arch([0x120, 0, 0xa1], Stage::Swept(ABSENT)).collect();
+        let gm200_eng = |class| {
+            gm200
+                .iter()
+                .filter_map(|&(id, engine)| (id == class).then_some(engine))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(gm200_eng(0xb0b0), [0x8f99_e100]);
+        assert_eq!(gm200_eng(0xd0b7), [0xe97b_6c00, 0xe97b_6c01]);
+        assert!(gm200_eng(0xc3b0).is_empty());
+        assert!(gm200_eng(0xc3b7).is_empty());
+
+        // Sweeping fused-off NVENC1 from PTOP removes 0xe97b_6c01 while preserving NVENC0 and NVDEC0.
+        let swept: Vec<_> = records_for_arch(
+            [0x120, 0, 0xa1],
+            Stage::Loaded(ABSENT, 1u32 << (STUBBED_NVENC_SHIFT + 1)),
+        )
+        .collect();
+        assert_eq!(
+            swept
+                .iter()
+                .filter_map(|&(id, engine)| (id == 0xd0b7).then_some(engine))
+                .collect::<Vec<_>>(),
+            [0xe97b_6c00]
+        );
+        assert_eq!(
+            swept
+                .iter()
+                .filter_map(|&(id, engine)| (id == 0xb0b0).then_some(engine))
+                .collect::<Vec<_>>(),
+            [0x8f99_e100]
+        );
+
+        let gm206: Vec<_> = records_for_arch([0x120, 6, 0xa1], Stage::Swept(ABSENT)).collect();
+        let gm206_eng = |class| {
+            gm206
+                .iter()
+                .filter_map(|&(id, engine)| (id == class).then_some(engine))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(gm206_eng(0xb6b0), [0x8f99_e100]);
+        assert_eq!(gm206_eng(0xd0b7), [0xe97b_6c00]);
     }
 
     #[test]

@@ -1462,6 +1462,7 @@ pub(crate) fn retry(
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
     }
+    crate::rmapi_engine::retry_maxwell_nonstall(&mut post_now);
     modeset_n
 }
 
