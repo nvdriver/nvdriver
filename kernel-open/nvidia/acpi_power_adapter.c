@@ -27,7 +27,8 @@ extern int nv_rs_ga10x_set_aux_power_state(u32 gpu_id,
                                            u32 aux_state,
                                            u32 *out_aux_state,
                                            bool *out_has_aux);
-extern void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate);
+extern void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
+                                                 bool force_rollback);
 
 #define NV_RS_ACPI_MAX_GPUS 32
 #define NV_RS_PSR_RETRY_MS  250u
@@ -396,12 +397,14 @@ static void nv_rs_acpi_deliver_psr_slot_locked(struct nv_rs_acpi_slot *slot,
 
 static void nv_rs_acpi_psr_sync_all(bool is_retry)
 {
+    static bool psr_failed_tgp;
     struct pci_dev *post_pdevs[NV_RS_ACPI_MAX_GPUS];
     u32 post_aux[NV_RS_ACPI_MAX_GPUS];
     int post_count = 0;
     u32 ac_plugged = 0;
     bool need_retry = false;
-    bool skipped_dc_tgp = false;
+    bool skipped_tgp_reconcile = false;
+    bool recovered_from_psr_err = false;
     int i;
 
     if (atomic_read(&psr_exiting))
@@ -418,13 +421,15 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
     {
         int psr_rc = nv_rs_acpi_get_powersource(&ac_plugged);
         if (psr_rc != 0) {
+            psr_failed_tgp = true;
             if (psr_rc == -EIO && psr_read_retries < NV_RS_PSR_MAX_RETRIES) {
                 psr_read_retries++;
                 need_retry = true;
             }
             mutex_unlock(&psr_state_lock);
-            /* Fail closed: an unreadable _PSR must roll back any active laptop TGP override. */
-            nv_rs_laptop_tgp_on_power_transition(!is_retry, true);
+            /* Fail closed: record a pending rollback so an active override is restored even if
+             * _PSR briefly recovers to AC before the TGP worker runs. */
+            nv_rs_laptop_tgp_on_power_transition(!is_retry, true, true);
             if (need_retry && !atomic_read(&psr_exiting))
                 queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
                                    msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
@@ -432,13 +437,15 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
         }
     }
     psr_read_retries = 0;
+    recovered_from_psr_err = psr_failed_tgp;
+    psr_failed_tgp = false;
 
     if (!psr_logged || psr_logged_ac != ac_plugged) {
         psr_logged = true;
         psr_logged_ac = ac_plugged;
         pr_info("nvidia_rs: AC power source %s\n", ac_plugged ? "online" : "offline");
         /* Give each new AC/DC power-source transition its own bounded laptop TGP retry budget. */
-        nv_rs_laptop_tgp_on_power_transition(true, false);
+        nv_rs_laptop_tgp_on_power_transition(true, false, false);
     }
 
     for (i = 0; i < NV_RS_ACPI_MAX_GPUS; i++) {
@@ -462,10 +469,10 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
             if (!already_synced && !retry_exhausted) {
                 gpu_id = acpi_slots[i].gpu_id;
                 pdev = pci_dev_get(acpi_slots[i].pdev);
-            } else if (already_synced && ac_plugged == 0) {
-                /* A brief AC blip could have applied a laptop TGP override while psr_last_ac
-                 * stayed DC; reconcile TGP without re-sending a duplicate PMU power-source RPC. */
-                skipped_dc_tgp = true;
+            } else if (already_synced && (ac_plugged == 0 || recovered_from_psr_err)) {
+                /* Reconcile TGP on DC cache hits (brief AC blip) and after _PSR recovery back to
+                 * the same AC state, without issuing duplicate PMU power-source RPCs. */
+                skipped_tgp_reconcile = true;
             }
         }
         mutex_unlock(&acpi_slots_lock);
@@ -485,8 +492,8 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
     }
     mutex_unlock(&psr_state_lock);
 
-    if (skipped_dc_tgp)
-        nv_rs_laptop_tgp_on_power_transition(!is_retry, true);
+    if (skipped_tgp_reconcile)
+        nv_rs_laptop_tgp_on_power_transition(!is_retry || recovered_from_psr_err, true, false);
 
     for (i = 0; i < post_count; i++) {
         nv_rs_acpi_post_cb_for_pdev(post_pdevs[i], post_aux[i]);

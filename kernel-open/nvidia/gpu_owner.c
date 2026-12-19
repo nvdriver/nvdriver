@@ -1173,6 +1173,7 @@ MODULE_PARM_DESC(allow_laptop_tgp_override, "Opt-in safety gate enabling AC-only
 static unsigned int laptop_tgp_target_mw;
 static atomic_t laptop_tgp_override_gen = ATOMIC_INIT(0);
 static atomic_t laptop_tgp_request_seq = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_failclosed_pending = ATOMIC_INIT(0);
 static atomic_t laptop_tgp_exiting = ATOMIC_INIT(0);
 static atomic_t laptop_tgp_retry_count = ATOMIC_INIT(0);
 
@@ -1210,20 +1211,24 @@ void nv_rs_laptop_tgp_schedule_retry(void)
     kernel_param_unlock(THIS_MODULE);
 }
 
-void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate)
+void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
+                                          bool force_rollback)
 {
     if (!allow_laptop_tgp_override)
         return;
     kernel_param_lock(THIS_MODULE);
-    if (reset_budget) {
-        atomic_inc(&laptop_tgp_request_seq);
+    if (force_rollback)
+        atomic_set(&laptop_tgp_failclosed_pending, 1);
+    if (reset_budget)
         atomic_set(&laptop_tgp_retry_count, 0);
-    }
     if (queue_immediate && nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting)) {
-        if (reset_budget)
+        if (reset_budget) {
+            /* Only invalidate an in-flight worker when a replacement run is guaranteed to be queued. */
+            atomic_inc(&laptop_tgp_request_seq);
             mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
-        else
+        } else {
             nv_rs_laptop_tgp_queue_retry_locked();
+        }
     }
     kernel_param_unlock(THIS_MODULE);
 }
@@ -1231,12 +1236,16 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
 static void nv_rs_laptop_tgp_work_fn(struct work_struct *work)
 {
     int req_before;
+    bool had_failclosed;
     bool ok = true;
 
     (void)work;
     if (atomic_read(&laptop_tgp_exiting))
         return;
+    kernel_param_lock(THIS_MODULE);
     req_before = atomic_read(&laptop_tgp_request_seq);
+    had_failclosed = atomic_read(&laptop_tgp_failclosed_pending) != 0;
+    kernel_param_unlock(THIS_MODULE);
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_rmapi_node_lock();
     if (!atomic_read(&laptop_tgp_exiting))
@@ -1246,10 +1255,20 @@ static void nv_rs_laptop_tgp_work_fn(struct work_struct *work)
     /* Serialize retry scheduling with nv_rs_laptop_tgp_exit(), transitions, and sysfs writes. */
     kernel_param_lock(THIS_MODULE);
     if (atomic_read(&laptop_tgp_request_seq) == req_before) {
-        if (ok)
+        if (ok) {
             atomic_set(&laptop_tgp_retry_count, 0);
-        else
+            if (had_failclosed) {
+                atomic_set(&laptop_tgp_failclosed_pending, 0);
+                /* After confirming fail-closed rollback, re-check live AC if a target is set. */
+                if (allow_laptop_tgp_override && READ_ONCE(laptop_tgp_target_mw) != 0 &&
+                    nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting)) {
+                    atomic_inc(&laptop_tgp_request_seq);
+                    mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
+                }
+            }
+        } else {
             nv_rs_laptop_tgp_queue_retry_locked();
+        }
     }
     kernel_param_unlock(THIS_MODULE);
 }
@@ -1288,6 +1307,11 @@ static const struct kernel_param_ops laptop_tgp_target_mw_ops = {
 module_param_cb(laptop_tgp_target_mw, &laptop_tgp_target_mw_ops, &laptop_tgp_target_mw, 0644);
 MODULE_PARM_DESC(laptop_tgp_target_mw, "Opt-in laptop GPU TGP target in mW when allow_laptop_tgp_override=1 (AC-only, clamped to VBIOS [limitMin, limitMax], 0=restore OEM default; runtime-writable via sysfs)");
 
+u32 nv_rs_laptop_tgp_override_gen(void)
+{
+    return (u32)atomic_read(&laptop_tgp_override_gen);
+}
+
 void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)
 {
     if (!out)
@@ -1296,9 +1320,9 @@ void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)
     out->gen = (u32)atomic_read(&laptop_tgp_override_gen);
     out->allow_override = allow_laptop_tgp_override ? 1u : 0u;
     out->target_mw = allow_laptop_tgp_override ? READ_ONCE(laptop_tgp_target_mw) : 0u;
+    out->force_rollback = atomic_read(&laptop_tgp_failclosed_pending) ? 1u : 0u;
     out->_pad[0] = 0;
     out->_pad[1] = 0;
-    out->_pad[2] = 0;
     kernel_param_unlock(THIS_MODULE);
 }
 

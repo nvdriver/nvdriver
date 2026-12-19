@@ -79,11 +79,14 @@ struct nv_rs_laptop_tgp_snapshot {
     u32 gen;
     u32 target_mw;
     u8 allow_override;
-    u8 _pad[3];
+    u8 force_rollback;
+    u8 _pad[2];
 };
+u32 nv_rs_laptop_tgp_override_gen(void);
 void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out);
 void nv_rs_laptop_tgp_schedule_retry(void);
-void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate);
+void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
+                                          bool force_rollback);
 void nv_rs_laptop_tgp_exit(void);
 u32 nv_rs_v100_hbm_ndiv(void);
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
