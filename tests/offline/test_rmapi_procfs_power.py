@@ -72,9 +72,9 @@ struct nv_rs_laptop_tgp_snapshot {
     u32 gen;
     u32 target_mw;
     u32 failclosed_epoch;
+    u32 budget_gen;
     u8 allow_override;
-    u8 psr_unhealthy;
-    u8 _pad[2];
+    u8 _pad[3];
 };
 static struct nv_rs_laptop_tgp_snapshot laptop_tgp_snap;
 static void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)

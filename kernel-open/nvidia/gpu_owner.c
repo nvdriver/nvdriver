@@ -1168,7 +1168,8 @@ bool nv_rs_unpriv_profiling(void) { return unpriv_profiling; }
 #define NV_RS_LAPTOP_TGP_RESTORE_RETRY_MAX_MS 5000u
 #define NV_RS_LAPTOP_TGP_SYNC_OK 0u
 #define NV_RS_LAPTOP_TGP_SYNC_RETRY_APPLY 1u
-#define NV_RS_LAPTOP_TGP_SYNC_RETRY_RESTORE 2u
+#define NV_RS_LAPTOP_TGP_SYNC_RETRY_APPLY_FRESH 2u
+#define NV_RS_LAPTOP_TGP_SYNC_RETRY_RESTORE 3u
 
 static bool allow_laptop_tgp_override;
 module_param(allow_laptop_tgp_override, bool, 0444);
@@ -1178,7 +1179,8 @@ static unsigned int laptop_tgp_target_mw;
 static atomic_t laptop_tgp_override_gen = ATOMIC_INIT(0);
 static atomic_t laptop_tgp_request_seq = ATOMIC_INIT(0);
 static atomic_t laptop_tgp_failclosed_epoch = ATOMIC_INIT(0);
-static atomic_t laptop_tgp_psr_unhealthy = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_budget_gen = ATOMIC_INIT(0);
+static atomic_t laptop_tgp_psr_err_active = ATOMIC_INIT(0);
 static atomic_t laptop_tgp_exiting = ATOMIC_INIT(0);
 static atomic_t laptop_tgp_retry_count = ATOMIC_INIT(0);
 
@@ -1186,70 +1188,70 @@ static atomic_t laptop_tgp_retry_count = ATOMIC_INIT(0);
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
 extern u32 nv_rs_ga10x_sync_laptop_tgp_overrides(void);
+extern void nv_rs_ga10x_cleanup_pending_tgp_restores(void);
 #endif
 
 static void nv_rs_laptop_tgp_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(laptop_tgp_override_work, nv_rs_laptop_tgp_work_fn);
 
-static void nv_rs_laptop_tgp_queue_retry_locked(bool urgent_restore)
+static void nv_rs_laptop_tgp_queue_retry_locked(bool reset_delay)
 {
     int cur;
     unsigned int delay_ms;
 
     if (!nv_rs_gpu_module_init_committed() || atomic_read(&laptop_tgp_exiting))
         return;
+    if (reset_delay)
+        atomic_set(&laptop_tgp_retry_count, 0);
     if (delayed_work_pending(&laptop_tgp_override_work))
         return;
     cur = atomic_read(&laptop_tgp_retry_count);
     if (cur < 0)
         cur = 0;
-    if (!urgent_restore && cur >= NV_RS_LAPTOP_TGP_RETRY_MAX)
-        return;
     if (cur < NV_RS_LAPTOP_TGP_RETRY_MAX) {
         atomic_set(&laptop_tgp_retry_count, cur + 1);
         delay_ms = 250u << (unsigned int)cur;
     } else {
-        /* Never abandon an unconfirmed rollback/restore on battery, clear-to-0, or _PSR failure:
-         * keep retrying on a bounded 5-second cadence until firmware confirms restore or unload. */
+        /* Per-GPU apply caps bound apply attempts; remaining retries are capped at 5 s. */
         delay_ms = NV_RS_LAPTOP_TGP_RESTORE_RETRY_MAX_MS;
     }
     queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work,
                        msecs_to_jiffies(delay_ms));
 }
 
-void nv_rs_laptop_tgp_schedule_retry(bool urgent_restore)
+void nv_rs_laptop_tgp_schedule_retry(bool reset_delay)
 {
     kernel_param_lock(THIS_MODULE);
-    nv_rs_laptop_tgp_queue_retry_locked(urgent_restore);
+    nv_rs_laptop_tgp_queue_retry_locked(reset_delay);
     kernel_param_unlock(THIS_MODULE);
 }
 
 void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
                                           bool force_rollback)
 {
-    bool urgent_restore = force_rollback;
-
     if (!allow_laptop_tgp_override)
         return;
     kernel_param_lock(THIS_MODULE);
     if (force_rollback) {
-        bool became_unhealthy = atomic_xchg(&laptop_tgp_psr_unhealthy, 1) == 0;
-        if (became_unhealthy || reset_budget) {
+        bool first_err = atomic_xchg(&laptop_tgp_psr_err_active, 1) == 0;
+        if (first_err || reset_budget) {
             atomic_inc(&laptop_tgp_failclosed_epoch);
             reset_budget = true;
         }
     } else {
-        atomic_set(&laptop_tgp_psr_unhealthy, 0);
+        atomic_set(&laptop_tgp_psr_err_active, 0);
     }
-    if (reset_budget)
+    if (reset_budget) {
+        atomic_inc(&laptop_tgp_budget_gen);
         atomic_set(&laptop_tgp_retry_count, 0);
+    }
     if (queue_immediate && nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting)) {
         if (reset_budget) {
             /* Only invalidate an in-flight worker when a replacement run is guaranteed to be queued. */
             atomic_inc(&laptop_tgp_request_seq);
             mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
         } else {
-            nv_rs_laptop_tgp_queue_retry_locked(urgent_restore);
+            nv_rs_laptop_tgp_queue_retry_locked(false);
         }
     }
     kernel_param_unlock(THIS_MODULE);
@@ -1278,7 +1280,7 @@ static void nv_rs_laptop_tgp_work_fn(struct work_struct *work)
         if (res == NV_RS_LAPTOP_TGP_SYNC_OK) {
             atomic_set(&laptop_tgp_retry_count, 0);
         } else {
-            nv_rs_laptop_tgp_queue_retry_locked(res == NV_RS_LAPTOP_TGP_SYNC_RETRY_RESTORE);
+            nv_rs_laptop_tgp_queue_retry_locked(res == NV_RS_LAPTOP_TGP_SYNC_RETRY_APPLY_FRESH);
         }
     }
     kernel_param_unlock(THIS_MODULE);
@@ -1298,7 +1300,9 @@ static int laptop_tgp_target_mw_set(const char *val, const struct kernel_param *
     WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
     smp_wmb();
     atomic_inc(&laptop_tgp_override_gen);
+    atomic_inc(&laptop_tgp_budget_gen);
     atomic_inc(&laptop_tgp_request_seq);
+    atomic_set(&laptop_tgp_psr_err_active, 0);
     atomic_set(&laptop_tgp_retry_count, 0);
     if (nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting))
         mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
@@ -1331,10 +1335,11 @@ void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)
     out->gen = (u32)atomic_read(&laptop_tgp_override_gen);
     out->target_mw = allow_laptop_tgp_override ? READ_ONCE(laptop_tgp_target_mw) : 0u;
     out->failclosed_epoch = (u32)atomic_read(&laptop_tgp_failclosed_epoch);
+    out->budget_gen = (u32)atomic_read(&laptop_tgp_budget_gen);
     out->allow_override = allow_laptop_tgp_override ? 1u : 0u;
-    out->psr_unhealthy = atomic_read(&laptop_tgp_psr_unhealthy) ? 1u : 0u;
     out->_pad[0] = 0;
     out->_pad[1] = 0;
+    out->_pad[2] = 0;
     kernel_param_unlock(THIS_MODULE);
 }
 
@@ -1347,6 +1352,9 @@ void nv_rs_laptop_tgp_exit(void)
     atomic_set(&laptop_tgp_exiting, 1);
     kernel_param_unlock(THIS_MODULE);
     cancel_delayed_work_sync(&laptop_tgp_override_work);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_ga10x_cleanup_pending_tgp_restores();
+#endif
 }
 void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, u32 safe_mask,
                            u32 cmd0_pll, u32 cmd0_phy)

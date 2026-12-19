@@ -426,10 +426,10 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
                 psr_read_retries++;
                 need_retry = true;
             }
-            mutex_unlock(&psr_state_lock);
-            /* Fail closed: record a pending rollback so an active override is restored even if
-             * _PSR briefly recovers to AC before the TGP worker runs. */
+            /* Fail closed under psr_state_lock so error publication is strictly ordered with
+             * subsequent healthy _PSR samples. */
             nv_rs_laptop_tgp_on_power_transition(!is_retry, true, true);
+            mutex_unlock(&psr_state_lock);
             if (need_retry && !atomic_read(&psr_exiting))
                 queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
                                    msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
@@ -446,8 +446,9 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
             psr_logged_ac = ac_plugged;
             pr_info("nvidia_rs: AC power source %s\n", ac_plugged ? "online" : "offline");
         }
-        /* Clear unhealthy _PSR state and give each new AC/DC transition its own retry budget. */
-        nv_rs_laptop_tgp_on_power_transition(true, false, false);
+        /* Reset per-GPU apply budgets and, on _PSR recovery, immediately queue TGP
+         * reconciliation regardless of PMU cache or slot retry exhaustion. */
+        nv_rs_laptop_tgp_on_power_transition(true, recovered_from_psr_err, false);
     }
 
     for (i = 0; i < NV_RS_ACPI_MAX_GPUS; i++) {
@@ -471,10 +472,10 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
             if (!already_synced && !retry_exhausted) {
                 gpu_id = acpi_slots[i].gpu_id;
                 pdev = pci_dev_get(acpi_slots[i].pdev);
-            } else if (already_synced) {
+            } else if (already_synced && !recovered_from_psr_err) {
                 /* Reconcile TGP whenever the PMU cache already matches _PSR (e.g. after a brief
-                 * DC unplug where the TGP worker restored the baseline without updating PMU, or
-                 * after _PSR read-error recovery) without issuing duplicate PMU power-source RPCs. */
+                 * DC unplug where the TGP worker restored the baseline without updating PMU)
+                 * without issuing duplicate PMU power-source RPCs. */
                 skipped_tgp_reconcile = true;
             }
         }
@@ -496,7 +497,7 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
     mutex_unlock(&psr_state_lock);
 
     if (skipped_tgp_reconcile)
-        nv_rs_laptop_tgp_on_power_transition(!is_retry || recovered_from_psr_err, true, false);
+        nv_rs_laptop_tgp_on_power_transition(!is_retry, true, false);
 
     for (i = 0; i < post_count; i++) {
         nv_rs_acpi_post_cb_for_pdev(post_pdevs[i], post_aux[i]);
