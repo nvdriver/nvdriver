@@ -1901,7 +1901,9 @@ CLOSE_CHANNEL_FIELDS = r"""
     void __iomem *disp_bar0, *disp_fe;
     struct nv_rs_modeset_dma_buf core_pb, notify_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
-    bool rm_disp_ready, core_ch_ready, client_freed_on_remove;
+    bool rm_disp_ready, core_ch_ready, gpu_removed, client_freed_on_remove;
+    u32 unconfirmed_client_on_remove;
+    struct nv_rs_kms_retained_session *remove_retention;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
 """
 
@@ -1945,6 +1947,9 @@ static void kms_detach_mem_list_gpu_locked(struct nv_rs_kms_device *dev) {
 }
 static void kms_release_detached_sysmem_dma(struct nv_rs_kms_device *dev) {
     (void)dev;
+}
+static void *kms_alloc_remove_retention(void) {
+    return calloc(1, sizeof(struct nv_rs_kms_retained_session));
 }
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
@@ -2832,6 +2837,7 @@ struct nv_rs_kms_connector_info {{
 struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready;
+    bool gpu_removed;
     bool has_physical_connectors;
     bool connector_probe_ok;
     u32 num_heads;
@@ -2868,6 +2874,7 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 }}
 #define mutex_lock(m) test_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
+#define READ_ONCE(x) (*(const volatile typeof(x) *)&(x))
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ (void)dev; return 0U; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
