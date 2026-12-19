@@ -168,6 +168,7 @@ struct nv_rs_hwmon_slot {
     u8 pin_valid_mask;
     u8 pin_source;
     u8 pin_guard_flags;
+    unsigned long pin_stamps[NV_RS_HWMON_PIN_COUNT];
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
 };
@@ -239,17 +240,49 @@ static void nv_rs_hwmon_apply_sample(struct nv_rs_hwmon_slot *slot,
         atomic_set(&slot->mem_util_pct, (int)s->mem_util_pct);
     if (m & NV_RS_HWMON_VALID_PSTATE)
         atomic_set(&slot->pstate, (int)s->pstate);
-    if (m & NV_RS_HWMON_VALID_PIN_TELEMETRY) {
-        unsigned int p;
-        slot->pin_valid_mask = s->pin_valid_mask & 0x3fu;
-        slot->pin_source = s->pin_source;
-        slot->pin_guard_flags = s->pin_guard_flags;
+    atomic_or((int)(m & ~NV_RS_HWMON_VALID_PIN_TELEMETRY), &slot->valid_mask);
+}
+
+static bool nv_rs_hwmon_pin_age_fresh(unsigned long stamp);
+
+static void nv_rs_hwmon_apply_pin_sample(struct nv_rs_hwmon_slot *slot,
+                                         const struct nv_rs_hwmon_sample *s,
+                                         unsigned long pin_stamp,
+                                         bool replace_all)
+{
+    u8 incoming = s->pin_valid_mask & 0x3fu;
+    unsigned int p;
+
+    if (!incoming)
+        return;
+    if (replace_all) {
+        slot->pin_valid_mask = incoming;
         for (p = 0; p < NV_RS_HWMON_PIN_COUNT; p++) {
-            slot->curr_pin_ma[p] = s->curr_pin_ma[p];
-            slot->in_pin_mv[p] = s->in_pin_mv[p];
+            if (incoming & (1u << p)) {
+                slot->curr_pin_ma[p] = s->curr_pin_ma[p];
+                slot->in_pin_mv[p] = s->in_pin_mv[p];
+                slot->pin_stamps[p] = pin_stamp;
+            } else {
+                slot->curr_pin_ma[p] = 0;
+                slot->in_pin_mv[p] = 0;
+            }
+        }
+    } else {
+        for (p = 0; p < NV_RS_HWMON_PIN_COUNT; p++) {
+            if (incoming & (1u << p)) {
+                slot->curr_pin_ma[p] = s->curr_pin_ma[p];
+                slot->in_pin_mv[p] = s->in_pin_mv[p];
+                slot->pin_stamps[p] = pin_stamp;
+                slot->pin_valid_mask |= (u8)(1u << p);
+            } else if ((slot->pin_valid_mask & (1u << p)) &&
+                       !nv_rs_hwmon_pin_age_fresh(slot->pin_stamps[p])) {
+                slot->pin_valid_mask &= (u8)~(1u << p);
+            }
         }
     }
-    atomic_or((int)m, &slot->valid_mask);
+    slot->pin_source = s->pin_source;
+    slot->pin_guard_flags = s->pin_guard_flags;
+    atomic_or(NV_RS_HWMON_VALID_PIN_TELEMETRY, &slot->valid_mask);
 }
 
 static void nv_rs_hwmon_warn_pin_guard(u32 gpu_id, const struct nv_rs_hwmon_sample *s)
@@ -397,6 +430,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
             spin_lock_irqsave(&slot->sample_lock, flags);
             for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++)
                 atomic_andnot(nv_rs_hwmon_live_bits[i], &slot->valid_mask);
+            slot->pin_valid_mask = 0;
             spin_unlock_irqrestore(&slot->sample_lock, flags);
         }
         if (!poll_fn)
@@ -447,19 +481,25 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
             if (slot->pub_seq[i] != seq_before[i])
                 continue;
             if (ok && i == NV_RS_HWMON_LIVE_PIN_TELEMETRY &&
-                (!nv_rs_hwmon_pin_stamp_for_sample(&sample, now, &stamp) ||
+                (!(sample.pin_valid_mask & 0x3fu) ||
+                 !nv_rs_hwmon_pin_stamp_for_sample(&sample, now, &stamp) ||
                  !nv_rs_hwmon_pin_source_compatible(slot, sample.pin_source)))
                 ok = false;
             if (ok) {
-                struct nv_rs_hwmon_sample s = sample;
-
-                s.valid_mask = bit;
-                nv_rs_hwmon_apply_sample(slot, &s);
-                slot->live_stamps[i] = stamp;
-                if (i == NV_RS_HWMON_LIVE_PIN_TELEMETRY)
+                if (i == NV_RS_HWMON_LIVE_PIN_TELEMETRY) {
+                    nv_rs_hwmon_apply_pin_sample(slot, &sample, stamp, true);
                     warn_pin = true;
+                } else {
+                    struct nv_rs_hwmon_sample s = sample;
+
+                    s.valid_mask = bit;
+                    nv_rs_hwmon_apply_sample(slot, &s);
+                }
+                slot->live_stamps[i] = stamp;
             } else {
                 atomic_andnot(bit, &slot->valid_mask);
+                if (i == NV_RS_HWMON_LIVE_PIN_TELEMETRY)
+                    slot->pin_valid_mask = 0;
             }
         }
         if (rc == 0) {
@@ -553,20 +593,23 @@ static int nv_rs_hwmon_read_pin(struct nv_rs_hwmon_slot *slot,
         return -ENODATA;
     }
     mask = (u32)atomic_read(&slot->valid_mask);
-    stamp = slot->live_stamps[NV_RS_HWMON_LIVE_PIN_TELEMETRY];
+    stamp = slot->pin_stamps[pin_idx];
     pin_mask = slot->pin_valid_mask;
     pin_src = slot->pin_source;
     value = is_volt ? (long)slot->in_pin_mv[pin_idx] : (long)slot->curr_pin_ma[pin_idx];
-    if (!(mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) || !nv_rs_hwmon_pin_age_fresh(stamp)) {
-        if (mask & NV_RS_HWMON_VALID_PIN_TELEMETRY)
-            atomic_andnot(NV_RS_HWMON_VALID_PIN_TELEMETRY, &slot->valid_mask);
+    if (!(mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) ||
+        !(pin_mask & (1u << pin_idx)) ||
+        !nv_rs_hwmon_pin_age_fresh(stamp)) {
+        if (pin_mask & (1u << pin_idx)) {
+            slot->pin_valid_mask &= (u8)~(1u << pin_idx);
+            if (slot->pin_valid_mask == 0)
+                atomic_andnot(NV_RS_HWMON_VALID_PIN_TELEMETRY, &slot->valid_mask);
+        }
         spin_unlock_irqrestore(&slot->sample_lock, flags);
         return -ENODATA;
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 
-    if (!(pin_mask & (1u << pin_idx)))
-        return -ENODATA;
     if (is_crit) {
         if (pin_src != NV_RS_HWMON_PIN_SRC_12VHPWR)
             return -ENODATA;
@@ -1005,6 +1048,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     slot->pin_valid_mask = 0;
     slot->pin_source = NV_RS_HWMON_PIN_SRC_NONE;
     slot->pin_guard_flags = 0;
+    memset(slot->pin_stamps, 0, sizeof(slot->pin_stamps));
     memset(slot->curr_pin_ma, 0, sizeof(slot->curr_pin_ma));
     memset(slot->in_pin_mv, 0, sizeof(slot->in_pin_mv));
 
@@ -1170,7 +1214,8 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
                 unsigned long flags;
                 spin_lock_irqsave(&slot->sample_lock, flags);
                 if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
-                    !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source))
+                    (!(eff.pin_valid_mask & 0x3fu) ||
+                     !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source)))
                     eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
                 if (!eff.valid_mask) {
                     spin_unlock_irqrestore(&slot->sample_lock, flags);
@@ -1180,7 +1225,7 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
                  * channels they carry and stamp those channels only;
                  * they never invalidate channels they do not carry,
                  * so an unrelated field update cannot age out a fresh
-                 * temperature. */
+                 * temperature or an omitted PMGR rail. */
                 for (c = 0; c < NV_RS_HWMON_LIVE_COUNT; c++)
                     if (eff.valid_mask & nv_rs_hwmon_live_bits[c]) {
                         slot->live_stamps[c] =
@@ -1188,6 +1233,8 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
                         slot->pub_seq[c]++;
                     }
                 slot->mirror_seq++;
+                if (eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY)
+                    nv_rs_hwmon_apply_pin_sample(slot, &eff, pin_stamp, false);
                 nv_rs_hwmon_apply_sample(slot, &eff);
                 spin_unlock_irqrestore(&slot->sample_lock, flags);
                 nv_rs_hwmon_warn_pin_guard(gpu_id, &eff);

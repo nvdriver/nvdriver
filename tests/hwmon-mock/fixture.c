@@ -977,6 +977,29 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
           strcmp(label, "pwr_rail2") == 0,
           "PMGR rail2 label is pwr_rail2");
 
+    /* 4b. Incremental PMGR subset mirror: updating rail3 preserves still-fresh rail1/rail2
+     *     while expiring each rail against its own acquisition timestamp. */
+    {
+        struct nv_rs_hwmon_sample sub;
+        memset(&sub, 0, sizeof(sub));
+        sub.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+        sub.pin_valid_mask = 0x04;
+        sub.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+        sub.curr_pin_ma[2] = 7777;
+        sub.in_pin_mv[2] = 12050;
+        mock_jiffies += 1000;
+        nv_rs_hwmon_update_sample(32, &sub);
+        CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 3210,
+              "partial PMGR mirror preserves still-fresh rail1");
+        CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 2, &v) == 0 && v == 7777,
+              "partial PMGR mirror adds rail3");
+        mock_jiffies += 1200; /* rail1/rail2 age=2200ms (expired), rail3 age=1200ms (fresh) */
+        CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+              "rail1 expires on its own timestamp while rail3 stays fresh");
+        CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 2, &v) == 0 && v == 7777,
+              "rail3 stays fresh after earlier rails expire");
+    }
+
     /* 5. TTL expiry invalidates pin channels cleanly. */
     mock_jiffies += 2500;
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
