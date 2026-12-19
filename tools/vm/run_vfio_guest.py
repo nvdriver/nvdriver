@@ -803,8 +803,12 @@ def ensure_all_vfio_bound(
     The plans are rebuilt here, under the caller's locks; if they differ from `expect_plans` (the
     ones the lock set was derived from) nothing is touched. `flag` is read before every device: a
     signal before PCI writes stops the switch at the next check, including after module loading.
-    Once PCI writes start, the current device is finished before the next device's signal check. `record` receives {bdf, before, after} per device (appended before the switch, `after`
-    filled when it ends), which the report publishes. Nothing is ever rebound to the old driver."""
+    Once PCI writes start, the current device is finished before the next device's signal check. A device
+    still bound to stock `nvidia` is rechecked for active clients immediately before its unbind, so a
+    client that appears after `validate_vfio_targets` blocks that write (`force_unbind` skips the recheck,
+    as it skips the validation scan). `record` receives {bdf, before, after} per device (appended before
+    the switch, `after` filled when it ends), which the report publishes. Nothing is ever rebound to the
+    old driver."""
     plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs)
     separate_audio = {aud for bdf, aud in (audio_bdfs or {}).items()
                       if not (sys_root / "bus/pci/devices" / bdf / "iommu_group/devices" / aud).exists()}
@@ -846,6 +850,11 @@ def ensure_all_vfio_bound(
                         raise RuntimeError(
                             f"refusing to unbind separately grouped audio {dev} from host driver '{drv}' "
                             f"(acquired after preflight); bind {dev} to vfio-pci manually first or omit --pass-audio")
+                    if drv == "nvidia" and not force_unbind:
+                        # The validation scan is not enough: a client can open the target GPU nodes
+                        # after it and before this write, and stock nv_pci_remove() then waits
+                        # forever on the host. Recheck immediately before the unbind (#1691).
+                        check_no_active_gpu_clients(dev, sys_root=sys_root)
                     sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
                     if taint_file is not None:  # the unbind itself may have oopsed: no further write to this device
                         check_oops_taint(taint_file, f"writing driver_override of {dev}", record)
