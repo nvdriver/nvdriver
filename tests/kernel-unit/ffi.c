@@ -596,10 +596,10 @@ bool nv_rs_rmapi_os_pages_wb(void *pages, u64 count)
 bool nv_rs_acpi_nvpcf_present(void) { return false; }
 
 int nv_rs_acpi_eval_nvpcf_dsm(u32 subfunc,
-                              const u8 *in_buf,
-                              u16 in_len,
-                              u8 *out_buf,
-                              u16 *inout_len)
+                              const uint8_t *in_buf,
+                              uint16_t in_len,
+                              uint8_t *out_buf,
+                              uint16_t *inout_len)
 {
     (void)subfunc;
     (void)in_buf;

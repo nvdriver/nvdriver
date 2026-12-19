@@ -81,8 +81,6 @@ struct nv_rs_laptop_tgp_snapshot {
     u8 allow_override;
     u8 _pad[3];
 };
-bool nv_rs_allow_laptop_tgp_override(void);
-u32 nv_rs_laptop_tgp_target_mw(void);
 void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out);
 void nv_rs_laptop_tgp_schedule_retry(void);
 void nv_rs_laptop_tgp_exit(void);

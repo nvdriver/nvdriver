@@ -1586,8 +1586,10 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     s64 transitions = node ? atomic64_read(&node->idle_pstate_transitions) : 0;
     s64 idle_secs = node ? atomic64_read(&node->idle_pstate_total_secs) : 0;
     s64 cap_mw = node ? atomic64_read(&node->power_cap_mw) : 0;
+    struct nv_rs_laptop_tgp_snapshot tgp;
 
     (void)v;
+    nv_rs_laptop_tgp_snapshot(&tgp);
     seq_puts(m, "Runtime D3 status:          Not supported\n");
     seq_puts(m, "Video Memory:               Active\n");
     seq_puts(m, "\nGPU Hardware Support:\n");
@@ -1596,15 +1598,8 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     seq_puts(m, "S0ix Power Management:\n");
     seq_printf(m, " Platform Support:          %s\n", nv_rs_supported_str(nv_rs_platform_supports_s0ix()));
     seq_puts(m, " Status:                    Disabled\n\n");
-    seq_printf(m, "Notebook Dynamic Boost:     %s\n",
+    seq_printf(m, "Notebook Dynamic Boost:     %s\n\n",
                nv_rs_supported_str(nv_rs_acpi_nvpcf_present()));
-    if (!nv_rs_allow_laptop_tgp_override())
-        seq_puts(m, "Laptop TGP Override:        Disabled\n\n");
-    else if (nv_rs_laptop_tgp_target_mw() == 0)
-        seq_puts(m, "Laptop TGP Override:        Armed (Default)\n\n");
-    else
-        seq_printf(m, "Laptop TGP Override:        Armed (%u mW target)\n\n",
-                   nv_rs_laptop_tgp_target_mw());
     seq_printf(m, "Idle P-State Governor:      %s\n", nv_rs_idle_pstate_mode_str(mode));
     seq_printf(m, "Idle P-State Transitions:   %lld\n", (long long)transitions);
     seq_printf(m, "Idle P-State Total Seconds: %lld\n", (long long)idle_secs);
@@ -1614,6 +1609,12 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
                    (unsigned long long)cap_mw % 1000ULL, (long long)cap_mw);
     else
         seq_puts(m, "Power Limit Override:       Default\n");
+    if (!tgp.allow_override)
+        seq_puts(m, "Laptop TGP Override:        Disabled\n");
+    else if (tgp.target_mw == 0)
+        seq_puts(m, "Laptop TGP Override:        Armed (Default)\n");
+    else
+        seq_printf(m, "Laptop TGP Override:        Armed (%u mW target)\n", tgp.target_mw);
     return 0;
 }
 

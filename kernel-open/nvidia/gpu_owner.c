@@ -1169,7 +1169,6 @@ bool nv_rs_unpriv_profiling(void) { return unpriv_profiling; }
 static bool allow_laptop_tgp_override;
 module_param(allow_laptop_tgp_override, bool, 0444);
 MODULE_PARM_DESC(allow_laptop_tgp_override, "Opt-in safety gate enabling AC-only VBIOS-clamped laptop TGP override via laptop_tgp_target_mw (default: 0)");
-bool nv_rs_allow_laptop_tgp_override(void) { return allow_laptop_tgp_override; }
 
 static unsigned int laptop_tgp_target_mw;
 static atomic_t laptop_tgp_override_gen = ATOMIC_INIT(0);
@@ -1268,11 +1267,6 @@ static const struct kernel_param_ops laptop_tgp_target_mw_ops = {
 };
 module_param_cb(laptop_tgp_target_mw, &laptop_tgp_target_mw_ops, &laptop_tgp_target_mw, 0644);
 MODULE_PARM_DESC(laptop_tgp_target_mw, "Opt-in laptop GPU TGP target in mW when allow_laptop_tgp_override=1 (AC-only, clamped to VBIOS [limitMin, limitMax], 0=restore OEM default; runtime-writable via sysfs)");
-
-u32 nv_rs_laptop_tgp_target_mw(void)
-{
-    return allow_laptop_tgp_override ? READ_ONCE(laptop_tgp_target_mw) : 0u;
-}
 
 void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)
 {
