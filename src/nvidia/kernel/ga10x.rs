@@ -84,6 +84,8 @@ unsafe extern "C" {
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gsp_clk_override_snapshot(out: *mut GspClkSnapshot);
     #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gsp_clk_override_gen() -> u32;
+    #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gsp_clk_override_schedule_retry();
 }
 
@@ -129,6 +131,18 @@ fn hwmon_bound_pin_source(gpu_id: u32) -> u8 {
     }
 }
 
+#[inline]
+fn read_clock_override_gen() -> u32 {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: `nv_rs_gsp_clk_override_gen` performs an atomic read of the module counter.
+        unsafe { nv_rs_gsp_clk_override_gen() }
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        0
+    }
+}
 #[inline(never)]
 fn read_clock_override_targets(
     pci: *mut c_void,
@@ -511,6 +525,9 @@ pub(crate) struct Ga10xGpu {
     clk_max_uncertain: bool,
     /// Set after disabling a nonzero ceiling until the companion `0x2080_206f` reset settles.
     clk_lock_reset_pending: bool,
+    /// Records an external confirmed `0x2080_e0af` GPC-max takeover generation (all-zero valid).
+    clk_max_yielded_valid: bool,
+    clk_max_yielded_gen: u32,
     /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
     ce_mthd_buf_size: u32,
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
@@ -542,20 +559,21 @@ const CLK_DOMAIN_MEM_BIT: u8 = 1 << 1;
 const CLK_CEILING_BIT: u8 = 1 << 2;
 
 #[inline]
-fn external_offset_domain_touched(
+fn classify_external_offset_domain(
     params: &[u8],
     domain_slot: u8,
     tracker: &nv_rs_core::gpu::gsp_clk_offset::ClkDomainTracker,
-) -> bool {
+) -> (nv_rs_core::gpu::gsp_clk_offset::ExternalDeltaMatch, Option<i32>) {
+    use nv_rs_core::gpu::gsp_clk_offset::ExternalDeltaMatch;
     if !tracker.is_owned() {
-        return false;
+        return (ExternalDeltaMatch::Unchanged, None);
     }
     if domain_slot == 0 {
-        return true;
+        return (ExternalDeltaMatch::Changed, None);
     }
     match nv_rs_core::gpu::gsp_clk_offset::read_control_domain_delta_khz(params, domain_slot - 1) {
-        Some(delta_khz) => tracker.external_delta_changes_domain(delta_khz),
-        None => false,
+        Some(delta_khz) => (tracker.classify_external_delta(delta_khz), Some(delta_khz)),
+        None => (ExternalDeltaMatch::Unchanged, None),
     }
 }
 
@@ -940,49 +958,135 @@ impl Ga10xGpu {
         primary_ok && reset_ok
     }
 
-    /// Inspects a caller's outgoing RM control payload before forwarding to GSP-RM and returns
-    /// a bitmask of sysfs-tracked clock domains (`CLK_DOMAIN_GPC_BIT`, `CLK_DOMAIN_MEM_BIT`,
-    /// `CLK_CEILING_BIT`) that the external request would modify away from the sysfs-applied
-    /// value. Unchanged domains stay owned by sysfs so clearing them to `0` still resets them.
-    pub(crate) fn classify_external_clock_control(&self, cmd: u32, params: &[u8]) -> u8 {
+    /// Reads authoritative firmware clock deltas via `0x2080_9030` (`GET_CONTROL`) for the
+    /// inconclusive domain bitmask when an uncertain-attempt buffer overflowed, and returns the
+    /// subset of domains whose incoming `SET_CONTROL` delta actually differs from firmware state.
+    #[inline(never)]
+    fn reconcile_inconclusive_external_domains(
+        &mut self,
+        gpc_delta: Option<i32>,
+        mem_delta: Option<i32>,
+    ) -> u8 {
         use nv_rs_core::gpu::gsp_clk_offset as co;
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        if client == 0
+            || subdev == 0
+            || !self.ctrl_size_matches(co::CMD_CLK_DOMAINS_GET_CONTROL, co::CONTROL_BYTES)
+        {
+            return 0;
+        }
+        let mut req_mask = 0u32;
+        if gpc_delta.is_some() && self.clk_gpc_domain_slot > 0 && self.clk_gpc_domain_slot <= 32 {
+            req_mask |= 1u32 << (self.clk_gpc_domain_slot - 1);
+        }
+        if mem_delta.is_some() && self.clk_mem_domain_slot > 0 && self.clk_mem_domain_slot <= 32 {
+            req_mask |= 1u32 << (self.clk_mem_domain_slot - 1);
+        }
+        if req_mask == 0 {
+            return 0;
+        }
+        let raw = ga10x_gsp::alloc_zeroed(co::CONTROL_BYTES);
+        if raw.is_null() {
+            return 0;
+        }
+        // SAFETY: `alloc_zeroed` returned `co::CONTROL_BYTES` exclusively owned zeroed bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(raw, co::CONTROL_BYTES) };
+        nv_rs_core::le::idx::put_u32(buf, 4, req_mask);
+        let mut changed = 0u8;
+        if matches!(
+            self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_CONTROL, buf),
+            Ok((0, true))
+        ) {
+            if let Some(ext_khz) = gpc_delta
+                && let Some(live_khz) =
+                    co::read_control_domain_delta_khz(buf, self.clk_gpc_domain_slot - 1)
+                && ext_khz != live_khz
+            {
+                changed |= CLK_DOMAIN_GPC_BIT;
+            }
+            if let Some(ext_khz) = mem_delta
+                && let Some(live_khz) =
+                    co::read_control_domain_delta_khz(buf, self.clk_mem_domain_slot - 1)
+                && ext_khz != live_khz
+            {
+                changed |= CLK_DOMAIN_MEM_BIT;
+            }
+        }
+        ga10x_gsp::free(raw);
+        changed
+    }
+
+    /// Inspects a caller's outgoing RM control payload before forwarding to GSP-RM and returns
+    /// `(ext_mask, gen_before)` capturing the pre-RPC sysfs override generation and the bitmask
+    /// of sysfs-tracked clock domains (`CLK_DOMAIN_GPC_BIT`, `CLK_DOMAIN_MEM_BIT`,
+    /// `CLK_CEILING_BIT`) that the external request would modify away from the sysfs-applied value.
+    pub(crate) fn classify_external_clock_control(&mut self, cmd: u32, params: &[u8]) -> (u8, u32) {
+        use nv_rs_core::gpu::gsp_clk_offset::{self as co, ExternalDeltaMatch};
+        let gen_before = read_clock_override_gen();
         if cmd == co::CMD_CLK_DOMAINS_SET_CONTROL {
             let mut mask = 0u8;
-            if external_offset_domain_touched(params, self.clk_gpc_domain_slot, &self.clk_gpc_tracker)
-            {
+            let (gpc_match, gpc_delta) = classify_external_offset_domain(
+                params,
+                self.clk_gpc_domain_slot,
+                &self.clk_gpc_tracker,
+            );
+            let (mem_match, mem_delta) = classify_external_offset_domain(
+                params,
+                self.clk_mem_domain_slot,
+                &self.clk_mem_tracker,
+            );
+            if gpc_match == ExternalDeltaMatch::Changed {
                 mask |= CLK_DOMAIN_GPC_BIT;
             }
-            if external_offset_domain_touched(params, self.clk_mem_domain_slot, &self.clk_mem_tracker)
-            {
+            if mem_match == ExternalDeltaMatch::Changed {
                 mask |= CLK_DOMAIN_MEM_BIT;
             }
-            mask
-        } else if (cmd == co::CMD_PERF_LIMITS_SET_STATUS_V2
-            && co::perf_limits_mentions_gpc_max(params))
-            || cmd == co::CMD_PERF_LOCKED_CLOCKS_RESET
+            let inc_gpc = if gpc_match == ExternalDeltaMatch::Inconclusive {
+                gpc_delta
+            } else {
+                None
+            };
+            let inc_mem = if mem_match == ExternalDeltaMatch::Inconclusive {
+                mem_delta
+            } else {
+                None
+            };
+            if inc_gpc.is_some() || inc_mem.is_some() {
+                mask |= self.reconcile_inconclusive_external_domains(inc_gpc, inc_mem);
+            }
+            (mask, gen_before)
+        } else if cmd == co::CMD_PERF_LIMITS_SET_STATUS_V2
+            && co::perf_limits_mentions_gpc_max(params)
         {
-            CLK_CEILING_BIT
+            (CLK_CEILING_BIT, gen_before)
         } else {
-            0
+            (0, gen_before)
         }
     }
 
     /// Reconciles sysfs clock-override tracking for the specific domains in `ext_mask` after an
     /// external RMAPI/NVML clock write. Only a confirmed `Ok(0)` takeover (`confirmed == true`)
-    /// yields sysfs ownership; an ambiguous outcome (`confirmed == false`) preserves sysfs's clear
-    /// obligation in case GSP-RM never executed the external write.
-    pub(crate) fn on_external_clock_control(&mut self, ext_mask: u8, confirmed: bool) {
+    /// yields sysfs ownership (and suppresses stale `gen_before` retries until a newer sysfs
+    /// write); an ambiguous outcome (`confirmed == false`) preserves sysfs's clear obligation.
+    pub(crate) fn on_external_clock_control(
+        &mut self,
+        ext_mask: u8,
+        confirmed: bool,
+        gen_before: u32,
+    ) {
         if confirmed {
             if (ext_mask & CLK_DOMAIN_GPC_BIT) != 0 {
-                self.clk_gpc_tracker.yield_ownership();
+                self.clk_gpc_tracker.yield_ownership_at(gen_before);
             }
             if (ext_mask & CLK_DOMAIN_MEM_BIT) != 0 {
-                self.clk_mem_tracker.yield_ownership();
+                self.clk_mem_tracker.yield_ownership_at(gen_before);
             }
             if (ext_mask & CLK_CEILING_BIT) != 0 {
                 self.applied_gpc_max_mhz = 0;
                 self.clk_max_uncertain = false;
                 self.clk_lock_reset_pending = false;
+                self.clk_max_yielded_valid = true;
+                self.clk_max_yielded_gen = gen_before;
             }
         } else {
             if (ext_mask & CLK_DOMAIN_GPC_BIT) != 0 {
@@ -1015,13 +1119,28 @@ impl Ga10xGpu {
         if client == 0 || subdev == 0 {
             return true;
         }
-        let offsets_ok = self.apply_clock_offsets_locked(
-            client,
-            subdev,
-            targets.gpc_offset_mhz,
-            targets.mem_offset_mhz,
-        );
-        let ceiling_ok = self.apply_gpc_clk_max_locked(client, subdev, targets.gpc_max_mhz);
+        self.clk_gpc_tracker.clear_yield_if_newer(override_gen);
+        self.clk_mem_tracker.clear_yield_if_newer(override_gen);
+        if self.clk_max_yielded_valid && self.clk_max_yielded_gen != override_gen {
+            self.clk_max_yielded_valid = false;
+        }
+        let eff_gpc = if self.clk_gpc_tracker.is_yielded_for(override_gen) {
+            0
+        } else {
+            targets.gpc_offset_mhz
+        };
+        let eff_mem = if self.clk_mem_tracker.is_yielded_for(override_gen) {
+            0
+        } else {
+            targets.mem_offset_mhz
+        };
+        let eff_max = if self.clk_max_yielded_valid && self.clk_max_yielded_gen == override_gen {
+            0
+        } else {
+            targets.gpc_max_mhz
+        };
+        let offsets_ok = self.apply_clock_offsets_locked(client, subdev, eff_gpc, eff_mem);
+        let ceiling_ok = self.apply_gpc_clk_max_locked(client, subdev, eff_max);
         if offsets_ok && ceiling_ok {
             self.clk_overrides_initialized = true;
             self.clk_override_gen = override_gen;

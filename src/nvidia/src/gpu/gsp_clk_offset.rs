@@ -346,6 +346,19 @@ pub fn encode_gpc_clk_lock_reset(buf: &mut [u8]) -> bool {
     true
 }
 
+/// Classification of an external `0x2080_d031` (`SET_CONTROL`) domain delta against sysfs's
+/// tracked domain state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalDeltaMatch {
+    /// External delta matches our applied value or a recorded uncertain candidate (echo only).
+    Unchanged,
+    /// External delta differs from every possible sysfs state (definite external change).
+    Changed,
+    /// Uncertain-attempt buffer overflowed and `delta_khz` did not match the tracked subset;
+    /// caller must reconcile against authoritative firmware `GET_CONTROL` state before yielding.
+    Inconclusive,
+}
+
 /// Tracks sysfs clock-offset ownership and all uncertain attempted kHz values for one clock
 /// domain so read-modify-write external `SET_CONTROL` calls that echo any prior sysfs candidate
 /// never clear sysfs ownership (all-zero valid for `Heap::zeroed()`).
@@ -357,6 +370,8 @@ pub struct ClkDomainTracker {
     overflow: bool,
     attempt_len: u8,
     attempts_khz: [i32; 4],
+    yielded_valid: bool,
+    yielded_gen: u32,
 }
 
 impl ClkDomainTracker {
@@ -372,6 +387,20 @@ impl ClkDomainTracker {
         self.uncertain || target_mhz != self.applied_mhz
     }
 
+    /// True when an external takeover superseded sysfs generation `gen_id`.
+    #[inline]
+    pub const fn is_yielded_for(&self, gen_id: u32) -> bool {
+        self.yielded_valid && self.yielded_gen == gen_id
+    }
+
+    /// Clears a prior external-takeover yield once a newer sysfs write advances `gen_id`.
+    #[inline]
+    pub fn clear_yield_if_newer(&mut self, gen_id: u32) {
+        if self.yielded_valid && self.yielded_gen != gen_id {
+            self.yielded_valid = false;
+        }
+    }
+
     /// Records a confirmed `Ok(0)` sysfs write, settling all uncertain candidates.
     #[inline]
     pub fn record_confirmed(&mut self, mhz: i32, khz: i32) {
@@ -380,6 +409,7 @@ impl ClkDomainTracker {
         self.uncertain = false;
         self.overflow = false;
         self.attempt_len = 0;
+        self.yielded_valid = false;
     }
 
     /// Records an ambiguous sysfs write (`ST_TIMEOUT` or post-publication transport error),
@@ -424,7 +454,7 @@ impl ClkDomainTracker {
         }
     }
 
-    /// Yields sysfs ownership after a confirmed `Ok(0)` external write changed this domain.
+    /// Yields sysfs ownership without latching a generation (e.g. domain absent in `GET_INFO`).
     #[inline]
     pub fn yield_ownership(&mut self) {
         self.applied_mhz = 0;
@@ -434,30 +464,39 @@ impl ClkDomainTracker {
         self.attempt_len = 0;
     }
 
-    /// True if an external `SET_CONTROL` writing `delta_khz` changes this domain away from
-    /// every firmware state sysfs could currently hold (confirmed or uncertain candidate).
+    /// Yields sysfs ownership after a confirmed `Ok(0)` external write changed this domain and
+    /// suppresses retries of stale sysfs generation `gen_before` until a newer sysfs write arrives.
     #[inline]
-    pub fn external_delta_changes_domain(&self, delta_khz: i32) -> bool {
+    pub fn yield_ownership_at(&mut self, gen_before: u32) {
+        self.yield_ownership();
+        self.yielded_valid = true;
+        self.yielded_gen = gen_before;
+    }
+
+    /// Classifies an external `SET_CONTROL` writing `delta_khz` against every firmware state sysfs
+    /// could currently hold (confirmed or uncertain candidate).
+    #[inline]
+    pub fn classify_external_delta(&self, delta_khz: i32) -> ExternalDeltaMatch {
         if !self.is_owned() {
-            return false;
+            return ExternalDeltaMatch::Unchanged;
         }
         if delta_khz == self.applied_khz {
-            return false;
+            return ExternalDeltaMatch::Unchanged;
         }
         if self.uncertain {
-            if self.overflow {
-                return false;
-            }
             let len = self.attempt_len as usize;
             let mut i = 0usize;
             while i < len {
                 if self.attempts_khz[i] == delta_khz {
-                    return false;
+                    return ExternalDeltaMatch::Unchanged;
                 }
                 i += 1;
             }
+            if self.overflow {
+                return ExternalDeltaMatch::Inconclusive;
+            }
         }
-        true
+        ExternalDeltaMatch::Changed
     }
 }
 
@@ -769,18 +808,33 @@ mod tests {
         assert!(t.is_owned());
         assert!(t.needs_sync(0));
         // Echoing baseline (0), first ambiguous (+100 MHz), or latest (+200 MHz) keeps ownership.
-        assert!(!t.external_delta_changes_domain(0));
-        assert!(!t.external_delta_changes_domain(100_000));
-        assert!(!t.external_delta_changes_domain(200_000));
+        assert_eq!(t.classify_external_delta(0), ExternalDeltaMatch::Unchanged);
+        assert_eq!(
+            t.classify_external_delta(100_000),
+            ExternalDeltaMatch::Unchanged
+        );
+        assert_eq!(
+            t.classify_external_delta(200_000),
+            ExternalDeltaMatch::Unchanged
+        );
         // A genuinely different external delta is detected as a domain change.
-        assert!(t.external_delta_changes_domain(150_000));
+        assert_eq!(
+            t.classify_external_delta(150_000),
+            ExternalDeltaMatch::Changed
+        );
 
         // Confirmed sysfs apply settles all prior uncertain candidates.
         t.record_confirmed(100, 100_000);
         assert!(!t.needs_sync(100));
         assert!(t.needs_sync(0));
-        assert!(!t.external_delta_changes_domain(100_000));
-        assert!(t.external_delta_changes_domain(200_000));
+        assert_eq!(
+            t.classify_external_delta(100_000),
+            ExternalDeltaMatch::Unchanged
+        );
+        assert_eq!(
+            t.classify_external_delta(200_000),
+            ExternalDeltaMatch::Changed
+        );
 
         // Ambiguous external write to a different value keeps sysfs clear obligation intact.
         t.mark_external_ambiguous();
@@ -788,16 +842,28 @@ mod tests {
         assert!(t.needs_sync(0));
         assert!(t.needs_sync(100));
 
-        // Only a confirmed external takeover yields ownership.
-        t.yield_ownership();
+        // Confirmed external takeover yields ownership and suppresses stale generation retries.
+        t.yield_ownership_at(7);
         assert!(!t.is_owned());
         assert!(!t.needs_sync(0));
+        assert!(t.is_yielded_for(7));
+        assert!(!t.is_yielded_for(8));
+        t.clear_yield_if_newer(8);
+        assert!(!t.is_yielded_for(7));
 
-        // Overflowing 4+ distinct uncertain attempts conservatively retains ownership until settled.
+        // Overflowing 4+ distinct uncertain attempts keeps known echoes Unchanged and flags
+        // unknown external values Inconclusive so the caller reconciles against firmware state.
         for k in [10_000, 20_000, 30_000, 40_000, 50_000] {
             t.record_ambiguous(k);
         }
-        assert!(!t.external_delta_changes_domain(999_000));
+        assert_eq!(
+            t.classify_external_delta(10_000),
+            ExternalDeltaMatch::Unchanged
+        );
+        assert_eq!(
+            t.classify_external_delta(60_000),
+            ExternalDeltaMatch::Inconclusive
+        );
         t.record_confirmed(0, 0);
         assert!(!t.is_owned());
     }
