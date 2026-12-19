@@ -251,8 +251,13 @@ fn gpc_mask<I: Io>(io: &mut I, bus: &Bus) -> Step<Result<u32, NvStatus>, I> {
 }
 
 /// `_nv033211rm` / `_nv033215rm` on a new object: computes the tile-map row
-/// offset and fills `map[..total]` with owning GPC indices (caller pre-fills
-/// unused entries with `0x1f`).
+/// offset for `total` tiles and writes at most `min(total as usize, map.len())`
+/// owning GPC indices into `map` (caller pre-fills unused entries with `0x1f`).
+///
+/// Only the first `MAX_GPCS` (6) entries of `counts` are considered; callers
+/// must not assume `map[..total]` is valid when `map.len() < total`. Leaves
+/// `map` unchanged when `total == 0`, `map` is empty, or all considered counts
+/// are zero.
 pub fn compute_tile_map(counts: &[u32], total: u32, map: &mut [u8]) -> u32 {
     let row_offset = if total == 3 {
         2
@@ -296,7 +301,7 @@ pub fn compute_tile_map(counts: &[u32], total: u32, map: &mut [u8]) -> u32 {
         }
     }
     let largest = counts.iter().take(gpcs).copied().max().unwrap_or(0) as i32; // _nv032979rm
-    let limit = total.min(map.len() as u32);
+    let limit = usize::try_from(total).map_or(map.len(), |n| n.min(map.len()));
     if limit == 0 || largest == 0 {
         return row_offset;
     }
@@ -314,10 +319,10 @@ pub fn compute_tile_map(counts: &[u32], total: u32, map: &mut [u8]) -> u32 {
         running[index] = start.wrapping_add(fraction[index]);
     }
     let mut tile = 0usize;
-    while (tile as u32) < limit {
+    while tile < limit {
         for index in 0..gpcs {
             if running[index].wrapping_mul(2) >= denominator {
-                if (tile as u32) < limit {
+                if tile < limit {
                     map[tile] = sorted[index].1;
                     tile += 1;
                 }

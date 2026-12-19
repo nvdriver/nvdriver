@@ -1021,6 +1021,7 @@ pub fn validate_pascal_topology(
     }
     let valid_tpc_bits = (1u8 << pascal.tpc_max) - 1;
     let mut total_tpcs = 0u32;
+    let mut observed_min_ppc_tpc = u8::MAX;
     for (gpc, &gpc_tpcs) in active.iter().enumerate() {
         if gpc_tpcs == 0 || gpc_tpcs > pascal.tpc_max {
             return Err(NvStatus::INVALID_ARGUMENT);
@@ -1043,6 +1044,7 @@ pub fn validate_pascal_topology(
                 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
+                observed_min_ppc_tpc = observed_min_ppc_tpc.min(cnt);
                 seen_tpc_bits |= mask;
                 gpc_ppc_sum += u32::from(cnt);
             } else if cnt != 0 || mask != 0 {
@@ -1054,7 +1056,8 @@ pub fn validate_pascal_topology(
         }
         total_tpcs += u32::from(gpc_tpcs);
     }
-    if total_tpcs != u32::from(regions.tpc_count) {
+    if total_tpcs != u32::from(regions.tpc_count) || observed_min_ppc_tpc != pascal.min_tpc_per_ppc
+    {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     for gpc in gpc_count..6 {
@@ -3246,6 +3249,8 @@ mod tests {
         bad_tpc_max.tpc_max = 6;
         let mut bad_min_max = pascal;
         bad_min_max.min_tpc_per_ppc = 4;
+        let mut bad_min_understated = pascal;
+        bad_min_understated.min_tpc_per_ppc = 1; // smallest active PPC has 2 TPCs, not 1
         let mut bad_overlap = pascal;
         bad_overlap.ppc_tpc_masks[0][1] = 0x0c; // overlaps bit 2 of PPC0 (0x07)
         let mut bad_popcnt = pascal;
@@ -3261,6 +3266,7 @@ mod tests {
             bad_gpc_max,
             bad_tpc_max,
             bad_min_max,
+            bad_min_understated,
             bad_overlap,
             bad_popcnt,
             bad_unused_ppc,
