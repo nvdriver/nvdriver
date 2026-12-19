@@ -3867,11 +3867,16 @@ impl<A: RmAlloc> Table<A> {
     /// pending while the NVENC channel holds PBDMA2. The graphics runlist keeps the headers,
     /// and so do chips without a verified encoder runlist.
     fn bare_single_channels(engine: &mut dyn Engine, gpu: u32, runlist: u32) -> bool {
-        engine.uses_gp107_ramfc(gpu)
-            && engine.engine_runlist(gpu, 0x1b).is_some()
-            && engine
-                .engine_runlist(gpu, 1)
-                .is_some_and(|graphics| graphics != runlist)
+        let nvenc0 = engine.engine_runlist(gpu, ENGINE_NVENC0);
+        let nvenc1 = engine.engine_runlist(gpu, ENGINE_NVENC0 + 1);
+        let has_nvenc = nvenc0.is_some() || nvenc1.is_some();
+        if !engine.uses_gp107_ramfc(gpu) || !has_nvenc {
+            return false;
+        }
+        match engine.engine_runlist(gpu, 1) {
+            Some(graphics) => graphics != runlist,
+            None => nvenc0 == Some(runlist) || nvenc1 == Some(runlist),
+        }
     }
 
     fn standalone_entry(bare_singles: bool, count: usize, rm_group: u32) -> bool {
@@ -7572,6 +7577,39 @@ mod unit_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn pascal_encoder_runlist_matches_nvenc0_and_nvenc1() {
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        engine.gp107_ramfc = true;
+        engine.nvenc_runlists = [Some(2), Some(4)];
+        assert!(Table::<DefaultAlloc>::bare_single_channels(
+            &mut engine,
+            0,
+            2
+        ));
+        assert!(Table::<DefaultAlloc>::bare_single_channels(
+            &mut engine,
+            0,
+            4
+        ));
+        assert!(!Table::<DefaultAlloc>::bare_single_channels(
+            &mut engine,
+            0,
+            0
+        ));
+        engine.gp107_ramfc = false;
+        assert!(!Table::<DefaultAlloc>::bare_single_channels(
+            &mut engine,
+            0,
+            2
+        ));
+        assert!(!Table::<DefaultAlloc>::bare_single_channels(
+            &mut engine,
+            0,
+            4
+        ));
     }
 
     #[test]

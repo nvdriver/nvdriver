@@ -69,7 +69,7 @@ pub(super) struct RecordingEngine {
     pub(super) gp107_ramfc: bool,
     pub(super) cuda_boost_provider: bool,
     ce2_runlist: Option<u32>,
-    encoder_runlist: Option<u32>,
+    pub(super) nvenc_runlists: [Option<u32>; 2],
     unavailable_userd_block: Option<u32>,
     userd_block_owners: BTreeMap<(u32, u32), u64>,
     instances: u64,
@@ -107,7 +107,7 @@ impl Default for RecordingEngine {
             gp107_ramfc: false,
             cuda_boost_provider: false,
             ce2_runlist: None,
-            encoder_runlist: None,
+            nvenc_runlists: [None; 2],
             unavailable_userd_block: None,
             reused: Vec::new(),
             userd_block_owners: BTreeMap::new(),
@@ -139,9 +139,12 @@ impl Engine for RecordingEngine {
         self.kernel
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
+        if matches!(engine, 0x1b..=0x1c) {
+            return self.nvenc_runlists[(engine - 0x1b) as usize];
+        }
         self.ce2_runlist
             .filter(|_| engine == channel::ENGINE_COPY0 + 2)
-            .or_else(|| self.encoder_runlist.filter(|_| engine == 0x1b))
+            .or_else(|| self.nvenc_runlists[0].filter(|_| engine == 0x1b))
             .or_else(|| test_runlist(engine))
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
@@ -5345,7 +5348,7 @@ fn gp107_device_parent_channels_preempt_their_implicit_tsg_before_free() {
         world.node.gpus.set_facts(GPU, facts).unwrap();
         world.engine.gp107_ramfc = true;
         world.engine.ce2_runlist = Some(5);
-        world.engine.encoder_runlist = Some(2);
+        world.engine.nvenc_runlists[0] = Some(2);
         let client = world.client;
         world.populate(client);
         let mut params = ChannelParams::workload(0, NOTIFIER, 0);
