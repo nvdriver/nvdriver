@@ -100,6 +100,12 @@ LEGACY_FAMILY_BUNDLES = {
     "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
 }
 
+# Direct descriptors appended to a legacy pack (not part of an ACR/PMU bundle table):
+#   0x1147e08: GM107 GR netlist (FECS/GPCCS non-secure images and init lists, `_nv032796rm`, HAL 0x18).
+LEGACY_FAMILY_DIRECT = {
+    "gm20x": (0x1147e08,),
+}
+
 # Direct descriptors used by the GP104 protected-region image writer.
 GP104_WPR_DESCRIPTORS = (
     0x11484f8,  # Graphics netlist
@@ -371,6 +377,11 @@ def main(argv=None) -> int:
                 if desc_addr in fam_seen:
                     continue
                 rec = descriptor(desc_addr, bundle, word(entry))
+                fam_records.append(rec)
+                fam_seen[desc_addr] = rec
+        for desc_addr in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            if desc_addr not in fam_seen:
+                rec = descriptor(desc_addr)
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
         if family_name == "gp104-runtime":
