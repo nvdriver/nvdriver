@@ -926,6 +926,9 @@ impl DupObjectPayload {
 pub const ALLOC_ROOT_PAYLOAD_BYTES: usize = 0x6c;
 /// Fixed header byte size of `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`, `_nv054409rm`).
 pub const ALLOC_MEMORY_HEADER_BYTES: usize = 0x38;
+/// Fixed header byte size of `ALLOC_MEMORY` for the `rpc_alloc_memory_v30_0A` layout used by
+/// the 620+ GSP-RM (pageArrayGranularity, numaNode, pteDesc at +0x38).
+pub const ALLOC_MEMORY_HEADER_BYTES_V30: usize = 0x40;
 /// Fixed payload byte size of `MAP_MEMORY_DMA` (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm`).
 pub const MAP_MEMORY_DMA_PAYLOAD_BYTES: usize = 0x38;
 /// Extended payload byte size of `UNLOADING_GUEST_DRIVER` (`func::UNLOADING_GUEST_DRIVER = 0x2f`, `_nv054924rm`).
@@ -1000,20 +1003,29 @@ pub struct AllocMemoryHeader {
 }
 
 impl AllocMemoryHeader {
+    /// The wire header size for the active GSP-RM profile: the 620+ `v30_0A` layout or the
+    /// 580 `v13_01` layout.
+    pub fn wire_header_bytes() -> usize {
+        match crate::profile::active() {
+            Some(p) if p.major() >= 620 => ALLOC_MEMORY_HEADER_BYTES_V30,
+            _ => ALLOC_MEMORY_HEADER_BYTES,
+        }
+    }
+
     /// Encodes header + PTE descriptor + `page_addrs` (physical addresses shifted right by 12,
     /// matching `_nv013889rm` `*(u64*)(pbVar5 + i*8 + 8) = pa[i] >> 12`).
     pub fn encode(&self, page_addrs: &[u64], out: &mut [u8]) -> Result<usize, Error> {
         if self.page_count as usize != page_addrs.len() || page_addrs.len() > u16::MAX as usize {
             return Err(Error::BadLength);
         }
+        let hdr_bytes = Self::wire_header_bytes();
+        let v30 = hdr_bytes == ALLOC_MEMORY_HEADER_BYTES_V30;
         let pte_bytes = page_addrs.len().checked_mul(8).ok_or(Error::BadLength)?;
-        let total = ALLOC_MEMORY_HEADER_BYTES
-            .checked_add(pte_bytes)
-            .ok_or(Error::BadLength)?;
+        let total = hdr_bytes.checked_add(pte_bytes).ok_or(Error::BadLength)?;
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
-        idx::zero(&mut out[..ALLOC_MEMORY_HEADER_BYTES]);
+        idx::zero(&mut out[..hdr_bytes]);
         idx::put_u32(out, 0x00, self.client);
         idx::put_u32(out, 0x04, self.device);
         idx::put_u32(out, 0x08, self.memory);
@@ -1023,18 +1035,29 @@ impl AllocMemoryHeader {
         idx::put_u32(out, 0x18, self.format);
         idx::put_u64(out, 0x20, self.length);
         idx::put_u32(out, 0x28, self.page_count);
-        // PTE descriptor at +0x30 (RPC +0x50): idr=0 (& 0xfc), numPtes at +0x32 (u16).
+        let pte_desc = if v30 {
+            // rpc_alloc_memory_v30_0A: pageArrayGranularity +0x2c (live 620 capture: 0x1000),
+            // numaNode +0x30 (live capture: 0xffffffff = NV_NUMA_NODE_NONE).
+            idx::put_u32(out, 0x2c, 0x1000);
+            idx::put_u32(out, 0x30, u32::MAX);
+            0x38
+        } else {
+            0x30
+        };
+        // PTE descriptor: idr=0 (& 0xfc), numPtes at +2 (u16).
         let num_ptes = (page_addrs.len() as u16).to_le_bytes();
-        out[0x32] = num_ptes[0];
-        out[0x33] = num_ptes[1];
+        out[pte_desc + 2] = num_ptes[0];
+        out[pte_desc + 3] = num_ptes[1];
         for (i, &pa) in page_addrs.iter().enumerate() {
-            idx::put_u64(out, ALLOC_MEMORY_HEADER_BYTES + i * 8, pa >> 12);
+            idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
         }
         Ok(total)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {
-        if bytes.len() < ALLOC_MEMORY_HEADER_BYTES {
+        let hdr_bytes = Self::wire_header_bytes();
+        let v30 = hdr_bytes == ALLOC_MEMORY_HEADER_BYTES_V30;
+        if bytes.len() < hdr_bytes {
             return Err(Error::BufferTooSmall);
         }
         let hdr = Self {
@@ -1048,8 +1071,9 @@ impl AllocMemoryHeader {
             length: idx::u64(bytes, 0x20),
             page_count: idx::u32(bytes, 0x28),
         };
-        let num_ptes = u16::from_le_bytes([bytes[0x32], bytes[0x33]]) as usize;
-        let total = ALLOC_MEMORY_HEADER_BYTES
+        let pte_desc = if v30 { 0x38 } else { 0x30 };
+        let num_ptes = u16::from_le_bytes([bytes[pte_desc + 2], bytes[pte_desc + 3]]) as usize;
+        let total = hdr_bytes
             .checked_add(num_ptes.checked_mul(8).ok_or(Error::BadLength)?)
             .ok_or(Error::BadLength)?;
         if total > bytes.len() {
@@ -2129,5 +2153,32 @@ mod tests {
         let mut short_body = [0u8; RM_ALLOC_HEADER_BYTES];
         idx::put_u32(&mut short_body, 0x14, 16);
         assert_eq!(RmAllocHeader::decode(&short_body), Err(Error::BadLength));
+    }
+    #[test]
+    fn alloc_memory_v30_layout_matches_live_620_capture() {
+        crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+        let pages = [0x0000_0000_1234_5000u64];
+        let hdr = AllocMemoryHeader {
+            client: 0xc1e0_000a,
+            device: 0xcaf0_0000,
+            memory: 0xcaf0_0002,
+            class: 0x81,
+            flags: 0x4c00_0000,
+            pte_adjust: 0,
+            format: 6,
+            length: 0x1000,
+            page_count: 1,
+        };
+        let mut buf = [0u8; 0x48];
+        let n = hdr.encode(&pages, &mut buf).unwrap();
+        assert_eq!(n, 0x48);
+        assert_eq!(idx::u32(&buf, 0x2c), 0x1000);
+        assert_eq!(idx::u32(&buf, 0x30), u32::MAX);
+        assert_eq!(u16::from_le_bytes([buf[0x3a], buf[0x3b]]), 1);
+        assert_eq!(idx::u64(&buf, 0x40), 0x12345);
+        let (dec, num_ptes) = AllocMemoryHeader::decode(&buf[..n]).unwrap();
+        assert_eq!(dec, hdr);
+        assert_eq!(num_ptes, 1);
+        crate::profile::set_thread_override(None);
     }
 }
