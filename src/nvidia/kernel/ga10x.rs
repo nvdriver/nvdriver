@@ -502,8 +502,9 @@ pub(crate) struct Ga10xGpu {
     applied_gpc_offset_mhz: i32,
     applied_mem_offset_mhz: i32,
     applied_gpc_max_mhz: u32,
-    /// Set when a clock-offset SET RPC may have been applied by GSP-RM without a confirmed reply.
-    clk_offsets_uncertain: bool,
+    /// Bitmask of clock domains whose offset SET RPC may have been applied by GSP-RM without a
+    /// confirmed reply (bit 0 = GPCCLK, bit 1 = MCLK).
+    clk_offsets_uncertain_mask: u8,
     /// Set when a clock-ceiling SET RPC may have been applied by GSP-RM without a confirmed reply.
     clk_max_uncertain: bool,
     /// Set after disabling a nonzero ceiling until the companion `0x2080_206f` reset settles.
@@ -534,6 +535,8 @@ enum SubdevCtrlErr {
 }
 
 const RM_STATUS_TIMEOUT: u32 = 0x65;
+const CLK_DOMAIN_GPC_BIT: u8 = 1 << 0;
+const CLK_DOMAIN_MEM_BIT: u8 = 1 << 1;
 
 /// True when a staged RM write RPC may have been applied by GSP-RM even though a confirmed
 /// `Ok(0)` reply did not arrive (timeout status or post-publication transport error).
@@ -650,8 +653,10 @@ impl Ga10xGpu {
     ) -> bool {
         use nv_rs_core::gpu::gsp_clk_offset as co;
 
-        let need_gpc = self.clk_offsets_uncertain || gpc_mhz != self.applied_gpc_offset_mhz;
-        let need_mem = self.clk_offsets_uncertain || mem_mhz != self.applied_mem_offset_mhz;
+        let need_gpc = (self.clk_offsets_uncertain_mask & CLK_DOMAIN_GPC_BIT) != 0
+            || gpc_mhz != self.applied_gpc_offset_mhz;
+        let need_mem = (self.clk_offsets_uncertain_mask & CLK_DOMAIN_MEM_BIT) != 0
+            || mem_mhz != self.applied_mem_offset_mhz;
         if !need_gpc && !need_mem {
             return true;
         }
@@ -723,8 +728,16 @@ impl Ga10xGpu {
                     force_gpc_zero,
                     force_mem_zero,
                 );
-                if applied.patched_mask == 0 {
-                    self.clk_offsets_uncertain = false;
+                if domains.gpc.is_none() {
+                    self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_GPC_BIT;
+                }
+                if domains.mclk.is_none() {
+                    self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_MEM_BIT;
+                }
+                let patched = (applied.patched_mask as u8)
+                    & (CLK_DOMAIN_GPC_BIT | CLK_DOMAIN_MEM_BIT);
+                if patched == 0 {
+                    self.clk_offsets_uncertain_mask = 0;
                     completed = true;
                 } else {
                     let res = self.rm_control_staged(
@@ -734,18 +747,18 @@ impl Ga10xGpu {
                         buf,
                     );
                     if rm_staged_write_ambiguous(res) {
-                        self.clk_offsets_uncertain = true;
+                        self.clk_offsets_uncertain_mask |= patched;
                         self.rm_ctrl_cache.invalidate_large(0x2080_a026);
                     }
                     let st = match res {
                         Ok(0) => {
-                            if (applied.patched_mask & 1) != 0 {
+                            if (patched & CLK_DOMAIN_GPC_BIT) != 0 {
                                 self.applied_gpc_offset_mhz = gpc_mhz;
                             }
-                            if (applied.patched_mask & 2) != 0 {
+                            if (patched & CLK_DOMAIN_MEM_BIT) != 0 {
                                 self.applied_mem_offset_mhz = mem_mhz;
                             }
-                            self.clk_offsets_uncertain = false;
+                            self.clk_offsets_uncertain_mask &= !patched;
                             self.rm_ctrl_cache.invalidate_large(0x2080_a026);
                             completed = true;
                             0
