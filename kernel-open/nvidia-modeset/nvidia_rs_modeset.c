@@ -883,8 +883,6 @@ struct nv_rs_kms_head_state {
 	bool hw_disable_pending;         /* DRM requested disable and EVO detach failed */
 	u64  hw_disable_seq;             /* DRM disable sequence for pending indirect detach */
 	bool hw_disable_cleanup_pending; /* Core detach confirmed; retry DSC teardown + DPMS off only */
-	bool hw_sor_dpms_pending;        /* EVO Core detach confirmed; retry Maxwell2 SOR power-down */
-	u32  hw_sor_dpms_sor;            /* SOR index for pending Maxwell2 DPMS power-down retry */
 	u32  hw_pending_cleanup_dpy_mask;/* Attempted displays needing DSC teardown retry */
 	bool hw_dsc_enabled;
 	struct nv_rs_dp_dsc_plan hw_dsc_plan;
@@ -941,6 +939,8 @@ struct nv_rs_kms_device {
 	bool hw_channels_ready;
 	bool evo_needs_rebuild;
 	bool evo_suspended;
+	/* Bitmask of SORs whose Maxwell2 DPMS power-down timed out after Core detach. */
+	u32 evo_sor_dpms_pending_mask;
 	/* The core channel object exists, whether or not its initialization
 	 * batch completed.  Teardown must free it either way: leaving it to the
 	 * client cascade is exactly what wedged the display engine. */
@@ -6771,11 +6771,11 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 2U);
 		if (sv_rc >= 0 && nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
-			if (sv_rc > 0) {
-				hs->hw_sor_dpms_pending = true;
-				hs->hw_sor_dpms_sor = sor;
-			} else {
-				hs->hw_sor_dpms_pending = false;
+			if (sor < 32U) {
+				if (sv_rc > 0)
+					dev->evo_sor_dpms_pending_mask |= BIT(sor);
+				else
+					dev->evo_sor_dpms_pending_mask &= ~BIT(sor);
 			}
 			return true;
 		}
@@ -7439,6 +7439,40 @@ static int kms_query_evo_tmds_proto(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 }
 
+/* Retry Maxwell2 SOR DPMS power-down for any SOR that previously detached cleanly
+ * in Core but timed out powering down, skipping (and canceling) any SOR now reused
+ * by an active or detaching head. Caller holds dev->commit_lock. */
+static void kms_evo_retry_pending_sor_dpms(struct nv_rs_kms_device *dev, u32 head)
+{
+	u32 mask = dev->evo_sor_dpms_pending_mask;
+	u32 s;
+
+	if (!mask || !kms_is_evo(dev))
+		return;
+	for (s = 0; s < 32U && mask; s++) {
+		u32 bit = BIT(s);
+		u32 oh;
+		bool in_use = false;
+
+		if (!(mask & bit))
+			continue;
+		mask &= ~bit;
+		for (oh = 0; oh < dev->num_heads && oh < NV_RS_KMS_MAX_HEADS; oh++) {
+			if ((dev->heads[oh].hw_active || dev->heads[oh].hw_detach_pending) &&
+			    dev->heads[oh].hw_sor == s) {
+				in_use = true;
+				break;
+			}
+		}
+		if (in_use) {
+			dev->evo_sor_dpms_pending_mask &= ~bit;
+			continue;
+		}
+		if (nv_rs_modeset_evo_service_sv(dev->gpu_id, head, s, 0U, 0U, 4U) == 0)
+			dev->evo_sor_dpms_pending_mask &= ~bit;
+	}
+}
+
 /* EVO v02_05 (NV957D Core) physical modeset & page-flip commit path.
  * All method offsets and bitfields verified against 580.178.04 nv-modeset-kernel.o_binary. */
 static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
@@ -7480,10 +7514,6 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 				hs->hw_disable_seq = commit->disable_seq;
 				return -EBUSY;
 			}
-		} else if (hs->hw_sor_dpms_pending) {
-			if (nv_rs_modeset_evo_service_sv(dev->gpu_id, head,
-							 hs->hw_sor_dpms_sor, 0U, 0U, 4U) == 0)
-				hs->hw_sor_dpms_pending = false;
 		}
 		hs->hw_active = false;
 		mutex_lock(&nv_rs_kms_lock);
@@ -7499,6 +7529,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_evo_wh = 0;
 		hs->hw_evo_storage = 0;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+		kms_evo_retry_pending_sor_dpms(dev, head);
 		return 0;
 	}
 
@@ -7751,7 +7782,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_detach_pending = false;
 		mutex_unlock(&nv_rs_kms_lock);
 		hs->hw_disable_cleanup_pending = false;
-		hs->hw_sor_dpms_pending = false;
+		if (sor < 32U)
+			dev->evo_sor_dpms_pending_mask &= ~BIT(sor);
 		hs->hw_dpy_id = commit->dpy_id;
 		hs->hw_sor = sor;
 		hs->hw_sor_proto = sor_proto;
@@ -7759,6 +7791,7 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_evo_wh = flip_wh;
 		hs->hw_evo_storage = flip_storage;
+		kms_evo_retry_pending_sor_dpms(dev, head);
 		return 0;
 	}
 
@@ -8333,7 +8366,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
-		hs->hw_sor_dpms_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
 		hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
 		kms_dp_clear_pending_power_off(dev, commit->dpy_id);
@@ -13840,7 +13872,6 @@ static void kms_evo_suspend_gpu(u32 gpu_id)
 					dev->heads[h].hw_detach_pending = false;
 					dev->heads[h].hw_disable_pending = false;
 					dev->heads[h].hw_disable_seq = 0ULL;
-					dev->heads[h].hw_sor_dpms_pending = false;
 					dev->heads[h].hw_dpy_id = 0;
 					memset(&dev->heads[h].hw_mode, 0,
 					       sizeof(dev->heads[h].hw_mode));
@@ -13849,8 +13880,10 @@ static void kms_evo_suspend_gpu(u32 gpu_id)
 					dev->heads[h].hw_detach_pending = true;
 				}
 			}
-			if (channels_quiesced)
+			if (channels_quiesced) {
+				dev->evo_sor_dpms_pending_mask = 0U;
 				dev->detach_clear_gen++;
+			}
 			list_for_each_entry(entry, &dev->mem_list, link) {
 				if (entry->mem.rm_ctxdma_handle != 0U) {
 					entry->unconfirmed_ctxdma_handle =
@@ -13917,10 +13950,10 @@ static int kms_evo_rebuild_device(struct nv_rs_kms_device *dev)
 		dev->heads[h].hw_detach_pending = false;
 		dev->heads[h].hw_disable_pending = false;
 		dev->heads[h].hw_disable_seq = 0ULL;
-		dev->heads[h].hw_sor_dpms_pending = false;
 		dev->heads[h].hw_dpy_id = 0;
 		memset(&dev->heads[h].hw_mode, 0, sizeof(dev->heads[h].hw_mode));
 	}
+	dev->evo_sor_dpms_pending_mask = 0U;
 	dev->detach_clear_gen++;
 	mutex_unlock(&nv_rs_kms_lock);
 	if (!parents_freed) {
