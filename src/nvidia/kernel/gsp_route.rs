@@ -1660,7 +1660,10 @@ fn pass_through_gmc(
             // `Ok((0x40, false))`, ensuring `finish_gmc_pass_through` invalidates mutating
             // controls (e.g. `0x2080_e0af`) while still returning `ST_INVALID_STATE` (`0x40`).
             let ext_clk = if class == 0x2080 {
-                g.classify_external_clock_control(cmd, params)
+                match g.classify_external_clock_control(cmd, params) {
+                    Ok(c) => c,
+                    Err(()) => return Some(ST_NO_MEMORY),
+                }
             } else {
                 crate::ga10x::ExternalClockClass::default()
             };
@@ -3229,7 +3232,13 @@ pub(crate) fn pre(
     }
     let cache_key_before = g.rm_ctrl_cache.pre_key(m.class, cmd, params);
     let ext_clk = if m.class == 0x2080 {
-        g.classify_external_clock_control(cmd, params)
+        match g.classify_external_clock_control(cmd, params) {
+            Ok(c) => c,
+            Err(()) => {
+                wr(top, 28, ST_NO_MEMORY);
+                return Some(0);
+            }
+        }
     } else {
         crate::ga10x::ExternalClockClass::default()
     };

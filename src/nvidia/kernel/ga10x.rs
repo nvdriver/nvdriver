@@ -542,6 +542,8 @@ const RM_STATUS_TIMEOUT: u32 = 0x65;
 const CLK_DOMAIN_GPC_BIT: u8 = 1 << 0;
 const CLK_DOMAIN_MEM_BIT: u8 = 1 << 1;
 const CLK_CEILING_BIT: u8 = 1 << 2;
+const CLK_CEILING_ACTIVE_BIT: u8 = 1 << 3;
+const CLK_LOCK_MODE_BIT: u8 = 1 << 4;
 
 /// Pre-RPC classification of an external RMAPI/NVML clock write against this GPU's sysfs state.
 #[derive(Clone, Copy, Default)]
@@ -574,7 +576,13 @@ fn classify_external_offset_domain(
         return (ExternalDeltaMatch::Unchanged, None);
     }
     if domain_slot == 0 {
-        return (ExternalDeltaMatch::Changed, None);
+        // Never treat an unresolved domain slot as evidence that an external request
+        // selected a pending (unowned) domain.
+        return if tracker.is_owned() {
+            (ExternalDeltaMatch::Changed, None)
+        } else {
+            (ExternalDeltaMatch::Unchanged, None)
+        };
     }
     match nv_rs_core::gpu::gsp_clk_offset::read_control_domain_delta_khz(params, domain_slot - 1) {
         Some(delta_khz) => (
@@ -728,12 +736,7 @@ impl Ga10xGpu {
         };
         let mut completed = false;
         if let Some(domains) = domains {
-            if let Some(d) = domains.gpc {
-                self.clk_gpc_domain_slot = d.index.saturating_add(1);
-            }
-            if let Some(d) = domains.mclk {
-                self.clk_mem_domain_slot = d.index.saturating_add(1);
-            }
+            self.record_clock_domain_slots(&domains);
             if !self.clk_overrides_initialized {
                 for (tag, d) in [
                     (
@@ -1036,19 +1039,75 @@ impl Ga10xGpu {
         (changed, unresolved)
     }
 
+    #[inline]
+    fn record_clock_domain_slots(&mut self, domains: &nv_rs_core::gpu::gsp_clk_offset::ProgDomains) {
+        if let Some(d) = domains.gpc {
+            self.clk_gpc_domain_slot = d.index.saturating_add(1);
+        }
+        if let Some(d) = domains.mclk {
+            self.clk_mem_domain_slot = d.index.saturating_add(1);
+        }
+    }
+
+    /// Queries `0x2080_9029` (`GET_INFO`) to populate `clk_gpc_domain_slot` and
+    /// `clk_mem_domain_slot` when an external `SET_CONTROL` arrives before offset sync has run.
+    #[inline(never)]
+    fn ensure_clock_domain_slots_locked(&mut self) {
+        use nv_rs_core::gpu::gsp_clk_offset as co;
+
+        if self.clk_gpc_domain_slot != 0 && self.clk_mem_domain_slot != 0 {
+            return;
+        }
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        if client == 0
+            || subdev == 0
+            || !self.ctrl_size_matches(co::CMD_CLK_DOMAINS_GET_INFO, co::GET_INFO_BYTES)
+        {
+            return;
+        }
+        let raw = ga10x_gsp::alloc_zeroed(co::GET_INFO_BYTES);
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: `alloc_zeroed` succeeded and returned `co::GET_INFO_BYTES` writable zeroed bytes.
+        let buf = unsafe { core::slice::from_raw_parts_mut(raw, co::GET_INFO_BYTES) };
+        if matches!(
+            self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_INFO, buf),
+            Ok((0, true))
+        ) && let Some(domains) = co::parse_prog_domains(buf)
+        {
+            self.record_clock_domain_slots(&domains);
+        }
+        ga10x_gsp::free(raw);
+    }
+
     /// Inspects a caller's outgoing RM control payload before forwarding to GSP-RM, capturing
     /// this GPU's pre-RPC effective sysfs targets and classifying which clock domains are
-    /// definitively changed or unresolved.
+    /// definitively changed or unresolved. Returns `Err(())` if snapshot capture failed (OOM)
+    /// so the caller aborts before forwarding the external SET rather than substituting zeros.
     pub(crate) fn classify_external_clock_control(
         &mut self,
         cmd: u32,
         params: &[u8],
-    ) -> ExternalClockClass {
-        use nv_rs_core::gpu::gsp_clk_offset::{self as co, ExternalDeltaMatch};
+    ) -> Result<ExternalClockClass, ()> {
+        use nv_rs_core::gpu::gsp_clk_offset::{self as co, ExternalCeilingAction, ExternalDeltaMatch};
         if cmd == co::CMD_CLK_DOMAINS_SET_CONTROL {
-            let pre_targets = read_clock_override_targets(self.pci)
-                .map(|(_, t)| t)
-                .unwrap_or_default();
+            let (_, pre_targets) = read_clock_override_targets(self.pci).ok_or(())?;
+            let gpc_relevant = self.clk_gpc_tracker.is_owned()
+                || (pre_targets.gpc_offset_mhz != 0
+                    && !self
+                        .clk_gpc_tracker
+                        .suppresses_target(pre_targets.gpc_offset_mhz));
+            let mem_relevant = self.clk_mem_tracker.is_owned()
+                || (pre_targets.mem_offset_mhz != 0
+                    && !self
+                        .clk_mem_tracker
+                        .suppresses_target(pre_targets.mem_offset_mhz));
+            if (gpc_relevant && self.clk_gpc_domain_slot == 0)
+                || (mem_relevant && self.clk_mem_domain_slot == 0)
+            {
+                self.ensure_clock_domain_slots_locked();
+            }
             let mut changed_mask = 0u8;
             let (gpc_match, gpc_delta) = classify_external_offset_domain(
                 params,
@@ -1083,24 +1142,41 @@ impl Ga10xGpu {
             } else {
                 (0, 0)
             };
-            ExternalClockClass {
+            Ok(ExternalClockClass {
                 changed_mask: changed_mask | inc_changed,
                 unresolved_mask,
                 pre_targets,
+            })
+        } else if cmd == co::CMD_PERF_LIMITS_SET_STATUS_V2 {
+            match co::perf_limits_gpc_max_action(params) {
+                ExternalCeilingAction::None => Ok(ExternalClockClass::default()),
+                ExternalCeilingAction::Disable => {
+                    let (_, pre_targets) = read_clock_override_targets(self.pci).ok_or(())?;
+                    Ok(ExternalClockClass {
+                        changed_mask: CLK_CEILING_BIT,
+                        unresolved_mask: 0,
+                        pre_targets,
+                    })
+                }
+                ExternalCeilingAction::SetActive => {
+                    let (_, pre_targets) = read_clock_override_targets(self.pci).ok_or(())?;
+                    Ok(ExternalClockClass {
+                        changed_mask: CLK_CEILING_BIT | CLK_CEILING_ACTIVE_BIT,
+                        unresolved_mask: 0,
+                        pre_targets,
+                    })
+                }
             }
-        } else if cmd == co::CMD_PERF_LIMITS_SET_STATUS_V2
-            && co::perf_limits_mentions_gpc_max(params)
+        } else if cmd == co::CMD_PERF_LOCKED_CLOCKS_RESET
+            && co::is_nvml_locked_clocks_control(params)
         {
-            let pre_targets = read_clock_override_targets(self.pci)
-                .map(|(_, t)| t)
-                .unwrap_or_default();
-            ExternalClockClass {
-                changed_mask: CLK_CEILING_BIT,
+            Ok(ExternalClockClass {
+                changed_mask: CLK_LOCK_MODE_BIT,
                 unresolved_mask: 0,
-                pre_targets,
-            }
+                pre_targets: co::ClockOverrideTargets::default(),
+            })
         } else {
-            ExternalClockClass::default()
+            Ok(ExternalClockClass::default())
         }
     }
 
@@ -1125,14 +1201,23 @@ impl Ga10xGpu {
                     .suppress_replay_for_target(ext.pre_targets.mem_offset_mhz);
             }
             if (ext.changed_mask & CLK_CEILING_BIT) != 0 {
-                // Keep any pending companion `0x2080_206f` reset intact; `0x2080_e0af` does not
-                // carry that separate reset control.
                 self.applied_gpc_max_mhz = 0;
                 self.clk_max_uncertain = false;
+                // Only clear a deferred companion `0x2080_206f` reset when NVML installs a newer
+                // active lock (`SetActive`); a `Disable` acknowledgment of `0x76` does not prove
+                // the separate `0x2080_206f` reset completed.
+                if (ext.changed_mask & CLK_CEILING_ACTIVE_BIT) != 0 {
+                    self.clk_lock_reset_pending = false;
+                }
                 if ext.pre_targets.gpc_max_mhz != 0 {
                     self.clk_max_yielded_valid = true;
                     self.clk_max_yielded_target_mhz = ext.pre_targets.gpc_max_mhz;
                 }
+            }
+            if (ext.changed_mask & CLK_LOCK_MODE_BIT) != 0 {
+                // Confirmed external NVML `0x2080_206f` completes or supersedes the companion
+                // reset without claiming ownership of the separate `0x76` ceiling selector.
+                self.clk_lock_reset_pending = false;
             }
         } else {
             if ((ext.changed_mask | ext.unresolved_mask) & CLK_DOMAIN_GPC_BIT) != 0 {

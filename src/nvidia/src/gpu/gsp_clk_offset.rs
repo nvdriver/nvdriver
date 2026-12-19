@@ -293,31 +293,66 @@ pub fn read_control_domain_delta_khz(control: &[u8], domain_idx: u8) -> Option<i
     Some(get::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08)? as i32)
 }
 
-/// Returns `true` if a `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) payload includes a
-/// `PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX` (`0x76`) entry, or cannot be validated (fail-safe).
+/// External `0x2080_e0af` action targeting `PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX` (`0x76`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalCeilingAction {
+    /// Payload does not touch `0x76`.
+    None,
+    /// Payload disables `0x76` (`INPUT_TYPE_DISABLED`) or is malformed (fail-safe yield).
+    Disable,
+    /// Payload installs an active `0x76` ceiling (`inputType != INPUT_TYPE_DISABLED`).
+    SetActive,
+}
+
+/// Classifies whether a `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) payload touches
+/// `PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX` (`0x76`) and whether it disables or installs an active
+/// ceiling.
 #[inline(never)]
-pub fn perf_limits_mentions_gpc_max(params: &[u8]) -> bool {
+pub fn perf_limits_gpc_max_action(params: &[u8]) -> ExternalCeilingAction {
     if params.len() < 8 {
-        return true;
+        return ExternalCeilingAction::Disable;
     }
     let num_limits = match get::u32(params, 0) {
         Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
-        None => return true,
+        None => return ExternalCeilingAction::Disable,
     };
     if num_limits > 256 {
-        return true;
+        return ExternalCeilingAction::Disable;
     }
+    let mut action = ExternalCeilingAction::None;
     let mut i = 0usize;
     while i < num_limits {
         let off = 8 + i * nvml_ctrl::PERF_LIMIT_ENTRY_STRIDE;
         match get::u32(params, off) {
-            Some(id) if id == nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX => return true,
+            Some(id) if id == nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX => {
+                action = match get::u32(params, off + 4) {
+                    Some(nvml_ctrl::PERF_LIMIT_INPUT_TYPE_DISABLED) | None => {
+                        ExternalCeilingAction::Disable
+                    }
+                    Some(_) => ExternalCeilingAction::SetActive,
+                };
+            }
             Some(_) => {}
-            None => return true,
+            None => return ExternalCeilingAction::Disable,
         }
         i += 1;
     }
-    false
+    action
+}
+
+/// Returns `true` if a `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) payload includes a
+/// `PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX` (`0x76`) entry, or cannot be validated (fail-safe).
+#[inline(never)]
+pub fn perf_limits_mentions_gpc_max(params: &[u8]) -> bool {
+    perf_limits_gpc_max_action(params) != ExternalCeilingAction::None
+}
+
+/// Returns `true` if a `0x2080_206f` (`PERF_LOCKED_CLOCKS_RESET`) payload targets the NVML
+/// locked-clocks client (`client == 2`).
+#[inline]
+pub fn is_nvml_locked_clocks_control(params: &[u8]) -> bool {
+    params.len() >= PERF_LOCKED_CLOCKS_RESET_BYTES
+        && get::u32(params, 0) == Some(PERF_LOCKED_CLOCKS_RESET_CLIENT_NVML)
 }
 
 /// Encodes `0x2080_e0af` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 B) to apply or
@@ -968,5 +1003,27 @@ mod tests {
         assert_eq!(unavail.patched_mask, 0);
         assert_eq!(get::u32(&ctrl3, 0x0010), Some(50_000));
         assert_eq!(get::u32(&ctrl3, 0x0040), Some(50_000));
+
+        // External 0x2080_e0af distinguishes disable vs active lock, and 0x2080_206f checks NVML client.
+        extern crate std;
+        let mut set_buf = std::vec![0u8; PERF_LIMITS_SET_STATUS_V2_BYTES];
+        assert_eq!(
+            encode_gpc_clk_max_ceiling(&mut set_buf, 2400),
+            Some(2_400_000)
+        );
+        assert_eq!(
+            perf_limits_gpc_max_action(&set_buf),
+            ExternalCeilingAction::SetActive
+        );
+        assert_eq!(encode_gpc_clk_max_ceiling(&mut set_buf, 0), Some(0));
+        assert_eq!(
+            perf_limits_gpc_max_action(&set_buf),
+            ExternalCeilingAction::Disable
+        );
+        let mut rst_buf = [0u8; PERF_LOCKED_CLOCKS_RESET_BYTES];
+        assert!(encode_gpc_clk_lock_reset(&mut rst_buf));
+        assert!(is_nvml_locked_clocks_control(&rst_buf));
+        set::u32(&mut rst_buf, 0, 1);
+        assert!(!is_nvml_locked_clocks_control(&rst_buf));
     }
 }
