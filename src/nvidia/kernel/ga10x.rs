@@ -501,19 +501,12 @@ pub(crate) struct Ga10xGpu {
     /// Live GSP-RM clock offset & ceiling sync state (all-zero valid for `Heap::zeroed()`).
     clk_overrides_initialized: bool,
     clk_override_gen: u32,
-    applied_gpc_offset_mhz: i32,
-    applied_mem_offset_mhz: i32,
-    applied_gpc_khz: i32,
-    applied_mem_khz: i32,
-    attempted_gpc_khz: i32,
-    attempted_mem_khz: i32,
+    clk_gpc_tracker: nv_rs_core::gpu::gsp_clk_offset::ClkDomainTracker,
+    clk_mem_tracker: nv_rs_core::gpu::gsp_clk_offset::ClkDomainTracker,
     applied_gpc_max_mhz: u32,
     /// Discovered `0x2080_9029` domain slot indices encoded as `index + 1` (`0` = unknown).
     clk_gpc_domain_slot: u8,
     clk_mem_domain_slot: u8,
-    /// Bitmask of clock domains whose offset SET RPC may have been applied by GSP-RM without a
-    /// confirmed reply (bit 0 = GPCCLK, bit 1 = MCLK).
-    clk_offsets_uncertain_mask: u8,
     /// Set when a clock-ceiling SET RPC may have been applied by GSP-RM without a confirmed reply.
     clk_max_uncertain: bool,
     /// Set after disabling a nonzero ceiling until the companion `0x2080_206f` reset settles.
@@ -552,19 +545,16 @@ const CLK_CEILING_BIT: u8 = 1 << 2;
 fn external_offset_domain_touched(
     params: &[u8],
     domain_slot: u8,
-    applied_mhz: i32,
-    applied_khz: i32,
-    attempted_khz: i32,
-    uncertain: bool,
+    tracker: &nv_rs_core::gpu::gsp_clk_offset::ClkDomainTracker,
 ) -> bool {
-    if applied_mhz == 0 && !uncertain {
+    if !tracker.is_owned() {
         return false;
     }
     if domain_slot == 0 {
         return true;
     }
     match nv_rs_core::gpu::gsp_clk_offset::read_control_domain_delta_khz(params, domain_slot - 1) {
-        Some(delta_khz) => delta_khz != applied_khz && (!uncertain || delta_khz != attempted_khz),
+        Some(delta_khz) => tracker.external_delta_changes_domain(delta_khz),
         None => false,
     }
 }
@@ -684,10 +674,8 @@ impl Ga10xGpu {
     ) -> bool {
         use nv_rs_core::gpu::gsp_clk_offset as co;
 
-        let need_gpc = (self.clk_offsets_uncertain_mask & CLK_DOMAIN_GPC_BIT) != 0
-            || gpc_mhz != self.applied_gpc_offset_mhz;
-        let need_mem = (self.clk_offsets_uncertain_mask & CLK_DOMAIN_MEM_BIT) != 0
-            || mem_mhz != self.applied_mem_offset_mhz;
+        let need_gpc = self.clk_gpc_tracker.needs_sync(gpc_mhz);
+        let need_mem = self.clk_mem_tracker.needs_sync(mem_mhz);
         if !need_gpc && !need_mem {
             return true;
         }
@@ -766,15 +754,20 @@ impl Ga10xGpu {
                     force_mem_zero,
                 );
                 if domains.gpc.is_none() {
-                    self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_GPC_BIT;
+                    self.clk_gpc_tracker.yield_ownership();
                 }
                 if domains.mclk.is_none() {
-                    self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_MEM_BIT;
+                    self.clk_mem_tracker.yield_ownership();
                 }
                 let patched = (applied.patched_mask as u8)
                     & (CLK_DOMAIN_GPC_BIT | CLK_DOMAIN_MEM_BIT);
                 if patched == 0 {
-                    self.clk_offsets_uncertain_mask = 0;
+                    if need_gpc {
+                        self.clk_gpc_tracker.clear_uncertain();
+                    }
+                    if need_mem {
+                        self.clk_mem_tracker.clear_uncertain();
+                    }
                     completed = true;
                 } else {
                     let res = self.rm_control_staged(
@@ -785,27 +778,22 @@ impl Ga10xGpu {
                     );
                     if rm_staged_write_ambiguous(res) {
                         if (patched & CLK_DOMAIN_GPC_BIT) != 0 {
-                            self.attempted_gpc_khz = applied.gpc_khz;
+                            self.clk_gpc_tracker.record_ambiguous(applied.gpc_khz);
                         }
                         if (patched & CLK_DOMAIN_MEM_BIT) != 0 {
-                            self.attempted_mem_khz = applied.mclk_khz;
+                            self.clk_mem_tracker.record_ambiguous(applied.mclk_khz);
                         }
-                        self.clk_offsets_uncertain_mask |= patched;
                         self.rm_ctrl_cache.invalidate_large(0x2080_a026);
                     }
                     let st = match res {
                         Ok(0) => {
                             if (patched & CLK_DOMAIN_GPC_BIT) != 0 {
-                                self.applied_gpc_offset_mhz = gpc_mhz;
-                                self.applied_gpc_khz = applied.gpc_khz;
-                                self.attempted_gpc_khz = 0;
+                                self.clk_gpc_tracker.record_confirmed(gpc_mhz, applied.gpc_khz);
                             }
                             if (patched & CLK_DOMAIN_MEM_BIT) != 0 {
-                                self.applied_mem_offset_mhz = mem_mhz;
-                                self.applied_mem_khz = applied.mclk_khz;
-                                self.attempted_mem_khz = 0;
+                                self.clk_mem_tracker
+                                    .record_confirmed(mem_mhz, applied.mclk_khz);
                             }
-                            self.clk_offsets_uncertain_mask &= !patched;
                             self.rm_ctrl_cache.invalidate_large(0x2080_a026);
                             completed = true;
                             0
@@ -957,24 +945,12 @@ impl Ga10xGpu {
         use nv_rs_core::gpu::gsp_clk_offset as co;
         if cmd == co::CMD_CLK_DOMAINS_SET_CONTROL {
             let mut mask = 0u8;
-            if external_offset_domain_touched(
-                params,
-                self.clk_gpc_domain_slot,
-                self.applied_gpc_offset_mhz,
-                self.applied_gpc_khz,
-                self.attempted_gpc_khz,
-                (self.clk_offsets_uncertain_mask & CLK_DOMAIN_GPC_BIT) != 0,
-            ) {
+            if external_offset_domain_touched(params, self.clk_gpc_domain_slot, &self.clk_gpc_tracker)
+            {
                 mask |= CLK_DOMAIN_GPC_BIT;
             }
-            if external_offset_domain_touched(
-                params,
-                self.clk_mem_domain_slot,
-                self.applied_mem_offset_mhz,
-                self.applied_mem_khz,
-                self.attempted_mem_khz,
-                (self.clk_offsets_uncertain_mask & CLK_DOMAIN_MEM_BIT) != 0,
-            ) {
+            if external_offset_domain_touched(params, self.clk_mem_domain_slot, &self.clk_mem_tracker)
+            {
                 mask |= CLK_DOMAIN_MEM_BIT;
             }
             mask
@@ -989,24 +965,34 @@ impl Ga10xGpu {
     }
 
     /// Reconciles sysfs clock-override tracking for the specific domains in `ext_mask` after an
-    /// external RMAPI/NVML clock write succeeded or had an ambiguous post-publication outcome.
-    pub(crate) fn on_external_clock_control(&mut self, ext_mask: u8) {
-        if (ext_mask & CLK_DOMAIN_GPC_BIT) != 0 {
-            self.applied_gpc_offset_mhz = 0;
-            self.applied_gpc_khz = 0;
-            self.attempted_gpc_khz = 0;
-            self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_GPC_BIT;
-        }
-        if (ext_mask & CLK_DOMAIN_MEM_BIT) != 0 {
-            self.applied_mem_offset_mhz = 0;
-            self.applied_mem_khz = 0;
-            self.attempted_mem_khz = 0;
-            self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_MEM_BIT;
-        }
-        if (ext_mask & CLK_CEILING_BIT) != 0 {
-            self.applied_gpc_max_mhz = 0;
-            self.clk_max_uncertain = false;
-            self.clk_lock_reset_pending = false;
+    /// external RMAPI/NVML clock write. Only a confirmed `Ok(0)` takeover (`confirmed == true`)
+    /// yields sysfs ownership; an ambiguous outcome (`confirmed == false`) preserves sysfs's clear
+    /// obligation in case GSP-RM never executed the external write.
+    pub(crate) fn on_external_clock_control(&mut self, ext_mask: u8, confirmed: bool) {
+        if confirmed {
+            if (ext_mask & CLK_DOMAIN_GPC_BIT) != 0 {
+                self.clk_gpc_tracker.yield_ownership();
+            }
+            if (ext_mask & CLK_DOMAIN_MEM_BIT) != 0 {
+                self.clk_mem_tracker.yield_ownership();
+            }
+            if (ext_mask & CLK_CEILING_BIT) != 0 {
+                self.applied_gpc_max_mhz = 0;
+                self.clk_max_uncertain = false;
+                self.clk_lock_reset_pending = false;
+            }
+        } else {
+            if (ext_mask & CLK_DOMAIN_GPC_BIT) != 0 {
+                self.clk_gpc_tracker.mark_external_ambiguous();
+            }
+            if (ext_mask & CLK_DOMAIN_MEM_BIT) != 0 {
+                self.clk_mem_tracker.mark_external_ambiguous();
+            }
+            if (ext_mask & CLK_CEILING_BIT) != 0
+                && (self.applied_gpc_max_mhz != 0 || self.clk_max_uncertain)
+            {
+                self.clk_max_uncertain = true;
+            }
         }
     }
 

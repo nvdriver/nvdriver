@@ -1556,10 +1556,16 @@ fn control_reply_may_mutate(r: Result<(u32, bool), (i32, bool)>) -> bool {
     matches!(r, Ok((0, _)) | Err((_, true))) || matches!(r, Ok((st, _)) if st == ST_TIMEOUT)
 }
 
-fn reconcile_gsp_control_mutation(g: &mut Ga10xGpu, class: u32, cmd: u32, ext_clk_mask: u8) {
+fn reconcile_gsp_control_mutation(
+    g: &mut Ga10xGpu,
+    class: u32,
+    cmd: u32,
+    ext_clk_mask: u8,
+    confirmed: bool,
+) {
     invalidate_cache_for_control(&mut g.rm_ctrl_cache, class, cmd);
     if class == 0x2080 && ext_clk_mask != 0 {
-        g.on_external_clock_control(ext_clk_mask);
+        g.on_external_clock_control(ext_clk_mask, confirmed);
     }
 }
 
@@ -1660,7 +1666,7 @@ fn pass_through_gmc(
             };
             let staged = g.rm_control_with_copyback_staged(client, object, cmd, params);
             if ext_clk_mask != 0 && control_reply_may_mutate(staged) {
-                g.on_external_clock_control(ext_clk_mask);
+                g.on_external_clock_control(ext_clk_mask, matches!(staged, Ok((0, _))));
             }
             let r = staged.map_err(|(e, _)| e);
             finish_gmc_pass_through(
@@ -3294,7 +3300,7 @@ pub(crate) fn pre(
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
             if control_reply_may_mutate(r) {
-                reconcile_gsp_control_mutation(g, m.class, cmd, ext_clk_mask);
+                reconcile_gsp_control_mutation(g, m.class, cmd, ext_clk_mask, false);
             }
             reconcile_cuda_limit(cuda_limit_rollback, r);
             wr(top, 28, st);
@@ -3308,7 +3314,7 @@ pub(crate) fn pre(
     if cmd == 0x2080_0130 && m.class == 0x2080 {
         sync_compute_mode_rules(g, params);
     } else {
-        reconcile_gsp_control_mutation(g, m.class, cmd, ext_clk_mask);
+        reconcile_gsp_control_mutation(g, m.class, cmd, ext_clk_mask, true);
     }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon
