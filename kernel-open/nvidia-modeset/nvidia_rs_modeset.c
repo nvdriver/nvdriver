@@ -13880,10 +13880,8 @@ static void kms_evo_suspend_gpu(u32 gpu_id)
 					dev->heads[h].hw_detach_pending = true;
 				}
 			}
-			if (channels_quiesced) {
-				dev->evo_sor_dpms_pending_mask = 0U;
+			if (channels_quiesced)
 				dev->detach_clear_gen++;
-			}
 			list_for_each_entry(entry, &dev->mem_list, link) {
 				if (entry->mem.rm_ctxdma_handle != 0U) {
 					entry->unconfirmed_ctxdma_handle =
@@ -13953,7 +13951,6 @@ static int kms_evo_rebuild_device(struct nv_rs_kms_device *dev)
 		dev->heads[h].hw_dpy_id = 0;
 		memset(&dev->heads[h].hw_mode, 0, sizeof(dev->heads[h].hw_mode));
 	}
-	dev->evo_sor_dpms_pending_mask = 0U;
 	dev->detach_clear_gen++;
 	mutex_unlock(&nv_rs_kms_lock);
 	if (!parents_freed) {
@@ -14057,6 +14054,7 @@ static int kms_evo_rebuild_device(struct nv_rs_kms_device *dev)
 		dev->hw_channels_ready = true;
 		dev->evo_needs_rebuild = false;
 		mutex_unlock(&nv_rs_kms_lock);
+		kms_evo_retry_pending_sor_dpms(dev, 0U);
 	} else {
 		pr_warn("nvidia_rs_modeset: EVO session rebuild failed on resume for gpu 0x%x (st=0x%x); keeping commits disabled\n",
 			dev->gpu_id, st);
