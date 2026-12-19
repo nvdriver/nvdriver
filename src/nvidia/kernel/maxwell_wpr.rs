@@ -171,11 +171,13 @@ pub(crate) fn prepare(
         mark(pci, ST_ERROR, 6);
         return None;
     };
-    if rtos_hwcfg.is_some() && !matches!(chip, ChipId::Gm200 | ChipId::Gp100) {
-        // The PMU LS RTOS image is a stock GM200/GP100 construct: `_nv006035rm`
-        // installs the +0x318 bundle getter only for HAL chip words 0x1a/0x1b/0x1c
-        // (c8a46e), and GM204's slot returns NULL (`_nv052093rm`, c8ab08). Refuse
-        // rather than build an image stock never builds on this chip.
+    if rtos_hwcfg.is_some() && !crate::adapter_start::pmu_rtos_chip(chip) {
+        // The PMU LS RTOS image requires the stock PMU LS bundle: `_nv006035rm`
+        // (0xc89b50) installs the +0x318 bundle getter for the HAL chip mask
+        // 0x1c000000 (bits 26/27/28 = 0x1a/0x1b/0x1c — GM200/GM204/GM206), and
+        // GP100 has its own path. Chips outside that mask (GM107/GM108) have no
+        // PMU LS — refuse rather than build an image stock never builds there.
+        // (The earlier GM204 exclusion read the GM108/0x19 NULL stub as GM204's.)
         mark(pci, ST_ERROR, 7);
         return None;
     }

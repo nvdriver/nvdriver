@@ -81,10 +81,9 @@ const BIG_PAGE_SHIFT: u8 = 16;
 const ACR_REGION: (u32, u32) = (1, 0);
 const FALCON_FECS: u32 = 2;
 const FALCON_GPCCS: u32 = 3;
-/// Not traced on GM200: this is the V100 value (580 transcript argument word
-/// 0x202fbf00 Hz), reused for the M40 runs. This module is reached only on GM200
-/// (`adapter_start` gates every call on `ChipId::Gm200`); GM204/GM206 need their own
-/// traced value before they use it.
+/// Not traced on GM200 or GM204: this is the V100 value (580 transcript argument
+/// word 0x202fbf00 Hz), reused for the M40 runs and now by the PMU-LS chips
+/// (`pmu_rtos_chip`). GM204/GM206 may need their own traced value; flagged, not verified.
 const PMU_CLOCK_KHZ: u32 = 540_000;
 const WAIT_NS: u64 = 2_000_000_000;
 const PMU_HWCFG: u32 = 0x10a108;

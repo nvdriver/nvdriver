@@ -82,16 +82,12 @@ unsafe extern "C" {
 }
 
 /// The chips the stock installs a PMU LS RTOS for: `_nv006035rm` (0xc89b50) installs
-/// the +0x318 bundle getter for HAL chip words 0x1a/0x1b/0x1c (c8a46e — GM200, GM206,
-/// GP100) while GM204's path (c8ab08) installs `_nv052093rm`, which returns 0/NULL,
-/// and the +0x378 signature getter is guarded by bits 26,27 only (c8a52f). `wpr=2`
-/// selects the 580's PMU-RTOS WPR image. CHIP CORRECTION (2026-12-19): the
-/// 970 is HAL `0x1b`, and `_nv006035rm`'s `0x1c000000` feature mask (bits
-/// 26/27/28 = chips 0x1a/0x1b/0x1c) installs the PMU-LS bundle getter for
-/// GM204 too — the earlier "GM204 has no LS records" verdict was read off the
-/// HAL-0x19 (GM108) branches. The ACR/RTOS path is therefore the stock path
-/// for GM204 as well.
-fn pmu_rtos_chip(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
+/// the +0x318 bundle getter for the HAL chip mask `0x1c000000` (bits 26/27/28 =
+/// chips 0x1a/0x1b/0x1c — GM200, GM204, GM206), and GP100 has its own path. The
+/// earlier reading that GM204's slot returns NULL (`_nv052093rm`, c8ab08) was the
+/// GM108/0x19 stub branch (the 970 is HAL `0x1b`). `wpr=2` selects the 580's
+/// PMU-RTOS WPR image; for GM204 that is the stock ACR/LS path.
+pub(crate) fn pmu_rtos_chip(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     matches!(chip, ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 | ChipId::Gp100)
 }
@@ -2777,8 +2773,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 // maxwell_wpr needs a valid firmware pack; without it the WPR stage would
                 // be skipped and the bring-up would continue without WPR. The pack stays
-                // optional when WPR is off. Chip-gated like the compose below: on GM204
-                // the pack is not required because wpr != 0 is refused outright.
+                // optional when WPR is off. Chip-gated like the compose below.
                 if profile.id.is_maxwell_gen2()
                     && pmu_rtos_chip(profile.id)
                     && unsafe { nv_rs_maxwell_wpr() } != 0
@@ -2791,11 +2786,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     if let Ok(pack) = loaded.pack() {
                         unsafe { nv_rs_stage_mark(pci, 32, 0); }
                         let mut acr_already_done = false;
-                        // The WPR compose (and with it the whole ACR/LS stage) is a
-                        // `pmu_rtos_chip` construct: stock installs the PMU-LS bundle
-                        // getter only for HAL chips 0x1a/0x1b/0x1c and has no FECS/GPCCS
-                        // LS records on GM204 (RESULTS.md 2b/2c), so GM204 never enters
-                        // this block at any `maxwell_wpr` value.
+                        // The WPR compose (and with it the ACR/LS stage) is a
+                        // `pmu_rtos_chip` construct: `_nv006035rm`'s 0x1c000000 mask
+                        // (chips 0x1a/0x1b/0x1c) installs the PMU-LS bundle getter for
+                        // GM200/GM204/GM206, and GM204 has its own FECS/GPCCS LS
+                        // records (0x1148810/0x11499c8, RESULTS.md 2f).
                         let wpr = if profile.id.is_maxwell_gen2()
                             && pmu_rtos_chip(profile.id)
                             && unsafe { nv_rs_maxwell_wpr() } != 0
@@ -2847,8 +2842,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 // Nothing to pick up (INIT consumed by an earlier open):
                                 // check FECS answers, restart it through the PMU if not
                                 // (`maxwell_pmu::recover_falcons`, stages 0x5e/0x5f).
-                                // GM204 has no stock PMU LS (`pmu_rtos_chip`): nothing
-                                // to resume, FECS/GPCCS boot directly from the image.
+                                // GM107/GM108 have no stock PMU LS (`pmu_rtos_chip`):
+                                // nothing to resume there.
                                 if unsafe { nv_rs_maxwell_wpr() } == 2
                                     && pmu_rtos_chip(profile.id)
                                 {
@@ -2883,18 +2878,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 }
                                 None
                             } else {
-                                // Cold open on the RTOS path only: load GR (netlist
-                                // non-context list) before the PMU RTOS starts FECS —
-                                // stock's order there. GM204 skips it: the 2026-12-18
-                                // A/B (wpr=1, VM-cycle-reset GPU) — module 39ea22f8
-                                // with this load active (S94 marks in the journal) and
-                                // module 2a32f1b6 with it skipped — BOTH hit ACR
-                                // mailbox0=0xb, so the cold load was never the cause;
-                                // the REA root cause is that GM204 has no FECS/GPCCS
-                                // LS records (RESULTS.md 2b), so stock never builds
-                                // the LS image this ACR rejects. Stock-parity GM204
-                                // (wpr=0) loads the falcons non-secure and the golden
-                                // does the GR setup afterward.
+                                // Cold open on the RTOS path (PMU-LS chips only): load
+                                // GR (netlist non-context list) before the PMU RTOS
+                                // starts FECS — stock's order there. (The 2026-12-18
+                                // A/B was run with the GM108 image and its 0xb
+                                // conclusion was superseded by the 0x1b correction.)
                                 if unsafe { nv_rs_maxwell_wpr() } == 2
                                     && pmu_rtos_chip(profile.id)
                                 {
@@ -2909,10 +2897,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 // maxwell_wpr=2 on a chip whose stock driver installs
                                 // the PMU LS (`pmu_rtos_chip`): the 580 image with the
                                 // PMU LS RTOS. A failed HWCFG read stops here rather
-                                // than composing a descriptor from it; the direct image
-                                // (GM204 at any wpr!=0, mode 1 elsewhere) does not read
-                                // it — stock installs no PMU LS getter on GM204
-                                // (`_nv006035rm` c8ab08 → `_nv052093rm` returns 0).
+                                // than composing a descriptor from it.
                                 let rtos = if unsafe { nv_rs_maxwell_wpr() } == 2
                                     && pmu_rtos_chip(profile.id)
                                 {
