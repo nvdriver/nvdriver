@@ -119,6 +119,16 @@ impl<'a> PrimaryGpio<'a> {
             })
             .filter(move |entry| included(entry.function, excluded))
     }
+
+    /// Apply the selected defaults until every latch has completed or a pin fails.
+    pub fn apply_defaults(&self, io: &mut impl Io, excluded: &[u8]) -> Result<Outcome, Error> {
+        for entry in self.defaults(excluded) {
+            if configure_pin(io, entry)? == Outcome::TriggerFailed {
+                return Ok(Outcome::TriggerFailed);
+            }
+        }
+        Ok(Outcome::Latched)
+    }
 }
 
 fn read_word(image: &[u8], offset: usize) -> Result<u16, NvStatus> {
@@ -225,7 +235,13 @@ pub fn configure_pin<I: Io>(io: &mut I, entry: DcbGpioEntry) -> Result<Outcome, 
     io.write32(GPIO_OUTPUT_TRIGGER, TRIGGER_PENDING)?;
     let limit = io.begin_timeout()?;
     for _ in 0..limit.get() {
-        if io.read32(GPIO_OUTPUT_TRIGGER)? & TRIGGER_PENDING == 0 {
+        let trigger = io.read32(GPIO_OUTPUT_TRIGGER)?;
+        // An absent PRI target answers with an error word whose pending bit reads
+        // clear: that is not a completed latch.
+        if crate::gpu::gr_golden::is_pri_error(trigger) {
+            return Err(Error::Service(NvStatus(trigger)));
+        }
+        if trigger & TRIGGER_PENDING == 0 {
             return Ok(Outcome::Latched);
         }
         if io.check_timeout(TRIGGER_CHECK_LINE)? == timeout::EXPIRED {
@@ -412,6 +428,25 @@ mod tests {
         assert_eq!(
             configure_pin(&mut io, entry(0, 0, 0, 0)),
             Err(Error::PollLimit)
+        );
+        assert!(io.events.is_empty());
+    }
+
+    #[test]
+    fn pri_error_trigger_read_is_not_a_latch() {
+        let mut io = Trace {
+            events: &[
+                Read(0xd610, 0),
+                Write(0xd610, 0x2000),
+                Write(0xd604, 1),
+                Begin,
+                Read(0xd604, 0xbad0_0000),
+            ],
+            limit: NonZeroU32::MIN,
+        };
+        assert_eq!(
+            configure_pin(&mut io, entry(0, 0, 0, 0)),
+            Err(Error::Service(NvStatus(0xbad0_0000)))
         );
         assert!(io.events.is_empty());
     }

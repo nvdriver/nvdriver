@@ -66,6 +66,8 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
+    fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+    fn nv_rs_pci_quiesce_dma(pci: *mut core::ffi::c_void) -> i32;
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
     fn nv_rs_hardware_inventory_firmware(
         pci: *mut core::ffi::c_void,
@@ -1839,6 +1841,8 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+/// Refused-POST cleanup: high 16 bits the POST error, low 16 a failed DMA quiesce (0 = confirmed).
+const NOTE_LEGACY_QUIESCE: u32 = 0x4c47_0009;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
@@ -2350,9 +2354,6 @@ impl PascalFlushPage {
         guard: &mut LockedGpuRegisters,
     ) -> Result<(), PascalFlushRetireFailure> {
         use nv_rs_core::gpu::acr_inputs::FLUSH_ADDRESS_REGISTER;
-        unsafe extern "C" {
-            fn nv_rs_pci_quiesce_dma(pci: *mut core::ffi::c_void) -> i32;
-        }
         let status = unsafe { nv_rs_pci_quiesce_dma(guard.pci_token()) };
         if status != 0 {
             return Err(PascalFlushRetireFailure { error: status, owner: Some(self) });
@@ -2491,17 +2492,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
     let pci = lease.pci_token();
+    if level == 0 {
+        return Err(-95);
+    }
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
-        }
+        // A failed enable may still have changed hardware: the refusal paths
+        // below always verify quiescence instead of trusting this result.
         let _ = nv_rs_pci_bus_master(pci, true);
         open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
-    }
-    if level == 0 {
-        return Err(-95);
     }
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
@@ -2556,6 +2556,37 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     {
         crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
     } else {
+            if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108 {
+                let probed = crate::devinit_bringup::gm108_probe_bit_i(&mut guard);
+                if !matches!(probed, Ok(true)) {
+                    // This refusal runs before runtime activation, for an error as
+                    // much as for an unready probe: hand back the bus mastering
+                    // authority taken above instead of leaving a partially
+                    // initialized device able to DMA. Quiescence (master cleared,
+                    // pending PCIe transactions drained) is verified, not assumed.
+                    let quiesce = unsafe { nv_rs_pci_quiesce_dma(pci) };
+                    let post_error = match probed {
+                        Ok(_) => -5,
+                        Err(error) => error,
+                    };
+                    unsafe {
+                        nv_rs_bringup_note(
+                            pci,
+                            NOTE_LEGACY_QUIESCE,
+                            ((post_error as u32) & 0xffff) << 16 | ((quiesce as u32) & 0xffff),
+                        );
+                    }
+                    if quiesce != 0 {
+                        // DMA quiescence is unconfirmed: keep the device out of
+                        // service so no later bring-up runs over an unknown DMA
+                        // state, while the original POST error stays the result.
+                        guard
+                            .devinit_progress()
+                            .set(crate::gpu::DevinitProgress::LaunchIncomplete);
+                    }
+                    return Err(post_error);
+                }
+            }
         None
     };
     let probed_vram_bytes = posted_vram.or_else(|| {
