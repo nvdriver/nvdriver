@@ -4965,6 +4965,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         }
                     }
                     m
+                } else if !ptop_io_ok {
+                    // Do not advertise unverified video descriptors when PTOP BAR0
+                    // reads failed: preserve a previously published mask or fail closed
+                    // until a checked PTOP scan succeeds.
+                    if facts.absent_video_mask != 0 {
+                        facts.absent_video_mask
+                    } else {
+                        nv_rs_core::rmapi::providers::class_db::STUBBED_NVDEC_BIT
+                            | (0x7u32
+                                << nv_rs_core::rmapi::providers::class_db::STUBBED_NVENC_SHIFT)
+                    }
                 } else {
                     0u32
                 };
