@@ -1309,6 +1309,221 @@ fn global_control_index_preserves_first_match_and_misses() {
     }
 }
 
+std::thread_local! {
+    /// The most entries a [`LimitedVec`] of this test thread may grow to: lowering it makes allocation fail from then
+    /// on, while room already reserved stays.
+    static VEC_LIMIT: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+}
+
+/// Vector storage that keeps the room it reserved and grows no further than [`VEC_LIMIT`].
+struct LimitedVec<T> {
+    items: Vec<T>,
+    room: usize,
+}
+impl<T> LimitedVec<T> {
+    fn grow_to(&mut self, min: usize) -> bool {
+        if min <= self.room {
+            return true;
+        }
+        if min > VEC_LIMIT.with(|limit| limit.get()) {
+            return false;
+        }
+        self.room = min;
+        true
+    }
+}
+impl<T> super::slab::VecStorage<T> for LimitedVec<T> {
+    const EMPTY: Self = Self {
+        items: Vec::new(),
+        room: 0,
+    };
+    fn as_slice(&self) -> &[T] {
+        self.items.as_slice()
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self.items.as_mut_slice()
+    }
+    fn clear(&mut self) {
+        self.items.clear();
+    }
+    fn try_push(&mut self, value: T) -> bool {
+        if !self.grow_to(self.items.len() + 1) {
+            return false;
+        }
+        self.items.push(value);
+        true
+    }
+    fn pop(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+    fn reserve_total(&mut self, min_cap: usize) -> bool {
+        self.grow_to(min_cap)
+    }
+}
+struct LimitedAlloc;
+impl super::slab::RmAlloc for LimitedAlloc {
+    type Slots<T> = Vec<Option<T>>;
+    type Vec<T> = LimitedVec<T>;
+}
+
+/// A chain of `any_parent` objects deeper than the free-order walk (16 levels) is freed with its client children
+/// first: what the walk leaves out is destroyed before its listed ancestors, and nothing stays behind.
+#[test]
+fn a_client_free_destroys_a_chain_deeper_than_the_walk_children_first() {
+    type ChainServer = Server<4, 64, LimitedAlloc>;
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    let mut server = std::boxed::Box::new(ChainServer::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut alloc = |server: &mut ChainServer, root: u32, parent: u32, new: u32, class: u32| {
+        // the client (0x41) is allocated without parameters, as `alloc_root` above does
+        let nonnull = class != 0x41;
+        let size = resources::parameter_size(class, nonnull).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let mut request = Alloc {
+            root,
+            parent,
+            new,
+            class,
+            flags: 0,
+        };
+        let st = server.alloc(&CALLER, &mut request, nonnull, &mut params, &mut objects);
+        (st, request.new)
+    };
+    let (st, root) = alloc(&mut server, 0, 0, 0, 0x41);
+    assert_eq!(st, status::OK);
+    assert_eq!(alloc(&mut server, root, root, 0x100, 0x80).0, status::OK);
+    // 0x2 (context DMA) takes any parent, so it can nest in itself
+    let mut parent = 0x100;
+    for handle in 0x200u32..0x200 + 24 {
+        assert_eq!(
+            alloc(&mut server, root, parent, handle, 0x2).0,
+            status::OK,
+            "{handle:#x}"
+        );
+        parent = handle;
+    }
+    objects.destroyed.clear();
+    let freed = server.free(&CALLER, root, root, &mut objects);
+    assert_eq!((freed.status, freed.client), (status::OK, true));
+    assert_eq!((server.client_count(), server.resource_count()), (0, 0));
+    let at = |handle: u32| objects.destroyed.iter().position(|h| *h == handle).unwrap();
+    for handle in 0x200u32 + 1..0x200 + 24 {
+        assert!(at(handle) < at(handle - 1), "{handle:#x} after its parent");
+    }
+    assert!(at(0x200) < at(0x100));
+}
+
+/// A resource is inserted only with room for it in the pending-free list, so every later free (a subtree below the
+/// client, then the client) frees all of its resources, children first, even once nothing can be allocated any more;
+/// a resource the list has no room for is refused, and the client's handle and resource handles can be reused after.
+#[test]
+fn frees_need_no_allocation_and_leave_nothing_behind() {
+    type LimitedServer = Server<4, 64, LimitedAlloc>;
+    let mut server = std::boxed::Box::new(LimitedServer::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let alloc_root = |server: &mut LimitedServer, objects: &mut AnyClass, handle: u32| {
+        let mut request = Alloc {
+            root: handle,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let st = server.alloc(&CALLER, &mut request, false, &mut [], objects);
+        (st, request.new)
+    };
+    let alloc_child = |server: &mut LimitedServer,
+                       objects: &mut AnyClass,
+                       root: u32,
+                       (handle, class, parent): (u32, u32, u32)| {
+        let size = resources::parameter_size(class, true).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let mut request = Alloc {
+            root,
+            parent: if parent == 0 { root } else { parent },
+            new: handle,
+            class,
+            flags: 0,
+        };
+        server.alloc(&CALLER, &mut request, true, &mut params, objects)
+    };
+    let tree = [
+        (0x100u32, 0x80u32, 0u32),
+        (0x101, 0x2080, 0x100),
+        (0x120, 0x40, 0x100),
+    ];
+    let channel = (0x121u32, 0x3eu32, 0x100u32);
+
+    // Without room in the pending-free list a resource is refused and leaves nothing.
+    VEC_LIMIT.with(|limit| limit.set(0));
+    let (st, root) = alloc_root(&mut server, &mut objects, 0);
+    assert_eq!(st, status::OK);
+    assert_eq!(
+        alloc_child(&mut server, &mut objects, root, tree[0]),
+        status::INSUFFICIENT_RESOURCES
+    );
+    assert!(server.object(root, tree[0].0).is_none());
+    assert_eq!(server.resource_count(), 0);
+
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    for entry in tree.into_iter().chain([channel]) {
+        assert_eq!(
+            alloc_child(&mut server, &mut objects, root, entry),
+            status::OK,
+            "{:#x}",
+            entry.0
+        );
+    }
+    assert_eq!(server.resource_count(), tree.len() + 1);
+
+    // Nothing can be allocated now; a free of the device (not the client) still frees its whole subtree.
+    VEC_LIMIT.with(|limit| limit.set(0));
+    let freed = server.free(&CALLER, root, 0x100, &mut objects);
+    assert_eq!((freed.status, freed.client), (status::OK, false));
+    assert_eq!(server.resource_count(), 0);
+    let at = |objects: &AnyClass, handle: u32| {
+        objects.destroyed.iter().position(|h| *h == handle).unwrap()
+    };
+    assert!(at(&objects, 0x101) < at(&objects, 0x100) && at(&objects, 0x120) < at(&objects, 0x100));
+
+    // The same with the client: rebuilt, then freed with nothing to allocate.
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    for entry in tree {
+        assert_eq!(
+            alloc_child(&mut server, &mut objects, root, entry),
+            status::OK,
+            "{:#x}",
+            entry.0
+        );
+    }
+    VEC_LIMIT.with(|limit| limit.set(0));
+    objects.destroyed.clear();
+    let freed = server.free(&CALLER, root, root, &mut objects);
+    assert_eq!((freed.status, freed.client), (status::OK, true));
+    assert_eq!((server.client_count(), server.resource_count()), (0, 0));
+    assert!(at(&objects, 0x101) < at(&objects, 0x100) && at(&objects, 0x120) < at(&objects, 0x100));
+
+    // The client handle again: nothing of the old client is visible, and its handles are free.
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    let (st, again) = alloc_root(&mut server, &mut objects, root);
+    assert_eq!((st, again), (status::OK, root));
+    for (handle, ..) in tree {
+        assert!(server.object(root, handle).is_none(), "{handle:#x}");
+    }
+    for entry in tree.into_iter().chain([channel]) {
+        assert_eq!(
+            alloc_child(&mut server, &mut objects, root, entry),
+            status::OK,
+            "{:#x}",
+            entry.0
+        );
+    }
+}
+
 const FLAG_PRIVILEGED: u32 = 0x4;
 const FLAG_NON_PRIVILEGED: u32 = 0x8;
 
