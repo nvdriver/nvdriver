@@ -1428,7 +1428,7 @@ impl Ga10xGpu {
                 Ok(rsp) => {
                     let rails = nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(rsp);
                     let mask = ht::parse_pwr_monitor_info(rsp);
-                    self.hwmon_pwr_rails = rails;
+                    self.record_hwmon_pwr_rails(rails);
                     if let Some(mask) = mask {
                         self.hwmon_pwr_mask = mask;
                         self.hwmon_disc.pwr_mon_state = ht::PROBE_READY;
@@ -1899,7 +1899,7 @@ impl Ga10xGpu {
                             == Some(p12::IT8915FN_DATA_LEN)
                         {
                             if let Some(snap) = p12::decode_it8915fn_pins(&raw24) {
-                                if p12::is_healthy_it8915fn_probe(&snap) {
+                                if p12::is_it8915fn_monitor_probe(&snap) {
                                     self.hwmon_i2c_port = port;
                                     self.hwmon_i2c_addr_7bit = profile.i2c_addr_7bit;
                                     self.hwmon_i2c_reg_base = profile.reg_base;

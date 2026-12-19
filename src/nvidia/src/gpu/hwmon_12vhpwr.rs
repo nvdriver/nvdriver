@@ -313,26 +313,35 @@ pub fn decode_it8915fn_pins(raw: &[u8]) -> Option<PinTelemetrySnapshot> {
     Some(snap)
 }
 
-/// Returns `true` when every pin in a decoded `IT8915FN` snapshot sits within nominal healthy
-/// 12V-2x6 discovery bounds (`5000..=16000 mV`, `0..=25000 mA`).
-pub fn is_healthy_it8915fn_probe(snap: &PinTelemetrySnapshot) -> bool {
+/// Minimum number of pins in a 6-pin `IT8915FN` frame that must sit within nominal healthy
+/// 12V-2x6 bounds (`5000..=16000 mV`, `0..=25000 mA`) to identify the monitor during discovery,
+/// protecting against unrelated I2C slaves while still identifying and publishing real single- or
+/// dual-pin faults (e.g., an open `0 mV` contact or `> 25 A` overcurrent pin).
+const IT8915FN_PROBE_MIN_NOMINAL_PINS: u8 = 4;
+
+/// Returns `true` when a decoded `IT8915FN` snapshot unambiguously identifies a 6-pin 12V-2x6
+/// monitor (at least 4 of 6 pins within nominal `5000..=16000 mV` and `0..=25000 mA`), rejecting
+/// unrelated I2C slaves while still binding real monitors reporting 1–2 faulted pins (e.g., an
+/// open `0 mV` contact, sagging pin voltage, or `> 25 A` severe overcurrent).
+pub fn is_it8915fn_monitor_probe(snap: &PinTelemetrySnapshot) -> bool {
+    let mut nominal = 0u8;
     let mut i = 0usize;
     while i < PIN_COUNT {
-        if !(IT8915FN_MIN_VOLT_MV..=IT8915FN_MAX_VOLT_MV).contains(&snap.volt_mv[i])
-            || snap.curr_ma[i] > IT8915FN_MAX_CURR_MA
+        if (IT8915FN_MIN_VOLT_MV..=IT8915FN_MAX_VOLT_MV).contains(&snap.volt_mv[i])
+            && snap.curr_ma[i] <= IT8915FN_MAX_CURR_MA
         {
-            return false;
+            nominal += 1;
         }
         i += 1;
     }
-    true
+    nominal >= IT8915FN_PROBE_MIN_NOMINAL_PINS
 }
 
-/// Strict probe validator used during initial I2C bus discovery: requires every pin in the
-/// 24-byte `IT8915FN` frame to sit within nominal healthy 12V-2x6 bounds (`5000..=16000 mV`,
-/// `0..=25000 mA`) so an unrelated I2C slave is never misidentified.
+/// Probe validator used during initial I2C bus discovery: separates monitor identification from
+/// all-pin health so unrelated I2C slaves are rejected while real monitors reporting a single- or
+/// dual-pin electrical fault (open `0 mV` contact or `> 25 A` overcurrent) still bind and alert.
 pub fn probe_it8915fn_pins(raw: &[u8]) -> bool {
-    decode_it8915fn_pins(raw).is_some_and(|snap| is_healthy_it8915fn_probe(&snap))
+    decode_it8915fn_pins(raw).is_some_and(|snap| is_it8915fn_monitor_probe(&snap))
 }
 
 /// Parses usable logical I2C ports from a 16-byte `0x402c_0101` (`I2C_GET_PORT_INFO`) reply.
@@ -687,8 +696,16 @@ mod tests {
             fault.guard_flags,
             PIN_GUARD_OVERCURRENT | PIN_GUARD_IMBALANCE
         );
-        assert!(!probe_it8915fn_pins(&fault_raw));
+        assert!(probe_it8915fn_pins(&fault_raw));
         assert!(probe_it8915fn_pins(&balanced));
+        // Unrelated I2C slave data (e.g. only 2 words in 12V range or arbitrary non-12V voltages)
+        // must still be rejected during discovery.
+        let mut bogus = [0u8; IT8915FN_DATA_LEN];
+        bogus[0] = (12_000u16 >> 8) as u8;
+        bogus[1] = (12_000u16 & 0xff) as u8;
+        bogus[4] = (3_300u16 >> 8) as u8;
+        bogus[5] = (3_300u16 & 0xff) as u8;
+        assert!(!probe_it8915fn_pins(&bogus));
     }
 
     #[test]
