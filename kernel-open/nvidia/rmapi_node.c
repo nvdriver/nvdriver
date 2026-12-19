@@ -7642,7 +7642,7 @@ int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
         ret = -ENOENT;
         goto out_unlock;
     }
-    if (alloc->external_dma || alloc->coherent_cpu || alloc->kernel_uc || !alloc->writable) {
+    if (alloc->external_dma || alloc->coherent_cpu || !alloc->writable) {
         ret = -EOPNOTSUPP;
         goto out_unlock;
     }
