@@ -674,6 +674,27 @@ pub(crate) fn bar1_identity_unmapped(gpu_id: u32) -> bool {
     }
 }
 
+/// Single-snapshot BAR1 identity extent for RM video-memory mapping: returns
+/// `Err(NOT_SUPPORTED)` when Volta/GSP runtime BAR1 is unmapped or when EVO attempted
+/// Maxwell BAR1 binding without establishing a valid mapping (`Some(0)`), `Ok(bytes)`
+/// when a runtime/EVO identity window is active, or `Ok(0)` for legacy GPUs without
+/// runtime-managed BAR1.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_identity_bytes_checked(gpu_id: u32) -> Result<u64, NvStatus> {
+    if bar1_identity_unmapped(gpu_id) {
+        return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+    }
+    let bytes = bar1_identity_bytes(gpu_id);
+    if bytes != 0 {
+        return Ok(bytes);
+    }
+    match unsafe { crate::evo_display::bar1_identity_window(gpu_id) } {
+        Some(0) => Err(nv_rs_core::rmapi::status::NOT_SUPPORTED),
+        Some(evo_bytes) => Ok(evo_bytes),
+        None => Ok(0),
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_active(gpu_id: u32) -> bool {
     // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing all `LIVE_ENGINES` access.
@@ -1509,6 +1530,25 @@ pub(crate) unsafe fn lookup_class_instance(client: u32, handle: u32) -> u32 {
             return 0;
         };
         node.classes.find(client, handle).map_or(0, |e| e.instance)
+    }
+}
+
+/// Returns `true` when `(client, handle)` is already registered in `RMAPI_NODE_PTR` as a
+/// video memory object on `gpu_id` backing `[offset, offset + bytes)`.
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn has_modeset_video_mem(
+    client: u32,
+    handle: u32,
+    gpu_id: u32,
+    offset: u64,
+    bytes: u64,
+) -> bool {
+    unsafe {
+        let Some(node) = live_rmapi_node_mut() else {
+            return false;
+        };
+        node.has_video_memory_handle(client, handle, gpu_id, offset, bytes)
     }
 }
 
@@ -3603,7 +3643,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_arch = if profile.id.is_pascal() { 0x130u32 } else { 0x120u32 };
         let mut legacy_impl = 0u32;
         let mut legacy_ecc = false;
+        let mut legacy_boot0 = 0u32;
+        let mut legacy_opt_display = 1u32;
+        let mut legacy_bar1_size = 0u64;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            legacy_boot0 = facts.boot0;
+            legacy_bar1_size = facts.bars.map_or(0, |b| b.bar1_size);
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
@@ -3618,6 +3663,45 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     return None;
                 }
                 Some(v)
+            };
+            let raw_disp_fuse = facts
+                .display_fuse
+                .map(|d| d.fuse)
+                .filter(|&v| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v))
+                .or_else(|| try_rd(0x21c04));
+            legacy_opt_display = match raw_disp_fuse {
+                Some(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => {
+                    // Replace a previously faulted/sentinel cached fuse (or cache a live
+                    // fused-off bit) so caps queries match the recovered activation state.
+                    if let Some(prev) = facts.display_fuse {
+                        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(prev.fuse) {
+                            facts.display_fuse =
+                                Some(nv_rs_core::rmapi::providers::class_db::DisplayFuse {
+                                    jtag: prev.jtag,
+                                    fuse: v,
+                                });
+                        }
+                    } else if (v & 1) != 0 {
+                        facts.display_fuse =
+                            Some(nv_rs_core::rmapi::providers::class_db::DisplayFuse {
+                                jtag: 0,
+                                fuse: v,
+                            });
+                    }
+                    v
+                }
+                _ => {
+                    // Record a PRI-fault sentinel when activation skipped display due to an
+                    // unreadable fuse so caps queries report `display_present = 0` while both
+                    // attach refresh and subsequent activations still retry live BAR0 reads.
+                    if facts.display_fuse.is_none() {
+                        facts.display_fuse = Some(nv_rs_core::rmapi::providers::class_db::DisplayFuse {
+                            jtag: 0,
+                            fuse: u32::MAX,
+                        });
+                    }
+                    1
+                }
             };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
@@ -3885,6 +3969,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
         );
+        crate::modeset_ffi::configure_live_display(legacy_boot0, legacy_opt_display);
+        crate::evo_display::configure_pre_gsp_display(
+            gpu_id,
+            pci,
+            legacy_boot0,
+            legacy_opt_display,
+            total_vram,
+            legacy_bar1_size,
+        );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
@@ -4001,6 +4094,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            crate::evo_display::unregister_pre_gsp_display(gpu_id);
             if !retired {
                 return Err(-5);
             }
@@ -6805,7 +6899,11 @@ pub(crate) unsafe fn query_gpu_hw_facts(
         let node = live_rmapi_node_mut()?;
         let facts = node.gpus.facts_mut(gpu_id)?;
         let boot0 = facts.boot0;
-        let mut opt_display_fuse = facts.display_fuse.map_or(0, |d| d.fuse);
+        let mut opt_display_fuse = match facts.display_fuse {
+            Some(d) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(d.fuse) => d.fuse,
+            Some(_) => 1,
+            None => 0,
+        };
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(g) = crate::ga10x::get(gpu_id) {
             if g.display_fused_off() {
@@ -6877,6 +6975,16 @@ unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)
     }
     let facts = node.gpus.facts_mut(gpu_id)?;
     let (bar1, bar1_size) = facts.bars.map_or((0, 0), |b| (b.bar1, b.bar1_size));
+    // If Maxwell EVO runtime attempted a BAR1 identity bind for this GPU, publish only
+    // its confirmed mapped extent (capped at 256 MiB, or 0 if bind/invalidate failed)
+    // instead of the raw PCI BAR1 aperture size.
+    if let Some(evo_bytes) = unsafe { crate::evo_display::bar1_identity_window(gpu_id) } {
+        return if bar1 != 0 && evo_bytes != 0 {
+            Some((bar1, evo_bytes.min(bar1_size)))
+        } else {
+            Some((0, 0))
+        };
+    }
     let runtime = runtime_bar1_window(gpu_id, facts.boot0);
     Some(nv_rs_core::mmu::bar1_setup::resolve_modeset_bar1_window(
         bar1, bar1_size, runtime,
@@ -8662,7 +8770,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
                 // configure live NVDisplay heads in modeset_ffi using the real `boot0`
                 // (not `words[0]`, which is `0x1373a0` JTAG).
-                if (words[1] & 1) == 0 {
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(words[1])
+                    && (words[1] & 1) == 0
+                {
                     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                     {
                         let boot0 = (&*node)
