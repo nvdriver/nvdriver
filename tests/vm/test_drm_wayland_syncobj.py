@@ -2124,13 +2124,16 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
-                extract_function(source, "static void kms_init_mem_entry_sync("),
+                extract_function(source, "static bool kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
+                extract_function(source, "static bool kms_free_memory_entry_try("),
                 extract_function(source, "static void kms_free_memory_entry("),
+                extract_function(source, "static void kms_retry_pending_free_mem_budget("),
+                extract_function(source, "static void kms_retry_pending_free_mem("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
                 extract_function(source, "static int kms_prepare_scanout("),
@@ -2176,17 +2179,49 @@ typedef uint64_t u64;
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 
 struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD_INIT(name) { &(name), &(name) }
+#define LIST_HEAD(name) struct list_head name = LIST_HEAD_INIT(name)
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
+static inline int list_empty(const struct list_head *h) { return h->next == h; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
 }
 static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
+static inline void list_del_init(struct list_head *e) {
+    list_del(e); INIT_LIST_HEAD(e);
+}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next, *last = list->prev, *at = head->next;
+        first->prev = head; head->next = first;
+        last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }
+}
+static inline void list_splice_tail(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next, *last = list->prev, *at = head->prev;
+        first->prev = at; at->next = first;
+        last->next = head; head->prev = last;
+    }
+}
+static inline void list_splice_tail_init(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        list_splice_tail(list, head);
+        INIT_LIST_HEAD(list);
+    }
+}
 #define list_for_each_entry(pos, head, member) \
     for (pos = container_of((head)->next, __typeof__(*pos), member); \
          &pos->member != (head); \
          pos = container_of(pos->member.next, __typeof__(*pos), member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member), \
+         n = container_of(pos->member.next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
 struct page { int dummy; };
 typedef struct { int64_t v; } atomic64_t;
@@ -2236,7 +2271,7 @@ static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
 
-struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u32 window_channel_class; u32 generic_page_kind; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -2262,9 +2297,12 @@ struct nv_rs_kms_mem_entry {
     u32 fb_slot;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
+    void *park_desc;
     bool exported;
     void *sysmem_dma_sgt;
     void *sysmem_dma_dev;
+    bool evo_rebind_on_resume;
+    u64 evo_rebind_attempt_gen;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
@@ -2272,15 +2310,41 @@ struct nv_rs_kms_device {
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
+    struct list_head pending_free_mem_list;
     struct list_head retained_mem_list;
     int retained_mem_lock;
+    u64 detach_clear_gen;
     u64 bar1_revoke_epoch;
+    bool evo_needs_rebuild;
+    bool evo_suspended;
+    u64 evo_rebind_gen;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
 };
+#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
+static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
+static inline int kms_evo_rebind_entry_locked(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem_entry *e) { (void)dev; (void)e; return 0; }
+static inline int kms_evo_rebuild_device(struct nv_rs_kms_device *dev) { (void)dev; return -5; }
+static inline bool kms_dev_has_pending_detach(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
+static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev);
+static u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client, u32 h_device,
+                                          u32 h_memory, u32 h_class,
+                                          u64 phys_addr, u64 size,
+                                          u32 pte_kind, u32 flags) {
+    (void)gpu_id; (void)h_client; (void)h_device; (void)h_memory; (void)h_class;
+    (void)phys_addr; (void)size; (void)pte_kind; (void)flags;
+    return 0;
+}
 
 static int live_mem_handles = 0;
 static int live_ctx_handles = 0;
+static u8 live_mem_slot[65536];
+static u8 live_ctx_slot[65536];
+static u32 freed_targets[64];
+static int freed_targets_n = 0;
+static u32 last_free_rc = 0U;
+static int rm_free_drop_on_fail = 0;
 static int alloc_ctx_calls = 0;
 static int bind_calls = 0;
 static int fail_import_ctrl = 0;
@@ -2290,10 +2354,24 @@ static int fail_alloc_ctx = 0;
 static int fail_bind_at = 0;
 static u64 query_vram_size = 65536ULL;
 
+static int freed_targets_contains(u32 h) {
+    int i;
+    for (i = 0; i < freed_targets_n; i++) {
+        if (freed_targets[i] == h) return 1;
+    }
+    return 0;
+}
+
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size) {
-    (void)h_client; (void)h_object; (void)params; (void)size;
+    (void)h_client; (void)h_object;
     if (cmd == 0x00003d06U) {
-        if (fail_import_ctrl) return 1;
+        u32 h_mem = 0U, slot;
+        if (fail_import_ctrl || !params || size < 20U) return 1;
+        memcpy(&h_mem, (const u8 *)params + 0x10, 4);
+        slot = h_mem & 0xffffU;
+        if ((h_mem & 0xffff0000U) != NV_KMS_H_FB_MEM_BASE || live_mem_slot[slot])
+            return 1;
+        live_mem_slot[slot] = 1U;
         live_mem_handles++;
         return 0;
     }
@@ -2324,10 +2402,14 @@ static void nv_rs_rmapi_os_release_kms_pages(u64 token) { (void)token; }
 static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client, u32 h_device,
                                           u32 h_subdevice, u32 h_ctxdma, u32 h_memory,
                                           u32 flags, u64 offset, u64 limit) {
+    u32 slot = h_ctxdma & 0xffffU;
     (void)gpu_id; (void)h_client; (void)h_device; (void)h_subdevice;
-    (void)h_ctxdma; (void)h_memory; (void)flags; (void)offset; (void)limit;
+    (void)h_memory; (void)flags; (void)offset; (void)limit;
     alloc_ctx_calls++;
     if (fail_alloc_ctx) return 1;
+    if ((h_ctxdma & 0xffff0000U) != NV_KMS_H_FB_CTX_BASE || live_ctx_slot[slot])
+        return 1;
+    live_ctx_slot[slot] = 1U;
     live_ctx_handles++;
     return 0;
 }
@@ -2339,12 +2421,46 @@ static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
 }
 static u32 rm_free_status_rc = 0U;
 static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old) {
+    u32 slot = h_old & 0xffffU;
+    u32 base = h_old & 0xffff0000U;
     (void)h_root; (void)h_parent;
-    if (rm_free_status_rc == 0U || rm_free_status_rc == 0x57U) {
-        if ((h_old & 0xffff0000U) == NV_KMS_H_FB_CTX_BASE) live_ctx_handles--;
-        else if ((h_old & 0xffff0000U) == NV_KMS_H_FB_MEM_BASE) live_mem_handles--;
+    if (rm_free_status_rc != 0U) {
+        if (rm_free_drop_on_fail) {
+            if (base == NV_KMS_H_FB_CTX_BASE && live_ctx_slot[slot]) {
+                live_ctx_slot[slot] = 0U;
+                live_ctx_handles--;
+            } else if (base == NV_KMS_H_FB_MEM_BASE && live_mem_slot[slot]) {
+                live_mem_slot[slot] = 0U;
+                live_mem_handles--;
+            }
+        }
+        last_free_rc = rm_free_status_rc;
+        return rm_free_status_rc;
     }
-    return rm_free_status_rc;
+    if (freed_targets_n < 64)
+        freed_targets[freed_targets_n++] = h_old;
+    if (base == NV_KMS_H_FB_CTX_BASE) {
+        if (live_ctx_slot[slot]) {
+            live_ctx_slot[slot] = 0U;
+            live_ctx_handles--;
+            last_free_rc = 0U;
+            return 0U;
+        }
+        last_free_rc = 0x57U;
+        return 0x57U;
+    }
+    if (base == NV_KMS_H_FB_MEM_BASE) {
+        if (live_mem_slot[slot]) {
+            live_mem_slot[slot] = 0U;
+            live_mem_handles--;
+            last_free_rc = 0U;
+            return 0U;
+        }
+        last_free_rc = 0x57U;
+        return 0x57U;
+    }
+    last_free_rc = 0U;
+    return 0U;
 }
 /* This fixture imports VRAM only; DMA teardown must remain unreachable. */
 static void dma_unmap_sgtable(void *dev, void *sgt, int direction, int attrs) {
@@ -2353,6 +2469,8 @@ static void dma_unmap_sgtable(void *dev, void *sgt, int direction, int attrs) {
 static void sg_free_table(void *sgt) { (void)sgt; assert(false); }
 static void put_device(void *dev) { (void)dev; assert(false); }
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
+static void *nv_rs_modeset_mem_park_alloc(void) { return calloc(1, 16); }
+static void nv_rs_modeset_mem_park_free(void *desc) { free(desc); }
 """ + "\n" + funcs + r"""
 int run_tests(void) {
     struct nv_rs_kms_device dev;
@@ -2373,6 +2491,7 @@ int run_tests(void) {
     dev.win_ready[1] = true;
     dev.caps.window_channel_class = 0xc67eU;
     INIT_LIST_HEAD(&dev.mem_list);
+    INIT_LIST_HEAD(&dev.pending_free_mem_list);
     INIT_LIST_HEAD(&dev.retained_mem_list);
 
     /* (a) Import 320 VRAM buffers -> 0 ContextDMA allocations, 0 channel binds */
@@ -2495,7 +2614,9 @@ int run_tests(void) {
         return 26;
 
     /* (d) Failed RM free (0xffff) MUST keep the IDA slot reserved so the next import
-     * never reuses a potentially live RM handle, while 0x57 (NOT_FOUND) releases it. */
+     * never reuses a potentially live RM handle, while once RM recovers, the next free
+     * drains pending_free_mem_list by exact RM handle ID and makes both slots reusable.
+     * Also verify the separate 0x57 (NOT_FOUND) path when RM already removed the handle. */
     {
         struct nv_rs_kms_memory *m1 = kms_import_memory_fd(&dev, 801, 65536ULL, 1);
         struct nv_rs_kms_memory *m2, *m3;
@@ -2503,68 +2624,126 @@ int run_tests(void) {
         if (!m1) return 29;
         slot1 = container_of(m1, struct nv_rs_kms_mem_entry, mem)->fb_slot;
         rm_free_status_rc = 0xffffU;
+        rm_free_drop_on_fail = 0;
         kms_free_memory(&dev, m1);
-        rm_free_status_rc = 0U;
-        if (live_ida_slots != 1) return 30;
+        if (live_ida_slots != 1 || live_mem_handles != 1 || !live_mem_slot[slot1]) return 30;
         m2 = kms_import_memory_fd(&dev, 802, 65536ULL, 1);
         if (!m2) return 31;
         slot2 = container_of(m2, struct nv_rs_kms_mem_entry, mem)->fb_slot;
-        if (slot2 == slot1 || live_ida_slots != 2) return 32;
-        rm_free_status_rc = 0x57U;
-        kms_free_memory(&dev, m2);
+        if (slot2 == slot1 || live_ida_slots != 2 || !live_mem_slot[slot2]) return 32;
+        /* While RM still refuses free, m1 stays queued and slot1 stays pinned. */
+        kms_retry_pending_free_mem(&dev);
+        if (live_ida_slots != 2 || live_mem_handles != 2 ||
+            !live_mem_slot[slot1] || !live_mem_slot[slot2])
+            return 320;
+        /* Once RM recovers, freeing m2 drains m1's exact handle and releases both slots. */
         rm_free_status_rc = 0U;
-        if (live_ida_slots != 1) return 33;
+        freed_targets_n = 0;
+        kms_free_memory(&dev, m2);
+        if (live_ida_slots != 0 || live_mem_handles != 0 ||
+            live_mem_slot[slot1] || live_mem_slot[slot2] ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot1) ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot2) ||
+            !list_empty(&dev.pending_free_mem_list))
+            return 33;
+        /* Separate 0x57 case: RM actually deleted m3's handle while returning 0xffff;
+         * retry receives 0x57 (NOT_FOUND) for m3's exact handle and releases slot3. */
         m3 = kms_import_memory_fd(&dev, 803, 65536ULL, 1);
         if (!m3) return 34;
         slot3 = container_of(m3, struct nv_rs_kms_mem_entry, mem)->fb_slot;
-        if (slot3 != slot2) return 35;
+        if (slot3 != slot1 || !live_mem_slot[slot3]) return 35;
+        rm_free_status_rc = 0xffffU;
+        rm_free_drop_on_fail = 1;
         kms_free_memory(&dev, m3);
+        rm_free_drop_on_fail = 0;
+        if (live_ida_slots != 1 || live_mem_slot[slot3]) return 351;
+        rm_free_status_rc = 0U;
+        freed_targets_n = 0;
+        last_free_rc = 0U;
+        kms_retry_pending_free_mem(&dev);
+        if (live_ida_slots != 0 || live_mem_handles != 0 ||
+            last_free_rc != 0x57U ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot3) ||
+            !list_empty(&dev.pending_free_mem_list))
+            return 350;
     }
 
     /* (e) Unconfirmed ctxdma cleanup after bind failure:
      * 1) While ctx cleanup remains unconfirmed, retry fails and teardown keeps slot pinned.
-     * 2) Once ctx cleanup is confirmed on retry, retry succeeds and final free releases slot.
-     * 3) Without retry, teardown confirms ctx cleanup and releases slot when RM recovers. */
+     * 2) Once RM has already removed m5's ctx handle (0x57), retry succeeds and freeing m5
+     *    drains pending m4's exact handles and releases both slots.
+     * 3) Without retry, teardown confirms ctx cleanup and releases m6's exact handles. */
     {
         int baseline_slots = live_ida_slots;
         struct nv_rs_kms_memory *m4 = kms_import_memory_fd(&dev, 804, 65536ULL, 1);
         struct nv_rs_kms_memory *m5 = kms_import_memory_fd(&dev, 805, 65536ULL, 1);
         struct nv_rs_kms_memory *m6 = kms_import_memory_fd(&dev, 806, 65536ULL, 1);
         struct nv_rs_kms_mem_entry *e4, *e5, *e6;
+        u32 slot4, slot5, slot6;
         if (!m4 || !m5 || !m6) return 36;
         e4 = container_of(m4, struct nv_rs_kms_mem_entry, mem);
         e5 = container_of(m5, struct nv_rs_kms_mem_entry, mem);
         e6 = container_of(m6, struct nv_rs_kms_mem_entry, mem);
+        slot4 = e4->fb_slot;
+        slot5 = e5->fb_slot;
+        slot6 = e6->fb_slot;
 
         /* Sub-case 1: bind fails + free unconfirmed -> teardown still unconfirmed -> slot stays pinned */
-        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU; rm_free_drop_on_fail = 0;
         if (kms_prepare_scanout(&dev, m4) != -ENOMEM) return 37;
         fail_bind_at = 0;
-        if (e4->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e4->fb_slot)) return 38;
+        if (e4->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + slot4) ||
+            !live_ctx_slot[slot4])
+            return 38;
         if (kms_prepare_scanout(&dev, m4) != -ENOMEM) return 39;
         kms_free_memory(&dev, m4);
         rm_free_status_rc = 0U;
-        if (live_ida_slots != baseline_slots + 3) return 40; /* m4 pinned + m5 + m6 */
+        if (live_ida_slots != baseline_slots + 3 ||
+            !live_ctx_slot[slot4] || !live_mem_slot[slot4])
+            return 40; /* m4 pinned + m5 + m6 */
 
-        /* Sub-case 2: bind fails + free unconfirmed -> RM recovers -> retry succeeds -> final free releases slot */
-        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        /* Sub-case 2: bind fails + free returns 0xffff while RM already deleted ctx5 ->
+         * retry gets 0x57 on ctx5, rebinds ctx5 -> final free drains m4 & frees m5 */
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU; rm_free_drop_on_fail = 1;
         if (kms_prepare_scanout(&dev, m5) != -ENOMEM) return 41;
-        fail_bind_at = 0; rm_free_status_rc = 0x57U;
+        fail_bind_at = 0; rm_free_status_rc = 0U; rm_free_drop_on_fail = 0;
+        if (live_ctx_slot[slot5]) return 410;
+        freed_targets_n = 0;
+        last_free_rc = 0U;
         if (kms_prepare_scanout(&dev, m5) != 0) return 42;
-        if (e5->unconfirmed_ctxdma_handle != 0U ||
-            m5->rm_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e5->fb_slot))
+        if (last_free_rc != 0x57U ||
+            !freed_targets_contains(NV_KMS_H_FB_CTX_BASE + slot5) ||
+            e5->unconfirmed_ctxdma_handle != 0U ||
+            m5->rm_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + slot5) ||
+            !live_ctx_slot[slot5])
             return 43;
-        rm_free_status_rc = 0U;
+        freed_targets_n = 0;
         kms_free_memory(&dev, m5);
-        if (live_ida_slots != baseline_slots + 2) return 44; /* m4 pinned + m6 only */
+        if (live_ida_slots != baseline_slots + 1 ||
+            live_ctx_slot[slot4] || live_mem_slot[slot4] ||
+            live_ctx_slot[slot5] || live_mem_slot[slot5] ||
+            !live_mem_slot[slot6] ||
+            !freed_targets_contains(NV_KMS_H_FB_CTX_BASE + slot4) ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot4) ||
+            !freed_targets_contains(NV_KMS_H_FB_CTX_BASE + slot5) ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot5) ||
+            !list_empty(&dev.pending_free_mem_list))
+            return 44; /* m4 drained + m5 freed -> m6 only */
 
         /* Sub-case 3: bind fails + free unconfirmed -> no retry -> RM recovers before teardown -> slot released */
-        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU; rm_free_drop_on_fail = 0;
         if (kms_prepare_scanout(&dev, m6) != -ENOMEM) return 45;
-        if (e6->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e6->fb_slot)) return 46;
+        if (e6->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + slot6) ||
+            !live_ctx_slot[slot6])
+            return 46;
         fail_bind_at = 0; rm_free_status_rc = 0U;
+        freed_targets_n = 0;
         kms_free_memory(&dev, m6);
-        if (live_ida_slots != baseline_slots + 1) return 47; /* only m4 pinned */
+        if (live_ida_slots != baseline_slots || live_mem_handles != 0 || live_ctx_handles != 0 ||
+            live_ctx_slot[slot6] || live_mem_slot[slot6] ||
+            !freed_targets_contains(NV_KMS_H_FB_CTX_BASE + slot6) ||
+            !freed_targets_contains(NV_KMS_H_FB_MEM_BASE + slot6))
+            return 47;
     }
 
     ida_destroy(&dev.fb_slot_ida);

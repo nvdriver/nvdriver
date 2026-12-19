@@ -105,6 +105,7 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u8  is_virtual;       /* Nonzero for headless/VM virtual fallback connectors */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -217,6 +218,7 @@ struct nv_rs_kms_head_commit {
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	u64 disable_seq;      /* Per-head DRM disable sequence matching indirect detach */
 };
 
 struct nv_rs_kms_device;
@@ -250,6 +252,10 @@ struct nv_rs_kms_ops {
 	int (*query_connectors)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_connector_info *out_conns,
 				u32 max_conns, u32 *out_count);
+	int (*query_connectors_poll)(struct nv_rs_kms_device *dev,
+				     struct nv_rs_kms_connector_info *out_conns,
+				     u32 max_conns, u32 *out_count);
+	int (*retry_evo_resume)(struct nv_rs_kms_device *dev);
 	int (*get_edid)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			u8 *buf, u32 buf_len, u32 *out_len);
 
@@ -313,12 +319,14 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	u32 (*take_indirect_detached_heads)(struct nv_rs_kms_device *dev,
+					    u64 *out_seqs, u32 max_heads);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      2U
+#define NV_RS_KMS_ABI_VERSION      3U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
