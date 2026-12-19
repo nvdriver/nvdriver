@@ -1860,6 +1860,7 @@ impl Ga10xGpu {
         }
         let pin_mode = hwmon_12vhpwr_pins_mode();
         let mut pmgr_pin_snap = nv_rs_core::gpu::hwmon_12vhpwr::PinTelemetrySnapshot::default();
+        let mut pmgr_pin_acq_ns = 0u64;
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_READY && self.hwmon_pwr_mask != 0 {
             let mask = self.hwmon_pwr_mask;
             let pwr_rails = self.hwmon_pwr_rails;
@@ -1881,123 +1882,141 @@ impl Ga10xGpu {
                                 rsp,
                                 &pwr_rails,
                             );
+                        if pmgr_pin_snap.valid_mask != 0 {
+                            pmgr_pin_acq_ns = ga10x_gsp::now_ns();
+                        }
                     }
                 }
                 Err(SubdevCtrlErr::Transport) => return s,
                 Err(_) => {}
             }
         }
-        if self.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY {
-            let idx = self.hwmon_pwr_policy_idx;
+        let mut dedicated_applied = false;
+        'post_pmgr: {
+            if self.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY {
+                let idx = self.hwmon_pwr_policy_idx;
+                match self.scratch_subdev_control_status(
+                    ht::CMD_PMGR_PWR_POLICY_LIMIT_GET,
+                    ht::LEN_PMGR_PWR_POLICY_LIMIT_GET,
+                    |buf| {
+                        let _ = ht::encode_pwr_policy_limit_req(buf, idx);
+                    },
+                ) {
+                    Ok(rsp) => {
+                        if let Some(uw) = ht::decode_pwr_policy_limit(rsp) {
+                            s.power_cap_uw = uw;
+                            s.valid_mask |= ht::VALID_POWER_CAP;
+                        }
+                    }
+                    Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
+                    Err(_) => {}
+                }
+            }
             match self.scratch_subdev_control_status(
-                ht::CMD_PMGR_PWR_POLICY_LIMIT_GET,
-                ht::LEN_PMGR_PWR_POLICY_LIMIT_GET,
+                ht::CMD_CLK_GET_INFO_V2,
+                ht::LEN_CLK_GET_INFO_V2,
                 |buf| {
-                    let _ = ht::encode_pwr_policy_limit_req(buf, idx);
+                    let _ = ht::encode_clk_get_info_v2_req(buf);
                 },
             ) {
                 Ok(rsp) => {
-                    if let Some(uw) = ht::decode_pwr_policy_limit(rsp) {
-                        s.power_cap_uw = uw;
-                        s.valid_mask |= ht::VALID_POWER_CAP;
+                    let (gpc, mem) = ht::decode_clk_get_info_v2(rsp);
+                    if let Some(m) = gpc {
+                        s.gpc_mhz = m;
+                        s.valid_mask |= ht::VALID_GPC_CLK;
+                    }
+                    if let Some(m) = mem {
+                        s.mem_mhz = m;
+                        s.valid_mask |= ht::VALID_MEM_CLK;
                     }
                 }
-                Err(SubdevCtrlErr::Transport) => return s,
+                Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
                 Err(_) => {}
             }
-        }
-        match self.scratch_subdev_control_status(
-            ht::CMD_CLK_GET_INFO_V2,
-            ht::LEN_CLK_GET_INFO_V2,
-            |buf| {
-                let _ = ht::encode_clk_get_info_v2_req(buf);
-            },
-        ) {
-            Ok(rsp) => {
-                let (gpc, mem) = ht::decode_clk_get_info_v2(rsp);
-                if let Some(m) = gpc {
-                    s.gpc_mhz = m;
-                    s.valid_mask |= ht::VALID_GPC_CLK;
-                }
-                if let Some(m) = mem {
-                    s.mem_mhz = m;
-                    s.valid_mask |= ht::VALID_MEM_CLK;
-                }
-            }
-            Err(SubdevCtrlErr::Transport) => return s,
-            Err(_) => {}
-        }
-        match self.scratch_subdev_control_status(
-            ht::CMD_PERF_GET_UTILIZATION_V2,
-            ht::LEN_PERF_GET_UTILIZATION_V2,
-            |buf| {
-                let _ = ht::encode_perf_util_v2_req(buf);
-            },
-        ) {
-            Ok(rsp) => {
-                let (gpu, mem) = ht::decode_perf_util_v2(rsp);
-                if let Some(p) = gpu {
-                    s.gpu_util_pct = p;
-                    s.valid_mask |= ht::VALID_GPU_UTIL;
-                }
-                if let Some(p) = mem {
-                    s.mem_util_pct = p;
-                    s.valid_mask |= ht::VALID_MEM_UTIL;
-                }
-            }
-            Err(SubdevCtrlErr::Transport) => return s,
-            Err(_) => {}
-        }
-        match self.scratch_subdev_control_status(
-            ht::CMD_PERF_GET_CURRENT_PSTATE,
-            ht::LEN_PERF_GET_CURRENT_PSTATE,
-            |_| {},
-        ) {
-            Ok(rsp) => {
-                if let Some(ps) = ht::decode_current_pstate(rsp) {
-                    s.pstate = ps;
-                    s.valid_mask |= ht::VALID_PSTATE;
-                }
-            }
-            Err(SubdevCtrlErr::Transport) => return s,
-            Err(_) => {}
-        }
-        if self.hwmon_disc.volt_rail_state == ht::PROBE_READY && self.hwmon_volt_rail_mask != 0 {
-            let mask = self.hwmon_volt_rail_mask;
-            let idx = self.hwmon_volt_rail_idx;
             match self.scratch_subdev_control_status(
-                ht::CMD_VOLT_RAILS_GET_STATUS,
-                ht::LEN_VOLT_RAILS_GET_STATUS,
+                ht::CMD_PERF_GET_UTILIZATION_V2,
+                ht::LEN_PERF_GET_UTILIZATION_V2,
                 |buf| {
-                    let _ = ht::encode_volt_rails_status_req(buf, mask);
+                    let _ = ht::encode_perf_util_v2_req(buf);
                 },
             ) {
                 Ok(rsp) => {
-                    if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(idx)) {
-                        s.volt_mv = mv;
-                        s.valid_mask |= ht::VALID_VOLT;
+                    let (gpu, mem) = ht::decode_perf_util_v2(rsp);
+                    if let Some(p) = gpu {
+                        s.gpu_util_pct = p;
+                        s.valid_mask |= ht::VALID_GPU_UTIL;
+                    }
+                    if let Some(p) = mem {
+                        s.mem_util_pct = p;
+                        s.valid_mask |= ht::VALID_MEM_UTIL;
                     }
                 }
-                Err(SubdevCtrlErr::Transport) => return s,
+                Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
                 Err(_) => {}
             }
-        }
-        if pin_mode != 0 {
-            if self.hwmon_i2c_state == ht::PROBE_PENDING && !self.probe_hwmon_12vhpwr_i2c(pin_mode)
+            match self.scratch_subdev_control_status(
+                ht::CMD_PERF_GET_CURRENT_PSTATE,
+                ht::LEN_PERF_GET_CURRENT_PSTATE,
+                |_| {},
+            ) {
+                Ok(rsp) => {
+                    if let Some(ps) = ht::decode_current_pstate(rsp) {
+                        s.pstate = ps;
+                        s.valid_mask |= ht::VALID_PSTATE;
+                    }
+                }
+                Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
+                Err(_) => {}
+            }
+            if self.hwmon_disc.volt_rail_state == ht::PROBE_READY && self.hwmon_volt_rail_mask != 0
             {
-                return s;
-            }
-            if self.hwmon_i2c_state == ht::PROBE_READY {
-                match self.poll_hwmon_12vhpwr_i2c() {
-                    Ok(Some(snap)) => {
-                        let _ = s.apply_pin_telemetry(&snap);
+                let mask = self.hwmon_volt_rail_mask;
+                let idx = self.hwmon_volt_rail_idx;
+                match self.scratch_subdev_control_status(
+                    ht::CMD_VOLT_RAILS_GET_STATUS,
+                    ht::LEN_VOLT_RAILS_GET_STATUS,
+                    |buf| {
+                        let _ = ht::encode_volt_rails_status_req(buf, mask);
+                    },
+                ) {
+                    Ok(rsp) => {
+                        if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(idx)) {
+                            s.volt_mv = mv;
+                            s.valid_mask |= ht::VALID_VOLT;
+                        }
                     }
-                    Ok(None) => {}
-                    Err(()) => return s,
+                    Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
+                    Err(_) => {}
                 }
-            } else if pmgr_pin_snap.valid_mask != 0 {
-                let _ = s.apply_pin_telemetry(&pmgr_pin_snap);
             }
+            if pin_mode != 0 {
+                if self.hwmon_i2c_state == ht::PROBE_PENDING
+                    && !self.probe_hwmon_12vhpwr_i2c(pin_mode)
+                {
+                    break 'post_pmgr;
+                }
+                if self.hwmon_i2c_state == ht::PROBE_READY {
+                    match self.poll_hwmon_12vhpwr_i2c() {
+                        Ok(Some(snap)) => {
+                            let _ = s.apply_pin_telemetry(&snap);
+                            dedicated_applied = true;
+                        }
+                        Ok(None) => {}
+                        Err(()) => break 'post_pmgr,
+                    }
+                }
+            }
+        }
+        // Preserve a fresh PMGR rail snapshot across normal fallback or fast post-PMGR transport
+        // failures when no dedicated 12V-2x6 monitor is bound, while discarding readings whose
+        // acquisition age already exceeds the 2-second served-age bound.
+        const HWMON_PIN_ACQ_MAX_AGE_NS: u64 = 2_000_000_000;
+        if !dedicated_applied
+            && self.hwmon_i2c_state != ht::PROBE_READY
+            && pmgr_pin_snap.valid_mask != 0
+            && ga10x_gsp::now_ns().saturating_sub(pmgr_pin_acq_ns) <= HWMON_PIN_ACQ_MAX_AGE_NS
+        {
+            let _ = s.apply_pin_telemetry(&pmgr_pin_snap);
         }
         s
     }
