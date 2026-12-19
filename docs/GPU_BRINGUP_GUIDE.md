@@ -244,6 +244,15 @@ echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
 sudo rmmod nvidia_rs
 ```
 
+> [!WARNING]
+> Unbind before `rmmod`. A bare `sudo rmmod nvidia_rs` while the card is still bound fails with
+> `Module nvidia_rs is in use` and cannot be recovered without a reboot: the driver holds module
+> references while the device is bound (`__module_get(THIS_MODULE)` in
+> `nv_rs_pci_retain_devinit_dma`, plus `try_module_get` pins in the GPU-owner / DMA / IRQ paths),
+> and `rmmod` checks `module_refcount` and refuses without calling `nv_rs_remove`, which is the
+> only place those pins are dropped (`nv_rs_pci_release`) and retained DMA is drained. The
+> `unbind` above runs `nv_rs_remove` first; only then does `rmmod` succeed.
+
 ### Stage 3b — Persistent Runtime Engines (Only After `bringup=0..9` All Succeed)
 
 Run this stage in a root shell — `sudo bash`, which keeps your working directory
