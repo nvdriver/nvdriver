@@ -37,7 +37,7 @@ pub const CMD_I2C_GET_PORT_INFO: u32 = 0x402c_0101;
 pub const LEN_I2C_GET_PORT_INFO: usize = 16;
 /// `NV402C_CTRL_CMD_I2C_TRANSACTION` (FINN-serialized over GSP-RM `RM_CONTROL`).
 pub const CMD_I2C_TRANSACTION: u32 = 0x402c_0105;
-/// `rpc_gsp_rm_control_v03_00.flags` bit 1 (`SERIALIZED`, verified in `rpcRmApiControl_GSP` `0x35e4b5`).
+/// `rpc_gsp_rm_control_v03_00.flags` bit 1 (`SERIALIZED`, verified in 580.178.04 GSP RM-control RPC header at `+0x14`).
 pub const RM_CONTROL_FLAG_SERIALIZED: u32 = 0x2;
 
 /// `NV402C_CTRL_I2C_TRANSACTION_TYPE_I2C_BUFFER_RW` (verified in `rm_i2c_transfer` `0x113a66`).
