@@ -2871,6 +2871,102 @@ unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
     Some(slot)
 }
 
+/// Per-GPU decoded VBIOS Thermal Policy Table slots, guarded by `nv_rs_rmapi_node_lock`
+/// across activation publication (`publish_vbios_thermal_policy`), RM control reads, and GPU
+/// removal (`reset_vbios_thermal_policy_slot_locked`).
+#[cfg(not(nv_rs_edu_guest))]
+static mut VBIOS_THERMAL_POLICY: [nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy;
+    GP100_INFOROM_SLOTS] = [nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy::EMPTY; GP100_INFOROM_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+static mut VBIOS_THERMAL_POLICY_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+
+/// Decodes a GPU's VBIOS Thermal Policy Table into heap scratch outside `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+fn decode_vbios_thermal_policy(
+    mut try_rd: impl FnMut(u64) -> Option<u32>,
+) -> Option<crate::nvdec_bringup::Storage> {
+    use nv_rs_core::rmapi::nvml_ctrl::{
+        VbiosThermalPolicy, read_prom_vbios_thermal_policy_into, reset_vbios_thermal_policy,
+    };
+    let scratch = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<VbiosThermalPolicy>())
+        .filter(|storage| storage.aligned_for::<VbiosThermalPolicy>())?;
+    // SAFETY: `scratch` is exclusively owned, sized, and aligned for `VbiosThermalPolicy`.
+    let tmp = unsafe { scratch.pointer.cast::<VbiosThermalPolicy>().as_mut() };
+    reset_vbios_thermal_policy(tmp);
+    let mut read_failed = false;
+    let decoded = read_prom_vbios_thermal_policy_into(
+        |off| match try_rd(off) {
+            Some(v) => v,
+            None => {
+                read_failed = true;
+                0
+            }
+        },
+        tmp,
+    );
+    (!read_failed && decoded).then_some(scratch)
+}
+
+/// Releases a GPU's VBIOS thermal policy slot while `nv_rs_rmapi_node_lock` is held and after
+/// any referencing `GpuFacts::vbios_thermal_policy` has been cleared or retired.
+#[cfg(not(nv_rs_edu_guest))]
+fn reset_vbios_thermal_policy_slot_locked(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    // SAFETY: caller holds `nv_rs_rmapi_node_lock`; slot contents are cleared before releasing
+    // ownership so no concurrent activator can claim a partially reset slot.
+    unsafe {
+        let owners = &mut *ptr::addr_of_mut!(VBIOS_THERMAL_POLICY_OWNER);
+        let slots = &mut *ptr::addr_of_mut!(VBIOS_THERMAL_POLICY);
+        for (owner, slot) in owners.iter_mut().zip(slots.iter_mut()) {
+            if *owner == gpu_id {
+                nv_rs_core::rmapi::nvml_ctrl::reset_vbios_thermal_policy(slot);
+                *owner = 0;
+            }
+        }
+    }
+}
+
+/// Publishes (or clears) `GpuFacts::vbios_thermal_policy` and the shared slot table atomically
+/// under `nv_rs_rmapi_node_lock` (`nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn publish_vbios_thermal_policy(
+    node: *mut Node,
+    gpu_id: u32,
+    decoded: Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy>,
+) {
+    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+    if gpu_id == 0 || node.is_null() {
+        return;
+    }
+    let Some(facts) = (unsafe { (*node).gpus.facts_mut(gpu_id) }) else {
+        // GPU was removed concurrently: never claim a slot for a departed GPU.
+        return;
+    };
+    match decoded {
+        Some(src) => {
+            let owners = unsafe { &mut *ptr::addr_of_mut!(VBIOS_THERMAL_POLICY_OWNER) };
+            let Some(idx) = owners
+                .iter()
+                .position(|&o| o == gpu_id)
+                .or_else(|| owners.iter().position(|&o| o == 0))
+            else {
+                facts.vbios_thermal_policy = None;
+                return;
+            };
+            let slot = unsafe { &mut (*ptr::addr_of_mut!(VBIOS_THERMAL_POLICY))[idx] };
+            nv_rs_core::rmapi::nvml_ctrl::copy_vbios_thermal_policy(slot, src);
+            owners[idx] = gpu_id;
+            facts.vbios_thermal_policy = Some(slot);
+        }
+        None => {
+            facts.vbios_thermal_policy = None;
+            reset_vbios_thermal_policy_slot_locked(gpu_id);
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct PciPromRegs {
     pci: *mut core::ffi::c_void,
@@ -3052,6 +3148,136 @@ mod recovery_tests {
             assert!(!deactivate_runtime_gpu(GPU_ENG, engines));
         });
         crate::gsp_bringup::reset_native_quarantine_for_test();
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn vbios_thermal_policy_slot_not_claimed_on_decode_or_read_failure() {
+        use super::{
+            add_test_gpu, decode_vbios_thermal_policy, nv_rs_rmapi_gpu_remove,
+            publish_vbios_thermal_policy, reset_vbios_thermal_policy_slot_locked,
+            test_after_next_node_lock, test_node_locks, test_rmapi_node, VBIOS_THERMAL_POLICY,
+            VBIOS_THERMAL_POLICY_OWNER,
+        };
+        use nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy;
+        const PROM_BASE: u64 = 0x0030_0000;
+
+        let mut rom = [0u8; 0x300];
+        let bit_off = 0x100usize;
+        rom[bit_off..bit_off + 6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        rom[bit_off + 8] = 12;
+        rom[bit_off + 9] = 6;
+        rom[bit_off + 10] = 1;
+        let mut sum = 0u8;
+        for b in &rom[bit_off..bit_off + 12] {
+            sum = sum.wrapping_add(*b);
+        }
+        rom[bit_off + 11] = 0u8.wrapping_sub(sum);
+        let tok_off = bit_off + 12;
+        rom[tok_off] = 0x50;
+        rom[tok_off + 1] = 2;
+        rom[tok_off + 2..tok_off + 4].copy_from_slice(&0x58u16.to_le_bytes());
+        rom[tok_off + 4..tok_off + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+
+        let rd_rom = |off: u64| -> Option<u32> {
+            let idx = usize::try_from(off.checked_sub(PROM_BASE)?).ok()?;
+            let bytes = rom.get(idx..idx + 4)?;
+            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        };
+
+        unsafe {
+            *core::ptr::addr_of_mut!(VBIOS_THERMAL_POLICY_OWNER) = [0; super::GP100_INFOROM_SLOTS];
+            *core::ptr::addr_of_mut!(VBIOS_THERMAL_POLICY) =
+                [VbiosThermalPolicy::EMPTY; super::GP100_INFOROM_SLOTS];
+        }
+
+        // Failed decodes must not produce scratch or claim any owner slot.
+        assert!(decode_vbios_thermal_policy(|_| None).is_none());
+        let slot50_addr = PROM_BASE + 0x250;
+        assert!(decode_vbios_thermal_policy(|addr| {
+            if addr == slot50_addr {
+                None
+            } else {
+                rd_rom(addr)
+            }
+        })
+        .is_none());
+
+        // Genuine zero at BIT 'P' + 0x50 decodes as EMPTY.
+        let storage = decode_vbios_thermal_policy(rd_rom).expect("valid empty slot");
+        let empty = unsafe { &*storage.pointer.cast::<VbiosThermalPolicy>().as_ptr() };
+        assert_eq!(*empty, VbiosThermalPolicy::EMPTY);
+
+        let node = test_rmapi_node();
+        let raw = node.node;
+
+        // gpu_id=0 and absent/removed GPUs never claim a slot; publication takes the node lock.
+        let locks_before = test_node_locks();
+        unsafe { publish_vbios_thermal_policy(raw, 0, Some(empty)) };
+        assert_eq!(test_node_locks(), locks_before + 1);
+        unsafe { publish_vbios_thermal_policy(raw, 50, Some(empty)) };
+        assert_eq!(test_node_locks(), locks_before + 2);
+        unsafe {
+            assert!(!(&*core::ptr::addr_of!(VBIOS_THERMAL_POLICY_OWNER)).contains(&50));
+        }
+
+        let race_id = add_test_gpu(raw, 40, 0x1bb3, 0x1340_00a1);
+        static mut RACE_NODE: *mut super::Node = core::ptr::null_mut();
+        unsafe { RACE_NODE = raw };
+        test_after_next_node_lock(|| unsafe {
+            let _ = (*RACE_NODE).gpus.remove(40u32 << 8);
+        });
+        unsafe { publish_vbios_thermal_policy(raw, race_id, Some(empty)) };
+        unsafe {
+            assert!(!(&*core::ptr::addr_of!(VBIOS_THERMAL_POLICY_OWNER)).contains(&race_id));
+        }
+
+        // Fill all 32 slots, verify 33rd fails before slot release, then verify reuse via
+        // `nv_rs_rmapi_gpu_remove` succeeds.
+        let n = super::GP100_INFOROM_SLOTS as u8;
+        for bus in 1..=n {
+            let gid = add_test_gpu(raw, bus, 0x1bb3, 0x1340_00a1);
+            unsafe { publish_vbios_thermal_policy(raw, gid, Some(empty)) };
+            assert!(unsafe { (*raw).gpus.facts(gid) }
+                .and_then(|f| f.vbios_thermal_policy)
+                .is_some());
+        }
+        assert_eq!(unsafe { (*raw).gpus.remove(1u32 << 8) }, Ok(()));
+        let extra = add_test_gpu(raw, n + 1, 0x1bb3, 0x1340_00a1);
+        unsafe { publish_vbios_thermal_policy(raw, extra, Some(empty)) };
+        assert!(unsafe { (*raw).gpus.facts(extra) }
+            .and_then(|f| f.vbios_thermal_policy)
+            .is_none());
+
+        reset_vbios_thermal_policy_slot_locked(1u32 << 8);
+        unsafe { publish_vbios_thermal_policy(raw, extra, Some(empty)) };
+        assert!(unsafe { (*raw).gpus.facts(extra) }
+            .and_then(|f| f.vbios_thermal_policy)
+            .is_some());
+
+        assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, 2, 0) }, 0);
+        unsafe {
+            assert!(!(&*core::ptr::addr_of!(VBIOS_THERMAL_POLICY_OWNER)).contains(&(2u32 << 8)));
+        }
+        let extra2 = add_test_gpu(raw, n + 2, 0x1bb3, 0x1340_00a1);
+        unsafe { publish_vbios_thermal_policy(raw, extra2, Some(empty)) };
+        assert!(unsafe { (*raw).gpus.facts(extra2) }
+            .and_then(|f| f.vbios_thermal_policy)
+            .is_some());
+
+        unsafe { publish_vbios_thermal_policy(raw, extra2, None) };
+        assert!(unsafe { (*raw).gpus.facts(extra2) }
+            .and_then(|f| f.vbios_thermal_policy)
+            .is_none());
+
+        for bus in 3..=n + 2 {
+            assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, bus, 0) }, 0);
+        }
+        unsafe {
+            assert!((&*core::ptr::addr_of!(VBIOS_THERMAL_POLICY_OWNER))
+                .iter()
+                .all(|&o| o == 0));
+        }
     }
 }
 
@@ -3600,6 +3826,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         let mut bios = None;
+        let mut decoded_thermal_policy = None;
         let mut legacy_arch = if profile.id.is_pascal() { 0x130u32 } else { 0x120u32 };
         let mut legacy_impl = 0u32;
         let mut legacy_ecc = false;
@@ -3637,6 +3864,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
                 facts.vbios_ecc_capable =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                decoded_thermal_policy = decode_vbios_thermal_policy(try_rd);
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 facts.vbios_volt3x_built =
@@ -3749,6 +3977,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_ina3221 = acpi_ina.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd)
                         });
+                        let acpi_tpol = decode_vbios_thermal_policy(|addr| {
+                            acpi_cache.read32_checked(addr, acpi_fetch)
+                        });
+                        let acpi_tpol = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_tpol
+                        };
+                        decoded_thermal_policy =
+                            acpi_tpol.or_else(|| decode_vbios_thermal_policy(try_rd));
                         let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
                             |addr| acpi_cache.read32(addr, acpi_fetch),
                         );
@@ -3793,6 +4031,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                     facts.vbios_ina3221 =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
+                    decoded_thermal_policy = decode_vbios_thermal_policy(try_rd);
                 }
             }
             if let Some(limits) = vbios_pwr_limits {
@@ -3858,10 +4097,22 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if let Err(err) =
             apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled, pci, is_gp100)
         {
+            publish_vbios_thermal_policy(node, gpu_id, None);
             let _ = deactivate_runtime(pci);
             return Err(err);
         }
         publish_bios_version(node, gpu_id, bios);
+        publish_vbios_thermal_policy(
+            node,
+            gpu_id,
+            decoded_thermal_policy.as_ref().map(|storage| {
+                // SAFETY: `storage` was zeroed, aligned, and initialized as `VbiosThermalPolicy`.
+                &*storage
+                    .pointer
+                    .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy>()
+                    .as_ptr()
+            }),
+        );
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
@@ -6300,7 +6551,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
-            Ok(()) => 0,
+            Ok(()) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                reset_vbios_thermal_policy_slot_locked(gpu_id);
+                0
+            }
             Err(error) => error,
         }
     }
