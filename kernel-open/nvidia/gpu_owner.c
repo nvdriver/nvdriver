@@ -2,6 +2,7 @@
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/sysfs.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/atomic.h>
@@ -25,6 +26,7 @@
 #include "clock_store_adapter.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
+#include "nv_rs_wq.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
@@ -1161,6 +1163,64 @@ static bool unpriv_profiling = true;
 module_param(unpriv_profiling, bool, 0444);
 MODULE_PARM_DESC(unpriv_profiling, "Allow non-root userspace CUPTI/ncu/nsys hardware performance counters (RMRestrictProfilingToAdminUsers=0; default: 1)");
 bool nv_rs_unpriv_profiling(void) { return unpriv_profiling; }
+#define NV_RS_LAPTOP_TGP_MAX_MW 1000000u
+
+static bool allow_laptop_tgp_override;
+module_param(allow_laptop_tgp_override, bool, 0444);
+MODULE_PARM_DESC(allow_laptop_tgp_override, "Opt-in safety gate enabling AC-only VBIOS-clamped laptop TGP override via laptop_tgp_target_mw (default: 0)");
+bool nv_rs_allow_laptop_tgp_override(void) { return allow_laptop_tgp_override; }
+
+static unsigned int laptop_tgp_target_mw;
+static atomic_t laptop_tgp_override_gen = ATOMIC_INIT(0);
+
+static int laptop_tgp_target_mw_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int parsed = 0;
+    int ret = kstrtouint(val, 0, &parsed);
+
+    if (ret != 0)
+        return ret;
+    if (parsed > NV_RS_LAPTOP_TGP_MAX_MW)
+        return -EINVAL;
+    if (parsed != 0 && nv_rs_gpu_module_init_committed() && !allow_laptop_tgp_override)
+        return -EPERM;
+    WRITE_ONCE(*(unsigned int *)kp->arg, parsed);
+    smp_wmb();
+    atomic_inc(&laptop_tgp_override_gen);
+    return 0;
+}
+
+static int laptop_tgp_target_mw_get(char *buffer, const struct kernel_param *kp)
+{
+    unsigned int eff = allow_laptop_tgp_override ? READ_ONCE(*(unsigned int *)kp->arg) : 0u;
+    return sysfs_emit(buffer, "%u\n", eff);
+}
+
+static const struct kernel_param_ops laptop_tgp_target_mw_ops = {
+    .set = laptop_tgp_target_mw_set,
+    .get = laptop_tgp_target_mw_get,
+};
+module_param_cb(laptop_tgp_target_mw, &laptop_tgp_target_mw_ops, &laptop_tgp_target_mw, 0644);
+MODULE_PARM_DESC(laptop_tgp_target_mw, "Opt-in laptop GPU TGP target in mW when allow_laptop_tgp_override=1 (AC-only, clamped to VBIOS [limitMin, limitMax], 0=restore OEM default; runtime-writable via sysfs)");
+
+u32 nv_rs_laptop_tgp_target_mw(void)
+{
+    return allow_laptop_tgp_override ? READ_ONCE(laptop_tgp_target_mw) : 0u;
+}
+
+void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out)
+{
+    if (!out)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    out->gen = (u32)atomic_read(&laptop_tgp_override_gen);
+    out->allow_override = allow_laptop_tgp_override ? 1u : 0u;
+    out->target_mw = allow_laptop_tgp_override ? READ_ONCE(laptop_tgp_target_mw) : 0u;
+    out->_pad[0] = 0;
+    out->_pad[1] = 0;
+    out->_pad[2] = 0;
+    kernel_param_unlock(THIS_MODULE);
+}
 void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, u32 safe_mask,
                            u32 cmd0_pll, u32 cmd0_phy)
 {

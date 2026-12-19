@@ -75,6 +75,15 @@ void nv_rs_gsp_clk_override_exit(void);
 bool nv_rs_dyn_bar1_p2p(void);
 bool nv_rs_disable_ecc(void);
 bool nv_rs_unpriv_profiling(void);
+struct nv_rs_laptop_tgp_snapshot {
+    u32 gen;
+    u32 target_mw;
+    u8 allow_override;
+    u8 _pad[3];
+};
+bool nv_rs_allow_laptop_tgp_override(void);
+u32 nv_rs_laptop_tgp_target_mw(void);
+void nv_rs_laptop_tgp_snapshot(struct nv_rs_laptop_tgp_snapshot *out);
 u32 nv_rs_v100_hbm_ndiv(void);
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
