@@ -2231,6 +2231,7 @@ struct VideoCtxBlock {
     phys: u64,
     pdb: u64,
     va: u64,
+    mapped_confirmed: bool,
     quarantined: bool,
 }
 
@@ -14930,6 +14931,7 @@ impl LiveEngine {
             let slot = &mut self.video_ctx_blocks.as_mut_slice()[idx];
             slot.pdb = 0;
             slot.va = 0;
+            slot.mapped_confirmed = false;
         }
         let recycled = entry.phys == 0 || self.free_blocks.push(entry.phys).is_some();
         if recycled {
@@ -16489,6 +16491,7 @@ impl Engine for LiveEngine {
                 phys: pa,
                 pdb: 0,
                 va: 0,
+                mapped_confirmed: false,
                 quarantined: false,
             });
             (idx, pa, true)
@@ -16532,12 +16535,25 @@ impl Engine for LiveEngine {
                     let slot = &mut self.video_ctx_blocks.as_mut_slice()[ctx_idx];
                     slot.pdb = 0;
                     slot.va = 0;
+                    slot.mapped_confirmed = false;
                 } else {
                     can_map_va = false;
                 }
             }
         }
-        let (wfi_lo, wfi_hi) = if can_map_va && self.arch_mode.is_maxwell() {
+        let already_mapped = can_map_va && {
+            let prev = self.video_ctx_blocks.as_slice()[ctx_idx];
+            prev.mapped_confirmed && prev.pdb == pde3 && prev.va == target_va
+        };
+        let (wfi_lo, wfi_hi) = if already_mapped {
+            // Preserve an already-confirmed live `(pde3, target_va)` mapping on repeat
+            // allocations for the same `(channel, instance)` so a transient TLB flush
+            // failure on a later object never clobbers or clears an active PTE.
+            (
+                ((target_va as u32) & !0xfff) | 0x4,
+                ((target_va >> 32) as u32) & 0xff,
+            )
+        } else if can_map_va && self.arch_mode.is_maxwell() {
             let va = target_va;
             let st = self.map_v1_pages_in_pdb(
                 pde3,
@@ -16555,10 +16571,12 @@ impl Engine for LiveEngine {
                 let slot = &mut self.video_ctx_blocks.as_mut_slice()[ctx_idx];
                 slot.pdb = pde3;
                 slot.va = va;
+                slot.mapped_confirmed = false;
             }
             if st == status::OK {
                 self.flush_bus();
                 if self.flush_tlb(pde3) {
+                    self.video_ctx_blocks.as_mut_slice()[ctx_idx].mapped_confirmed = true;
                     (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
                 } else {
                     ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
@@ -16578,8 +16596,10 @@ impl Engine for LiveEngine {
                         let slot = &mut self.video_ctx_blocks.as_mut_slice()[ctx_idx];
                         slot.pdb = pde3;
                         slot.va = va;
+                        slot.mapped_confirmed = false;
                         self.flush_bus();
                         if self.flush_tlb(pde3) {
+                            self.video_ctx_blocks.as_mut_slice()[ctx_idx].mapped_confirmed = true;
                             (((va as u32) & !0xfff) | 0x4, ((va >> 32) as u32) & 0xff)
                         } else {
                             let _ = self.pramin_write64_checked(pte4k + pte_idx * 8, 0);
@@ -16592,6 +16612,7 @@ impl Engine for LiveEngine {
                             let slot = &mut self.video_ctx_blocks.as_mut_slice()[ctx_idx];
                             slot.pdb = pde3;
                             slot.va = va;
+                            slot.mapped_confirmed = false;
                         }
                         self.retire_created_pt_links(pde3, &mut created_links.0);
                         ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
