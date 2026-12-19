@@ -962,6 +962,24 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
           "expired pin telemetry returns -ENODATA");
 
+    /* 6. Independent 2 s pin TTL persists at 1500 ms even with hwmon_poll_ms=100 (-ENODEV),
+     *    expires after 2000 ms, and still invalidates immediately on acquisition error (-EIO). */
+    mock_set_hwmon_poll_ms(100);
+    mock_poll_rc = -ENODEV;
+    nv_rs_hwmon_update_sample(32, &m);
+    mock_jiffies += 1500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 3210,
+          "pin telemetry uses independent 2s TTL at 1500ms under hwmon_poll_ms=100");
+    mock_jiffies += 501;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "pin telemetry expires past 2000ms under hwmon_poll_ms=100");
+    nv_rs_hwmon_update_sample(32, &m);
+    mock_poll_rc = -5;
+    mock_jiffies += 200;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "acquisition error invalidates pin telemetry immediately");
+    mock_poll_rc = 0;
+
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
     mock_set_hwmon_12vhpwr_pins(0);

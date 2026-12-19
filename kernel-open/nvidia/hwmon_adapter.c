@@ -45,6 +45,7 @@
  * than serving stale data. */
 #define NV_RS_HWMON_MIRROR_MAX_AGE_MS 2000u
 #define NV_RS_HWMON_ACTIVE_MAX_AGE_MS 2000u
+#define NV_RS_HWMON_PIN_MAX_AGE_MS    2000u
 #define NV_RS_HWMON_LIVE_MASK                                             \
     (NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_TEMP_HOTSPOT |            \
      NV_RS_HWMON_VALID_TEMP_MEM | NV_RS_HWMON_VALID_POWER |               \
@@ -301,6 +302,14 @@ static bool nv_rs_hwmon_age_fresh(const struct nv_rs_hwmon_slot *slot,
     return (unsigned long)(jiffies - stamp) < ttl;
 }
 
+/* Pin/rail telemetry enforces an independent 2-second TTL regardless of
+ * hwmon_poll_ms so mirrored readings preserved across -ENODEV polls do not
+ * expire early when active polling uses a shorter interval (e.g. 100 ms). */
+static bool nv_rs_hwmon_pin_age_fresh(unsigned long stamp)
+{
+    return (unsigned long)(jiffies - stamp) < msecs_to_jiffies(NV_RS_HWMON_PIN_MAX_AGE_MS);
+}
+
 static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 {
     unsigned int poll_ms = READ_ONCE(hwmon_poll_ms);
@@ -508,7 +517,7 @@ static int nv_rs_hwmon_read_pin(struct nv_rs_hwmon_slot *slot,
     pin_mask = slot->pin_valid_mask;
     pin_src = slot->pin_source;
     value = is_volt ? (long)slot->in_pin_mv[pin_idx] : (long)slot->curr_pin_ma[pin_idx];
-    if (!(mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) || !nv_rs_hwmon_age_fresh(slot, stamp)) {
+    if (!(mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) || !nv_rs_hwmon_pin_age_fresh(stamp)) {
         if (mask & NV_RS_HWMON_VALID_PIN_TELEMETRY)
             atomic_andnot(NV_RS_HWMON_VALID_PIN_TELEMETRY, &slot->valid_mask);
         spin_unlock_irqrestore(&slot->sample_lock, flags);
