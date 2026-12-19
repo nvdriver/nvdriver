@@ -1553,10 +1553,24 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 		channelInstanceInfo->channelEngineType = engine_type;
 #ifdef NV_RS_UVM_ABI_620
 		if (work_token) {
-			channelInstanceInfo->workSubmissionOffset = (bar0_vaddr != 0)
-				? (volatile NvU32 *)((u8 *)(uintptr_t)bar0_vaddr +
-					(doorbell_offset ? doorbell_offset : 0x810090))
-				: work_token;
+			/* doorbell_offset comes from the Rust retain path: the GSP doorbell
+			 * (0xbb0090) for GSP-RM channels, else the arch usermode doorbell base
+			 * (0x810090), the same offsets RMAPI submission uses in-tree
+			 * (rmapi_node::channel_doorbell_offset). The Rust producer fails the
+			 * retain when BAR0 is unavailable (except the EDU guest cfg, which
+			 * publishes offset 0 and no BAR0 by design); the host-cell arm is
+			 * that EDU-guest shape only, never a real doorbell substitute. */
+			if (bar0_vaddr != 0) {
+				channelInstanceInfo->workSubmissionOffset =
+					(volatile NvU32 *)((u8 *)(uintptr_t)bar0_vaddr +
+					(doorbell_offset ? doorbell_offset : 0x810090));
+			} else if (doorbell_offset == 0) {
+				channelInstanceInfo->workSubmissionOffset = work_token;
+			} else {
+				nv_rs_uvm_iface_release_channel(h);
+				*retainedChannel = NULL;
+				return NV_ERR_INVALID_STATE;
+			}
 			channelInstanceInfo->workSubmissionToken = *work_token;
 			channelInstanceInfo->pWorkSubmissionToken = work_token;
 		}

@@ -2801,6 +2801,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     let (bar0, token) = iface
                         .retained_channel_submission(h, submission_token)
                         .unwrap_or((0, core::ptr::null_mut()));
+                    // No BAR0 mapping means there is no doorbell register to publish. Fail closed (releasing
+                    // the just-retained channel) instead of handing the bridge a host token cell to pose as
+                    // the doorbell; the EDU guest cfg has no BAR0 by design and keeps cell-only publication.
+                    if bar0 == 0 && !token.is_null() && !cfg!(nv_rs_edu_guest) {
+                        let _ = iface.release_channel(h);
+                        *retained_out = 0;
+                        return NvStatus(0x40).0;
+                    }
                     if !bar0_out.is_null() {
                         *bar0_out = bar0;
                     }
