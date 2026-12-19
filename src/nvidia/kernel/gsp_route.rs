@@ -6187,8 +6187,9 @@ fn post_alloc_virtual_sparse(
 }
 
 /// Clears sparse PDE/PTE entries back to `0` (`INVALID`) before freeing a `FLAG_SPARSE`
-/// `0x50a0` virtual range on a GA10x GPU. Returns `Some(ST_NO_MEMORY)` if splitting a partial
-/// sparse PDE/PTE fails so the caller preserves the reservation and can retry.
+/// `0x50a0` virtual range on a GA10x GPU. Fails closed (`ST_NO_MEMORY` on split OOM or
+/// `ST_TIMEOUT` if FB flush / TLB invalidate fails) so the caller preserves the VA reservation
+/// until an invalidate completes and can retry.
 #[inline(never)]
 fn pre_free_virtual_sparse(
     node: &Node,
@@ -6253,10 +6254,10 @@ fn pre_free_virtual_sparse(
     let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
     if res.is_err() {
         Some(ST_NO_MEMORY)
+    } else if !flush_ok || !tlb_ok {
+        Some(ST_TIMEOUT)
     } else {
-        if flush_ok && tlb_ok {
-            record_pre_unmapped_dma(mem.gpu, root, receipt_space_id, range.base, len);
-        }
+        record_pre_unmapped_dma(mem.gpu, root, receipt_space_id, range.base, len);
         None
     }
 }
@@ -18575,5 +18576,103 @@ mod tests {
         assert_eq!(&params[..], &want_params[..], "refused request left untouched");
         assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
         assert_eq!(&sent[H..H + 12], &want_params[..]);
+    }
+
+    #[test]
+    fn sparse_virtual_free_retains_range_until_tlb_invalidate_succeeds() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_tlb_invalidate_stuck(stuck: bool);
+        }
+        struct RegsReset;
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+
+        let gpu = 0x7777_00f1u32;
+        let owner = 0x1736_0001u64;
+        let client = 0xc136_0001u32;
+        let dev_h = 0x0080_0001u32;
+        let vas_h = 0x90f1_0001u32;
+        let mem_h = 0x50a0_0001u32;
+        let root_pa = 0x0010_0000u64;
+        let space_id = 0x736u64;
+        let base_va = 0x0002_0000_0000u64;
+        let len = 0x0020_0000u64;
+
+        unsafe { fixture_gsp_regs(true) };
+        let _reset = RegsReset;
+
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu");
+                objs::seed_test_vas(g, 0, client, dev_h, vas_h, root_pa, space_id);
+
+                let mut node = Node::default();
+                node.classes
+                    .memory
+                    .insert(nv_rs_core::rmapi::memory::Object {
+                        client,
+                        handle: mem_h,
+                        gpu,
+                        size: len,
+                        backing: nv_rs_core::rmapi::memory::Backing::Virtual {
+                            space: vas_h,
+                            range: Some(nv_rs_core::rmapi::memory::Extent {
+                                base: base_va,
+                                last: base_va + len - 1,
+                            }),
+                            pte_kind: 0,
+                            page_size: 0x1000,
+                            sparse: true,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .expect("insert sparse virtual object");
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner,
+                    client,
+                    parent: 0,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+
+                // 1. Stuck TLB invalidate: pre_free_virtual_sparse MUST fail closed (ST_TIMEOUT),
+                // leaving the sparse 0x50a0 reservation intact and unrecorded as pre-unmapped.
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert_eq!(
+                    pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner),
+                    Some(ST_TIMEOUT)
+                );
+                assert!(
+                    node.classes.memory.find(client, mem_h).is_some(),
+                    "sparse virtual object must stay reserved while TLB invalidate fails"
+                );
+                assert!(
+                    !take_pre_unmapped_dma(gpu, root_pa, space_id, base_va, len),
+                    "failed invalidate must not record a pre-unmapped receipt"
+                );
+
+                // 2. Once TLB invalidate unstucks, retry succeeds and records the pre-unmapped receipt.
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert_eq!(
+                    pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner),
+                    None
+                );
+                assert!(
+                    take_pre_unmapped_dma(gpu, root_pa, space_id, base_va, len),
+                    "successful retry must record the pre-unmapped receipt"
+                );
+
+                forget_gpu(gpu, None);
+            });
+        });
     }
 }

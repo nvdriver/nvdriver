@@ -403,7 +403,6 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_radix3_alloc, void *, const uint8_t *, size_t, u64 *, void **)
@@ -443,15 +442,27 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
-#define NV_RS_TEST_GSP_REGS 8u
+#define NV_RS_TEST_GSP_REGS 64u
 static bool gsp_regs_on;
+static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
 static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
+    tlb_inv_stuck = false;
     gsp_reg_count = 0;
+}
+void fixture_tlb_invalidate_stuck(bool stuck)
+{
+    tlb_inv_stuck = stuck;
+    if (!stuck && gsp_regs_on) {
+        for (unsigned i = 0; i < gsp_reg_count; i++) {
+            if (gsp_reg_offsets[i] == 0x00b830b0u)
+                gsp_reg_values[i] &= ~(1u << 31);
+        }
+    }
 }
 static u32 *gsp_reg(u64 offset)
 {
@@ -463,6 +474,17 @@ static u32 *gsp_reg(u64 offset)
     gsp_reg_offsets[gsp_reg_count] = offset;
     gsp_reg_values[gsp_reg_count] = 0;
     return &gsp_reg_values[gsp_reg_count++];
+}
+int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
+{
+    (void)offset;
+    (void)value;
+    (void)count;
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
+        abort();
+    }
+    return 0;
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
@@ -478,6 +500,10 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (pci)
         abort();
     if (gsp_regs_on) {
+        if (offset == 0x00070000u)
+            value = 0;
+        else if (offset == 0x00b830b0u && !tlb_inv_stuck)
+            value &= ~(1u << 31);
         *gsp_reg(offset) = value;
         return 0;
     }

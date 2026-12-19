@@ -1876,6 +1876,13 @@ impl Ga10xGpu {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_scrub_rc_for_test(&mut self) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).scrub_rc = true };
+        }
+    }
+
     /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
     pub(crate) fn drain_gsp_msgq(&mut self) -> usize {
         if self.gsp.is_null() {
@@ -5595,7 +5602,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
 }
 
 fn hold_if_unclean(gpu_id: u32, g: &Ga10xGpu) {
-    if crate::ga10x_scrub::unclean(g) {
+    if crate::ga10x_scrub::client_may_write(g) {
         let _ = unsafe { crate::rmapi_node::ga10x_hold_video(gpu_id) };
     }
 }
