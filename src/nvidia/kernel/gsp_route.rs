@@ -1548,6 +1548,21 @@ fn invalidate_cache_for_control(
     }
 }
 
+/// True when a staged GSP-RM control RPC either succeeded (`Ok((0, _))`) or had an ambiguous
+/// post-publication outcome (`Ok((ST_TIMEOUT, _))` or `Err((_, true))`) that may have mutated
+/// GSP-RM state.
+#[inline]
+fn control_reply_may_mutate(r: Result<(u32, bool), (i32, bool)>) -> bool {
+    matches!(r, Ok((0, _)) | Err((_, true))) || matches!(r, Ok((st, _)) if st == ST_TIMEOUT)
+}
+
+fn reconcile_gsp_control_mutation(g: &mut Ga10xGpu, class: u32, cmd: u32) {
+    invalidate_cache_for_control(&mut g.rm_ctrl_cache, class, cmd);
+    if class == 0x2080 {
+        g.on_external_clock_control(cmd);
+    }
+}
+
 /// Reconciles RM control cache invalidation and population for a GMC pass-through RPC reply.
 /// Preserves cached entries on definite non-zero RM rejections; invalidates on success (`0`) or
 /// ambiguous outcomes (`Ok((0, false))`, `Ok((ST_TIMEOUT, _))`, or transport error).
@@ -1638,9 +1653,11 @@ fn pass_through_gmc(
             // `len < RM_CONTROL_HEADER_BYTES`) surfaces as `Err(EIO)` instead of a synthetic
             // `Ok((0x40, false))`, ensuring `finish_gmc_pass_through` invalidates mutating
             // controls (e.g. `0x2080_e0af`) while still returning `ST_INVALID_STATE` (`0x40`).
-            let r = g
-                .rm_control_with_copyback_staged(client, object, cmd, params)
-                .map_err(|(e, _)| e);
+            let staged = g.rm_control_with_copyback_staged(client, object, cmd, params);
+            if class == 0x2080 && control_reply_may_mutate(staged) {
+                g.on_external_clock_control(cmd);
+            }
+            let r = staged.map_err(|(e, _)| e);
             finish_gmc_pass_through(
                 &mut g.rm_ctrl_cache,
                 class,
@@ -3266,8 +3283,8 @@ pub(crate) fn pre(
     let copied_back = match fw::route_control_copyback(r, params.len()) {
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
-            if matches!(r, Err(_) | Ok((0, false))) || matches!(r, Ok((st, _)) if st == ST_TIMEOUT) {
-                invalidate_cache_for_control(&mut g.rm_ctrl_cache, m.class, cmd);
+            if control_reply_may_mutate(r) {
+                reconcile_gsp_control_mutation(g, m.class, cmd);
             }
             reconcile_cuda_limit(cuda_limit_rollback, r);
             wr(top, 28, st);
@@ -3281,7 +3298,7 @@ pub(crate) fn pre(
     if cmd == 0x2080_0130 && m.class == 0x2080 {
         sync_compute_mode_rules(g, params);
     } else {
-        invalidate_cache_for_control(&mut g.rm_ctrl_cache, m.class, cmd);
+        reconcile_gsp_control_mutation(g, m.class, cmd);
     }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon

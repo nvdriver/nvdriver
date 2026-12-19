@@ -902,6 +902,25 @@ impl Ga10xGpu {
         primary_ok && reset_ok
     }
 
+    /// Reconciles sysfs clock-override tracking after an external RMAPI/NVML client sends a
+    /// clock-offset (`0x2080_d031`) or GPC clock ceiling (`0x2080_e0af`/`0x2080_206f`) control
+    /// directly to GSP-RM. Resetting tracked applied targets to `0` lets the external writer
+    /// take clean ownership without sysfs later skipping re-writes or clobbering it on zero-clear.
+    pub(crate) fn on_external_clock_control(&mut self, cmd: u32) {
+        use nv_rs_core::gpu::gsp_clk_offset as co;
+        if cmd == co::CMD_CLK_DOMAINS_SET_CONTROL {
+            self.applied_gpc_offset_mhz = 0;
+            self.applied_mem_offset_mhz = 0;
+            self.clk_offsets_uncertain_mask = 0;
+        } else if cmd == co::CMD_PERF_LIMITS_SET_STATUS_V2
+            || cmd == co::CMD_PERF_LOCKED_CLOCKS_RESET
+        {
+            self.applied_gpc_max_mhz = 0;
+            self.clk_max_uncertain = false;
+            self.clk_lock_reset_pending = false;
+        }
+    }
+
     /// Synchronizes opt-in `gpc_clk_offset_mhz`, `mem_clk_offset_mhz`, `gpc_clk_max_mhz`,
     /// and their per-BDF map overrides onto this GSP-RM session (at boot and on live sysfs writes).
     #[inline(never)]
