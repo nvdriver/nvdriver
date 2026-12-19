@@ -733,6 +733,7 @@ static char gpc_clk_offset_map[256] = "";
 static char mem_clk_offset_map[256] = "";
 static char gpc_clk_max_map[256] = "";
 static atomic_t gsp_clk_override_gen = ATOMIC_INIT(0);
+static atomic_t gsp_clk_any_override = ATOMIC_INIT(0);
 static atomic_t gsp_clk_exiting = ATOMIC_INIT(0);
 static atomic_t gsp_clk_retry_count = ATOMIC_INIT(0);
 
@@ -798,6 +799,14 @@ static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work)
 
 static void nv_rs_gsp_clk_override_bump(void)
 {
+    bool any = gpc_clk_offset_mhz != 0 ||
+               mem_clk_offset_mhz != 0 ||
+               gpc_clk_max_mhz != 0 ||
+               gpc_clk_offset_map[0] != '\0' ||
+               mem_clk_offset_map[0] != '\0' ||
+               gpc_clk_max_map[0] != '\0';
+
+    atomic_set(&gsp_clk_any_override, any ? 1 : 0);
     smp_wmb();
     atomic_inc(&gsp_clk_override_gen);
     atomic_set(&gsp_clk_retry_count, 0);
@@ -1107,6 +1116,10 @@ static size_t nv_rs_copy_param_string_locked(const char *src, size_t src_cap, u8
 int nv_rs_gpc_clk_offset_mhz(void) { return READ_ONCE(gpc_clk_offset_mhz); }
 int nv_rs_mem_clk_offset_mhz(void) { return READ_ONCE(mem_clk_offset_mhz); }
 u32 nv_rs_gpc_clk_max_mhz(void) { return READ_ONCE(gpc_clk_max_mhz); }
+bool nv_rs_gsp_clk_any_override_configured(void)
+{
+    return atomic_read(&gsp_clk_any_override) != 0;
+}
 void nv_rs_gsp_clk_override_snapshot(struct nv_rs_gsp_clk_snapshot *out)
 {
     if (!out)

@@ -68,6 +68,7 @@ struct nv_rs_gsp_clk_snapshot {
 int nv_rs_gpc_clk_offset_mhz(void);
 int nv_rs_mem_clk_offset_mhz(void);
 u32 nv_rs_gpc_clk_max_mhz(void);
+bool nv_rs_gsp_clk_any_override_configured(void);
 void nv_rs_gsp_clk_override_snapshot(struct nv_rs_gsp_clk_snapshot *out);
 void nv_rs_gsp_clk_override_schedule_retry(void);
 void nv_rs_gsp_clk_override_exit(void);
