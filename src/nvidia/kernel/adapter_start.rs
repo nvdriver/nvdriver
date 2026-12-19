@@ -2003,27 +2003,6 @@ fn run_legacy_acr_hs_falcon(
         unsafe { nv_rs_os_busy_us(1) };
     }
 
-    if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm204
-        && falcon_base == 0x0010_a000
-        && wpr.is_some()
-    {
-        // `_nv052194rm` reset assert/release via RESET (0x3c0), gated by
-        // RESET_ALLOWED bit 4 (0x3c4). `pmu_falcon_reset` above only toggles
-        // PMC_ENABLE; without this the Falcon can stay held in reset and
-        // CPUCTL reads as zero.
-        if (guard.read(falcon_base + 0x3c4)? & 0x10) == 0 {
-            return Err(-5);
-        }
-        guard.write(falcon_base + 0x3c0, 1)?;
-        for _ in 0..10 {
-            let _ = guard.read(falcon_base + 0x3c0)?;
-        }
-        guard.write(falcon_base + 0x3c0, 0)?;
-        for _ in 0..10 {
-            let _ = guard.read(falcon_base + 0x3c0)?;
-        }
-    }
-
     if wpr.is_some() {
         // Physical DMA without a context, as nouveau `gm200_flcn_fw_load` does when the
         // Falcon has no instance block: FBIF_CTL allow-physical-no-ctx, DMACTL = 0.
