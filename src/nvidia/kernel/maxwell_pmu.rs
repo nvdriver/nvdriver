@@ -626,8 +626,8 @@ pub(crate) fn recover_falcons(
         // exception; a clean EXCI with CPUCTL bit 4 set is an idle halt the
         // recovery path must learn to restart.
         unsafe {
-            nv_rs_stage_mark(pci, 0x6d, guard.read(0x010a_00d0).unwrap_or(u32::MAX));
-            nv_rs_stage_mark(pci, 0x6e, guard.read(0x0409_00d0).unwrap_or(u32::MAX));
+            nv_rs_stage_mark(pci, 0x6d, guard.read(0x0010_a0d0).unwrap_or(u32::MAX));
+            nv_rs_stage_mark(pci, 0x6e, guard.read(0x0040_90d0).unwrap_or(u32::MAX));
         }
         return fail(pci, 0x16, cpuctl & 0xff);
     }
