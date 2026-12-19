@@ -26,6 +26,22 @@ use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
 
+#[cfg(not(any(test, feature = "host")))]
+#[repr(C)]
+struct GspClkSnapshot {
+    gen_id: u32,
+    gpc_offset_mhz: i32,
+    mem_offset_mhz: i32,
+    gpc_max_mhz: u32,
+    gpc_map_len: u16,
+    mem_map_len: u16,
+    max_map_len: u16,
+    _pad: u16,
+    gpc_map: [u8; 256],
+    mem_map: [u8; 256],
+    max_map: [u8; 256],
+}
+
 unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
@@ -60,25 +76,13 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_gpc_clk_offset_mhz() -> i32;
-    #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_mem_clk_offset_mhz() -> i32;
-    #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_hwmon_12vhpwr_pins() -> u32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_hwmon_poll_ms() -> u32;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_hwmon_bound_pin_source(gpu_id: u32) -> u8;
     #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_gpc_clk_max_mhz() -> u32;
-    #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_gsp_clk_override_gen() -> u32;
-    #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_gpc_clk_offset_map_copy(out: *mut u8, cap: usize) -> usize;
-    #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_mem_clk_offset_map_copy(out: *mut u8, cap: usize) -> usize;
-    #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_gpc_clk_max_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_gsp_clk_override_snapshot(out: *mut GspClkSnapshot);
 }
 
 #[inline]
@@ -126,79 +130,82 @@ fn hwmon_bound_pin_source(gpu_id: u32) -> u8 {
 #[inline(never)]
 fn read_clock_override_targets(
     pci: *mut c_void,
-) -> (u32, nv_rs_core::gpu::gsp_clk_offset::ClockOverrideTargets) {
+) -> Option<(u32, nv_rs_core::gpu::gsp_clk_offset::ClockOverrideTargets)> {
     use nv_rs_core::gpu::gsp_clk_offset as co;
     #[cfg(not(any(test, feature = "host")))]
     {
-        // SAFETY: read-only atomic generation counter and module parameter accessors.
-        let override_gen = unsafe { nv_rs_gsp_clk_override_gen() };
-        // SAFETY: scalar `READ_ONCE` module parameter accessors.
-        let global_gpc = unsafe { nv_rs_gpc_clk_offset_mhz() };
-        // SAFETY: scalar `READ_ONCE` module parameter accessors.
-        let global_mem = unsafe { nv_rs_mem_clk_offset_mhz() };
-        // SAFETY: scalar `READ_ONCE` module parameter accessors.
-        let global_max = unsafe { nv_rs_gpc_clk_max_mhz() };
+        // Heap-allocate the 792-byte snapshot so one `kernel_param_lock` acquisition captures
+        // generation, globals, and all three per-BDF maps atomically without bloating the stack.
+        let raw = ga10x_gsp::alloc_zeroed(core::mem::size_of::<GspClkSnapshot>());
+        if raw.is_null() {
+            return None;
+        }
+        let snap_ptr = raw.cast::<GspClkSnapshot>();
+        // SAFETY: `alloc_zeroed` returned `size_of::<GspClkSnapshot>()` zeroed writable bytes
+        // with standard kernel alignment (`>= align_of::<GspClkSnapshot>()` = 4).
+        unsafe { nv_rs_gsp_clk_override_snapshot(snap_ptr) };
+        // SAFETY: `snap_ptr` is initialized by `nv_rs_gsp_clk_override_snapshot` and exclusively owned.
+        let snap = unsafe { &*snap_ptr };
+        let override_gen = snap.gen_id;
+        let global_gpc = snap.gpc_offset_mhz;
+        let global_mem = snap.mem_offset_mhz;
+        let global_max = snap.gpc_max_mhz;
 
         let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
         // SAFETY: `pci` is a live `struct nv_rs_pci` owned by this `Ga10xGpu`; out pointers
         // are valid stack locals.
         let has_bdf = !pci.is_null()
             && unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        if !has_bdf {
-            return (
-                override_gen,
-                co::ClockOverrideTargets {
-                    gpc_offset_mhz: global_gpc,
-                    mem_offset_mhz: global_mem,
-                    gpc_max_mhz: co::clamp_gpc_clk_max_mhz(global_max),
-                },
-            );
-        }
+        let targets = if !has_bdf {
+            co::ClockOverrideTargets {
+                gpc_offset_mhz: global_gpc,
+                mem_offset_mhz: global_mem,
+                gpc_max_mhz: co::clamp_gpc_clk_max_mhz(global_max),
+            }
+        } else {
+            let n_gpc = usize::from(snap.gpc_map_len).min(snap.gpc_map.len());
+            let gpc_offset_mhz = nv_rs_core::gpu::hbm_clock::parse_bdf_signed_override_bytes(
+                &snap.gpc_map[..n_gpc],
+                domain,
+                bus,
+                dev,
+                func,
+            )
+            .unwrap_or(global_gpc);
 
-        // Reuse one uninitialized 256-byte scratch buffer across all three map copies to keep
-        // stack frames small and prevent LLVM from lowering `[0u8; 256]` into a `memset` call.
-        let mut map_buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-        let ptr = map_buf.as_mut_ptr().cast::<u8>();
-        // SAFETY: `ptr` points to 256 writable bytes; the helper writes `n_gpc <= 256` bytes.
-        let n_gpc = unsafe { nv_rs_gpc_clk_offset_map_copy(ptr, map_buf.len()) }.min(map_buf.len());
-        // SAFETY: `nv_rs_gpc_clk_offset_map_copy` initialized the first `n_gpc` bytes.
-        let gpc_slice = unsafe { core::slice::from_raw_parts(ptr.cast_const(), n_gpc) };
-        let gpc_offset_mhz = nv_rs_core::gpu::hbm_clock::parse_bdf_signed_override_bytes(
-            gpc_slice, domain, bus, dev, func,
-        )
-        .unwrap_or(global_gpc);
+            let n_mem = usize::from(snap.mem_map_len).min(snap.mem_map.len());
+            let mem_offset_mhz = nv_rs_core::gpu::hbm_clock::parse_bdf_signed_override_bytes(
+                &snap.mem_map[..n_mem],
+                domain,
+                bus,
+                dev,
+                func,
+            )
+            .unwrap_or(global_mem);
 
-        // SAFETY: `ptr` points to 256 writable bytes; the helper writes `n_mem <= 256` bytes.
-        let n_mem = unsafe { nv_rs_mem_clk_offset_map_copy(ptr, map_buf.len()) }.min(map_buf.len());
-        // SAFETY: `nv_rs_mem_clk_offset_map_copy` initialized the first `n_mem` bytes.
-        let mem_slice = unsafe { core::slice::from_raw_parts(ptr.cast_const(), n_mem) };
-        let mem_offset_mhz = nv_rs_core::gpu::hbm_clock::parse_bdf_signed_override_bytes(
-            mem_slice, domain, bus, dev, func,
-        )
-        .unwrap_or(global_mem);
+            let n_max = usize::from(snap.max_map_len).min(snap.max_map.len());
+            let raw_max = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
+                &snap.max_map[..n_max],
+                domain,
+                bus,
+                dev,
+                func,
+            )
+            .unwrap_or(global_max);
 
-        // SAFETY: `ptr` points to 256 writable bytes; the helper writes `n_max <= 256` bytes.
-        let n_max = unsafe { nv_rs_gpc_clk_max_map_copy(ptr, map_buf.len()) }.min(map_buf.len());
-        // SAFETY: `nv_rs_gpc_clk_max_map_copy` initialized the first `n_max` bytes.
-        let max_slice = unsafe { core::slice::from_raw_parts(ptr.cast_const(), n_max) };
-        let raw_max = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
-            max_slice, domain, bus, dev, func,
-        )
-        .unwrap_or(global_max);
-
-        (
-            override_gen,
             co::ClockOverrideTargets {
                 gpc_offset_mhz,
                 mem_offset_mhz,
                 gpc_max_mhz: co::clamp_gpc_clk_max_mhz(raw_max),
-            },
-        )
+            }
+        };
+        ga10x_gsp::free(raw);
+        Some((override_gen, targets))
     }
     #[cfg(any(test, feature = "host"))]
     {
         let _ = pci;
-        (0, co::ClockOverrideTargets::default())
+        Some((0, co::ClockOverrideTargets::default()))
     }
 }
 
@@ -886,7 +893,9 @@ impl Ga10xGpu {
     /// and their per-BDF map overrides onto this GSP-RM session (at boot and on live sysfs writes).
     #[inline(never)]
     pub(crate) fn sync_clock_overrides_locked(&mut self) {
-        let (override_gen, targets) = read_clock_override_targets(self.pci);
+        let Some((override_gen, targets)) = read_clock_override_targets(self.pci) else {
+            return;
+        };
         if self.clk_overrides_initialized && override_gen == self.clk_override_gen {
             return;
         }

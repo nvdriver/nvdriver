@@ -1012,12 +1012,11 @@ MODULE_PARM_DESC(mem_clk_offset_map, "Optional per-PCI-BDF GSP-RM effective MCLK
 module_param_cb(gpc_clk_max_map, &gsp_clk_max_map_ops, &gpc_clk_max_map_kps, 0644);
 MODULE_PARM_DESC(gpc_clk_max_map, "Optional per-PCI-BDF GSP-RM GPCCLK frequency ceiling overrides in MHz, e.g. '0000:01:00.0=2550,02:00.0=0' (runtime-writable via sysfs)");
 
-static size_t nv_rs_copy_param_string(const char *src, size_t src_cap, u8 *out, size_t cap)
+static size_t nv_rs_copy_param_string_locked(const char *src, size_t src_cap, u8 *out, size_t cap)
 {
     size_t n, i;
     if (!out || !cap)
         return 0;
-    kernel_param_lock(THIS_MODULE);
     n = strnlen(src, src_cap);
     if (n > cap)
         n = cap;
@@ -1025,36 +1024,35 @@ static size_t nv_rs_copy_param_string(const char *src, size_t src_cap, u8 *out, 
         WRITE_ONCE(out[i], (u8)src[i]);
         barrier();
     }
-    kernel_param_unlock(THIS_MODULE);
     return n;
 }
 
 int nv_rs_gpc_clk_offset_mhz(void) { return READ_ONCE(gpc_clk_offset_mhz); }
 int nv_rs_mem_clk_offset_mhz(void) { return READ_ONCE(mem_clk_offset_mhz); }
 u32 nv_rs_gpc_clk_max_mhz(void) { return READ_ONCE(gpc_clk_max_mhz); }
-u32 nv_rs_gsp_clk_override_gen(void)
+void nv_rs_gsp_clk_override_snapshot(struct nv_rs_gsp_clk_snapshot *out)
 {
-    u32 gen = (u32)atomic_read(&gsp_clk_override_gen);
-    smp_rmb();
-    return gen;
-}
-size_t nv_rs_gpc_clk_offset_map_copy(u8 *out, size_t cap)
-{
-    return nv_rs_copy_param_string(gpc_clk_offset_map, sizeof(gpc_clk_offset_map), out, cap);
-}
-size_t nv_rs_mem_clk_offset_map_copy(u8 *out, size_t cap)
-{
-    return nv_rs_copy_param_string(mem_clk_offset_map, sizeof(mem_clk_offset_map), out, cap);
-}
-size_t nv_rs_gpc_clk_max_map_copy(u8 *out, size_t cap)
-{
-    return nv_rs_copy_param_string(gpc_clk_max_map, sizeof(gpc_clk_max_map), out, cap);
+    if (!out)
+        return;
+    kernel_param_lock(THIS_MODULE);
+    out->gen = (u32)atomic_read(&gsp_clk_override_gen);
+    out->gpc_offset_mhz = (s32)READ_ONCE(gpc_clk_offset_mhz);
+    out->mem_offset_mhz = (s32)READ_ONCE(mem_clk_offset_mhz);
+    out->gpc_max_mhz = (u32)READ_ONCE(gpc_clk_max_mhz);
+    out->gpc_map_len = (u16)nv_rs_copy_param_string_locked(
+        gpc_clk_offset_map, sizeof(gpc_clk_offset_map), out->gpc_map, sizeof(out->gpc_map));
+    out->mem_map_len = (u16)nv_rs_copy_param_string_locked(
+        mem_clk_offset_map, sizeof(mem_clk_offset_map), out->mem_map, sizeof(out->mem_map));
+    out->max_map_len = (u16)nv_rs_copy_param_string_locked(
+        gpc_clk_max_map, sizeof(gpc_clk_max_map), out->max_map, sizeof(out->max_map));
+    out->_pad = 0;
+    kernel_param_unlock(THIS_MODULE);
 }
 void nv_rs_gsp_clk_override_exit(void)
 {
     /* Serialize with sysfs param setters (which hold kernel_param_lock while checking
-     * gsp_clk_exiting and calling queue_work), then release the lock before cancel_work_sync
-     * so an in-flight worker calling nv_rs_copy_param_string cannot deadlock. */
+     * gsp_clk_exiting and queuing work), then release the lock before cancel_work_sync
+     * so an in-flight worker calling nv_rs_gsp_clk_override_snapshot cannot deadlock. */
     kernel_param_lock(THIS_MODULE);
     atomic_set(&gsp_clk_exiting, 1);
     kernel_param_unlock(THIS_MODULE);
