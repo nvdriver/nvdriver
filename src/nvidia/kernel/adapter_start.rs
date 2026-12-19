@@ -2071,6 +2071,26 @@ struct PreparedLegacyAcrHs {
     os_data_sz: usize,
     app_code_off: usize,
     app_code_sz: usize,
+    sig_patch_range: Option<(usize, usize)>,
+}
+
+fn validate_legacy_acr_wpr_desc(prep: &PreparedLegacyAcrHs) -> Result<usize, i32> {
+    let desc = prep.os_data_off.checked_add(0x200).ok_or(-22)?;
+    if desc.checked_add(0x78).ok_or(-22)? > prep.img_len || 0x200 + 0x78 > prep.os_data_sz {
+        return Err(-22);
+    }
+    if let Some((sig_start, sig_end)) = prep.sig_patch_range {
+        // Reject any HS signature patch that overlaps the WPR descriptor fields written at
+        // `desc + {0x10..0x18, 0x1c..0x3c, 0x58..0x5c, 0x60..0x68}`.
+        for &(rel_start, rel_end) in &[(0x10usize, 0x18usize), (0x1c, 0x3c), (0x58, 0x5c), (0x60, 0x68)] {
+            let f_start = desc + rel_start;
+            let f_end = desc + rel_end;
+            if sig_start < f_end && sig_end > f_start {
+                return Err(-22);
+            }
+        }
+    }
+    Ok(desc)
 }
 
 #[inline(never)]
@@ -2158,6 +2178,7 @@ fn prepare_legacy_acr_hs_image(
         pack.tagged(sig_bundle, 0x3d)
             .or_else(|| pack.tagged(sig_bundle, 0x39))
     };
+    let mut sig_patch_range = None;
     match (loc_rec, sig_rec) {
         (Some(loc_rec), Some(sig)) => {
             if loc_rec.stored.len() < 4 || sig.stored.len() < 16 {
@@ -2181,6 +2202,7 @@ fn prepare_legacy_acr_hs_image(
             for i in 0..16 {
                 scratch.image[patch_loc + i] = core::hint::black_box(sig.stored[i]);
             }
+            sig_patch_range = Some((patch_loc, patch_end));
         }
         _ if require_sig => return Err(-2),
         _ => {}
@@ -2194,6 +2216,7 @@ fn prepare_legacy_acr_hs_image(
         os_data_sz,
         app_code_off,
         app_code_sz,
+        sig_patch_range,
     })
 }
 
@@ -2244,12 +2267,7 @@ fn preflight_gm200_acr_pack(
     let (acr_bundle, sig_bundle) = ChipId::Gm200.acr_firmware_bundles().ok_or(-22)?;
     let load_prep =
         prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, true, scratch)?;
-    let load_desc = load_prep.os_data_off.checked_add(0x200).ok_or(-22)?;
-    if load_desc.checked_add(0x78).ok_or(-22)? > load_prep.img_len
-        || 0x200 + 0x78 > load_prep.os_data_sz
-    {
-        return Err(-22);
-    }
+    let _ = validate_legacy_acr_wpr_desc(&load_prep)?;
     Ok(())
 }
 
@@ -2283,6 +2301,7 @@ fn run_legacy_acr_hs_falcon(
         unsafe { &mut *ptr }
     };
 
+    let prep = prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, false, scratch)?;
     let PreparedLegacyAcrHs {
         img_len,
         os_code_off,
@@ -2291,17 +2310,15 @@ fn run_legacy_acr_hs_falcon(
         os_data_sz,
         app_code_off,
         app_code_sz,
-    } = prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, false, scratch)?;
+        sig_patch_range: _,
+    } = prep;
     let rd32 = |buf: &[u8], off: usize| -> u32 {
         u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
     };
 
     // Patch FLCN_ACR_DESC at `os_data_off + 0x200` when configuring WPR1 on Maxwell2/Pascal.
     if let Some((wpr_start, wpr_size, wpr_shadow)) = wpr {
-        let desc = os_data_off.checked_add(0x200).ok_or(-22)?;
-        if desc.checked_add(0x78).ok_or(-22)? > img_len || 0x200 + 0x78 > os_data_sz {
-            return Err(-22);
-        }
+        let desc = validate_legacy_acr_wpr_desc(&prep)?;
         let mut wr_u32 = |off: usize, val: u32| {
             let bytes = val.to_le_bytes();
             for i in 0..4 {
@@ -2812,7 +2829,9 @@ fn gm200_pmu_dmem_rpc(
             let mut mhdr = [0u8; 4];
             gm200_pmu_read_dmem(guard, mtail, &mut mhdr)?;
             if mhdr[0] == 0 {
-                if mtail == msgq_off || mhead == msgq_off {
+                // Only accept a rewind marker when the producer has actually wrapped
+                // (`mhead < mtail`) and published bytes at `msgq_off` (`mhead > msgq_off`).
+                if mtail == msgq_off || mhead <= msgq_off || mhead >= mtail {
                     return Err(-5);
                 }
                 mtail = msgq_off;
@@ -4092,14 +4111,22 @@ fn gm200_boot_acr_and_fecs(
     guard.write(0x200, want_pmc)?;
     let _ = guard.read(0x200)?;
     unsafe { nv_rs_os_busy_us(100) };
-    for (enabled, base) in [
-        (nvdec_wpr_addr.is_some(), 0x08_4000u32),
-        (nvenc_wpr_addr.is_some(), 0x1c_8000u32),
+    let mut nvdec_scrub_ok = false;
+    let mut nvenc_scrub_ok = false;
+    for (enabled, base, out_ok) in [
+        (nvdec_wpr_addr.is_some(), 0x08_4000u32, &mut nvdec_scrub_ok),
+        (nvenc_wpr_addr.is_some(), 0x1c_8000u32, &mut nvenc_scrub_ok),
     ] {
         if enabled {
             for _ in 0..10_000 {
-                let v = guard.read(base + 0x10c).unwrap_or(u32::MAX);
-                if v == u32::MAX || (v & 0x6) == 0 {
+                let Ok(v) = guard.read(base + 0x10c) else {
+                    break;
+                };
+                if is_pri_fault_word(v) {
+                    break;
+                }
+                if (v & 0x6) == 0 {
+                    *out_ok = true;
                     break;
                 }
                 unsafe { nv_rs_os_busy_us(1) };
@@ -4218,8 +4245,8 @@ fn gm200_boot_acr_and_fecs(
         wpr_start,
         pmu_bl_imem_off,
         pmu_args_off,
-        nvdec_wpr_addr.is_some(),
-        nvenc_wpr_addr.is_some(),
+        nvdec_scrub_ok,
+        nvenc_scrub_ok,
     )?;
 
     // 6. Start LS-bootstrapped FECS & GPCCS (`falcon_ls_start::fecs_start` / `gpccs_start` +
