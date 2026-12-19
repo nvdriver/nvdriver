@@ -2008,15 +2008,19 @@ impl Ga10xGpu {
             }
         }
         // Preserve a fresh PMGR rail snapshot across normal fallback or fast post-PMGR transport
-        // failures when no dedicated 12V-2x6 monitor is bound, while discarding readings whose
-        // acquisition age already exceeds the 2-second served-age bound.
-        const HWMON_PIN_ACQ_MAX_AGE_NS: u64 = 2_000_000_000;
+        // failures when no dedicated 12V-2x6 monitor is bound, carrying the elapsed acquisition
+        // age in milliseconds so `hwmon_adapter.c` enforces the 2-second TTL from acquisition.
+        const HWMON_PIN_ACQ_MAX_AGE_MS: u64 = 2_000;
         if !dedicated_applied
             && self.hwmon_i2c_state != ht::PROBE_READY
             && pmgr_pin_snap.valid_mask != 0
-            && ga10x_gsp::now_ns().saturating_sub(pmgr_pin_acq_ns) <= HWMON_PIN_ACQ_MAX_AGE_NS
         {
-            let _ = s.apply_pin_telemetry(&pmgr_pin_snap);
+            let age_ms = ga10x_gsp::now_ns()
+                .saturating_sub(pmgr_pin_acq_ns)
+                .div_ceil(1_000_000);
+            if age_ms < HWMON_PIN_ACQ_MAX_AGE_MS && s.apply_pin_telemetry(&pmgr_pin_snap) {
+                s.pin_acq_age_ms = age_ms as u32;
+            }
         }
         s
     }

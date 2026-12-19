@@ -980,6 +980,31 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
           "acquisition error invalidates pin telemetry immediately");
     mock_poll_rc = 0;
 
+    /* 7. Acquisition-time deadline: a poll returning pin_acq_age_ms=1500 under hwmon_poll_ms=2000
+     *    leaves only 500 ms of served lifetime (expires past 2000 ms total age, not 3500 ms),
+     *    and pin_acq_age_ms>=2000 is rejected immediately on publication. */
+    mock_set_hwmon_poll_ms(2000);
+    memset(&mock_sample, 0, sizeof(mock_sample));
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    mock_sample.pin_valid_mask = 0x01;
+    mock_sample.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+    mock_sample.curr_pin_ma[0] = 4321;
+    mock_sample.in_pin_mv[0] = 12100;
+    mock_sample.pin_acq_age_ms = 1500;
+    mock_jiffies += 2500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "aged pin sample (1500ms) served while total age < 2000ms");
+    mock_jiffies += 400; /* total age = 1900 ms < 2000 ms; throttled poll skipped */
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "aged pin sample remains valid at 1900ms total age");
+    mock_jiffies += 200; /* total age = 2100 ms >= 2000 ms; throttled poll skipped */
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "aged pin sample expires past 2000ms acquisition deadline");
+    mock_sample.pin_acq_age_ms = 2000;
+    mock_jiffies += 2500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "pin sample already >= 2000ms old is rejected on publication");
+
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
     mock_set_hwmon_12vhpwr_pins(0);

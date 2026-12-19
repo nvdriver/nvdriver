@@ -111,7 +111,9 @@ pub struct HwmonSample {
     pub _pin_pad: u8,
     pub curr_pin_ma: [u32; super::hwmon_12vhpwr::PIN_COUNT],
     pub in_pin_mv: [u32; super::hwmon_12vhpwr::PIN_COUNT],
-    pub _tail_pad: u32,
+    /// Elapsed milliseconds between pin/rail acquisition and sample publication (`0` = now).
+    /// Allows `hwmon_adapter.c` to enforce the 2-second TTL from acquisition rather than publication.
+    pub pin_acq_age_ms: u32,
 }
 const _: () = assert!(core::mem::size_of::<HwmonSample>() == 120);
 

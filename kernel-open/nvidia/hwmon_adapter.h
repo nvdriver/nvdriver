@@ -53,7 +53,7 @@ struct nv_rs_hwmon_sample {
     u8 _pin_pad;
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
-    u32 _tail_pad;
+    u32 pin_acq_age_ms;
 };
 
 /* Optional on-demand telemetry poll callback for platform/non-GSP GPUs. */

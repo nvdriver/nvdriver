@@ -302,12 +302,22 @@ static bool nv_rs_hwmon_age_fresh(const struct nv_rs_hwmon_slot *slot,
     return (unsigned long)(jiffies - stamp) < ttl;
 }
 
-/* Pin/rail telemetry enforces an independent 2-second TTL regardless of
- * hwmon_poll_ms so mirrored readings preserved across -ENODEV polls do not
- * expire early when active polling uses a shorter interval (e.g. 100 ms). */
+/* Pin/rail telemetry enforces an independent 2-second TTL measured from the
+ * sample's acquisition time (carried via pin_acq_age_ms), independent of
+ * hwmon_poll_ms. */
 static bool nv_rs_hwmon_pin_age_fresh(unsigned long stamp)
 {
     return (unsigned long)(jiffies - stamp) < msecs_to_jiffies(NV_RS_HWMON_PIN_MAX_AGE_MS);
+}
+
+static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sample,
+                                             unsigned long now,
+                                             unsigned long *out_stamp)
+{
+    if (sample->pin_acq_age_ms >= NV_RS_HWMON_PIN_MAX_AGE_MS)
+        return false;
+    *out_stamp = now - msecs_to_jiffies(sample->pin_acq_age_ms);
+    return true;
 }
 
 static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
@@ -408,19 +418,27 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
      * across failures and are applied from successful poll results
      * as before. */
     spin_lock_irqsave(&slot->sample_lock, flags);
-    for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
-        u32 bit = nv_rs_hwmon_live_bits[i];
+    {
+        unsigned long now = jiffies;
+        for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
+            u32 bit = nv_rs_hwmon_live_bits[i];
+            unsigned long stamp = now;
+            bool ok = (rc == 0 && (sample.valid_mask & bit));
 
-        if (slot->pub_seq[i] != seq_before[i])
-            continue;
-        if (rc == 0 && (sample.valid_mask & bit)) {
-            struct nv_rs_hwmon_sample s = sample;
+            if (slot->pub_seq[i] != seq_before[i])
+                continue;
+            if (ok && i == NV_RS_HWMON_LIVE_PIN_TELEMETRY &&
+                !nv_rs_hwmon_pin_stamp_for_sample(&sample, now, &stamp))
+                ok = false;
+            if (ok) {
+                struct nv_rs_hwmon_sample s = sample;
 
-            s.valid_mask = bit;
-            nv_rs_hwmon_apply_sample(slot, &s);
-            slot->live_stamps[i] = jiffies;
-        } else {
-            atomic_andnot(bit, &slot->valid_mask);
+                s.valid_mask = bit;
+                nv_rs_hwmon_apply_sample(slot, &s);
+                slot->live_stamps[i] = stamp;
+            } else {
+                atomic_andnot(bit, &slot->valid_mask);
+            }
         }
     }
     if (rc == 0) {
@@ -432,7 +450,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         nv_rs_hwmon_apply_sample(slot, &s);
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
-    if (rc == 0)
+    if (rc == 0 && sample.pin_acq_age_ms < NV_RS_HWMON_PIN_MAX_AGE_MS)
         nv_rs_hwmon_warn_pin_guard(gpu_id, &sample);
     if (!poll_fn)
         nv_rs_rmapi_node_unlock();
@@ -1100,11 +1118,22 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
 {
+    struct nv_rs_hwmon_sample eff;
+    unsigned long now;
+    unsigned long pin_stamp = 0;
     int i;
     int c;
 
     if (!sample || !sample->valid_mask)
         return;
+    eff = *sample;
+    now = jiffies;
+    if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
+        !nv_rs_hwmon_pin_stamp_for_sample(&eff, now, &pin_stamp)) {
+        eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
+        if (!eff.valid_mask)
+            return;
+    }
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use)) {
@@ -1118,14 +1147,15 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
                  * so an unrelated field update cannot age out a fresh
                  * temperature. */
                 for (c = 0; c < NV_RS_HWMON_LIVE_COUNT; c++)
-                    if (sample->valid_mask & nv_rs_hwmon_live_bits[c]) {
-                        slot->live_stamps[c] = jiffies;
+                    if (eff.valid_mask & nv_rs_hwmon_live_bits[c]) {
+                        slot->live_stamps[c] =
+                            (c == NV_RS_HWMON_LIVE_PIN_TELEMETRY) ? pin_stamp : now;
                         slot->pub_seq[c]++;
                     }
                 slot->mirror_seq++;
-                nv_rs_hwmon_apply_sample(slot, sample);
+                nv_rs_hwmon_apply_sample(slot, &eff);
                 spin_unlock_irqrestore(&slot->sample_lock, flags);
-                nv_rs_hwmon_warn_pin_guard(gpu_id, sample);
+                nv_rs_hwmon_warn_pin_guard(gpu_id, &eff);
                 return;
             }
         }
