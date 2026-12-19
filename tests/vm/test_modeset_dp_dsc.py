@@ -5103,7 +5103,7 @@ struct nv_rs_kms_device {{
     struct mutex conn_probe_lock, dp_aux_lock[32];
 }};
 #ifndef NV_RS_KMS_CONN_DVI
-#define NV_RS_KMS_CONN_DVI 1U
+#define NV_RS_KMS_CONN_DVI 4U
 #endif
 static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) {{ (void)dev; return false; }}
 static inline int kms_query_evo_tmds_proto(struct nv_rs_kms_device *d, u32 dpy, u32 pclk_khz, u32 *out_proto, u32 *out_or_index) {{

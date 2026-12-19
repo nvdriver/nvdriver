@@ -3081,7 +3081,28 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				mutex_unlock(&nv_rs_kms_open_lock);
 				return -ENODEV;
 			}
-			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
+			{
+				int open_rc = nv_rs_modeset_open_gpu(gpu_id, NULL);
+
+				if (open_rc != 0) {
+					if (dev->disp_bar0) {
+						iounmap(dev->disp_bar0);
+						dev->disp_bar0 = NULL;
+					}
+					if (dev->disp_fe) {
+						iounmap(dev->disp_fe);
+						dev->disp_fe = NULL;
+					}
+					ida_destroy(&dev->fb_slot_ida);
+					mutex_destroy(&dev->scanout_bind_lock);
+					mutex_destroy(&dev->commit_lock);
+					nv_rs_modeset_mem_park_free(
+						dev->session_retention->evo_gate_park_desc);
+					kfree(dev->session_retention);
+					kfree(dev);
+					mutex_unlock(&nv_rs_kms_open_lock);
+					return open_rc < 0 ? open_rc : -EIO;
+				}
 				dev->rm_open = true;
 				/* A teardown whose client free GSP-RM refused parked its
 				 * buffers in the core module.  Retry that free here: the RM
@@ -3534,8 +3555,9 @@ static bool kms_free_memory_entry_try(struct nv_rs_kms_device *dev,
 	if (entry->sysmem_dma_sgt) {
 		/* A GSP-mirrored pre-C9 scanout sysmem handle holds a live GPU DMA
 		 * mapping. Confirm the RM/GSP free before unmapping DMA or releasing
-		 * page references; on refusal, transfer ownership to the GPU session's
-		 * retained-memory list so cleanup runs once client teardown is confirmed. */
+		 * page references; on refusal, return unresolved so the caller queues
+		 * it on pending_free_mem_list for retry while keeping pages pinned
+		 * until RM confirms or client teardown completes. */
 		if (entry->dma_unconfirmed) {
 			unsigned long flags;
 			bool pending;
@@ -3547,24 +3569,15 @@ static bool kms_free_memory_entry_try(struct nv_rs_kms_device *dev,
 			pending = entry->rm_pending;
 			spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
 			if (pending)
-				return;
+				return true;
 			kms_release_sysmem_dma(entry);
 			kms_release_sysmem_pages(entry);
 			kms_destroy_mem_entry_sync(entry);
 			kfree(entry);
-			return;
-		}
-		if (!kms_release_entry_rm_handles(dev, entry, false)) {
-			if (dev) {
-				unsigned long flags;
-
-				INIT_LIST_HEAD(&entry->link);
-				spin_lock_irqsave(&dev->retained_mem_lock, flags);
-				list_add_tail(&entry->link, &dev->retained_mem_list);
-				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
-			}
 			return true;
 		}
+		if (!kms_release_entry_rm_handles(dev, entry, false))
+			return false;
 		kms_release_sysmem_dma(entry);
 		kms_release_sysmem_pages(entry);
 	} else {
@@ -3600,18 +3613,29 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	}
 }
 
-static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev)
+static void kms_retry_pending_free_mem_budget(struct nv_rs_kms_device *dev,
+					      u32 max_entries)
 {
 	LIST_HEAD(retry_list);
 	LIST_HEAD(still_pending);
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 	u64 gen;
+	u32 count = 0;
 
 	if (!dev)
 		return;
 	mutex_lock(&nv_rs_kms_lock);
 	gen = dev->detach_clear_gen;
-	list_splice_init(&dev->pending_free_mem_list, &retry_list);
+	if (max_entries == 0U) {
+		list_splice_init(&dev->pending_free_mem_list, &retry_list);
+	} else {
+		list_for_each_entry_safe(entry, tmp, &dev->pending_free_mem_list, link) {
+			list_del_init(&entry->link);
+			list_add_tail(&entry->link, &retry_list);
+			if (++count >= max_entries)
+				break;
+		}
+	}
 	mutex_unlock(&nv_rs_kms_lock);
 
 	for (;;) {
@@ -3623,7 +3647,8 @@ static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev)
 		if (list_empty(&still_pending))
 			break;
 		mutex_lock(&nv_rs_kms_lock);
-		if (dev->detach_clear_gen != gen && !kms_dev_has_pending_detach(dev)) {
+		if (max_entries == 0U &&
+		    dev->detach_clear_gen != gen && !kms_dev_has_pending_detach(dev)) {
 			gen = dev->detach_clear_gen;
 			list_splice_init(&still_pending, &retry_list);
 			list_splice_tail_init(&dev->pending_free_mem_list, &retry_list);
@@ -3634,6 +3659,11 @@ static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev)
 		mutex_unlock(&nv_rs_kms_lock);
 		break;
 	}
+}
+
+static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev)
+{
+	kms_retry_pending_free_mem_budget(dev, 0U);
 }
 
 /* Called with nv_rs_kms_open_lock held throughout close or open rollback. */
@@ -4976,10 +5006,20 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				}
 				if (entry->mem.no_scanout && !ctx_ok) {
 					if (!reg_mem_freed) {
+						struct nv_rs_kms_mem_entry *fallback_entry =
+							kzalloc(sizeof(*fallback_entry), GFP_KERNEL);
+
 						mutex_lock(&nv_rs_kms_lock);
 						list_add_tail(&entry->link, &dev->pending_free_mem_list);
 						mutex_unlock(&nv_rs_kms_lock);
-						return NULL;
+						if (!fallback_entry)
+							return NULL;
+						if (!kms_init_mem_entry_sync(fallback_entry)) {
+							kfree(fallback_entry);
+							return NULL;
+						}
+						entry = fallback_entry;
+						goto alloc_sysmem_fallback;
 					}
 					ida_free(&dev->fb_slot_ida, slot);
 					entry->fb_slot = 0;
@@ -5009,6 +5049,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		}
 	}
 
+alloc_sysmem_fallback:
 	/* Physical EVO scanout requires a ContextDMA-backed VRAM surface; do not fall
 	 * back to an unscannable page-backed buffer for ordinary scanout requests
 	 * (keep fallback for non-scanout allocations, virtual outputs, and forced-sysmem
@@ -5075,7 +5116,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	    ((dev->rm_disp_ready && dev->h_client != 0 &&
 	      dev->caps.window_channel_class < 0xc97eU) ||
 	     (kms_is_evo(dev) && dev->has_physical_connectors)) &&
-	    entry->mem.rm_ctxdma_handle == 0U) {
+	    entry->mem.rm_ctxdma_handle == 0U &&
+	    !(entry->evo_rebind_on_resume && entry->mem.rm_mem_handle != 0U)) {
 		kms_free_memory_entry(dev, entry);
 		return NULL;
 	}
@@ -5623,7 +5665,7 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 		list_del_init(&entry->link);
 	mutex_unlock(&nv_rs_kms_lock);
 	if (!disowned && dev)
-		kms_retry_pending_free_mem(dev);
+		kms_retry_pending_free_mem_budget(dev, 8U);
 	kms_free_memory_entry(disowned ? NULL : dev, entry);
 }
 
@@ -8731,8 +8773,20 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 	if (!dev->has_physical_connectors)
 		return 0;
 	if (!dev->hw_channels_ready || dev->evo_needs_rebuild || !core_ctrl ||
-	    head >= NV_RS_KMS_MAX_HEADS || !dev->core_pb.cpu_va)
+	    head >= NV_RS_KMS_MAX_HEADS || !dev->core_pb.cpu_va) {
+		/* Record a pending disable sequence before returning -EIO during
+		 * evo_needs_rebuild so the subsequent rebuild publishes the
+		 * completed detach/disable sequence to DRM instead of stranding
+		 * the old framebuffer. */
+		if (dev->evo_needs_rebuild && !commit->enable &&
+		    head < NV_RS_KMS_MAX_HEADS) {
+			hs = &dev->heads[head];
+			hs->hw_detach_pending = true;
+			hs->hw_disable_pending = true;
+			hs->hw_disable_seq = commit->disable_seq;
+		}
 		return -EIO;
+	}
 
 	hs = &dev->heads[head];
 	if (!commit->enable) {
@@ -12522,8 +12576,11 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 	/* The handle was freed since the owner check: unknown handle, as above. */
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev))
 		return -EPERM;
-	/* [D] stock returns TRUE with the reply zeroed when the device has no display (no pDispEvo). */
-	if (!kms_dev) {
+	/* [D] stock returns TRUE with the reply zeroed when the device has no display
+	 * (no pDispEvo) or when no head is selected in subDevicesPerHead. */
+	if (!kms_dev || ((req[1] | req[2] | req[3] | req[4]) & 1u) == 0u) {
+		if (kms_dev)
+			kms_close_device(kms_dev);
 		memset(stop, 0, sizeof(stop));
 		goto reply;
 	}
