@@ -41,6 +41,7 @@ use nv_rs_core::{
             BooterHeader, BooterPatchMeta, FalconRegs, GenericBlDesc, GspBootPack,
             GspLoadExecGenericBootloaderParams, GspLoadExecHsBinaryParams, HsFalconExecError,
             HsFalconExecParams, HsFalconOutcome, RiscvBootDesc, flcn_off,
+            LIBOS_INTERRUPT_PROCESSOR_SUSPENDED,
         },
         gsp_image::{self, GspFirmware, GspFwRelease},
         gsp_msgq::{
@@ -186,30 +187,35 @@ pub(crate) fn status_errno(status: NvStatus) -> i32 {
 }
 
 /// Returns the ordered `NVRSGB01` boot-pack firmware search candidates for `family`.
-pub(crate) fn boot_pack_candidates(family: GspFirmwareChipFamily) -> [&'static [u8]; 3] {
+pub(crate) fn boot_pack_candidates(family: GspFirmwareChipFamily) -> [&'static [u8]; 4] {
     match family {
         GspFirmwareChipFamily::Tu10x => [
             b"nvidia/nvdriver/tu102_boot.fw\0",
+            b"nvidia-rs/620.85.02/tu102_boot.fw\0",
             b"nvidia-rs/620.73.04/tu102_boot.fw\0",
             b"nvidia-rs/580.178.04/tu102_boot.fw\0",
         ],
         GspFirmwareChipFamily::Tu11x => [
             b"nvidia/nvdriver/tu116_boot.fw\0",
+            b"nvidia-rs/620.85.02/tu116_boot.fw\0",
             b"nvidia-rs/620.73.04/tu116_boot.fw\0",
             b"nvidia-rs/580.178.04/tu116_boot.fw\0",
         ],
         GspFirmwareChipFamily::Ga100 => [
             b"nvidia/nvdriver/ga100_boot.fw\0",
+            b"nvidia-rs/620.85.02/ga100_boot.fw\0",
             b"nvidia-rs/620.73.04/ga100_boot.fw\0",
             b"nvidia-rs/580.178.04/ga100_boot.fw\0",
         ],
         GspFirmwareChipFamily::Ad10x => [
             b"nvidia/nvdriver/ad102_boot.fw\0",
+            b"nvidia-rs/620.85.02/ad102_boot.fw\0",
             b"nvidia-rs/620.73.04/ad102_boot.fw\0",
             b"nvidia-rs/580.178.04/ad102_boot.fw\0",
         ],
         _ => [
             b"nvidia/nvdriver/ga102_boot.fw\0",
+            b"nvidia-rs/620.85.02/ga102_boot.fw\0",
             b"nvidia-rs/620.73.04/ga102_boot.fw\0",
             b"nvidia-rs/580.178.04/ga102_boot.fw\0",
         ],
@@ -1032,9 +1038,9 @@ impl Ga102BootSession {
         self.ucodes_radix3 = None;
     }
 
-    /// Cleanly unloads GSP-RM (`UNLOADING_GUEST_DRIVER`, FWSEC-SB, SEC2 Booter Unload, falcon resets)
-    /// and returns `true` only if GSP and SEC2 are confirmed stopped with no unquiesced execution
-    /// or retained FWSEC DMA buffer.
+    /// Cleanly unloads GSP-RM (R620 `GMCAPI_CMD_GSP_SUSPEND` or R580 `UNLOADING_GUEST_DRIVER`,
+    /// FWSEC-SB, SEC2 Booter Unload, falcon resets) and returns `true` only if GSP and SEC2 are
+    /// confirmed stopped with no unquiesced execution or retained FWSEC DMA buffer.
     #[inline(never)]
     fn teardown_engines_and_verify_quiesced(
         &mut self,
@@ -1053,29 +1059,41 @@ impl Ga102BootSession {
         let mut unload_rpc_ok = true;
         if send_unload_rpc {
             let mut host = GspPciHost::with_ws(self.pci, ws);
-            let mut unload_buf = [0u8; UNLOADING_GUEST_DRIVER_V1_BYTES];
-            let payload = UnloadingGuestDriverPayload {
-                in_pm_transition: false,
-                gc6_entering: false,
-                new_level: 0,
+            unload_rpc_ok = if self.abi == GspAbiVersion::R620 {
+                send_gsp_suspend_620(
+                    &mut self.queue,
+                    &mut self.shared,
+                    &mut host,
+                    &mut ws.scratch,
+                    &mut ws.nvdm_buf,
+                    GSP_RPC_POLL_ITERS,
+                )
+                .is_ok()
+            } else {
+                let mut unload_buf = [0u8; UNLOADING_GUEST_DRIVER_V1_BYTES];
+                let payload = UnloadingGuestDriverPayload {
+                    in_pm_transition: false,
+                    gc6_entering: false,
+                    new_level: 0,
+                };
+                payload.encode_v1(&mut unload_buf).is_ok()
+                    && matches!(
+                        sysmem_rpc_call(
+                            self.abi,
+                            &mut self.queue,
+                            &mut self.shared,
+                            &mut host,
+                            &mut ws.scratch,
+                            &mut ws.nvdm_buf,
+                            func::UNLOADING_GUEST_DRIVER,
+                            &unload_buf,
+                            &mut ws.rx_payload,
+                            0,
+                            GSP_RPC_POLL_ITERS,
+                        ),
+                        Ok((NvStatus::OK, _))
+                    )
             };
-            unload_rpc_ok = payload.encode_v1(&mut unload_buf).is_ok()
-                && matches!(
-                    sysmem_rpc_call(
-                        self.abi,
-                        &mut self.queue,
-                        &mut self.shared,
-                        &mut host,
-                        &mut ws.scratch,
-                        &mut ws.nvdm_buf,
-                        func::UNLOADING_GUEST_DRIVER,
-                        &unload_buf,
-                        &mut ws.rx_payload,
-                        0,
-                        GSP_RPC_POLL_ITERS,
-                    ),
-                    Ok((NvStatus::OK, _))
-                );
         }
         let mut host = GspPciHost::new(self.pci);
         let gsp_pre_reset_ok =
@@ -1130,6 +1148,111 @@ impl Ga102BootSession {
             && booter_unload_ok
             && final_stopped
     }
+}
+
+/// Sends R620 `GMCAPI_CMD_GSP_SUSPEND` (`0x0001_0004`, 8-byte zero flags payload) and drains
+/// async status queue records (`EXEC_HS_BINARY`, `EXEC_GENERIC_BOOTLOADER`, `GSP_RUN_CPU_SEQUENCER`,
+/// and other events) until `NV_PGSP_FALCON_MAILBOX0` reads `LIBOS_INTERRUPT_PROCESSOR_SUSPENDED`
+/// (`0x8000_0000`) on an empty queue.
+///
+/// Mirrors `ga10x_gsp.rs::suspend_gmc`: the mailbox bit is sampled *before* polling the status
+/// queue so any HS-binary or sequencer request posted before the suspend signal is serviced first
+/// (which wakes GSP-RM again), and the wait finishes only when the bit was set prior to an empty
+/// queue observation.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_gsp_suspend_620<H: GspCallHost>(
+    queue: &mut SysmemGspQueue,
+    shared: &mut SharedQueueOwned,
+    host: &mut H,
+    scratch: &mut [u8],
+    nvdm_buf: &mut [u8],
+    max_polls: u32,
+) -> Result<(), NvStatus> {
+    let q_handle = shared.handle;
+    let flags = [0u8; 8];
+    queue.send_gmcapi_620(
+        shared.as_mut_slice(),
+        scratch,
+        nvdm_buf,
+        host,
+        gmcapi_cmd::GSP_SUSPEND,
+        &flags,
+        0,
+        || unsafe {
+            if !q_handle.is_null() {
+                nv_rs_gsp_queue_sync_write(q_handle);
+            }
+        },
+    )?;
+
+    let sync_r_range = |off: usize, len: usize| unsafe {
+        if !q_handle.is_null() {
+            nv_rs_gsp_queue_sync_read_range(q_handle, off, len);
+        }
+    };
+    let sync_w_page = |off: usize| unsafe {
+        if !q_handle.is_null() {
+            nv_rs_gsp_queue_sync_page(q_handle, off);
+        }
+    };
+
+    let polls = max_polls.max(1);
+    let max_rx_packets = polls.clamp(32, GSP_RPC_MAX_RX_PACKETS);
+    let mut delay_polls = 0u32;
+    let mut rx_packets = 0u32;
+    while delay_polls < polls && rx_packets < max_rx_packets {
+        let mb0 = host.read32(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0)?;
+        if mb0 == u32::MAX {
+            return Err(NvStatus(0x0f));
+        }
+        let suspended = (mb0 & LIBOS_INTERRUPT_PROCESSOR_SUSPENDED) != 0;
+        let shared_mem = shared.as_mut_slice();
+        match queue.recv_one_620_ranged(shared_mem, scratch, host, sync_r_range, sync_w_page)? {
+            Some((NVDM_TYPE_GMCAPI, nvdm_len)) => {
+                rx_packets += 1;
+                let gmc_slice =
+                    &scratch[MSG_620_NVDM_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + nvdm_len];
+                if let Ok(hdr) = GmcApiHeader::decode(gmc_slice) {
+                    let cid = hdr.command_id();
+                    host.log_gsp(89, cid, hdr.param);
+                    if !hdr.is_response() {
+                        let body = &gmc_slice[GMCAPI_HEADER_BYTES..];
+                        host.handle_gmcapi(cid, body)?;
+                    }
+                }
+            }
+            Some((NVDM_TYPE_RM_RPC, nvdm_len)) => {
+                rx_packets += 1;
+                let rpc_slice =
+                    &scratch[MSG_620_NVDM_PAYLOAD_OFFSET..MSG_620_NVDM_PAYLOAD_OFFSET + nvdm_len];
+                if let Ok(rpc) = RpcHeader::decode(rpc_slice) {
+                    if (rpc.length as usize) <= nvdm_len {
+                        let plen = (rpc.length as usize).saturating_sub(RPC_HEADER_BYTES);
+                        if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
+                            let _ = execute_rpc_sequencer(
+                                host,
+                                &scratch
+                                    [MSG_620_RPC_PAYLOAD_OFFSET..MSG_620_RPC_PAYLOAD_OFFSET + plen],
+                            )?;
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                rx_packets += 1;
+            }
+            None => {
+                if suspended {
+                    host.log_gsp(90, mb0, rx_packets);
+                    return Ok(());
+                }
+                delay_polls += 1;
+                host.delay_us(10);
+            }
+        }
+    }
+    Err(NvStatus(0x65))
 }
 
 /// Sends one synchronous RM RPC over `SysmemGspQueue` (dispatched by `abi`: R620 MCTP+NVDM or R580).
@@ -3205,15 +3328,160 @@ fn probe_gsp_fb_topology_with_host<H: GspCallHost>(
     })
 }
 
-/// Runs the GA102/GA106 HS-Falcon FWSEC/Booter + R620 `GSP_INIT` diagnostic boot sequence
-/// and FB topology probe, then cleanly tears down GSP-RM before returning.
+/// Persistent GA102/GA106 R620 runtime session owned by `gsp_bringup::LiveGspSession`.
+///
+/// Keeps the heap-allocated `Ga102BootSession`, `Ga102BootWorkspace`, DMA context, retirement
+/// reservation, bus-master tracker, and suspend DMA generation alive across runtime RMAPI calls
+/// until `LiveGspSession::teardown` or `LiveGspSession::quarantine_skipped`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct Ga102RuntimeSession {
+    gpu_id: u32,
+    pci: *mut c_void,
+    family: ArchFamily,
+    suspend_gen: u64,
+    session: HeapGa102Session,
+    ws: HeapGa102Workspace,
+    dma: Option<LinuxDma>,
+    reservation: Option<super::DmaReservation<'static, RetainedGa102Dma>>,
+    bus_master: crate::pci::BootBusMaster,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Ga102RuntimeSession {
+    pub(crate) fn pci(&self) -> *mut c_void {
+        self.pci
+    }
+
+    pub(crate) fn gpu_id(&self) -> u32 {
+        self.gpu_id
+    }
+
+    pub(crate) fn family(&self) -> ArchFamily {
+        self.family
+    }
+
+    pub(crate) fn suspend_gen(&self) -> u64 {
+        self.suspend_gen
+    }
+
+    pub(crate) fn dma_mut(&mut self) -> Option<&mut LinuxDma> {
+        self.dma.as_mut()
+    }
+
+    /// Sends one synchronous RM RPC over this session's `SysmemGspQueue` (R620 MCTP+NVDM).
+    #[inline(never)]
+    pub(crate) fn rpc_call_staged(
+        &mut self,
+        function: u32,
+        tx_payload: &[u8],
+        rx_out: &mut [u8],
+        expected_rx_len: usize,
+    ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
+        let session = self.session.as_mut();
+        let ws = self.ws.as_mut();
+        if session.pci.is_null() {
+            return Err((NvStatus(0x40), false));
+        }
+        let mut host = GspPciHost::with_ws(session.pci, ws);
+        sysmem_rpc_call_tracked(
+            session.abi,
+            &mut session.queue,
+            &mut session.shared,
+            &mut host,
+            &mut ws.scratch,
+            &mut ws.nvdm_buf,
+            function,
+            tx_payload,
+            rx_out,
+            expected_rx_len,
+            GSP_RPC_POLL_ITERS,
+        )
+    }
+
+    /// Cleanly tears down the live GA102 R620 GSP-RM session (`GMCAPI_CMD_GSP_SUSPEND`, FWSEC-SB,
+    /// SEC2 Booter Unload, falcon stop verification, bus-master disable, sysmem flush clear) and
+    /// releases or quarantines all DMA buffers. Returns `true` only when all DMA was safely
+    /// closed without quarantine.
+    #[inline(never)]
+    pub(crate) fn teardown(
+        mut self,
+        mut extra_dma_cleanup: impl FnMut(&mut LinuxDma),
+    ) -> bool {
+        let Some(mut dma) = self.dma.take() else {
+            return true;
+        };
+        let Some(reservation) = self.reservation.take() else {
+            let _ = dma.abandon_pci();
+            return false;
+        };
+        let invalidated = unsafe { crate::pci::boot_dma_invalidated_for(self.pci, self.suspend_gen) };
+        let dma_exposed = self.session.as_mut().firmware_dma_exposed
+            || self.session.as_mut().sysmem_flush_programmed;
+        let engines_stopped = self.session.as_mut().teardown_engines_and_verify_quiesced(
+            &mut dma,
+            self.ws.as_mut(),
+            true,
+            invalidated,
+        );
+        let disabled = unsafe {
+            self.bus_master
+                .confirm_disabled_for_gen(self.pci, self.suspend_gen)
+        };
+        let mastering_disabled =
+            disabled.is_ok() || (!dma_exposed && disabled == Err(crate::pci::ESTALE));
+        let flush_cleared = if !self.session.as_mut().sysmem_flush_programmed {
+            true
+        } else if engines_stopped && mastering_disabled && !invalidated && disabled.is_ok() {
+            let mut host = GspPciHost::new(self.pci);
+            clear_sysmem_flush_regs(&mut host)
+        } else {
+            false
+        };
+        let post_invalidated =
+            unsafe { crate::pci::boot_dma_invalidated_for(self.pci, self.suspend_gen) };
+        if can_release_diagnostic_dma(
+            dma_exposed,
+            engines_stopped,
+            mastering_disabled,
+            flush_cleared,
+            post_invalidated,
+        ) {
+            extra_dma_cleanup(&mut dma);
+            self.session.as_mut().release_all_dma(&mut dma);
+            match dma.close_in_place() {
+                Ok(()) => true,
+                Err(_) => {
+                    retire_ga102_dma(self.gpu_id, reservation, dma, self.session.as_mut());
+                    false
+                }
+            }
+        } else {
+            retire_ga102_dma(self.gpu_id, reservation, dma, self.session.as_mut());
+            false
+        }
+    }
+
+    /// Retires DMA without touching BAR0 when PM suspend skipped hardware teardown.
+    #[inline(never)]
+    pub(crate) fn quarantine_skipped(mut self) {
+        if let (Some(dma), Some(reservation)) = (self.dma.take(), self.reservation.take()) {
+            retire_ga102_dma(self.gpu_id, reservation, dma, self.session.as_mut());
+        } else if let Some(mut dma) = self.dma.take() {
+            super::NATIVE_DMA_QUARANTINE.record(self.gpu_id);
+            let _ = dma.abandon_pci();
+        }
+    }
+}
+
+/// Shared GA102/GA106 R620 boot implementation. On failure, tears down and releases or quarantines
+/// all DMA before returning the error. On success, returns the live [`Ga102RuntimeSession`].
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn boot_ga102_r620_diagnostic(
+pub(crate) fn boot_ga102_r620_runtime(
     lease: &GpuLease,
     boot_id: BootId,
     _level: u32,
-) -> Result<(), i32> {
+) -> Result<Ga102RuntimeSession, i32> {
     let family = boot_id.arch_family().ok_or(-95)?;
     let fw_family = GspFirmwareChipFamily::from_boot_id(&boot_id);
     if fw_family != GspFirmwareChipFamily::Ga10x {
@@ -3295,57 +3563,81 @@ pub(crate) fn boot_ga102_r620_diagnostic(
         )?;
         Ok(())
     })();
-    let succeeded = boot_res.is_ok();
-    if succeeded {
-        let fb_topology = probe_gsp_fb_topology(session.as_mut(), ws.as_mut());
-        if let Some(topo) = fb_topology {
-            unsafe {
-                nv_rs_gsp_log(pci, 84, topo.bus_width, topo.fbp_count);
-                nv_rs_gsp_log(pci, 85, topo.ltc_count, topo.l2_size);
+    if let Err(err) = boot_res {
+        let invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
+        let dma_exposed =
+            session.as_mut().firmware_dma_exposed || session.as_mut().sysmem_flush_programmed;
+        let engines_stopped = session.as_mut().teardown_engines_and_verify_quiesced(
+            &mut dma,
+            ws.as_mut(),
+            false,
+            invalidated,
+        );
+        let disabled = unsafe { bus_master.confirm_disabled_for_gen(pci, suspend_gen) };
+        let mastering_disabled =
+            disabled.is_ok() || (!dma_exposed && disabled == Err(crate::pci::ESTALE));
+        let flush_cleared = if !session.as_mut().sysmem_flush_programmed {
+            true
+        } else if engines_stopped && mastering_disabled && !invalidated && disabled.is_ok() {
+            let mut host = GspPciHost::new(pci);
+            clear_sysmem_flush_regs(&mut host)
+        } else {
+            false
+        };
+        let post_invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
+        if can_release_diagnostic_dma(
+            dma_exposed,
+            engines_stopped,
+            mastering_disabled,
+            flush_cleared,
+            post_invalidated,
+        ) {
+            session.as_mut().release_all_dma(&mut dma);
+            if let Err(_close_err) = dma.close_in_place() {
+                retire_ga102_dma(gpu_id, reservation, dma, session.as_mut());
             }
+        } else {
+            retire_ga102_dma(gpu_id, reservation, dma, session.as_mut());
+        }
+        return Err(err);
+    }
+
+    let fb_topology = probe_gsp_fb_topology(session.as_mut(), ws.as_mut());
+    if let Some(topo) = fb_topology {
+        unsafe {
+            nv_rs_gsp_log(pci, 84, topo.bus_width, topo.fbp_count);
+            nv_rs_gsp_log(pci, 85, topo.ltc_count, topo.l2_size);
         }
     }
 
-    let invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
-    let dma_exposed =
-        session.as_mut().firmware_dma_exposed || session.as_mut().sysmem_flush_programmed;
-    let engines_stopped = session.as_mut().teardown_engines_and_verify_quiesced(
-        &mut dma,
-        ws.as_mut(),
-        succeeded,
-        invalidated,
-    );
-    let disabled = unsafe { bus_master.confirm_disabled_for_gen(pci, suspend_gen) };
-    let mastering_disabled =
-        disabled.is_ok() || (!dma_exposed && disabled == Err(crate::pci::ESTALE));
-    let flush_cleared = if !session.as_mut().sysmem_flush_programmed {
-        true
-    } else if engines_stopped && mastering_disabled && !invalidated && disabled.is_ok() {
-        let mut host = GspPciHost::new(pci);
-        clear_sysmem_flush_regs(&mut host)
-    } else {
-        false
-    };
+    Ok(Ga102RuntimeSession {
+        gpu_id,
+        pci,
+        family,
+        suspend_gen,
+        session,
+        ws,
+        dma: Some(dma),
+        reservation: Some(reservation),
+        bus_master,
+    })
+}
+
+/// Runs the GA102/GA106 HS-Falcon FWSEC/Booter + R620 `GSP_INIT` diagnostic boot sequence
+/// and FB topology probe, then cleanly tears down GSP-RM before returning.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn boot_ga102_r620_diagnostic(
+    lease: &GpuLease,
+    boot_id: BootId,
+    level: u32,
+) -> Result<(), i32> {
+    let runtime = boot_ga102_r620_runtime(lease, boot_id, level)?;
+    let pci = runtime.pci;
+    let suspend_gen = runtime.suspend_gen;
+    let clean = runtime.teardown(|_| {});
     let post_invalidated = unsafe { crate::pci::boot_dma_invalidated_for(pci, suspend_gen) };
-    if can_release_diagnostic_dma(
-        dma_exposed,
-        engines_stopped,
-        mastering_disabled,
-        flush_cleared,
-        post_invalidated,
-    ) {
-        session.as_mut().release_all_dma(&mut dma);
-        match dma.close_in_place() {
-            Ok(()) => super::diagnostic_boot_result(boot_res, !post_invalidated),
-            Err(close_err) => {
-                retire_ga102_dma(gpu_id, reservation, dma, session.as_mut());
-                boot_res.and(Err(close_err.0))
-            }
-        }
-    } else {
-        retire_ga102_dma(gpu_id, reservation, dma, session.as_mut());
-        super::diagnostic_boot_result(boot_res, false)
-    }
+    super::diagnostic_boot_result(Ok(()), clean && !post_invalidated)
 }
 
 #[cfg(test)]
@@ -4071,5 +4363,52 @@ mod tests {
                 transcfg_restored: true,
             }
         )));
+    }
+
+    #[test]
+    fn send_gsp_suspend_620_drains_async_events_before_confirming_mailbox_bit() {
+        let mut shared_buf = std::vec![0u8; GSP_SHARED_QUEUE_BYTES_620];
+        let mut scratch = std::vec![0u8; GA102_SCRATCH_BYTES];
+        let mut nvdm_buf = std::vec![0u8; GA102_SCRATCH_BYTES];
+        let mut host = MockGspHost::new();
+        let mut queue = SysmemGspQueue::new();
+        init_sysmem_statq_620(&mut shared_buf, &mut queue, &mut host);
+        let mut statq_head = 0u32;
+
+        // GSP-RM posts an async event before setting LIBOS_INTERRUPT_PROCESSOR_SUSPENDED.
+        let async_ev = RpcHeader::request(event::OS_ERROR_LOG, 16, 0, 0);
+        push_sysmem_statq_packet_620(&mut shared_buf, &mut host, &mut statq_head, &async_ev, &[0u8; 16]);
+        host.set_reg(
+            FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
+            LIBOS_INTERRUPT_PROCESSOR_SUSPENDED,
+        );
+
+        let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+        let res = send_gsp_suspend_620(
+            &mut queue,
+            &mut shared,
+            &mut host,
+            &mut scratch,
+            &mut nvdm_buf,
+            16,
+        );
+        assert_eq!(res, Ok(()));
+        // Statq must have been drained (tail == head) and cmdq must have sent GMCAPI_CMD_GSP_SUSPEND.
+        assert_eq!(queue.gmc_seq, 1);
+        assert_eq!(host.read32(NV_PGSP_MSGQ_TAIL_0).unwrap(), statq_head);
+
+        // Without LIBOS_INTERRUPT_PROCESSOR_SUSPENDED set, send_gsp_suspend_620 times out.
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, queue.tx_write_ptr);
+        host.set_reg(FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0, 0);
+        let mut shared = SharedQueueOwned::from_test_slice(&mut shared_buf);
+        let timeout_res = send_gsp_suspend_620(
+            &mut queue,
+            &mut shared,
+            &mut host,
+            &mut scratch,
+            &mut nvdm_buf,
+            4,
+        );
+        assert_eq!(timeout_res, Err(NvStatus(0x65)));
     }
 }
