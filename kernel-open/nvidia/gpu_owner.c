@@ -724,6 +724,7 @@ MODULE_PARM_DESC(disable_cuda_p2, "Opt-in: ignore CUDA Force-P2 memory downclock
 bool nv_rs_disable_cuda_p2(void) { return disable_cuda_p2; }
 #define NV_RS_GSP_CLK_MAX_MIN_MHZ 210u
 #define NV_RS_GSP_CLK_MAX_MAX_MHZ 5000u
+#define NV_RS_GSP_CLK_RETRY_MAX 5
 
 static int gpc_clk_offset_mhz;
 static int mem_clk_offset_mhz;
@@ -733,33 +734,75 @@ static char mem_clk_offset_map[256] = "";
 static char gpc_clk_max_map[256] = "";
 static atomic_t gsp_clk_override_gen = ATOMIC_INIT(0);
 static atomic_t gsp_clk_exiting = ATOMIC_INIT(0);
+static atomic_t gsp_clk_retry_count = ATOMIC_INIT(0);
 
 #ifndef NV_RS_PCI_TEST_EDU
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
-extern void nv_rs_ga10x_sync_clock_overrides(void);
+extern bool nv_rs_ga10x_sync_clock_overrides(void);
 #endif
+
+static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(gsp_clk_override_work, nv_rs_gsp_clk_override_work_fn);
+
+static void nv_rs_gsp_clk_queue_retry_locked(void)
+{
+    int cur;
+    unsigned int delay_ms;
+
+    if (!nv_rs_gpu_module_init_committed() || atomic_read(&gsp_clk_exiting))
+        return;
+    if (delayed_work_pending(&gsp_clk_override_work))
+        return;
+    cur = atomic_read(&gsp_clk_retry_count);
+    if (cur < 0 || cur >= NV_RS_GSP_CLK_RETRY_MAX)
+        return;
+    atomic_set(&gsp_clk_retry_count, cur + 1);
+    delay_ms = 250u << (unsigned int)cur;
+    queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work,
+                       msecs_to_jiffies(delay_ms));
+}
+
+void nv_rs_gsp_clk_override_schedule_retry(void)
+{
+    kernel_param_lock(THIS_MODULE);
+    nv_rs_gsp_clk_queue_retry_locked();
+    kernel_param_unlock(THIS_MODULE);
+}
 
 static void nv_rs_gsp_clk_override_work_fn(struct work_struct *work)
 {
+    int gen_before;
+    bool ok = true;
+
     (void)work;
     if (atomic_read(&gsp_clk_exiting))
         return;
+    gen_before = atomic_read(&gsp_clk_override_gen);
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_rmapi_node_lock();
     if (!atomic_read(&gsp_clk_exiting))
-        nv_rs_ga10x_sync_clock_overrides();
+        ok = nv_rs_ga10x_sync_clock_overrides();
     nv_rs_rmapi_node_unlock();
 #endif
+    if (ok) {
+        atomic_set(&gsp_clk_retry_count, 0);
+        return;
+    }
+    /* Serialize retry scheduling with nv_rs_gsp_clk_override_exit() and sysfs bumps. */
+    kernel_param_lock(THIS_MODULE);
+    if (atomic_read(&gsp_clk_override_gen) == gen_before)
+        nv_rs_gsp_clk_queue_retry_locked();
+    kernel_param_unlock(THIS_MODULE);
 }
-static DECLARE_WORK(gsp_clk_override_work, nv_rs_gsp_clk_override_work_fn);
 
 static void nv_rs_gsp_clk_override_bump(void)
 {
     smp_wmb();
     atomic_inc(&gsp_clk_override_gen);
+    atomic_set(&gsp_clk_retry_count, 0);
     if (nv_rs_gpu_module_init_committed() && !atomic_read(&gsp_clk_exiting))
-        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work);
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &gsp_clk_override_work, 0);
 }
 
 static int gsp_clk_int_set(const char *val, const struct kernel_param *kp)
@@ -1050,13 +1093,14 @@ void nv_rs_gsp_clk_override_snapshot(struct nv_rs_gsp_clk_snapshot *out)
 }
 void nv_rs_gsp_clk_override_exit(void)
 {
-    /* Serialize with sysfs param setters (which hold kernel_param_lock while checking
-     * gsp_clk_exiting and queuing work), then release the lock before cancel_work_sync
-     * so an in-flight worker calling nv_rs_gsp_clk_override_snapshot cannot deadlock. */
+    /* Serialize with sysfs param setters and retry re-arming (which hold kernel_param_lock
+     * while checking gsp_clk_exiting and queuing work), then release the lock before
+     * cancel_delayed_work_sync so an in-flight worker calling nv_rs_gsp_clk_override_snapshot
+     * cannot deadlock. */
     kernel_param_lock(THIS_MODULE);
     atomic_set(&gsp_clk_exiting, 1);
     kernel_param_unlock(THIS_MODULE);
-    cancel_work_sync(&gsp_clk_override_work);
+    cancel_delayed_work_sync(&gsp_clk_override_work);
 }
 static bool dyn_bar1_p2p = true;
 module_param(dyn_bar1_p2p, bool, 0444);

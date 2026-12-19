@@ -83,6 +83,8 @@ unsafe extern "C" {
     fn nv_rs_hwmon_bound_pin_source(gpu_id: u32) -> u8;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gsp_clk_override_snapshot(out: *mut GspClkSnapshot);
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gsp_clk_override_schedule_retry();
 }
 
 #[inline]
@@ -923,17 +925,19 @@ impl Ga10xGpu {
 
     /// Synchronizes opt-in `gpc_clk_offset_mhz`, `mem_clk_offset_mhz`, `gpc_clk_max_mhz`,
     /// and their per-BDF map overrides onto this GSP-RM session (at boot and on live sysfs writes).
+    /// Returns `true` when complete (no retry needed) and `false` when a transient failure
+    /// left primary or companion-reset work pending.
     #[inline(never)]
-    pub(crate) fn sync_clock_overrides_locked(&mut self) {
+    pub(crate) fn sync_clock_overrides_locked(&mut self) -> bool {
         let Some((override_gen, targets)) = read_clock_override_targets(self.pci) else {
-            return;
+            return false;
         };
         if self.clk_overrides_initialized && override_gen == self.clk_override_gen {
-            return;
+            return true;
         }
         let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
         if client == 0 || subdev == 0 {
-            return;
+            return true;
         }
         let offsets_ok = self.apply_clock_offsets_locked(
             client,
@@ -945,6 +949,9 @@ impl Ga10xGpu {
         if offsets_ok && ceiling_ok {
             self.clk_overrides_initialized = true;
             self.clk_override_gen = override_gen;
+            true
+        } else {
+            false
         }
     }
 
@@ -3734,9 +3741,11 @@ pub(crate) fn set_aux_power_state(
 }
 
 /// Synchronizes live sysfs clock offset / ceiling parameters onto all active GSP-RM GPUs.
-/// Caller must hold `nv_rs_rmapi_node_lock`.
+/// Returns `true` if every active GPU completed without transient failures; `false` if a
+/// bounded delayed retry should be scheduled. Caller must hold `nv_rs_rmapi_node_lock`.
 #[inline(never)]
-pub(crate) fn sync_clock_overrides() {
+pub(crate) fn sync_clock_overrides() -> bool {
+    let mut all_ok = true;
     for s in SLOTS.iter() {
         if s.state.load(Ordering::Acquire) == ACTIVE {
             let p = s.gpu.load(Ordering::Relaxed);
@@ -3744,10 +3753,11 @@ pub(crate) fn sync_clock_overrides() {
                 // SAFETY: caller holds `nv_rs_rmapi_node_lock`, matching `get()`, so the
                 // ACTIVE slot's `Ga10xGpu` remains live and exclusively accessed.
                 let g = unsafe { &mut *p };
-                g.sync_clock_overrides_locked();
+                all_ok &= g.sync_clock_overrides_locked();
             }
         }
     }
+    all_ok
 }
 
 /// Module parameter `ga10x_gsp` (default on): off sends a GA10x GPU down gsp_bringup's own path.
@@ -4114,12 +4124,21 @@ fn publish_facts(gpu_id: u32) {
     // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
     unsafe { nv_rs_rmapi_node_lock() };
     let bar1_state = publish_heap_locked(gpu_id);
+    let mut clk_sync_ok = true;
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
-        g.sync_clock_overrides_locked();
+        clk_sync_ok = g.sync_clock_overrides_locked();
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
+    #[cfg(not(any(test, feature = "host")))]
+    if !clk_sync_ok {
+        // SAFETY: `nv_rs_rmapi_node_lock` is released; `nv_rs_gsp_clk_override_schedule_retry`
+        // serializes under `kernel_param_lock(THIS_MODULE)` against module teardown.
+        unsafe { nv_rs_gsp_clk_override_schedule_retry() };
+    }
+    #[cfg(any(test, feature = "host"))]
+    let _ = clk_sync_ok;
     if let Some((dyn_active, static_end)) = bar1_state {
         if dyn_active {
             // SAFETY: `nv_rs_rmapi_node_lock` is released; `g.dyn_bar1` is active and live.
