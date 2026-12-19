@@ -1667,6 +1667,11 @@ fn pass_through_gmc(
             } else {
                 crate::ga10x::ExternalClockClass::default()
             };
+            let tgp_gen_before = if class == 0x2080 && cmd == 0x2080_e61e {
+                g.laptop_tgp_override_gen()
+            } else {
+                0
+            };
             let staged = g.rm_control_with_copyback_staged(client, object, cmd, params);
             if ext_clk.any() && control_reply_may_mutate(staged) {
                 g.on_external_clock_control(ext_clk, matches!(staged, Ok((0, _))));
@@ -1675,7 +1680,7 @@ fn pass_through_gmc(
             if class == 0x2080 && cmd == 0x2080_e61e && matches!(r, Ok((0, _))) {
                 let eff_idx = params.first().copied().unwrap_or(0xff);
                 let client_idx = params.get(1).copied().unwrap_or(0xff);
-                g.on_external_power_limit_set(eff_idx, client_idx);
+                g.on_external_power_limit_set(eff_idx, client_idx, tgp_gen_before);
             }
             finish_gmc_pass_through(
                 &mut g.rm_ctrl_cache,
@@ -3247,6 +3252,11 @@ pub(crate) fn pre(
     } else {
         crate::ga10x::ExternalClockClass::default()
     };
+    let tgp_gen_before = if m.class == 0x2080 && cmd == 0x2080_e61e {
+        g.laptop_tgp_override_gen()
+    } else {
+        0
+    };
     let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     let mut remapped_policy_idx = None;
     if matches!(r, Ok((ST_NOT_SUPPORTED, _))) {
@@ -3289,7 +3299,7 @@ pub(crate) fn pre(
         let eff_idx =
             remapped_policy_idx.unwrap_or_else(|| params.first().copied().unwrap_or(0xff));
         let client_idx = params.get(1).copied().unwrap_or(0xff);
-        g.on_external_power_limit_set(eff_idx, client_idx);
+        g.on_external_power_limit_set(eff_idx, client_idx, tgp_gen_before);
         sync_hwmon_after_power_limit_set(node, m.gpu, g, client, object, eff_idx, from_remap);
         if matches!(r, Ok((0, false))) {
             wr(top, 28, 0);
