@@ -49,6 +49,8 @@ void nv_rs_rmapi_node_exit(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);
 /* Query after RM node initialization, before publishing UVM compatibility names. */
 bool nv_rs_rmapi_owns_standard_nodes(void);
+/* Initial devtmpfs mode derived from NVreg_DeviceFile{Mode,UID,GID} (#1955). */
+u16 nv_rs_device_file_initial_mode(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */

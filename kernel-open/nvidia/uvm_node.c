@@ -977,7 +977,6 @@ static struct miscdevice nv_rs_uvm_device = {
     .minor = MISC_DYNAMIC_MINOR,
     .name = "nvidia-rs-uvm",
     .fops = &nv_rs_uvm_fops,
-    .mode = 0666,
 };
 
 /* Stock 580.178.04 nvidia-uvm option (uvm_mmu.c:70-97): unset = video memory with a system memory fallback,
@@ -1003,7 +1002,10 @@ static bool nv_rs_sysfs_nvidia_uvm_linked;
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
-    int status = misc_register(&nv_rs_uvm_device);
+    int status;
+
+    nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();
+    status = misc_register(&nv_rs_uvm_device);
 
     if (status)
         return status;
