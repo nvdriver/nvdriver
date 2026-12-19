@@ -257,7 +257,7 @@ The Pascal desktop, workstation, and mining CUDA cells include development-branc
 
 ## Quick Start
 
-For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, upgrading, troubleshooting, and rollback), see [docs/INSTALL.md](docs/INSTALL.md).
+For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, upgrading, troubleshooting, and rollback), see [docs/INSTALL.md](docs/INSTALL.md). For Turing (TU10x/TU11x) cards — firmware, matching userspace, module options and verification — see [docs/TURING_GUIDE.md](docs/TURING_GUIDE.md).
 
 ### Prerequisites
 - Linux `x86_64` or `arm64` (`aarch64`) with kernel headers (`/lib/modules/$(uname -r)/build`)
