@@ -934,16 +934,27 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
           "in6_label switches to 12vhpwr_pin6");
     CHECK(mock_pin_guard_warns == 1, "12VHPWR guard alert logged on overcurrent/imbalance");
 
-    /* 4. PMGR multi-rail source: pwr_railN labels, absent channels -ENODATA, crit -ENODATA. */
-    mock_set_hwmon_poll_ms(0); /* passive mirror only */
+    /* 3b. Source immutability: once bound to 12VHPWR connector pins, PMGR rail mirrors
+     *     cannot flip the same registered slot's labels or readings to PMGR rails. */
     memset(&m, 0, sizeof(m));
     m.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
-    m.pin_valid_mask = 0x03; /* only rails 1 and 2 populated */
+    m.pin_valid_mask = 0x03;
     m.pin_source = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
     m.curr_pin_ma[0] = 3210;
     m.in_pin_mv[0] = 12288;
     m.curr_pin_ma[1] = 49096;
     m.in_pin_mv[1] = 750;
+    nv_rs_hwmon_update_sample(32, &m);
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_curr, hwmon_curr_label, 0, &label) == 0 &&
+          strcmp(label, "12vhpwr_pin1") == 0,
+          "12VHPWR-bound slot rejects PMGR rail source flip");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 9650,
+          "12VHPWR-bound slot keeps connector pin reading intact");
+
+    /* 4. PMGR multi-rail source on a separate GPU registration: pwr_railN labels, absent -ENODATA, crit -ENODATA. */
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 32) == 0, "re-register slot for PMGR rails");
+    mock_set_hwmon_poll_ms(0); /* passive mirror only */
     nv_rs_hwmon_update_sample(32, &m);
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 3210,
           "PMGR rail1 current served");

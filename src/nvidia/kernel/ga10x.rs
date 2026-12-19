@@ -357,8 +357,6 @@ pub(crate) struct Ga10xGpu {
     hwmon_i2c_free_pending: bool,
     hwmon_i2c_alloc_uncertain: bool,
     hwmon_i2c_handle: u32,
-    /// Monotonic timestamp (ns) of the last successful dedicated 12V-2x6 I2C pin reading (`0` = none).
-    hwmon_i2c_last_ok_ns: u64,
     pci_device_id: u16,
     pci_subsys_vendor: u16,
     pci_subsys_device: u16,
@@ -839,6 +837,9 @@ impl Ga10xGpu {
         w(b, 20, len as u32)?;
         fw::copy(&mut b[h..], params);
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_ALLOC, h + len)?;
+        if res == 0 && n < h {
+            return Err((EIO, true));
+        }
         // SAFETY: `self.scratch` is exclusively owned for `SCRATCH_BYTES` bytes.
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = if res != 0 {
@@ -1603,26 +1604,35 @@ impl Ga10xGpu {
         }
     }
 
-    /// True while a dedicated 12V-2x6 I2C monitor has produced a reading within the 2-second
-    /// pin telemetry freshness window.
-    fn hwmon_i2c_sample_fresh(&self) -> bool {
-        const HWMON_PIN_ACQ_MAX_AGE_NS: u64 = 2_000_000_000;
-        self.hwmon_i2c_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY
-            && self.hwmon_i2c_last_ok_ns != 0
-            && ga10x_gsp::now_ns().saturating_sub(self.hwmon_i2c_last_ok_ns)
-                < HWMON_PIN_ACQ_MAX_AGE_NS
+    /// True when this board is eligible for dedicated `NV40_I2C` 12V-2x6 pin probing under `mode`.
+    fn hwmon_i2c_probe_eligible(&self, mode: u32) -> bool {
+        mode == 2
+            || nv_rs_core::gpu::hwmon_12vhpwr::lookup_12vhpwr_board(
+                self.pci_device_id,
+                self.pci_subsys_vendor,
+                self.pci_subsys_device,
+            )
+            .is_some()
+    }
+
+    /// True when `curr1..6` / `in1..6` channels are reserved for dedicated 12V-2x6 connector pins
+    /// (bound or awaiting probe on an eligible board) so PMGR rails never flip channel semantics.
+    fn hwmon_pin_channels_reserved_for_i2c(&self, mode: u32) -> bool {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        self.hwmon_i2c_state == ht::PROBE_READY
+            || (self.hwmon_i2c_state == ht::PROBE_PENDING && self.hwmon_i2c_probe_eligible(mode))
     }
 
     /// Returns PMGR multi-rail channels eligible for zero-extra-RPC NVML mirroring.
-    /// Returns `None` when `hwmon_12vhpwr_pins == 0` or while a dedicated 12V-2x6 I2C monitor has
-    /// a fresh reading (< 2 s old), so passive PMGR mirroring never clobbers a live 12V-2x6
-    /// sample yet resumes cleanly if `hwmon_poll_ms` is switched to `0` or dedicated reads fail.
+    /// Returns `None` when `hwmon_12vhpwr_pins == 0` or while this GPU's `curr1..6` channels are
+    /// reserved for a dedicated 12V-2x6 connector monitor so sysfs channel semantics never flip.
     pub(crate) fn hwmon_pwr_rails_for_mirror(
         &self,
     ) -> Option<&nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap> {
-        if hwmon_12vhpwr_pins_mode() == 0
+        let mode = hwmon_12vhpwr_pins_mode();
+        if mode == 0
             || self.hwmon_pwr_rails.is_empty()
-            || self.hwmon_i2c_sample_fresh()
+            || self.hwmon_pin_channels_reserved_for_i2c(mode)
         {
             return None;
         }
@@ -2090,26 +2100,20 @@ impl Ga10xGpu {
                     match self.poll_hwmon_12vhpwr_i2c() {
                         Ok(Some(snap)) => {
                             let _ = s.apply_pin_telemetry(&snap);
-                            self.hwmon_i2c_last_ok_ns = ga10x_gsp::now_ns();
                             dedicated_applied = true;
                         }
-                        Ok(None) => {
-                            self.hwmon_i2c_last_ok_ns = 0;
-                        }
-                        Err(()) => {
-                            self.hwmon_i2c_last_ok_ns = 0;
-                            break 'post_pmgr;
-                        }
+                        Ok(None) => {}
+                        Err(()) => break 'post_pmgr,
                     }
                 }
             }
         }
-        // Preserve a fresh PMGR rail snapshot across normal fallback or fast post-PMGR transport
-        // failures whenever no live dedicated 12V-2x6 reading is fresh, carrying the elapsed
-        // acquisition age in milliseconds so `hwmon_adapter.c` enforces the 2 s TTL from acquisition.
+        // Preserve a fresh PMGR rail snapshot across normal polling or fast post-PMGR transport
+        // errors only when `curr1..6` are not reserved for a dedicated 12V-2x6 monitor, carrying
+        // elapsed acquisition age in ms so `hwmon_adapter.c` enforces the 2 s TTL from acquisition.
         const HWMON_PIN_ACQ_MAX_AGE_MS: u64 = 2_000;
         if !dedicated_applied
-            && !self.hwmon_i2c_sample_fresh()
+            && !self.hwmon_pin_channels_reserved_for_i2c(pin_mode)
             && pmgr_pin_snap.valid_mask != 0
         {
             let age_ms = ga10x_gsp::now_ns()
@@ -2994,17 +2998,14 @@ impl Ga10xGpu {
                 self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
             self.rusd_linked = false;
         }
-        if self.hwmon_i2c_handle != 0 {
-            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            let _ = self.rm_free(c, s, self.hwmon_i2c_handle);
-            self.hwmon_i2c_handle = 0;
-            self.hwmon_i2c_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_PENDING;
-            self.hwmon_i2c_backoff = 0;
-            self.hwmon_i2c_skip = 0;
-            self.hwmon_i2c_free_pending = false;
-            self.hwmon_i2c_alloc_uncertain = false;
-            self.hwmon_i2c_last_ok_ns = 0;
-        }
+        // GSP-RM teardown (`gsp.fini()`) tears down the entire internal client; reset only local
+        // tracking state here to avoid adding a blocking synchronous `rm_free` wait on suspend.
+        self.hwmon_i2c_handle = 0;
+        self.hwmon_i2c_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_PENDING;
+        self.hwmon_i2c_backoff = 0;
+        self.hwmon_i2c_skip = 0;
+        self.hwmon_i2c_free_pending = false;
+        self.hwmon_i2c_alloc_uncertain = false;
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
         self.apply_scrub_release(down);

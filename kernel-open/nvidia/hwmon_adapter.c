@@ -320,6 +320,18 @@ static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sa
     return true;
 }
 
+/* Keep opt-in curr1..6 / in1..6 channel semantics immutable per GPU registration:
+ * once bound to either dedicated 12VHPWR connector pins or PMGR rails, reject
+ * samples from the other source so labels and readings can never disagree. */
+static bool nv_rs_hwmon_pin_source_compatible(const struct nv_rs_hwmon_slot *slot,
+                                              u8 pin_source)
+{
+    if (pin_source == NV_RS_HWMON_PIN_SRC_NONE)
+        return false;
+    return slot->pin_source == NV_RS_HWMON_PIN_SRC_NONE ||
+           slot->pin_source == pin_source;
+}
+
 static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 {
     unsigned int poll_ms = READ_ONCE(hwmon_poll_ms);
@@ -420,6 +432,8 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     spin_lock_irqsave(&slot->sample_lock, flags);
     {
         unsigned long now = jiffies;
+        bool warn_pin = false;
+
         for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
             u32 bit = nv_rs_hwmon_live_bits[i];
             unsigned long stamp = now;
@@ -428,7 +442,8 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
             if (slot->pub_seq[i] != seq_before[i])
                 continue;
             if (ok && i == NV_RS_HWMON_LIVE_PIN_TELEMETRY &&
-                !nv_rs_hwmon_pin_stamp_for_sample(&sample, now, &stamp))
+                (!nv_rs_hwmon_pin_stamp_for_sample(&sample, now, &stamp) ||
+                 !nv_rs_hwmon_pin_source_compatible(slot, sample.pin_source)))
                 ok = false;
             if (ok) {
                 struct nv_rs_hwmon_sample s = sample;
@@ -436,22 +451,24 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
                 s.valid_mask = bit;
                 nv_rs_hwmon_apply_sample(slot, &s);
                 slot->live_stamps[i] = stamp;
+                if (i == NV_RS_HWMON_LIVE_PIN_TELEMETRY)
+                    warn_pin = true;
             } else {
                 atomic_andnot(bit, &slot->valid_mask);
             }
         }
-    }
-    if (rc == 0) {
-        struct nv_rs_hwmon_sample s = sample;
+        if (rc == 0) {
+            struct nv_rs_hwmon_sample s = sample;
 
-        s.valid_mask &= (NV_RS_HWMON_VALID_TEMP_MAX |
-                         NV_RS_HWMON_VALID_TEMP_CRIT |
-                         NV_RS_HWMON_VALID_POWER_CAP);
-        nv_rs_hwmon_apply_sample(slot, &s);
+            s.valid_mask &= (NV_RS_HWMON_VALID_TEMP_MAX |
+                             NV_RS_HWMON_VALID_TEMP_CRIT |
+                             NV_RS_HWMON_VALID_POWER_CAP);
+            nv_rs_hwmon_apply_sample(slot, &s);
+        }
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        if (warn_pin)
+            nv_rs_hwmon_warn_pin_guard(gpu_id, &sample);
     }
-    spin_unlock_irqrestore(&slot->sample_lock, flags);
-    if (rc == 0 && sample.pin_acq_age_ms < NV_RS_HWMON_PIN_MAX_AGE_MS)
-        nv_rs_hwmon_warn_pin_guard(gpu_id, &sample);
     if (!poll_fn)
         nv_rs_rmapi_node_unlock();
 
@@ -738,6 +755,12 @@ static const char *nv_rs_hwmon_pin_label(struct nv_rs_hwmon_slot *slot, unsigned
     spin_lock_irqsave(&slot->sample_lock, flags);
     src = slot->pin_source;
     spin_unlock_irqrestore(&slot->sample_lock, flags);
+    if (src == NV_RS_HWMON_PIN_SRC_NONE) {
+        nv_rs_hwmon_maybe_refresh(slot);
+        spin_lock_irqsave(&slot->sample_lock, flags);
+        src = slot->pin_source;
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+    }
     if (src == NV_RS_HWMON_PIN_SRC_12VHPWR)
         return nv_rs_hwmon_pin_labels_12vhpwr[idx];
     if (src == NV_RS_HWMON_PIN_SRC_PMGR_RAIL)
@@ -1141,6 +1164,13 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
             if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
                 unsigned long flags;
                 spin_lock_irqsave(&slot->sample_lock, flags);
+                if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
+                    !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source))
+                    eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
+                if (!eff.valid_mask) {
+                    spin_unlock_irqrestore(&slot->sample_lock, flags);
+                    return;
+                }
                 /* Mirror snapshots are incremental: they set the
                  * channels they carry and stamp those channels only;
                  * they never invalidate channels they do not carry,
