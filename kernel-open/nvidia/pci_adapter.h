@@ -19,6 +19,8 @@ bool nv_rs_pci_resizable_bar_enabled(void);
 u32 nv_rs_pci_relaxed_ordering_mode(void);
 /* Per-device authorization: true iff Relaxed Ordering is enabled and active on this PCI lease. */
 bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *pci);
+/* Drain deferred Relaxed Ordering restore entries and drop their pci_dev references on module exit. */
+void nv_rs_pci_ro_exit(void);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
