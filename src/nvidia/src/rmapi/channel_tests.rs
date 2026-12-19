@@ -3527,9 +3527,12 @@ fn dma_map_read_only_decision() {
     assert_eq!(memory::dma_map_read_only(&rw, 1), Ok(true));
 }
 
-/// The body of `fn name(` in `src` (text up to the first line that is a lone `}`).
+/// The body of `fn name(` or `fn name<` in `src` (text up to the first line that is a lone `}`).
 fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
-    let start = src.find(&format!("fn {name}(")).expect(name);
+    let start = src
+        .find(&format!("fn {name}("))
+        .or_else(|| src.find(&format!("fn {name}<")))
+        .expect(name);
     let len = src[start..].find("\n}\n").expect(name);
     &src[start..start + len]
 }
@@ -3649,9 +3652,13 @@ fn ga10x_vid_heap_free_runs_the_route_free_hooks() {
     assert_eq!(pre.matches("pre_free(node, owner,").count(), 2);
     // NVOS32 +0x04 is the device, not the parent: the 0x4a free takes it from the mirror.
     assert!(post.contains("if let Some(m) = find(root, object) {"));
-    assert!(post.contains("rm_free_object(&mut node.gpu_nice, root, m.parent, object, true)"));
+    let post_flat = post.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(post_flat.contains(
+        "rm_free_object( &mut node.gpu_nice, Some(&mut node.classes.events), root, m.parent, object, true,"
+    ));
     assert_eq!(
-        post.matches("rm_free_object(&mut node.gpu_nice, root,")
+        post_flat
+            .matches("rm_free_object( &mut node.gpu_nice, Some(&mut node.classes.events), root,")
             .count(),
         2
     );

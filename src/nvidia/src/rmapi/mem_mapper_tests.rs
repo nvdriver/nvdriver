@@ -151,6 +151,7 @@ impl MapperFixture {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            cleanup_owner: 0,
         };
         assert_eq!(self.node.classes.record_dma_map(record), Ok(None));
         record

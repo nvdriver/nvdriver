@@ -54,7 +54,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
 
 typedef uint32_t u32;
 typedef uint64_t u64;
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, int err);
 
 #define GFP_KERNEL 0
 #define NV_KMS_H_DEVICE    0x00080001U
@@ -185,7 +185,8 @@ static void kms_rm_free(u32 h_client, u32 h_parent, u32 h_obj)
 
 static int cb_fired;
 static void *cb_ctx_seen;
-static void test_cb(void *ctx) { cb_fired++; cb_ctx_seen = ctx; }
+static int cb_err_seen;
+static void test_cb(void *ctx, int err) { cb_fired++; cb_ctx_seen = ctx; cb_err_seen = err; }
 
 int main(void)
 {
@@ -209,7 +210,13 @@ int main(void)
     struct nv_rs_rm_kernel_cb_ex *kcb = (struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)last_ctrl_words[3];
     assert(kcb && kcb->func == kms_semsurf_rm_callback_ex);
     kcb->func(kcb->arg, NULL, 0, 0, 0);
-    assert(cb_fired == 1 && cb_ctx_seen == (void *)0x1234);
+    assert(cb_fired == 1 && cb_ctx_seen == (void *)0x1234 && cb_err_seen == 0);
+
+    /* 1b. Nonzero GPU-teardown status (0x59) propagates -ENODEV (not 0) to the waiter callback! */
+    assert(kms_semsurf_register_waiter(ss, 2, 43, test_cb, (void *)0x4321, &w) == 0);
+    kcb = (struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)last_ctrl_words[3];
+    kcb->func(kcb->arg, NULL, 0, 0, 0x59U);
+    assert(cb_fired == 2 && cb_ctx_seen == (void *)0x4321 && cb_err_seen == -ENODEV);
 
     /* 2. REGISTER_WAITER -> NV_ERR_ALREADY_SIGNALLED (0x7b) returns 1 and frees waiter. */
     w = (void *)0xdead;
@@ -232,7 +239,7 @@ int main(void)
     next_ctrl_rc = 0x57U;
     assert(kms_semsurf_cancel_waiter(ss, w) == false);
     kcb->func(kcb->arg, NULL, 0, 0, 0);
-    assert(cb_fired == 2 && cb_ctx_seen == (void *)0x9999);
+    assert(cb_fired == 3 && cb_ctx_seen == (void *)0x9999 && cb_err_seen == 0);
 
     /* 5. SET_VALUE (0x00da0004) forwards to RM, kms_semsurf_read reads RM backing,
      *    and BUSY_RETRY maps to -EAGAIN. */

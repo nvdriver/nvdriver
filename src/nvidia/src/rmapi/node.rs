@@ -2610,6 +2610,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             resolved_mem: 0,
             size: existing_live.map_or(rec.size, |o| o.size.max(rec.size)),
             pending_cleanup: true,
+            cleanup_owner: if rec.dma_sparse { 0 } else { rec.client },
             ..rec
         };
         match self.classes.record_dma_map(pending_rec) {
@@ -2717,6 +2718,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: false,
             mem_mapper_cleanup: true,
             dma_sparse: false,
+            cleanup_owner: 0,
         };
         let slot = self
             .classes
@@ -3257,6 +3259,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: engine.has_engine(),
             mem_mapper_cleanup: false,
             dma_sparse: plan.dma_sparse,
+            cleanup_owner: if plan.dma_sparse { 0 } else { plan.client },
         }
     }
 
@@ -3337,6 +3340,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     hw_mapped: engine.has_engine(),
                     mem_mapper_cleanup: false,
                     dma_sparse: plan.dma_sparse,
+                    cleanup_owner: 0,
                 };
                 if engine.defers_dma_map_commit(plan.gpu) {
                     self.pending_post_dma_record = Some(record);
@@ -6579,11 +6583,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.server.close_owner(owner, &mut bound)
     }
 
+    /// Detaches `client` from its closing file owner onto `retained_owner` using disjoint
+    /// `events` and `server` borrows so callers holding `&mut self.gpu_nice` do not alias `Node`.
+    pub fn retain_client_owner_parts(
+        events: &mut event::Table<A>,
+        server: &mut Server<C, R, A>,
+        client: u32,
+        retained_owner: u64,
+    ) -> bool {
+        events.purge_client(client);
+        let _ = server.mark_client_teardown_only(client);
+        server.set_client_owner(client, retained_owner)
+    }
+
     /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
     /// OS event records so memory objects and DMA mappings stay pinned across close.
     pub fn retain_client_owner(&mut self, client: u32, retained_owner: u64) -> bool {
-        self.classes.events.purge_client(client);
-        self.server.set_client_owner(client, retained_owner)
+        Self::retain_client_owner_parts(
+            &mut self.classes.events,
+            &mut self.server,
+            client,
+            retained_owner,
+        )
     }
 
     /// Frees a single client (and any remaining OS event records for it) using `os` and `engine`.
@@ -6979,9 +7000,56 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
         gpu_id: u32,
-        mut should_skip_client: F,
+        should_skip_client: F,
     ) -> usize {
         self.gpu_nice.remove_gpu(gpu_id);
+        self.detach_matching_on_gpu(os, engine, gpu_id, should_skip_client)
+    }
+
+    /// Retires only `client`'s native devices and GPU-bound class objects on `gpu_id`
+    /// without disturbing other clients on `gpu_id` or `client`'s healthy sibling GPUs.
+    /// Scopes pending DMA unmap cleanup (both during object destruction and the final drain)
+    /// strictly to `(gpu_id, client)` so unrelated GPUs/clients stay untouched.
+    pub fn detach_client_on_gpu(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        client: u32,
+    ) -> usize {
+        self.detach_client_on_gpu_budgeted(os, engine, gpu_id, client, None)
+    }
+
+    /// Client-scoped [`Self::detach_client_on_gpu`] with an optional hardware-unmap attempt
+    /// budget (`Some(0)` skips all hardware unmaps and leaves unfinished records pinned for later
+    /// recovery).
+    pub fn detach_client_on_gpu_budgeted(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        client: u32,
+        max_hw_unmap_attempts: Option<u32>,
+    ) -> usize {
+        let prev = self.classes.set_pending_unmap_drain_policy(Some(
+            crate::rmapi::gpu::PendingUnmapDrainPolicy {
+                gpu_id,
+                client,
+                remaining_hw_attempts: max_hw_unmap_attempts,
+            },
+        ));
+        let freed = self.detach_matching_on_gpu(os, engine, gpu_id, |c, _| c != client);
+        let _ = self.classes.set_pending_unmap_drain_policy(prev);
+        freed
+    }
+
+    fn detach_matching_on_gpu<F: FnMut(u32, Option<u64>) -> bool>(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        mut should_skip_client: F,
+    ) -> usize {
         let mut freed = 0;
         loop {
             let server = &self.server;

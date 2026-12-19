@@ -1176,7 +1176,7 @@ static const struct dma_fence_ops nv_rs_semsurf_fence_ops = {
 	.release           = nv_rs_fence_release,
 };
 
-static void nv_rs_semsurf_waiter_fired(void *ctx)
+static void nv_rs_semsurf_waiter_fired(void *ctx, int err)
 {
 	struct nv_rs_semsurf_fence *nf = ctx;
 	unsigned long flags;
@@ -1190,8 +1190,11 @@ static void nv_rs_semsurf_waiter_fired(void *ctx)
 	nf->waiter = NULL;
 	spin_unlock_irqrestore(&nf->lock, flags);
 
-	if (do_signal)
+	if (do_signal) {
+		if (err != 0)
+			dma_fence_set_error(&nf->base, err);
 		dma_fence_signal(&nf->base);
+	}
 	if (cancel_timeout && cancel_delayed_work(&nf->timeout_work))
 		dma_fence_put(&nf->base); /* Drop timeout_work ref. */
 	dma_fence_put(&nf->base); /* Drop waiter ref. */

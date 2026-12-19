@@ -858,7 +858,7 @@ static bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *
 }
 
 static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u64 wv,
-                                        void (*cb)(void *), void *ctx,
+                                        void (*cb)(void *, int), void *ctx,
                                         struct nv_rs_kms_semsurf_waiter **out_w) {
     (void)ss; (void)idx; (void)wv;
     *out_w = NULL;
@@ -866,7 +866,12 @@ static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u
     if (g_reg_waiter_mode == 2) return -EAGAIN;
     if (g_reg_waiter_mode == 3) {
         /* Waiter fires synchronously BEFORE create arms timeout_work! */
-        cb(ctx);
+        cb(ctx, 0);
+        return 0;
+    }
+    if (g_reg_waiter_mode == 5) {
+        /* GPU-teardown abort completion (RM status 0x59 -> -ENODEV). */
+        cb(ctx, -ENODEV);
         return 0;
     }
     g_waiter_live = true;
@@ -891,7 +896,7 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
 }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
-                                   void (*)(void *), void *,
+                                   void (*)(void *, int), void *,
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
@@ -1104,6 +1109,14 @@ int main(void) {
     sf = nv_rs_create_semsurf_fence(&gem, 10ULL, 5000U);
     g_queue_dw_fail = false;
     assert(!IS_ERR(sf) && sf->signaled && sf->error == -ETIMEDOUT && !g_waiter_live);
+    dma_fence_put(sf);
+    flush_workqueue(nv_rs_fence_wq);
+    assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
+
+    g_reg_waiter_mode = 5;
+    sf = nv_rs_create_semsurf_fence(&gem, 10ULL, 5000U);
+    g_reg_waiter_mode = 0;
+    assert(!IS_ERR(sf) && sf->signaled && sf->error == -ENODEV && !g_waiter_live);
     dma_fence_put(sf);
     flush_workqueue(nv_rs_fence_wq);
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
@@ -1731,7 +1744,7 @@ static bool dma_fence_remove_callback(struct dma_fence *f, struct dma_fence_cb *
     return removed;
 }
 static int mock_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 idx, u64 wv,
-                                        void (*cb)(void *), void *ctx,
+                                        void (*cb)(void *, int), void *ctx,
                                         struct nv_rs_kms_semsurf_waiter **out_w) {
     (void)ss; (void)idx; (void)wv; (void)cb; (void)ctx;
     pthread_mutex_lock(&g_waiter_lock);
@@ -1758,7 +1771,7 @@ static int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 idx, u64 
 }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
-                                   void (*)(void *), void *,
+                                   void (*)(void *, int), void *,
                                    struct nv_rs_kms_semsurf_waiter **);
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
@@ -2033,8 +2046,11 @@ int main(void) {
         )
 
         rel_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(') :]
-        rel_body = rel_body[: rel_body.index("gpu_release_full(")]
-        self.assertIn("crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);", rel_body)
+        rel_body = rel_body[: rel_body.index("pub extern \"C\" fn nv_rs_rmapi_register_fd(")]
+        self.assertIn("crate::gsp_route::detach_gpu_pre", rel_body)
+        detach_body = route_src[route_src.index("pub(crate) fn detach_gpu_pre(") :]
+        detach_body = detach_body[: detach_body.index("detach_gpu_devices_with_outcome(")]
+        self.assertIn("unpublish_fast_semsurf_gpu(gpu);", detach_body)
 
         close_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_close(') :]
         close_body = close_body[: close_body.index("crate::gsp_route::close(")]
@@ -2124,6 +2140,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
+                extract_function(source, "static void kms_vram_release("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
@@ -2248,7 +2265,7 @@ struct nv_rs_kms_bar1_revoker {
 struct nv_rs_kms_memory {
     u64 handle_id; u64 size; u32 page_count;
     u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout;
-    u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
+    u64 vram_offset; u64 vram_token; void *vram_park_desc; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_zap_done;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
     struct list_head bar1_revokers;
@@ -2268,7 +2285,7 @@ struct nv_rs_kms_mem_entry {
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_disp_ready; bool hw_channels_ready;
+    bool rm_disp_ready; bool hw_channels_ready; bool has_parked_vram;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -2353,6 +2370,10 @@ static void dma_unmap_sgtable(void *dev, void *sgt, int direction, int attrs) {
 static void sg_free_table(void *sgt) { (void)sgt; assert(false); }
 static void put_device(void *dev) { (void)dev; assert(false); }
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
+static void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token, void *desc) {
+    (void)gpu_id; (void)h_client; (void)token; (void)desc;
+}
+static void nv_rs_modeset_vram_park_discard(void *desc) { (void)desc; }
 """ + "\n" + funcs + r"""
 int run_tests(void) {
     struct nv_rs_kms_device dev;

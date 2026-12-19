@@ -664,7 +664,7 @@ pub fn peek_status(
     Ok(StatusPeek::Ready)
 }
 
-/// What [`receive_status_whole`] found.
+/// What [`receive_status_whole`] / [`receive_status_whole_with_defer`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Received {
     /// A record was read into `staging` and retired: its NVDM type.
@@ -673,17 +673,52 @@ pub enum Received {
     Empty,
     /// The head record is not yet published whole: left queued, nothing consumed.
     Incomplete,
+    /// The head record matched the caller's deferred GMCAPI command ID: left queued, nothing consumed.
+    Deferred,
 }
 
-/// Not part of the reference: [`receive_status`] for production callers. Every new head of the queue is checked with
-/// [`peek_status`] before anything of it is consumed: stale (`MCTP_MAGIC_SEEN`) records are retired here, as the
-/// reference retires them (16 skipped, the 17th retired with `InvalidData`), and `receive_status` is called only for
-/// a whole, unseen head, so it neither skips into nor retires a record whose elements are still being published.
-pub fn receive_status_whole(
+fn head_matches_gmc_cmd(
+    q: &mut Msgq,
+    regs: &mut impl Regs,
+    mem: &mut impl QueueMem,
+    target_cmd: u32,
+) -> Result<bool, QueueError> {
+    use crate::gpu::gsp_rpc::{GmcApiHeader, GMCAPI_HEADER_BYTES, NVDM_TYPE_GMCAPI};
+    const PREFIX_BYTES: usize = ELEMENT_HDR_BYTES as usize + GMCAPI_HEADER_BYTES;
+    let Some(off) = q.rx_read_buffer(regs, 0) else {
+        return Ok(false);
+    };
+    let mut prefix = [0u8; PREFIX_BYTES];
+    if !mem.read_status(off, &mut prefix) {
+        return Err(QueueError::Memory);
+    }
+    let magic = idx::u32(&prefix, 0);
+    let total = idx::u32(&prefix, 4);
+    let mctp_header = idx::u32(&prefix, 8);
+    let nvdm_header = idx::u32(&prefix, 12);
+    if magic != MCTP_MAGIC
+        || !(PREFIX_BYTES as u32..=ELEMENT_SIZE_MAX).contains(&total)
+        || mctp_header & 0xf != 1
+        || (nvdm_header >> 8) & 0xffff != MCTP_MSG_HEADER_VENDOR_ID_NV
+        || (nvdm_header >> 24) as u8 != NVDM_TYPE_GMCAPI
+    {
+        return Ok(false);
+    }
+    let Ok(h) = GmcApiHeader::decode(&prefix[ELEMENT_HDR_BYTES as usize..]) else {
+        return Ok(false);
+    };
+    Ok(h.command_id() == target_cmd)
+}
+
+/// Like [`receive_status_whole`], optionally leaving a head GMCAPI record whose command ID equals
+/// `defer_gmc_cmd` unconsumed (`Ok(Received::Deferred)`) so non-blocking callers never dispatch
+/// blocking firmware requests (such as `EXEC_HS_BINARY`) while holding the global RMAPI lock.
+pub fn receive_status_whole_with_defer(
     q: &mut Msgq,
     regs: &mut impl Regs,
     mem: &mut impl QueueMem,
     staging: &mut [u8],
+    defer_gmc_cmd: Option<u32>,
 ) -> Result<Received, QueueError> {
     let mut seen_ignores = 16u32;
     loop {
@@ -700,11 +735,29 @@ pub fn receive_status_whole(
                 seen_ignores -= 1;
             }
             StatusPeek::Ready => {
+                if let Some(cmd) = defer_gmc_cmd {
+                    if head_matches_gmc_cmd(q, regs, mem, cmd)? {
+                        return Ok(Received::Deferred);
+                    }
+                }
                 return receive_status(q, regs, mem, staging)
                     .map(|r| r.map_or(Received::Empty, Received::Record));
             }
         }
     }
+}
+
+/// Not part of the reference: [`receive_status`] for production callers. Every new head of the queue is checked with
+/// [`peek_status`] before anything of it is consumed: stale (`MCTP_MAGIC_SEEN`) records are retired here, as the
+/// reference retires them (16 skipped, the 17th retired with `InvalidData`), and `receive_status` is called only for
+/// a whole, unseen head, so it neither skips into nor retires a record whose elements are still being published.
+pub fn receive_status_whole(
+    q: &mut Msgq,
+    regs: &mut impl Regs,
+    mem: &mut impl QueueMem,
+    staging: &mut [u8],
+) -> Result<Received, QueueError> {
+    receive_status_whole_with_defer(q, regs, mem, staging, None)
 }
 
 #[cfg(test)]

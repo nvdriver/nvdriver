@@ -793,3 +793,108 @@ fn failed_head_write_rolls_back_tx_state_and_returns_reg_write() {
     assert_eq!(regs.inner.values[LogRegs::idx(head)], 1);
     assert_eq!(cpu.tx_pending(&mut regs), 1);
 }
+
+#[test]
+fn receive_status_whole_with_defer_leaves_exec_hs_binary_queued() {
+    use crate::gpu::gsp_rpc::{
+        gmcapi_cmd, mctp_create_nvdm_header, mctp_create_transport_header, GmcApiHeader,
+        GMCAPI_HEADER_BYTES, NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
+    };
+    let size = 0x5000u32;
+    let mut regs = LogRegs {
+        values: [0; 0x100],
+        log: Vec::new(),
+    };
+    let mut st = Stores {
+        a: Vec::new(),
+        b: std::vec![0u8; size as usize],
+    };
+    let mut gsp = Msgq::new();
+    let mut cpu = Msgq::new();
+    let (head, tail) = (gsp_msgq_head(0), gsp_msgq_tail(0));
+    let b = &mut st.b;
+    assert_eq!(
+        gsp.tx_create(&mut regs, size, 0x1000, 4, 12, head, tail, |h| {
+            b[..TX_HEADER_BYTES].copy_from_slice(h);
+            true
+        }),
+        0
+    );
+    assert_eq!(
+        cpu.tx_create(
+            &mut regs,
+            size,
+            0x1000,
+            4,
+            12,
+            gsp_queue_head(0),
+            gsp_queue_tail(0),
+            |_| true,
+        ),
+        0
+    );
+    let hdr = TxHeader::from_bytes(&st.b).unwrap();
+    assert_eq!(cpu.rx_link(&mut regs, &hdr, size, 0x1000, head, tail), 0);
+
+    let publish =
+        |gsp: &mut Msgq, regs: &mut LogRegs, st: &mut Stores, nvdm: u8, payload: &[u8]| {
+            let mut elem = std::vec![0u8; 0x1000];
+            let total = ELEMENT_HDR_BYTES + payload.len() as u32;
+            elem[0..4].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
+            elem[4..8].copy_from_slice(&total.to_le_bytes());
+            elem[8..12].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
+            elem[12..16].copy_from_slice(&mctp_create_nvdm_header(nvdm).to_le_bytes());
+            elem[ELEMENT_HDR_BYTES as usize..ELEMENT_HDR_BYTES as usize + payload.len()]
+                .copy_from_slice(payload);
+            let off = gsp.tx_write_buffer(regs, 0).unwrap() as usize;
+            st.b[off..off + 0x1000].copy_from_slice(&elem);
+            assert_eq!(gsp.tx_submit(regs, 1), 0);
+        };
+
+    // 1. An RM_RPC record is consumed normally even when EXEC_HS_BINARY is deferred.
+    publish(&mut gsp, &mut regs, &mut st, NVDM_TYPE_RM_RPC, &[0x55; 32]);
+    // 2. An EXEC_HS_BINARY GMCAPI request must be deferred without advancing RX tail.
+    let mut hs_payload = [0u8; GMCAPI_HEADER_BYTES + 8];
+    let hs_hdr = GmcApiHeader::request(gmcapi_cmd::EXEC_HS_BINARY, 8, 1, 0);
+    hs_hdr
+        .encode(&mut hs_payload[..GMCAPI_HEADER_BYTES])
+        .unwrap();
+    publish(&mut gsp, &mut regs, &mut st, NVDM_TYPE_GMCAPI, &hs_payload);
+
+    let mut staging = std::vec![0u8; ELEMENT_SIZE_MAX as usize];
+    let tail_reg = |r: &LogRegs| r.values[LogRegs::idx(tail)];
+    assert_eq!(
+        receive_status_whole_with_defer(
+            &mut cpu,
+            &mut regs,
+            &mut st,
+            &mut staging,
+            Some(gmcapi_cmd::EXEC_HS_BINARY),
+        ),
+        Ok(Received::Record(NVDM_TYPE_RM_RPC))
+    );
+    assert_eq!(tail_reg(&regs), 1);
+
+    assert_eq!(
+        receive_status_whole_with_defer(
+            &mut cpu,
+            &mut regs,
+            &mut st,
+            &mut staging,
+            Some(gmcapi_cmd::EXEC_HS_BINARY),
+        ),
+        Ok(Received::Deferred)
+    );
+    assert_eq!(
+        tail_reg(&regs),
+        1,
+        "deferred EXEC_HS_BINARY must stay queued"
+    );
+
+    // Blocking drain (defer_gmc_cmd = None) consumes the queued EXEC_HS_BINARY cleanly.
+    assert_eq!(
+        receive_status_whole(&mut cpu, &mut regs, &mut st, &mut staging),
+        Ok(Received::Record(NVDM_TYPE_GMCAPI))
+    );
+    assert_eq!(tail_reg(&regs), 2);
+}

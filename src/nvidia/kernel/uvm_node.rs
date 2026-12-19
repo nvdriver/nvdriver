@@ -2212,6 +2212,15 @@ impl SysmemPageTree {
         if self.pdb_detached || self.quarantine_unset_pending {
             return Err(status::INVALID_STATE);
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.gpu_id != 0
+            && crate::gsp_route::is_client_unconfirmed_on_gpu(
+                self.gpu_id,
+                (self.token >> 32) as u32,
+            )
+        {
+            return Err(status::INVALID_STATE);
+        }
         Ok(())
     }
 }
@@ -5867,6 +5876,14 @@ fn retire_page_trees(
     {
         tree.destroy(pools);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_tree_ensure_ready(gpu_id: u32, client: u32) -> Result<(), NvStatus> {
+    let mut tree = SysmemPageTree::new();
+    tree.gpu_id = gpu_id;
+    tree.token = ((client as u64) << 32) | 1u64;
+    tree.ensure_ready()
 }
 
 #[cfg(test)]

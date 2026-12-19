@@ -967,29 +967,61 @@ const FB_FLUSH_FAST_READS: u32 = 1000;
 /// (`kmemsysDoCacheOp_GM107`).
 const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
-/// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
-/// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
-pub fn fb_flush_wait(
+/// Whether a bounded flush wait has reached its absolute `deadline_ns`. `None` (stock, unbounded
+/// callers) never reads the clock, so the fast-read loops keep their clock-free stock shape.
+fn flush_deadline_reached(deadline_ns: Option<u64>, now_ns: &mut impl FnMut() -> u64) -> bool {
+    deadline_ns.is_some_and(|deadline| now_ns() >= deadline)
+}
+
+/// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`].
+///
+/// When `deadline_ns` is `None`, performs [`FB_FLUSH_FAST_READS`] reads without reading the clock,
+/// then polls for up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. When `deadline_ns` is
+/// `Some(deadline)`, bounds both the fast-read loop and the timed poll by `now_ns() >= deadline`
+/// (with a final register check on timeout) so bounded callers never overrun their pass budget.
+pub fn fb_flush_wait_until(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
+    deadline_ns: Option<u64>,
 ) -> bool {
     for _ in 0..FB_FLUSH_FAST_READS {
         if read() & FB_FLUSH_BUSY == 0 {
             return true;
         }
+        if flush_deadline_reached(deadline_ns, &mut now_ns) {
+            return read() & FB_FLUSH_BUSY == 0;
+        }
     }
-    let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
+    let end = match deadline_ns {
+        Some(deadline) => deadline,
+        None => now_ns().saturating_add(FB_FLUSH_TIMEOUT_US * 1000),
+    };
     loop {
         if read() & FB_FLUSH_BUSY == 0 {
             return true;
         }
-        if now_ns() > end {
+        let expired = if deadline_ns.is_some() {
+            now_ns() >= end
+        } else {
+            now_ns() > end
+        };
+        if expired {
             return read() & FB_FLUSH_BUSY == 0;
         }
         pause();
     }
+}
+
+/// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
+/// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+pub fn fb_flush_wait(
+    read: impl FnMut() -> u32,
+    now_ns: impl FnMut() -> u64,
+    pause: impl FnMut(),
+) -> bool {
+    fb_flush_wait_until(read, now_ns, pause, None)
 }
 
 /// Hopper+ `NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` (`XAL_BASE 0x10f000 + 0x800`) and
@@ -1055,14 +1087,19 @@ pub const fn xal_uflush_completed(start_token: u32, completed_raw: u32) -> bool 
     (start_token.wrapping_sub(completed) & XAL_UFLUSH_TOKEN_MASK) > XAL_UFLUSH_MAX_OUTSTANDING
 }
 
-/// Hopper/Blackwell sysmembar wait (`kbusSendSysmembarSingleWithXalUflush_GH100`):
-/// takes `start_raw` read from [`XAL_UFLUSH_FB_FLUSH`], then polls [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]
-/// until [`xal_uflush_completed`], timeout, or bus loss (`u32::MAX`).
-pub fn xal_fb_flush_wait(
+/// Hopper/Blackwell sysmembar wait (`kbusSendSysmembarSingleWithXalUflush_GH100`), bounded by
+/// `min(now + FB_FLUSH_TIMEOUT_US, deadline_ns)` when `deadline_ns` is `Some`.
+///
+/// When `deadline_ns` is `None`, performs [`FB_FLUSH_FAST_READS`] completion reads without reading
+/// the clock, as before. When it is `Some(deadline)`, the fast-read loop also stops once
+/// `now_ns() >= deadline` (with one final completion check), so a bounded caller does not spend up
+/// to [`FB_FLUSH_FAST_READS`] MMIO reads past its budget.
+pub fn xal_fb_flush_wait_until(
     start_raw: u32,
     mut read_completed: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
+    deadline_ns: Option<u64>,
 ) -> bool {
     if start_raw == u32::MAX {
         return false;
@@ -1076,8 +1113,16 @@ pub fn xal_fb_flush_wait(
         if xal_uflush_completed(start_token, raw) {
             return true;
         }
+        if flush_deadline_reached(deadline_ns, &mut now_ns) {
+            return xal_uflush_completed(start_token, read_completed());
+        }
     }
-    let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
+    let mut end = now_ns().saturating_add(FB_FLUSH_TIMEOUT_US * 1000);
+    if let Some(deadline) = deadline_ns
+        && deadline < end
+    {
+        end = deadline;
+    }
     loop {
         let raw = read_completed();
         if raw == u32::MAX {
@@ -1086,11 +1131,29 @@ pub fn xal_fb_flush_wait(
         if xal_uflush_completed(start_token, raw) {
             return true;
         }
-        if now_ns() > end {
+        let now = now_ns();
+        let expired = if deadline_ns.is_some() {
+            now >= end
+        } else {
+            now > end
+        };
+        if expired {
             return xal_uflush_completed(start_token, read_completed());
         }
         pause();
     }
+}
+
+/// Hopper/Blackwell sysmembar wait (`kbusSendSysmembarSingleWithXalUflush_GH100`):
+/// takes `start_raw` read from [`XAL_UFLUSH_FB_FLUSH`], then polls [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]
+/// until [`xal_uflush_completed`], timeout, or bus loss (`u32::MAX`).
+pub fn xal_fb_flush_wait(
+    start_raw: u32,
+    read_completed: impl FnMut() -> u32,
+    now_ns: impl FnMut() -> u64,
+    pause: impl FnMut(),
+) -> bool {
+    xal_fb_flush_wait_until(start_raw, read_completed, now_ns, pause, None)
 }
 
 /// Which invalidate a BAR1 change uses. All-zero is [`Self::AllPdbs`], so a zeroed
@@ -4340,6 +4403,46 @@ mod tests {
         );
         assert!(ok);
         assert_eq!(step, 3);
+    }
+
+    /// Runs an XAL flush wait that stays busy for `busy_reads` completion reads, with a clock that
+    /// advances 1 ns per clock read. Returns `(done, completion reads, clock reads)`.
+    fn run_xal_flush_wait(busy_reads: u64, deadline_ns: Option<u64>) -> (bool, u64, u64) {
+        let (mut reads, mut clock) = (0u64, 0u64);
+        let done = xal_fb_flush_wait_until(
+            500,
+            || {
+                reads += 1;
+                if reads > busy_reads {
+                    XAL_UFLUSH_STATUS_BUSY | 501
+                } else {
+                    XAL_UFLUSH_STATUS_BUSY | 495
+                }
+            },
+            || {
+                clock += 1;
+                clock
+            },
+            || {},
+            deadline_ns,
+        );
+        (done, reads, clock)
+    }
+
+    #[test]
+    fn xal_fb_flush_wait_checks_the_deadline_inside_the_fast_reads() {
+        let n = u64::from(FB_FLUSH_FAST_READS);
+        // Unbounded (stock) callers: the fast reads never touch the clock.
+        assert_eq!(run_xal_flush_wait(n - 1, None), (true, n, 0));
+        // A deadline that has already passed stops after the first busy read plus one final
+        // completion check, instead of spending all fast reads past the budget.
+        assert_eq!(run_xal_flush_wait(u64::MAX, Some(0)), (false, 2, 1));
+        // A flush that completes on that final check still reports success.
+        assert_eq!(run_xal_flush_wait(1, Some(0)), (true, 2, 1));
+        // A deadline reached mid-way through the fast reads stops there (clock reads 1..=5).
+        assert_eq!(run_xal_flush_wait(u64::MAX, Some(5)), (false, 6, 5));
+        // A deadline far away still completes within the fast reads.
+        assert_eq!(run_xal_flush_wait(3, Some(u64::MAX)), (true, 4, 3));
     }
 
     #[test]

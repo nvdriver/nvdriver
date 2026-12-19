@@ -69,6 +69,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
+                extract_function(source, "static void kms_vram_release("),
                 extract_function(source, "static void kms_rm_free("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
@@ -171,7 +172,7 @@ struct nv_rs_modeset_vram_alloc {
 struct nv_rs_kms_memory {
     u64 handle_id; u64 size; u32 page_count;
     u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout;
-    u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
+    u64 vram_offset; u64 vram_token; void *vram_park_desc; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_zap_done;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
     struct list_head bar1_revokers;
@@ -192,7 +193,7 @@ struct nv_rs_kms_mem_entry {
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_open; bool rm_disp_ready; bool hw_channels_ready;
+    bool rm_open; bool rm_disp_ready; bool hw_channels_ready; bool has_parked_vram;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -240,6 +241,8 @@ static int live_rm_mem = 0;
 static int live_rm_ctx = 0;
 static int live_bar1_cookies = 0;
 static int live_vram_tokens = 0;
+static int live_vram_park_descs = 0;
+static int parked_vram_tokens = 0;
 static int bar1_map_calls = 0;
 static int vram_alloc_calls = 0;
 static int gsp_reg_calls = 0;
@@ -414,6 +417,24 @@ static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {
     if (token != 0ULL)
         live_vram_tokens--;
 }
+
+static void *nv_rs_modeset_vram_park_reserve(void) {
+    live_vram_park_descs++;
+    return (void *)(uintptr_t)0x1;
+}
+
+static void nv_rs_modeset_vram_park_discard(void *reserved) {
+    if (reserved != NULL)
+        live_vram_park_descs--;
+}
+
+static void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token, void *reserved) {
+    (void)gpu_id; (void)h_client;
+    if (reserved != NULL)
+        live_vram_park_descs--;
+    if (token != 0ULL)
+        parked_vram_tokens++;
+}
 """
             + "\n"
             + funcs
@@ -545,7 +566,8 @@ int run_tests(void) {
     if (live_bar1_cookies != 0) return 31;
     kms_free_memory(&dev, mem);
     if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 ||
-        live_ida_slots != 0 || live_vram_tokens != 0)
+        live_ida_slots != 0 || live_vram_tokens != 0 ||
+        live_vram_park_descs != 0 || parked_vram_tokens != 0)
         return 32;
 
     /* 7. Blackwell C9+ (window_channel_class >= 0xc97e) + block_linear=1:

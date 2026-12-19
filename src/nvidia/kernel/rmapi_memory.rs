@@ -261,6 +261,7 @@ pub(crate) fn alloc_locked_cmpxchg_u64(
 
 /// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) 32-bit atomic compare-and-swap with
 /// bounded `BUSY_RETRY` backoff. Safe to call without `nv_rs_rmapi_lock`.
+#[allow(dead_code)]
 pub(crate) fn alloc_locked_cmpxchg_u32(
     gpu: u32,
     pages: OsToken,

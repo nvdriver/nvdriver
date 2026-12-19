@@ -414,6 +414,40 @@ impl<A: RmAlloc> Table<A> {
         self.generation = self.generation.wrapping_add(1);
         Some((idx, removed))
     }
+
+    /// Removes all event registrations belonging to `client` whose cached `gpu_id` is in `gpus`
+    /// (used after a partial multi-GPU root free confirms teardown on a subset of GPUs before host
+    /// client destruction completes).
+    pub fn release_client_gpus_with(
+        &mut self,
+        client: u32,
+        gpus: &[u32],
+        mut on_release: impl FnMut(Event),
+    ) -> usize {
+        if gpus.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let len = self.events.len();
+        for idx in 0..len {
+            if let Some(event) = self.events[idx]
+                && event.client == client
+                && gpus.contains(&event.gpu_id)
+            {
+                let _ = self.events.clear_slot(idx);
+                on_release(event);
+                removed += 1;
+            }
+        }
+        if removed != 0 {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        removed
+    }
+
+    pub fn release_client_gpus(&mut self, client: u32, gpus: &[u32]) -> usize {
+        self.release_client_gpus_with(client, gpus, |_| {})
+    }
 }
 
 /// Returns whether an RMAPI escape (and, for `RM_CONTROL` / `RM_VID_HEAP_CONTROL`, its command
@@ -494,6 +528,35 @@ mod tests {
         assert_eq!(release(0), Some((0, 0xe0)));
         assert_eq!(release(1), None);
         assert_eq!(table.events.count(), 1);
+    }
+
+    #[test]
+    fn release_client_gpus_drops_only_matching_client_and_gpu_and_bumps_generation() {
+        let mut table = Table::<DefaultAlloc>::new();
+        for (client, handle, gpu_id) in [(1, 0xe0, 10), (1, 0xe1, 20), (2, 0xe2, 10), (1, 0xe3, 10)]
+        {
+            *table.events.ensure_slot().unwrap() = Some(Event {
+                client,
+                handle,
+                class: CLASS_OS_EVENT,
+                source: 0x50,
+                notify_index: 0x23,
+                record: 1,
+                callback_fn: 0,
+                callback_arg: 0,
+                nonstall: true,
+                gpu_id,
+            });
+        }
+        let gen0 = table.generation;
+        assert_eq!(table.release_client_gpus(1, &[30]), 0);
+        assert_eq!(table.generation, gen0);
+        assert_eq!(table.release_client_gpus(1, &[10]), 2);
+        assert_eq!(table.generation, gen0 + 1);
+        assert!(table.event(1, 0xe0).is_none());
+        assert!(table.event(1, 0xe3).is_none());
+        assert!(table.event(1, 0xe1).is_some());
+        assert!(table.event(2, 0xe2).is_some());
     }
 
     #[test]

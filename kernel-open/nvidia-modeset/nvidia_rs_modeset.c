@@ -67,6 +67,9 @@ extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 				    struct nv_rs_modeset_vram_alloc *out);
 extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
+extern void *nv_rs_modeset_vram_park_reserve(void);
+extern void nv_rs_modeset_vram_park_discard(void *reserved);
+extern void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token, void *reserved);
 extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
 					u64 *out_bar1_phys);
 extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
@@ -912,6 +915,7 @@ struct nv_rs_kms_device {
 	bool is_placeholder;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
+	bool has_parked_vram;
 	/* The core channel object exists, whether or not its initialization
 	 * batch completed.  Teardown must free it either way: leaving it to the
 	 * client cascade is exactly what wedged the display engine. */
@@ -1114,6 +1118,29 @@ static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
 
 	/* 0 = NV_OK, 0x57 = NV_ERR_OBJECT_NOT_FOUND (object already absent). */
 	return st == 0U || st == 0x57U;
+}
+
+static void kms_vram_release(struct nv_rs_kms_device *dev, u64 *token_p,
+			     void **park_desc_p, bool rm_freed)
+{
+	u64 token = token_p ? *token_p : 0ULL;
+	void *park_desc = park_desc_p ? *park_desc_p : NULL;
+
+	if (token_p)
+		*token_p = 0ULL;
+	if (park_desc_p)
+		*park_desc_p = NULL;
+	if (!dev || !token) {
+		nv_rs_modeset_vram_park_discard(park_desc);
+		return;
+	}
+	if (rm_freed || !dev->h_client) {
+		nv_rs_modeset_vram_free(dev->gpu_id, token);
+		nv_rs_modeset_vram_park_discard(park_desc);
+	} else {
+		dev->has_parked_vram = true;
+		nv_rs_modeset_vram_park(dev->gpu_id, dev->h_client, token, park_desc);
+	}
 }
 
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
@@ -2525,9 +2552,9 @@ static bool kms_release_entry_rm_handles(struct nv_rs_kms_device *dev,
 			slot_free_ok = false;
 		}
 	}
-	if (free_vram && dev && entry->mem.vram_token) {
-		nv_rs_modeset_vram_free(dev->gpu_id, entry->mem.vram_token);
-		entry->mem.vram_token = 0;
+	if (free_vram && (entry->mem.vram_token || entry->mem.vram_park_desc)) {
+		kms_vram_release(dev, &entry->mem.vram_token,
+				 &entry->mem.vram_park_desc, slot_free_ok);
 	}
 	if (dev && entry->fb_slot != 0 && slot_free_ok) {
 		ida_free(&dev->fb_slot_ida, entry->fb_slot);
@@ -2981,6 +3008,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				if (dev->win_pb[i].os_handle)
 					nv_rs_modeset_dma_free(&dev->win_pb[i]);
 			}
+			if (dev->has_parked_vram && client_h)
+				nv_rs_modeset_dma_release_client(dev->gpu_id, client_h);
 			spin_lock_irqsave(&dev->retained_mem_lock, flags);
 			list_splice_init(&dev->retained_mem_list, &retained_mem);
 			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
@@ -2996,6 +3025,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 
 			has_unconfirmed = (unquiesced_mask != 0U) ||
 					  (dev->core_pb.os_handle != NULL) ||
+					  dev->has_parked_vram ||
 					  !list_empty(&retained_mem);
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -3679,9 +3709,11 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	if (dev->rm_open && dev->caps.bar1_phys != 0 &&
 	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
 		struct nv_rs_modeset_vram_alloc va;
+		void *park_desc = nv_rs_modeset_vram_park_reserve();
 
 		memset(&va, 0, sizeof(va));
-		if (nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
+		if (park_desc &&
+		    nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
 					     1U | (block_linear ? 2U : 0U),
 					     &va) == 0 && va.size >= aligned_size) {
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
@@ -3696,6 +3728,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			entry->mem.no_scanout = 0;
 			entry->mem.vram_offset = va.vram_offset;
 			entry->mem.vram_token = va.token;
+			entry->mem.vram_park_desc = park_desc;
 			entry->mem.bar1_phys = va.bar1_phys;
 			entry->mem.refcount = 1;
 
@@ -3706,7 +3739,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				bool ctx_freed = true;
 
 				if (slot_id < 0) {
-					nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+					kms_vram_release(dev, &entry->mem.vram_token,
+							 &entry->mem.vram_park_desc, true);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
 					return NULL;
@@ -3734,7 +3768,9 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					if (ctx_freed && mem_freed)
 						ida_free(&dev->fb_slot_ida, slot);
 					entry->fb_slot = 0;
-					nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+					kms_vram_release(dev, &entry->mem.vram_token,
+							 &entry->mem.vram_park_desc,
+							 ctx_freed && mem_freed);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
 					return NULL;
@@ -3746,6 +3782,9 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			mutex_unlock(&nv_rs_kms_lock);
 			return &entry->mem;
 		}
+		if (va.token)
+			nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+		nv_rs_modeset_vram_park_discard(park_desc);
 	}
 
 	entry->mem.pages = kvcalloc(page_count, sizeof(struct page *), GFP_KERNEL);
@@ -7487,12 +7526,14 @@ static void kms_semsurf_rm_callback_ex(void *arg, void *data, u32 h_event,
 	struct nv_rs_kms_semsurf *ss;
 	nv_rs_kms_semsurf_cb_t cb = NULL;
 	void *ctx = NULL;
+	int err = 0;
 	unsigned long flags;
 
 	(void)data;
 	(void)h_event;
 	(void)data_val;
-	(void)status;
+	if (status != 0U)
+		err = (status == 0x65U) ? -ETIMEDOUT : -ENODEV;
 
 	if (!w || !w->ss)
 		return;
@@ -7507,7 +7548,7 @@ static void kms_semsurf_rm_callback_ex(void *arg, void *data, u32 h_event,
 	spin_unlock_irqrestore(&ss->lock, flags);
 
 	if (cb)
-		cb(ctx);
+		cb(ctx, err);
 	kms_semsurf_waiter_put(w);
 }
 
@@ -7632,7 +7673,7 @@ static void kms_semsurf_publish_unlock(struct nv_rs_kms_semsurf *ss, u64 index,
 		list_del_init(&w->link);
 		kms_semsurf_waiter_put(w);
 		if (cb)
-			cb(ctx);
+			cb(ctx, 0);
 	}
 }
 

@@ -852,6 +852,7 @@ pub(crate) const GR_ENGINE_IDS: usize = 0x1a;
 pub(crate) struct DispInstBind {
     pub used: bool,
     pub client: u32,
+    pub device: u32,
     pub ctxdma: u32,
     pub chn_num: u32,
     pub hash_slot: u16,
@@ -2080,9 +2081,18 @@ impl Ga10xGpu {
         function: u32,
         tx_len: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
+        self.rpc_scratch_staged_until(function, tx_len, None)
+    }
+
+    fn rpc_scratch_staged_until(
+        &mut self,
+        function: u32,
+        tx_len: usize,
+        deadline_ns: Option<u64>,
+    ) -> Result<(u32, usize), (i32, bool)> {
         let s = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
         let gsp = unsafe { &mut *self.gsp };
-        gsp.rpc_inplace_staged(function, s, tx_len)
+        gsp.rpc_inplace_staged_until(function, s, tx_len, deadline_ns)
     }
 
     /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`): staged variant returning `Err((errno, published))`
@@ -2154,6 +2164,19 @@ impl Ga10xGpu {
         params: &mut [u8],
         header: ControlHeader,
     ) -> Result<(u32, bool), (i32, bool)> {
+        self.rm_control_with_reply_until(client, object, cmd, params, header, None)
+    }
+
+    #[inline(never)]
+    fn rm_control_with_reply_until(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        header: ControlHeader,
+        deadline_ns: Option<u64>,
+    ) -> Result<(u32, bool), (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
@@ -2163,7 +2186,8 @@ impl Ga10xGpu {
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
+        let (res, n) =
+            self.rpc_scratch_staged_until(function::GSP_RM_CONTROL, h + len, deadline_ns)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
     }
@@ -2228,23 +2252,40 @@ impl Ga10xGpu {
     /// also update `params` on error with `retryTimeMs` / `replyType`; other errors leave `params`
     /// unchanged.
     #[inline(never)]
-    /// Architecture-matched sysmembar flush (`kbusSendSysmembarSingle`):
+    /// Architecture-matched sysmembar flush (`kbusSendSysmembarSingle`), bounded by `deadline_ns`
+    /// when `Some`:
     /// - GH100 / GB100 / GB102 (`SysmembarFlush::GspControl`): GSP internal control
     ///   `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (`0x2080_0a70`, 0-byte payload).
     /// - GB10B / GB10C / GB110 / GB112 / GB20x / GB20B / GB20C / Rubin (`SysmembarFlush::XalUflush`):
     ///   direct XAL UFLUSH ticket pair `0x10f800` / `0x10f804`.
     /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
-    pub fn fb_flush(&mut self) -> Result<(), i32> {
+    pub fn fb_flush_until(&mut self, deadline_ns: Option<u64>) -> Result<(), i32> {
         if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
+            if let Some(deadline) = deadline_ns
+                && crate::ga10x_gsp::now_ns() >= deadline
+            {
+                return Err(crate::ga10x_gsp::ETIMEDOUT);
+            }
             self.mem.drain_bar1_wc();
             let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
-                Ok(0) => Ok(()),
+            return match self.rm_control_with_reply_until(
+                c,
+                s,
+                fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR,
+                &mut [],
+                ControlHeader::Optional,
+                deadline_ns,
+            ) {
+                Ok((0, _)) => Ok(()),
                 Ok(_) => Err(EIO),
-                Err(e) => Err(e),
+                Err((e, _)) => Err(e),
             };
         }
-        self.mem.fb_flush()
+        self.mem.fb_flush_until(deadline_ns)
+    }
+
+    pub fn fb_flush(&mut self) -> Result<(), i32> {
+        self.fb_flush_until(None)
     }
 
     pub fn rm_control(
@@ -2310,7 +2351,9 @@ impl Ga10xGpu {
         Ok(res)
     }
 
-    /// `FREE` (`rpc_free_v03_00`): the RM status.
+    /// `FREE` (`rpc_free_v03_00`): the RM status. Requires a complete 16-byte reply when the
+    /// RPC result is zero so a truncated/header-only reply never reads back the zeroed request
+    /// status as confirmation.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
         let b = self.scratch(FREE_PAYLOAD_BYTES)?;
@@ -2325,7 +2368,32 @@ impl Ga10xGpu {
             return Err(EIO);
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(fw::rd32(b, 12).unwrap_or(0x40))
+        Ok(rm_free_reply_status(res, &b[..n.min(b.len())]))
+    }
+
+    pub fn start_async_rm_free(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<u32, i32> {
+        if self.gsp.is_null() {
+            return Err(ENODEV);
+        }
+        unsafe { &mut *self.gsp }.start_async_rm_free(client, parent, object)
+    }
+
+    pub fn poll_async_rm_free(&mut self, seq: u32) -> crate::ga10x_gsp::AsyncFreePoll {
+        if self.gsp.is_null() {
+            return crate::ga10x_gsp::AsyncFreePoll::Ready(Err(ENODEV));
+        }
+        unsafe { &mut *self.gsp }.poll_async_rm_free(seq)
+    }
+
+    pub fn cancel_async_rm_free(&mut self, seq: u32) {
+        if !self.gsp.is_null() {
+            unsafe { &mut *self.gsp }.cancel_async_rm_free(seq);
+        }
     }
 
     /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
@@ -5205,16 +5273,25 @@ pub(crate) fn visit_bar1_pinned_vram(
     g.dyn_bar1.visit_pinned_vram(visit)
 }
 
-/// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
-pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
+/// `f` on every published GA10x GPU except `skip_gpu_id`, avoiding `&mut` aliasing when the
+/// caller already holds a mutable reference to that GPU (including GPU ID `0`, which is a valid
+/// PCI GPU ID). The caller holds the RM API node's lock (a GPU is freed only under it).
+pub(crate) fn each_active_except(skip_gpu_id: Option<u32>, mut f: impl FnMut(&mut Ga10xGpu)) {
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE {
+        if s.state.load(Ordering::Acquire) == ACTIVE
+            && skip_gpu_id != Some(s.gpu_id.load(Ordering::Relaxed))
+        {
             let p = s.gpu.load(Ordering::Relaxed);
             if !p.is_null() {
                 f(unsafe { &mut *p });
             }
         }
     }
+}
+
+/// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
+pub(crate) fn each_active(f: impl FnMut(&mut Ga10xGpu)) {
+    each_active_except(None, f);
 }
 
 /// Polls live hwmon telemetry for an active GA10x+ GSP-RM GPU. Caller must hold `nv_rs_rmapi_node_lock`.
@@ -5996,6 +6073,23 @@ pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
     quarantine_state(gpu_id) != crate::gsp_bringup::PM_QUARANTINE_NONE
 }
 
+/// Whether any GA10x slot is currently DMA-quarantined.
+pub(crate) fn any_dma_quarantined() -> bool {
+    SLOTS.iter().any(|s| {
+        let state = s.state.load(Ordering::Acquire);
+        state != FREE && (state == BOOTING_SUSPEND_LOST || s.dma_leaked.load(Ordering::Relaxed))
+    })
+}
+
+/// Whether `gpu_id` has an active or in-flight GA10x firmware slot (`BOOTING`/`ACTIVE`/`ENDING`/
+/// `BOOTING_SUSPEND_LOST`).
+pub(crate) fn has_active_slot(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        let state = s.state.load(Ordering::Acquire);
+        state != FREE && state != QUARANTINED && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+    })
+}
+
 /// Caller holds the RM API node lock.
 pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
     let mut drained = true;
@@ -6271,6 +6365,56 @@ mod tests {
             },
         );
         assert_eq!(pd_res, Err((ga10x_gsp::ETIMEDOUT, true)));
+    }
+
+    #[test]
+    fn fb_flush_until_gsp_control_honors_deadline_and_completes_within_budget() {
+        let gpu_id = 0x0002_0006u32;
+        let mut ok_reply = [0u8; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut ok_reply, 8, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR).unwrap();
+        fw::wr32(&mut ok_reply, 12, 0).unwrap();
+
+        // 1. An already-expired deadline returns ETIMEDOUT immediately without sending an RPC.
+        let expired = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(gpu_id, gsp, || {
+                let g = get(gpu_id).unwrap();
+                g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                g.fb_flush_until(Some(crate::ga10x_gsp::now_ns()))
+            })
+        });
+        assert_eq!(expired, Err(ga10x_gsp::ETIMEDOUT));
+
+        // 2. A short future deadline with no GSP reply times out at the caller's deadline
+        // instead of holding the RM lock for the 10 s `RPC_TIMEOUT_MS`.
+        let t0 = crate::ga10x_gsp::now_ns();
+        let timed_out = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(gpu_id, gsp, || {
+                let g = get(gpu_id).unwrap();
+                g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                let deadline = crate::ga10x_gsp::now_ns().saturating_add(500_000);
+                g.fb_flush_until(Some(deadline))
+            })
+        });
+        let elapsed_ns = crate::ga10x_gsp::now_ns().saturating_sub(t0);
+        assert_eq!(timed_out, Err(ga10x_gsp::ETIMEDOUT));
+        assert!(
+            elapsed_ns < 500_000_000,
+            "bounded GspControl flush must return near the 500 us budget, not RPC_TIMEOUT_MS (elapsed={elapsed_ns}ns)"
+        );
+
+        // 3. With a valid reply queued, bounded GspControl flush succeeds cleanly.
+        let ok = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &ok_reply)],
+            |gsp| {
+                with_test_control_gpu(gpu_id, gsp, || {
+                    let g = get(gpu_id).unwrap();
+                    g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                    let deadline = crate::ga10x_gsp::now_ns().saturating_add(500_000_000);
+                    g.fb_flush_until(Some(deadline))
+                })
+            },
+        );
+        assert_eq!(ok, Ok(()));
     }
 
     #[test]
@@ -6551,5 +6695,36 @@ mod tests {
         assert!(PENDING_TGP_OVERFLOW.load(Ordering::Acquire).is_null());
 
         reset_slots_for_test();
+    }
+}
+
+pub(crate) fn rm_free_reply_status(res: u32, reply: &[u8]) -> u32 {
+    if res != 0 {
+        res
+    } else {
+        fw::rd32(reply, 12).unwrap_or(0x40)
+    }
+}
+
+/// `FREE` (`rpc_free_v03_00`) reply validation tests.
+#[cfg(test)]
+mod free_reply_tests {
+    use super::rm_free_reply_status;
+
+    #[test]
+    fn short_zero_rpc_reply_is_unconfirmed_while_complete_reply_reads_status() {
+        let zeroed_scratch = [0u8; 16];
+        // Header-only or truncated reply (< 16 bytes) must not treat request zero as OK.
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..0]), 0x40);
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..12]), 0x40);
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..15]), 0x40);
+        // Complete 16-byte zero-status reply is confirmed OK.
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..16]), 0);
+        // Complete 16-byte error reply returns the firmware RM status.
+        let mut err_reply = [0u8; 16];
+        err_reply[12..16].copy_from_slice(&0x22u32.to_le_bytes());
+        assert_eq!(rm_free_reply_status(0, &err_reply), 0x22);
+        // Non-zero RPC envelope result takes precedence.
+        assert_eq!(rm_free_reply_status(0x65, &zeroed_scratch[..16]), 0x65);
     }
 }

@@ -1901,7 +1901,7 @@ CLOSE_CHANNEL_FIELDS = r"""
     void __iomem *disp_bar0, *disp_fe;
     struct nv_rs_modeset_dma_buf core_pb, notify_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
-    bool rm_disp_ready, core_ch_ready;
+    bool rm_disp_ready, core_ch_ready, has_parked_vram;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
 """
 
@@ -2758,6 +2758,28 @@ int main(void) {{
     assert(nv_rs_retained_dsc_cleanups[0].active &&
            nv_rs_retained_dsc_cleanups[0].sink_mask == 0U &&
            nv_rs_retained_dsc_cleanups[0].power_off_mask == 0x4000U);
+
+    /* Case 6: Parked scanout VRAM token with failed root FREE retains the session even with no
+     * pushbuffer or unquiesced sink, releasing parked VRAM only after confirmed root FREE; a
+     * device with parked VRAM whose root FREE succeeds immediately releases it on close. */
+    released_client = 0U;
+    mock_idle_ok = true;
+    mock_free_nvdisp_st = 0U;
+    mock_free_root_st = 0x56U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    struct nv_rs_kms_device *d6 = make_dev(bar0, &pb);
+    d6->has_parked_vram = true;
+    kms_close_device(d6);
+    assert(released_client == 0U && !list_empty(&nv_rs_retained_session_list));
+    mock_free_root_st = 0U;
+    kms_retire_retained_sessions(0x10U, true);
+    assert(released_client == 0xc1d00000U && list_empty(&nv_rs_retained_session_list));
+
+    released_client = 0U;
+    struct nv_rs_kms_device *d7 = make_dev(bar0, &pb);
+    d7->has_parked_vram = true;
+    kms_close_device(d7);
+    assert(released_client == 0xc1d00000U && list_empty(&nv_rs_retained_session_list));
     return 0;
 }}
 """

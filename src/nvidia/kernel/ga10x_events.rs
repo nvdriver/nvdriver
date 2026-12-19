@@ -423,8 +423,14 @@ impl Events {
 /// Reused both per-GPU inside [`Events`] (for GSP hardware event callbacks) and in the
 /// GPU-independent [`SEMSURF_KCB`] queue (for host-side `0x00da` semaphore surface waiters across
 /// all GPU generations, including GV100, and immune to per-GPU teardown drops).
+#[derive(Clone, Copy)]
+struct KcbSlot {
+    cb: PendingKernelCb,
+    teardown_completion: bool,
+}
+
 pub(crate) struct KcbQueue<const N: usize> {
-    ring: [core::cell::UnsafeCell<PendingKernelCb>; N],
+    ring: [core::cell::UnsafeCell<KcbSlot>; N],
     head: AtomicU32,
     tail: AtomicU32,
     reserved: AtomicU32,
@@ -433,6 +439,7 @@ pub(crate) struct KcbQueue<const N: usize> {
     draining: AtomicBool,
     stopped: AtomicBool,
     exec_active: AtomicBool,
+    exec_teardown: AtomicBool,
     exec_gpu: AtomicU32,
     exec_client: AtomicU32,
     exec_handle: AtomicU32,
@@ -466,17 +473,20 @@ impl<const N: usize> KcbQueue<N> {
     pub(crate) const fn new() -> Self {
         Self {
             ring: [const {
-                core::cell::UnsafeCell::new(PendingKernelCb {
-                    gpu: 0,
-                    client: 0,
-                    class: 0,
-                    h_event: 0,
-                    data: 0,
-                    status: 0,
-                    callback_fn: 0,
-                    callback_arg: 0,
-                    ev_data: [0; 2],
-                    ev_data_words: 0,
+                core::cell::UnsafeCell::new(KcbSlot {
+                    cb: PendingKernelCb {
+                        gpu: 0,
+                        client: 0,
+                        class: 0,
+                        h_event: 0,
+                        data: 0,
+                        status: 0,
+                        callback_fn: 0,
+                        callback_arg: 0,
+                        ev_data: [0; 2],
+                        ev_data_words: 0,
+                    },
+                    teardown_completion: false,
                 })
             }; N],
             head: AtomicU32::new(0),
@@ -487,6 +497,7 @@ impl<const N: usize> KcbQueue<N> {
             draining: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             exec_active: AtomicBool::new(false),
+            exec_teardown: AtomicBool::new(false),
             exec_gpu: AtomicU32::new(0),
             exec_client: AtomicU32::new(0),
             exec_handle: AtomicU32::new(0),
@@ -571,9 +582,7 @@ impl<const N: usize> KcbQueue<N> {
         }
     }
 
-    /// Consumes a previously reserved slot and queues `cb` atomically (`reserved -= 1`, `used += 1`),
-    /// preserving `used + reserved <= N` so delivery cannot fail on a full ring.
-    pub(crate) fn queue_reserved(&self, cb: PendingKernelCb) -> bool {
+    fn queue_reserved_inner(&self, cb: PendingKernelCb, teardown_completion: bool) -> bool {
         let _guard = self.lock_kcb();
         let reserved = self.reserved.load(Ordering::Relaxed);
         if reserved > 0 {
@@ -588,19 +597,33 @@ impl<const N: usize> KcbQueue<N> {
             return false;
         }
         unsafe {
-            *self.ring[(tail as usize) % N].get() = cb;
+            *self.ring[(tail as usize) % N].get() = KcbSlot {
+                cb,
+                teardown_completion,
+            };
         }
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
         true
     }
 
-    /// Queues a `0x78`/`0x7e` kernel callback for post-lock delivery into unreserved capacity.
-    pub(crate) fn queue(&self, cb: PendingKernelCb) -> bool {
-        self.queue_with_reserve(cb, 0)
+    /// Consumes a previously reserved slot and queues `cb` atomically (`reserved -= 1`, `used += 1`),
+    /// preserving `used + reserved <= N` so delivery cannot fail on a full ring.
+    pub(crate) fn queue_reserved(&self, cb: PendingKernelCb) -> bool {
+        self.queue_reserved_inner(cb, false)
     }
 
-    /// Queues `cb` into unreserved capacity while leaving at least `reserve` unreserved slots.
-    pub(crate) fn queue_with_reserve(&self, cb: PendingKernelCb, reserve: usize) -> bool {
+    /// Like [`Self::queue_reserved`], marking `cb` as a GPU-teardown error completion preserved
+    /// across native device-release cancellation while still cancelled by explicit object/client free.
+    pub(crate) fn queue_reserved_teardown(&self, cb: PendingKernelCb) -> bool {
+        self.queue_reserved_inner(cb, true)
+    }
+
+    fn queue_with_reserve_inner(
+        &self,
+        cb: PendingKernelCb,
+        reserve: usize,
+        teardown_completion: bool,
+    ) -> bool {
         let _guard = self.lock_kcb();
         if self.stopped.load(Ordering::Acquire) {
             return false;
@@ -613,23 +636,65 @@ impl<const N: usize> KcbQueue<N> {
             return false;
         }
         unsafe {
-            *self.ring[(tail as usize) % N].get() = cb;
+            *self.ring[(tail as usize) % N].get() = KcbSlot {
+                cb,
+                teardown_completion,
+            };
         }
         self.tail.store(tail.wrapping_add(1), Ordering::Release);
         true
+    }
+
+    /// Queues a `0x78`/`0x7e` kernel callback for post-lock delivery into unreserved capacity.
+    pub(crate) fn queue(&self, cb: PendingKernelCb) -> bool {
+        self.queue_with_reserve_inner(cb, 0, false)
+    }
+
+    /// Like [`Self::queue`], marking `cb` as a GPU-teardown error completion.
+    pub(crate) fn queue_teardown(&self, cb: PendingKernelCb) -> bool {
+        self.queue_with_reserve_inner(cb, 0, true)
+    }
+
+    /// Queues `cb` into unreserved capacity while leaving at least `reserve` unreserved slots.
+    pub(crate) fn queue_with_reserve(&self, cb: PendingKernelCb, reserve: usize) -> bool {
+        self.queue_with_reserve_inner(cb, reserve, false)
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
     pub(crate) fn cancel(&self, client: u32, h_event: u32) {
-        self.cancel_scoped(client, h_event, None);
+        self.cancel_scoped_inner(client, h_event, None, false);
     }
 
     /// Like [`Self::cancel`], but when `gpus` is `Some(authorized)` only cancels and synchronizes
     /// entries whose `gpu` is in `authorized`, preventing cross-owner cancellation on client-ID reuse.
     #[inline(never)]
     pub(crate) fn cancel_scoped(&self, client: u32, h_event: u32, gpus: Option<&[u32]>) {
+        self.cancel_scoped_inner(client, h_event, gpus, false);
+    }
+
+    /// Like [`Self::cancel_scoped`], but preserves queued GPU-teardown error completions so
+    /// native device-release destruction does not suppress error notifications queued by
+    /// `unpublish_fast_semsurf_gpu` before they dispatch outside RM locks.
+    #[inline(never)]
+    pub(crate) fn cancel_scoped_preserving_teardown(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpus: Option<&[u32]>,
+    ) {
+        self.cancel_scoped_inner(client, h_event, gpus, true);
+    }
+
+    #[inline(never)]
+    fn cancel_scoped_inner(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpus: Option<&[u32]>,
+        preserve_teardown: bool,
+    ) {
         let gpu_matches = |gpu: u32| -> bool {
             match gpus {
                 None => true,
@@ -641,28 +706,30 @@ impl<const N: usize> KcbQueue<N> {
         let tail = self.tail.load(Ordering::Relaxed);
         let mut idx = head;
         while idx != tail {
-            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
-            if entry.client == client
-                && (h_event == 0 || entry.h_event == h_event)
-                && gpu_matches(entry.gpu)
+            let slot = unsafe { &mut *self.ring[(idx as usize) % N].get() };
+            if (!preserve_teardown || !slot.teardown_completion)
+                && slot.cb.client == client
+                && (h_event == 0 || slot.cb.h_event == h_event)
+                && gpu_matches(slot.cb.gpu)
             {
-                entry.callback_fn = 0;
+                slot.cb.callback_fn = 0;
             }
             idx = idx.wrapping_add(1);
         }
-        let mut wait = self.exec_active.load(Ordering::Acquire)
-            && self.exec_client.load(Ordering::Relaxed) == client
-            && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-            && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
+        let exec_matches = || {
+            self.exec_active.load(Ordering::Acquire)
+                && (!preserve_teardown || !self.exec_teardown.load(Ordering::Relaxed))
+                && self.exec_client.load(Ordering::Relaxed) == client
+                && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
+                && gpu_matches(self.exec_gpu.load(Ordering::Relaxed))
+        };
+        let mut wait = exec_matches();
         drop(guard);
         let mut spins = 0u32;
         while wait {
             spin_then_sleep_pause(&mut spins);
             let guard = self.lock_kcb();
-            wait = self.exec_active.load(Ordering::Acquire)
-                && self.exec_client.load(Ordering::Relaxed) == client
-                && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-                && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
+            wait = exec_matches();
             drop(guard);
         }
     }
@@ -697,7 +764,8 @@ impl<const N: usize> KcbQueue<N> {
                     drop(guard);
                     break;
                 }
-                let cb = unsafe { *self.ring[(head as usize) % N].get() };
+                let slot = unsafe { *self.ring[(head as usize) % N].get() };
+                let cb = slot.cb;
                 self.head.store(head.wrapping_add(1), Ordering::Release);
                 if cb.callback_fn == 0 {
                     drop(guard);
@@ -706,6 +774,8 @@ impl<const N: usize> KcbQueue<N> {
                 self.exec_gpu.store(cb.gpu, Ordering::Relaxed);
                 self.exec_client.store(cb.client, Ordering::Relaxed);
                 self.exec_handle.store(cb.h_event, Ordering::Relaxed);
+                self.exec_teardown
+                    .store(slot.teardown_completion, Ordering::Relaxed);
                 self.exec_active.store(true, Ordering::Release);
                 drop(guard);
                 unsafe {
@@ -1373,31 +1443,31 @@ pub(crate) fn retry(
                 post_now(e.gpu.load(Ordering::Relaxed), p);
                 e.posts.fetch_add(1, Ordering::Relaxed);
             }
-            let pm = e.take_pending_modeset();
-            if (pm.vblank_heads != 0
-                || pm.plug_mask != 0
-                || pm.unplug_mask != 0
-                || e.has_pending_kcb())
-                && modeset_n < modeset_out.len()
-            {
-                modeset_out[modeset_n] = pm;
-                modeset_n += 1;
-            }
         } else {
+            if g.has_pending_gsp_msgq() || g.has_posted_events() {
+                // Even when event IRQs are not armed (no event registrations or IRQ arming failed),
+                // service unread GSP status records (e.g. deferred GMCAPI `EXEC_HS_BINARY`) and
+                // drain software-posted events.
+                post_now(g.gpu_id, 1 << SLOT_GSP);
+            }
             if crate::gsp_route::has_deferred_kcbs(g.gpu_id)
                 && !crate::gsp_route::flush_deferred_kcbs(g, g.gpu_id)
             {
                 unsafe { nv_rs_rmapi_engine_events_later() };
             }
-            if e.has_pending_kcb() && modeset_n < modeset_out.len() {
-                modeset_out[modeset_n] = PendingModeset {
-                    gpu_id: g.gpu_id,
-                    vblank_heads: 0,
-                    plug_mask: 0,
-                    unplug_mask: 0,
-                };
-                modeset_n += 1;
-            }
+        }
+        let mut pm = e.take_pending_modeset();
+        if pm.gpu_id == 0 {
+            pm.gpu_id = g.gpu_id;
+        }
+        if (pm.vblank_heads != 0
+            || pm.plug_mask != 0
+            || pm.unplug_mask != 0
+            || e.has_pending_kcb())
+            && modeset_n < modeset_out.len()
+        {
+            modeset_out[modeset_n] = pm;
+            modeset_n += 1;
         }
     });
     for (idx, cell) in GSP_EVENTS.0.iter().enumerate() {
