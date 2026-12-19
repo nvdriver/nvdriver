@@ -743,8 +743,8 @@ impl Ga10xGpu {
             ) {
                 let req_gpc = if need_gpc { gpc_mhz } else { 0 };
                 let req_mem = if need_mem { mem_mhz } else { 0 };
-                let force_gpc_zero = need_gpc && gpc_mhz == 0;
-                let force_mem_zero = need_mem && mem_mhz == 0;
+                let force_gpc_zero = need_gpc && self.clk_gpc_tracker.is_owned();
+                let force_mem_zero = need_mem && self.clk_mem_tracker.is_owned();
                 let applied = co::patch_control_offsets_with_reset(
                     &domains,
                     buf,
@@ -788,11 +788,14 @@ impl Ga10xGpu {
                     let st = match res {
                         Ok(0) => {
                             if (patched & CLK_DOMAIN_GPC_BIT) != 0 {
-                                self.clk_gpc_tracker.record_confirmed(gpc_mhz, applied.gpc_khz);
+                                let eff_gpc_mhz = if applied.gpc_khz == 0 { 0 } else { gpc_mhz };
+                                self.clk_gpc_tracker
+                                    .record_confirmed(eff_gpc_mhz, applied.gpc_khz);
                             }
                             if (patched & CLK_DOMAIN_MEM_BIT) != 0 {
+                                let eff_mem_mhz = if applied.mclk_khz == 0 { 0 } else { mem_mhz };
                                 self.clk_mem_tracker
-                                    .record_confirmed(mem_mhz, applied.mclk_khz);
+                                    .record_confirmed(eff_mem_mhz, applied.mclk_khz);
                             }
                             self.rm_ctrl_cache.invalidate_large(0x2080_a026);
                             completed = true;

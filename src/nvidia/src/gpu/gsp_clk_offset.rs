@@ -211,7 +211,7 @@ pub fn patch_control_offsets_with_reset(
             let idx = usize::from(gpc.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
                 let khz = gpc.clamp_khz(i64::from(gpc_offset_mhz).saturating_mul(1000));
-                if khz != 0 || (force_gpc_zero && gpc_offset_mhz == 0) {
+                if khz != 0 || force_gpc_zero {
                     set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
                     out.gpc_khz = khz;
                     out.patched_mask |= 1;
@@ -224,7 +224,7 @@ pub fn patch_control_offsets_with_reset(
             let idx = usize::from(mclk.index);
             if idx < MAX_DOMAINS && (prog_mask & (1u32 << idx)) != 0 {
                 let khz = mclk.clamp_khz(i64::from(mem_offset_mhz).saturating_mul(500));
-                if khz != 0 || (force_mem_zero && mem_offset_mhz == 0) {
+                if khz != 0 || force_mem_zero {
                     set::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08, khz as u32);
                     out.mclk_khz = khz;
                     out.patched_mask |= 2;
@@ -800,5 +800,37 @@ mod tests {
         assert!(!t.external_delta_changes_domain(999_000));
         t.record_confirmed(0, 0);
         assert!(!t.is_owned());
+    }
+
+    #[test]
+    fn clamped_to_zero_update_patches_zero_when_domain_was_owned() {
+        // Asymmetric VBIOS bounds [-200 MHz, 0 MHz] on GPC and MCLK.
+        let mut info = rtx4060_info_fixture();
+        set::u32(&mut info, 0x18, 0); // GPC max_khz = 0
+        set::u32(&mut info, 0x1c, (-200_000i32) as u32); // GPC min_khz = -200_000
+        set::u32(&mut info, 0x34, 0); // MCLK max_khz = 0
+        set::u32(&mut info, 0x38, (-200_000i32) as u32); // MCLK min_khz = -200_000
+        let domains = parse_prog_domains(&info).expect("valid asymmetric bounds");
+
+        // Pre-populate control reply with previously active -100 MHz offsets.
+        let mut ctrl = rtx4060_ctrl_fixture();
+        set::u32(&mut ctrl, 0x0010, (-100_000i32) as u32);
+        set::u32(&mut ctrl, 0x0040, (-50_000i32) as u32);
+
+        // Requesting +100 MHz clamps to 0 kHz; with force_*_zero (domain previously owned),
+        // both domains must be patched explicitly back to 0 rather than leaving -100 MHz active.
+        let applied = patch_control_offsets_with_reset(&domains, &mut ctrl, 100, 100, true, true);
+        assert_eq!(applied.patched_mask, 3);
+        assert_eq!(applied.gpc_khz, 0);
+        assert_eq!(applied.mclk_khz, 0);
+        assert_eq!(get::u32(&ctrl, 0x0010), Some(0));
+        assert_eq!(get::u32(&ctrl, 0x0040), Some(0));
+
+        // Without prior ownership (force_*_zero = false), clamping +100 MHz to 0 stays a no-op.
+        let mut ctrl2 = rtx4060_ctrl_fixture();
+        set::u32(&mut ctrl2, 0x0010, (-100_000i32) as u32);
+        let noop = patch_control_offsets_with_reset(&domains, &mut ctrl2, 100, 100, false, false);
+        assert_eq!(noop.patched_mask, 0);
+        assert_eq!(get::u32(&ctrl2, 0x0010), Some((-100_000i32) as u32));
     }
 }
