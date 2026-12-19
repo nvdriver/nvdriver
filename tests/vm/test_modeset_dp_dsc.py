@@ -1948,9 +1948,6 @@ static void kms_detach_mem_list_gpu_locked(struct nv_rs_kms_device *dev) {
 static void kms_release_detached_sysmem_dma(struct nv_rs_kms_device *dev) {
     (void)dev;
 }
-static void *kms_alloc_remove_retention(void) {
-    return calloc(1, sizeof(struct nv_rs_kms_retained_session));
-}
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
     assert(gpu == 0x10U);
@@ -3336,6 +3333,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {extract_function(source, "static void kms_map_disp_bar0(")}
 {open_fn}
 {close_fn}
+{extract_function(source, "static struct nv_rs_kms_device *kms_dev_get(")}
 {set_dpy_attr_fn}
 
 static void *closer_thread(void *arg) {{
