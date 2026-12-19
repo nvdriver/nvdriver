@@ -11,6 +11,46 @@ unsafe extern "C" {
         status: *mut u32,
     ) -> i32;
 }
+
+/// Outcome of a single ACPI `_ROM` chunk read via [`read_acpi_rom_chunk`].
+#[allow(dead_code)] // unused in `tests/rom-fw-mock` which includes `rom_acquire.rs` directly
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcpiRomReadError {
+    /// Transport or PCI device error (`rc != 0`, e.g. `-ENODEV` on removal).
+    Transport(i32),
+    /// ACPI `_ROM` returned a non-zero `NvStatus` (`0xffff` `NV_ERR_GENERIC` for
+    /// short reads / `_ROM` evaluation failures / malformed output per stock
+    /// `_nv049576rm`, `0x1f` missing handle / invalid argument, `0x3d` invalid
+    /// pointer, `0x56` unsupported or atomic context).
+    Status(u32),
+}
+
+/// Shared wrapper over `nv_rs_rom_acpi_read` (single `extern "C"` declaration).
+///
+/// # Safety
+/// `pci` must be a valid `nv_rs_pci` token owned by the caller (or null, which
+/// `nv_rs_rom_acpi_read` rejects with `-ENODEV`).
+#[allow(dead_code)] // unused in `tests/rom-fw-mock` which includes `rom_acquire.rs` directly
+pub(crate) unsafe fn read_acpi_rom_chunk(
+    pci: *mut c_void,
+    offset: u32,
+    dst: &mut [u8],
+) -> Result<(), AcpiRomReadError> {
+    let len = u32::try_from(dst.len()).map_err(|_| AcpiRomReadError::Transport(-22))?;
+    if len > 4096 {
+        return Err(AcpiRomReadError::Status(0x1f));
+    }
+    let mut status = 0xffffu32;
+    // SAFETY: caller upholds `pci` ownership and `dst` is writable for `len` bytes.
+    let rc = unsafe { nv_rs_rom_acpi_read(pci, offset, len, dst.as_mut_ptr().cast(), &mut status) };
+    if rc != 0 {
+        return Err(AcpiRomReadError::Transport(rc));
+    }
+    if status != 0 {
+        return Err(AcpiRomReadError::Status(status));
+    }
+    Ok(())
+}
 struct Acpi<'a> {
     gpu: &'a GpuLease,
     pci: *mut c_void,
