@@ -3403,6 +3403,59 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 self.assertEqual(scan.call_count, scans)
                 self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "vfio-pci")
 
+    def test_a_cancel_during_the_recheck_still_blocks_the_unbind(self) -> None:
+        # The recheck is not instantaneous: a SIGINT that arrives while it runs must be seen before
+        # the first device write, not only at the next device (the finish-current-device rule).
+        with tempfile.TemporaryDirectory() as td:
+            bdf = "0000:01:00.0"
+            sysfs, dev = self._sysfs_with_driver(td, bdf, "nvidia")
+            calls: list = []
+            flag = vfio.SignalFlag()
+
+            def fake_sh(cmd, **_k):
+                calls.append(cmd)
+                if cmd.endswith("/unbind"):
+                    (dev / "driver").unlink()
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            def scan(_bdf, **_k):  # the operator cancels while the scan is walking /proc
+                flag.signum = signal.SIGINT
+
+            with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(
+                    vfio, "validate_vfio_targets", lambda *a, **k: [[bdf]]), mock.patch.object(
+                    vfio, "check_no_active_gpu_clients", scan):
+                with self.assertRaises(vfio.Interrupted):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, flag=flag)
+            self.assertFalse([c for c in calls if c.endswith("/unbind")], calls)
+            self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "nvidia")
+
+    def test_an_oops_during_the_recheck_still_blocks_the_unbind(self) -> None:
+        # Same window for the host taint: an oops that lands during the scan must stop GPU work before
+        # the unbind, because the check above the scan already ran against a healthy host.
+        with tempfile.TemporaryDirectory() as td:
+            bdf = "0000:01:00.0"
+            sysfs, dev = self._sysfs_with_driver(td, bdf, "nvidia")
+            taint = Path(td) / "taint"
+            taint.write_text("0\n")
+            calls: list = []
+
+            def fake_sh(cmd, **_k):
+                calls.append(cmd)
+                if cmd.endswith("/unbind"):
+                    (dev / "driver").unlink()
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            def scan(_bdf, **_k):  # another host operation oopses during the scan
+                taint.write_text("128\n")
+
+            with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(
+                    vfio, "validate_vfio_targets", lambda *a, **k: [[bdf]]), mock.patch.object(
+                    vfio, "check_no_active_gpu_clients", scan):
+                with self.assertRaisesRegex(RuntimeError, "oops taint"):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, taint_file=taint)
+            self.assertFalse([c for c in calls if c.endswith("/unbind")], calls)
+            self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "nvidia")
+
     def test_a_failing_modprobe_leaves_every_card_on_its_host_driver(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)

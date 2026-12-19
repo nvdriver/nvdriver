@@ -806,9 +806,10 @@ def ensure_all_vfio_bound(
     Once PCI writes start, the current device is finished before the next device's signal check. A device
     still bound to stock `nvidia` is rechecked for active clients immediately before its unbind, so a
     client that appears after `validate_vfio_targets` blocks that write (`force_unbind` skips the recheck,
-    as it skips the validation scan). `record` receives {bdf, before, after} per device (appended before
-    the switch, `after` filled when it ends), which the report publishes. Nothing is ever rebound to the
-    old driver."""
+    as it skips the validation scan); the signal flag and the host taint are read again after that
+    scan, so a cancel or an oops during it also blocks the write. `record` receives {bdf, before,
+    after} per device (appended before the switch, `after` filled when it ends), which the report
+    publishes. Nothing is ever rebound to the old driver."""
     plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs)
     separate_audio = {aud for bdf, aud in (audio_bdfs or {}).items()
                       if not (sys_root / "bus/pci/devices" / bdf / "iommu_group/devices" / aud).exists()}
@@ -855,6 +856,13 @@ def ensure_all_vfio_bound(
                         # after it and before this write, and stock nv_pci_remove() then waits
                         # forever on the host. Recheck immediately before the unbind (#1691).
                         check_no_active_gpu_clients(dev, sys_root=sys_root)
+                        # The recheck walks /proc and can take a while, so a cancel or an oops that
+                        # happens during it must still stop the switch before the first device write;
+                        # the checks above it are already stale by then (#1691 review).
+                        if flag is not None:
+                            flag.check()
+                        if taint_file is not None:
+                            check_oops_taint(taint_file, f"unbinding {dev}", record)
                     sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
                     if taint_file is not None:  # the unbind itself may have oopsed: no further write to this device
                         check_oops_taint(taint_file, f"writing driver_override of {dev}", record)
