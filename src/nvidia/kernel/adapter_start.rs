@@ -1956,6 +1956,12 @@ fn prepare_legacy_acr_hs_image(
     {
         return Err(-22);
     }
+    // `run_legacy_acr_hs_falcon` starts execution at `BOOTVEC = 0`; require at least one
+    // uploaded IMEM code section covering vector 0 (`off == 0 && sz >= 4`) before PMU reset.
+    let covers_bootvec = |off: usize, sz: usize| -> bool { off == 0 && sz >= 4 };
+    if !covers_bootvec(os_code_off, os_code_sz) && !covers_bootvec(app_code_off, app_code_sz) {
+        return Err(-22);
+    }
 
     // Patch 16-byte HS signature (prod tag 0x3d when SCP debug-mode bit is clear, else dbg 0x39).
     // `NV_PPWR_PMU_SCP_CTL_STAT` is `0x10ac08` (`firmware_signature::read_debug_fuse`), NOT `base + 0x1008`.
@@ -3874,21 +3880,26 @@ fn gm200_boot_acr_and_fecs(
         unsafe { nv_rs_os_busy_us(20) };
     }
 
-    // If WPR1 is already locked from a prior unclean session, unlock and verify it first via ACR unload.
-    // Mark `*wpr1_locked = true` on either a locked region or unreadable WPR1 bounds so a stale-lock
-    // recovery error or unreadable state never falls through to generic runtime activation.
+    // If prior ACR recovery is still pending or WPR1 is already locked from a prior unclean
+    // session, run verified ACR unload BEFORE writing shadow VRAM so quiescence is confirmed
+    // before any new upload. Do not mark `*wpr1_locked` when a fresh open's WPR1 probe fails
+    // before any ACR start attempt and no prior recovery is pending.
+    let prior_recovery_pending = gm200_acr_recovery_pending(pci);
     let stale_wpr1_locked = match gm200_read_wpr1_locked(guard) {
         Ok(locked) => locked,
         Err(err) => {
-            *wpr1_locked = true;
+            if prior_recovery_pending {
+                *wpr1_locked = true;
+            }
             return Err(err);
         }
     };
-    if stale_wpr1_locked {
+    if prior_recovery_pending || stale_wpr1_locked {
         *wpr1_locked = true;
         *acr_falcon_halted = false;
         let outcome = gm200_acr_unload_verified(pci, guard, pack, Some(acr_scratch))?;
         *acr_falcon_halted = true;
+        gm200_clear_acr_recovery_pending(pci);
         match outcome {
             AcrUnloadOutcome::Unlocked => {
                 *wpr1_locked = false;
@@ -5112,6 +5123,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     if gm200_wpr1_locked {
                         if gm200_acr_halted && gm200_read_wpr1_locked(&mut guard) == Ok(false) {
                             gm200_wpr1_locked = false;
+                            gm200_clear_acr_recovery_pending(pci);
                         } else {
                             match gm200_acr_unload_verified(
                                 pci,
@@ -5121,8 +5133,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             ) {
                                 Ok(AcrUnloadOutcome::Unlocked) => {
                                     gm200_wpr1_locked = false;
+                                    gm200_clear_acr_recovery_pending(pci);
                                 }
                                 Ok(AcrUnloadOutcome::RemainsLockedDesktop) => {
+                                    gm200_clear_acr_recovery_pending(pci);
                                     unsafe {
                                         nv_rs_bringup_note(
                                             pci,
@@ -5132,6 +5146,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     }
                                 }
                                 Err(uerr) => {
+                                    gm200_set_acr_recovery_pending(pci);
                                     unsafe {
                                         nv_rs_bringup_note(
                                             pci,
@@ -5146,6 +5161,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     return Err(err);
                 }
             }
+        }
+        if profile.id == ChipId::Gm200 && !runtime && gm200_acr_recovery_pending(pci) {
+            return Err(-16);
         }
 
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
@@ -5326,6 +5344,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if gm200_wpr1_locked {
                     if !crate::rmapi_node::is_engine_retired(pci) {
                         // Do not reset PMU via ACR unload while engine retirement is unconfirmed.
+                        gm200_set_acr_recovery_pending(pci);
                         nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, (-16i32) as u32);
                     } else {
                         let unload_res = match &legacy_fw {
@@ -5343,12 +5362,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         };
                         match unload_res {
                             Ok(AcrUnloadOutcome::Unlocked) => {
+                                gm200_clear_acr_recovery_pending(pci);
                                 nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, 0);
                             }
                             Ok(AcrUnloadOutcome::RemainsLockedDesktop) => {
+                                gm200_clear_acr_recovery_pending(pci);
                                 nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, 0x1f);
                             }
                             Err(e) => {
+                                gm200_set_acr_recovery_pending(pci);
                                 nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, e as u32);
                             }
                         }
@@ -5462,6 +5484,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let mut unload_err: Option<i32> = None;
             if gm200_wpr1_locked {
                 if let Err(ret_err) = retired {
+                    gm200_set_acr_recovery_pending(pci);
                     nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, ret_err as u32);
                 } else {
                     let res = match &legacy_fw {
@@ -5478,13 +5501,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         Err(_) => Err(-2),
                     };
                     match res {
-                        Ok(AcrUnloadOutcome::Unlocked) => {}
+                        Ok(AcrUnloadOutcome::Unlocked) => {
+                            gm200_clear_acr_recovery_pending(pci);
+                        }
                         Ok(AcrUnloadOutcome::RemainsLockedDesktop) => {
                             // Desktop GM200 (`BAR0[0x12e0]` bit 1 == 0): `0x1140bb8` halts with
                             // `mb0 == 0x1f` without unlocking WPR1; subsequent HS Level-3 `ACR_LOAD`
                             // re-authenticates WPR1 cleanly.
+                            gm200_clear_acr_recovery_pending(pci);
                         }
                         Err(e) => {
+                            gm200_set_acr_recovery_pending(pci);
                             unload_err = Some(e);
                         }
                     }
@@ -5657,6 +5684,76 @@ const EMPTY_RETAINED_GDDR5X: RetainedGddr5xBaseline = RetainedGddr5xBaseline {
 };
 
 static RETAINED_GDDR5X_BASELINES: [RetainedGddr5xBaseline; 16] = [EMPTY_RETAINED_GDDR5X; 16];
+
+/// Per-GPU GM200 ACR quiescence recovery obligation: set when an ACR `STARTCPU` was attempted
+/// and rollback/teardown could not confirm Falcon quiescence, and cleared only after verified
+/// ACR unload (or confirmed halted + unlocked WPR1) succeeds on a subsequent open/rollback.
+static GM200_ACR_RECOVERY_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static GM200_ACR_RECOVERY_KEYS: [core::sync::atomic::AtomicU64; 16] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+static GM200_ACR_RECOVERY_OVERFLOW: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn lock_gm200_acr_recovery() {
+    use core::sync::atomic::Ordering;
+    while GM200_ACR_RECOVERY_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_gm200_acr_recovery() {
+    GM200_ACR_RECOVERY_LOCK.store(false, core::sync::atomic::Ordering::Release);
+}
+
+fn gm200_acr_recovery_pending(pci: *mut core::ffi::c_void) -> bool {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    lock_gm200_acr_recovery();
+    let pending = GM200_ACR_RECOVERY_OVERFLOW.load(Ordering::Relaxed)
+        || GM200_ACR_RECOVERY_KEYS
+            .iter()
+            .any(|slot| slot.load(Ordering::Relaxed) == key);
+    unlock_gm200_acr_recovery();
+    pending
+}
+
+fn gm200_set_acr_recovery_pending(pci: *mut core::ffi::c_void) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    lock_gm200_acr_recovery();
+    let mut placed = GM200_ACR_RECOVERY_KEYS
+        .iter()
+        .any(|slot| slot.load(Ordering::Relaxed) == key);
+    if !placed {
+        for slot in GM200_ACR_RECOVERY_KEYS.iter() {
+            if slot.load(Ordering::Relaxed) == 0 {
+                slot.store(key, Ordering::Relaxed);
+                placed = true;
+                break;
+            }
+        }
+    }
+    if !placed {
+        GM200_ACR_RECOVERY_OVERFLOW.store(true, Ordering::Relaxed);
+    }
+    unlock_gm200_acr_recovery();
+}
+
+fn gm200_clear_acr_recovery_pending(pci: *mut core::ffi::c_void) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    lock_gm200_acr_recovery();
+    for slot in GM200_ACR_RECOVERY_KEYS.iter() {
+        if slot.load(Ordering::Relaxed) == key {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+    unlock_gm200_acr_recovery();
+}
 
 fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {
     let mut dom = 0u16;
