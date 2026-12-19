@@ -101,6 +101,99 @@ class ProcfsParams(unittest.TestCase):
         self.assertNotIn(".mode = 0666", uvm_src)
         self.assertNotIn(".mode  = 0666", modeset_src)
 
+    def _run_bind_dev_nodes(self, params_text):
+        bash = shutil.which("bash")
+        if bash is None or not Path("/dev/null").is_char_device():
+            self.skipTest("bash or /dev/null char device not available")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("dev", "sys/module/nvidia_rs", "proc/driver/nvidia", "bin"):
+                (root / name).mkdir(parents=True)
+            (root / "dev/nvidia-rs-rmapi-ctl").write_text("")
+            (root / "dev/nvidia-rs-rmapi-gpu0").write_text("")
+            (root / "dev/nvidia0").write_text("")
+            (root / "proc/devices").write_text(
+                "Character devices:\n195 nvidia-ctl\n195 nvidia-gpu\nBlock devices:\n"
+            )
+            if params_text is not None:
+                (root / "proc/driver/nvidia/params").write_text(params_text)
+            source = (ROOT / "tools/bind_dev_nodes.sh").read_text(encoding="utf-8")
+            for name in ("dev", "sys", "proc"):
+                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = source.replace("/.dockerenv", f"{root}/.dockerenv").replace(
+                "/run/.containerenv", f"{root}/run/.containerenv"
+            )
+            # Regular files stand in for char devices so pre-existing non-symlink nodes are exercised.
+            source = source.replace(" -c ", " -f ")
+            script = root / "bind_dev_nodes.sh"
+            script.write_text(source, encoding="utf-8")
+            log = root / "commands.log"
+            for name in ("mknod", "chmod", "chown", "mountpoint", "mount", "umount", "rm", "mkdir"):
+                cmd = root / "bin" / name
+                status = 1 if name == "mountpoint" else 0
+                cmd.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
+                    f'exit {status}\n',
+                    encoding="utf-8",
+                )
+                cmd.chmod(0o755)
+            stat_cmd = root / "bin/stat"
+            stat_cmd.write_text(
+                '#!/bin/sh\n'
+                'case "$*" in\n'
+                '  *"/dev/nvidia0"*) echo "c3:0" ;;\n'
+                '  *) exit 1 ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            stat_cmd.chmod(0o755)
+            for name in ("grep", "awk"):
+                real = shutil.which(name)
+                if real is None:
+                    self.skipTest(f"{name} not available")
+                (root / "bin" / name).symlink_to(real)
+            env = {
+                "PATH": str(root / "bin"),
+                "NODE_COMMAND_LOG": str(log),
+            }
+            proc = subprocess.run(
+                [bash, str(script), "--bind"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            return proc, lines, root
+
+    def test_bind_dev_nodes_applies_configured_device_file_policy(self):
+        proc, lines, root = self._run_bind_dev_nodes(
+            "ModifyDeviceFiles: 0\nDeviceFileUID: 1000\nDeviceFileGID: 44\nDeviceFileMode: 432\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ctl = f"{root}/dev/nvidiactl"
+        gpu0 = f"{root}/dev/nvidia0"
+        self.assertIn(f"mknod -m 0000 {ctl} c 195 255", lines)
+        self.assertNotIn(f"mknod -m 666 {ctl} c 195 255", lines)
+        self.assertIn(f"chmod 0000 {ctl}", lines)
+        self.assertIn(f"chown --no-dereference 1000:44 {ctl}", lines)
+        self.assertIn(f"chmod 0660 {ctl}", lines)
+        # Pre-existing /dev/nvidia0 is not recreated via mknod, yet still receives policy.
+        self.assertNotIn(f"mknod -m 0000 {gpu0} c 195 0", lines)
+        self.assertIn(f"chmod 0000 {gpu0}", lines)
+        self.assertIn(f"chown --no-dereference 1000:44 {gpu0}", lines)
+        self.assertIn(f"chmod 0660 {gpu0}", lines)
+
+    def test_bind_dev_nodes_fails_closed_on_malformed_params(self):
+        for bad in (
+            "DeviceFileUID: 1000\nDeviceFileGID: 44\n",
+            "DeviceFileUID: 4294967296\nDeviceFileGID: 0\nDeviceFileMode: 438\n",
+        ):
+            proc, lines, _ = self._run_bind_dev_nodes(bad)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(lines, [])
+
 
 if __name__ == "__main__":
     unittest.main()

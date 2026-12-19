@@ -112,6 +112,59 @@ stock_nvidia_modeset_loaded() {
     [ -d /sys/module/nvidia_modeset ] && [ ! /sys/module/nvidia_modeset -ef /sys/module/nvidia_rs_modeset ]
 }
 
+DEVFILE_UID=0
+DEVFILE_GID=0
+DEVFILE_MODE_OCT="0666"
+
+is_u32_dec() {
+    local v="$1"
+    [[ "$v" =~ ^[0-9]+$ ]] || return 1
+    v="${v#"${v%%[!0]*}"}"
+    [ -n "$v" ] || return 0
+    [ "${#v}" -lt 10 ] && return 0
+    [ "${#v}" -eq 10 ] && [[ ! "$v" > "4294967295" ]]
+}
+
+load_devnode_policy() {
+    local params="/proc/driver/nvidia/params"
+    local uid="" gid="" mode_dec="" key val
+    DEVFILE_UID=0
+    DEVFILE_GID=0
+    DEVFILE_MODE_OCT="0666"
+    if [ ! -e "$params" ]; then
+        return 0
+    fi
+    if [ ! -r "$params" ]; then
+        echo "ABORT: cannot read ${params} for device-file policy." >&2
+        return 1
+    fi
+    while IFS=: read -r key val; do
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        case "$key" in
+            DeviceFileUID)  uid="$val" ;;
+            DeviceFileGID)  gid="$val" ;;
+            DeviceFileMode) mode_dec="$val" ;;
+        esac
+    done < "$params"
+    if ! is_u32_dec "$uid" || ! is_u32_dec "$gid" || ! is_u32_dec "$mode_dec"; then
+        echo "ABORT: incomplete or invalid DeviceFile policy in ${params}." >&2
+        return 1
+    fi
+    DEVFILE_UID="$(( 10#$uid ))"
+    DEVFILE_GID="$(( 10#$gid ))"
+    # Match kernel nv_rs_devnode_initial_mode masking: keep only rw bits (0666).
+    DEVFILE_MODE_OCT=$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")
+}
+
+apply_devnode_policy() {
+    local dst="$1"
+    # Drop access before chown so there is no window where a stale mode exposes the node.
+    chmod 0000 "$dst"
+    chown --no-dereference "${DEVFILE_UID}:${DEVFILE_GID}" "$dst"
+    chmod "$DEVFILE_MODE_OCT" "$dst"
+}
+
 unbind_one() {
     local dst="$1"
     if mountpoint -q "$dst" 2>/dev/null; then
@@ -175,6 +228,7 @@ case "$MODE" in
             echo "ABORT: /dev/nvidia-rs-rmapi-ctl not found (is nvidia_rs loaded?)." >&2
             exit 1
         fi
+        load_devnode_policy || exit 1
         # When nvidia_rs registered major 195 directly (stock nvidia.ko unloaded),
         # /dev/nvidiactl (195:255) and /dev/nvidia0 (195:0) already route to nvidia_rs;
         # do not shadow them with misc (major 10) nodes because libnvidia-ml checks major==195.
@@ -184,8 +238,9 @@ case "$MODE" in
                     umount /dev/nvidiactl
                 fi
                 rm -f /dev/nvidiactl
-                mknod -m 666 /dev/nvidiactl c 195 255
+                mknod -m 0000 /dev/nvidiactl c 195 255
             fi
+            apply_devnode_policy /dev/nvidiactl
         elif selected nvidiactl; then
             bind_one /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl || record_alias_failure
         fi
@@ -213,8 +268,9 @@ case "$MODE" in
                         umount "$dst"
                     fi
                     rm -f "$dst"
-                    mknod -m 666 "$dst" c 195 "$idx"
+                    mknod -m 0000 "$dst" c 195 "$idx"
                 fi
+                apply_devnode_policy "$dst"
             done
         else
             for src in "${gpu_sources[@]}"; do
