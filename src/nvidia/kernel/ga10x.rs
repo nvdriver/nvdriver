@@ -2303,7 +2303,8 @@ impl Ga10xGpu {
         if hdr.memory != 0 {
             crate::ga10x_objects::reconcile_retained_vas(self, hdr.client, hdr.memory)?;
         }
-        let len = nv_rs_core::gpu::gsp_rpc::ALLOC_MEMORY_HEADER_BYTES + 8;
+        let hdr_bytes = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader::wire_header_bytes();
+        let len = hdr_bytes + 8;
         let b = self.scratch(len)?;
         hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
         let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
