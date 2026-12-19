@@ -198,46 +198,14 @@ fn rd32(b: &[u8], off: usize) -> Result<u32, Error> {
     crate::le::get::u32(b, off).ok_or(Error::Truncated)
 }
 
-/// Computes `(image0_len, uefi_skip)` from PCI expansion ROM headers (`_nv059989rm`).
+/// Computes `(image0_len, uefi_skip)` using the shared PCI/NPDE expansion ROM
+/// walker (`rom_validate::walk_expansion_rom`, `_nv059989rm`) so capture
+/// validation and Devinit offset translation agree on NPDE strides and UEFI skips.
 /// Logical offsets `< image0_len` live in image 0; logical offsets `>= image0_len`
 /// live in the NVIDIA firmware image after any UEFI (`code_type == 3`) image.
 fn expansion_rom_map(rom: &[u8]) -> (usize, usize) {
-    let mut off = 0usize;
-    let mut img0_len = 0usize;
-    let mut uefi_skip = 0usize;
-    let mut idx = 0usize;
-    while off.checked_add(0x1a).is_some_and(|e| e <= rom.len())
-        && rom[off] == 0x55
-        && rom[off + 1] == 0xaa
-    {
-        let pcir_rel = match rd16(rom, off + 0x18) {
-            Ok(v) => v as usize,
-            Err(_) => break,
-        };
-        let Some(pcir) = off.checked_add(pcir_rel) else {
-            break;
-        };
-        if pcir.checked_add(0x16).is_none_or(|e| e > rom.len()) || &rom[pcir..pcir + 4] != b"PCIR" {
-            break;
-        }
-        let img_len = match rd16(rom, pcir + 0x10) {
-            Ok(v) => (v as usize) * 512,
-            Err(_) => break,
-        };
-        let ctype = rom[pcir + 0x14];
-        let ind = rom[pcir + 0x15];
-        if idx == 0 {
-            img0_len = img_len;
-        } else if ctype == 3 {
-            uefi_skip = uefi_skip.saturating_add(img_len);
-        }
-        if img_len == 0 || (ind & 0x80) != 0 {
-            break;
-        }
-        off = off.saturating_add(img_len);
-        idx += 1;
-    }
-    (img0_len, uefi_skip)
+    let walk = super::rom_validate::walk_expansion_rom(rom);
+    (walk.img0_len, walk.uefi_skip)
 }
 
 fn logical_to_rom(logical: usize, img0_len: usize, uefi_skip: usize) -> usize {
