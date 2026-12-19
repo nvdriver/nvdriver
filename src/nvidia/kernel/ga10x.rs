@@ -1831,7 +1831,7 @@ impl Ga10xGpu {
                     Ok(rsp) => {
                         if p12::decode_i2c_buffer_read_finn(rsp, &mut raw24)
                             == Some(p12::IT8915FN_DATA_LEN)
-                            && p12::decode_it8915fn_pins(&raw24).is_some()
+                            && p12::probe_it8915fn_pins(&raw24)
                         {
                             self.hwmon_i2c_port = port;
                             self.hwmon_i2c_addr_7bit = profile.i2c_addr_7bit;

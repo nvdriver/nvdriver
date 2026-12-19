@@ -114,20 +114,20 @@ pub struct PinBoardProfile {
 const PCI_DEV_GB202_RTX5090: u16 = 0x2b85;
 const PCI_DEV_GB203_RTX5080: u16 = 0x2c02;
 const SUBSYS_VENDOR_ASUS: u16 = 0x1043;
-const ASUS_ASTRAL_SUBSYS_DEVICES: [u16; 8] = [
-    0x89d9, // ROG Astral GeForce RTX 5090
-    0x89da, // ROG Astral GeForce RTX 5090 OC
-    0x89db, // ROG Astral LC GeForce RTX 5090
-    0x89dc, // ROG Astral LC GeForce RTX 5090 OC
-    0x89e2, // ROG Astral GeForce RTX 5080
-    0x89e3, // ROG Astral GeForce RTX 5080 OC
-    0x89e4, // ROG Astral GeForce RTX 5080 White
-    0x89e5, // ROG Astral GeForce RTX 5080 White OC
+const ASUS_ASTRAL_BOARDS: [(u16, u16); 8] = [
+    (PCI_DEV_GB202_RTX5090, 0x89d9), // ROG Astral GeForce RTX 5090
+    (PCI_DEV_GB202_RTX5090, 0x89da), // ROG Astral GeForce RTX 5090 OC
+    (PCI_DEV_GB202_RTX5090, 0x89db), // ROG Astral LC GeForce RTX 5090
+    (PCI_DEV_GB202_RTX5090, 0x89dc), // ROG Astral LC GeForce RTX 5090 OC
+    (PCI_DEV_GB203_RTX5080, 0x89e2), // ROG Astral GeForce RTX 5080
+    (PCI_DEV_GB203_RTX5080, 0x89e3), // ROG Astral GeForce RTX 5080 OC
+    (PCI_DEV_GB203_RTX5080, 0x89e4), // ROG Astral GeForce RTX 5080 White
+    (PCI_DEV_GB203_RTX5080, 0x89e5), // ROG Astral GeForce RTX 5080 White OC
 ];
 
-/// Returns the 12V-2x6 monitor profile if `(pci_device, subsys_vendor, subsys_device)` is on the
-/// board allowlist. Callers using `hwmon_12vhpwr_pins=2` (explicit force-probe) may supply
-/// [`IT8915FN_I2C_ADDR_7BIT`] / [`IT8915FN_REG_BASE`] directly.
+/// Returns the 12V-2x6 monitor profile if `(pci_device, subsys_vendor, subsys_device)` matches
+/// an exact allowlisted board tuple. Callers using `hwmon_12vhpwr_pins=2` (explicit force-probe)
+/// may supply [`IT8915FN_I2C_ADDR_7BIT`] / [`IT8915FN_REG_BASE`] directly.
 pub const fn lookup_12vhpwr_board(
     pci_device: u16,
     subsys_vendor: u16,
@@ -136,12 +136,10 @@ pub const fn lookup_12vhpwr_board(
     if subsys_vendor != SUBSYS_VENDOR_ASUS {
         return None;
     }
-    if pci_device != PCI_DEV_GB202_RTX5090 && pci_device != PCI_DEV_GB203_RTX5080 {
-        return None;
-    }
     let mut i = 0;
-    while i < ASUS_ASTRAL_SUBSYS_DEVICES.len() {
-        if ASUS_ASTRAL_SUBSYS_DEVICES[i] == subsys_device {
+    while i < ASUS_ASTRAL_BOARDS.len() {
+        let (dev, sdev) = ASUS_ASTRAL_BOARDS[i];
+        if dev == pci_device && sdev == subsys_device {
             return Some(PinBoardProfile {
                 i2c_addr_7bit: IT8915FN_I2C_ADDR_7BIT,
                 reg_base: IT8915FN_REG_BASE,
@@ -276,9 +274,10 @@ pub fn decode_pwr_monitor_rail_status(buf: &[u8], map: &PwrRailChannelMap) -> Pi
 /// Decodes a 24-byte `IT8915FN` register frame (`0x80..=0x97`) into 6 per-pin `(mA, mV)` pairs.
 ///
 /// Each 4-byte block holds big-endian `(u16 mV, u16 mA)` in reverse physical pin order
-/// (`0x80..0x83` = pin 6 down to `0x94..0x97` = pin 1). Returns `None` if any pin falls outside
-/// plausible 12V-2x6 electrical bounds (`5000..=16000 mV`, `0..=25000 mA`) so a misprobed I2C
-/// slave never publishes bogus readings.
+/// (`0x80..0x83` = pin 6 down to `0x94..0x97` = pin 1). Preserves fault readings on individual
+/// pins (such as a `0 mV` open contact or `> 25,000 mA` severe overcurrent) so the pin guard
+/// alerts instead of silencing the frame, while rejecting I2C bus-error garbage (any `0xffff`
+/// word, voltage `> 20,000 mV`, or zero pins with live 12V-2x6 rail voltage `5000..=16000 mV`).
 pub fn decode_it8915fn_pins(raw: &[u8]) -> Option<PinTelemetrySnapshot> {
     if raw.len() < IT8915FN_DATA_LEN {
         return None;
@@ -290,22 +289,47 @@ pub fn decode_it8915fn_pins(raw: &[u8]) -> Option<PinTelemetrySnapshot> {
         curr_ma: [0; PIN_COUNT],
         volt_mv: [0; PIN_COUNT],
     };
+    let mut live_rail_pins = 0u8;
     let mut block = 0usize;
     while block < PIN_COUNT {
         let off = block * 4;
         let mv = (u32::from(raw[off]) << 8) | u32::from(raw[off + 1]);
         let ma = (u32::from(raw[off + 2]) << 8) | u32::from(raw[off + 3]);
-        if !(IT8915FN_MIN_VOLT_MV..=IT8915FN_MAX_VOLT_MV).contains(&mv) || ma > IT8915FN_MAX_CURR_MA
-        {
+        if mv == 0xffff || ma == 0xffff || mv > 20_000 {
             return None;
+        }
+        if (IT8915FN_MIN_VOLT_MV..=IT8915FN_MAX_VOLT_MV).contains(&mv) {
+            live_rail_pins += 1;
         }
         let pin_idx = (PIN_COUNT - 1) - block;
         snap.volt_mv[pin_idx] = mv;
         snap.curr_ma[pin_idx] = ma;
         block += 1;
     }
+    if live_rail_pins == 0 {
+        return None;
+    }
     snap.guard_flags = evaluate_pin_guard(&snap);
     Some(snap)
+}
+
+/// Strict probe validator used during initial I2C bus discovery: requires every pin in the
+/// 24-byte `IT8915FN` frame to sit within nominal healthy 12V-2x6 bounds (`5000..=16000 mV`,
+/// `0..=25000 mA`) so an unrelated I2C slave is never misidentified.
+pub fn probe_it8915fn_pins(raw: &[u8]) -> bool {
+    let Some(snap) = decode_it8915fn_pins(raw) else {
+        return false;
+    };
+    let mut i = 0usize;
+    while i < PIN_COUNT {
+        if !(IT8915FN_MIN_VOLT_MV..=IT8915FN_MAX_VOLT_MV).contains(&snap.volt_mv[i])
+            || snap.curr_ma[i] > IT8915FN_MAX_CURR_MA
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Parses usable logical I2C ports from a 16-byte `0x402c_0101` (`I2C_GET_PORT_INFO`) reply.
@@ -639,6 +663,29 @@ mod tests {
         // Reject all-0x00 and all-0xff bus-error frames.
         assert!(decode_it8915fn_pins(&[0u8; 24]).is_none());
         assert!(decode_it8915fn_pins(&[0xffu8; 24]).is_none());
+
+        // Extreme single-pin fault (open 0 mV contact + severe 30 A overcurrent on another pin)
+        // must preserve the frame and trigger guard alerts instead of silencing the monitor.
+        let mut fault_raw = raw;
+        // block 4 = pin 2 -> 0 mV / 0 mA (open contact)
+        fault_raw[16] = 0;
+        fault_raw[17] = 0;
+        fault_raw[18] = 0;
+        fault_raw[19] = 0;
+        // block 5 = pin 1 -> 11,800 mV / 30,000 mA (> 25 A severe overcurrent)
+        fault_raw[20] = (11_800u16 >> 8) as u8;
+        fault_raw[21] = (11_800u16 & 0xff) as u8;
+        fault_raw[22] = (30_000u16 >> 8) as u8;
+        fault_raw[23] = (30_000u16 & 0xff) as u8;
+        let fault = decode_it8915fn_pins(&fault_raw).expect("fault frame preserved for alerting");
+        assert_eq!(fault.volt_mv[1], 0);
+        assert_eq!(fault.curr_ma[0], 30_000);
+        assert_eq!(
+            fault.guard_flags,
+            PIN_GUARD_OVERCURRENT | PIN_GUARD_IMBALANCE
+        );
+        assert!(!probe_it8915fn_pins(&fault_raw));
+        assert!(probe_it8915fn_pins(&balanced));
     }
 
     #[test]
@@ -648,6 +695,9 @@ mod tests {
         assert_eq!(p5090.i2c_addr_7bit, IT8915FN_I2C_ADDR_7BIT);
         assert_eq!(p5090.reg_base, IT8915FN_REG_BASE);
         assert!(lookup_12vhpwr_board(PCI_DEV_GB203_RTX5080, SUBSYS_VENDOR_ASUS, 0x89e3).is_some());
+        // Cross-SKU tuples (5080 GPU with 5090 subsystem ID or vice versa) must be rejected.
+        assert!(lookup_12vhpwr_board(PCI_DEV_GB203_RTX5080, SUBSYS_VENDOR_ASUS, 0x89da).is_none());
+        assert!(lookup_12vhpwr_board(PCI_DEV_GB202_RTX5090, SUBSYS_VENDOR_ASUS, 0x89e3).is_none());
         assert!(lookup_12vhpwr_board(PCI_DEV_GB202_RTX5090, 0x10de, 0x2035).is_none());
         assert!(lookup_12vhpwr_board(0x2684, SUBSYS_VENDOR_ASUS, 0x89da).is_none());
     }
