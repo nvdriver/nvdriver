@@ -368,18 +368,28 @@ struct PendingTgpEntry {
     key_kind: u8,
     eff_policy_plus_1: u8,
     module_pinned: bool,
+    ext_ambiguous: bool,
+    ext_policy: u8,
     uuid: [u8; 16],
     dsn: u64,
     restore_mw: u32,
+    ext_gen: u32,
+    ext_mw: u32,
+    guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
 }
 
 const EMPTY_PENDING_TGP_ENTRY: PendingTgpEntry = PendingTgpEntry {
     key_kind: PENDING_TGP_KEY_EMPTY,
     eff_policy_plus_1: 0,
     module_pinned: false,
+    ext_ambiguous: false,
+    ext_policy: 0,
     uuid: [0u8; 16],
     dsn: 0,
     restore_mw: 0,
+    ext_gen: 0,
+    ext_mw: 0,
+    guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty(),
 };
 
 impl PendingTgpEntry {
@@ -399,7 +409,14 @@ impl PendingTgpEntry {
         }
     }
 
-    fn set(&mut self, key: PendingTgpKey, eff_policy_plus_1: u8, restore_mw: u32, pinned: bool) {
+    fn set(
+        &mut self,
+        key: PendingTgpKey,
+        eff_policy_plus_1: u8,
+        restore_mw: u32,
+        guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+        pinned: bool,
+    ) {
         match key {
             PendingTgpKey::Uuid(u) => {
                 self.key_kind = PENDING_TGP_KEY_UUID;
@@ -414,6 +431,11 @@ impl PendingTgpEntry {
         }
         self.eff_policy_plus_1 = eff_policy_plus_1;
         self.restore_mw = restore_mw;
+        self.guard_snapshot = guard_snapshot;
+        self.ext_ambiguous = false;
+        self.ext_policy = 0;
+        self.ext_gen = 0;
+        self.ext_mw = 0;
         self.module_pinned = pinned;
     }
 
@@ -422,9 +444,14 @@ impl PendingTgpEntry {
         self.key_kind = PENDING_TGP_KEY_EMPTY;
         self.eff_policy_plus_1 = 0;
         self.module_pinned = false;
+        self.ext_ambiguous = false;
+        self.ext_policy = 0;
         nv_rs_core::le::idx::zero(&mut self.uuid);
         self.dsn = 0;
         self.restore_mw = 0;
+        self.ext_gen = 0;
+        self.ext_mw = 0;
+        self.guard_snapshot = nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty();
         was_pinned
     }
 }
@@ -481,7 +508,12 @@ fn tgp_module_put() {
 /// Pre-reserves a recovery record and `THIS_MODULE` pin for `key` BEFORE applying an override.
 /// Never evicts an existing GPU's unresolved baseline: returns `false` on overflow OOM or when
 /// module pinning is unavailable, causing the caller to refuse the override `SET`.
-fn reserve_pending_tgp_restore(key: PendingTgpKey, eff_policy_plus_1: u8, restore_mw: u32) -> bool {
+fn reserve_pending_tgp_restore(
+    key: PendingTgpKey,
+    eff_policy_plus_1: u8,
+    restore_mw: u32,
+    guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+) -> bool {
     if restore_mw == 0 {
         return false;
     }
@@ -494,6 +526,7 @@ fn reserve_pending_tgp_restore(key: PendingTgpKey, eff_policy_plus_1: u8, restor
                 if s.eff_policy_plus_1 == 0 {
                     s.eff_policy_plus_1 = eff_policy_plus_1;
                 }
+                s.guard_snapshot = guard_snapshot;
                 return true;
             }
         } else if free_idx.is_none() {
@@ -509,6 +542,7 @@ fn reserve_pending_tgp_restore(key: PendingTgpKey, eff_policy_plus_1: u8, restor
             if node.entry.eff_policy_plus_1 == 0 {
                 node.entry.eff_policy_plus_1 = eff_policy_plus_1;
             }
+            node.entry.guard_snapshot = guard_snapshot;
             return true;
         }
         cur = node.next;
@@ -517,7 +551,7 @@ fn reserve_pending_tgp_restore(key: PendingTgpKey, eff_policy_plus_1: u8, restor
         if !tgp_module_get() {
             return false;
         }
-        slots[idx].set(key, eff_policy_plus_1, restore_mw, true);
+        slots[idx].set(key, eff_policy_plus_1, restore_mw, guard_snapshot, true);
         return true;
     }
     // Allocate overflow storage BEFORE acquiring `THIS_MODULE` pin so OOM never leaks a pin
@@ -533,19 +567,58 @@ fn reserve_pending_tgp_restore(key: PendingTgpKey, eff_policy_plus_1: u8, restor
     let head = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
     let n = node.get();
     n.next = head;
-    n.entry.set(key, eff_policy_plus_1, restore_mw, true);
+    n.entry
+        .set(key, eff_policy_plus_1, restore_mw, guard_snapshot, true);
     PENDING_TGP_OVERFLOW.store(node.into_raw(), Ordering::Release);
     true
 }
 
-/// Returns `(eff_policy_plus_1, restore_mw)` for `key` WITHOUT removing the entry or releasing
+/// Updates the pinned recovery record's guard snapshot and unresolved external-write metadata
+/// so a subsequent restart preserves exact driver candidates and external reconciliation state.
+fn sync_pending_tgp_state(
+    key: PendingTgpKey,
+    guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+    ext_ambiguous: bool,
+    ext_policy: u8,
+    ext_gen: u32,
+    ext_mw: u32,
+) {
+    // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_RESTORE`.
+    let slots = unsafe { &mut *PENDING_TGP_RESTORE.0.get() };
+    for s in slots.iter_mut() {
+        if s.is_occupied() && s.matches(key) {
+            s.guard_snapshot = guard_snapshot;
+            s.ext_ambiguous = ext_ambiguous;
+            s.ext_policy = ext_policy;
+            s.ext_gen = ext_gen;
+            s.ext_mw = ext_mw;
+            return;
+        }
+    }
+    let mut cur = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
+    while let Some(mut node_ptr) = cur {
+        // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_OVERFLOW`.
+        let node = unsafe { node_ptr.as_mut() };
+        if node.entry.is_occupied() && node.entry.matches(key) {
+            node.entry.guard_snapshot = guard_snapshot;
+            node.entry.ext_ambiguous = ext_ambiguous;
+            node.entry.ext_policy = ext_policy;
+            node.entry.ext_gen = ext_gen;
+            node.entry.ext_mw = ext_mw;
+            return;
+        }
+        cur = node.next;
+    }
+}
+
+/// Returns the persisted recovery entry for `key` WITHOUT removing the entry or releasing
 /// its `THIS_MODULE` pin; the obligation stays live until restoration is confirmed.
-fn peek_pending_tgp_restore(key: PendingTgpKey) -> Option<(u8, u32)> {
+fn peek_pending_tgp_restore(key: PendingTgpKey) -> Option<PendingTgpEntry> {
     // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_RESTORE`.
     let slots = unsafe { &*PENDING_TGP_RESTORE.0.get() };
     for s in slots.iter() {
         if s.is_occupied() && s.matches(key) {
-            return Some((s.eff_policy_plus_1, s.restore_mw));
+            return Some(*s);
         }
     }
     let mut cur = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
@@ -553,7 +626,7 @@ fn peek_pending_tgp_restore(key: PendingTgpKey) -> Option<(u8, u32)> {
         // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_OVERFLOW`.
         let node = unsafe { node_ptr.as_ref() };
         if node.entry.is_occupied() && node.entry.matches(key) {
-            return Some((node.entry.eff_policy_plus_1, node.entry.restore_mw));
+            return Some(node.entry);
         }
         cur = node.next;
     }
@@ -4351,25 +4424,48 @@ impl Ga10xGpu {
         read_laptop_tgp_override_gen()
     }
 
-    /// Adopts any unconfirmed teardown TGP baseline carried over from a previous instance of this
+    /// Adopts any unconfirmed teardown TGP baseline (including any unresolved external write
+    /// that must be reconciled before restoring) carried over from a previous instance of this
     /// physical GPU without releasing its `THIS_MODULE` pin until restoration is confirmed.
     /// Called before publishing the slot `ACTIVE` so no worker can race ahead of it.
     fn adopt_pending_tgp_restore_locked(&mut self) {
         if let Some(key) = self.tgp_device_key() {
-            if let Some((eff_plus_1, restore_mw)) = peek_pending_tgp_restore(key) {
-                self.laptop_tgp_guard.restore_carried_baseline(restore_mw);
-                if eff_plus_1 > 0 {
-                    self.laptop_tgp_eff_policy_idx = eff_plus_1;
+            if let Some(entry) = peek_pending_tgp_restore(key) {
+                self.laptop_tgp_guard = entry.guard_snapshot;
+                self.laptop_tgp_guard
+                    .restore_carried_baseline(entry.restore_mw);
+                if entry.eff_policy_plus_1 > 0 {
+                    self.laptop_tgp_eff_policy_idx = entry.eff_policy_plus_1;
                 }
+                self.laptop_tgp_ext_ambiguous = entry.ext_ambiguous;
+                self.laptop_tgp_ext_ambiguous_policy = entry.ext_policy;
+                self.laptop_tgp_ext_ambiguous_gen = entry.ext_gen;
+                self.laptop_tgp_ext_ambiguous_mw = entry.ext_mw;
             }
         }
     }
 
+    fn sync_pending_tgp_record_locked(&self) {
+        if let Some(key) = self.tgp_device_key() {
+            sync_pending_tgp_state(
+                key,
+                self.laptop_tgp_guard,
+                self.laptop_tgp_ext_ambiguous,
+                self.laptop_tgp_ext_ambiguous_policy,
+                self.laptop_tgp_ext_ambiguous_gen,
+                self.laptop_tgp_ext_ambiguous_mw,
+            );
+        }
+    }
+
     /// Queries live PMGR arbiter input (`0x2080_a61d`) to determine whether a previously
-    /// ambiguous published external `0x2080_e61e` write took effect in firmware. Returns
-    /// `Ok(true)` if the external write took over (and our override/pin was retired without
-    /// overwriting firmware), `Ok(false)` if our override is still intact, or `Err(())` if the
-    /// live value could not yet be read.
+    /// ambiguous published external `0x2080_e61e` write provably took effect in firmware.
+    /// Returns `Ok(true)` ONLY when the readback matches the external request AND is distinct
+    /// from every value this driver could have programmed (`applied_mw`, `restore_target_mw`, and
+    /// all unconfirmed driver candidates), in which case our override/pin is retired without
+    /// overwriting firmware. Returns `Ok(false)` when the writers cannot be distinguished or our
+    /// override is still intact (retaining the rollback baseline), or `Err(())` on transient GET
+    /// failure.
     #[inline(never)]
     fn reconcile_external_power_limit_locked(&mut self) -> Result<bool, ()> {
         use nv_rs_core::gpu::nvpcf;
@@ -4395,8 +4491,9 @@ impl Ga10xGpu {
                     return Err(());
                 };
                 self.laptop_tgp_ext_ambiguous = false;
-                let applied = self.laptop_tgp_guard.applied_mw();
-                if cur_mw == self.laptop_tgp_ext_ambiguous_mw || (applied != 0 && cur_mw != applied)
+                if self
+                    .laptop_tgp_guard
+                    .readback_proves_external_takeover(cur_mw, self.laptop_tgp_ext_ambiguous_mw)
                 {
                     self.laptop_tgp_guard.on_restore_ok();
                     if let Some(key) = self.tgp_device_key() {
@@ -4407,6 +4504,7 @@ impl Ga10xGpu {
                     self.laptop_tgp_yielded_policy = self.laptop_tgp_ext_ambiguous_policy;
                     Ok(true)
                 } else {
+                    self.sync_pending_tgp_record_locked();
                     Ok(false)
                 }
             }
@@ -4637,9 +4735,38 @@ impl Ga10xGpu {
                         device_key,
                         eff_policy.saturating_add(1),
                         restore_mw,
+                        self.laptop_tgp_guard,
                     ) {
                         self.laptop_tgp_guard.clear_unused_orig();
                         return self.bump_laptop_tgp_apply_retry(restored_this_call);
+                    }
+                    // Re-check parameter snapshot after reservation (which may allocate overflow
+                    // storage) so a concurrent clear-to-zero or target update arriving during
+                    // reservation is rejected before sending the override SET.
+                    let (gen_recheck, allow_recheck, target_recheck, epoch_recheck, _) =
+                        read_laptop_tgp_snapshot();
+                    let epoch_recheck_changed =
+                        epoch_recheck != self.laptop_tgp_acked_failclosed_epoch;
+                    if gen_recheck != gen_id
+                        || !allow_recheck
+                        || target_recheck == 0
+                        || epoch_recheck_changed
+                    {
+                        self.laptop_tgp_guard.clear_unused_orig();
+                        if reserved_fresh && !self.laptop_tgp_guard.is_active() {
+                            release_pending_tgp_restore(device_key);
+                        }
+                        if !allow_recheck || target_recheck == 0 {
+                            return if self.laptop_tgp_guard.is_active() {
+                                LaptopTgpSyncOutcome::RetryRestore
+                            } else {
+                                LaptopTgpSyncOutcome::Settled
+                            };
+                        }
+                        if epoch_recheck_changed && self.laptop_tgp_guard.is_active() {
+                            return LaptopTgpSyncOutcome::RetryRestore;
+                        }
+                        return LaptopTgpSyncOutcome::RetryApplyFresh;
                     }
                     let mut set_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
                     let _ = nvpcf::encode_arb_input_set_req(&mut set_buf, eff_policy, clamped);
@@ -4650,6 +4777,7 @@ impl Ga10xGpu {
                     let st = match res {
                         Ok((0, _)) => {
                             self.laptop_tgp_guard.on_apply_ok(clamped);
+                            self.sync_pending_tgp_record_locked();
                             self.laptop_tgp_apply_retries = 0;
                             self.laptop_tgp_initialized = true;
                             self.laptop_tgp_gen_synced = gen_id;
@@ -4665,7 +4793,8 @@ impl Ga10xGpu {
                             return LaptopTgpSyncOutcome::Settled;
                         }
                         Ok((0x65, _)) | Err((_, true)) => {
-                            self.laptop_tgp_guard.on_ambiguous_write();
+                            self.laptop_tgp_guard.on_ambiguous_apply(clamped);
+                            self.sync_pending_tgp_record_locked();
                             return self.bump_laptop_tgp_apply_retry(restored_this_call);
                         }
                         Ok((s, _)) if ht::is_permanent_unsupported_rm_status(s) => {
@@ -4799,7 +4928,16 @@ impl Ga10xGpu {
             self.laptop_tgp_ext_ambiguous_policy = eff_policy_idx;
             self.laptop_tgp_ext_ambiguous_gen = gen_before;
             self.laptop_tgp_ext_ambiguous_mw = requested_mw;
-            let _ = self.reconcile_external_power_limit_locked();
+            if self.reconcile_external_power_limit_locked().is_err() {
+                self.sync_pending_tgp_record_locked();
+                #[cfg(not(any(test, feature = "host")))]
+                {
+                    // SAFETY: `nv_rs_laptop_tgp_schedule_retry` takes only
+                    // `kernel_param_lock(THIS_MODULE)` (leaf lock below `rmapi_node_lock`) to
+                    // schedule delayed reconciliation without altering the external RM status.
+                    unsafe { nv_rs_laptop_tgp_schedule_retry(false) };
+                }
+            }
         }
     }
 
@@ -4826,7 +4964,9 @@ impl Ga10xGpu {
             || self.gsp.is_null()
             || transport_dead
         {
-            // Pre-reserved UUID/DSN recovery entry and `THIS_MODULE` pin remain armed.
+            // Persist latest guard candidates and any unresolved external write with the
+            // pre-reserved UUID/DSN recovery entry and `THIS_MODULE` pin.
+            self.sync_pending_tgp_record_locked();
             return;
         }
         if self.laptop_tgp_ext_ambiguous {
@@ -4834,7 +4974,9 @@ impl Ga10xGpu {
                 Ok(true) => return,
                 Ok(false) => {}
                 Err(()) => {
-                    // Could not confirm whether admin's write landed; leave pre-reserved pin armed.
+                    // Could not confirm whether admin's write landed; carry unresolved external
+                    // reconciliation state across restart with the pre-reserved pin armed.
+                    self.sync_pending_tgp_record_locked();
                     return;
                 }
             }
@@ -4850,6 +4992,8 @@ impl Ga10xGpu {
             if let Some(key) = self.tgp_device_key() {
                 release_pending_tgp_restore(key);
             }
+        } else {
+            self.sync_pending_tgp_record_locked();
         }
         let st = match res {
             Ok((s, _)) => u64::from(s),
@@ -6350,6 +6494,7 @@ mod tests {
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), 0);
+        let empty_guard = nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty();
 
         // Fill all MAX_GPUS static slots with 128-bit UUID keys (surviving DSN-less PCI unbind/rebind)
         // plus 2 heap overflow entries (1 UUID, 1 DSN fallback).
@@ -6360,7 +6505,8 @@ mod tests {
             assert!(reserve_pending_tgp_restore(
                 PendingTgpKey::Uuid(uuid),
                 (i as u8) + 1,
-                100_000 + (i as u32) * 1000
+                100_000 + (i as u32) * 1000,
+                empty_guard,
             ));
         }
         let mut overflow_uuid = [0u8; 16];
@@ -6368,34 +6514,49 @@ mod tests {
         assert!(reserve_pending_tgp_restore(
             PendingTgpKey::Uuid(overflow_uuid),
             5,
-            135_000
+            135_000,
+            empty_guard,
         ));
         assert!(reserve_pending_tgp_restore(
             PendingTgpKey::Dsn(0x3000_0001),
             6,
-            140_000
+            140_000,
+            empty_guard,
         ));
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
+
+        // Persist unresolved external write metadata and verify restart peek retains it.
+        let mut active_guard = nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty();
+        active_guard.record_orig_limit(135_000);
+        active_guard.on_apply_ok(145_000);
+        sync_pending_tgp_state(
+            PendingTgpKey::Uuid(overflow_uuid),
+            active_guard,
+            true,
+            4,
+            7,
+            150_000,
+        );
 
         // Re-reserving an existing key is idempotent (preserves baseline and pin count).
         assert!(reserve_pending_tgp_restore(
             PendingTgpKey::Uuid(overflow_uuid),
             9,
-            199_000
+            199_000,
+            active_guard,
         ));
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
 
-        // Peeking keeps the record and module pin alive until explicit release.
-        assert_eq!(
-            peek_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid)),
-            Some((5, 135_000))
-        );
+        // Peeking keeps the record, external reconciliation metadata, and module pin alive until release.
+        let peeked = peek_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid)).unwrap();
+        assert_eq!((peeked.eff_policy_plus_1, peeked.restore_mw), (5, 135_000));
+        assert!(peeked.ext_ambiguous);
+        assert_eq!((peeked.ext_policy, peeked.ext_gen, peeked.ext_mw), (4, 7, 150_000));
+        assert_eq!(peeked.guard_snapshot.applied_mw(), 145_000);
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
+
         release_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid));
-        assert_eq!(
-            peek_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid)),
-            None
-        );
+        assert!(peek_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid)).is_none());
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 1);
         release_pending_tgp_restore(PendingTgpKey::Dsn(0x3000_0001));
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS);
@@ -6405,10 +6566,12 @@ mod tests {
             let mut uuid = [0u8; 16];
             uuid[0] = (i as u8) + 1;
             uuid[15] = 0xa5;
+            let e = peek_pending_tgp_restore(PendingTgpKey::Uuid(uuid)).unwrap();
             assert_eq!(
-                peek_pending_tgp_restore(PendingTgpKey::Uuid(uuid)),
-                Some(((i as u8) + 1, 100_000 + (i as u32) * 1000))
+                (e.eff_policy_plus_1, e.restore_mw),
+                ((i as u8) + 1, 100_000 + (i as u32) * 1000)
             );
+            assert!(!e.ext_ambiguous);
             release_pending_tgp_restore(PendingTgpKey::Uuid(uuid));
         }
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), 0);

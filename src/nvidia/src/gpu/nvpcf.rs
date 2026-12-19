@@ -511,6 +511,10 @@ pub struct LaptopTgpGuard {
     saved_orig_mw: u32,
     /// Currently confirmed override limit applied to GSP-RM (`0` = no override active).
     applied_mw: u32,
+    /// Unconfirmed driver-attempted override targets that may currently be live in firmware.
+    driver_candidates: [u32; 4],
+    driver_candidate_count: u8,
+    driver_candidates_overflowed: bool,
     /// True if a prior `0x2080_e61e` write had an ambiguous post-publication outcome.
     uncertain: bool,
     /// True when an unconfirmed teardown baseline was carried over and must be restored before
@@ -519,6 +523,18 @@ pub struct LaptopTgpGuard {
 }
 
 impl LaptopTgpGuard {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            saved_orig_mw: 0,
+            applied_mw: 0,
+            driver_candidates: [0; 4],
+            driver_candidate_count: 0,
+            driver_candidates_overflowed: false,
+            uncertain: false,
+            carried_restore_pending: false,
+        }
+    }
     #[inline]
     pub const fn is_active(&self) -> bool {
         self.applied_mw != 0 || self.uncertain || self.carried_restore_pending
@@ -629,6 +645,9 @@ impl LaptopTgpGuard {
     #[inline]
     pub fn on_apply_ok(&mut self, applied_mw: u32) {
         self.applied_mw = applied_mw;
+        self.driver_candidates = [0; 4];
+        self.driver_candidate_count = 0;
+        self.driver_candidates_overflowed = false;
         self.uncertain = false;
     }
 
@@ -636,13 +655,67 @@ impl LaptopTgpGuard {
     pub fn on_restore_ok(&mut self) {
         self.applied_mw = 0;
         self.saved_orig_mw = 0;
+        self.driver_candidates = [0; 4];
+        self.driver_candidate_count = 0;
+        self.driver_candidates_overflowed = false;
         self.uncertain = false;
         self.carried_restore_pending = false;
+    }
+
+    /// Records an ambiguous post-publication driver apply of `attempted_mw` so a later
+    /// readback matching `attempted_mw` cannot be misclassified as an external takeover.
+    #[inline]
+    pub fn on_ambiguous_apply(&mut self, attempted_mw: u32) {
+        self.uncertain = true;
+        if attempted_mw == 0
+            || attempted_mw == self.applied_mw
+            || attempted_mw == self.restore_target_mw()
+        {
+            return;
+        }
+        let n = usize::from(self.driver_candidate_count).min(self.driver_candidates.len());
+        let mut i = 0;
+        while i < n {
+            if self.driver_candidates[i] == attempted_mw {
+                return;
+            }
+            i += 1;
+        }
+        if n < self.driver_candidates.len() {
+            self.driver_candidates[n] = attempted_mw;
+            self.driver_candidate_count = (n + 1) as u8;
+        } else {
+            self.driver_candidates_overflowed = true;
+        }
     }
 
     #[inline]
     pub fn on_ambiguous_write(&mut self) {
         self.uncertain = true;
+    }
+
+    /// Returns `true` ONLY when a live `0x2080_a61d` readback `cur_mw` matches the external
+    /// request `ext_requested_mw` AND cannot be explained by any value this driver may have
+    /// programmed (`applied_mw`, `restore_target_mw()`, or any unconfirmed driver candidate).
+    /// When the writers cannot be distinguished (including same-value external writes or an
+    /// overflowed candidate set), returns `false` so the rollback baseline stays protected.
+    #[inline]
+    pub fn readback_proves_external_takeover(&self, cur_mw: u32, ext_requested_mw: u32) -> bool {
+        if cur_mw == 0 || cur_mw != ext_requested_mw || self.driver_candidates_overflowed {
+            return false;
+        }
+        if cur_mw == self.applied_mw || cur_mw == self.restore_target_mw() {
+            return false;
+        }
+        let n = usize::from(self.driver_candidate_count).min(self.driver_candidates.len());
+        let mut i = 0;
+        while i < n {
+            if self.driver_candidates[i] == cur_mw {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 }
 
@@ -1042,5 +1115,33 @@ mod tests {
             (envs[2].arb_policy_idx, envs[2].limit_max_mw),
             (0x03, 95_000)
         );
+    }
+
+    #[test]
+    fn readback_proves_external_takeover_rejects_ambiguous_driver_values() {
+        let mut guard = LaptopTgpGuard::empty();
+        guard.record_orig_limit(100_000);
+        guard.on_apply_ok(120_000);
+
+        // Same-value external request cannot be distinguished from our active override.
+        assert!(!guard.readback_proves_external_takeover(120_000, 120_000));
+        // Baseline readback cannot prove external takeover.
+        assert!(!guard.readback_proves_external_takeover(100_000, 100_000));
+        // Distinct external request that did not land (readback still at applied) is not a takeover.
+        assert!(!guard.readback_proves_external_takeover(120_000, 125_000));
+        // Distinct external request that read back identically proves takeover.
+        assert!(guard.readback_proves_external_takeover(125_000, 125_000));
+
+        // Ambiguous driver apply target is tracked as a driver candidate, not an external takeover.
+        guard.on_ambiguous_apply(130_000);
+        assert!(!guard.readback_proves_external_takeover(130_000, 130_000));
+        assert!(guard.readback_proves_external_takeover(128_000, 128_000));
+
+        // Overflowed driver candidate table conservatively refuses takeover classification.
+        guard.on_ambiguous_apply(131_000);
+        guard.on_ambiguous_apply(132_000);
+        guard.on_ambiguous_apply(133_000);
+        guard.on_ambiguous_apply(134_000);
+        assert!(!guard.readback_proves_external_takeover(128_000, 128_000));
     }
 }

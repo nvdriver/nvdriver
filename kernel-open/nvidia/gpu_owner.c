@@ -1233,10 +1233,12 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
     kernel_param_lock(THIS_MODULE);
     if (force_rollback) {
         bool first_err = atomic_xchg(&laptop_tgp_psr_err_active, 1) == 0;
-        if (first_err || reset_budget) {
-            atomic_inc(&laptop_tgp_failclosed_epoch);
+        /* Always advance failclosed_epoch on every failed _PSR read so an override reapplied
+         * during a brief healthy window between retries is still rolled back; only reset the
+         * apply retry budget on the first error of an episode or a fresh notification. */
+        atomic_inc(&laptop_tgp_failclosed_epoch);
+        if (first_err)
             reset_budget = true;
-        }
     } else {
         atomic_set(&laptop_tgp_psr_err_active, 0);
     }
@@ -1250,6 +1252,8 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
             atomic_inc(&laptop_tgp_request_seq);
             mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &laptop_tgp_override_work, 0);
         } else {
+            if (force_rollback)
+                atomic_inc(&laptop_tgp_request_seq);
             nv_rs_laptop_tgp_queue_retry_locked(false);
         }
     }
