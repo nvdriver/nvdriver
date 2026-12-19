@@ -1,7 +1,7 @@
 /* Host fixture exercising PCIe Relaxed Ordering (NVreg_EnablePCIERelaxedOrderingMode). */
 #define NV_RS_PCI_HOST_FIXTURE
 #define NV_RS_PCI_TEST_RELAXED_ORDERING
-#include "../../../kernel-open/nvidia/pci_adapter.c"
+#include "../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
 
 static struct pci_driver own = {"nvidia_rs"};
@@ -29,6 +29,8 @@ static void reset_counters(void)
     dev_infos = 0;
     dev_warns = 0;
     fail_at = 0;
+    kzalloc_calls = 0;
+    kzalloc_fail_at = 0;
 }
 
 int main(void)
@@ -253,6 +255,55 @@ int main(void)
         CHECK(p.device_control == (0x0020 | PCI_EXP_DEVCTL_RELAX_EN));
         nv_rs_pci_put(lease);
         CHECK(p.device_control == 0x0020);
+    }
+
+    /* 15. Recovery-slot OOM skips enabling RELAX_EN rather than mutating without recovery storage. */
+    enable_pcie_relaxed_ordering = 1;
+    p = base_pcie_gpu();
+    reset_counters();
+    kzalloc_fail_at = 2; /* 1 = struct nv_rs_pci, 2 = struct nv_rs_ro_pending */
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(!nv_rs_pci_relaxed_ordering_active(lease));
+    CHECK(p.device_control == 0x0020);
+    CHECK(p.devctl_sets == 0 && dev_warns == 1);
+    nv_rs_pci_put(lease);
+    CHECK(p.references == 1);
+
+    /* 16. More than 32 distinct failed devices all retain restoration ownership and pin pci_dev
+     * until cleared on reopen or drained by nv_rs_pci_ro_exit(). */
+    {
+        struct pci_dev devs[40];
+        unsigned int i;
+
+        enable_pcie_relaxed_ordering = 1;
+        for (i = 0; i < 40; i++) {
+            devs[i] = base_pcie_gpu();
+            reset_counters();
+            CHECK(!nv_rs_pci_open(&devs[i], &lease));
+            CHECK(nv_rs_pci_relaxed_ordering_active(lease));
+            devs[i].devctl_write_error = -EIO;
+            nv_rs_pci_put(lease);
+            /* Pending entry holds an extra pci_dev_get() reference preventing pointer reuse. */
+            CHECK(devs[i].references == 2);
+            CHECK((devs[i].device_control & PCI_EXP_DEVCTL_RELAX_EN) != 0);
+        }
+        /* Reopen the 40th device (beyond old 32-entry cap) in mode 1: retains ownership and clears. */
+        devs[39].devctl_write_error = 0;
+        devs[39].devctl_sets = 0;
+        devs[39].devctl_clears = 0;
+        reset_counters();
+        CHECK(!nv_rs_pci_open(&devs[39], &lease));
+        CHECK(nv_rs_pci_relaxed_ordering_active(lease));
+        CHECK(devs[39].references == 2); /* lease holds ref; pending-list ref dropped */
+        nv_rs_pci_put(lease);
+        CHECK(devs[39].references == 1);
+        CHECK(devs[39].devctl_clears == 1);
+        CHECK(devs[39].device_control == 0x0020);
+
+        /* Module unload drains the remaining 39 pending entries and drops their pci_dev refs. */
+        nv_rs_pci_ro_exit();
+        for (i = 0; i < 40; i++)
+            CHECK(devs[i].references == 1);
     }
 
     CHECK(allocations == 0);

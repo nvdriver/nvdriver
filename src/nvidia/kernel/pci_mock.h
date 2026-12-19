@@ -111,6 +111,9 @@ struct resource resource[6];
 #endif
 };
 static int fail_at,allocations,warnings;
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+static unsigned int kzalloc_calls,kzalloc_fail_at;
+#endif
 static struct pci_dev *current,*lookup_device;
 static unsigned int lookup_calls,lookup_gets,lookup_puts,mmio_reads,mmio_writes;
 #ifndef NV_RS_PCI_MOCK_MMIO_DWORDS
@@ -129,7 +132,11 @@ static int dev_infos,dev_warns;
 static int dev_errs;
 #define dev_err(d,...) ((void)(d),++dev_errs)
 #endif
-static void *kzalloc(size_t n,int flags){(void)flags;if(fail_at==1)return NULL;void*p=calloc(1,n);if(p)allocations++;return p;}
+static void *kzalloc(size_t n,int flags){(void)flags;if(fail_at==1)return NULL;
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+kzalloc_calls++;if(kzalloc_fail_at&&kzalloc_calls==kzalloc_fail_at)return NULL;
+#endif
+void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
 static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references--;if(p==lookup_device)lookup_puts++;}
