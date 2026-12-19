@@ -761,9 +761,10 @@ pub(crate) struct Ga10xGsp {
     /// (`0x100c10`/`0x100c40`) before GSP launch to prevent strict-IOMMU `IO_PAGE_FAULT`.
     sysmem_flush: DmaBuf,
     sysmem_flush_programmed: bool,
-    /// GB20x: the GSP-FMC image and its `GSP_FMC_BOOT_PARAMS`, both read by the FSP and the GSP at boot.
+    /// GB20x/GB20B: the GSP-FMC image, `GSP_FMC_BOOT_PARAMS`, and optional 4 KiB CrashCat buffer.
     fmc: DmaBuf,
     fmc_args: DmaBuf,
+    crash_report: DmaBuf,
     /// One element's worth of scratch, for building and for receiving.
     elem: *mut u8,
     cmdq_seq: u32,
@@ -3663,16 +3664,27 @@ impl Ga10xGsp {
         } else {
             self.rd(0x62_5f04)
         };
-        self.layout = fw::fb_layout_for_family(raw_fb_mb, vga, has_frts).map_err(|e| {
-            self.error(
-                b"FB layout (FB MiB, VGA workspace)\0",
-                u64::from(raw_fb_mb),
+        self.layout = if raw_fb_mb == 0 && fw::is_zero_fb_family(self.fw_family) {
+            self.note(
+                b"ZERO_FB Blackwell SoC: using coherent-sysmem WPR2 layout\0",
+                u64::from(boot0),
+                u64::from(boot42),
                 u64::from(vga),
                 0,
-                0,
             );
-            fw_errno(e)
-        })?;
+            fw::FbLayout::default()
+        } else {
+            fw::fb_layout_for_family(raw_fb_mb, vga, has_frts).map_err(|e| {
+                self.error(
+                    b"FB layout (FB MiB, VGA workspace)\0",
+                    u64::from(raw_fb_mb),
+                    u64::from(vga),
+                    0,
+                    0,
+                );
+                fw_errno(e)
+            })?
+        };
         if self.fw_family == GspFirmwareChipFamily::Ga100 {
             // memmgrReadMmuLock_GA100 (stock reads the lock on GA100 only): the VBIOS locks the FB above
             // the usable size (row remapper)
@@ -4157,16 +4169,18 @@ impl Ga10xGsp {
             self.system_info()?;
         }
         let boot_len = self.boot.backing.bytes;
-        self.layout
-            .place_wpr2(boot_len, self.image_len, self.tu_falcons())
-            .map_err(fw_errno)?;
-        self.note(
-            b"WPR2: start, heap, ELF, FRTS\0",
-            self.layout.wpr2_addr,
-            self.layout.heap_addr,
-            self.layout.elf_addr,
-            self.layout.frts_addr,
-        );
+        if !self.is_fmc_boot() || self.layout.fb_size != 0 {
+            self.layout
+                .place_wpr2(boot_len, self.image_len, self.tu_falcons())
+                .map_err(fw_errno)?;
+            self.note(
+                b"WPR2: start, heap, ELF, FRTS\0",
+                self.layout.wpr2_addr,
+                self.layout.heap_addr,
+                self.layout.elf_addr,
+                self.layout.frts_addr,
+            );
+        }
         let (radix3, boot, sig) = (self.radix3.addr(), self.boot.addr(), self.sig.addr());
         let (image_len, sig_len) = (self.image_len, self.sig_len);
         let (code, data, manifest) = (
@@ -4190,6 +4204,12 @@ impl Ga10xGsp {
                 wp.heap_extra_bytes,
                 0,
             );
+            let (crash_addr, crash_size) = if self.fw_family == GspFirmwareChipFamily::Gb20y {
+                self.crash_report.alloc_into(&mut self.dma, GSP_PAGE)?;
+                (self.crash_report.addr(), GSP_PAGE as u32)
+            } else {
+                (0, 0)
+            };
             let inp = Gh100WprInputs {
                 pmu_reserved_size: wp.pmu_reserved_size as u32,
                 sysmem_addr_of_radix3_elf: radix3,
@@ -4205,11 +4225,11 @@ impl Ga10xGsp {
                 gsp_fw_heap_size: heap_size,
                 frts_size: wp.frts_size,
                 vf_partition_count: 0,
-                sysmem_addr_of_crash_report: 0,
-                size_of_crash_report: 0,
+                sysmem_addr_of_crash_report: crash_addr,
+                size_of_crash_report: crash_size,
                 sriov_enabled: false,
             };
-            self.wpr = if profile.boot42_impl == 0xb {
+            self.wpr = if fw::is_zero_fb_family(self.fw_family) {
                 init_wpr_meta_gb10b(&inp)
             } else {
                 init_wpr_meta_gh100(&inp)
@@ -4748,6 +4768,7 @@ impl Ga10xGsp {
             &mut self.sysmem_flush,
             &mut self.fmc,
             &mut self.fmc_args,
+            &mut self.crash_report,
         ] {
             b.free(dma);
         }

@@ -124,6 +124,7 @@ struct Chan {
     flcn_ctx_pa: u64,
     flcn_ctx_va: u64,
     flcn_ctx_size: u64,
+    flcn_ctx_promoted: bool,
     /// The error notifier's system-memory allocation (nvdriver's OS token), 0 = none.
     err: u64,
     /// Byte offset inside the error notifier allocation (non-zero when bound via `NV01_CONTEXT_DMA`).
@@ -1290,6 +1291,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.flcn_ctx_pa = 0;
     c.flcn_ctx_va = 0;
     c.flcn_ctx_size = 0;
+    c.flcn_ctx_promoted = false;
     c.err = 0;
     c.err_off = 0;
     c.err_vram = false;
@@ -1349,7 +1351,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     if ctx_map_root != 0 {
         unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
     }
-    if ctx_promoted {
+    if ctx_promoted || ctx.iter().any(|&a| a != 0) {
         for k in 0..3 {
             if ctx[k] != 0 && ctx_size[k] != 0 {
                 g.mem.free(ctx[k], ctx_size[k]);
@@ -1613,6 +1615,7 @@ pub(crate) fn channel_alloc(
     class: u32,
     user: &mut [u8],
     userd_pa: u64,
+    userd_vram: bool,
     err_pa: u64,
     err_token: u64,
     err_off: u64,
@@ -1702,9 +1705,11 @@ pub(crate) fn channel_alloc(
     let e = |_| EINVAL;
     fw::wr32(p, 0x14, flags).map_err(e)?;
     fw::wr32(p, l.cid, 0).map_err(e)?;
-    put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1)?;
-    put_memdesc(p, l.userd_mem, userd_pa, 0x200, 2, 1)?;
-    put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1)?;
+    let inst_ap = if g.mem.zero_fb { 1u32 } else { 2u32 };
+    let userd_ap = if userd_vram { 2u32 } else { 1u32 };
+    put_memdesc(p, l.instance_mem, inst, 0x1000, inst_ap, 1)?;
+    put_memdesc(p, l.userd_mem, userd_pa, 0x200, userd_ap, 1)?;
+    put_memdesc(p, l.ramfc_mem, inst, 0x200, inst_ap, 1)?;
     put_memdesc(p, l.mthdbuf_mem, mthd_pa, u64::from(mthd_size), 1, 0)?;
     if phys_tsg != 0 {
         fw::wr32(p, l.h_phys_channel_group, phys_tsg).map_err(e)?;
@@ -1727,24 +1732,7 @@ pub(crate) fn channel_alloc(
     process.pid = unsafe { nv_rs_os_tgid() };
     unsafe { nv_rs_current_comm(process.name.as_mut_ptr(), process.name.len()) };
     fw::wr32(p, l.process_id, process.pid).map_err(e)?;
-    let st = match g.rm_alloc(client, parent, object, class, p) {
-        Ok(st) => st,
-        Err(err) => {
-            g.mem.free(inst, 0x1000);
-            if own_mthd != 0 {
-                g.sys.free(own_mthd, u64::from(mthd_size));
-            }
-            return Err(err);
-        }
-    };
-    if st != 0 {
-        g.mem.free(inst, 0x1000);
-        if own_mthd != 0 {
-            g.sys.free(own_mthd, u64::from(mthd_size));
-        }
-        return Ok(st);
-    }
-    {
+    let record_channel = |g: &mut Ga10xGpu| {
         let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
         let share_vas = if h_ctxshare != 0 {
             g.objs
@@ -1781,6 +1769,7 @@ pub(crate) fn channel_alloc(
         c.flcn_ctx_pa = 0;
         c.flcn_ctx_va = 0;
         c.flcn_ctx_size = 0;
+        c.flcn_ctx_promoted = false;
         c.err = if err_pa != 0 && !err_vram {
             err_token
         } else {
@@ -1808,9 +1797,36 @@ pub(crate) fn channel_alloc(
         c.host_retired = false;
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
+        g.objs.note_chan_used(slot);
+        g.objs.chid_set(chid as usize, true);
+    };
+    let st = match g.rm_alloc(client, parent, object, class, p) {
+        Ok(st) => st,
+        Err(err) => {
+            // If the RPC reply timed out or transport failed, firmware may still have created the
+            // channel and hold DMA references to `inst`, `own_mthd`, and `userd_mem` (host-backed
+            // on ZERO_FB). Only release them if GSP-RM confirms the channel does not exist;
+            // otherwise retain the channel record so `inst` is not reused and `userd_mem` free
+            // sees the active channel dependency.
+            if matches!(g.rm_free(client, parent, object), Ok(0 | ST_OBJECT_NOT_FOUND)) {
+                g.mem.free(inst, 0x1000);
+                if own_mthd != 0 {
+                    g.sys.free(own_mthd, u64::from(mthd_size));
+                }
+            } else {
+                record_channel(g);
+            }
+            return Err(err);
+        }
+    };
+    if st != 0 {
+        g.mem.free(inst, 0x1000);
+        if own_mthd != 0 {
+            g.sys.free(own_mthd, u64::from(mthd_size));
+        }
+        return Ok(st);
     }
-    g.objs.note_chan_used(slot);
-    g.objs.chid_set(chid as usize, true);
+    record_channel(g);
     // events GSP-RM sent before this allocation returned were of the ChID's earlier channel
     g.xid_channel_allocated(chid);
     if user.len() >= l.cid + 4 {
@@ -2082,19 +2098,18 @@ fn golden_run(
         return fail(g, b"golden: VA space directories (status)\0", st);
     }
     // the buffers at their VAs, 4 KiB pages in the space's tables
+    let zero_fb = g.is_zero_fb();
     for i in 0..9 {
         if gva[i] == 0 {
             continue;
         }
-        let (pa, sz, sys) = match GID[i] {
-            0 => (main, ctx[0], false),
-            2 => (patch, ctx[2], false),
-            id => (
-                g.gr_global_pa[id as usize],
-                g.gr_global_size[id as usize],
-                id == 9,
-            ),
+        let id = GID[i];
+        let (pa, sz) = match id {
+            0 => (main, ctx[0]),
+            2 => (patch, ctx[2]),
+            id => (g.gr_global_pa[id as usize], g.gr_global_size[id as usize]),
         };
+        let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, id);
         let mut off = 0u64;
         while off < sz && pa != 0 {
             g.mem.map4k(root, gva[i] + off, pa + off, sys)?;
@@ -2117,9 +2132,10 @@ fn golden_run(
         .map_err(e)?;
         fw::wr32(p, 0x1c, GOLD_VAS).map_err(e)?;
         fw::wr32(p, l.engine_type, 1).map_err(e)?;
-        put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1)?;
-        put_memdesc(p, l.userd_mem, userd, 0x200, 2, 1)?;
-        put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1)?;
+        let inst_ap = if g.mem.zero_fb { 1u32 } else { 2u32 };
+        put_memdesc(p, l.instance_mem, inst, 0x1000, inst_ap, 1)?;
+        put_memdesc(p, l.userd_mem, userd, 0x200, inst_ap, 1)?;
+        put_memdesc(p, l.ramfc_mem, inst, 0x200, inst_ap, 1)?;
         put_memdesc(p, l.mthdbuf_mem, mthd, mthd_size, 1, 0)?;
         fw::wr32(p, l.h_phys_channel_group, GOLD_GROUP).map_err(e)?;
         fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
@@ -2158,9 +2174,10 @@ fn golden_run(
             }
             let o = 0x30 + 0x20 * n;
             if matches!(id, 0 | 2 | 9 | 10 | 11) {
+                let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, id);
                 fw::wr64(p, o, pa).map_err(e)?;
                 fw::wr64(p, o + 0x10, sz).map_err(e)?;
-                fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
+                fw::wr32(p, o + 0x18, fw::gr_ctx_promote_phys_attr(sys)).map_err(e)?;
                 fw::wr8(p, o + 0x1e, 1).map_err(e)?;
             }
             fw::wr64(p, o + 0x08, gva[i]).map_err(e)?;
@@ -2293,6 +2310,11 @@ pub(crate) fn gr_object_alloc(
         }
     }
     if !g.objs.tsg[t].ctx_promoted {
+        // If a prior PROMOTE_CTX timed out, its context pages are retained on this TSG until
+        // TSG/GPU teardown so GSP cannot touch recycled pages; do not allocate a duplicate set.
+        if g.objs.tsg[t].ctx.iter().any(|&a| a != 0) {
+            return Ok(ST_INVALID_STATE);
+        }
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
@@ -2324,6 +2346,7 @@ pub(crate) fn gr_object_alloc(
         let mut mapped_root = 0u64;
         let mut mapped_va = [0u64; 3];
         let mut mapped_len = [0u64; 3];
+        let zero_fb = g.is_zero_fb();
         if let Some(root) = vas_root(g, client, ch_vas) {
             // Kernel-managed RM VA space (Vulkan/OpenGL): map & promote all 3D/2D/compute GR buffers
             // in the reserved top-of-47-bit region (`KERNEL_CTX_VA_START..=KERNEL_CTX_VA_END`).
@@ -2340,29 +2363,22 @@ pub(crate) fn gr_object_alloc(
             mapped_root = root;
             let privileged = g.objs.chan[c].privileged;
             for (slot_idx, &id) in IDS.iter().enumerate() {
-                let (buf_pa, buf_sz, sys, init_buf) = match id {
-                    0 => (pa[0], ctx[0], false, true),
-                    1 => (pa[1], ctx[1], false, true),
-                    2 => (pa[2], ctx[2], false, true),
-                    9 => (
-                        g.gr_global_pa[9],
-                        g.gr_global_size[9],
-                        true,
-                        !g.gr_global_init,
-                    ),
-                    10 | 11 => (
+                let (buf_pa, buf_sz, init_buf) = match id {
+                    0 => (pa[0], ctx[0], true),
+                    1 => (pa[1], ctx[1], true),
+                    2 => (pa[2], ctx[2], true),
+                    9 | 10 | 11 => (
                         g.gr_global_pa[id as usize],
                         g.gr_global_size[id as usize],
-                        false,
                         !g.gr_global_init,
                     ),
                     _ => (
                         g.gr_global_pa[id as usize],
                         g.gr_global_size[id as usize],
                         false,
-                        false,
                     ),
                 };
+                let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, id);
                 if buf_pa == 0 || buf_sz == 0 {
                     continue;
                 }
@@ -2408,7 +2424,7 @@ pub(crate) fn gr_object_alloc(
                 if init_buf {
                     fw::wr64(p, o, buf_pa).map_err(e)?;
                     fw::wr64(p, o + 0x10, buf_sz).map_err(e)?;
-                    fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
+                    fw::wr32(p, o + 0x18, fw::gr_ctx_promote_phys_attr(sys)).map_err(e)?;
                     fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
                 }
                 fw::wr64(p, o + 0x08, va).map_err(e)?; // gpuVirtAddr
@@ -2416,15 +2432,21 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            g.fb_flush()?;
-            g.mem.tlb_invalidate(root)?;
+            if let Err(err) = g.fb_flush().and_then(|()| g.mem.tlb_invalidate(root)) {
+                unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                for k in 0..3 {
+                    g.mem.free(pa[k], ctx[k]);
+                }
+                return Err(err);
+            }
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {
                 let o = 0x30 + 0x20 * k;
+                let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, k as u16);
                 fw::wr64(p, o, pa[k]).map_err(e)?;
                 fw::wr64(p, o + 0x10, ctx[k]).map_err(e)?;
-                fw::wr32(p, o + 0x18, 4).map_err(e)?; // physAttr
+                fw::wr32(p, o + 0x18, fw::gr_ctx_promote_phys_attr(sys)).map_err(e)?; // physAttr
                 fw::wr16(p, o + 0x1c, k as u16).map_err(e)?; // MAIN, PM, PATCH
                 fw::wr8(p, o + 0x1e, 1).map_err(e)?; // bInitialize
                 fw::wr8(p, o + 0x1f, 1).map_err(e)?; // bNonmapped
@@ -2437,9 +2459,10 @@ pub(crate) fn gr_object_alloc(
                         continue;
                     }
                     let o = 0x30 + 0x20 * n;
+                    let sys = fw::gr_ctx_buf_in_sysmem(zero_fb, id);
                     fw::wr64(p, o, g_pa).map_err(e)?;
                     fw::wr64(p, o + 0x10, g.gr_global_size[id as usize]).map_err(e)?;
-                    fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
+                    fw::wr32(p, o + 0x18, fw::gr_ctx_promote_phys_attr(sys)).map_err(e)?;
                     fw::wr16(p, o + 0x1c, id).map_err(e)?;
                     fw::wr8(p, o + 0x1e, 1).map_err(e)?;
                     fw::wr8(p, o + 0x1f, 1).map_err(e)?;
@@ -2449,20 +2472,42 @@ pub(crate) fn gr_object_alloc(
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
-        if st != Ok(0) {
-            ga10x_gsp::error(
-                g.pci,
-                b"gr_object_alloc: promote failed (class, n, vas, status)\0",
-                u64::from(class),
-                n as u64,
-                u64::from(ch_vas),
-                u64::from(st.unwrap_or(u32::MAX)),
-            );
-            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-            for k in 0..3 {
-                g.mem.free(pa[k], ctx[k]);
+        match st {
+            Ok(0) => {}
+            Ok(status) => {
+                ga10x_gsp::error(
+                    g.pci,
+                    b"gr_object_alloc: promote failed (class, n, vas, status)\0",
+                    u64::from(class),
+                    n as u64,
+                    u64::from(ch_vas),
+                    u64::from(status),
+                );
+                unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                for k in 0..3 {
+                    g.mem.free(pa[k], ctx[k]);
+                }
+                return Ok(status);
             }
-            return st;
+            Err(err) => {
+                // On RPC timeout or transport error, firmware may still process the queued
+                // PROMOTE_CTX and hold references to `pa[0..3]`. Retain them on the TSG so they
+                // are not recycled while live and are released only on TSG or GPU teardown.
+                ga10x_gsp::error(
+                    g.pci,
+                    b"gr_object_alloc: promote transport error (class, n, vas, errno)\0",
+                    u64::from(class),
+                    n as u64,
+                    u64::from(ch_vas),
+                    u64::from(u32::MAX),
+                );
+                g.objs.tsg[t].ctx = pa;
+                g.objs.tsg[t].ctx_size = ctx;
+                g.objs.tsg[t].ctx_map_root = mapped_root;
+                g.objs.tsg[t].ctx_map_va = mapped_va;
+                g.objs.tsg[t].ctx_map_len = mapped_len;
+                return Err(err);
+            }
         }
         g.gr_global_init = true;
         g.objs.tsg[t].ctx_promoted = true;
@@ -2530,29 +2575,69 @@ pub(crate) fn media_object_alloc(
     params: &mut [u8],
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
-    let (chid, eng_type, chan_vas, has_ctx) = {
+    let (chid, eng_type, chan_vas, has_ctx_backing, ctx_promoted) = {
         let ch = &g.objs.chan[c];
-        (ch.chid, ch.engine, ch.vas, ch.flcn_ctx_pa != 0)
+        (
+            ch.chid,
+            ch.engine,
+            ch.vas,
+            ch.flcn_ctx_pa != 0,
+            ch.flcn_ctx_promoted,
+        )
     };
     let eng_desc = media_eng_desc(eng_type);
     let ctx_size = match eng_desc {
         Some(d) => falcon_ctx_buffer_size(g, d)?,
         None => 0,
     };
-    if ctx_size != 0 && !has_ctx {
+    if ctx_size != 0 && !ctx_promoted {
         let sz = fw::align_up(u64::from(ctx_size), 0x1000);
         if sz > FLCN_CTX_VA_STRIDE {
             return Ok(ST_OUT_OF_RANGE);
         }
-        let Some(pa) = g.mem.alloc(sz, 0x1000) else {
-            return Ok(ST_NO_MEMORY);
-        };
         let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
-        let mut va = 0u64;
+        let retrying_retained = has_ctx_backing;
+        let (pa, va, sz) = if retrying_retained {
+            let ch = &g.objs.chan[c];
+            (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size)
+        } else {
+            let Some(pa) = g.mem.alloc(sz, 0x1000) else {
+                return Ok(ST_NO_MEMORY);
+            };
+            let mut va = 0u64;
+            if vas_root != 0 {
+                va = FLCN_CTX_VA_BASE + (u64::from(chid) * FLCN_CTX_VA_STRIDE);
+                let mut off = 0u64;
+                while off < sz {
+                    if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, g.mem.zero_fb) {
+                        let mut u = 0u64;
+                        while u < off {
+                            g.mem.unmap4k(vas_root, va + u);
+                            u += 0x1000;
+                        }
+                        g.mem.free(pa, sz);
+                        return Err(err);
+                    }
+                    off += 0x1000;
+                }
+                let _ = g.mem.tlb_invalidate(vas_root);
+            }
+            (pa, va, sz)
+        };
         let mut pb = match crate::ga10x_mem::params(0x230) {
             Ok(b) => b,
             Err(e) => {
-                g.mem.free(pa, sz);
+                if !retrying_retained {
+                    if va != 0 && vas_root != 0 {
+                        let mut off = 0u64;
+                        while off < sz {
+                            g.mem.unmap4k(vas_root, va + off);
+                            off += 0x1000;
+                        }
+                        let _ = g.mem.tlb_invalidate(vas_root);
+                    }
+                    g.mem.free(pa, sz);
+                }
                 return Err(e);
             }
         };
@@ -2564,52 +2649,65 @@ pub(crate) fn media_object_alloc(
         fw::wr32(p, 0x0c, client).map_err(e)?;
         fw::wr32(p, 0x10, parent).map_err(e)?;
         fw::wr64(p, 0x20, u64::from(ctx_size)).map_err(e)?;
-        if vas_root != 0 {
-            va = FLCN_CTX_VA_BASE + (u64::from(chid) * FLCN_CTX_VA_STRIDE);
-            let mut off = 0u64;
-            while off < sz {
-                if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, false) {
-                    let mut u = 0u64;
-                    while u < off {
-                        g.mem.unmap4k(vas_root, va + u);
-                        u += 0x1000;
-                    }
-                    g.mem.free(pa, sz);
-                    return Err(err);
-                }
-                off += 0x1000;
-            }
-            let _ = g.mem.tlb_invalidate(vas_root);
+        if va != 0 {
             fw::wr64(p, 0x18, va).map_err(e)?;
             fw::wr32(p, 0x28, 0).map_err(e)?;
         } else {
             fw::wr32(p, 0x28, 1).map_err(e)?;
             fw::wr64(p, 0x30, pa).map_err(e)?;
             fw::wr64(p, 0x40, sz).map_err(e)?;
-            fw::wr32(p, 0x48, 4).map_err(e)?;
+            fw::wr32(p, 0x48, fw::gr_ctx_promote_phys_attr(g.mem.zero_fb)).map_err(e)?;
             fw::wr16(p, 0x4c, 0).map_err(e)?;
             fw::wr8(p, 0x4e, 1).map_err(e)?;
             fw::wr8(p, 0x4f, 1).map_err(e)?;
         }
-        let st = g.rm_control(client, subdevice, 0x2080_012b, p);
-        if st != Ok(0) {
-            if vas_root != 0 {
-                let mut off = 0u64;
-                while off < sz {
-                    g.mem.unmap4k(vas_root, va + off);
-                    off += 0x1000;
-                }
-                let _ = g.mem.tlb_invalidate(vas_root);
+        match g.rm_control(client, subdevice, 0x2080_012b, p) {
+            Ok(0) => {
+                // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
+                // because GSP-RM now holds the promoted context reference for the channel's lifetime.
+                let ch = &mut g.objs.chan[c];
+                ch.flcn_ctx_pa = pa;
+                ch.flcn_ctx_va = va;
+                ch.flcn_ctx_size = sz;
+                ch.flcn_ctx_promoted = true;
             }
-            g.mem.free(pa, sz);
-            return st;
+            Ok(status) => {
+                if !retrying_retained {
+                    // Fresh promotion explicitly rejected by GSP-RM: safe to unmap and free.
+                    if va != 0 && vas_root != 0 {
+                        let mut off = 0u64;
+                        while off < sz {
+                            g.mem.unmap4k(vas_root, va + off);
+                            off += 0x1000;
+                        }
+                        let _ = g.mem.tlb_invalidate(vas_root);
+                    }
+                    g.mem.free(pa, sz);
+                }
+                return Ok(status);
+            }
+            Err(err) => {
+                // On RPC timeout or transport error, firmware may still process the queued
+                // PROMOTE_CTX and hold DMA references to `pa`. Retain the backing on the
+                // channel (without marking `flcn_ctx_promoted`) so it is not reused while
+                // live, retries re-issue PROMOTE_CTX using this retained backing, and it is
+                // released only on channel/GPU teardown.
+                ga10x_gsp::error(
+                    g.pci,
+                    b"media_object_alloc: promote transport error (class, eng, vas, errno)\0",
+                    u64::from(class),
+                    u64::from(eng_type),
+                    u64::from(chan_vas),
+                    err as u64,
+                );
+                let ch = &mut g.objs.chan[c];
+                ch.flcn_ctx_pa = pa;
+                ch.flcn_ctx_va = va;
+                ch.flcn_ctx_size = sz;
+                ch.flcn_ctx_promoted = false;
+                return Err(err);
+            }
         }
-        // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
-        // because GSP-RM now holds the promoted context reference for the channel's lifetime.
-        let ch = &mut g.objs.chan[c];
-        ch.flcn_ctx_pa = pa;
-        ch.flcn_ctx_va = va;
-        ch.flcn_ctx_size = sz;
     }
     g.rm_alloc(client, parent, object, class, params)
 }
@@ -2676,6 +2774,22 @@ pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option
             c.host_retired = true;
         }
     }
+}
+
+/// Whether any channel slot of `client` (including `host_retired` entries retained after an
+/// unconfirmed GSP-RM free) still references a client USERD or error-notifier memory handle.
+pub(crate) fn has_retained_channel_memory(g: &Ga10xGpu, client: u32) -> bool {
+    g.objs.chan[..g.objs.chan_end]
+        .iter()
+        .any(|c| c.handle != 0 && c.client == client && (c.userd_mem != 0 || c.err_mem != 0))
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_channel_userd(g: &mut Ga10xGpu, client: u32, handle: u32, userd_mem: u32) {
+    g.objs.chan[0].client = client;
+    g.objs.chan[0].handle = handle;
+    g.objs.chan[0].userd_mem = userd_mem;
+    g.objs.note_chan_used(0);
 }
 
 pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
@@ -3021,6 +3135,7 @@ pub(crate) fn channel_info(
     let t = g.objs.chan_tsg(c)?;
     let tsg = g.objs.tsg[t];
     let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
+    let zero_fb = g.is_zero_fb();
     let mut k = 0usize;
     if tsg.ctx_promoted {
         for (id, sz) in [
@@ -3028,8 +3143,13 @@ pub(crate) fn channel_info(
             (1, fw::align_up(tsg.ctx_size[1], 0x1000)),
             (2, fw::align_up(tsg.ctx_size[2], 0x1000)),
         ] {
+            let sysmem_bit = if fw::gr_ctx_buf_in_sysmem(zero_fb, id as u16) {
+                1u64 << 63
+            } else {
+                0
+            };
             ids[k] = id;
-            pa[k] = tsg.ctx[id as usize];
+            pa[k] = tsg.ctx[id as usize] | sysmem_bit;
             size[k] = sz;
             k += 1;
         }
@@ -3037,8 +3157,13 @@ pub(crate) fn channel_info(
             if g.gr_global_pa[id] == 0 {
                 continue;
             }
+            let sysmem_bit = if fw::gr_ctx_buf_in_sysmem(zero_fb, id as u16) {
+                1u64 << 63
+            } else {
+                0
+            };
             ids[k] = id as u32;
-            pa[k] = g.gr_global_pa[id] | if id == 9 { 1 << 63 } else { 0 };
+            pa[k] = g.gr_global_pa[id] | sysmem_bit;
             size[k] = g.gr_global_size[id];
             k += 1;
         }
@@ -3410,8 +3535,8 @@ mod tests {
 
                 let mut user = [0u8; 0x170];
                 let st = channel_alloc(
-                    g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false, 0,
-                    0, 0, 0,
+                    g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
+                    false, 0, 0, 0, 0,
                 );
                 let count = g
                     .objs
@@ -3424,6 +3549,87 @@ mod tests {
         });
         assert_eq!(st, Ok(ST_INSERT_DUPLICATE_NAME));
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn zero_fb_channel_alloc_rpc_err_retains_instance_and_userd_dependency() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        }
+        let gpu_id = 0x0007_0009u32;
+        let client = 0xc1e0_0009u32;
+        let parent = 0xa06c_0009u32;
+        let handle = 0xc56f_0009u32;
+        let userd_mem = 0xdead_0009u32;
+
+        let dma_pci = unsafe { fixture_pci_create() };
+        assert!(!dma_pci.is_null());
+
+        let (alloc_res, inst_pa, next_alloc_pa, userd_dep, retry_st) =
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.sys.open(dma_pci).expect("open test syspool");
+                    let info = fw::StaticInfo {
+                        fb_length: 0,
+                        heap_base: 0,
+                        heap_limit: 0,
+                        ..Default::default()
+                    };
+                    g.mem
+                        .init_zero_fb(dma_pci, info, true, false, &mut g.sys)
+                        .expect("init zero_fb");
+                    // Seed a TSG so channel_alloc uses its method buffer and exercises `rm_alloc`.
+                    g.objs.tsg[0].client = client;
+                    g.objs.tsg[0].handle = parent;
+                    g.objs.tsg[0].mthd[0] = 0x20_0000;
+                    g.objs.tsg[0].mthd_size = 0x1000;
+                    g.objs.tsg[0].privileged = unsafe { nv_rs_os_capable_admin() };
+                    g.objs.note_tsg_used(0);
+
+                    let mut user = [0u8; 0x170];
+                    let l = channel_layout(g);
+                    fw::wr32(&mut user, l.h_userd_memory, userd_mem).unwrap();
+
+                    let alloc_res = channel_alloc(
+                        g, client, parent, handle, 0xc56f, &mut user, 0x30_0000, false, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
+                    );
+                    let inst_pa = g
+                        .objs
+                        .chan(client, handle)
+                        .map_or(0, |i| g.objs.chan[i].inst);
+                    let next_alloc_pa = g.mem.alloc(0x1000, 0x1000).unwrap_or(0);
+                    let userd_dep = channel_using_memory(g, client, userd_mem);
+                    let retry_st = channel_alloc(
+                        g, client, parent, handle, 0xc56f, &mut user, 0x30_0000, false, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
+                    );
+
+                    if next_alloc_pa != 0 {
+                        g.mem.free(next_alloc_pa, 0x1000);
+                    }
+                    release_all(g);
+                    g.mem.fini();
+                    g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                    assert!(g.sys.close());
+                    (alloc_res, inst_pa, next_alloc_pa, userd_dep, retry_st)
+                })
+            });
+        assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
+        assert!(alloc_res.is_err());
+        assert_ne!(inst_pa, 0, "instance page must remain tracked on RPC error");
+        assert_ne!(
+            next_alloc_pa, inst_pa,
+            "subsequent allocation must not reuse retained instance page"
+        );
+        assert_eq!(
+            userd_dep,
+            Some((handle, parent)),
+            "USERD memory dependency must be registered so free path stops channel first"
+        );
+        assert_eq!(retry_st, Ok(ST_INSERT_DUPLICATE_NAME));
     }
 
     #[test]
@@ -3981,5 +4187,159 @@ mod tests {
         assert_eq!(res, Ok(()));
         assert!(!held_after);
         assert!(!chid_used_after);
+    }
+
+    #[test]
+    fn channel_info_tags_all_gr_ctx_buffers_sysmem_only_on_zero_fb() {
+        let gpu_id = 0x0007_0065u32;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let client = 0xc100_1781u32;
+                let chan_h = 0xc200_1781u32;
+                g.objs.tsg[0].client = client;
+                g.objs.tsg[0].handle = 0x7000_0001;
+                g.objs.tsg[0].engine = 1;
+                g.objs.tsg[0].ctx_promoted = true;
+                g.objs.tsg[0].ctx = [0x1000_0000, 0x2000_0000, 0x3000_0000];
+                g.objs.tsg[0].ctx_size = [0x1000, 0x2000, 0x3000];
+                g.objs.note_tsg_used(0);
+                for id in [3usize, 4, 5, 6, 9, 10, 11] {
+                    g.gr_global_pa[id] = ((id as u64) + 1) * 0x1_0000;
+                    g.gr_global_size[id] = 0x1000;
+                }
+                g.objs.chan[0].client = client;
+                g.objs.chan[0].handle = chan_h;
+                g.objs.chan[0].parent = g.objs.tsg[0].handle;
+                g.objs.chan[0].tsg = g.objs.tsg[0].handle;
+                g.objs.note_chan_used(0);
+
+                // Discrete VRAM GPU: only FECS_EVENT (id=9) carries bit 63 sysmem bit.
+                g.mem.zero_fb = false;
+                let mut ids = [0u32; 12];
+                let mut pa = [0u64; 12];
+                let mut size = [0u64; 12];
+                let (_, _, count) = channel_info(g, client, chan_h, &mut ids, &mut pa, &mut size).unwrap();
+                assert_eq!(count, 10);
+                for idx in 0..count {
+                    let has_bit = (pa[idx] & (1u64 << 63)) != 0;
+                    assert_eq!(has_bit, ids[idx] == 9, "discrete id={}", ids[idx]);
+                }
+
+                // ZERO_FB SoC GPU: all GR context buffers (local + global) carry bit 63 sysmem bit.
+                g.mem.zero_fb = true;
+                let (_, _, count_zfb) =
+                    channel_info(g, client, chan_h, &mut ids, &mut pa, &mut size).unwrap();
+                assert_eq!(count_zfb, 10);
+                for idx in 0..count_zfb {
+                    assert_ne!(pa[idx] & (1u64 << 63), 0, "zero_fb id={}", ids[idx]);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn media_object_alloc_retries_promote_after_uncertain_transport_error() {
+        use nv_rs_core::gpu::gsp_rpc::{
+            RM_ALLOC_HEADER_BYTES as H, RM_CONTROL_HEADER_BYTES as CH,
+        };
+        let gpu_id = 0x0007_0066u32;
+        let client = 0xc100_1782u32;
+        let subdevice = 0x2080_1782u32;
+        let chan_h = 0xc200_1782u32;
+        let obj1 = 0xd100_0001u32;
+        let obj2 = 0xd100_0002u32;
+        // First call returns ENXIO transport failure on PROMOTE_CTX, so media_object_alloc retains
+        // flcn_ctx_pa with flcn_ctx_promoted=false. Second call must re-issue PROMOTE_CTX (not
+        // skip straight to rm_alloc) and promote before allocating the media object.
+        let mut promote_ok = [0u8; CH + 0x230];
+        fw::wr32(&mut promote_ok, 8, 0x2080_012b).unwrap();
+        fw::wr32(&mut promote_ok, 16, 0x230).unwrap();
+        let mut alloc_ok = [0u8; H];
+        fw::wr32(&mut alloc_ok, 16, 0).unwrap();
+        let mut params_err = [0u8; 16];
+        let mut params_ok = [0u8; 16];
+
+        let (first_res, first_pa, first_promoted) =
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    let mut sys_buf = [0u8; 0x2000];
+                    let mut map_bits = [0u64; 1];
+                    g.mem.test_set_zero_fb_pool(
+                        0x1000_0000,
+                        sys_buf.as_mut_ptr(),
+                        sys_buf.len() as u64,
+                        map_bits.as_mut_ptr(),
+                    );
+                    let nvdec_eng = 0x13; // NV2080_ENGINE_TYPE_NVDEC0
+                    let desc = media_eng_desc(nvdec_eng).unwrap();
+                    g.objs.flcn_loaded = true;
+                    g.objs.flcn_count = 1;
+                    g.objs.flcn_desc[0] = desc;
+                    g.objs.flcn_ctx_size[0] = 0x1000;
+                    g.objs.chan[0].client = client;
+                    g.objs.chan[0].handle = chan_h;
+                    g.objs.chan[0].engine = nvdec_eng;
+                    g.objs.chan[0].chid = 3;
+                    g.objs.note_chan_used(0);
+                    let res = media_object_alloc(g, client, subdevice, chan_h, obj1, 0xc9b0, &mut params_err);
+                    let pa = g.objs.chan[0].flcn_ctx_pa;
+                    let promoted = g.objs.chan[0].flcn_ctx_promoted;
+                    g.mem.test_set_zero_fb_pool(0, core::ptr::null_mut(), 0, core::ptr::null_mut());
+                    (res, pa, promoted)
+                })
+            });
+        assert!(first_res.is_err());
+        assert_ne!(first_pa, 0);
+        assert!(!first_promoted);
+
+        let (second_res, promote_pa, promoted_after, cmd0, alloc_obj) =
+            crate::ga10x_gsp::with_test_rm_replies(
+                &[
+                    (fw::function::GSP_RM_CONTROL, &promote_ok),
+                    (fw::function::GSP_RM_ALLOC, &alloc_ok),
+                ],
+                |gsp| {
+                    let res = crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                        let g = crate::ga10x::get(gpu_id).unwrap();
+                        let nvdec_eng = 0x13;
+                        let desc = media_eng_desc(nvdec_eng).unwrap();
+                        g.objs.flcn_loaded = true;
+                        g.objs.flcn_count = 1;
+                        g.objs.flcn_desc[0] = desc;
+                        g.objs.flcn_ctx_size[0] = 0x1000;
+                        g.objs.chan[0].client = client;
+                        g.objs.chan[0].handle = chan_h;
+                        g.objs.chan[0].engine = nvdec_eng;
+                        g.objs.chan[0].chid = 3;
+                        g.objs.chan[0].flcn_ctx_pa = 0x4000_0000;
+                        g.objs.chan[0].flcn_ctx_size = 0x1000;
+                        g.objs.chan[0].flcn_ctx_promoted = false;
+                        g.objs.note_chan_used(0);
+                        let res = media_object_alloc(
+                            g,
+                            client,
+                            subdevice,
+                            chan_h,
+                            obj2,
+                            0xc9b0,
+                            &mut params_ok,
+                        );
+                        (res, g.objs.chan[0].flcn_ctx_pa, g.objs.chan[0].flcn_ctx_promoted)
+                    });
+                    // First queued RPC must be RM_CONTROL(0x2080_012b), second RM_ALLOC(obj2).
+                    let sent0 = gsp.test_cmdq_payload(0, 16);
+                    let sent1 = gsp.test_cmdq_payload(1, 16);
+                    let cmd = fw::rd32(&sent0, 8).unwrap_or(0);
+                    let obj = fw::rd32(&sent1, 8).unwrap_or(0);
+                    (res.0, res.1, res.2, cmd, obj)
+                },
+            );
+        assert_eq!(second_res, Ok(0));
+        assert_eq!(promote_pa, 0x4000_0000);
+        assert!(promoted_after);
+        assert_eq!(cmd0, 0x2080_012b);
+        assert_eq!(alloc_obj, obj2);
     }
 }

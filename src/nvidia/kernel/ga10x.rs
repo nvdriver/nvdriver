@@ -891,6 +891,8 @@ pub(crate) struct Ga10xGpu {
     /// memory), FECS_EVENT 9 (system memory), PRIV_ACCESS_MAP 10, UNRESTRICTED_PRIV_ACCESS_MAP 11 (video memory).
     pub gr_global_pa: [u64; 12],
     pub gr_global_size: [u64; 12],
+    /// Coherent sysmem backings for the 6 `GR_GLOBAL_VRAM_SLOTS` on `ZERO_FB` Blackwell SoCs.
+    gr_global_dma: [crate::ga10x_gsp::DmaBuf; 6],
     pub gr_global_init: bool,
     pub golden_done: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
@@ -1957,6 +1959,15 @@ impl Ga10xGpu {
     /// True if `NV_FUSE_STATUS_OPT_DISPLAY` reported display fused off during GSP boot.
     pub fn display_fused_off(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
+    }
+
+    /// True for integrated `ZERO_FB` Blackwell SoC GPUs (`GB10B`/`GB20B`/`GB20C`) operating
+    /// without dedicated VRAM (`fb_length == 0`).
+    pub fn is_zero_fb(&self) -> bool {
+        self.mem.zero_fb
+            || (!self.gsp.is_null()
+                && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
+                && self.mem.info.fb_length == 0)
     }
 
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
@@ -3597,10 +3608,29 @@ impl Ga10xGpu {
     /// zero alignment waste, plus the sysmem FECS event buffer (`kgraphicsAllocGrGlobalCtxBuffers`).
     #[inline(never)]
     fn alloc_gr_global_buffers(&mut self) -> Result<(), i32> {
-        for (id, sz, align) in fw::gr_global_alloc_order(&self.gr_size, &self.gr_align) {
+        let order = fw::gr_global_alloc_order(&self.gr_size, &self.gr_align);
+        for (slot_idx, &(id, sz, align)) in order.iter().enumerate() {
             self.gr_global_size[id] = sz;
             if sz != 0 {
-                self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                if self.mem.zero_fb {
+                    let req_align = align.max(0x1000);
+                    let extra = req_align.saturating_sub(0x1000);
+                    let alloc_sz = sz.checked_add(extra).ok_or(ENOMEM)?;
+                    self.sys
+                        .alloc_dma_buf(&mut self.gr_global_dma[slot_idx], alloc_sz)?;
+                    let aligned_pa = fw::align_up(self.gr_global_dma[slot_idx].addr(), req_align);
+                    if aligned_pa.checked_add(sz).is_none_or(|end| {
+                        end > self.gr_global_dma[slot_idx]
+                            .addr()
+                            .saturating_add(fw::align_up(alloc_sz, 0x1000))
+                    }) {
+                        self.sys.free_dma_buf(&mut self.gr_global_dma[slot_idx]);
+                        return Err(ENOMEM);
+                    }
+                    self.gr_global_pa[id] = aligned_pa;
+                } else {
+                    self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                }
             }
         }
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
@@ -3873,14 +3903,23 @@ impl Ga10xGpu {
             gr_ctx_bytes,
             has_display: !self.display_fused_off(),
         };
-        self.mem
-            .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
-        // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
-        // still follows from its heap range and `turing_total_from_usable`.
-        self.mem.turing_580_total = self.mem.info.pma == Default::default()
-            && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
-        if self.mem.turing_580_total {
-            self.mem.cap_client_to_stock_total();
+        self.sys.open(self.pci)?;
+        let zero_fb = !self.gsp.is_null()
+            && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
+            && info.fb_length == 0;
+        if zero_fb {
+            self.mem
+                .init_zero_fb(self.pci, info, v3, pool.has_display, &mut self.sys)?;
+        } else {
+            self.mem
+                .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+            // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
+            // still follows from its heap range and `turing_total_from_usable`.
+            self.mem.turing_580_total = self.mem.info.pma == Default::default()
+                && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+            if self.mem.turing_580_total {
+                self.mem.cap_client_to_stock_total();
+            }
         }
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if r580_pma {
@@ -3918,10 +3957,20 @@ impl Ga10xGpu {
                 0,
             );
         }
-        let boot = self.boot_id();
-        self.mem
-            .bar1_identity(boot, self.gpu_id, &mut self.dyn_bar1)?;
-        self.sys.open(self.pci)?;
+        if zero_fb {
+            ga10x_gsp::note(
+                self.pci,
+                b"ZERO_FB: BAR1 VRAM identity window disabled; using coherent sysmem pool\0",
+                self.mem.int_floor,
+                self.mem.int_top.saturating_sub(self.mem.int_floor),
+                0,
+                0,
+            );
+        } else {
+            let boot = self.boot_id();
+            self.mem
+                .bar1_identity(boot, self.gpu_id, &mut self.dyn_bar1)?;
+        }
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
         self.pci_device_id = pci.device;
@@ -3940,7 +3989,7 @@ impl Ga10xGpu {
                 let mut p = [0u8; 24];
                 let _ = fw::wr64(&mut p, 0x00, pa);
                 let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-                let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
+                let _ = fw::wr32(&mut p, 0x10, if self.mem.zero_fb { 1 } else { 2 }); // ADDR_SYSMEM (1) / ADDR_FBMEM (2)
                 let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
                 let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
                 let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
@@ -5008,9 +5057,11 @@ impl Ga10xGpu {
         let down = crate::ga10x_scrub::teardown(self);
         self.apply_scrub_release(down);
         crate::ga10x_objects::release_all(self);
-        for i in [3usize, 4, 5, 6, 10, 11] {
-            let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
-            self.mem.free(pa, sz);
+        if !self.mem.zero_fb {
+            for i in [3usize, 4, 5, 6, 10, 11] {
+                let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
+                self.mem.free(pa, sz);
+            }
         }
         if self.disp_instmem_pa != 0 {
             self.mem.free(self.disp_instmem_pa, 0x1_0000);
@@ -5027,6 +5078,10 @@ impl Ga10xGpu {
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
+                for buf in &mut self.gr_global_dma {
+                    self.sys.free_dma_buf(buf);
+                }
+                self.mem.free_sys_pool_after_gsp_stop(&mut self.sys);
                 dma_leaked = !self.sys.close();
                 self.gsp = ptr::null_mut();
                 drop(unsafe { Heap::from_raw(gsp_ptr) });

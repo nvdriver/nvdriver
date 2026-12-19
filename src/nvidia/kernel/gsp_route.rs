@@ -6848,7 +6848,7 @@ fn free_memory_users(
                 err(r),
                 0,
             );
-            if r != Ok(0) {
+            if !matches!(r, Ok(0 | ST_OBJECT_NOT_FOUND)) {
                 return Some(status(r));
             }
             drop_subtree(gpu_nice, Some(&mut *g), true, gpu, client, chan);
@@ -7054,17 +7054,51 @@ fn channel(
     let userd_raw = rd(p, l.h_userd_memory);
     let userd_h = node.classes.resolve_memory_handle(client, userd_raw);
     wr(p, l.h_userd_memory, userd_h);
-    let userd = node.classes.memory.find(client, userd_h).map(|m| m.backing);
-    let userd_pa = match userd {
-        Some(nv_rs_core::rmapi::memory::Backing::Video {
-            offset,
-            bytes,
-            scatter_id: 0,
-            ..
-        }) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => offset + userd_off,
+    let userd_mem_obj = node.classes.memory.find(client, userd_h);
+    let userd = userd_mem_obj.map(|m| (m.gpu, m.backing, m.size, m.device_read_only));
+    let (userd_pa, userd_vram) = match userd {
+        Some((
+            _,
+            nv_rs_core::rmapi::memory::Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                ..
+            },
+            _,
+            false,
+        )) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => {
+            (offset + userd_off, true)
+        }
+        Some((
+            mem_gpu,
+            nv_rs_core::rmapi::memory::Backing::System {
+                pages,
+                shared: false,
+                ..
+            },
+            mem_size,
+            false,
+        )) if g.is_zero_fb()
+            && !node.classes.rusd.is_buffer(mem_gpu, pages)
+            && !node.classes.rusd.is_buffer(g.gpu_id, pages)
+            && userd_off
+                .checked_add(0x200)
+                .is_some_and(|end| end <= mem_size)
+            && ((userd_off & 0xfff) + 0x200) <= 0x1000 =>
+        {
+            let mut dma_pa = 0u64;
+            if unsafe {
+                nv_rs_rmapi_os_page_dma(g.gpu_id, pages, userd_off >> 12, &mut dma_pa)
+            } != 0
+            {
+                return Ok(ST_INVALID_ARGUMENT);
+            }
+            (dma_pa.saturating_add(userd_off & 0xfff), false)
+        }
         other => {
             // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
-            let (kind, bytes, scatter) = match other {
+            let (kind, bytes, scatter) = match other.map(|(_, b, _, _)| b) {
                 None => (0, 0, 0),
                 Some(nv_rs_core::rmapi::memory::Backing::Video {
                     bytes, scatter_id, ..
@@ -7194,6 +7228,7 @@ fn channel(
         class,
         p,
         userd_pa,
+        userd_vram,
         err_pa,
         err_token,
         err_off,
@@ -9183,8 +9218,15 @@ pub(crate) fn test_clear_fast_nonstall_state() {
 }
 
 /// A file was released: its clients go, in GSP-RM too.
+/// Calls `retain_client(client)` when GSP-RM did not confirm freeing `client` and any GPU slot
+/// still retains channel USERD/error-notifier client memory references for it, so the caller can
+/// keep host memory allocations pinned instead of freeing DMA-live pages on file close.
 #[inline(never)]
-pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
+pub(crate) fn close_retaining(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    owner: u64,
+    mut retain_client: impl FnMut(u32),
+) {
     while let Some(c) = active_roots()
         .iter()
         .find(|e| e.used && e.owner == owner)
@@ -9212,6 +9254,11 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
             // owner-scoped cleanup can name this client again, and the scheduler records it may
             // have left behind would then occupy their slots for the life of the machine.
             let (authorized, nauth) = authorized_gpus(c, owner);
+            if authorized[..nauth].iter().any(|&gpu| {
+                crate::ga10x::get(gpu).is_some_and(|g| objs::has_retained_channel_memory(g, c))
+            }) {
+                retain_client(c);
+            }
             forget_client(c, owner);
             // The TSGs stay behind only when the firmware refused the free; a handle another
             // session reuses on another GPU keeps its records.
@@ -14074,8 +14121,8 @@ mod tests {
                     );
                     let mut user = [0u8; 0x170];
                     let retry_st = objs::channel_alloc(
-                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false,
-                        0, 0, 0, 0,
+                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
                     );
                     let chan_records = g.objs.test_count_chan(client, handle);
                     (rec_res, retry_st, chan_records)
