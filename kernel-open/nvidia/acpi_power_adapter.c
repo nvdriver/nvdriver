@@ -469,9 +469,10 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
             if (!already_synced && !retry_exhausted) {
                 gpu_id = acpi_slots[i].gpu_id;
                 pdev = pci_dev_get(acpi_slots[i].pdev);
-            } else if (already_synced && (ac_plugged == 0 || recovered_from_psr_err)) {
-                /* Reconcile TGP on DC cache hits (brief AC blip) and after _PSR recovery back to
-                 * the same AC state, without issuing duplicate PMU power-source RPCs. */
+            } else if (already_synced) {
+                /* Reconcile TGP whenever the PMU cache already matches _PSR (e.g. after a brief
+                 * DC unplug where the TGP worker restored the baseline without updating PMU, or
+                 * after _PSR read-error recovery) without issuing duplicate PMU power-source RPCs. */
                 skipped_tgp_reconcile = true;
             }
         }

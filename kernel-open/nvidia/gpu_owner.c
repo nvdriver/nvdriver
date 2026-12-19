@@ -1214,11 +1214,16 @@ void nv_rs_laptop_tgp_schedule_retry(void)
 void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
                                           bool force_rollback)
 {
+    bool new_rollback = false;
+
     if (!allow_laptop_tgp_override)
         return;
     kernel_param_lock(THIS_MODULE);
-    if (force_rollback)
-        atomic_set(&laptop_tgp_failclosed_pending, 1);
+    if (force_rollback) {
+        new_rollback = atomic_xchg(&laptop_tgp_failclosed_pending, 1) == 0;
+        if (new_rollback)
+            reset_budget = true;
+    }
     if (reset_budget)
         atomic_set(&laptop_tgp_retry_count, 0);
     if (queue_immediate && nv_rs_gpu_module_init_committed() && !atomic_read(&laptop_tgp_exiting)) {
