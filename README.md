@@ -289,6 +289,8 @@ Or set options directly in `/etc/modprobe.d/nvdriver.conf`:
 options nvidia_rs pci_target=* runtime_engines=1
 ```
 
+On NixOS, the flake swaps nvdriver's kernel modules in under the stock `hardware.nvidia` module, loads `nvidia_rs`, and sets up its device nodes as `install.sh` does. Import `inputs.nvdriver.nixosModules.default` and set `hardware.nvidia.package = inputs.nvdriver.lib.nvidiaPackage config.boot.kernelPackages { };`. See [docs/NIX.md](docs/NIX.md).
+
 > **UVM bridge PMA window (`uvm_pma_window`):** On GV100 and pre-GSP GPUs, the UVM bridge PMA window defaults to disabled (`uvm_pma_window=0`, fail-closed `(0, 0)`) so the RM user heap keeps all available VRAM and `nvidia_rs_uvm_bridge` receives no PMA frames. If you load `nvidia_rs_uvm_bridge` for UVM PMA allocations, pass `uvm_pma_window=1` (for example in `/etc/modprobe.d/nvdriver.conf` or `MODPROBE_ARGS`).
 
 Key module parameters:
@@ -574,6 +576,7 @@ CUDA MPS clients fail because `MPS_COMPUTE` (`0x900e`) is not supported (#1625).
 ├── docs/                     # Install/bring-up guides, parity tables, assets & write-ups
 ├── tools/                    # Validation gate, Unicorn binary oracles, VFIO VM harness & parity suites
 ├── dkms.conf                 # DKMS packaging for automatic rebuilds across kernel upgrades
+├── flake.nix, nix/           # Nix flake: modules for any NixOS kernel + hardware.nvidia integration (docs/NIX.md)
 ├── install.sh                # Installer with Secure Boot MOK signing support
 └── uninstall.sh              # Reverses install.sh
 ```

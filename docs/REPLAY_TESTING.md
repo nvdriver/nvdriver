@@ -211,9 +211,9 @@ with each other (or regenerate the golden from this stock capture), not with
 the committed golden.
 
 If `capture_stock.sh swap` fails, distinguish a preflight refusal from a
-partial or timed-out swap.  Invalid-BDF, missing-stock-module, and
-`dev_health pre` refusals occur before the driver state changes; do **not**
-run `restore` after those.  A failure or timeout after persistenced is
+partial or timed-out swap.  Invalid-BDF, bind-unit ("no swap attempted"),
+missing-stock-module, and `dev_health pre` refusals occur before the driver
+state changes; do **not** run `restore` after those.  A failure or timeout after persistenced is
 stopped, a device is unbound, or modules are unloaded/reloaded can leave a
 partial state.  Stop before any capture in that case.  The bounded helper can
 leave a timed-out command running and reports that command's PID.  First check
@@ -727,13 +727,14 @@ The swap unloads `nvidia_rs` and loads the stock modules built for the running k
 guard checks only devices currently bound to `nvidia_rs`; an additional unbound GPU does not trigger
 refusal.  The swap stops `nvidia-persistenced` and unloads or reloads modules host-wide, so it is not
 safe to run on an ordinary multi-GPU production host.  Use it only on a dedicated, disposable host
-with the user's explicit approval.  Never reset the GPU or reboot from the script. After `swap`, run
-`sudo nvidia-modprobe -c0 -u -m` if
+with the user's explicit approval.  Never reset the GPU or reboot from the script. Where the NixOS
+module's `nvdriver-bind@` units are installed (`docs/NIX.md`), `swap` and `restore` refuse before
+they change anything. After `swap`, run `sudo nvidia-modprobe -c0 -u -m` if
 the nodes are missing. `restore` drops caches and compacts memory first: after the stock driver ran,
 DMA32 order-7 allocations fail with `runtime initialization failed: -12` otherwise.
 
 If `swap` fails, distinguish a preflight refusal from a partial or
-timed-out swap.  Invalid-BDF, missing-stock-module, and `dev_health pre`
+timed-out swap.  Invalid-BDF, bind-unit, missing-stock-module, and `dev_health pre`
 refusals occur before the driver state changes; do **not** run `restore` after
 those.  After persistenced is stopped, a device is unbound, or modules are
 unloaded/reloaded, a failure can leave a partial state.  Its bounded helper may
