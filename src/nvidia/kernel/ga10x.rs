@@ -355,6 +355,8 @@ pub(crate) struct Ga10xGpu {
     hwmon_i2c_backoff: u8,
     hwmon_i2c_skip: u8,
     hwmon_i2c_handle: u32,
+    /// Monotonic timestamp (ns) of the last successful dedicated 12V-2x6 I2C pin reading (`0` = none).
+    hwmon_i2c_last_ok_ns: u64,
     pci_device_id: u16,
     pci_subsys_vendor: u16,
     pci_subsys_device: u16,
@@ -1580,18 +1582,26 @@ impl Ga10xGpu {
         }
     }
 
+    /// True while a dedicated 12V-2x6 I2C monitor has produced a reading within the 2-second
+    /// pin telemetry freshness window.
+    fn hwmon_i2c_sample_fresh(&self) -> bool {
+        const HWMON_PIN_ACQ_MAX_AGE_NS: u64 = 2_000_000_000;
+        self.hwmon_i2c_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY
+            && self.hwmon_i2c_last_ok_ns != 0
+            && ga10x_gsp::now_ns().saturating_sub(self.hwmon_i2c_last_ok_ns)
+                < HWMON_PIN_ACQ_MAX_AGE_NS
+    }
+
     /// Returns PMGR multi-rail channels eligible for zero-extra-RPC NVML mirroring.
-    /// Returns `None` when `hwmon_12vhpwr_pins == 0` or once a dedicated 12V-2x6 I2C monitor has
-    /// bound (`PROBE_READY`), so passive mode (`hwmon_poll_ms=0`) can still mirror PMGR rails and
-    /// an active 12V-2x6 monitor cannot be clobbered by PMGR mirrors.
+    /// Returns `None` when `hwmon_12vhpwr_pins == 0` or while a dedicated 12V-2x6 I2C monitor has
+    /// a fresh reading (< 2 s old), so passive PMGR mirroring never clobbers a live 12V-2x6
+    /// sample yet resumes cleanly if `hwmon_poll_ms` is switched to `0` or dedicated reads fail.
     pub(crate) fn hwmon_pwr_rails_for_mirror(
         &self,
     ) -> Option<&nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap> {
-        use nv_rs_core::gpu::hwmon_telemetry as ht;
-
         if hwmon_12vhpwr_pins_mode() == 0
             || self.hwmon_pwr_rails.is_empty()
-            || self.hwmon_i2c_state == ht::PROBE_READY
+            || self.hwmon_i2c_sample_fresh()
         {
             return None;
         }
@@ -1999,20 +2009,26 @@ impl Ga10xGpu {
                     match self.poll_hwmon_12vhpwr_i2c() {
                         Ok(Some(snap)) => {
                             let _ = s.apply_pin_telemetry(&snap);
+                            self.hwmon_i2c_last_ok_ns = ga10x_gsp::now_ns();
                             dedicated_applied = true;
                         }
-                        Ok(None) => {}
-                        Err(()) => break 'post_pmgr,
+                        Ok(None) => {
+                            self.hwmon_i2c_last_ok_ns = 0;
+                        }
+                        Err(()) => {
+                            self.hwmon_i2c_last_ok_ns = 0;
+                            break 'post_pmgr;
+                        }
                     }
                 }
             }
         }
         // Preserve a fresh PMGR rail snapshot across normal fallback or fast post-PMGR transport
-        // failures when no dedicated 12V-2x6 monitor is bound, carrying the elapsed acquisition
-        // age in milliseconds so `hwmon_adapter.c` enforces the 2-second TTL from acquisition.
+        // failures whenever no live dedicated 12V-2x6 reading is fresh, carrying the elapsed
+        // acquisition age in milliseconds so `hwmon_adapter.c` enforces the 2 s TTL from acquisition.
         const HWMON_PIN_ACQ_MAX_AGE_MS: u64 = 2_000;
         if !dedicated_applied
-            && self.hwmon_i2c_state != ht::PROBE_READY
+            && !self.hwmon_i2c_sample_fresh()
             && pmgr_pin_snap.valid_mask != 0
         {
             let age_ms = ga10x_gsp::now_ns()
@@ -2904,6 +2920,7 @@ impl Ga10xGpu {
             self.hwmon_i2c_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_PENDING;
             self.hwmon_i2c_backoff = 0;
             self.hwmon_i2c_skip = 0;
+            self.hwmon_i2c_last_ok_ns = 0;
         }
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
