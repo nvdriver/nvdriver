@@ -503,7 +503,12 @@ pub(crate) struct Ga10xGpu {
     clk_override_gen: u32,
     applied_gpc_offset_mhz: i32,
     applied_mem_offset_mhz: i32,
+    applied_gpc_khz: i32,
+    applied_mem_khz: i32,
     applied_gpc_max_mhz: u32,
+    /// Discovered `0x2080_9029` domain slot indices encoded as `index + 1` (`0` = unknown).
+    clk_gpc_domain_slot: u8,
+    clk_mem_domain_slot: u8,
     /// Bitmask of clock domains whose offset SET RPC may have been applied by GSP-RM without a
     /// confirmed reply (bit 0 = GPCCLK, bit 1 = MCLK).
     clk_offsets_uncertain_mask: u8,
@@ -539,6 +544,27 @@ enum SubdevCtrlErr {
 const RM_STATUS_TIMEOUT: u32 = 0x65;
 const CLK_DOMAIN_GPC_BIT: u8 = 1 << 0;
 const CLK_DOMAIN_MEM_BIT: u8 = 1 << 1;
+const CLK_CEILING_BIT: u8 = 1 << 2;
+
+#[inline]
+fn external_offset_domain_touched(
+    params: &[u8],
+    domain_slot: u8,
+    applied_mhz: i32,
+    applied_khz: i32,
+    uncertain: bool,
+) -> bool {
+    if applied_mhz == 0 && !uncertain {
+        return false;
+    }
+    if domain_slot == 0 {
+        return true;
+    }
+    match nv_rs_core::gpu::gsp_clk_offset::read_control_domain_delta_khz(params, domain_slot - 1) {
+        Some(delta_khz) => uncertain || delta_khz != applied_khz,
+        None => false,
+    }
+}
 
 /// True when a staged RM write RPC may have been applied by GSP-RM even though a confirmed
 /// `Ok(0)` reply did not arrive (timeout status or post-publication transport error).
@@ -685,6 +711,12 @@ impl Ga10xGpu {
         };
         let mut completed = false;
         if let Some(domains) = domains {
+            if let Some(d) = domains.gpc {
+                self.clk_gpc_domain_slot = d.index.saturating_add(1);
+            }
+            if let Some(d) = domains.mclk {
+                self.clk_mem_domain_slot = d.index.saturating_add(1);
+            }
             if !self.clk_overrides_initialized {
                 for (tag, d) in [
                     (
@@ -756,9 +788,11 @@ impl Ga10xGpu {
                         Ok(0) => {
                             if (patched & CLK_DOMAIN_GPC_BIT) != 0 {
                                 self.applied_gpc_offset_mhz = gpc_mhz;
+                                self.applied_gpc_khz = applied.gpc_khz;
                             }
                             if (patched & CLK_DOMAIN_MEM_BIT) != 0 {
                                 self.applied_mem_offset_mhz = mem_mhz;
+                                self.applied_mem_khz = applied.mclk_khz;
                             }
                             self.clk_offsets_uncertain_mask &= !patched;
                             self.rm_ctrl_cache.invalidate_large(0x2080_a026);
@@ -904,19 +938,57 @@ impl Ga10xGpu {
         primary_ok && reset_ok
     }
 
-    /// Reconciles sysfs clock-override tracking after an external RMAPI/NVML client sends a
-    /// clock-offset (`0x2080_d031`) or GPC clock ceiling (`0x2080_e0af`/`0x2080_206f`) control
-    /// directly to GSP-RM. Resetting tracked applied targets to `0` lets the external writer
-    /// take clean ownership without sysfs later skipping re-writes or clobbering it on zero-clear.
-    pub(crate) fn on_external_clock_control(&mut self, cmd: u32) {
+    /// Inspects a caller's outgoing RM control payload before forwarding to GSP-RM and returns
+    /// a bitmask of sysfs-tracked clock domains (`CLK_DOMAIN_GPC_BIT`, `CLK_DOMAIN_MEM_BIT`,
+    /// `CLK_CEILING_BIT`) that the external request would modify away from the sysfs-applied
+    /// value. Unchanged domains stay owned by sysfs so clearing them to `0` still resets them.
+    pub(crate) fn classify_external_clock_control(&self, cmd: u32, params: &[u8]) -> u8 {
         use nv_rs_core::gpu::gsp_clk_offset as co;
         if cmd == co::CMD_CLK_DOMAINS_SET_CONTROL {
-            self.applied_gpc_offset_mhz = 0;
-            self.applied_mem_offset_mhz = 0;
-            self.clk_offsets_uncertain_mask = 0;
-        } else if cmd == co::CMD_PERF_LIMITS_SET_STATUS_V2
+            let mut mask = 0u8;
+            if external_offset_domain_touched(
+                params,
+                self.clk_gpc_domain_slot,
+                self.applied_gpc_offset_mhz,
+                self.applied_gpc_khz,
+                (self.clk_offsets_uncertain_mask & CLK_DOMAIN_GPC_BIT) != 0,
+            ) {
+                mask |= CLK_DOMAIN_GPC_BIT;
+            }
+            if external_offset_domain_touched(
+                params,
+                self.clk_mem_domain_slot,
+                self.applied_mem_offset_mhz,
+                self.applied_mem_khz,
+                (self.clk_offsets_uncertain_mask & CLK_DOMAIN_MEM_BIT) != 0,
+            ) {
+                mask |= CLK_DOMAIN_MEM_BIT;
+            }
+            mask
+        } else if (cmd == co::CMD_PERF_LIMITS_SET_STATUS_V2
+            && co::perf_limits_mentions_gpc_max(params))
             || cmd == co::CMD_PERF_LOCKED_CLOCKS_RESET
         {
+            CLK_CEILING_BIT
+        } else {
+            0
+        }
+    }
+
+    /// Reconciles sysfs clock-override tracking for the specific domains in `ext_mask` after an
+    /// external RMAPI/NVML clock write succeeded or had an ambiguous post-publication outcome.
+    pub(crate) fn on_external_clock_control(&mut self, ext_mask: u8) {
+        if (ext_mask & CLK_DOMAIN_GPC_BIT) != 0 {
+            self.applied_gpc_offset_mhz = 0;
+            self.applied_gpc_khz = 0;
+            self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_GPC_BIT;
+        }
+        if (ext_mask & CLK_DOMAIN_MEM_BIT) != 0 {
+            self.applied_mem_offset_mhz = 0;
+            self.applied_mem_khz = 0;
+            self.clk_offsets_uncertain_mask &= !CLK_DOMAIN_MEM_BIT;
+        }
+        if (ext_mask & CLK_CEILING_BIT) != 0 {
             self.applied_gpc_max_mhz = 0;
             self.clk_max_uncertain = false;
             self.clk_lock_reset_pending = false;

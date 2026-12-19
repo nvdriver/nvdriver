@@ -254,6 +254,55 @@ pub fn patch_control_offsets(
     )
 }
 
+/// Reads the signed `delta_khz` for `domain_idx` from a `0x2080_d031` (`SET_CONTROL`) payload
+/// when `control` covers `CONTROL_BYTES` and `domain_idx` is selected by `progMask` (masked by
+/// `objMask` when non-zero). Returns `None` if `domain_idx` is not targeted by this request.
+#[inline(never)]
+pub fn read_control_domain_delta_khz(control: &[u8], domain_idx: u8) -> Option<i32> {
+    let idx = usize::from(domain_idx);
+    if control.len() < CONTROL_BYTES || idx >= MAX_DOMAINS {
+        return None;
+    }
+    let obj_mask = get::u32(control, 0)?;
+    let prog_mask = get::u32(control, 4)?;
+    let eff_mask = if obj_mask != 0 {
+        prog_mask & obj_mask
+    } else {
+        prog_mask
+    };
+    if (eff_mask & (1u32 << idx)) == 0 {
+        return None;
+    }
+    Some(get::u32(control, HEADER_BYTES + idx * CTRL_STRIDE + 0x08)? as i32)
+}
+
+/// Returns `true` if a `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) payload includes a
+/// `PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX` (`0x76`) entry, or cannot be validated (fail-safe).
+#[inline(never)]
+pub fn perf_limits_mentions_gpc_max(params: &[u8]) -> bool {
+    if params.len() < 8 {
+        return true;
+    }
+    let num_limits = match get::u32(params, 0) {
+        Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+        None => return true,
+    };
+    if num_limits > 256 {
+        return true;
+    }
+    let mut i = 0usize;
+    while i < num_limits {
+        let off = 8 + i * nvml_ctrl::PERF_LIMIT_ENTRY_STRIDE;
+        match get::u32(params, off) {
+            Some(id) if id == nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX => return true,
+            Some(_) => {}
+            None => return true,
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Encodes `0x2080_e0af` (`NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2`, 80,904 B) to apply or
 /// clear the `CLIENT_LOCKED_CLOCKS_MAX` (`0x76`) GPCCLK frequency ceiling.
 ///
@@ -568,5 +617,29 @@ mod tests {
                 gpc_max_mhz: 2600,
             }
         );
+    }
+
+    #[test]
+    fn reads_external_domain_deltas_and_gpc_max_limit_presence() {
+        let mut ctrl = rtx4060_ctrl_fixture();
+        // Select only domain 0 (GPCCLK) with +75_000 kHz; domain 1 (MCLK) is not in progMask.
+        set::u32(&mut ctrl, 0x04, 0x0000_0001);
+        set::u32(&mut ctrl, HEADER_BYTES + 0x08, 75_000u32);
+        set::u32(&mut ctrl, HEADER_BYTES + CTRL_STRIDE + 0x08, 250_000u32);
+        assert_eq!(read_control_domain_delta_khz(&ctrl, 0), Some(75_000));
+        assert_eq!(read_control_domain_delta_khz(&ctrl, 1), None);
+
+        // Select both domains (GET_CONTROL -> edit GPC -> SET_CONTROL pattern).
+        set::u32(&mut ctrl, 0x04, 0x0000_0003);
+        assert_eq!(read_control_domain_delta_khz(&ctrl, 0), Some(75_000));
+        assert_eq!(read_control_domain_delta_khz(&ctrl, 1), Some(250_000));
+
+        // 0x2080_e0af with only LOCKED_CLOCKS_MIN does not touch GPC max ceiling.
+        let mut lim = [0u8; 8 + nvml_ctrl::PERF_LIMIT_ENTRY_STRIDE];
+        set::u32(&mut lim, 0, 1);
+        set::u32(&mut lim, 8, nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MIN);
+        assert!(!perf_limits_mentions_gpc_max(&lim));
+        set::u32(&mut lim, 8, nvml_ctrl::PERF_LIMIT_CLIENT_LOCKED_CLOCKS_MAX);
+        assert!(perf_limits_mentions_gpc_max(&lim));
     }
 }
