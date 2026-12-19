@@ -990,3 +990,91 @@ nv_rs_sign_modules() { # nv_rs_sign_modules REPO_ROOT KO...
     fi
     NV_RS_SIGN_OPTIONAL="${optional}" bash "${root}/tools/sign_modules.sh" "$@"
 }
+
+# Unsigned 32-bit decimal check (0..4294967295) without Bash 64-bit wraparound or octal parsing.
+nv_rs_is_u32_dec() {
+    local v="$1"
+    [[ "$v" =~ ^[0-9]+$ ]] || return 1
+    v="${v#"${v%%[!0]*}"}"
+    [ -n "$v" ] || return 0
+    [ "${#v}" -lt 10 ] && return 0
+    [ "${#v}" -eq 10 ] && [[ ! "$v" > "4294967295" ]]
+}
+
+# Reads DeviceFile{UID,GID,Mode} from /proc/driver/nvidia/params (kernel-formatted decimal u32)
+# into NV_RS_DEVFILE_{UID,GID,MODE_OCT}. Sets NV_RS_DEVFILE_POLICY_PRESENT=1 on success.
+# If the params file is absent (e.g. CONFIG_PROC_FS=n or mock sandbox), leaves fail-closed
+# 0:0/0600 defaults with NV_RS_DEVFILE_POLICY_PRESENT=0 and returns 0. If the file exists
+# but is unreadable or malformed, fails closed (returns 1).
+nv_rs_load_devnode_policy() {
+    local params="${NV_RS_PROC_PARAMS:-/proc/driver/nvidia/params}"
+    local uid="" gid="" mode_dec="" key val
+    NV_RS_DEVFILE_UID=0
+    NV_RS_DEVFILE_GID=0
+    NV_RS_DEVFILE_MODE_OCT="0600"
+    NV_RS_DEVFILE_POLICY_PRESENT=0
+    if [ ! -e "$params" ]; then
+        return 0
+    fi
+    if [ ! -r "$params" ]; then
+        echo "error: cannot read ${params} for device-file policy" >&2
+        return 1
+    fi
+    while IFS=: read -r key val; do
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        case "$key" in
+            DeviceFileUID)  uid="$val" ;;
+            DeviceFileGID)  gid="$val" ;;
+            DeviceFileMode) mode_dec="$val" ;;
+        esac
+    done < "$params"
+    if ! nv_rs_is_u32_dec "$uid" || ! nv_rs_is_u32_dec "$gid" || ! nv_rs_is_u32_dec "$mode_dec"; then
+        echo "error: incomplete or invalid DeviceFile policy in ${params}" >&2
+        return 1
+    fi
+    NV_RS_DEVFILE_UID="$(( 10#$uid ))"
+    NV_RS_DEVFILE_GID="$(( 10#$gid ))"
+    # Match kernel nv_rs_devnode_initial_mode masking: keep only rw bits (0666).
+    NV_RS_DEVFILE_MODE_OCT="$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")"
+    NV_RS_DEVFILE_POLICY_PRESENT=1
+}
+
+# Applies NV_RS_DEVFILE_{UID,GID,MODE_OCT} to a real character device node (never follows symlinks).
+nv_rs_apply_devnode_policy() {
+    local dst="$1"
+    [ -c "$dst" ] && [ ! -L "$dst" ] || return 0
+    # Drop access before chown so there is no window where a stale mode exposes the node.
+    chmod 0000 "$dst"
+    chown --no-dereference "${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}" "$dst"
+    chmod "$NV_RS_DEVFILE_MODE_OCT" "$dst"
+}
+
+# Captures live NVreg_DeviceFile{UID,GID,Mode} parameters from sysfs before unloading nvidia_rs.
+# Succeeds with empty SAVED_DEVFILE_ARGS when nvidia_rs is not loaded or predates these parameters;
+# fails closed if any of the three parameter files exists while another is missing or invalid.
+nv_rs_save_live_devfile_args() {
+    local pdir="${NV_RS_MODULE_PARAMS_DIR:-/sys/module/nvidia_rs/parameters}"
+    local any=0 p pfile val
+    SAVED_DEVFILE_ARGS=()
+    for p in NVreg_DeviceFileUID NVreg_DeviceFileGID NVreg_DeviceFileMode; do
+        if [ -e "${pdir}/${p}" ]; then
+            any=1
+            break
+        fi
+    done
+    [ "$any" -eq 1 ] || return 0
+    for p in NVreg_DeviceFileUID NVreg_DeviceFileGID NVreg_DeviceFileMode; do
+        pfile="${pdir}/${p}"
+        if [ ! -r "${pfile}" ]; then
+            echo "error: cannot read live ${p} from ${pfile}" >&2
+            return 1
+        fi
+        val="$(cat "${pfile}" 2>/dev/null || true)"
+        if ! nv_rs_is_u32_dec "${val}"; then
+            echo "error: invalid live ${p}='${val}' in ${pfile}" >&2
+            return 1
+        fi
+        SAVED_DEVFILE_ARGS+=("${p}=$(( 10#$val ))")
+    done
+}

@@ -240,16 +240,12 @@ depmod -a "${KVER}"
 
 echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
 cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
-# nvidia_rs desktop device permissions, symlinks, and logind/switcheroo seat tags.
+# nvidia_rs desktop device symlinks and logind/switcheroo seat tags.
 # Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for DRIVERS=="nvidia_rs".
-KERNEL=="nvidiactl", MODE="0666"
-KERNEL=="nvidia[0-9]*", MODE="0666"
-KERNEL=="nvidia-modeset", MODE="0666"
-KERNEL=="nvidia-uvm", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
+# Device node permissions come from nvidia_rs (NVreg_DeviceFile{UID,GID,Mode}) and
+# any admin-configured udev rules; do not override them with hardcoded 0666 mode here.
+KERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", SYMLINK+="nvidia-modeset"
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
 SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
@@ -407,8 +403,21 @@ if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
     exit 1
 fi
 
-# Ensure standard device node permissions and UVM symlink.
-chmod 0666 /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
+# Apply kernel-reported DeviceFile{UID,GID,Mode} policy and UVM symlink.
+EOF
+    declare -f nv_rs_is_u32_dec nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
+    cat <<'EOF'
+nv_rs_load_devnode_policy
+if [ "${NV_RS_DEVFILE_POLICY_PRESENT}" -eq 1 ]; then
+    for dev in /dev/nvidiactl /dev/nvidia[0-9]*; do
+        case "${dev##*/}" in
+            nvidiactl) nv_rs_apply_devnode_policy "$dev" ;;
+            nvidia[0-9]*)
+                [[ "${dev##*/}" =~ ^nvidia[0-9]+$ ]] && nv_rs_apply_devnode_policy "$dev"
+                ;;
+        esac
+    done
+fi
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
 fi
@@ -416,11 +425,10 @@ fi
 if [ "$STAGE" = "stage1" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
     insmod "$STOCK_MODESET"
-    if [ ! -e /dev/nvidia-modeset ]; then
-        mknod -m 0666 /dev/nvidia-modeset c 195 254
-    else
-        chmod 0666 /dev/nvidia-modeset
+    if [ ! -e /dev/nvidia-modeset ] && [ ! -L /dev/nvidia-modeset ]; then
+        mknod -m 0000 /dev/nvidia-modeset c 195 254
     fi
+    nv_rs_apply_devnode_policy /dev/nvidia-modeset
     insmod "$STOCK_DRM" modeset=1
 elif [ "$STAGE" = "stage2" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset.ko"
