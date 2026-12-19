@@ -4990,7 +4990,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // 0x59 NV_ESC_RM_BIND_CONTEXT_DMA (`RmDeprecatedBindContextDma`): NVOS49_PARAMETERS (0x10 B, status at +0x0c).
             // Matches 580 `rmapi_deprecated_misc.c:RmDeprecatedBindContextDma`: promoted
             // `NV01_MEMORY_SYSTEM_DYNAMIC` (0x70) binds silently with OK; `NV01_CONTEXT_DMA` (0x0002)
-            // onto same-GPU NvDisplay channels on display-enabled GPUs delegates to
+            // onto same-GPU EVO or NvDisplay channels/OBJDISP on display-enabled GPUs delegates to
             // `engine.bind_display_context_dma` (returning NOT_SUPPORTED unless a runtime provider
             // completes the hardware bind), while compute channels or headless GPUs return
             // NOT_SUPPORTED and non-channel, cross-GPU, or inconsistent-ancestry handles return
@@ -5011,15 +5011,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                         ch.class,
                                     )
                                     .is_ok()
-                                        || matches!(
+                                        || crate::gpu::display::DisplayProfile::is_objdisp_class(
                                             ch.class,
-                                            0xc370
-                                                | 0xc570
-                                                | 0xc670
-                                                | 0xc770
-                                                | 0xc970
-                                                | 0xca70
-                                                | 0xcb70
                                         )
                                 });
                             if is_disp_ch {

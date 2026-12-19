@@ -6495,6 +6495,21 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .any(|object| object.client == client && object.gpu == gpu_id)
     }
+    /// Returns true if any live object on `gpu_id` currently holds the exact BAR0
+    /// register window `[offset, offset + bytes)`.
+    pub fn has_register_window(&self, gpu_id: u32, offset: u64, bytes: u64) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.gpu == gpu_id
+                && matches!(
+                    object.backing,
+                    Backing::Register {
+                        offset: o,
+                        bytes: b,
+                        ..
+                    } if o == offset && b == bytes
+                )
+        })
+    }
     pub fn find_mut(&mut self, client: u32, handle: u32) -> Option<&mut Object> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
