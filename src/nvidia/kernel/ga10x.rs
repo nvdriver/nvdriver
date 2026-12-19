@@ -495,6 +495,12 @@ pub(crate) struct Ga10xGpu {
     applied_gpc_offset_mhz: i32,
     applied_mem_offset_mhz: i32,
     applied_gpc_max_mhz: u32,
+    /// Set when a clock-offset SET RPC may have been applied by GSP-RM without a confirmed reply.
+    clk_offsets_uncertain: bool,
+    /// Set when a clock-ceiling SET RPC may have been applied by GSP-RM without a confirmed reply.
+    clk_max_uncertain: bool,
+    /// Set after disabling a nonzero ceiling until the companion `0x2080_206f` reset settles.
+    clk_lock_reset_pending: bool,
     /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
     ce_mthd_buf_size: u32,
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
@@ -518,6 +524,15 @@ enum SubdevCtrlErr {
     Transport,
     RmTransient,
     RmPermanent,
+}
+
+const RM_STATUS_TIMEOUT: u32 = 0x65;
+
+/// True when a staged RM write RPC may have been applied by GSP-RM even though a confirmed
+/// `Ok(0)` reply did not arrive (timeout status or post-publication transport error).
+#[inline]
+fn rm_staged_write_ambiguous(res: Result<u32, (i32, bool)>) -> bool {
+    matches!(res, Ok(RM_STATUS_TIMEOUT) | Err((_, true)))
 }
 
 /// Two elements: a control larger than one element (0x2080e0af, 80904 B, `nvidia-smi -lgc`) plus its header goes
@@ -628,8 +643,8 @@ impl Ga10xGpu {
     ) -> bool {
         use nv_rs_core::gpu::gsp_clk_offset as co;
 
-        let need_gpc = gpc_mhz != self.applied_gpc_offset_mhz;
-        let need_mem = mem_mhz != self.applied_mem_offset_mhz;
+        let need_gpc = self.clk_offsets_uncertain || gpc_mhz != self.applied_gpc_offset_mhz;
+        let need_mem = self.clk_offsets_uncertain || mem_mhz != self.applied_mem_offset_mhz;
         if !need_gpc && !need_mem {
             return true;
         }
@@ -702,10 +717,19 @@ impl Ga10xGpu {
                     force_mem_zero,
                 );
                 if applied.patched_mask == 0 {
+                    self.clk_offsets_uncertain = false;
                     completed = true;
                 } else {
-                    let res =
-                        self.rm_control(client, subdev, co::CMD_CLK_DOMAINS_SET_CONTROL, buf);
+                    let res = self.rm_control_staged(
+                        client,
+                        subdev,
+                        co::CMD_CLK_DOMAINS_SET_CONTROL,
+                        buf,
+                    );
+                    if rm_staged_write_ambiguous(res) {
+                        self.clk_offsets_uncertain = true;
+                        self.rm_ctrl_cache.invalidate_large(0x2080_a026);
+                    }
                     let st = match res {
                         Ok(0) => {
                             if (applied.patched_mask & 1) != 0 {
@@ -714,12 +738,13 @@ impl Ga10xGpu {
                             if (applied.patched_mask & 2) != 0 {
                                 self.applied_mem_offset_mhz = mem_mhz;
                             }
+                            self.clk_offsets_uncertain = false;
                             self.rm_ctrl_cache.invalidate_large(0x2080_a026);
                             completed = true;
                             0
                         }
                         Ok(s) => u64::from(s),
-                        Err(e) => e as u64,
+                        Err((e, _)) => e as u64,
                     };
                     ga10x_gsp::note(
                         self.pci,
@@ -737,68 +762,115 @@ impl Ga10xGpu {
     }
 
     /// Applies or clears `gpc_clk_max_mhz` via `0x2080_e0af` (`PERF_LIMITS_SET_STATUS_V2`) and
-    /// companion `0x2080_206f` reset when clearing back to `0`.
+    /// tracks the companion `0x2080_206f` locked-clock reset independently when clearing to `0`.
     /// Returns `true` if no retry is needed.
     #[inline(never)]
     fn apply_gpc_clk_max_locked(&mut self, client: u32, subdev: u32, max_mhz: u32) -> bool {
         use nv_rs_core::gpu::gsp_clk_offset as co;
 
-        if max_mhz == self.applied_gpc_max_mhz {
+        let need_primary = self.clk_max_uncertain || max_mhz != self.applied_gpc_max_mhz;
+        if !need_primary && !self.clk_lock_reset_pending {
             return true;
         }
-        if !self.ctrl_size_matches(
-            co::CMD_PERF_LIMITS_SET_STATUS_V2,
-            co::PERF_LIMITS_SET_STATUS_V2_BYTES,
-        ) {
-            return true;
-        }
-        let raw = ga10x_gsp::alloc_zeroed(co::PERF_LIMITS_SET_STATUS_V2_BYTES);
-        if raw.is_null() {
-            return false;
-        }
-        // SAFETY: `alloc_zeroed` returned `co::PERF_LIMITS_SET_STATUS_V2_BYTES` writable bytes.
-        let buf =
-            unsafe { core::slice::from_raw_parts_mut(raw, co::PERF_LIMITS_SET_STATUS_V2_BYTES) };
-        let freq_khz = match co::encode_gpc_clk_max_ceiling(buf, max_mhz) {
-            Some(khz) => khz,
-            None => {
-                ga10x_gsp::free(raw);
+        let mut primary_ok = !need_primary;
+        let mut freq_khz = 0u32;
+        let mut st = 0u64;
+        if need_primary {
+            if !self.ctrl_size_matches(
+                co::CMD_PERF_LIMITS_SET_STATUS_V2,
+                co::PERF_LIMITS_SET_STATUS_V2_BYTES,
+            ) {
                 return true;
             }
-        };
-        let res = self.rm_control(client, subdev, co::CMD_PERF_LIMITS_SET_STATUS_V2, buf);
-        ga10x_gsp::free(raw);
-
-        let mut reset_st = 0u64;
-        let mut completed = false;
-        let st = match res {
-            Ok(0) => {
-                if max_mhz == 0
-                    && self.ctrl_size_matches(
-                        co::CMD_PERF_LOCKED_CLOCKS_RESET,
-                        co::PERF_LOCKED_CLOCKS_RESET_BYTES,
-                    )
-                {
-                    let mut rst = [0u8; co::PERF_LOCKED_CLOCKS_RESET_BYTES];
-                    co::encode_gpc_clk_lock_reset(&mut rst);
-                    reset_st = match self.rm_control(
-                        client,
-                        subdev,
-                        co::CMD_PERF_LOCKED_CLOCKS_RESET,
-                        &mut rst,
-                    ) {
-                        Ok(s) => u64::from(s),
-                        Err(e) => e as u64,
-                    };
-                }
-                self.applied_gpc_max_mhz = max_mhz;
-                self.rm_ctrl_cache.invalidate_large(0x2080_a026);
-                completed = true;
-                0
+            let raw = ga10x_gsp::alloc_zeroed(co::PERF_LIMITS_SET_STATUS_V2_BYTES);
+            if raw.is_null() {
+                return false;
             }
-            Ok(s) => u64::from(s),
-            Err(e) => e as u64,
-        };
+            // SAFETY: `alloc_zeroed` returned `co::PERF_LIMITS_SET_STATUS_V2_BYTES` writable bytes.
+            let buf = unsafe {
+                core::slice::from_raw_parts_mut(raw, co::PERF_LIMITS_SET_STATUS_V2_BYTES)
+            };
+            freq_khz = match co::encode_gpc_clk_max_ceiling(buf, max_mhz) {
+                Some(khz) => khz,
+                None => {
+                    ga10x_gsp::free(raw);
+                    return true;
+                }
+            };
+            let res = self.rm_control_staged(
+                client,
+                subdev,
+                co::CMD_PERF_LIMITS_SET_STATUS_V2,
+                buf,
+            );
+            ga10x_gsp::free(raw);
+
+            if rm_staged_write_ambiguous(res) {
+                self.clk_max_uncertain = true;
+                self.rm_ctrl_cache.invalidate_large(0x2080_a026);
+            }
+            st = match res {
+                Ok(0) => {
+                    let was_active_or_uncertain =
+                        self.clk_max_uncertain || self.applied_gpc_max_mhz != 0;
+                    self.applied_gpc_max_mhz = max_mhz;
+                    self.clk_max_uncertain = false;
+                    self.clk_lock_reset_pending = max_mhz == 0 && was_active_or_uncertain;
+                    self.rm_ctrl_cache.invalidate_large(0x2080_a026);
+                    primary_ok = true;
+                    0
+                }
+                Ok(s) => u64::from(s),
+                Err((e, _)) => e as u64,
+            };
+        }
+
+        let mut reset_ok = true;
+        let mut reset_st = 0u64;
+        if primary_ok && self.clk_lock_reset_pending && max_mhz == 0 {
+            if !self.ctrl_size_matches(
+                co::CMD_PERF_LOCKED_CLOCKS_RESET,
+                co::PERF_LOCKED_CLOCKS_RESET_BYTES,
+            ) {
+                reset_st = 0x56; // NV_ERR_NOT_SUPPORTED
+                self.clk_lock_reset_pending = false;
+            } else {
+                let mut rst = [0u8; co::PERF_LOCKED_CLOCKS_RESET_BYTES];
+                co::encode_gpc_clk_lock_reset(&mut rst);
+                let res = self.rm_control_staged(
+                    client,
+                    subdev,
+                    co::CMD_PERF_LOCKED_CLOCKS_RESET,
+                    &mut rst,
+                );
+                if rm_staged_write_ambiguous(res) {
+                    self.rm_ctrl_cache.invalidate_large(0x2080_a026);
+                }
+                reset_st = match res {
+                    Ok(0) => {
+                        self.clk_lock_reset_pending = false;
+                        self.rm_ctrl_cache.invalidate_large(0x2080_a026);
+                        0
+                    }
+                    Ok(s)
+                        if nv_rs_core::gpu::hwmon_telemetry::is_permanent_unsupported_rm_status(
+                            s,
+                        ) =>
+                    {
+                        self.clk_lock_reset_pending = false;
+                        u64::from(s)
+                    }
+                    Ok(s) => {
+                        reset_ok = false;
+                        u64::from(s)
+                    }
+                    Err((e, _)) => {
+                        reset_ok = false;
+                        e as u64
+                    }
+                };
+            }
+        }
         ga10x_gsp::note(
             self.pci,
             b"GSP clock ceiling (max_mhz, freq_khz, status, reset_status)\0",
@@ -807,7 +879,7 @@ impl Ga10xGpu {
             st,
             reset_st,
         );
-        completed
+        primary_ok && reset_ok
     }
 
     /// Synchronizes opt-in `gpc_clk_offset_mhz`, `mem_clk_offset_mhz`, `gpc_clk_max_mhz`,

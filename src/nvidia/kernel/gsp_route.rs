@@ -3266,7 +3266,7 @@ pub(crate) fn pre(
     let copied_back = match fw::route_control_copyback(r, params.len()) {
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
-            if matches!(r, Err(_)) || matches!(r, Ok((st, _)) if st == ST_TIMEOUT) {
+            if matches!(r, Err(_) | Ok((0, false))) || matches!(r, Ok((st, _)) if st == ST_TIMEOUT) {
                 invalidate_cache_for_control(&mut g.rm_ctrl_cache, m.class, cmd);
             }
             reconcile_cuda_limit(cuda_limit_rollback, r);
