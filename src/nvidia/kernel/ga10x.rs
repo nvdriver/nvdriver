@@ -1627,11 +1627,12 @@ impl Ga10xGpu {
     }
 
     /// Records PMGR electrical rail channel indices discovered from `0x2080_a612`.
+    /// Immutable once populated for this runtime so partial NVML queries cannot shift slot semantics.
     pub(crate) fn record_hwmon_pwr_rails(
         &mut self,
         map: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
     ) {
-        if !map.is_empty() {
+        if self.hwmon_pwr_rails.is_empty() && !map.is_empty() {
             self.hwmon_pwr_rails = map;
         }
     }
@@ -1738,28 +1739,37 @@ impl Ga10xGpu {
 
     /// Lazily allocates `NV40_I2C` (`0x402c`) under the internal subdevice and probes for an
     /// `IT8915FN` 6-pin 12V-2x6 monitor strictly through GSP-RM's FINN-serialized `0x402c_0105`
-    /// (`I2C_BUFFER_RW`) control. Returns `false` only on GSP transport failure.
+    /// (`I2C_BUFFER_RW`) control. Returns `Ok(Some(snap))` with the bound discovery frame so the
+    /// caller publishes it directly without discarding any guard alert, `Ok(None)` when not bound
+    /// yet/unsupported, and `Err(())` only on GSP transport failure.
     #[inline(never)]
-    fn probe_hwmon_12vhpwr_i2c(&mut self, mode: u32) -> bool {
+    fn probe_hwmon_12vhpwr_i2c(
+        &mut self,
+        mode: u32,
+    ) -> Result<Option<nv_rs_core::gpu::hwmon_12vhpwr::PinTelemetrySnapshot>, ()> {
         use nv_rs_core::gpu::hwmon_12vhpwr as p12;
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         const HWMON_I2C_HANDLE: u32 = 0x5c00_402c;
         const RM_STATUS_TIMEOUT: u32 = 0x65;
 
         if self.hwmon_i2c_state != ht::PROBE_PENDING {
-            return true;
+            return Ok(None);
         }
         if self.hwmon_i2c_skip > 0 {
             self.hwmon_i2c_skip -= 1;
-            return true;
+            return Ok(None);
         }
         let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
         if client == 0 || subdev == 0 {
-            return true;
+            return Ok(None);
         }
         // Finish retiring an unconfirmed handle directly without issuing controls on it.
         if self.hwmon_i2c_free_pending {
-            return self.retire_hwmon_i2c_as_unsupported(client, subdev);
+            return if self.retire_hwmon_i2c_as_unsupported(client, subdev) {
+                Ok(None)
+            } else {
+                Err(())
+            };
         }
         // Reconcile an uncertain published `rm_alloc` before attempting another allocation.
         if self.hwmon_i2c_alloc_uncertain {
@@ -1767,11 +1777,11 @@ impl Ga10xGpu {
                 Ok(true) => {}
                 Ok(false) => {
                     self.bump_hwmon_i2c_backoff();
-                    return true;
+                    return Ok(None);
                 }
                 Err(()) => {
                     self.bump_hwmon_i2c_backoff();
-                    return false;
+                    return Err(());
                 }
             }
         }
@@ -1779,7 +1789,11 @@ impl Ga10xGpu {
         // (e.g. after passive mode or an earlier runtime's fallback), stay on PMGR rails rather
         // than probing an I2C source the registration would reject.
         if hwmon_bound_pin_source(self.gpu_id) == p12::PIN_SOURCE_PMGR_RAIL {
-            return self.retire_hwmon_i2c_as_unsupported(client, subdev);
+            return if self.retire_hwmon_i2c_as_unsupported(client, subdev) {
+                Ok(None)
+            } else {
+                Err(())
+            };
         }
         let profile = if mode == 2 {
             p12::PinBoardProfile {
@@ -1796,7 +1810,7 @@ impl Ga10xGpu {
             self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
             self.hwmon_i2c_backoff = 0;
             self.hwmon_i2c_skip = 0;
-            return true;
+            return Ok(None);
         };
 
         if self.hwmon_i2c_handle == 0 {
@@ -1815,25 +1829,25 @@ impl Ga10xGpu {
                     self.hwmon_i2c_handle = HWMON_I2C_HANDLE;
                     self.hwmon_i2c_alloc_uncertain = true;
                     self.bump_hwmon_i2c_backoff();
-                    return true;
+                    return Ok(None);
                 }
                 Ok(st) if ht::is_permanent_unsupported_rm_status(st) => {
                     self.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
                     self.hwmon_i2c_backoff = 0;
                     self.hwmon_i2c_skip = 0;
-                    return true;
+                    return Ok(None);
                 }
                 Ok(_) => {
                     self.bump_hwmon_i2c_backoff();
-                    return true;
+                    return Ok(None);
                 }
                 Err((_, true)) => {
                     self.hwmon_i2c_handle = HWMON_I2C_HANDLE;
                     self.hwmon_i2c_alloc_uncertain = true;
                     self.bump_hwmon_i2c_backoff();
-                    return false;
+                    return Err(());
                 }
-                Err((_, false)) => return false,
+                Err((_, false)) => return Err(()),
             }
         }
         let handle = self.hwmon_i2c_handle;
@@ -1846,13 +1860,17 @@ impl Ga10xGpu {
         ) {
             Ok(rsp) => p12::parse_i2c_usable_port_mask(rsp),
             Err(SubdevCtrlErr::RmPermanent) => {
-                return self.retire_hwmon_i2c_as_unsupported(client, subdev);
+                return if self.retire_hwmon_i2c_as_unsupported(client, subdev) {
+                    Ok(None)
+                } else {
+                    Err(())
+                };
             }
             Err(SubdevCtrlErr::RmTransient) => {
                 self.bump_hwmon_i2c_backoff();
-                return true;
+                return Ok(None);
             }
-            Err(SubdevCtrlErr::Transport) => return false,
+            Err(SubdevCtrlErr::Transport) => return Err(()),
         };
 
         let mut raw24 = [0u8; p12::IT8915FN_DATA_LEN];
@@ -1896,7 +1914,7 @@ impl Ga10xGpu {
                                         u64::from(profile.reg_base),
                                         u64::from(mode),
                                     );
-                                    return true;
+                                    return Ok(Some(snap));
                                 }
                                 // A valid IT8915FN-shaped frame decoded with live 12V rail(s),
                                 // but one or more pins fell outside healthy discovery bounds
@@ -1906,7 +1924,7 @@ impl Ga10xGpu {
                             }
                         }
                     }
-                    Err(SubdevCtrlErr::Transport) => return false,
+                    Err(SubdevCtrlErr::Transport) => return Err(()),
                     Err(SubdevCtrlErr::RmTransient) => {
                         saw_transient = true;
                     }
@@ -1917,9 +1935,13 @@ impl Ga10xGpu {
         }
         if saw_transient {
             self.bump_hwmon_i2c_backoff();
-            return true;
+            return Ok(None);
         }
-        self.retire_hwmon_i2c_as_unsupported(client, subdev)
+        if self.retire_hwmon_i2c_as_unsupported(client, subdev) {
+            Ok(None)
+        } else {
+            Err(())
+        }
     }
 
     /// Reads 6-pin 12V-2x6 telemetry from the discovered `NV40_I2C` port in one GSP-RM RPC.
@@ -2147,12 +2169,17 @@ impl Ga10xGpu {
                 }
             }
             if pin_mode != 0 {
-                if self.hwmon_i2c_state == ht::PROBE_PENDING
-                    && !self.probe_hwmon_12vhpwr_i2c(pin_mode)
-                {
-                    break 'post_pmgr;
+                let mut probed_snap = None;
+                if self.hwmon_i2c_state == ht::PROBE_PENDING {
+                    match self.probe_hwmon_12vhpwr_i2c(pin_mode) {
+                        Ok(snap) => probed_snap = snap,
+                        Err(()) => break 'post_pmgr,
+                    }
                 }
-                if self.hwmon_i2c_state == ht::PROBE_READY {
+                if let Some(snap) = probed_snap {
+                    let _ = s.apply_pin_telemetry(&snap);
+                    dedicated_applied = true;
+                } else if self.hwmon_i2c_state == ht::PROBE_READY {
                     match self.poll_hwmon_12vhpwr_i2c() {
                         Ok(Some(snap)) => {
                             let _ = s.apply_pin_telemetry(&snap);
