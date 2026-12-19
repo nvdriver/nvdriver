@@ -1609,7 +1609,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INSUFFICIENT_RESOURCES;
         }
         match object.backing {
-            Backing::System { pages, .. } => {
+            Backing::System { pages, spilled, .. } => {
                 let flags = match memory::map_direct(flags) {
                     Ok(flags) => flags,
                     Err(status) => return status,
@@ -1668,6 +1668,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let context_protection =
                     if is_user_shared_data || self.classes.rusd.is_buffer(object.gpu, pages) {
                         1
+                    } else if spilled {
+                        // A spill retains the original video mapping's access rights.
+                        protection
                     } else {
                         3
                     };
@@ -6952,6 +6955,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             kernel_mapped: false,
             shared: false,
             pte_kind: 0,
+            spilled: false,
         };
         if !self.classes.memory.has_backing_ref(gpu, backing) {
             os.free_pages(gpu, b.pages, rusd::buffer_pages(b.shadow), true, 0);

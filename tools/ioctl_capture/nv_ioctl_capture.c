@@ -7,7 +7,8 @@
 // Per record: seq, tid, dev, request, nr, rc, errno, "in" (top-level struct before), "out" (after),
 // and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b) the nested parameter buffer "pin"/"pout".
 // Nested pointers inside a parameter buffer are not followed. UVM requests carry no size in the
-// request number, so up to 512 readable bytes are dumped.
+// request number, so up to 512 readable bytes are dumped. External range creation and
+// mapping also record the embedded rm_status, which can fail despite ioctl returning 0.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -125,6 +126,13 @@ int ioctl(int fd, unsigned long req, ...) {
                 memcpy(&pptr, top_in + 16, 8);
                 memcpy(&l, top_in + 24, 4);
             }
+            // CUDA 580 sends class 0x40 with implicit NV_MEMORY_ALLOCATION_PARAMS size.
+            if (nr == 0x2b && size == 48 && top_in_n == size && !l && pptr) {
+                uint32_t class_id;
+                memcpy(&class_id, top_in + 12, 4);
+                if (class_id == 0x40)
+                    l = 128;
+            }
             if (pptr != 0) {
                 plen = l > sizeof pin ? sizeof pin : l;
             }
@@ -166,6 +174,15 @@ int ioctl(int fd, unsigned long req, ...) {
         fprintf(out, "\",\"out\":\"");
         hex(top_out, top_out_n);
         fprintf(out, "\"");
+        if (rc >= 0 && (req == 0x49 || req == 0x21) &&
+            (!strcmp(dev, "/dev/nvidia-uvm") || !strcmp(dev, "/dev/nvidia-rs-uvm"))) {
+            // src/nvidia/src/uvm/ioctl.rs: MAP_EXTERNAL_ALLOCATION ends beyond top_out.
+            uintptr_t offset = req == 0x49 ? 0x10 : 0x242c;
+            uint32_t status;
+            if (arg && (uintptr_t)arg <= UINTPTR_MAX - offset &&
+                safe_read((void *)((uintptr_t)arg + offset), &status, sizeof status) == sizeof status)
+                fprintf(out, ",\"rm_status\":%u", status);
+        }
         if (plen) {
             fprintf(out, ",\"pin\":\"");
             hex(pin, pin_n);
