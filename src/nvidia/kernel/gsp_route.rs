@@ -1672,6 +1672,11 @@ fn pass_through_gmc(
                 g.on_external_clock_control(ext_clk, matches!(staged, Ok((0, _))));
             }
             let r = staged.map_err(|(e, _)| e);
+            if class == 0x2080 && cmd == 0x2080_e61e && matches!(r, Ok((0, _))) {
+                let eff_idx = params.first().copied().unwrap_or(0xff);
+                let client_idx = params.get(1).copied().unwrap_or(0xff);
+                g.on_external_power_limit_set(eff_idx, client_idx);
+            }
             finish_gmc_pass_through(
                 &mut g.rm_ctrl_cache,
                 class,
@@ -3280,10 +3285,11 @@ pub(crate) fn pre(
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
     if cmd == 0x2080_e61e && m.class == 0x2080 && matches!(r, Ok((0, _))) {
-        g.on_external_power_limit_set();
         let from_remap = remapped_policy_idx.is_some();
         let eff_idx =
             remapped_policy_idx.unwrap_or_else(|| params.first().copied().unwrap_or(0xff));
+        let client_idx = params.get(1).copied().unwrap_or(0xff);
+        g.on_external_power_limit_set(eff_idx, client_idx);
         sync_hwmon_after_power_limit_set(node, m.gpu, g, client, object, eff_idx, from_remap);
         if matches!(r, Ok((0, false))) {
             wr(top, 28, 0);

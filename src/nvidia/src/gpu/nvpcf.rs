@@ -518,6 +518,18 @@ impl LaptopTgpGuard {
         }
     }
 
+    /// Marks an uncertain active override with a pre-existing baseline carried over across a
+    /// teardown whose restore could not be confirmed, ensuring the next bring-up restores it.
+    #[inline]
+    pub fn restore_carried_baseline(&mut self, orig_mw: u32) {
+        self.saved_orig_mw = if orig_mw != 0 {
+            orig_mw
+        } else {
+            PMGR_LIMIT_RESET_MW
+        };
+        self.uncertain = true;
+    }
+
     #[inline]
     fn restore_value(&self) -> u32 {
         if self.saved_orig_mw != 0 {
@@ -853,6 +865,24 @@ mod tests {
         guard.on_ambiguous_write();
         assert_eq!(
             guard.plan_teardown(),
+            LaptopTgpAction::Restore {
+                restore_mw: 115_000
+            }
+        );
+
+        // Carried-over baseline from an unconfirmed teardown forces restore even when opted out.
+        let mut carried = LaptopTgpGuard::default();
+        carried.restore_carried_baseline(115_000);
+        assert!(carried.is_active());
+        assert!(carried.has_saved_orig());
+        assert_eq!(
+            carried.plan(false, true, true, 0, env),
+            LaptopTgpAction::Restore {
+                restore_mw: 115_000
+            }
+        );
+        assert_eq!(
+            carried.plan(true, true, false, 140_000, env),
             LaptopTgpAction::Restore {
                 restore_mw: 115_000
             }
