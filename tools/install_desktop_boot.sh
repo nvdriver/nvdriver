@@ -361,13 +361,15 @@ EOF
     cat <<'EOF'
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "$FORM" "$DRIVER_VER")"
 EOF
-    declare -f nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args nv_rs_filter_devfile_args_for_ko nv_rs_filter_configured_devfile_args nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
+    declare -f nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args nv_rs_devfile_args_are_defaults nv_rs_filter_devfile_args_for_ko nv_rs_filter_configured_devfile_args nv_rs_filter_loaded_devfile_args nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
     cat <<'EOF'
-# Validate configured NVreg_DeviceFile* options (and installed module support) before loading
-# dependencies or writing the runtime stock-module mask.
+# Validate configured NVreg_DeviceFile* options (and installed/loaded module support) before
+# loading dependencies or writing the runtime stock-module mask.
 nv_rs_collect_configured_devfile_args
 if [ ! -d /sys/module/nvidia_rs ]; then
     nv_rs_filter_configured_devfile_args "${MOD_DIR}/nvidia_rs.ko"
+else
+    nv_rs_filter_loaded_devfile_args
 fi
 
 # Stage 1's stock-module dependencies are looked up and loaded before anything else is changed: a failure leaves

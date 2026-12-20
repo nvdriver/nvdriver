@@ -324,7 +324,8 @@ class DesktopDevnodePolicy(unittest.TestCase):
             "nv_rs_is_u32_dec nv_rs_load_devnode_policy_sysfs nv_rs_udev_devnode_policy",
             "nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens "
             "nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args "
-            "nv_rs_filter_devfile_args_for_ko nv_rs_filter_configured_devfile_args "
+            "nv_rs_devfile_args_are_defaults nv_rs_filter_devfile_args_for_ko "
+            "nv_rs_filter_configured_devfile_args nv_rs_filter_loaded_devfile_args "
             "nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy",
         ):
             p = self.run_bash(f"declare -f {fn_list}")
@@ -525,6 +526,22 @@ class DesktopDevnodePolicy(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout.strip(), "count=0")
 
+            # Already-loaded older core without sysfs DeviceFile files matches the same contract.
+            p = self.run_bash(
+                'NV_RS_CONFIGURED_DEVFILE_ARGS=("NVreg_DeviceFileMode=438")\n'
+                'nv_rs_filter_loaded_devfile_args && '
+                'printf "count=%d\\n" "${#NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"',
+                env={"NV_RS_MODULE_PARAMS_DIR": str(empty_dir)},
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout.strip(), "count=0")
+            p = self.run_bash(
+                'NV_RS_CONFIGURED_DEVFILE_ARGS=("NVreg_DeviceFileUID=1000")\n'
+                'nv_rs_filter_loaded_devfile_args',
+                env={"NV_RS_MODULE_PARAMS_DIR": str(empty_dir)},
+            )
+            self.assertNotEqual(p.returncode, 0)
+
             # Partial sysfs fails closed.
             partial_dir = root / "partial"
             partial_dir.mkdir()
@@ -573,12 +590,44 @@ class DesktopDevnodePolicy(unittest.TestCase):
             rules.write_text('KERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"\n', encoding="utf-8")
             self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
 
-            # Valid executable helper + current 72-nvidia-rs.rules passes when udevadm settles,
-            # and fails closed if udevadm settle fails (e.g. paused/wedged udev queue).
+            # Valid executable helper + current 72-nvidia-rs.rules passes when daemon answers ping
+            # and queue settles, and fails closed when daemon is unreachable even if settle returns 0
+            # or when settle itself fails.
             rules.write_text(rules_body, encoding="utf-8")
-            p_ok = self.run_bash("udevadm() { return 0; }\n" + nonroot, env=base_env)
+            udev_ok = (
+                'udevadm() {\n'
+                '  case "$1 $2" in\n'
+                '    "control --help") echo "  --ping" ;;\n'
+                '    "control --ping"|"settle --timeout=5") return 0 ;;\n'
+                '    *) return 1 ;;\n'
+                '  esac\n'
+                '}\n'
+            )
+            udev_no_daemon = (
+                'udevadm() {\n'
+                '  case "$1 $2" in\n'
+                '    "control --help") echo "  --ping" ;;\n'
+                '    "control --ping") return 1 ;;\n'
+                '    "settle --timeout=5") return 0 ;;\n'
+                '    *) return 1 ;;\n'
+                '  esac\n'
+                '}\n'
+            )
+            udev_paused = (
+                'udevadm() {\n'
+                '  case "$1 $2" in\n'
+                '    "control --help") echo "  --ping" ;;\n'
+                '    "control --ping") return 0 ;;\n'
+                '    "settle --timeout=5") return 1 ;;\n'
+                '    *) return 1 ;;\n'
+                '  esac\n'
+                '}\n'
+            )
+            p_ok = self.run_bash(udev_ok + nonroot, env=base_env)
             self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
-            p_paused = self.run_bash("udevadm() { return 1; }\n" + nonroot, env=base_env)
+            p_down = self.run_bash(udev_no_daemon + nonroot, env=base_env)
+            self.assertNotEqual(p_down.returncode, 0)
+            p_paused = self.run_bash(udev_paused + nonroot, env=base_env)
             self.assertNotEqual(p_paused.returncode, 0)
 
     def test_rendered_boot_hook_and_udev_rules(self):
@@ -603,10 +652,14 @@ class DesktopDevnodePolicy(unittest.TestCase):
         self.assertIn("nv_rs_collect_configured_devfile_args", rendered.stdout)
         self.assertIn('"${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"', rendered.stdout)
         self.assertIn("nv_rs_apply_devnode_policy /dev/nvidia-modeset", rendered.stdout)
-        # Configured DeviceFile validation runs before writing the runtime stock-module mask.
+        # Configured DeviceFile validation calls (not function definitions) run before writing the mask.
         mask_pos = rendered.stdout.index("/run/modprobe.d/nvidia-rs-mask.conf")
-        self.assertLess(rendered.stdout.index("nv_rs_collect_configured_devfile_args"), mask_pos)
-        self.assertLess(rendered.stdout.index("nv_rs_filter_configured_devfile_args"), mask_pos)
+        collect_call = rendered.stdout.index("\nnv_rs_collect_configured_devfile_args\n")
+        filter_ko_call = rendered.stdout.index('\n    nv_rs_filter_configured_devfile_args "${MOD_DIR}/nvidia_rs.ko"\n')
+        filter_loaded_call = rendered.stdout.index("\n    nv_rs_filter_loaded_devfile_args\n")
+        self.assertLess(collect_call, mask_pos)
+        self.assertLess(filter_ko_call, mask_pos)
+        self.assertLess(filter_loaded_call, mask_pos)
 
         # Extract 72-nvidia-rs.rules and validate with udevadm verify when available.
         rules_start = installer.index("cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'\n")
