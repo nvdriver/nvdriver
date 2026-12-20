@@ -1,0 +1,106 @@
+# PMU LS bootstrap/RTOS INIT contract (GM204, 580.178.04)
+
+Status: static REA, no hardware probes. Sources: `gm204_acr_app_fuc5.asm` (stock ACR app,
+addresses are image file offsets, runtime = file+0x100), `gm204_pmu_fuc5.asm` (PMU RTOS image,
+file offsets; RTOS code IMEM = file-0x200), `gm204_pmu_desc.bin` (PMU loader descriptor),
+envytools `docs/hw/falcon/xfer.rst`. Evidence labels: [A] disassembly read, [D] runtime dump
+(06:45/07:30 runs), [I] inference.
+
+## 1. What the ACR does for the PMU (falcon 0, non-lazy, bootstrap owner 0)
+
+Per-falcon flow (`gm204_acr_app_fuc5.asm`): WPR walk (file 0x6d8..0x8ca) validates each client
+(signature hash → status 4; failures 2/3/5/7) and collects non-lazy falcons (WPR header +0xc == 0)
+whose `bootstrap_owner` (+8) equals the ACR's own falcon into a bitmask. The bootstrap
+(file 0x4dc..0x660, runtime 0x5dc) then, per set bit:
+
+1. **Falcon context init** (file 0x10de): id 0 (PMU) → ctx+8 = 0x10a000 (falcon register base),
+   ctx+0xc = 0x10ae00 (transfer index), ctx+0x10/+0x14 = 0x174, ctx+0x20 = falcon id, ctx+0x2c =
+   0x47, bytes +0x30..+0x33 = 1. Any other id → ctx+8 = 0x87000, ctx+0xc = 0x87600, +4 = 0x4000,
+   +0x20 = 6. [A]
+2. **Register prepare** (file 0x1433) through the register table (file 0x1264: idx→reg pairs
+   0x298, 0x240, 0x100 CPUCTL, 0x10c DMACTL, 0x110, 0x118, 0x114, 0x11c, 0x280, 0x284, 0x288,
+   0x28c, 0x290, 0x294, 0x108 HWCFG, 0x104 BOOTVEC, 0x260, ...; writes go to
+   `D[0x10000000 | (ctx+8 + reg)]`, i.e. the falcon's own registers; every write is preceded by a
+   "kick" of FECS DMEM 0xa20/0xa2c through the privileged aperture: `D[0x10409a2c] |= 0x1000000`,
+   `D[0x10409a20] = (old & ~0x20) | 0x2` [| 0x80000000 when the secure flag is set]). [A]
+   Confirmed writes for the PMU (host BAR0 equivalents):
+   - 0x10a298 = 0x47; 0x10a280/84/88/8c = 0x47; 0x10a290/94 = 0x77
+   - 0x10a240 (PMU SCTL) = 0x4000, then 0x7021, then wait until SCTL bit 14 (0x4000) reads set
+   - 0x10a100 (CPUCTL) = 0, later 0x40
+   - 0x10a118 = 0x1ff; a direct `iowrs I[0x174]` of `((r10-1) | (r10-1)<<16)` (r10 from the
+     0x14b7 readback helper)
+   - eight xfer-config RMWs (kinds 0..7, 4-bit fields; target register decodes unstably in the
+     disassembly — candidates 0x6c / 0xe6c / ctx+0x18; 0xe6c/0xe70 are in the PMU FBIF block)
+   - tail: 0x10a10c (DMACTL) = 1
+3. **Two xfers** (file 0x4dc xfer helper 0x1c2, FUC5 xfer semantics per envytools: ext_base =
+   `$xcbase`/`$xdbase` shifted left by 8; code load copies 0x100-byte pages and maps each page at
+   virtual address = ext_offset):
+   - code: ext_base = (region_base + image_offset − imem_offset) >> 8, ext_offset starts at
+     imem_offset (0x5e00), 0x200 bytes (LSB+0xcc) → IMEM 0x5e00 (the boot stub). [A]
+   - data: ext_base = region_base >> 8, ext_offset = bootloader_data_offset (LSB+0xd4), 256 bytes
+     → DMEM 0 (the 84-byte boot descriptor). [A][D: post-ACR dumps show the descriptor
+     byte-identical at DMEM 0]
+4. **Tail**: byte DMEM 0x300 cleared; ACR ctx+0xec bit 2 checked (set → DMACTL=1 via the ctx
+   path); **WPR header status = 6** written in both branches — status 6 does NOT prove the code
+   was copied. [A]
+5. **Second stage** (file 0x15d1): `vtlb 0` → CODE_INDEX = 0x01000000|(vtlb(0)&0xffff)<<8,
+   writes the 5-word stub `bset $flags ie0/ie1/ie2; clear $r9; mov $s10 $r9; exit` over IMEM 0,
+   clears 59 more words, `iowrs I[0xc0c] 0`, `bra 0` → PMU exits with interrupts enabled
+   (CPUCTL 0x50, mailbox0 0). [A]
+
+## 2. Boot stub contract (image[0..0x200] at IMEM 0x5e00; BOOTVEC 0x5e00)
+
+Reads the 84-byte descriptor at DMEM 0 (`loader_boot_descriptor` fields: +0x20 dma_context,
++0x24/+0x28 code u64, +0x2c code_offset, +0x30 code_size, +0x3c app_entry, +0x40/+0x44 data u64,
++0x48 data_size, +0x4c 1, +0x50 arguments). Sets `$xcbase = code_base>>8`, `$xdbase =
+data_base>>8`, `$xtargets` from +0x20; copies code (code_size = 0x28ac bytes at image+0x200,
+IMEM 0) page-by-page with `xcld` (each page mapped at VA = ext_offset), then data (0x194c bytes
+→ DMEM 0) with `xdld`, then `call app_entry` (descriptor +0x3c = 0 → IMEM 0). [A]
+
+Descriptor values observed on hardware [D]: code base 0x8a200 (= WPR primary 0x80000 + image
+offset 0xa000 + app_start 0x200), data base 0xa6300 (= 0x8a200 + 0x1c100), code_size 0x28ac,
+data_size 0x194c, args 0x9fd0, dma_context 0.
+
+## 3. RTOS entry and INIT contract (gm204_pmu_fuc5.asm)
+
+- Entry (IMEM 0): `mov $r0 0x9fc0; sethi $r0 0; mov $sp $r0; lcall 0x1638; exit`. [A]
+- Main (IMEM 0x1638): reads HWCFG & 0x1ff; `vtlb 0x5e00` then invalidates TLB pages
+  0..(HWCFG&0x1ff) (clears the stub's mappings); writes 0 at sp+7 (argv); `lcall 0x1280` (argv
+  walker → IMEM 0x1168 vTLB walker: per-page `vtlb`, rejects PAs with bits 24-26 set unless the
+  remap path via `lcall 0xcae` succeeds — 0xcae returns 1 iff **DMEM 0xf44 != 0** (a mutex);
+  nonzero → walker returns −1 → main `exit`). After the walker: `lcall 0x290c`, status byte
+  0x15fe = 0, 0x1d01/0x1e1b/0x1d1c, then idle with interrupts (`bset $flags $p0; sleep $p0`). [A]
+- **Message queues are in DMEM on GM200-class** (PMU+0x58c clear → DMEM branch): the RTOS builds
+  queue records with base 0x9600, element 0x80, span 0x100/0x800 (IMEM 0x4ba3); INIT is posted by
+  advancing the head register I[0x4c8] (helpers at IMEM 0x2196-0x21b3 read/write I[0x4c8],
+  I[0x4cc] and signal via SCRATCH0 I[0x40] = 0x40). Queue windows: 0x9600/0x9680/0x9700, pool
+  0x9800 (matches `GM200_RTOS_LAYOUT`). [A]
+- Host contract after Load (from `pmu-implementation-notes.md` §3/§4, V100 transcript, same body
+  on GM200-class): Load does not wait for INIT; INIT is consumed by the first interrupt service
+  pass. Host polls the PMU interrupt; `wait_for_init` semantics in `maxwell_pmu.rs`. [A]
+
+## 4. Observed failure vs the contract (07:30 run)
+
+The ACR completed its flow (WPR status 6, descriptor at DMEM 0 [D]) and our host-side bootstrap
+re-applied descriptor + stub IMEM before Load; the stub ran (CPUCTL 0x40 → 0x50) but the RTOS
+halted before posting INIT (head/tail 0, queue windows 0). DMEM 0x1408/0x1409 = 03 03 and
+0x15fc = 0xff at timeout are **not RTOS .data content at any offset** (searched the whole .data
+image; zero candidates) — they come from the ACR, the stub, RTOS runtime, or stale ACR-era DMEM.
+The one stock step our bootstrap does not reproduce is the **ACR register-prepare sequence**
+(SCTL 0x4000→0x7021+wait, CPUCTL 0→0x40, 0x118=0x1ff, 0x298/0x280..0x294, FBIF xfer config,
+DMACTL=1). Our `pmu_falcon_reset` writes SCTL 0x3000 instead (stock ACR: 0x7021 with bit-14
+wait), and nothing in our flow writes 0x10a118/0x10a298/0x10a280..0x10a294 or the FBIF xfer
+config. The stub's xcld/xdld and the RTOS's on-demand loader run through those FBIF/xfer
+registers, so the missing prepare is the leading root-cause candidate.
+
+## 5. Open items
+
+- Exact target register of the 8 xfer-config RMWs and of the direct `D[0x10000000|ctx+0x1c]`
+  write (ctx+0x1c unset in the decoded ctx init); the 0x122f..0x1260 disassembly is suspect
+  (appears to jump into the table builder — possible decoder misalignment around unknown `f5 3c`
+  opcodes).
+- Semantics of PMU IO 0x110/0x114/0x118/0x11c, 0x260, 0x298, 0x280..0x294, 0x70/0x6c/0x24,
+  0xe6c/0xe70 (FBIF block) — not in envytools io.rst; cross-check against the stock driver's own
+  register model before writing them from the host.
+- Whether the FECS "kick" (0x409a20/0x409a2c) is required for the PMU-only flow or is an ACR
+  artifact of preparing all falcons through one code path.
