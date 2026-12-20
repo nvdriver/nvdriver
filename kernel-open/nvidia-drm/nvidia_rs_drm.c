@@ -539,6 +539,7 @@ struct nv_rs_prime_staging_slot {
 	bool revoked;
 	bool valid;
 	bool copy_busy;
+	bool prepare_reserved;
 	unsigned int scanout_pins;
 };
 
@@ -550,6 +551,7 @@ struct nv_rs_drm_fb {
 	u32 prime_staging_pitch;
 	bool has_modifier;
 	bool has_unscannable_import;
+	bool prime_dirty;
 	/* Serializes PRIME staging copies, slot pin transitions, and BAR1 revokes. */
 	struct mutex staging_copy_lock;
 };
@@ -3188,6 +3190,7 @@ nv_rs_fb_take_staging_slot(struct nv_rs_drm_fb *nv_fb,
 	slot->revoker_attached = false;
 	slot->scanout_pins = 0;
 	slot->copy_busy = false;
+	slot->prepare_reserved = false;
 	WRITE_ONCE(slot->revoked, true);
 	WRITE_ONCE(slot->valid, false);
 	mutex_unlock(&nv_fb->staging_copy_lock);
@@ -3255,6 +3258,7 @@ static void nv_rs_fb_install_staging_slot(struct nv_rs_drm_fb *nv_fb,
 	slot->revoked = false;
 	slot->valid = false;
 	slot->copy_busy = false;
+	slot->prepare_reserved = false;
 	slot->scanout_pins = 0;
 	INIT_LIST_HEAD(&slot->revoker.link);
 	slot->revoker.revoke = nv_rs_fb_staging_revoke_bar1;
@@ -3300,13 +3304,16 @@ static bool nv_rs_fb_setup_prime_staging(struct nv_rs_drm_device *nv_dev,
 }
 
 static int nv_rs_fb_ensure_spare_staging(struct nv_rs_drm_device *nv_dev,
-					 struct nv_rs_drm_fb *nv_fb)
+					 struct nv_rs_drm_fb *nv_fb,
+					 struct nv_rs_prime_staging_slot **out_slot)
 {
 	struct nv_rs_kms_memory *mem;
 	u64 staging_size, alloc_size;
 	unsigned int i;
 	int empty_idx = -1;
 
+	if (out_slot)
+		*out_slot = NULL;
 	if (!nv_dev || !nv_dev->kms_dev || !nv_fb)
 		return -EINVAL;
 	if (check_mul_overflow((u64)nv_fb->base.height,
@@ -3321,7 +3328,12 @@ static int nv_rs_fb_ensure_spare_staging(struct nv_rs_drm_device *nv_dev,
 		struct nv_rs_prime_staging_slot *s = &nv_fb->prime_staging[i];
 
 		if (s->mem && !READ_ONCE(s->revoked) &&
-		    s->scanout_pins == 0 && !s->copy_busy) {
+		    s->scanout_pins == 0 && !s->copy_busy &&
+		    !s->prepare_reserved) {
+			if (out_slot) {
+				s->prepare_reserved = true;
+				*out_slot = s;
+			}
 			mutex_unlock(&nv_fb->staging_copy_lock);
 			return 0;
 		}
@@ -3338,15 +3350,43 @@ static int nv_rs_fb_ensure_spare_staging(struct nv_rs_drm_device *nv_dev,
 		return -ENOMEM;
 
 	mutex_lock(&nv_fb->staging_copy_lock);
-	if (!nv_fb->prime_staging[empty_idx].mem) {
-		nv_rs_fb_install_staging_slot(nv_fb,
-					      &nv_fb->prime_staging[empty_idx],
-					      mem);
+	for (i = 0; i < ARRAY_SIZE(nv_fb->prime_staging); i++) {
+		struct nv_rs_prime_staging_slot *s = &nv_fb->prime_staging[i];
+
+		if (s->mem && !READ_ONCE(s->revoked) &&
+		    s->scanout_pins == 0 && !s->copy_busy &&
+		    !s->prepare_reserved) {
+			if (out_slot) {
+				s->prepare_reserved = true;
+				*out_slot = s;
+			}
+			mutex_unlock(&nv_fb->staging_copy_lock);
+			nv_kms.free_memory(nv_dev->kms_dev, mem);
+			return 0;
+		}
+	}
+	empty_idx = -1;
+	for (i = 0; i < ARRAY_SIZE(nv_fb->prime_staging); i++) {
+		if (!nv_fb->prime_staging[i].mem) {
+			empty_idx = (int)i;
+			break;
+		}
+	}
+	if (empty_idx >= 0) {
+		struct nv_rs_prime_staging_slot *s = &nv_fb->prime_staging[empty_idx];
+
+		nv_rs_fb_install_staging_slot(nv_fb, s, mem);
+		if (out_slot) {
+			s->prepare_reserved = true;
+			*out_slot = s;
+		}
 		mem = NULL;
 	}
 	mutex_unlock(&nv_fb->staging_copy_lock);
-	if (mem)
+	if (mem) {
 		nv_kms.free_memory(nv_dev->kms_dev, mem);
+		return -EBUSY;
+	}
 	return 0;
 }
 
@@ -3959,6 +3999,7 @@ typedef struct dma_buf_map nv_rs_dma_buf_map_t;
 struct nv_rs_plane_state {
 	struct drm_plane_state base;
 	nv_rs_dma_buf_map_t prime_map;
+	struct nv_rs_prime_staging_slot *reserved_slot;
 	bool prime_mapped;
 };
 
@@ -4002,6 +4043,7 @@ static void nv_rs_dma_buf_vunmap(struct dma_buf *dmabuf, nv_rs_dma_buf_map_t *ma
 }
 
 static int nv_rs_fb_validate_prime_staging(struct nv_rs_drm_fb *nv_fb,
+					   struct nv_rs_prime_staging_slot *preferred,
 					   struct dma_buf **out_dmabuf,
 					   struct nv_rs_prime_staging_slot **out_slot,
 					   void __iomem **out_dst,
@@ -4015,7 +4057,7 @@ static int nv_rs_fb_validate_prime_staging(struct nv_rs_drm_fb *nv_fb,
 	u64 mem_size = 0;
 	u64 src_pitch, dst_pitch, row_bytes, src_off;
 	u64 plane_bytes, required_dmabuf;
-	unsigned int height, i;
+	unsigned int height, i, pass;
 
 	if (!nv_fb || !nv_fb->nv_gem ||
 	    !nv_fb->nv_gem->base.import_attach ||
@@ -4023,25 +4065,33 @@ static int nv_rs_fb_validate_prime_staging(struct nv_rs_drm_fb *nv_fb,
 		return -EINVAL;
 
 	mutex_lock(&nv_fb->staging_copy_lock);
-	for (i = 0; i < ARRAY_SIZE(nv_fb->prime_staging); i++) {
-		struct nv_rs_prime_staging_slot *s = &nv_fb->prime_staging[i];
-		struct nv_rs_kms_memory *mem = s->mem;
+	for (pass = 0; pass < 2 && !dst; pass++) {
+		for (i = 0; i < ARRAY_SIZE(nv_fb->prime_staging); i++) {
+			struct nv_rs_prime_staging_slot *s = &nv_fb->prime_staging[i];
+			struct nv_rs_kms_memory *mem = s->mem;
 
-		if (!mem || READ_ONCE(s->revoked))
-			continue;
-		if (require_spare && (s->scanout_pins > 0 || s->copy_busy))
-			continue;
-		mutex_lock(&mem->bar1_lock);
-		if (!mem->bar1_revoked && mem->kmap_addr) {
-			picked = s;
-			dst = (void __iomem __force *)mem->kmap_addr;
-			mem_size = mem->size;
-		}
-		mutex_unlock(&mem->bar1_lock);
-		if (dst) {
-			if (out_slot)
-				s->copy_busy = true;
-			break;
+			if (pass == 0 && s != preferred)
+				continue;
+			if (pass == 1 && s == preferred)
+				continue;
+			if (!mem || READ_ONCE(s->revoked))
+				continue;
+			if (require_spare &&
+			    (s->scanout_pins > 0 || s->copy_busy ||
+			     (s->prepare_reserved && s != preferred)))
+				continue;
+			mutex_lock(&mem->bar1_lock);
+			if (!mem->bar1_revoked && mem->kmap_addr) {
+				picked = s;
+				dst = (void __iomem __force *)mem->kmap_addr;
+				mem_size = mem->size;
+			}
+			mutex_unlock(&mem->bar1_lock);
+			if (dst) {
+				if (out_slot)
+					s->copy_busy = true;
+				break;
+			}
 		}
 	}
 	mutex_unlock(&nv_fb->staging_copy_lock);
@@ -4088,6 +4138,7 @@ struct nv_rs_prime_sync_ctx {
 	u64 plane_bytes;
 	nv_rs_dma_buf_map_t map;
 	bool active;
+	bool pinned;
 };
 
 static void nv_rs_fb_invalidate_all_slots(struct nv_rs_drm_fb *nv_fb)
@@ -4122,7 +4173,8 @@ static int nv_rs_fb_begin_prime_sync(struct nv_rs_drm_fb *nv_fb,
 		return -EINVAL;
 	}
 
-	ret = nv_rs_fb_validate_prime_staging(nv_fb, &dmabuf, &slot, &dst,
+	ret = nv_rs_fb_validate_prime_staging(nv_fb, nv_ps->reserved_slot,
+					      &dmabuf, &slot, &dst,
 					      &plane_bytes, true);
 	if (ret) {
 		nv_rs_fb_invalidate_all_slots(nv_fb);
@@ -4261,26 +4313,41 @@ static int nv_rs_fb_commit_prime_sync(struct nv_rs_prime_sync_ctx *ctx)
 	ctx->active = false;
 	slot->copy_busy = false;
 	WRITE_ONCE(slot->valid, true);
+	slot->scanout_pins++;
+	ctx->pinned = true;
 	mutex_unlock(&nv_fb->staging_copy_lock);
 	return 0;
+}
+
+static void nv_rs_fb_release_reserved_slot(struct nv_rs_drm_fb *nv_fb,
+					   struct nv_rs_plane_state *nv_ps)
+{
+	struct nv_rs_prime_staging_slot *slot = nv_ps->reserved_slot;
+
+	if (!slot)
+		return;
+	nv_ps->reserved_slot = NULL;
+	if (!nv_fb)
+		return;
+	mutex_lock(&nv_fb->staging_copy_lock);
+	slot->prepare_reserved = false;
+	mutex_unlock(&nv_fb->staging_copy_lock);
 }
 
 static void nv_rs_plane_unmap_prime(struct drm_plane_state *state)
 {
 	struct nv_rs_plane_state *nv_ps = to_nv_plane_state(state);
+	struct nv_rs_drm_fb *nv_fb = state->fb ? to_nv_fb(state->fb) : NULL;
 
-	if (!nv_ps->prime_mapped)
-		return;
-	if (state->fb) {
-		struct nv_rs_drm_fb *nv_fb = to_nv_fb(state->fb);
-
-		if (nv_fb->nv_gem && nv_fb->nv_gem->base.import_attach &&
+	if (nv_ps->prime_mapped) {
+		if (nv_fb && nv_fb->nv_gem && nv_fb->nv_gem->base.import_attach &&
 		    nv_fb->nv_gem->base.import_attach->dmabuf)
 			nv_rs_dma_buf_vunmap(nv_fb->nv_gem->base.import_attach->dmabuf,
 					     &nv_ps->prime_map);
+		memset(&nv_ps->prime_map, 0, sizeof(nv_ps->prime_map));
+		nv_ps->prime_mapped = false;
 	}
-	memset(&nv_ps->prime_map, 0, sizeof(nv_ps->prime_map));
-	nv_ps->prime_mapped = false;
+	nv_rs_fb_release_reserved_slot(nv_fb, nv_ps);
 }
 
 static int nv_rs_plane_prepare_fb(struct drm_plane *plane,
@@ -4299,17 +4366,21 @@ static int nv_rs_plane_prepare_fb(struct drm_plane *plane,
 	if (!nv_rs_fb_has_staging(nv_fb) || nv_ps->prime_mapped)
 		return 0;
 
-	/* Ensure an inactive staging slot exists before committing so reusing a
-	 * currently scanned-out framebuffer never overwrites visible pixels. */
+	/* Reserve an inactive staging slot per consumer before committing so cloned
+	 * heads and reused active framebuffers never collide or overwrite scanout. */
 	if (plane->dev) {
-		ret = nv_rs_fb_ensure_spare_staging(to_nv_drm_dev(plane->dev), nv_fb);
+		ret = nv_rs_fb_ensure_spare_staging(to_nv_drm_dev(plane->dev),
+						    nv_fb, &nv_ps->reserved_slot);
 		if (ret)
 			return ret;
 	}
 
-	ret = nv_rs_fb_validate_prime_staging(nv_fb, &dmabuf, NULL, NULL, NULL, true);
-	if (ret)
+	ret = nv_rs_fb_validate_prime_staging(nv_fb, nv_ps->reserved_slot,
+					      &dmabuf, NULL, NULL, NULL, true);
+	if (ret) {
+		nv_rs_fb_release_reserved_slot(nv_fb, nv_ps);
 		return ret;
+	}
 
 	/*
 	 * Establish and retain the dma-buf vmap on the plane state until
@@ -4320,6 +4391,7 @@ static int nv_rs_plane_prepare_fb(struct drm_plane *plane,
 	if (ret) {
 		pr_warn_ratelimited("nvidia_rs_drm: PRIME dma_buf_vmap prepare failed (%d)\n",
 				    ret);
+		nv_rs_fb_release_reserved_slot(nv_fb, nv_ps);
 		return ret;
 	}
 
@@ -4377,6 +4449,7 @@ static struct drm_plane_state *nv_rs_plane_duplicate_state(struct drm_plane *pla
 
 	__drm_atomic_helper_plane_duplicate_state(plane, &nv_ps->base);
 	memset(&nv_ps->prime_map, 0, sizeof(nv_ps->prime_map));
+	nv_ps->reserved_slot = NULL;
 	nv_ps->prime_mapped = false;
 	return &nv_ps->base;
 }
@@ -5094,6 +5167,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					    !crtc->primary ||
 					    drm_atomic_get_new_plane_state(state, crtc->primary) ||
 					    drm_atomic_crtc_needs_modeset(crtc_state) ||
+					    READ_ONCE(nv_fb->prime_dirty) ||
 					    READ_ONCE(active_slot->revoked) ||
 					    !READ_ONCE(active_slot->valid) ||
 					    !active_slot->mem) {
@@ -5211,11 +5285,22 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		if (!staging_err) {
 			/* Both planes acquired CPU access; copy into staging VRAM before KMS commit. */
 			staging_err = nv_rs_fb_commit_prime_sync(&primary_sync);
-			if (!staging_err)
+			if (primary_sync.pinned)
+				next_pri_slot_pinned = true;
+			if (!staging_err) {
 				staging_err = nv_rs_fb_commit_prime_sync(&cursor_sync);
+				if (cursor_sync.pinned)
+					next_cur_slot_pinned = true;
+			}
 		}
 
 		if (staging_err) {
+			/* Preserve active snapshot validity, but remember the primary
+			 * source still needs a fresh copy into a spare slot on recovery. */
+			if (ps && ps->fb && nv_rs_fb_has_staging(to_nv_fb(ps->fb)) &&
+			    (!crtc->primary ||
+			     drm_atomic_get_new_plane_state(state, crtc->primary)))
+				WRITE_ONCE(to_nv_fb(ps->fb)->prime_dirty, true);
 			/* Invalidate the inactive slot of an included staged cursor when
 			 * primary sync fails, without disturbing the active scanout slot. */
 			if (cs && cs->fb && nv_rs_fb_has_staging(to_nv_fb(cs->fb)) &&
@@ -5284,6 +5369,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				else
 					WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 
+				if (primary_sync.slot && next_primary_fb)
+					WRITE_ONCE(to_nv_fb(next_primary_fb)->prime_dirty, false);
 				if (next_pri_slot && !next_pri_slot_pinned) {
 					nv_rs_fb_slot_pin(next_pri_slot);
 					next_pri_slot_pinned = true;
@@ -5620,8 +5707,14 @@ static void nv_rs_crtc_prestage_modeset(struct drm_crtc *crtc,
 	if (!err)
 		err = nv_rs_fb_commit_prime_sync(&cursor_sync);
 	if (err) {
-		if (need_pri)
+		if (primary_sync.pinned)
+			nv_rs_fb_slot_unpin(primary_sync.slot);
+		if (cursor_sync.pinned)
+			nv_rs_fb_slot_unpin(cursor_sync.slot);
+		if (need_pri) {
+			WRITE_ONCE(to_nv_fb(ps->fb)->prime_dirty, true);
 			nv_rs_fb_invalidate_all_slots(to_nv_fb(ps->fb));
+		}
 		if (cs && cs->fb && nv_rs_fb_has_staging(to_nv_fb(cs->fb)) &&
 		    (!crtc->cursor ||
 		     drm_atomic_get_new_plane_state(state, crtc->cursor)))
@@ -5632,14 +5725,10 @@ static void nv_rs_crtc_prestage_modeset(struct drm_crtc *crtc,
 		nv_cs->staging_err = err;
 		return;
 	}
-	if (primary_sync.slot) {
-		nv_rs_fb_slot_pin(primary_sync.slot);
+	if (primary_sync.slot)
 		nv_cs->pre_staged_pri_slot = primary_sync.slot;
-	}
-	if (cursor_sync.slot) {
-		nv_rs_fb_slot_pin(cursor_sync.slot);
+	if (cursor_sync.slot)
 		nv_cs->pre_staged_cur_slot = cursor_sync.slot;
-	}
 	nv_cs->prime_pre_staged = true;
 }
 

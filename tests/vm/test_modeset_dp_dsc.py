@@ -2122,7 +2122,7 @@ fn main() {{
         needs_modeset_stmt = extract_block(
             commit_fn,
             "\tneeds_modeset = !hs->hw_active ||",
-            "(want_10bpc != hs->hw_output_10bpc);",
+            "nvdisp_fourcc_is_10bpc(hs->hw_fb_format));",
         )
         harness = f"""
 {DISABLE_ORDER_HEADER}
@@ -2158,10 +2158,11 @@ static bool eval_want_10bpc(const struct nv_rs_kms_device *dev,
 static bool eval_needs_modeset(const struct nv_rs_kms_head_state *hs,
                                const struct nv_rs_kms_head_commit *commit) {{
     struct nv_rs_kms_device dummy_dev;
+    const struct nv_rs_kms_device *dev = &dummy_dev;
     bool want_10bpc;
     bool needs_modeset;
     memset(&dummy_dev, 0, sizeof(dummy_dev));
-    want_10bpc = eval_want_10bpc(&dummy_dev, commit);
+    want_10bpc = eval_want_10bpc(dev, commit);
 {needs_modeset_stmt}
     return needs_modeset;
 }}

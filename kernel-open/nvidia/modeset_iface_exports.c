@@ -681,9 +681,12 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
  * is really gone, and nvidia_rs exit releases whatever is left after the GPU itself is gone.  A parked
  * entry is never returned to the allocator without a confirmed free. */
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
-void nv_rs_modeset_kms_mem_park(u32 gpu_id, u32 h_client, bool is_vidmem,
-				void __iomem *kmap_io, u64 bar1_cookie,
-				u64 vram_token, struct sg_table *sysmem_dma_sgt,
+void *nv_rs_modeset_kms_mem_park_alloc(void);
+void nv_rs_modeset_kms_mem_park_free(void *park);
+void nv_rs_modeset_kms_mem_park(void *park, u32 gpu_id, u32 h_client,
+				bool is_vidmem, void __iomem *kmap_io,
+				u64 bar1_cookie, u64 vram_token,
+				struct sg_table *sysmem_dma_sgt,
 				struct device *sysmem_dma_dev,
 				struct page **pages, u32 page_count,
 				u64 sysmem_pin_token);
@@ -691,18 +694,28 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
 
-void nv_rs_modeset_kms_mem_park(u32 gpu_id, u32 h_client, bool is_vidmem,
-				void __iomem *kmap_io, u64 bar1_cookie,
-				u64 vram_token, struct sg_table *sysmem_dma_sgt,
+void *nv_rs_modeset_kms_mem_park_alloc(void)
+{
+	return kzalloc(sizeof(struct nv_rs_retained_kms_mem), GFP_KERNEL);
+}
+
+void nv_rs_modeset_kms_mem_park_free(void *park)
+{
+	kfree(park);
+}
+
+void nv_rs_modeset_kms_mem_park(void *park, u32 gpu_id, u32 h_client,
+				bool is_vidmem, void __iomem *kmap_io,
+				u64 bar1_cookie, u64 vram_token,
+				struct sg_table *sysmem_dma_sgt,
 				struct device *sysmem_dma_dev,
 				struct page **pages, u32 page_count,
 				u64 sysmem_pin_token)
 {
-	struct nv_rs_retained_kms_mem *m;
+	struct nv_rs_retained_kms_mem *m = (struct nv_rs_retained_kms_mem *)park;
 
-	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m) {
-		pr_err("nvidia_rs: OOM parking retained KMS memory for client 0x%x; keeping backing allocated\n",
+		pr_err("nvidia_rs: missing preallocated park record for KMS memory of client 0x%x; keeping backing allocated\n",
 		       h_client);
 		return;
 	}
@@ -966,6 +979,8 @@ void nv_rs_modeset_dma_drain(void)
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
+EXPORT_SYMBOL(nv_rs_modeset_kms_mem_park_alloc);
+EXPORT_SYMBOL(nv_rs_modeset_kms_mem_park_free);
 EXPORT_SYMBOL(nv_rs_modeset_kms_mem_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);

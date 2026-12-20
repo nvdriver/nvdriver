@@ -874,6 +874,8 @@ int main(void) {
     assert(fb1.dmabuf.begin_cpu_calls == 3 && fb1.dmabuf.end_cpu_calls == 2);
     assert(fb1.fb.prime_staging[0].valid && fb1.fb.prime_staging[0].scanout_pins == 1);
     assert(!fb1.fb.prime_staging[1].valid && !fb1.fb.prime_staging[1].copy_busy);
+    assert(fb1.fb.prime_staging[1].prepare_reserved && ps1b.reserved_slot == &fb1.fb.prime_staging[1]);
+    assert(fb1.fb.prime_dirty);
     assert(nv_crtc.hw_primary_fb == &fb1.fb.base && nv_crtc.hw_cursor_fb == &cur1.fb.base);
     assert(nv_crtc.hw_primary_staging_slot == &fb1.fb.prime_staging[0]);
     assert(ev3.armed == 1 && ev3.sent == 0 && ev3.canceled == 0);
@@ -892,6 +894,7 @@ int main(void) {
     assert(memcmp(fb1.fb.prime_staging[1].mem->kmap_addr, fb1.src_pixels, sizeof(fb1.src_pixels)) == 0);
     assert(memcmp(cur2.dst_pixels, cur2.src_pixels, sizeof(cur2.dst_pixels)) == 0);
     assert(fb1.fb.prime_staging[1].valid && cur2.fb.prime_staging[0].valid);
+    assert(!fb1.fb.prime_dirty);
     assert(nv_crtc.hw_primary_fb == &fb1.fb.base && fb1.fb.base.refs == 3);
     assert(nv_crtc.hw_primary_staging_slot == &fb1.fb.prime_staging[1]);
     assert(fb1.fb.prime_staging[1].scanout_pins == 1 && fb1.fb.prime_staging[0].scanout_pins == 1);
@@ -908,6 +911,8 @@ int main(void) {
     drm_framebuffer_put(crtc_st4a.retired_cursor_fb);
     assert(fb1.fb.base.refs == 2 && fb1.fb.prime_staging[0].scanout_pins == 0);
     assert(cur1.fb.base.refs == 1 && cur1.fb.prime_staging[0].scanout_pins == 0);
+    nv_rs_plane_cleanup_fb(&primary, &ps1.base);
+    assert(!fb1.fb.prime_staging[0].prepare_reserved);
 
     /* 6. Subsequent primary flip to fb2 retires fb1 slot 1 cleanly; -ETIMEDOUT retains both. */
     fb2.dmabuf.begin_cpu_fail_count = 0;
@@ -929,6 +934,8 @@ int main(void) {
     nv_rs_fb_slot_unpin(crtc_st4.retired_primary_slot);
     drm_framebuffer_put(crtc_st4.retired_primary_fb);
     assert(fb1.fb.base.refs == 1 && fb1.fb.prime_staging[1].scanout_pins == 0);
+    nv_rs_plane_cleanup_fb(&primary, &ps1b.base);
+    assert(!fb1.fb.prime_staging[1].prepare_reserved);
 
     struct nv_rs_plane_state ps1c = { .base = { .fb = &fb1.fb.base } };
     assert(nv_rs_plane_prepare_fb(&primary, &ps1c.base) == 0);
@@ -1052,6 +1059,26 @@ int main(void) {
     assert(cur_old.fb.base.refs == 1);
     nv_crtc.hw_primary_fb = NULL;
     fb_keep.fb.base.refs = 1;
+
+    /* 12. Cloned two-head prepare_fb reserves distinct staging slots per consumer. */
+    struct test_fb_bundle fb_clone;
+    init_bundle(&fb_clone, &dev, 0xbb, 106);
+    struct nv_rs_plane_state ps_ca = { .base = { .fb = &fb_clone.fb.base } };
+    struct nv_rs_plane_state ps_cb = { .base = { .fb = &fb_clone.fb.base } };
+    int allocs_before_clone = kms.alloc_calls;
+    assert(nv_rs_plane_prepare_fb(&primary, &ps_ca.base) == 0);
+    assert(ps_ca.reserved_slot == &fb_clone.fb.prime_staging[0]);
+    assert(fb_clone.fb.prime_staging[0].prepare_reserved);
+    assert(nv_rs_plane_prepare_fb(&primary, &ps_cb.base) == 0);
+    assert(kms.alloc_calls == allocs_before_clone + 1);
+    assert(ps_cb.reserved_slot == &fb_clone.fb.prime_staging[1]);
+    assert(fb_clone.fb.prime_staging[1].prepare_reserved);
+    nv_rs_plane_cleanup_fb(&primary, &ps_ca.base);
+    nv_rs_plane_cleanup_fb(&primary, &ps_cb.base);
+    assert(!fb_clone.fb.prime_staging[0].prepare_reserved);
+    assert(!fb_clone.fb.prime_staging[1].prepare_reserved);
+    if (fb_clone.fb.prime_staging[1].mem)
+        mock_free_memory(&kms, fb_clone.fb.prime_staging[1].mem);
 
     nv_rs_plane_cleanup_fb(&primary, &ps1.base);
     nv_rs_plane_cleanup_fb(&primary, &ps1b.base);

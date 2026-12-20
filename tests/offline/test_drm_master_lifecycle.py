@@ -202,6 +202,7 @@ static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
     return d ? (struct nv_rs_drm_device *)d->dev_private : NULL;
 }
 static inline u64 nv_rs_drm_issuer_id(struct drm_file *fp) { (void)fp; return 0; }
+static void nv_rs_drm_release_all_hw_fbs(struct nv_rs_drm_device *nv_dev) { (void)nv_dev; }
 
 /* Event log to verify exact ordering of set_drm_master and unplug calls. */
 enum ev_kind { EV_SET_MASTER = 1, EV_UNPLUG = 2 };
