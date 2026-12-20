@@ -272,6 +272,14 @@ for ko in "${RS_KO}" "${BRIDGE_KO}"; do
         SIGN_TARGETS+=("${ko}")
     fi
 done
+# Capture and validate live DeviceFile policy, staged replacement capability, and required
+# udev integration before signing/installing replacement modules or stopping the display manager.
+SAVED_DEVFILE_ARGS=()
+nv_rs_save_live_devfile_args || exit 1
+nv_rs_filter_saved_devfile_args "${RS_KO}" || exit 1
+nv_rs_load_devnode_policy || exit 1
+nv_rs_check_udev_devnode_integration || exit 1
+
 # The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the modules are
 # signed or installed, the display manager is stopped and the running stack is torn down.
 if ! nv_rs_load_stock_deps "${DEPS_MODESET}" || ! nv_rs_load_stock_deps "${DEPS_DRM}"; then
@@ -448,12 +456,6 @@ load_stage1() { # load_stage1 MODULE: loads one Stage 1 module and its device no
         *) post_load_failed "loading $1 failed" ;;
     esac
 }
-
-SAVED_DEVFILE_ARGS=()
-nv_rs_save_live_devfile_args || exit 1
-nv_rs_filter_saved_devfile_args "${RS_KO}" || exit 1
-# Validate the live procfs/sysfs policy before stopping the display manager.
-nv_rs_load_devnode_policy || exit 1
 
 echo "=== 1. Stopping ${DM_SERVICE} ==="
 nv_rs_dm "${INIT_SYSTEM}" stop "${DM_SERVICE}" || true

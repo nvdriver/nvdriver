@@ -1041,9 +1041,14 @@ nv_rs_parse_u32_any() {
 }
 
 # Splits a modprobe options or /proc/cmdline string into whitespace-separated tokens while
-# keeping quoted values (single or double quotes) intact as single tokens.
+# keeping quoted values intact as single tokens.
+# Mode "modprobe" (default) honors both single and double quotes; mode "cmdline" matches
+# Linux lib/cmdline.c next_arg() (only double quotes delimit spaces; single quotes are
+# literal characters so unrelated apostrophes never swallow subsequent module parameters).
+# Fails closed (returns 1) on an unclosed quote.
 nv_rs_split_option_tokens() {
     local line="$1"
+    local mode="${2:-modprobe}"
     local i=0 len=${#line} ch quote="" tok=""
     NV_RS_OPT_TOKENS=()
     while [ "$i" -lt "$len" ]; do
@@ -1054,17 +1059,15 @@ nv_rs_split_option_tokens() {
             else
                 tok+="$ch"
             fi
+        elif [ "$ch" = '"' ] || { [ "$mode" != "cmdline" ] && [ "$ch" = "'" ]; }; then
+            quote="$ch"
+        elif [[ "$ch" =~ [[:space:]] ]]; then
+            if [ -n "$tok" ]; then
+                NV_RS_OPT_TOKENS+=("$tok")
+                tok=""
+            fi
         else
-            case "$ch" in
-                '"'|"'") quote="$ch" ;;
-                [[:space:]])
-                    if [ -n "$tok" ]; then
-                        NV_RS_OPT_TOKENS+=("$tok")
-                        tok=""
-                    fi
-                    ;;
-                *) tok+="$ch" ;;
-            esac
+            tok+="$ch"
         fi
         i=$(( i + 1 ))
     done
@@ -1140,10 +1143,18 @@ nv_rs_collect_configured_devfile_args() {
         done <<< "$cfg_out"
     fi
 
-    if [ -r "$cmdline_file" ]; then
+    if [ -e "$cmdline_file" ]; then
+        if [ ! -r "$cmdline_file" ]; then
+            echo "error: cannot read ${cmdline_file} for configured DeviceFile options" >&2
+            return 1
+        fi
         local cmdline=""
         IFS= read -r cmdline < "$cmdline_file" || true
-        if [ -n "$cmdline" ] && nv_rs_split_option_tokens "$cmdline"; then
+        if [ -n "$cmdline" ]; then
+            nv_rs_split_option_tokens "$cmdline" cmdline || {
+                echo "error: malformed ${cmdline_file} (unclosed quote)" >&2
+                return 1
+            }
             for tok in "${NV_RS_OPT_TOKENS[@]}"; do
                 case "$tok" in
                     nvidia_rs.*=*|nvidia-rs.*=*)
@@ -1378,4 +1389,31 @@ nv_rs_filter_saved_devfile_args() {
         echo "error: staged ${ko} does not support NVreg_DeviceFile* parameters required to preserve live policy (${SAVED_DEVFILE_ARGS[*]})" >&2
         return 1
     }
+}
+
+# Verifies that the installed udev policy helper and 72-nvidia-rs.rules are present and active
+# whenever a live non-root DeviceFile UID/GID policy (with non-zero rw mode) is in effect, so
+# Stage 1 reload fails closed before replacing modules or stopping the display manager instead
+# of recreating root-only 0600 nodes that non-root clients cannot open.
+nv_rs_check_udev_devnode_integration() {
+    local helper="${NV_RS_UDEV_HELPER:-/usr/local/sbin/nvidia-rs-devnode-policy}"
+    local rules="${NV_RS_UDEV_RULES:-/etc/udev/rules.d/72-nvidia-rs.rules}"
+    local helper_ref="${NV_RS_UDEV_HELPER_REF:-/usr/local/sbin/nvidia-rs-devnode-policy}"
+    if [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -ne 1 ] \
+        || [ "${NV_RS_DEVFILE_MODE_OCT:-0600}" = "0000" ]; then
+        return 0
+    fi
+    if [ "${NV_RS_DEVFILE_UID:-0}" -eq 0 ] && [ "${NV_RS_DEVFILE_GID:-0}" -eq 0 ]; then
+        return 0
+    fi
+    if [ ! -f "$helper" ] || [ ! -x "$helper" ]; then
+        echo "error: live non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) requires executable ${helper}; rerun tools/install_desktop_boot.sh first" >&2
+        return 1
+    fi
+    if [ ! -r "$rules" ] \
+        || ! grep -qF "IMPORT{program}=\"${helper_ref}\"" "$rules" \
+        || ! grep -qF 'ENV{NV_RS_DEVFILE_APPLY}=="1"' "$rules"; then
+        echo "error: live non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) requires updated ${rules} referencing ${helper_ref}; rerun tools/install_desktop_boot.sh first" >&2
+        return 1
+    fi
 }

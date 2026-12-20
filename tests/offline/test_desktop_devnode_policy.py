@@ -397,6 +397,29 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 ],
             )
 
+            # Unrelated single quote (apostrophe) and double-quoted args in /proc/cmdline match
+            # Linux lib/cmdline.c next_arg() and do not drop subsequent DeviceFile restrictions.
+            showconfig_file.write_text("", encoding="utf-8")
+            cmdline.write_text(
+                'root=/dev/sda1 foo=it\'s acpi_osi="Windows 2020" '
+                'nvidia_rs.NVreg_DeviceFileMode="0600"\n',
+                encoding="utf-8",
+            )
+            p = self.run_bash(
+                'nv_rs_collect_configured_devfile_args && printf "%s\\n" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"',
+                env=base_env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout.splitlines(), ["NVreg_DeviceFileMode=384"])
+
+            # Unpaired double quote in /proc/cmdline fails closed instead of silently dropping overrides.
+            cmdline.write_text(
+                'root=/dev/sda1 broken="unclosed nvidia_rs.NVreg_DeviceFileMode=0600\n',
+                encoding="utf-8",
+            )
+            p = self.run_bash("nv_rs_collect_configured_devfile_args", env=base_env)
+            self.assertNotEqual(p.returncode, 0)
+
             # Invalid winning value (e.g. invalid octal 08, bogus string, or 4294967295 sentinel) fails closed.
             cmdline.write_text("root=/dev/sda1 quiet\n", encoding="utf-8")
             for bad_line in (
@@ -485,6 +508,49 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 env={"NV_RS_MODULE_PARAMS_DIR": str(partial_dir)},
             )
             self.assertNotEqual(p.returncode, 0)
+
+    def test_check_udev_devnode_integration(self):
+        installer = INSTALL_BOOT.read_text(encoding="utf-8")
+        rules_start = installer.index("cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'\n")
+        rules_body = installer[rules_start:].split("<<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0] + "\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            helper = root / "nvidia-rs-devnode-policy"
+            rules = root / "72-nvidia-rs.rules"
+            base_env = {
+                "NV_RS_UDEV_HELPER": str(helper),
+                "NV_RS_UDEV_RULES": str(rules),
+            }
+
+            # Root-owned or Mode=0 policies succeed even without udev helper/rules.
+            for uid, gid, mode in (("0", "0", "0660"), ("1000", "44", "0000")):
+                p = self.run_bash(
+                    f"NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID={uid} "
+                    f"NV_RS_DEVFILE_GID={gid} NV_RS_DEVFILE_MODE_OCT={mode}\n"
+                    "nv_rs_check_udev_devnode_integration\n",
+                    env=base_env,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+
+            # Non-root policy rejects missing helper, non-executable helper, and outdated rules.
+            nonroot = (
+                "NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 "
+                "NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n"
+                "nv_rs_check_udev_devnode_integration\n"
+            )
+            self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
+            helper.write_text("#!/bin/sh\n", encoding="utf-8")
+            helper.chmod(0o644)
+            rules.write_text(rules_body, encoding="utf-8")
+            self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
+            helper.chmod(0o755)
+            rules.write_text('KERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"\n', encoding="utf-8")
+            self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
+
+            # Valid executable helper + current 72-nvidia-rs.rules passes.
+            rules.write_text(rules_body, encoding="utf-8")
+            p_ok = self.run_bash(nonroot, env=base_env)
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
 
     def test_rendered_boot_hook_and_udev_rules(self):
         installer = INSTALL_BOOT.read_text(encoding="utf-8")
@@ -576,6 +642,11 @@ class DesktopDevnodePolicy(unittest.TestCase):
         self.assertIn('KERNEL=="nvidia-rs-modeset", SYMLINK+="nvidia-modeset"', install_src)
         self.assertIn("rm -f /usr/local/sbin/nvidia-rs-devnode-policy", uninstall_src)
         self.assertIn('nv_rs_filter_saved_devfile_args "${RS_KO}"', reload_src)
+        self.assertIn("nv_rs_check_udev_devnode_integration", reload_src)
+        # Policy preflight runs before publishing staged modules into ${MOD_DIR}.
+        install_pos = reload_src.index('install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"')
+        self.assertLess(reload_src.index('nv_rs_filter_saved_devfile_args "${RS_KO}"'), install_pos)
+        self.assertLess(reload_src.index("nv_rs_check_udev_devnode_integration"), install_pos)
         for path in (DESKTOP_RELEASE, INSTALL_BOOT, UNINSTALL_BOOT, RELOAD_STAGE1):
             p = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, timeout=5)
             self.assertEqual(p.returncode, 0, f"bash -n failed for {path}: {p.stderr}")
