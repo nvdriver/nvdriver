@@ -1770,7 +1770,6 @@ static struct miscdevice nv_rs_uvm_device = {
     .minor = MISC_DYNAMIC_MINOR,
     .name = "nvidia-rs-uvm",
     .fops = &nv_rs_uvm_fops,
-    .mode = 0666,
 };
 
 /* Stock 580.178.04 nvidia-uvm option (uvm_mmu.c:70-97): unset = video memory with a system memory fallback,
@@ -1787,16 +1786,19 @@ bool nv_rs_uvm_pt_location_vid(void)
     return !uvm_page_table_location || strcmp(uvm_page_table_location, "sys") != 0;
 }
 
-static bool uvm_sysfs_compat;
+static bool uvm_sysfs_compat = true;
 module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
-                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)");
+                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 1; set 0 to disable)");
 static bool nv_rs_sysfs_nvidia_uvm_linked;
 
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
-    int status = misc_register(&nv_rs_uvm_device);
+    int status;
+
+    nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();
+    status = misc_register(&nv_rs_uvm_device);
 
     if (status)
         return status;

@@ -260,14 +260,24 @@ static mut PAGE_TREES: [SysmemPageTree;2] = [
     SysmemPageTree{active:true,gpu_id:1,owner:usize::MAX,closed_owner:11,drain_flush_failed:false},
     SysmemPageTree{active:true,gpu_id:2,owner:usize::MAX,closed_owner:22,drain_flush_failed:false}
 ];
-struct ManagedRange {pending_free:bool, owner:usize, closed_owner:u16, pages:u32, cpu_pages:usize}
+const PAGE_4K:u64=4096;
+#[derive(Clone,Copy)]
+enum SplitTlb { Locked, TryLock }
+impl SysmemPageTree {
+    fn unmap_range_in(&mut self,base:u64,len:u64,mode:SplitTlb)->bool{
+        assert!(matches!(mode, SplitTlb::Locked));
+        assert_eq!((base,len),(u64::from(self.gpu_id)*PAGE_4K,PAGE_4K));
+        self.gpu_id!=1 || !FAIL_FIRST.load(SeqCst)
+    }
+}
+struct ManagedRange {base:u64, unmap_pending:bool, pending_free:bool, owner:usize, closed_owner:u16, pages:u32, cpu_pages:usize}
 impl ManagedRange {
-    fn empty()->Self{Self{pending_free:false,owner:0,closed_owner:0,pages:0,cpu_pages:0}}
+    fn empty()->Self{Self{base:0,unmap_pending:false,pending_free:false,owner:0,closed_owner:0,pages:0,cpu_pages:0}}
 """ + function('uvm_node.rs','fn matches_tree(') + r"""
 }
 static mut MANAGED_RANGES: [ManagedRange;2] = [
-    ManagedRange{pending_free:true,owner:usize::MAX,closed_owner:11,pages:1,cpu_pages:1},
-    ManagedRange{pending_free:true,owner:usize::MAX,closed_owner:22,pages:1,cpu_pages:2}
+    ManagedRange{base:1*PAGE_4K,unmap_pending:true,pending_free:true,owner:usize::MAX,closed_owner:11,pages:1,cpu_pages:1},
+    ManagedRange{base:2*PAGE_4K,unmap_pending:true,pending_free:true,owner:usize::MAX,closed_owner:22,pages:1,cpu_pages:2}
 ];
 fn managed_tlb_flushed(tree:&SysmemPageTree,locked:bool)->bool{
     assert!(locked);

@@ -356,6 +356,7 @@ aer = body(pci, "static pci_ers_result_t nv_rs_aer_error_detected(")
 # The admission mutex can be held by a sleeping map on a different GPU pair.
 clear_master = "pci_clear_master(pdev)"
 gate_at = aer.index("nv_rs_peer_block_endpoint(pdev)")
+assert "if (owner)\n        nv_rs_gpu_owner_set_aer_recovering(owner, true);\n    pci_clear_master(pdev);" in aer
 assert aer.index(clear_master) < aer.index("nv_rs_gpu_owner_trylock_diagnostic_open(")
 assert aer.index("nv_rs_pci_revoke_bus_master_for_suspend(") < gate_at
 assert gate_at < aer.index("nv_rs_gpu_owner_runtime_stop_bounded(")

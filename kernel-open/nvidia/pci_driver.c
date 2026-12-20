@@ -1064,7 +1064,8 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 
     /* Block new opens and contain DMA before the peer gate, which may be
      * held across a sleeping DMA-BUF map on an unrelated GPU pair. */
-    nv_rs_gpu_owner_set_aer_recovering(owner, true);
+    if (owner)
+        nv_rs_gpu_owner_set_aer_recovering(owner, true);
     pci_clear_master(pdev);
     if (owner) {
         if (nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
@@ -1284,6 +1285,8 @@ int nv_rs_pci_driver_register(void)
     nv_rs_acpi_power_init();
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
+        nv_rs_gsp_clk_override_exit();
+        nv_rs_laptop_tgp_exit();
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
@@ -1295,11 +1298,14 @@ int nv_rs_pci_driver_register(void)
     if (error) {
         nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
+        nv_rs_gsp_clk_override_exit();
+        nv_rs_laptop_tgp_exit();
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
         nv_rs_gpu_owner_queue_destroy();
+        nv_rs_pci_ro_exit();
     }
     return error;
 }
@@ -1308,6 +1314,8 @@ void nv_rs_pci_driver_unregister(void)
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+    nv_rs_gsp_clk_override_exit();
+    nv_rs_laptop_tgp_exit();
     nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();
@@ -1318,4 +1326,5 @@ void nv_rs_pci_driver_unregister(void)
      * removed die keeps the pin until host reboot). PCI DMA also pins the module
      * until the function is unbound and any retained DMA drains or disconnects. */
     nv_rs_gpu_owner_queue_destroy();
+    nv_rs_pci_ro_exit();
 }

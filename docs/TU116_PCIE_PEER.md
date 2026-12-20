@@ -82,6 +82,11 @@ returns `NO_MEMORY`. A temporary power-management hold returns
 Channel retirement precedes group release. A failed operation that never
 reached firmware can be retried. A missing reply after submission keeps
 the affected resources pinned until the driver can confirm retirement.
+For shared USERD or error notification buffers, the driver checks every
+GPU owned by the client before freeing a live channel. A pending channel
+allocation can be reconciled by a confirmed firmware FREE or a reply
+that the object is absent. A lost FREE reply on a live channel blocks
+buffer release even when another GPU reuses the same handle.
 
 After a full unmap the driver can reuse a lease slot once the requester
 has no channels using that address space, the GPU flush and global

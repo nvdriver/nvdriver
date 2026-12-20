@@ -97,6 +97,33 @@ pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32
     v >> 20 != 0xbad && v & 1 != 0
 }
 
+/// Whether `family` is an integrated `ZERO_FB` Blackwell SoC (`GB10B`/`GB20B`/`GB20C`,
+/// `open-gpu-kernel-modules` `g_gpu_nvoc.c` `PDB_PROP_GPU_ZERO_FB = NV_TRUE`) that operates
+/// with coherent system memory when no dedicated VRAM (`raw_fb_mb == 0`) is present.
+pub const fn is_zero_fb_family(family: GspFirmwareChipFamily) -> bool {
+    matches!(
+        family,
+        GspFirmwareChipFamily::Gb10y | GspFirmwareChipFamily::Gb20y
+    )
+}
+
+/// Whether GR context buffer `buf_id` (`NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*`) lives in
+/// coherent system memory: always for `FECS_EVENT` (`9`), and for every buffer on `ZERO_FB`
+/// (`GB10B`/`GB20B`) so MMU V3 maps it with `PCF` bit 0 (`uncached` / volatile sysmem).
+pub const fn gr_ctx_buf_in_sysmem(zero_fb: bool, buf_id: u16) -> bool {
+    zero_fb || buf_id == 9
+}
+
+/// `NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY.physAttr` for a GR context buffer: `5` for
+/// coherent system memory (uncached), `4` for local VRAM.
+pub const fn gr_ctx_promote_phys_attr(in_sysmem: bool) -> u32 {
+    if in_sysmem {
+        5
+    } else {
+        4
+    }
+}
+
 /// Why a firmware image, the VBIOS or a GSP-RM message was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -610,12 +637,294 @@ pub const fn bar1_probe_va(client_base: u64, client_last: u64, mapped_len: u64) 
     }
 }
 
+/// Hybrid static-low + dynamic-high BAR1 layout for non-ReBAR MMU v2 GSP-RM GPUs
+/// (matching stock 580.178.04 `kbusIsStaticBar1Supported_TU102` + `kbusInitBar1_GM107`
+/// `bBar1Force64KBMapping` when PCI BAR1 cannot cover the full client VRAM heap).
+///
+/// - `[0, static_end)` remains permanently 1:1 identity-mapped in 2 MiB `PD0` entries for
+///   GSP-RM reserved low VRAM, `Ga10xMem`'s internal `pt_wc` pool `[int_floor, int_top)`,
+///   boot `bar1_check`, and static-BAR1 modeset allocations (such as display head LUTs).
+/// - `[dynamic_va_start, dynamic_va_end)` (`dynamic_va_start == static_end`) is managed by
+///   `DynamicBar1Hw`, remapping arbitrary physical VRAM addresses across the full VRAM heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspDynamicBar1Plan {
+    pub static_end: u64,
+    pub dynamic_va_start: u64,
+    pub dynamic_va_end: u64,
+    pub force_64k: bool,
+}
+
+/// Plans a hybrid static-low + dynamic-high BAR1 layout for a GSP-RM GPU when its PCI BAR1
+/// aperture is smaller than usable client VRAM (`bar1_usable < client_last + 1`).
+///
+/// Returns `None` on:
+/// - MMU v3 GPUs (`v3 == true`, Hopper/Blackwell),
+/// - ReBAR GPUs whose PCI BAR1 already covers `[0, client_last]` 1:1 (AD102 32 GiB, GA100 64 GiB),
+/// - degenerate layouts that cannot leave at least 16 MiB of dynamic BAR1 VA above `static_end`.
+pub const fn plan_gsp_dynamic_bar1(
+    bar1_usable: u64,
+    int_top: u64,
+    client_base: u64,
+    client_last: u64,
+    v3: bool,
+) -> Option<GspDynamicBar1Plan> {
+    use crate::mmu::bar1_dynamic::{
+        force_64k_for_aperture, BAR1_MAILBOX_RESERVED, BAR1_PAGE_2M, BAR1_TOP_GUARD,
+        BAR1_VA_GRANULE,
+    };
+
+    const STATIC_CLIENT_PREFIX: u64 = 8 << 20;
+    const MIN_DYNAMIC_WITH_PREFIX: u64 = 64 << 20;
+    const MIN_DYNAMIC_BYTES: u64 = 16 << 20;
+
+    if v3 || client_last < client_base {
+        return None;
+    }
+    let Some(client_end) = client_last.checked_add(1) else {
+        return None;
+    };
+    // Stock `kbusIsStaticBar1Supported_TU102`: ReBAR GPUs whose BAR1 covers all usable VRAM
+    // stay on static 1:1 BAR1.
+    if bar1_usable >= client_end {
+        return None;
+    }
+    let dynamic_va_end = align_down(bar1_usable.saturating_sub(BAR1_TOP_GUARD), BAR1_VA_GRANULE);
+    // Preserve `[0, int_top)` when the internal pool is bottom-placed inside BAR1 so `pt_wc`
+    // stays permanently 1:1 mapped, and keep at least one 2 MiB slot covering `client_base`
+    // for `bar1_check()` and `dynamic_va_start >= BAR1_MAILBOX_RESERVED`.
+    let pt_end = if int_top <= bar1_usable { int_top } else { 0 };
+    let client_min_end = if client_base < bar1_usable {
+        match client_base.checked_add(0x2000) {
+            Some(v) => v,
+            None => return None,
+        }
+    } else {
+        0
+    };
+    let min_raw = if pt_end > client_min_end {
+        pt_end
+    } else {
+        client_min_end
+    };
+    let Some(min_aligned) = checked_align_up(min_raw, BAR1_PAGE_2M) else {
+        return None;
+    };
+    let min_static = if min_aligned < BAR1_PAGE_2M {
+        BAR1_PAGE_2M
+    } else {
+        min_aligned
+    };
+    // Keep an 8 MiB permanent static 1:1 client prefix (for display head LUTs, `bar1_check`,
+    // and small static-BAR1 objects) whenever >= 64 MiB of dynamic VA remains above it.
+    let static_end = if client_base < bar1_usable {
+        if let Some(pref_end) = client_base.checked_add(STATIC_CLIENT_PREFIX)
+            && let Some(pref_raw) = checked_align_up(pref_end, BAR1_PAGE_2M)
+        {
+            let pref = if pref_raw > min_static {
+                pref_raw
+            } else {
+                min_static
+            };
+            if pref <= dynamic_va_end && dynamic_va_end - pref >= MIN_DYNAMIC_WITH_PREFIX {
+                pref
+            } else {
+                min_static
+            }
+        } else {
+            min_static
+        }
+    } else {
+        min_static
+    };
+    if static_end < BAR1_MAILBOX_RESERVED
+        || static_end >= dynamic_va_end
+        || dynamic_va_end - static_end < MIN_DYNAMIC_BYTES
+    {
+        return None;
+    }
+    if bar1_probe_va(client_base, client_last, static_end).is_none() {
+        return None;
+    }
+    Some(GspDynamicBar1Plan {
+        static_end,
+        dynamic_va_start: static_end,
+        dynamic_va_end,
+        force_64k: force_64k_for_aperture(bar1_usable),
+    })
+}
+
+/// Chooses a 64 KiB-aligned VRAM physical page inside `[client_base, client_last]` above
+/// `static_end` to verify GSP-RM dynamic BAR1 translation at boot, preferring an address at or
+/// above `bar1_usable` (crossing the static aperture boundary, e.g. `0x1000_0000` on 256 MiB
+/// TU106) when it fits in client VRAM.
+pub const fn bar1_dyn_probe_phys(
+    client_base: u64,
+    client_last: u64,
+    static_end: u64,
+    bar1_usable: u64,
+) -> Option<u64> {
+    const GRAN: u64 = crate::mmu::bar1_dynamic::BAR1_VA_GRANULE;
+    let Some(client_end) = client_last.checked_add(1) else {
+        return None;
+    };
+    let floor = if client_base > static_end {
+        client_base
+    } else {
+        static_end
+    };
+    let high_start = if bar1_usable > floor {
+        bar1_usable
+    } else {
+        floor
+    };
+    if let Some(high) = checked_align_up(high_start, GRAN)
+        && let Some(end) = high.checked_add(GRAN)
+        && end <= client_end
+    {
+        return Some(high);
+    }
+    if let Some(low) = checked_align_up(floor, GRAN)
+        && let Some(end) = low.checked_add(GRAN)
+        && end <= client_end
+    {
+        return Some(low);
+    }
+    None
+}
+
+/// Chooses a 4 KiB-aligned VRAM address inside the restored upper static BAR1 range
+/// `[max(client_base, static_end), min(client_last + 1, vram))` to roundtrip-verify
+/// static 1:1 restoration after a dynamic BAR1 boot fallback.
+pub const fn bar1_static_fallback_probe_va(
+    client_base: u64,
+    client_last: u64,
+    static_end: u64,
+    vram: u64,
+) -> Option<u64> {
+    let Some(client_end) = client_last.checked_add(1) else {
+        return None;
+    };
+    let floor = if client_base > static_end {
+        client_base
+    } else {
+        static_end
+    };
+    let limit = if client_end < vram { client_end } else { vram };
+    if let Some(va) = checked_align_up(floor, 0x1000)
+        && let Some(end) = va.checked_add(0x1000)
+        && end <= limit
+    {
+        Some(va)
+    } else {
+        None
+    }
+}
+
+/// One piece of a writable user VRAM mapping split across a hybrid BAR1 GPU's
+/// permanently 1:1 static prefix `[0, static_end)` and its dynamic BAR1 arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HybridBar1Piece {
+    Static { base: u64, len: u64 },
+    Dynamic { phys: u64, len: u64 },
+}
+
+/// Splits a contiguous VRAM span `(phys, len)` at `static_end` so writable user mappings
+/// reuse the static 1:1 prefix `[0, static_end)` and only consume dynamic BAR1 VA for
+/// bytes at or above `static_end`.
+pub const fn split_hybrid_bar1_segment(
+    phys: u64,
+    len: u64,
+    static_end: u64,
+) -> ([Option<HybridBar1Piece>; 2], usize) {
+    if len == 0 {
+        return ([None, None], 0);
+    }
+    if static_end == 0 || phys >= static_end {
+        return ([Some(HybridBar1Piece::Dynamic { phys, len }), None], 1);
+    }
+    if let Some(end) = phys.checked_add(len)
+        && end <= static_end
+    {
+        return ([Some(HybridBar1Piece::Static { base: phys, len }), None], 1);
+    }
+    let static_len = static_end - phys;
+    let dyn_len = len - static_len;
+    (
+        [
+            Some(HybridBar1Piece::Static {
+                base: phys,
+                len: static_len,
+            }),
+            Some(HybridBar1Piece::Dynamic {
+                phys: static_end,
+                len: dyn_len,
+            }),
+        ],
+        2,
+    )
+}
+
+/// Reassembles ordered BAR1 `(base, last)` inclusive extents by interleaving static-prefix
+/// pieces with dynamic BAR1 chunks (`(base, last)` inclusive) returned by `DynamicBar1Hw::map`.
+/// Returns `false` if `dyn_chunks` do not match the exact dynamic byte length or if `emit` fails.
+pub fn merge_hybrid_bar1_extents(
+    pieces: &[HybridBar1Piece],
+    dyn_chunks: &[(u64, u64)],
+    mut emit: impl FnMut(u64, u64) -> bool,
+) -> bool {
+    let mut chunk_idx = 0usize;
+    let mut chunk_off = 0u64;
+    for &piece in pieces {
+        match piece {
+            HybridBar1Piece::Static { base, len } => {
+                let Some(last) = len.checked_sub(1).and_then(|d| base.checked_add(d)) else {
+                    return false;
+                };
+                if !emit(base, last) {
+                    return false;
+                }
+            }
+            HybridBar1Piece::Dynamic { mut len, .. } => {
+                while len > 0 {
+                    let Some(&(c_base, c_last)) = dyn_chunks.get(chunk_idx) else {
+                        return false;
+                    };
+                    if c_last < c_base {
+                        return false;
+                    }
+                    let Some(c_total) = (c_last - c_base).checked_add(1) else {
+                        return false;
+                    };
+                    if chunk_off >= c_total {
+                        return false;
+                    }
+                    let avail = c_total - chunk_off;
+                    let take = if len < avail { len } else { avail };
+                    let seg_base = c_base + chunk_off;
+                    let seg_last = seg_base + (take - 1);
+                    if !emit(seg_base, seg_last) {
+                        return false;
+                    }
+                    len -= take;
+                    chunk_off += take;
+                    if chunk_off == c_total {
+                        chunk_idx += 1;
+                        chunk_off = 0;
+                    }
+                }
+            }
+        }
+    }
+    chunk_idx == dyn_chunks.len() && chunk_off == 0
+}
+
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
     AllPdbs,
     VideoPdb(u64),
+    SysmemPdb(u64),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
@@ -632,21 +941,23 @@ impl VfTlbInvalidate {
     ) -> core::result::Result<(), E> {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
+        const PDB_APERTURE_SYS_MEM: u32 = 1 << 1;
         const TRIGGER_ALL_VA: u32 = 0x8000_0001;
         const ALL_PDBS: u32 = 1 << 1;
         const HUBTLB_ONLY: u32 = 1 << 2;
         const NON_LINK_TLBS: u32 = 2 << 15;
 
-        let (pdb, command) = match self {
-            Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
-            Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
-            Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
-            Self::AmpereBar1(pdb) => (Some(pdb), TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
+        let (pdb, aperture_bit, command) = match self {
+            Self::AllPdbs => (None, 0, TRIGGER_ALL_VA | ALL_PDBS),
+            Self::VideoPdb(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA),
+            Self::SysmemPdb(pdb) => (Some(pdb), PDB_APERTURE_SYS_MEM, TRIGGER_ALL_VA),
+            Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
+            Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
         wait()?;
         if let Some(pdb) = pdb {
-            // ADDR starts at bit 4, with VRAM aperture (bit 1) clear.
-            write(PDB, ((pdb >> 12) as u32) << 4);
+            // ADDR starts at bit 4; APERTURE (bit 1) is 0 for VID_MEM and 1 for SYS_MEM (`dev_vm.h:121-124`).
+            write(PDB, (((pdb >> 12) as u32) << 4) | aperture_bit);
             write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff);
         }
         write(VF_MMU_INVALIDATE, command);
@@ -2753,6 +3064,11 @@ pub trait V3Tables {
     fn wr64(&mut self, pa: u64, v: u64);
     /// A zeroed 4 KiB table; `None` when there is no room.
     fn alloc_table(&mut self) -> Option<u64>;
+    /// `true` when page directory/table allocations reside in local VRAM (`PDE_APERTURE_VIDEO_MEMORY`),
+    /// `false` on `ZERO_FB` SoC GPUs where tables reside in coherent system memory.
+    fn tables_in_vidmem(&self) -> bool {
+        true
+    }
 }
 
 /// `va`'s entry in each MMU version 3 directory from the root down, as byte offsets: PD4 (VA 56), PD3 (55:47),
@@ -2798,9 +3114,10 @@ fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize
         // the new 4 KiB page table.
         t.wr64(t_pa + off - 8, 0);
     }
+    let vidmem = t.tables_in_vidmem();
     t.wr64(
         t_pa + off,
-        mmu_v3::make_single_pde(Some((child, true)), false),
+        mmu_v3::make_single_pde(Some((child, vidmem)), false),
     );
     Some(child)
 }
@@ -2818,6 +3135,7 @@ pub fn v3_set_4k<T: V3Tables>(
     mut entry: impl FnMut(u64, u64) -> u64,
 ) -> core::result::Result<(), u64> {
     use crate::uvm::mmu_v3;
+    let vidmem = t.tables_in_vidmem();
     let mut pt_for = (u64::MAX, None);
     for i in 0..n {
         let cur = va + (i << 12);
@@ -2837,7 +3155,7 @@ pub fn v3_set_4k<T: V3Tables>(
                         let child = t.alloc_table().ok_or(i)?;
                         t.wr64(
                             t_pa + off,
-                            mmu_v3::make_single_pde(Some((child, true)), false),
+                            mmu_v3::make_single_pde(Some((child, vidmem)), false),
                         );
                         Some(child)
                     }
@@ -2864,6 +3182,7 @@ fn v3_ensure_dir<T: V3Tables>(
     target_depth: usize,
 ) -> core::result::Result<Option<u64>, ()> {
     use crate::uvm::mmu_v3;
+    let vidmem = t.tables_in_vidmem();
     let dirs = v3_dirs(va);
     let mut table = root;
     for &off in &dirs[..target_depth] {
@@ -2876,7 +3195,7 @@ fn v3_ensure_dir<T: V3Tables>(
             let child = t.alloc_table().ok_or(())?;
             t.wr64(
                 table + off,
-                mmu_v3::make_single_pde(Some((child, true)), false),
+                mmu_v3::make_single_pde(Some((child, vidmem)), false),
             );
             table = child;
         }
@@ -3116,10 +3435,11 @@ pub const fn pci_config_mirror_for_family(
         | GspFirmwareChipFamily::Ga100
         | GspFirmwareChipFamily::Ga10x
         | GspFirmwareChipFamily::Ad10x => (0x08_8000, 0x1000),
-        GspFirmwareChipFamily::Gh100 | GspFirmwareChipFamily::Gb20x => (0x09_2000, 0x1000),
+        GspFirmwareChipFamily::Gh100
+        | GspFirmwareChipFamily::Gb20x
+        | GspFirmwareChipFamily::Gb20y => (0x09_2000, 0x1000),
         GspFirmwareChipFamily::Gb10x
         | GspFirmwareChipFamily::Gb10y
-        | GspFirmwareChipFamily::Gb20y
         | GspFirmwareChipFamily::Null => (0, 0),
     }
 }
@@ -3282,6 +3602,14 @@ pub const REGISTRY: [(&[u8], u32); 3] = [
 /// `RmLogonRC = 1`, which both boot paths send after [`REGISTRY`] (see [`write_registry_with_options`]).
 pub const LOGON_RC: (&[u8], u32) = (b"RmLogonRC\0", 1);
 
+/// Stock 580 `osRmInitRm` (`nv-reg.h:700-716`) registry keys enabled when
+/// `NVreg_EnablePCIERelaxedOrderingMode != 0`:
+/// `RmSetPCIERelaxedOrdering = 1` (`NV_REG_STR_RM_SET_PCIE_TLP_RELAXED_ORDERING_FORCE_ENABLE`).
+pub const PCIE_RELAXED_ORDERING_REGISTRY: [(&[u8], u32); 2] = [
+    (b"EnablePCIERelaxedOrderingMode\0", 1),
+    (b"RmSetPCIERelaxedOrdering\0", 1),
+];
+
 /// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootRegistryOptions {
@@ -3289,6 +3617,7 @@ pub struct BootRegistryOptions {
     pub enable_dyn_bar1_p2p: bool,
     pub unpriv_profiling: bool,
     pub disable_ecc: bool,
+    pub enable_pcie_relaxed_ordering: bool,
 }
 
 impl Default for BootRegistryOptions {
@@ -3298,6 +3627,7 @@ impl Default for BootRegistryOptions {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: false,
+            enable_pcie_relaxed_ordering: false,
         }
     }
 }
@@ -3305,6 +3635,48 @@ impl Default for BootRegistryOptions {
 /// Encodes only the 3 base [`REGISTRY`] keys into `out`.
 pub fn write_registry(out: &mut [u8]) -> Result<usize> {
     write_registry_entries(out, &REGISTRY)
+}
+
+/// Iterates [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys for `opts`
+/// in canonical order.
+fn for_each_boot_registry_entry<F: FnMut(&'static [u8], u32)>(
+    opts: &BootRegistryOptions,
+    mut f: F,
+) {
+    for &(name, val) in REGISTRY.iter() {
+        f(name, val);
+    }
+    f(LOGON_RC.0, LOGON_RC.1);
+    if opts.enable_resizable_bar {
+        f(b"EnableResizableBar\0", 1);
+    }
+    if opts.enable_dyn_bar1_p2p {
+        f(b"RMDynBar1P2PEnable\0", 1);
+        f(b"RMDisableFeatureDisablement\0", 1);
+        f(b"RMForceP2PType\0", 2);
+    }
+    if opts.unpriv_profiling {
+        f(b"RMRestrictProfilingToAdminUsers\0", 0);
+    }
+    if opts.disable_ecc {
+        f(b"RMEnableEcc\0", 0);
+    }
+    if opts.enable_pcie_relaxed_ordering {
+        for &(name, val) in PCIE_RELAXED_ORDERING_REGISTRY.iter() {
+            f(name, val);
+        }
+    }
+}
+
+/// Populates `table` with [`REGISTRY`], [`LOGON_RC`], and enabled [`BootRegistryOptions`] keys
+/// before merging user `NVreg_RegistryDwords` / `NVreg_RegistryDwordsPerDevice`.
+pub fn populate_boot_registry(
+    table: &mut crate::gpu::registry_options::MergedDwordTable,
+    opts: &BootRegistryOptions,
+) {
+    for_each_boot_registry_entry(opts, |name, val| {
+        let _ = table.push_builtin(name, val);
+    });
 }
 
 /// Encodes [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys (`EnableResizableBar`,
@@ -3315,35 +3687,24 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
 /// with every other module parameter (`os_registry_init` -> `RmPackageRegistry`); GSP-RM reads it before it reports
 /// Xids through `EVENT_OS_ERROR_LOG` (see [`crate::gpu::gsp_xid`]).
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
-    let mut entries: [(&[u8], u32); 10] = [(b"\0", 0); 10];
+    let mut entries: [(&[u8], u32); 12] = [(b"\0", 0); 12];
     let mut n = 0usize;
-    for &(name, val) in REGISTRY.iter() {
+    for_each_boot_registry_entry(opts, |name, val| {
         entries[n] = (name, val);
         n += 1;
-    }
-    entries[n] = LOGON_RC;
-    n += 1;
-    if opts.enable_resizable_bar {
-        entries[n] = (b"EnableResizableBar\0", 1);
-        n += 1;
-    }
-    if opts.enable_dyn_bar1_p2p {
-        entries[n] = (b"RMDynBar1P2PEnable\0", 1);
-        n += 1;
-        entries[n] = (b"RMDisableFeatureDisablement\0", 1);
-        n += 1;
-        entries[n] = (b"RMForceP2PType\0", 2);
-        n += 1;
-    }
-    if opts.unpriv_profiling {
-        entries[n] = (b"RMRestrictProfilingToAdminUsers\0", 0);
-        n += 1;
-    }
-    if opts.disable_ecc {
-        entries[n] = (b"RMEnableEcc\0", 0);
-        n += 1;
-    }
+    });
     write_registry_entries(out, &entries[..n])
+}
+
+/// Encodes a [`crate::gpu::registry_options::MergedDwordTable`] into `PACKED_REGISTRY_TABLE`
+/// format for 580 `SET_REGISTRY` (`0x49`).
+pub fn write_registry_from_table(
+    out: &mut [u8],
+    table: &crate::gpu::registry_options::MergedDwordTable,
+) -> Result<usize> {
+    write_registry_raw(out, table.len(), table.packed_size(), |i| {
+        (table.name_nul(i), table.value(i))
+    })
 }
 
 fn write_registry_entries(out: &mut [u8], entries: &[(&[u8], u32)]) -> Result<usize> {
@@ -3352,15 +3713,25 @@ fn write_registry_entries(out: &mut [u8], entries: &[(&[u8], u32)]) -> Result<us
     for (name, _) in entries.iter() {
         size += name.len();
     }
+    write_registry_raw(out, n, size, |i| entries[i])
+}
+
+fn write_registry_raw<'a, F: Fn(usize) -> (&'a [u8], u32)>(
+    out: &mut [u8],
+    count: usize,
+    size: usize,
+    entry_at: F,
+) -> Result<usize> {
     span(out, 0, size)?;
     wr32(out, 0, size as u32)?;
-    wr32(out, 4, n as u32)?;
-    let mut str_off = 8 + n * 16;
-    for (i, (name, value)) in entries.iter().enumerate() {
+    wr32(out, 4, count as u32)?;
+    let mut str_off = 8 + count * 16;
+    for i in 0..count {
+        let (name, value) = entry_at(i);
         let e = 8 + i * 16;
         wr32(out, e, str_off as u32)?;
         wr8(out, e + 4, 1)?; // REGISTRY_TABLE_ENTRY_TYPE_DWORD
-        wr32(out, e + 8, *value)?;
+        wr32(out, e + 8, value)?;
         wr32(out, e + 12, 4)?;
         copy(span_mut(out, str_off, name.len())?, name);
         str_off += name.len();
@@ -3524,6 +3895,13 @@ pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
 }
 
 pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
+    parse_static_info_for_zero_fb(b, false)
+}
+
+/// Like [`parse_static_info`], but allows `fb_length == 0` with zero unprotected FB regions
+/// on `ZERO_FB` Blackwell SoCs (`GB10B`/`GB20B`/`GB20C`), where internal allocations live in
+/// coherent system memory instead of a discrete VRAM heap.
+pub fn parse_static_info_for_zero_fb(b: &[u8], zero_fb_allowed: bool) -> Result<StaticInfo> {
     use static_info::*;
     span(b, 0, BYTES)?;
     let mut s = StaticInfo {
@@ -3571,7 +3949,7 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
             s.heap_limit = limit - reserved;
         }
     }
-    if best == 0 {
+    if best == 0 && !(zero_fb_allowed && s.fb_length == 0) {
         return Err(Error::NotFound);
     }
     Ok(s)
@@ -3641,6 +4019,21 @@ pub const fn post_power_state_callback_arg(aux_power_state: u32) -> u32 {
 pub const fn jt_sbios_caps_enabled(jt_caps: u32) -> bool {
     let rev = (jt_caps >> 20) & 0xfff;
     (jt_caps & 1) != 0 && (rev == 0x103 || rev == 0x200)
+}
+
+/// `NV2080_NOTIFIERS_HOTPLUG` (`cl2080_notification.h`).
+pub const NV2080_NOTIFIERS_HOTPLUG: u32 = 1;
+
+/// The first two little-endian words of `eventData[]` (`+0x1d`, `eventDataSize` bytes at `+0x18`) in an
+/// `rpc_post_event_v17_00` payload, zero-padded, and how many of them arrived.
+pub fn posted_event_words(p: &[u8]) -> ([u32; 2], u8) {
+    let size = rd32(p, 0x18).unwrap_or(0) as usize;
+    let len = size.min(p.len().saturating_sub(0x1d)).min(8);
+    let mut words = [0u32; 2];
+    for i in 0..len {
+        words[i / 4] |= u32::from(p[0x1d + i]) << (8 * (i % 4));
+    }
+    (words, len.div_ceil(4) as u8)
 }
 
 /// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`ctrl2080internal.h:1480`).
@@ -3851,6 +4244,21 @@ pub fn write_vram_notification_ordered<E>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn posted_event_words_are_bounded_by_message_and_size() {
+        let words = |size: u32, data: &[u8]| {
+            let mut p = std::vec![0u8; 0x1d];
+            super::wr32(&mut p, 0x18, size).unwrap();
+            p.extend_from_slice(data);
+            super::posted_event_words(&p)
+        };
+        assert_eq!(words(4, &[0, 0, 0x40, 0]), ([0x40_0000, 0], 1));
+        assert_eq!(words(64, &[1, 0, 0, 0, 2, 0, 0, 0, 3]), ([1, 2], 2));
+        assert_eq!(words(3, &[1, 0, 0, 0xff, 2]), ([1, 0], 1));
+        assert_eq!(words(8, &[]), ([0, 0], 0));
+        assert_eq!(super::posted_event_words(&[]), ([0, 0], 0));
+    }
+
     #[test]
     fn ga10x_events_take_msix_then_msi_then_intx() {
         // GA100 (81:00.0) has only MSI-X (Count=6): an MSI-only request gives -EINVAL ("events off"), so the
@@ -4122,6 +4530,146 @@ mod tests {
             // a PRI error with bit 0 set is not fused off
             assert!(!display_fused_off(f, fuse(0x82_0c04, 0xbadf_1101)), "{f:?}");
         }
+    }
+
+    #[test]
+    fn zero_fb_family_crashcat_wpr2_and_uncached_gr_ctx_attrs() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_boot::{
+            calculate_wpr_heap_size, init_wpr_meta_gb10b, wpr_params_for_profile, Gh100WprInputs,
+        };
+        use crate::uvm::mmu_v3;
+        use GspFirmwareChipFamily::*;
+
+        assert!(is_zero_fb_family(Gb10y));
+        assert!(is_zero_fb_family(Gb20y));
+        for f in [Tu10x, Tu11x, Ga100, Ga10x, Ad10x, Gh100, Gb10x, Gb20x, Null] {
+            assert!(!is_zero_fb_family(f), "{f:?}");
+        }
+
+        // ZERO_FB (fb_size = 0) computes valid WPR2 heap size and wires the 4096 B CrashCat buffer.
+        let profile = BootId::decode(0x1bb0_00a1, 0x1bba_1000)
+            .profile()
+            .expect("GB20B profile");
+        let wp = wpr_params_for_profile(&profile, false);
+        let heap = calculate_wpr_heap_size(
+            0,
+            0,
+            wp.heap_min_mb,
+            wp.heap_max_mb,
+            wp.heap_max_mb,
+            wp.heap_extra_bytes,
+            0,
+        );
+        assert!(heap >= (u64::from(wp.heap_min_mb) << 20));
+        let wpr = init_wpr_meta_gb10b(&Gh100WprInputs {
+            pmu_reserved_size: wp.pmu_reserved_size as u32,
+            sysmem_addr_of_radix3_elf: 0x1_0000_0000,
+            size_of_radix3_elf: 0x200_0000,
+            sysmem_addr_of_bootloader: 0x1_0200_0000,
+            size_of_bootloader: 0x6000,
+            bootloader_code_offset: 0x1800,
+            bootloader_data_offset: 0x800,
+            bootloader_manifest_offset: 0,
+            sysmem_addr_of_signature: 0x1_0300_0000,
+            size_of_signature: 0x1000,
+            non_wpr_heap_size: wp.non_wpr_heap_size,
+            gsp_fw_heap_size: heap,
+            frts_size: wp.frts_size,
+            vf_partition_count: 0,
+            sysmem_addr_of_crash_report: 0x2_0000_1000,
+            size_of_crash_report: GSP_PAGE as u32,
+            sriov_enabled: false,
+        });
+        assert_eq!(wpr.sysmem_addr_of_crash_report, 0x2_0000_1000);
+        assert_eq!(wpr.size_of_crash_report, GSP_PAGE as u32);
+        assert_eq!(wpr.vga_workspace_size, 0);
+        assert_eq!(wpr.pmu_reserved_size, 0);
+        assert_eq!(wpr.non_wpr_heap_size, 0);
+
+        // GR context buffer aperture + PROMOTE_CTX physAttr + MMU V3 uncached PCF bit 0.
+        for id in [0u16, 1, 2, 3, 4, 5, 6, 10, 11] {
+            assert!(!gr_ctx_buf_in_sysmem(false, id));
+            assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(false, id)), 4);
+            assert!(gr_ctx_buf_in_sysmem(true, id));
+            assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(true, id)), 5);
+            let pte =
+                mmu_v3::make_rm_pte(0x4000_0000, gr_ctx_buf_in_sysmem(true, id), 0, true, false);
+            assert_eq!((pte >> 1) & 3, 2); // aperture = coherent sysmem
+            assert_ne!((pte >> 3) & 0x1, 0); // NV_MMU_VER3_PTE_PCF bit 0 = uncached
+        }
+        assert!(gr_ctx_buf_in_sysmem(false, 9));
+        assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(false, 9)), 5);
+
+        // GB20C (`boot42 = 0x1bc0_00a1`) resolves to `Gb20y` (`ZERO_FB`), while GB202 stays `Gb20x`.
+        let gb20c = BootId::decode(0x1bc0_00a1, 0x1bc0_00a1);
+        let gb20c_fam = GspFirmwareChipFamily::from_boot_id(&gb20c);
+        assert_eq!(gb20c_fam, Gb20y);
+        assert!(is_zero_fb_family(gb20c_fam));
+        let gb20c_wp = wpr_params_for_profile(&gb20c.profile().expect("GB20C profile"), false);
+        assert_eq!(
+            (
+                gb20c_wp.frts_size,
+                gb20c_wp.non_wpr_heap_size,
+                gb20c_wp.pmu_reserved_size
+            ),
+            (0, 0, 0)
+        );
+        let gb202 = BootId::decode(0x1b20_00a1, 0x1b20_00a1);
+        let gb202_fam = GspFirmwareChipFamily::from_boot_id(&gb202);
+        assert_eq!(gb202_fam, Gb20x);
+        assert!(!is_zero_fb_family(gb202_fam));
+
+        // VfTlbInvalidate::SysmemPdb sets bit 1 (`APERTURE_SYS_MEM`) while VideoPdb leaves it clear.
+        let mut sys_writes = Vec::new();
+        VfTlbInvalidate::SysmemPdb(0x1_2345_6000)
+            .issue(|| Ok::<(), ()>(()), |r, v| sys_writes.push((r, v)))
+            .unwrap();
+        assert_eq!(sys_writes[0].0, 0xb8_30a0);
+        assert_eq!(sys_writes[0].1 & 0x2, 0x2);
+        let mut vid_writes = Vec::new();
+        VfTlbInvalidate::VideoPdb(0x1_2345_6000)
+            .issue(|| Ok::<(), ()>(()), |r, v| vid_writes.push((r, v)))
+            .unwrap();
+        assert_eq!(vid_writes[0].0, 0xb8_30a0);
+        assert_eq!(vid_writes[0].1 & 0x2, 0);
+
+        // MMU v3 `V3Tables` with `tables_in_vidmem() == false` emits coherent-sysmem PDEs.
+        struct SysV3Mem {
+            next: u64,
+            words: std::collections::BTreeMap<u64, u64>,
+        }
+        impl V3Tables for SysV3Mem {
+            fn rd64(&self, pa: u64) -> u64 {
+                *self.words.get(&pa).unwrap_or(&0)
+            }
+            fn wr64(&mut self, pa: u64, v: u64) {
+                self.words.insert(pa, v);
+            }
+            fn alloc_table(&mut self) -> Option<u64> {
+                let pa = self.next;
+                self.next += 0x1000;
+                Some(pa)
+            }
+            fn tables_in_vidmem(&self) -> bool {
+                false
+            }
+        }
+        let mut sys_mem = SysV3Mem {
+            next: 0x2000_0000,
+            words: std::collections::BTreeMap::new(),
+        };
+        let root = sys_mem.alloc_table().unwrap();
+        v3_set_4k(&mut sys_mem, root, 0x1000_0000, 1, true, |_, _| {
+            mmu_v3::make_rm_pte(0x8000_0000, true, 0, false, false)
+        })
+        .unwrap();
+        let pd4_entry = sys_mem.rd64(root);
+        assert_eq!(
+            pd4_entry & mmu_v3::PDE_APERTURE_SYSTEM_NON_COHERENT_MEMORY,
+            mmu_v3::PDE_APERTURE_SYSTEM_COHERENT_MEMORY
+        );
+        assert!(mmu_v3::pde_child(pd4_entry).is_some());
     }
 
     #[test]
@@ -4795,6 +5343,24 @@ mod tests {
             pci_config_mirror_for_family(GspFirmwareChipFamily::Gb20x),
             (0x09_2000, 0x1000)
         );
+        assert_eq!(
+            pci_config_mirror_for_family(GspFirmwareChipFamily::Gb20y),
+            (0x09_2000, 0x1000)
+        );
+
+        let zero_fb_buf = vec![0u8; static_info::BYTES];
+        assert_eq!(parse_static_info(&zero_fb_buf), Err(Error::NotFound));
+        let zero_fb = parse_static_info_for_zero_fb(&zero_fb_buf, true).unwrap();
+        assert_eq!(zero_fb.fb_length, 0);
+        assert_eq!(zero_fb.heap_base, 0);
+        assert_eq!(zero_fb.heap_limit, 0);
+        // Negative control: nonzero fb_length with zero unprotected regions is still rejected.
+        let mut bad_fb = vec![0u8; static_info::BYTES];
+        wr64(&mut bad_fb, static_info::FB_LENGTH, 16u64 << 30).unwrap();
+        assert_eq!(
+            parse_static_info_for_zero_fb(&bad_fb, true),
+            Err(Error::NotFound)
+        );
 
         let ga100 = fb_layout_for_family(40960, 1, false).unwrap();
         assert_eq!(ga100.frts_size, 0);
@@ -5059,6 +5625,7 @@ mod tests {
             enable_dyn_bar1_p2p: true,
             unpriv_profiling: true,
             disable_ecc: true,
+            enable_pcie_relaxed_ordering: false,
         };
         let mut full = [0u8; 512];
         let full_len = write_registry_with_options(&mut full, &opts).unwrap();
@@ -5106,6 +5673,119 @@ mod tests {
             write_registry_with_options(&mut small, &opts),
             Err(Error::Truncated)
         );
+
+        // Opt-in PCIe Relaxed Ordering appends stock osRmInitRm keys and stays within 512 B.
+        let ro_opts = BootRegistryOptions {
+            enable_pcie_relaxed_ordering: true,
+            ..opts
+        };
+        let mut ro_buf = [0u8; 512];
+        let ro_len = write_registry_with_options(&mut ro_buf, &ro_opts).unwrap();
+        assert_eq!(rd32(&ro_buf, 0).unwrap() as usize, ro_len);
+        assert_eq!(rd32(&ro_buf, 4).unwrap(), 12);
+        assert!(ro_len <= 512);
+        let mut saw_mode = false;
+        let mut saw_force = false;
+        for i in 0..12usize {
+            let e = 8 + i * 16;
+            let name_off = rd32(&ro_buf, e).unwrap() as usize;
+            let val = rd32(&ro_buf, e + 8).unwrap();
+            let nul = ro_buf[name_off..ro_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            match &ro_buf[name_off..name_off + nul] {
+                b"EnablePCIERelaxedOrderingMode" => {
+                    assert_eq!(val, 1);
+                    saw_mode = true;
+                }
+                b"RmSetPCIERelaxedOrdering" => {
+                    assert_eq!(val, 1);
+                    saw_force = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_mode && saw_force);
+
+        let gsp = include_str!("../../kernel/ga10x_gsp.rs");
+        assert!(gsp.contains("nv_rs_pci_relaxed_ordering_active"));
+        assert!(gsp.contains("gsp_gmc::populate_boot_registry_with_options("));
+    }
+
+    #[test]
+    fn merged_boot_registry_matches_static_bytes_and_applies_user_dwords() {
+        use crate::gpu::gv100::load::access::PciAddress;
+        use crate::gpu::registry_options::MergedDwordTable;
+
+        let opts = BootRegistryOptions {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: true,
+            unpriv_profiling: true,
+            disable_ecc: true,
+            enable_pcie_relaxed_ordering: false,
+        };
+        let mut expected = [0u8; 512];
+        let expected_len = write_registry_with_options(&mut expected, &opts).unwrap();
+
+        let mut table = MergedDwordTable::new();
+        populate_boot_registry(&mut table, &opts);
+        assert_eq!(table.packed_size(), expected_len);
+        let mut actual = [0u8; 512];
+        let actual_len = write_registry_from_table(&mut actual, &table).unwrap();
+        assert_eq!(actual_len, expected_len);
+        assert_eq!(&actual[..actual_len], &expected[..expected_len]);
+
+        let dev = PciAddress {
+            domain: 0,
+            bus: 1,
+            slot: 0,
+            function: 0,
+        };
+        table.apply_user_options(
+            b"RMBlcg=0x2; RMElcg=0x2; rmlogonrc=0",
+            b"pci=0000:01:00.0; RMBlcg=0x1; RMSlcg=0x2; pci=0000:02:00.0; RMSlcg=0",
+            dev,
+        );
+        let mut merged_buf = vec![0u8; table.packed_size()];
+        let n = write_registry_from_table(&mut merged_buf, &table).unwrap();
+        assert_eq!(n, table.packed_size());
+        assert_eq!(rd32(&merged_buf, 0).unwrap() as usize, n);
+        assert_eq!(rd32(&merged_buf, 4).unwrap(), 13);
+
+        let mut saw_blcg = None;
+        let mut saw_elcg = None;
+        let mut saw_slcg = None;
+        let mut saw_logon = None;
+        for i in 0..13usize {
+            let e = 8 + i * 16;
+            let name_off = rd32(&merged_buf, e).unwrap() as usize;
+            let val = rd32(&merged_buf, e + 8).unwrap();
+            let nul = merged_buf[name_off..n]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            match &merged_buf[name_off..name_off + nul] {
+                b"RMBlcg" => saw_blcg = Some(val),
+                b"RMElcg" => saw_elcg = Some(val),
+                b"RMSlcg" => saw_slcg = Some(val),
+                b"RmLogonRC" => saw_logon = Some(val),
+                _ => {}
+            }
+        }
+        assert_eq!(saw_blcg, Some(1));
+        assert_eq!(saw_elcg, Some(2));
+        assert_eq!(saw_slcg, Some(2));
+        assert_eq!(saw_logon, Some(0));
+
+        // Kernel boot paths forward user DWORDs on both 580 SET_REGISTRY and 615/620 GMCAPI,
+        // while keeping `disable_ecc=1` authoritative over conflicting user `RMEnableEcc` entries.
+        let gsp = include_str!("../../kernel/ga10x_gsp.rs");
+        assert!(gsp.contains("fn build_merged_registry("));
+        assert!(gsp.contains("fw::write_registry_from_table("));
+        assert!(gsp.contains("gsp_gmc::encode_system_info_with_registry("));
+        assert!(gsp.contains("enforce_builtin(b\"RMEnableEcc\\0\", 0)"));
+        assert!(!gsp.contains("Bytes::zeroed(512)"));
     }
 
     #[test]
@@ -5521,6 +6201,59 @@ mod tests {
         assert!(plan.client_base < plan.client_last);
         // Reclaims +182 MiB compared to the old 248 MiB static reserve (heap / 32).
         assert_eq!(248 * MIB - plan.internal_bytes, 182 * MIB);
+    }
+
+    #[test]
+    fn plan_gsp_dynamic_bar1_covers_tu106_rebar_and_v3_matrix() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // 1. Non-ReBAR TU106 RTX 2070 (8 GiB VRAM, 256 MiB BAR1, int_top = client_base = 98 MiB):
+        //    keeps [0, 106 MiB) permanently 1:1 (98 MiB GSP+pt_wc + 8 MiB static client prefix)
+        //    and hands [106 MiB, 255.9375 MiB) to dynamic BAR1 with force_64k=true.
+        let tu106 = plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 98 * MIB, 0x1_f3d6_ffff, false)
+            .expect("non-ReBAR TU106 must enable hybrid dynamic BAR1");
+        assert_eq!(tu106.static_end, 106 * MIB);
+        assert_eq!(tu106.dynamic_va_start, 106 * MIB);
+        assert_eq!(tu106.dynamic_va_end, 0x0fff_0000);
+        assert!(tu106.force_64k);
+        assert_eq!(
+            bar1_probe_va(98 * MIB, 0x1_f3d6_ffff, tu106.static_end),
+            Some(98 * MIB + 0x1000)
+        );
+        assert_eq!(
+            bar1_dyn_probe_phys(98 * MIB, 0x1_f3d6_ffff, tu106.static_end, 256 * MIB),
+            Some(256 * MIB)
+        );
+
+        // 2. Non-ReBAR AD102 / GA102 (24 GiB VRAM, 256 MiB BAR1, top-placed int_top > 256 MiB):
+        //    preserves [0, 40 MiB) (client_base 31.5 MiB + 8 MiB prefix aligned to 2 MiB) and
+        //    gives ~216 MiB to dynamic BAR1.
+        let non_rebar_24g =
+            plan_gsp_dynamic_bar1(256 * MIB, 23 * GIB, 0x01f8_0000, 22 * GIB - 1, false)
+                .expect("non-ReBAR 24 GiB GPU must enable dynamic BAR1");
+        assert_eq!(non_rebar_24g.static_end, 40 * MIB);
+        assert_eq!(non_rebar_24g.dynamic_va_start, 40 * MIB);
+        assert_eq!(non_rebar_24g.dynamic_va_end, 0x0fff_0000);
+        assert!(non_rebar_24g.force_64k);
+
+        // 3. ReBAR AD102 RTX 4090 (24 GiB VRAM, 32 GiB BAR1 clamped to 24 GiB) -> static 1:1.
+        assert_eq!(
+            plan_gsp_dynamic_bar1(24 * GIB, 23 * GIB, 32 * MIB, 23 * GIB - 1, false),
+            None
+        );
+
+        // 4. ReBAR GA100 (40 GiB VRAM, 64 GiB BAR1 clamped to 40 GiB) -> static 1:1.
+        assert_eq!(
+            plan_gsp_dynamic_bar1(40 * GIB, 39 * GIB, 64 * MIB, 39 * GIB - 1, false),
+            None
+        );
+
+        // 5. MMU v3 (Hopper/Blackwell GB205 even with 256 MiB BAR1) -> stays on static 1:1.
+        assert_eq!(
+            plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 98 * MIB, 12 * GIB - 1, true),
+            None
+        );
     }
 
     #[test]
@@ -7931,6 +8664,144 @@ mod tests {
                 "rmapi_node::ga10x_forget_heap_zeroed(gpu_id)",
             ],
             1,
+        );
+    }
+
+    #[test]
+    fn gsp_dynamic_bar1_teardown_avoids_lost_gpu_mmio_and_releases_on_all_pm_paths() {
+        let hw_live = glue_fn(
+            include_str!("../../kernel/ga10x_mem.rs"),
+            "pub fn bar1_hw_live(",
+        );
+        assert_glue_order(
+            hw_live,
+            [
+                "nv_rs_pci_is_removed(self.regs.0)",
+                "nv_rs_pci_is_suspend_dma_revoked(self.regs.0)",
+            ],
+            1,
+        );
+        let open_body = glue_fn(include_str!("../../kernel/ga10x.rs"), "pub(crate) fn open(");
+        let (lost_arm, live_arm) = open_body
+            .split_once("} else {")
+            .expect("ga10x::open must split pm_lost and live teardown arms");
+        assert_glue_order(
+            lost_arm,
+            [
+                "if pm_lost {",
+                "mark_suspend_teardown_skipped(gpu_id);",
+                "release_bar1_mappings_locked(gpu_id)",
+            ],
+            2,
+        );
+        assert_glue_order(
+            live_arm,
+            ["release_bar1_mappings_locked(gpu_id)", "end(gpu_id, false)"],
+            0,
+        );
+        let cleanup = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_suspend_cleanup(",
+        );
+        assert_glue_order(
+            cleanup,
+            [
+                "NodeLockGuard::acquire()",
+                "release_bar1_mappings_locked(gpu_id)",
+                "ga10x::end(gpu_id, removing)",
+            ],
+            1,
+        );
+        let skipped = glue_fn(
+            include_str!("../../kernel/gsp_bringup.rs"),
+            "fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(",
+        );
+        assert_glue_order(
+            skipped,
+            [
+                "NodeLockGuard::acquire()",
+                "ga10x::mark_suspend_teardown_skipped(gpu_id);",
+                "release_bar1_mappings_locked(gpu_id)",
+            ],
+            2,
+        );
+    }
+
+    #[test]
+    fn bar1_static_fallback_probe_targets_restored_upper_window() {
+        const MIB: u64 = 1 << 20;
+        // TU106 8 GiB / 256 MiB BAR1: client_base 98 MiB, static_end 106 MiB, vram 256 MiB.
+        assert_eq!(
+            bar1_static_fallback_probe_va(98 * MIB, 8 * 1024 * MIB - 1, 106 * MIB, 256 * MIB),
+            Some(106 * MIB)
+        );
+        // When static_end == vram, no upper restored window exists.
+        assert_eq!(
+            bar1_static_fallback_probe_va(98 * MIB, 8 * 1024 * MIB - 1, 256 * MIB, 256 * MIB),
+            None
+        );
+    }
+
+    #[test]
+    fn hybrid_bar1_split_and_merge_preserves_straddling_152mib_mapping() {
+        const MIB: u64 = 1 << 20;
+        let static_end = 106 * MIB;
+
+        // 1. Contiguous [98 MiB, 250 MiB) straddling 106 MiB splits into 8 MiB static + 144 MiB dynamic
+        //    (fitting cleanly inside TU106's ~149.9 MiB dynamic arena where an all-dynamic 152 MiB map OOMs).
+        let (parts, n) = split_hybrid_bar1_segment(98 * MIB, 152 * MIB, static_end);
+        assert_eq!(n, 2);
+        let pieces = [parts[0].unwrap(), parts[1].unwrap()];
+        assert_eq!(
+            pieces,
+            [
+                HybridBar1Piece::Static {
+                    base: 98 * MIB,
+                    len: 8 * MIB,
+                },
+                HybridBar1Piece::Dynamic {
+                    phys: 106 * MIB,
+                    len: 144 * MIB,
+                },
+            ]
+        );
+        // Suppose dynamic BAR1 split the 144 MiB remainder into two discontiguous BAR1 VA chunks
+        // inside the TU106 dynamic arena (< 256 MiB).
+        let dyn_chunks = [(106 * MIB, 170 * MIB - 1), (175 * MIB, 255 * MIB - 1)];
+        let mut out = Vec::new();
+        assert!(merge_hybrid_bar1_extents(&pieces, &dyn_chunks, |b, l| {
+            out.push((b, l));
+            true
+        }));
+        assert_eq!(
+            out,
+            vec![
+                (98 * MIB, 106 * MIB - 1),
+                (106 * MIB, 170 * MIB - 1),
+                (175 * MIB, 255 * MIB - 1),
+            ]
+        );
+
+        // 2. Wholly inside static prefix -> single Static piece (0 dynamic VA).
+        let (s_parts, s_n) = split_hybrid_bar1_segment(98 * MIB, 4 * MIB, static_end);
+        assert_eq!(s_n, 1);
+        assert_eq!(
+            s_parts[0],
+            Some(HybridBar1Piece::Static {
+                base: 98 * MIB,
+                len: 4 * MIB,
+            })
+        );
+
+        // 3. Wholly above static prefix -> single Dynamic piece.
+        let (d_parts, d_n) = split_hybrid_bar1_segment(200 * MIB, 16 * MIB, static_end);
+        assert_eq!(d_n, 1);
+        assert_eq!(
+            d_parts[0],
+            Some(HybridBar1Piece::Dynamic {
+                phys: 200 * MIB,
+                len: 16 * MIB,
+            })
         );
     }
 

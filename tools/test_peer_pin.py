@@ -31,7 +31,8 @@ impl<T> VecStorage<T> for V<T>{
 struct Classes { memory: Table<H> }
 pub struct Node { classes: Classes }
 static mut RMAPI_NODE_PTR:*mut Node=std::ptr::null_mut();
-pub struct DmabufPin {gpu:u32,scatter_id:u32,offset:u64,bytes:u64}
+pub struct DmabufPin {gpu:u32,scatter_id:u32,offset:u64,bytes:u64,dyn_bar1_cookie:u64}
+fn bar1_dynamic_unmap(_:u32,_:u64){panic!("peer extents only use the permanent BAR1 prefix")}
 fn valid(n:*mut Node)->bool{!n.is_null()}
 """+pin+release+unpin+r"""
 fn main(){
