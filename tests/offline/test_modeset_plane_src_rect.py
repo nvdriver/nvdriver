@@ -90,6 +90,10 @@ struct nv_rs_drm_fb { struct drm_framebuffer base; bool has_unscannable_import; 
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
 }
+static inline bool nv_rs_cursor_staging_pitch_ok(const struct nv_rs_drm_fb *nv_fb) {
+    (void)nv_fb;
+    return true;
+}
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
 struct drm_plane { enum drm_plane_type type; };

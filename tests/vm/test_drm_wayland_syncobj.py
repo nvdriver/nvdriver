@@ -2124,7 +2124,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
-                extract_function(source, "static void kms_init_mem_entry_sync("),
+                extract_function(source, "static int kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
@@ -2265,7 +2265,10 @@ struct nv_rs_kms_mem_entry {
     bool exported;
     void *sysmem_dma_sgt;
     void *sysmem_dma_dev;
+    void *park;
 };
+static void *nv_rs_modeset_kms_mem_park_alloc(void) { return calloc(1, 8); }
+static void nv_rs_modeset_kms_mem_park_free(void *p) { free(p); }
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
     bool rm_disp_ready; bool hw_channels_ready;

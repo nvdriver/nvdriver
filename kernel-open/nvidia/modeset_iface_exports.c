@@ -7,11 +7,13 @@
  * the exact 580.178.04 C prototype and CONFIG_MODVERSIONS CRC to stock
  * nvidia-modeset.ko and nvidia-drm.ko. */
 #include <linux/dma-mapping.h>
+#include <linux/io.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -66,6 +68,7 @@ extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
                                                  u32 *out_page_count,
                                                  u64 *out_size,
                                                  u64 *out_pin_token);
+extern void nv_rs_rmapi_os_release_kms_pages(u64 token);
 extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
                                       u64 index, u64 *out_value);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client,
@@ -326,9 +329,58 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
  * matched by id; an entry whose count is back to zero is free for the id of a newly opened GPU. */
 #define NV_RS_MODESET_GPU_BUDGETS NV_RS_KMS_MAX_GPUS
 
+struct nv_rs_retained_kms_mem {
+	struct list_head link;
+	u32 gpu_id;
+	u32 h_client;
+	bool is_vidmem;
+	void __iomem *kmap_io;
+	u64 bar1_cookie;
+	u64 vram_token;
+	struct sg_table *sysmem_dma_sgt;
+	struct device *sysmem_dma_dev;
+	struct page **pages;
+	u32 page_count;
+	u64 sysmem_pin_token;
+};
+
 static LIST_HEAD(nv_rs_retained_dma_list);
+static LIST_HEAD(nv_rs_retained_kms_mem_list);
 static DEFINE_MUTEX(nv_rs_retained_dma_lock);
 static unsigned int nv_rs_retained_dma_count;
+
+static void nv_rs_retained_kms_mem_free(struct nv_rs_retained_kms_mem *m)
+{
+	u32 i;
+
+	if (m->is_vidmem) {
+		if (m->kmap_io)
+			iounmap(m->kmap_io);
+		if (m->bar1_cookie)
+			nv_rs_modeset_bar1_unmap(m->gpu_id, m->bar1_cookie);
+		if (m->vram_token)
+			nv_rs_modeset_vram_free(m->gpu_id, m->vram_token);
+	} else {
+		if (m->sysmem_dma_sgt) {
+			dma_unmap_sgtable(m->sysmem_dma_dev, m->sysmem_dma_sgt,
+					  DMA_TO_DEVICE, 0);
+			sg_free_table(m->sysmem_dma_sgt);
+			kfree(m->sysmem_dma_sgt);
+		}
+		if (m->sysmem_dma_dev)
+			put_device(m->sysmem_dma_dev);
+		if (m->pages) {
+			for (i = 0; i < m->page_count; i++) {
+				if (m->pages[i])
+					put_page(m->pages[i]);
+			}
+			kvfree(m->pages);
+		}
+		if (m->sysmem_pin_token)
+			nv_rs_rmapi_os_release_kms_pages(m->sysmem_pin_token);
+	}
+	kfree(m);
+}
 
 /* Parked buffers exist because a client free was not confirmed, so the firmware may still write
  * through the ctxdma that binds them.  The verdict on whether the device can still do that is
@@ -629,9 +681,61 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
  * is really gone, and nvidia_rs exit releases whatever is left after the GPU itself is gone.  A parked
  * entry is never returned to the allocator without a confirmed free. */
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
+void *nv_rs_modeset_kms_mem_park_alloc(void);
+void nv_rs_modeset_kms_mem_park_free(void *park);
+void nv_rs_modeset_kms_mem_park(void *park, u32 gpu_id, u32 h_client,
+				bool is_vidmem, void __iomem *kmap_io,
+				u64 bar1_cookie, u64 vram_token,
+				struct sg_table *sysmem_dma_sgt,
+				struct device *sysmem_dma_dev,
+				struct page **pages, u32 page_count,
+				u64 sysmem_pin_token);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
+
+void *nv_rs_modeset_kms_mem_park_alloc(void)
+{
+	return kzalloc(sizeof(struct nv_rs_retained_kms_mem), GFP_KERNEL);
+}
+
+void nv_rs_modeset_kms_mem_park_free(void *park)
+{
+	kfree(park);
+}
+
+void nv_rs_modeset_kms_mem_park(void *park, u32 gpu_id, u32 h_client,
+				bool is_vidmem, void __iomem *kmap_io,
+				u64 bar1_cookie, u64 vram_token,
+				struct sg_table *sysmem_dma_sgt,
+				struct device *sysmem_dma_dev,
+				struct page **pages, u32 page_count,
+				u64 sysmem_pin_token)
+{
+	struct nv_rs_retained_kms_mem *m = (struct nv_rs_retained_kms_mem *)park;
+
+	if (!m) {
+		pr_err("nvidia_rs: missing preallocated park record for KMS memory of client 0x%x; keeping backing allocated\n",
+		       h_client);
+		return;
+	}
+	m->gpu_id = gpu_id;
+	m->h_client = h_client;
+	m->is_vidmem = is_vidmem;
+	m->kmap_io = kmap_io;
+	m->bar1_cookie = bar1_cookie;
+	m->vram_token = vram_token;
+	m->sysmem_dma_sgt = sysmem_dma_sgt;
+	m->sysmem_dma_dev = sysmem_dma_dev;
+	m->pages = pages;
+	m->page_count = page_count;
+	m->sysmem_pin_token = sysmem_pin_token;
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_add_tail(&m->link, &nv_rs_retained_kms_mem_list);
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	pr_warn("nvidia_rs: KMS %s memory parked for client 0x%x\n",
+		is_vidmem ? "vidmem" : "sysmem", h_client);
+}
 
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
 {
@@ -667,7 +771,9 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(mem_todo);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_retained_kms_mem *m, *mtmp;
 	u32 released = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
@@ -676,6 +782,12 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			continue;
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
+	}
+	list_for_each_entry_safe(m, mtmp, &nv_rs_retained_kms_mem_list, link) {
+		if (m->gpu_id != gpu_id)
+			continue;
+		list_del(&m->link);
+		list_add_tail(&m->link, &mem_todo);
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
@@ -699,21 +811,31 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			kfree(r);
 			released++;
 		}
+		list_for_each_entry_safe(m, mtmp, &mem_todo, link) {
+			list_del(&m->link);
+			nv_rs_retained_kms_mem_free(m);
+			released++;
+		}
 		return released;
 	}
 
 	/* One free covers the whole client, so the retry runs client by client: each pass takes
-	 * one distinct handle out of `todo`, sends it to the firmware once and settles every buffer
-	 * parked for it.  A client whose free is refused goes back on the parked list, but this
-	 * pass has already moved on to the next handle, so a client that keeps failing cannot keep
-	 * another one from being retried. */
-	while (!list_empty(&todo)) {
+	 * one distinct handle out of `todo` / `mem_todo`, sends it to the firmware once and settles
+	 * every buffer parked for it.  A client whose free is refused goes back on the parked list,
+	 * but this pass has already moved on to the next handle, so a client that keeps failing
+	 * cannot keep another one from being retried. */
+	while (!list_empty(&todo) || !list_empty(&mem_todo)) {
 		struct nv_rs_rm_free_cmd cmd;
 		u32 h_client;
 		bool freed;
 
-		r = list_first_entry(&todo, struct nv_rs_retained_dma, link);
-		h_client = r->h_client;
+		if (!list_empty(&todo)) {
+			r = list_first_entry(&todo, struct nv_rs_retained_dma, link);
+			h_client = r->h_client;
+		} else {
+			m = list_first_entry(&mem_todo, struct nv_rs_retained_kms_mem, link);
+			h_client = m->h_client;
+		}
 		memset(&cmd, 0, sizeof(cmd));
 		cmd.op = NV_RS_RM_OP_FREE;
 		cmd.h_root = h_client;
@@ -744,6 +866,19 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			kfree(r);
 			released++;
 		}
+		list_for_each_entry_safe(m, mtmp, &mem_todo, link) {
+			if (m->h_client != h_client)
+				continue;
+			list_del(&m->link);
+			if (!freed) {
+				mutex_lock(&nv_rs_retained_dma_lock);
+				list_add_tail(&m->link, &nv_rs_retained_kms_mem_list);
+				mutex_unlock(&nv_rs_retained_dma_lock);
+				continue;
+			}
+			nv_rs_retained_kms_mem_free(m);
+			released++;
+		}
 	}
 
 	return released;
@@ -757,7 +892,9 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(mem_todo);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_retained_kms_mem *m, *mtmp;
 	unsigned int released = 0;
 
 	if (h_client == 0U)
@@ -769,12 +906,23 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
 	}
+	list_for_each_entry_safe(m, mtmp, &nv_rs_retained_kms_mem_list, link) {
+		if (m->gpu_id != gpu_id || m->h_client != h_client)
+			continue;
+		list_del(&m->link);
+		list_add_tail(&m->link, &mem_todo);
+	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
 		list_del(&r->link);
 		nv_rs_modeset_dma_free(&r->buf);
 		kfree(r);
+		released++;
+	}
+	list_for_each_entry_safe(m, mtmp, &mem_todo, link) {
+		list_del(&m->link);
+		nv_rs_retained_kms_mem_free(m);
 		released++;
 	}
 	if (released)
@@ -785,11 +933,14 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 void nv_rs_modeset_dma_drain(void)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(mem_todo);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_retained_kms_mem *m, *mtmp;
 	unsigned int drained = 0, kept = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_splice_init(&nv_rs_retained_dma_list, &todo);
+	list_splice_init(&nv_rs_retained_kms_mem_list, &mem_todo);
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
@@ -811,6 +962,15 @@ void nv_rs_modeset_dma_drain(void)
 		kfree(r);
 		drained++;
 	}
+	list_for_each_entry_safe(m, mtmp, &mem_todo, link) {
+		list_del(&m->link);
+		if (!nv_rs_dma_gpu_quiesced(m->gpu_id)) {
+			kept++;
+			continue;
+		}
+		nv_rs_retained_kms_mem_free(m);
+		drained++;
+	}
 	if (kept)
 		pr_err("nvidia_rs: leaving %u parked buffer(s) allocated, their GPU teardown never confirmed the firmware stopped\n",
 		       kept);
@@ -819,6 +979,9 @@ void nv_rs_modeset_dma_drain(void)
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
+EXPORT_SYMBOL(nv_rs_modeset_kms_mem_park_alloc);
+EXPORT_SYMBOL(nv_rs_modeset_kms_mem_park_free);
+EXPORT_SYMBOL(nv_rs_modeset_kms_mem_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 

@@ -70,7 +70,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_rm_free("),
-                extract_function(source, "static void kms_init_mem_entry_sync("),
+                extract_function(source, "static int kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_free_memory_entry("),
@@ -187,8 +187,11 @@ struct nv_rs_kms_mem_entry {
     u32 unconfirmed_ctxdma_handle;
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
+    void *park;
     bool exported;
 };
+static void *nv_rs_modeset_kms_mem_park_alloc(void) { return calloc(1, 8); }
+static void nv_rs_modeset_kms_mem_park_free(void *p) { free(p); }
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
