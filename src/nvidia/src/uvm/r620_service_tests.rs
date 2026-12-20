@@ -4,10 +4,11 @@
 extern crate std;
 
 use super::r620_faults::{
-    self as rf, decode, Aperture, DecodeCtx, FaultHw, GmmuStaticInfo, InstanceEntry, Lookup,
-    ProbeIo, Unfit, ENTRY_BYTES, GMMU_REGISTER_FAULT_BUFFER_CMD, GMMU_REGISTER_FAULT_BUFFER_PARAMS,
-    GMMU_UNREGISTER_FAULT_BUFFER_CMD, INTR_GET_KERNEL_TABLE_PARAMS, PAGE_SIZE, PRF_FILTER_MASK,
-    PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
+    self as rf, decode, Aperture, DecodeCtx, FaultHw, FaultType, GmmuStaticInfo, InstanceEntry,
+    Lookup, ProbeIo, Unfit, ENTRY_BYTES, GMMU_REGISTER_FAULT_BUFFER_CMD,
+    GMMU_REGISTER_FAULT_BUFFER_PARAMS, GMMU_UNREGISTER_FAULT_BUFFER_CMD,
+    INTR_GET_KERNEL_TABLE_PARAMS, PAGE_SIZE, PRF_FILTER_MASK, PRF_FILTER_SEND_ALL,
+    PRF_FILTER_SEND_NONE,
 };
 use super::r620_faults_tests::ControlWire;
 use super::r620_service::*;
@@ -843,9 +844,8 @@ impl ServiceIo for Gpu {
             // the servicer cancels an instance only for a fault that is not a prefetch, or a prefetch of a fatal type
             // (only the tests that run the 615 rule, `DecodeCtx::prefetch_fatal`, give a fault such a type)
             assert!(
-                g.pending
-                    .iter()
-                    .any(|p| p.inst == instance.address && (p.access != PREFETCH || p.kind != 0x2)),
+                g.pending.iter().any(|p| p.inst == instance.address
+                    && (p.access != PREFETCH || FaultType::from_hw(p.kind).is_fatal_type())),
                 "a global cancel for prefetch faults only"
             );
             let (keep, gone): (Vec<Pending>, Vec<Pending>) =
@@ -1141,6 +1141,43 @@ fn an_unknown_instance_with_a_fatal_prefetch_follows_the_release_rule() {
             "prefetch_fatal {prefetch_fatal}"
         );
     }
+}
+
+/// With more than one unknown instance in the batch, each is decided before the flush: under 615's rule an instance
+/// whose only faults are non-fatal prefetches (sorted first) is flushed, and a later one holding a fatal-type prefetch
+/// is still cancelled globally, since its prefetch would not come back after the flush's replay.
+#[test]
+fn every_unknown_instance_is_decided_before_the_flush() {
+    const UNKNOWN_LATER: u64 = 0x5_ff33_0000;
+    let mut h = Harness::with_ctx(
+        64,
+        vec![entry(KNOWN, PDB)],
+        DecodeCtx {
+            prefetch_fatal: true,
+            ..CTX
+        },
+    );
+    h.gpu
+        .fault(pending(1, UNKNOWN, 0x7f00_0000_1000, PREFETCH), 0);
+    h.gpu.fault(
+        Pending {
+            kind: 0x3,
+            ..pending(2, UNKNOWN_LATER, 0x7f00_0000_2000, PREFETCH)
+        },
+        0,
+    );
+    assert!(h.pass().result.is_ok());
+    let globals: Vec<u64> = h
+        .gpu
+        .pushes
+        .iter()
+        .filter_map(|p| match p {
+            Push::Global(phys) => Some(phys.address),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(globals, [UNKNOWN_LATER]);
+    assert!(h.gpu.pending.is_empty());
 }
 
 /// More than 2/3 of `max_batch_size` invalid prefetch faults in a batch set PRF_FILTER to SEND_NONE (the rest of
