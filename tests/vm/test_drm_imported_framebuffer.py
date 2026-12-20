@@ -874,19 +874,24 @@ int main(void) {
     assert(fb1.dmabuf.begin_cpu_calls == 3 && fb1.dmabuf.end_cpu_calls == 2);
     assert(fb1.fb.prime_staging[0].valid && fb1.fb.prime_staging[0].scanout_pins == 1);
     assert(!fb1.fb.prime_staging[1].valid && !fb1.fb.prime_staging[1].copy_busy);
-    assert(fb1.fb.prime_staging[1].prepare_reserved && ps1b.reserved_slot == &fb1.fb.prime_staging[1]);
+    assert(!fb1.fb.prime_staging[1].prepare_reserved && ps1b.reserved_slot == NULL);
     assert(fb1.fb.prime_dirty);
     assert(nv_crtc.hw_primary_fb == &fb1.fb.base && nv_crtc.hw_cursor_fb == &cur1.fb.base);
     assert(nv_crtc.hw_primary_staging_slot == &fb1.fb.prime_staging[0]);
     assert(ev3.armed == 1 && ev3.sent == 0 && ev3.canceled == 0);
     assert(out_f3.error == -ENOMEM && crtc_st3.staging_failed);
 
-    /* 5. Recovery commit flips fb1 from slot 0 to spare slot 1 (preserving slot 0) + flips cursor. */
+    /* 5. Duplicated retry after failed same-FB update re-acquires spare slot 1
+     * (never permanently -EBUSY), flips fb1 from slot 0 -> slot 1 + flips cursor. */
+    struct nv_rs_plane_state ps1b_retry = { .base = { .fb = &fb1.fb.base } };
+    assert(nv_rs_plane_prepare_fb(&primary, &ps1b_retry.base) == 0);
+    assert(ps1b_retry.reserved_slot == &fb1.fb.prime_staging[1]);
+    primary.state = &ps1b_retry.base;
     cur2.dmabuf.begin_cpu_fail_count = 0;
     struct drm_pending_vblank_event ev4a = {0};
     struct nv_rs_crtc_state crtc_st4a = { .base = { .active = true, .event = &ev4a } };
     nv_rs_drm_atomic_state_t st4a = {
-        .crtc_state = &crtc_st4a.base, .new_primary = &ps1b.base, .new_cursor = &cs2.base,
+        .crtc_state = &crtc_st4a.base, .new_primary = &ps1b_retry.base, .new_cursor = &cs2.base,
     };
     nv_rs_crtc_atomic_flush(&nv_crtc.base, &st4a);
     assert(kms.commit_calls == 2);
@@ -1082,13 +1087,14 @@ int main(void) {
 
     nv_rs_plane_cleanup_fb(&primary, &ps1.base);
     nv_rs_plane_cleanup_fb(&primary, &ps1b.base);
+    nv_rs_plane_cleanup_fb(&primary, &ps1b_retry.base);
     nv_rs_plane_cleanup_fb(&primary, &ps1c.base);
     nv_rs_plane_cleanup_fb(&primary, &ps2.base);
     nv_rs_plane_cleanup_fb(&cursor, &cs1.base);
     nv_rs_plane_cleanup_fb(&cursor, &cs2.base);
-    assert(!ps1.prime_mapped && !ps1b.prime_mapped && !ps1c.prime_mapped);
+    assert(!ps1.prime_mapped && !ps1b.prime_mapped && !ps1b_retry.prime_mapped && !ps1c.prime_mapped);
     assert(!ps2.prime_mapped && !cs1.prime_mapped && !cs2.prime_mapped);
-    assert(fb1.dmabuf.vunmap_calls == 4 && fb2.dmabuf.vunmap_calls == 1);
+    assert(fb1.dmabuf.vunmap_calls == 5 && fb2.dmabuf.vunmap_calls == 1);
     assert(cur1.dmabuf.vunmap_calls == 1 && cur2.dmabuf.vunmap_calls == 1);
     if (fb1.fb.prime_staging[1].mem)
         mock_free_memory(&kms, fb1.fb.prime_staging[1].mem);

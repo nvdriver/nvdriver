@@ -5458,6 +5458,14 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 
 out_event:
+	/* Release plane-state slot reservations once this commit has consumed or
+	 * abandoned them so a failed same-FB update never blocks a normal retry. */
+	if (crtc->primary && crtc->primary->state && crtc->primary->state->fb)
+		nv_rs_fb_release_reserved_slot(to_nv_fb(crtc->primary->state->fb),
+					       to_nv_plane_state(crtc->primary->state));
+	if (crtc->cursor && crtc->cursor->state && crtc->cursor->state->fb)
+		nv_rs_fb_release_reserved_slot(to_nv_fb(crtc->cursor->state->fb),
+					       to_nv_plane_state(crtc->cursor->state));
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		if (crtc_state->async_flip && !staging_err && commit_rc == 0)
