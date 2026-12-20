@@ -1683,10 +1683,10 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
                            tgp_last_st);
             else
                 seq_puts(m, "Laptop TGP Override:        Restore Pending\n");
-        } else if (!tgp.allow_override) {
-            seq_puts(m, "Laptop TGP Override:        Disabled\n");
         } else if (tgp_rollback_owned && tgp_pub_fc_epoch != tgp.failclosed_epoch) {
             seq_puts(m, "Laptop TGP Override:        Restore Pending\n");
+        } else if (!tgp.allow_override) {
+            seq_puts(m, "Laptop TGP Override:        Disabled\n");
         } else if (tgp_state != NV_RS_LAPTOP_TGP_STATUS_UNSET &&
                    tgp_state != NV_RS_LAPTOP_TGP_STATUS_NON_MOBILE &&
                    tgp_pub_gen != tgp.gen) {

@@ -159,10 +159,12 @@ int main(void)
     /* 8: ACPI fail-closed epoch advances while Applied -> immediately reports Restore Pending */
     laptop_tgp_snap.failclosed_epoch = 1;
     show(node);
-    /* 9: Ambiguous apply (applied_mw=0, rollback_owned=true) also reports Restore Pending on epoch bump */
+    /* 9: Ambiguous apply (applied_mw=0, rollback_owned=true) also reports Restore Pending on epoch bump even if allow_override=0 */
+    laptop_tgp_snap.allow_override = 0;
     nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_NOT_APPLIED, 0, 0x65, 1, 140000, 0, true);
     show(node);
     /* 10: Stale generation after async sysfs target update reports Pending for new target */
+    laptop_tgp_snap.allow_override = 1;
     laptop_tgp_snap.failclosed_epoch = 0;
     laptop_tgp_snap.gen = 2;
     laptop_tgp_snap.target_mw = 150000;

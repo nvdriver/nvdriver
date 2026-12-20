@@ -5223,16 +5223,8 @@ impl Ga10xGpu {
             self.laptop_tgp_ext_ambiguous_gen = gen_before;
             self.laptop_tgp_ext_ambiguous_mw = requested_mw;
             match self.reconcile_external_power_limit_locked() {
-                Ok(true) => self
+                Ok(true) | Ok(false) => self
                     .publish_laptop_tgp_for_gen_locked(LaptopTgpSyncOutcome::Settled, gen_before),
-                Ok(false) => {
-                    if self.laptop_tgp_guard.is_uncertain() || self.laptop_tgp_readback_diverged {
-                        self.publish_laptop_tgp_for_gen_locked(
-                            LaptopTgpSyncOutcome::Settled,
-                            gen_before,
-                        );
-                    }
-                }
                 Err(()) => {
                     self.sync_pending_tgp_record_locked(false);
                     self.publish_laptop_tgp_for_gen_locked(
