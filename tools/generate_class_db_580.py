@@ -42,7 +42,7 @@ ENGINES = {
     0x55952E: ("KernelDisplay", None, 1),
     0x9798CC: ("ConfCompute", None, 1),          # ConfidentialCompute
     0xA576E2: ("HdaCodec", None, 1),             # OBJHDACODEC
-    0x28C408: ("Sec2", None, 1),                 # OBJSEC2
+    0x28C408: ("Sec2", 0x26, 1),                 # OBJSEC2 (NV2080_ENGINE_TYPE_SEC2)
     0xDA3DE4: ("Gsp", None, 1),
     0xDF8918: ("Vmmu", None, 1),                 # OBJVMMU
     0xF3D722: ("Pmu", None, 1),
