@@ -297,6 +297,453 @@ impl PwmSource {
     }
 }
 
+/// `RM_PMU_UNIT_FAN` (`0x12`; verified in stock `580.178.04` `_nv013281rm` / `_nv027043rm` / `_nv027079rm`).
+pub const PMU_UNIT_FAN: u8 = 0x12;
+/// `RM_PMU_RPC_ID_FAN_LOAD` (`0x01`; verified in stock `580.178.04` `_nv013281rm`).
+pub const PMU_FUNC_FAN_LOAD: u8 = 0x01;
+/// Wire payload size (`0x14` bytes) of `RM_PMU_RPC_STRUCT_FAN_LOAD` (`_nv013281rm`).
+pub const PMU_RPC_SIZE_FAN_LOAD: usize = 0x14;
+
+/// Builds the 20-byte (`0x14`) `RM_PMU_UNIT_FAN` (`0x12`) `RM_PMU_RPC_ID_FAN_LOAD` (`0x01`)
+/// RPC payload (`bLoad` at `+0x10`, verified in stock `580.178.04` `_nv013281rm`).
+pub const fn build_pmu_fan_load_rpc(load: bool) -> [u8; PMU_RPC_SIZE_FAN_LOAD] {
+    let mut rpc = [0u8; PMU_RPC_SIZE_FAN_LOAD];
+    rpc[1] = PMU_UNIT_FAN;
+    rpc[2] = PMU_FUNC_FAN_LOAD;
+    rpc[0x10] = load as u8;
+    rpc
+}
+
+/// Classification of a `RM_PMU_RPC_ID_FAN_LOAD` (`load` or `unload`) execution result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmuFanLoadReply {
+    /// Doorbell was published on a healthy transport, the full 20-byte response was copied back
+    /// into the caller's RPC buffer (`flags & 2 == 0`), and PMU firmware replied `NvStatus::OK`.
+    AckOk,
+    /// Refused before doorbell publication (no hardware store issued) or explicitly rejected by
+    /// PMU firmware in a copied full response. Carries the non-success `NvStatus` code for
+    /// diagnostics.
+    Rejected(u32),
+    /// Post-doorbell timeout, short/uncopied reply (`flags & 2 != 0`), transport failure, or
+    /// post-publication I/O error: PMU fan ownership is ambiguous. Carries `0x8000_0000 | status`
+    /// for diagnostics.
+    Uncertain(u32),
+}
+
+/// Classifies a `pmu_fbq::Transport::execute` outcome for `RM_PMU_RPC_ID_FAN_LOAD`.
+///
+/// Accounts for `pmu_fbq` publication guarantees (`pmu_fbq.rs`), full-vs-short reply copying,
+/// and firmware timeout replies:
+/// - `execute_with_scratch` resets `last_execute_published` to `false` before validation, and
+///   `Io::write32` returning `Err` guarantees no doorbell store was issued. Any failure with
+///   `published == false` (whether `Ok(_)` or `Err(_)`) therefore never reached the PMU and
+///   returns [`PmuFanLoadReply::Rejected`] so it cannot establish new PMU ownership while still
+///   preserving the diagnostic status code.
+/// - `pmu_fbq::Transport::copy_reply` only copies the PMU's response into the caller's RPC buffer
+///   when message `flags & 2 == 0` (`reply_copied == true`); on short replies (`flags & 2 != 0`,
+///   `reply_copied == false`), `copy_reply` reads 16 bytes into a private stack buffer and leaves
+///   the caller's request untouched (so untouched `rpc[5] == 0` maps to `Ok(NvStatus::OK)` even
+///   for non-zero firmware errors). Requiring affirmative `reply_copied == true` ensures every
+///   published uncopied/short reply stays [`PmuFanLoadReply::Uncertain`] without relying on any
+///   unproved firmware byte-4 convention.
+/// - Both an unanswered published host wait timeout (`#1993` `cancel_published`, which leaves
+///   `transport.has_failed() == false`) and explicit PMU firmware status bytes `0x04`/`0x13`
+///   (`pmu_reply::firmware_status`) map to `NvStatus(0x65)` (`pmu_fbq::TIMEOUT`). Published
+///   `0x65` stays conservatively [`PmuFanLoadReply::Uncertain`]: it cannot certify cooling,
+///   release PMU fan ownership, or permit direct BAR0 overrides.
+/// - `Ok(NvStatus::OK)` requires `published && !transport_failed && reply_copied` to return
+///   [`PmuFanLoadReply::AckOk`].
+pub const fn classify_pmu_fan_load_reply(
+    exec_res: Result<NvStatus, NvStatus>,
+    published: bool,
+    transport_failed: bool,
+    reply_copied: bool,
+) -> PmuFanLoadReply {
+    match exec_res {
+        Ok(st) if st.0 == NvStatus::OK.0 && published && !transport_failed && reply_copied => {
+            PmuFanLoadReply::AckOk
+        }
+        Ok(st)
+            if published
+                && (transport_failed
+                    || st.0 == crate::gpu::pmu_fbq::TIMEOUT.0
+                    || !reply_copied) =>
+        {
+            PmuFanLoadReply::Uncertain(0x8000_0000 | st.0)
+        }
+        Ok(st) => PmuFanLoadReply::Rejected(st.0),
+        Err(st) if published => PmuFanLoadReply::Uncertain(0x8000_0000 | st.0),
+        Err(st) => PmuFanLoadReply::Rejected(st.0),
+    }
+}
+
+/// Transparent `pmu_fbq::Io` wrapper that records affirmative full-copy evidence for a single
+/// `RM_PMU_RPC_ID_FAN_LOAD` execution without modifying shared `pmu_fbq::Transport` semantics.
+///
+/// Tracks the exact LPQ command element staged by `surface_write_command` and the doorbell store
+/// to `LPQ_HEAD`, then marks `reply_copied = true` only when `surface_read` succeeds for that
+/// slot's `REQUEST_OFFSET` with full length `PMU_RPC_SIZE_FAN_LOAD` (`0x14` bytes), distinguishing
+/// the full caller-buffer copy (`flags & 2 == 0`) from the 16-byte (`0x10`) private-stack short
+/// copy (`flags & 2 != 0`).
+struct FanLoadReplyObserver<'a, S: crate::gpu::pmu_fbq::Io> {
+    inner: &'a mut S,
+    reply_source: Option<u32>,
+    doorbell_written: bool,
+    reply_copied: bool,
+}
+
+impl<'a, S: crate::gpu::pmu_fbq::Io> FanLoadReplyObserver<'a, S> {
+    fn new(inner: &'a mut S) -> Self {
+        Self {
+            inner,
+            reply_source: None,
+            doorbell_written: false,
+            reply_copied: false,
+        }
+    }
+}
+
+impl<S: crate::gpu::pmu_fbq::Io> crate::gpu::pmu_fbq::Io for FanLoadReplyObserver<'_, S> {
+    type Timeout = S::Timeout;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.inner.read32(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        let res = self.inner.write32(offset, value);
+        if res.is_ok() && offset == crate::gpu::pmu_fbq::LPQ_HEAD && self.reply_source.is_some() {
+            self.doorbell_written = true;
+        }
+        res
+    }
+
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        let res = self.inner.surface_read(offset, out);
+        if res.is_ok()
+            && self.doorbell_written
+            && self.reply_source == Some(offset)
+            && out.len() == PMU_RPC_SIZE_FAN_LOAD
+        {
+            self.reply_copied = true;
+        }
+        res
+    }
+
+    fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        self.inner.surface_write(offset, bytes)
+    }
+
+    fn surface_write_command(
+        &mut self,
+        offset: u32,
+        header: &[u8; crate::gpu::pmu_fbq::REQUEST_OFFSET as usize],
+        request: &[u8],
+    ) -> Result<(), NvStatus> {
+        let res = self.inner.surface_write_command(offset, header, request);
+        if res.is_ok()
+            && (crate::gpu::pmu_fbq::LPQ_OFFSET..crate::gpu::pmu_fbq::MSGQ_OFFSET).contains(&offset)
+            && (offset - crate::gpu::pmu_fbq::LPQ_OFFSET)
+                .is_multiple_of(crate::gpu::pmu_fbq::COMMAND_ELEMENT)
+            && request.len() == PMU_RPC_SIZE_FAN_LOAD
+        {
+            self.reply_source = offset.checked_add(crate::gpu::pmu_fbq::REQUEST_OFFSET);
+            self.doorbell_written = false;
+            self.reply_copied = false;
+        }
+        res
+    }
+
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        self.inner.bus_flush()
+    }
+
+    fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+        self.inner.timeout_start()
+    }
+
+    fn timeout_check(
+        &mut self,
+        timeout: &mut Self::Timeout,
+        line: u32,
+    ) -> Result<NvStatus, NvStatus> {
+        self.inner.timeout_check(timeout, line)
+    }
+
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        self.inner.interrupt_pass()
+    }
+
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        self.inner.init_done()
+    }
+
+    fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+        self.inner.gpu_section(begin)
+    }
+
+    fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+        self.inner.falcon_lookup(falcon)
+    }
+
+    fn event_time(&mut self) -> Result<u32, NvStatus> {
+        self.inner.event_time()
+    }
+
+    fn event(
+        &mut self,
+        handler: Option<&'static crate::gpu::pmu_events::Handler>,
+        message: &[u8; crate::gpu::pmu_fbq::MESSAGE_ELEMENT as usize],
+    ) -> Result<NvStatus, NvStatus> {
+        self.inner.event(handler, message)
+    }
+
+    fn state_dump(&mut self, kind: u32) -> Result<(), NvStatus> {
+        self.inner.state_dump(kind)
+    }
+
+    fn halted(&mut self) -> Result<(), NvStatus> {
+        self.inner.halted()
+    }
+}
+
+/// Executes `RM_PMU_RPC_ID_FAN_LOAD(load)` (`_nv013281rm`) over `pmu_fbq::Transport` on LPQ and
+/// classifies the reply using explicit full-copy evidence (`flags & 2 == 0`).
+///
+/// Preserves shared `pmu_fbq::Transport` semantics unchanged while guaranteeing that short
+/// replies (`flags & 2 != 0`, which copy 16 bytes into a private stack buffer and leave the
+/// caller's 20-byte RPC untouched) never produce [`PmuFanLoadReply::AckOk`] for either load or
+/// unload.
+pub fn execute_pmu_fan_load<S: crate::gpu::pmu_fbq::Io>(
+    transport: &mut crate::gpu::pmu_fbq::Transport,
+    io: &mut S,
+    load: bool,
+) -> PmuFanLoadReply {
+    let mut rpc = build_pmu_fan_load_rpc(load);
+    let mut obs = FanLoadReplyObserver::new(io);
+    let exec_res = transport.execute(&mut obs, &mut rpc);
+    classify_pmu_fan_load_reply(
+        exec_res,
+        transport.last_execute_published(),
+        transport.has_failed(),
+        obs.reply_copied,
+    )
+}
+
+/// Verification state of the VBIOS `BIT 'P'` v2 Fan Cooler (`0x58`) and Fan Policy (`0x5c`)
+/// tables prior to GV100 cooling classification (`_nv027163rm` / `_nv013029rm` / `_nv013030rm`).
+///
+/// Defaults to [`Self::MissingOrInvalid`] so absent, skipped, or failed VBIOS evidence can never
+/// default to passive cooling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VbiosFanTableEvidence {
+    /// VBIOS capture was skipped or failed, `BIT 'P'` v2 was absent or corrupt, or either fan
+    /// table pointer/header/slice failed structural validation. Always classifies as
+    /// [`VbiosCoolingConfig::Unknown`].
+    #[default]
+    MissingOrInvalid,
+    /// A complete VBIOS image with a valid `BIT 'P'` v2 token was parsed and both fan table
+    /// slots (`0x58` and `0x5c`) passed structural validation (each slot is either explicitly
+    /// absent/zero or points to a well-formed v1.x table within bounds).
+    Verified,
+}
+
+/// Summary of decoded VBIOS `BIT 'P'` Fan Cooler (`0x58`) and Fan Policy (`0x5c`) tables plus
+/// resolved Volta `SCI_FAN` status (`_nv027163rm` / `_nv013029rm` / `_nv013030rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct VbiosFanTableSummary {
+    /// Must be [`VbiosFanTableEvidence::Verified`] before any passive or active classification
+    /// is accepted. Defaults to [`VbiosFanTableEvidence::MissingOrInvalid`].
+    pub evidence: VbiosFanTableEvidence,
+    /// Bitmask of active Fan Cooler entries (`ACTIVE_PWM` / `ACTIVE_PWM_TACH_CORR`).
+    pub active_cooler_mask: u32,
+    /// `true` if any non-zero unrecognized cooler entry type appeared in table `0x58`.
+    pub unrecognized_cooler_present: bool,
+    /// Bitmask of active Fan Policy entries referencing an active cooler.
+    pub active_policy_mask: u32,
+    /// `true` if any non-zero unrecognized or orphaned policy entry appeared in table `0x5c`.
+    pub unrecognized_policy_present: bool,
+    /// `true` only when at least one active cooler resolved to [`PwmSource::SciFan`].
+    pub active_sci_fan_resolved: bool,
+}
+
+/// VBIOS cooling classification derived from [`VbiosFanTableSummary`].
+///
+/// Defaults to [`Self::Unknown`]: missing, skipped, malformed, unrecognized, or mismatched
+/// cooler/policy tables never authorize passive cooling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VbiosCoolingConfig {
+    /// Uncaptured, malformed, unrecognized, or mismatched VBIOS fan tables (fail-closed).
+    #[default]
+    Unknown,
+    /// Well-formed VBIOS explicitly declaring zero active coolers and zero active policies.
+    ConfirmedPassive,
+    /// Well-formed VBIOS with both active coolers and active policies; `sci_fan` is `true` only
+    /// when an active cooler resolved to Level-2 PMU-owned [`PwmSource::SciFan`].
+    Active { sci_fan: bool },
+}
+
+impl VbiosCoolingConfig {
+    /// Derives [`VbiosCoolingConfig`] fail-closed from a decoded VBIOS fan table summary.
+    pub const fn from_summary(summary: VbiosFanTableSummary) -> Self {
+        if !matches!(summary.evidence, VbiosFanTableEvidence::Verified)
+            || summary.unrecognized_cooler_present
+            || summary.unrecognized_policy_present
+        {
+            return Self::Unknown;
+        }
+        match (
+            summary.active_cooler_mask != 0,
+            summary.active_policy_mask != 0,
+        ) {
+            (false, false) if !summary.active_sci_fan_resolved => Self::ConfirmedPassive,
+            (true, true) => Self::Active {
+                sci_fan: summary.active_sci_fan_resolved,
+            },
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Autonomous PMU `RM_PMU_UNIT_FAN` (`0x12`) load ownership tracked across a GV100 session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PmuFanOwnership {
+    /// `FAN_LOAD(true)` has not been loaded or was cleanly unloaded via `FAN_LOAD(false)`.
+    #[default]
+    NotLoaded,
+    /// `FAN_LOAD(true)` returned confirmed [`PmuFanLoadReply::AckOk`] for the current VBIOS
+    /// classification.
+    Loaded,
+    /// `FAN_LOAD(true)` or `FAN_LOAD(false)` ended ambiguously, or the VBIOS classification
+    /// changed while PMU ownership was held; cooling is not confirmed and teardown must still
+    /// attempt `FAN_LOAD(false)`.
+    LoadUncertain,
+}
+
+impl PmuFanOwnership {
+    /// Whether PMU fan ownership is held or ambiguous (`Loaded` or `LoadUncertain`).
+    ///
+    /// While `true`, teardown must issue `FAN_LOAD(false)` (`_nv027074rm`) and direct BAR0 fan
+    /// overrides must remain barred until `FAN_LOAD(false)` returns confirmed
+    /// [`PmuFanLoadReply::AckOk`].
+    pub const fn is_held(self) -> bool {
+        matches!(self, Self::Loaded | Self::LoadUncertain)
+    }
+}
+
+/// Pure GV100 cooling eligibility and autonomous PMU fan ownership state machine.
+///
+/// Authorizes cooling only for [`VbiosCoolingConfig::ConfirmedPassive`] (with no held PMU fan
+/// ownership) or [`VbiosCoolingConfig::Active`] (`sci_fan: true`) with acknowledged autonomous
+/// [`PmuFanOwnership::Loaded`] for that classification. Missing or unparsed fan tables stay
+/// fail-closed (`Unknown`), and teardown must issue `FAN_LOAD(false)` whenever
+/// [`Self::requires_unload`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Gv100CoolingSession {
+    vbios: VbiosCoolingConfig,
+    ownership: PmuFanOwnership,
+}
+
+impl Gv100CoolingSession {
+    pub const UNKNOWN: Self = Self {
+        vbios: VbiosCoolingConfig::Unknown,
+        ownership: PmuFanOwnership::NotLoaded,
+    };
+
+    pub const fn new() -> Self {
+        Self::UNKNOWN
+    }
+
+    pub const fn vbios(self) -> VbiosCoolingConfig {
+        self.vbios
+    }
+
+    pub const fn ownership(self) -> PmuFanOwnership {
+        self.ownership
+    }
+
+    /// Updates the decoded VBIOS cooling classification without clearing held PMU fan ownership.
+    ///
+    /// If the classification changes while [`PmuFanOwnership::Loaded`] is held, ownership
+    /// downgrades to [`PmuFanOwnership::LoadUncertain`] so a stale `FAN_LOAD` acknowledgement
+    /// from an earlier classification cannot authorize boost until fresh confirmation, while
+    /// preserving [`Self::requires_unload`] and [`Self::bars_direct_override`].
+    pub fn set_vbios(&mut self, vbios: VbiosCoolingConfig) {
+        if vbios != self.vbios && matches!(self.ownership, PmuFanOwnership::Loaded) {
+            self.ownership = PmuFanOwnership::LoadUncertain;
+        }
+        self.vbios = vbios;
+    }
+
+    pub const fn is_confirmed_passive(self) -> bool {
+        matches!(self.vbios, VbiosCoolingConfig::ConfirmedPassive)
+    }
+
+    pub const fn has_active_sci_fan(self) -> bool {
+        matches!(self.vbios, VbiosCoolingConfig::Active { sci_fan: true })
+    }
+
+    /// Whether autonomous cooling is confirmed for GV100 VOLT/P0 boost authorization.
+    pub const fn cooling_confirmed(self) -> bool {
+        match self.vbios {
+            VbiosCoolingConfig::ConfirmedPassive => !self.ownership.is_held(),
+            VbiosCoolingConfig::Active { sci_fan: true } => {
+                matches!(self.ownership, PmuFanOwnership::Loaded)
+            }
+            VbiosCoolingConfig::Unknown | VbiosCoolingConfig::Active { sci_fan: false } => false,
+        }
+    }
+
+    /// Records the reply from `RM_PMU_RPC_ID_FAN_LOAD(true)`.
+    ///
+    /// Preserves an existing `Loaded` / `LoadUncertain` state if a duplicate load is `Rejected`,
+    /// and transitions to `LoadUncertain` on any ambiguous reply.
+    pub fn record_load(&mut self, reply: PmuFanLoadReply) -> PmuFanOwnership {
+        match reply {
+            PmuFanLoadReply::AckOk => {
+                self.ownership = PmuFanOwnership::Loaded;
+            }
+            PmuFanLoadReply::Rejected(_) => {}
+            PmuFanLoadReply::Uncertain(_) => {
+                self.ownership = PmuFanOwnership::LoadUncertain;
+            }
+        }
+        self.ownership
+    }
+
+    /// Whether teardown must issue `RM_PMU_RPC_ID_FAN_LOAD(false)` (`_nv027074rm`).
+    pub const fn requires_unload(self) -> bool {
+        self.ownership.is_held()
+    }
+
+    /// Whether direct CPU BAR0 fan overrides must remain barred because PMU fan ownership is
+    /// still active or uncertain (until `FAN_LOAD(false)` returns confirmed `AckOk`).
+    pub const fn bars_direct_override(self) -> bool {
+        self.ownership.is_held()
+    }
+
+    /// Records the reply from `RM_PMU_RPC_ID_FAN_LOAD(false)` during teardown.
+    ///
+    /// Only [`PmuFanLoadReply::AckOk`] clears ownership to [`PmuFanOwnership::NotLoaded`]. An
+    /// `Uncertain` unload downgrades `Loaded` to `LoadUncertain` so `cooling_confirmed` is
+    /// revoked immediately while preserving `requires_unload` and `bars_direct_override`.
+    pub fn record_unload(&mut self, reply: PmuFanLoadReply) -> Result<(), u32> {
+        match reply {
+            PmuFanLoadReply::AckOk => {
+                self.ownership = PmuFanOwnership::NotLoaded;
+                Ok(())
+            }
+            PmuFanLoadReply::Rejected(st) => Err(st),
+            PmuFanLoadReply::Uncertain(st) => {
+                if matches!(self.ownership, PmuFanOwnership::Loaded) {
+                    self.ownership = PmuFanOwnership::LoadUncertain;
+                }
+                Err(st)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +1100,1183 @@ mod gv100_pwm_source_tests {
             Some(PwmSource::SciFan)
         );
         assert_eq!((io.sci_reads, io.other_reads, io.writes), (1, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod gv100_cooling_ownership_tests {
+    extern crate std;
+    use super::gv100_pwm_source_tests::RoSciBar0Io;
+    use super::*;
+    use crate::gpu::{pmu_fbq, pmu_irq_service, pmu_reply};
+    use std::collections::BTreeMap;
+    use std::string::String;
+    use std::vec;
+    use std::vec::Vec;
+
+    const FBQ_SURFACE_BYTES: usize = 0x1_0700;
+
+    #[derive(Clone, Copy)]
+    struct ScheduledReply {
+        pass: u32,
+        seq_override: Option<u8>,
+        flags: u8,
+        fw_status: u8,
+        reply_byte4: u8,
+    }
+
+    struct FanFbqIo {
+        surface: Vec<u8>,
+        lpq_head: u32,
+        msgq_head: u32,
+        msgq_tail: u32,
+        irq_stat: u32,
+        irq_mask: u32,
+        irq_dest: u32,
+        next_msg_num: u16,
+        passes: u32,
+        replies: Vec<ScheduledReply>,
+        next_pass_raw_frames: Vec<[u8; pmu_fbq::MESSAGE_ELEMENT as usize]>,
+        timeout_checks: Vec<NvStatus>,
+        fail_doorbell: Option<NvStatus>,
+        fail_cmd_write: Option<NvStatus>,
+        fail_reply_read: Option<NvStatus>,
+    }
+
+    impl FanFbqIo {
+        fn new_ready(heap_bytes: u16) -> (Self, pmu_fbq::Transport) {
+            let mut io = Self {
+                surface: vec![0u8; FBQ_SURFACE_BYTES],
+                lpq_head: 0,
+                msgq_head: 1,
+                msgq_tail: 0,
+                irq_stat: 0,
+                irq_mask: pmu_irq_service::BIT_MESSAGE,
+                irq_dest: pmu_irq_service::BIT_MESSAGE,
+                next_msg_num: 1,
+                passes: 0,
+                replies: Vec::new(),
+                next_pass_raw_frames: Vec::new(),
+                timeout_checks: Vec::new(),
+                fail_doorbell: None,
+                fail_cmd_write: None,
+                fail_reply_read: None,
+            };
+            let init = pmu_fbq::tests::init_message(&BTreeMap::from([(
+                String::from("size"),
+                u32::from(heap_bytes),
+            )]));
+            let start = pmu_fbq::MSGQ_OFFSET as usize;
+            io.surface[start..start + init.len()].copy_from_slice(&init);
+
+            let mut transport = pmu_fbq::Transport::default();
+            assert_eq!(transport.receive_init(&mut io), Ok(NvStatus::OK));
+            (io, transport)
+        }
+
+        fn next_number(&mut self) -> u16 {
+            let num = self.next_msg_num;
+            self.next_msg_num = num.wrapping_add(1);
+            num
+        }
+
+        fn push_msg(&mut self, msg: [u8; pmu_fbq::MESSAGE_ELEMENT as usize]) {
+            let pos = self.msgq_head;
+            let off = (pmu_fbq::MSGQ_OFFSET + pos * pmu_fbq::MESSAGE_ELEMENT) as usize;
+            self.surface[off..off + msg.len()].copy_from_slice(&msg);
+            self.msgq_head = (pos + 1) % pmu_fbq::ELEMENTS;
+            self.irq_stat |= pmu_irq_service::BIT_MESSAGE;
+        }
+
+        fn push_reply_msg(&mut self, seq: u8, flags: u8) {
+            let num = self.next_number();
+            self.push_msg(pmu_fbq::tests::message_element(
+                pmu_fbq::UNIT_INIT,
+                0x18,
+                0x14,
+                pmu_fbq::UNIT_INIT,
+                4,
+                seq,
+                flags,
+                num,
+                0,
+            ));
+        }
+    }
+
+    impl pmu_fbq::Io for FanFbqIo {
+        type Timeout = ();
+
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                pmu_fbq::LPQ_HEAD => Ok(self.lpq_head),
+                pmu_fbq::MSGQ_HEAD => Ok(self.msgq_head),
+                pmu_fbq::MSGQ_TAIL => Ok(self.msgq_tail),
+                pmu_irq_service::IRQSTAT => Ok(self.irq_stat),
+                pmu_irq_service::IRQMASK => Ok(self.irq_mask),
+                pmu_irq_service::IRQDEST => Ok(self.irq_dest),
+                pmu_irq_service::MAILBOX0 => Ok(0),
+                _ => Err(pmu_fbq::NOT_SUPPORTED),
+            }
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                pmu_fbq::LPQ_HEAD => {
+                    if let Some(err) = self.fail_doorbell {
+                        return Err(err);
+                    }
+                    self.lpq_head = value;
+                    Ok(())
+                }
+                pmu_fbq::MSGQ_TAIL => {
+                    self.msgq_tail = value;
+                    Ok(())
+                }
+                pmu_irq_service::IRQSCLR => {
+                    self.irq_stat &= !value;
+                    Ok(())
+                }
+                pmu_irq_service::IRQSSET => {
+                    self.irq_stat |= value;
+                    Ok(())
+                }
+                _ => Err(pmu_fbq::NOT_SUPPORTED),
+            }
+        }
+
+        fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+            if offset < pmu_fbq::MSGQ_OFFSET
+                && let Some(err) = self.fail_reply_read
+            {
+                return Err(err);
+            }
+            let at = offset as usize;
+            out.copy_from_slice(&self.surface[at..at + out.len()]);
+            Ok(())
+        }
+
+        fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            let at = offset as usize;
+            self.surface[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+
+        fn surface_write_command(
+            &mut self,
+            offset: u32,
+            header: &[u8; pmu_fbq::REQUEST_OFFSET as usize],
+            request: &[u8],
+        ) -> Result<(), NvStatus> {
+            if let Some(err) = self.fail_cmd_write {
+                return Err(err);
+            }
+            let at = offset as usize;
+            let elem = pmu_fbq::COMMAND_ELEMENT as usize;
+            self.surface[at..at + elem].fill(0);
+            self.surface[at..at + header.len()].copy_from_slice(header);
+            self.surface[at + header.len()..at + header.len() + request.len()]
+                .copy_from_slice(request);
+            Ok(())
+        }
+
+        fn bus_flush(&mut self) -> Result<(), NvStatus> {
+            Ok(())
+        }
+
+        fn timeout_start(&mut self) -> Result<(), NvStatus> {
+            Ok(())
+        }
+
+        fn timeout_check(&mut self, _: &mut (), _line: u32) -> Result<NvStatus, NvStatus> {
+            Ok(if self.timeout_checks.is_empty() {
+                NvStatus::OK
+            } else {
+                self.timeout_checks.remove(0)
+            })
+        }
+
+        fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+            self.passes += 1;
+            let mut delivered = false;
+            let pass = self.passes;
+            let mut due = Vec::new();
+            let mut remaining = Vec::new();
+            for r in self.replies.drain(..) {
+                if r.pass == pass {
+                    due.push(r);
+                } else {
+                    remaining.push(r);
+                }
+            }
+            self.replies = remaining;
+            for r in due {
+                let idx = (self.lpq_head + pmu_fbq::ELEMENTS - 1) % pmu_fbq::ELEMENTS;
+                let elem_off = (pmu_fbq::LPQ_OFFSET + idx * pmu_fbq::COMMAND_ELEMENT) as usize;
+                let seq = r.seq_override.unwrap_or(self.surface[elem_off + 0xb]);
+                if r.seq_override.is_none() {
+                    let req_off = elem_off + pmu_fbq::REQUEST_OFFSET as usize;
+                    self.surface[req_off + 4] = r.reply_byte4;
+                    self.surface[req_off + 5] = r.fw_status;
+                }
+                self.push_reply_msg(seq, r.flags);
+                delivered = true;
+            }
+            for msg in core::mem::take(&mut self.next_pass_raw_frames) {
+                self.push_msg(msg);
+                delivered = true;
+            }
+            Ok(delivered)
+        }
+
+        fn init_done(&mut self) -> Result<(), NvStatus> {
+            Ok(())
+        }
+
+        fn gpu_section(&mut self, _begin: bool) -> Result<(), NvStatus> {
+            Ok(())
+        }
+
+        fn falcon_lookup(&mut self, _falcon: u32) -> Result<Option<bool>, NvStatus> {
+            Ok(None)
+        }
+
+        fn event_time(&mut self) -> Result<u32, NvStatus> {
+            Ok(0)
+        }
+
+        fn event(
+            &mut self,
+            _handler: Option<&'static crate::gpu::pmu_events::Handler>,
+            _message: &[u8; pmu_fbq::MESSAGE_ELEMENT as usize],
+        ) -> Result<NvStatus, NvStatus> {
+            Ok(NvStatus::OK)
+        }
+    }
+
+    #[test]
+    fn pmu_fan_load_rpc_wire_layout_matches_stock_nv013281rm() {
+        let mut expected_load = [0u8; PMU_RPC_SIZE_FAN_LOAD];
+        expected_load[1] = 0x12; // RM_PMU_UNIT_FAN
+        expected_load[2] = 0x01; // RM_PMU_RPC_ID_FAN_LOAD
+        expected_load[0x10] = 1; // bLoad = true
+        assert_eq!(build_pmu_fan_load_rpc(true), expected_load);
+
+        let mut expected_unload = expected_load;
+        expected_unload[0x10] = 0; // bLoad = false
+        assert_eq!(build_pmu_fan_load_rpc(false), expected_unload);
+    }
+
+    #[test]
+    fn classify_pmu_fan_load_reply_separates_pre_post_publication_and_copy_evidence() {
+        // Confirmed acknowledgement requires Ok(OK), published == true, !transport_failed,
+        // and affirmative reply_copied == true.
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus::OK), true, false, true),
+            PmuFanLoadReply::AckOk
+        );
+        // Published Ok(OK) without copied full reply (e.g. short reply flags & 2 != 0) or on a
+        // failed transport is Uncertain.
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus::OK), true, false, false),
+            PmuFanLoadReply::Uncertain(0x8000_0000)
+        );
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus::OK), true, true, true),
+            PmuFanLoadReply::Uncertain(0x8000_0000)
+        );
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus::OK), true, true, false),
+            PmuFanLoadReply::Uncertain(0x8000_0000)
+        );
+        // Unpublished Ok(OK) never reached PMU -> Rejected(0) across all flag combinations.
+        for failed in [false, true] {
+            for copied in [false, true] {
+                assert_eq!(
+                    classify_pmu_fan_load_reply(Ok(NvStatus::OK), false, failed, copied),
+                    PmuFanLoadReply::Rejected(0)
+                );
+            }
+        }
+
+        // Both unanswered published host wait timeouts (`#1993` `cancel_published`, leaving
+        // `transport.has_failed() == false`) and firmware replies `0x04`/`0x13`
+        // (`pmu_reply::firmware_status`) map to `0x65` (`pmu_fbq::TIMEOUT`). Published `0x65`
+        // stays Uncertain regardless of reply_copied or transport_failed.
+        let fw_timeout_04 = pmu_reply::firmware_status(0x04);
+        let fw_timeout_13 = pmu_reply::firmware_status(0x13);
+        assert_eq!(fw_timeout_04, pmu_fbq::TIMEOUT);
+        assert_eq!(fw_timeout_13, pmu_fbq::TIMEOUT);
+        for st in [pmu_fbq::TIMEOUT, fw_timeout_04, fw_timeout_13] {
+            for failed in [false, true] {
+                for copied in [false, true] {
+                    let reply = classify_pmu_fan_load_reply(Ok(st), true, failed, copied);
+                    assert_eq!(reply, PmuFanLoadReply::Uncertain(0x8000_0000 | st.0));
+                }
+            }
+            let reply = classify_pmu_fan_load_reply(Ok(st), true, false, false);
+            let mut s_load = Gv100CoolingSession::new();
+            s_load.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+            assert_eq!(s_load.record_load(reply), PmuFanOwnership::LoadUncertain);
+            assert!(!s_load.cooling_confirmed());
+            assert!(s_load.requires_unload());
+            assert!(s_load.bars_direct_override());
+
+            let mut s_unload = Gv100CoolingSession::new();
+            s_unload.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+            assert_eq!(
+                s_unload.record_load(PmuFanLoadReply::AckOk),
+                PmuFanOwnership::Loaded
+            );
+            assert_eq!(s_unload.record_unload(reply), Err(0x8000_0000 | st.0));
+            assert_eq!(s_unload.ownership(), PmuFanOwnership::LoadUncertain);
+            assert!(!s_unload.cooling_confirmed());
+            assert!(s_unload.requires_unload());
+            assert!(s_unload.bars_direct_override());
+        }
+
+        // Pre-doorbell queue/heap wait timeout (`published == false`) never reached PMU.
+        for failed in [false, true] {
+            for copied in [false, true] {
+                assert_eq!(
+                    classify_pmu_fan_load_reply(Ok(pmu_fbq::TIMEOUT), false, failed, copied),
+                    PmuFanLoadReply::Rejected(pmu_fbq::TIMEOUT.0)
+                );
+            }
+        }
+
+        // Explicit non-OK firmware rejection requires copied full reply on healthy transport;
+        // without copy evidence or on failed transport after publication it becomes Uncertain.
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus::NOT_SUPPORTED), true, false, true),
+            PmuFanLoadReply::Rejected(NvStatus::NOT_SUPPORTED.0)
+        );
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus::NOT_SUPPORTED), true, false, false),
+            PmuFanLoadReply::Uncertain(0x8000_0000 | NvStatus::NOT_SUPPORTED.0)
+        );
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus::NOT_SUPPORTED), true, true, true),
+            PmuFanLoadReply::Uncertain(0x8000_0000 | NvStatus::NOT_SUPPORTED.0)
+        );
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(pmu_fbq::NOT_READY), false, false, false),
+            PmuFanLoadReply::Rejected(pmu_fbq::NOT_READY.0)
+        );
+
+        // Pre-publication Err (`published == false`) returns Rejected(st) across both transport
+        // states: never establishes new PMU ownership, while preserving held state & diagnostics.
+        for transport_failed in [false, true] {
+            let pre_pub = classify_pmu_fan_load_reply(
+                Err(pmu_fbq::INVALID_STATE),
+                false,
+                transport_failed,
+                false,
+            );
+            assert_eq!(pre_pub, PmuFanLoadReply::Rejected(pmu_fbq::INVALID_STATE.0));
+
+            let mut fresh = Gv100CoolingSession::new();
+            fresh.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+            assert_eq!(fresh.record_load(pre_pub), PmuFanOwnership::NotLoaded);
+            assert!(!fresh.cooling_confirmed());
+            assert!(!fresh.requires_unload());
+            assert!(!fresh.bars_direct_override());
+
+            for (seed_reply, held_owner) in [
+                (PmuFanLoadReply::AckOk, PmuFanOwnership::Loaded),
+                (
+                    PmuFanLoadReply::Uncertain(0x8000_0065),
+                    PmuFanOwnership::LoadUncertain,
+                ),
+            ] {
+                let mut dup = Gv100CoolingSession::new();
+                dup.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+                assert_eq!(dup.record_load(seed_reply), held_owner);
+                assert_eq!(dup.record_load(pre_pub), held_owner);
+                assert_eq!(dup.ownership(), held_owner);
+                assert!(dup.requires_unload());
+                assert!(dup.bars_direct_override());
+                assert_eq!(
+                    dup.cooling_confirmed(),
+                    held_owner == PmuFanOwnership::Loaded
+                );
+
+                let mut unl = Gv100CoolingSession::new();
+                unl.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+                assert_eq!(unl.record_load(seed_reply), held_owner);
+                assert_eq!(unl.record_unload(pre_pub), Err(pmu_fbq::INVALID_STATE.0));
+                assert_eq!(unl.ownership(), held_owner);
+                assert!(unl.requires_unload());
+                assert!(unl.bars_direct_override());
+            }
+
+            // Published Err (`published == true`): post-doorbell I/O error is Uncertain across
+            // both transport states and copy states.
+            for copied in [false, true] {
+                let post_pub = classify_pmu_fan_load_reply(
+                    Err(pmu_fbq::INVALID_STATE),
+                    true,
+                    transport_failed,
+                    copied,
+                );
+                assert_eq!(
+                    post_pub,
+                    PmuFanLoadReply::Uncertain(0x8000_0000 | pmu_fbq::INVALID_STATE.0)
+                );
+            }
+            let post_pub = classify_pmu_fan_load_reply(
+                Err(pmu_fbq::INVALID_STATE),
+                true,
+                transport_failed,
+                false,
+            );
+            let mut fresh_pub = Gv100CoolingSession::new();
+            fresh_pub.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+            assert_eq!(
+                fresh_pub.record_load(post_pub),
+                PmuFanOwnership::LoadUncertain
+            );
+            assert!(!fresh_pub.cooling_confirmed());
+            assert!(fresh_pub.requires_unload());
+            assert!(fresh_pub.bars_direct_override());
+
+            let mut loaded_pub = Gv100CoolingSession::new();
+            loaded_pub.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+            assert_eq!(
+                loaded_pub.record_load(PmuFanLoadReply::AckOk),
+                PmuFanOwnership::Loaded
+            );
+            assert_eq!(
+                loaded_pub.record_unload(post_pub),
+                Err(0x8000_0000 | pmu_fbq::INVALID_STATE.0)
+            );
+            assert_eq!(loaded_pub.ownership(), PmuFanOwnership::LoadUncertain);
+            assert!(!loaded_pub.cooling_confirmed());
+            assert!(loaded_pub.requires_unload());
+            assert!(loaded_pub.bars_direct_override());
+        }
+    }
+
+    #[test]
+    fn execute_pmu_fan_load_real_transport_full_vs_short_replies_and_irq_gate() {
+        // Exhaustive 256-status sweep across both directions (`load=true/false`) and both reply
+        // copy modes (`flags=0` full caller copy vs `flags=2` 16-byte private-stack short copy)
+        // on a real `pmu_fbq::Transport`.
+        let (mut io, mut transport) = FanFbqIo::new_ready(0x200);
+        for load in [true, false] {
+            for fw_status in 0u8..=u8::MAX {
+                // Full copy (`flags = 0`): leaves byte 4 at STATUS_PRESET (0x1b) on odd statuses
+                // to prove affirmative copy evidence never relies on an unproved byte-4 rule.
+                io.passes = 0;
+                io.replies = vec![ScheduledReply {
+                    pass: 1,
+                    seq_override: None,
+                    flags: 0,
+                    fw_status,
+                    reply_byte4: if (fw_status & 1) == 0 {
+                        0
+                    } else {
+                        pmu_fbq::STATUS_PRESET
+                    },
+                }];
+                let full_reply = execute_pmu_fan_load(&mut transport, &mut io, load);
+                let mapped = match pmu_reply::firmware_status(fw_status) {
+                    NvStatus(0x2a) => pmu_fbq::NOT_SUPPORTED,
+                    st => st,
+                };
+                let expected_full = if mapped == NvStatus::OK {
+                    PmuFanLoadReply::AckOk
+                } else if mapped == pmu_fbq::TIMEOUT {
+                    PmuFanLoadReply::Uncertain(0x8000_0000 | mapped.0)
+                } else {
+                    PmuFanLoadReply::Rejected(mapped.0)
+                };
+                assert_eq!(
+                    full_reply, expected_full,
+                    "full flags=0 load={load} fw=0x{fw_status:02x}"
+                );
+
+                // Short copy (`flags = 2`): Transport::copy_reply reads 16 B privately and leaves
+                // caller's 20 B request untouched -> execute returns Ok(OK), but observer proves
+                // no full copy occurred -> ALWAYS Uncertain(0x8000_0000) across all 256 statuses.
+                io.passes = 0;
+                io.replies = vec![ScheduledReply {
+                    pass: 1,
+                    seq_override: None,
+                    flags: 2,
+                    fw_status,
+                    reply_byte4: 0,
+                }];
+                let short_reply = execute_pmu_fan_load(&mut transport, &mut io, load);
+                assert_eq!(
+                    short_reply,
+                    PmuFanLoadReply::Uncertain(0x8000_0000),
+                    "short flags=2 load={load} fw=0x{fw_status:02x}"
+                );
+            }
+        }
+
+        // Verify session effects for both directions, fresh and held, on full vs short replies
+        // (including with `pmu_irq_service::Gate::running(STATE_INIT_DONE)` enabled).
+        for use_irq_gate in [false, true] {
+            let (mut io, mut transport) = FanFbqIo::new_ready(0x200);
+            if use_irq_gate {
+                transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
+                    pmu_irq_service::STATE_INIT_DONE,
+                ));
+            }
+
+            // 1. Fresh load with short reply (`flags=2`, `fw=4` timeout): must NOT authorize boost.
+            let mut fresh = Gv100CoolingSession::new();
+            fresh.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+            io.passes = 0;
+            io.replies = vec![ScheduledReply {
+                pass: 1,
+                seq_override: None,
+                flags: 2,
+                fw_status: 4,
+                reply_byte4: 0,
+            }];
+            let r_short_load = execute_pmu_fan_load(&mut transport, &mut io, true);
+            assert_eq!(r_short_load, PmuFanLoadReply::Uncertain(0x8000_0000));
+            assert_eq!(
+                fresh.record_load(r_short_load),
+                PmuFanOwnership::LoadUncertain
+            );
+            assert!(!fresh.cooling_confirmed());
+            assert!(fresh.requires_unload());
+            assert!(fresh.bars_direct_override());
+
+            // 2. Full load (`flags=0`, `fw=0`, byte 4 left at 0x1b): confirms AckOk and boost.
+            io.passes = 0;
+            io.replies = vec![ScheduledReply {
+                pass: 1,
+                seq_override: None,
+                flags: 0,
+                fw_status: 0,
+                reply_byte4: pmu_fbq::STATUS_PRESET,
+            }];
+            let r_full_load = execute_pmu_fan_load(&mut transport, &mut io, true);
+            assert_eq!(r_full_load, PmuFanLoadReply::AckOk);
+            assert_eq!(fresh.record_load(r_full_load), PmuFanOwnership::Loaded);
+            assert!(fresh.cooling_confirmed());
+
+            // 3. Held unload with short reply (`flags=2`, `fw=0` or `fw=4`): must NOT release
+            //    ownership or lift direct-override bar, and revokes boost authorization immediately.
+            for fw_status in [0u8, 4] {
+                let mut held = fresh;
+                io.passes = 0;
+                io.replies = vec![ScheduledReply {
+                    pass: 1,
+                    seq_override: None,
+                    flags: 2,
+                    fw_status,
+                    reply_byte4: 0,
+                }];
+                let r_short_unload = execute_pmu_fan_load(&mut transport, &mut io, false);
+                assert_eq!(r_short_unload, PmuFanLoadReply::Uncertain(0x8000_0000));
+                assert_eq!(held.record_unload(r_short_unload), Err(0x8000_0000));
+                assert_eq!(held.ownership(), PmuFanOwnership::LoadUncertain);
+                assert!(!held.cooling_confirmed());
+                assert!(held.requires_unload());
+                assert!(held.bars_direct_override());
+            }
+
+            // 4. Held unload with full reply (`flags=0`, `fw=4` timeout): stays LoadUncertain.
+            io.passes = 0;
+            io.replies = vec![ScheduledReply {
+                pass: 1,
+                seq_override: None,
+                flags: 0,
+                fw_status: 4,
+                reply_byte4: 0,
+            }];
+            let r_full_fw_to = execute_pmu_fan_load(&mut transport, &mut io, false);
+            assert_eq!(r_full_fw_to, PmuFanLoadReply::Uncertain(0x8000_0065));
+            assert_eq!(fresh.record_unload(r_full_fw_to), Err(0x8000_0065));
+            assert_eq!(fresh.ownership(), PmuFanOwnership::LoadUncertain);
+
+            // 5. Held unload with full reply (`flags=0`, `fw=0`): releases ownership cleanly.
+            io.passes = 0;
+            io.replies = vec![ScheduledReply {
+                pass: 1,
+                seq_override: None,
+                flags: 0,
+                fw_status: 0,
+                reply_byte4: 0,
+            }];
+            let r_full_unload = execute_pmu_fan_load(&mut transport, &mut io, false);
+            assert_eq!(r_full_unload, PmuFanLoadReply::AckOk);
+            assert_eq!(fresh.record_unload(r_full_unload), Ok(()));
+            assert_eq!(fresh.ownership(), PmuFanOwnership::NotLoaded);
+            assert!(!fresh.requires_unload());
+            assert!(!fresh.bars_direct_override());
+        }
+
+        // Pre-doorbell failures (`write32` Err, command write Err, failed transport) stay Rejected
+        // and never establish phantom ownership; copy error after doorbell stays Uncertain.
+        let (mut io, mut transport) = FanFbqIo::new_ready(0x200);
+        io.fail_doorbell = Some(pmu_fbq::INVALID_STATE);
+        assert_eq!(
+            execute_pmu_fan_load(&mut transport, &mut io, true),
+            PmuFanLoadReply::Rejected(pmu_fbq::INVALID_STATE.0)
+        );
+        assert!(!transport.last_execute_published());
+        io.fail_doorbell = None;
+
+        io.fail_cmd_write = Some(pmu_fbq::INVALID_STATE);
+        assert_eq!(
+            execute_pmu_fan_load(&mut transport, &mut io, true),
+            PmuFanLoadReply::Rejected(pmu_fbq::INVALID_STATE.0)
+        );
+        assert!(!transport.last_execute_published());
+        io.fail_cmd_write = None;
+
+        // Post-doorbell reply copy error (`surface_read` Err) -> Uncertain(0x8000_0040).
+        io.fail_reply_read = Some(pmu_fbq::INVALID_STATE);
+        io.passes = 0;
+        io.replies = vec![ScheduledReply {
+            pass: 1,
+            seq_override: None,
+            flags: 0,
+            fw_status: 0,
+            reply_byte4: 0,
+        }];
+        assert_eq!(
+            execute_pmu_fan_load(&mut transport, &mut io, true),
+            PmuFanLoadReply::Uncertain(0x8000_0000 | pmu_fbq::INVALID_STATE.0)
+        );
+        assert!(transport.last_execute_published());
+        io.fail_reply_read = None;
+
+        // Post-doorbell host timeout (`#1993` cancel_published) on seq 1 followed by seq 2 unload
+        // where seq 1's late reply retires before seq 2's explicit rejection (`fw=1 -> 0x56`):
+        // seq 1's late reply cannot falsely satisfy seq 2.
+        let (mut io, mut transport) = FanFbqIo::new_ready(0x200);
+        io.passes = 0;
+        io.replies.clear();
+        io.timeout_checks = vec![pmu_fbq::TIMEOUT];
+        let r_to = execute_pmu_fan_load(&mut transport, &mut io, true);
+        assert_eq!(r_to, PmuFanLoadReply::Uncertain(0x8000_0065));
+        assert!(transport.last_execute_published());
+        assert!(!transport.has_failed());
+
+        io.passes = 0;
+        io.timeout_checks.clear();
+        io.replies = vec![
+            ScheduledReply {
+                pass: 1,
+                seq_override: Some(1),
+                flags: 0,
+                fw_status: 0,
+                reply_byte4: 0,
+            },
+            ScheduledReply {
+                pass: 2,
+                seq_override: None,
+                flags: 0,
+                fw_status: 1, // NOT_SUPPORTED
+                reply_byte4: 0,
+            },
+        ];
+        assert_eq!(
+            execute_pmu_fan_load(&mut transport, &mut io, false),
+            PmuFanLoadReply::Rejected(NvStatus::NOT_SUPPORTED.0)
+        );
+
+        // Heap-exhausted pre-doorbell timeout (`MEMORY_CHECK_LINE`): 8 unanswered 0x40-byte blocks
+        // exhaust a 0x200-byte heap, so the 9th call times out pre-doorbell (`Rejected(0x65)`).
+        let (mut io, mut transport) = FanFbqIo::new_ready(0x200);
+        for _ in 0..8 {
+            io.passes = 0;
+            io.replies.clear();
+            io.timeout_checks = vec![pmu_fbq::TIMEOUT];
+            assert_eq!(
+                execute_pmu_fan_load(&mut transport, &mut io, true),
+                PmuFanLoadReply::Uncertain(0x8000_0065)
+            );
+        }
+        io.passes = 0;
+        io.replies.clear();
+        io.timeout_checks = vec![pmu_fbq::TIMEOUT];
+        assert_eq!(
+            execute_pmu_fan_load(&mut transport, &mut io, true),
+            PmuFanLoadReply::Rejected(pmu_fbq::TIMEOUT.0)
+        );
+        assert!(!transport.last_execute_published());
+
+        // Marked-failed transport rejects pre-doorbell without establishing ownership.
+        transport.mark_failed();
+        assert_eq!(
+            execute_pmu_fan_load(&mut transport, &mut io, true),
+            PmuFanLoadReply::Rejected(pmu_fbq::INVALID_STATE.0)
+        );
+        assert!(!transport.last_execute_published());
+
+        // Truncated reply after a 24-byte non-reply event carrying matching sequence/flags=0
+        // (with LPQ bytes untouched) under gated IRQ service must refuse and return Uncertain for
+        // both fresh load and held unload (never false AckOk).
+        for (size, length, foreign_seq) in [(16u8, 12u16, 2u8), (20, 16, 2), (21, 17, 1)] {
+            for load in [true, false] {
+                let (mut io, mut transport) = FanFbqIo::new_ready(0x200);
+                transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
+                    pmu_irq_service::STATE_INIT_DONE,
+                ));
+                let n1 = io.next_number();
+                let n2 = io.next_number();
+                io.next_pass_raw_frames = vec![
+                    pmu_fbq::tests::message_element(
+                        pmu_fbq::UNIT_INIT,
+                        0x18,
+                        0x14,
+                        pmu_fbq::UNIT_INIT,
+                        5,
+                        1,
+                        0,
+                        n1,
+                        0,
+                    ),
+                    pmu_fbq::tests::message_element(
+                        pmu_fbq::UNIT_INIT,
+                        size,
+                        length,
+                        pmu_fbq::UNIT_INIT,
+                        4,
+                        foreign_seq,
+                        2,
+                        n2,
+                        0,
+                    ),
+                ];
+                let reply = execute_pmu_fan_load(&mut transport, &mut io, load);
+                assert_eq!(
+                    reply,
+                    PmuFanLoadReply::Uncertain(0x8000_0000 | pmu_fbq::NOT_SUPPORTED.0),
+                    "truncated size={size} len={length} seq={foreign_seq} load={load}"
+                );
+                let mut sess = Gv100CoolingSession::new();
+                sess.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+                if load {
+                    assert_eq!(sess.record_load(reply), PmuFanOwnership::LoadUncertain);
+                    assert!(!sess.cooling_confirmed());
+                    assert!(sess.requires_unload());
+                    assert!(sess.bars_direct_override());
+                } else {
+                    assert_eq!(
+                        sess.record_load(PmuFanLoadReply::AckOk),
+                        PmuFanOwnership::Loaded
+                    );
+                    assert_eq!(
+                        sess.record_unload(reply),
+                        Err(0x8000_0000 | pmu_fbq::NOT_SUPPORTED.0)
+                    );
+                    assert_eq!(sess.ownership(), PmuFanOwnership::LoadUncertain);
+                    assert!(!sess.cooling_confirmed());
+                    assert!(sess.requires_unload());
+                    assert!(sess.bars_direct_override());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vbios_cooling_summary_never_guesses_passive_from_missing_or_mismatched_tables() {
+        // Default evidence is MissingOrInvalid -> Unknown, never ConfirmedPassive.
+        assert_eq!(
+            VbiosFanTableSummary::default().evidence,
+            VbiosFanTableEvidence::MissingOrInvalid
+        );
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(VbiosFanTableSummary::default()),
+            VbiosCoolingConfig::Unknown
+        );
+
+        let mut confirmed_passive_count = 0u32;
+        let mut active_sci_count = 0u32;
+        let mut active_non_sci_count = 0u32;
+        let mut unknown_count = 0u32;
+
+        for bits in 0u8..64 {
+            let summary = VbiosFanTableSummary {
+                evidence: if (bits & 1) != 0 {
+                    VbiosFanTableEvidence::Verified
+                } else {
+                    VbiosFanTableEvidence::MissingOrInvalid
+                },
+                active_cooler_mask: if (bits & 2) != 0 { 0b01 } else { 0 },
+                unrecognized_cooler_present: (bits & 4) != 0,
+                active_policy_mask: if (bits & 8) != 0 { 0b01 } else { 0 },
+                unrecognized_policy_present: (bits & 16) != 0,
+                active_sci_fan_resolved: (bits & 32) != 0,
+            };
+            let cfg = VbiosCoolingConfig::from_summary(summary);
+            match cfg {
+                VbiosCoolingConfig::ConfirmedPassive => {
+                    confirmed_passive_count += 1;
+                    assert_eq!(summary.evidence, VbiosFanTableEvidence::Verified);
+                    assert_eq!(summary.active_cooler_mask, 0);
+                    assert_eq!(summary.active_policy_mask, 0);
+                    assert!(!summary.unrecognized_cooler_present);
+                    assert!(!summary.unrecognized_policy_present);
+                    assert!(!summary.active_sci_fan_resolved);
+                }
+                VbiosCoolingConfig::Active { sci_fan: true } => {
+                    active_sci_count += 1;
+                    assert_eq!(summary.evidence, VbiosFanTableEvidence::Verified);
+                    assert_ne!(summary.active_cooler_mask, 0);
+                    assert_ne!(summary.active_policy_mask, 0);
+                    assert!(!summary.unrecognized_cooler_present);
+                    assert!(!summary.unrecognized_policy_present);
+                    assert!(summary.active_sci_fan_resolved);
+                }
+                VbiosCoolingConfig::Active { sci_fan: false } => {
+                    active_non_sci_count += 1;
+                    assert_eq!(summary.evidence, VbiosFanTableEvidence::Verified);
+                    assert_ne!(summary.active_cooler_mask, 0);
+                    assert_ne!(summary.active_policy_mask, 0);
+                    assert!(!summary.unrecognized_cooler_present);
+                    assert!(!summary.unrecognized_policy_present);
+                    assert!(!summary.active_sci_fan_resolved);
+                }
+                VbiosCoolingConfig::Unknown => {
+                    unknown_count += 1;
+                }
+            }
+        }
+        assert_eq!(
+            (
+                confirmed_passive_count,
+                active_sci_count,
+                active_non_sci_count,
+                unknown_count
+            ),
+            (1, 1, 1, 61)
+        );
+    }
+
+    #[test]
+    fn gv100_cooling_session_eligibility_and_teardown_ownership_matrix() {
+        // Default / UNKNOWN fails closed with zero unload requirement.
+        let def = Gv100CoolingSession::default();
+        assert_eq!(def, Gv100CoolingSession::UNKNOWN);
+        assert_eq!(def, Gv100CoolingSession::new());
+        assert_eq!(def.vbios(), VbiosCoolingConfig::Unknown);
+        assert_eq!(def.ownership(), PmuFanOwnership::NotLoaded);
+        assert!(!def.is_confirmed_passive());
+        assert!(!def.has_active_sci_fan());
+        assert!(!def.cooling_confirmed());
+        assert!(!def.requires_unload());
+        assert!(!def.bars_direct_override());
+
+        let vbios_cases = [
+            VbiosCoolingConfig::Unknown,
+            VbiosCoolingConfig::ConfirmedPassive,
+            VbiosCoolingConfig::Active { sci_fan: false },
+            VbiosCoolingConfig::Active { sci_fan: true },
+        ];
+        let load_cases = [
+            (PmuFanLoadReply::AckOk, PmuFanOwnership::Loaded),
+            (PmuFanLoadReply::Rejected(0x56), PmuFanOwnership::NotLoaded),
+            (
+                PmuFanLoadReply::Uncertain(0x8000_0065),
+                PmuFanOwnership::LoadUncertain,
+            ),
+        ];
+
+        for vbios in vbios_cases {
+            let mut base = Gv100CoolingSession::new();
+            base.set_vbios(vbios);
+            assert_eq!(
+                base.is_confirmed_passive(),
+                vbios == VbiosCoolingConfig::ConfirmedPassive
+            );
+            assert_eq!(
+                base.has_active_sci_fan(),
+                vbios == VbiosCoolingConfig::Active { sci_fan: true }
+            );
+            assert_eq!(
+                base.cooling_confirmed(),
+                vbios == VbiosCoolingConfig::ConfirmedPassive
+            );
+            assert!(!base.requires_unload());
+            assert!(!base.bars_direct_override());
+
+            for (load_reply, expected_owner) in load_cases {
+                let mut sess = base;
+                assert_eq!(sess.record_load(load_reply), expected_owner);
+                assert_eq!(sess.ownership(), expected_owner);
+                let expected_confirmed = match vbios {
+                    VbiosCoolingConfig::ConfirmedPassive => {
+                        expected_owner == PmuFanOwnership::NotLoaded
+                    }
+                    VbiosCoolingConfig::Active { sci_fan: true } => {
+                        expected_owner == PmuFanOwnership::Loaded
+                    }
+                    VbiosCoolingConfig::Unknown | VbiosCoolingConfig::Active { sci_fan: false } => {
+                        false
+                    }
+                };
+                assert_eq!(sess.cooling_confirmed(), expected_confirmed);
+                assert_eq!(sess.requires_unload(), expected_owner.is_held());
+                assert_eq!(sess.bars_direct_override(), expected_owner.is_held());
+
+                // Duplicate Rejected load never clears an already Loaded or LoadUncertain session.
+                let mut dup = sess;
+                assert_eq!(
+                    dup.record_load(PmuFanLoadReply::Rejected(0x40)),
+                    expected_owner
+                );
+                assert_eq!(dup.ownership(), expected_owner);
+
+                // Unload Rejected preserves ownership and returns Err(status).
+                let mut rej = sess;
+                assert_eq!(
+                    rej.record_unload(PmuFanLoadReply::Rejected(0x40)),
+                    Err(0x40)
+                );
+                assert_eq!(rej.ownership(), expected_owner);
+                assert_eq!(rej.requires_unload(), expected_owner.is_held());
+                assert_eq!(rej.bars_direct_override(), expected_owner.is_held());
+
+                // Unload Uncertain downgrades Loaded -> LoadUncertain (revoking confirmation)
+                // while keeping NotLoaded at NotLoaded and LoadUncertain at LoadUncertain.
+                let mut unc = sess;
+                assert_eq!(
+                    unc.record_unload(PmuFanLoadReply::Uncertain(0x8000_0065)),
+                    Err(0x8000_0065)
+                );
+                let expected_after_unc = match expected_owner {
+                    PmuFanOwnership::NotLoaded => PmuFanOwnership::NotLoaded,
+                    PmuFanOwnership::Loaded | PmuFanOwnership::LoadUncertain => {
+                        PmuFanOwnership::LoadUncertain
+                    }
+                };
+                assert_eq!(unc.ownership(), expected_after_unc);
+                assert_eq!(unc.requires_unload(), expected_after_unc.is_held());
+                assert_eq!(unc.bars_direct_override(), expected_after_unc.is_held());
+                if expected_owner.is_held() {
+                    assert!(!unc.cooling_confirmed());
+                }
+
+                // Confirmed AckOk unload clears ownership cleanly.
+                let mut ok = sess;
+                assert_eq!(ok.record_unload(PmuFanLoadReply::AckOk), Ok(()));
+                assert_eq!(ok.ownership(), PmuFanOwnership::NotLoaded);
+                assert!(!ok.requires_unload());
+                assert!(!ok.bars_direct_override());
+                assert_eq!(
+                    ok.cooling_confirmed(),
+                    vbios == VbiosCoolingConfig::ConfirmedPassive
+                );
+            }
+        }
+
+        // End-to-end Quadro GV100: F1a cached-GPIO SCI resolution (reusing RoSciBar0Io) -> F1b
+        // VBIOS summary -> real-transport FAN_LOAD timeout -> LoadUncertain -> full AckOk unload.
+        let mut bar0 = RoSciBar0Io::new(Ok(SCI_FAN_CFG0_ENABLE | 0x438), Ok(0x59));
+        let src = PwmSource::resolve_from_cached_gpio(
+            &mut bar0,
+            Some(CachedGpioPwmInput {
+                pin: SCI_FAN_GPIO_PIN,
+                out_hw_enum: 0,
+                pin_enables: Some((1, 1)),
+            }),
+        );
+        assert_eq!((bar0.sci_reads, bar0.other_reads, bar0.writes), (1, 0, 0));
+        let vbios = VbiosCoolingConfig::from_summary(VbiosFanTableSummary {
+            evidence: VbiosFanTableEvidence::Verified,
+            active_cooler_mask: 0b01,
+            unrecognized_cooler_present: false,
+            active_policy_mask: 0b01,
+            unrecognized_policy_present: false,
+            active_sci_fan_resolved: src.is_some_and(PwmSource::is_sci_fan),
+        });
+        assert_eq!(vbios, VbiosCoolingConfig::Active { sci_fan: true });
+
+        let mut quadro = Gv100CoolingSession::new();
+        quadro.set_vbios(vbios);
+        assert!(!quadro.cooling_confirmed());
+        let (mut fbq_io, mut transport) = FanFbqIo::new_ready(0x200);
+        fbq_io.timeout_checks = vec![pmu_fbq::TIMEOUT];
+        let timeout_reply = execute_pmu_fan_load(&mut transport, &mut fbq_io, true);
+        assert_eq!(
+            quadro.record_load(timeout_reply),
+            PmuFanOwnership::LoadUncertain
+        );
+        assert!(!quadro.cooling_confirmed());
+        assert!(quadro.requires_unload());
+        assert!(quadro.bars_direct_override());
+
+        fbq_io.passes = 0;
+        fbq_io.timeout_checks.clear();
+        fbq_io.replies = vec![ScheduledReply {
+            pass: 1,
+            seq_override: None,
+            flags: 0,
+            fw_status: 0,
+            reply_byte4: 0,
+        }];
+        assert_eq!(
+            quadro.record_unload(execute_pmu_fan_load(&mut transport, &mut fbq_io, false)),
+            Ok(())
+        );
+        assert!(!quadro.requires_unload());
+        assert!(!quadro.bars_direct_override());
+    }
+
+    #[test]
+    fn reclassification_invalidates_stale_ack_and_preserves_unresolved_ownership() {
+        // Complete 3x3 duplicate-load transition table over starting ownership.
+        let starts = [
+            (PmuFanLoadReply::Rejected(0x56), PmuFanOwnership::NotLoaded),
+            (PmuFanLoadReply::AckOk, PmuFanOwnership::Loaded),
+            (
+                PmuFanLoadReply::Uncertain(0x8000_0065),
+                PmuFanOwnership::LoadUncertain,
+            ),
+        ];
+        for (init_reply, init_owner) in starts {
+            for (second_reply, expected) in [
+                (PmuFanLoadReply::AckOk, PmuFanOwnership::Loaded),
+                (PmuFanLoadReply::Rejected(0x40), init_owner),
+                (
+                    PmuFanLoadReply::Uncertain(0x8000_0040),
+                    PmuFanOwnership::LoadUncertain,
+                ),
+            ] {
+                let mut sess = Gv100CoolingSession::new();
+                sess.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+                assert_eq!(sess.record_load(init_reply), init_owner);
+                assert_eq!(sess.record_load(second_reply), expected);
+                assert_eq!(sess.ownership(), expected);
+                assert_eq!(sess.requires_unload(), expected.is_held());
+                assert_eq!(sess.bars_direct_override(), expected.is_held());
+                assert_eq!(
+                    sess.cooling_confirmed(),
+                    expected == PmuFanOwnership::Loaded
+                );
+            }
+        }
+
+        // 1. Non-SCI -> SCI under existing AckOk must NOT authorize cooling until fresh AckOk.
+        let mut non_sci_to_sci = Gv100CoolingSession::new();
+        non_sci_to_sci.set_vbios(VbiosCoolingConfig::Active { sci_fan: false });
+        assert_eq!(
+            non_sci_to_sci.record_load(PmuFanLoadReply::AckOk),
+            PmuFanOwnership::Loaded
+        );
+        assert!(!non_sci_to_sci.cooling_confirmed());
+        non_sci_to_sci.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+        assert_eq!(non_sci_to_sci.ownership(), PmuFanOwnership::LoadUncertain);
+        assert!(!non_sci_to_sci.cooling_confirmed());
+        assert!(non_sci_to_sci.requires_unload());
+        assert!(non_sci_to_sci.bars_direct_override());
+        assert_eq!(
+            non_sci_to_sci.record_load(PmuFanLoadReply::AckOk),
+            PmuFanOwnership::Loaded
+        );
+        assert!(non_sci_to_sci.cooling_confirmed());
+
+        // 2. SCI -> Unknown -> SCI must NOT resurrect the stale AckOk without fresh confirmation.
+        let mut bounce = Gv100CoolingSession::new();
+        bounce.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+        assert_eq!(
+            bounce.record_load(PmuFanLoadReply::AckOk),
+            PmuFanOwnership::Loaded
+        );
+        assert!(bounce.cooling_confirmed());
+        bounce.set_vbios(VbiosCoolingConfig::Unknown);
+        assert_eq!(bounce.ownership(), PmuFanOwnership::LoadUncertain);
+        assert!(!bounce.cooling_confirmed());
+        assert!(bounce.requires_unload());
+        assert!(bounce.bars_direct_override());
+        bounce.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+        assert_eq!(bounce.ownership(), PmuFanOwnership::LoadUncertain);
+        assert!(!bounce.cooling_confirmed());
+        assert!(bounce.requires_unload());
+        assert!(bounce.bars_direct_override());
+        assert_eq!(
+            bounce.record_load(PmuFanLoadReply::AckOk),
+            PmuFanOwnership::Loaded
+        );
+        assert!(bounce.cooling_confirmed());
+
+        // 3. Unchanged classification preserves Loaded confirmation without downgrade.
+        let mut unchanged = Gv100CoolingSession::new();
+        unchanged.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+        assert_eq!(
+            unchanged.record_load(PmuFanLoadReply::AckOk),
+            PmuFanOwnership::Loaded
+        );
+        unchanged.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+        assert_eq!(unchanged.ownership(), PmuFanOwnership::Loaded);
+        assert!(unchanged.cooling_confirmed());
+        assert!(unchanged.requires_unload());
+        assert!(unchanged.bars_direct_override());
+
+        // 4. Exhaustive reclassification matrix from any held state: any change downgrades
+        //    Loaded -> LoadUncertain, preserves unload obligation & direct-override bar, and
+        //    requires confirmed AckOk unload before releasing ownership or certifying passive.
+        let all_vbios = [
+            VbiosCoolingConfig::Unknown,
+            VbiosCoolingConfig::ConfirmedPassive,
+            VbiosCoolingConfig::Active { sci_fan: false },
+            VbiosCoolingConfig::Active { sci_fan: true },
+        ];
+        for start_vbios in all_vbios {
+            for (load_reply, held_owner) in [
+                (PmuFanLoadReply::AckOk, PmuFanOwnership::Loaded),
+                (
+                    PmuFanLoadReply::Uncertain(0x8000_0065),
+                    PmuFanOwnership::LoadUncertain,
+                ),
+            ] {
+                for next_vbios in all_vbios {
+                    let mut sess = Gv100CoolingSession::new();
+                    sess.set_vbios(start_vbios);
+                    assert_eq!(sess.record_load(load_reply), held_owner);
+                    sess.set_vbios(next_vbios);
+                    let expected_owner = if next_vbios == start_vbios {
+                        held_owner
+                    } else {
+                        PmuFanOwnership::LoadUncertain
+                    };
+                    assert_eq!(sess.ownership(), expected_owner);
+                    assert!(sess.requires_unload());
+                    assert!(sess.bars_direct_override());
+                    assert_eq!(
+                        sess.cooling_confirmed(),
+                        next_vbios == VbiosCoolingConfig::Active { sci_fan: true }
+                            && expected_owner == PmuFanOwnership::Loaded
+                    );
+
+                    // Failed / ambiguous unload keeps both unload obligation and direct-override bar.
+                    assert_eq!(
+                        sess.record_unload(PmuFanLoadReply::Rejected(0x56)),
+                        Err(0x56)
+                    );
+                    assert!(sess.requires_unload());
+                    assert!(sess.bars_direct_override());
+                    assert_eq!(
+                        sess.record_unload(PmuFanLoadReply::Uncertain(0x8000_0065)),
+                        Err(0x8000_0065)
+                    );
+                    assert_eq!(sess.ownership(), PmuFanOwnership::LoadUncertain);
+                    assert!(sess.requires_unload());
+                    assert!(sess.bars_direct_override());
+                    assert!(!sess.cooling_confirmed());
+
+                    // Only confirmed AckOk unload releases ownership and lifts direct-override bar.
+                    assert_eq!(sess.record_unload(PmuFanLoadReply::AckOk), Ok(()));
+                    assert_eq!(sess.ownership(), PmuFanOwnership::NotLoaded);
+                    assert!(!sess.requires_unload());
+                    assert!(!sess.bars_direct_override());
+                    assert_eq!(
+                        sess.cooling_confirmed(),
+                        next_vbios == VbiosCoolingConfig::ConfirmedPassive
+                    );
+                }
+            }
+        }
     }
 }
