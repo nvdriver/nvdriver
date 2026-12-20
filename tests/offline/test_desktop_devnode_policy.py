@@ -515,9 +515,55 @@ class DesktopDevnodePolicy(unittest.TestCase):
             )
             self.assertNotEqual(p.returncode, 0)
 
-            # Dynamic GRUB entry ($extra) still validates modprobe.d options against the staged core.
+            # Dynamic GRUB entry ($extra) without nvidia_rs options still checks bare modprobe.d
+            # (even when another entry overrode modprobe.d back to defaults).
             p = self.run_bash(
                 old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko "/vmlinuz-6.12 ro quiet \\$extra"',
+                env=base_env,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            p = self.run_bash(
+                old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko '
+                '"/vmlinuz-6.12 ro nvidia_rs.NVreg_DeviceFileMode=0666" '
+                '"/vmlinuz-6.12 ro quiet \\$extra"',
+                env=base_env,
+            )
+            self.assertNotEqual(p.returncode, 0)
+
+            # Unevaluable GRUB entry that references nvidia_rs/nvidia-rs fails closed with a diagnostic
+            # even when modprobe.d is empty and the staged core supports NVreg_DeviceFile*.
+            (cfg_dir / "10-nv.conf").unlink()
+            for dyn_entry in (
+                '/vmlinuz-6.12 ro nvidia_rs.NVreg_DeviceFileMode=$mode',
+                '/vmlinuz-6.12 ro nvidia-rs.NVreg-DeviceFileMode="0600',
+            ):
+                p = self.run_bash(
+                    new_modinfo + f'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko {shlex.quote(dyn_entry)}',
+                    env=base_env,
+                )
+                self.assertNotEqual(p.returncode, 0, dyn_entry)
+                self.assertIn("cannot statically evaluate GRUB entry", p.stderr)
+
+            # When published entries all override modprobe.d back to defaults, an unrelated stock
+            # /proc/cmdline (without nv_rs_desktop=) does not falsely veto reload for an older core.
+            (cfg_dir / "10-nv.conf").write_text("options nvidia_rs NVreg_DeviceFileMode=0600\n", encoding="utf-8")
+            cmdline.write_text("root=/dev/sda1 quiet\n", encoding="utf-8")
+            p = self.run_bash(
+                old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko "/vmlinuz-6.12 ro nvidia_rs.NVreg_DeviceFileMode=0666 nv_rs_desktop=stage1"',
+                env=base_env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+            # With no published entries, /proc/cmdline is included only when it invokes nv_rs_desktop=.
+            cmdline.write_text("root=/dev/sda1 nvidia_rs.NVreg_DeviceFileMode=0666 nv_rs_desktop=stage1\n", encoding="utf-8")
+            p = self.run_bash(
+                old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko',
+                env=base_env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            cmdline.write_text("root=/dev/sda1 nvidia_rs.NVreg_DeviceFileMode=0666\n", encoding="utf-8")
+            p = self.run_bash(
+                old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko',
                 env=base_env,
             )
             self.assertNotEqual(p.returncode, 0)
@@ -881,7 +927,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         install_pos = reload_src.index('install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"')
         self.assertLess(reload_src.index('nv_rs_filter_saved_devfile_args "${RS_KO}"'), install_pos)
         self.assertLess(
-            reload_src.index('nv_rs_check_entry_devfile_compat --include-proc-cmdline "${RS_KO}"'),
+            reload_src.index('nv_rs_check_entry_devfile_compat "${RS_KO}" "${NV_RS_ENTRY_CMDLINES[@]}"'),
             install_pos,
         )
         self.assertLess(reload_src.index("nv_rs_check_udev_devnode_integration"), install_pos)

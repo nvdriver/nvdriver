@@ -302,8 +302,8 @@ if [ "${NV_RS_ALLOW_UNSIGNED:-0}" = 1 ]; then
         "signatures refuses them" >&2
 fi
 # Also verify staged nvidia_rs.ko supports any configured next-boot DeviceFile policy (from
-# modprobe.d, /proc/cmdline, and published GRUB entries) before signing/publishing to MOD_DIR.
-nv_rs_check_entry_devfile_compat --include-proc-cmdline "${RS_KO}" "${NV_RS_ENTRY_CMDLINES[@]}" || exit 1
+# modprobe.d and published GRUB entries) before signing/publishing to MOD_DIR.
+nv_rs_check_entry_devfile_compat "${RS_KO}" "${NV_RS_ENTRY_CMDLINES[@]}" || exit 1
 if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
     nv_rs_sign_modules "${REPO_ROOT}" "${SIGN_TARGETS[@]}"

@@ -1510,36 +1510,53 @@ nv_rs_filter_configured_devfile_args() {
 }
 
 # Verifies that staged module KO supports the effective NVreg_DeviceFile* options from
-# modprobe.d combined with each statically evaluable GRUB linux command line passed as
-# ENTRY... (plus current /proc/cmdline when --include-proc-cmdline is given, or bare
-# modprobe.d if no entry is statically evaluable). Fails closed before installing or
-# publishing boot entries that the boot hook would refuse.
-nv_rs_check_entry_devfile_compat() { # nv_rs_check_entry_devfile_compat [--include-proc-cmdline] KO [ENTRY...]
-    local include_proc=0 ko="" entry="" evaluated="" checked_any=0
+# modprobe.d combined with each published/target GRUB linux command line passed as ENTRY...
+# (refusing unevaluable entries that reference nvidia_rs/nvidia-rs options, and falling back
+# to bare modprobe.d when any entry was skipped without nvidia_rs references; when no ENTRY
+# is passed, checks modprobe.d + /proc/cmdline if the running boot uses nv_rs_desktop=, else
+# bare modprobe.d). Fails closed before signing, withdrawing entries, or publishing modules.
+nv_rs_check_entry_devfile_compat() { # nv_rs_check_entry_devfile_compat KO [ENTRY...]
+    local ko="$1" entry="" evaluated="" skipped_unmatched=0
     local -a NV_RS_GRUB_WORDS=()
     local NV_RS_GRUB_WHY=""
-    if [ "${1:-}" = "--include-proc-cmdline" ]; then
-        include_proc=1
-        shift
-    fi
-    ko="$1"
     shift
-    if [ "$include_proc" -eq 1 ]; then
-        nv_rs_collect_configured_devfile_args || return 1
+    if [ "$#" -eq 0 ]; then
+        local cmdline_file="${NV_RS_PROC_CMDLINE:-/proc/cmdline}" proc_cmdline="" tok=""
+        local -a proc_toks=()
+        if [ -r "$cmdline_file" ]; then
+            IFS= read -r proc_cmdline < "$cmdline_file" || true
+        fi
+        read -r -a proc_toks <<< "$proc_cmdline" || true
+        for tok in "${proc_toks[@]}"; do
+            case "$tok" in
+                nv_rs_desktop=*)
+                    nv_rs_collect_configured_devfile_args || return 1
+                    nv_rs_filter_configured_devfile_args "$ko" || return 1
+                    return 0
+                    ;;
+            esac
+        done
+        nv_rs_collect_configured_devfile_args --cmdline "" || return 1
         nv_rs_filter_configured_devfile_args "$ko" || return 1
-        checked_any=1
+        return 0
     fi
     for entry in "$@"; do
         NV_RS_GRUB_WORDS=()
         NV_RS_GRUB_WHY=""
-        if nv_rs_grub_words "$entry"; then
-            evaluated="$(nv_rs_grub_loader_cmdline "${NV_RS_GRUB_WORDS[@]}")"
-            nv_rs_collect_configured_devfile_args --cmdline "$evaluated" || return 1
-            nv_rs_filter_configured_devfile_args "$ko" || return 1
-            checked_any=1
+        if ! nv_rs_grub_words "$entry"; then
+            case "${entry//-/_}" in
+                *nvidia_rs*)
+                    echo "error: cannot statically evaluate GRUB entry (${NV_RS_GRUB_WHY}) containing nvidia_rs options; cannot verify NVreg_DeviceFile* compatibility" >&2
+                    return 1 ;;
+            esac
+            skipped_unmatched=1
+            continue
         fi
+        evaluated="$(nv_rs_grub_loader_cmdline "${NV_RS_GRUB_WORDS[@]}")"
+        nv_rs_collect_configured_devfile_args --cmdline "$evaluated" || return 1
+        nv_rs_filter_configured_devfile_args "$ko" || return 1
     done
-    if [ "$checked_any" -eq 0 ]; then
+    if [ "$skipped_unmatched" -eq 1 ]; then
         nv_rs_collect_configured_devfile_args --cmdline "" || return 1
         nv_rs_filter_configured_devfile_args "$ko" || return 1
     fi
