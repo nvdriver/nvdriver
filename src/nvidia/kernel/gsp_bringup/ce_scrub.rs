@@ -9,7 +9,7 @@
 use super::GSP_SESSIONS;
 use super::DmaBuffer;
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-use super::{GspPciHost, GspQueueDma, GspWorkspace, LiveGspSession};
+use super::{GspPciHost, GspWorkspace, LiveGspSession};
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 use crate::dma::LinuxDma;
 use crate::kernel_vec::KernelVec;
@@ -1388,21 +1388,7 @@ fn send_scrub_client_free(
     if session.pci.is_null() {
         return NvStatus(0x28);
     }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
-        _ => None,
-    };
-    let mut host = GspPciHost {
-        pci: session.pci,
-        reg_save_area: [0; 8],
-        queue,
-    };
-    match session.engine.rm_free_staged(
-        &mut host,
+    match session.rm_free_staged(
         &mut ws.cmdq,
         &mut ws.msgq,
         &mut ws.scratch,
@@ -1435,7 +1421,11 @@ pub(crate) fn abort_scrub_ce_setup(
     } else {
         true
     };
-    let mut dma_opt = session.dma.as_mut();
+    let mut dma_opt = if let Some(ref mut rt) = session.ga102_runtime {
+        rt.dma_mut()
+    } else {
+        session.dma.as_deref_mut()
+    };
     let _ = abort_scrub_ce_setup_with(
         &mut session.ce_scrub,
         has_client,
@@ -1462,7 +1452,11 @@ pub(crate) fn stop_and_retire_scrub_ce(
     } else {
         NvStatus::OK
     };
-    let mut dma_opt = session.dma.as_mut();
+    let mut dma_opt = if let Some(ref mut rt) = session.ga102_runtime {
+        rt.dma_mut()
+    } else {
+        session.dma.as_deref_mut()
+    };
     stop_and_retire_scrub_ce_with(
         &mut session.ce_scrub,
         &mut ws.ce_scrub.async_scrubs,
@@ -1478,7 +1472,6 @@ pub(crate) fn stop_and_retire_scrub_ce(
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
 struct LiveScrubCeIo<'a> {
     pci: *mut core::ffi::c_void,
-    dma: *mut Option<super::NativeDma>,
     ctrl: *const Option<DmaBuffer>,
     session: *mut LiveGspSession,
     ws_full: *mut GspWorkspace,
@@ -1490,7 +1483,6 @@ impl LiveScrubCeIo<'_> {
     unsafe fn from_raw(session: *mut LiveGspSession, ws_full: *mut GspWorkspace) -> Self {
         Self {
             pci: unsafe { (*session).pci },
-            dma: unsafe { &mut (*session).dma },
             ctrl: unsafe { &(*session).ce_scrub.scrub_ce.ctrl_dma },
             session,
             ws_full,
@@ -1499,7 +1491,7 @@ impl LiveScrubCeIo<'_> {
     }
 
     fn dma_and_ctrl(&mut self) -> Option<(&mut LinuxDma, &DmaBuffer)> {
-        let dma = unsafe { (*self.dma).as_deref_mut() }?;
+        let dma = unsafe { (*self.session).dma_mut() }?;
         let ctrl = unsafe { (*self.ctrl).as_ref() }?;
         Some((dma, ctrl))
     }

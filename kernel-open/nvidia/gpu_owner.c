@@ -1558,6 +1558,13 @@ int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci)
     return 0;
 }
 
+bool nv_rs_is_runtime_worker(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    return owner && READ_ONCE(owner->runtime_task) == current;
+}
+
 /* Sleeps the dedicated runtime kthread until runtime_stop_req is set, without
  * acquiring or releasing rm_api or gsp_sessions_lock. Direct VFS opens return
  * immediately. */
