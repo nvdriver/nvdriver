@@ -13012,9 +13012,11 @@ impl LiveEnginePool {
     ///
     /// GV100 HSHUB_CONFIG0 bit `16 + peer` selects NVLink (0) or PCIe (1) per peer, and
     /// HSHUB_CONFIG1/2 hold the four link-mask bytes for peers 0..3 / 4..7. Stock's
-    /// `0xfff00000` layout (peers 0..3 NVLink, 4..7 PCIe) is its 4+4 assignment, not a
-    /// four-slot NVLink limit, so all eight slots stay available to both route classes and
-    /// the route is programmed explicitly from a checked snapshot.
+    /// `0xfff00000` layout puts NVLink peers in slots 0..3 and PCIe peers in slots 4..7;
+    /// the same split is kept here (a GV100 has at most four NVLink peers: the three in
+    /// its clique plus the one cross-clique link) so a PCIe pair can never take a slot
+    /// whose boot link mask routes it over NVLink. The route is still programmed
+    /// explicitly from a checked snapshot.
     #[inline(never)]
     pub fn setup_p2p_mailbox(
         &mut self,
@@ -13106,14 +13108,19 @@ impl LiveEnginePool {
                 (peer_a, peer_b, false)
             }
             None => {
-                let peer_a = self.engines[idx_a]
-                    .p2p_peers
-                    .iter()
-                    .position(|s| s.remote_gpu_id == 0)?;
-                let peer_b = self.engines[idx_b]
-                    .p2p_peers
-                    .iter()
-                    .position(|s| s.remote_gpu_id == 0)?;
+                let (slot_lo, slot_hi) = if use_nvlink {
+                    (0usize, 4usize)
+                } else {
+                    (4usize, 8usize)
+                };
+                let peer_a = slot_lo
+                    + self.engines[idx_a].p2p_peers[slot_lo..slot_hi]
+                        .iter()
+                        .position(|s| s.remote_gpu_id == 0)?;
+                let peer_b = slot_lo
+                    + self.engines[idx_b].p2p_peers[slot_lo..slot_hi]
+                        .iter()
+                        .position(|s| s.remote_gpu_id == 0)?;
                 (peer_a, peer_b, true)
             }
         };
@@ -26885,36 +26892,36 @@ mod tests {
 
         assert_eq!(
             pool.setup_p2p_mailbox(21, 0x1000, 0x2000, 22, 0x3000, 0x4000),
-            Some((0, 0, 1))
+            Some((4, 4, 1))
         );
-        let slot = pool.engines[0].p2p_peers[0];
+        let slot = pool.engines[0].p2p_peers[4];
         assert_eq!(slot.remote_gpu_id, 22);
         assert_eq!(slot.refcount, 1);
         assert!(!slot.is_nvlink);
         assert_eq!(slot.generation, 1);
-        assert_eq!(pool.peer_id_for(21, 22), Some(0));
-        assert_eq!(pool.peer_id_for(22, 21), Some(0));
+        assert_eq!(pool.peer_id_for(21, 22), Some(4));
+        assert_eq!(pool.peer_id_for(22, 21), Some(4));
         mock.with(|m| {
             let c0 = *m.plain_regs.get(&0x001f_bc00).unwrap();
-            let c1 = *m.plain_regs.get(&0x001f_bc04).unwrap();
-            assert_eq!(c0 & (1 << 16), 1 << 16, "slot 0 must route over PCIe");
-            assert_eq!(c1 & 0xff, 0, "slot 0 NVLink mask must be cleared");
+            let c2 = *m.plain_regs.get(&0x001f_bc08).unwrap();
+            assert_eq!(c0 & (1 << 20), 1 << 20, "slot 4 must route over PCIe");
+            assert_eq!(c2 & 0xff, 0, "slot 4 NVLink mask must be cleared");
         });
 
         // Corrupt the published route, then re-acquire: setup must reprogram and confirm
         // before returning, rather than trusting the cached slot.
         mock.with(|m| {
             let c0 = m.plain_regs.get_mut(&0x001f_bc00).unwrap();
-            *c0 &= !(1 << 16);
+            *c0 &= !(1 << 20);
         });
         assert_eq!(pool.peer_id_for(21, 22), None);
         assert_eq!(
             pool.setup_p2p_mailbox(21, 0x1000, 0x2000, 22, 0x3000, 0x4000),
-            Some((0, 0, 1))
+            Some((4, 4, 1))
         );
-        assert_eq!(pool.engines[0].p2p_peers[0].refcount, 2);
-        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 2);
-        assert_eq!(pool.peer_id_for(21, 22), Some(0));
+        assert_eq!(pool.engines[0].p2p_peers[4].refcount, 2);
+        assert_eq!(pool.engines[1].p2p_peers[4].refcount, 2);
+        assert_eq!(pool.peer_id_for(21, 22), Some(4));
         set_mock_runtime_hshub_update(None);
     }
 
@@ -26925,14 +26932,14 @@ mod tests {
         set_mock_runtime_hshub_update(Some(-19));
         let mut pool = hshub_pool(&mock, 31, 32);
 
-        // Snapshot reads succeed, but the post-program CONFIG0 readback keeps the stock
-        // NVLink bit for slot 0, so direct fallback cannot confirm the PCIe route.
+        // Snapshot reads succeed, but the post-program CONFIG0 readback keeps bit 20
+        // clear (NVLink) for slot 4, so direct fallback cannot confirm the PCIe route.
         mock.with(|m| {
             let q = m.read_seq.entry(0x001f_bc00).or_default();
-            q.push_back(0xfff0_0000); // GPU A snapshot
-            q.push_back(0xfff0_0000); // GPU B snapshot
-            q.push_back(0xfff0_0000); // GPU A confirmation
-            q.push_back(0xfff0_0000);
+            q.push_back(0xffe0_0000); // GPU A snapshot
+            q.push_back(0xffe0_0000); // GPU B snapshot
+            q.push_back(0xffe0_0000); // GPU A confirmation
+            q.push_back(0xffe0_0000);
         });
         assert_eq!(pool.setup_p2p_mailbox(31, 0x1000, 0x2000, 32, 0x3000, 0x4000), None);
         assert!(pool.engines[0].p2p_peers.iter().all(|s| s.remote_gpu_id == 0));
@@ -26942,12 +26949,13 @@ mod tests {
     }
 
     #[test]
-    fn gv100_p2p_nvlink_capacity_uses_slots_beyond_three() {
+    fn gv100_p2p_slot_split_nvlink_0_3_pcie_4_7() {
         let mock = MockPraminGuard::install();
         install_hshub_stock_regs(&mock);
         set_mock_runtime_hshub_update(Some(-19));
         let mut pool = hshub_pool(&mock, 41, 42);
-        // Fill slots 0..3 on both endpoints, then request a fifth NVLink peer.
+        // Fill slots 0..3 with NVLink peers on both endpoints: a fifth NVLink peer is refused
+        // (a GV100 has at most four NVLink peers; slots 4..7 are PCIe).
         for peer in 0..4 {
             pool.engines[0].p2p_peers[peer] = P2pPeerSlot {
                 remote_gpu_id: 100 + peer as u32,
@@ -26971,19 +26979,19 @@ mod tests {
 
         assert_eq!(
             pool.setup_p2p_mailbox(41, 0x1000, 0x2000, 42, 0x3000, 0x4000),
+            None,
+            "a fifth NVLink peer has no slot"
+        );
+
+        // PCIe pair: no NVLink links -> slots 4..7.
+        let mut pcie = hshub_pool(&mock, 43, 44);
+        assert_eq!(
+            pcie.setup_p2p_mailbox(43, 0x1000, 0x2000, 44, 0x3000, 0x4000),
             Some((4, 4, 1))
         );
-        let slot = pool.engines[0].p2p_peers[4];
-        assert!(slot.is_nvlink);
-        assert_eq!(slot.remote_gpu_id, 42);
-        assert_eq!(pool.peer_id_for(41, 42), Some(4));
         mock.with(|m| {
             let c0 = *m.plain_regs.get(&0x001f_bc00).unwrap();
-            let c2 = *m.plain_regs.get(&0x001f_bc08).unwrap();
-            let ltcs = *m.plain_regs.get(&0x001f_bc20).unwrap();
-            assert_eq!(c0 & (1 << 20), 0, "slot 4 must route over NVLink");
-            assert_eq!(c2 & 0xff, 1, "slot 4 must carry the active NVLink mask");
-            assert_eq!(ltcs & (1 << 20), 1 << 20);
+            assert_eq!(c0 & (1 << 20), 1 << 20, "slot 4 must route over PCIe");
         });
         set_mock_runtime_hshub_update(None);
     }
@@ -26996,7 +27004,7 @@ mod tests {
         let mut pool = hshub_pool(&mock, 51, 52);
         assert_eq!(
             pool.setup_p2p_mailbox(51, 0x1000, 0x2000, 52, 0x3000, 0x4000),
-            Some((0, 0, 1))
+            Some((4, 4, 1))
         );
 
         // Simulate endpoint 52 deactivating and clearing only its own slots: 51 keeps an
@@ -27009,13 +27017,13 @@ mod tests {
         pool.engines[1].active = true;
         assert_eq!(
             pool.setup_p2p_mailbox(51, 0x1000, 0x2000, 52, 0x3000, 0x4000),
-            Some((0, 0, 2))
+            Some((4, 4, 2))
         );
-        assert_eq!(pool.engines[0].p2p_peers[0].remote_gpu_id, 52);
-        assert_eq!(pool.engines[1].p2p_peers[0].remote_gpu_id, 51);
-        assert_eq!(pool.engines[0].p2p_peers[0].refcount, 1);
-        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 1);
-        assert_eq!(pool.peer_id_for(51, 52), Some(0));
+        assert_eq!(pool.engines[0].p2p_peers[4].remote_gpu_id, 52);
+        assert_eq!(pool.engines[1].p2p_peers[4].remote_gpu_id, 51);
+        assert_eq!(pool.engines[0].p2p_peers[4].refcount, 1);
+        assert_eq!(pool.engines[1].p2p_peers[4].refcount, 1);
+        assert_eq!(pool.peer_id_for(51, 52), Some(4));
         set_mock_runtime_hshub_update(None);
     }
 
@@ -27040,14 +27048,14 @@ mod tests {
 
         // Releasing the old owner must not decrement the replacement pair.
         pool.teardown_p2p_mailbox(61, 62, first_generation);
-        assert_eq!(pool.engines[0].p2p_peers[0].refcount, 1);
-        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 1);
-        assert_eq!(pool.peer_id_for(61, 62), Some(0));
+        assert_eq!(pool.engines[0].p2p_peers[4].refcount, 1);
+        assert_eq!(pool.engines[1].p2p_peers[4].refcount, 1);
+        assert_eq!(pool.peer_id_for(61, 62), Some(4));
 
         // The current owner releases the replacement normally.
         pool.teardown_p2p_mailbox(61, 62, replacement_generation);
-        assert_eq!(pool.engines[0].p2p_peers[0].refcount, 0);
-        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 0);
+        assert_eq!(pool.engines[0].p2p_peers[4].refcount, 0);
+        assert_eq!(pool.engines[1].p2p_peers[4].refcount, 0);
         assert_eq!(pool.peer_id_for(61, 62), None);
         set_mock_runtime_hshub_update(None);
     }
