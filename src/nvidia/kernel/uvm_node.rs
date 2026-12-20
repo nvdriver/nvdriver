@@ -5173,6 +5173,8 @@ impl FaultPageMapper for ManagedFaultMapper {
 /// One R620 replayable buffer registered with GSP-RM (`on`) or unregistered (`uvm_r620`): the fault poll worker
 /// (`uvm_node.c`) keeps running while any is, whatever the legacy fault rings ask of it.
 pub(crate) fn fault_poll_r620(on: bool) {
+    // SAFETY: a plain `bool`; the C side counts registrations under `nv_rs_uvm_fault_poll_mutex` and only (re)arms or
+    // stops the poll worker. It sleeps on that mutex, so callers are in process context (link and teardown are).
     unsafe { nv_rs_uvm_fault_poll_r620(on) };
 }
 

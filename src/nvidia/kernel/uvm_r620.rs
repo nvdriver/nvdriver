@@ -79,6 +79,8 @@ impl BufferIo for Buffer<'_> {
         let r = &mut self.g.uvm_r620;
         let mut token = 0u64;
         let bytes = u64::from(pages) << 12;
+        // SAFETY: `token` is a live, writable `u64` for the call, the only pointer passed; the allocator writes it
+        // only on success.
         if unsafe {
             nv_rs_rmapi_os_alloc_pages(u64::from(pages), 0x1000, false, MEMORY_CACHED, &mut token)
         } != 0
@@ -86,7 +88,10 @@ impl BufferIo for Buffer<'_> {
             return Err(ENOMEM);
         }
         r.token = token;
+        // SAFETY: plain values; `token` is the allocation just made and `bytes` its size, which the call checks against
+        // the allocation (an unknown token or a larger size is refused).
         let cpu = if unsafe { nv_rs_rmapi_os_kernel_map(token, bytes) } == 0 {
+            // SAFETY: looks the token up under the allocator's lock and returns its kernel mapping, NULL without one.
             (unsafe { nv_rs_rmapi_os_kernel_address(token) }) as *mut u32
         } else {
             ptr::null_mut()
@@ -100,12 +105,15 @@ impl BufferIo for Buffer<'_> {
         // channel's buffer (`ga10x_kchan`): pinned before the first DMA mapping (`page_dma`, the registration's PTEs),
         // a bounced or non-coherent mapping is then refused and the registration fails with the pages freed. The pin
         // goes with the pages (`nv_rs_rmapi_alloc_destroy`).
+        // SAFETY: plain values; the range `[0, bytes)` is the whole allocation `token` names.
         if unsafe { nv_rs_rmapi_os_mem_pin_atomic(self.g.gpu_id, token, 0, bytes) } != 0 {
             self.free_pages();
             return Err(EOPNOTSUPP);
         }
         // `kgmmuFaultBufferAlloc` zeroes the buffer: no entry is valid before the GPU writes one
         for i in 0..(bytes / 4) as usize {
+            // SAFETY: `cpu` is the non-null, page-aligned kernel mapping of the whole `bytes`-long allocation, so word
+            // `i < bytes / 4` is in bounds and aligned; volatile because the GPU writes the same memory.
             unsafe { ptr::write_volatile(cpu.add(i), 0) };
         }
         let r = &mut self.g.uvm_r620;
@@ -116,6 +124,8 @@ impl BufferIo for Buffer<'_> {
 
     fn page_dma(&mut self, index: u32) -> Option<u64> {
         let mut dma = 0u64;
+        // SAFETY: `dma` is a live, writable `u64` for the call; the token is this buffer's allocation (0 or an
+        // out-of-range page index is refused by the call).
         let st = unsafe {
             nv_rs_rmapi_os_page_dma(
                 self.g.gpu_id,
@@ -130,6 +140,8 @@ impl BufferIo for Buffer<'_> {
     fn free_pages(&mut self) {
         let r = &mut self.g.uvm_r620;
         if r.token != 0 {
+            // SAFETY: a non-zero `r.token` is the allocation this buffer owns; it and the mapping `r.cpu` into it are
+            // cleared right below, so neither is used after the free.
             unsafe { nv_rs_rmapi_os_free_pages(r.token) };
         }
         (r.token, r.cpu, r.bytes) = (0, ptr::null_mut(), 0);
@@ -154,6 +166,7 @@ impl Hw<'_> {
         if r.cpu.is_null() || (at + 1) * 4 > r.bytes as usize {
             return ptr::null_mut();
         }
+        // SAFETY: `r.cpu` is the non-null mapping of `r.bytes` bytes, and word `at` ends within it (checked above).
         unsafe { r.cpu.add(at) }
     }
 
@@ -190,6 +203,8 @@ impl FaultHw for Hw<'_> {
 
     fn entry_is_valid(&mut self, index: u32) -> bool {
         let p = self.word(index, 7);
+        // SAFETY: `word` returns null or an in-bounds, aligned word of the live buffer mapping; volatile because the
+        // GPU writes the packets.
         let valid = !p.is_null() && unsafe { ptr::read_volatile(p) } & (1 << 31) != 0;
         // `smp_mb__after_atomic`: the packet is read after its VALID bit
         fence(Ordering::Acquire);
@@ -201,6 +216,7 @@ impl FaultHw for Hw<'_> {
         for (i, v) in w.iter_mut().enumerate() {
             let p = self.word(index, i as u32);
             if !p.is_null() {
+                // SAFETY: a non-null `word` result is an in-bounds, aligned word of the live buffer mapping.
                 *v = unsafe { ptr::read_volatile(p) };
             }
         }
@@ -210,6 +226,7 @@ impl FaultHw for Hw<'_> {
     fn clear_valid(&mut self, index: u32) {
         let p = self.word(index, 7);
         if !p.is_null() {
+            // SAFETY: a non-null `word` result is an in-bounds, aligned word of the live buffer mapping.
             unsafe { ptr::write_volatile(p, ptr::read_volatile(p) & !(1 << 31)) };
         }
     }
@@ -285,6 +302,7 @@ impl ServiceIo for Hw<'_> {
 }
 
 fn mode() -> u32 {
+    // SAFETY: no arguments; returns the `uvm_r620_faults` module parameter (ga10x_adapter.c).
     rf::faults_mode(unsafe { nv_rs_uvm_r620_faults_param() })
 }
 
@@ -339,7 +357,7 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
         );
         return;
     };
-    // Safety: ServiceState and Work are valid all-zero (r620_service).
+    // SAFETY: ServiceState and Work are valid all-zero (r620_service).
     let Some(svc) = (unsafe { Heap::<Service>::zeroed() }) else {
         g.uvm_r620.failed = true;
         return;
@@ -381,6 +399,8 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
     // the release's `is_fatal` rule; without a driver profile (580.178.04) it is 615's: a fatal type is fatal on a
     // prefetch too (580 uvm_gpu_replayable_faults.c:922)
     ctx.prefetch_fatal = nv_rs_core::profile::active().is_none_or(|p| p.uvm_faults.prefetch_fatal);
+    // SAFETY: `svc` came from `into_raw` of the live `Heap<Service>` above and is not yet published (`r.svc`), so this
+    // is its only user.
     unsafe { (*svc).st = ServiceState::new(geo.max_faults, ctx) };
     let r = &mut g.uvm_r620;
     r.gsp_holds = true;
@@ -392,6 +412,8 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
             spins: SPIN_BUDGET,
         },
         &lock,
+        // SAFETY: `svc` is this GPU's live `Service`, a heap allocation of its own (not borrowed through `g`); link
+        // runs under the RM API node lock, which the poll worker and teardown also hold, so this borrow is unique.
         unsafe { &mut (*svc).st },
     );
     ga10x_gsp::note(
@@ -416,6 +438,9 @@ pub(crate) fn poll_all() -> u32 {
             return;
         }
         let lock = ServiceLock::taken();
+        // SAFETY: a non-null `svc` is the live `Service` of an ACTIVE GPU, a heap allocation of its own (not borrowed
+        // through `g`). The pass runs under the RM API node lock; teardown (`end`) takes the GPU out of ACTIVE under
+        // the same lock before `unlink` / `abandon` null `svc` and free it, so nothing else uses it meanwhile.
         let svc = unsafe { &mut *svc };
         let pass = rs::service_pass(
             &mut Hw {
@@ -459,6 +484,8 @@ pub(crate) fn unlink(g: &mut Ga10xGpu) {
                 spins: SPIN_BUDGET,
             },
             &lock,
+            // SAFETY: a non-null `svc` is this GPU's live `Service`, a heap allocation of its own; teardown runs under
+            // the RM API node lock with the GPU out of ACTIVE, so the poll pass cannot use it at the same time.
             unsafe { &mut (*svc).st },
         );
     }
@@ -487,6 +514,7 @@ pub(crate) fn unlink(g: &mut Ga10xGpu) {
     r.svc = ptr::null_mut();
     r.failed = false;
     if !svc.is_null() {
+        // SAFETY: `svc` came from `Heap::into_raw` in `link`; `r.svc` was nulled above, so it is not used again.
         drop(unsafe { Heap::from_raw(svc) });
         // this buffer no longer needs the fault poll worker
         crate::uvm_node::fault_poll_r620(false);
@@ -509,6 +537,9 @@ pub(crate) fn after_gsp_stop(g: &mut Ga10xGpu) {
 pub(crate) fn abandon(g: &mut Ga10xGpu) {
     let r = &mut g.uvm_r620;
     if r.gsp_holds && r.token != 0 {
+        // SAFETY: plain values; `r.token` is this buffer's live allocation, unpinned and then handed to the registry's
+        // abandoned pages (still allocated and DMA-mapped); it and `r.cpu` are cleared right below, so neither is used
+        // again here.
         unsafe {
             nv_rs_rmapi_os_mem_unpin_atomic(r.token);
             nv_rs_rmapi_os_abandon_pages(r.token);
@@ -519,6 +550,7 @@ pub(crate) fn abandon(g: &mut Ga10xGpu) {
     let svc = r.svc;
     r.svc = ptr::null_mut();
     if !svc.is_null() {
+        // SAFETY: `svc` came from `Heap::into_raw` in `link`; `r.svc` was nulled above, so it is not used again.
         drop(unsafe { Heap::from_raw(svc) });
         crate::uvm_node::fault_poll_r620(false);
     }
