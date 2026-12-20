@@ -605,3 +605,25 @@ constant across polls, and PFIFO enable registers 0x2208/0x220c/0x2210/0x40104 r
 golden-channel/runlist bring-up territory (R5 step 7; pending upstream fixes R3 #1184/#1185/
 #1613), not the PMU bootstrap. The PMU contract is now observed end-to-end (stub copies,
 walker, init chain, INIT post); it is still not called complete for the channel path.
+
+### Phase 2h addendum — R3 backport landed, channel stall unchanged (2026-12-20 19:19)
+
+Backported from master onto `gm204-on-pr858` (cherry-picks verified not ancestors):
+#1184 `cd5598d2` → `535636de` (Maxwell TLB invalidate waits PRI_FIFO_SPACE, then polls
+0x100c80 bit15 SET; local duplicate const replaced by upstream
+`MMU_CTRL_PRI_FIFO_EMPTY`), #1185 `95f867ad` → `c4f089ed` (GM10x/GM20x VA spaces 40-bit;
+upstream `mirrored_flag_removed_in_620_profiles` test dropped — 620-profile FLAG_MIRRORED
+behavior absent here; all other vaspace tests pass), #1613 `282595ed` → `1f72e913`
+(channel handle 0 = device default space, 40-bit limit; only `address_limits` field taken
+from TestEngine, `huge_pages: false` fix for this branch's VideoRegion). Targeted tests:
+vaspace 13/13, channel_limit, channel 181/181. `make modules` + check_kernel_module pass
+(stack 1016).
+
+Cold run 19:19 (module `2026-12-20-1913`, sha256 2fb4f748…): PMU path identical and green
+(prepare 253=1, fuse marks 254=0/255=0x0a, INIT 106=0x973c9700, replies 100/101/102 OK,
+FECS size 108=0x44700). cu_smoke still loops `0x20801702` (44 polls) and is killed rc=137;
+service diagnostics unchanged: GP_PUT (userd+0x8c) = 0x19, GP_GET (userd+0x88) = 1 frozen;
+PFIFO enable regs 0x2208/0x220c/0x2210/0x40104 still read the `0xbad00200` guard sentinel.
+R3 fixes are correct to carry but do not move the channel stall; the remaining blocker is
+golden channel/runlist bring-up (R5 step 7), with the sentinel reads suggesting the BAR0
+guard is not serving the PFIFO enable window on GM204.
