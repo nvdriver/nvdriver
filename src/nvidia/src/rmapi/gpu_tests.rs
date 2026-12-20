@@ -17794,6 +17794,7 @@ mod pr10_tests {
         scrub_calls: Vec<(u32, u64, u64)>,
         p2p_required: bool,
         p2p_setup_calls: usize,
+        p2p_teardowns: usize,
     }
 
     impl Engine for DefaultContractEngine {
@@ -17955,13 +17956,17 @@ mod pr10_tests {
             _gpu_b: u32,
             _bar0_b: u64,
             _bar1_b: u64,
-        ) -> Option<(u8, u8)> {
+        ) -> Option<(u8, u8, u64)> {
             self.p2p_setup_calls += 1;
             None
         }
 
-        fn p2p_mailbox_required(&self) -> bool {
+        fn p2p_mailbox_required(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
             self.p2p_required
+        }
+
+        fn p2p_mailbox_teardown(&mut self, _gpu_a: u32, _gpu_b: u32, _generation: u64) {
+            self.p2p_teardowns += 1;
         }
     }
 
@@ -17990,12 +17995,13 @@ mod pr10_tests {
             p2p_required: true,
             ..Default::default()
         };
-        let mut alloc = |node: &mut ControlNode<8, 64>,
-                         root: u32,
-                         parent: u32,
-                         new: u32,
-                         class: u32,
-                         params: &mut [u8]|
+        let alloc = |node: &mut ControlNode<8, 64>,
+                     engine: &mut DefaultContractEngine,
+                     root: u32,
+                     parent: u32,
+                     new: u32,
+                     class: u32,
+                     params: &mut [u8]|
          -> (u32, u32) {
             let mut top = [0u8; 0x30];
             top[0..4].copy_from_slice(&root.to_le_bytes());
@@ -18007,7 +18013,7 @@ mod pr10_tests {
             let mut writes = UserWrites::default();
             let _ = node.execute_full(
                 &mut NoOs,
-                &mut engine,
+                engine,
                 &call(escape::RM_ALLOC),
                 &mut top,
                 params,
@@ -18020,23 +18026,42 @@ mod pr10_tests {
             )
         };
 
-        let (st, client) = alloc(&mut node, 0, 0, 0, 0x41, &mut [0u8; 4]);
+        let (st, client) = alloc(&mut node, &mut engine, 0, 0, 0, 0x41, &mut [0u8; 4]);
         assert_eq!(st, 0);
         let mut dev0 = [0u8; 56];
         dev0[0..4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(
-            alloc(&mut node, client, client, 0xd0, CLASS_DEVICE, &mut dev0).0,
+            alloc(
+                &mut node,
+                &mut engine,
+                client,
+                client,
+                0xd0,
+                CLASS_DEVICE,
+                &mut dev0
+            )
+            .0,
             0
         );
         let mut dev1 = [0u8; 56];
         dev1[0..4].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(
-            alloc(&mut node, client, client, 0xd1, CLASS_DEVICE, &mut dev1).0,
+            alloc(
+                &mut node,
+                &mut engine,
+                client,
+                client,
+                0xd1,
+                CLASS_DEVICE,
+                &mut dev1
+            )
+            .0,
             0
         );
         assert_eq!(
             alloc(
                 &mut node,
+                &mut engine,
                 client,
                 0xd0,
                 0x50,
@@ -18049,6 +18074,7 @@ mod pr10_tests {
         assert_eq!(
             alloc(
                 &mut node,
+                &mut engine,
                 client,
                 0xd1,
                 0x51,
@@ -18067,12 +18093,45 @@ mod pr10_tests {
         let gpu_a = node.classes.find(client, 0x50).unwrap().gpu_id;
         let gpu_b = node.classes.find(client, 0x51).unwrap().gpu_id;
         assert_ne!(gpu_a, gpu_b, "subdevices must map to distinct GPUs");
-        let (st, _) = alloc(&mut node, client, client, 0x5001, CLASS_P2P, &mut p2p);
+        let (st, _) = alloc(
+            &mut node,
+            &mut engine,
+            client,
+            client,
+            0x5001,
+            CLASS_P2P,
+            &mut p2p,
+        );
         assert_eq!(engine.p2p_setup_calls, 1);
-        assert!(engine.p2p_mailbox_required());
+        assert!(engine.p2p_mailbox_required(gpu_a, gpu_b));
         assert_eq!(st, status::NOT_SUPPORTED.0);
         assert!(node.classes.find(client, 0x5001).is_none());
         assert!(node.server.resource_meta(client, 0x5001).is_none());
+        assert_eq!(engine.p2p_teardowns, 0);
+
+        // A pair using the optional/direct BAR1 transport (GA10x or mixed) keeps the
+        // previous allocation contract: success with zero mailbox masks.
+        engine.p2p_required = false;
+        let mut p2p_opt = [0u8; 72];
+        p2p_opt[0..4].copy_from_slice(&0x50u32.to_le_bytes());
+        p2p_opt[4..8].copy_from_slice(&0x51u32.to_le_bytes());
+        p2p_opt[8..12].copy_from_slice(&1u32.to_le_bytes());
+        p2p_opt[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let (st, _) = alloc(
+            &mut node,
+            &mut engine,
+            client,
+            client,
+            0x5002,
+            CLASS_P2P,
+            &mut p2p_opt,
+        );
+        assert_eq!(st, 0);
+        assert_eq!(engine.p2p_setup_calls, 2);
+        assert_eq!(u32::from_le_bytes(p2p_opt[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(p2p_opt[12..16].try_into().unwrap()), 0);
+        assert!(node.classes.find(client, 0x5002).is_some());
+        assert_eq!(engine.p2p_teardowns, 0);
     }
 
     #[test]
