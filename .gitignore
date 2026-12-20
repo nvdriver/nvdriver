@@ -37,3 +37,7 @@ __pycache__/
 /captures/*.stdout
 /captures/*.stderr
 reports/ac-unplug-stock/
+
+# nix build output links
+/result
+/result-*

@@ -61,6 +61,12 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
     wait "$pid"
 }
 
+refuse_where_bind_units_own_the_aliases() { # CONCLUSION
+    sh tools/bind_units_gate.sh "$1" \
+        "A stock capture round trip is not supported where the NixOS nvdriver-bind@ units own the aliases." ||
+        exit 1
+}
+
 case "${1:-}" in
 swap)
     [ "$#" -eq 1 ] || { echo "usage: $0 swap"; exit 2; }
@@ -75,6 +81,7 @@ swap)
         [ -e "$d" ] || continue
         [ "${d##*/}" = "$CAPTURE_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}"; exit 2; }
     done
+    refuse_where_bind_units_own_the_aliases "no swap attempted"
     [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre || exit 1
     for m in nvidia.ko nvidia-uvm.ko; do
         [ -f "$STOCK_SRC/$m" ] || { echo "missing $STOCK_SRC/$m"; exit 2; }
@@ -202,6 +209,7 @@ restore)
         *) echo "refusing: invalid NV_RS_CAPTURE_BDF=$NV_RS_CAPTURE_BDF"; exit 2 ;;
         esac
     fi
+    refuse_where_bind_units_own_the_aliases "no restore attempted"
     # Prepare memory on every restore, including retries with a loaded core.
     sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
     # On a restore retry the replacement may already own the device aliases
@@ -221,7 +229,7 @@ restore)
     reload_rc=0
     # Reloading nvidia_rs needs tools/dev_reload.sh (development-mode tooling, separate PR).
     if [ -f tools/dev_reload.sh ]; then
-        NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh || reload_rc=$?
+        NV_RS_BIND_UNITS_GATE=$$ NV_RS_DEV_RELOAD_BDF=${NV_RS_CAPTURE_BDF:-} sh tools/dev_reload.sh || reload_rc=$?
         # Only exit 3 confirms that this invocation reached replacement.
         if [ "$reload_rc" -ne 0 ] &&
            { [ "$reload_rc" -ne 3 ] ||

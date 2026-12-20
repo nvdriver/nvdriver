@@ -12,6 +12,9 @@
 # unbinds the GPU from nvidia_rs (the driver's own remove/teardown path) and then rmmods.
 # Only pci_target and runtime_engines are defaulted (modprobe.d is not read); pass overrides as
 # arguments, with or without a leading module path. An enabled UVM sysfs alias is carried over.
+# Where the NixOS module's nvdriver-bind@ units are installed it refuses before it changes anything.
+# The alias unbind before the teardown removes /dev/nvidia-caps whatever else is still bound, as the
+# helper's --unbind always did (NV_RS_UNBIND_DROP_CAPS=1); the rebind after the reload makes them.
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
 # Exit 3 specifically reports failed udev settling after replacement and alias restoration.
@@ -42,6 +45,26 @@ set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+
+# The nvdriver-bind@ units would race the unbind and rebind below.
+# capture_stock.sh restore, the caller, asked before it unloaded the stock modules: it names itself
+# in NV_RS_BIND_UNITS_GATE, and its last two arguments are that script and "restore"
+restore_asked() {
+    [ "${NV_RS_BIND_UNITS_GATE:-}" = "$PPID" ] || return 1
+    caller_args=$(tr '\0' '\n' < "/proc/$PPID/cmdline" 2>/dev/null | tail -n 2) || return 1
+    case "$caller_args" in
+        capture_stock.sh"
+restore"|*/capture_stock.sh"
+restore") return 0 ;;
+    esac
+    return 1
+}
+restore_asked || sh tools/bind_units_gate.sh "no reload attempted" \
+    "Load the new build by hand as docs/NIX.md describes: unload the companion modules, unbind the" \
+    "GPUs from nvidia_rs, rmmod it and insmod the new build; the units unbind the aliases as the nodes" \
+    "go and bind them when they come back. Give insmod the module's parameters:" \
+    "modprobe -c | grep '^options nvidia_rs'." ||
+    exit 1
 
 RELOAD_MODESET=0
 RELOAD_DRM=0
@@ -118,7 +141,13 @@ apply_saved_aliases() (
     # The helper only emits validated basenames; keep splitting local to this subshell.
     # shellcheck disable=SC2086
     set -- $SAVED_ALIASES
-    sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
+    if [ "$mode" = --unbind ]; then
+        # The module goes next and releases the major of the capability nodes: they go, whatever
+        # else is still bound. A lock another run keeps fails the unbind, which restores what was stopped.
+        sudo NV_RS_UNBIND_DROP_CAPS=1 NV_RS_BIND_LOCK_WAIT=60 bash tools/bind_dev_nodes.sh --unbind --only "$@"
+    else
+        sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
+    fi
 )
 
 stop_persistence() {
