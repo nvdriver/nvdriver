@@ -1536,11 +1536,36 @@ fn invalidate_cache_for_control(
     if matches!(cmd, 0x2080_0174 | 0x2080_0176 | 0x2080_0183) {
         // NV2080_CTRL_CMD_GPU_{SET_PARTITIONS, CONFIGURE_PARTITION, SET_PARTITIONING_MODE}.
         cache.note_mig_active();
-    } else if matches!(cmd, 0x2080_e0af | 0x2080_206f) {
-        // `NV2080_CTRL_CMD_PERF_LIMITS_SET_STATUS_V2` (locked GPC clocks) and its
-        // reset companion `0x2080_206f` change the active clock/p-state range: drop the
-        // cached virtual P-state info (`0x2080_a026`), which carries the effective MCLK.
+    } else if matches!(
+        cmd,
+        0x2080_e0af | 0x2080_206f | 0x2080_d031 | 0x2080_d073 | 0x2080_f219
+    ) {
+        // Locked GPC clocks (`0x2080_e0af`/`0x2080_206f`), clock-domain VF offsets
+        // (`0x2080_d031`), VF-point edits (`0x2080_d073`), and voltage-rail/policy writes
+        // (`0x2080_f219`) change the active V/F curve or clock range: drop the cached virtual
+        // P-state info (`0x2080_a026`) so subsequent queries reflect the updated curve.
         cache.invalidate_large(0x2080_a026);
+    }
+}
+
+/// True when a staged GSP-RM control RPC either succeeded (`Ok((0, _))`) or had an ambiguous
+/// post-publication outcome (`Ok((ST_TIMEOUT, _))` or `Err((_, true))`) that may have mutated
+/// GSP-RM state.
+#[inline]
+fn control_reply_may_mutate(r: Result<(u32, bool), (i32, bool)>) -> bool {
+    matches!(r, Ok((0, _)) | Err((_, true))) || matches!(r, Ok((st, _)) if st == ST_TIMEOUT)
+}
+
+fn reconcile_gsp_control_mutation(
+    g: &mut Ga10xGpu,
+    class: u32,
+    cmd: u32,
+    ext_clk: crate::ga10x::ExternalClockClass,
+    confirmed: bool,
+) {
+    invalidate_cache_for_control(&mut g.rm_ctrl_cache, class, cmd);
+    if class == 0x2080 && ext_clk.any() {
+        g.on_external_clock_control(ext_clk, confirmed);
     }
 }
 
@@ -1634,9 +1659,35 @@ fn pass_through_gmc(
             // `len < RM_CONTROL_HEADER_BYTES`) surfaces as `Err(EIO)` instead of a synthetic
             // `Ok((0x40, false))`, ensuring `finish_gmc_pass_through` invalidates mutating
             // controls (e.g. `0x2080_e0af`) while still returning `ST_INVALID_STATE` (`0x40`).
-            let r = g
-                .rm_control_with_copyback_staged(client, object, cmd, params)
-                .map_err(|(e, _)| e);
+            let ext_clk = if class == 0x2080 {
+                match g.classify_external_clock_control(cmd, params) {
+                    Ok(c) => c,
+                    Err(err_st) => return Some(err_st),
+                }
+            } else {
+                crate::ga10x::ExternalClockClass::default()
+            };
+            let (tgp_gen_before, tgp_ext_mw) = if class == 0x2080 && cmd == 0x2080_e61e {
+                (g.laptop_tgp_override_gen(), rd(params, 4))
+            } else {
+                (0, 0)
+            };
+            let staged = g.rm_control_with_copyback_staged(client, object, cmd, params);
+            if ext_clk.any() && control_reply_may_mutate(staged) {
+                g.on_external_clock_control(ext_clk, matches!(staged, Ok((0, _))));
+            }
+            if class == 0x2080 && cmd == 0x2080_e61e && control_reply_may_mutate(staged) {
+                let eff_idx = params.first().copied().unwrap_or(0xff);
+                let client_idx = params.get(1).copied().unwrap_or(0xff);
+                g.on_external_power_limit_set(
+                    eff_idx,
+                    client_idx,
+                    tgp_gen_before,
+                    matches!(staged, Ok((0, _))),
+                    tgp_ext_mw,
+                );
+            }
+            let r = staged.map_err(|(e, _)| e);
             finish_gmc_pass_through(
                 &mut g.rm_ctrl_cache,
                 class,
@@ -1938,16 +1989,39 @@ fn gsp_clock_lock_control(cmd: u32) -> bool {
     matches!(cmd, 0x2080_e0af | 0x2080_206f)
 }
 
+/// The GSP-RM V/F-point and voltage-policy controls used by undervolting / curve editors
+/// (e.g. LACT v0.9+/v0.10, NVAPI):
+/// - `NV2080_CTRL_CMD_CLK_CLK_VF_POINTS_{GET_INFO,GET_STATUS,GET_CONTROL,SET_CONTROL}`
+///   (`0x2080_9070`, `0x2080_9071`, `0x2080_9072`, `0x2080_d073`)
+/// - `NV2080_CTRL_CMD_VOLT_VOLT_POLICIES_{GET_STATUS,GET_CONTROL,SET_CONTROL}` /
+///   client voltage rail controls (`0x2080_b217`, `0x2080_b218`, `0x2080_f219`).
+#[inline]
+fn gsp_vf_voltage_control(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x2080_9070
+            | 0x2080_9071
+            | 0x2080_9072
+            | 0x2080_d073
+            | 0x2080_b217
+            | 0x2080_b218
+            | 0x2080_f219
+    )
+}
+
 /// A GSP-RM `NV_ERR_NOT_SUPPORTED` that is final (no CPU-RM fallback): the hardware PMGR
 /// power policy/monitor controls (except `0x2080_a613`, which can use CPU-RM's recorded
-/// live-power responder), the clock-domain VF offset controls and the clock-lock controls.
-/// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; a local NOT_SUPPORTED
-/// for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
-/// status or copyback.
+/// live-power responder), the clock-domain VF offset controls, the V/F-point & voltage
+/// controls, and the clock-lock controls. The pre-GSP answers are GV100-only defaults
+/// (300 W; `INVALID_STATE`; a local NOT_SUPPORTED for `0x2080_e0af`; a local OK for the
+/// 12-byte `0x2080_206f`) and must not replace GSP-RM's status or copyback.
 #[inline]
 fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
     ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
-        || (class == 0x2080 && (gsp_clock_offset_control(cmd) || gsp_clock_lock_control(cmd)))
+        || (class == 0x2080
+            && (gsp_clock_offset_control(cmd)
+                || gsp_clock_lock_control(cmd)
+                || gsp_vf_voltage_control(cmd)))
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
@@ -3173,6 +3247,22 @@ pub(crate) fn pre(
         }
     }
     let cache_key_before = g.rm_ctrl_cache.pre_key(m.class, cmd, params);
+    let ext_clk = if m.class == 0x2080 {
+        match g.classify_external_clock_control(cmd, params) {
+            Ok(c) => c,
+            Err(err_st) => {
+                wr(top, 28, err_st);
+                return Some(0);
+            }
+        }
+    } else {
+        crate::ga10x::ExternalClockClass::default()
+    };
+    let (tgp_gen_before, tgp_ext_mw) = if m.class == 0x2080 && cmd == 0x2080_e61e {
+        (g.laptop_tgp_override_gen(), rd(params, 4))
+    } else {
+        (0, 0)
+    };
     let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     let mut remapped_policy_idx = None;
     if matches!(r, Ok((ST_NOT_SUPPORTED, _))) {
@@ -3210,14 +3300,19 @@ pub(crate) fn pre(
         params.len() as u32,
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
-    if cmd == 0x2080_e61e && m.class == 0x2080 && matches!(r, Ok((0, _))) {
+    if cmd == 0x2080_e61e && m.class == 0x2080 && control_reply_may_mutate(r) {
         let from_remap = remapped_policy_idx.is_some();
         let eff_idx =
             remapped_policy_idx.unwrap_or_else(|| params.first().copied().unwrap_or(0xff));
-        sync_hwmon_after_power_limit_set(node, m.gpu, g, client, object, eff_idx, from_remap);
-        if matches!(r, Ok((0, false))) {
-            wr(top, 28, 0);
-            return Some(0);
+        let client_idx = params.get(1).copied().unwrap_or(0xff);
+        let confirmed = matches!(r, Ok((0, _)));
+        g.on_external_power_limit_set(eff_idx, client_idx, tgp_gen_before, confirmed, tgp_ext_mw);
+        if confirmed {
+            sync_hwmon_after_power_limit_set(node, m.gpu, g, client, object, eff_idx, from_remap);
+            if matches!(r, Ok((0, false))) {
+                wr(top, 28, 0);
+                return Some(0);
+            }
         }
     }
     // The info lists whose entries are completed below require a reply so the request's data fields
@@ -3239,8 +3334,14 @@ pub(crate) fn pre(
     let copied_back = match fw::route_control_copyback(r, params.len()) {
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
-            if matches!(r, Err(_)) || matches!(r, Ok((st, _)) if st == ST_TIMEOUT) {
-                invalidate_cache_for_control(&mut g.rm_ctrl_cache, m.class, cmd);
+            if control_reply_may_mutate(r) {
+                reconcile_gsp_control_mutation(
+                    g,
+                    m.class,
+                    cmd,
+                    ext_clk,
+                    matches!(r, Ok((0, _))),
+                );
             }
             reconcile_cuda_limit(cuda_limit_rollback, r);
             wr(top, 28, st);
@@ -3254,7 +3355,7 @@ pub(crate) fn pre(
     if cmd == 0x2080_0130 && m.class == 0x2080 {
         sync_compute_mode_rules(g, params);
     } else {
-        invalidate_cache_for_control(&mut g.rm_ctrl_cache, m.class, cmd);
+        reconcile_gsp_control_mutation(g, m.class, cmd, ext_clk, true);
     }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon
@@ -3305,13 +3406,17 @@ pub(crate) fn pre(
             if let Some((mask, idx)) = ht::parse_volt_rails_info(params) {
                 g.record_hwmon_volt_rail(mask, idx);
             }
+        } else if cmd == ht::CMD_PMGR_PWR_MONITOR_GET_INFO {
+            let rails = nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(params);
+            g.record_hwmon_pwr_rails(rails);
         }
         let mut sample = ht::HwmonSample::default();
-        if ht::mirror_control_reply_with_channels(
+        if ht::mirror_control_reply_with_rails(
             cmd,
             params,
             g.hwmon_therm_map(),
             g.primary_hwmon_volt_rail(),
+            g.hwmon_pwr_rails_for_mirror(),
             &mut sample,
         ) {
             #[cfg(not(test))]
@@ -3430,11 +3535,18 @@ fn forward_r620_resized_gsp(
         target_len as u32,
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
+    let mut r620_pwr_rails = None;
     let st = match fw::route_control_reply(r) {
-        Some(Ok(v580)) => match r620::decode_single_reply(cmd, v580, params) {
-            Ok(()) => 0,
-            Err(st) => st,
-        },
+        Some(Ok(v580)) => {
+            if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
+                r620_pwr_rails =
+                    Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
+            }
+            match r620::decode_single_reply(cmd, v580, params) {
+                Ok(()) => 0,
+                Err(st) => st,
+            }
+        }
         Some(Err(st)) => st,
         None => {
             // Only fall back to native handlers that explicitly understand R620 buffer layouts.
@@ -3447,6 +3559,9 @@ fn forward_r620_resized_gsp(
             ST_NOT_SUPPORTED
         }
     };
+    if let Some(rails) = r620_pwr_rails {
+        g.record_hwmon_pwr_rails(rails);
+    }
     wr(top, 28, st);
     Some(0)
 }
@@ -11404,9 +11519,9 @@ unsafe fn gpu_events(
                     break;
                 };
                 let idx = pe.notify_index & 0xffff;
-                // NV2080_NOTIFIERS_HOTPLUG (0x70) or explicit plug/unplug display masks.
-                if idx == 0x70 || pe.plug_mask != 0 || pe.unplug_mask != 0 {
-                    g.ev.queue_hotplug(pe.plug_mask, pe.unplug_mask);
+                // Only this notifier's eventData is a plug / unplug display mask pair.
+                if idx == nv_rs_core::gpu::ga10x_gsp::NV2080_NOTIFIERS_HOTPLUG {
+                    g.ev.queue_hotplug(pe.ev_data[0], pe.ev_data[1]);
                 }
                 let _ = (pe.data, pe.info16, pe.notify_list);
                 for e in events.events.iter().flatten() {
@@ -11419,11 +11534,6 @@ unsafe fn gpu_events(
                     let by_idx = on_gpu && pe.event == 0 && (e.notify_index & 0xffff) == idx;
                     if exact || by_idx {
                         if e.callback_fn != 0 {
-                            let ev_words = if pe.plug_mask != 0 || pe.unplug_mask != 0 {
-                                2
-                            } else {
-                                0
-                            };
                             let cb = crate::ga10x_events::PendingKernelCb {
                                 gpu,
                                 client: e.client,
@@ -11433,8 +11543,8 @@ unsafe fn gpu_events(
                                 status: pe.status,
                                 callback_fn: e.callback_fn,
                                 callback_arg: e.callback_arg,
-                                ev_data: [pe.plug_mask, pe.unplug_mask],
-                                ev_data_words: ev_words,
+                                ev_data: pe.ev_data,
+                                ev_data_words: pe.ev_data_words,
                             };
                             if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                 crate::ga10x_gsp::error(
@@ -14149,6 +14259,68 @@ mod tests {
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
         // `gpu`'s records never reach the event on `other_gpu`; the one on `gpu` gets its own and the by-index one
         assert_eq!(posted, [0, 2]);
+    }
+
+    #[test]
+    fn posted_event_data_reaches_the_kernel_callback() {
+        use core::ffi::c_void;
+        use nv_rs_core::rmapi::event::Event;
+        type Got = std::vec::Vec<Option<[u32; 2]>>;
+        extern "C" fn record(arg: *mut c_void, ev: *mut c_void, _: u32, _: u32, _: u32) {
+            let got = unsafe { &mut *arg.cast::<Got>() };
+            got.push((!ev.is_null()).then(|| unsafe { *ev.cast::<[u32; 2]>() }));
+        }
+        let (gpu, client, event) = (0x0007_000cu32, 0xc1e0_000cu32, 0x0079_000cu32);
+        let mut got = Got::new();
+        let mut node = Node::new();
+        *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
+            client,
+            handle: event,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            source: 0x2080_000c,
+            notify_index: 162,
+            record: 1,
+            callback_fn: record as *const () as usize as u64,
+            callback_arg: (&raw mut got) as usize as u64,
+            nonstall: false,
+            gpu_id: gpu,
+        });
+        let post = |index: u32, data: &[u32]| {
+            let mut p = std::vec![0u8; 0x1d];
+            wr(&mut p, 0x00, client);
+            wr(&mut p, 0x04, event);
+            wr(&mut p, 0x08, index);
+            wr(&mut p, 0x18, data.len() as u32 * 4);
+            p.extend(data.iter().flat_map(|w| w.to_le_bytes()));
+            p
+        };
+        // LPWR_DIFR_PREFETCH_REQUEST (162) carries one word, which stock nvkms reads unchecked
+        let posts = [
+            post(162, &[0x40_0000]),
+            post(162, &[0]),
+            post(162, &[]),
+            post(1, &[0x100, 0x200]),
+        ];
+        let replies: std::vec::Vec<(u32, &[u8])> = posts
+            .iter()
+            .map(|p| (fw::function::EVENT_POST_EVENT, p.as_slice()))
+            .collect();
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut remaining = MAX_MM_OPS_PER_DRAIN;
+                let mask = 1 << crate::ga10x_events::SLOT_GSP;
+                unsafe { gpu_events((&raw mut node).cast(), gpu, mask, &mut remaining) };
+                let g = ga10x::get(gpu).unwrap();
+                g.ev.dispatch_kernel_cbs();
+                // the cache size was not taken for a display mask
+                let pm = g.ev.take_pending_modeset();
+                assert_eq!((pm.plug_mask, pm.unplug_mask), (0x100, 0x200));
+            });
+        });
+        assert_eq!(
+            got,
+            [Some([0x40_0000, 0]), Some([0, 0]), None, Some([0x100, 0x200])]
+        );
     }
 
     #[test]
@@ -18261,8 +18433,14 @@ mod tests {
         for (class, cmd, expect_invalidated) in [
             (0x2080u32, 0x2080_e0afu32, true),
             (0x2080, 0x2080_206f, true),
+            (0x2080, 0x2080_d031, true),
+            (0x2080, 0x2080_d073, true),
+            (0x2080, 0x2080_f219, true),
+            (0x2080, 0x2080_9070, false),
+            (0x2080, 0x2080_b217, false),
             (0x2080, 0x2080_a02f, false),
             (0x0080, 0x2080_206f, false),
+            (0x0080, 0x2080_d073, false),
         ] {
             seed_a026(&mut cache);
             assert!(has_a026(&cache));
@@ -18273,6 +18451,56 @@ mod tests {
                 "class {class:#x} cmd {cmd:#x}"
             );
         }
+    }
+
+    #[test]
+    fn vf_point_and_voltage_controls_forward_flat_enforce_admin_and_keep_gsp_status() {
+        use nv_rs_core::gpu::gsp_pointer_controls::{ga10x_route_forwards_flat, holds_user_pointer};
+        use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
+
+        for (cmd, size, flags, privileged) in [
+            (0x2080_9070u32, 28_600u32, 0x48u32, false),
+            (0x2080_9071, 4_116, 0x48, false),
+            (0x2080_9072, 14_316, 0x48, false),
+            (0x2080_d073, 14_316, 0x44, true),
+            (0x2080_b217, 5_140, 0x48, false),
+            (0x2080_b218, 9_220, 0x48, false),
+            (0x2080_f219, 9_220, 0x44, true),
+        ] {
+            let m = nv_rs_core::rmapi::server::control_info(cmd).expect("in 580 table");
+            assert_eq!(m.param_size, size, "{cmd:#x} param size");
+            assert_eq!(m.flags, flags, "{cmd:#x} flags");
+            assert!(gsp_vf_voltage_control(cmd));
+            assert!(!gsp_clock_offset_control(cmd));
+            assert!(!gsp_clock_lock_control(cmd));
+            assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(cmd));
+            for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+                assert!(
+                    !holds_user_pointer(abi, cmd),
+                    "{cmd:#x} must not hold a pointer"
+                );
+            }
+            assert!(ga10x_route_forwards_flat(cmd, true));
+            assert!(!ga10x_route_forwards_flat(cmd, false));
+            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(
+                validate(cmd, size as usize + 4, true, false),
+                Err(ST_INVALID_ARGUMENT)
+            );
+            let non_admin = if privileged {
+                Err(ST_INSUFFICIENT_PERMISSIONS)
+            } else {
+                Ok(())
+            };
+            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert!(gsp_not_supported_is_final(0x2080, cmd));
+            assert!(!gsp_not_supported_is_final(0x0080, cmd));
+        }
+        // Nearby unenumerated controls stay off the VF/voltage list.
+        assert!(!gsp_vf_voltage_control(0x2080_9074));
+        assert!(!gsp_vf_voltage_control(0x2080_b216));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_9074));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_b216));
     }
 
     #[test]

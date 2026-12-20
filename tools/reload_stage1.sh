@@ -8,6 +8,15 @@
 # The replacements must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh).
 # On a machine without Secure Boot, module.sig_enforce or lockdown, NV_RS_ALLOW_UNSIGNED=1 accepts unsigned modules,
 # unless a published boot entry that loads the installed modules enforces signatures on its command line.
+# NV_RS_EXTRA_ARGS adds diagnostic switches to the nvidia_rs load, split at blanks and newlines (for example
+# NV_RS_EXTRA_ARGS="gsp_route_trace=1" for the GSP route trace from the first open). Only the switches in
+# RS_EXTRA_ALLOWED below are taken, each as name=value with 0, 1, Y or N (both are booleans, so the load cannot fail on
+# them): they trace and leave the release, the GPU path and the hardware the script prepared alone. Anything else is
+# refused before anything is torn down.
+# Exit status: 0 the reload completed. A failure before the teardown changes nothing and exits 1. A failure after it
+# restores the removed modules and exits 1 when the stack (and a display manager that was running) is back, 2 when the
+# stack is incomplete, 3 when the stack is back but the display manager did not start. A completed load whose display
+# manager does not start exits 3 as well.
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -149,6 +158,23 @@ if [ "${NV_RS_FORM}" = 580 ]; then
     fi
 fi
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "${NV_RS_FORM}" "${DRIVER_VER}")"
+# The caller's diagnostic switches, checked now, before anything is torn down.
+RS_EXTRA_ALLOWED=(gsp_route_trace open_trace)
+_extra_args="${NV_RS_EXTRA_ARGS:-}"
+read -r -a EXTRA_ARGS <<< "${_extra_args//$'\n'/ }"
+for _extra in "${EXTRA_ARGS[@]}"; do
+    _ok=0
+    for _allowed in "${RS_EXTRA_ALLOWED[@]}"; do
+        if [[ "${_extra}" =~ ^${_allowed}=[01YNyn]$ ]]; then
+            _ok=1
+        fi
+    done
+    if [ "${_ok}" -eq 0 ]; then
+        echo "error: NV_RS_EXTRA_ARGS word $(printf '%q' "${_extra}") is not one of the diagnostic switches" \
+            "${RS_EXTRA_ALLOWED[*]} as name=value (0, 1, Y or N); refusing to reload" >&2
+        exit 1
+    fi
+done
 INIT_SYSTEM="$(nv_rs_init_system)"
 DM_SERVICE="$(nv_rs_dm_service "${INIT_SYSTEM}")"
 
@@ -287,7 +313,7 @@ if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then
     GDM_WAS_ACTIVE=1
 fi
 
-restore_module() { # fails when the module could not be loaded again
+restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node could not be set up
     local mod="$1"
     case "${mod}" in
         nvidia_rs_modeset_bridge)
@@ -296,9 +322,9 @@ restore_module() { # fails when the module could not be loaded again
         nvidia_modeset)
             insmod "${STOCK_MODESET}" || return 1
             if [ ! -e /dev/nvidia-modeset ]; then
-                mknod -m 0666 /dev/nvidia-modeset c 195 254 || true
+                mknod -m 0666 /dev/nvidia-modeset c 195 254 || return 2
             else
-                chmod 0666 /dev/nvidia-modeset || true
+                chmod 0666 /dev/nvidia-modeset || return 2
             fi
             ;;
         nvidia_drm)
@@ -307,7 +333,7 @@ restore_module() { # fails when the module could not be loaded again
         nvidia_rs_modeset)
             insmod "${MOD_DIR}/nvidia_rs_modeset.ko" "${SAVED_MODESET_ARGS[@]}" || return 1
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
-                ln -sf nvidia-rs-modeset /dev/nvidia-modeset || true
+                ln -sf nvidia-rs-modeset /dev/nvidia-modeset || return 2
             fi
             ;;
         nvidia_rs_drm)
@@ -344,13 +370,35 @@ wait_nvidia_rs_unloadable() {
     done
 }
 
-rollback_teardown() {
-    local reason="$1"
-    echo "error: teardown failed (${reason}); restoring removed modules..." >&2
-    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ] && ! bind_nvidia_rs; then
-        exit 1
+# finish_recovery FAILED: restarts the display manager only on a complete stack, and says what was restored. The reload
+# failed either way; the exit status tells the operator what is left: 1 the stack and the display manager are back
+# (or the display manager was not running), 2 the stack is incomplete, 3 the stack is back but the display manager
+# did not start.
+finish_recovery() {
+    if [ "$1" -eq 1 ]; then
+        echo "  not restarting ${DM_SERVICE}: the stack is incomplete; boot the stock entry" >&2
+        exit 2
     fi
+    echo "  the removed modules are restored" >&2
+    if [ "${GDM_WAS_ACTIVE}" -eq 1 ]; then
+        echo "  restarting ${DM_SERVICE}" >&2
+        if ! nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}"; then
+            echo "  ${DM_SERVICE} did not start: start it by hand" >&2
+            exit 3
+        fi
+        echo "  ${DM_SERVICE} restarted" >&2
+    fi
+    exit 1
+}
+
+rollback_teardown() { # rollback_teardown REASON: rebinds the GPU and restores every removed module; exits 1
+    local reason="$1"
+    echo "error: ${reason}; restoring removed modules..." >&2
     local i failed=0
+    # a failed rebind is reported, and the other modules are still restored
+    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ] && ! bind_nvidia_rs; then
+        failed=1
+    fi
     for (( i=${#REMOVED_MODS[@]}-1; i>=0; i-- )); do
         echo "  restoring ${REMOVED_MODS[$i]}" >&2
         if ! restore_module "${REMOVED_MODS[$i]}"; then
@@ -358,13 +406,40 @@ rollback_teardown() {
             failed=1
         fi
     done
-    if [ "${failed}" -eq 1 ]; then
-        echo "  not restarting ${DM_SERVICE}: the stack is incomplete; boot the stock entry" >&2
-    elif [ "${GDM_WAS_ACTIVE}" -eq 1 ]; then
-        echo "  restarting ${DM_SERVICE}" >&2
-        nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}" || true
+    finish_recovery "${failed}"
+}
+
+# After the old core is removed, the removed modules are restored on the core this reload loads (the installed
+# files, as for a failed teardown): the Stage 1 modules loaded so far are unloaded first.
+LOADED_MODS=()
+post_load_failed() { # post_load_failed REASON: exits 1
+    local reason="$1" i
+    if [ ! -e /sys/module/nvidia_rs ]; then
+        echo "error: ${reason}; nvidia_rs is not loaded, so no module can be restored" >&2
+        finish_recovery 1
     fi
-    exit 1
+    for (( i=${#LOADED_MODS[@]}-1; i>=0; i-- )); do
+        if ! rmmod "${LOADED_MODS[$i]}"; then
+            echo "error: ${reason}; could not unload ${LOADED_MODS[$i]} to restore the removed modules" >&2
+            finish_recovery 1
+        fi
+    done
+    UNBOUND_NVIDIA_RS=1
+    rollback_teardown "${reason}"
+}
+
+load_stage1() { # load_stage1 MODULE: loads one Stage 1 module and its device node, or recovers
+    local rc=0
+    restore_module "$1" || rc=$?
+    # a module that is in (rc 2: its node is not) is unloaded by the recovery
+    if [ "${rc}" -ne 1 ]; then
+        LOADED_MODS+=("$1")
+    fi
+    case "${rc}" in
+        0) ;;
+        2) post_load_failed "setting up the device node of $1 failed" ;;
+        *) post_load_failed "loading $1 failed" ;;
+    esac
 }
 
 echo "=== 1. Stopping ${DM_SERVICE} ==="
@@ -391,7 +466,7 @@ echo "=== 2. Unloading Stage 1/2 modules ==="
 for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
     if lsmod | awk '{print $1}' | grep -qx "${mod}"; then
         if ! rmmod "${mod}"; then
-            rollback_teardown "rmmod ${mod}"
+            rollback_teardown "teardown failed (rmmod ${mod})"
         fi
         REMOVED_MODS+=("${mod}")
     fi
@@ -399,26 +474,31 @@ done
 
 if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
     if ! echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/unbind; then
-        rollback_teardown "unbind ${PCI_BDF}"
+        rollback_teardown "teardown failed (unbind ${PCI_BDF})"
     fi
     UNBOUND_NVIDIA_RS=1
     if ! wait_nvidia_rs_unloadable; then
-        rollback_teardown "nvidia_rs still pinned after 60 seconds"
+        rollback_teardown "teardown failed (nvidia_rs still pinned after 60 seconds)"
     fi
 fi
 
 if [ -e /sys/module/nvidia_rs ]; then
     if ! rmmod nvidia_rs; then
-        rollback_teardown "rmmod nvidia_rs"
+        rollback_teardown "teardown failed (rmmod nvidia_rs)"
     fi
 fi
 
 echo "=== 3. Loading Stage 1 modules ==="
-mkdir -p /run/modprobe.d
-cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
+# Written after the teardown, so a reload refused before it leaves no mask behind. nvidia_rs is gone at this point:
+# a failure here leaves an incomplete stack.
+if ! { mkdir -p /run/modprobe.d && cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
+}; then
+    echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
+    finish_recovery 1
+fi
 
 modprobe drm_ttm_helper || true
 modprobe video || true
@@ -430,30 +510,29 @@ insmod "${RS_KO}" \
     uvm_sysfs_compat=1 \
     pci_target="${PCI_BDF}" \
     runtime_engines=1 \
-    "${RELEASE_ARGS[@]}"
+    "${RELEASE_ARGS[@]}" \
+    "${EXTRA_ARGS[@]}" || post_load_failed "loading nvidia_rs failed"
 
-bind_nvidia_rs
+bind_nvidia_rs || post_load_failed "binding ${PCI_BDF} to nvidia_rs failed"
 
 chmod 0666 /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
-    ln -sf nvidia-rs-uvm /dev/nvidia-uvm
+    ln -sf nvidia-rs-uvm /dev/nvidia-uvm || post_load_failed "creating the /dev/nvidia-uvm link failed"
 fi
 
-insmod "${BRIDGE_KO}"
-insmod "${STOCK_MODESET}"
-if [ ! -e /dev/nvidia-modeset ]; then
-    mknod -m 0666 /dev/nvidia-modeset c 195 254
-else
-    chmod 0666 /dev/nvidia-modeset
-fi
-insmod "${STOCK_DRM}" modeset=1
+for mod in nvidia_rs_modeset_bridge nvidia_modeset nvidia_drm; do
+    load_stage1 "${mod}"
+done
 
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
 
 echo "=== 4. Starting ${DM_SERVICE} ==="
-nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}"
+if ! nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}"; then
+    echo "error: the Stage 1 stack is loaded, but ${DM_SERVICE} did not start: start it by hand" >&2
+    exit 3
+fi
 
 echo "=== Loaded modules ==="
 lsmod | grep -iE 'nvidia|drm'

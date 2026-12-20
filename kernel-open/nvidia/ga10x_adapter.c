@@ -40,6 +40,9 @@ MODULE_PARM_DESC(ga10x_gsp, "GA10x: boot GSP-RM and run the kernel-side RM in ga
 static bool ga10x_events = true;
 module_param(ga10x_events, bool, 0444);
 MODULE_PARM_DESC(ga10x_events, "GA10x and GV100: RM events from the engines' non-stall interrupts (default: 1)");
+static bool uvm_kchan;
+module_param(uvm_kchan, bool, 0444);
+MODULE_PARM_DESC(uvm_kchan, "GA10x/AD10x on GSP-RM: build the UVM kernel channel (replays and cancels of the replayable fault servicer) once GSP-RM is up (default: 0)");
 static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees (default: 0)");
@@ -50,6 +53,12 @@ MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178
                  "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_ga10x.bin); "
                  "its major (615: the newest profile of it); or auto (the newest profile whose firmware is "
                  "installed). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
+
+bool nv_rs_uvm_kchan_enabled(void);
+bool nv_rs_uvm_kchan_enabled(void)
+{
+    return uvm_kchan;
+}
 
 bool nv_rs_ga10x_gsp_enabled(void);
 bool nv_rs_ga10x_gsp_enabled(void)

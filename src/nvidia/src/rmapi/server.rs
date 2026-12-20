@@ -16,6 +16,7 @@ use crate::rmapi::abi;
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
 use crate::rmapi::control_access::PrivLevel;
 use crate::rmapi::control_table::ControlMethod;
+use crate::rmapi::ctrl_ext10;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
@@ -50,6 +51,23 @@ pub const fn is_reserved_internal_client(handle: u32) -> bool {
 /// NVOC class id of RmClientResource, the class of every client's root object.
 pub const CLIENT_CLASS_ID: u32 = 0x37a701;
 pub const ROOT_CLASS: u32 = escape::ROOT_CLIENT_CLASS;
+
+/// Maximum recursion depth of `update_pending` and parent-walk cap of `is_in_subtree`.
+pub const MAX_WALK_DEPTH: u8 = 16;
+
+/// Maximum allowed resource nesting depth below a client root (#1953).
+///
+/// Across every compiled-in RM resource table (580 `resources::RESOURCES` and the 615/620/621
+/// profile tables), the non-`any_parent` parent->child hierarchy is acyclic with maximum depth 4
+/// below the client root (`0x37a701 -> 0xe0ac20 -> 0x2b5b80 -> 0x5d8d70 -> 0x8c1ce`), and
+/// `gpu.rs::depends_on` has maximum acyclic chain length 4 (`VASPACE -> ContextShare -> Channel
+/// -> PhysicalChannel -> Engine`). Only the five `any_parent: true` classes (`0x02`
+/// `NV01_CONTEXT_DMA` and `0x05`/`0x78`/`0x79`/`0x7e` `NV01_EVENT*`) could otherwise nest past
+/// [`MAX_WALK_DEPTH`]. Enforcing `MAX_RESOURCE_DEPTH = 8` on every resource insertion leaves
+/// 4 extra levels of `any_parent` headroom under the deepest real class and 8 levels of
+/// `depends_on` headroom below [`MAX_WALK_DEPTH`], guaranteeing allocation-free `update_pending`
+/// never omits a descendant and always destroys descendants before ancestors.
+pub const MAX_RESOURCE_DEPTH: u8 = 8;
 
 const CLASS_PRIVILEGED: u32 = 0x200;
 const CLASS_KERNEL_PRIVILEGED: u32 = 0x400;
@@ -992,6 +1010,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !parent_in_server {
             return Err(status::INVALID_OBJECT_PARENT);
         }
+        if !self.parent_depth_ok(dst_client, dst_parent) {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
         if !self.may_share_from(caller, src_client, Some(&src)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
@@ -1076,7 +1097,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
-        if !self.object_exists(dst_client, dst_parent) {
+        if !self.object_exists(dst_client, dst_parent)
+            || !self.parent_depth_ok(dst_client, dst_parent)
+        {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         let handle = if *dst_handle == 0 {
@@ -1198,7 +1221,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.slot_owned_by(dst_client_slot, caller.owner) {
             return Err(status::INVALID_CLIENT);
         }
-        if !self.object_exists(dst_client, dst_parent) {
+        if !self.object_exists(dst_client, dst_parent)
+            || !self.parent_depth_ok(dst_client, dst_parent)
+        {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         let handle = if *dst_handle == 0 {
@@ -1233,6 +1258,51 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
+    }
+
+    /// Returns `true` when inserting a child under `(client, parent)` keeps the child's
+    /// nesting depth within [`MAX_RESOURCE_DEPTH`] (client root is depth 0; direct children are
+    /// depth 1). `outer` and `pending` supply parent links for handles not yet committed to
+    /// `self.resources` (the outer resource and earlier `Scope::internal` requests during `alloc`).
+    /// Allocation-free O([`MAX_RESOURCE_DEPTH`]) parent walk (#1953).
+    fn parent_depth_ok_with(
+        &self,
+        client: u32,
+        parent: u32,
+        outer: Option<(u32, u32)>,
+        pending: &[(u32, u32, u32)],
+    ) -> bool {
+        if parent == client {
+            return true;
+        }
+        let mut cur = parent;
+        for _ in 0..(MAX_RESOURCE_DEPTH - 1) {
+            let next = if let Some((_, op)) = outer.filter(|&(oh, _)| oh == cur) {
+                op
+            } else if let Some(&(_, pp, _)) = pending.iter().find(|&&(ph, _, _)| ph == cur) {
+                pp
+            } else {
+                let Some(slot) = self.resource_slot(client, cur) else {
+                    return false;
+                };
+                let Some(res) = self.resources[slot] else {
+                    return false;
+                };
+                res.parent
+            };
+            if next == client {
+                return true;
+            }
+            if next == 0 || next == cur {
+                return false;
+            }
+            cur = next;
+        }
+        false
+    }
+
+    fn parent_depth_ok(&self, client: u32, parent: u32) -> bool {
+        self.parent_depth_ok_with(client, parent, None, &[])
     }
 
     fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
@@ -1493,6 +1563,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if !descriptor.any_parent && !descriptor.parents.contains(&parent.internal_class) {
                 return status::INVALID_OBJECT_PARENT;
             }
+            if !self.parent_depth_ok(request.root, parent.handle) {
+                return status::INVALID_OBJECT_PARENT;
+            }
         }
         if request.class == 0x83de && !caller.is_kernel() {
             let st = self.debugger_target(caller, request.root, params);
@@ -1562,12 +1635,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         );
         let pending = core::cell::Cell::new([(0u32, 0u32, 0u32); INTERNAL_PER_REQUEST]);
         let count = core::cell::Cell::new(0usize);
+        let depth_exceeded = core::cell::Cell::new(false);
         let resources = &self.resources;
         let res_index = &self.res_index;
         let free_slots = resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
         let max_tries = resources.len() + INTERNAL_PER_REQUEST + 1;
+        let outer = Some((handle, resource.parent));
         let internal = |parent: u32, class: u32| {
-            if count.get() >= INTERNAL_PER_REQUEST || count.get() + 1 >= free_slots {
+            let used_count = count.get();
+            if used_count >= INTERNAL_PER_REQUEST || used_count + 1 >= free_slots {
+                return None;
+            }
+            let mut list = pending.get();
+            if !self.parent_depth_ok_with(request.root, parent, outer, &list[..used_count]) {
+                depth_exceeded.set(true);
                 return None;
             }
             let mut tries = 0;
@@ -1575,6 +1656,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 let candidate = RESOURCE_HANDLE_BASE + generator.get() % RESOURCE_HANDLE_COUNT;
                 generator.set(generator.get().wrapping_add(1));
                 let used = candidate == handle
+                    || list[..used_count].iter().any(|&(ph, _, _)| ph == candidate)
                     || if res_index.is_active() {
                         res_index
                             .find(request.root, candidate, |s| {
@@ -1596,10 +1678,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     return None;
                 }
             };
-            let mut list = pending.get();
-            list[count.get()] = (found, parent, class);
+            list[used_count] = (found, parent, class);
             pending.set(list);
-            count.set(count.get() + 1);
+            count.set(used_count + 1);
             Some(found)
         };
         let scope = Scope {
@@ -1609,12 +1690,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal: &internal,
         };
         let constructed = objects.construct(&resource.object(), descriptor, params, &scope);
-        let (generator, pending, count) = (generator.get(), pending.get(), count.get());
+        let (generator, pending, count, depth_exceeded) = (
+            generator.get(),
+            pending.get(),
+            count.get(),
+            depth_exceeded.get(),
+        );
         if let Some(entry) = self.clients[client_slot].as_mut() {
             entry.generator = generator;
         }
         if constructed != status::OK {
-            return constructed;
+            return if depth_exceeded && constructed == status::INSUFFICIENT_RESOURCES {
+                status::INVALID_OBJECT_PARENT
+            } else {
+                constructed
+            };
         }
         self.insert_resource_at(slot, resource);
         for (handle, parent, class) in pending.iter().take(count) {
@@ -1672,6 +1762,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::OBJECT_NOT_FOUND;
         };
         if !descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class) {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        if !self.parent_depth_ok(root, parent_obj.handle) {
             return status::INVALID_OBJECT_PARENT;
         }
         if handle == 0 || handle == root || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&handle) {
@@ -1803,7 +1896,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &O,
         depth: u8,
     ) {
-        if depth >= 16 {
+        if depth >= MAX_WALK_DEPTH {
             return;
         }
         let Some(current) = self.resources[slot] else {
@@ -1885,7 +1978,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return false;
         };
         let mut current = self.resources[slot];
-        for _ in 0..16 {
+        for _ in 0..MAX_WALK_DEPTH {
             let Some(res) = current else {
                 return false;
             };
@@ -2213,6 +2306,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 version_store,
                 negotiated_version,
             );
+        }
+        // `embeddedParamCopyIn` checks NVENC UPDATE_INFO's timestamp buffer before the handle lookup and
+        // skips kernel callers and serialized requests.
+        if request.cmd == ctrl_ext10::CMD_CLS_A0BC_0101
+            && !caller.is_kernel()
+            && request.flags & CONTROL_FLAG_SERIALIZED == 0
+            && ctrl_ext10::nvenc_update_info_entries(params).is_none()
+        {
+            return status::INVALID_ARGUMENT;
         }
         let object = match self.control_target(request.client, request.object) {
             Ok(object) => object,
