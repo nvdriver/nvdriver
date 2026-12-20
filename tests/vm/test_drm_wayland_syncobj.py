@@ -2033,7 +2033,7 @@ int main(void) {
         )
 
         rel_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(') :]
-        rel_body = rel_body[: rel_body.index("gpu_release_full(")]
+        rel_body = rel_body[: rel_body.index("gpu_release_full_except(")]
         self.assertIn("crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);", rel_body)
 
         close_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_close(') :]

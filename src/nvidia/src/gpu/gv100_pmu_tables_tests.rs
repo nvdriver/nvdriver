@@ -6,6 +6,158 @@ use std::vec::Vec;
 #[path = "gv100_pwr_policy_type_vectors.rs"]
 mod pwr_policy_type_vectors;
 
+// Reconstructed program 4, with synthetic directory addresses.
+// The extended-image pointer and padding exercise both levels of stride arithmetic.
+const CLK_TABLE: usize = 0x80;
+const CLK_HEADER: usize = 9;
+const CLK_STRIDE: usize = 13 + 3 * 4 + 2 * 2;
+const CLK_P4: usize = CLK_TABLE + CLK_HEADER + 4 * CLK_STRIDE;
+
+fn clk_prog_fixture() -> Vec<u8> {
+    let mut rom = vec![0; CLK_P4 + CLK_STRIDE];
+    rom[..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+    rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    rom[12..18].copy_from_slice(&[b'C', 2, 44, 0, 0x20, 0]);
+    rom[0x2c] = 0x60;
+    rom[CLK_TABLE..CLK_TABLE + CLK_HEADER].copy_from_slice(&[0x10, 9, 13, 5, 4, 3, 2, 2, 0xff]);
+    rom[CLK_P4..CLK_P4 + 3].copy_from_slice(&[0x20, 0x78, 0x07]);
+    rom[CLK_P4 + 13..CLK_P4 + 25]
+        .copy_from_slice(&[1, 95, 0, 0xaa, 5, 90, 0, 0xbb, 3, 93, 0, 0xcc]);
+    rom
+}
+
+fn fixture_program(rom: &[u8]) -> Option<ClkProgMasterRatio<'_>> {
+    parse_clk_prog_master_ratio(rom, 0, 0x50, 0x20, 4)
+}
+
+#[test]
+fn gv100_program_four_reads_fll_and_slave_ratios_by_domain() {
+    let mut rom = clk_prog_fixture();
+    let program = fixture_program(&rom).unwrap();
+    assert_eq!((program.source, program.max_mhz), (2, 1912));
+    assert_eq!(program.slave_ratio_percent(1), Some(95));
+    assert_eq!(program.slave_ratio_percent(3), Some(93));
+    assert_eq!(program.slave_ratio_percent(5), Some(90));
+    assert_eq!(program.slave_ratio_percent(0), None);
+
+    rom[CLK_P4 + 15] = 0xff; // Only the low byte of the slave word is retained.
+    rom[CLK_P4 + 2] |= 0xc0; // Base MHz is the full word in _nv013018rm/_nv013019rm.
+    let program = fixture_program(&rom).unwrap();
+    assert_eq!(program.slave_ratio_percent(1), Some(95));
+    assert_eq!(program.max_mhz, 0xc778);
+}
+
+#[test]
+fn gv100_clk_prog_handles_flag_bit7_duplicate_domains_and_exact_bounds() {
+    // Stock _nv013018rm/_nv013019rm treat flags[7] as bOCOVEnabled (valid 0 or 1),
+    // flags[6:4] as source (0=PLL, 1=ONE_SRC, 2=NAFLL), and flags[3:0] as type (0=MASTER_RATIO).
+    let base_rom = clk_prog_fixture();
+    for (flags, expected_source) in [
+        (0x00u8, Some(0)),
+        (0x10, Some(1)),
+        (0x20, Some(2)),
+        (0x80, Some(0)),
+        (0x90, Some(1)),
+        (0xa0, Some(2)),
+        (0x30, None),
+        (0x70, None),
+        (0xb0, None),
+        (0xf0, None),
+        (0x2f, None), // DISABLED (0xf) is not MASTER_RATIO (and rejected in 1.0 _nv013018rm)
+        (0xa1, None), // MASTER_TABLE with bit 7 set
+    ] {
+        let mut rom = base_rom.clone();
+        rom[CLK_P4] = flags;
+        assert_eq!(
+            fixture_program(&rom).map(|p| p.source),
+            expected_source,
+            "flags {flags:#04x}"
+        );
+    }
+
+    // Duplicate domain IDs: _nv020766rm keeps raw order and _nv012735rm/_nv012738rm
+    // linearly scan from index 0, so the first matching slave entry wins.
+    let mut dup_rom = base_rom.clone();
+    dup_rom[CLK_P4 + 13..CLK_P4 + 25]
+        .copy_from_slice(&[1, 95, 0xfe, 0xaa, 1, 77, 0x01, 0xbb, 3, 93, 0, 0xcc]);
+    let dup = fixture_program(&dup_rom).unwrap();
+    assert_eq!(dup.slave_ratio_percent(1), Some(95));
+    assert_eq!(dup.slave_ratio_percent(3), Some(93));
+
+    // Exact minimum valid header/record/BIT 'C' v2 bounds + zero slaves + vfs = 0 / 3,
+    // and _nv059981rm strict `>` boundary (`pointer <= base` vs `pointer > base`).
+    let mut min_rom = vec![0u8; 0x60];
+    min_rom[..12].copy_from_slice(&base_rom[..12]);
+    // BIT 'C' v2 exact minimum size 24 bytes at 0x20; pointer at 0x2c = 0x40.
+    min_rom[12..18].copy_from_slice(&[b'C', 2, 24, 0, 0x20, 0]);
+    min_rom[0x2c] = 0x40;
+    // Minimal CLK_PROG 1.0 header: header=8, entry=5, count=1, slave=3, slaves=0, vf=2, vfs=0.
+    min_rom[0x40..0x48].copy_from_slice(&[0x10, 8, 5, 1, 3, 0, 2, 0]);
+    min_rom[0x48..0x4b].copy_from_slice(&[0x80, 0x34, 0x12]);
+
+    // pointer (0x40) == base (0x40): no expansion added (strict `>` per _nv059981rm).
+    let at_base = parse_clk_prog_master_ratio(&min_rom, 0, 0x40, 0x10, 0).unwrap();
+    assert_eq!((at_base.source, at_base.max_mhz), (0, 0x1234));
+    assert_eq!(at_base.slave_ratio_percent(1), None);
+
+    // pointer (0x40) > base (0x3f): adds expansion (0x10) -> 0x50.
+    min_rom[0x50..0x58].copy_from_slice(&[0x10, 8, 5, 1, 3, 0, 2, 0]);
+    min_rom[0x58..0x5b].copy_from_slice(&[0x90, 0x78, 0x56]);
+    let above_base = parse_clk_prog_master_ratio(&min_rom, 0, 0x3f, 0x10, 0).unwrap();
+    assert_eq!((above_base.source, above_base.max_mhz), (1, 0x5678));
+
+    // vf < 2 is rejected in _nv013018rm even when vfs == 0; vfs == 3 is accepted.
+    let mut bad_vf = min_rom.clone();
+    bad_vf[0x46] = 1;
+    assert!(parse_clk_prog_master_ratio(&bad_vf, 0, 0x40, 0, 0).is_none());
+
+    min_rom[0x47] = 3; // vfs = 3 -> stride = 5 + 0 + 2 * 3 = 11; end = 0x40 + 8 + 11 = 0x53 <= 0x60
+    let max_vfs = parse_clk_prog_master_ratio(&min_rom, 0, 0x40, 0, 0).unwrap();
+    assert_eq!((max_vfs.source, max_vfs.max_mhz), (0, 0x1234));
+
+    // BIT 'C' v2 size 23 is rejected (exact boundary below 24).
+    min_rom[14] = 23;
+    assert!(parse_clk_prog_master_ratio(&min_rom, 0, 0x40, 0, 0).is_none());
+}
+
+#[test]
+fn gv100_clk_prog_rejects_malformed_directory_header_and_entry() {
+    let original = clk_prog_fixture();
+    for (at, value) in [
+        (0, 0),             // BIT signature
+        (11, 0),            // BIT header checksum
+        (12, b'P'),         // missing clock token
+        (13, 1),            // wrong token version
+        (14, 23),           // short clock token (< 24 bytes)
+        (16, 0xff),         // out-of-ROM token data
+        (0x2c, 0),          // absent program table
+        (0x2f, 1),          // out-of-ROM program table
+        (CLK_TABLE, 0x35),  // CLK_PROG 3.5
+        (CLK_TABLE + 1, 7), // short header
+        (CLK_TABLE + 2, 4), // short base
+        (CLK_TABLE + 3, 0), // empty table
+        (CLK_TABLE + 3, 4), // index outside table
+        (CLK_TABLE + 3, 6), // truncated final entry after selected entry
+        (CLK_TABLE + 4, 2), // short slave record
+        (CLK_TABLE + 6, 1), // short VF record
+        (CLK_TABLE + 7, 4), // excessive VF records
+        (CLK_P4, 0x21),     // MASTER_TABLE
+        (CLK_P4, 0x22),     // slave
+        (CLK_P4, 0x2f),     // disabled
+        (CLK_P4, 0x30),     // unknown source
+    ] {
+        let mut rom = original.clone();
+        rom[at] = value;
+        assert!(fixture_program(&rom).is_none(), "offset {at:#x}");
+    }
+    for end in 0..original.len() {
+        assert!(fixture_program(&original[..end]).is_none(), "end {end}");
+    }
+    assert!(parse_clk_prog_master_ratio(&original, u32::MAX, 0x50, 0x20, 4).is_none());
+    assert!(parse_clk_prog_master_ratio(&original, 0, 0, u32::MAX, 4).is_none());
+    assert!(parse_clk_prog_master_ratio(&original, 0, 0x50, 0x20, usize::MAX).is_none());
+}
+
 /// Builds every group into a buffer laid out like the super-surface.
 fn build(vb: &Vbios<'_>) -> Vec<(usize, Vec<u8>)> {
     let mut out = Vec::new();
