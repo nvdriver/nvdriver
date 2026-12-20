@@ -18,6 +18,7 @@
 //!   3. `VOLT_POLICY` (`classId = 0x14`)
 //!   4. `VOLT_LOAD` (`unit = 0x0e, func = 3`)
 use crate::gpu::bar0_poll::is_pri_fault_word;
+use crate::gpu::gv100_p0_boost::VID_PWM_TRIGGER;
 use crate::gpu::pmu_pmgr::write_boardobjgrp_e32_header;
 use crate::le;
 
@@ -442,6 +443,397 @@ pub const fn decode_vid0_pwm_raw(pwm0: u32, pwm1: u32) -> Option<(u32, u32)> {
     Some((period, duty))
 }
 
+/// Upper bound (in uV) for a plausible decoded BAR0 `VID0_PWM` rail reading.
+pub const PWM_RAIL_MAX_UV: u32 = 1_500_000;
+
+/// Signed `VOLT_DEVICE_PWM` voltage scale and single-step quantum (uV).
+///
+/// Consumes `(volt_base_uv, volt_offset_scale_uv, pwm_quantum_uv())` directly from
+/// VBIOS `VOLT_DEVICE` configuration without recomputing the quantum or coupling to
+/// VBIOS table parsing.
+///
+/// Stock 580.178.04 hardware semantics:
+/// - `_nv016580rm` (`0x9d2eda..0x9d2eec`) requires both `base_uv != 0` and
+///   `offset_scale_uv != 0`.
+/// - `_nv000275rm` (`0x2a9d3a..0x2a9d72`) inverts hardware duty when
+///   `offset_scale_uv < 0` (`eff_duty = period - duty`) and evaluates
+///   `base_uv + (eff_duty * offset_scale_uv) / period` with signed 64-bit
+///   truncating division.
+/// - `_nv059253rm` (`thermPwmGetParameters_GP100`, `0xa8a130`) extracts 12-bit
+///   `period = VID0_PWM_0 & 0x0fff`, `duty = VID0_PWM_1 & 0x0fff`, and
+///   `bDone = (~VID0_PWM_1) >> 31` (`VID_PWM_TRIGGER` clear means settled).
+///
+/// Scope boundary: `PwmVoltScale` stores only the linear scale and single-step
+/// quantum. It does not store VBIOS configured `raw_period`, duty stride, board
+/// rail `[min_uv, max_uv]` bounds, or a board-specific maximum acceptable quantum;
+/// callers must validate those independently before any live clock or voltage use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PwmVoltScale {
+    pub base_uv: i32,
+    pub offset_scale_uv: i32,
+    pub quantum_uv: u32,
+}
+
+impl PwmVoltScale {
+    /// Standard GV100 (Tesla V100 / Quadro GV100) `VOLT_DEVICE_PWM` scale
+    /// (`base = 300 mV`, `offset_scale = +1,000 mV`, `quantum = 6,250 uV`).
+    pub const STANDARD: Self = Self {
+        base_uv: 300_000,
+        offset_scale_uv: 1_000_000,
+        quantum_uv: VOLT_STEP_UV,
+    };
+
+    /// Returns `true` when the scale and single-step quantum satisfy both stock
+    /// non-zero scale requirements and replacement-driver quantum bounds.
+    ///
+    /// Rejects zero, full-span (`quantum_uv >= |offset_scale_uv|`), and oversized
+    /// (`> PWM_RAIL_MAX_UV`) quanta rather than silently clamping or substituting a
+    /// default so degenerate single-point VBIOS configurations cannot weaken the
+    /// cross-check. Coarse multi-point scales whose quantum is strictly less than
+    /// `|offset_scale_uv|` remain numerically valid here; callers must reject
+    /// unsupported coarse scales for their board before live use.
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.base_uv != 0
+            && self.offset_scale_uv != 0
+            && self.quantum_uv != 0
+            && self.quantum_uv < self.offset_scale_uv.unsigned_abs()
+            && self.quantum_uv <= PWM_RAIL_MAX_UV
+    }
+
+    /// Decodes a raw `(VID0_PWM_0, VID0_PWM_1)` register pair while keeping settled,
+    /// pending-trigger, and invalid readings distinct.
+    ///
+    /// Delegates PRI-fault (`0xffff_ffff`, `0xbad0_xxxx`, `0xbadf_xxxx`) and 12-bit
+    /// `(period, duty)` validation to [`decode_vid0_pwm_raw`] before inspecting
+    /// [`VID_PWM_TRIGGER`], so a bus fault with bit 31 set never reports
+    /// [`VidPwmSample::Pending`].
+    #[inline]
+    pub const fn decode_sample(self, pwm0: u32, pwm1: u32) -> VidPwmSample {
+        if !self.is_valid() {
+            return VidPwmSample::Invalid;
+        }
+        let Some((period, duty)) = decode_vid0_pwm_raw(pwm0, pwm1) else {
+            return VidPwmSample::Invalid;
+        };
+        let eff_duty = if self.offset_scale_uv < 0 {
+            period - duty
+        } else {
+            duty
+        };
+        let delta = ((eff_duty as i64) * (self.offset_scale_uv as i64)) / (period as i64);
+        let uv = (self.base_uv as i64) + delta;
+        if uv <= 0 || uv > PWM_RAIL_MAX_UV as i64 {
+            return VidPwmSample::Invalid;
+        }
+        let reading = VidPwmReading {
+            period,
+            duty,
+            rail_uv: uv as u32,
+        };
+        if (pwm1 & VID_PWM_TRIGGER) != 0 {
+            VidPwmSample::Pending(reading)
+        } else {
+            VidPwmSample::Settled(reading)
+        }
+    }
+}
+
+/// Decoded hardware `VID0_PWM` geometry and calculated LOGIC rail voltage (uV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VidPwmReading {
+    pub period: u32,
+    pub duty: u32,
+    pub rail_uv: u32,
+}
+
+/// Classification of a decoded `(VID0_PWM_0, VID0_PWM_1)` sample.
+///
+/// Keeping [`VidPwmSample::Pending`] distinct from [`VidPwmSample::Invalid`] preserves
+/// stock `_nv059253rm` semantics: conservative downclock/cap paths can inspect
+/// [`VidPwmSample::reading`] instead of blindly mapping pending to `None`, while
+/// raise-clock verification ([`VerifiedRail`]) strictly requires [`VidPwmSample::Settled`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VidPwmSample {
+    /// Valid `(period, duty)` with [`VID_PWM_TRIGGER`] clear (`bDone = 1`).
+    Settled(VidPwmReading),
+    /// Valid `(period, duty)` with [`VID_PWM_TRIGGER`] set (`bDone = 0`): a hardware
+    /// PWM update is still pending latch and cannot certify a settled rail.
+    Pending(VidPwmReading),
+    /// PRI fault, invalid scale, zero period/duty, `duty > period`, or out-of-range rail.
+    Invalid,
+}
+
+impl VidPwmSample {
+    /// Returns the decoded reading only when the hardware PWM is settled (`bDone = 1`).
+    #[inline]
+    pub const fn settled(self) -> Option<VidPwmReading> {
+        match self {
+            Self::Settled(reading) => Some(reading),
+            Self::Pending(_) | Self::Invalid => None,
+        }
+    }
+
+    /// Returns the decoded reading for both settled and pending samples (`None` only for
+    /// [`Self::Invalid`]), allowing conservative cap/telemetry paths to retain a low-rail
+    /// reading when [`VID_PWM_TRIGGER`] is still set.
+    #[inline]
+    pub const fn reading(self) -> Option<VidPwmReading> {
+        match self {
+            Self::Settled(reading) | Self::Pending(reading) => Some(reading),
+            Self::Invalid => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_settled(self) -> bool {
+        matches!(self, Self::Settled(_))
+    }
+
+    #[inline]
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+}
+
+/// Reason a PMU + BAR0 `VID0_PWM` rail cross-check failed to certify [`VerifiedRail`].
+///
+/// Variants are ordered by deterministic check precedence:
+/// `InvalidScale -> InvalidPwm -> PendingPwm -> ChangedPwm -> InvalidPmu -> QuantumMismatch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailVerifyError {
+    /// Supplied [`PwmVoltScale`] failed [`PwmVoltScale::is_valid`].
+    InvalidScale,
+    /// One or more raw `VID0_PWM` words decoded to [`VidPwmSample::Invalid`].
+    InvalidPwm,
+    /// One or more raw `VID0_PWM` words decoded to [`VidPwmSample::Pending`].
+    PendingPwm,
+    /// Two settled `VID0_PWM` reads differed in `(period, duty)` across the check window.
+    ChangedPwm,
+    /// Live PMU `VOLT_RAIL_GET_VOLTAGE` reading failed [`is_valid_pmu_live_volt_uv`].
+    InvalidPmu,
+    /// Settled `VID0_PWM` and live PMU readings differed by at least one `quantum_uv`.
+    QuantumMismatch,
+}
+
+/// Replacement-driver proof token representing pure numeric cross-check agreement
+/// (`|pmu_uv - pwm_uv| < quantum_uv`) between a settled BAR0 `VID0_PWM` reading
+/// and a live PMU `VOLT_RAIL_GET_VOLTAGE` reading.
+///
+/// This cross-check is replacement-driver defense-in-depth (stock 580.178.04 RM
+/// delegates runtime rail control to PMU and does not cross-check PMU replies against
+/// BAR0 `VID0_PWM`). Fields are private so callers cannot manufacture a `VerifiedRail`
+/// from a [`VidPwmSample::Pending`] or unverified reading:
+/// - **Raising clocks:** feed [`Self::lower_uv`] into the board V/F curve policy.
+/// - **Rollback / upper-bound tracking:** use [`Self::upper_uv`] so teardown never
+///   underestimates rail voltage.
+/// - **Downclocking:** lowering clocks toward idle does not require a `VerifiedRail`.
+/// - **Settlement checks:** [`Self::within_quantum_of`] and [`Self::drop_settled_at`]
+///   inspect both endpoints (`lower_uv` and `upper_uv`), preventing a lower PMU reading
+///   from masking a still-elevated BAR0 PWM endpoint.
+///
+/// **Boundary — separate caller responsibilities before live use:**
+/// `VerifiedRail` and its settlement helpers verify only numeric readback agreement
+/// under the supplied [`PwmVoltScale`]. Two identical settled samples do **not**
+/// validate VBIOS configured `raw_period`, reachable duty/stride membership, board
+/// rail `[min_uv, max_uv]` bounds, or safe ramp step size ([`MAX_VOLT_STEP_UV`]).
+/// For example, `(160, 72)` and `(80, 36)` both decode to `750,000 uV` under
+/// [`PwmVoltScale::STANDARD`]: [`Self::verify_stable`] rejects `(160, 72) -> (80, 36)`
+/// as [`RailVerifyError::ChangedPwm`], but passing `(80, 36)` twice succeeds even if
+/// the board's configured VBIOS period is `160`. Callers must never pass a measured
+/// pair as its own expected configuration; before live authorization they must
+/// independently check configured geometry (`rail.period()`), reachable duty
+/// membership, rail bounds, retain [`MAX_VOLT_STEP_UV`], and reject unsupported
+/// coarse scales.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedRail {
+    pmu_uv: u32,
+    pwm: VidPwmReading,
+    quantum_uv: u32,
+}
+
+impl VerifiedRail {
+    #[inline]
+    const fn verify_reading(
+        scale: PwmVoltScale,
+        pmu_uv: u32,
+        pwm: VidPwmReading,
+    ) -> Result<Self, RailVerifyError> {
+        if !is_valid_pmu_live_volt_uv(pmu_uv) {
+            return Err(RailVerifyError::InvalidPmu);
+        }
+        if pmu_uv.abs_diff(pwm.rail_uv) >= scale.quantum_uv {
+            return Err(RailVerifyError::QuantumMismatch);
+        }
+        Ok(Self {
+            pmu_uv,
+            pwm,
+            quantum_uv: scale.quantum_uv,
+        })
+    }
+
+    /// Verifies a single settled BAR0 `(pwm0, pwm1)` snapshot against a live `pmu_uv`
+    /// reading within strictly less than `scale.quantum_uv`.
+    ///
+    /// Does not validate VBIOS configured period, duty stride membership, rail bounds,
+    /// or safe step size; callers must check those separately before live use.
+    #[inline]
+    pub const fn verify(
+        scale: PwmVoltScale,
+        pmu_uv: u32,
+        pwm0: u32,
+        pwm1: u32,
+    ) -> Result<Self, RailVerifyError> {
+        if !scale.is_valid() {
+            return Err(RailVerifyError::InvalidScale);
+        }
+        let pwm = match scale.decode_sample(pwm0, pwm1) {
+            VidPwmSample::Settled(reading) => reading,
+            VidPwmSample::Pending(_) => return Err(RailVerifyError::PendingPwm),
+            VidPwmSample::Invalid => return Err(RailVerifyError::InvalidPwm),
+        };
+        Self::verify_reading(scale, pmu_uv, pwm)
+    }
+
+    /// Verifies two BAR0 `(pwm0, pwm1)` snapshots (for example before/after a PMU RPC,
+    /// or retained expected vs. live Phase 3 words) are both settled with identical
+    /// `(period, duty)` and agree with `pmu_uv` within strictly less than `scale.quantum_uv`.
+    ///
+    /// Identical `(before_pwm, after_pwm)` readings prove only that the hardware did
+    /// not change between the two reads; they do not validate VBIOS configured period,
+    /// reachable duty membership, or rail bounds. For example, `(80, 36)` passed twice
+    /// verifies at `750,000 uV` even when VBIOS configured period `160` (`160/72`).
+    /// Never pass a measured pair as its own expected configuration.
+    #[inline]
+    pub const fn verify_stable(
+        scale: PwmVoltScale,
+        pmu_uv: u32,
+        before_pwm: (u32, u32),
+        after_pwm: (u32, u32),
+    ) -> Result<Self, RailVerifyError> {
+        if !scale.is_valid() {
+            return Err(RailVerifyError::InvalidScale);
+        }
+        let pwm = match (
+            scale.decode_sample(before_pwm.0, before_pwm.1),
+            scale.decode_sample(after_pwm.0, after_pwm.1),
+        ) {
+            (VidPwmSample::Invalid, _) | (_, VidPwmSample::Invalid) => {
+                return Err(RailVerifyError::InvalidPwm);
+            }
+            (VidPwmSample::Pending(_), _) | (_, VidPwmSample::Pending(_)) => {
+                return Err(RailVerifyError::PendingPwm);
+            }
+            (VidPwmSample::Settled(before), VidPwmSample::Settled(after)) => {
+                if before.period != after.period || before.duty != after.duty {
+                    return Err(RailVerifyError::ChangedPwm);
+                }
+                before
+            }
+        };
+        Self::verify_reading(scale, pmu_uv, pwm)
+    }
+
+    #[inline]
+    pub const fn pmu_uv(self) -> u32 {
+        self.pmu_uv
+    }
+
+    #[inline]
+    pub const fn pwm(self) -> VidPwmReading {
+        self.pwm
+    }
+
+    #[inline]
+    pub const fn pwm_uv(self) -> u32 {
+        self.pwm.rail_uv
+    }
+
+    #[inline]
+    pub const fn period(self) -> u32 {
+        self.pwm.period
+    }
+
+    #[inline]
+    pub const fn duty(self) -> u32 {
+        self.pwm.duty
+    }
+
+    #[inline]
+    pub const fn quantum_uv(self) -> u32 {
+        self.quantum_uv
+    }
+
+    /// Conservative lower endpoint `min(pmu_uv, pwm_uv)` for raise-clock authorization.
+    #[inline]
+    pub const fn lower_uv(self) -> u32 {
+        if self.pmu_uv < self.pwm.rail_uv {
+            self.pmu_uv
+        } else {
+            self.pwm.rail_uv
+        }
+    }
+
+    /// Conservative upper endpoint `max(pmu_uv, pwm_uv)` for rollback/upper-bound tracking.
+    #[inline]
+    pub const fn upper_uv(self) -> u32 {
+        if self.pmu_uv > self.pwm.rail_uv {
+            self.pmu_uv
+        } else {
+            self.pwm.rail_uv
+        }
+    }
+
+    /// Maximum distance in uV from `target_uv` across both verified endpoints.
+    #[inline]
+    pub const fn max_distance_to(self, target_uv: u32) -> u32 {
+        let d_lo = self.lower_uv().abs_diff(target_uv);
+        let d_hi = self.upper_uv().abs_diff(target_uv);
+        if d_lo > d_hi {
+            d_lo
+        } else {
+            d_hi
+        }
+    }
+
+    /// Returns `true` only when BOTH `lower_uv` and `upper_uv` are strictly less than
+    /// `quantum_uv` from `target_uv` (exact target / Phase 3 / ramp-step settlement).
+    ///
+    /// Pure numeric `< quantum_uv` check: callers must independently reject unsupported
+    /// coarse scales, validate configured geometry/duty membership, and enforce rail
+    /// bounds and [`MAX_VOLT_STEP_UV`] before live use.
+    #[inline]
+    pub const fn within_quantum_of(self, target_uv: u32) -> bool {
+        self.max_distance_to(target_uv) < self.quantum_uv
+    }
+
+    /// Returns `true` when a downward idle drop has settled at or below `target_uv`, or
+    /// strictly less than `quantum_uv` above `target_uv`, checked on [`Self::upper_uv`]
+    /// so a still-elevated BAR0 PWM endpoint cannot be masked by a lower PMU reading.
+    ///
+    /// Intentionally accepts rails settled below `target_uv` (unlike bidirectional
+    /// [`Self::within_quantum_of`]) and evaluates pure numeric `< quantum_uv` bounds:
+    /// callers must reject unsupported coarse scales and validate rail bounds separately.
+    #[inline]
+    pub const fn drop_settled_at(self, target_uv: u32) -> bool {
+        let hi = self.upper_uv();
+        hi <= target_uv || hi - target_uv < self.quantum_uv
+    }
+
+    /// Returns `true` when this reading settled within one quantum of `next_uv` and
+    /// strictly reduced the worst-case endpoint distance to `target_uv` versus `prev`.
+    ///
+    /// Pure numeric worst-case distance check: can return `true` with an unchanged BAR0
+    /// PWM duty when the live PMU reading moved closer to `target_uv` while remaining
+    /// within `< quantum_uv` of `next_uv`, and does not enforce [`MAX_VOLT_STEP_UV`],
+    /// configured period/duty membership, or board-specific maximum quantum limits.
+    #[inline]
+    pub const fn step_settled_toward(self, prev: Self, next_uv: u32, target_uv: u32) -> bool {
+        self.within_quantum_of(next_uv)
+            && self.max_distance_to(target_uv) < prev.max_distance_to(target_uv)
+    }
+}
+
 /// Parsed VBIOS `BIT 'P'` `P[20]` `VOLT_DEVICE` entry (v1.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosVoltDevice {
@@ -855,6 +1247,691 @@ pub const GV100_VF_INIT_SEQUENCE: [VfInitStep; 10] = [
         class_id: 0x03,
     }, // CLK_VF_POINT
 ];
+
+#[cfg(test)]
+mod verified_readback_tests {
+    use super::*;
+    use crate::gpu::gv100_p0_boost::{
+        classify_boot_rail_cap, pwm_fallback_gpc_cap, vid_pwm_to_rail_uv, RailCap,
+        BOOT_VOLT_MAX_GPC_NDIV, MIN_SAFE_GPC_NDIV, VID_PWM_TRIGGER,
+    };
+
+    fn legacy_vid_pwm_to_rail_uv(pwm0: u32, pwm1: u32) -> Option<u32> {
+        let fault = |v: u32| v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000;
+        if fault(pwm0) || fault(pwm1) {
+            return None;
+        }
+        let period = pwm0 & 0x0fff;
+        let duty = pwm1 & 0x0fff;
+        if period == 0 || duty == 0 || duty > period {
+            return None;
+        }
+        Some(300_000u32.saturating_add(duty.saturating_mul(1_000_000) / period))
+    }
+
+    #[test]
+    fn shared_predicates_match_legacy_decoders_and_preserve_66_pending_boot_caps() {
+        // Live PMU [500_000, 1_200_000] range parity with legacy kernel getter.
+        for uv in [
+            0,
+            499_999,
+            500_000,
+            718_750,
+            1_200_000,
+            1_200_001,
+            0xbad0_0000,
+            0xbadf_0000,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                is_valid_pmu_live_volt_uv(uv),
+                (500_000..=1_200_000).contains(&uv),
+            );
+        }
+
+        // Edge periods and fault words match legacy vid_pwm_to_rail_uv verbatim.
+        for period in [
+            0,
+            1,
+            0x00a0,
+            0x0fff,
+            0x1000,
+            0xbad0_00a0,
+            0xbadf_00a0,
+            u32::MAX,
+        ] {
+            for duty in [
+                0,
+                1,
+                0x0043,
+                0x00a0,
+                0x00a1,
+                0x0fff,
+                0x1000,
+                0x0043 | VID_PWM_TRIGGER,
+                0xbad0_0043,
+                0xbadf_0043,
+                u32::MAX,
+            ] {
+                assert_eq!(
+                    vid_pwm_to_rail_uv(period, duty),
+                    legacy_vid_pwm_to_rail_uv(period, duty),
+                    "parity mismatch at period={period:#x} duty={duty:#x}",
+                );
+            }
+        }
+
+        // Full 4,096-duty standard grid parity and conservative pending boot-cap preservation.
+        let period = 0x00a0u32;
+        let mut settled_count = 0usize;
+        let mut pending_count = 0usize;
+        let mut invalid_count = 0usize;
+        let mut blanket_none_raises = 0usize;
+
+        for duty in 0..=0x0fffu32 {
+            let live_uv = vid_pwm_to_rail_uv(period, duty);
+            assert_eq!(live_uv, legacy_vid_pwm_to_rail_uv(period, duty));
+            assert_eq!(
+                vid_pwm_to_rail_uv(period, duty | VID_PWM_TRIGGER),
+                legacy_vid_pwm_to_rail_uv(period, duty | VID_PWM_TRIGGER),
+            );
+            let settled = PwmVoltScale::STANDARD.decode_sample(period, duty);
+            let pending = PwmVoltScale::STANDARD.decode_sample(period, duty | VID_PWM_TRIGGER);
+
+            match live_uv {
+                Some(expected_uv) => {
+                    settled_count += 1;
+                    pending_count += 1;
+                    let expected = VidPwmReading {
+                        period,
+                        duty,
+                        rail_uv: expected_uv,
+                    };
+                    assert_eq!(decode_vid0_pwm_raw(period, duty), Some((period, duty)));
+                    assert_eq!(
+                        decode_vid0_pwm_raw(period, duty | VID_PWM_TRIGGER),
+                        Some((period, duty)),
+                    );
+                    assert_eq!(settled, VidPwmSample::Settled(expected));
+                    assert_eq!(settled.settled(), Some(expected));
+                    assert_eq!(settled.reading(), Some(expected));
+                    assert!(settled.is_settled());
+                    assert!(!settled.is_pending());
+
+                    // Pending retains the decoded reading for conservative caps,
+                    // while refusing to certify a settled VerifiedRail.
+                    assert_eq!(pending, VidPwmSample::Pending(expected));
+                    assert_eq!(pending.settled(), None);
+                    assert_eq!(pending.reading(), Some(expected));
+                    assert!(!pending.is_settled());
+                    assert!(pending.is_pending());
+                    assert_eq!(
+                        VerifiedRail::verify(
+                            PwmVoltScale::STANDARD,
+                            expected_uv,
+                            period,
+                            duty | VID_PWM_TRIGGER,
+                        ),
+                        Err(RailVerifyError::PendingPwm),
+                    );
+
+                    // Compare conservative cap from live decoder / Pending::reading
+                    // against the unsafe blanket pending -> None mapping.
+                    let preserved_cap = classify_boot_rail_cap(period, duty | VID_PWM_TRIGGER);
+                    let fallback_preserved_quiet = pwm_fallback_gpc_cap(
+                        period,
+                        duty | VID_PWM_TRIGGER,
+                        BOOT_VOLT_MAX_GPC_NDIV,
+                        0,
+                    );
+                    let fallback_preserved_margin = pwm_fallback_gpc_cap(
+                        period,
+                        duty | VID_PWM_TRIGGER,
+                        BOOT_VOLT_MAX_GPC_NDIV,
+                        MAX_VOLT_STEP_UV,
+                    );
+                    let blanket_none_cap = classify_boot_rail_cap(period, 0);
+                    let blanket_none_fallback =
+                        pwm_fallback_gpc_cap(period, 0, BOOT_VOLT_MAX_GPC_NDIV, 0);
+                    assert_eq!(blanket_none_cap, RailCap::Unknown);
+                    assert_eq!(blanket_none_fallback, None);
+                    if let RailCap::Derated(cap) = preserved_cap {
+                        assert!(cap < BOOT_VOLT_MAX_GPC_NDIV);
+                        let expected_quiet = if expected_uv > MIN_SAFE_VOLT_UV {
+                            cap
+                        } else {
+                            MIN_SAFE_GPC_NDIV
+                        };
+                        assert_eq!(fallback_preserved_quiet, Some(expected_quiet));
+                        assert_eq!(fallback_preserved_margin, Some(MIN_SAFE_GPC_NDIV));
+                        // Mapping pending blindly to None / Unknown would lose the
+                        // derated cap for all 66 low-rail duties (0x01..=0x42).
+                        blanket_none_raises += 1;
+                    }
+                }
+                None => {
+                    invalid_count += 1;
+                    assert_eq!(decode_vid0_pwm_raw(period, duty), None);
+                    assert_eq!(settled, VidPwmSample::Invalid);
+                    assert_eq!(settled.settled(), None);
+                    assert_eq!(settled.reading(), None);
+                    assert_eq!(pending, VidPwmSample::Invalid);
+                    assert_eq!(pending.settled(), None);
+                    assert_eq!(pending.reading(), None);
+                    assert_eq!(
+                        VerifiedRail::verify(PwmVoltScale::STANDARD, 750_000, period, duty),
+                        Err(RailVerifyError::InvalidPwm),
+                    );
+                }
+            }
+        }
+
+        assert_eq!(settled_count, 160);
+        assert_eq!(pending_count, 160);
+        assert_eq!(invalid_count, 4096 - 160);
+        assert_eq!(blanket_none_raises, 66);
+    }
+
+    #[test]
+    fn pri_fault_words_beat_pending_trigger_and_invalid_scales_fail_first() {
+        let faults = [
+            u32::MAX,
+            0xbad0_0000,
+            0xbad0_0043,
+            0xbadf_0043,
+            0xbadf_ffff,
+            0xbad0_00a0,
+            0xbadf_00a0,
+        ];
+        for fault in faults {
+            assert_eq!(
+                PwmVoltScale::STANDARD.decode_sample(0x00a0, fault),
+                VidPwmSample::Invalid,
+            );
+            assert_eq!(
+                VerifiedRail::verify(PwmVoltScale::STANDARD, 718_750, 0x00a0, fault),
+                Err(RailVerifyError::InvalidPwm),
+            );
+            assert_eq!(
+                PwmVoltScale::STANDARD.decode_sample(fault, 0x0043),
+                VidPwmSample::Invalid,
+            );
+            assert_eq!(
+                PwmVoltScale::STANDARD.decode_sample(fault, 0x0043 | VID_PWM_TRIGGER),
+                VidPwmSample::Invalid,
+            );
+            assert_eq!(
+                VerifiedRail::verify(
+                    PwmVoltScale::STANDARD,
+                    718_750,
+                    fault,
+                    0x0043 | VID_PWM_TRIGGER,
+                ),
+                Err(RailVerifyError::InvalidPwm),
+            );
+        }
+
+        // Upper non-trigger non-fault bits are masked cleanly per _nv059253rm (& 0x0fff).
+        let masked_settled = PwmVoltScale::STANDARD.decode_sample(0x7fff_00a0, 0x7fff_0043);
+        assert_eq!(
+            masked_settled,
+            VidPwmSample::Settled(VidPwmReading {
+                period: 0x00a0,
+                duty: 0x0043,
+                rail_uv: 718_750,
+            }),
+        );
+        let masked_pending =
+            PwmVoltScale::STANDARD.decode_sample(0x1234_00a0, 0x4567_0043 | VID_PWM_TRIGGER);
+        assert_eq!(
+            masked_pending,
+            VidPwmSample::Pending(VidPwmReading {
+                period: 0x00a0,
+                duty: 0x0043,
+                rail_uv: 718_750,
+            }),
+        );
+
+        // Zero period / masked-zero period / zero duty / duty > period.
+        for (p0, p1) in [
+            (0x0000, 0x0043),
+            (0x1000, 0x0043),
+            (0x00a0, 0x0000),
+            (0x00a0, 0x1000),
+            (0x00a0, 0x00a1),
+            (0x00a0, 0x00a1 | VID_PWM_TRIGGER),
+        ] {
+            assert_eq!(
+                PwmVoltScale::STANDARD.decode_sample(p0, p1),
+                VidPwmSample::Invalid,
+            );
+        }
+
+        // Invalid scales reject before PWM or PMU checks, and extreme i32 values never panic.
+        let bad_scales = [
+            PwmVoltScale {
+                base_uv: 0,
+                offset_scale_uv: 1_000_000,
+                quantum_uv: 6_250,
+            },
+            PwmVoltScale {
+                base_uv: 300_000,
+                offset_scale_uv: 0,
+                quantum_uv: 6_250,
+            },
+            PwmVoltScale {
+                base_uv: 300_000,
+                offset_scale_uv: 1_000_000,
+                quantum_uv: 0,
+            },
+            PwmVoltScale {
+                base_uv: 300_000,
+                offset_scale_uv: 1_000_000,
+                quantum_uv: 1_000_000,
+            },
+            PwmVoltScale {
+                base_uv: 300_000,
+                offset_scale_uv: 1_000_000,
+                quantum_uv: 1_000_001,
+            },
+            // Single-point VBIOS fallback (period=6, stride=255, base=750 mV, scale=1 V ->
+            // 42,500,000 uV) must be rejected as InvalidScale, never clamped or defaulted.
+            PwmVoltScale {
+                base_uv: 750_000,
+                offset_scale_uv: 1_000_000,
+                quantum_uv: 42_500_000,
+            },
+            PwmVoltScale {
+                base_uv: 300_000,
+                offset_scale_uv: 2_000_000,
+                quantum_uv: PWM_RAIL_MAX_UV + 1,
+            },
+            PwmVoltScale {
+                base_uv: i32::MIN,
+                offset_scale_uv: i32::MIN,
+                quantum_uv: u32::MAX,
+            },
+        ];
+        for scale in bad_scales {
+            assert!(!scale.is_valid());
+            assert_eq!(scale.decode_sample(0x00a0, 0x0043), VidPwmSample::Invalid);
+            assert_eq!(scale.decode_sample(6, 3), VidPwmSample::Invalid);
+            assert_eq!(
+                VerifiedRail::verify(scale, 750_000, 6, 3),
+                Err(RailVerifyError::InvalidScale),
+            );
+            assert_eq!(
+                VerifiedRail::verify(scale, 0, u32::MAX, u32::MAX),
+                Err(RailVerifyError::InvalidScale),
+            );
+            assert_eq!(
+                VerifiedRail::verify_stable(scale, 0, (u32::MAX, u32::MAX), (0, 0)),
+                Err(RailVerifyError::InvalidScale),
+            );
+        }
+        // Strictly below full span (quantum_uv == |offset_scale_uv| - 1) remains valid.
+        assert!(PwmVoltScale {
+            base_uv: 300_000,
+            offset_scale_uv: 1_000_000,
+            quantum_uv: 999_999,
+        }
+        .is_valid());
+
+        // Valid extreme scales whose computed rail_uv falls outside 1..=PWM_RAIL_MAX_UV
+        // decode cleanly to Invalid without overflow.
+        let overflow_high = PwmVoltScale {
+            base_uv: i32::MAX,
+            offset_scale_uv: i32::MAX,
+            quantum_uv: 6_250,
+        };
+        assert!(overflow_high.is_valid());
+        assert_eq!(
+            overflow_high.decode_sample(0x00a0, 0x0043),
+            VidPwmSample::Invalid,
+        );
+        let underflow_low = PwmVoltScale {
+            base_uv: i32::MIN,
+            offset_scale_uv: i32::MIN,
+            quantum_uv: 6_250,
+        };
+        assert!(underflow_low.is_valid());
+        assert_eq!(
+            underflow_low.decode_sample(0x00a0, 0x0043),
+            VidPwmSample::Invalid,
+        );
+    }
+
+    #[test]
+    fn negative_scale_inverts_hardware_duty_matching_stock_nv000275rm() {
+        // Inverted GV100-equivalent scale: base 1.3 V, scale -1.0 V, quantum 6,250 uV.
+        // With stock _nv000275rm duty inversion (eff_duty = period - duty), hardware
+        // duty `d` in 1..=160 produces the exact same voltage as positive scale `(0.3 V, +1.0 V)`
+        // at hardware duty `d`.
+        let inv = PwmVoltScale {
+            base_uv: 1_300_000,
+            offset_scale_uv: -1_000_000,
+            quantum_uv: VOLT_STEP_UV,
+        };
+        assert!(inv.is_valid());
+        assert_eq!(inv.decode_sample(160, 0), VidPwmSample::Invalid);
+        for duty in 1..=160u32 {
+            let pos = PwmVoltScale::STANDARD.decode_sample(160, duty);
+            let neg = inv.decode_sample(160, duty);
+            assert_eq!(neg, pos, "mismatch at duty={duty}");
+        }
+        // Specific inverted-scale reference points (incl. PR #1416).
+        assert_eq!(
+            inv.decode_sample(160, 67).settled().map(|r| r.rail_uv),
+            Some(718_750),
+        );
+        let pr1416 = PwmVoltScale {
+            base_uv: 1_400_000,
+            offset_scale_uv: -1_000_000,
+            quantum_uv: 10_000,
+        };
+        assert_eq!(
+            pr1416.decode_sample(100, 60).settled().map(|r| r.rail_uv),
+            Some(1_000_000),
+        );
+
+        // Non-divisible period 161 verifies signed truncating division toward zero
+        // matching x86-64 `idiv` in _nv000275rm (0x2a9d50).
+        // eff_duty = 161 - 67 = 94; (94 * -1_000_000) / 161 = -583_850; 1_300_000 - 583_850 = 716_150.
+        let non_div = PwmVoltScale {
+            base_uv: 1_300_000,
+            offset_scale_uv: -1_000_000,
+            quantum_uv: 6_211,
+        };
+        assert_eq!(
+            non_div.decode_sample(161, 67),
+            VidPwmSample::Settled(VidPwmReading {
+                period: 161,
+                duty: 67,
+                rail_uv: 716_150,
+            }),
+        );
+
+        // Negative base_uv with positive offset_scale_uv: low duty <= 0 is Invalid,
+        // active mid-rail duty decodes cleanly.
+        let neg_base = PwmVoltScale {
+            base_uv: -200_000,
+            offset_scale_uv: 1_500_000,
+            quantum_uv: 9_375,
+        };
+        assert_eq!(neg_base.decode_sample(160, 10), VidPwmSample::Invalid);
+        assert_eq!(
+            neg_base
+                .decode_sample(160, 100)
+                .settled()
+                .map(|r| r.rail_uv),
+            Some(737_500),
+        );
+    }
+
+    #[test]
+    fn one_quantum_agreement_boundary_and_pmu_range() {
+        // Standard scale: period=160, duty=72 -> 750,000 uV, quantum=6,250 uV.
+        let (pwm0, pwm1) = (160u32, 72u32);
+        let pwm_uv = 750_000u32;
+        let q = VOLT_STEP_UV;
+
+        let exact = VerifiedRail::verify(PwmVoltScale::STANDARD, pwm_uv, pwm0, pwm1).unwrap();
+        assert_eq!(exact.pmu_uv(), pwm_uv);
+        assert_eq!(exact.pwm_uv(), pwm_uv);
+        assert_eq!(exact.lower_uv(), pwm_uv);
+        assert_eq!(exact.upper_uv(), pwm_uv);
+        assert_eq!(exact.period(), pwm0);
+        assert_eq!(exact.duty(), pwm1);
+        assert_eq!(exact.quantum_uv(), q);
+        assert_eq!(
+            exact.pwm(),
+            VidPwmReading {
+                period: pwm0,
+                duty: pwm1,
+                rail_uv: pwm_uv,
+            }
+        );
+
+        // Strictly less than 1 quantum on either side succeeds.
+        let lo_ok =
+            VerifiedRail::verify(PwmVoltScale::STANDARD, pwm_uv - (q - 1), pwm0, pwm1).unwrap();
+        assert_eq!(lo_ok.lower_uv(), pwm_uv - (q - 1));
+        assert_eq!(lo_ok.upper_uv(), pwm_uv);
+
+        let hi_ok =
+            VerifiedRail::verify(PwmVoltScale::STANDARD, pwm_uv + (q - 1), pwm0, pwm1).unwrap();
+        assert_eq!(hi_ok.lower_uv(), pwm_uv);
+        assert_eq!(hi_ok.upper_uv(), pwm_uv + (q - 1));
+
+        // Exact 1 quantum and beyond on either side fail with QuantumMismatch.
+        for bad_pmu in [pwm_uv - q - 1, pwm_uv - q, pwm_uv + q, pwm_uv + q + 1] {
+            assert_eq!(
+                VerifiedRail::verify(PwmVoltScale::STANDARD, bad_pmu, pwm0, pwm1),
+                Err(RailVerifyError::QuantumMismatch),
+            );
+        }
+
+        // Minimum quantum = 1 uV enforces exact equality.
+        let unit_q = PwmVoltScale {
+            base_uv: 300_000,
+            offset_scale_uv: 1_000_000,
+            quantum_uv: 1,
+        };
+        assert!(VerifiedRail::verify(unit_q, 750_000, pwm0, pwm1).is_ok());
+        assert_eq!(
+            VerifiedRail::verify(unit_q, 749_999, pwm0, pwm1),
+            Err(RailVerifyError::QuantumMismatch),
+        );
+        assert_eq!(
+            VerifiedRail::verify(unit_q, 750_001, pwm0, pwm1),
+            Err(RailVerifyError::QuantumMismatch),
+        );
+
+        // PMU range boundaries [500_000, 1_200_000] take precedence over quantum distance.
+        // duty=32/160 -> 500,000 uV; duty=144/160 -> 1,200,000 uV.
+        assert!(VerifiedRail::verify(PwmVoltScale::STANDARD, 500_000, 160, 32).is_ok());
+        assert_eq!(
+            VerifiedRail::verify(PwmVoltScale::STANDARD, 499_999, 160, 32),
+            Err(RailVerifyError::InvalidPmu),
+        );
+        assert!(VerifiedRail::verify(PwmVoltScale::STANDARD, 1_200_000, 160, 144).is_ok());
+        assert_eq!(
+            VerifiedRail::verify(PwmVoltScale::STANDARD, 1_200_001, 160, 144),
+            Err(RailVerifyError::InvalidPmu),
+        );
+        assert_eq!(
+            VerifiedRail::verify(PwmVoltScale::STANDARD, 0xbadf_0000, 160, 72),
+            Err(RailVerifyError::InvalidPmu),
+        );
+        assert_eq!(
+            VerifiedRail::verify(PwmVoltScale::STANDARD, u32::MAX, 160, 72),
+            Err(RailVerifyError::InvalidPmu),
+        );
+    }
+
+    #[test]
+    fn both_endpoints_settlement_catches_synthetic_swapped_pmu_and_tracks_ramp() {
+        // Synthetic swapped PMU sample (non-hardware test vector):
+        // BAR0 PWM settled at duty=57/160 -> 656,250 uV (1 full quantum above 650 mV),
+        // synthetic PMU reports 653,125 uV (half a quantum below PWM, half above 650 mV).
+        let swapped = VerifiedRail::verify(PwmVoltScale::STANDARD, 653_125, 160, 57).unwrap();
+        assert_eq!(swapped.lower_uv(), 653_125);
+        assert_eq!(swapped.upper_uv(), 656_250);
+        // Checking both endpoints rejects a still-elevated PWM endpoint even when
+        // lower_uv is within < 1 quantum of 650 mV.
+        assert_eq!(swapped.max_distance_to(650_000), 6_250);
+        assert!(!swapped.within_quantum_of(650_000));
+        assert!(!swapped.drop_settled_at(650_000));
+
+        // Hardware dropped one full quantum BELOW 650 mV idle target (duty=55/160 -> 643,750 uV):
+        // NOT within_quantum_of an exact 650 mV target (e.g. Phase 3 restore),
+        // but IS drop_settled_at 650 mV for P8 idle drop.
+        let below_idle = VerifiedRail::verify(PwmVoltScale::STANDARD, 643_750, 160, 55).unwrap();
+        assert!(!below_idle.within_quantum_of(650_000));
+        assert!(below_idle.drop_settled_at(650_000));
+
+        // Both endpoints straddling target within < 1 quantum settle both checks.
+        let near_idle = VerifiedRail::verify(PwmVoltScale::STANDARD, 653_125, 160, 56).unwrap();
+        assert!(near_idle.within_quantum_of(650_000));
+        assert!(near_idle.drop_settled_at(650_000));
+
+        assert!(swapped.within_quantum_of(654_000));
+
+        // Upward ramp progress: 718,750 (0x43) -> 743,750 (0x47) toward 850,000.
+        let start = VerifiedRail::verify(PwmVoltScale::STANDARD, 718_750, 160, 0x43).unwrap();
+        let step1 = VerifiedRail::verify(PwmVoltScale::STANDARD, 743_750, 160, 0x47).unwrap();
+        assert!(step1.step_settled_toward(start, 743_750, 850_000));
+        assert!(!start.step_settled_toward(start, 718_750, 850_000));
+        let wrong = VerifiedRail::verify(PwmVoltScale::STANDARD, 693_750, 160, 0x3f).unwrap();
+        assert!(!wrong.step_settled_toward(start, 693_750, 850_000));
+
+        // Downward ramp progress: 850,000 (0x58) -> 825,000 (0x54) toward 650,000.
+        let high = VerifiedRail::verify(PwmVoltScale::STANDARD, 850_000, 160, 0x58).unwrap();
+        let down1 = VerifiedRail::verify(PwmVoltScale::STANDARD, 825_000, 160, 0x54).unwrap();
+        assert!(down1.step_settled_toward(high, 825_000, 650_000));
+        assert!(!high.step_settled_toward(high, 825_000, 650_000));
+
+        // Raise-clock vs rollback distinction:
+        // Duty 72 (750,000 uV) with synthetic PMU 746,875 uV:
+        // lower_uv = 746,875 (< 750,000 required for NDIV 172 -> cannot authorize raising),
+        // upper_uv = 750,000 (preserved for rollback accounting).
+        let split = VerifiedRail::verify(PwmVoltScale::STANDARD, 746_875, 160, 72).unwrap();
+        let req_172 = required_volt_uv_for_ndiv(172, MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV).unwrap();
+        assert_eq!(req_172, 750_000);
+        assert!(split.lower_uv() < req_172);
+        assert_eq!(split.upper_uv(), 750_000);
+    }
+
+    #[test]
+    fn verify_stable_detects_changed_samples_and_enforces_error_precedence() {
+        let ok =
+            VerifiedRail::verify_stable(PwmVoltScale::STANDARD, 718_750, (160, 0x43), (160, 0x43))
+                .unwrap();
+        assert_eq!(ok.lower_uv(), 718_750);
+
+        let ok_masked = VerifiedRail::verify_stable(
+            PwmVoltScale::STANDARD,
+            718_750,
+            (0x0000_00a0, 0x0000_0043),
+            (0x1234_00a0, 0x4567_0043),
+        )
+        .unwrap();
+        assert_eq!(ok_masked, ok);
+
+        assert_eq!(
+            VerifiedRail::verify_stable(PwmVoltScale::STANDARD, 718_750, (160, 0x43), (160, 0x44),),
+            Err(RailVerifyError::ChangedPwm),
+        );
+        assert_eq!(
+            VerifiedRail::verify_stable(PwmVoltScale::STANDARD, 0, (160, 0x43), (160, 0x44)),
+            Err(RailVerifyError::ChangedPwm),
+        );
+        assert_eq!(
+            VerifiedRail::verify_stable(PwmVoltScale::STANDARD, 800_000, (160, 80), (80, 40)),
+            Err(RailVerifyError::ChangedPwm),
+        );
+
+        // Full error precedence matrix:
+        // InvalidPwm > PendingPwm > ChangedPwm > InvalidPmu > QuantumMismatch.
+        assert_eq!(
+            VerifiedRail::verify_stable(
+                PwmVoltScale::STANDARD,
+                0,
+                (160, 0x43 | VID_PWM_TRIGGER),
+                (160, 0xbadf_0043),
+            ),
+            Err(RailVerifyError::InvalidPwm),
+        );
+        assert_eq!(
+            VerifiedRail::verify_stable(
+                PwmVoltScale::STANDARD,
+                0,
+                (160, 0xbad0_0043),
+                (160, 0x43 | VID_PWM_TRIGGER),
+            ),
+            Err(RailVerifyError::InvalidPwm),
+        );
+        assert_eq!(
+            VerifiedRail::verify_stable(
+                PwmVoltScale::STANDARD,
+                0,
+                (160, 0x43),
+                (160, 0x44 | VID_PWM_TRIGGER),
+            ),
+            Err(RailVerifyError::PendingPwm),
+        );
+        assert_eq!(
+            VerifiedRail::verify_stable(
+                PwmVoltScale::STANDARD,
+                0,
+                (160, 0x43 | VID_PWM_TRIGGER),
+                (160, 0x44),
+            ),
+            Err(RailVerifyError::PendingPwm),
+        );
+        assert_eq!(
+            VerifiedRail::verify_stable(PwmVoltScale::STANDARD, 400_000, (160, 0x43), (160, 0x43),),
+            Err(RailVerifyError::InvalidPmu),
+        );
+        assert_eq!(
+            VerifiedRail::verify_stable(PwmVoltScale::STANDARD, 725_000, (160, 0x43), (160, 0x43),),
+            Err(RailVerifyError::QuantumMismatch),
+        );
+    }
+
+    #[test]
+    fn pure_token_boundary_counterexamples_require_caller_geometry_and_coarse_guards() {
+        // 1. 160/72 vs. 80/36 counterexample (both decode to 750,000 uV under STANDARD):
+        //    verify_stable rejects a mid-window change (160, 72) -> (80, 36),
+        //    but passing (80, 36) twice succeeds even when configured VBIOS period is 160.
+        //    Callers must check `rail.period()` against configured geometry instead of
+        //    passing a measured pair as its own expected configuration.
+        assert_eq!(
+            VerifiedRail::verify_stable(PwmVoltScale::STANDARD, 750_000, (160, 72), (80, 36)),
+            Err(RailVerifyError::ChangedPwm),
+        );
+        let half_period =
+            VerifiedRail::verify_stable(PwmVoltScale::STANDARD, 750_000, (80, 36), (80, 36))
+                .unwrap();
+        assert_eq!(half_period.pwm_uv(), 750_000);
+        assert_eq!(half_period.period(), 80);
+        assert_ne!(half_period.period(), 160);
+
+        // 2. Stride-2 off-grid duty (71/160 -> 743,750 uV with quantum = 12,500 uV,
+        //    PMU = 750,000 uV): accepted numerically; reachable duty-grid membership
+        //    is a separate caller check before live authorization.
+        let stride2 = PwmVoltScale {
+            base_uv: 300_000,
+            offset_scale_uv: 1_000_000,
+            quantum_uv: 12_500,
+        };
+        let off_grid = VerifiedRail::verify(stride2, 750_000, 160, 71).unwrap();
+        assert_eq!(off_grid.duty(), 71);
+        assert_eq!(off_grid.pwm_uv(), 743_750);
+
+        // 3. Coarse multi-point scale (period=160, stride=79, base=500 mV, scale=600 mV,
+        //    quantum=296,250 uV < 600,000 uV): numerically valid under `< |scale|`, so
+        //    PMU 1,092,500 + PWM 1,100,000 satisfies `drop_settled_at(850_000)`.
+        //    Callers must reject unsupported coarse scales and retain MAX_VOLT_STEP_UV.
+        let coarse = PwmVoltScale {
+            base_uv: 500_000,
+            offset_scale_uv: 600_000,
+            quantum_uv: 296_250,
+        };
+        assert!(coarse.is_valid());
+        let coarse_rail = VerifiedRail::verify(coarse, 1_092_500, 160, 160).unwrap();
+        assert_eq!(coarse_rail.upper_uv(), 1_100_000);
+        assert!(coarse_rail.drop_settled_at(850_000));
+
+        // 4. Strict worst-case endpoint progress can succeed with unchanged BAR0 PWM duty
+        //    when PMU moves closer to target (653,125 -> 656,249 with PWM held at 656,250,
+        //    next = 656,250, target = 660,000); does not prove PWM duty moved on its own.
+        let prev = VerifiedRail::verify(PwmVoltScale::STANDARD, 653_125, 160, 57).unwrap();
+        let next = VerifiedRail::verify(PwmVoltScale::STANDARD, 656_249, 160, 57).unwrap();
+        assert_eq!(prev.duty(), next.duty());
+        assert!(next.step_settled_toward(prev, 656_250, 660_000));
+    }
+}
 
 #[cfg(test)]
 mod tests {
