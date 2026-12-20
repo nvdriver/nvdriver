@@ -301,14 +301,9 @@ impl GpcClockLock {
 /// Returns `None` if either register is a bus error or carries an uninitialized/invalid duty/period.
 #[inline]
 pub const fn vid_pwm_to_rail_uv(pwm0: u32, pwm1: u32) -> Option<u32> {
-    if is_bus_error(pwm0) || is_bus_error(pwm1) {
+    let Some((period, duty)) = super::pmu_volt::decode_vid0_pwm_raw(pwm0, pwm1) else {
         return None;
-    }
-    let period = pwm0 & 0x0fff;
-    let duty = pwm1 & 0x0fff;
-    if period == 0 || duty == 0 || duty > period {
-        return None;
-    }
+    };
     Some(300_000u32.saturating_add(duty.saturating_mul(1_000_000) / period))
 }
 
@@ -641,7 +636,7 @@ pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
 
 #[inline]
 const fn is_bus_error(val: u32) -> bool {
-    val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
+    super::bar0_poll::is_pri_fault_word(val)
 }
 
 #[inline]

@@ -17,6 +17,7 @@
 //!   2. `VOLT_RAIL` (`classId = 0x12`)
 //!   3. `VOLT_POLICY` (`classId = 0x14`)
 //!   4. `VOLT_LOAD` (`unit = 0x0e, func = 3`)
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::pmu_pmgr::write_boardobjgrp_e32_header;
 use crate::le;
 
@@ -407,6 +408,38 @@ pub const fn startup_hwmon_volt_uv(
         None if has_pending_volt => None,
         None => Some(BOOT_VOLT_UV),
     }
+}
+
+/// Lower bound (in uV) for a plausible live PMU `VOLT_RAIL_GET_VOLTAGE` reply.
+pub const PMU_LIVE_VOLT_MIN_UV: u32 = 500_000;
+/// Upper bound (in uV) for a plausible live PMU `VOLT_RAIL_GET_VOLTAGE` reply.
+pub const PMU_LIVE_VOLT_MAX_UV: u32 = 1_200_000;
+const VID_PWM_FIELD_MASK: u32 = 0x0fff;
+
+/// Returns `true` when `uv` lies within the plausible live PMU
+/// `VOLT_RAIL_GET_VOLTAGE` reply window ([`PMU_LIVE_VOLT_MIN_UV`]..=[`PMU_LIVE_VOLT_MAX_UV`]).
+#[inline]
+pub const fn is_valid_pmu_live_volt_uv(uv: u32) -> bool {
+    uv >= PMU_LIVE_VOLT_MIN_UV && uv <= PMU_LIVE_VOLT_MAX_UV
+}
+
+/// Extracts validated 12-bit `(period, duty)` geometry from raw `(VID0_PWM_0, VID0_PWM_1)`
+/// register words (`_nv059253rm`: `period = pwm0 & 0x0fff`, `duty = pwm1 & 0x0fff`).
+///
+/// Rejects PRI-fault words via [`is_pri_fault_word`] before bit extraction, and rejects
+/// zero period, zero duty, or `duty > period`. Preserves words with `VID_PWM_TRIGGER` set
+/// as valid geometry so callers can keep pending readings distinct from invalid reads.
+#[inline]
+pub const fn decode_vid0_pwm_raw(pwm0: u32, pwm1: u32) -> Option<(u32, u32)> {
+    if is_pri_fault_word(pwm0) || is_pri_fault_word(pwm1) {
+        return None;
+    }
+    let period = pwm0 & VID_PWM_FIELD_MASK;
+    let duty = pwm1 & VID_PWM_FIELD_MASK;
+    if period == 0 || duty == 0 || duty > period {
+        return None;
+    }
+    Some((period, duty))
 }
 
 /// Parsed VBIOS `BIT 'P'` `P[20]` `VOLT_DEVICE` entry (v1.0).

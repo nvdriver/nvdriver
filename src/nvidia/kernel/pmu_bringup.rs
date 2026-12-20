@@ -6881,7 +6881,7 @@ fn runtime_pmu_volt_get_live_uv(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         matches!(transport.execute(io, &mut get_rpc), Ok(NvStatus::OK))
     } {
         let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&get_rpc);
-        (500_000..=1_200_000).contains(&uv).then_some(uv)
+        pmu_volt::is_valid_pmu_live_volt_uv(uv).then_some(uv)
     } else {
         // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
         // duration of this locked runtime call.
