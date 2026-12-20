@@ -17895,6 +17895,9 @@ impl Engine for LiveEngine {
             )
         } else if can_map_va && self.arch_mode.is_maxwell() {
             let va = target_va;
+            // Maxwell LS NVDEC0/NVENC0 Falcon CTXSW accesses to the engine context buffer
+            // are non-privileged (`PRIVILEGE = 0`, matching GV100's `| 0x01` below); setting
+            // `privilege = true` triggers MMU FAULT_TYPE=5 (`PRIV_VIOLATION`) on live GM200.
             let st = self.map_v1_pages_in_pdb(
                 pde3,
                 va,
@@ -17903,7 +17906,7 @@ impl Engine for LiveEngine {
                 mmu_v1::NV_MMU_PTE_KIND_PITCH,
                 false,
                 false,
-                true,
+                false,
                 false,
                 |_| Ok(ctx_phys),
             );
@@ -35784,7 +35787,13 @@ mod tests {
         let dec1 = mmu_v1::decode_pde_multi(raw_pde1);
         assert_eq!(dec1.aperture_small, mmu_v1::PdeAperture::VideoMemory);
         let pte1_addr = dec1.addr_small + u64::from(walk1.small_pte_index) * 8;
-        assert_ne!(mock.with(|m| m.read64(pte1_addr)) & 1, 0);
+        let pte1 = mock.with(|m| m.read64(pte1_addr));
+        assert_ne!(pte1 & 1, 0);
+        assert_eq!(
+            pte1 & 2,
+            0,
+            "Maxwell video ctx PTE must be non-privileged (PRIVILEGE=0)"
+        );
 
         let tlb_before = mock.with(|m| m.tlb_flushes);
         eng.instance_free(0, ch1, inst1);

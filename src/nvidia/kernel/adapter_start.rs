@@ -4532,13 +4532,35 @@ fn gm200_start_ls_video_falcon(
         | ((after_cpu & 0xff) << 8)
         | (itfen & 0xff);
     // Live GM200 LS video Falcons (`flags = 5`: `LOAD_CODE_AT_0 | DMACTL_REQ_CTX`) report
-    // `status = 0xd200_5207`: `SCTL.LSMODE` (`0x2`) active, `DMACTL` scrub complete (`& 0x6 == 0`)
-    // with `REQUIRE_CTX` (`0x1`) set, `CPUCTL = 0x52` (`ALIAS_EN | HALTED | STARTCPU`, because
-    // `DMACTL.REQUIRE_CTX` holds execution until PFIFO delivers the first `CTXSW`), no `HALT`
-    // fault interrupt (`IRQSTAT & 0x10 == 0`), `IRQMSET` active (`irqmask & 0xff != 0`), and
-    // `ITFEN` (`CTXEN | MTHDEN`). Reject any Falcon that halted without a pending `REQUIRE_CTX`
-    // `STARTCPU` latch or raised `IRQSTAT.HALT`.
-    let ls_mode_ok = !is_pri_fault_word(sctl) && (sctl & 0x2) != 0;
+    // `status = 0xd200_5207`, `DMACTL = 0x1` (`REQUIRE_CTX`, scrub `& 0x6 == 0`),
+    // `IRQSTAT = 0`, and `SCTL = 0x7021` (`NV_PFALCON_FALCON_SCTL_LSMODE` = bit 0 = `0x1`,
+    // `LSMODE_LEVEL` = bits 5:4 = 2; bit 1 `0x2` is `HSMODE`). `CPUCTL = 0x52`
+    // (`ALIAS_EN | HALTED | STARTCPU`, because `DMACTL.REQUIRE_CTX` holds execution until
+    // PFIFO delivers the first `CTXSW`), no `HALT` fault interrupt (`IRQSTAT & 0x10 == 0`),
+    // `IRQMSET` active (`irqmask & 0xff != 0`), and `ITFEN` (`CTXEN | MTHDEN`). Reject any
+    // Falcon that halted without a pending `REQUIRE_CTX` `STARTCPU` latch or raised
+    // `IRQSTAT.HALT`.
+    let ready = gm200_ls_video_falcon_ready(
+        started, itfen_ok, irqstat, irqmask, after_cpu, dmactl, sctl, itfen, idle,
+    );
+    (ready, status)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gm200_ls_video_falcon_ready(
+    started: bool,
+    itfen_ok: bool,
+    irqstat: u32,
+    irqmask: u32,
+    after_cpu: u32,
+    dmactl: u32,
+    sctl: u32,
+    itfen: u32,
+    idle: u32,
+) -> bool {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    const FALCON_SCTL_LSMODE_BIT: u32 = 0x1;
+    let ls_mode_ok = !is_pri_fault_word(sctl) && (sctl & FALCON_SCTL_LSMODE_BIT) != 0;
     let dmactl_ok = !is_pri_fault_word(dmactl) && (dmactl & 0x6) == 0;
     let req_ctx = dmactl_ok && (dmactl & 0x1) != 0;
     let cpu_not_faulted = !is_pri_fault_word(after_cpu)
@@ -4546,7 +4568,7 @@ fn gm200_start_ls_video_falcon(
         && (irqstat & 0x10) == 0
         && (after_cpu & 0x40) != 0
         && ((after_cpu & 0x10) == 0 || (req_ctx && (after_cpu & 0x02) != 0));
-    let ready = started
+    started
         && itfen_ok
         && ls_mode_ok
         && dmactl_ok
@@ -4555,8 +4577,7 @@ fn gm200_start_ls_video_falcon(
         && !is_pri_fault_word(itfen)
         && (itfen & 3) == 3
         && !is_pri_fault_word(irqmask)
-        && (irqmask & 0xff) != 0;
-    (ready, status)
+        && (irqmask & 0xff) != 0
 }
 
 /// Best-effort GM200 LS NVDEC0 (`0x84000`) and LS NVENC0 (`0x1c8000`) Falcon start after
@@ -6915,5 +6936,29 @@ mod pm_verify_tests {
             Err(-5)
         );
         assert_eq!(FIRST_OPEN_INIT_LOAD.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn gm200_ls_video_falcon_ready_requires_sctl_lsmode_bit0() {
+        use super::gm200_ls_video_falcon_ready;
+        // Observed live GM200 NVDEC0/NVENC0 LS state: status = 0xd200_5207, DMACTL = 1
+        // (REQUIRE_CTX), IRQSTAT = 0, SCTL = 0x7021 (LSMODE = bit 0, LSMODE_LEVEL = 2).
+        assert!(gm200_ls_video_falcon_ready(
+            true, true, 0x0, 0xd2, 0x52, 0x1, 0x7021, 0x7, 0x0
+        ));
+        // NS (0x3000) and HSMODE-only (0x3002, bit 1) without LSMODE bit 0 must NOT pass.
+        assert!(!gm200_ls_video_falcon_ready(
+            true, true, 0x0, 0xd2, 0x52, 0x1, 0x3000, 0x7, 0x0
+        ));
+        assert!(!gm200_ls_video_falcon_ready(
+            true, true, 0x0, 0xd2, 0x52, 0x1, 0x3002, 0x7, 0x0
+        ));
+        // HALT fault in IRQSTAT (bit 4) or PRI fault in SCTL must be rejected.
+        assert!(!gm200_ls_video_falcon_ready(
+            true, true, 0x10, 0xd2, 0x52, 0x1, 0x7021, 0x7, 0x0
+        ));
+        assert!(!gm200_ls_video_falcon_ready(
+            true, true, 0x0, 0xd2, 0x52, 0x1, 0xbadf_1000, 0x7, 0x0
+        ));
     }
 }
