@@ -143,6 +143,216 @@ pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
     clamp_safe_volt_uv(rounded)
 }
 
+/// Sustained all-bin default P0 GPC NDIV (`180 = 1350.0 MHz @ 1,000.0 mV`) for workstation
+/// GV100 silicon running rigid open-loop `SW_OVERRIDE_NDIV` clocks without hardware AVFS ADC
+/// droop slowdown (replacement-hardware verified across 6× Quadro GV100 32GB `10de:1dba`,
+/// including worst-bin `0x3b`; TITAN V `10de:1d81` physical silicon remains pending).
+pub const WORKSTATION_DEFAULT_P0_GPC_NDIV: u16 = 180;
+
+/// Workstation static-NAFLL active-P0 droop-guardband baseline (`950.0 mV` at `NDIV <= 172`,
+/// rising by `+6.25 mV` / `+1` PWM quantum per NDIV to `1,050.0 mV` at `NDIV 188`).
+pub const WORKSTATION_BOOT_GUARD_VOLT_UV: u32 = 950_000;
+
+/// Highest GPC NDIV backed by [`MAX_SAFE_VOLT_UV`] (`1,050 mV`) on the workstation
+/// static-NAFLL V/F curve (`950 mV + (188 - 172) * 6.25 mV = 1,050 mV`, `1410.0 MHz`).
+pub const WORKSTATION_MAX_GUARDED_GPC_NDIV: u16 = 188;
+
+/// GV100 LOGIC rail active-P0 V/F guardrail profile selector.
+///
+/// Both variants encode clean-room open-loop `SW_OVERRIDE_NDIV` guardrails rather than stock
+/// 580.178.04 hardware AVFS/NAFLL ADC droop tables:
+/// - [`Self::Standard`]: Tesla V100 curve matching [`target_volt_uv_for_ndiv`] (`750.0 mV` at
+///   `<= 172` -> `837.5 mV` at `190` -> `900.0 mV` at `204`), capped at
+///   [`MAX_SAFE_GPC_NDIV`](crate::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV) (`204 = 1530.0 MHz`).
+/// - [`Self::WorkstationStaticNafll`]: Quadro GV100 static-NAFLL droop-guardband curve
+///   (`950.0 mV` at `<= 172`, `+6.25 mV`/NDIV: `1,000.0 mV` at `180`, `1,025.0 mV` at `184`,
+///   `1,050.0 mV` hard ceiling at `188 = 1410.0 MHz`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfCurveProfile {
+    Standard,
+    WorkstationStaticNafll,
+}
+
+impl VfCurveProfile {
+    /// Returns `true` for the workstation static-NAFLL droop-guardband profile.
+    #[inline]
+    pub const fn is_workstation(self) -> bool {
+        matches!(self, Self::WorkstationStaticNafll)
+    }
+
+    /// Highest GPC NDIV guarded by this profile (`204` on [`Self::Standard`],
+    /// [`WORKSTATION_MAX_GUARDED_GPC_NDIV`] `188` on [`Self::WorkstationStaticNafll`]).
+    #[inline]
+    pub const fn max_guarded_ndiv(self) -> u16 {
+        match self {
+            Self::Standard => crate::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV,
+            Self::WorkstationStaticNafll => WORKSTATION_MAX_GUARDED_GPC_NDIV,
+        }
+    }
+
+    /// Active-P0 LOGIC rail voltage (uV) required to safely back `ndiv` under this profile,
+    /// or `None` when `ndiv` exceeds [`Self::max_guarded_ndiv`].
+    ///
+    /// Both profiles model active-P0 clocks (`BOOT_VOLT_UV` / `WORKSTATION_BOOT_GUARD_VOLT_UV`
+    /// floor for `ndiv <= 172`). Callers authorizing low-power P8 idle or boot-floor rail drops
+    /// (`ndiv <= MIN_SAFE_GPC_NDIV`, with P8/boot fabric clocks) must gate active-P0 checks on
+    /// `ndiv > MIN_SAFE_GPC_NDIV`.
+    #[inline]
+    pub const fn required_volt_uv(self, ndiv: u16) -> Option<u32> {
+        if ndiv > self.max_guarded_ndiv() {
+            return None;
+        }
+        match self {
+            Self::Standard => Some(target_volt_uv_for_ndiv(ndiv)),
+            Self::WorkstationStaticNafll => {
+                let d =
+                    ndiv.saturating_sub(crate::gpu::gv100_p0_boost::BOOT_VOLT_MAX_GPC_NDIV) as u32;
+                Some(WORKSTATION_BOOT_GUARD_VOLT_UV + d * VOLT_STEP_UV)
+            }
+        }
+    }
+
+    /// Calibrated target LOGIC rail voltage (uV) for `ndiv` under this profile, clamped to
+    /// `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]`.
+    ///
+    /// For [`Self::Standard`], matches [`target_volt_uv_for_ndiv`] for all `ndiv: u16`
+    /// (saturating at `900_000 uV` for `ndiv >= 204`). For [`Self::WorkstationStaticNafll`],
+    /// saturates at [`MAX_SAFE_VOLT_UV`] above `188`; callers authorizing clocks must use
+    /// [`Self::required_volt_uv`] or [`Self::rail_uv_supports_ndiv`] so saturation never
+    /// unlocks unguarded NDIVs.
+    #[inline]
+    pub const fn target_volt_uv(self, ndiv: u16) -> u32 {
+        match self.required_volt_uv(ndiv) {
+            Some(uv) => clamp_safe_volt_uv(uv),
+            None => match self {
+                Self::Standard => target_volt_uv_for_ndiv(ndiv),
+                Self::WorkstationStaticNafll => MAX_SAFE_VOLT_UV,
+            },
+        }
+    }
+
+    /// Computes the target LOGIC rail voltage (uV) for `ndiv` bounded by the card's own VBIOS
+    /// `[vbios_min_uv, vbios_max_uv]` envelope (itself clamped inside
+    /// `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]`). If the clamped ceiling falls below the clamped
+    /// floor, falls back to `[lo, MAX_SAFE_VOLT_UV]` (matching [`target_volt_uv_for_ndiv_bounded`]).
+    #[inline]
+    pub const fn target_volt_uv_bounded(
+        self,
+        ndiv: u16,
+        vbios_min_uv: u32,
+        vbios_max_uv: u32,
+    ) -> u32 {
+        let lo = clamp_safe_volt_uv(vbios_min_uv);
+        let hi = clamp_safe_volt_uv(vbios_max_uv);
+        let eff_hi = if hi < lo { MAX_SAFE_VOLT_UV } else { hi };
+        let v = self.target_volt_uv(ndiv);
+        if v < lo {
+            lo
+        } else if v > eff_hi {
+            eff_hi
+        } else {
+            v
+        }
+    }
+
+    /// Returns the highest safe GPC NDIV `<= requested` (at or above `MIN_SAFE_GPC_NDIV`)
+    /// whose required voltage under this profile fits within `clamp_safe_volt_uv(max_uv)`,
+    /// rejecting positive requests below `MIN_SAFE_GPC_NDIV` or above `cap`. Preserves
+    /// explicit `requested == 0` (leave boot clocks untouched).
+    #[inline]
+    pub const fn max_ndiv_for_volt_ceiling_capped(
+        self,
+        requested: u16,
+        max_uv: u32,
+        cap: u16,
+    ) -> Option<u16> {
+        if requested == 0 {
+            return Some(0);
+        }
+        let floor = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
+        if requested < floor || requested > cap {
+            return None;
+        }
+        let max_guarded = self.max_guarded_ndiv();
+        let start = if requested > max_guarded {
+            max_guarded
+        } else {
+            requested
+        };
+        self.highest_backed_ndiv(start, floor, clamp_safe_volt_uv(max_uv))
+    }
+
+    const fn highest_backed_ndiv(self, mut ndiv: u16, floor: u16, uv: u32) -> Option<u16> {
+        while ndiv >= floor {
+            if self.rail_uv_supports_ndiv(uv, ndiv) {
+                return Some(ndiv);
+            }
+            if ndiv == floor {
+                break;
+            }
+            ndiv -= 1;
+        }
+        None
+    }
+
+    /// Returns the required LOGIC rail voltage (uV) to safely authorize `ndiv` within the
+    /// `[vbios_min_uv, vbios_max_uv]` envelope, or `None` if `ndiv` exceeds
+    /// [`Self::max_guarded_ndiv`], the raw envelope is inverted (`vbios_max_uv < vbios_min_uv`)
+    /// or disjoint from `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]`, or the effective ceiling is
+    /// below `ndiv`'s calibrated voltage requirement.
+    #[inline]
+    pub const fn required_volt_uv_bounded(
+        self,
+        ndiv: u16,
+        vbios_min_uv: u32,
+        vbios_max_uv: u32,
+    ) -> Option<u32> {
+        if vbios_min_uv > vbios_max_uv
+            || vbios_max_uv < MIN_SAFE_VOLT_UV
+            || vbios_min_uv > MAX_SAFE_VOLT_UV
+        {
+            return None;
+        }
+        let Some(v) = self.required_volt_uv(ndiv) else {
+            return None;
+        };
+        let lo = clamp_safe_volt_uv(vbios_min_uv);
+        let hi = clamp_safe_volt_uv(vbios_max_uv);
+        if v > hi {
+            None
+        } else if v < lo {
+            Some(lo)
+        } else {
+            Some(v)
+        }
+    }
+
+    /// Returns `true` iff a measured rail voltage `rail_uv` backs active-P0 `ndiv` under this
+    /// profile (always `false` when `ndiv > self.max_guarded_ndiv()`).
+    ///
+    /// Does not clamp `rail_uv` upward to [`MIN_SAFE_VOLT_UV`]; callers must exclude PRI bus
+    /// faults and invalid hardware reads before passing `rail_uv`.
+    #[inline]
+    pub const fn rail_uv_supports_ndiv(self, rail_uv: u32, ndiv: u16) -> bool {
+        match self.required_volt_uv(ndiv) {
+            Some(req) => rail_uv >= req,
+            None => false,
+        }
+    }
+
+    /// Exact inverse of [`Self::required_volt_uv`] above `BOOT_VOLT_MAX_GPC_NDIV` (`172`):
+    /// returns the highest GPC NDIV in `173..=self.max_guarded_ndiv()` backed by measured
+    /// `rail_uv`, or `None` when `rail_uv` is below the `173`-NDIV threshold.
+    #[inline]
+    pub const fn max_gpc_ndiv_for_rail_uv(self, rail_uv: u32) -> Option<u16> {
+        self.highest_backed_ndiv(
+            self.max_guarded_ndiv(),
+            crate::gpu::gv100_p0_boost::BOOT_VOLT_MAX_GPC_NDIV + 1,
+            rail_uv,
+        )
+    }
+}
+
 /// Computes the target LOGIC rail voltage (uV) for `ndiv` bounded by the card's own VBIOS
 /// `[vbios_min_uv, vbios_max_uv]` envelope (itself clamped inside `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]`).
 #[inline]
@@ -151,17 +361,7 @@ pub const fn target_volt_uv_for_ndiv_bounded(
     vbios_min_uv: u32,
     vbios_max_uv: u32,
 ) -> u32 {
-    let lo = clamp_safe_volt_uv(vbios_min_uv);
-    let hi = clamp_safe_volt_uv(vbios_max_uv);
-    let eff_hi = if hi < lo { MAX_SAFE_VOLT_UV } else { hi };
-    let v = target_volt_uv_for_ndiv(ndiv);
-    if v < lo {
-        lo
-    } else if v > eff_hi {
-        eff_hi
-    } else {
-        v
-    }
+    VfCurveProfile::Standard.target_volt_uv_bounded(ndiv, vbios_min_uv, vbios_max_uv)
 }
 
 /// Returns the highest safe GPC NDIV `<= requested_ndiv` (at or above `74` / 555 MHz)
@@ -170,28 +370,16 @@ pub const fn target_volt_uv_for_ndiv_bounded(
 /// (leave boot clocks untouched).
 #[inline]
 pub const fn max_ndiv_for_volt_ceiling(requested_ndiv: u16, vbios_max_uv: u32) -> Option<u16> {
-    if requested_ndiv == 0 {
-        return Some(0);
-    }
-    let ceiling = clamp_safe_volt_uv(vbios_max_uv);
-    let floor = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
-    let max_safe = crate::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV;
-    if requested_ndiv < floor || requested_ndiv > max_safe {
-        return None;
-    }
-    let mut ndiv = requested_ndiv;
-    while ndiv > floor && target_volt_uv_for_ndiv(ndiv) > ceiling {
-        ndiv -= 1;
-    }
-    if target_volt_uv_for_ndiv(ndiv) > ceiling {
-        None
-    } else {
-        Some(ndiv)
-    }
+    VfCurveProfile::Standard.max_ndiv_for_volt_ceiling_capped(
+        requested_ndiv,
+        vbios_max_uv,
+        crate::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV,
+    )
 }
 
 /// Returns the required LOGIC rail voltage (uV) to safely authorize `ndiv` within the
-/// `[vbios_min_uv, vbios_max_uv]` envelope, or `None` if the envelope is inverted (`max < min`)
+/// `[vbios_min_uv, vbios_max_uv]` envelope, or `None` if `ndiv` exceeds `MAX_SAFE_GPC_NDIV`,
+/// the envelope is inverted (`max < min`) or disjoint from `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]`,
 /// or `vbios_max_uv` is below `ndiv`'s calibrated voltage requirement.
 #[inline]
 pub const fn required_volt_uv_for_ndiv(
@@ -199,19 +387,7 @@ pub const fn required_volt_uv_for_ndiv(
     vbios_min_uv: u32,
     vbios_max_uv: u32,
 ) -> Option<u32> {
-    let lo = clamp_safe_volt_uv(vbios_min_uv);
-    let hi = clamp_safe_volt_uv(vbios_max_uv);
-    if hi < lo {
-        return None;
-    }
-    let v = target_volt_uv_for_ndiv(ndiv);
-    if v > hi {
-        None
-    } else if v < lo {
-        Some(lo)
-    } else {
-        Some(v)
-    }
+    VfCurveProfile::Standard.required_volt_uv_bounded(ndiv, vbios_min_uv, vbios_max_uv)
 }
 
 /// Computes the next safe voltage step from `current_uv` toward `target_uv` in EITHER direction
@@ -1260,5 +1436,308 @@ mod tests {
         }
         assert!(asked <= 22, "{asked} requests");
         assert!(blocked * 100 <= 600 * S * 15, "blocked {} s", blocked / S);
+    }
+
+    #[test]
+    fn default_limits_and_standard_profile_match_upstream_boundaries() {
+        // Default compile-time safety limits remain unchanged from e4159100.
+        assert_eq!(MIN_SAFE_VOLT_UV, 650_000);
+        assert_eq!(IDLE_VOLT_UV, 650_000);
+        assert_eq!(BOOT_VOLT_UV, 750_000);
+        assert_eq!(MAX_SAFE_VOLT_UV, 1_050_000);
+        assert_eq!(MAX_VOLT_STEP_UV, 25_000);
+
+        let std = VfCurveProfile::Standard;
+        assert!(!std.is_workstation());
+        assert_eq!(
+            std.max_guarded_ndiv(),
+            crate::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV
+        );
+        assert_eq!(std.max_guarded_ndiv(), 204);
+
+        // Standard required_volt_uv matches target_volt_uv_for_ndiv on 0..=204 and rejects >204.
+        let mut prev_uv = 0u32;
+        for ndiv in 0u16..=204 {
+            let req = std.required_volt_uv(ndiv).expect("guarded Standard NDIV");
+            assert_eq!(req, target_volt_uv_for_ndiv(ndiv));
+            assert_eq!(std.target_volt_uv(ndiv), req);
+            assert_eq!(req % VOLT_STEP_UV, 0);
+            assert!(req >= prev_uv);
+            prev_uv = req;
+        }
+        for unguarded in [205u16, 206, 217, 218, 511, 512, u16::MAX] {
+            assert_eq!(std.required_volt_uv(unguarded), None);
+            assert_eq!(
+                std.target_volt_uv(unguarded),
+                target_volt_uv_for_ndiv(unguarded)
+            );
+            assert_eq!(std.target_volt_uv(unguarded), 900_000);
+            assert!(!std.rail_uv_supports_ndiv(MAX_SAFE_VOLT_UV, unguarded));
+            assert!(!std.rail_uv_supports_ndiv(u32::MAX, unguarded));
+            assert_eq!(
+                std.required_volt_uv_bounded(unguarded, MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV),
+                None
+            );
+            assert_eq!(
+                required_volt_uv_for_ndiv(unguarded, MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV),
+                None
+            );
+        }
+
+        // Measured overvoltage and u32::MAX at legal NDIV back guarded clocks while rejecting >204.
+        for hi_rail in [1_050_000u32, 1_056_250, 1_068_750, 1_300_000, u32::MAX] {
+            assert!(std.rail_uv_supports_ndiv(hi_rail, 190));
+            assert!(std.rail_uv_supports_ndiv(hi_rail, 204));
+            assert!(!std.rail_uv_supports_ndiv(hi_rail, 205));
+            assert_eq!(std.max_gpc_ndiv_for_rail_uv(hi_rail), Some(204));
+        }
+        // Measured rail is never clamped upward to MIN_SAFE_VOLT_UV.
+        assert!(!std.rail_uv_supports_ndiv(0, 74));
+        assert!(!std.rail_uv_supports_ndiv(600_000, 74));
+        assert!(!std.rail_uv_supports_ndiv(749_999, 172));
+        assert!(std.rail_uv_supports_ndiv(750_000, 172));
+
+        // Exact inverse max_gpc_ndiv_for_rail_uv on 173..=204 (never exceeds 204).
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(0), None);
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(718_750), None);
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(750_000), None);
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(756_249), None);
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(756_250), Some(173));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(837_500), Some(190));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(899_999), Some(203));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(900_000), Some(204));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(1_050_000), Some(204));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(1_068_750), Some(204));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(u32::MAX), Some(204));
+        for ndiv in 173u16..=204 {
+            let req = std.required_volt_uv(ndiv).unwrap();
+            let backed = std.max_gpc_ndiv_for_rail_uv(req).expect("backed >= 173");
+            assert!(backed >= ndiv && backed <= 204);
+            assert!(std.rail_uv_supports_ndiv(req, backed));
+            assert!(!std.rail_uv_supports_ndiv(req, backed + 1));
+            if let Some(below) = std.max_gpc_ndiv_for_rail_uv(req - 1) {
+                assert!(below < ndiv);
+                assert!(std.required_volt_uv(below).unwrap() < req);
+            } else {
+                assert_eq!(req, std.required_volt_uv(173).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn workstation_static_nafll_profile_enforces_bijection_ceiling_and_active_p0_floor() {
+        let ws = VfCurveProfile::WorkstationStaticNafll;
+        assert!(ws.is_workstation());
+        assert_eq!(WORKSTATION_DEFAULT_P0_GPC_NDIV, 180);
+        assert_eq!(WORKSTATION_BOOT_GUARD_VOLT_UV, 950_000);
+        assert_eq!(WORKSTATION_MAX_GUARDED_GPC_NDIV, 188);
+        assert_eq!(ws.max_guarded_ndiv(), 188);
+
+        // Active-P0 floor is 950 mV for <= 172 (including P8=40 and boot floor=74), so
+        // low-rail checks fail closed unless the caller explicitly gates on `ndiv > 74`.
+        for low in [0u16, 18, 40, 73, 74, 172] {
+            assert_eq!(ws.required_volt_uv(low), Some(950_000));
+            assert_eq!(ws.target_volt_uv(low), 950_000);
+            assert!(!ws.rail_uv_supports_ndiv(IDLE_VOLT_UV, low));
+            assert!(!ws.rail_uv_supports_ndiv(681_250, low));
+            assert!(!ws.rail_uv_supports_ndiv(949_999, low));
+            assert!(ws.rail_uv_supports_ndiv(950_000, low));
+        }
+
+        // Exact +6.25 mV/NDIV strict bijection on 172..=188 up to 1,050 mV hard ceiling.
+        assert_eq!(ws.required_volt_uv(180), Some(1_000_000));
+        assert_eq!(ws.required_volt_uv(184), Some(1_025_000));
+        assert_eq!(ws.required_volt_uv(188), Some(1_050_000));
+        let mut prev = 0u32;
+        for ndiv in 172u16..=WORKSTATION_MAX_GUARDED_GPC_NDIV {
+            let req = ws.required_volt_uv(ndiv).expect("guarded workstation NDIV");
+            assert_eq!(req % VOLT_STEP_UV, 0);
+            assert_eq!(ws.target_volt_uv(ndiv), req);
+            assert!(req > prev);
+            prev = req;
+            if ndiv > 172 {
+                assert_eq!(ws.max_gpc_ndiv_for_rail_uv(req), Some(ndiv));
+                assert_eq!(
+                    ws.max_gpc_ndiv_for_rail_uv(req - 1),
+                    if ndiv == 173 { None } else { Some(ndiv - 1) }
+                );
+                assert!(ws.rail_uv_supports_ndiv(req, ndiv));
+                assert!(!ws.rail_uv_supports_ndiv(req - 1, ndiv));
+            }
+        }
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(650_000), None);
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(681_250), None);
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(950_000), None);
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(956_249), None);
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(999_999), Some(179));
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(1_000_000), Some(180));
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(1_050_000), Some(188));
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(1_056_250), Some(188));
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(u32::MAX), Some(188));
+
+        // 0x67 (943.75 mV) vs 0x68 (950 mV): both return None from max_gpc_ndiv_for_rail_uv
+        // (which covers 173..=188), while rail_uv_supports_ndiv distinguishes active-P0 172.
+        assert!(!ws.rail_uv_supports_ndiv(943_750, 172));
+        assert!(ws.rail_uv_supports_ndiv(950_000, 172));
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(943_750), None);
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(950_000), None);
+
+        // Measured overvoltage (0x79=1056.25 mV, 0xa0=1300 mV) and u32::MAX back legal <=188
+        // and cap at 188, while always rejecting >188.
+        for hi_rail in [1_050_000u32, 1_056_250, 1_300_000, u32::MAX] {
+            assert!(ws.rail_uv_supports_ndiv(hi_rail, 180));
+            assert!(ws.rail_uv_supports_ndiv(hi_rail, 188));
+            assert!(!ws.rail_uv_supports_ndiv(hi_rail, 189));
+            assert_eq!(ws.max_gpc_ndiv_for_rail_uv(hi_rail), Some(188));
+        }
+
+        // Above 188: target_volt_uv saturates at 1.05 V, while required/support reject every rail.
+        for unguarded in [189u16, 190, 204, 217, 511, u16::MAX] {
+            assert_eq!(ws.required_volt_uv(unguarded), None);
+            assert_eq!(ws.target_volt_uv(unguarded), MAX_SAFE_VOLT_UV);
+            assert!(!ws.rail_uv_supports_ndiv(MAX_SAFE_VOLT_UV, unguarded));
+            assert!(!ws.rail_uv_supports_ndiv(1_056_250, unguarded));
+            assert!(!ws.rail_uv_supports_ndiv(1_300_000, unguarded));
+            assert!(!ws.rail_uv_supports_ndiv(u32::MAX, unguarded));
+            assert_eq!(
+                ws.required_volt_uv_bounded(unguarded, MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn profile_bounds_ceilings_and_invalid_envelopes_fail_closed() {
+        let std = VfCurveProfile::Standard;
+        let ws = VfCurveProfile::WorkstationStaticNafll;
+
+        // Invalid or disjoint VBIOS envelopes are rejected by required_volt_uv_bounded.
+        let invalid_bounds = [
+            (825_000u32, 800_000u32),     // inverted in-range
+            (1_200_000, 1_100_000),       // inverted above MAX_SAFE_VOLT_UV
+            (1_100_000, 1_200_000),       // disjoint above MAX_SAFE_VOLT_UV
+            (u32::MAX, MAX_SAFE_VOLT_UV), // inverted sentinel
+            (u32::MAX, u32::MAX),         // disjoint sentinel
+            (600_000, 500_000),           // inverted below MIN_SAFE_VOLT_UV
+            (0, MIN_SAFE_VOLT_UV - 1),    // disjoint below MIN_SAFE_VOLT_UV
+        ];
+        for (lo, hi) in invalid_bounds {
+            assert_eq!(std.required_volt_uv_bounded(172, lo, hi), None);
+            assert_eq!(ws.required_volt_uv_bounded(172, lo, hi), None);
+            assert_eq!(required_volt_uv_for_ndiv(172, lo, hi), None);
+        }
+
+        // Valid overlapping envelopes intersect cleanly with [MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV].
+        assert_eq!(
+            std.required_volt_uv_bounded(204, 625_000, 1_150_000),
+            Some(900_000)
+        );
+        assert_eq!(
+            ws.required_volt_uv_bounded(180, 625_000, 1_050_000),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            ws.required_volt_uv_bounded(188, 625_000, 1_150_000),
+            Some(1_050_000)
+        );
+        assert_eq!(
+            ws.required_volt_uv_bounded(180, 1_025_000, 1_050_000),
+            Some(1_025_000)
+        );
+        assert_eq!(ws.required_volt_uv_bounded(180, 625_000, 999_999), None);
+        assert_eq!(ws.required_volt_uv_bounded(189, 625_000, 1_200_000), None);
+        assert_eq!(
+            std.required_volt_uv_bounded(172, MAX_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV),
+            Some(MAX_SAFE_VOLT_UV)
+        );
+        assert_eq!(
+            std.required_volt_uv_bounded(172, MIN_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV),
+            None
+        );
+
+        // target_volt_uv_bounded preserves legacy fallback clamping on inverted bounds.
+        assert_eq!(std.target_volt_uv_bounded(172, 825_000, 800_000), 825_000);
+        assert_eq!(std.target_volt_uv_bounded(204, 825_000, 800_000), 900_000);
+        assert_eq!(ws.target_volt_uv_bounded(172, 600_000, 900_000), 900_000);
+        assert_eq!(
+            ws.target_volt_uv_bounded(180, 1_025_000, 1_050_000),
+            1_025_000
+        );
+        assert_eq!(
+            ws.target_volt_uv_bounded(189, 625_000, 1_200_000),
+            MAX_SAFE_VOLT_UV
+        );
+        assert_eq!(ws.target_volt_uv_bounded(180, 825_000, 800_000), 1_000_000);
+
+        // max_ndiv_for_volt_ceiling_capped: explicit 0 bypass, floor/cap checks, requested ceiling clamp.
+        for profile in [std, ws] {
+            assert_eq!(profile.max_ndiv_for_volt_ceiling_capped(0, 0, 0), Some(0));
+            assert_eq!(
+                profile.max_ndiv_for_volt_ceiling_capped(0, 650_000, 188),
+                Some(0)
+            );
+            assert_eq!(
+                profile.max_ndiv_for_volt_ceiling_capped(40, 1_050_000, 204),
+                None
+            );
+            assert_eq!(
+                profile.max_ndiv_for_volt_ceiling_capped(73, 1_050_000, 204),
+                None
+            );
+            assert_eq!(
+                profile.max_ndiv_for_volt_ceiling_capped(74, 1_050_000, 73),
+                None
+            );
+            assert_eq!(profile.max_ndiv_for_volt_ceiling_capped(74, 0, 204), None);
+        }
+        assert_eq!(
+            std.max_ndiv_for_volt_ceiling_capped(205, 1_050_000, 204),
+            None
+        );
+        assert_eq!(
+            std.max_ndiv_for_volt_ceiling_capped(217, 1_050_000, 217),
+            Some(204)
+        );
+        assert_eq!(
+            std.max_ndiv_for_volt_ceiling_capped(204, u32::MAX, 204),
+            Some(204)
+        );
+        assert_eq!(
+            std.max_ndiv_for_volt_ceiling_capped(190, 749_999, 204),
+            None
+        );
+        assert_eq!(
+            std.max_ndiv_for_volt_ceiling_capped(190, 750_000, 204),
+            Some(172)
+        );
+        assert_eq!(
+            ws.max_ndiv_for_volt_ceiling_capped(189, 1_050_000, 188),
+            None
+        );
+        assert_eq!(
+            ws.max_ndiv_for_volt_ceiling_capped(190, 1_050_000, 204),
+            Some(188)
+        );
+        assert_eq!(
+            ws.max_ndiv_for_volt_ceiling_capped(190, u32::MAX, 204),
+            Some(188)
+        );
+        assert_eq!(
+            ws.max_ndiv_for_volt_ceiling_capped(188, 1_000_000, 188),
+            Some(180)
+        );
+        assert_eq!(
+            ws.max_ndiv_for_volt_ceiling_capped(188, 999_999, 188),
+            Some(179)
+        );
+        assert_eq!(
+            ws.max_ndiv_for_volt_ceiling_capped(180, 950_000, 188),
+            Some(172)
+        );
+        assert_eq!(ws.max_ndiv_for_volt_ceiling_capped(180, 949_999, 188), None);
+        assert_eq!(
+            ws.max_ndiv_for_volt_ceiling_capped(74, 950_000, 188),
+            Some(74)
+        );
     }
 }
