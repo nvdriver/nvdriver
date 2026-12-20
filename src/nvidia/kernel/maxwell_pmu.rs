@@ -429,32 +429,48 @@ pub(crate) fn start(
     mark(pci, ST_TABLES, (surface_va >> 12) as u32);
 
     // The stock ACR app performs the PMU LS bootstrap itself (it runs on the
-    // PMU): the bootloader stub into IMEM at the boot vector and the 84-byte
-    // boot descriptor into DMEM 0. The 2026-12-19/20 runs show it marking the
-    // PMU client status 6 (bootstrap ready) but leaving DMEM 0..0x60 and the
-    // IMEM boot vector empty, so the RTOS boot vector had no code (the stub
-    // started, read a zero descriptor and exited). Replicate the bootstrap
-    // from the host with the exact bytes the compose placed in the WPR
-    // primary.
+    // PMU): the bootloader stub into IMEM (physical 0xbe00, mapped at VA
+    // 0x5e00 by its xcld) and the 84-byte boot descriptor into DMEM 0. Two
+    // deviations from the earlier host replication (2026-12-20 REA):
+    // writing the stub via CODE_INDEX at physical 0x5e00 created a second
+    // VTLB entry for VA 0x5e00 (multihit trap on fetch), so the IMEM write is
+    // removed and the ACR placement stands; and the stub's xdld data copy
+    // lands zeros under the host-bound address space (DMEM 0 reads zero at
+    // the INIT timeout although .data[0] is nonzero), so .data is placed
+    // host-side and the descriptor's data size is zeroed to make the stub
+    // skip its data copy. .data words below the descriptor (0..0x54) keep
+    // the descriptor bytes; the RTOS globals the walker reads (0x400,
+    // 0x9e8, 0xf44) are above it.
     if let Some((image_offset, descriptor_offset)) = pmu_ls {
         let pre = dmem_word(guard, 0x24);
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_0270, pre) };
-        // One heap block: the 84 descriptor bytes, then the 0x200 stub bytes
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0300, pre) };
+        // One heap block: the 84 descriptor bytes, then the .data segment
         // (a descriptor returned by value from a closure compiles to memcpy).
-        let Some(mut blob) = HeapBuf::alloc(84 + 0x200) else {
+        let Some(mut blob) = HeapBuf::alloc(84 + 0x2000) else {
             return fail(pci, 2, 3);
         };
         let read = {
             let mut window = pramin::Window::new();
             let mut io = Pramin { guard: &mut *guard };
             let slice = blob.as_mut_slice();
-            let (desc, stub) = slice.split_at_mut(84);
-            let ok = window
+            let (desc, rest) = slice.split_at_mut(84);
+            let head_ok = window
                 .read(&mut io, region.primary + u64::from(descriptor_offset), desc)
-                .is_ok()
-                && window
-                    .read(&mut io, region.primary + u64::from(image_offset), stub)
-                    .is_ok();
+                .is_ok();
+            let word_at = |bytes: &[u8], offset: usize| {
+                u32::from_le_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ])
+            };
+            let data_base = u64::from(word_at(desc, 0x40))
+                | u64::from(word_at(desc, 0x44)) << 32;
+            let data_size = word_at(desc, 0x48) as usize;
+            let ok = head_ok
+                && data_size <= 0x2000
+                && window.read(&mut io, data_base, &mut rest[..data_size]).is_ok();
             if !ok {
                 let _ = window.recover(&mut io);
             }
@@ -463,7 +479,7 @@ pub(crate) fn start(
         if !read {
             return fail(pci, 2, 3);
         }
-        let (desc, stub) = blob.as_mut_slice().split_at_mut(84);
+        let (desc, data) = blob.as_mut_slice().split_at_mut(84);
         let word_at = |bytes: &[u8], offset: usize| {
             u32::from_le_bytes([
                 bytes[offset],
@@ -472,30 +488,33 @@ pub(crate) fn start(
                 bytes[offset + 3],
             ])
         };
+        let data_size = word_at(desc, 0x48) as usize;
         unsafe {
-            nv_rs_bringup_note(pci, 0x4c47_0271, word_at(desc, 0x20));
-            nv_rs_bringup_note(pci, 0x4c47_0272, word_at(stub, 0));
+            nv_rs_bringup_note(pci, 0x4c47_0301, word_at(desc, 0x20));
+            nv_rs_bringup_note(pci, 0x4c47_0302, word_at(desc, 0x40));
+            nv_rs_bringup_note(pci, 0x4c47_0303, data_size as u32);
+            nv_rs_bringup_note(pci, 0x4c47_0304, word_at(data, 0));
         }
-        // IMEM: the stub at the boot vector. One CODE_INDEX write, words to
-        // CODE, one line tag per 0x100 page starting at the destination page
-        // (the ACR bootloader-upload pattern).
-        let dst = boot.boot_vector;
-        let _ = guard.write(PMU_CODE_INDEX, (dst & 0x00ff_fffc) | 0x0100_0000);
-        let mut tag = dst >> 8;
-        for (index, word) in stub.chunks_exact(4).enumerate() {
-            if index % 0x40 == 0 {
-                let _ = guard.write(0x0010_a188, tag & 0xffff);
-                tag = tag.wrapping_add(1);
-            }
-            let _ = guard.write(PMU_CODE_DATA, word_at(stub, index * 4));
-        }
-        // DMEM: the boot descriptor at 0, one word per DATA_INDEX cycle.
+        // DMEM: the boot descriptor at 0 (data size zeroed so the stub
+        // skips its xdld), then .data from 0x54 up, one word per
+        // DATA_INDEX cycle.
         for index in 0..desc.len() / 4 {
+            let value = if index == 0x48 / 4 {
+                0
+            } else {
+                word_at(desc, index * 4)
+            };
             let _ = guard.write(PMU_DMEMC, (index * 4) as u32);
-            let _ = guard.write(PMU_DMEMD, word_at(desc, index * 4));
+            let _ = guard.write(PMU_DMEMD, value);
         }
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_0273, 1) };
+        for index in (0x54 / 4)..data_size / 4 {
+            let _ = guard.write(PMU_DMEMC, (index * 4) as u32);
+            let _ = guard.write(PMU_DMEMD, word_at(data, index * 4));
+        }
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0305, 1) };
+        let _ = image_offset;
     }
+
 
     // The Load.
     let inputs = Inputs {
@@ -639,6 +658,15 @@ pub(crate) fn dump_pmu_boot(guard: &mut LockedGpuRegisters, key_base: u32) {
         note(dmem_word(guard, offset));
     }
     for offset in [0x1408u32, 0x140c, 0x15fc, 0x1600] {
+        note(dmem_word(guard, offset));
+    }
+    // Walker mutex (0xf44), the ACR tail flag (0x300) and the walker's xfer
+    // base global (0x9e8).
+    for offset in (0xf40u32..0xf50).step_by(4) {
+        note(dmem_word(guard, offset));
+    }
+    note(dmem_word(guard, 0x300));
+    for offset in (0x9e0u32..0x9f0).step_by(4) {
         note(dmem_word(guard, offset));
     }
 }
