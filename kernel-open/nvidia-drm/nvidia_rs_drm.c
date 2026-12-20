@@ -1426,6 +1426,45 @@ static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx)
 	return canceled;
 }
 
+/*
+ * The GPU's removal (nv_rs_drm_detach_kms), before it closes the KMS device: the RM waiter of each armed semaphore-
+ * surface fence of nv_dev is cancelled while the KMS client that holds it still exists, and the fence completes with
+ * its timeout status, as the last close of its context completes it (nv_rs_gem_close_object). The KMS client's free
+ * calls no waiter back, so a waiter left armed would make the fence's later timeout fail its cancel and keep the
+ * waiter reference, and with it the fence, its context object and the module. PRIME fences poll host memory the
+ * object keeps and are left to their poll.
+ */
+static void nv_rs_cancel_device_semsurf_fences(struct nv_rs_drm_device *nv_dev)
+{
+	for (;;) {
+		struct nv_rs_semsurf_fence *nf = NULL;
+		struct nv_rs_semsurf_fence *cand, *tmp;
+		unsigned long flags;
+		bool found = false;
+
+		spin_lock_irqsave(&nv_rs_active_fences_lock, flags);
+		list_for_each_entry_safe(cand, tmp, &nv_rs_active_fences, active_link) {
+			if (!cand->semsurf || !cand->ctx_gem || cand->ctx_gem->nv_dev != nv_dev)
+				continue;
+			list_del_init(&cand->active_link);
+			found = true;
+			if (dma_fence_get_rcu(&cand->base)) {
+				nf = cand;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
+		if (!nf) {
+			if (!found)
+				break;
+			continue;
+		}
+		if (cancel_delayed_work_sync(&nf->timeout_work))
+			nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+		dma_fence_put(&nf->base);
+	}
+}
+
 #define NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS 5000U
 
 static bool nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *ctx_gem, u32 *out_val)
@@ -3976,6 +4015,10 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 			struct drm_plane_state *aps = crtc->primary ?
 				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
 
+			/* without `kms` the removal may be giving the backing's KMS memory back: nothing to look at
+			 * and nothing to flip to */
+			if (!kms)
+				return -ENODEV;
 			if (!aps && crtc->primary)
 				aps = crtc->primary->state;
 			if (!nv_rs_async_flip_fb_programmable(nv_dev, aps))
@@ -4961,6 +5004,8 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 		return;
 	WRITE_ONCE(nv_dev->kms_dev, NULL);
 	synchronize_srcu(&nv_rs_kms_srcu);
+	/* no ioctl arms another fence now; the armed ones give their RM waiters back before the client goes */
+	nv_rs_cancel_device_semsurf_fences(nv_dev);
 	mutex_lock(&nv_dev->gem_lock);
 	list_for_each_entry_safe(nv_gem, next, &nv_dev->gem_list, dev_link) {
 		/* a CPU mapping of the KMS memory (BAR1 or its pages) goes before the memory; faulting it again

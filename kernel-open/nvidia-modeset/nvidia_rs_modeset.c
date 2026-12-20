@@ -770,10 +770,18 @@ struct nv_rs_kms_mem_entry {
 	/* Off its device's mem_list (kms_disown_memory): only its host backing is left, freed by
 	 * kms_free_memory() without a device. Under nv_rs_kms_lock. */
 	bool disowned;
-	/* Disowned with a scanout DMA mapping whose RM free was not confirmed: the mapping and its pages are
-	 * kept, as the retained-memory list keeps them for a device that is still there. */
+	/* Disowned with a scanout DMA mapping whose RM free was not confirmed: the mapping and its pages have
+	 * two owners, the device's retained-memory list (then its retained session) for the RM side and the
+	 * DRM consumer for the pages. `rm_pending` holds until the client's free is confirmed
+	 * (kms_release_retained_mem_list), `consumer_held` until the consumer's final kms_free_memory(); the
+	 * one that clears the last of them frees the backing. `link` is the RM side's then. Under
+	 * nv_rs_kms_disowned_lock. */
 	bool dma_unconfirmed;
+	bool rm_pending;
+	bool consumer_held;
 };
+
+static DEFINE_SPINLOCK(nv_rs_kms_disowned_lock);
 
 #define NV_SEMSURF_CMD_REF_MEMORY        0x00da0001U
 #define NV_SEMSURF_CMD_REGISTER_WAITER   0x00da0003U
@@ -2716,6 +2724,18 @@ static void kms_release_retained_mem_list(struct list_head *list)
 
 	list_for_each_entry_safe(entry, tmp, list, link) {
 		list_del_init(&entry->link);
+		if (entry->dma_unconfirmed) {
+			unsigned long flags;
+			bool held;
+
+			/* the client's free is confirmed: a consumer still using the pages frees them at its release */
+			spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
+			entry->rm_pending = false;
+			held = entry->consumer_held;
+			spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+			if (held)
+				continue;
+		}
 		kms_release_sysmem_dma(entry);
 		kms_release_sysmem_pages(entry);
 		kms_destroy_mem_entry_sync(entry);
@@ -2761,8 +2781,21 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		 * page references; on refusal, transfer ownership to the GPU session's
 		 * retained-memory list so cleanup runs once client teardown is confirmed. */
 		if (entry->dma_unconfirmed) {
-			/* its device is gone, so no confirmation can come any more */
-			pr_warn("nvidia_rs_modeset: keeping a scanout DMA mapping whose RM free was not confirmed\n");
+			unsigned long flags;
+			bool pending;
+
+			/* the consumer's final release: until the client's free is confirmed, the RM side's owner
+			 * (the retained-memory list) keeps the entry and frees it then */
+			spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
+			entry->consumer_held = false;
+			pending = entry->rm_pending;
+			spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+			if (pending)
+				return;
+			kms_release_sysmem_dma(entry);
+			kms_release_sysmem_pages(entry);
+			kms_destroy_mem_entry_sync(entry);
+			kfree(entry);
 			return;
 		}
 		if (!kms_release_entry_rm_handles(dev, entry, false)) {
@@ -4376,7 +4409,9 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 		return;
 	}
-	list_del_init(&entry->link);
+	/* a disowned entry with an unconfirmed DMA mapping is linked on the RM side's list, which it leaves there */
+	if (!entry->dma_unconfirmed)
+		list_del_init(&entry->link);
 	mutex_unlock(&nv_rs_kms_lock);
 	kms_free_memory_entry(disowned ? NULL : dev, entry);
 }
@@ -4389,9 +4424,10 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
  * client is still there (the display is shut down, so nothing scans out of them). The page retention stays with the
  * entry and keeps the RM allocation's pages until kms_free_memory(NULL, mem) frees the host backing (pages, kernel
  * mapping, page retention, and a scanout DMA mapping, which holds its own device reference). A handle whose free is
- * not confirmed is left to the client's free, and its framebuffer slot to the device's slot table; a scanout DMA
- * mapping behind such a handle is never unmapped (dma_unconfirmed). Video memory has no host backing and is freed
- * at once. Called under no nv_rs lock.
+ * not confirmed is left to the client's free, and its framebuffer slot to the device's slot table. A scanout DMA
+ * mapping behind such a handle goes on the device's retained-memory list as well (dma_unconfirmed): it is unmapped
+ * once both the client's free is confirmed and the consumer has let go, whichever comes last. Video memory has no
+ * host backing and is freed at once. Called under no nv_rs lock.
  */
 static void kms_disown_memory(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem)
@@ -4411,8 +4447,18 @@ static void kms_disown_memory(struct nv_rs_kms_device *dev,
 		entry->disowned = true;
 		if (!kms_release_entry_rm_handles(dev, entry, false)) {
 			/* left to the device's RM client free at its final close */
-			if (entry->sysmem_dma_sgt)
+			if (entry->sysmem_dma_sgt) {
+				unsigned long flags;
+
+				spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
 				entry->dma_unconfirmed = true;
+				entry->rm_pending = true;
+				entry->consumer_held = true;
+				spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+				spin_lock_irqsave(&dev->retained_mem_lock, flags);
+				list_add_tail(&entry->link, &dev->retained_mem_list);
+				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+			}
 			entry->mem.rm_ctxdma_handle = 0;
 			entry->unconfirmed_ctxdma_handle = 0;
 			entry->mem.rm_mem_handle = 0;

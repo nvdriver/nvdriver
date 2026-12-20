@@ -3065,6 +3065,12 @@ int main(void) {{
         open_fn = extract_function(source, "static int kms_open_device(")
         close_fn = extract_function(source, "static void kms_close_device(")
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
+        # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them)
+        removal_state = extract_block(
+            source,
+            "static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];",
+            "return dev->removing || kms_gpu_removing_locked(dev->gpu_id);\n}",
+        )
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -3187,7 +3193,7 @@ struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
-    bool rm_open, hw_channels_ready, is_placeholder;
+    bool rm_open, hw_channels_ready, is_placeholder, removing;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
@@ -3214,6 +3220,9 @@ static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static wq_t nv_rs_kms_close_wq = {{ PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }};
 static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
 static int virtual_heads = 2;
+#define NV_RS_KMS_MAX_GPUS 32U
+#define lockdep_assert_held(l) ((void)(l))
+{removal_state}
 
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
 static void kfree(void *p) {{ free(p); }}
@@ -4542,7 +4551,7 @@ static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
 static void kfree(void *p) {{ free(p); }}
 static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
 static int copy_to_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
-static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock;
+static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock, nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
@@ -4595,6 +4604,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
     return 0;
 }}
 static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; }}
+static bool mock_removing = false;
+static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{ (void)d; return mock_removing; }}
 static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *c, u32 max, u32 *out_n) {{
     (void)d; (void)c; (void)max; *out_n = 1U; return 0;
 }}
@@ -4629,6 +4640,14 @@ int main(void) {{
     assert(nv_rs_modeset_alloc_device(&f, &p) == -EBUSY);
     assert(!f.devices[0].in_use);
     assert(rep->status == 0xaaaaaaaaU);
+
+    /* 1b. The GPU's removal began after the open: the device is not published (-ENODEV), no reply is written. */
+    mock_open_rc = 0;
+    mock_removing = true;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
+    assert(!f.devices[0].in_use);
+    assert(rep->status == 0xaaaaaaaaU);
+    mock_removing = false;
 
     /* 2. Once retained session retires (mock_open_rc=0), ALLOC_DEVICE succeeds with real GPU! */
     mock_open_rc = 0;
