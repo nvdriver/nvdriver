@@ -103,7 +103,7 @@ class ProcfsParams(unittest.TestCase):
         self.assertNotIn(".mode = 0666", uvm_src)
         self.assertNotIn(".mode  = 0666", modeset_src)
 
-    def _run_bind_dev_nodes(self, params_text, chown_status=0):
+    def _run_bind_dev_nodes(self, params_text, chown_status=0, extra_args=()):
         bash = shutil.which("bash")
         if bash is None or not Path("/dev/null").is_char_device():
             self.skipTest("bash or /dev/null char device not available")
@@ -113,6 +113,7 @@ class ProcfsParams(unittest.TestCase):
                 (root / name).mkdir(parents=True)
             (root / "dev/nvidia-rs-rmapi-ctl").write_text("")
             (root / "dev/nvidia-rs-rmapi-gpu0").write_text("")
+            (root / "dev/nvidia-rs-uvm").write_text("")
             (root / "dev/nvidia0").write_text("")
             (root / "proc/devices").write_text(
                 "Character devices:\n195 nvidia-ctl\n195 nvidia-gpu\nBlock devices:\n"
@@ -127,7 +128,7 @@ class ProcfsParams(unittest.TestCase):
             script = root / "bind_dev_nodes.sh"
             script.write_text(source, encoding="utf-8")
             log = root / "commands.log"
-            for name in ("mknod", "chmod", "chown", "mountpoint", "mount", "umount", "rm", "mkdir"):
+            for name in ("mknod", "chmod", "chown", "mountpoint", "mount", "umount", "rm", "mkdir", "touch"):
                 cmd = root / "bin" / name
                 if name == "mountpoint":
                     status = 1
@@ -147,6 +148,7 @@ class ProcfsParams(unittest.TestCase):
                 '#!/bin/sh\n'
                 'case "$*" in\n'
                 '  *"/dev/nvidia0"*) echo "c3:0" ;;\n'
+                '  *"/dev/nvidia-rs-uvm"*) echo "a:7c" ;;\n'
                 '  *) exit 1 ;;\n'
                 'esac\n',
                 encoding="utf-8",
@@ -162,7 +164,7 @@ class ProcfsParams(unittest.TestCase):
                 "NODE_COMMAND_LOG": str(log),
             }
             proc = subprocess.run(
-                [bash, str(script), "--bind"],
+                [bash, str(script), "--bind", *extra_args],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -171,7 +173,7 @@ class ProcfsParams(unittest.TestCase):
             lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
             return proc, lines, root
 
-    def test_bind_dev_nodes_applies_configured_device_file_policy(self):
+    def test_bind_dev_nodes_applies_configured_policy_to_new_nodes_and_preserves_existing(self):
         proc, lines, root = self._run_bind_dev_nodes(
             "ModifyDeviceFiles: 0\nDeviceFileUID: 1000\nDeviceFileGID: 44\nDeviceFileMode: 432\n"
         )
@@ -180,23 +182,44 @@ class ProcfsParams(unittest.TestCase):
         gpu0 = f"{root}/dev/nvidia0"
         self.assertIn(f"mknod -m 0000 {ctl} c 195 255", lines)
         self.assertNotIn(f"mknod -m 666 {ctl} c 195 255", lines)
-        self.assertIn(f"chmod 0000 {ctl}", lines)
         self.assertIn(f"chown --no-dereference 1000:44 {ctl}", lines)
         self.assertIn(f"chmod 0660 {ctl}", lines)
-        # Pre-existing /dev/nvidia0 is not recreated via mknod, yet still receives policy.
-        self.assertNotIn(f"mknod -m 0000 {gpu0} c 195 0", lines)
-        self.assertIn(f"chmod 0000 {gpu0}", lines)
-        self.assertIn(f"chown --no-dereference 1000:44 {gpu0}", lines)
-        self.assertIn(f"chmod 0660 {gpu0}", lines)
+        # Pre-existing matching /dev/nvidia0 is left untouched so udev/admin permissions are never clobbered.
+        self.assertFalse(any(gpu0 in line for line in lines), lines)
 
-    def test_bind_dev_nodes_fails_closed_on_malformed_params(self):
+    def test_bind_dev_nodes_fails_closed_on_malformed_or_sentinel_params(self):
         for bad in (
             "DeviceFileUID: 1000\nDeviceFileGID: 44\n",
             "DeviceFileUID: 4294967296\nDeviceFileGID: 0\nDeviceFileMode: 438\n",
+            "DeviceFileUID: 4294967295\nDeviceFileGID: 0\nDeviceFileMode: 432\n",
+            "DeviceFileUID: 0\nDeviceFileGID: 4294967295\nDeviceFileMode: 432\n",
         ):
-            proc, lines, _ = self._run_bind_dev_nodes(bad)
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertEqual(lines, [])
+            with self.subTest(bad=bad.strip()):
+                proc, lines, _ = self._run_bind_dev_nodes(bad)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(lines, [])
+
+    def test_bind_dev_nodes_selective_uvm_not_blocked_by_invalid_params(self):
+        proc, lines, root = self._run_bind_dev_nodes(
+            "DeviceFileUID: broken\n",
+            extra_args=("--only", "nvidia-uvm"),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"mount --bind {root}/dev/nvidia-rs-uvm {root}/dev/nvidia-uvm", lines)
+
+    def test_bind_dev_nodes_selective_mode_continues_after_major195_policy_failure(self):
+        proc, lines, root = self._run_bind_dev_nodes(
+            "DeviceFileUID: 1000\nDeviceFileGID: 44\nDeviceFileMode: 432\n",
+            chown_status=1,
+            extra_args=("--only", "nvidiactl", "nvidia-uvm"),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        ctl = f"{root}/dev/nvidiactl"
+        self.assertIn(f"chown --no-dereference 1000:44 {ctl}", lines)
+        self.assertNotIn(f"chmod 0660 {ctl}", lines)
+        self.assertIn(f"rm -f {ctl}", lines)
+        # Remaining selected alias still gets bound in --only mode.
+        self.assertIn(f"mount --bind {root}/dev/nvidia-rs-uvm {root}/dev/nvidia-uvm", lines)
 
     def test_bind_dev_nodes_fails_closed_when_params_absent(self):
         proc, lines, root = self._run_bind_dev_nodes(None)
@@ -208,6 +231,7 @@ class ProcfsParams(unittest.TestCase):
         self.assertIn(f"chown --no-dereference 0:0 {ctl}", lines)
         self.assertIn(f"chmod 0600 {ctl}", lines)
         self.assertNotIn(f"chmod 0666 {ctl}", lines)
+        self.assertIn("0:0/0600", proc.stderr)
         # Pre-existing node is left untouched when params are absent.
         self.assertFalse(any(gpu0 in line for line in lines), lines)
 
@@ -224,16 +248,17 @@ class ProcfsParams(unittest.TestCase):
                 self.assertIn(f"chmod {expected_ctl_mode} {ctl}", lines)
                 self.assertFalse(any(gpu0 in line for line in lines), lines)
 
-    def test_bind_dev_nodes_stops_before_final_chmod_when_chown_fails(self):
+    def test_bind_dev_nodes_cleans_up_new_node_when_chown_fails(self):
         proc, lines, root = self._run_bind_dev_nodes(
             "DeviceFileUID: 1000\nDeviceFileGID: 44\nDeviceFileMode: 432\n",
             chown_status=1,
         )
         self.assertNotEqual(proc.returncode, 0)
         ctl = f"{root}/dev/nvidiactl"
-        self.assertIn(f"chmod 0000 {ctl}", lines)
+        self.assertIn(f"mknod -m 0000 {ctl} c 195 255", lines)
         self.assertIn(f"chown --no-dereference 1000:44 {ctl}", lines)
         self.assertNotIn(f"chmod 0660 {ctl}", lines)
+        self.assertEqual(lines[-1], f"rm -f {ctl}")
 
 
 if __name__ == "__main__":
