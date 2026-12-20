@@ -13166,15 +13166,16 @@ impl LiveEnginePool {
     /// GV100 HSHUB_CONFIG0 bit `16 + peer` selects NVLink (0) or PCIe (1) per peer, and
     /// HSHUB_CONFIG1/2 hold the four link-mask bytes for peers 0..3 / 4..7. Stock's
     /// `0xfff00000` layout puts NVLink peers in slots 0..3 and PCIe peers in slots 4..7;
-    /// the same split is kept for any pair involving a GV100 endpoint (a GV100 has at
-    /// most four NVLink peers: the three in its clique plus the one cross-clique link) so
-    /// a PCIe pair can never take a slot whose boot link mask routes it over NVLink.
-    /// Legacy Pascal/Maxwell pairs have no GV100 HSHUB masks and never use NVLink, so
-    /// they keep the full 0..8 slot range. Each GV100 endpoint (including a GV100 endpoint
-    /// paired with a legacy Pascal/Maxwell endpoint) has its route programmed explicitly
-    /// from a checked snapshot and confirmed before publication; legacy endpoints keep the
-    /// snapshot-free mailbox path because the GP10x HSHUB/FBHUB registers have different
-    /// semantics.
+    /// each GV100 endpoint searches only its own range: 0..4 for NVLink (a GV100 has at
+    /// most four NVLink peers: the three in its clique plus the one cross-clique link) and
+    /// 4..8 for PCIe, so a PCIe pair can never take a slot whose boot link mask routes it
+    /// over NVLink. Legacy Pascal/Maxwell endpoints have no GV100 HSHUB masks and never
+    /// use NVLink, so each legacy endpoint searches the full 0..8 slot range even in a
+    /// mixed GV100/legacy PCIe pair; the two endpoints can therefore receive different
+    /// peer IDs. Each GV100 endpoint (including the GV100 side of a mixed GV100/legacy
+    /// PCIe pair) has its route programmed explicitly from a checked snapshot and
+    /// confirmed before publication; legacy endpoints keep the snapshot-free mailbox path
+    /// because the GP10x HSHUB/FBHUB registers have different semantics.
     #[inline(never)]
     pub fn setup_p2p_mailbox(
         &mut self,
@@ -13321,19 +13322,23 @@ impl LiveEnginePool {
                 (peer_a, peer_b, false)
             }
             None => {
-                let (slot_lo, slot_hi) = if use_nvlink {
-                    (0usize, 4usize)
-                } else if a_gv100 || b_gv100 {
-                    (4usize, 8usize)
-                } else {
-                    (0usize, 8usize)
+                let slot_range = |is_gv100: bool| {
+                    if use_nvlink {
+                        (0usize, 4usize)
+                    } else if is_gv100 {
+                        (4usize, 8usize)
+                    } else {
+                        (0usize, 8usize)
+                    }
                 };
-                let peer_a = slot_lo
-                    + self.engines[idx_a].p2p_peers[slot_lo..slot_hi]
+                let (lo_a, hi_a) = slot_range(a_gv100);
+                let (lo_b, hi_b) = slot_range(b_gv100);
+                let peer_a = lo_a
+                    + self.engines[idx_a].p2p_peers[lo_a..hi_a]
                         .iter()
                         .position(|s| s.remote_gpu_id == 0)?;
-                let peer_b = slot_lo
-                    + self.engines[idx_b].p2p_peers[slot_lo..slot_hi]
+                let peer_b = lo_b
+                    + self.engines[idx_b].p2p_peers[lo_b..hi_b]
                         .iter()
                         .position(|s| s.remote_gpu_id == 0)?;
                 (peer_a, peer_b, true)
@@ -27699,10 +27704,10 @@ mod tests {
         });
         assert_eq!(
             pool.setup_p2p_mailbox(91, 0x1000, 0x2000, 92, 0x3000, 0x4000),
-            Some((4, 4, 1))
+            Some((4, 0, 1))
         );
         assert_eq!(pool.peer_id_for(91, 92), Some(4));
-        assert_eq!(pool.peer_id_for(92, 91), Some(4));
+        assert_eq!(pool.peer_id_for(92, 91), Some(0));
         mock.with(|m| {
             let c0 = *m.plain_regs.get(&0x001f_bc00).unwrap();
             let c2 = *m.plain_regs.get(&0x001f_bc08).unwrap();
@@ -27720,10 +27725,10 @@ mod tests {
         // Retrying the confirmed pair increments the reference without failing lookup.
         assert_eq!(
             pool.setup_p2p_mailbox(91, 0x1000, 0x2000, 92, 0x3000, 0x4000),
-            Some((4, 4, 1))
+            Some((4, 0, 1))
         );
         assert_eq!(pool.engines[0].p2p_peers[4].refcount, 2);
-        assert_eq!(pool.engines[1].p2p_peers[4].refcount, 2);
+        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 2);
         assert_eq!(pool.peer_id_for(91, 92), Some(4));
 
         // Mixed NVLink pairs remain rejected.
@@ -27737,6 +27742,80 @@ mod tests {
             mixed_nvlink.setup_p2p_mailbox(93, 0x1000, 0x2000, 94, 0x3000, 0x4000),
             None
         );
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_legacy_mixed_pcie_pair_searches_per_endpoint_slot_ranges() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 111, 112);
+        pool.engines[1].arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        // GV100 endpoint: slots 0..3 are NVLink slots; slots 4..7 are free.
+        // Legacy endpoint: slots 4..7 are full of PCIe peers; slots 0..3 are free.
+        for peer in 0..4 {
+            pool.engines[0].p2p_peers[peer] = P2pPeerSlot {
+                remote_gpu_id: 300 + peer as u32,
+                remote_peer_id: peer as u8,
+                refcount: 1,
+                is_nvlink: true,
+                generation: 1,
+            };
+            pool.engines[1].p2p_peers[4 + peer] = P2pPeerSlot {
+                remote_gpu_id: 400 + peer as u32,
+                remote_peer_id: (4 + peer) as u8,
+                refcount: 1,
+                is_nvlink: false,
+                generation: 1,
+            };
+        }
+        mock.with(|m| m.reg_writes.clear());
+        assert_eq!(
+            pool.setup_p2p_mailbox(111, 0x1000, 0x2000, 112, 0x3000, 0x4000),
+            Some((4, 0, 1)),
+            "GV100 takes PCIe slot 4 while the legacy endpoint takes free slot 0"
+        );
+        assert_eq!(pool.engines[0].p2p_peers[4].remote_gpu_id, 112);
+        assert_eq!(pool.engines[0].p2p_peers[4].remote_peer_id, 0);
+        assert_eq!(pool.engines[1].p2p_peers[0].remote_gpu_id, 111);
+        assert_eq!(pool.engines[1].p2p_peers[0].remote_peer_id, 4);
+        assert_eq!(pool.peer_id_for(111, 112), Some(4));
+        assert_eq!(pool.peer_id_for(112, 111), Some(0));
+        mock.with(|m| {
+            for off in [0x13_9048u64, 0x13_9148, 0x13_9064, 0x13_9164] {
+                assert!(
+                    m.reg_writes.iter().any(|(o, _)| *o == off),
+                    "mailbox must program local/remote peer IDs independently (missing {off:#x})"
+                );
+            }
+        });
+
+        // The same per-endpoint allocation applies when the legacy GPU is argument A.
+        let mut swapped = hshub_pool(&mock, 113, 114);
+        swapped.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        for peer in 0..4 {
+            swapped.engines[0].p2p_peers[4 + peer] = P2pPeerSlot {
+                remote_gpu_id: 500 + peer as u32,
+                remote_peer_id: (4 + peer) as u8,
+                refcount: 1,
+                is_nvlink: false,
+                generation: 1,
+            };
+            swapped.engines[1].p2p_peers[peer] = P2pPeerSlot {
+                remote_gpu_id: 600 + peer as u32,
+                remote_peer_id: peer as u8,
+                refcount: 1,
+                is_nvlink: true,
+                generation: 1,
+            };
+        }
+        assert_eq!(
+            swapped.setup_p2p_mailbox(113, 0x1000, 0x2000, 114, 0x3000, 0x4000),
+            Some((0, 4, 1))
+        );
+        assert_eq!(swapped.peer_id_for(113, 114), Some(0));
+        assert_eq!(swapped.peer_id_for(114, 113), Some(4));
         set_mock_runtime_hshub_update(None);
     }
 
