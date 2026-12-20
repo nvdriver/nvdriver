@@ -182,6 +182,9 @@ if [ "${NV_RS_ALLOW_UNSIGNED:-0}" = 1 ]; then
     echo "note: NV_RS_ALLOW_UNSIGNED=1: the entries load unsigned modules; an entry that enforces signatures" \
         "(module.sig_enforce, lockdown, Secure Boot) refuses them" >&2
 fi
+# Verify that the staged nvidia_rs.ko supports the effective NVreg_DeviceFile* options from
+# modprobe.d and the GRUB entry being published before signing, withdrawing entries, or installing.
+nv_rs_check_entry_devfile_compat "${STAGE}/nvidia_rs.ko" "/vmlinuz-${KVER} ro ${KERNEL_CMDLINE}" || exit 1
 nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
 
 # Withdraws the menu entries whose titles match the awk pattern from /etc/grub.d/42_nvidia_rs and regenerates the
@@ -377,7 +380,7 @@ EOF
     cat <<'EOF'
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "$FORM" "$DRIVER_VER")"
 EOF
-    declare -f nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args nv_rs_devfile_args_are_defaults nv_rs_filter_devfile_args_for_ko nv_rs_filter_configured_devfile_args nv_rs_filter_loaded_devfile_args nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
+    declare -f nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens nv_rs_record_devfile_opt nv_rs_parse_modprobe_conf_file nv_rs_collect_configured_devfile_args nv_rs_devfile_args_are_defaults nv_rs_filter_devfile_args_for_ko nv_rs_filter_configured_devfile_args nv_rs_filter_loaded_devfile_args nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
     cat <<'EOF'
 # Validate configured NVreg_DeviceFile* options (and installed/loaded module support) before
 # loading dependencies or writing the runtime stock-module mask.

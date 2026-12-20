@@ -1086,14 +1086,67 @@ nv_rs_record_devfile_opt() {
     esac
 }
 
-# Collects configured NVreg_DeviceFile{UID,GID,Mode} options for nvidia_rs from modprobe
-# configuration (modprobe --showconfig) and /proc/cmdline into NV_RS_CONFIGURED_DEVFILE_ARGS
-# (as canonical decimal key=value arguments for insmod). Applies precedence before validating
-# the selected values; fails closed on invalid winning values or the 4294967295 UID/GID sentinel.
+# Parses a single modprobe.d .conf file for `options nvidia_rs ...` lines (handling
+# backslash-newline continuations and full-line # comments per modprobe.d(5)).
+nv_rs_parse_modprobe_conf_file() {
+    local path="$1" raw="" logical="" trail="" trimmed="" kw="" mod="" rest="" tok="" eof=0
+    if [ ! -r "$path" ]; then
+        echo "error: cannot read modprobe config ${path}" >&2
+        return 1
+    fi
+    while [ "$eof" -eq 0 ]; do
+        if IFS= read -r raw; then
+            raw="${raw%$'\r'}"
+            trail="${raw##*[!\\]}"
+            if [ $(( ${#trail} % 2 )) -eq 1 ]; then
+                logical+="${raw%\\}"
+                continue
+            fi
+            logical+="$raw"
+        else
+            eof=1
+            raw="${raw%$'\r'}"
+            logical+="$raw"
+        fi
+        trimmed="${logical#"${logical%%[![:space:]]*}"}"
+        logical=""
+        case "$trimmed" in
+            ""|\#*) continue ;;
+        esac
+        read -r kw mod rest <<< "$trimmed"
+        [ "$kw" = "options" ] || continue
+        mod="${mod//-/_}"
+        [ "$mod" = "nvidia_rs" ] || continue
+        nv_rs_split_option_tokens "$rest" || {
+            echo "error: malformed modprobe options line in ${path} for nvidia_rs" >&2
+            return 1
+        }
+        for tok in "${NV_RS_OPT_TOKENS[@]}"; do
+            if [[ "$tok" == *=* ]]; then
+                nv_rs_record_devfile_opt "${tok%%=*}" "${tok#*=}"
+            else
+                nv_rs_record_devfile_opt "$tok" ""
+            fi
+        done
+    done < "$path"
+}
+
+# Collects configured NVreg_DeviceFile{UID,GID,Mode} options for nvidia_rs from modprobe.d
+# configuration files (without invoking modprobe --showconfig, which also parses /proc/cmdline
+# past bare "--") and a kernel command line (either `--cmdline STR` or /proc/cmdline) into
+# NV_RS_CONFIGURED_DEVFILE_ARGS (canonical decimal key=value arguments for insmod). Applies
+# precedence before validating the winning values; fails closed on unreadable config files,
+# invalid winning values, or the 4294967295 UID/GID sentinel.
 nv_rs_collect_configured_devfile_args() {
-    local cfg_dir="${NV_RS_MODPROBE_CONFIG_DIR:-}"
+    local use_explicit_cmdline=0 explicit_cmdline=""
+    if [ "${1:-}" = "--cmdline" ]; then
+        use_explicit_cmdline=1
+        explicit_cmdline="${2:-}"
+    fi
     local cmdline_file="${NV_RS_PROC_CMDLINE:-/proc/cmdline}"
-    local mp="" cfg_out="" line kw mod rest tok kv parsed
+    local -a cfg_paths=() bases=()
+    local -A seen=() path_by_base=()
+    local p="" f="" base="" parsed=""
     NV_RS_CFG_UID_SET=0
     NV_RS_CFG_GID_SET=0
     NV_RS_CFG_MODE_SET=0
@@ -1102,72 +1155,75 @@ nv_rs_collect_configured_devfile_args() {
     NV_RS_CFG_MODE_RAW=""
     NV_RS_CONFIGURED_DEVFILE_ARGS=()
 
-    if command -v modprobe >/dev/null 2>&1; then
-        mp="modprobe"
-    elif [ -x /usr/sbin/modprobe ]; then
-        mp="/usr/sbin/modprobe"
-    elif [ -x /sbin/modprobe ]; then
-        mp="/sbin/modprobe"
+    if [ -n "${NV_RS_MODPROBE_CONFIG_DIR:-}" ]; then
+        IFS=: read -r -a cfg_paths <<< "${NV_RS_MODPROBE_CONFIG_DIR}"
+    else
+        cfg_paths=(/etc/modprobe.d /run/modprobe.d /usr/local/lib/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d)
     fi
-    if [ -n "$mp" ]; then
-        if [ -n "$cfg_dir" ]; then
-            cfg_out="$("$mp" -C "$cfg_dir" --showconfig)" || {
-                echo "error: modprobe -C ${cfg_dir} --showconfig failed" >&2
-                return 1
-            }
-        else
-            cfg_out="$("$mp" --showconfig)" || {
-                echo "error: modprobe --showconfig failed" >&2
-                return 1
-            }
-        fi
-        while IFS= read -r line; do
-            case "$line" in
-                options\ *) ;;
-                *) continue ;;
-            esac
-            read -r kw mod rest <<< "$line"
-            [ "$kw" = "options" ] || continue
-            mod="${mod//-/_}"
-            [ "$mod" = "nvidia_rs" ] || continue
-            nv_rs_split_option_tokens "$rest" || {
-                echo "error: malformed modprobe options line for nvidia_rs" >&2
-                return 1
-            }
-            for tok in "${NV_RS_OPT_TOKENS[@]}"; do
-                [[ "$tok" == *=* ]] || continue
-                nv_rs_record_devfile_opt "${tok%%=*}" "${tok#*=}"
+    for p in "${cfg_paths[@]}"; do
+        if [ -d "$p" ]; then
+            for f in "$p"/*.conf; do
+                [ -e "$f" ] || [ -L "$f" ] || continue
+                [ -d "$f" ] && continue
+                base="${f##*/}"
+                if [ -z "${seen["$base"]+x}" ]; then
+                    seen["$base"]=1
+                    if [ -e "$f" ]; then
+                        path_by_base["$base"]="$f"
+                        bases+=("$base")
+                    fi
+                fi
             done
-        done <<< "$cfg_out"
+        elif [ -e "$p" ] && [ ! -d "$p" ]; then
+            nv_rs_parse_modprobe_conf_file "$p" || return 1
+        fi
+    done
+    if [ "${#bases[@]}" -gt 1 ]; then
+        local LC_ALL=C i j key
+        for (( i = 1; i < ${#bases[@]}; i++ )); do
+            key="${bases[i]}"
+            j=$(( i - 1 ))
+            while [ "$j" -ge 0 ] && [[ "${bases[j]}" > "$key" ]]; do
+                bases[j + 1]="${bases[j]}"
+                j=$(( j - 1 ))
+            done
+            bases[j + 1]="$key"
+        done
     fi
+    for base in "${bases[@]}"; do
+        nv_rs_parse_modprobe_conf_file "${path_by_base["$base"]}" || return 1
+    done
 
-    if [ -e "$cmdline_file" ]; then
+    local cmdline=""
+    if [ "$use_explicit_cmdline" -eq 1 ]; then
+        cmdline="$explicit_cmdline"
+    elif [ -e "$cmdline_file" ]; then
         if [ ! -r "$cmdline_file" ]; then
             echo "error: cannot read ${cmdline_file} for configured DeviceFile options" >&2
             return 1
         fi
-        local cmdline="" k param value has_value
-        local -a NV_RS_KERNEL_PARAM_NAMES=() NV_RS_KERNEL_PARAM_VALUES=() NV_RS_KERNEL_PARAM_HAS_VALUE=()
         IFS= read -r cmdline < "$cmdline_file" || true
-        if [ -n "$cmdline" ]; then
-            # Parse /proc/cmdline identically to Linux lib/cmdline.c next_arg() + kernel/params.c
-            # parse_args() (double quotes only, stopping at the first bare "--").
-            nv_rs_kernel_params "$cmdline"
-            for k in "${!NV_RS_KERNEL_PARAM_NAMES[@]}"; do
-                param="${NV_RS_KERNEL_PARAM_NAMES[k]}"
-                value="${NV_RS_KERNEL_PARAM_VALUES[k]}"
-                has_value="${NV_RS_KERNEL_PARAM_HAS_VALUE[k]}"
-                case "${param//-/_}" in
-                    nvidia_rs.NVreg_DeviceFileUID|nvidia_rs.NVreg_DeviceFileGID|nvidia_rs.NVreg_DeviceFileMode)
-                        if [ "${has_value}" = 1 ]; then
-                            nv_rs_record_devfile_opt "${param#*.}" "${value}"
-                        else
-                            nv_rs_record_devfile_opt "${param#*.}" ""
-                        fi
-                        ;;
-                esac
-            done
-        fi
+    fi
+    if [ -n "$cmdline" ]; then
+        local k param value has_value
+        local -a NV_RS_KERNEL_PARAM_NAMES=() NV_RS_KERNEL_PARAM_VALUES=() NV_RS_KERNEL_PARAM_HAS_VALUE=()
+        # Parse kernel cmdline identically to Linux lib/cmdline.c next_arg() + kernel/params.c
+        # parse_args() (double quotes only, stopping at the first bare "--").
+        nv_rs_kernel_params "$cmdline"
+        for k in "${!NV_RS_KERNEL_PARAM_NAMES[@]}"; do
+            param="${NV_RS_KERNEL_PARAM_NAMES[k]}"
+            value="${NV_RS_KERNEL_PARAM_VALUES[k]}"
+            has_value="${NV_RS_KERNEL_PARAM_HAS_VALUE[k]}"
+            case "${param//-/_}" in
+                nvidia_rs.NVreg_DeviceFileUID|nvidia_rs.NVreg_DeviceFileGID|nvidia_rs.NVreg_DeviceFileMode)
+                    if [ "${has_value}" = 1 ]; then
+                        nv_rs_record_devfile_opt "${param#*.}" "${value}"
+                    else
+                        nv_rs_record_devfile_opt "${param#*.}" ""
+                    fi
+                    ;;
+            esac
+        done
     fi
 
     if [ "$NV_RS_CFG_UID_SET" -eq 1 ]; then
@@ -1448,9 +1504,53 @@ nv_rs_filter_saved_devfile_args() {
 }
 
 # Checks whether KO supports configured NV_RS_CONFIGURED_DEVFILE_ARGS (from modprobe.d /
-# /proc/cmdline), dropping default-only args for older compatible modules.
+# kernel command line), dropping default-only args for older compatible modules.
 nv_rs_filter_configured_devfile_args() {
     nv_rs_filter_devfile_args_for_ko "$1" NV_RS_CONFIGURED_DEVFILE_ARGS "configured"
+}
+
+# Verifies that staged module KO supports the effective NVreg_DeviceFile* options from
+# modprobe.d combined with each statically evaluable GRUB linux command line passed as
+# ENTRY... (plus current /proc/cmdline when --include-proc-cmdline is given, or bare
+# modprobe.d if no entry is statically evaluable). Fails closed before installing or
+# publishing boot entries that the boot hook would refuse.
+nv_rs_check_entry_devfile_compat() { # nv_rs_check_entry_devfile_compat [--include-proc-cmdline] KO [ENTRY...]
+    local include_proc=0 ko="" entry="" evaluated="" checked_any=0
+    local -a NV_RS_GRUB_WORDS=()
+    local NV_RS_GRUB_WHY=""
+    if [ "${1:-}" = "--include-proc-cmdline" ]; then
+        include_proc=1
+        shift
+    fi
+    ko="$1"
+    shift
+    if [ "$include_proc" -eq 1 ]; then
+        nv_rs_collect_configured_devfile_args || return 1
+        nv_rs_filter_configured_devfile_args "$ko" || return 1
+        checked_any=1
+    fi
+    for entry in "$@"; do
+        NV_RS_GRUB_WORDS=()
+        NV_RS_GRUB_WHY=""
+        if nv_rs_grub_words "$entry"; then
+            evaluated="$(nv_rs_grub_loader_cmdline "${NV_RS_GRUB_WORDS[@]}")"
+            nv_rs_collect_configured_devfile_args --cmdline "$evaluated" || return 1
+            nv_rs_filter_configured_devfile_args "$ko" || return 1
+            checked_any=1
+        fi
+    done
+    if [ "$checked_any" -eq 0 ]; then
+        nv_rs_collect_configured_devfile_args --cmdline "" || return 1
+        nv_rs_filter_configured_devfile_args "$ko" || return 1
+    fi
+}
+
+# Returns 0 when udev rules FILE contains literal PATTERN on a non-comment line.
+# Udev only treats full-line `#` comments as comments; ENVIRON avoids awk -v escape handling
+# and single-process awk avoids SIGPIPE under pipefail.
+nv_rs_udev_rules_has() {
+    local rules="$1" pat="$2"
+    NV_RS_UDEV_PAT="$pat" awk '!/^[[:space:]]*#/ && index($0, ENVIRON["NV_RS_UDEV_PAT"]) { found = 1; exit 0 } END { exit !found }' "$rules"
 }
 
 # Verifies that the installed udev policy helper, 72-nvidia-rs.rules, live udev daemon, and
@@ -1467,7 +1567,7 @@ nv_rs_check_udev_devnode_integration() {
     fi
     if [ "${NV_RS_DEVFILE_MODE_OCT:-0600}" != "0666" ] \
         && [ -r "$rules" ] \
-        && grep -qF 'MODE="0666"' "$rules"; then
+        && nv_rs_udev_rules_has "$rules" 'MODE="0666"'; then
         echo "error: live DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) conflicts with legacy MODE=\"0666\" in ${rules}; rerun tools/install_desktop_boot.sh first" >&2
         return 1
     fi
@@ -1482,8 +1582,8 @@ nv_rs_check_udev_devnode_integration() {
         return 1
     fi
     if [ ! -r "$rules" ] \
-        || ! grep -qF "IMPORT{program}=\"${helper_ref}\"" "$rules" \
-        || ! grep -qF 'ENV{NV_RS_DEVFILE_APPLY}=="1"' "$rules"; then
+        || ! nv_rs_udev_rules_has "$rules" "IMPORT{program}=\"${helper_ref}\"" \
+        || ! nv_rs_udev_rules_has "$rules" 'ENV{NV_RS_DEVFILE_APPLY}=="1"'; then
         echo "error: live non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) requires updated ${rules} referencing ${helper_ref}; rerun tools/install_desktop_boot.sh first" >&2
         return 1
     fi

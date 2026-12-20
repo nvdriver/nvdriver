@@ -324,7 +324,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         for fn_list in (
             "nv_rs_is_u32_dec nv_rs_load_devnode_policy_sysfs nv_rs_udev_devnode_policy",
             "nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens "
-            "nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args "
+            "nv_rs_record_devfile_opt nv_rs_parse_modprobe_conf_file nv_rs_collect_configured_devfile_args "
             "nv_rs_devfile_args_are_defaults nv_rs_filter_devfile_args_for_ko "
             "nv_rs_filter_configured_devfile_args nv_rs_filter_loaded_devfile_args "
             "nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy",
@@ -340,27 +340,31 @@ class DesktopDevnodePolicy(unittest.TestCase):
     def test_collect_configured_devfile_args_from_modprobe_and_cmdline(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            showconfig_file = root / "showconfig.txt"
-            mock_mp = bin_dir / "modprobe"
-            mock_mp.write_text(
-                '#!/bin/sh\ncat "$MOCK_SHOWCONFIG"\n',
+            etc_dir = root / "etc_modprobe.d"
+            lib_dir = root / "lib_modprobe.d"
+            etc_dir.mkdir()
+            lib_dir.mkdir()
+            # Lower-priority lib dir has a file shadowed by /dev/null in etc_dir, plus a base rule.
+            (lib_dir / "10-masked.conf").write_text(
+                "options nvidia_rs NVreg_DeviceFileUID=9999\n",
                 encoding="utf-8",
             )
-            mock_mp.chmod(0o755)
-
-            showconfig_file.write_text(
-                'options nvidia_rs NVreg_DeviceFileUID=1000 NVreg_DeviceFileMode=bogus '
-                'NVreg_RegistryDwords="Foo=1; NVreg_DeviceFileMode=0600"\n'
-                'options nvidia_rs NVreg-DeviceFileGID="44" NVreg_DeviceFileMode=+0x1b0\n',
+            (etc_dir / "10-masked.conf").symlink_to("/dev/null")
+            (lib_dir / "20-base.conf").write_text(
+                "# comment \\\n"
+                "options nvidia_rs NVreg_DeviceFileUID=8888\n"
+                'options nvidia_rs NVreg_DeviceFileUID=1000 NVreg_DeviceFileMode=bogus \\\n'
+                '  NVreg_RegistryDwords="Foo=1; NVreg_DeviceFileMode=0600"\n',
+                encoding="utf-8",
+            )
+            (etc_dir / "30-override.conf").write_text(
+                '  options\tnvidia-rs\tNVreg-DeviceFileGID="44" NVreg_DeviceFileMode=+0x1b0\n',
                 encoding="utf-8",
             )
             cmdline = root / "cmdline"
             cmdline.write_text("root=/dev/sda1 quiet\n", encoding="utf-8")
             base_env = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "MOCK_SHOWCONFIG": str(showconfig_file),
+                "NV_RS_MODPROBE_CONFIG_DIR": f"{etc_dir}:{lib_dir}",
                 "NV_RS_PROC_CMDLINE": str(cmdline),
             }
             p = self.run_bash(
@@ -378,7 +382,8 @@ class DesktopDevnodePolicy(unittest.TestCase):
             )
 
             # /proc/cmdline overrides modprobe.d (including replacing a stale invalid modprobe value).
-            showconfig_file.write_text(
+            (etc_dir / "30-override.conf").unlink()
+            (lib_dir / "20-base.conf").write_text(
                 'options nvidia_rs NVreg_DeviceFileUID=1000 NVreg-DeviceFileGID="44" NVreg_DeviceFileMode=bogus\n',
                 encoding="utf-8",
             )
@@ -400,9 +405,25 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 ],
             )
 
+            # --cmdline overrides /proc/cmdline (used by installer/reload GRUB entry checks).
+            p = self.run_bash(
+                'nv_rs_collect_configured_devfile_args --cmdline "root=/dev/sda1 nvidia_rs.NVreg_DeviceFileMode=0666" && '
+                'printf "%s\\n" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"',
+                env=base_env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(
+                p.stdout.splitlines(),
+                [
+                    "NVreg_DeviceFileUID=1000",
+                    "NVreg_DeviceFileGID=44",
+                    "NVreg_DeviceFileMode=438",
+                ],
+            )
+
             # Unrelated single quote (apostrophe), double-quoted args, trailing unclosed quote,
             # and bare "--" init separator match Linux lib/cmdline.c next_arg() + parse_args().
-            showconfig_file.write_text("", encoding="utf-8")
+            (lib_dir / "20-base.conf").write_text("", encoding="utf-8")
             cmdline.write_text(
                 'root=/dev/sda1 foo=it\'s acpi_osi="Windows 2020" '
                 'nvidia_rs.NVreg_DeviceFileMode="0600" -- nvidia_rs.NVreg_DeviceFileMode=0666\n',
@@ -427,24 +448,79 @@ class DesktopDevnodePolicy(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout.splitlines(), ["NVreg_DeviceFileMode=384"])
 
-            # Bare DeviceFile param without '=' fails closed.
+            # Bare DeviceFile param without '=' fails closed (both cmdline and modprobe.d).
             cmdline.write_text("root=/dev/sda1 nvidia_rs.NVreg_DeviceFileMode\n", encoding="utf-8")
             p = self.run_bash("nv_rs_collect_configured_devfile_args", env=base_env)
             self.assertNotEqual(p.returncode, 0)
 
-            # Invalid winning value (e.g. invalid octal 08, bogus string, or 4294967295 sentinel) fails closed.
             cmdline.write_text("root=/dev/sda1 quiet\n", encoding="utf-8")
+            (lib_dir / "20-base.conf").write_text(
+                "options nvidia_rs NVreg_DeviceFileMode\n",
+                encoding="utf-8",
+            )
+            p = self.run_bash("nv_rs_collect_configured_devfile_args", env=base_env)
+            self.assertNotEqual(p.returncode, 0)
+
+            # Invalid winning value (e.g. invalid octal 08, bogus string, or 4294967295 sentinel) fails closed.
             for bad_line in (
                 "options nvidia_rs NVreg_DeviceFileMode=bogus\n",
                 "options nvidia_rs NVreg_DeviceFileUID=08\n",
                 "options nvidia_rs NVreg_DeviceFileUID=4294967295\n",
             ):
-                showconfig_file.write_text(bad_line, encoding="utf-8")
+                (lib_dir / "20-base.conf").write_text(bad_line, encoding="utf-8")
                 p = self.run_bash(
                     "nv_rs_collect_configured_devfile_args",
                     env=base_env,
                 )
                 self.assertNotEqual(p.returncode, 0, bad_line)
+
+    def test_check_entry_devfile_compat(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / "modprobe.d"
+            cfg_dir.mkdir()
+            cmdline = root / "cmdline"
+            cmdline.write_text("root=/dev/sda1 quiet\n", encoding="utf-8")
+            base_env = {
+                "NV_RS_MODPROBE_CONFIG_DIR": str(cfg_dir),
+                "NV_RS_PROC_CMDLINE": str(cmdline),
+            }
+            old_modinfo = 'modinfo() { printf "pci_target:bdf\\n"; }\n'
+            new_modinfo = 'modinfo() { printf "NVreg_DeviceFileUID:u\\nNVreg_DeviceFileGID:g\\nNVreg_DeviceFileMode:m\\n"; }\n'
+
+            # Non-default GRUB entry option is rejected for an older core and accepted for a new core.
+            entry_strict = '/vmlinuz-6.12 ro quiet nvidia_rs.NVreg_DeviceFileMode="0600"'
+            p = self.run_bash(
+                old_modinfo + f'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko {shlex.quote(entry_strict)}',
+                env=base_env,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            p = self.run_bash(
+                new_modinfo + f'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko {shlex.quote(entry_strict)}',
+                env=base_env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+            # GRUB entry overriding non-default modprobe.d back to stock default 0666 passes for older core,
+            # but placing that override after bare "--" does not override modprobe.d.
+            (cfg_dir / "10-nv.conf").write_text("options nvidia_rs NVreg_DeviceFileMode=0600\n", encoding="utf-8")
+            p = self.run_bash(
+                old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko "/vmlinuz-6.12 ro nvidia_rs.NVreg_DeviceFileMode=0666"',
+                env=base_env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            p = self.run_bash(
+                old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko "/vmlinuz-6.12 ro -- nvidia_rs.NVreg_DeviceFileMode=0666"',
+                env=base_env,
+            )
+            self.assertNotEqual(p.returncode, 0)
+
+            # Dynamic GRUB entry ($extra) still validates modprobe.d options against the staged core.
+            p = self.run_bash(
+                old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko "/vmlinuz-6.12 ro quiet \\$extra"',
+                env=base_env,
+            )
+            self.assertNotEqual(p.returncode, 0)
 
     def test_save_and_filter_live_devfile_args(self):
         with tempfile.TemporaryDirectory() as td:
@@ -610,9 +686,19 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 )
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn('legacy MODE="0666"', p.stderr)
+            # Commented-out MODE="0666" lines are ignored (not active udev rules).
+            rules.write_text('  # old: KERNEL=="nvidia-rs-uvm", MODE="0666"\nKERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"\n', encoding="utf-8")
+            p = self.run_bash(
+                "NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=0 "
+                "NV_RS_DEVFILE_GID=0 NV_RS_DEVFILE_MODE_OCT=0600\n"
+                "nv_rs_check_udev_devnode_integration\n",
+                env=base_env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
             rules.unlink()
 
-            # Non-root policy rejects missing helper, non-executable helper, and outdated rules.
+            # Non-root policy rejects missing helper, non-executable helper, outdated rules,
+            # and commented-out IMPORT{program} rules.
             nonroot = (
                 "NV_RS_DEVFILE_POLICY_PRESENT=1 NV_RS_DEVFILE_UID=1000 "
                 "NV_RS_DEVFILE_GID=44 NV_RS_DEVFILE_MODE_OCT=0660\n"
@@ -625,6 +711,12 @@ class DesktopDevnodePolicy(unittest.TestCase):
             self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
             helper.chmod(0o755)
             rules.write_text('KERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"\n', encoding="utf-8")
+            self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
+            rules.write_text(
+                '# IMPORT{program}="/usr/local/sbin/nvidia-rs-devnode-policy"\n'
+                '# ENV{NV_RS_DEVFILE_APPLY}=="1"\n',
+                encoding="utf-8",
+            )
             self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
 
             # Valid executable helper + current 72-nvidia-rs.rules passes when daemon answers ping
@@ -780,10 +872,18 @@ class DesktopDevnodePolicy(unittest.TestCase):
         self.assertIn("rm -f /usr/local/sbin/nvidia-rs-devnode-policy", uninstall_src)
         self.assertIn('nv_rs_filter_saved_devfile_args "${RS_KO}"', reload_src)
         self.assertIn("nv_rs_check_udev_devnode_integration", reload_src)
-        # Policy preflight runs before publishing staged modules into ${MOD_DIR}.
+        # Policy preflight runs before signing/withdrawing entries in installer and before publishing in reload.
+        sign_pos = install_src.index('nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"')
+        self.assertLess(
+            install_src.index('nv_rs_check_entry_devfile_compat "${STAGE}/nvidia_rs.ko"'),
+            sign_pos,
+        )
         install_pos = reload_src.index('install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"')
         self.assertLess(reload_src.index('nv_rs_filter_saved_devfile_args "${RS_KO}"'), install_pos)
-        self.assertLess(reload_src.index('nv_rs_filter_configured_devfile_args "${RS_KO}"'), install_pos)
+        self.assertLess(
+            reload_src.index('nv_rs_check_entry_devfile_compat --include-proc-cmdline "${RS_KO}"'),
+            install_pos,
+        )
         self.assertLess(reload_src.index("nv_rs_check_udev_devnode_integration"), install_pos)
         for path in (DESKTOP_RELEASE, INSTALL_BOOT, UNINSTALL_BOOT, RELOAD_STAGE1):
             p = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, timeout=5)

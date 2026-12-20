@@ -301,10 +301,9 @@ if [ "${NV_RS_ALLOW_UNSIGNED:-0}" = 1 ]; then
     echo "note: NV_RS_ALLOW_UNSIGNED=1: unsigned modules replace the installed ones; a boot entry that enforces" \
         "signatures refuses them" >&2
 fi
-# Also verify staged nvidia_rs.ko supports any configured next-boot DeviceFile policy before
-# signing/publishing it to MOD_DIR so reload cannot leave an incompatible core for next boot.
-nv_rs_collect_configured_devfile_args || exit 1
-nv_rs_filter_configured_devfile_args "${RS_KO}" || exit 1
+# Also verify staged nvidia_rs.ko supports any configured next-boot DeviceFile policy (from
+# modprobe.d, /proc/cmdline, and published GRUB entries) before signing/publishing to MOD_DIR.
+nv_rs_check_entry_devfile_compat --include-proc-cmdline "${RS_KO}" "${NV_RS_ENTRY_CMDLINES[@]}" || exit 1
 if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
     nv_rs_sign_modules "${REPO_ROOT}" "${SIGN_TARGETS[@]}"
