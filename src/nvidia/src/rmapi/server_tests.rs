@@ -1366,10 +1366,10 @@ impl super::slab::RmAlloc for LimitedAlloc {
     type Vec<T> = LimitedVec<T>;
 }
 
-/// A chain of `any_parent` objects deeper than the free-order walk (16 levels) is freed with its client children
-/// first: what the walk leaves out is destroyed before its listed ancestors, and nothing stays behind.
+/// The deepest chain of `any_parent` objects the server admits (`MAX_RESOURCE_DEPTH`, #2083; a chain deeper than the
+/// free-order walk can no longer be built) is freed with its client children first, and nothing stays behind.
 #[test]
-fn a_client_free_destroys_a_chain_deeper_than_the_walk_children_first() {
+fn a_client_free_destroys_the_deepest_chain_children_first() {
     type ChainServer = Server<4, 64, LimitedAlloc>;
     VEC_LIMIT.with(|limit| limit.set(usize::MAX));
     let mut server = std::boxed::Box::new(ChainServer::new());
@@ -1394,9 +1394,11 @@ fn a_client_free_destroys_a_chain_deeper_than_the_walk_children_first() {
     let (st, root) = alloc(&mut server, 0, 0, 0, 0x41);
     assert_eq!(st, status::OK);
     assert_eq!(alloc(&mut server, root, root, 0x100, 0x80).0, status::OK);
-    // 0x2 (context DMA) takes any parent, so it can nest in itself
+    // 0x2 (context DMA) takes any parent, so it can nest in itself: 0x100 is at depth 1, the chain below it fills
+    // the depths up to MAX_RESOURCE_DEPTH, and one more level is refused
+    let chain = u32::from(MAX_RESOURCE_DEPTH) - 1;
     let mut parent = 0x100;
-    for handle in 0x200u32..0x200 + 24 {
+    for handle in 0x200u32..0x200 + chain {
         assert_eq!(
             alloc(&mut server, root, parent, handle, 0x2).0,
             status::OK,
@@ -1404,12 +1406,16 @@ fn a_client_free_destroys_a_chain_deeper_than_the_walk_children_first() {
         );
         parent = handle;
     }
+    assert_eq!(
+        alloc(&mut server, root, parent, 0x200 + chain, 0x2).0,
+        status::INVALID_OBJECT_PARENT
+    );
     objects.destroyed.clear();
     let freed = server.free(&CALLER, root, root, &mut objects);
     assert_eq!((freed.status, freed.client), (status::OK, true));
     assert_eq!((server.client_count(), server.resource_count()), (0, 0));
     let at = |handle: u32| objects.destroyed.iter().position(|h| *h == handle).unwrap();
-    for handle in 0x200u32 + 1..0x200 + 24 {
+    for handle in 0x200u32 + 1..0x200 + chain {
         assert!(at(handle) < at(handle - 1), "{handle:#x} after its parent");
     }
     assert!(at(0x200) < at(0x100));
