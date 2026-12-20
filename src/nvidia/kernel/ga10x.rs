@@ -2379,6 +2379,21 @@ impl Ga10xGpu {
         self.rm_control(c, s, cmd, params)
     }
 
+    /// A control on GSP-RM's internal subdevice whose `Ok` status is GSP-RM's own answer: a reply without the control
+    /// header and `NV_ERR_TIMEOUT` are errors (`ETIMEDOUT`, as [`is_ga10x_ambiguous_staged`] classifies them), as is
+    /// any transport failure, so a caller that frees memory on a refusal never frees it on a reply that may not be
+    /// one. [`Self::internal_control_status`] gives such a reply as a status (0x40) instead.
+    #[inline(never)]
+    pub(crate) fn internal_control_answered(
+        &mut self,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32> {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        self.rm_page_directory_control(c, s, cmd, params)
+            .map_err(|(e, _)| e)
+    }
+
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
     #[inline(never)]
     pub(crate) fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {

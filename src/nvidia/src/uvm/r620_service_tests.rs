@@ -437,6 +437,9 @@ struct Pending {
     /// `NV_PFAULT_FAULT_TYPE_*` (hwref/turing/tu102/dev_fault.h:201-216): `INVALID_PTE` (0x2) unless a test asks
     /// for a fatal type.
     kind: u32,
+    /// The subcontext: `mmu_engine_id` is `NV_PFAULT_MMU_ENG_ID_GRAPHICS` (64) plus this
+    /// (`uvm_hal_turing_fault_buffer_get_ve_id`, uvm_turing_fault_buffer.c:136-151).
+    veid: u32,
 }
 
 impl Pending {
@@ -448,7 +451,7 @@ impl Pending {
             (self.addr >> 32) as u32,
             self.id,
             0,
-            64,
+            64 + self.veid,
             self.kind
                 | (1 << 7)
                 | (self.client << 8)
@@ -994,6 +997,7 @@ fn pending(id: u32, inst: u64, addr: u64, access: u32) -> Pending {
         gpc: 0,
         stale: false,
         kind: 0x2,
+        veid: 0,
     }
 }
 
@@ -1178,6 +1182,42 @@ fn every_unknown_instance_is_decided_before_the_flush() {
         .collect();
     assert_eq!(globals, [UNKNOWN_LATER]);
     assert!(h.gpu.pending.is_empty());
+}
+
+/// Two VEIDs of one unknown instance block are two instances to the lookup, but one target to the cancel: the instance
+/// block is cancelled globally once, also when the first VEID holds only non-fatal prefetches and the real fault comes
+/// with the second.
+#[test]
+fn veids_of_one_instance_block_are_cancelled_once() {
+    for first_real in [true, false] {
+        let mut h = Harness::new(64, vec![entry(KNOWN, PDB)]);
+        let first = pending(
+            1,
+            UNKNOWN,
+            0x7f00_0000_1000,
+            if first_real { READ } else { PREFETCH },
+        );
+        h.gpu.fault(first, 0);
+        h.gpu.fault(
+            Pending {
+                veid: 1,
+                ..pending(2, UNKNOWN, 0x7f00_0000_2000, READ)
+            },
+            0,
+        );
+        assert!(h.pass().result.is_ok(), "first_real {first_real}");
+        let globals: Vec<u64> = h
+            .gpu
+            .pushes
+            .iter()
+            .filter_map(|p| match p {
+                Push::Global(phys) => Some(phys.address),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(globals, [UNKNOWN], "first_real {first_real}");
+        assert_eq!(h.st.stats.cancels_global, 1, "first_real {first_real}");
+    }
 }
 
 /// More than 2/3 of `max_batch_size` invalid prefetch faults in a batch set PRF_FILTER to SEND_NONE (the rest of

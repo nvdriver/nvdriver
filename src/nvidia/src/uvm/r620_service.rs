@@ -159,8 +159,9 @@ pub enum RegisterFail {
     Params,
     /// GSP-RM refused the control (its status); freed, as stock frees on a refused control (kern_gmmu.c:1290-1295).
     Status(u32),
-    /// No answer (the transport's errno): GSP-RM may have taken the buffer, so its pages are kept (deviation:
-    /// stock's RPC either answers or fails the GPU).
+    /// No answer (an errno: the transport failed, or the reply carried no control status or `NV_ERR_TIMEOUT`, see
+    /// [`BufferIo::internal_control`]): GSP-RM may have taken the buffer, so its pages are kept (deviation: stock's
+    /// RPC either answers or fails the GPU).
     NoAnswer(i32),
 }
 
@@ -187,7 +188,8 @@ pub enum Unregistered {
 /// What the registration asks of the driver.
 pub trait BufferIo {
     /// `pRmApi->Control(pRmApi, hInternalClient, hInternalSubdevice, cmd, params, len)`: the RM status, or an errno
-    /// when nothing came back.
+    /// when nothing authoritative came back: no reply, a reply without its control status, or `NV_ERR_TIMEOUT` (the
+    /// request may still take effect). A status other than 0 is taken as a refusal and frees the pages.
     fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32>;
     /// `kgmmuFaultBufferAlloc` (kern_gmmu.c:1150-1192) for the replayable buffer: `pages` 4 KiB pages of system memory,
     /// CPU-cached, GPU-uncached (`kgmmuFaultBufferGetAddressSpace` ADDR_SYSMEM + NV_MEMORY_CACHED, kern_gmmu.c:
@@ -1127,7 +1129,11 @@ enum Pre {
 /// is only flushed (they are not replayed, so they do not come back); a prefetch the release's rule marks fatal
 /// (`is_fatal`, `DecodeCtx::prefetch_fatal`) is a real fault, and would not come back after the flush either. An
 /// instance with a VA space is left to the next pass, as its faults come back with the flush's replay. The ordered
-/// batch holds each instance's faults together (sorted by instance when it has more than one).
+/// batch holds each instance's faults together (sorted by instance when it has more than one). The instances are told
+/// apart with their VEID, as the lookup is, but the cancel names only the instance block ([`instance_phys`]): VEIDs
+/// of one instance block are cancelled once, by the first of them with a real fault (sorted by aperture and address
+/// before VEID, they are adjacent). A VEID with prefetch faults only cancels nothing, so a later one of the same
+/// instance block still can.
 fn cancel_unserviceable(
     io: &mut impl ServiceIo,
     st: &mut ServiceState,
@@ -1137,6 +1143,7 @@ fn cancel_unserviceable(
     n: usize,
 ) -> Result<(), ServiceError> {
     let mut head: Option<Fault> = None;
+    let mut cancelled: Option<Phys> = None;
     for k in first..n {
         let f = w.batch.faults[w.at(k)];
         if head.is_some_and(|h| super::r620_faults::same_instance(&h, &f)) {
@@ -1152,7 +1159,12 @@ fn cancel_unserviceable(
             super::r620_faults::same_instance(g, &f) && (g.access != Access::Prefetch || g.is_fatal)
         });
         if real {
+            let phys = instance_phys(&f);
+            if phys.is_some() && phys == cancelled {
+                continue;
+            }
             cancel_global(io, st, w, k, how)?;
+            cancelled = phys;
         }
     }
     Ok(())

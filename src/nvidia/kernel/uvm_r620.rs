@@ -70,7 +70,9 @@ struct Buffer<'a> {
 
 impl BufferIo for Buffer<'_> {
     fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32> {
-        self.g.internal_control_status(cmd, params)
+        // only GSP-RM's own status is a refusal that frees the pages: a reply without its control header or
+        // NV_ERR_TIMEOUT comes back as an errno, `RegisterFail::NoAnswer`, and the pages stay
+        self.g.internal_control_answered(cmd, params)
     }
 
     fn alloc_pages(&mut self, pages: u32) -> Result<(), i32> {
