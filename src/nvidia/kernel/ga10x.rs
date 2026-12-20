@@ -1113,6 +1113,8 @@ pub(crate) struct Ga10xGpu {
     laptop_tgp_apply_retries: u8,
     /// Last non-zero RM status (or negative errno cast to `u32`) from a laptop TGP probe/apply failure.
     laptop_tgp_last_status: u32,
+    /// Last non-zero RM status (or negative errno cast to `u32`) from an actual laptop TGP restore RPC failure.
+    laptop_tgp_restore_status: u32,
     laptop_tgp_initialized: bool,
     /// Set once this instance has adopted any carried pending-restore record before `ACTIVE`.
     laptop_tgp_adopted: bool,
@@ -4609,7 +4611,7 @@ impl Ga10xGpu {
                     self.laptop_tgp_eff_policy_idx = entry.eff_policy_plus_1;
                 }
                 if entry.last_status != 0 {
-                    self.laptop_tgp_last_status = entry.last_status;
+                    self.laptop_tgp_restore_status = entry.last_status;
                 }
                 self.laptop_tgp_ext_ambiguous = entry.ext_ambiguous;
                 self.laptop_tgp_ext_ambiguous_policy = entry.ext_policy;
@@ -4629,7 +4631,7 @@ impl Ga10xGpu {
                 self.laptop_tgp_ext_ambiguous_gen,
                 self.laptop_tgp_ext_ambiguous_mw,
                 self.pci_dsn(),
-                self.laptop_tgp_last_status,
+                self.laptop_tgp_restore_status,
                 teardown_pending,
             );
         }
@@ -4675,6 +4677,7 @@ impl Ga10xGpu {
                 ) {
                     self.laptop_tgp_guard.on_restore_ok();
                     self.laptop_tgp_readback_diverged = false;
+                    self.laptop_tgp_restore_status = 0;
                     if let Some(key) = self.tgp_device_key() {
                         release_pending_tgp_restore(key);
                     }
@@ -4750,7 +4753,11 @@ impl Ga10xGpu {
                 unsupported,
                 retries_exhausted,
                 pending_retry,
-                last_status: self.laptop_tgp_last_status,
+                last_status: if restore_pending {
+                    self.laptop_tgp_restore_status
+                } else {
+                    self.laptop_tgp_last_status
+                },
             });
         crate::rmapi_node::publish_laptop_tgp_status(
             self.gpu_id,
@@ -5120,6 +5127,7 @@ impl Ga10xGpu {
                         Ok((0, _)) => {
                             self.laptop_tgp_guard.on_restore_ok();
                             self.laptop_tgp_readback_diverged = false;
+                            self.laptop_tgp_restore_status = 0;
                             self.laptop_tgp_acked_failclosed_epoch = failclosed_epoch;
                             self.laptop_tgp_apply_retries = 0;
                             self.laptop_tgp_last_status = 0;
@@ -5153,14 +5161,14 @@ impl Ga10xGpu {
                                 Err((e, _)) => e as u32,
                             };
                             if st != 0 {
-                                self.laptop_tgp_last_status = st;
+                                self.laptop_tgp_restore_status = st;
                             }
                             self.laptop_tgp_guard.on_ambiguous_write();
                             return LaptopTgpSyncOutcome::RetryRestore;
                         }
                         Ok((s, _)) => {
                             if s != 0 {
-                                self.laptop_tgp_last_status = s;
+                                self.laptop_tgp_restore_status = s;
                             }
                             // Never discard the saved baseline on a rejected restore (including 0x56).
                             ga10x_gsp::note(
@@ -5175,7 +5183,7 @@ impl Ga10xGpu {
                         }
                         Err((e, _)) => {
                             if e != 0 {
-                                self.laptop_tgp_last_status = e as u32;
+                                self.laptop_tgp_restore_status = e as u32;
                             }
                             return LaptopTgpSyncOutcome::RetryRestore;
                         }
@@ -5214,6 +5222,7 @@ impl Ga10xGpu {
             if self.effective_laptop_tgp_policy_idx().is_some() {
                 self.laptop_tgp_guard.on_restore_ok();
                 self.laptop_tgp_readback_diverged = false;
+                self.laptop_tgp_restore_status = 0;
                 if let Some(key) = self.tgp_device_key() {
                     release_pending_tgp_restore(key);
                 }
@@ -5228,8 +5237,19 @@ impl Ga10xGpu {
             self.laptop_tgp_ext_ambiguous_gen = gen_before;
             self.laptop_tgp_ext_ambiguous_mw = requested_mw;
             match self.reconcile_external_power_limit_locked() {
-                Ok(true) | Ok(false) => self
+                Ok(true) => self
                     .publish_laptop_tgp_for_gen_locked(LaptopTgpSyncOutcome::Settled, gen_before),
+                Ok(false) => {
+                    let outcome = if gen_before != self.laptop_tgp_gen_synced
+                        || (self.laptop_tgp_apply_retries > 0
+                            && self.laptop_tgp_apply_retries < LAPTOP_TGP_APPLY_RETRY_MAX)
+                    {
+                        LaptopTgpSyncOutcome::RetryApply
+                    } else {
+                        LaptopTgpSyncOutcome::Settled
+                    };
+                    self.publish_laptop_tgp_for_gen_locked(outcome, gen_before);
+                }
                 Err(()) => {
                     self.sync_pending_tgp_record_locked(false);
                     self.publish_laptop_tgp_for_gen_locked(
@@ -5297,6 +5317,7 @@ impl Ga10xGpu {
         if matches!(res, Ok((0, _))) {
             self.laptop_tgp_guard.on_restore_ok();
             self.laptop_tgp_readback_diverged = false;
+            self.laptop_tgp_restore_status = 0;
             self.laptop_tgp_last_status = 0;
             if let Some(key) = self.tgp_device_key() {
                 release_pending_tgp_restore(key);
@@ -5307,7 +5328,7 @@ impl Ga10xGpu {
                 Err((e, _)) => e as u32,
             };
             if st_u32 != 0 {
-                self.laptop_tgp_last_status = st_u32;
+                self.laptop_tgp_restore_status = st_u32;
             }
             self.sync_pending_tgp_record_locked(true);
         }
@@ -5339,7 +5360,7 @@ impl Ga10xGpu {
         {
             (
                 nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_RESTORE_PENDING,
-                self.laptop_tgp_last_status,
+                self.laptop_tgp_restore_status,
             )
         } else {
             (nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_UNSET, 0)
