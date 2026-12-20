@@ -12320,6 +12320,18 @@ impl Engine for LiveEnginePool {
         self.by_gpu(gpu).is_some()
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn supports_semsurf_notify(&self, gpu: u32, notify_index: u32) -> bool {
+        crate::ga10x::callback_events(gpu)
+            .is_some_and(|events| events.supports_semsurf_notify(notify_index))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn register_semsurf_notify(&mut self, gpu: u32, notify_index: u32) -> NvStatus {
+        crate::ga10x::callback_events(gpu)
+            .map_or(status::NOT_SUPPORTED, |events| events.register_semsurf_notify(notify_index))
+    }
+
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.kernel_ids(gpu),
@@ -19823,7 +19835,9 @@ mod tests {
             assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
             for &(parent, handle, class) in objects {
                 let mut handle = handle;
-                node.server.alloc_internal_resource(client, parent, &mut handle, class).unwrap();
+                node.server
+                    .alloc_internal_resource(client, parent, &mut handle, class, &|_| false)
+                    .unwrap();
             }
             nv_rs_core::uvm::interface_dispatch::BridgeOwner {
                 pid: 0,

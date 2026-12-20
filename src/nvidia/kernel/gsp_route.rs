@@ -17,7 +17,8 @@ use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::mem_mapper::{
-    classify_mm_map_result, pump_mapper_slots, MemMapperNode, MemMapperQueue,
+    classify_mm_map_result, classify_mm_signal_result, pump_mapper_slots, MemMapperNode,
+    MemMapperQueue,
 };
 use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::pid_info as pi;
@@ -54,7 +55,7 @@ unsafe extern "C" {
         info32: u32,
         info16: u16,
     ) -> bool;
-    fn nv_rs_rmapi_engine_events_later();
+    pub(crate) fn nv_rs_rmapi_engine_events_later();
     #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
@@ -166,7 +167,7 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
             return false;
         }
         *queued_kcb = true;
-    } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+    } else if let Some(os) = events.record_by_serial(e.client, e.record) {
         if (e.notify_index & nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA) != 0 {
             post_os_file(os.file);
         } else if !post_os_file_data(
@@ -905,8 +906,10 @@ struct MemMapperNotification {
 impl MemMapper {
     fn publish_failure(&mut self, write: impl FnOnce(MemMapperNotification, u32) -> u32) {
         if self.notification_pending {
-            self.notification_pending =
-                write(self.notification, self.queue.failed_status) == ST_BUSY_RETRY;
+            self.notification_pending = matches!(
+                write(self.notification, self.queue.failed_status),
+                ST_BUSY_RETRY | ST_NO_MEMORY
+            );
         }
     }
 }
@@ -4298,9 +4301,6 @@ pub(crate) fn post(
                 if fired_any && owner == KERNEL_MODESET_OWNER {
                     schedule_engine_events_now();
                 } else if still_waiting {
-                    unsafe extern "C" {
-                        fn nv_rs_rmapi_engine_events_later();
-                    }
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
             } else if cmd == 0x00da_0002 && st == 0 && params.len() >= 8 && rd(params, 4) > 0 {
@@ -5758,23 +5758,26 @@ fn exec_mm_op(
                 &mut crate::rmapi_node::memory_os::KernelOs,
             ) {
                 Ok(v) => v,
-                Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                Err(st) if matches!(st.0, ST_BUSY_RETRY | ST_NO_MEMORY) => {
                     crate::ga10x_events::arm(g);
                     return Ok(false);
                 }
-                Err(_) => 0,
+                Err(st) => return Err(st.0),
             };
             if cur < wait_val {
                 // Lower Ampere+ monitoredFenceThreshold (+0x10) so the GPU immediately raises
                 // a non-stall IRQ when it writes >= wait_val, then re-read cur to close any race.
-                let st = node.classes.lower_semsurf_threshold(
+                if let Err(st) = node.classes.lower_semsurf_threshold(
                     &rec,
                     sem_idx,
                     wait_val,
                     &mut crate::rmapi_node::memory_os::KernelOs,
-                );
-                if st != nv_rs_core::rmapi::status::OK {
-                    return Err(st.0);
+                ) {
+                    if !matches!(st.0, ST_BUSY_RETRY | ST_NO_MEMORY) {
+                        return Err(st.0);
+                    }
+                    crate::ga10x_events::arm(g);
+                    return Ok(false);
                 }
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 cur = match node.classes.read_semsurf_value(
@@ -5783,19 +5786,21 @@ fn exec_mm_op(
                     &mut crate::rmapi_node::memory_os::KernelOs,
                 ) {
                     Ok(v) => v,
-                    Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => {
+                    Err(st) if matches!(st.0, ST_BUSY_RETRY | ST_NO_MEMORY) => {
                         crate::ga10x_events::arm(g);
                         return Ok(false);
                     }
-                    Err(_) => 0,
+                    Err(st) => return Err(st.0),
                 };
             }
             if cur >= wait_val {
-                node.classes.update_semsurf_threshold(
-                    &rec,
-                    sem_idx,
-                    &mut crate::rmapi_node::memory_os::KernelOs,
-                );
+                node.classes
+                    .update_semsurf_threshold_or_defer(
+                        &rec,
+                        sem_idx,
+                        &mut crate::rmapi_node::memory_os::KernelOs,
+                    )
+                    .map_err(|st| st.0)?;
                 Ok(true)
             } else {
                 crate::ga10x_events::arm(g);
@@ -5812,21 +5817,17 @@ fn exec_mm_op(
             if sem_idx >= slots {
                 return Err(ST_INVALID_ARGUMENT);
             }
-            if let Err(st) = node.classes.write_semsurf_value(
+            let completed = classify_mm_signal_result(node.classes.write_semsurf_value(
                 &rec,
                 sem_idx,
                 sig_val,
                 &mut crate::rmapi_node::memory_os::KernelOs,
-            ) {
-                return Err(if st == nv_rs_core::rmapi::status::BUSY_RETRY {
-                    ST_BUSY_RETRY
-                } else {
-                    ST_INVALID_STATE
-                });
+            ))?;
+            if completed {
+                crate::ga10x_events::arm(g);
+                *signaled = true;
             }
-            crate::ga10x_events::arm(g);
-            *signaled = true;
-            Ok(true)
+            Ok(completed)
         }
         _ => Err(ST_INVALID_ARGUMENT),
     }
@@ -5897,7 +5898,7 @@ fn publish_mem_mapper_failure(node: &Node, idx: usize) -> bool {
     let object = mm.object;
     mm.publish_failure(|notification, status| {
         let st = write_mem_mapper_status(node, client, notification, status);
-        if st != 0 && st != ST_BUSY_RETRY {
+        if !matches!(st, 0 | ST_BUSY_RETRY | ST_NO_MEMORY) {
             trace(
                 b"mem_mapper failure notification (client, obj, failure, status)\0",
                 client,
@@ -7421,11 +7422,8 @@ fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32>
     // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
     // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
     // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
-    if nidx == 0x23 {
-        Some(!((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP)))
-    } else {
-        crate::ga10x_events::slot_of_notifier(nidx).map(|slot| 1u32 << slot)
-    }
+    let mask = crate::ga10x_events::nonstall_notifier_mask(nidx);
+    (mask != 0).then_some(mask)
 }
 
 /// A live mapper or published lock-decoupled `0x00da` surface requires IRQ-thread
@@ -7478,14 +7476,7 @@ fn build_fast_nonstall_table(
                 break;
             };
             gpus[gpu_idx].fallback_mask |= slot_mask;
-        } else if let Some(os) = node
-            .classes
-            .events
-            .os
-            .iter()
-            .flatten()
-            .find(|o| o.serial == e.record)
-        {
+        } else if let Some(os) = node.classes.events.record_by_serial(e.client, e.record) {
             if let Some(existing) = entries[..entry_count]
                 .iter_mut()
                 .find(|ent| ent.gpu_id == e.gpu_id && ent.owner == os.file)
@@ -11268,8 +11259,12 @@ fn poll_semsurf_waiters_and_queue(
     gpu_filter: Option<u32>,
     remaining: &mut usize,
 ) -> (bool, bool) {
+    let mut os = crate::rmapi_node::memory_os::KernelOs;
+    node.classes.drain_pending_semsurf_rollbacks(&mut os);
+    node.classes.flush_pending_semsurf_thresholds(&mut os);
     let mut fired_any = false;
     let mut mm_pending = false;
+    let mut queued_remote_callback = false;
     for _pass in 0..8 {
         let (mm_sig, pend) = pump_all_mem_mappers(node, engine, gpu_filter, remaining);
         mm_pending = pend;
@@ -11287,41 +11282,45 @@ fn poll_semsurf_waiters_and_queue(
             pass_fired = true;
         }
         loop {
-            let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
-            if cap == 0 {
-                break;
-            }
-            let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
-            let n = node.classes.poll_semsurf_waiters(
-                gpu_filter,
-                &mut crate::rmapi_node::memory_os::KernelOs,
-                &mut batch[..cap],
-            );
+            let mut batch = [const { core::mem::MaybeUninit::uninit() }; 8];
+            let n = node
+                .classes
+                .poll_ready_semsurf_waiters_with_callback_reservations(
+                    gpu_filter,
+                    &mut os,
+                    batch.len(),
+                    |_gpu| crate::ga10x_events::SEMSURF_KCB.reserve_slot(),
+                    |i, fired, reservation| {
+                        batch[i].write((fired, reservation));
+                    },
+                );
             if n == 0 {
                 break;
             }
             fired_any = true;
             pass_fired = true;
-            for f in &batch[..n] {
-                if f.callback_fn != 0 {
-                    let cb = crate::ga10x_events::PendingKernelCb {
+            for completion in &batch[..n] {
+                // SAFETY: the poll initializes the first `n` entries, each read exactly once.
+                let (f, reservation) = unsafe { completion.assume_init_read() };
+                if let Some(slot) = reservation {
+                    slot.commit(crate::ga10x_events::PendingKernelCb {
                         gpu: f.gpu,
                         client: f.client,
                         class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
                         h_event: f.handle,
                         data: 0,
-                        status: 0,
+                        status: f.status.0,
                         callback_fn: f.callback_fn,
                         callback_arg: f.callback_arg,
                         ev_data: [0, 0],
                         ev_data_words: 0,
-                    };
-                    let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                    });
+                    queued_remote_callback |= gpu_filter.is_some_and(|gpu| gpu != f.gpu);
                 } else if f.os_file != 0 {
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
             }
-            if n < cap {
+            if n < batch.len() {
                 break;
             }
         }
@@ -11333,9 +11332,12 @@ fn poll_semsurf_waiters_and_queue(
         mm_pending = rearm_mem_mapper_thresholds(node);
     }
     rearm_fast_semsurf_thresholds(gpu_filter, &mut AllocLockedSemMem);
+    if queued_remote_callback {
+        unsafe { nv_rs_rmapi_engine_events_later() };
+    }
     (
         fired_any,
-        node.classes.has_semsurf_waiters()
+        node.classes.has_pending_semsurf_work()
             || FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
             || mm_pending
             || has_any_deferred_kcbs(gpu_filter),
@@ -11366,16 +11368,17 @@ fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
             if let Some((rec, slots)) = mem_mapper_semsurf(node, mm.client, mm.h_semsurf) {
                 let sem_idx = u64::from(op.h_virt);
                 if sem_idx < slots {
-                    let st = node.classes.lower_semsurf_threshold(
+                    if let Err(st) = node.classes.lower_semsurf_threshold(
                         &rec,
                         sem_idx,
                         op.virt_off,
                         &mut crate::rmapi_node::memory_os::KernelOs,
-                    );
-                    if st != nv_rs_core::rmapi::status::OK && st.0 != ST_BUSY_RETRY {
-                        fail_mem_mapper(i, st.0);
-                        pending |= publish_mem_mapper_failure(node, i);
-                        continue;
+                    ) {
+                        if !matches!(st.0, ST_BUSY_RETRY | ST_NO_MEMORY) {
+                            fail_mem_mapper(i, st.0);
+                            pending |= publish_mem_mapper_failure(node, i);
+                            continue;
+                        }
                     }
                 }
             }
@@ -11428,9 +11431,6 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         ga10x::each_active(|g| g.log_gsp_xids(g.gpu_id));
     }
     if still_waiting {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_engine_events_later();
-        }
         unsafe { nv_rs_rmapi_engine_events_later() };
     }
     count
@@ -11502,9 +11502,6 @@ unsafe fn gpu_events(
         #[cfg(not(nv_rs_edu_guest))]
         sync_fast_nonstall_table(node);
         if still_waiting {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
             nv_rs_rmapi_engine_events_later();
         }
         let events = &node.classes.events;
@@ -11562,7 +11559,7 @@ unsafe fn gpu_events(
                                 );
                             }
                         } else if let Some(os) =
-                            events.os.iter().flatten().find(|o| o.serial == e.record)
+                            events.record_by_serial(e.client, e.record)
                         {
                             nv_rs_rmapi_file_post(os.file);
                         }
@@ -11639,7 +11636,7 @@ unsafe fn gpu_events(
                                     requeue_disp = true;
                                 }
                             } else if let Some(os) =
-                                events.os.iter().flatten().find(|o| o.serial == e.record)
+                                events.record_by_serial(e.client, e.record)
                             {
                                 nv_rs_rmapi_file_post(os.file);
                             }
@@ -11663,7 +11660,7 @@ unsafe fn gpu_events(
                                     requeue_disp = true;
                                 }
                             } else if let Some(os) =
-                                events.os.iter().flatten().find(|o| o.serial == e.record)
+                                events.record_by_serial(e.client, e.record)
                             {
                                 nv_rs_rmapi_file_post(os.file);
                             }
@@ -11695,7 +11692,7 @@ unsafe fn gpu_events(
                                             requeue_disp = true;
                                         }
                                     } else if let Some(os) =
-                                        events.os.iter().flatten().find(|o| o.serial == e.record)
+                                        events.record_by_serial(e.client, e.record)
                                     {
                                         nv_rs_rmapi_file_post(os.file);
                                     }
@@ -11744,7 +11741,7 @@ unsafe fn gpu_events(
                     }
                 }
             } else if (fired_bits & unposted_os_mask) != 0 {
-                if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                if let Some(os) = events.record_by_serial(e.client, e.record) {
                     nv_rs_rmapi_file_post(os.file);
                 }
             }
@@ -13177,6 +13174,38 @@ mod tests {
         );
 
         let idx = 0;
+        for op_type in [1, 4] {
+            mem_mappers()[idx] = MemMapper {
+                queue: MemMapperQueue::with_max_size(2),
+                ..EMPTY_MEM_MAPPER
+            };
+            for op_type in [op_type, 4] {
+                assert!(mm_push(
+                    idx,
+                    MemMapperNode {
+                        op_type,
+                        ..MemMapperNode::EMPTY
+                    }
+                ));
+            }
+            let retry = op_type == 4;
+            let mut remaining = MAX_MM_OPS_PER_DRAIN;
+            assert_eq!(
+                drain_mem_mapper(idx, &mut remaining, |op| match op.op_type {
+                    4 => classify_mm_signal_result(Err(status::NO_MEMORY)),
+                    _ => classify_mm_map_result(Err((status::NO_MEMORY, true))),
+                }),
+                retry
+            );
+            assert_eq!(mem_mappers()[idx].notification_pending, !retry);
+            if retry {
+                assert_eq!(mem_mappers()[idx].queue.q_len, 2);
+                assert!(!drain_mem_mapper(idx, &mut remaining, |_| Ok(true)));
+            } else {
+                assert_eq!(mem_mappers()[idx].queue.failed_status, ST_NO_MEMORY);
+            }
+            assert_eq!(mem_mappers()[idx].queue.q_len, 0);
+        }
         for (op_type, operand) in [(1, 2), (1, 3), (2, 2), (3, 4), (4, 4)] {
             let (mut h_virt, mut h_phys, mut h_semsurf) = (2, 3, 4);
             for (handle, class) in [
@@ -13185,7 +13214,7 @@ mod tests {
                 (&mut h_semsurf, 0xda),
             ] {
                 node.server
-                    .alloc_internal_resource(client, client, handle, class)
+                    .alloc_internal_resource(client, client, handle, class, &|_| false)
                     .unwrap();
             }
             let mm = MemMapper {
@@ -13247,7 +13276,7 @@ mod tests {
             let mut reused = operand;
             let class = [0x70, 0x3e, 0xda][(operand - 2) as usize];
             node.server
-                .alloc_internal_resource(client, client, &mut reused, class)
+                .alloc_internal_resource(client, client, &mut reused, class, &|_| false)
                 .unwrap();
             assert_eq!(reused, operand);
             let expected = if op_type <= 2 {
@@ -13270,12 +13299,15 @@ mod tests {
             let mut notifier = [0u8; 16];
             mm.publish_failure(|_, _| ST_BUSY_RETRY);
             assert!(mm.notification_pending);
+            mm.publish_failure(|_, _| ST_NO_MEMORY);
+            assert!(mm.notification_pending);
             mm.publish_failure(|notification, status| {
                 assert_eq!((notification.handle, notification.instance), (5, 9));
                 let offset = notification.offset as usize;
                 notifier[offset..offset + 4].copy_from_slice(&status.to_le_bytes());
                 0
             });
+            assert!(!mm.notification_pending);
             mm.publish_failure(|_, _| panic!("published the same failure twice"));
             assert_eq!(&notifier[8..12], &expected.0.to_le_bytes());
             assert_eq!(mm.queue.failed_status, expected.0);
@@ -14207,7 +14239,7 @@ mod tests {
 
     #[test]
     fn gsp_posts_wake_only_events_on_the_posting_gpu() {
-        use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
+        use nv_rs_core::rmapi::event::{Event, CLASS_OS_EVENT, ESCAPE_BYTES};
         unsafe extern "C" {
             fn nv_rs_test_fast_nonstall_clear_posts();
             fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
@@ -14224,12 +14256,11 @@ mod tests {
         let registered = [(1, file_other, stale, other_gpu), (2, file_ours, live, gpu)];
         for (serial, file, handle, gpu_id) in registered {
             let fd = serial as u32;
-            *node.classes.events.os.ensure_slot().unwrap() = Some(OsEvent {
-                client,
-                fd,
-                file,
-                serial,
-            });
+            let mut top = [0u8; ESCAPE_BYTES];
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[8..12].copy_from_slice(&fd.to_le_bytes());
+            node.classes.events.alloc_os_event(file, &mut top).unwrap();
+            assert_eq!(u32::from_le_bytes(top[12..16].try_into().unwrap()), 0);
             *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
                 client,
                 handle,
@@ -14624,7 +14655,7 @@ mod tests {
     #[test]
     fn fast_nonstall_posts_in_hardirq_with_async_waiters_and_kcb_without_double_post() {
         use core::sync::atomic::Ordering;
-        use nv_rs_core::rmapi::event::{Event, OsEvent};
+        use nv_rs_core::rmapi::event::Event;
 
         unsafe extern "C" {
             fn nv_rs_test_fast_nonstall_reset();
@@ -14649,24 +14680,21 @@ mod tests {
         unsafe { nv_rs_test_fast_nonstall_reset() };
 
         let mut node = Node::new();
-        let gr0_slot = crate::ga10x_events::slot_of_notifier(0x0c).expect("GR0 slot");
-        let ce0_slot = crate::ga10x_events::slot_of_notifier(0x17).expect("CE0 slot");
-        let gr0_bit = 1u32 << gr0_slot;
-        let ce0_bit = 1u32 << ce0_slot;
+        let gr0_bit = crate::ga10x_events::nonstall_notifier_mask(0x0c);
+        let ce0_bit = crate::ga10x_events::nonstall_notifier_mask(0x17);
+        assert_ne!(gr0_bit, 0);
+        assert_ne!(ce0_bit, 0);
 
         // Register two CUDA OS-event files (GR0 and CE0) and one KCB on GR0.
-        node.classes.events.os.insert(OsEvent {
-            client: 1,
-            fd: 10,
-            file: 0x1001,
-            serial: 1,
-        });
-        node.classes.events.os.insert(OsEvent {
-            client: 1,
-            fd: 11,
-            file: 0x1002,
-            serial: 2,
-        });
+        let mut alloc_os_event = |client: u32, fd: u32, file: u64| {
+            let mut top = [0u8; nv_rs_core::rmapi::event::ESCAPE_BYTES];
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[8..12].copy_from_slice(&fd.to_le_bytes());
+            assert_eq!(node.classes.events.alloc_os_event(file, &mut top), Ok(()));
+            assert_eq!(u32::from_le_bytes(top[12..16].try_into().unwrap()), 0);
+        };
+        alloc_os_event(1, 10, 0x1001);
+        alloc_os_event(1, 11, 0x1002);
         node.classes.events.events.insert(Event {
             client: 1,
             handle: 0x10,
@@ -16643,7 +16671,6 @@ mod tests {
         );
         let mut ss_p = [0u8; 16];
         ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
-        ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
         assert_eq!(
             alloc_obj(&mut node, &mut rm_os, &mut engine, client, 0x102, 0x104, 0x00da, &mut ss_p, &mut writes),
             0
@@ -16690,13 +16717,13 @@ mod tests {
             callback_arg: 0,
             os_record: 0,
             order: 0,
-            threshold_pending: false,
+            atomic_pinned: false,
+            satisfied: false,
         };
-        assert_eq!(
-            node.classes
-                .register_semsurf_waiter(&rec, mk_rm_waiter(10, 11), &mut rm_os),
-            status::OK
-        );
+        assert!(node
+            .classes
+            .add_semsurf_waiter(mk_rm_waiter(10, 11))
+            .is_ok());
         let mut reg = [0u8; 32];
         reg[0..8].copy_from_slice(&0u64.to_le_bytes());
         reg[8..16].copy_from_slice(&10u64.to_le_bytes());
@@ -16721,7 +16748,9 @@ mod tests {
             None
         );
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
-        assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 10, 0));
+        assert!(node
+            .classes
+            .remove_semsurf_waiter(client, 0x104, 0, 10, (0, Some(0)), &mut rm_os));
         // Now only the newer fast waiter (new=12) remains: next unregister removes it!
         assert_eq!(
             pre_semsurf_unregister_with(&node, owner, client, 0x104, &unreg, &mut fast_os),
@@ -16737,11 +16766,10 @@ mod tests {
             fast_semsurf_control_with(client, 0x104, 0x00da_0003, &mut reg, false, &mut fast_os),
             Some(0)
         );
-        assert_eq!(
-            node.classes
-                .register_semsurf_waiter(&rec, mk_rm_waiter(20, 22), &mut rm_os),
-            status::OK
-        );
+        assert!(node
+            .classes
+            .add_semsurf_waiter(mk_rm_waiter(20, 22))
+            .is_ok());
         unreg[8..16].copy_from_slice(&20u64.to_le_bytes());
         assert_eq!(
             pre_semsurf_unregister_with(&node, owner, client, 0x104, &unreg, &mut fast_os),
@@ -16749,7 +16777,9 @@ mod tests {
         );
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
         assert!(node.classes.has_semsurf_waiters());
-        assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 20, 0));
+        assert!(node
+            .classes
+            .remove_semsurf_waiter(client, 0x104, 0, 20, (0, Some(0)), &mut rm_os));
 
         // C. Firing fast waiter under overflow:
         //    C1: when RM also has a same-key waiter, pre_semsurf_unregister_with defers to RM
@@ -16766,11 +16796,10 @@ mod tests {
             waiters[0].firing = true;
             waiters[0].order
         };
-        assert_eq!(
-            node.classes
-                .register_semsurf_waiter(&rec, mk_rm_waiter(30, 0), &mut rm_os),
-            status::OK
-        );
+        assert!(node
+            .classes
+            .add_semsurf_waiter(mk_rm_waiter(30, 0))
+            .is_ok());
         unreg[8..16].copy_from_slice(&30u64.to_le_bytes());
         assert_eq!(
             pre_semsurf_unregister_with(&node, owner, client, 0x104, &unreg, &mut fast_os),
@@ -16781,7 +16810,9 @@ mod tests {
             let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
             assert!(!waiters[0].cancel_requested);
         }
-        assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 30, 0));
+        assert!(node
+            .classes
+            .remove_semsurf_waiter(client, 0x104, 0, 30, (0, Some(0)), &mut rm_os));
 
         //    C2: once no RM waiter matches, pre_semsurf_unregister_with atomically marks the
         //        firing fast waiter canceled and returns ST_OBJECT_NOT_FOUND (zero gap); rollback
@@ -16814,15 +16845,16 @@ mod tests {
 
         // D. has_async_waiters() keeps OVERFLOWED while RM waiters remain and resets it once
         //    all RM waiters drain.
-        assert_eq!(
-            node.classes
-                .register_semsurf_waiter(&rec, mk_rm_waiter(40, 0), &mut rm_os),
-            status::OK
-        );
+        assert!(node
+            .classes
+            .add_semsurf_waiter(mk_rm_waiter(40, 0))
+            .is_ok());
         FAST_SEMSURF_WAITERS_OVERFLOWED.store(true, Ordering::Release);
         assert!(has_async_waiters(&node));
         assert!(FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
-        assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 40, 0));
+        assert!(node
+            .classes
+            .remove_semsurf_waiter(client, 0x104, 0, 40, (0, Some(0)), &mut rm_os));
         assert!(has_async_waiters(&node)); // fast surface still published
         assert!(!FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
     }
