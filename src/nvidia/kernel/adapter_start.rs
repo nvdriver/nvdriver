@@ -2234,7 +2234,7 @@ fn run_legacy_acr_hs_falcon(
         if wpr.is_some() {
             // Snapshot the PMU boot state the ACR left behind (DMEM 0
             // descriptor, IMEM boot vector) before any host-side bootstrap.
-            crate::maxwell_pmu::dump_pmu_boot(guard, 0x4c47_0250);
+            crate::maxwell_pmu::dump_pmu_boot(guard, 0x4c47_0280);
         }
         return Ok(Some(LegacyAcrResult {
             mailbox0: guard.read(falcon_base + 0x040)?,

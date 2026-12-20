@@ -599,6 +599,17 @@ pub(crate) fn dump_pmu_boot(guard: &mut LockedGpuRegisters, key_base: u32) {
         let _ = guard.write(PMU_CODE_INDEX, (offset & 0x00ff_fffc) | 0x0100_0000);
         note(guard.read(PMU_CODE_DATA).unwrap_or(u32::MAX));
     }
+    // GM20x RTOS message queue buffer (GM200_RTOS_LAYOUT third queue) and the
+    // V100 geometry's buffer, plus the RTOS status bytes the main loop writes.
+    for offset in (0x9700u32..0x9740).step_by(4) {
+        note(dmem_word(guard, offset));
+    }
+    for offset in (0x10200u32..0x10220).step_by(4) {
+        note(dmem_word(guard, offset));
+    }
+    for offset in [0x1408u32, 0x140c, 0x15fc, 0x1600] {
+        note(dmem_word(guard, offset));
+    }
 }
 
 /// Waits until the queue holds a whole INIT frame and its pointers have stopped moving:
