@@ -5040,13 +5040,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     gpu_id,
                     false,
                 );
-                // Release kernel `ioremap_wc` dynamic BAR1 mappings and remove stale dynamic
-                // BAR1 mapping records before hardware teardown reclaims the BAR1 aperture,
-                // so a later re-activation can neither alias a stale kernel `ioremap` nor
-                // collide with recycled cookies/addresses.
-                node.classes
-                    .memory
-                    .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
+                // Drop revoked dma-buf pins and release kernel `ioremap_wc` dynamic BAR1
+                // mappings before hardware teardown reclaims the BAR1 aperture, so a later
+                // re-activation can neither alias a stale kernel `ioremap` nor collide with
+                // recycled cookies/addresses and revoked exports do not retain pins.
+                release_bar1_mappings_locked(gpu_id);
             }
             let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host"), not(test)))]
@@ -12074,6 +12072,9 @@ pub struct DmabufPin {
     pub dyn_bar1_cookie: u64,
     /// [`BAR1_PLACED`], [`BAR1_DEFERRED_STATIC`] or [`BAR1_DEFERRED_DYNAMIC`] (`enum nv_rs_dmabuf_bar1`).
     pub bar1_deferred: u32,
+    /// Non-zero when the export resolved ranges in a pre-GSP runtime BAR1 identity
+    /// window that is retired when the runtime stops (revoked with dynamic BAR1 pins).
+    pub runtime_bar1: u32,
 }
 
 /// The export's ranges are BAR1 offsets, fixed at export time.
@@ -12339,18 +12340,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         }
         let mut resolved_ranges = crate::kernel_vec::AutoKernelVec::<DmabufRange>::new();
         #[cfg(not(nv_rs_edu_guest))]
-        let (dyn_bar1_cookie, count, bar1_deferred) = {
+        let (dyn_bar1_cookie, count, bar1_deferred, runtime_bar1) = {
             // GSP-RM GPUs keep the static 1:1 prefix from BAR1 offset 0 and may map the
             // rest dynamically. Pre-GSP Volta (GV100) has the native runtime identity
             // window at `bar1_identity_base` covering `bar1_identity_bytes` of VRAM, or a
             // dynamic window on small-BAR1 boards. An unestablished window is refused.
-            let (static_base, static_end, dyn_active) = match crate::ga10x::get(obj.gpu) {
-                Some(g) => (0u64, g.mem.bar1_mapped, g.dyn_bar1.is_active()),
-                None => (
-                    bar1_identity_base(obj.gpu),
-                    bar1_identity_bytes(obj.gpu),
-                    bar1_dynamic_active(obj.gpu),
-                ),
+            let (static_base, static_end, dyn_active, runtime_bar1) = match crate::ga10x::get(obj.gpu) {
+                Some(g) => (0u64, g.mem.bar1_mapped, g.dyn_bar1.is_active(), 0u32),
+                None => {
+                    let base = bar1_identity_base(obj.gpu);
+                    let bytes = bar1_identity_bytes(obj.gpu);
+                    let dyn_active = bar1_dynamic_active(obj.gpu);
+                    (base, bytes, dyn_active, u32::from(bytes != 0))
+                }
             };
             if static_end == 0 && !dyn_active {
                 return status::NOT_SUPPORTED.0;
@@ -12366,7 +12368,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     max_ranges,
                     &mut resolved_ranges.0,
                 ) {
-                    Ok(c) => (0u64, c, bar1),
+                    Ok(c) => (0u64, c, bar1, runtime_bar1),
                     Err(e) => return e.0,
                 }
             } else {
@@ -12382,13 +12384,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     &mut ops,
                     &mut resolved_ranges.0,
                 ) {
-                    Ok((cookie, c)) => (cookie, c, BAR1_PLACED),
+                    Ok((cookie, c)) => (cookie, c, BAR1_PLACED, runtime_bar1),
                     Err(e) => return e.0,
                 }
             }
         };
         #[cfg(nv_rs_edu_guest)]
-        let (dyn_bar1_cookie, count, bar1_deferred) = {
+        let (dyn_bar1_cookie, count, bar1_deferred, runtime_bar1) = {
             let Ok(c) = u32::try_from(vram_runs.0.len()) else {
                 return status::INVALID_ARGUMENT.0;
             };
@@ -12406,7 +12408,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     }
                 }
             }
-            (0u64, c, BAR1_PLACED)
+            (0u64, c, BAR1_PLACED, 0u32)
         };
         ptr::write(
             out,
@@ -12440,6 +12442,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                 bytes,
                 dyn_bar1_cookie,
                 bar1_deferred,
+                runtime_bar1,
             },
         );
         status::OK.0

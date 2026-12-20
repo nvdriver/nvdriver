@@ -6027,6 +6027,9 @@ struct P2pLinkEntry {
     handle: u32,
     gpu_a: u32,
     gpu_b: u32,
+    /// True only after `p2p_mailbox_setup` returned a peer pair and this object owns one
+    /// reference that its destructor must release.
+    mailbox_owned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10048,6 +10051,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             handle: object.handle,
             gpu_a,
             gpu_b,
+            mailbox_owned: false,
         });
         self.classes.p2p_links_live += 1;
         let result = self.child(object, Kind::P2p);
@@ -10056,18 +10060,38 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return result;
         }
         if gpu_a != gpu_b {
-            if let (Some(bar0_a), Some(bar1_a), Some(bar0_b), Some(bar1_b)) = (
+            let setup = match (
                 self.gpus.bar0_phys(gpu_a),
                 self.gpus.bar1_phys(gpu_a),
                 self.gpus.bar0_phys(gpu_b),
                 self.gpus.bar1_phys(gpu_b),
             ) {
-                if let Some((peer_a, peer_b)) = self
+                (Some(bar0_a), Some(bar1_a), Some(bar0_b), Some(bar1_b)) => self
                     .engine
-                    .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
-                {
+                    .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b),
+                _ => None,
+            };
+            match setup {
+                Some((peer_a, peer_b)) => {
                     put(params, 8, 1u32 << peer_a);
                     put(params, 12, 1u32 << peer_b);
+                    if let Some(link) = self
+                        .classes
+                        .p2p_links
+                        .iter_mut()
+                        .flatten()
+                        .find(|l| l.client == object.client && l.handle == object.handle)
+                    {
+                        link.mailbox_owned = true;
+                    }
+                }
+                None if self.engine.p2p_mailbox_required() => {
+                    self.classes.remove(object.client, object.handle);
+                    return status::NOT_SUPPORTED;
+                }
+                None => {
+                    put(params, 8, 0);
+                    put(params, 12, 0);
                 }
             }
         }
@@ -12507,7 +12531,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .find(|l| l.client == object.client && l.handle == object.handle)
                     .copied()
                 {
-                    if link.gpu_a != link.gpu_b {
+                    if link.gpu_a != link.gpu_b && link.mailbox_owned {
                         self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
                     }
                 }
