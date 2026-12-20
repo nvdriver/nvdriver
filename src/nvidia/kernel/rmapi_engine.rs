@@ -8131,6 +8131,8 @@ impl LiveEngine {
 
     /// Clears one NVLink HSHUB peer route to PCIe using checked snapshot reads and
     /// checked writes; returns true only when the cleared route is confirmed by readback.
+    /// The clear goes through the runtime request fence so a pending or undrained runtime
+    /// update fails closed without direct MMIO fallback and keeps the cleanup bit set.
     fn clear_nvlink_peer_route_checked(&self, peer_id: u8) -> bool {
         if peer_id >= 8
             || self.pci.is_null()
@@ -8141,11 +8143,7 @@ impl LiveEngine {
         let Some(snapshot) = read_hshub_snapshot(self) else {
             return false;
         };
-        let target = hshub_route_config(&snapshot, peer_id, false, 0);
-        if write_hshub_direct_checked(self, &target).is_none() {
-            return false;
-        }
-        hshub_route_confirmed(self, peer_id, false, 0)
+        program_hshub_route(self, peer_id, false, 0, snapshot).is_some()
     }
 
     fn record_p2p_route_cleanup(&mut self, peer_id: u8, pending: bool) {
@@ -11865,6 +11863,7 @@ impl LiveEnginePool {
             engine.bar1_ext_bytes = 0;
             engine.pascal_userd_bar1 = None;
             engine.pt_quiescence_unconfirmed = false;
+            engine.p2p_route_cleanup_pending = 0;
             engine.uvm_lifetime = 0;
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
@@ -13093,12 +13092,14 @@ impl LiveEnginePool {
     /// GV100 HSHUB_CONFIG0 bit `16 + peer` selects NVLink (0) or PCIe (1) per peer, and
     /// HSHUB_CONFIG1/2 hold the four link-mask bytes for peers 0..3 / 4..7. Stock's
     /// `0xfff00000` layout puts NVLink peers in slots 0..3 and PCIe peers in slots 4..7;
-    /// the same split is kept here (a GV100 has at most four NVLink peers: the three in
-    /// its clique plus the one cross-clique link) so a PCIe pair can never take a slot
-    /// whose boot link mask routes it over NVLink. The route is still programmed
-    /// explicitly from a checked snapshot on GV100; legacy Pascal/Maxwell PCIe mailbox
-    /// pairs keep the snapshot-free path because the GP10x HSHUB/FBHUB registers have
-    /// different semantics.
+    /// the same split is kept for any pair involving a GV100 endpoint (a GV100 has at
+    /// most four NVLink peers: the three in its clique plus the one cross-clique link) so
+    /// a PCIe pair can never take a slot whose boot link mask routes it over NVLink.
+    /// Legacy Pascal/Maxwell pairs have no GV100 HSHUB masks and never use NVLink, so
+    /// they keep the full 0..8 slot range. The route is still programmed explicitly from
+    /// a checked snapshot on GV100; legacy Pascal/Maxwell PCIe mailbox pairs keep the
+    /// snapshot-free path because the GP10x HSHUB/FBHUB registers have different
+    /// semantics.
     #[inline(never)]
     pub fn setup_p2p_mailbox(
         &mut self,
@@ -13158,13 +13159,15 @@ impl LiveEnginePool {
         if idx_a == idx_b {
             return None;
         }
-        let gv100 = matches!(
+        let a_gv100 = matches!(
             self.engines[idx_a].arch_mode,
             EngineArchMode::VoltaGv100
-        ) && matches!(
+        );
+        let b_gv100 = matches!(
             self.engines[idx_b].arch_mode,
             EngineArchMode::VoltaGv100
         );
+        let gv100 = a_gv100 && b_gv100;
         let mask_a = self.nvlink_mask_between(gpu_a, gpu_b);
         let mask_b = self.nvlink_mask_between(gpu_b, gpu_a);
         let mut use_nvlink = mask_a != 0 && mask_b != 0;
@@ -13245,8 +13248,10 @@ impl LiveEnginePool {
             None => {
                 let (slot_lo, slot_hi) = if use_nvlink {
                     (0usize, 4usize)
-                } else {
+                } else if a_gv100 || b_gv100 {
                     (4usize, 8usize)
+                } else {
+                    (0usize, 8usize)
                 };
                 let peer_a = slot_lo
                     + self.engines[idx_a].p2p_peers[slot_lo..slot_hi]
@@ -13285,7 +13290,9 @@ impl LiveEnginePool {
                 snap_a,
             ) else {
                 let restored = restore_hshub_snapshot(&self.engines[idx_a], &snap_a);
-                self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, !restored);
+                if !restored {
+                    self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, true);
+                }
                 return None;
             };
             let Some(b) = program_hshub_route(
@@ -13297,12 +13304,14 @@ impl LiveEnginePool {
             ) else {
                 let restored_a = restore_hshub_snapshot(&self.engines[idx_a], &snap_a);
                 let restored_b = restore_hshub_snapshot(&self.engines[idx_b], &snap_b);
-                self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, !restored_a);
-                self.engines[idx_b].record_p2p_route_cleanup(peer_b as u8, !restored_b);
+                if !restored_a {
+                    self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, true);
+                }
+                if !restored_b {
+                    self.engines[idx_b].record_p2p_route_cleanup(peer_b as u8, true);
+                }
                 return None;
             };
-            self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, false);
-            self.engines[idx_b].record_p2p_route_cleanup(peer_b as u8, false);
             eff_a = Some(a);
             eff_b = Some(b);
         }
@@ -13376,6 +13385,12 @@ impl LiveEnginePool {
                 self.engines[idx_b].p2p_peers[peer_b]
                     .refcount
                     .saturating_add(1);
+        }
+        if gv100 {
+            // Clear route-cleanup debt only after the confirmed pair is published; a
+            // successful snapshot restore during rollback preserves earlier debt.
+            self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, false);
+            self.engines[idx_b].record_p2p_route_cleanup(peer_b as u8, false);
         }
         Some((
             peer_a as u8,
@@ -27197,9 +27212,35 @@ mod tests {
         });
         assert_eq!(
             legacy.setup_p2p_mailbox(45, 0x1000, 0x2000, 46, 0x3000, 0x4000),
+            Some((0, 0, 1))
+        );
+        assert_eq!(legacy.peer_id_for(45, 46), Some(0));
+        // Legacy Pascal/Maxwell pairs search all eight slots, so a fifth PCIe peer is
+        // accepted (slots 0..3 occupied -> slot 4).
+        let mut legacy_full = hshub_pool(&mock, 47, 48);
+        legacy_full.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        legacy_full.engines[1].arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        for peer in 0..4 {
+            legacy_full.engines[0].p2p_peers[peer] = P2pPeerSlot {
+                remote_gpu_id: 100 + peer as u32,
+                remote_peer_id: peer as u8,
+                refcount: 1,
+                is_nvlink: false,
+                generation: 1,
+            };
+            legacy_full.engines[1].p2p_peers[peer] = P2pPeerSlot {
+                remote_gpu_id: 200 + peer as u32,
+                remote_peer_id: peer as u8,
+                refcount: 1,
+                is_nvlink: false,
+                generation: 1,
+            };
+        }
+        assert_eq!(
+            legacy_full.setup_p2p_mailbox(47, 0x1000, 0x2000, 48, 0x3000, 0x4000),
             Some((4, 4, 1))
         );
-        assert_eq!(legacy.peer_id_for(45, 46), Some(4));
+        assert_eq!(legacy_full.peer_id_for(47, 48), Some(4));
         mock.with(|m| {
             assert!(m.reg_writes.iter().all(|(off, _)| !matches!(
                 *off,
@@ -27346,6 +27387,157 @@ mod tests {
         assert_eq!(pool.engines[0].p2p_peers[4].refcount, 0);
         assert_eq!(pool.engines[1].p2p_peers[4].refcount, 0);
         assert_eq!(pool.peer_id_for(61, 62), None);
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_route_clear_respects_runtime_fence() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 81, 82);
+        pool.engines[0].p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: 82,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: true,
+            generation: 1,
+        };
+        mock.with(|m| m.reg_writes.clear());
+        for rc in [-115, -16] {
+            set_mock_runtime_hshub_update(Some(rc));
+            assert!(!pool.engines[0].clear_nvlink_peer_route_checked(0));
+            mock.with(|m| {
+                assert!(
+                    m.reg_writes.iter().all(|(off, _)| !matches!(
+                        *off,
+                        0x001f_bc00
+                            | 0x001f_bc04
+                            | 0x001f_bc08
+                            | 0x001f_bc18
+                            | 0x001f_bc20
+                            | 0x001f_bc24
+                            | 0x0010_0800
+                            | 0x0010_0804
+                    )),
+                    "a fenced route clear must not write HSHUB directly"
+                );
+            });
+        }
+        // Orphan retirement keeps slot-0 cleanup pending and does not fall back to
+        // direct HSHUB writes while the runtime fence blocks the clear.
+        assert_eq!(
+            pool.setup_p2p_mailbox(81, 0x1000, 0x2000, 82, 0x3000, 0x4000),
+            None
+        );
+        assert_eq!(pool.engines[0].p2p_peers[0].remote_gpu_id, 0);
+        assert_eq!(pool.engines[0].p2p_route_cleanup_pending & 1, 1);
+        assert_eq!(
+            pool.engines[0].p2p_route_cleanup_pending & (1 << 4),
+            1 << 4
+        );
+        mock.with(|m| {
+            assert!(
+                m.reg_writes.iter().all(|(off, _)| !matches!(
+                    *off,
+                    0x001f_bc00
+                        | 0x001f_bc04
+                        | 0x001f_bc08
+                        | 0x001f_bc18
+                        | 0x001f_bc20
+                        | 0x001f_bc24
+                        | 0x0010_0800
+                        | 0x0010_0804
+                ))
+            );
+        });
+
+        // The deactivate loop calls the same fenced clear and keeps pending cleanup.
+        assert!(!pool.engines[0].deactivate());
+        assert_eq!(pool.engines[0].p2p_route_cleanup_pending & 0x11, 0x11);
+        assert!(pool.engines[0].p2p_peers.iter().all(|s| s.remote_gpu_id == 0));
+
+        set_mock_runtime_hshub_update(Some(-19));
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].active = true;
+        assert!(pool.engines[0].deactivate());
+        assert_eq!(pool.engines[0].p2p_route_cleanup_pending, 0);
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_rollback_preserves_existing_route_cleanup_debt() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 83, 84);
+        pool.engines[0].p2p_route_cleanup_pending = 1 << 4;
+        pool.engines[1].p2p_route_cleanup_pending = 1 << 4;
+
+        // Snapshot reads succeed, but the post-program CONFIG0 readback keeps bit 20
+        // clear for slot 4, so route programming fails and rollback restores the dirty
+        // snapshot; the pre-existing cleanup debt must remain set.
+        mock.with(|m| {
+            let q = m.read_seq.entry(0x001f_bc00).or_default();
+            q.push_back(0xffe0_0000); // GPU A snapshot
+            q.push_back(0xffe0_0000); // GPU B snapshot
+            q.push_back(0xffe0_0000); // GPU A confirmation fails
+            q.push_back(0xffe0_0000);
+        });
+        assert_eq!(
+            pool.setup_p2p_mailbox(83, 0x1000, 0x2000, 84, 0x3000, 0x4000),
+            None
+        );
+        assert!(pool.engines[0].p2p_peers.iter().all(|s| s.remote_gpu_id == 0));
+        assert_eq!(pool.engines[0].p2p_route_cleanup_pending & (1 << 4), 1 << 4);
+        assert_eq!(pool.engines[1].p2p_route_cleanup_pending & (1 << 4), 1 << 4);
+
+        // A later successful pair publication clears the slot's cleanup debt.
+        mock.with(|m| m.read_seq.clear());
+        assert_eq!(
+            pool.setup_p2p_mailbox(83, 0x1000, 0x2000, 84, 0x3000, 0x4000),
+            Some((4, 4, 1))
+        );
+        assert_eq!(pool.engines[0].p2p_route_cleanup_pending, 0);
+        assert_eq!(pool.engines[1].p2p_route_cleanup_pending, 0);
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pci_removal_clears_p2p_route_cleanup_mask_after_dma_drain() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-115));
+        let gpu_id = 7;
+        let mut pool = LiveEnginePool::new();
+        let engine = &mut pool.engines[0];
+        engine.gpu_id = gpu_id;
+        engine.pci_generation = 1;
+        engine.arch_mode = EngineArchMode::VoltaGv100;
+        engine.active = true;
+        engine.pci = mock.pci();
+        engine.p2p_peers[0] = P2pPeerSlot {
+            remote_gpu_id: 8,
+            remote_peer_id: 0,
+            refcount: 1,
+            is_nvlink: true,
+            generation: 1,
+        };
+
+        // Ordinary deactivate failure preserves the pending cleanup mask.
+        assert!(!pool.deactivate_gpu(gpu_id));
+        assert_ne!(pool.engines[0].p2p_route_cleanup_pending, 0);
+        assert!(pool.defer_pci_removal(gpu_id, 1, mock.pci()));
+        assert!(!pool.retire_removed_pci(gpu_id, |_| false));
+        assert_ne!(pool.engines[0].p2p_route_cleanup_pending, 0);
+        assert_eq!(pool.engines[0].gpu_id, gpu_id);
+
+        // After DMA drain succeeds, the retired slot drops the mask and is reusable.
+        assert!(pool.retire_removed_pci(gpu_id, |pci| pci == mock.pci()));
+        assert_eq!(pool.engines[0].p2p_route_cleanup_pending, 0);
+        assert_eq!(pool.engines[0].gpu_id, 0);
+        assert!(pool.engines[0].available());
         set_mock_runtime_hshub_update(None);
     }
 
