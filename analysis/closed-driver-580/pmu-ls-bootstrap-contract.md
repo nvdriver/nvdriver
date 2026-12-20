@@ -165,3 +165,26 @@ its copies.
   host-side without understanding them risks hanging the card.
 - Whether the FECS "kick" (0x409a20/0x409a2c) is required for the PMU-only flow or is an ACR
   artifact of preparing all falcons through one code path.
+- Whether the FECS "kick" (0x409a20/0x409a2c) is required for the PMU-only flow or is an ACR
+  artifact of preparing all falcons through one code path.
+
+## 6. RTOS init chain and the fuse-word precondition (resolved 2026-12-20)
+
+Main calls `0x290c` after the argv walker; `0x290c` re-runs the walker on a built-in
+15-byte argv `{1, 2, 0x19, 0}`, copies the 0x30-byte argument block to DMEM 0xf8c, then runs
+~35 checked subsystem inits (any nonzero return → `exit` at file 0x2d2d). The unchecked-call
+IMEM `0x316e` is the fuse check: `0x3201` returns `out = NOT(0x21c04 bit0)` gated on BAR0
+`0x1373a0` bit 3 (else `exit` inside `0x1979`); `0x316e` exits unless
+`out == extr(args.flags, 2)`. Our host always supplied flags bit 2 = 0 (the `fuse_slot_150`
+stub returned NOT_SUPPORTED), so the RTOS exited there — after channel init had already
+written DMEM 0x1408/0x1409 = 3 (that function is chain step ~5, file 0x3f9c).
+
+Stock `_nv028946rm` (0x58db30) [A]: GPU+0x92b clear (broken/zero-FB property) → read
+0x1373a0, read 0x21c04 via the +0x118 function with edx=0xff00003b; byte = (value == 0).
+GM204 reads: 0x1373a0 = 0x0a (bit 3 set), 0x21c04 = 0 → byte 1 → args.flags bit 2 must be 1.
+
+Implemented in `StartIo::fuse_slot_150` (commit `1b55e710`). Observed 19:05: INIT posted
+(head 0x973c, tail 0x9700), all three bootstrap replies OK, FECS size query answered
+(0x44700), nvidia-smi green. The bootstrap contract above is now observed end-to-end; the
+next stall is channel/runlist bring-up (`0x20801702` poll loop, GP_PUT/GP_GET frozen),
+which is outside this contract.

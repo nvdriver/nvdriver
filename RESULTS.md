@@ -555,6 +555,10 @@ byte-identical, WPR statuses 4/4/6), and the host-side stub+descriptor placement
   pages). So the stub's data source is FB `data_base` — correct pointers. But at INIT timeout
   DMEM 0..0x60 reads all-zero while `.data[0] = 0xfe000ad0`: **the stub's data copy does not
   land .data at DMEM 0 in our flow** (descriptor present post-ACR, gone at timeout).
+  **Correction (18:50 run)**: the descriptor's `data_offset` is relative to the app start
+  (image+0x200), so the true `.data` slice begins at image file 0x1c300 and `.data[0] = 0`;
+  timeout DMEM 0 reads are then consistent with a successful stub data copy, and the
+  "copy does not land" conclusion above is withdrawn.
 - **RTOS walker** (IMEM 0x1168): per code page, `vtlb`; pages with PTE flag bits 24-25 set
   (loader-owned, as created by the stub's `xcld`) are skipped; other pages go through
   `lcall 0xcae`, which returns nonzero iff **DMEM 0xf44 != 0** → walker returns −1 → main
@@ -572,3 +576,32 @@ and the missing piece is the stub's `xcld`/`xdld` execution under the host-bound
 space (vTLB/FBIF window state), not the register values. The PMU contract is **not** complete:
 neither the stub's copies nor RTOS INIT have been observed.
 
+
+### Phase 2h addendum — fuse word fix: PMU RTOS starts, first channel submit stalls (2026-12-20 19:05)
+
+Static REA of the RTOS init chain (`0x290c`, ~35 checked subsystem calls; any nonzero return
+goes straight to `exit`) isolated the halt at IMEM `0x316e`: it compares
+`extr(args.flags, bit 2)` against the fuse byte from `0x3201` and exits on mismatch — and
+`0x3201` itself exits unless BAR0 `0x1373a0` bit 3 (JTAG) is set. Our host always passed
+`flags` bit 2 = 0 (`StartIo::fuse_slot_150` returned `(NOT_SUPPORTED, false)`; `boot()` sets
+bit 2 only when that returns OK && fused). Stock `_nv028946rm` (0x58db30) decoded: with
+GPU+0x92b (broken/zero-FB property) clear, it reads 0x1373a0 and 0x21c04 and returns
+`byte = (0x21c04 bit0 == 0)`, status propagated.
+
+Fix (commit `1b55e710`): `StartIo::fuse_slot_150` implements exactly that (marks 0xff/0xfe
+log the two words). Cold run 19:05 (module `2026-12-20-1901`): 0x21c04 = 0 → fused byte 1 →
+args.flags bit 2 set; 0x1373a0 = 0x0a (bit 3 set). **The PMU RTOS now boots**: INIT posted
+(stage 106 = 0x973c9700), region/FECS/GPCCS bootstrap replies all OK (stages 100/101/102),
+FECS/GPCCS alias-started, FECS answered the main-context size query (stage 108 = 0x44700),
+and nvidia-smi ran extensively with status-0 controls/allocs.
+
+Remaining failure is downstream, in CUDA context/channel creation: `cu_smoke` (python3)
+loops `RM_CONTROL cmd=0x20801702 size=4 p0=0xffffffff` once per second until the harness
+timeout kills it (rc=137). That control is libcuda's interrupt-service poll —
+`service_all_interrupts()` runs (INTR0 bit 28 pending at first poll, cleared by servicing;
+runlist submit = 0x00500008), but channel progress freezes: USERD GP_PUT = 0x19 / GP_GET = 1
+constant across polls, and PFIFO enable registers 0x2208/0x220c/0x2210/0x40104 read the
+`0xbad00200` guard sentinel. GPFIFO VA walks succeed (notes 0x4d5802c0..). This is the
+golden-channel/runlist bring-up territory (R5 step 7; pending upstream fixes R3 #1184/#1185/
+#1613), not the PMU bootstrap. The PMU contract is now observed end-to-end (stub copies,
+walker, init chain, INIT post); it is still not called complete for the channel path.
