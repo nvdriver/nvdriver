@@ -182,6 +182,9 @@ if [ "${NV_RS_ALLOW_UNSIGNED:-0}" = 1 ]; then
     echo "note: NV_RS_ALLOW_UNSIGNED=1: the entries load unsigned modules; an entry that enforces signatures" \
         "(module.sig_enforce, lockdown, Secure Boot) refuses them" >&2
 fi
+# Verify that the staged nvidia_rs.ko supports the effective NVreg_DeviceFile* options from
+# modprobe.d and the GRUB entry being published before signing, withdrawing entries, or installing.
+nv_rs_check_entry_devfile_compat "${STAGE}/nvidia_rs.ko" "/vmlinuz-${KVER} ro ${KERNEL_CMDLINE}" || exit 1
 nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
 
 # Withdraws the menu entries whose titles match the awk pattern from /etc/grub.d/42_nvidia_rs and regenerates the
@@ -238,24 +241,66 @@ install -d -m 0755 "${DEST_DIR}"
 install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
 depmod -a "${KVER}"
 
-echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
+echo "=== 3. Installing udev policy helper and rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
+[ -d /usr/local/sbin ] || install -d -m 0755 /usr/local/sbin
+UDEV_POLICY_TMP="/usr/local/sbin/.nvidia-rs-devnode-policy.tmp.$$"
+if ! {
+    cat <<'UDEV_HELPER'
+#!/usr/bin/env bash
+# udev IMPORT{program} helper for /etc/udev/rules.d/72-nvidia-rs.rules.
+set -euo pipefail
+UDEV_HELPER
+    declare -f nv_rs_is_u32_dec nv_rs_load_devnode_policy_sysfs nv_rs_udev_devnode_policy
+    cat <<'UDEV_HELPER'
+nv_rs_udev_devnode_policy
+UDEV_HELPER
+} > "${UDEV_POLICY_TMP}" \
+    || ! chmod 0755 "${UDEV_POLICY_TMP}" \
+    || ! mv -f "${UDEV_POLICY_TMP}" /usr/local/sbin/nvidia-rs-devnode-policy; then
+    rm -f "${UDEV_POLICY_TMP}" 2>/dev/null || true
+    echo "error: failed to install /usr/local/sbin/nvidia-rs-devnode-policy" >&2
+    exit 1
+fi
+
 cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
-# nvidia_rs desktop device permissions, symlinks, and logind/switcheroo seat tags.
+# nvidia_rs desktop device policy, symlinks, and logind/switcheroo seat tags.
 # Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for DRIVERS=="nvidia_rs".
-KERNEL=="nvidiactl", MODE="0666"
-KERNEL=="nvidia[0-9]*", MODE="0666"
-KERNEL=="nvidia-modeset", MODE="0666"
-KERNEL=="nvidia-uvm", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
+# Apply NVreg_DeviceFile{UID,GID,Mode} (when Mode != 0) on device add at priority 72 so udev
+# evaluates all later admin rules (73-..99-*.rules) before touching the node once;
+# covers boot, install-time refresh, reload, and subsequent PCI rebinds.
+ACTION!="add", GOTO="nv_rs_devnode_policy_end"
+SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*", GOTO="nv_rs_devnode_policy_apply"
+SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-modeset|nvidia-modeset", GOTO="nv_rs_devnode_policy_apply"
+GOTO="nv_rs_devnode_policy_end"
+LABEL="nv_rs_devnode_policy_apply"
+ENV{NV_RS_DEVFILE_APPLY}="", ENV{NV_RS_DEVFILE_UID}="", ENV{NV_RS_DEVFILE_GID}="", ENV{NV_RS_DEVFILE_MODE}=""
+IMPORT{program}="/usr/local/sbin/nvidia-rs-devnode-policy"
+ENV{NV_RS_DEVFILE_APPLY}=="1", OWNER="$env{NV_RS_DEVFILE_UID}", GROUP="$env{NV_RS_DEVFILE_GID}", MODE="$env{NV_RS_DEVFILE_MODE}"
+LABEL="nv_rs_devnode_policy_end"
+KERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", SYMLINK+="nvidia-modeset"
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
 SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
 EOF
 chmod 0644 /etc/udev/rules.d/72-nvidia-rs.rules
 udevadm control --reload-rules
+if [ -d /sys/module/nvidia_rs ]; then
+    # Apply the newly installed 72-nvidia-rs.rules (and any later admin rules) to already-existing
+    # nvidia_rs devices without broad misc triggers or chmod 0000 windows on live nodes in use.
+    udevadm trigger --action=add \
+        --subsystem-match=nvidia-rs-compat \
+        --sysname-match='nvidiactl' \
+        --sysname-match='nvidia[0-9]*' || true
+    udevadm trigger --action=add \
+        --subsystem-match=misc \
+        --sysname-match='nvidia-rs-rmapi-ctl' \
+        --sysname-match='nvidia-rs-rmapi-gpu[0-9]*' \
+        --sysname-match='nvidia-rs-uvm' \
+        --sysname-match='nvidia-rs-modeset' \
+        --sysname-match='nvidia-modeset' || true
+    udevadm settle --timeout=10 || true
+fi
 
 echo "=== 4. Installing early boot loader (/usr/local/sbin/nvidia-rs-boot.sh, started by ${INIT_SYSTEM}) ==="
 {
@@ -334,6 +379,18 @@ EOF
     fi
     cat <<'EOF'
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "$FORM" "$DRIVER_VER")"
+EOF
+    declare -f nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens nv_rs_record_devfile_opt nv_rs_parse_modprobe_conf_file nv_rs_collect_configured_devfile_args nv_rs_devfile_args_are_defaults nv_rs_ko_has_params nv_rs_filter_devfile_args_for_ko nv_rs_filter_configured_devfile_args nv_rs_filter_loaded_devfile_args nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
+    cat <<'EOF'
+# Validate configured NVreg_DeviceFile* options (and installed/loaded module support) before
+# loading dependencies or writing the runtime stock-module mask.
+nv_rs_collect_configured_devfile_args
+if [ ! -d /sys/module/nvidia_rs ]; then
+    nv_rs_filter_configured_devfile_args "${MOD_DIR}/nvidia_rs.ko"
+else
+    nv_rs_filter_loaded_devfile_args
+fi
+
 # Stage 1's stock-module dependencies are looked up and loaded before anything else is changed: a failure leaves
 # this boot without the module mask and without nvidia_rs or the bridge.
 if [ "$STAGE" = "stage1" ]; then
@@ -367,7 +424,8 @@ if [ ! -d /sys/module/nvidia_rs ]; then
         uvm_sysfs_compat=1 \
         pci_target="${PCI_BDF}" \
         runtime_engines=1 \
-        "${RELEASE_ARGS[@]}"
+        "${RELEASE_ARGS[@]}" \
+        "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"
 else
     check_nvidia_rs_param() {
         local param="$1" expected="$2" pfile="/sys/module/nvidia_rs/parameters/$1" actual
@@ -394,7 +452,7 @@ else
     fi
     check_nvidia_rs_param pci_target "${PCI_BDF}"
     check_nvidia_rs_param runtime_engines __BOOL_TRUE__
-    for arg in "${RELEASE_ARGS[@]}"; do
+    for arg in "${RELEASE_ARGS[@]}" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"; do
         check_nvidia_rs_param "${arg%%=*}" "${arg#*=}"
     done
 fi
@@ -407,8 +465,10 @@ if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
     exit 1
 fi
 
-# Ensure standard device node permissions and UVM symlink.
-chmod 0666 /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
+# Wait for udev (72-nvidia-rs.rules + admin rules) to process newly registered nvidia_rs nodes.
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=10 || true
+fi
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
 fi
@@ -416,14 +476,17 @@ fi
 if [ "$STAGE" = "stage1" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
     insmod "$STOCK_MODESET"
-    if [ ! -e /dev/nvidia-modeset ]; then
-        mknod -m 0666 /dev/nvidia-modeset c 195 254
-    else
-        chmod 0666 /dev/nvidia-modeset
+    if [ ! -e /dev/nvidia-modeset ] && [ ! -L /dev/nvidia-modeset ]; then
+        nv_rs_load_devnode_policy
+        mknod -m 0000 /dev/nvidia-modeset c 195 254
+        nv_rs_apply_devnode_policy /dev/nvidia-modeset
     fi
     insmod "$STOCK_DRM" modeset=1
 elif [ "$STAGE" = "stage2" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset.ko"
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm settle --timeout=10 || true
+    fi
     if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
         ln -sf nvidia-rs-modeset /dev/nvidia-modeset
     fi
@@ -434,7 +497,6 @@ else
 fi
 
 udevadm trigger --subsystem-match=drm --action=add || true
-udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
 EOF
 } > /usr/local/sbin/nvidia-rs-boot.sh

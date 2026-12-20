@@ -272,6 +272,14 @@ for ko in "${RS_KO}" "${BRIDGE_KO}"; do
         SIGN_TARGETS+=("${ko}")
     fi
 done
+# Capture and validate live DeviceFile policy, staged replacement capability, and required
+# udev integration before signing/installing replacement modules or stopping the display manager.
+SAVED_DEVFILE_ARGS=()
+nv_rs_save_live_devfile_args || exit 1
+nv_rs_filter_saved_devfile_args "${RS_KO}" || exit 1
+nv_rs_load_devnode_policy || exit 1
+nv_rs_check_udev_devnode_integration || exit 1
+
 # The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the modules are
 # signed or installed, the display manager is stopped and the running stack is torn down.
 if ! nv_rs_load_stock_deps "${DEPS_MODESET}" || ! nv_rs_load_stock_deps "${DEPS_DRM}"; then
@@ -293,6 +301,9 @@ if [ "${NV_RS_ALLOW_UNSIGNED:-0}" = 1 ]; then
     echo "note: NV_RS_ALLOW_UNSIGNED=1: unsigned modules replace the installed ones; a boot entry that enforces" \
         "signatures refuses them" >&2
 fi
+# Also verify staged nvidia_rs.ko supports any configured next-boot DeviceFile policy (from
+# modprobe.d and published GRUB entries) before signing/publishing to MOD_DIR.
+nv_rs_check_entry_devfile_compat "${RS_KO}" "${NV_RS_ENTRY_CMDLINES[@]}" || exit 1
 if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
     nv_rs_sign_modules "${REPO_ROOT}" "${SIGN_TARGETS[@]}"
@@ -321,10 +332,10 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
             ;;
         nvidia_modeset)
             insmod "${STOCK_MODESET}" || return 1
-            if [ ! -e /dev/nvidia-modeset ]; then
-                mknod -m 0666 /dev/nvidia-modeset c 195 254 || return 2
-            else
-                chmod 0666 /dev/nvidia-modeset || return 2
+            if [ ! -e /dev/nvidia-modeset ] && [ ! -L /dev/nvidia-modeset ]; then
+                nv_rs_load_devnode_policy || return 2
+                mknod -m 0000 /dev/nvidia-modeset c 195 254 || return 2
+                nv_rs_apply_devnode_policy /dev/nvidia-modeset || return 2
             fi
             ;;
         nvidia_drm)
@@ -332,6 +343,9 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
             ;;
         nvidia_rs_modeset)
             insmod "${MOD_DIR}/nvidia_rs_modeset.ko" "${SAVED_MODESET_ARGS[@]}" || return 1
+            if command -v udevadm >/dev/null 2>&1; then
+                udevadm settle --timeout=10 || true
+            fi
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
                 ln -sf nvidia-rs-modeset /dev/nvidia-modeset || return 2
             fi
@@ -396,8 +410,12 @@ rollback_teardown() { # rollback_teardown REASON: rebinds the GPU and restores e
     echo "error: ${reason}; restoring removed modules..." >&2
     local i failed=0
     # a failed rebind is reported, and the other modules are still restored
-    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ] && ! bind_nvidia_rs; then
-        failed=1
+    if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ]; then
+        if ! bind_nvidia_rs; then
+            failed=1
+        elif command -v udevadm >/dev/null 2>&1; then
+            udevadm settle --timeout=10 || true
+        fi
     fi
     for (( i=${#REMOVED_MODS[@]}-1; i>=0; i-- )); do
         echo "  restoring ${REMOVED_MODS[$i]}" >&2
@@ -511,11 +529,14 @@ insmod "${RS_KO}" \
     pci_target="${PCI_BDF}" \
     runtime_engines=1 \
     "${RELEASE_ARGS[@]}" \
-    "${EXTRA_ARGS[@]}" || post_load_failed "loading nvidia_rs failed"
+    "${EXTRA_ARGS[@]}" \
+    "${SAVED_DEVFILE_ARGS[@]}" || post_load_failed "loading nvidia_rs failed"
 
 bind_nvidia_rs || post_load_failed "binding ${PCI_BDF} to nvidia_rs failed"
 
-chmod 0666 /dev/nvidiactl /dev/nvidia0 2>/dev/null || true
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=10 || true
+fi
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm || post_load_failed "creating the /dev/nvidia-uvm link failed"
 fi
@@ -525,7 +546,6 @@ for mod in nvidia_rs_modeset_bridge nvidia_modeset nvidia_drm; do
 done
 
 udevadm trigger --subsystem-match=drm --action=add || true
-udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
 
 echo "=== 4. Starting ${DM_SERVICE} ==="
