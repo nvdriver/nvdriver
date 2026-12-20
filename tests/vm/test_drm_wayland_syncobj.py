@@ -604,9 +604,20 @@ struct drm_gem_object {
     int refs;
     u32 handle_count;
 };
+/* The section a reader of the KMS device runs in (nv_rs_kms_enter): the device stays there in this harness. */
+struct nv_rs_drm_device;
+struct nv_rs_kms_device { int dummy; };
+static struct nv_rs_kms_device mock_kms_dev;
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
+    (void)nv_dev;
+    *idx = 0;
+    return &mock_kms_dev;
+}
+static void nv_rs_kms_exit(int idx) { (void)idx; }
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     enum nv_rs_gem_kind kind;
+    struct nv_rs_drm_device *nv_dev;
     struct nv_rs_kms_memory *kms_mem;
     void __iomem *prime_bar1_io;
     struct nv_rs_kms_semsurf *semsurf;

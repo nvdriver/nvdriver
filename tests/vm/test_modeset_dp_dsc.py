@@ -1612,6 +1612,11 @@ static struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev) {
     (void)dev;
     return &mock_nv_dev;
 }
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
+    *idx = 0;
+    return nv_dev->kms_dev;
+}
+static void nv_rs_kms_exit(int idx) { (void)idx; }
 static struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *c) {
     return (struct nv_rs_drm_connector *)((char *)c - offsetof(struct nv_rs_drm_connector, base));
 }
@@ -2061,13 +2066,16 @@ fn main() {{
         drm_source = DRM_SOURCE.read_text()
         timings_helper = extract_function(drm_source, "static void nv_rs_drm_mode_to_kms_timings(")
         pclk_helper = extract_function(drm_source, "static bool nv_rs_drm_pclk_exceeds_31bit_limit(")
-        atomic_check = extract_function(drm_source, "static int nv_rs_crtc_atomic_check(")
+        atomic_check = (extract_function(drm_source, "static int nv_rs_crtc_atomic_check_kms(") + "\n\n" +
+                        extract_function(drm_source, "static int nv_rs_crtc_atomic_check("))
         mode_valid_typedef = extract_block(
             drm_source,
             "#ifdef NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST",
             "#endif\n#else\ntypedef struct drm_display_mode nv_rs_drm_mode_valid_t;\n#endif",
         )
-        conn_mode_valid = extract_function(drm_source, "static enum drm_mode_status nv_rs_conn_mode_valid(")
+        conn_mode_valid = (extract_function(drm_source, "static enum drm_mode_status nv_rs_conn_mode_valid_kms(") +
+                           "\n\n" +
+                           extract_function(drm_source, "static enum drm_mode_status nv_rs_conn_mode_valid("))
         program = "\n\n".join(
             [
                 DRM_CLOCK_TEST_HEADER,
@@ -4656,7 +4664,8 @@ int main(void) {{
 
     def test_side_modeset_waits_for_boot_hardware(self):
         source = DRM_SOURCE.read_text()
-        helper = extract_function(source, 'static int nv_rs_wait_boot_commit(')
+        helper = (extract_function(source, 'static bool nv_rs_drm_boot_route(') + '\n' +
+                  extract_function(source, 'static int nv_rs_wait_boot_commit('))
         harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -4674,6 +4683,9 @@ static struct nv_rs_drm_device dev;
 static int waits, locks, lock_error;
 static long wait_result = 1;
 static void nv_rs_kms_boot_route(void *d, u32 *b, u32 *p, u32 *s) { (void)d; *b=0; *p=1; *s=2; }
+struct nv_rs_kms_device;
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) { *idx = 0; return d->kms_dev; }
+static void nv_rs_kms_exit(int idx) { (void)idx; }
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s, struct crtc *c) { return s->states[c == &dev.crtcs[1].base]; }
 static bool drm_atomic_crtc_needs_modeset(struct drm_crtc_state *s) { return s->modeset; }
 static int drm_modeset_lock(int *m, void *ctx) { (void)m; (void)ctx; locks++; return lock_error; }
