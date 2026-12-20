@@ -11069,6 +11069,14 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 	if (force_disconn)
 		connected = 0u;
 
+	/* Only the sink's own EDID is read from the device. An override comes from the caller's memory, so the KMS
+	 * reference goes before that copy: a user page that faults or never resolves must not hold the GPU's removal,
+	 * which waits for every reference of the device. */
+	if (kms_dev && (!connected || ignore_edid || override_edid)) {
+		kms_close_device(kms_dev);
+		kms_dev = NULL;
+	}
+
 	if (connected) {
 		if (ignore_edid) {
 			edid_len = 0;
@@ -11078,8 +11086,6 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 					   ov_edid_len)) {
 				kvfree(reply);
 				kfree(edid_buf);
-				if (kms_dev)
-					kms_close_device(kms_dev);
 				return -EFAULT;
 			}
 			edid_len = ov_edid_len;

@@ -440,8 +440,11 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
-                extract_function(source, "static bool nv_rs_prime_fence_read_disowned("),
-                extract_function(source, "static bool nv_rs_prime_fence_read_sem("),
+                source[source.index("enum nv_rs_prime_sem_read {") :][
+                    : source[source.index("enum nv_rs_prime_sem_read {") :].index("\n};\n") + 4
+                ],
+                extract_function(source, "static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_disowned("),
+                extract_function(source, "static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_sem("),
                 extract_function(source, "static void nv_rs_prime_poll_work("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_prime_fence("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
@@ -623,6 +626,7 @@ struct nv_rs_gem_object {
     enum nv_rs_gem_kind kind;
     struct nv_rs_drm_device *nv_dev;
     struct nv_rs_kms_memory *kms_mem;
+    bool tracked;
     bool kms_disowned;
     void __iomem *prime_bar1_io;
     struct nv_rs_kms_semsurf *semsurf;
@@ -1250,17 +1254,23 @@ int main(void) {
 
     /* The GPU's removal: the poll reads the semaphore from the host pages the removal disowned and that stay with
      * the object, so a threshold the GPU reached before it signals without an error, as stock signals a reached
-     * fence. Before the removal's walk has disowned the pages nothing is readable and the fence fails with
+     * fence. Between the KMS device's clearing and the walk reaching the object the backing is in hand-off: the
+     * fence stays pending and is polled again. Once the walk has passed without disowning it, the fence fails with
      * -ENODEV. */
     pgem.nv_dev = &mock_drm_dev;
+    pgem.tracked = true;
     assert(nv_rs_gem_open_object(&pgem.base, &fp) == 0);
     prime_sem[0] = 0;
     pf = nv_rs_create_prime_fence(&pgem, 5U);
     assert(!IS_ERR(pf) && !pf->signaled);
     mock_kms_gone = true;
-    pgem.kms_disowned = true;
     prime_sem[0] = 5;
     pnf = container_of(pf, struct nv_rs_semsurf_fence, base);
+    pnf->timeout_work.pending = false;
+    nv_rs_prime_poll_work(&pnf->timeout_work.work);
+    assert(!pf->signaled && pnf->timeout_work.pending);
+    pgem.kms_disowned = true;
+    pgem.tracked = false;
     pnf->timeout_work.pending = false;
     nv_rs_prime_poll_work(&pnf->timeout_work.work);
     assert(pf->signaled && pf->error == 0);

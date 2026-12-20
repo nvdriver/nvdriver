@@ -1523,38 +1523,55 @@ static void nv_rs_cancel_device_semsurf_fences(struct nv_rs_drm_device *nv_dev)
  * mapping stays with the object until the object's final release, which a fence's reference on its context holds
  * off. The poll therefore goes on reading the semaphore the GPU last wrote: stock reads its context's mapping on every
  * channel event and signals a reached fence without an error (615.71.09 nvidia-drm-fence.c:172-203), and
- * nv_drm_remove() leaves its fence contexts alone. gem_lock orders the read after the removal's walk; until the walk
- * has disowned the memory, or for video memory whose BAR1 mapping the removal revokes, nothing is readable.
+ * nv_drm_remove() leaves its fence contexts alone. gem_lock orders the read after the removal's walk. Between the
+ * removal's clearing of the KMS device and the walk reaching this object, system memory that the walk will disown
+ * is in hand-off: neither path reads it yet, but it will become readable, so the poll keeps the fence pending. Once
+ * the walk has passed without disowning it (it released the memory), or for video memory whose BAR1 mapping the
+ * removal revokes, nothing is readable any more.
  */
-static bool nv_rs_prime_fence_read_disowned(struct nv_rs_gem_object *ctx_gem, u32 *out_val)
+enum nv_rs_prime_sem_read {
+	NV_RS_PRIME_SEM_READ,
+	NV_RS_PRIME_SEM_HANDOFF,
+	NV_RS_PRIME_SEM_GONE,
+};
+
+static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_disowned(struct nv_rs_gem_object *ctx_gem,
+								 u32 *out_val)
 {
 	struct nv_rs_drm_device *nv_dev = ctx_gem->nv_dev;
 	struct nv_rs_kms_memory *mem;
 	size_t byte_off = (size_t)ctx_gem->fence_sem_index * 16U;
-	bool ok = false;
+	enum nv_rs_prime_sem_read ret = NV_RS_PRIME_SEM_GONE;
 
 	if (!nv_dev)
-		return false;
+		return NV_RS_PRIME_SEM_GONE;
 	mutex_lock(&nv_dev->gem_lock);
 	mem = ctx_gem->kms_mem;
-	if (ctx_gem->kms_disowned && mem && !mem->is_vidmem && mem->kmap_addr &&
-	    byte_off + sizeof(u32) <= mem->size) {
-		*out_val = READ_ONCE(*(const u32 *)((const u8 *)mem->kmap_addr + byte_off));
-		ok = true;
+	if (!mem || mem->is_vidmem) {
+		ret = NV_RS_PRIME_SEM_GONE;
+	} else if (ctx_gem->kms_disowned) {
+		if (mem->kmap_addr && byte_off + sizeof(u32) <= mem->size) {
+			*out_val = READ_ONCE(*(const u32 *)((const u8 *)mem->kmap_addr + byte_off));
+			ret = NV_RS_PRIME_SEM_READ;
+		}
+	} else if (ctx_gem->tracked) {
+		/* the walk has yet to reach this object */
+		ret = NV_RS_PRIME_SEM_HANDOFF;
 	}
 	mutex_unlock(&nv_dev->gem_lock);
-	return ok;
+	return ret;
 }
 
-static bool nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *ctx_gem, u32 *out_val)
+static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *ctx_gem,
+							    u32 *out_val)
 {
 	struct nv_rs_kms_memory *mem;
 	size_t byte_off;
-	bool ok = false;
+	enum nv_rs_prime_sem_read ok = NV_RS_PRIME_SEM_GONE;
 	int idx;
 
 	if (!ctx_gem || !out_val)
-		return false;
+		return NV_RS_PRIME_SEM_GONE;
 	/* the fence's poll work reads here too: the GPU's removal frees the KMS memory after waiting for the sections */
 	if (!nv_rs_kms_enter(ctx_gem->nv_dev, &idx)) {
 		nv_rs_kms_exit(idx);
@@ -1570,7 +1587,7 @@ static bool nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *ctx_gem, u32 *ou
 		mutex_lock(&mem->bar1_lock);
 		if (!mem->bar1_revoked && ctx_gem->prime_bar1_io) {
 			*out_val = readl(ctx_gem->prime_bar1_io + byte_off);
-			ok = true;
+			ok = NV_RS_PRIME_SEM_READ;
 		}
 		mutex_unlock(&mem->bar1_lock);
 		goto out;
@@ -1578,7 +1595,7 @@ static bool nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *ctx_gem, u32 *ou
 	if (!mem->kmap_addr)
 		goto out;
 	*out_val = READ_ONCE(*(const u32 *)((const u8 *)mem->kmap_addr + byte_off));
-	ok = true;
+	ok = NV_RS_PRIME_SEM_READ;
 out:
 	nv_rs_kms_exit(idx);
 	return ok;
@@ -1590,6 +1607,7 @@ static void nv_rs_prime_poll_work(struct work_struct *work)
 		container_of(work, struct nv_rs_semsurf_fence, timeout_work.work);
 	unsigned long flags;
 	u32 sem_val = 0;
+	enum nv_rs_prime_sem_read rd;
 	bool done, readable, reached, timed_out;
 
 	spin_lock_irqsave(&nf->lock, flags);
@@ -1600,10 +1618,12 @@ static void nv_rs_prime_poll_work(struct work_struct *work)
 		return;
 	}
 
-	readable = nv_rs_prime_fence_read_sem(nf->ctx_gem, &sem_val);
+	rd = nv_rs_prime_fence_read_sem(nf->ctx_gem, &sem_val);
+	readable = rd == NV_RS_PRIME_SEM_READ;
 	reached = readable && sem_val >= nf->prime_thresh;
 	timed_out = readable && !reached && time_after_eq(jiffies, nf->prime_deadline);
-	if (!readable || reached || timed_out) {
+	/* a backing in the removal's hand-off is polled again, under the same exit and closing checks */
+	if (rd == NV_RS_PRIME_SEM_GONE || reached || timed_out) {
 		bool do_signal;
 
 		spin_lock_irqsave(&nf->lock, flags);
@@ -1644,7 +1664,7 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 	    (!ctx_gem->kms_mem->kmap_addr && !ctx_gem->kms_mem->is_vidmem))
 		return ERR_PTR(-EINVAL);
 
-	if (!nv_rs_prime_fence_read_sem(ctx_gem, &sem_val))
+	if (nv_rs_prime_fence_read_sem(ctx_gem, &sem_val) != NV_RS_PRIME_SEM_READ)
 		return ERR_PTR(-ENODEV);
 
 	if (!try_module_get(THIS_MODULE))
