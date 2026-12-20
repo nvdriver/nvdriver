@@ -122,23 +122,28 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
 /// `llama.cpp`), rounded to exact `VOLT_STEP_UV` (`6_250 uV`) PWM quanta:
 ///
 /// - `NDIV <= 172 (1290.0 MHz)` -> `750_000 uV` (0.7500 V, `duty = 0x48`)
-/// - `NDIV  = 190 (1425.0 MHz)` -> `837_500 uV` (0.8375 V, `duty = 0x56`, +43.75 mV droop margin)
-/// - `NDIV  = 204 (1530.0 MHz)` -> `900_000 uV` (0.9000 V, `duty = 0x60`)
+/// - `NDIV  = 190 (1425.0 MHz)` -> `950_000 uV` (0.9500 V, `duty = 0x68`)
+/// - `NDIV  = 204 (1530.0 MHz)` -> `1_050_000 uV` (1.0500 V, `duty = 0x78`, hard ceiling)
+///
+/// The 1425 MHz point was raised from 837.5 mV after an 8x V100-SXM2-32GB host (g003)
+/// tripped SM LRF uncorrectable ECC (`Xid 48`, `warp_esr=0x1300`, `lrf_st=0x2000`) under
+/// `llama.cpp` at 837.5 mV; 900 mV still faulted, 950 mV passed both `perf_bench` and
+/// `llama-bench`. A field report measured 950-1015 mV needed above 1290 MHz on stock.
 #[inline]
 pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
     if ndiv <= 172 {
         return BOOT_VOLT_UV;
     }
     if ndiv >= 204 {
-        return 900_000;
+        return 1_050_000;
     }
-    // Linear ramp from (172 -> 750.0 mV) to (190 -> 837.5 mV) to (204 -> 900.0 mV).
+    // Linear ramp from (172 -> 750.0 mV) to (190 -> 950.0 mV) to (204 -> 1050.0 mV).
     let uv = if ndiv <= 190 {
         let d = (ndiv - 172) as u32;
-        BOOT_VOLT_UV + (d * 87_500) / 18
+        BOOT_VOLT_UV + (d * 200_000) / 18
     } else {
         let d = (ndiv - 190) as u32;
-        837_500 + (d * 62_500) / 14
+        950_000 + (d * 100_000) / 14
     };
     // Round to exact 6,250 uV (`VOLT_STEP_UV`) PWM step resolution matching stock 0x2080b205.
     let rounded = ((uv + VOLT_STEP_UV / 2) / VOLT_STEP_UV) * VOLT_STEP_UV;
@@ -218,7 +223,7 @@ impl VfCurveProfile {
     /// `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]`.
     ///
     /// For [`Self::Standard`], matches [`target_volt_uv_for_ndiv`] for all `ndiv: u16`
-    /// (saturating at `900_000 uV` for `ndiv >= 204`). For [`Self::WorkstationStaticNafll`],
+    /// (saturating at `1_050_000 uV` for `ndiv >= 204`). For [`Self::WorkstationStaticNafll`],
     /// saturates at [`MAX_SAFE_VOLT_UV`] above `188`; callers authorizing clocks must use
     /// [`Self::required_volt_uv`] or [`Self::rail_uv_supports_ndiv`] so saturation never
     /// unlocks unguarded NDIVs.
@@ -2265,8 +2270,8 @@ mod tests {
         assert_eq!(clamp_safe_volt_uv(500_000), MIN_SAFE_VOLT_UV);
         assert_eq!(clamp_safe_volt_uv(1_500_000), MAX_SAFE_VOLT_UV);
         assert_eq!(target_volt_uv_for_ndiv(172), 750_000);
-        assert_eq!(target_volt_uv_for_ndiv(190), 837_500);
-        assert_eq!(target_volt_uv_for_ndiv(204), 900_000);
+        assert_eq!(target_volt_uv_for_ndiv(190), 950_000);
+        assert_eq!(target_volt_uv_for_ndiv(204), 1_050_000);
         for ndiv in 172..=204 {
             assert_eq!(target_volt_uv_for_ndiv(ndiv) % VOLT_STEP_UV, 0);
         }
@@ -2795,7 +2800,7 @@ mod tests {
         assert_eq!(max_ndiv_for_volt_ceiling(0, 650_000), Some(0));
         assert_eq!(max_ndiv_for_volt_ceiling(73, 950_000), None);
         assert_eq!(max_ndiv_for_volt_ceiling(74, 950_000), Some(74));
-        // 800 mV ceiling cannot authorize NDIV 190 (837.5 mV required).
+        // 800 mV ceiling cannot authorize NDIV 190 (950 mV required).
         assert_eq!(required_volt_uv_for_ndiv(190, 625_000, 800_000), None);
         let capped = max_ndiv_for_volt_ceiling(190, 800_000).expect("800 mV supports reduced NDIV");
         assert!((172..190).contains(&capped));
@@ -2805,11 +2810,11 @@ mod tests {
         assert_eq!(max_ndiv_for_volt_ceiling(190, 725_000), None);
         // Inverted [min, max] envelope is rejected instead of widening to 1.05 V.
         assert_eq!(required_volt_uv_for_ndiv(172, 825_000, 800_000), None);
-        // Full ceiling preserves NDIV 190 and authorizes 837.5 mV.
+        // Full ceiling preserves NDIV 190 and authorizes 950 mV.
         assert_eq!(max_ndiv_for_volt_ceiling(190, 950_000), Some(190));
         assert_eq!(
             required_volt_uv_for_ndiv(190, 625_000, 950_000),
-            Some(837_500)
+            Some(950_000)
         );
     }
 
@@ -2901,7 +2906,7 @@ mod tests {
                 std.target_volt_uv(unguarded),
                 target_volt_uv_for_ndiv(unguarded)
             );
-            assert_eq!(std.target_volt_uv(unguarded), 900_000);
+            assert_eq!(std.target_volt_uv(unguarded), 1_050_000);
             assert!(!std.rail_uv_supports_ndiv(MAX_SAFE_VOLT_UV, unguarded));
             assert!(!std.rail_uv_supports_ndiv(u32::MAX, unguarded));
             assert_eq!(
@@ -2932,10 +2937,13 @@ mod tests {
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(718_750), None);
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(750_000), None);
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(756_249), None);
-        assert_eq!(std.max_gpc_ndiv_for_rail_uv(756_250), Some(173));
-        assert_eq!(std.max_gpc_ndiv_for_rail_uv(837_500), Some(190));
-        assert_eq!(std.max_gpc_ndiv_for_rail_uv(899_999), Some(203));
-        assert_eq!(std.max_gpc_ndiv_for_rail_uv(900_000), Some(204));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(756_250), None);
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(762_500), Some(173));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(837_500), Some(180));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(899_999), Some(185));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(900_000), Some(185));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(950_000), Some(190));
+        assert_eq!(std.max_gpc_ndiv_for_rail_uv(1_049_999), Some(203));
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(1_050_000), Some(204));
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(1_068_750), Some(204));
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(u32::MAX), Some(204));
@@ -3060,7 +3068,7 @@ mod tests {
         // Valid overlapping envelopes intersect cleanly with [MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV].
         assert_eq!(
             std.required_volt_uv_bounded(204, 625_000, 1_150_000),
-            Some(900_000)
+            Some(1_050_000)
         );
         assert_eq!(
             ws.required_volt_uv_bounded(180, 625_000, 1_050_000),
@@ -3087,7 +3095,7 @@ mod tests {
 
         // target_volt_uv_bounded preserves legacy fallback clamping on inverted bounds.
         assert_eq!(std.target_volt_uv_bounded(172, 825_000, 800_000), 825_000);
-        assert_eq!(std.target_volt_uv_bounded(204, 825_000, 800_000), 900_000);
+        assert_eq!(std.target_volt_uv_bounded(204, 825_000, 800_000), 1_050_000);
         assert_eq!(ws.target_volt_uv_bounded(172, 600_000, 900_000), 900_000);
         assert_eq!(
             ws.target_volt_uv_bounded(180, 1_025_000, 1_050_000),

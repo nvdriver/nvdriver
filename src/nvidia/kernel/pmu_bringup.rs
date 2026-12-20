@@ -228,11 +228,13 @@ const NOTE_FUSE_150: u32 = 0x504d_001c;
 /// Failed to restore `NV_PFIFO_SCHED_DISABLE` (`0x2630`) after pausing it for an HBM step.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_HBM_PFIFO_RESTORE_FAIL: u32 = 0x504d_001d;
-/// All 16 GV100 runlists (`0..=15`) in `NV_PFIFO_SCHED_DISABLE` (`0x2630`). Keeping bits
-/// `31:16` clear avoids colliding with the PCI bus-error sentinel `u32::MAX` checked by
-/// `LiveEngine::deactivate`.
+/// All 13 implemented GV100 runlists (`0..=12`) in `NV_PFIFO_SCHED_DISABLE` (`0x2630`).
+/// Bits `15:13` are reserved and read as zero on GV100 (writing `0xffff` reads back
+/// `0x1fff`), so comparing the readback against a 16-bit pause value always failed and
+/// aborted active quiesce before it could drain GR. Keeping bits `31:16` clear avoids
+/// colliding with the PCI bus-error sentinel `u32::MAX` checked by `LiveEngine::deactivate`.
 #[cfg(not(nv_rs_edu_guest))]
-const GV100_HBM_PAUSE_SCHED_MASK: u32 = 0x0000_ffff;
+const GV100_HBM_PAUSE_SCHED_MASK: u32 = 0x0000_1fff;
 
 #[cfg(not(nv_rs_edu_guest))]
 fn restore_hbm_pfifo_sched(
@@ -3374,9 +3376,11 @@ fn run_runtime_engines(
                                         cur_activity_epoch != tick_aux.last_activity_epoch;
                                     tick_aux.last_activity_epoch = cur_activity_epoch;
                                     if is_1hz_tick {
+                                    let cur_hbm_activity_epoch =
+                                        crate::rmapi_node::hbm_activity_epoch(this_gpu_id);
                                     let hbm_activity_seen =
-                                        cur_activity_epoch != tick_aux.last_hbm_activity_epoch;
-                                    tick_aux.last_hbm_activity_epoch = cur_activity_epoch;
+                                        cur_hbm_activity_epoch != tick_aux.last_hbm_activity_epoch;
+                                    tick_aux.last_hbm_activity_epoch = cur_hbm_activity_epoch;
                                     // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
                                     // SBE/DBE queues adaptive HBM2 stability backoff.
                                     let (ecc_sbe, ecc_dbe) = poll_and_publish_ecc(regs);
@@ -3631,9 +3635,9 @@ fn run_runtime_engines(
                                                         {
                                                             return false;
                                                         }
-                                                        crate::rmapi_node::gpu_activity_epoch(
+                                                        crate::rmapi_node::hbm_activity_epoch(
                                                             this_gpu_id,
-                                                        ) == cur_activity_epoch
+                                                        ) == cur_hbm_activity_epoch
                                                             && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io)
                                                     },
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
@@ -4882,7 +4886,7 @@ fn runtime_init_tick_aux(
         live_mclk_khz,
         seen_instability_epoch: crate::rmapi_node::hbm_instability_epoch(init_gpu_id),
         last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
-        last_hbm_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
+        last_hbm_activity_epoch: crate::rmapi_node::hbm_activity_epoch(init_gpu_id),
         last_clock_lock_epoch: crate::rmapi_node::gpu_locked_gpc_clocks(init_gpu_id).1,
         prev_ecc_sbe: init_ecc_sbe,
         prev_ecc_dbe: init_ecc_dbe,
