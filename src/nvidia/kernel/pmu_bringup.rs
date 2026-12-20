@@ -580,8 +580,11 @@ struct Persist {
     fecs_start: Option<u32>,
     gpccs_start: Option<u32>,
     /// The budget of the starts while they run (`level_guard::Budget`):
-    /// every wait started meanwhile ends no later. `None` in the teardown.
+    /// every wait started meanwhile ends no later. `None` in runtime and teardown.
     budget: Option<level_guard::Budget>,
+    /// Set when entering the optional NVDEC start, cleared on LPQ publication or exit.
+    #[cfg(not(nv_rs_edu_guest))]
+    nvdec_pending: bool,
     /// Heap-backed scratch buffers for `RM_PMU_UNIT_PMGR` (`0x294`) and `RM_PMU_UNIT_VOLT` (`0xd8`)
     /// RPCs so kernel stack frames stay strictly <= 1,024 bytes.
     pmgr_rpc_buf: [u8; pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS],
@@ -611,6 +614,7 @@ impl Persist {
     /// `place` points to storage for a `Persist` that nothing else refers to.
     #[inline(never)]
     unsafe fn initialise(place: *mut Self, subcontexts: u32) {
+        // SAFETY: the caller provides exclusive storage for all Persist fields.
         unsafe {
             // The instance block takes the BAR2 page after the flush page, where
             // the trace has it (level 4 left its test page mapped there; it is
@@ -640,6 +644,7 @@ impl Persist {
             (&raw mut (*place).budget).write(None);
             #[cfg(not(nv_rs_edu_guest))]
             {
+                (&raw mut (*place).nvdec_pending).write(false);
                 (&raw mut (*place).volt_pacing).write(pmu_volt::VoltAskPacing::new());
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).pmu_vbios).write(None);
@@ -824,10 +829,14 @@ impl PmuIo<'_, '_> {
             None => deadline,
         }
     }
+    fn budget_spent(&self) -> bool {
+        // SAFETY: Persist outlives Parts and only this locked thread accesses the budget.
+        unsafe { (*self.parts.persist.as_ptr()).budget }
+            .is_some_and(|budget| budget.spent(crate::clock::LinuxClock.monotonic_ns()))
+    }
     /// Whether the starts may go on; logs the step that was not made.
     fn budget_left(&self, step: u32) -> bool {
-        let spent = unsafe { (*self.parts.persist.as_ptr()).budget }
-            .is_some_and(|budget| budget.spent(crate::clock::LinuxClock.monotonic_ns()));
+        let spent = self.budget_spent();
         if spent {
             self.parts.notes.note(NOTE_BUDGET, step);
         }
@@ -1332,7 +1341,20 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
         self.reg_read(offset)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.reg_write(offset, value)
+        // Staging and flushing the command can consume the remaining time.
+        // Refuse before the head store so publish releases the reservation.
+        #[cfg(not(nv_rs_edu_guest))]
+        let nvdec = offset == pmu_fbq::LPQ_HEAD && *field!(self, nvdec_pending);
+        #[cfg(not(nv_rs_edu_guest))]
+        if nvdec && self.budget_spent() {
+            return Err(pmu_fbq::TIMEOUT);
+        }
+        self.reg_write(offset, value)?;
+        #[cfg(not(nv_rs_edu_guest))]
+        if nvdec {
+            *field!(self, nvdec_pending) = false;
+        }
+        Ok(())
     }
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
         let at = self.surface_at(offset, out.len())?;
@@ -2282,6 +2304,10 @@ fn pramin_copy_bytes(regs: &mut LockedGpuRegisters, vram_phys: u64, src: &[u8]) 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
+    // NVDEC is optional and has no required NOTE_STEPS bit.
+    if io.budget_spent() {
+        return;
+    }
     let notes = Notes(io.registers.pci_token());
     let base = flcn::NVDEC_BASE; // 0x84000
                                  // Ensure NVDEC0 PMC enable bit (bit 15) is set and reset Falcon (slot_128) before LSFM.
@@ -2296,6 +2322,9 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
         let _ = RegisterIo::write32(io.registers, base + ls::ENGINE_RESET, rst & !1);
     }
     for _ in 0..10_000 {
+        if io.budget_spent() {
+            return;
+        }
         let v = RegisterIo::read32(io.registers, base + flcn::DMACTL).unwrap_or(u32::MAX);
         if v == u32::MAX {
             return;
@@ -2306,11 +2335,16 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
         unsafe { nv_rs_os_busy_us(1) };
     }
     // `_nv028391rm` -> `_nv043191rm`: PMU LSFM bootstrap request for FALCON_NVDEC (id = 4).
+    if io.budget_spent() {
+        return;
+    }
     let lsfm_res = <PmuIo<'_, '_> as ls::Io>::lsfm_request(io, wpr_blob::FALCON_NVDEC, 0, 0);
     notes.note(0x5649_0001, status_code(lsfm_res));
     if lsfm_res != Ok(NvStatus::OK) {
         return;
     }
+    // Once bootstrapped, finish the existing start sequence without a new abort point.
+    // SAFETY: the busy delay takes only a bounded microsecond count.
     unsafe { nv_rs_os_busy_us(1) };
     let _ = RegisterIo::write32(io.registers, base + ls::IRQMSET, 0xffd2);
     let _ = RegisterIo::write32(io.registers, base + ls::IRQDEST, 0xfff2);
@@ -2546,7 +2580,7 @@ fn video_engine_present(records: &[EngineRecord], descriptor: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn runtime_video_mask(records: &[EngineRecord]) -> u32 {
+fn runtime_video_mask(records: &[EngineRecord], skip_nvdec: bool) -> u32 {
     use nv_rs_core::gpu::video_falcon::VideoEngine;
     const NVENC: u32 = nv_rs_core::rmapi::channel::ENGDESC_NVENC;
     [
@@ -2556,6 +2590,7 @@ fn runtime_video_mask(records: &[EngineRecord]) -> u32 {
         (NVENC | 2, VideoEngine::Nvenc2),
     ]
     .into_iter()
+    .filter(|&(_, engine)| !skip_nvdec || engine != VideoEngine::Nvdec0)
     .filter(|(descriptor, _)| video_engine_present(records, *descriptor))
     .fold(VideoEngine::Sec2.bit(), |mask, (_, engine)| mask | engine.bit())
 }
@@ -2844,9 +2879,20 @@ fn run_runtime_engines(
     reload: &mut gr_bringup::GrReloadState<'_>,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) {
+                                // SEC2 already sent the region request. The only LPQ
+                                // publication here is the optional NVDEC bootstrap.
                                 if let Some(nvdec_wpr_addr) = nvdec_wpr_addr {
+                                    *field!(io, nvdec_pending) = true;
                                     runtime_nvdec_boot(io, nvdec_wpr_addr);
                                 }
+                                // The later video pass can start an LS Falcon on its own.
+                                // Suppress that retry only if time ran out before publication.
+                                let skip_nvdec = core::mem::take(field!(io, nvdec_pending))
+                                    && io.budget_spent();
+                                // NVDEC was the last start sharing the level budget.
+                                // Runtime waits use their own intervals even if NVDEC
+                                // was absent, skipped, or returned early.
+                                *field!(io, budget) = None;
                                 let mut nvlink_ready = false;
                                 if let Some(firmware) = firmware {
                                     runtime_nvenc_boot_all(
@@ -4642,8 +4688,12 @@ fn run_runtime_engines(
                                  -> bool {
                                     runtime_hshub_update(regs, parts_ptr, c0, c1, c2, c6)
                                 };
-                                let ce_ready =
-                                    runtime_prepare_ce_and_video(io, nvlink_ready, runtime_result);
+                                let ce_ready = runtime_prepare_ce_and_video(
+                                    io,
+                                    nvlink_ready,
+                                    skip_nvdec,
+                                    runtime_result,
+                                );
                                 if ce_ready {
                                     *runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
@@ -4868,6 +4918,7 @@ fn runtime_startup_pmu_volt_and_pmgr(
 fn runtime_prepare_ce_and_video(
     io: &mut PmuIo<'_, '_>,
     nvlink_ready: bool,
+    skip_nvdec: bool,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) -> bool {
     if nvlink_ready {
@@ -4895,7 +4946,7 @@ fn runtime_prepare_ce_and_video(
     }
     // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
     // and initialize the PMU VFE/THERM/VOLT/CLK/PMGR/PERF task stack state.
-    let video_mask = runtime_video_mask(io.parts.records);
+    let video_mask = runtime_video_mask(io.parts.records, skip_nvdec);
     if let Ok(vrep) =
         nv_rs_core::gpu::video_falcon::boot_selected_video_engines(io.registers, video_mask)
     {
