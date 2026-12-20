@@ -161,6 +161,7 @@ pub(crate) fn prepare(
     vram_bytes: u64,
     debug_mode: bool,
     rtos_hwcfg: Option<u32>,
+    pmu_ls: &mut Option<(u32, u32)>,
 ) -> Option<WprRegion> {
     let pci = guard.pci_token();
     let Some(region) = region_for(vram_bytes) else {
@@ -233,6 +234,17 @@ pub(crate) fn prepare(
     }
     mark(pci, ST_COMPOSED, composed.total_bytes);
     mark(pci, ST_PRIMARY, (region.primary >> 16) as u32);
+    // The PMU LS client's placement: where the image and its 84-byte boot
+    // descriptor landed in the composed image. `maxwell_pmu::start` reads both
+    // back from the WPR primary to replicate the bootstrap the stock ACR app
+    // performs internally.
+    if rtos_hwcfg.is_some() {
+        if let Some(p) = composed.clients.iter().flatten().find(|p| p.falcon_id == 0) {
+            if p.boot_descriptor {
+                *pmu_ls = Some((p.placement.image_offset, p.placement.bootloader_data_offset));
+            }
+        }
+    }
 
     // Through BAR1, not PRAMIN: the identity window maps this block 1:1, so the write would
     // show any address error instead of a window select silently putting the bytes elsewhere.

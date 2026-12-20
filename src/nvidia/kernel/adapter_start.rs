@@ -2231,6 +2231,11 @@ fn run_legacy_acr_hs_falcon(
             // `_nv052647rm` wait success clears IRQSCLR bit 0x10.
             let _ = guard.write(falcon_base + 0x04, 0x10);
         }
+        if wpr.is_some() {
+            // Snapshot the PMU boot state the ACR left behind (DMEM 0
+            // descriptor, IMEM boot vector) before any host-side bootstrap.
+            crate::maxwell_pmu::dump_pmu_boot(guard, 0x4c47_0250);
+        }
         return Ok(Some(LegacyAcrResult {
             mailbox0: guard.read(falcon_base + 0x040)?,
             mailbox1: guard.read(falcon_base + 0x044)?,
@@ -3032,6 +3037,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         // (chips 0x1a/0x1b/0x1c) installs the PMU-LS bundle getter for
                         // GM200/GM204/GM206, and GM204 has its own FECS/GPCCS LS
                         // records (0x1148810/0x11499c8, RESULTS.md 2f).
+                        let mut pmu_ls: Option<(u32, u32)> = None;
                         let wpr = if profile.id.is_maxwell_gen2()
                             && pmu_rtos_chip(profile.id)
                             && unsafe { nv_rs_maxwell_wpr() } != 0
@@ -3165,7 +3171,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 } else {
                                     None
                                 };
-                                crate::maxwell_wpr::prepare(&mut guard, &pack, profile.id, vram_bytes, debug, rtos)
+                                crate::maxwell_wpr::prepare(&mut guard, &pack, profile.id, vram_bytes, debug, rtos, &mut pmu_ls)
                             }
                         } else {
                             None
@@ -3228,7 +3234,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             // bootstrap FECS and GPCCS (`maxwell_pmu`, stage marks 0x60..0x6f).
                             if let Some(region) = &wpr {
                                 if unsafe { nv_rs_maxwell_wpr() } == 2 && pmu_rtos_chip(profile.id) {
-                                    if crate::maxwell_pmu::start(&mut guard, &pack, region).is_err() {
+                                    if crate::maxwell_pmu::start(&mut guard, &pack, region, pmu_ls).is_err() {
                                         mark_gpu_acr_failed(pci);
                                         crate::maxwell_wpr::report_status(&mut guard, region, 3);
                                         return Err(-5);

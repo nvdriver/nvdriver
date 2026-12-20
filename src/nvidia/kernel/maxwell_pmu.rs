@@ -358,6 +358,7 @@ pub(crate) fn start(
     guard: &mut LockedGpuRegisters,
     pack: &Pack<'_>,
     region: &WprRegion,
+    pmu_ls: Option<(u32, u32)>,
 ) -> Result<(), ()> {
     let pci = guard.pci_token();
     let base = region.primary + u64::from(REGION_BYTES);
@@ -395,6 +396,75 @@ pub(crate) fn start(
         return fail(pci, 2, 2);
     };
     mark(pci, ST_TABLES, (surface_va >> 12) as u32);
+
+    // The stock ACR app performs the PMU LS bootstrap itself (it runs on the
+    // PMU): the bootloader stub into IMEM at the boot vector and the 84-byte
+    // boot descriptor into DMEM 0. The 2026-12-19/20 runs show it marking the
+    // PMU client status 6 (bootstrap ready) but leaving DMEM 0..0x60 and the
+    // IMEM boot vector empty, so the RTOS boot vector had no code (the stub
+    // started, read a zero descriptor and exited). Replicate the bootstrap
+    // from the host with the exact bytes the compose placed in the WPR
+    // primary.
+    if let Some((image_offset, descriptor_offset)) = pmu_ls {
+        let pre = dmem_word(guard, 0x24);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0270, pre) };
+        // One heap block: the 84 descriptor bytes, then the 0x200 stub bytes
+        // (a descriptor returned by value from a closure compiles to memcpy).
+        let Some(mut blob) = HeapBuf::alloc(84 + 0x200) else {
+            return fail(pci, 2, 3);
+        };
+        let read = {
+            let mut window = pramin::Window::new();
+            let mut io = Pramin { guard: &mut *guard };
+            let slice = blob.as_mut_slice();
+            let (desc, stub) = slice.split_at_mut(84);
+            let ok = window
+                .read(&mut io, region.primary + u64::from(descriptor_offset), desc)
+                .is_ok()
+                && window
+                    .read(&mut io, region.primary + u64::from(image_offset), stub)
+                    .is_ok();
+            if !ok {
+                let _ = window.recover(&mut io);
+            }
+            ok
+        };
+        if !read {
+            return fail(pci, 2, 3);
+        }
+        let (desc, stub) = blob.as_mut_slice().split_at_mut(84);
+        let word_at = |bytes: &[u8], offset: usize| {
+            u32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ])
+        };
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_0271, word_at(desc, 0x20));
+            nv_rs_bringup_note(pci, 0x4c47_0272, word_at(stub, 0));
+        }
+        // IMEM: the stub at the boot vector. One CODE_INDEX write, words to
+        // CODE, one line tag per 0x100 page starting at the destination page
+        // (the ACR bootloader-upload pattern).
+        let dst = boot.boot_vector;
+        let _ = guard.write(PMU_CODE_INDEX, (dst & 0x00ff_fffc) | 0x0100_0000);
+        let mut tag = dst >> 8;
+        for (index, word) in stub.chunks_exact(4).enumerate() {
+            if index % 0x40 == 0 {
+                let _ = guard.write(0x0010_a188, tag & 0xffff);
+                tag = tag.wrapping_add(1);
+            }
+            let _ = guard.write(PMU_CODE_DATA, word_at(stub, index * 4));
+        }
+        // DMEM: the boot descriptor at 0, one word per DATA_INDEX cycle.
+        for index in 0..desc.len() / 4 {
+            let _ = guard.write(PMU_DMEMC, (index * 4) as u32);
+            let _ = guard.write(PMU_DMEMD, word_at(desc, index * 4));
+        }
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0273, 1) };
+    }
 
     // The Load.
     let inputs = Inputs {
