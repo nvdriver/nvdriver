@@ -1477,6 +1477,10 @@ const VOLT_BIT_P_MIN_BYTES: usize = 0x74;
 /// `[D]` `_nv059252rm` `0xa88426: and $0xfff,%eax`).
 const VOLT_PWM_PERIOD_MAX: u32 = 0x0fff;
 
+/// Maximum in-range PWM voltage entries per `VOLT_DEVICE` in stock 580.178.04
+/// (`[D]` `_nv000275rm` `0x2a9d75: cmp $0x100,%r15d; je 2aa1c1` -> `NV_ERR_INVALID_STATE`).
+const VOLT_DEVICE_MAX_ENTRIES: u32 = 256;
+
 /// `NV2080_CTRL_VOLT_VOLT_DOMAIN_LOGIC` (`[D]` `_nv060958rm`).
 const VOLT_DOMAIN_LOGIC: u8 = 1;
 
@@ -1594,8 +1598,10 @@ const fn volt_domain_from_idx(hal: u8, idx: u8) -> u8 {
 /// to compute `voltStepuV` (`_nv060679rm` `0x9d0ba7..0x9d0bb3`: `sorted[1] - sorted[0]`).
 ///
 /// Rejects configurations with fewer than two reachable PWM entries in `[min_uv, max_uv]`
-/// (where stock `_nv060679rm` leaves `voltStepuV == 0`) or sub-1-µV average step size,
-/// avoiding synthetic single-point fallbacks that could exceed `|scale_uv|`.
+/// (where stock `_nv060679rm` leaves `voltStepuV == 0`), more than `VOLT_DEVICE_MAX_ENTRIES`
+/// (`256`) in-range entries (`_nv000275rm` `0x2a9d75` -> `NV_ERR_INVALID_STATE`), or
+/// sub-1-µV average step size, avoiding synthetic single-point fallbacks that could exceed
+/// `|scale_uv|`.
 fn volt_pwm_step_uv(
     raw_period: u32,
     base_uv: i32,
@@ -1623,6 +1629,9 @@ fn volt_pwm_step_uv(
     loop {
         let uv_i64 = base_i64 + (i64::from(k) * scale_i64) / period_i64;
         if (min_i64..=max_i64).contains(&uv_i64) {
+            if count == VOLT_DEVICE_MAX_ENTRIES {
+                return None;
+            }
             let uv = uv_i64 as u32;
             if scale_uv > 0 {
                 if count == 0 {
@@ -1654,8 +1663,8 @@ fn volt_pwm_step_uv(
 /// Returns `None` on short or truncated BIT `'P'` tokens (`< 0x74` bytes, `_nv037435rm`),
 /// missing or truncated tables, unsupported table versions, invalid HAL/domain mappings,
 /// duplicate or conflicting `LOGIC` default devices (`_nv016645rm`), zero or out-of-range
-/// PWM periods (`_nv000275rm` / `_nv051645rm`), fewer than two reachable voltages in
-/// `[volt_min_uv, volt_max_uv]` (where `_nv060679rm` yields `voltStepuV == 0`), or failed
+/// PWM periods (`_nv000275rm` / `_nv051645rm`), fewer than two or more than 256 reachable
+/// voltages in `[volt_min_uv, volt_max_uv]` (`_nv000275rm` / `_nv060679rm`), or failed
 /// PWM device sanity checks (`_nv060676rm` / `_nv016580rm`).
 pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
     let (rail_ver, rail_hdr4, rails) = volt_table(vb, 0x68)?;
@@ -1674,18 +1683,22 @@ pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
         if dev_type != 1 && dev_type != 2 {
             continue;
         }
-        if volt_domain_from_idx(hal, rec[1]) != VOLT_DOMAIN_LOGIC {
-            continue;
-        }
-        // `_nv000275rm` (`0x2a9760`): VID devices (type 1) always register as DEFAULT
-        // (`op = 1`), conflicting with a PWM default device on the LOGIC rail.
-        if dev_type == 1 {
-            return None;
-        }
-        // `_nv000275rm` (`0x2a948c: cmp $0x3ffffff,%eax`): raw_op > 3 is invalid.
+        // `_nv000275rm` (`0x2a948c: cmp $0x3ffffff,%eax`): PWM `raw_op > 3` is invalid
+        // before domain filtering.
         let raw_op = rec[11];
-        if raw_op > 3 {
+        if dev_type == 2 && raw_op > 3 {
             return None;
+        }
+        // `_nv000275rm` (`0x2a99fc..0x2a9a1b`, `0x2a95c7..0x2a95e0`): domain 0 (`INVALID`
+        // for this HAL) fails with `NV_ERR_INVALID_STATE`; VID (`dev_type == 1`) additionally
+        // accepts only domains `1` (LOGIC, which conflicts with PWM default below) and `2`
+        // (SRAM), rejecting domain `3` (`0x2a9de8`). Valid non-LOGIC entries are skipped.
+        let domain = volt_domain_from_idx(hal, rec[1]);
+        if domain == 0 || (dev_type == 1 && domain != 2) {
+            return None;
+        }
+        if domain != VOLT_DOMAIN_LOGIC {
+            continue;
         }
         if raw_op != 0 {
             continue;

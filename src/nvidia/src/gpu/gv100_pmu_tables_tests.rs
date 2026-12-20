@@ -886,13 +886,69 @@ fn parse_volt_config_decodes_v1_v2_hal_slopes_stride_and_extended_rom() {
             (132, 600_090, 674_390, 5_109, false),
         ),
         (
-            "max_period_0xfff",
+            "max_period_0xfff_stride16_lo_cut_pos",
+            |s| {
+                s.freq_hz = 26_368; // period=4095, stride=16: k=0..=4080 + tail 4095 (257 total)
+                s.stride = 16;
+                s.min_uv = 300_001; // excludes k=0 -> 256 in-range
+                s.max_uv = 1_300_000;
+            },
+            (0x0fff, 300_000, 1_000_000, 3_907, false),
+        ),
+        (
+            "max_period_0xfff_stride16_hi_cut_neg",
+            |s| {
+                s.freq_hz = 26_368; // period=4095, stride=16: excludes k=0 (1_300_000), keeps tail 4095
+                s.base_raw24 = 1_300_000;
+                s.scale_raw24 = (-1_000_000i32 as u32) & 0x003f_ffff;
+                s.stride = 16;
+                s.min_uv = 300_000;
+                s.max_uv = 1_299_999; // 256 in-range; k=4080->303_664, k=4095->300_000 => 3_664
+            },
+            (0x0fff, 1_300_000, -1_000_000, 3_664, true),
+        ),
+        (
+            "max_period_0xfff_stride16_lo_cut_neg",
             |s| {
                 s.freq_hz = 26_368;
+                s.base_raw24 = 1_300_000;
+                s.scale_raw24 = (-1_000_000i32 as u32) & 0x003f_ffff;
+                s.stride = 16;
+                s.min_uv = 300_001; // excludes clamped tail k=4095 -> 256 in-range
+                s.max_uv = 1_300_000;
+            },
+            (0x0fff, 1_300_000, -1_000_000, 3_907, true),
+        ),
+        (
+            "cap256_period255_full",
+            |s| {
+                s.freq_hz = 422_000; // 108_000_000 / 422_000 = 255 -> k=0..=255 (256 entries)
                 s.min_uv = 300_000;
                 s.max_uv = 1_300_000;
             },
-            (0x0fff, 300_000, 1_000_000, 244, false),
+            (255, 300_000, 1_000_000, 3_921, false),
+        ),
+        (
+            "cap256_pos_in_range_only",
+            |s| {
+                s.freq_hz = 360_000; // period=300 (301 total steps); k=20..=275 => 256 in-range
+                s.base_raw24 = 500_000;
+                s.scale_raw24 = 300_000;
+                s.min_uv = 520_000;
+                s.max_uv = 775_000;
+            },
+            (300, 500_000, 300_000, 1_000, false),
+        ),
+        (
+            "cap256_neg_in_range_only",
+            |s| {
+                s.freq_hz = 360_000; // period=300 (301 total steps); k=20..=275 => 256 in-range
+                s.base_raw24 = 800_000;
+                s.scale_raw24 = (-300_000i32 as u32) & 0x003f_ffff;
+                s.min_uv = 525_000;
+                s.max_uv = 780_000;
+            },
+            (300, 800_000, -300_000, 1_000, true),
         ),
         (
             "max_freq_24bit_period6",
@@ -1055,6 +1111,39 @@ fn parse_volt_config_rejects_invalid_truncated_and_mutated_tables() {
             s.base_raw24 = 750_000;
             s.stride = 255;
         }),
+        ("cap257_tail_pos_period_0xfff", |s| {
+            s.freq_hz = 26_368;
+            s.stride = 16;
+            s.min_uv = 300_000;
+            s.max_uv = 1_300_000; // clamped k=4095 is the 257th in-range entry
+        }),
+        ("cap257_tail_neg_period_0xfff", |s| {
+            s.freq_hz = 26_368;
+            s.base_raw24 = 1_300_000;
+            s.scale_raw24 = (-1_000_000i32 as u32) & 0x003f_ffff;
+            s.stride = 16;
+            s.min_uv = 300_000;
+            s.max_uv = 1_300_000; // clamped k=4095 is the 257th in-range entry
+        }),
+        ("cap257_period256_full", |s| {
+            s.freq_hz = 421_875; // 108_000_000 / 421_875 = 256 -> k=0..=256 (257 entries)
+            s.min_uv = 300_000;
+            s.max_uv = 1_300_000;
+        }),
+        ("cap257_pos", |s| {
+            s.freq_hz = 360_000;
+            s.base_raw24 = 500_000;
+            s.scale_raw24 = 300_000;
+            s.min_uv = 520_000;
+            s.max_uv = 776_000; // k=20..=276 -> 257 in-range entries
+        }),
+        ("cap257_neg", |s| {
+            s.freq_hz = 360_000;
+            s.base_raw24 = 800_000;
+            s.scale_raw24 = (-300_000i32 as u32) & 0x003f_ffff;
+            s.min_uv = 524_000;
+            s.max_uv = 780_000; // k=20..=276 -> 257 in-range entries
+        }),
     ];
     for &(name, mutate) in bad_specs {
         let mut spec = d;
@@ -1074,6 +1163,90 @@ fn parse_volt_config_rejects_invalid_truncated_and_mutated_tables() {
             true,
         );
         assert!(parse_volt(&r).is_none());
+    }
+
+    // Invalid trailing domain_idx (mapped to 0) or PWM raw_op > 3 after a valid LOGIC default
+    // at slot 0 must fail (missing default cannot mask the error); valid non-LOGIC domain 1
+    // under dual HAL 1/2 succeeds as control.
+    for rail_hdr in [[0x10u8, 5, 7, 1, 0], [0x20, 5, 17, 1, 0]] {
+        for bad_idx in [1u8, 2, 255] {
+            for dev_type in [1u8, 2] {
+                let trailing = VoltDevSpec {
+                    dev_type,
+                    domain_idx: bad_idx,
+                    ..d
+                };
+                let r = volt_rom(
+                    0x74,
+                    rail_hdr,
+                    &[718_750],
+                    [0x10, 4, 24, 2],
+                    &[d, trailing],
+                    true,
+                );
+                assert!(
+                    parse_volt(&r).is_none(),
+                    "single HAL {rail_hdr:?} trailing type={dev_type} domain_idx={bad_idx}"
+                );
+            }
+        }
+    }
+    for (rail_hdr, boot_uvs) in [
+        ([0x11u8, 5, 13, 2, 1], &[718_750u32, 850_000][..]),
+        ([0x21, 5, 31, 2, 1], &[718_750, 850_000]),
+    ] {
+        let valid_non_logic = VoltDevSpec { domain_idx: 1, ..d };
+        let ok_rom = volt_rom(
+            0x74,
+            rail_hdr,
+            boot_uvs,
+            [0x10, 4, 24, 2],
+            &[d, valid_non_logic],
+            true,
+        );
+        assert_eq!(parse_volt(&ok_rom).unwrap().default_pwm_dev_idx, 0);
+        // VID (type 1) on domain_idx=1: valid on HAL 1 (SRAM=2), rejected on HAL 2 (MSVDD=3).
+        let vid_non_logic = VoltDevSpec {
+            dev_type: 1,
+            domain_idx: 1,
+            ..d
+        };
+        let vid_rom = volt_rom(
+            0x74,
+            rail_hdr,
+            boot_uvs,
+            [0x10, 4, 24, 2],
+            &[d, vid_non_logic],
+            true,
+        );
+        assert_eq!(parse_volt(&vid_rom).is_some(), rail_hdr[0] == 0x11);
+        for trailing in [
+            VoltDevSpec { domain_idx: 2, ..d },
+            VoltDevSpec {
+                domain_idx: 255,
+                ..d
+            },
+            VoltDevSpec {
+                domain_idx: 1,
+                raw_op: 4,
+                ..d
+            },
+        ] {
+            let r = volt_rom(
+                0x74,
+                rail_hdr,
+                boot_uvs,
+                [0x10, 4, 24, 2],
+                &[d, trailing],
+                true,
+            );
+            assert!(
+                parse_volt(&r).is_none(),
+                "dual HAL {rail_hdr:?} trailing domain={} op={}",
+                trailing.domain_idx,
+                trailing.raw_op
+            );
+        }
     }
 
     // Real mutation fuzz over valid v1/v2 fixtures: retains valid controls, mutates both
