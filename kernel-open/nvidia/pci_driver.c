@@ -38,6 +38,7 @@ extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
+extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
@@ -208,6 +209,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * runtime-suspended GPUs still preserve direct_complete. */
     dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_SMART_PREPARE);
 #endif
+    /* Runtime PM stays off: probe keeps local_pci_probe's usage reference and never
+     * allows runtime PM. A runtime suspend forgets the client heap zero, so
+     * enabling RTD3 would re-zero the whole heap (~95 GiB on GB202) per resume. */
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
     error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0);
     if (error < 0)
@@ -592,6 +596,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     if (decision < 0)
         return -EIO;
     if (decision == 0) {
+        nv_rs_gpu_pm_forget_heap_zero(gpu_id);
         if (action == NV_RS_PM_ACTION_STANDBY && nv_rs_pci_save_state_master_disabled(pdev)) {
             nv_rs_pm_do_resume(dev);
             return -EIO;
@@ -1243,6 +1248,8 @@ int nv_rs_pci_driver_register(void)
     nv_rs_acpi_power_init();
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
+        nv_rs_gsp_clk_override_exit();
+        nv_rs_laptop_tgp_exit();
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
@@ -1254,11 +1261,14 @@ int nv_rs_pci_driver_register(void)
     if (error) {
         nv_rs_rmapi_stop_backing_reclaim();
         pci_unregister_driver(&nv_rs_driver);
+        nv_rs_gsp_clk_override_exit();
+        nv_rs_laptop_tgp_exit();
         nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
         nv_rs_gpu_owner_queue_destroy();
+        nv_rs_pci_ro_exit();
     }
     return error;
 }
@@ -1267,6 +1277,8 @@ void nv_rs_pci_driver_unregister(void)
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+    nv_rs_gsp_clk_override_exit();
+    nv_rs_laptop_tgp_exit();
     nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();
@@ -1277,4 +1289,5 @@ void nv_rs_pci_driver_unregister(void)
      * removed die keeps the pin until host reboot). PCI DMA also pins the module
      * until the function is unbound and any retained DMA drains or disconnects. */
     nv_rs_gpu_owner_queue_destroy();
+    nv_rs_pci_ro_exit();
 }

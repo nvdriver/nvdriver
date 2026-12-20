@@ -592,7 +592,7 @@ pub fn default_auto_driver_version(
     }
     match gsp_abi {
         crate::gpu::gsp_rpc::GspAbiVersion::R580 => PRE_GSP_AUTO_DRIVER_VERSION,
-        crate::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
+        crate::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.85.02",
     }
 }
 
@@ -1065,6 +1065,8 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     }
     // 0x12b (`NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`, 8348 bytes): fill busPeerIds (+0x9c)
     // and busEgmPeerIds (+0x109c) with BUS_INVALID_PEER (0xffffffff), except valid peer pairs.
+    // In _nv000117rm [A] the row end advances by the requested gpuCount (0x912e9).
+    // MAX_GPUS sizes the buffer, while each row has only raw_count entries.
     if params.len() >= 8348 {
         for off in (0x9c..8348).step_by(4) {
             put(params, off, INVALID_ID);
@@ -1078,7 +1080,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                         && (system.has_reciprocal_nvlink(id_a, id_b)
                             || system.pcie_p2p_allowed(id_a, id_b))
                     {
-                        put(params, 0x9c + 4 * (a * MAX_GPUS + b), 0);
+                        put(params, 0x9c + 4 * (a * raw_count + b), 0);
                     }
                 }
             }
@@ -1896,6 +1898,16 @@ pub(crate) mod tests {
             &[0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0]
         );
 
+        // 0x12b packs the peer IDs by gpuCount. Both directions must be in the
+        // first four slots, with no extra IDs in the unused tail or EGM table.
+        let mut ext = [0u8; 8348];
+        ext[..0x84].copy_from_slice(&buf[..0x84]);
+        assert_eq!(p2p_get_caps_v2(&TwoGpus, &mut ext), status::OK);
+        assert_eq!(get(&ext, 0x9c), INVALID_ID);
+        assert_eq!(get(&ext, 0x9c + 4), 0);
+        assert_eq!(get(&ext, 0x9c + 8), 0);
+        assert!(ext[0x9c + 12..].iter().all(|&byte| byte == 0xff));
+
         // Matrix query (0x13a)
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);
@@ -2004,6 +2016,7 @@ pub(crate) mod tests {
         assert_eq!(get(&buf, 0x84), 0);
         assert_eq!(buf[0x90], 5);
         assert_eq!(get(&buf, 0x9c + 4), INVALID_ID);
+        assert_eq!(get(&buf, 0x9c + 8), INVALID_ID);
 
         let mut mat = [0u8; 1352];
         put(&mut mat, 0, 2);
@@ -2026,6 +2039,7 @@ pub(crate) mod tests {
         );
         assert_eq!(get(&buf, 0x84), 0x1b);
         assert_eq!(get(&buf, 0x9c + 4), 0);
+        assert_eq!(get(&buf, 0x9c + 8), 0);
     }
 
     #[test]
@@ -2269,6 +2283,52 @@ pub(crate) mod tests {
         store.set_override(b"620.73.04");
         assert!(!store.prefer_pre_gsp_auto_default());
         assert_eq!(read(&store), b"620.73.04");
+    }
+
+    /// The 620.85.02 userspace version negotiates in permissive and strict modes.
+    #[test]
+    fn latest_620_85_02_release_negotiates() {
+        use nv_rs_abi::{RmApiVersion, Wire};
+        assert!(
+            is_valid_version_bytes(b"620.85.02"),
+            "620.85.02 must be accepted"
+        );
+        for valid in [&b"620.85.02"[..], b"620.85", b"620.100.07"] {
+            assert!(is_valid_version_bytes(valid), "expected valid: {:?}", valid);
+        }
+        let store = VersionStore::new();
+        store.set_strict_check(false);
+        store.set_auto_mode(true);
+        store.set_override(b"620.85.02");
+        for ver in [&b"620.85.02"[..], b"570.124.06"] {
+            for cmd in [0u32, u32::from(b'1')] {
+                let mut buf = make_version_ioctl(cmd, ver);
+                let rc = store.perform_version_check(&mut buf, None, |_| true);
+                assert_eq!(rc, 0);
+                let dec = RmApiVersion::decode(&buf).unwrap();
+                assert_eq!(dec.reply, 1);
+                assert_eq!(read_cstr(&dec.version_string), ver);
+                let mut v2 = [0u8; 1032];
+                assert_eq!(
+                    build_version_v2_with_version(&mut v2, &store, Some(ver)),
+                    status::OK
+                );
+                assert_eq!(read_cstr(&v2[..256]), ver);
+            }
+        }
+        // A driver pinned to 620.85.02 must refuse a strict client from another line and
+        // accept the same release in strict mode.
+        let strict = VersionStore::new();
+        strict.set_strict_check(true);
+        strict.set_auto_mode(false);
+        strict.set_override(b"620.85.02");
+        let mut mismatch = make_version_ioctl(0, b"620.73.04");
+        assert_eq!(
+            strict.perform_version_check(&mut mismatch, None, |_| true),
+            -22
+        );
+        let mut exact = make_version_ioctl(0, b"620.85.02");
+        assert_eq!(strict.perform_version_check(&mut exact, None, |_| true), 0);
     }
 
     #[test]
@@ -2549,7 +2609,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             default_auto_driver_version(false, GspAbiVersion::R620),
-            b"620.73.04"
+            b"620.85.02"
         );
         assert_eq!(
             default_auto_driver_version(false, GspAbiVersion::R580),

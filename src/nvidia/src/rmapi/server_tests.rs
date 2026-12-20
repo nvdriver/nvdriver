@@ -843,7 +843,7 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     for cmd in [
         0x0080_1401,
         0x0080_1402,
-        0x2080_8165,
+        0x0080_180d,
         0x2080_183c,
         0x2080_0195,
         0x2080_01a3,
@@ -858,6 +858,10 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
         0,
         "0x208001a3 has no ROUTE_TO_PHYSICAL"
     );
+    // DMA_GET_CAPS is a CPU-RM control too (`_nv022162rm`): stock answers 0x19 on AD106M, GSP-RM 0x18
+    assert_eq!(control_info(0x0080_180d).unwrap().flags & 0x40, 0);
+    assert_eq!(control_info(0x2080_8165).unwrap().flags & 0x40, 0x40);
+    assert!(!gsp_host_side_control(0x2080_8165));
     assert!(!gsp_host_side_control(0x2080_1303));
     assert!(!gsp_host_side_control(0x90e6_0102));
 
@@ -868,14 +872,7 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
         destroyed: Vec::new(),
     };
     let mine = client_for(&mut node.server, &mut objects, &CALLER);
-    for host_cmd in [
-        0x0080_1401,
-        0x0080_1402,
-        0x2080_8165,
-        0x2080_183c,
-        0x2080_0195,
-        0x2080_01a3,
-    ] {
+    for host_cmd in GSP_HOST_SIDE_CONTROLS {
         let top = escape_top(&[mine, 0xcaf0_0001, host_cmd, 0, 0, 0, 0, 0]);
         assert!(
             !node.gsp_forward_allowed(&CALLER, 0x2a, &top),
@@ -884,22 +881,368 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     }
     let normal_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
     assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &normal_top));
+    let route_to_physical_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &route_to_physical_top));
+    assert!(escape_forwards_flat(
+        GspAbiVersion::R580,
+        0x2a,
+        &route_to_physical_top
+    ));
     let short_top = escape_top(&[mine, 0xcaf0_0001]);
     assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &short_top));
 
-    // Under Gmc, GSS-legacy 0x2080_8165 (bit 15 set) remains GSP-RM-owned and must still forward,
-    // while non-GSS-legacy host-side controls (e.g. 0x2080_01a3) stay host-only.
-    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
-    let gss_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
-    let fabric_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_01a3, 0, 0, 0, 0, 0]);
-    let gss_allowed = node.gsp_forward_allowed(&CALLER, 0x2a, &gss_top);
-    let fabric_allowed = node.gsp_forward_allowed(&CALLER, 0x2a, &fabric_top);
-    crate::rmapi::abi::set_thread_override(None);
-    assert!(
-        gss_allowed,
-        "0x2080_8165 is GSS-legacy under Gmc and must still forward to GSP-RM"
+    // Under Gmc every host-side control stays host-only, and GSS-legacy 0x2080_8165 (bit 15 set,
+    // ROUTE_TO_PHYSICAL in 580.178.04) forwards to GSP-RM. Both forwarder checks (ioctl ownership and
+    // the flat check the modeset escape also takes) must agree.
+    use crate::gpu::{gsp_pointer_controls::escape_forwards_flat, gsp_rpc::GspAbiVersion};
+    use crate::rmapi::abi::{self, Abi};
+    abi::set_thread_override(Some(Abi::Gmc));
+    let got = GSP_HOST_SIDE_CONTROLS.map(|cmd| {
+        let top = escape_top(&[mine, 0xcaf0_0001, cmd, 0, 0, 0, 0, 0]);
+        (
+            cmd,
+            node.gsp_forward_allowed(&CALLER, 0x2a, &top),
+            escape_forwards_flat(GspAbiVersion::R580, 0x2a, &top),
+        )
+    });
+    let gss_legacy_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
+    let gss_legacy = (
+        node.gsp_forward_allowed(&CALLER, 0x2a, &gss_legacy_top),
+        escape_forwards_flat(GspAbiVersion::R580, 0x2a, &gss_legacy_top),
     );
-    assert!(!fabric_allowed, "0x2080_01a3 must stay host-side under Gmc");
+    abi::set_thread_override(None);
+    for (cmd, allowed, flat) in got {
+        assert!(!allowed, "{cmd:#x} gsp_forward_allowed");
+        assert_eq!(flat, allowed, "{cmd:#x} escape_forwards_flat");
+    }
+    assert_eq!(
+        gss_legacy,
+        (true, true),
+        "0x2080_8165 under Gmc must forward to GSP-RM"
+    );
+}
+
+/// A user may not take a client handle the driver uses outside this server.
+/// Stock registers its internal clients in its one server, so the same request gets
+/// INSERT_DUPLICATE_NAME there.
+#[test]
+fn internal_client_handles_are_reserved() {
+    let mut server = std::boxed::Box::new(Server::<8, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let alloc = |server: &mut Server<8, 64>, objects: &mut AnyClass, root: u32| {
+        let mut request = Alloc {
+            root,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let st = server.alloc(&CALLER, &mut request, false, &mut [], objects);
+        (st, request.new)
+    };
+    for reserved in [INTERNAL_CLIENT_GOLDEN, INTERNAL_CLIENT_MODESET_VRAM] {
+        assert_eq!(
+            alloc(&mut server, &mut objects, reserved).0,
+            status::INSERT_DUPLICATE_NAME,
+            "user took internal client {reserved:#x}"
+        );
+        assert!(!server.client_exists(reserved));
+        // the generator never hands one out either
+        assert_ne!(
+            reserved & !CLIENT_INDEX_MASK,
+            CLIENT_HANDLE_BASE,
+            "internal client {reserved:#x} is in the generated range"
+        );
+    }
+    // the rest of the stock internal base and generated handles still work (oracle parity)
+    assert_eq!(alloc(&mut server, &mut objects, 0xc1e0_0000).0, status::OK);
+    let (st, generated) = alloc(&mut server, &mut objects, 0);
+    assert_eq!(st, status::OK);
+    assert_eq!(generated & !CLIENT_INDEX_MASK, CLIENT_HANDLE_BASE);
+}
+
+/// Counts the controls that reach the object layer.
+struct Reached(u32);
+impl Objects for Reached {
+    fn construct(
+        &mut self,
+        _: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        _: &Scope,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        self.0 += 1;
+        status::OK
+    }
+}
+
+fn alloc_as<O: Objects>(
+    server: &mut Server<4, 64>,
+    objects: &mut O,
+    who: &Caller,
+    (root, parent, handle, class): (u32, u32, u32, u32),
+    params: &mut [u8],
+) -> (NvStatus, u32) {
+    let mut request = Alloc {
+        root,
+        parent,
+        new: handle,
+        class,
+        flags: 0,
+    };
+    let pointer = !params.is_empty();
+    let st = server.alloc(who, &mut request, pointer, params, objects);
+    (st, request.new)
+}
+
+/// A client of `who` with device 0x100 and subdevice 0x101.
+fn subdevice_tree<O: Objects>(server: &mut Server<4, 64>, objects: &mut O, who: &Caller) -> u32 {
+    let (st, root) = alloc_as(server, objects, who, (0, 0, 0, 0x41), &mut []);
+    assert_eq!(st, status::OK);
+    for (parent, handle, class) in [(root, 0x100, 0x80), (0x100, 0x101, 0x2080)] {
+        let size = resources::parameter_size(class, true).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let (st, _) = alloc_as(
+            server,
+            objects,
+            who,
+            (root, parent, handle, class),
+            &mut params,
+        );
+        assert_eq!(st, status::OK, "{handle:#x}");
+    }
+    root
+}
+
+fn subdevice_control<O: Objects>(
+    server: &mut Server<4, 64>,
+    objects: &mut O,
+    who: &Caller,
+    root: u32,
+    cmd: u32,
+    size: usize,
+) -> NvStatus {
+    let control = Control {
+        client: root,
+        object: 0x101,
+        cmd,
+        flags: 0,
+        params_size: size as u32,
+        pointer_nonnull: true,
+    };
+    server.control(
+        who,
+        &control,
+        &mut std::vec![0u8; size],
+        &EMPTY,
+        objects,
+        &mut UserWrites::default(),
+    )
+}
+
+// The native control path applies the RMCTRL flags (`rmControlValidateClientPrivilegeAccess`):
+// 0x2080012b PROMOTE_CTX is PRIVILEGED (0x10244) and 0x2080012c EVICT_CTX is kernel-only (0x1c240).
+#[test]
+fn native_control_refuses_privileged_and_kernel_only_controls_to_users() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    for (cmd, size) in [(0x2080_012b, 560), (0x2080_012c, 20)] {
+        assert_eq!(
+            subdevice_control(&mut server, &mut objects, &CALLER, root, cmd, size),
+            status::INSUFFICIENT_PERMISSIONS,
+            "{cmd:#x}"
+        );
+    }
+    assert_eq!(objects.0, 0, "no refused control reaches the object layer");
+}
+
+#[test]
+fn native_control_returns_not_supported_for_an_internal_method() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    // This method's only flag is INTERNAL (0x80).
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &CALLER, root, 0x2080_0a02, 16),
+        status::NOT_SUPPORTED
+    );
+}
+
+#[test]
+fn native_control_keeps_non_privileged_admin_and_kernel_controls() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    // NON_PRIVILEGED (0x48) for a user.
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &CALLER, root, 0x2080_0112, 12),
+        status::OK
+    );
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    // PRIVILEGED for an administrator.
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &admin, root, 0x2080_012b, 560),
+        status::OK
+    );
+    assert_eq!(objects.0, 2);
+}
+
+// A control with an access right (RS_ACCESS_NICE, 0x2) needs admin, as in the GSP route `validate`.
+// 0x20801115 has flags 0x68 (NON_PRIVILEGED) and access right 2.
+#[test]
+fn native_control_refuses_access_right_controls_to_users() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &CALLER, root, 0x2080_1115, 8),
+        status::INSUFFICIENT_PERMISSIONS
+    );
+    assert_eq!(objects.0, 0);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &admin, root, 0x2080_1115, 8),
+        status::OK
+    );
+    assert_eq!(objects.0, 1);
+}
+
+// SET_INTERLEAVE_LEVEL (access right 2) is gated by the kernel adapter (`on_interleave_request`), not here.
+#[test]
+fn native_control_leaves_interleave_level_to_the_kernel_gate() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let size = resources::parameter_size(0xa06c, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (root, 0x100, 0x200, 0xa06c),
+        &mut params,
+    );
+    assert_eq!(st, status::OK);
+    let control = Control {
+        client: root,
+        object: 0x200,
+        cmd: 0xa06c_0107,
+        flags: 0,
+        params_size: 4,
+        pointer_nonnull: true,
+    };
+    let st = server.control(
+        &CALLER,
+        &control,
+        &mut [2, 0, 0, 0],
+        &EMPTY,
+        &mut objects,
+        &mut UserWrites::default(),
+    );
+    assert_eq!(st, status::OK);
+    assert_eq!(objects.0, 1);
+}
+
+// `ksmdbgssnConstruct_IMPL` (CPU-RM): the debugged client and its 3D object must exist and the
+// caller needs debug rights on the object. A user may not attach a debugger to another user's object.
+#[test]
+fn debugger_alloc_refuses_a_foreign_app_client() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let victim_caller = Caller { owner: 8, ..CALLER };
+    let victim = subdevice_tree(&mut server, &mut objects, &victim_caller);
+    let attacker = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let mut params = [0u8; 12];
+    params[4..8].copy_from_slice(&victim.to_le_bytes());
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (attacker, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::INSUFFICIENT_PERMISSIONS);
+    assert!(server.object(attacker, 0x200).is_none());
+    // A target object that does not exist under the app client.
+    params[4..8].copy_from_slice(&attacker.to_le_bytes());
+    params[8..12].copy_from_slice(&0x999u32.to_le_bytes());
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (attacker, 0x100, 0x201, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::INVALID_OBJECT_PARENT);
+}
+
+#[test]
+fn debugger_alloc_returns_invalid_client_for_a_missing_app_client() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let mut params = [0u8; 12];
+    params[4..8].copy_from_slice(&(root + 1).to_le_bytes());
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (root, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::INVALID_CLIENT);
+}
+
+#[test]
+fn debugger_alloc_keeps_own_client_and_admin() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let victim_caller = Caller { owner: 8, ..CALLER };
+    let victim = subdevice_tree(&mut server, &mut objects, &victim_caller);
+    let own = subdevice_tree(&mut server, &mut objects, &CALLER);
+    // hAppClient 0 names the caller's own client.
+    let mut params = [0u8; 12];
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (own, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::OK);
+    params[4..8].copy_from_slice(&victim.to_le_bytes());
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &admin,
+        (own, 0x100, 0x201, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::OK);
 }
 
 #[test]
@@ -1346,4 +1689,370 @@ fn lce_shim_info_needs_no_administrator_under_the_580_interface_only() {
     set_thread_override(Some(Abi::Gmc));
     assert!(!unprivileged_since_r615(LCE_SHIM_INFO));
     set_thread_override(None);
+}
+
+#[test]
+fn resource_nesting_bound_rejects_excess_depth_and_preserves_descendant_first_destruction() {
+    let mut server: Server<4, 32> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let client = client(&mut server, &mut objects);
+
+    // Nest `NV01_EVENT` (`0x05`, `any_parent: true`, 24-byte required params) down to
+    // `MAX_RESOURCE_DEPTH` (depth 1..=8).
+    let mut handles = Vec::new();
+    let mut parent = client;
+    let mut params = [0u8; 24];
+    for depth in 1..=MAX_RESOURCE_DEPTH {
+        let mut req = Alloc {
+            root: client,
+            parent,
+            new: 0x5000 + u32::from(depth),
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut req, true, &mut params, &mut objects),
+            status::OK,
+            "depth {depth} must be allowed"
+        );
+        handles.push(req.new);
+        parent = req.new;
+    }
+
+    // Attempting depth MAX_RESOURCE_DEPTH + 1 must fail with INVALID_OBJECT_PARENT on every
+    // insertion path (`alloc`, `dup_resource`, `import_resource`, `alloc_internal_resource`,
+    // `insert_gsp_mirror`).
+    let mut too_deep = Alloc {
+        root: client,
+        parent,
+        new: 0x5100,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut too_deep, true, &mut params, &mut objects),
+        status::INVALID_OBJECT_PARENT
+    );
+    let mut dup_h = 0x5101;
+    assert_eq!(
+        server.dup_resource(&CALLER, client, parent, &mut dup_h, client, handles[0]),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    let mut imp_h = 0x5102;
+    assert_eq!(
+        server.import_resource(&CALLER, client, parent, &mut imp_h, 0x05, 0xa4ecfc, false),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    let mut int_h = 0x5103;
+    assert_eq!(
+        server.alloc_internal_resource(client, parent, &mut int_h, 0x05),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    assert_eq!(
+        server.insert_gsp_mirror(&CALLER, client, parent, 0x5104, 0x05),
+        status::INVALID_OBJECT_PARENT
+    );
+
+    // Freeing the client must destroy every descendant strictly before its ancestor, then client,
+    // leaving no resources behind.
+    let freed = server.free(&CALLER, client, client, &mut objects);
+    assert_eq!(freed.status, status::OK);
+    assert!(freed.client);
+    let mut expected: Vec<u32> = handles.iter().copied().rev().collect();
+    expected.push(client);
+    assert_eq!(objects.destroyed, expected);
+    assert!(
+        handles.iter().all(|&h| server.object(client, h).is_none()),
+        "all nested handles must be removed on client free"
+    );
+
+    // Static invariant: every non-`any_parent` class hierarchy across all compiled-in tables
+    // (including any component not reachable from a root descriptor) is acyclic and stays within
+    // MAX_RESOURCE_DEPTH < MAX_WALK_DEPTH.
+    fn check_table_depth_bounded(table: &[ResourceDescriptor]) -> Result<u8, u32> {
+        let mut children: std::collections::BTreeMap<u32, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        let mut all_nodes: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for d in table {
+            if d.any_parent {
+                continue;
+            }
+            all_nodes.insert(d.internal_class);
+            for &p in d.parents {
+                all_nodes.insert(p);
+                children.entry(p).or_default().push(d.internal_class);
+            }
+        }
+        fn max_depth(
+            node: u32,
+            children: &std::collections::BTreeMap<u32, Vec<u32>>,
+            visiting: &mut Vec<u32>,
+            memo: &mut std::collections::BTreeMap<u32, u8>,
+        ) -> Result<u8, u32> {
+            if visiting.contains(&node) {
+                return Err(node);
+            }
+            if let Some(&cached) = memo.get(&node) {
+                return Ok(cached);
+            }
+            visiting.push(node);
+            let mut best = 0u8;
+            if let Some(nexts) = children.get(&node) {
+                for &ch in nexts {
+                    let sub = 1u8.saturating_add(max_depth(ch, children, visiting, memo)?);
+                    if sub > best {
+                        best = sub;
+                    }
+                }
+            }
+            visiting.pop();
+            memo.insert(node, best);
+            Ok(best)
+        }
+        let mut visiting = Vec::new();
+        let mut memo = std::collections::BTreeMap::new();
+        let mut worst = 0u8;
+        for &node in &all_nodes {
+            let d = max_depth(node, &children, &mut visiting, &mut memo)?;
+            if d > worst {
+                worst = d;
+            }
+        }
+        Ok(worst)
+    }
+
+    // Negative control: a cycle disconnected from all root descriptors must be caught.
+    const DISCONNECTED_CYCLE: [ResourceDescriptor; 2] = [
+        ResourceDescriptor {
+            class: 0xffe0,
+            internal_class: 0xffe0,
+            parameter_size: 0,
+            required: false,
+            multi_instance: true,
+            any_parent: false,
+            flags: 0,
+            free_priority: 0,
+            required_rights_count: 0,
+            parents: &[0xffe1],
+            class_info_symbol: "cycle_a",
+        },
+        ResourceDescriptor {
+            class: 0xffe1,
+            internal_class: 0xffe1,
+            parameter_size: 0,
+            required: false,
+            multi_instance: true,
+            any_parent: false,
+            flags: 0,
+            free_priority: 0,
+            required_rights_count: 0,
+            parents: &[0xffe0],
+            class_info_symbol: "cycle_b",
+        },
+    ];
+    assert!(
+        check_table_depth_bounded(&DISCONNECTED_CYCLE).is_err(),
+        "disconnected cycle must be rejected"
+    );
+
+    let main_depth = check_table_depth_bounded(&resources::RESOURCES)
+        .expect("580 resource table must be acyclic");
+    assert!(
+        main_depth <= MAX_RESOURCE_DEPTH && MAX_RESOURCE_DEPTH < MAX_WALK_DEPTH,
+        "580 resource table depth {main_depth} exceeds bound {MAX_RESOURCE_DEPTH}/{MAX_WALK_DEPTH}"
+    );
+    for profile in crate::profile::PROFILES {
+        let d = check_table_depth_bounded(profile.tables.resources)
+            .expect("profile resource table must be acyclic");
+        assert!(
+            d <= MAX_RESOURCE_DEPTH && MAX_RESOURCE_DEPTH < MAX_WALK_DEPTH,
+            "profile {} resource table depth {d} exceeds bound {MAX_RESOURCE_DEPTH}/{MAX_WALK_DEPTH}",
+            profile.version
+        );
+    }
+}
+
+#[test]
+fn constructor_internal_children_enforce_max_resource_depth() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        None,
+        UnderOuter,
+        ChainedUnderParent,
+    }
+    struct InternalSpawningAlloc {
+        mode: Mode,
+        spawned: Vec<u32>,
+        destroyed: Vec<u32>,
+    }
+    impl Objects for InternalSpawningAlloc {
+        fn construct(
+            &mut self,
+            object: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            scope: &Scope,
+        ) -> NvStatus {
+            match self.mode {
+                Mode::None => status::OK,
+                Mode::UnderOuter => {
+                    let Some(child) = (scope.internal)(object.handle, 0x05) else {
+                        return status::INSUFFICIENT_RESOURCES;
+                    };
+                    self.spawned.push(child);
+                    status::OK
+                }
+                Mode::ChainedUnderParent => {
+                    let Some(mid) = (scope.internal)(object.parent, 0x05) else {
+                        return status::INSUFFICIENT_RESOURCES;
+                    };
+                    let Some(leaf) = (scope.internal)(mid, 0x05) else {
+                        return status::INSUFFICIENT_RESOURCES;
+                    };
+                    self.spawned.push(mid);
+                    self.spawned.push(leaf);
+                    status::OK
+                }
+            }
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.destroyed.push(object.handle);
+        }
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::OK
+        }
+    }
+
+    let mut server: Server<4, 32> = Server::new();
+    let mut objects = InternalSpawningAlloc {
+        mode: Mode::None,
+        spawned: Vec::new(),
+        destroyed: Vec::new(),
+    };
+    let client = client(&mut server, &mut objects);
+    let mut params = [0u8; 24];
+
+    // Build a chain of depth 1..=7 (`chain[k]` is at depth `k + 1`).
+    let mut chain = Vec::new();
+    let mut parent = client;
+    for depth in 1..MAX_RESOURCE_DEPTH {
+        let mut req = Alloc {
+            root: client,
+            parent,
+            new: 0x6000 + u32::from(depth),
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut req, true, &mut params, &mut objects),
+            status::OK
+        );
+        chain.push(req.new);
+        parent = req.new;
+    }
+    let depth6 = chain[usize::from(MAX_RESOURCE_DEPTH - 3)];
+    let depth7 = chain[usize::from(MAX_RESOURCE_DEPTH - 2)];
+
+    // 1) Internal child under the outer resource:
+    //    - outer at depth 8 (parent at depth 7) -> internal child would be depth 9 -> rejected.
+    objects.mode = Mode::UnderOuter;
+    let mut over_deep_outer = Alloc {
+        root: client,
+        parent: depth7,
+        new: 0x6100,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(
+            &CALLER,
+            &mut over_deep_outer,
+            true,
+            &mut params,
+            &mut objects
+        ),
+        status::INVALID_OBJECT_PARENT
+    );
+    assert!(server.object(client, 0x6100).is_none());
+    assert!(objects.spawned.is_empty());
+
+    //    - outer at depth 7 (parent at depth 6) -> internal child at depth 8 -> accepted.
+    let mut exact_outer = Alloc {
+        root: client,
+        parent: depth6,
+        new: 0x6101,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut exact_outer, true, &mut params, &mut objects),
+        status::OK
+    );
+    let outer_child = objects.spawned.pop().expect("internal child created");
+    assert!(server.object(client, 0x6101).is_some());
+    assert!(server.object(client, outer_child).is_some());
+
+    // 2) Chained internal children (`mid` under `object.parent`, `leaf` under `mid`):
+    //    - parent at depth 7 -> `mid` depth 8, `leaf` would be depth 9 -> rejected with nothing
+    //      committed (neither outer nor `mid`).
+    objects.mode = Mode::ChainedUnderParent;
+    let count_before = server.resource_count();
+    let mut over_deep_chain = Alloc {
+        root: client,
+        parent: depth7,
+        new: 0x6200,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(
+            &CALLER,
+            &mut over_deep_chain,
+            true,
+            &mut params,
+            &mut objects
+        ),
+        status::INVALID_OBJECT_PARENT
+    );
+    assert!(server.object(client, 0x6200).is_none());
+    assert_eq!(server.resource_count(), count_before);
+    assert!(objects.spawned.is_empty());
+
+    //    - parent at depth 6 -> `mid` depth 7, `leaf` depth 8 -> accepted.
+    let mut exact_chain = Alloc {
+        root: client,
+        parent: depth6,
+        new: 0x6201,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut exact_chain, true, &mut params, &mut objects),
+        status::OK
+    );
+    assert_eq!(objects.spawned.len(), 2);
+    let mid = objects.spawned[0];
+    let leaf = objects.spawned[1];
+    assert!(server.object(client, 0x6201).is_some());
+    assert!(server.object(client, mid).is_some());
+    assert!(server.object(client, leaf).is_some());
+
+    // Client teardown destroys every internal descendant strictly before its ancestor.
+    let freed = server.free(&CALLER, client, client, &mut objects);
+    assert_eq!(freed.status, status::OK);
+    let pos = |h: u32| {
+        objects
+            .destroyed
+            .iter()
+            .position(|&x| x == h)
+            .expect("handle destroyed")
+    };
+    assert!(pos(outer_child) < pos(0x6101));
+    assert!(pos(0x6101) < pos(depth6));
+    assert!(pos(leaf) < pos(mid));
+    assert!(pos(mid) < pos(depth6));
+    assert!(pos(depth7) < pos(depth6));
+    assert!(pos(depth6) < pos(client));
 }
