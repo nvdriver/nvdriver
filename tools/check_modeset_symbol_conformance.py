@@ -428,8 +428,8 @@ def main() -> int:
     parser.add_argument(
         "--release",
         help=(
-            "release the bridge is built for (NV_RS_MODESET_RELEASE; default: "
-            "REFERENCE_DRIVER_VERSION of version.mk)"
+            "release the bridge must be built for (NV_RS_MODESET_RELEASE): checked against the "
+            "bridge's MODULE_VERSION, which is the release used (default: that version)"
         ),
     )
     parser.add_argument(
@@ -475,12 +475,25 @@ def main() -> int:
         if not p.exists():
             print(f"ERROR: missing stock module: {p}", file=sys.stderr)
             return 2
-    reference_version = args.release or read_reference_driver_version()
+    # The release the bridge was built for is the one it carries (NV_RS_MODESET_RELEASE as its MODULE_VERSION), not
+    # what the caller says: a `--release` that names another one is refused, so the report never vouches for a bridge
+    # of the other form (without CONFIG_MODVERSIONS no CRC would tell them apart).
+    bridge_version = run(modinfo_bin, "-F", "version", str(BRIDGE_KO)).strip()
+    if not bridge_version:
+        print(f"ERROR: the bridge {BRIDGE_KO} carries no version (MODULE_VERSION)", file=sys.stderr)
+        return 2
+    if args.release and bridge_version != args.release:
+        print(
+            f"ERROR: the bridge is built for {bridge_version} but --release names {args.release}",
+            file=sys.stderr,
+        )
+        return 2
+    reference_version = bridge_version
     stock_nvidia_version = run(modinfo_bin, "-F", "version", str(stock_nv_ko)).strip()
     stock_abi.require_stock_release(target, stock_nvidia_version)
-    if target is not None and args.release and not stock_abi.matches(target, args.release):
+    if target is not None and not stock_abi.matches(target, reference_version):
         print(
-            f"ERROR: the bridge is built for {args.release} but the target stock ABI is {target}",
+            f"ERROR: the bridge is built for {reference_version} but the target stock ABI is {target}",
             file=sys.stderr,
         )
         return 2

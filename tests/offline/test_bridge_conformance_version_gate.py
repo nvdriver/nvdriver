@@ -124,6 +124,8 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                     return str(tmp / "stock-drm.ko")
                 if args[1:] == ("-n", "nvidia"):
                     return str(tmp / "stock-nv.ko")
+                if args[1:3] == ("-F", "version") and args[3].endswith("bridge.ko"):
+                    return "580.178.04\n"
                 if args[1] == "-F" and args[2] == "version":
                     return "580.196.07\n"
                 raise AssertionError(f"unexpected run args: {args}")
@@ -207,8 +209,19 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
             expect_rc="ERROR: target stock ABI is 615.71.09 but the stock nvidia.ko is 615.80.02",
         )
 
+    def test_modeset_release_must_be_the_bridges_own(self) -> None:
+        """The release is read from the bridge (its MODULE_VERSION), not taken from `--release`: a 580-form bridge
+        checked as 615.71.09 against 615 stock modules is refused (exit 2) before any symbol is compared, also
+        without CONFIG_MODVERSIONS, where no CRC would tell the two forms apart. A bridge without a version is
+        refused too."""
+        ms = load_module("check_modeset_symbol_conformance", "tools/check_modeset_symbol_conformance.py")
+        for extra in ([], ["--target-stock-abi", "615.71.09"]):
+            with self.subTest(extra=extra):
+                self._run_615_modeset_check(ms, extra, bridge_version="580.178.04", expect_rc=2)
+        self._run_615_modeset_check(ms, [], bridge_version="", expect_rc=2)
+
     def _run_615_modeset_check(self, ms, extra: list[str], stock_version: str = "615.71.09",
-                               expect_rc: int | str = 0) -> None:
+                               expect_rc: int | str = 0, bridge_version: str = "615.71.09") -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers",
@@ -224,6 +237,8 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                     return str(tmp / "stock-drm.ko")
                 if args[1:] == ("-n", "nvidia"):
                     return str(tmp / "stock-nv.ko")
+                if args[1:3] == ("-F", "version") and args[3].endswith("bridge.ko"):
+                    return bridge_version + "\n"
                 if args[1] == "-F" and args[2] == "version":
                     return stock_version + "\n"
                 raise AssertionError(f"unexpected run args: {args}")
