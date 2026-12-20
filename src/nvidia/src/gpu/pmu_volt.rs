@@ -696,14 +696,19 @@ impl VerifiedRail {
     }
 
     /// Verifies two BAR0 `(pwm0, pwm1)` snapshots (for example before/after a PMU RPC,
-    /// or retained expected vs. live Phase 3 words) are both settled with identical
-    /// `(period, duty)` and agree with `pmu_uv` within strictly less than `scale.quantum_uv`.
+    /// or retained expected vs. live Phase 3 words) both decode as settled
+    /// ([`VID_PWM_TRIGGER`] clear) with matching 12-bit `(period, duty)`, and agree
+    /// with `pmu_uv` within strictly less than `scale.quantum_uv`.
     ///
-    /// Identical `(before_pwm, after_pwm)` readings prove only that the hardware did
-    /// not change between the two reads; they do not validate VBIOS configured period,
-    /// reachable duty membership, or rail bounds. For example, `(80, 36)` passed twice
-    /// verifies at `750,000 uV` even when VBIOS configured period `160` (`160/72`).
-    /// Never pass a measured pair as its own expected configuration.
+    /// Matching `(before_pwm, after_pwm)` inputs certify only equality of the two
+    /// decoded settled endpoints: they provide **no** proof of continuous hardware
+    /// stability, freshness, or exclusion of an intervening transition (such as
+    /// `160/72 -> 160/71 -> 160/72` or pending-to-settled between reads), and
+    /// retained expected vs. live inputs need not both be live hardware observations.
+    /// They also do not validate VBIOS configured period, reachable duty membership,
+    /// or rail bounds (for example `(80, 36)` passed twice verifies at `750,000 uV`
+    /// even when VBIOS configured period `160` (`160/72`)). Never pass a measured
+    /// pair as its own expected configuration.
     #[inline]
     pub const fn verify_stable(
         scale: PwmVoltScale,
@@ -1256,72 +1261,55 @@ mod verified_readback_tests {
         BOOT_VOLT_MAX_GPC_NDIV, MIN_SAFE_GPC_NDIV, VID_PWM_TRIGGER,
     };
 
-    fn legacy_vid_pwm_to_rail_uv(pwm0: u32, pwm1: u32) -> Option<u32> {
-        let fault = |v: u32| v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000;
-        if fault(pwm0) || fault(pwm1) {
-            return None;
-        }
-        let period = pwm0 & 0x0fff;
-        let duty = pwm1 & 0x0fff;
-        if period == 0 || duty == 0 || duty > period {
-            return None;
-        }
-        Some(300_000u32.saturating_add(duty.saturating_mul(1_000_000) / period))
-    }
-
     #[test]
     fn shared_predicates_match_legacy_decoders_and_preserve_66_pending_boot_caps() {
-        // Live PMU [500_000, 1_200_000] range parity with legacy kernel getter.
-        for uv in [
-            0,
-            499_999,
-            500_000,
-            718_750,
-            1_200_000,
-            1_200_001,
-            0xbad0_0000,
-            0xbadf_0000,
-            u32::MAX,
+        // Live PMU [500_000, 1_200_000] range boundaries.
+        for (uv, expected) in [
+            (0, false),
+            (499_999, false),
+            (500_000, true),
+            (718_750, true),
+            (1_200_000, true),
+            (1_200_001, false),
+            (0xbad0_0000, false),
+            (0xbadf_0000, false),
+            (u32::MAX, false),
+        ] {
+            assert_eq!(is_valid_pmu_live_volt_uv(uv), expected, "uv={uv:#x}");
+        }
+
+        // Frozen expected vectors for edge periods, trigger bits, and PRI fault words.
+        for (p0, p1, expected) in [
+            (0x0000, 0x0043, None),
+            (0x1000, 0x0043, None),
+            (0x00a0, 0x0000, None),
+            (0x00a0, 0x1000, None),
+            (0x00a0, 0x00a1, None),
+            (0x00a0, 0x00a1 | VID_PWM_TRIGGER, None),
+            (0x0001, 0x0001, Some(1_300_000)),
+            (0x0001, 0x0001 | VID_PWM_TRIGGER, Some(1_300_000)),
+            (0x0001, 0x0002, None),
+            (0x00a0, 0x0043, Some(718_750)),
+            (0x00a0, 0x0043 | VID_PWM_TRIGGER, Some(718_750)),
+            (0x00a0, 0x00a0, Some(1_300_000)),
+            (0x0fff, 0x0001, Some(300_244)),
+            (0x0fff, 0x0fff, Some(1_300_000)),
+            (0x0fff, 0x0fff | VID_PWM_TRIGGER, Some(1_300_000)),
+            (0xbad0_00a0, 0x0043, None),
+            (0xbadf_00a0, 0x0043 | VID_PWM_TRIGGER, None),
+            (0x00a0, 0xbad0_0043, None),
+            (0x00a0, 0xbadf_0043, None),
+            (u32::MAX, 0x0043, None),
+            (0x00a0, u32::MAX, None),
         ] {
             assert_eq!(
-                is_valid_pmu_live_volt_uv(uv),
-                (500_000..=1_200_000).contains(&uv),
+                vid_pwm_to_rail_uv(p0, p1),
+                expected,
+                "unexpected decode at p0={p0:#x} p1={p1:#x}",
             );
         }
 
-        // Edge periods and fault words match legacy vid_pwm_to_rail_uv verbatim.
-        for period in [
-            0,
-            1,
-            0x00a0,
-            0x0fff,
-            0x1000,
-            0xbad0_00a0,
-            0xbadf_00a0,
-            u32::MAX,
-        ] {
-            for duty in [
-                0,
-                1,
-                0x0043,
-                0x00a0,
-                0x00a1,
-                0x0fff,
-                0x1000,
-                0x0043 | VID_PWM_TRIGGER,
-                0xbad0_0043,
-                0xbadf_0043,
-                u32::MAX,
-            ] {
-                assert_eq!(
-                    vid_pwm_to_rail_uv(period, duty),
-                    legacy_vid_pwm_to_rail_uv(period, duty),
-                    "parity mismatch at period={period:#x} duty={duty:#x}",
-                );
-            }
-        }
-
-        // Full 4,096-duty standard grid parity and conservative pending boot-cap preservation.
+        // Full 4,096-duty period-160 linear grid and conservative pending boot-cap preservation.
         let period = 0x00a0u32;
         let mut settled_count = 0usize;
         let mut pending_count = 0usize;
@@ -1329,11 +1317,14 @@ mod verified_readback_tests {
         let mut blanket_none_raises = 0usize;
 
         for duty in 0..=0x0fffu32 {
+            let expected_uv = (1..=period)
+                .contains(&duty)
+                .then(|| 300_000 + duty * VOLT_STEP_UV);
             let live_uv = vid_pwm_to_rail_uv(period, duty);
-            assert_eq!(live_uv, legacy_vid_pwm_to_rail_uv(period, duty));
+            assert_eq!(live_uv, expected_uv);
             assert_eq!(
                 vid_pwm_to_rail_uv(period, duty | VID_PWM_TRIGGER),
-                legacy_vid_pwm_to_rail_uv(period, duty | VID_PWM_TRIGGER),
+                expected_uv,
             );
             let settled = PwmVoltScale::STANDARD.decode_sample(period, duty);
             let pending = PwmVoltScale::STANDARD.decode_sample(period, duty | VID_PWM_TRIGGER);
