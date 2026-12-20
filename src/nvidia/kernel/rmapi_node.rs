@@ -6003,6 +6003,10 @@ struct PowerLimitSlot {
     /// Accepted operator request before envelope clamping; 0 means no override (reset).
     request_mw: AtomicU32,
     activity_epoch: AtomicU32,
+    /// Channel/TSG schedule or kick control only: GPU work that can start VRAM traffic.
+    /// Unlike `activity_epoch`, RM object allocation (`escape 0x2b`) from routine NVML
+    /// polling does not advance it, so an idle GPU is still recognised as idle (#2062).
+    hbm_activity_epoch: AtomicU32,
     vbios_min_mw: AtomicU32,
     vbios_default_mw: AtomicU32,
     vbios_max_mw: AtomicU32,
@@ -6017,6 +6021,7 @@ impl PowerLimitSlot {
             limit_mw: AtomicU32::new(0),
             request_mw: AtomicU32::new(0),
             activity_epoch: AtomicU32::new(0),
+            hbm_activity_epoch: AtomicU32::new(0),
             vbios_min_mw: AtomicU32::new(0),
             vbios_default_mw: AtomicU32::new(0),
             vbios_max_mw: AtomicU32::new(0),
@@ -6228,6 +6233,7 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
         slot.limit_mw.store(0, Ordering::Relaxed);
         slot.request_mw.store(0, Ordering::Relaxed);
         slot.activity_epoch.store(0, Ordering::Relaxed);
+        slot.hbm_activity_epoch.store(0, Ordering::Relaxed);
         slot.locked_gpc_packed.store(0, Ordering::Relaxed);
         slot.locked_gpc_epoch.store(0, Ordering::Relaxed);
         slot.gpu_id.store(0, Ordering::Release);
@@ -6269,6 +6275,23 @@ pub(crate) fn signal_gpu_activity(gpu_id: u32) {
 pub(crate) fn gpu_activity_epoch(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.activity_epoch.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// Records GPU work submission (channel/TSG schedule or kick control) for the HBM2
+/// quiescence gate. Control-plane RM allocations from NVML polling deliberately do not
+/// count, so an otherwise idle GPU can still take a live HBM2 PLL step (#2062).
+#[inline]
+pub(crate) fn signal_hbm_activity(gpu_id: u32) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        slot.hbm_activity_epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn hbm_activity_epoch(gpu_id: u32) -> u32 {
+    power_limit_slot(gpu_id, false)
+        .map(|slot| slot.hbm_activity_epoch.load(Ordering::Acquire))
         .unwrap_or(0)
 }
 
@@ -10365,6 +10388,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         {
                             // Channel/TSG schedule or kick control: wake idle P-state governor (#169).
                             signal_gpu_activity(gid);
+                            signal_hbm_activity(gid);
                         }
                     }
                 }

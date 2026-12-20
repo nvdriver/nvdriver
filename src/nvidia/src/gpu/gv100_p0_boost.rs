@@ -1898,13 +1898,13 @@ mod tests {
         assert_eq!(cal.profile, pmu_volt::VfCurveProfile::Standard);
         assert_eq!(cal.ratios, [0, 0, 0]);
         assert_eq!(cal.clock_targets(190, boot), Some([172; 4]));
-        assert_eq!(cal.clock_targets(180, Some(900_000)), Some([180; 4]));
+        assert_eq!(cal.clock_targets(180, Some(1_050_000)), Some([180; 4]));
         assert_eq!(
-            cal.clock_targets(190, Some(837_500)),
+            cal.clock_targets(190, Some(950_000)),
             Some([P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, 190])
         );
         assert_eq!(
-            cal.clock_targets(204, Some(900_000)),
+            cal.clock_targets(204, Some(1_050_000)),
             Some([P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, MAX_SAFE_GPC_NDIV])
         );
 
@@ -1920,7 +1920,7 @@ mod tests {
             ratios: [95, 80, 90],
         };
         assert_eq!(
-            distinct.clock_targets(200, Some(900_000)),
+            distinct.clock_targets(200, Some(1_050_000)),
             Some([184, 160, 180, 200])
         );
 
@@ -1950,7 +1950,7 @@ mod tests {
         assert_eq!(cal.clock_targets(1, Some(650_000)), Some([1, 1, 1, 1]));
         // Explicit zero master is preserved as zero; explicit zero fabric_cap overrides min-1.
         assert_eq!(one_pct.clock_targets(0, Some(650_000)), Some([0, 0, 0, 0]));
-        assert_eq!(cal.clock_targets(0, Some(900_000)), Some([0, 0, 0, 0]));
+        assert_eq!(cal.clock_targets(0, Some(1_050_000)), Some([0, 0, 0, 0]));
         assert_eq!(
             one_pct.clock_targets_capped(40, Some(650_000), 0),
             Some([0, 0, 0, 40])
@@ -2011,13 +2011,13 @@ mod tests {
                 ratios: [r, r, r],
             };
             assert_eq!(
-                ratio_cal.clock_targets(0, Some(900_000)),
+                ratio_cal.clock_targets(0, Some(1_050_000)),
                 Some([0, 0, 0, 0])
             );
             for g in 1u16..=MAX_SAFE_GPC_NDIV {
                 let master_mhz = independent_grid_level_mhz(g) as u16;
                 let (scaled_mhz, expected_raw) = independent_oracle_slave(master_mhz, r);
-                let got_all = ratio_cal.clock_targets(g, Some(900_000)).unwrap();
+                let got_all = ratio_cal.clock_targets(g, Some(1_050_000)).unwrap();
                 assert_eq!(got_all[3], g);
                 for (i, &cap) in p0_caps.iter().enumerate() {
                     assert_eq!(got_all[i], cap.min(expected_raw));
@@ -2080,21 +2080,21 @@ mod tests {
             (186, 2, 172, 173),
         ];
         for &(g, domain, prior_direct, expected_freq_domain) in &PROG4_POS_DIFFS {
-            let got = prog4.clock_targets(g, Some(900_000)).unwrap();
+            let got = prog4.clock_targets(g, Some(1_050_000)).unwrap();
             assert_eq!(prior_direct_ndiv(g, prog4.ratios[domain]), prior_direct);
             assert_ne!(got[domain], prior_direct);
             assert_eq!(got[domain], expected_freq_domain);
         }
         assert_eq!(
-            prog4.clock_targets(179, Some(900_000)),
+            prog4.clock_targets(179, Some(1_050_000)),
             Some([169, 161, 166, 179])
         );
         assert_eq!(
-            prog4.clock_targets(185, Some(900_000)),
+            prog4.clock_targets(185, Some(1_050_000)),
             Some([175, 166, 171, 185])
         );
         assert_eq!(
-            prog4.clock_targets(186, Some(900_000)),
+            prog4.clock_targets(186, Some(1_050_000)),
             Some([176, 167, 173, 186])
         );
 
@@ -2215,7 +2215,7 @@ mod tests {
             assert_ne!(independent_oracle_slave(1252, r).1, 159);
         }
         for g in 1u16..=MAX_SAFE_GPC_NDIV {
-            let got = prog4.clock_targets(g, Some(900_000)).unwrap();
+            let got = prog4.clock_targets(g, Some(1_050_000)).unwrap();
             assert_ne!([got[0], got[1], got[2]], [159, 151, 155]);
         }
     }
@@ -2269,11 +2269,11 @@ mod tests {
 
         // Elevated Standard thresholds.
         assert_eq!(
-            BoardClockCal::STANDARD.clock_targets(190, Some(756_249)),
+            BoardClockCal::STANDARD.clock_targets(190, Some(762_499)),
             Some([172; 4])
         );
         assert_eq!(
-            BoardClockCal::STANDARD.clock_targets(190, Some(756_250)),
+            BoardClockCal::STANDARD.clock_targets(190, Some(762_500)),
             Some([173; 4])
         );
 
