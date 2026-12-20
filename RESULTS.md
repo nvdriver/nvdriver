@@ -542,3 +542,33 @@ same state stock calls it, and the GM204 PMU clock (540 MHz in
 `maxwell_wpr=2`, and the 16:07 failure means a failed ACR must be recovered
 by vfio-pci reset, not by a second bring-up.
 
+### Phase 2h addendum — PMU LS bootstrap contract and the prepare experiment (2026-12-20)
+
+Full REA in `analysis/closed-driver-580/pmu-ls-bootstrap-contract.md` (recursive-descent
+disassembly via `fuc5_cfg.py`). The ACR succeeds end-to-end (descriptor at DMEM 0
+byte-identical, WPR statuses 4/4/6), and the host-side stub+descriptor placement was added
+(commit `13410a37`). Two further static results pin the remaining gap:
+
+- **Boot stub operand decode** (image[0..0x200] at IMEM 0x5e00): `$xcbase`/`$xdbase` are the
+  descriptor code/data bases >>8; `xdld` ext_offset counts 0..data_size from `$xdbase<<8`
+  (the 0x60000 constant sits in SRC2 only as the size field, (0x60000+off)>>16 = 6 → 256 B
+  pages). So the stub's data source is FB `data_base` — correct pointers. But at INIT timeout
+  DMEM 0..0x60 reads all-zero while `.data[0] = 0xfe000ad0`: **the stub's data copy does not
+  land .data at DMEM 0 in our flow** (descriptor present post-ACR, gone at timeout).
+- **RTOS walker** (IMEM 0x1168): per code page, `vtlb`; pages with PTE flag bits 24-25 set
+  (loader-owned, as created by the stub's `xcld`) are skipped; other pages go through
+  `lcall 0xcae`, which returns nonzero iff **DMEM 0xf44 != 0** → walker returns −1 → main
+  exits. With a correct .data copy 0xf44 = 0 and the walker takes its remap path instead.
+
+Experiment (commit `35207a83`): `pmu_gm200::acr_prepare` — the ACR app's register prepare
+(8× FBIF 0xe6c field RMWs; 0x298/0x280..0x294/0xe70 writes; SCTL 0x4000→0x7021 + bit-14
+readback; 0x174 DMEM page mask 0x009f009f + readback; CPUCTL 0→0x40; 0x260=0x1ff; caller
+0x280/0x284 rewrites) — re-applied host-side before `maxwell_pmu::start`, fake-IO trace tests
+included. Cold run 18:40 (module `2026-12-20-1834`): prepare succeeded (stage 253=1, SCTL
+bit 14 read back set), PMU Load OK/state 2, CPUCTL 0x40 running post-load — then the same
+INIT timeout (stage 111=0x05500000, head/tail 0, DMEM 0 zeroed, 0x1408=0303 / 0x15fc=ff
+unchanged). Re-applying the prepare changes nothing, as expected if the ACR already ran it
+and the missing piece is the stub's `xcld`/`xdld` execution under the host-bound address
+space (vTLB/FBIF window state), not the register values. The PMU contract is **not** complete:
+neither the stub's copies nor RTOS INIT have been observed.
+

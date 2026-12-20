@@ -51,6 +51,22 @@ whose `bootstrap_owner` (+8) equals the ACR's own falcon into a bitmask. The boo
    clears 59 more words, `iowrs I[0xc0c] 0`, `bra 0` → PMU exits with interrupts enabled
    (CPUCTL 0x50, mailbox0 0). [A]
 
+## 1b. Prepare experiment (2026-12-20 18:40, commit `35207a83`)
+
+`pmu_gm200::acr_prepare` re-applies the sequence above host-side before `maxwell_pmu::start`
+(8× FBIF 0xe6c field RMWs; 0x298/0x280..0x294/0xe70; SCTL 0x4000→0x7021 + one readback,
+bit 14 required; 0x174 = 0x009f009f + readback, mismatch only rewrites 0x284=0x77; CPUCTL
+0→0x40; 0x260=0x1ff; caller rewrites 0x280/0x284=0x47). It succeeded — and changed nothing:
+PMU Load OK/state 2, CPUCTL 0x40 running post-load, then the same INIT timeout
+(head/tail 0; DMEM 0..0x60 all-zero at timeout although `.data[0]=0xfe000ad0`;
+DMEM 0x1408=03 03, 0x15fc=ff unchanged from the 07:30 run). Stub operand decode (envydis,
+`pmu_stub_fuc5.asm`): `$xcbase`/`$xdbase` are descriptor code/data bases >>8 merged with
+the high words; the `xdld` loop's 0x60000 constant is in SRC2 only — (0x60000+off)>>16 = 6
+is the size field (256 B pages), ext_offset counts 0..data_size from `$xdbase<<8`. So the
+stub's sources are correct; its copies do not land under the host-bound AS. The remaining
+gap is the stub's `xcld`/`xdld` execution state (vTLB/FBIF windows), which our host-side
+direct DMEM/IMEM writes do not reproduce.
+
 ## 2. Boot stub contract (image[0..0x200] at IMEM 0x5e00; BOOTVEC 0x5e00)
 
 Reads the 84-byte descriptor at DMEM 0 (`loader_boot_descriptor` fields: +0x20 dma_context,
