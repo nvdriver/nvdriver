@@ -452,6 +452,9 @@ pub struct Transport {
     /// True when the most recent `execute*` call completed the queue-head
     /// doorbell store (`queue.head()`), false when it returned before the store.
     last_execute_published: bool,
+    /// Authoritative per-transport GV100 cooling state accessed transiently by
+    /// `fan_cooler::Gv100CoolingSession`.
+    fan_cooling: super::fan_cooler::TransportFanCooling,
 }
 
 impl Default for Transport {
@@ -480,6 +483,7 @@ impl Default for Transport {
             detach_pending: false,
             interrupt_entry: None,
             last_execute_published: false,
+            fan_cooling: super::fan_cooler::TransportFanCooling::new(),
         }
     }
 }
@@ -1090,6 +1094,14 @@ impl Transport {
         } else {
             GENERIC
         })
+    }
+
+    pub(super) fn fan_cooling(&self) -> &super::fan_cooler::TransportFanCooling {
+        &self.fan_cooling
+    }
+
+    pub(super) fn fan_cooling_mut(&mut self) -> &mut super::fan_cooler::TransportFanCooling {
+        &mut self.fan_cooling
     }
 }
 

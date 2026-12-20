@@ -555,16 +555,21 @@ pub struct VbiosFanTableSummary {
     /// Must be [`VbiosFanTableEvidence::Verified`] before any passive or active classification
     /// is accepted. Defaults to [`VbiosFanTableEvidence::MissingOrInvalid`].
     pub evidence: VbiosFanTableEvidence,
-    /// Bitmask of active Fan Cooler entries (`ACTIVE_PWM` / `ACTIVE_PWM_TACH_CORR`).
+    /// Bitmask in cooler index space of active Fan Cooler entries (`ACTIVE_PWM` /
+    /// `ACTIVE_PWM_TACH_CORR`) in table `0x58`.
     pub active_cooler_mask: u32,
     /// `true` if any non-zero unrecognized cooler entry type appeared in table `0x58`.
     pub unrecognized_cooler_present: bool,
-    /// Bitmask of active Fan Policy entries referencing an active cooler.
+    /// Bitmask in policy slot space of active Fan Policy entries in table `0x5c`.
     pub active_policy_mask: u32,
+    /// Bitmask in cooler index space of cooler indices targeted by the active Fan Policy
+    /// entries in `active_policy_mask`.
+    pub policy_target_cooler_mask: u32,
     /// `true` if any non-zero unrecognized or orphaned policy entry appeared in table `0x5c`.
     pub unrecognized_policy_present: bool,
-    /// `true` only when at least one active cooler resolved to [`PwmSource::SciFan`].
-    pub active_sci_fan_resolved: bool,
+    /// Bitmask in cooler index space of active coolers whose PWM source resolved to
+    /// [`PwmSource::SciFan`].
+    pub active_sci_fan_cooler_mask: u32,
 }
 
 /// VBIOS cooling classification derived from [`VbiosFanTableSummary`].
@@ -579,16 +584,27 @@ pub enum VbiosCoolingConfig {
     /// Well-formed VBIOS explicitly declaring zero active coolers and zero active policies.
     ConfirmedPassive,
     /// Well-formed VBIOS with both active coolers and active policies; `sci_fan` is `true` only
-    /// when an active cooler resolved to Level-2 PMU-owned [`PwmSource::SciFan`].
+    /// when at least one active cooler resolved to Level-2 PMU-owned [`PwmSource::SciFan`] and is
+    /// targeted by an active Fan Policy.
     Active { sci_fan: bool },
 }
 
 impl VbiosCoolingConfig {
     /// Derives [`VbiosCoolingConfig`] fail-closed from a decoded VBIOS fan table summary.
+    ///
+    /// Policy slots (`active_policy_mask`) and cooler indices (`active_cooler_mask`,
+    /// `policy_target_cooler_mask`, `active_sci_fan_cooler_mask`) are kept distinct: `Active {
+    /// sci_fan: true }` requires verified tables with consistent cooler-space target masks and at
+    /// least one active [`PwmSource::SciFan`] cooler directly covered by an active policy.
     pub const fn from_summary(summary: VbiosFanTableSummary) -> Self {
         if !matches!(summary.evidence, VbiosFanTableEvidence::Verified)
             || summary.unrecognized_cooler_present
             || summary.unrecognized_policy_present
+            || (summary.policy_target_cooler_mask & !summary.active_cooler_mask) != 0
+            || (summary.active_sci_fan_cooler_mask & !summary.active_cooler_mask) != 0
+            || (summary.active_policy_mask != 0) != (summary.policy_target_cooler_mask != 0)
+            || summary.policy_target_cooler_mask.count_ones()
+                > summary.active_policy_mask.count_ones()
         {
             return Self::Unknown;
         }
@@ -596,9 +612,12 @@ impl VbiosCoolingConfig {
             summary.active_cooler_mask != 0,
             summary.active_policy_mask != 0,
         ) {
-            (false, false) if !summary.active_sci_fan_resolved => Self::ConfirmedPassive,
+            (false, false) => Self::ConfirmedPassive,
             (true, true) => Self::Active {
-                sci_fan: summary.active_sci_fan_resolved,
+                sci_fan: (summary.active_cooler_mask
+                    & summary.policy_target_cooler_mask
+                    & summary.active_sci_fan_cooler_mask)
+                    != 0,
             },
             _ => Self::Unknown,
         }
@@ -651,141 +670,61 @@ pub trait PmuFanIo: crate::gpu::pmu_fbq::Io {
     ) -> Option<PmuFanIdentity>;
 }
 
-/// GV100 cooling eligibility and autonomous PMU fan ownership state machine.
+/// Private authoritative GV100 cooling state embedded on [`crate::gpu::pmu_fbq::Transport`].
 ///
-/// Authorizes cooling only for [`VbiosCoolingConfig::ConfirmedPassive`] (with no held PMU fan
-/// ownership) or [`VbiosCoolingConfig::Active`] (`sci_fan: true`) with acknowledged autonomous
-/// [`PmuFanOwnership::Loaded`] for that classification. Missing or unparsed fan tables stay
-/// fail-closed (`Unknown`), and teardown must issue `FAN_LOAD(false)` whenever
-/// [`Self::requires_unload`] holds.
-///
-/// The session stores only the identity returned by [`PmuFanIo`]. Both RPCs
-/// check it before staging and hold the session borrow through reply recording.
-/// Other PMU clients may use the transport between calls. State queries describe
-/// the bound GPU and generation only. Keep one authoritative session per GPU
-/// and PMU generation until teardown. Dropping the session does not unload it.
-///
-/// ```compile_fail,E0624
-/// use nv_rs_core::gpu::fan_cooler::{Gv100CoolingSession, PmuFanLoadReply};
-/// fn replay(session: &mut Gv100CoolingSession) {
-///     session.record_load(PmuFanLoadReply::AckOk);
-/// }
-/// ```
-#[derive(Debug, PartialEq, Eq)]
-pub struct Gv100CoolingSession {
-    device: PmuFanIdentity,
+/// Keyed by [`PmuFanIdentity`] so all [`Gv100CoolingSession`] handles bound to the same GPU and
+/// PMU generation observe and mutate the same VBIOS classification and PMU fan ownership, while a
+/// new generation starts fresh (`Unknown` / `NotLoaded`) without letting stale handles mutate it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TransportFanCooling {
+    generation: u64,
+    gpu_id: u32,
+    bound: bool,
     vbios: VbiosCoolingConfig,
     ownership: PmuFanOwnership,
 }
 
-impl Gv100CoolingSession {
-    /// Bind to a verified GPU and PMU generation without retaining either borrow.
-    pub fn new(transport: &crate::gpu::pmu_fbq::Transport, io: &impl PmuFanIo) -> Option<Self> {
-        io.pmu_fan_identity(transport).map(Self::for_device)
-    }
-
-    const fn for_device(device: PmuFanIdentity) -> Self {
+impl TransportFanCooling {
+    pub(super) const fn new() -> Self {
         Self {
-            device,
+            generation: 0,
+            gpu_id: 0,
+            bound: false,
             vbios: VbiosCoolingConfig::Unknown,
             ownership: PmuFanOwnership::NotLoaded,
         }
     }
 
-    /// Check the current provider before using this session's cooling state.
-    pub fn is_bound_to(
-        &self,
-        transport: &crate::gpu::pmu_fbq::Transport,
-        io: &impl PmuFanIo,
-    ) -> bool {
-        io.pmu_fan_identity(transport) == Some(self.device)
+    const fn matches(&self, device: PmuFanIdentity) -> bool {
+        self.bound && self.gpu_id == device.gpu_id && self.generation == device.generation
     }
 
-    fn bound_fan_request(
-        &self,
-        transport: &mut crate::gpu::pmu_fbq::Transport,
-        io: &mut impl PmuFanIo,
-        load: bool,
-    ) -> PmuFanLoadReply {
-        if !self.is_bound_to(transport, io) {
-            return PmuFanLoadReply::Rejected(crate::gpu::pmu_fbq::INVALID_STATE.0);
+    const fn snapshot_for(&self, device: PmuFanIdentity) -> (VbiosCoolingConfig, PmuFanOwnership) {
+        if self.matches(device) {
+            (self.vbios, self.ownership)
+        } else {
+            (VbiosCoolingConfig::Unknown, PmuFanOwnership::NotLoaded)
         }
-        execute_pmu_fan_load(transport, io, load)
     }
 
-    /// Record the result for the current configuration before returning the diagnostic reply.
-    pub fn load_pmu_fan(
-        &mut self,
-        transport: &mut crate::gpu::pmu_fbq::Transport,
-        io: &mut impl PmuFanIo,
-    ) -> PmuFanLoadReply {
-        let reply = self.bound_fan_request(transport, io, true);
-        self.record_load(reply);
-        reply
+    fn bind_device(&mut self, device: PmuFanIdentity) -> &mut Self {
+        if !self.matches(device) {
+            self.gpu_id = device.gpu_id;
+            self.generation = device.generation;
+            self.bound = true;
+            self.vbios = VbiosCoolingConfig::Unknown;
+            self.ownership = PmuFanOwnership::NotLoaded;
+        }
+        self
     }
 
-    /// Only an acknowledged unload on this session's GPU releases ownership.
-    pub fn unload_pmu_fan(
-        &mut self,
-        transport: &mut crate::gpu::pmu_fbq::Transport,
-        io: &mut impl PmuFanIo,
-    ) -> Result<(), u32> {
-        let reply = self.bound_fan_request(transport, io, false);
-        self.record_unload(reply)
-    }
-
-    pub const fn vbios(&self) -> VbiosCoolingConfig {
-        self.vbios
-    }
-
-    pub const fn ownership(&self) -> PmuFanOwnership {
-        self.ownership
-    }
-
-    /// Updates the decoded VBIOS cooling classification without clearing held PMU fan ownership.
-    ///
-    /// If the classification changes while [`PmuFanOwnership::Loaded`] is held, ownership
-    /// downgrades to [`PmuFanOwnership::LoadUncertain`] so a stale `FAN_LOAD` acknowledgement
-    /// from an earlier classification cannot authorize boost until fresh confirmation, while
-    /// preserving [`Self::requires_unload`] and [`Self::bars_direct_override`].
-    pub fn set_vbios(&mut self, vbios: VbiosCoolingConfig) {
+    fn set_vbios(&mut self, vbios: VbiosCoolingConfig) {
         if vbios != self.vbios && matches!(self.ownership, PmuFanOwnership::Loaded) {
             self.ownership = PmuFanOwnership::LoadUncertain;
         }
         self.vbios = vbios;
     }
 
-    pub const fn is_confirmed_passive(&self) -> bool {
-        matches!(self.vbios, VbiosCoolingConfig::ConfirmedPassive)
-    }
-
-    pub const fn has_active_sci_fan(&self) -> bool {
-        matches!(self.vbios, VbiosCoolingConfig::Active { sci_fan: true })
-    }
-
-    /// Whether autonomous cooling is confirmed for GV100 VOLT/P0 boost authorization.
-    pub fn cooling_confirmed(
-        &self,
-        transport: &crate::gpu::pmu_fbq::Transport,
-        io: &impl PmuFanIo,
-    ) -> bool {
-        self.is_bound_to(transport, io) && self.configuration_confirmed()
-    }
-
-    const fn configuration_confirmed(&self) -> bool {
-        match self.vbios {
-            VbiosCoolingConfig::ConfirmedPassive => !self.ownership.is_held(),
-            VbiosCoolingConfig::Active { sci_fan: true } => {
-                matches!(self.ownership, PmuFanOwnership::Loaded)
-            }
-            VbiosCoolingConfig::Unknown | VbiosCoolingConfig::Active { sci_fan: false } => false,
-        }
-    }
-
-    /// Records the reply from `RM_PMU_RPC_ID_FAN_LOAD(true)`.
-    ///
-    /// Preserves an existing `Loaded` / `LoadUncertain` state if a duplicate load is `Rejected`,
-    /// and transitions to `LoadUncertain` on any ambiguous reply.
     fn record_load(&mut self, reply: PmuFanLoadReply) -> PmuFanOwnership {
         match reply {
             PmuFanLoadReply::AckOk => {
@@ -799,22 +738,6 @@ impl Gv100CoolingSession {
         self.ownership
     }
 
-    /// Whether teardown must issue `RM_PMU_RPC_ID_FAN_LOAD(false)` (`_nv027074rm`).
-    pub const fn requires_unload(&self) -> bool {
-        self.ownership.is_held()
-    }
-
-    /// Whether direct CPU BAR0 fan overrides must remain barred because PMU fan ownership is
-    /// still active or uncertain (until `FAN_LOAD(false)` returns confirmed `AckOk`).
-    pub const fn bars_direct_override(&self) -> bool {
-        self.ownership.is_held()
-    }
-
-    /// Records the reply from `RM_PMU_RPC_ID_FAN_LOAD(false)` during teardown.
-    ///
-    /// Only [`PmuFanLoadReply::AckOk`] clears ownership to [`PmuFanOwnership::NotLoaded`]. An
-    /// `Uncertain` unload downgrades `Loaded` to `LoadUncertain` so `cooling_confirmed` is
-    /// revoked immediately while preserving `requires_unload` and `bars_direct_override`.
     fn record_unload(&mut self, reply: PmuFanLoadReply) -> Result<(), u32> {
         match reply {
             PmuFanLoadReply::AckOk => {
@@ -829,6 +752,230 @@ impl Gv100CoolingSession {
                 Err(st)
             }
         }
+    }
+}
+
+/// GV100 cooling eligibility and autonomous PMU fan ownership handle.
+///
+/// Authorizes cooling only for [`VbiosCoolingConfig::ConfirmedPassive`] (with no held PMU fan
+/// ownership) or [`VbiosCoolingConfig::Active`] (`sci_fan: true`, requiring a policy-covered
+/// active `SCI_FAN` cooler) with acknowledged autonomous [`PmuFanOwnership::Loaded`] on a ready,
+/// non-failed [`crate::gpu::pmu_fbq::Transport`]. Missing or unparsed fan tables stay fail-closed
+/// (`Unknown`), and teardown must issue `FAN_LOAD(false)` whenever [`Self::requires_unload`] holds.
+///
+/// The handle stores only the verified [`PmuFanIdentity`] and caches no VBIOS or ownership state;
+/// the sole authoritative cooling record lives privately on [`crate::gpu::pmu_fbq::Transport`],
+/// accessed transiently per call so other PMU clients (such as VOLT) can use the transport
+/// between fan calls while multiple handles for the same GPU and generation always agree. Dropping
+/// the handle does not unload PMU fan ownership.
+///
+/// ```compile_fail,E0599
+/// use nv_rs_core::gpu::fan_cooler::{Gv100CoolingSession, PmuFanLoadReply};
+/// fn replay(session: &mut Gv100CoolingSession) {
+///     session.record_load(PmuFanLoadReply::AckOk);
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use nv_rs_core::gpu::fan_cooler::{Gv100CoolingSession, PmuFanIo, VbiosCoolingConfig};
+/// use nv_rs_core::gpu::pmu_fbq::Transport;
+/// fn inject(session: &mut Gv100CoolingSession, transport: &mut Transport, io: &impl PmuFanIo) {
+///     let _ = session.set_vbios(transport, io, VbiosCoolingConfig::Active { sci_fan: true });
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gv100CoolingSession {
+    device: PmuFanIdentity,
+}
+
+impl Gv100CoolingSession {
+    /// Bind a handle to a verified GPU and PMU generation without retaining either borrow.
+    pub fn new(transport: &crate::gpu::pmu_fbq::Transport, io: &impl PmuFanIo) -> Option<Self> {
+        io.pmu_fan_identity(transport).map(|device| Self { device })
+    }
+
+    /// Check the current provider before using this handle's cooling state.
+    pub fn is_bound_to(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        io.pmu_fan_identity(transport) == Some(self.device)
+    }
+
+    fn bound_state(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> Option<(VbiosCoolingConfig, PmuFanOwnership)> {
+        self.is_bound_to(transport, io)
+            .then(|| transport.fan_cooling().snapshot_for(self.device))
+    }
+
+    fn execute_bound(
+        &self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &mut impl PmuFanIo,
+        load: bool,
+    ) -> Option<PmuFanLoadReply> {
+        self.is_bound_to(transport, io)
+            .then(|| execute_pmu_fan_load(transport, io, load))
+    }
+
+    fn ownership_held_or_unbound(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        self.ownership(transport, io)
+            .is_none_or(PmuFanOwnership::is_held)
+    }
+
+    /// Record the result for the bound GPU and generation on the transport before returning the
+    /// diagnostic reply.
+    pub fn load_pmu_fan(
+        &mut self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &mut impl PmuFanIo,
+    ) -> PmuFanLoadReply {
+        let Some(reply) = self.execute_bound(transport, io, true) else {
+            return PmuFanLoadReply::Rejected(crate::gpu::pmu_fbq::INVALID_STATE.0);
+        };
+        transport
+            .fan_cooling_mut()
+            .bind_device(self.device)
+            .record_load(reply);
+        reply
+    }
+
+    /// Only an acknowledged unload on this handle's GPU and generation releases ownership.
+    pub fn unload_pmu_fan(
+        &mut self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &mut impl PmuFanIo,
+    ) -> Result<(), u32> {
+        let Some(reply) = self.execute_bound(transport, io, false) else {
+            return Err(crate::gpu::pmu_fbq::INVALID_STATE.0);
+        };
+        transport
+            .fan_cooling_mut()
+            .bind_device(self.device)
+            .record_unload(reply)
+    }
+
+    pub fn vbios(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> VbiosCoolingConfig {
+        self.bound_state(transport, io)
+            .map_or(VbiosCoolingConfig::Unknown, |(vbios, _)| vbios)
+    }
+
+    pub fn ownership(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> Option<PmuFanOwnership> {
+        self.bound_state(transport, io)
+            .map(|(_, ownership)| ownership)
+    }
+
+    /// Derives and updates the VBIOS cooling classification from `summary` on the bound transport
+    /// without clearing held PMU fan ownership.
+    ///
+    /// Taking [`VbiosFanTableSummary`] prevents unchecked [`VbiosCoolingConfig`] injection from
+    /// bypassing [`VbiosCoolingConfig::from_summary`]. If the derived classification changes while
+    /// [`PmuFanOwnership::Loaded`] is held, ownership downgrades to
+    /// [`PmuFanOwnership::LoadUncertain`] so a stale `FAN_LOAD` acknowledgement from an earlier
+    /// classification cannot authorize boost until fresh confirmation, while preserving
+    /// [`Self::requires_unload`] and [`Self::bars_direct_override`].
+    ///
+    /// Returns `Err(pmu_fbq::INVALID_STATE.0)` without mutating state if this handle is not
+    /// currently bound to `(transport, io)`.
+    pub fn set_vbios(
+        &mut self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+        summary: VbiosFanTableSummary,
+    ) -> Result<(), u32> {
+        if !self.is_bound_to(transport, io) {
+            return Err(crate::gpu::pmu_fbq::INVALID_STATE.0);
+        }
+        transport
+            .fan_cooling_mut()
+            .bind_device(self.device)
+            .set_vbios(VbiosCoolingConfig::from_summary(summary));
+        Ok(())
+    }
+
+    pub fn is_confirmed_passive(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        matches!(
+            self.vbios(transport, io),
+            VbiosCoolingConfig::ConfirmedPassive
+        )
+    }
+
+    pub fn has_active_sci_fan(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        matches!(
+            self.vbios(transport, io),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        )
+    }
+
+    /// Whether autonomous cooling is confirmed for GV100 VOLT/P0 boost authorization.
+    ///
+    /// Confirmed passive boards stay authorized whenever no PMU fan ownership is held, regardless
+    /// of transport readiness or failure. Active SCI boards require `Loaded` ownership on a ready,
+    /// non-failed transport (`transport.is_ready() && !transport.has_failed()`).
+    pub fn cooling_confirmed(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        let Some((vbios, ownership)) = self.bound_state(transport, io) else {
+            return false;
+        };
+        match vbios {
+            VbiosCoolingConfig::ConfirmedPassive => !ownership.is_held(),
+            VbiosCoolingConfig::Active { sci_fan: true } => {
+                matches!(ownership, PmuFanOwnership::Loaded)
+                    && transport.is_ready()
+                    && !transport.has_failed()
+            }
+            VbiosCoolingConfig::Unknown | VbiosCoolingConfig::Active { sci_fan: false } => false,
+        }
+    }
+
+    /// Whether teardown must issue `RM_PMU_RPC_ID_FAN_LOAD(false)` (`_nv027074rm`).
+    ///
+    /// Fails closed (`true`) when this handle is not currently bound to `(transport, io)`.
+    pub fn requires_unload(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        self.ownership_held_or_unbound(transport, io)
+    }
+
+    /// Whether direct CPU BAR0 fan overrides must remain barred because PMU fan ownership is
+    /// still active or uncertain (until `FAN_LOAD(false)` returns confirmed `AckOk`).
+    ///
+    /// Fails closed (`true`) when this handle is not currently bound to `(transport, io)`.
+    pub fn bars_direct_override(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        self.ownership_held_or_unbound(transport, io)
     }
 }
 
@@ -1481,6 +1628,79 @@ mod gv100_cooling_ownership_tests {
         }
     }
 
+    const fn verified_summary(
+        active_cooler_mask: u32,
+        active_policy_mask: u32,
+        policy_target_cooler_mask: u32,
+        active_sci_fan_cooler_mask: u32,
+    ) -> VbiosFanTableSummary {
+        VbiosFanTableSummary {
+            evidence: VbiosFanTableEvidence::Verified,
+            active_cooler_mask,
+            unrecognized_cooler_present: false,
+            active_policy_mask,
+            policy_target_cooler_mask,
+            unrecognized_policy_present: false,
+            active_sci_fan_cooler_mask,
+        }
+    }
+
+    const PASSIVE_SUMMARY: VbiosFanTableSummary = verified_summary(0, 0, 0, 0);
+    const ACTIVE_NON_SCI_SUMMARY: VbiosFanTableSummary = verified_summary(0b01, 0b01, 0b01, 0);
+    const ACTIVE_SCI_SUMMARY: VbiosFanTableSummary = verified_summary(0b01, 0b01, 0b01, 0b01);
+
+    const fn summary_for(cfg: VbiosCoolingConfig) -> VbiosFanTableSummary {
+        match cfg {
+            VbiosCoolingConfig::Unknown => VbiosFanTableSummary {
+                evidence: VbiosFanTableEvidence::MissingOrInvalid,
+                ..PASSIVE_SUMMARY
+            },
+            VbiosCoolingConfig::ConfirmedPassive => PASSIVE_SUMMARY,
+            VbiosCoolingConfig::Active { sci_fan: false } => ACTIVE_NON_SCI_SUMMARY,
+            VbiosCoolingConfig::Active { sci_fan: true } => ACTIVE_SCI_SUMMARY,
+        }
+    }
+
+    fn execute_volt_rpc(
+        transport: &mut pmu_fbq::Transport,
+        io: &mut FanFbqIo,
+        timeout: bool,
+    ) -> Result<NvStatus, NvStatus> {
+        let mut rpc = crate::gpu::pmu_volt::build_volt_rail_get_voltage_rpc(0);
+        if timeout {
+            io.timeout_checks = vec![pmu_fbq::TIMEOUT];
+        } else {
+            io.queue_rpc_reply(0, 0);
+        }
+        transport.execute(io, &mut rpc)
+    }
+
+    fn session_tuple(
+        sess: &Gv100CoolingSession,
+        transport: &pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> (Option<PmuFanOwnership>, bool, bool, bool) {
+        (
+            sess.ownership(transport, io),
+            sess.requires_unload(transport, io),
+            sess.bars_direct_override(transport, io),
+            sess.cooling_confirmed(transport, io),
+        )
+    }
+
+    fn new_configured_session(
+        summary: VbiosFanTableSummary,
+    ) -> (
+        FanFbqIo,
+        std::boxed::Box<pmu_fbq::Transport>,
+        Gv100CoolingSession,
+    ) {
+        let (io, mut transport) = FanFbqIo::new_ready(0x200);
+        let mut sess = Gv100CoolingSession::new(&transport, &io).unwrap();
+        assert_eq!(sess.set_vbios(&mut transport, &io, summary), Ok(()));
+        (io, transport, sess)
+    }
+
     #[test]
     fn pmu_fan_load_rpc_wire_layout_matches_stock_nv013281rm() {
         let mut expected_load = [0u8; PMU_RPC_SIZE_FAN_LOAD];
@@ -1542,24 +1762,31 @@ mod gv100_cooling_ownership_tests {
                 }
             }
             let reply = classify_pmu_fan_load_reply(Ok(st), true, false, false);
-            let mut s_load = Gv100CoolingSession::for_device(TEST_DEVICE);
-            s_load.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
-            assert_eq!(s_load.record_load(reply), PmuFanOwnership::LoadUncertain);
-            assert!(!s_load.configuration_confirmed());
-            assert!(s_load.requires_unload());
-            assert!(s_load.bars_direct_override());
-
-            let mut s_unload = Gv100CoolingSession::for_device(TEST_DEVICE);
-            s_unload.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+            let (io, mut transport, s_load) = new_configured_session(ACTIVE_SCI_SUMMARY);
             assert_eq!(
-                s_unload.record_load(PmuFanLoadReply::AckOk),
+                transport.fan_cooling_mut().record_load(reply),
+                PmuFanOwnership::LoadUncertain
+            );
+            assert_eq!(
+                session_tuple(&s_load, &transport, &io),
+                (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+            );
+
+            let (io, mut transport, s_unload) = new_configured_session(ACTIVE_SCI_SUMMARY);
+            assert_eq!(
+                transport
+                    .fan_cooling_mut()
+                    .record_load(PmuFanLoadReply::AckOk),
                 PmuFanOwnership::Loaded
             );
-            assert_eq!(s_unload.record_unload(reply), Err(0x8000_0000 | st.0));
-            assert_eq!(s_unload.ownership(), PmuFanOwnership::LoadUncertain);
-            assert!(!s_unload.configuration_confirmed());
-            assert!(s_unload.requires_unload());
-            assert!(s_unload.bars_direct_override());
+            assert_eq!(
+                transport.fan_cooling_mut().record_unload(reply),
+                Err(0x8000_0000 | st.0)
+            );
+            assert_eq!(
+                session_tuple(&s_unload, &transport, &io),
+                (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+            );
         }
 
         // Pre-doorbell queue/heap wait timeout (`published == false`) never reached PMU.
@@ -1602,12 +1829,15 @@ mod gv100_cooling_ownership_tests {
             );
             assert_eq!(pre_pub, PmuFanLoadReply::Rejected(pmu_fbq::INVALID_STATE.0));
 
-            let mut fresh = Gv100CoolingSession::for_device(TEST_DEVICE);
-            fresh.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
-            assert_eq!(fresh.record_load(pre_pub), PmuFanOwnership::NotLoaded);
-            assert!(!fresh.configuration_confirmed());
-            assert!(!fresh.requires_unload());
-            assert!(!fresh.bars_direct_override());
+            let (io, mut transport, fresh) = new_configured_session(ACTIVE_SCI_SUMMARY);
+            assert_eq!(
+                transport.fan_cooling_mut().record_load(pre_pub),
+                PmuFanOwnership::NotLoaded
+            );
+            assert_eq!(
+                session_tuple(&fresh, &transport, &io),
+                (Some(PmuFanOwnership::NotLoaded), false, false, false)
+            );
 
             for (seed_reply, held_owner) in [
                 (PmuFanLoadReply::AckOk, PmuFanOwnership::Loaded),
@@ -1616,25 +1846,40 @@ mod gv100_cooling_ownership_tests {
                     PmuFanOwnership::LoadUncertain,
                 ),
             ] {
-                let mut dup = Gv100CoolingSession::for_device(TEST_DEVICE);
-                dup.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
-                assert_eq!(dup.record_load(seed_reply), held_owner);
-                assert_eq!(dup.record_load(pre_pub), held_owner);
-                assert_eq!(dup.ownership(), held_owner);
-                assert!(dup.requires_unload());
-                assert!(dup.bars_direct_override());
+                let (io, mut transport, dup) = new_configured_session(ACTIVE_SCI_SUMMARY);
                 assert_eq!(
-                    dup.configuration_confirmed(),
-                    held_owner == PmuFanOwnership::Loaded
+                    transport.fan_cooling_mut().record_load(seed_reply),
+                    held_owner
+                );
+                assert_eq!(transport.fan_cooling_mut().record_load(pre_pub), held_owner);
+                assert_eq!(
+                    session_tuple(&dup, &transport, &io),
+                    (
+                        Some(held_owner),
+                        true,
+                        true,
+                        held_owner == PmuFanOwnership::Loaded
+                    )
                 );
 
-                let mut unl = Gv100CoolingSession::for_device(TEST_DEVICE);
-                unl.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
-                assert_eq!(unl.record_load(seed_reply), held_owner);
-                assert_eq!(unl.record_unload(pre_pub), Err(pmu_fbq::INVALID_STATE.0));
-                assert_eq!(unl.ownership(), held_owner);
-                assert!(unl.requires_unload());
-                assert!(unl.bars_direct_override());
+                let (io, mut transport, unl) = new_configured_session(ACTIVE_SCI_SUMMARY);
+                assert_eq!(
+                    transport.fan_cooling_mut().record_load(seed_reply),
+                    held_owner
+                );
+                assert_eq!(
+                    transport.fan_cooling_mut().record_unload(pre_pub),
+                    Err(pmu_fbq::INVALID_STATE.0)
+                );
+                assert_eq!(
+                    session_tuple(&unl, &transport, &io),
+                    (
+                        Some(held_owner),
+                        true,
+                        true,
+                        held_owner == PmuFanOwnership::Loaded
+                    )
+                );
             }
 
             // Published Err (`published == true`): post-doorbell I/O error is Uncertain across
@@ -1657,30 +1902,31 @@ mod gv100_cooling_ownership_tests {
                 transport_failed,
                 false,
             );
-            let mut fresh_pub = Gv100CoolingSession::for_device(TEST_DEVICE);
-            fresh_pub.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+            let (io, mut transport, fresh_pub) = new_configured_session(ACTIVE_SCI_SUMMARY);
             assert_eq!(
-                fresh_pub.record_load(post_pub),
+                transport.fan_cooling_mut().record_load(post_pub),
                 PmuFanOwnership::LoadUncertain
             );
-            assert!(!fresh_pub.configuration_confirmed());
-            assert!(fresh_pub.requires_unload());
-            assert!(fresh_pub.bars_direct_override());
-
-            let mut loaded_pub = Gv100CoolingSession::for_device(TEST_DEVICE);
-            loaded_pub.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
             assert_eq!(
-                loaded_pub.record_load(PmuFanLoadReply::AckOk),
+                session_tuple(&fresh_pub, &transport, &io),
+                (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+            );
+
+            let (io, mut transport, loaded_pub) = new_configured_session(ACTIVE_SCI_SUMMARY);
+            assert_eq!(
+                transport
+                    .fan_cooling_mut()
+                    .record_load(PmuFanLoadReply::AckOk),
                 PmuFanOwnership::Loaded
             );
             assert_eq!(
-                loaded_pub.record_unload(post_pub),
+                transport.fan_cooling_mut().record_unload(post_pub),
                 Err(0x8000_0000 | pmu_fbq::INVALID_STATE.0)
             );
-            assert_eq!(loaded_pub.ownership(), PmuFanOwnership::LoadUncertain);
-            assert!(!loaded_pub.configuration_confirmed());
-            assert!(loaded_pub.requires_unload());
-            assert!(loaded_pub.bars_direct_override());
+            assert_eq!(
+                session_tuple(&loaded_pub, &transport, &io),
+                (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+            );
         }
     }
 
@@ -1746,25 +1992,22 @@ mod gv100_cooling_ownership_tests {
         // Verify session effects for both directions, fresh and held, on full vs short replies
         // (including with `pmu_irq_service::Gate::running(STATE_INIT_DONE)` enabled).
         for use_irq_gate in [false, true] {
-            let (mut io, mut transport) = FanFbqIo::new_ready(0x200);
+            let (mut io, mut transport, mut fresh) = new_configured_session(ACTIVE_SCI_SUMMARY);
             if use_irq_gate {
                 transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
                     pmu_irq_service::STATE_INIT_DONE,
                 ));
             }
 
-            let active = VbiosCoolingConfig::Active { sci_fan: true };
-            let mut fresh = Gv100CoolingSession::new(&transport, &io).unwrap();
-            fresh.set_vbios(active);
             io.queue_rpc_reply(2, 4);
             assert_eq!(
                 fresh.load_pmu_fan(&mut transport, &mut io),
                 PmuFanLoadReply::Uncertain(0x8000_0000)
             );
-            assert_eq!(fresh.ownership(), PmuFanOwnership::LoadUncertain);
-            assert!(!fresh.configuration_confirmed());
-            assert!(fresh.requires_unload());
-            assert!(fresh.bars_direct_override());
+            assert_eq!(
+                session_tuple(&fresh, &transport, &io),
+                (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+            );
 
             // Begin each ambiguous unload with a newly confirmed load.
             for (flags, fw_status, diagnostic) in [
@@ -1777,24 +2020,25 @@ mod gv100_cooling_ownership_tests {
                     fresh.load_pmu_fan(&mut transport, &mut io),
                     PmuFanLoadReply::AckOk
                 );
-                assert!(fresh.configuration_confirmed());
+                assert!(fresh.cooling_confirmed(&transport, &io));
 
                 io.queue_rpc_reply(flags, fw_status);
                 assert_eq!(
                     fresh.unload_pmu_fan(&mut transport, &mut io),
                     Err(diagnostic)
                 );
-                assert_eq!(fresh.ownership(), PmuFanOwnership::LoadUncertain);
-                assert!(!fresh.configuration_confirmed());
-                assert!(fresh.requires_unload());
-                assert!(fresh.bars_direct_override());
+                assert_eq!(
+                    session_tuple(&fresh, &transport, &io),
+                    (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+                );
             }
 
             io.queue_rpc_reply(0, 0);
             assert_eq!(fresh.unload_pmu_fan(&mut transport, &mut io), Ok(()));
-            assert_eq!(fresh.ownership(), PmuFanOwnership::NotLoaded);
-            assert!(!fresh.requires_unload());
-            assert!(!fresh.bars_direct_override());
+            assert_eq!(
+                session_tuple(&fresh, &transport, &io),
+                (Some(PmuFanOwnership::NotLoaded), false, false, false)
+            );
             assert_eq!(
                 io.published,
                 [1, 1, 0, 1, 0, 1, 0, 0].map(|load| (0x12, 1, load))
@@ -1906,10 +2150,19 @@ mod gv100_cooling_ownership_tests {
         // both fresh load and held unload (never false AckOk).
         for (size, length, foreign_seq) in [(16u8, 12u16, 2u8), (20, 16, 2), (21, 17, 1)] {
             for load in [true, false] {
-                let (mut io, mut transport) = FanFbqIo::new_ready(0x200);
+                let (mut io, mut transport, mut sess) = new_configured_session(ACTIVE_SCI_SUMMARY);
                 transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
                     pmu_irq_service::STATE_INIT_DONE,
                 ));
+                if !load {
+                    io.queue_rpc_reply(0, 0);
+                    assert_eq!(
+                        sess.load_pmu_fan(&mut transport, &mut io),
+                        PmuFanLoadReply::AckOk
+                    );
+                    assert!(sess.cooling_confirmed(&transport, &io));
+                }
+                let expected_seq = if load { 1 } else { 2 };
                 let n1 = io.next_number();
                 let n2 = io.next_number();
                 io.next_pass_raw_frames = vec![
@@ -1919,7 +2172,7 @@ mod gv100_cooling_ownership_tests {
                         0x14,
                         pmu_fbq::UNIT_INIT,
                         5,
-                        1,
+                        expected_seq,
                         0,
                         n1,
                         0,
@@ -1936,39 +2189,29 @@ mod gv100_cooling_ownership_tests {
                         0,
                     ),
                 ];
-                let reply = execute_pmu_fan_load(&mut transport, &mut io, load);
-                assert_eq!(
-                    reply,
-                    PmuFanLoadReply::Uncertain(0x8000_0000 | pmu_fbq::NOT_SUPPORTED.0),
-                    "truncated size={size} len={length} seq={foreign_seq} load={load}"
-                );
-                let mut sess = Gv100CoolingSession::for_device(TEST_DEVICE);
-                sess.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
                 if load {
-                    assert_eq!(sess.record_load(reply), PmuFanOwnership::LoadUncertain);
-                    assert!(!sess.configuration_confirmed());
-                    assert!(sess.requires_unload());
-                    assert!(sess.bars_direct_override());
+                    assert_eq!(
+                        sess.load_pmu_fan(&mut transport, &mut io),
+                        PmuFanLoadReply::Uncertain(0x8000_0000 | pmu_fbq::NOT_SUPPORTED.0),
+                        "truncated load size={size} len={length} seq={foreign_seq}"
+                    );
                 } else {
                     assert_eq!(
-                        sess.record_load(PmuFanLoadReply::AckOk),
-                        PmuFanOwnership::Loaded
+                        sess.unload_pmu_fan(&mut transport, &mut io),
+                        Err(0x8000_0000 | pmu_fbq::NOT_SUPPORTED.0),
+                        "truncated unload size={size} len={length} seq={foreign_seq}"
                     );
-                    assert_eq!(
-                        sess.record_unload(reply),
-                        Err(0x8000_0000 | pmu_fbq::NOT_SUPPORTED.0)
-                    );
-                    assert_eq!(sess.ownership(), PmuFanOwnership::LoadUncertain);
-                    assert!(!sess.configuration_confirmed());
-                    assert!(sess.requires_unload());
-                    assert!(sess.bars_direct_override());
                 }
+                assert_eq!(
+                    session_tuple(&sess, &transport, &io),
+                    (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+                );
             }
         }
     }
 
     #[test]
-    fn vbios_cooling_summary_never_guesses_passive_from_missing_or_mismatched_tables() {
+    fn vbios_cooling_summary_requires_policy_covered_sci_cooler_in_cooler_index_space() {
         // Default evidence is MissingOrInvalid -> Unknown, never ConfirmedPassive.
         assert_eq!(
             VbiosFanTableSummary::default().evidence,
@@ -1979,80 +2222,211 @@ mod gv100_cooling_ownership_tests {
             VbiosCoolingConfig::Unknown
         );
 
-        let mut confirmed_passive_count = 0u32;
-        let mut active_sci_count = 0u32;
-        let mut active_non_sci_count = 0u32;
-        let mut unknown_count = 0u32;
+        // Two active coolers resolved via cached-GPIO (`0 = PmgrFan`, `1 = SciFan`) and swapped
+        // control (`0 = SciFan`, `1 = PmgrFan`). Policy slots (`0` -> mask `1`, `2` -> mask `4`,
+        // `1` -> mask `2`) live in policy slot space while targets and SCI bits live in cooler
+        // index space (`0` -> mask `1`, `1` -> mask `2`).
+        let mut bar0 = RoSciBar0Io::new(Ok(SCI_FAN_CFG0_ENABLE | 0x438), Ok(0x59));
+        let non_sci = PwmSource::resolve_from_cached_gpio(
+            &mut bar0,
+            Some(CachedGpioPwmInput {
+                pin: 10,
+                out_hw_enum: 0x59,
+                pin_enables: Some((1, 1)),
+            }),
+        );
+        let sci = PwmSource::resolve_from_cached_gpio(
+            &mut bar0,
+            Some(CachedGpioPwmInput {
+                pin: SCI_FAN_GPIO_PIN,
+                out_hw_enum: 0,
+                pin_enables: Some((1, 1)),
+            }),
+        );
+        assert_eq!(
+            (non_sci, sci),
+            (Some(PwmSource::PmgrFan), Some(PwmSource::SciFan))
+        );
+        assert_eq!((bar0.sci_reads, bar0.other_reads, bar0.writes), (1, 0, 0));
 
-        for bits in 0u8..64 {
-            let summary = VbiosFanTableSummary {
-                evidence: if (bits & 1) != 0 {
-                    VbiosFanTableEvidence::Verified
-                } else {
-                    VbiosFanTableEvidence::MissingOrInvalid
-                },
-                active_cooler_mask: if (bits & 2) != 0 { 0b01 } else { 0 },
-                unrecognized_cooler_present: (bits & 4) != 0,
-                active_policy_mask: if (bits & 8) != 0 { 0b01 } else { 0 },
-                unrecognized_policy_present: (bits & 16) != 0,
-                active_sci_fan_resolved: (bits & 32) != 0,
-            };
-            let cfg = VbiosCoolingConfig::from_summary(summary);
-            match cfg {
-                VbiosCoolingConfig::ConfirmedPassive => {
-                    confirmed_passive_count += 1;
-                    assert_eq!(summary.evidence, VbiosFanTableEvidence::Verified);
-                    assert_eq!(summary.active_cooler_mask, 0);
-                    assert_eq!(summary.active_policy_mask, 0);
-                    assert!(!summary.unrecognized_cooler_present);
-                    assert!(!summary.unrecognized_policy_present);
-                    assert!(!summary.active_sci_fan_resolved);
+        let cooler_masks = [
+            // Cooler 0 non-SCI, Cooler 1 SCI (`0b10`)
+            (u32::from(non_sci.is_some_and(PwmSource::is_sci_fan)))
+                | (u32::from(sci.is_some_and(PwmSource::is_sci_fan)) << 1),
+            // Swapped control: Cooler 0 SCI (`0b01`), Cooler 1 non-SCI
+            (u32::from(sci.is_some_and(PwmSource::is_sci_fan)))
+                | (u32::from(non_sci.is_some_and(PwmSource::is_sci_fan)) << 1),
+        ];
+        assert_eq!(cooler_masks, [0b10, 0b01]);
+
+        for sci_cooler_mask in cooler_masks {
+            for policy_slot in [0u32, 1, 2] {
+                for target_cooler in [0u32, 1] {
+                    let target_mask = 1u32 << target_cooler;
+                    let summary =
+                        verified_summary(0b11, 1u32 << policy_slot, target_mask, sci_cooler_mask);
+                    let expect_sci = (target_mask & sci_cooler_mask) != 0;
+                    assert_eq!(
+                        VbiosCoolingConfig::from_summary(summary),
+                        VbiosCoolingConfig::Active {
+                            sci_fan: expect_sci
+                        },
+                        "sci_mask=0b{sci_cooler_mask:b} policy_slot={policy_slot} target={target_cooler}"
+                    );
+
+                    // Verify end-to-end session authorization through FAN_LOAD AckOk and unload.
+                    let (mut io, mut transport, mut sess) = new_configured_session(summary);
+                    assert_eq!(sess.has_active_sci_fan(&transport, &io), expect_sci);
+                    assert!(!sess.cooling_confirmed(&transport, &io));
+
+                    io.queue_rpc_reply(0, 0);
+                    assert_eq!(
+                        sess.load_pmu_fan(&mut transport, &mut io),
+                        PmuFanLoadReply::AckOk
+                    );
+                    assert_eq!(
+                        session_tuple(&sess, &transport, &io),
+                        (Some(PmuFanOwnership::Loaded), true, true, expect_sci)
+                    );
+
+                    io.queue_rpc_reply(0, 0);
+                    assert_eq!(sess.unload_pmu_fan(&mut transport, &mut io), Ok(()));
+                    assert_eq!(
+                        session_tuple(&sess, &transport, &io),
+                        (Some(PmuFanOwnership::NotLoaded), false, false, false)
+                    );
                 }
-                VbiosCoolingConfig::Active { sci_fan: true } => {
-                    active_sci_count += 1;
-                    assert_eq!(summary.evidence, VbiosFanTableEvidence::Verified);
-                    assert_ne!(summary.active_cooler_mask, 0);
-                    assert_ne!(summary.active_policy_mask, 0);
-                    assert!(!summary.unrecognized_cooler_present);
-                    assert!(!summary.unrecognized_policy_present);
-                    assert!(summary.active_sci_fan_resolved);
-                }
-                VbiosCoolingConfig::Active { sci_fan: false } => {
-                    active_non_sci_count += 1;
-                    assert_eq!(summary.evidence, VbiosFanTableEvidence::Verified);
-                    assert_ne!(summary.active_cooler_mask, 0);
-                    assert_ne!(summary.active_policy_mask, 0);
-                    assert!(!summary.unrecognized_cooler_present);
-                    assert!(!summary.unrecognized_policy_present);
-                    assert!(!summary.active_sci_fan_resolved);
-                }
-                VbiosCoolingConfig::Unknown => {
-                    unknown_count += 1;
+            }
+
+            // Two policies (slots 0 and 2) covering both coolers authorize because the SCI cooler
+            // is covered.
+            let both_covered = verified_summary(0b11, (1 << 0) | (1 << 2), 0b11, sci_cooler_mask);
+            assert_eq!(
+                VbiosCoolingConfig::from_summary(both_covered),
+                VbiosCoolingConfig::Active { sci_fan: true }
+            );
+        }
+
+        // Mismatched / orphan / impossible summaries fail closed to Unknown even after AckOk.
+        for bad in [
+            verified_summary(0b11, 0b001, 0b100, 0b10), // orphan policy target (cooler 2 inactive)
+            verified_summary(0b01, 0b01, 0b01, 0b10),   // phantom SCI cooler outside active mask
+            verified_summary(0b11, 0b100, 0, 0b10),     // active policy with zero target coolers
+            verified_summary(0b11, 0, 0b10, 0b10),      // target cooler with zero active policies
+            verified_summary(0b11, 0b100, 0b11, 0b10),  // 1 policy claiming 2 distinct targets
+            verified_summary(0b11, 0, 0, 0b10),         // active coolers with no policies
+            VbiosFanTableSummary {
+                evidence: VbiosFanTableEvidence::MissingOrInvalid,
+                ..verified_summary(0b11, 0b100, 0b10, 0b10)
+            },
+        ] {
+            assert_eq!(
+                VbiosCoolingConfig::from_summary(bad),
+                VbiosCoolingConfig::Unknown,
+                "bad={bad:?}"
+            );
+            let (mut io, mut transport, mut sess) = new_configured_session(bad);
+            io.queue_rpc_reply(0, 0);
+            assert_eq!(
+                sess.load_pmu_fan(&mut transport, &mut io),
+                PmuFanLoadReply::AckOk
+            );
+            assert!(!sess.cooling_confirmed(&transport, &io));
+        }
+
+        // Exhaustive 2,048-case sweep over two-cooler masks, policy slots {0, 2}, targets, SCI
+        // bits, and flags checking variant postconditions and exact combinatorial counts.
+        let mut counts = (0u32, 0u32, 0u32, 0u32);
+        for verified in [false, true] {
+            for active_cooler_mask in 0u32..4 {
+                for unrecognized_cooler_present in [false, true] {
+                    for active_policy_mask in [0u32, 0b001, 0b100, 0b101] {
+                        for policy_target_cooler_mask in 0u32..4 {
+                            for unrecognized_policy_present in [false, true] {
+                                for active_sci_fan_cooler_mask in 0u32..4 {
+                                    let summary = VbiosFanTableSummary {
+                                        evidence: if verified {
+                                            VbiosFanTableEvidence::Verified
+                                        } else {
+                                            VbiosFanTableEvidence::MissingOrInvalid
+                                        },
+                                        active_cooler_mask,
+                                        unrecognized_cooler_present,
+                                        active_policy_mask,
+                                        policy_target_cooler_mask,
+                                        unrecognized_policy_present,
+                                        active_sci_fan_cooler_mask,
+                                    };
+                                    match VbiosCoolingConfig::from_summary(summary) {
+                                        VbiosCoolingConfig::ConfirmedPassive => {
+                                            counts.0 += 1;
+                                            assert!(verified);
+                                            assert!(!unrecognized_cooler_present);
+                                            assert!(!unrecognized_policy_present);
+                                            assert_eq!(
+                                                (
+                                                    active_cooler_mask,
+                                                    active_policy_mask,
+                                                    policy_target_cooler_mask,
+                                                    active_sci_fan_cooler_mask,
+                                                ),
+                                                (0, 0, 0, 0)
+                                            );
+                                        }
+                                        VbiosCoolingConfig::Active { sci_fan } => {
+                                            if sci_fan {
+                                                counts.1 += 1;
+                                            } else {
+                                                counts.2 += 1;
+                                            }
+                                            assert!(verified);
+                                            assert!(!unrecognized_cooler_present);
+                                            assert!(!unrecognized_policy_present);
+                                            assert_ne!(active_cooler_mask, 0);
+                                            assert_ne!(active_policy_mask, 0);
+                                            assert_ne!(policy_target_cooler_mask, 0);
+                                            assert_eq!(
+                                                policy_target_cooler_mask & !active_cooler_mask,
+                                                0
+                                            );
+                                            assert_eq!(
+                                                active_sci_fan_cooler_mask & !active_cooler_mask,
+                                                0
+                                            );
+                                            assert!(
+                                                policy_target_cooler_mask.count_ones()
+                                                    <= active_policy_mask.count_ones()
+                                            );
+                                            assert_eq!(
+                                                sci_fan,
+                                                (policy_target_cooler_mask
+                                                    & active_sci_fan_cooler_mask)
+                                                    != 0
+                                            );
+                                        }
+                                        VbiosCoolingConfig::Unknown => counts.3 += 1,
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        assert_eq!(
-            (
-                confirmed_passive_count,
-                active_sci_count,
-                active_non_sci_count,
-                unknown_count
-            ),
-            (1, 1, 1, 61)
-        );
+        assert_eq!(counts, (1, 21, 19, 2007));
     }
 
     #[test]
     fn gv100_cooling_session_eligibility_and_teardown_ownership_matrix() {
         let (io, transport) = FanFbqIo::new_ready(0x200);
         let def = Gv100CoolingSession::new(&transport, &io).unwrap();
-        assert_eq!(def.vbios(), VbiosCoolingConfig::Unknown);
-        assert_eq!(def.ownership(), PmuFanOwnership::NotLoaded);
-        assert!(!def.is_confirmed_passive());
-        assert!(!def.has_active_sci_fan());
-        assert!(!def.configuration_confirmed());
-        assert!(!def.requires_unload());
-        assert!(!def.bars_direct_override());
+        assert_eq!(def.vbios(&transport, &io), VbiosCoolingConfig::Unknown);
+        assert!(!def.is_confirmed_passive(&transport, &io));
+        assert!(!def.has_active_sci_fan(&transport, &io));
+        assert_eq!(
+            session_tuple(&def, &transport, &io),
+            (Some(PmuFanOwnership::NotLoaded), false, false, false)
+        );
 
         let vbios_cases = [
             VbiosCoolingConfig::Unknown,
@@ -2070,27 +2444,32 @@ mod gv100_cooling_ownership_tests {
         ];
 
         for vbios in vbios_cases {
-            let mut base = Gv100CoolingSession::for_device(TEST_DEVICE);
-            base.set_vbios(vbios);
+            let summary = summary_for(vbios);
+            let (io, transport, base) = new_configured_session(summary);
             assert_eq!(
-                base.is_confirmed_passive(),
+                base.is_confirmed_passive(&transport, &io),
                 vbios == VbiosCoolingConfig::ConfirmedPassive
             );
             assert_eq!(
-                base.has_active_sci_fan(),
+                base.has_active_sci_fan(&transport, &io),
                 vbios == VbiosCoolingConfig::Active { sci_fan: true }
             );
             assert_eq!(
-                base.configuration_confirmed(),
-                vbios == VbiosCoolingConfig::ConfirmedPassive
+                session_tuple(&base, &transport, &io),
+                (
+                    Some(PmuFanOwnership::NotLoaded),
+                    false,
+                    false,
+                    vbios == VbiosCoolingConfig::ConfirmedPassive
+                )
             );
-            assert!(!base.requires_unload());
-            assert!(!base.bars_direct_override());
 
             for (load_reply, expected_owner) in load_cases {
-                let mut sess = Gv100CoolingSession { ..base };
-                assert_eq!(sess.record_load(load_reply), expected_owner);
-                assert_eq!(sess.ownership(), expected_owner);
+                let (io, mut transport, sess) = new_configured_session(summary);
+                assert_eq!(
+                    transport.fan_cooling_mut().record_load(load_reply),
+                    expected_owner
+                );
                 let expected_confirmed = match vbios {
                     VbiosCoolingConfig::ConfirmedPassive => {
                         expected_owner == PmuFanOwnership::NotLoaded
@@ -2102,33 +2481,51 @@ mod gv100_cooling_ownership_tests {
                         false
                     }
                 };
-                assert_eq!(sess.configuration_confirmed(), expected_confirmed);
-                assert_eq!(sess.requires_unload(), expected_owner.is_held());
-                assert_eq!(sess.bars_direct_override(), expected_owner.is_held());
+                assert_eq!(
+                    session_tuple(&sess, &transport, &io),
+                    (
+                        Some(expected_owner),
+                        expected_owner.is_held(),
+                        expected_owner.is_held(),
+                        expected_confirmed
+                    )
+                );
 
                 // Duplicate Rejected load never clears an already Loaded or LoadUncertain session.
-                let mut dup = Gv100CoolingSession { ..sess };
+                let saved = *transport.fan_cooling();
                 assert_eq!(
-                    dup.record_load(PmuFanLoadReply::Rejected(0x40)),
+                    transport
+                        .fan_cooling_mut()
+                        .record_load(PmuFanLoadReply::Rejected(0x40)),
                     expected_owner
                 );
-                assert_eq!(dup.ownership(), expected_owner);
+                assert_eq!(sess.ownership(&transport, &io), Some(expected_owner));
 
                 // Unload Rejected preserves ownership and returns Err(status).
-                let mut rej = Gv100CoolingSession { ..sess };
+                *transport.fan_cooling_mut() = saved;
                 assert_eq!(
-                    rej.record_unload(PmuFanLoadReply::Rejected(0x40)),
+                    transport
+                        .fan_cooling_mut()
+                        .record_unload(PmuFanLoadReply::Rejected(0x40)),
                     Err(0x40)
                 );
-                assert_eq!(rej.ownership(), expected_owner);
-                assert_eq!(rej.requires_unload(), expected_owner.is_held());
-                assert_eq!(rej.bars_direct_override(), expected_owner.is_held());
+                assert_eq!(
+                    session_tuple(&sess, &transport, &io),
+                    (
+                        Some(expected_owner),
+                        expected_owner.is_held(),
+                        expected_owner.is_held(),
+                        expected_confirmed
+                    )
+                );
 
                 // Unload Uncertain downgrades Loaded -> LoadUncertain (revoking confirmation)
                 // while keeping NotLoaded at NotLoaded and LoadUncertain at LoadUncertain.
-                let mut unc = Gv100CoolingSession { ..sess };
+                *transport.fan_cooling_mut() = saved;
                 assert_eq!(
-                    unc.record_unload(PmuFanLoadReply::Uncertain(0x8000_0065)),
+                    transport
+                        .fan_cooling_mut()
+                        .record_unload(PmuFanLoadReply::Uncertain(0x8000_0065)),
                     Err(0x8000_0065)
                 );
                 let expected_after_unc = match expected_owner {
@@ -2137,22 +2534,33 @@ mod gv100_cooling_ownership_tests {
                         PmuFanOwnership::LoadUncertain
                     }
                 };
-                assert_eq!(unc.ownership(), expected_after_unc);
-                assert_eq!(unc.requires_unload(), expected_after_unc.is_held());
-                assert_eq!(unc.bars_direct_override(), expected_after_unc.is_held());
-                if expected_owner.is_held() {
-                    assert!(!unc.configuration_confirmed());
-                }
+                assert_eq!(
+                    session_tuple(&sess, &transport, &io),
+                    (
+                        Some(expected_after_unc),
+                        expected_after_unc.is_held(),
+                        expected_after_unc.is_held(),
+                        vbios == VbiosCoolingConfig::ConfirmedPassive
+                            && !expected_after_unc.is_held()
+                    )
+                );
 
                 // Confirmed AckOk unload clears ownership cleanly.
-                let mut ok = sess;
-                assert_eq!(ok.record_unload(PmuFanLoadReply::AckOk), Ok(()));
-                assert_eq!(ok.ownership(), PmuFanOwnership::NotLoaded);
-                assert!(!ok.requires_unload());
-                assert!(!ok.bars_direct_override());
+                *transport.fan_cooling_mut() = saved;
                 assert_eq!(
-                    ok.configuration_confirmed(),
-                    vbios == VbiosCoolingConfig::ConfirmedPassive
+                    transport
+                        .fan_cooling_mut()
+                        .record_unload(PmuFanLoadReply::AckOk),
+                    Ok(())
+                );
+                assert_eq!(
+                    session_tuple(&sess, &transport, &io),
+                    (
+                        Some(PmuFanOwnership::NotLoaded),
+                        false,
+                        false,
+                        vbios == VbiosCoolingConfig::ConfirmedPassive
+                    )
                 );
             }
         }
@@ -2169,106 +2577,373 @@ mod gv100_cooling_ownership_tests {
             }),
         );
         assert_eq!((bar0.sci_reads, bar0.other_reads, bar0.writes), (1, 0, 0));
-        let vbios = VbiosCoolingConfig::from_summary(VbiosFanTableSummary {
+        let summary = VbiosFanTableSummary {
             evidence: VbiosFanTableEvidence::Verified,
             active_cooler_mask: 0b01,
             unrecognized_cooler_present: false,
             active_policy_mask: 0b01,
+            policy_target_cooler_mask: 0b01,
             unrecognized_policy_present: false,
-            active_sci_fan_resolved: src.is_some_and(PwmSource::is_sci_fan),
-        });
-        assert_eq!(vbios, VbiosCoolingConfig::Active { sci_fan: true });
+            active_sci_fan_cooler_mask: u32::from(src.is_some_and(PwmSource::is_sci_fan)),
+        };
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(summary),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        );
 
-        let (mut fbq_io, mut transport) = FanFbqIo::new_ready(0x200);
+        let (mut fbq_io, mut transport, mut quadro) = new_configured_session(summary);
         fbq_io.timeout_checks = vec![pmu_fbq::TIMEOUT];
-        let mut quadro = Gv100CoolingSession::new(&transport, &fbq_io).unwrap();
-        quadro.set_vbios(vbios);
         assert!(!quadro.cooling_confirmed(&transport, &fbq_io));
         assert!(matches!(
             quadro.load_pmu_fan(&mut transport, &mut fbq_io),
             PmuFanLoadReply::Uncertain(_)
         ));
-        assert_eq!(quadro.ownership(), PmuFanOwnership::LoadUncertain);
-        assert!(!quadro.cooling_confirmed(&transport, &fbq_io));
-        assert!(quadro.requires_unload());
-        assert!(quadro.bars_direct_override());
+        assert_eq!(
+            session_tuple(&quadro, &transport, &fbq_io),
+            (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+        );
 
         fbq_io.queue_rpc_reply(0, 0);
         assert_eq!(quadro.unload_pmu_fan(&mut transport, &mut fbq_io), Ok(()));
         assert_eq!(fbq_io.published, [(0x12, 1, 1), (0x12, 1, 0)]);
-        assert!(!quadro.requires_unload());
-        assert!(!quadro.bars_direct_override());
+        assert_eq!(
+            session_tuple(&quadro, &transport, &fbq_io),
+            (Some(PmuFanOwnership::NotLoaded), false, false, false)
+        );
     }
 
     #[test]
-    fn fan_session_binds_one_device() {
+    fn fan_session_shares_one_authoritative_state_per_device_generation() {
         let (mut io_a, mut a) = FanFbqIo::new_ready(0x200);
         let (mut io_b, mut b) = FanFbqIo::new_ready(0x200);
         io_b.device.gpu_id = 2;
         assert!(Gv100CoolingSession::new(&a, &io_b).is_none());
-        let mut first = Gv100CoolingSession::new(&a, &io_a).unwrap();
-        first.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+        assert!(Gv100CoolingSession::new(&b, &io_a).is_none());
+
+        // Fresh handles A and B on the same GPU + generation + transport agree before and after A
+        // loads, and constructing a third handle C after load never permits overrides.
+        let mut handle_a = Gv100CoolingSession::new(&a, &io_a).unwrap();
+        let mut handle_b = Gv100CoolingSession::new(&a, &io_a).unwrap();
+        assert_eq!(
+            session_tuple(&handle_a, &a, &io_a),
+            (Some(PmuFanOwnership::NotLoaded), false, false, false)
+        );
+        assert_eq!(
+            session_tuple(&handle_b, &a, &io_a),
+            (Some(PmuFanOwnership::NotLoaded), false, false, false)
+        );
+
+        assert_eq!(
+            handle_a.set_vbios(&mut a, &io_a, ACTIVE_SCI_SUMMARY),
+            Ok(())
+        );
+        assert_eq!(
+            handle_b.vbios(&a, &io_a),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        );
         io_a.queue_rpc_reply(0, 0);
         assert_eq!(
-            first.load_pmu_fan(&mut a, &mut io_a),
+            handle_a.load_pmu_fan(&mut a, &mut io_a),
             PmuFanLoadReply::AckOk
         );
-        assert!(first.cooling_confirmed(&a, &io_a));
+        // Dropping a handle never issues a Drop RPC or releases ownership.
+        assert!(!core::mem::needs_drop::<Gv100CoolingSession>());
+        {
+            let ephemeral = Gv100CoolingSession::new(&a, &io_a).unwrap();
+            assert_eq!(
+                session_tuple(&ephemeral, &a, &io_a),
+                (Some(PmuFanOwnership::Loaded), true, true, true)
+            );
+        }
+        let handle_c = Gv100CoolingSession::new(&a, &io_a).unwrap();
+        assert_eq!(io_a.published, [(0x12, 1, 1)]);
+        for h in [&handle_a, &handle_b, &handle_c] {
+            assert_eq!(
+                session_tuple(h, &a, &io_a),
+                (Some(PmuFanOwnership::Loaded), true, true, true)
+            );
+        }
 
-        assert!(!first.cooling_confirmed(&b, &io_b));
-        // A genuine response is available on B. Neither a foreign pair nor crossed
-        // halves may publish a command or consume that response on behalf of A.
+        // A genuine response is available on GPU B. Neither a foreign pair nor crossed halves
+        // may query active cooling, lower override/unload bars, mutate state, or publish on B.
         io_b.queue_rpc_reply(0, 0);
         let rejected = pmu_fbq::INVALID_STATE.0;
-        assert_eq!(first.unload_pmu_fan(&mut b, &mut io_b), Err(rejected));
+        for (foreign_t, foreign_io) in [(&*b, &io_b), (&*b, &io_a), (&*a, &io_b)] {
+            assert!(!handle_a.is_bound_to(foreign_t, foreign_io));
+            assert_eq!(
+                handle_a.vbios(foreign_t, foreign_io),
+                VbiosCoolingConfig::Unknown
+            );
+            assert_eq!(
+                session_tuple(&handle_a, foreign_t, foreign_io),
+                (None, true, true, false)
+            );
+        }
         assert_eq!(
-            first.load_pmu_fan(&mut b, &mut io_b),
+            handle_a.set_vbios(&mut b, &io_b, ACTIVE_SCI_SUMMARY),
+            Err(rejected)
+        );
+        assert_eq!(handle_a.unload_pmu_fan(&mut b, &mut io_b), Err(rejected));
+        assert_eq!(
+            handle_a.load_pmu_fan(&mut b, &mut io_b),
             PmuFanLoadReply::Rejected(rejected)
         );
-        assert_eq!(first.unload_pmu_fan(&mut b, &mut io_a), Err(rejected));
-        assert_eq!(first.unload_pmu_fan(&mut a, &mut io_b), Err(rejected));
+        assert_eq!(handle_a.unload_pmu_fan(&mut b, &mut io_a), Err(rejected));
+        assert_eq!(handle_a.unload_pmu_fan(&mut a, &mut io_b), Err(rejected));
         assert_eq!((io_b.lpq_head, io_b.passes), (0, 0));
         assert!(io_b.published.is_empty());
         assert_eq!(io_a.published, [(0x12, 1, 1)]);
-        assert!(first.bars_direct_override());
-        assert!(first.requires_unload());
-        assert!(first.cooling_confirmed(&a, &io_a));
-
-        // The same transport remains available to another PMU client.
-        let mut rpc = crate::gpu::pmu_volt::build_volt_rail_get_voltage_rpc(0);
-        io_a.queue_rpc_reply(0, 0);
-        assert_eq!(a.execute(&mut io_a, &mut rpc), Ok(NvStatus::OK));
-        assert!(!a.has_failed());
-        assert!(first.cooling_confirmed(&a, &io_a));
-
-        io_a.queue_rpc_reply(2, 0);
-        assert_eq!(first.unload_pmu_fan(&mut a, &mut io_a), Err(0x8000_0000));
-        assert!(first.bars_direct_override());
-        assert!(!first.cooling_confirmed(&a, &io_a));
-        assert_eq!(first.unload_pmu_fan(&mut b, &mut io_b), Err(rejected));
-        assert_eq!(first.ownership(), PmuFanOwnership::LoadUncertain);
-        io_a.queue_rpc_reply(0, 0);
-        assert_eq!(first.unload_pmu_fan(&mut a, &mut io_a), Ok(()));
-        assert!(!first.requires_unload());
         assert_eq!(
-            io_a.published,
-            [(0x12, 1, 1), (0x0e, 4, 0), (0x12, 1, 0), (0x12, 1, 0)]
+            session_tuple(&handle_a, &a, &io_a),
+            (Some(PmuFanOwnership::Loaded), true, true, true)
         );
 
-        let mut second = Gv100CoolingSession::new(&b, &io_b).unwrap();
-        second.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
+        // Intervening VOLT RPC works freely between fan handles without locking out the queue.
+        assert_eq!(execute_volt_rpc(&mut a, &mut io_a, false), Ok(NvStatus::OK));
+        assert!(!a.has_failed());
+        assert!(handle_a.cooling_confirmed(&a, &io_a));
+        assert!(handle_b.cooling_confirmed(&a, &io_a));
+
+        // Ambiguous unload through B immediately revokes confirmation for A, B, and C while
+        // retaining unload obligation and direct-override bar.
+        io_a.queue_rpc_reply(2, 0);
+        assert_eq!(handle_b.unload_pmu_fan(&mut a, &mut io_a), Err(0x8000_0000));
+        for h in [&handle_a, &handle_b, &handle_c] {
+            assert_eq!(
+                session_tuple(h, &a, &io_a),
+                (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+            );
+        }
+
+        // Reload via A, then acknowledged unload via B: A cannot keep claiming active.
+        io_a.queue_rpc_reply(0, 0);
         assert_eq!(
-            second.load_pmu_fan(&mut b, &mut io_b),
+            handle_a.load_pmu_fan(&mut a, &mut io_a),
             PmuFanLoadReply::AckOk
         );
-        assert!(second.cooling_confirmed(&b, &io_b));
+        assert!(handle_a.cooling_confirmed(&a, &io_a));
+        assert!(handle_b.cooling_confirmed(&a, &io_a));
+        io_a.queue_rpc_reply(0, 0);
+        assert_eq!(handle_b.unload_pmu_fan(&mut a, &mut io_a), Ok(()));
+        for h in [&handle_a, &handle_b, &handle_c] {
+            assert_eq!(
+                session_tuple(h, &a, &io_a),
+                (Some(PmuFanOwnership::NotLoaded), false, false, false)
+            );
+        }
+        assert_eq!(
+            io_a.published,
+            [
+                (0x12, 1, 1),
+                (0x0e, 4, 0),
+                (0x12, 1, 0),
+                (0x12, 1, 1),
+                (0x12, 1, 0),
+            ]
+        );
+
+        // Changed generation on GPU B (reused gpu_id + Transport storage): old handle fails
+        // closed and cannot touch the new generation, while a fresh gen-2 handle starts clean.
+        let mut gen1 = Gv100CoolingSession::new(&b, &io_b).unwrap();
+        assert_eq!(gen1.set_vbios(&mut b, &io_b, ACTIVE_SCI_SUMMARY), Ok(()));
+        assert_eq!(gen1.load_pmu_fan(&mut b, &mut io_b), PmuFanLoadReply::AckOk);
+        assert!(gen1.cooling_confirmed(&b, &io_b));
+
         io_b.device.generation += 1;
-        assert!(!second.cooling_confirmed(&b, &io_b));
-        assert!(!second.is_bound_to(&b, &io_b));
-        assert_eq!(second.unload_pmu_fan(&mut b, &mut io_b), Err(rejected));
+        assert!(!gen1.is_bound_to(&b, &io_b));
+        assert_eq!(gen1.vbios(&b, &io_b), VbiosCoolingConfig::Unknown);
+        assert_eq!(session_tuple(&gen1, &b, &io_b), (None, true, true, false));
+        assert_eq!(
+            gen1.set_vbios(&mut b, &io_b, PASSIVE_SUMMARY),
+            Err(rejected)
+        );
+        assert_eq!(gen1.unload_pmu_fan(&mut b, &mut io_b), Err(rejected));
+        assert_eq!(
+            gen1.load_pmu_fan(&mut b, &mut io_b),
+            PmuFanLoadReply::Rejected(rejected)
+        );
         assert_eq!(io_b.published, [(0x12, 1, 1)]);
-        assert!(second.requires_unload());
-        assert!(second.bars_direct_override());
+
+        let mut gen2 = Gv100CoolingSession::new(&b, &io_b).unwrap();
+        assert!(gen2.is_bound_to(&b, &io_b));
+        assert_eq!(gen2.vbios(&b, &io_b), VbiosCoolingConfig::Unknown);
+        assert_eq!(
+            session_tuple(&gen2, &b, &io_b),
+            (Some(PmuFanOwnership::NotLoaded), false, false, false)
+        );
+        assert_eq!(gen2.set_vbios(&mut b, &io_b, ACTIVE_SCI_SUMMARY), Ok(()));
+        io_b.queue_rpc_reply(0, 0);
+        assert_eq!(gen2.load_pmu_fan(&mut b, &mut io_b), PmuFanLoadReply::AckOk);
+        assert_eq!(
+            session_tuple(&gen2, &b, &io_b),
+            (Some(PmuFanOwnership::Loaded), true, true, true)
+        );
+        // Stale gen-1 handle still cannot unload gen-2's live ownership.
+        assert_eq!(gen1.unload_pmu_fan(&mut b, &mut io_b), Err(rejected));
+        assert_eq!(
+            session_tuple(&gen2, &b, &io_b),
+            (Some(PmuFanOwnership::Loaded), true, true, true)
+        );
+        io_b.queue_rpc_reply(0, 0);
+        assert_eq!(gen2.unload_pmu_fan(&mut b, &mut io_b), Ok(()));
+        assert_eq!(
+            session_tuple(&gen2, &b, &io_b),
+            (Some(PmuFanOwnership::NotLoaded), false, false, false)
+        );
+    }
+
+    #[test]
+    fn transport_failure_or_unready_revokes_active_confirmation_only() {
+        // Identity-only FanFbqIo (`core::ptr::eq` only): active confirmation must still depend on
+        // `transport.is_ready() && !transport.has_failed()` while retaining ownership, override
+        // bar, and unload obligation. Ordinary VOLT success/timeout and passive cooling stay ok.
+        for volt_timeout in [false, true] {
+            for mark_failed in [false, true] {
+                let (mut io, mut transport, mut active) =
+                    new_configured_session(ACTIVE_SCI_SUMMARY);
+                io.queue_rpc_reply(0, 0);
+                assert_eq!(
+                    active.load_pmu_fan(&mut transport, &mut io),
+                    PmuFanLoadReply::AckOk
+                );
+                assert_eq!(
+                    session_tuple(&active, &transport, &io),
+                    (Some(PmuFanOwnership::Loaded), true, true, true)
+                );
+
+                let expected_volt = if volt_timeout {
+                    Ok(pmu_fbq::TIMEOUT)
+                } else {
+                    Ok(NvStatus::OK)
+                };
+                assert_eq!(
+                    execute_volt_rpc(&mut transport, &mut io, volt_timeout),
+                    expected_volt
+                );
+                assert!(!transport.has_failed());
+                assert!(transport.is_ready());
+                assert_eq!(
+                    session_tuple(&active, &transport, &io),
+                    (Some(PmuFanOwnership::Loaded), true, true, true)
+                );
+
+                if mark_failed {
+                    transport.mark_failed();
+                    assert!(transport.has_failed());
+                    assert_eq!(
+                        execute_volt_rpc(&mut transport, &mut io, false),
+                        Err(pmu_fbq::INVALID_STATE)
+                    );
+                    let peer = Gv100CoolingSession::new(&transport, &io).unwrap();
+                    for h in [&active, &peer] {
+                        assert!(h.is_bound_to(&transport, &io));
+                        assert_eq!(
+                            session_tuple(h, &transport, &io),
+                            (Some(PmuFanOwnership::Loaded), true, true, false)
+                        );
+                    }
+                    assert_eq!(
+                        active.unload_pmu_fan(&mut transport, &mut io),
+                        Err(pmu_fbq::INVALID_STATE.0)
+                    );
+                    assert_eq!(
+                        session_tuple(&active, &transport, &io),
+                        (Some(PmuFanOwnership::Loaded), true, true, false)
+                    );
+                    assert_eq!(io.published, [(0x12, 1, 1), (0x0e, 4, 0)]);
+                } else {
+                    io.queue_rpc_reply(0, 0);
+                    assert_eq!(active.unload_pmu_fan(&mut transport, &mut io), Ok(()));
+                    assert_eq!(
+                        session_tuple(&active, &transport, &io),
+                        (Some(PmuFanOwnership::NotLoaded), false, false, false)
+                    );
+                    assert_eq!(io.published, [(0x12, 1, 1), (0x0e, 4, 0), (0x12, 1, 0)]);
+                }
+            }
+        }
+
+        // Transport becoming unready (`shut_down()`) revokes active confirmation while retaining
+        // ownership, unload obligation, and direct-override bar.
+        let (mut io, mut transport, mut active) = new_configured_session(ACTIVE_SCI_SUMMARY);
+        io.queue_rpc_reply(0, 0);
+        assert_eq!(
+            active.load_pmu_fan(&mut transport, &mut io),
+            PmuFanLoadReply::AckOk
+        );
+        assert!(active.cooling_confirmed(&transport, &io));
+        transport.shut_down();
+        assert!(!transport.is_ready());
+        assert!(!transport.has_failed());
+        assert_eq!(
+            session_tuple(&active, &transport, &io),
+            (Some(PmuFanOwnership::Loaded), true, true, false)
+        );
+        assert_eq!(
+            active.unload_pmu_fan(&mut transport, &mut io),
+            Err(pmu_fbq::NOT_READY.0)
+        );
+        assert_eq!(
+            session_tuple(&active, &transport, &io),
+            (Some(PmuFanOwnership::Loaded), true, true, false)
+        );
+        assert_eq!(io.published, [(0x12, 1, 1)]);
+
+        // Confirmed passive boards stay authorized across VOLT success/timeout, mark_failed(),
+        // and shut_down(), as long as no PMU fan ownership is held.
+        for volt_timeout in [false, true] {
+            let (mut io, mut transport, passive) = new_configured_session(PASSIVE_SUMMARY);
+            assert_eq!(
+                session_tuple(&passive, &transport, &io),
+                (Some(PmuFanOwnership::NotLoaded), false, false, true)
+            );
+            let expected_volt = if volt_timeout {
+                Ok(pmu_fbq::TIMEOUT)
+            } else {
+                Ok(NvStatus::OK)
+            };
+            assert_eq!(
+                execute_volt_rpc(&mut transport, &mut io, volt_timeout),
+                expected_volt
+            );
+            assert_eq!(
+                session_tuple(&passive, &transport, &io),
+                (Some(PmuFanOwnership::NotLoaded), false, false, true)
+            );
+            transport.mark_failed();
+            assert_eq!(
+                session_tuple(&passive, &transport, &io),
+                (Some(PmuFanOwnership::NotLoaded), false, false, true)
+            );
+            transport.shut_down();
+            assert_eq!(
+                session_tuple(&passive, &transport, &io),
+                (Some(PmuFanOwnership::NotLoaded), false, false, true)
+            );
+            assert_eq!(io.published, [(0x0e, 4, 0)]);
+        }
+
+        // Fresh unready transport (never initialized): passive authorizes; active rejects load.
+        let (mut io, mut unready, mut passive) = new_configured_session(PASSIVE_SUMMARY);
+        unready.shut_down();
+        assert!(!unready.is_ready() && !unready.has_failed());
+        assert_eq!(
+            session_tuple(&passive, &unready, &io),
+            (Some(PmuFanOwnership::NotLoaded), false, false, true)
+        );
+        assert_eq!(
+            passive.set_vbios(&mut unready, &io, ACTIVE_SCI_SUMMARY),
+            Ok(())
+        );
+        assert_eq!(
+            passive.load_pmu_fan(&mut unready, &mut io),
+            PmuFanLoadReply::Rejected(pmu_fbq::NOT_READY.0)
+        );
+        assert_eq!(
+            session_tuple(&passive, &unready, &io),
+            (Some(PmuFanOwnership::NotLoaded), false, false, false)
+        );
+        assert!(io.published.is_empty());
     }
 
     #[test]
@@ -2291,61 +2966,82 @@ mod gv100_cooling_ownership_tests {
                     PmuFanOwnership::LoadUncertain,
                 ),
             ] {
-                let mut sess = Gv100CoolingSession::for_device(TEST_DEVICE);
-                sess.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
-                assert_eq!(sess.record_load(init_reply), init_owner);
-                assert_eq!(sess.record_load(second_reply), expected);
-                assert_eq!(sess.ownership(), expected);
-                assert_eq!(sess.requires_unload(), expected.is_held());
-                assert_eq!(sess.bars_direct_override(), expected.is_held());
+                let (io, mut transport, sess) = new_configured_session(ACTIVE_SCI_SUMMARY);
                 assert_eq!(
-                    sess.configuration_confirmed(),
-                    expected == PmuFanOwnership::Loaded
+                    transport.fan_cooling_mut().record_load(init_reply),
+                    init_owner
+                );
+                assert_eq!(
+                    transport.fan_cooling_mut().record_load(second_reply),
+                    expected
+                );
+                assert_eq!(
+                    session_tuple(&sess, &transport, &io),
+                    (
+                        Some(expected),
+                        expected.is_held(),
+                        expected.is_held(),
+                        expected == PmuFanOwnership::Loaded
+                    )
                 );
             }
         }
 
         // 1. Non-SCI -> SCI under existing AckOk must NOT authorize cooling until fresh AckOk.
-        let mut non_sci_to_sci = Gv100CoolingSession::for_device(TEST_DEVICE);
-        non_sci_to_sci.set_vbios(VbiosCoolingConfig::Active { sci_fan: false });
+        let (io, mut transport, mut non_sci_to_sci) =
+            new_configured_session(ACTIVE_NON_SCI_SUMMARY);
         assert_eq!(
-            non_sci_to_sci.record_load(PmuFanLoadReply::AckOk),
+            transport
+                .fan_cooling_mut()
+                .record_load(PmuFanLoadReply::AckOk),
             PmuFanOwnership::Loaded
         );
-        assert!(!non_sci_to_sci.configuration_confirmed());
-        non_sci_to_sci.set_vbios(VbiosCoolingConfig::Active { sci_fan: true });
-        assert_eq!(non_sci_to_sci.ownership(), PmuFanOwnership::LoadUncertain);
-        assert!(!non_sci_to_sci.configuration_confirmed());
-        assert!(non_sci_to_sci.requires_unload());
-        assert!(non_sci_to_sci.bars_direct_override());
+        assert!(!non_sci_to_sci.cooling_confirmed(&transport, &io));
         assert_eq!(
-            non_sci_to_sci.record_load(PmuFanLoadReply::AckOk),
+            non_sci_to_sci.set_vbios(&mut transport, &io, ACTIVE_SCI_SUMMARY),
+            Ok(())
+        );
+        assert_eq!(
+            session_tuple(&non_sci_to_sci, &transport, &io),
+            (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+        );
+        assert_eq!(
+            transport
+                .fan_cooling_mut()
+                .record_load(PmuFanLoadReply::AckOk),
             PmuFanOwnership::Loaded
         );
-        assert!(non_sci_to_sci.configuration_confirmed());
+        assert!(non_sci_to_sci.cooling_confirmed(&transport, &io));
 
-        // A completed load stays current across a no-op configuration update.
-        // SCI -> Unknown -> SCI requires a second successful transport operation.
-        let (mut io, mut transport) = FanFbqIo::new_ready(0x200);
-        let active = VbiosCoolingConfig::Active { sci_fan: true };
+        // 2. A completed load stays current across a no-op configuration update.
+        //    SCI -> Unknown -> SCI (including via a peer handle) requires a fresh AckOk.
+        let (mut io, mut transport, mut bounce) = new_configured_session(ACTIVE_SCI_SUMMARY);
+        let mut peer = Gv100CoolingSession::new(&transport, &io).unwrap();
         io.queue_rpc_reply(0, 0);
-        let mut bounce = Gv100CoolingSession::new(&transport, &io).unwrap();
-        bounce.set_vbios(active);
-        let previous = bounce.load_pmu_fan(&mut transport, &mut io);
-        assert_eq!(previous, PmuFanLoadReply::AckOk);
+        assert_eq!(
+            bounce.load_pmu_fan(&mut transport, &mut io),
+            PmuFanLoadReply::AckOk
+        );
         assert!(bounce.cooling_confirmed(&transport, &io));
-        bounce.set_vbios(active);
-        assert_eq!(bounce.ownership(), PmuFanOwnership::Loaded);
-        assert!(bounce.cooling_confirmed(&transport, &io));
-        assert!(bounce.requires_unload());
-        assert!(bounce.bars_direct_override());
+        assert_eq!(
+            peer.set_vbios(&mut transport, &io, ACTIVE_SCI_SUMMARY),
+            Ok(())
+        );
+        assert_eq!(
+            session_tuple(&bounce, &transport, &io),
+            (Some(PmuFanOwnership::Loaded), true, true, true)
+        );
 
-        for config in [VbiosCoolingConfig::Unknown, active] {
-            bounce.set_vbios(config);
-            assert_eq!(bounce.ownership(), PmuFanOwnership::LoadUncertain);
-            assert!(!bounce.cooling_confirmed(&transport, &io));
-            assert!(bounce.requires_unload());
-            assert!(bounce.bars_direct_override());
+        for summary in [VbiosFanTableSummary::default(), ACTIVE_SCI_SUMMARY] {
+            assert_eq!(peer.set_vbios(&mut transport, &io, summary), Ok(()));
+            assert_eq!(
+                session_tuple(&bounce, &transport, &io),
+                (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+            );
+            assert_eq!(
+                session_tuple(&peer, &transport, &io),
+                (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+            );
         }
         io.queue_rpc_reply(0, 0);
         assert_eq!(
@@ -2353,6 +3049,7 @@ mod gv100_cooling_ownership_tests {
             PmuFanLoadReply::AckOk
         );
         assert!(bounce.cooling_confirmed(&transport, &io));
+        assert!(peer.cooling_confirmed(&transport, &io));
 
         // 3. Exhaustive reclassification matrix from any held state: any change downgrades
         //    Loaded -> LoadUncertain, preserves unload obligation & direct-override bar, and
@@ -2372,48 +3069,67 @@ mod gv100_cooling_ownership_tests {
                 ),
             ] {
                 for next_vbios in all_vbios {
-                    let mut sess = Gv100CoolingSession::for_device(TEST_DEVICE);
-                    sess.set_vbios(start_vbios);
-                    assert_eq!(sess.record_load(load_reply), held_owner);
-                    sess.set_vbios(next_vbios);
+                    let (io, mut transport, mut sess) =
+                        new_configured_session(summary_for(start_vbios));
+                    assert_eq!(
+                        transport.fan_cooling_mut().record_load(load_reply),
+                        held_owner
+                    );
+                    assert_eq!(
+                        sess.set_vbios(&mut transport, &io, summary_for(next_vbios)),
+                        Ok(())
+                    );
                     let expected_owner = if next_vbios == start_vbios {
                         held_owner
                     } else {
                         PmuFanOwnership::LoadUncertain
                     };
-                    assert_eq!(sess.ownership(), expected_owner);
-                    assert!(sess.requires_unload());
-                    assert!(sess.bars_direct_override());
                     assert_eq!(
-                        sess.configuration_confirmed(),
-                        next_vbios == VbiosCoolingConfig::Active { sci_fan: true }
-                            && expected_owner == PmuFanOwnership::Loaded
+                        session_tuple(&sess, &transport, &io),
+                        (
+                            Some(expected_owner),
+                            true,
+                            true,
+                            next_vbios == VbiosCoolingConfig::Active { sci_fan: true }
+                                && expected_owner == PmuFanOwnership::Loaded
+                        )
                     );
 
                     // Failed / ambiguous unload keeps both unload obligation and direct-override bar.
                     assert_eq!(
-                        sess.record_unload(PmuFanLoadReply::Rejected(0x56)),
+                        transport
+                            .fan_cooling_mut()
+                            .record_unload(PmuFanLoadReply::Rejected(0x56)),
                         Err(0x56)
                     );
-                    assert!(sess.requires_unload());
-                    assert!(sess.bars_direct_override());
+                    assert!(sess.requires_unload(&transport, &io));
+                    assert!(sess.bars_direct_override(&transport, &io));
                     assert_eq!(
-                        sess.record_unload(PmuFanLoadReply::Uncertain(0x8000_0065)),
+                        transport
+                            .fan_cooling_mut()
+                            .record_unload(PmuFanLoadReply::Uncertain(0x8000_0065)),
                         Err(0x8000_0065)
                     );
-                    assert_eq!(sess.ownership(), PmuFanOwnership::LoadUncertain);
-                    assert!(sess.requires_unload());
-                    assert!(sess.bars_direct_override());
-                    assert!(!sess.configuration_confirmed());
+                    assert_eq!(
+                        session_tuple(&sess, &transport, &io),
+                        (Some(PmuFanOwnership::LoadUncertain), true, true, false)
+                    );
 
                     // Only confirmed AckOk unload releases ownership and lifts direct-override bar.
-                    assert_eq!(sess.record_unload(PmuFanLoadReply::AckOk), Ok(()));
-                    assert_eq!(sess.ownership(), PmuFanOwnership::NotLoaded);
-                    assert!(!sess.requires_unload());
-                    assert!(!sess.bars_direct_override());
                     assert_eq!(
-                        sess.configuration_confirmed(),
-                        next_vbios == VbiosCoolingConfig::ConfirmedPassive
+                        transport
+                            .fan_cooling_mut()
+                            .record_unload(PmuFanLoadReply::AckOk),
+                        Ok(())
+                    );
+                    assert_eq!(
+                        session_tuple(&sess, &transport, &io),
+                        (
+                            Some(PmuFanOwnership::NotLoaded),
+                            false,
+                            false,
+                            next_vbios == VbiosCoolingConfig::ConfirmedPassive
+                        )
                     );
                 }
             }
