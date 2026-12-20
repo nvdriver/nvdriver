@@ -1511,21 +1511,22 @@ pub struct VbiosVoltConfig {
     pub volt_max_uv: u32,
     /// `LOGIC` rail VBIOS boot voltage in µV (`VOLT_RAIL` entry bytes `0..4`).
     pub boot_uv: u32,
-    /// Single-step PWM voltage quantum in µV (`sorted[1] - sorted[0]` per `_nv060679rm`,
-    /// or `stride * |scale| / raw_period` when a single voltage fits `[volt_min_uv, volt_max_uv]`).
+    /// Single-step PWM voltage quantum in µV (`sorted[1] - sorted[0]` per `_nv060679rm`).
+    /// Every config returned by `parse_volt_config` has at least two reachable entries in
+    /// `[volt_min_uv, volt_max_uv]`, guaranteeing `1 <= volt_step_uv <= |volt_offset_scale_uv|`.
     pub volt_step_uv: u32,
 }
 
 impl VbiosVoltConfig {
-    /// Returns the PWM voltage quantum in µV, falling back to `pmu_volt::VOLT_STEP_UV`
-    /// only if a caller manually constructed a config with `volt_step_uv == 0`.
+    /// Returns the parsed PWM voltage quantum in µV without substituting a default.
+    ///
+    /// `parse_volt_config` validates VBIOS structure and guarantees a non-zero quantum
+    /// bounded by `|volt_offset_scale_uv|`; downstream rail-verification consumers still
+    /// enforce board-specific validity bounds (for example settled rail range or maximum
+    /// accepted quantum).
     #[inline]
     pub const fn pwm_quantum_uv(&self) -> u32 {
-        if self.volt_step_uv != 0 {
-            self.volt_step_uv
-        } else {
-            crate::gpu::pmu_volt::VOLT_STEP_UV
-        }
+        self.volt_step_uv
     }
 
     /// Returns `true` when the PWM transfer curve has a negative slope
@@ -1537,6 +1538,15 @@ impl VbiosVoltConfig {
     }
 }
 
+/// Sign-extends the 22-bit signed voltage field used by stock 580.178.04 VBIOS voltage
+/// device tables (`_nv000275rm` `0x2a9968..0x2a9998`, `_nv000251rm` `0x2a74f3..0x2a7506`:
+/// `shl $10; sar $31; shl $22; or (raw & 0xffffff)`). Shared with `rmapi::nvml_ctrl`.
+#[inline(always)]
+pub(crate) const fn sign_extend_volt_22(raw: u32) -> i32 {
+    let sign = (((raw << 10) as i32) >> 31) as u32;
+    ((raw & 0x00ff_ffff) | (sign << 22)) as i32
+}
+
 fn volt_table<'a>(
     vb: &Vbios<'a>,
     slot: usize,
@@ -1544,11 +1554,7 @@ fn volt_table<'a>(
     if vb.p_len < VOLT_BIT_P_MIN_BYTES || vb.p.checked_add(vb.p_len)? > vb.rom.len() {
         return None;
     }
-    let raw_ptr = crate::le::get::u32(vb.rom, vb.p.checked_add(slot)?)?;
-    if raw_ptr == 0 {
-        return None;
-    }
-    let at = vb.remap(raw_ptr)?;
+    let at = vb.table(slot).filter(|&at| at != 0)?;
     let &[ver, hs, es, n] = vb.rom.get(at..)?.first_chunk::<4>()?;
     let ver_hi = ver >> 4;
     let (min_hs, min_es) = match (slot, ver_hi) {
@@ -1584,22 +1590,12 @@ const fn volt_domain_from_idx(hal: u8, idx: u8) -> u8 {
     }
 }
 
-// Stock 580.178.04 `_nv000275rm` (`0x2a9963..0x2a9998`, matching `_nv000251rm`
-// `0x2a74f3..0x2a7526`): keeps bits `[23:0]` and broadcasts bit 21 across `[31:22]`.
-// Distinct from `vbios_voltage_map::limit` (`_nv000274rm`, masks `0x3fffff`), and
-// `rmapi::nvml_ctrl::sign_extend_volt_v50_22` is private to that module (AGENTS.md §4).
-const fn decode_volt_device_s22(raw: u32) -> i32 {
-    let low = raw & 0x00ff_ffff;
-    if low & 0x0020_0000 == 0 {
-        low as i32
-    } else {
-        (low | 0xffc0_0000) as i32
-    }
-}
-
 /// Sweeps `k = 0, stride, ...` through `raw_period` (`_nv000275rm` `0x2a9d30..0x2a9dbc`)
-/// to verify at least one PWM duty hits `[min_uv, max_uv]` and compute the single-step
-/// quantum `voltStepuV` (`_nv060679rm` `0x9d0ba7..0x9d0bb3`: `sorted[1] - sorted[0]`).
+/// to compute `voltStepuV` (`_nv060679rm` `0x9d0ba7..0x9d0bb3`: `sorted[1] - sorted[0]`).
+///
+/// Rejects configurations with fewer than two reachable PWM entries in `[min_uv, max_uv]`
+/// (where stock `_nv060679rm` leaves `voltStepuV == 0`) or sub-1-µV average step size,
+/// avoiding synthetic single-point fallbacks that could exceed `|scale_uv|`.
 fn volt_pwm_step_uv(
     raw_period: u32,
     base_uv: i32,
@@ -1609,10 +1605,9 @@ fn volt_pwm_step_uv(
     stride: u8,
 ) -> Option<u32> {
     let step_k = u32::from(if stride == 0 { 1 } else { stride });
-    let scale_abs = scale_uv.unsigned_abs();
+    let eff_step_k = step_k.min(raw_period);
     // Reject degenerate sub-microvolt PWM step sizes symmetrically across positive/negative scale.
-    let linear_step = u64::from(step_k) * u64::from(scale_abs) / u64::from(raw_period);
-    if linear_step == 0 {
+    if u64::from(eff_step_k) * u64::from(scale_uv.unsigned_abs()) < u64::from(raw_period) {
         return None;
     }
     let period_i64 = i64::from(raw_period);
@@ -1646,14 +1641,10 @@ fn volt_pwm_step_uv(
         }
         k = k.saturating_add(step_k).min(raw_period);
     }
-    if count == 0 {
+    if count < 2 {
         return None;
     }
-    let step = if count >= 2 {
-        lo1.saturating_sub(lo0)
-    } else {
-        linear_step as u32
-    };
+    let step = lo1.saturating_sub(lo0);
     (step > 0).then_some(step)
 }
 
@@ -1663,8 +1654,9 @@ fn volt_pwm_step_uv(
 /// Returns `None` on short or truncated BIT `'P'` tokens (`< 0x74` bytes, `_nv037435rm`),
 /// missing or truncated tables, unsupported table versions, invalid HAL/domain mappings,
 /// duplicate or conflicting `LOGIC` default devices (`_nv016645rm`), zero or out-of-range
-/// PWM periods (`_nv000275rm` / `_nv051645rm`), or failed PWM device sanity checks
-/// (`_nv060676rm` / `_nv016580rm`).
+/// PWM periods (`_nv000275rm` / `_nv051645rm`), fewer than two reachable voltages in
+/// `[volt_min_uv, volt_max_uv]` (where `_nv060679rm` yields `voltStepuV == 0`), or failed
+/// PWM device sanity checks (`_nv060676rm` / `_nv016580rm`).
 pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
     let (rail_ver, rail_hdr4, rails) = volt_table(vb, 0x68)?;
     let hal = volt_rail_hal(rail_ver, rail_hdr4)?;
@@ -1709,8 +1701,8 @@ pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
         let volt_max_uv = crate::le::idx::u32(rec, 12) & 0x00ff_ffff;
         let param3 = crate::le::idx::u32(rec, 16);
         let param4 = crate::le::idx::u32(rec, 20);
-        let volt_base_uv = decode_volt_device_s22(param3);
-        let volt_offset_scale_uv = decode_volt_device_s22(param4);
+        let volt_base_uv = sign_extend_volt_22(param3);
+        let volt_offset_scale_uv = sign_extend_volt_22(param4);
         // `_nv060676rm` (`0x9cf871..0x9cf89a`) & `_nv016580rm` (`0x9d2eda..0x9d2eec`).
         if switch_delay_us == 0
             || volt_min_uv == 0

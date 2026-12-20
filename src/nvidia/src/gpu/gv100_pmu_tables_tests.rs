@@ -586,41 +586,41 @@ fn pwr_policy_raw_type_0x2a_uses_class_0x0a() {
     assert_eq!(stock_object_flag, 1);
 }
 
+fn vf_profile_rom(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x1000];
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x74, 0, 0x40, 0]);
+    // Slot 0x00 (PSTATE) -> 0x100, Slot 0x38 (VPSTATE) -> 0x300, Slot 0x6c (VOLT_DEVICE) -> 0x500
+    rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
+    rom[0x40 + 0x38..0x40 + 0x3c].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&0x500u32.to_le_bytes());
+
+    // PSTATE table at 0x100: 1 entry (P0), hs=6, bs=4, n=1, ss=6, sn=1
+    rom[0x100..0x106].copy_from_slice(&[0x50, 6, 4, 1, 6, 1]);
+    rom[0x106] = 0x0f; // P0
+    rom[0x10a..0x10c].copy_from_slice(&(base_mhz as u16).to_le_bytes());
+    let mm = 135u32 | (boost_mhz << 14);
+    rom[0x10c..0x110].copy_from_slice(&mm.to_le_bytes());
+
+    // VPSTATE table at 0x300: 2 entries (0=base, 1=boost), hs=10, es=4, n=2, ss=4, sn=1
+    rom[0x300..0x30a].copy_from_slice(&[0x10, 10, 4, 2, 4, 1, 1, 1, 0, 1]);
+    let r0 = 0x30a;
+    rom[r0 + 4..r0 + 8].copy_from_slice(&base_mhz.to_le_bytes());
+    let r1 = r0 + 8;
+    rom[r1 + 4..r1 + 8].copy_from_slice(&boost_mhz.to_le_bytes());
+
+    // VOLT_DEVICE table at 0x500: 1 entry, hs=4, es=28, n=1
+    rom[0x500..0x504].copy_from_slice(&[0x10, 4, 28, 1]);
+    rom[0x504] = 0x03; // PWM
+    rom[0x504 + 8..0x504 + 12].copy_from_slice(&vmin_uv.to_le_bytes());
+    rom[0x504 + 12..0x504 + 16].copy_from_slice(&vmax_uv.to_le_bytes());
+    rom
+}
+
 #[test]
 fn extract_vbios_vf_profile_parses_sxm2_and_pcie_and_clamps_volt_bounds() {
-    let build_rom = |boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32| {
-        let mut rom = vec![0u8; 0x1000];
-        rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
-        rom[12..18].copy_from_slice(&[0x50, 2, 0x74, 0, 0x40, 0]);
-        // Slot 0x00 (PSTATE) -> 0x100, Slot 0x38 (VPSTATE) -> 0x300, Slot 0x6c (VOLT_DEVICE) -> 0x500
-        rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
-        rom[0x40 + 0x38..0x40 + 0x3c].copy_from_slice(&0x300u32.to_le_bytes());
-        rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&0x500u32.to_le_bytes());
-
-        // PSTATE table at 0x100: 1 entry (P0), hs=6, bs=4, n=1, ss=6, sn=1
-        rom[0x100..0x106].copy_from_slice(&[0x50, 6, 4, 1, 6, 1]);
-        rom[0x106] = 0x0f; // P0
-        rom[0x10a..0x10c].copy_from_slice(&(base_mhz as u16).to_le_bytes());
-        let mm = 135u32 | (boost_mhz << 14);
-        rom[0x10c..0x110].copy_from_slice(&mm.to_le_bytes());
-
-        // VPSTATE table at 0x300: 2 entries (0=base, 1=boost), hs=10, es=4, n=2, ss=4, sn=1
-        rom[0x300..0x30a].copy_from_slice(&[0x10, 10, 4, 2, 4, 1, 1, 1, 0, 1]);
-        let r0 = 0x30a;
-        rom[r0 + 4..r0 + 8].copy_from_slice(&base_mhz.to_le_bytes());
-        let r1 = r0 + 8;
-        rom[r1 + 4..r1 + 8].copy_from_slice(&boost_mhz.to_le_bytes());
-
-        // VOLT_DEVICE table at 0x500: 1 entry, hs=4, es=28, n=1
-        rom[0x500..0x504].copy_from_slice(&[0x10, 4, 28, 1]);
-        rom[0x504] = 0x03; // PWM
-        rom[0x504 + 8..0x504 + 12].copy_from_slice(&vmin_uv.to_le_bytes());
-        rom[0x504 + 12..0x504 + 16].copy_from_slice(&vmax_uv.to_le_bytes());
-        rom
-    };
-
     // V100-SXM2: 1530 MHz -> NDIV 204; raw VBIOS [300 mV, 1300 mV] clamps to [650 mV, 1050 mV].
-    let sxm2 = build_rom(1530, 1290, 300_000, 1_300_000);
+    let sxm2 = vf_profile_rom(1530, 1290, 300_000, 1_300_000);
     let vb_sxm2 = Vbios::new(&sxm2, 0, sxm2.len() as u32, 0).unwrap();
     let prof_sxm2 = extract_vbios_vf_profile(&vb_sxm2).expect("sxm2 vf profile");
     assert_eq!(prof_sxm2.boost_gpc_mhz, 1530);
@@ -637,7 +637,7 @@ fn extract_vbios_vf_profile_parses_sxm2_and_pcie_and_clamps_volt_bounds() {
     );
 
     // V100-PCIe: 1380 MHz -> NDIV 184; custom max ceiling 950 mV respected.
-    let pcie = build_rom(1380, 1245, 650_000, 950_000);
+    let pcie = vf_profile_rom(1380, 1245, 650_000, 950_000);
     let vb_pcie = Vbios::new(&pcie, 0, pcie.len() as u32, 0).unwrap();
     let prof_pcie = extract_vbios_vf_profile(&vb_pcie).expect("pcie vf profile");
     assert_eq!(prof_pcie.boost_gpc_mhz, 1380);
@@ -661,7 +661,7 @@ struct VoltDevSpec {
 }
 
 impl VoltDevSpec {
-    const GV100_DEFAULT: Self = Self {
+    const DEFAULT: Self = Self {
         dev_type: 2,
         domain_idx: 0,
         switch_delay_us: 128,
@@ -694,9 +694,7 @@ impl VoltDevSpec {
     }
 }
 
-/// Builds a synthetic ROM with BIT `'P'` v2 token (`p_size` at `0x40`), `VOLT_RAIL` (`0x68`)
-/// at `0x100`, and `VOLT_DEVICE` (`0x6c`) at `0x180`, sized tightly when `tight` is set.
-fn rom_with_volt_tables(
+fn volt_rom(
     p_size: u16,
     rail_hdr: [u8; 5],
     rail_boot_uvs: &[u32],
@@ -710,9 +708,8 @@ fn rom_with_volt_tables(
     let dev_at = rail_end.max(0x180);
     let dev_end =
         dev_at + usize::from(dev_hdr[1]) + usize::from(dev_hdr[2]) * usize::from(dev_hdr[3]);
-    let len = if tight { dev_end } else { dev_end.max(0x400) };
     let mut rom = rom_with_p(p_size);
-    rom.resize(len, 0);
+    rom.resize(if tight { dev_end } else { dev_end.max(0x400) }, 0);
     if usize::from(p_size) >= 0x70 {
         rom[0x40 + 0x68..0x40 + 0x6c].copy_from_slice(&(rail_at as u32).to_le_bytes());
         rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&(dev_at as u32).to_le_bytes());
@@ -721,9 +718,9 @@ fn rom_with_volt_tables(
     rom[rail_at..rail_at + rh].copy_from_slice(&rail_hdr[..rh]);
     for (i, &boot_uv) in rail_boot_uvs.iter().enumerate() {
         let off = rail_at + usize::from(rail_hdr[1]) + i * usize::from(rail_hdr[2]);
-        let bytes = boot_uv.to_le_bytes();
-        let n = usize::from(rail_hdr[2]).min(bytes.len());
-        rom[off..off + n].copy_from_slice(&bytes[..n]);
+        let b = boot_uv.to_le_bytes();
+        let n = usize::from(rail_hdr[2]).min(b.len());
+        rom[off..off + n].copy_from_slice(&b[..n]);
     }
     rom[dev_at..dev_at + 4].copy_from_slice(&dev_hdr);
     for (i, dev) in devs.iter().enumerate() {
@@ -733,16 +730,30 @@ fn rom_with_volt_tables(
     rom
 }
 
+fn volt_rom_one(dev: VoltDevSpec) -> Vec<u8> {
+    volt_rom(
+        0x74,
+        [0x10, 5, 7, 1, 0],
+        &[718_750],
+        [0x10, 4, 24, 1],
+        &[dev],
+        true,
+    )
+}
+
+fn parse_volt(rom: &[u8]) -> Option<VbiosVoltConfig> {
+    parse_volt_config(&Vbios::new(rom, 0, rom.len() as u32, 0)?)
+}
+
 #[test]
-fn parse_volt_config_decodes_v1_v2_hal_negative_scale_stride_and_extended_rom() {
-    // 1. Real GV100 v1.x SINGLE_RAIL shape (NVIDIA.TeslaV100.16384.170728.rom header/rail
-    // `10 05 0c 01 00`, boot_uv 800_000 uV; device table `10 04 18 08`, 1 PWM + 7 disabled).
+fn parse_volt_config_decodes_v1_v2_hal_slopes_stride_and_extended_rom() {
+    // Real GV100 v1.x SINGLE_RAIL shape (`10 05 0c 01 00` / `10 04 18 08`, 1 PWM + 7 disabled).
     let mut devs_v100 = [VoltDevSpec {
         dev_type: 0,
-        ..VoltDevSpec::GV100_DEFAULT
+        ..VoltDevSpec::DEFAULT
     }; 8];
-    devs_v100[0] = VoltDevSpec::GV100_DEFAULT;
-    let rom = rom_with_volt_tables(
+    devs_v100[0] = VoltDevSpec::DEFAULT;
+    let rom = volt_rom(
         0xa0,
         [0x10, 5, 12, 1, 0],
         &[800_000],
@@ -750,8 +761,7 @@ fn parse_volt_config_decodes_v1_v2_hal_negative_scale_stride_and_extended_rom() 
         &devs_v100,
         true,
     );
-    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
-    let cfg = parse_volt_config(&vb).expect("GV100 v1.x single rail parses");
+    let cfg = parse_volt(&rom).expect("GV100 v1.x single rail parses");
     assert_eq!(
         cfg,
         VbiosVoltConfig {
@@ -767,215 +777,165 @@ fn parse_volt_config_decodes_v1_v2_hal_negative_scale_stride_and_extended_rom() 
             volt_step_uv: 6_250,
         }
     );
-    assert_eq!(cfg.pwm_quantum_uv(), 6_250);
-    assert!(!cfg.pwm_scale_inverted());
+    assert_eq!(
+        (cfg.pwm_quantum_uv(), cfg.pwm_scale_inverted()),
+        (6_250, false)
+    );
+    // Manual zero-step struct must not silently substitute a default quantum.
+    assert_eq!(
+        VbiosVoltConfig {
+            volt_step_uv: 0,
+            ..cfg
+        }
+        .pwm_quantum_uv(),
+        0
+    );
 
-    // 2. Dual-rail HAL mapping across v1.x (`0x11` -> HAL 1) and v2.x (`0x21` -> HAL 2),
-    // skipping leading disabled/SRAM/SLEEP/IPC_VMIN entries to select LOGIC default at slot 2.
-    for (rail_ver, rail_es, expected_hal) in [(0x11u8, 13u8, 1u8), (0x21, 31, 2)] {
-        let devs = [
-            VoltDevSpec {
-                dev_type: 0,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-            VoltDevSpec {
-                domain_idx: 1, // non-LOGIC rail (SRAM under HAL 1, MSVDD under HAL 2)
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-            VoltDevSpec {
-                flags: 1, // rec[15] bTrigger flag must not corrupt volt_max_uv
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-            VoltDevSpec {
-                raw_op: 1, // SLEEP on LOGIC
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-            VoltDevSpec {
-                raw_op: 3, // IPC_VMIN on LOGIC
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ];
-        let rom = rom_with_volt_tables(
+    // Dual-rail HAL v1.x (`0x11` -> 1) and v2.x (`0x21` -> 2), skipping disabled/non-LOGIC/SLEEP/IPC_VMIN.
+    let d = VoltDevSpec::DEFAULT;
+    let dual_devs = [
+        VoltDevSpec { dev_type: 0, ..d },
+        VoltDevSpec { domain_idx: 1, ..d },
+        VoltDevSpec {
+            flags: 1,
+            max_uv: 950_000,
+            ..d
+        },
+        VoltDevSpec { raw_op: 1, ..d },
+        VoltDevSpec { raw_op: 3, ..d },
+    ];
+    for (rail_ver, rail_es, want_hal) in [(0x11u8, 13u8, 1u8), (0x21, 31, 2)] {
+        let r = volt_rom(
             0x74,
             [rail_ver, 5, rail_es, 2, 1],
             &[718_750, 850_000],
             [0x11, 4, 32, 5],
-            &devs,
+            &dual_devs,
             true,
         );
-        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
-        let c = parse_volt_config(&vb).expect("dual rail parses");
-        assert_eq!(c.volt_domain_hal, expected_hal);
-        assert_eq!(c.logic_rail_idx, 0);
-        assert_eq!(c.default_pwm_dev_idx, 2);
-        assert_eq!(c.boot_uv, 718_750);
-        assert_eq!(c.volt_max_uv, 1_037_500);
+        let c = parse_volt(&r).expect("dual rail parses");
+        assert_eq!(
+            (
+                c.volt_domain_hal,
+                c.logic_rail_idx,
+                c.default_pwm_dev_idx,
+                c.boot_uv,
+                c.volt_max_uv
+            ),
+            (want_hal, 0, 2, 718_750, 950_000)
+        );
     }
 
-    // 3. Negative slope (`_nv000275rm` 22-bit sign extension), negative base reaching in-range
-    // voltages, non-unit stride (`rec[19]`), non-divisible period (GM200-like 5,109 uV),
-    // single-step range (`min == max`), and exact 12-bit period bounds (`1` and `0x0fff`).
+    // Table-driven single-device coverage: negative slope, negative base, strides (2, 3 clamped tail,
+    // 255 > period 6 with 2 reachable endpoints -> |scale|), non-divisible period 132, 12-bit bounds.
     let neg_scale = (-1_000_000i32 as u32) & 0x003f_ffff;
-    let rom_neg = rom_with_volt_tables(
-        0x74,
-        [0x10, 5, 7, 1, 0],
-        &[681_250],
-        [0x10, 4, 24, 1],
-        &[VoltDevSpec {
-            base_raw24: 1_300_000,
-            scale_raw24: neg_scale,
-            ..VoltDevSpec::GV100_DEFAULT
-        }],
-        true,
-    );
-    let c_neg = parse_volt_config(&Vbios::new(&rom_neg, 0, rom_neg.len() as u32, 0).unwrap())
-        .expect("negative slope parses");
-    assert_eq!(c_neg.volt_base_uv, 1_300_000);
-    assert_eq!(c_neg.volt_offset_scale_uv, -1_000_000);
-    assert_eq!(c_neg.volt_step_uv, 6_250);
-    assert!(c_neg.pwm_scale_inverted());
-
-    // Negative base (-100_000 uV) + positive scale (+1_500_000 uV) reaching [500_000, 1_037_500].
     let neg_base = (-100_000i32 as u32) & 0x00ff_ffff;
-    let rom_neg_base = rom_with_volt_tables(
-        0x74,
-        [0x10, 5, 7, 1, 0],
-        &[700_000],
-        [0x10, 4, 24, 1],
-        &[VoltDevSpec {
-            base_raw24: neg_base,
-            scale_raw24: 1_500_000,
-            ..VoltDevSpec::GV100_DEFAULT
-        }],
-        true,
-    );
-    let c_nb =
-        parse_volt_config(&Vbios::new(&rom_neg_base, 0, rom_neg_base.len() as u32, 0).unwrap())
-            .expect("negative base with valid reachable window parses");
-    assert_eq!(c_nb.volt_base_uv, -100_000);
-    assert_eq!(c_nb.volt_step_uv, 9_375);
-
-    // Non-unit stride (`rec[19] = 2`) doubles step to 12,500 uV; stride 3 with negative slope
-    // over full [300_000, 1_300_000] hits clamped tail k=159->306_250, k=160->300_000 => 6_250.
-    let rom_stride2 = rom_with_volt_tables(
-        0x74,
-        [0x10, 5, 7, 1, 0],
-        &[718_750],
-        [0x10, 4, 24, 1],
-        &[VoltDevSpec {
-            stride: 2,
-            ..VoltDevSpec::GV100_DEFAULT
-        }],
-        true,
-    );
-    let c_s2 =
-        parse_volt_config(&Vbios::new(&rom_stride2, 0, rom_stride2.len() as u32, 0).unwrap())
-            .unwrap();
-    assert_eq!(c_s2.volt_step_uv, 12_500);
-    assert_eq!(c_s2.pwm_quantum_uv(), 12_500);
-
-    let rom_stride3_tail = rom_with_volt_tables(
-        0x74,
-        [0x10, 5, 7, 1, 0],
-        &[718_750],
-        [0x10, 4, 24, 1],
-        &[VoltDevSpec {
-            min_uv: 300_000,
-            max_uv: 1_300_000,
-            base_raw24: 1_300_000,
-            stride: 3,
-            scale_raw24: neg_scale,
-            ..VoltDevSpec::GV100_DEFAULT
-        }],
-        true,
-    );
-    let c_s3 = parse_volt_config(
-        &Vbios::new(&rom_stride3_tail, 0, rom_stride3_tail.len() as u32, 0).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(c_s3.volt_step_uv, 6_250);
-
-    // Non-divisible period 132 (108_000_000 / 818_181 == 132), scale 674_390 -> step 5_109 uV
-    // (must NOT be inflated to 6_250 by pwm_quantum_uv).
-    let rom_fine = rom_with_volt_tables(
-        0x74,
-        [0x10, 5, 7, 1, 0],
-        &[750_000],
-        [0x10, 4, 24, 1],
-        &[VoltDevSpec {
-            freq_hz: 818_181,
-            min_uv: 600_090,
-            max_uv: 1_275_000,
-            base_raw24: 600_090,
-            scale_raw24: 674_390,
-            ..VoltDevSpec::GV100_DEFAULT
-        }],
-        true,
-    );
-    let c_fine =
-        parse_volt_config(&Vbios::new(&rom_fine, 0, rom_fine.len() as u32, 0).unwrap()).unwrap();
-    assert_eq!((c_fine.raw_period, c_fine.volt_step_uv), (132, 5_109));
-    assert_eq!(c_fine.pwm_quantum_uv(), 5_109);
-
-    // Single reachable voltage point (min_uv == max_uv == 750_000 at k = 72).
-    let rom_single = rom_with_volt_tables(
-        0x74,
-        [0x10, 5, 7, 1, 0],
-        &[750_000],
-        [0x10, 4, 24, 1],
-        &[VoltDevSpec {
-            min_uv: 750_000,
-            max_uv: 750_000,
-            ..VoltDevSpec::GV100_DEFAULT
-        }],
-        true,
-    );
-    let c_single =
-        parse_volt_config(&Vbios::new(&rom_single, 0, rom_single.len() as u32, 0).unwrap())
-            .unwrap();
-    assert_eq!(c_single.volt_step_uv, 6_250);
-
-    // Exact 12-bit period boundaries: 108_000_000 / 26_368 = 4095 (0x0fff) is the lowest valid
-    // freq_hz; 0x00ff_ffff (16,777,215 Hz -> period 6) is the highest 24-bit param0 frequency.
-    for (freq_hz, want_period) in [(26_368u32, 0x0fffu32), (0x00ff_ffff, 6)] {
-        let rom_p = rom_with_volt_tables(
-            0x74,
-            [0x10, 5, 7, 1, 0],
-            &[750_000],
-            [0x10, 4, 24, 1],
-            &[VoltDevSpec {
-                freq_hz,
-                min_uv: 300_000,
-                max_uv: 1_300_000,
-                ..VoltDevSpec::GV100_DEFAULT
-            }],
-            true,
+    let good_cases: &[(&str, fn(&mut VoltDevSpec), (u32, i32, i32, u32, bool))] = &[
+        (
+            "neg_slope",
+            |s| {
+                s.base_raw24 = 1_300_000;
+                s.scale_raw24 = (-1_000_000i32 as u32) & 0x003f_ffff;
+            },
+            (160, 1_300_000, -1_000_000, 6_250, true),
+        ),
+        (
+            "neg_base",
+            |s| {
+                s.base_raw24 = (-100_000i32 as u32) & 0x00ff_ffff;
+                s.scale_raw24 = 1_500_000;
+            },
+            (160, -100_000, 1_500_000, 9_375, false),
+        ),
+        (
+            "stride2",
+            |s| s.stride = 2,
+            (160, 300_000, 1_000_000, 12_500, false),
+        ),
+        (
+            "stride3_neg_tail",
+            |s| {
+                s.min_uv = 300_000;
+                s.max_uv = 1_300_000;
+                s.base_raw24 = 1_300_000;
+                s.stride = 3;
+                s.scale_raw24 = (-1_000_000i32 as u32) & 0x003f_ffff;
+            },
+            (160, 1_300_000, -1_000_000, 6_250, true),
+        ),
+        (
+            "stride255_period6_2pt",
+            |s| {
+                s.freq_hz = 0x00ff_ffff;
+                s.min_uv = 750_000;
+                s.max_uv = 1_750_000;
+                s.base_raw24 = 750_000;
+                s.stride = 255;
+            },
+            (6, 750_000, 1_000_000, 1_000_000, false),
+        ),
+        (
+            "non_divisible_132",
+            |s| {
+                s.freq_hz = 818_181;
+                s.min_uv = 600_090;
+                s.max_uv = 1_275_000;
+                s.base_raw24 = 600_090;
+                s.scale_raw24 = 674_390;
+            },
+            (132, 600_090, 674_390, 5_109, false),
+        ),
+        (
+            "max_period_0xfff",
+            |s| {
+                s.freq_hz = 26_368;
+                s.min_uv = 300_000;
+                s.max_uv = 1_300_000;
+            },
+            (0x0fff, 300_000, 1_000_000, 244, false),
+        ),
+        (
+            "max_freq_24bit_period6",
+            |s| {
+                s.freq_hz = 0x00ff_ffff;
+                s.min_uv = 300_000;
+                s.max_uv = 1_300_000;
+            },
+            (6, 300_000, 1_000_000, 166_666, false),
+        ),
+    ];
+    for &(name, mutate, want) in good_cases {
+        let mut spec = VoltDevSpec::DEFAULT;
+        mutate(&mut spec);
+        let c = parse_volt(&volt_rom_one(spec)).unwrap_or_else(|| panic!("case {name}"));
+        assert_eq!(
+            (
+                c.raw_period,
+                c.volt_base_uv,
+                c.volt_offset_scale_uv,
+                c.volt_step_uv,
+                c.pwm_scale_inverted()
+            ),
+            want,
+            "case {name}"
         );
-        let c_p = parse_volt_config(&Vbios::new(&rom_p, 0, rom_p.len() as u32, 0).unwrap())
-            .expect("boundary period parses");
-        assert_eq!(c_p.raw_period, want_period);
+        assert_eq!(c.pwm_quantum_uv(), c.volt_step_uv);
+        assert!(c.volt_step_uv <= c.volt_offset_scale_uv.unsigned_abs());
     }
 
-    // `_nv000275rm` 24-bit-mask + bit-21 sign extension preserves bit 22 when bit 21 is clear
-    // (`0x0040_0000` -> `+4_194_304`, differing from `#1374` `vbios_voltage_map::limit`).
-    assert_eq!(decode_volt_device_s22(0x0040_0000), 4_194_304);
-    assert_eq!(decode_volt_device_s22(0x0020_0000), -2_097_152);
-    assert_eq!(decode_volt_device_s22(0x001f_ffff), 2_097_151);
-    assert_eq!(decode_volt_device_s22(0x003f_ffff), -1);
-    assert_eq!(decode_volt_device_s22(0xab00_0000 | neg_scale), -1_000_000);
+    // Shared 22-bit sign-extension (`_nv000275rm` / `_nv000251rm`): preserves bit 22 when bit 21 is 0.
+    for (raw, want) in [
+        (0x0040_0000u32, 4_194_304i32),
+        (0x0020_0000, -2_097_152),
+        (0x001f_ffff, 2_097_151),
+        (0x003f_ffff, -1),
+        (0xab00_0000 | neg_scale, -1_000_000),
+        (neg_base, -100_000),
+    ] {
+        assert_eq!(sign_extend_volt_22(raw), want);
+    }
 
-    // Manual zero-step struct falls back to pmu_volt::VOLT_STEP_UV.
-    let zero_step = VbiosVoltConfig {
-        volt_step_uv: 0,
-        ..cfg
-    };
-    assert_eq!(
-        zero_step.pwm_quantum_uv(),
-        crate::gpu::pmu_volt::VOLT_STEP_UV
-    );
-
-    // 4. Extended-ROM strict `pointer > base` remap boundary (`_nv060103rm` / `_nv060101rm`):
-    // rail pointer == base (0x100) stays at 0x100; device pointer > base (0x101) lands at 0x101 + 0x80 = 0x181.
+    // Extended-ROM strict `pointer > base` boundary: rail == base stays at 0x100; dev > base -> 0x181.
     let mut ext = rom_with_p(0x74);
     ext.resize(0x200, 0);
     ext[0x40 + 0x68..0x40 + 0x6c].copy_from_slice(&0x100u32.to_le_bytes());
@@ -983,67 +943,46 @@ fn parse_volt_config_decodes_v1_v2_hal_negative_scale_stride_and_extended_rom() 
     ext[0x100..0x105].copy_from_slice(&[0x10, 5, 7, 1, 0]);
     ext[0x105..0x109].copy_from_slice(&668_750u32.to_le_bytes());
     ext[0x181..0x185].copy_from_slice(&[0x10, 4, 24, 1]);
-    VoltDevSpec::GV100_DEFAULT.write(&mut ext[0x185..0x185 + 24]);
-    let c_ext = parse_volt_config(&Vbios::new(&ext, 0, 0x100, 0x80).unwrap())
-        .expect("strict > base expansion remap parses");
+    VoltDevSpec::DEFAULT.write(&mut ext[0x185..0x185 + 24]);
+    let c_ext = parse_volt_config(&Vbios::new(&ext, 0, 0x100, 0x80).unwrap()).unwrap();
     assert_eq!((c_ext.boot_uv, c_ext.raw_period), (668_750, 160));
 }
 
 #[test]
-fn parse_volt_config_rejects_invalid_duplicate_and_truncated_tables() {
-    let valid_v1 = rom_with_volt_tables(
-        0x74,
-        [0x10, 5, 7, 1, 0],
-        &[718_750],
-        [0x10, 4, 24, 1],
-        &[VoltDevSpec::GV100_DEFAULT],
-        true,
-    );
-    let parse = |r: &[u8]| parse_volt_config(&Vbios::new(r, 0, r.len() as u32, 0)?);
-    assert!(parse(&valid_v1).is_some());
-
-    // Exhaustive byte-by-byte truncation on both minimal v1/24B and extended v2/32B ROMs.
-    for end in 0..valid_v1.len() {
-        assert!(parse(&valid_v1[..end]).is_none(), "v1 truncation at {end}");
-    }
-    let valid_v2 = rom_with_volt_tables(
+fn parse_volt_config_rejects_invalid_truncated_and_mutated_tables() {
+    let d = VoltDevSpec::DEFAULT;
+    let valid_v1 = volt_rom_one(d);
+    let valid_v2 = volt_rom(
         0x74,
         [0x20, 5, 31, 1, 0],
         &[718_750],
         [0x10, 4, 32, 2],
-        &[
-            VoltDevSpec::GV100_DEFAULT,
-            VoltDevSpec {
-                raw_op: 1,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ],
+        &[d, VoltDevSpec { raw_op: 1, ..d }],
         true,
     );
-    assert!(parse(&valid_v2).is_some());
-    for end in 0..valid_v2.len() {
-        assert!(parse(&valid_v2[..end]).is_none(), "v2 truncation at {end}");
+    assert!(parse_volt(&valid_v1).is_some() && parse_volt(&valid_v2).is_some());
+
+    // Exhaustive byte-by-byte truncation on both minimal v1/24B and extended v2/32B ROMs.
+    for (tag, base) in [("v1", &valid_v1), ("v2", &valid_v2)] {
+        for end in 0..base.len() {
+            assert!(parse_volt(&base[..end]).is_none(), "{tag} trunc {end}");
+        }
     }
 
-    // Short BIT 'P' token (< 0x74 bytes, `_nv037435rm` 26d boundary) & declared token past ROM.
+    // Short BIT 'P' (< 0x74), past-ROM declared length, zero pointers, and expansion overflow.
     for bad_p_len in [0x68u16, 0x70, 0x73, 0x0500] {
         let mut r = valid_v1.clone();
         r[14..16].copy_from_slice(&bad_p_len.to_le_bytes());
-        assert!(parse(&r).is_none(), "p_len {bad_p_len:#x}");
+        assert!(parse_volt(&r).is_none(), "p_len {bad_p_len:#x}");
     }
-
-    // Zero pointers (must not remap to offset 0) and expansion-ROM u32 overflow.
     for slot in [0x68usize, 0x6c] {
         let mut r = valid_v1.clone();
         r[0x40 + slot..0x44 + slot].copy_from_slice(&0u32.to_le_bytes());
-        assert!(parse(&r).is_none(), "zero slot {slot:#x}");
+        assert!(parse_volt(&r).is_none(), "zero slot {slot:#x}");
     }
-    assert!(
-        parse_volt_config(&Vbios::new(&valid_v1, 0, 0, u32::MAX).unwrap()).is_none(),
-        "expansion overflow"
-    );
+    assert!(parse_volt_config(&Vbios::new(&valid_v1, 0, 0, u32::MAX).unwrap()).is_none());
 
-    // Invalid VOLT_RAIL headers (ver 0x00 / 0x30 v3.x, hs < 5, es < 7 v1 / < 17 v2, n 0 / 33, bad HAL 2).
+    // Invalid VOLT_RAIL and VOLT_DEVICE headers.
     for (rail_hdr, boot_uvs) in [
         ([0x00u8, 5, 7, 1, 0], &[718_750u32][..]),
         ([0x30, 5, 49, 1, 0], &[718_750]),
@@ -1055,18 +994,9 @@ fn parse_volt_config_rejects_invalid_duplicate_and_truncated_tables() {
         ([0x10, 5, 7, 1, 2], &[718_750]),
         ([0x20, 5, 17, 1, 2], &[718_750]),
     ] {
-        let r = rom_with_volt_tables(
-            0x74,
-            rail_hdr,
-            boot_uvs,
-            [0x10, 4, 24, 1],
-            &[VoltDevSpec::GV100_DEFAULT],
-            false,
-        );
-        assert!(parse(&r).is_none(), "rail_hdr {rail_hdr:?}");
+        let r = volt_rom(0x74, rail_hdr, boot_uvs, [0x10, 4, 24, 1], &[d], false);
+        assert!(parse_volt(&r).is_none(), "rail_hdr {rail_hdr:?}");
     }
-
-    // Invalid VOLT_DEVICE headers (ver 0x20, hs < 4, es < 24, n 0 / 33).
     for dev_hdr in [
         [0x20u8, 4, 24, 1],
         [0x10, 3, 24, 1],
@@ -1074,184 +1004,68 @@ fn parse_volt_config_rejects_invalid_duplicate_and_truncated_tables() {
         [0x10, 4, 24, 0],
         [0x10, 4, 24, 33],
     ] {
-        let r = rom_with_volt_tables(
-            0x74,
-            [0x10, 5, 7, 1, 0],
-            &[718_750],
-            dev_hdr,
-            if dev_hdr[3] == 1 {
-                &[VoltDevSpec::GV100_DEFAULT]
-            } else {
-                &[]
-            },
-            false,
-        );
-        assert!(parse(&r).is_none(), "dev_hdr {dev_hdr:?}");
+        let devs = if dev_hdr[3] == 1 { &[d][..] } else { &[] };
+        let r = volt_rom(0x74, [0x10, 5, 7, 1, 0], &[718_750], dev_hdr, devs, false);
+        assert!(parse_volt(&r).is_none(), "dev_hdr {dev_hdr:?}");
     }
 
-    // Invalid single VOLT_DEVICE entry cases.
-    let neg_sub_uv = (-100i32 as u32) & 0x003f_ffff;
-    for (name, spec) in [
-        (
-            "disabled",
-            VoltDevSpec {
-                dev_type: 0,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "pmu_type_3",
-            VoltDevSpec {
-                dev_type: 3,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "vid_type_1",
-            VoltDevSpec {
-                dev_type: 1,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "non_logic_domain",
-            VoltDevSpec {
-                domain_idx: 1,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "sleep_only_no_default",
-            VoltDevSpec {
-                raw_op: 1,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "raw_op_gt_3",
-            VoltDevSpec {
-                raw_op: 4,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "zero_switch_delay",
-            VoltDevSpec {
-                switch_delay_us: 0,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "zero_freq",
-            VoltDevSpec {
-                freq_hz: 0,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "period_gt_0xfff",
-            VoltDevSpec {
-                freq_hz: 26_367, // 108_000_000 / 26_367 = 4096 (0x1000 > 0x0fff)
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "zero_min_uv",
-            VoltDevSpec {
-                min_uv: 0,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "zero_max_uv",
-            VoltDevSpec {
-                max_uv: 0,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "inverted_min_max",
-            VoltDevSpec {
-                min_uv: 900_000,
-                max_uv: 800_000,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "zero_base",
-            VoltDevSpec {
-                base_raw24: 0,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "zero_scale",
-            VoltDevSpec {
-                scale_raw24: 0,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "pos_sub_uv_step",
-            VoltDevSpec {
-                min_uv: 700_000,
-                max_uv: 700_100,
-                base_raw24: 700_000,
-                scale_raw24: 100,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "neg_sub_uv_step",
-            VoltDevSpec {
-                min_uv: 699_900,
-                max_uv: 700_000,
-                base_raw24: 700_000,
-                scale_raw24: neg_sub_uv,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-        (
-            "disjoint_pwm_range",
-            VoltDevSpec {
-                base_raw24: 1_500_000,
-                scale_raw24: 500_000,
-                min_uv: 500_000,
-                max_uv: 1_037_500,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ),
-    ] {
-        let r = rom_with_volt_tables(
-            0x74,
-            [0x10, 5, 7, 1, 0],
-            &[718_750],
-            [0x10, 4, 24, 1],
-            &[spec],
-            true,
-        );
-        assert!(parse(&r).is_none(), "case {name}");
+    // Table-driven invalid single-device mutations (incl. single-point stride-255/period-6).
+    let bad_specs: &[(&str, fn(&mut VoltDevSpec))] = &[
+        ("disabled", |s| s.dev_type = 0),
+        ("pmu_type_3", |s| s.dev_type = 3),
+        ("vid_type_1", |s| s.dev_type = 1),
+        ("non_logic", |s| s.domain_idx = 1),
+        ("sleep_only", |s| s.raw_op = 1),
+        ("raw_op_gt_3", |s| s.raw_op = 4),
+        ("zero_delay", |s| s.switch_delay_us = 0),
+        ("zero_freq", |s| s.freq_hz = 0),
+        ("period_gt_0xfff", |s| s.freq_hz = 26_367),
+        ("zero_min_uv", |s| s.min_uv = 0),
+        ("zero_max_uv", |s| s.max_uv = 0),
+        ("inverted_min_max", |s| {
+            s.min_uv = 900_000;
+            s.max_uv = 800_000;
+        }),
+        ("zero_base", |s| s.base_raw24 = 0),
+        ("zero_scale", |s| s.scale_raw24 = 0),
+        ("pos_sub_uv_step", |s| {
+            s.min_uv = 700_000;
+            s.max_uv = 700_100;
+            s.base_raw24 = 700_000;
+            s.scale_raw24 = 100;
+        }),
+        ("neg_sub_uv_step", |s| {
+            s.min_uv = 699_900;
+            s.max_uv = 700_000;
+            s.base_raw24 = 700_000;
+            s.scale_raw24 = (-100i32 as u32) & 0x003f_ffff;
+        }),
+        ("disjoint_pwm_range", |s| {
+            s.base_raw24 = 1_500_000;
+            s.scale_raw24 = 500_000;
+        }),
+        ("single_point_std", |s| {
+            s.min_uv = 750_000;
+            s.max_uv = 750_000;
+        }),
+        ("single_point_stride255_period6", |s| {
+            s.freq_hz = 0x00ff_ffff;
+            s.min_uv = 750_000;
+            s.max_uv = 750_000;
+            s.base_raw24 = 750_000;
+            s.stride = 255;
+        }),
+    ];
+    for &(name, mutate) in bad_specs {
+        let mut spec = d;
+        mutate(&mut spec);
+        assert!(parse_volt(&volt_rom_one(spec)).is_none(), "case {name}");
     }
 
-    // Duplicate LOGIC default PWM device (`_nv016645rm`) and LOGIC VID + PWM conflict.
-    for pair in [
-        [VoltDevSpec::GV100_DEFAULT, VoltDevSpec::GV100_DEFAULT],
-        [
-            VoltDevSpec::GV100_DEFAULT,
-            VoltDevSpec {
-                dev_type: 1,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-        ],
-        [
-            VoltDevSpec {
-                dev_type: 1,
-                ..VoltDevSpec::GV100_DEFAULT
-            },
-            VoltDevSpec::GV100_DEFAULT,
-        ],
-    ] {
-        let r = rom_with_volt_tables(
+    // Duplicate LOGIC default PWM (`_nv016645rm`) and LOGIC VID + PWM conflict.
+    let vid = VoltDevSpec { dev_type: 1, ..d };
+    for pair in [[d, d], [d, vid], [vid, d]] {
+        let r = volt_rom(
             0x74,
             [0x10, 5, 7, 1, 0],
             &[718_750],
@@ -1259,48 +1073,64 @@ fn parse_volt_config_rejects_invalid_duplicate_and_truncated_tables() {
             &pair,
             true,
         );
-        assert!(parse(&r).is_none());
+        assert!(parse_volt(&r).is_none());
     }
 
-    // Fuzz random junk ROMs: never panics.
-    for seed in 1u64..=1000 {
-        let rom = random_rom(seed);
-        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).expect("token found");
-        let _ = parse_volt_config(&vb);
+    // Real mutation fuzz over valid v1/v2 fixtures: retains valid controls, mutates both
+    // BIT 'P' pointers and VOLT_RAIL/VOLT_DEVICE bytes, proves accepted + rejected parses,
+    // and checks structural invariants on every accepted config.
+    for (tag, base, seed0) in [
+        ("v1", &valid_v1, 0x1234_5678u64),
+        ("v2", &valid_v2, 0x9abc_def0),
+    ] {
+        assert!(parse_volt(base).is_some(), "{tag} control");
+        let (mut accepted, mut rejected, mut s) = (0usize, 0usize, seed0);
+        let mut next = || {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (s >> 33) as usize
+        };
+        for i in 0..512usize {
+            let mut m = base.clone();
+            let flips = if i % 4 == 0 { 1 } else { 2 };
+            for _ in 0..flips {
+                let off = if i % 8 == 7 {
+                    0x40 + 0x68 + (next() % 8)
+                } else {
+                    0x100 + (next() % (m.len() - 0x100))
+                };
+                m[off] ^= (1u8 + (next() as u8 % 255)).rotate_left((next() & 7) as u32);
+            }
+            if let Some(c) = parse_volt(&m) {
+                accepted += 1;
+                assert!(c.volt_domain_hal <= 2);
+                assert!((1..=VOLT_PWM_PERIOD_MAX).contains(&c.raw_period));
+                assert!(c.volt_base_uv != 0 && c.volt_offset_scale_uv != 0);
+                assert!(c.volt_min_uv > 0 && c.volt_min_uv <= c.volt_max_uv);
+                assert!((1..=c.volt_offset_scale_uv.unsigned_abs()).contains(&c.volt_step_uv));
+            } else {
+                rejected += 1;
+            }
+        }
+        assert!(
+            accepted > 0 && rejected > 0,
+            "{tag} fuzz accepted={accepted} rejected={rejected}"
+        );
     }
 }
 
-/// Documents and tests concrete disagreements between `[D]` 580.178.04 `parse_volt_config`
-/// and the two legacy VBIOS voltage fixtures already in the tree:
-/// 1. `pmu_volt::parse_vbios_volt_devices` (targets BIT `'P'` `+0x50`, `hs=10, es=28`,
-///    `rec[0]=0x01/0x03`, hardcoded period `0xa0`, `step @ +24`).
-/// 2. `extract_vbios_vf_profile`'s fixture (`rec[0]=0x03` PMU type, zero `delay`/`freq`/
-///    `base`/`scale`, absent `VOLT_RAIL`, unmasked `u32` `vmin`/`vmax` at `+8`/`+12`).
+/// Tests `parse_volt_config` against the legacy VBIOS voltage fixture shapes already in tree:
+/// - `pmu_volt::parse_vbios_volt_devices` (`BIT 'P' +0x50`, `hs=10, es=28, rec[0]=0x01`)
+/// - `vf_profile_rom` (`rec[0]=0x03` PMU type, zero PWM params, absent `VOLT_RAIL`)
+/// - real-shaped slot-0 SLEEP (`raw_op=1`) + slot-1 DEFAULT (`flags=1`, 950 mV ceiling).
 #[test]
-fn parse_volt_config_exposes_disagreements_with_existing_fixtures() {
-    // 1. Legacy `pmu_volt::parse_vbios_volt_devices` fixture (from pmu_volt.rs tests).
+fn parse_volt_config_handles_existing_fixture_shapes_and_masked_950mv() {
+    // Legacy `P[20]` table layout is rejected at both +0x50 and +0x6c.
     let mut p20_tbl = [0u8; 10 + 4 * 28];
     p20_tbl[..10].copy_from_slice(&[0x10, 0x0a, 0x1c, 0x04, 0xff, 0xff, 0x01, 0xe0, 0x01, 0x00]);
     p20_tbl[10] = 0x01;
     p20_tbl[10 + 24..10 + 26].copy_from_slice(&5_000u16.to_le_bytes());
-    let mut legacy_out = [crate::gpu::pmu_volt::VbiosVoltDevice {
-        index: 0,
-        dev_type: 0,
-        pwm_period_raw: 0,
-        volt_step_uv: 0,
-        min_uv: 0,
-        max_uv: 0,
-    }; 4];
-    assert_eq!(
-        crate::gpu::pmu_volt::parse_vbios_volt_devices(&p20_tbl, &mut legacy_out),
-        1
-    );
-    assert_eq!(
-        (legacy_out[0].pwm_period_raw, legacy_out[0].volt_step_uv),
-        (0xa0, 5_000)
-    );
-    // Placing that table at BIT 'P' +0x50 (with no +0x6c) or even at +0x6c (with a valid
-    // VOLT_RAIL at +0x68) is rejected by `parse_volt_config`.
     for slot in [0x50usize, 0x6c] {
         let mut rom = rom_with_p(0x74);
         rom[0x40 + 0x68..0x40 + 0x6c].copy_from_slice(&0x100u32.to_le_bytes());
@@ -1308,43 +1138,15 @@ fn parse_volt_config_exposes_disagreements_with_existing_fixtures() {
         rom[0x105..0x109].copy_from_slice(&718_750u32.to_le_bytes());
         rom[0x40 + slot..0x44 + slot].copy_from_slice(&0x180u32.to_le_bytes());
         rom[0x180..0x180 + p20_tbl.len()].copy_from_slice(&p20_tbl);
-        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
-        assert_eq!(
-            parse_volt_config(&vb),
-            None,
-            "legacy P[20] fixture at {slot:#x}"
-        );
+        assert_eq!(parse_volt(&rom), None, "legacy P[20] at {slot:#x}");
     }
 
-    // 2. Existing `extract_vbios_vf_profile` fixture shape: PMU type 0x03, zero PWM params,
-    // no VOLT_RAIL -> `extract_vbios_vf_profile` succeeds while `parse_volt_config` rejects.
-    let mut vf_rom = rom_with_p(0x74);
-    vf_rom.resize(0x800, 0);
-    vf_rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
-    vf_rom[0x40 + 0x38..0x40 + 0x3c].copy_from_slice(&0x300u32.to_le_bytes());
-    vf_rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&0x500u32.to_le_bytes());
-    vf_rom[0x100..0x106].copy_from_slice(&[0x50, 6, 4, 1, 6, 1]);
-    vf_rom[0x106] = 0x0f;
-    vf_rom[0x10a..0x10c].copy_from_slice(&1245u16.to_le_bytes());
-    vf_rom[0x10c..0x110].copy_from_slice(&(135u32 | (1380u32 << 14)).to_le_bytes());
-    vf_rom[0x300..0x30a].copy_from_slice(&[0x10, 10, 4, 2, 4, 1, 1, 1, 0, 1]);
-    vf_rom[0x30e..0x312].copy_from_slice(&1245u32.to_le_bytes());
-    vf_rom[0x316..0x31a].copy_from_slice(&1380u32.to_le_bytes());
-    vf_rom[0x500..0x504].copy_from_slice(&[0x10, 4, 28, 1]);
-    vf_rom[0x504] = 0x03; // PMU class ID, not VBIOS type 0x02
-    vf_rom[0x504 + 8..0x504 + 12].copy_from_slice(&650_000u32.to_le_bytes());
-    vf_rom[0x504 + 12..0x504 + 16].copy_from_slice(&950_000u32.to_le_bytes());
-    let vb_vf = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
-    assert_eq!(
-        extract_vbios_vf_profile(&vb_vf).unwrap().volt_max_uv,
-        950_000
-    );
-    assert_eq!(parse_volt_config(&vb_vf), None);
+    // Reused V/F profile fixture (PMU type 0x03, zero PWM params, no VOLT_RAIL) is rejected.
+    let mut vf_rom = vf_profile_rom(1380, 1245, 650_000, 950_000);
+    assert_eq!(parse_volt(&vf_rom), None);
 
-    // 3. Real-shaped VOLT_DEVICE 1.0 where slot 0 is SLEEP (`raw_op = 1` in byte 11) and slot 1
-    // is the LOGIC DEFAULT (`raw_op = 0`) with 950 mV ceiling + bTrigger flag in byte 15:
-    // `parse_volt_config` masks bytes 11/15 and picks slot 1, while `extract_vbios_vf_profile`
-    // reads slot 0 unmasked (`0x0107_a120` > `0x000e_7ef0`), discarding the 950 mV cap.
+    // Real-shaped VOLT_RAIL + slot-0 SLEEP (`raw_op=1` in byte 11) + slot-1 DEFAULT (`flags=1`
+    // in byte 15, 950 mV cap): `parse_volt_config` masks bytes 11/15 and selects slot 1.
     vf_rom[0x40 + 0x68..0x40 + 0x6c].copy_from_slice(&0x480u32.to_le_bytes());
     vf_rom[0x480..0x485].copy_from_slice(&[0x10, 5, 12, 1, 0]);
     vf_rom[0x485..0x489].copy_from_slice(&718_750u32.to_le_bytes());
@@ -1352,26 +1154,24 @@ fn parse_volt_config_exposes_disagreements_with_existing_fixtures() {
     VoltDevSpec {
         raw_op: 1,
         max_uv: 950_000,
-        ..VoltDevSpec::GV100_DEFAULT
+        ..VoltDevSpec::DEFAULT
     }
     .write(&mut vf_rom[0x504..0x504 + 24]);
     VoltDevSpec {
         raw_op: 0,
         max_uv: 950_000,
         flags: 1,
-        ..VoltDevSpec::GV100_DEFAULT
+        ..VoltDevSpec::DEFAULT
     }
     .write(&mut vf_rom[0x504 + 24..0x504 + 48]);
-    let vb_split = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
-    let cfg = parse_volt_config(&vb_split).expect("real-shaped slot-1 default parses");
+    let cfg = parse_volt(&vf_rom).expect("masked slot-1 default parses");
     assert_eq!(
-        (cfg.default_pwm_dev_idx, cfg.volt_min_uv, cfg.volt_max_uv),
-        (1, 500_000, 950_000)
-    );
-    // `extract_vbios_vf_profile` sees unmasked slot-0 vmin (0x0107_a120) > vmax (950_000),
-    // skips clamping, and falls back to MAX_SAFE_VOLT_UV (1_050_000) instead of 950_000.
-    assert_eq!(
-        extract_vbios_vf_profile(&vb_split).unwrap().volt_max_uv,
-        crate::gpu::pmu_volt::MAX_SAFE_VOLT_UV
+        (
+            cfg.default_pwm_dev_idx,
+            cfg.volt_min_uv,
+            cfg.volt_max_uv,
+            cfg.volt_step_uv
+        ),
+        (1, 500_000, 950_000, 6_250)
     );
 }
