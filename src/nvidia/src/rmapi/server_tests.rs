@@ -1315,28 +1315,26 @@ std::thread_local! {
     static VEC_LIMIT: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
 }
 
-/// Vector storage that keeps the room it reserved and grows no further than [`VEC_LIMIT`].
+/// Vector storage that keeps the capacity it reserved and grows no further than [`VEC_LIMIT`]: room is the backing
+/// vector's real capacity, so a push within it never allocates, and one past it allocates only in
+/// [`Self::grow_to`].
 struct LimitedVec<T> {
     items: Vec<T>,
-    room: usize,
 }
 impl<T> LimitedVec<T> {
     fn grow_to(&mut self, min: usize) -> bool {
-        if min <= self.room {
+        if min <= self.items.capacity() {
             return true;
         }
         if min > VEC_LIMIT.with(|limit| limit.get()) {
             return false;
         }
-        self.room = min;
-        true
+        // `try_reserve_exact` takes the amount beyond the current length
+        self.items.try_reserve_exact(min - self.items.len()).is_ok()
     }
 }
 impl<T> super::slab::VecStorage<T> for LimitedVec<T> {
-    const EMPTY: Self = Self {
-        items: Vec::new(),
-        room: 0,
-    };
+    const EMPTY: Self = Self { items: Vec::new() };
     fn as_slice(&self) -> &[T] {
         self.items.as_slice()
     }
