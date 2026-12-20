@@ -2305,7 +2305,7 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
 """ + "\n".join((
         extract_function(source, "static void kms_dma_release("),
         extract_function(source, "static void kms_retained_session_release("),
-        extract_function(source, "static void kms_retire_retained_sessions("),
+        extract_function(source, "static bool kms_retire_retained_sessions("),
     ))
 
 
@@ -2880,6 +2880,7 @@ static u32 ev_n;
 static bool mock_idle_ok = true;
 static u32 mock_free_nvdisp_st = 0U;
 static u32 mock_free_root_st = 0U;
+static u32 mock_free_root_fail_first = 0U;
 static bool mock_teardown_ok = true;
 static u32 dma_free_calls = 0U;
 
@@ -2947,6 +2948,10 @@ static u32 kms_rm_free_status(u32 root, u32 parent, u32 old) {{
         return mock_free_nvdisp_st;
     }}
     log_ev_push(EV_RM_FREE_CLIENT, old);
+    if (mock_free_root_fail_first) {{
+        mock_free_root_fail_first--;
+        return 0x56U;
+    }}
     return mock_free_root_st;
 }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
@@ -3084,16 +3089,50 @@ int main(void) {{
            nv_rs_retained_dsc_cleanups[0].sink_mask == 0x0800U); /* 0x2000 NOT published yet! */
 
     /* Retry while root FREE still fails: DMA stays pinned and 0x2000 stays gated. */
-    kms_retire_retained_sessions(0x10U, true);
+    kms_retire_retained_sessions(0x10U, true, 0U);
     assert(dma_free_calls == 0U && released_client == 0U && !list_empty(&nv_rs_retained_session_list));
     assert(nv_rs_retained_dsc_cleanups[0].sink_mask == 0x0800U);
 
     /* Once RM confirms teardown (0x57), core_pb frees and 0x2000 DSC becomes eligible! */
     mock_free_root_st = 0x57U;
-    kms_retire_retained_sessions(0x10U, true);
+    kms_retire_retained_sessions(0x10U, true, 0U);
     assert(dma_free_calls == 1U && list_empty(&nv_rs_retained_session_list));
     assert(released_client == 0xc1d00000U);
     assert(nv_rs_retained_dsc_cleanups[0].sink_mask == (0x0800U | 0x2000U));
+
+    /* Case 4b (Minor, final-close propagation): removal-time root FREE failed and parked the
+     * retained-session record; final close's direct re-check fails once more (0x56 via
+     * fail-first), but the close-time retirement of that record confirms (0x57), so root_freed
+     * propagates: the record's core_pb releases and the unconfirmed client state clears. */
+    ev_n = 0;
+    dma_free_calls = 0U;
+    released_client = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    mock_idle_ok = false;
+    mock_free_nvdisp_st = 0x1fU;
+    mock_free_root_st = 0x56U;
+    mock_free_root_fail_first = 0U;
+    struct nv_rs_kms_device *d4b = make_dev(bar0, &pb);
+    d4b->heads[0].hw_active = true;
+    d4b->heads[0].hw_detach_pending = true;
+    d4b->heads[0].hw_dsc_enabled = true;
+    d4b->heads[0].hw_dpy_id = 0x2000U;
+    d4b->core_pb.os_handle = (void *)0xdead0003ULL;
+    kms_teardown_display_hw_locked(d4b, false);
+    assert(d4b->unconfirmed_client_on_remove == 0xc1d00000U);
+    assert(!list_empty(&nv_rs_retained_session_list));
+    /* Final close: the direct re-check free fails once (fail-first -> 0x56), then the
+     * close-time retirement of the removal-time record confirms 0x57. */
+    mock_free_root_fail_first = 1U;
+    mock_free_root_st = 0x57U;
+    kms_teardown_display_hw_locked(d4b, true);
+    assert(released_client == 0xc1d00000U);
+    assert(dma_free_calls == 1U);
+    assert(list_empty(&nv_rs_retained_session_list));
+    assert(d4b->unconfirmed_client_on_remove == 0U);
+    mock_free_root_fail_first = 0U;
+    mock_free_root_st = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
 
     return 0;
 }}
