@@ -3398,13 +3398,9 @@ pub(crate) unsafe fn activate_runtime(
             f.uuid = uuid;
             refresh_live_pdi_from_fuses(f, &try_rd);
             refresh_live_fb_geometry(f, &rd);
-            bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
-            f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
-            f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
-            f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
-            f.vbios_volt3x_built = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
-            f.vbios_fan_cooler_built =
-                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
+            bios = read_vbios_facts(pci, gpu_id, f, rd, try_rd, None);
+            f.thermal_event_regs =
+                nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
@@ -3447,6 +3443,242 @@ pub(crate) unsafe fn activate_runtime(
         }
     }
     Ok(())
+}
+
+/// Reads VBIOS PROM facts into `facts`: BIOS version, P0 clocks, perf test spec, ECC gate,
+/// factory OC, voltage/PWM table, `PWR_POLICY` limits (also published to the per-GPU power
+/// limit slot), INA3221 configuration and chip SKU. Reads the chip's PROM first, then the
+/// ACPI `_ROM` fallback, and returns the BIOS version tuple for `publish_bios_version`.
+/// Both the GSP runtime and the pre-GSP legacy runtime call this so a GSP board carries the
+/// same VBIOS-derived limits and board facts as a legacy one.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn read_vbios_facts(
+    pci: *mut core::ffi::c_void,
+    gpu_id: u32,
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    rd: impl Fn(u64) -> u32 + Copy,
+    try_rd: impl Fn(u64) -> Option<u32> + Copy,
+    mut thermal_device: Option<&mut Option<crate::nvdec_bringup::Storage>>,
+) -> Option<(u32, u8)> {
+    unsafe {
+        // A record from an earlier activation must not survive a failed read below.
+        facts.perf_test_spec = None;
+        facts.vbios_fan_cooler_built = None;
+        let mut vbios_pwr_limits = None;
+        // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
+        let mut bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
+        if bios.is_some() {
+            facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+            facts.perf_test_spec =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
+            facts.vbios_ecc_capable =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+            if let Some(slot) = thermal_device.as_deref_mut() {
+                *slot = decode_vbios_thermal_device(try_rd);
+            }
+            facts.vbios_volt_pwm =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
+            facts.vbios_volt3x_built =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+            facts.vbios_fan_cooler_built =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
+            vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
+            facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
+        } else {
+            // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
+            // (their BIT tokens do not require the `0x42` version token) unless the ACPI
+            // `_ROM` fallback succeeds and provides them.
+            if let Some(mut page) = crate::devinit_bringup::HeapBuf::alloc(4096) {
+                unsafe extern "C" {
+                    fn nv_rs_rom_acpi_read(
+                        pci: *mut core::ffi::c_void,
+                        offset: u32,
+                        bytes: u32,
+                        destination: *mut core::ffi::c_void,
+                        status: *mut u32,
+                    ) -> i32;
+                }
+                let mut acpi_cache =
+                    nv_rs_core::rmapi::nvml_ctrl::CachedPromPage::new(page.as_mut_slice());
+                let acpi_fetch = |pg: u32, dst: &mut [u8]| {
+                    let mut st = 0xffffu32;
+                    let rc =
+                        nv_rs_rom_acpi_read(pci, pg, 4096, dst.as_mut_ptr().cast(), &mut st);
+                    rc == 0 && st == 0
+                };
+                let acpi_bver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
+                    acpi_cache.read32(addr, acpi_fetch)
+                });
+                if !acpi_cache.take_read_failure()
+                    && let Some(acpi) = acpi_bver
+                {
+                    bios = Some(acpi);
+                    let acpi_clocks =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(|addr| {
+                            acpi_cache.read32(addr, acpi_fetch)
+                        });
+                    let acpi_clocks = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_clocks
+                    };
+                    facts.vbios_clocks = acpi_clocks.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd)
+                    });
+                    let acpi_ecc =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(|addr| {
+                            acpi_cache.read32(addr, acpi_fetch)
+                        });
+                    let acpi_ecc = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_ecc
+                    };
+                    facts.vbios_ecc_capable = acpi_ecc.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd)
+                    });
+                    // Last, and on its own: it may replace the cached page, and a failed fetch
+                    // here must not cost the clocks or the ECC gate read above.
+                    let acpi_boost =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(
+                            |addr| acpi_cache.read32(addr, acpi_fetch),
+                        );
+                    let acpi_boost = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_boost
+                    };
+                    let boost = acpi_boost.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(&rd)
+                    });
+                    facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_vpstate_v10_boost(
+                        facts.vbios_clocks,
+                        boost,
+                    );
+                    let acpi_volt =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(|addr| {
+                            acpi_cache.read32(addr, acpi_fetch)
+                        });
+                    let acpi_volt = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_volt
+                    };
+                    facts.vbios_volt_pwm = acpi_volt.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd)
+                    });
+                    let acpi_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(
+                        |addr| acpi_cache.read32(addr, acpi_fetch),
+                    );
+                    let acpi_pwr = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_pwr
+                    };
+                    vbios_pwr_limits = acpi_pwr.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd)
+                    });
+                    let acpi_ina =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(|addr| {
+                            acpi_cache.read32(addr, acpi_fetch)
+                        });
+                    let acpi_ina = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_ina
+                    };
+                    facts.vbios_ina3221 = acpi_ina.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd)
+                    });
+                    let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
+                        |addr| acpi_cache.read32(addr, acpi_fetch),
+                    );
+                    let acpi_oc = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_oc
+                    };
+                    let factory_oc = acpi_oc.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(&rd)
+                    });
+                    facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_factory_oc(
+                        facts.vbios_clocks,
+                        factory_oc,
+                    );
+                    // Last on this page cache: a page this read fails to fetch stays marked
+                    // failed, so it must not come before the independent readers above.
+                    let acpi_volt3x =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(|addr| {
+                            acpi_cache.read32(addr, acpi_fetch)
+                        });
+                    let acpi_volt3x = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_volt3x
+                    };
+                    facts.vbios_volt3x_built = acpi_volt3x.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd)
+                    });
+                    if let Some(slot) = thermal_device.as_deref_mut() {
+                        *slot = decode_vbios_thermal_device(|addr| {
+                            let v = acpi_cache.read32(addr, acpi_fetch);
+                            if acpi_cache.take_read_failure() {
+                                None
+                            } else {
+                                Some(v)
+                            }
+                        })
+                        .or_else(|| decode_vbios_thermal_device(try_rd));
+                    }
+                    let acpi_fan_coolers =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(
+                            |addr| acpi_cache.read32(addr, acpi_fetch),
+                        );
+                    let acpi_fan_coolers = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_fan_coolers
+                    };
+                    facts.vbios_fan_cooler_built = acpi_fan_coolers.or_else(|| {
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd)
+                    });
+                }
+            }
+            if bios.is_none() {
+                facts.vbios_clocks =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+                facts.vbios_ecc_capable =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                if let Some(slot) = thermal_device.as_deref_mut() {
+                    if slot.is_none() {
+                        *slot = decode_vbios_thermal_device(try_rd);
+                    }
+                }
+                facts.vbios_volt_pwm =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
+                facts.vbios_volt3x_built =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+                facts.vbios_fan_cooler_built =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
+                vbios_pwr_limits =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
+                facts.vbios_ina3221 =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
+            }
+        }
+        if let Some(limits) = vbios_pwr_limits {
+            facts.set_vbios_pwr_limits(limits);
+            set_gpu_vbios_power_limits(gpu_id, limits.min_mw, limits.default_mw, limits.max_mw);
+        } else {
+            facts.clear_vbios_pwr_limits();
+            clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
+        }
+        // Set on every activation: an unreadable SKU must not keep the one an earlier
+        // activation of this record read, so it falls back to "896".
+        facts.vbios_chip_sku =
+            nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+        bios
+    }
 }
 
 /// Publishes the VBIOS version that an activation read (PROM, or the ACPI `_ROM` fallback) as
@@ -3857,216 +4089,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
-            // A record from an earlier activation must not survive a failed read below.
-            facts.perf_test_spec = None;
-            facts.vbios_fan_cooler_built = None;
-            let mut vbios_pwr_limits = None;
-            // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
-            bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
-            if bios.is_some() {
-                facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
-                facts.perf_test_spec =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
-                facts.vbios_ecc_capable =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
-                decoded_thermal_device = decode_vbios_thermal_device(try_rd);
-                facts.vbios_volt_pwm =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
-                facts.vbios_volt3x_built =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
-                facts.vbios_fan_cooler_built =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
-                vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
-                facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
-            } else {
-                // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
-                // (their BIT tokens do not require the `0x42` version token) unless the ACPI
-                // `_ROM` fallback succeeds and provides them.
-                if let Some(mut page) = crate::devinit_bringup::HeapBuf::alloc(4096) {
-                    unsafe extern "C" {
-                        fn nv_rs_rom_acpi_read(
-                            pci: *mut core::ffi::c_void,
-                            offset: u32,
-                            bytes: u32,
-                            destination: *mut core::ffi::c_void,
-                            status: *mut u32,
-                        ) -> i32;
-                    }
-                    let mut acpi_cache =
-                        nv_rs_core::rmapi::nvml_ctrl::CachedPromPage::new(page.as_mut_slice());
-                    let acpi_fetch = |pg: u32, dst: &mut [u8]| {
-                        let mut st = 0xffffu32;
-                        let rc =
-                            nv_rs_rom_acpi_read(pci, pg, 4096, dst.as_mut_ptr().cast(), &mut st);
-                        rc == 0 && st == 0
-                    };
-                    let acpi_bver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
-                        acpi_cache.read32(addr, acpi_fetch)
-                    });
-                    if !acpi_cache.take_read_failure()
-                        && let Some(acpi) = acpi_bver
-                    {
-                        bios = Some(acpi);
-                        let acpi_clocks =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(|addr| {
-                                acpi_cache.read32(addr, acpi_fetch)
-                            });
-                        let acpi_clocks = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_clocks
-                        };
-                        facts.vbios_clocks = acpi_clocks.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd)
-                        });
-                        let acpi_ecc =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(|addr| {
-                                acpi_cache.read32(addr, acpi_fetch)
-                            });
-                        let acpi_ecc = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_ecc
-                        };
-                        facts.vbios_ecc_capable = acpi_ecc.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd)
-                        });
-                        // Last, and on its own: it may replace the cached page, and a failed fetch
-                        // here must not cost the clocks or the ECC gate read above.
-                        let acpi_boost =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(
-                                |addr| acpi_cache.read32(addr, acpi_fetch),
-                            );
-                        let acpi_boost = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_boost
-                        };
-                        let boost = acpi_boost.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(&rd)
-                        });
-                        facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_vpstate_v10_boost(
-                            facts.vbios_clocks,
-                            boost,
-                        );
-                        let acpi_volt =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(|addr| {
-                                acpi_cache.read32(addr, acpi_fetch)
-                            });
-                        let acpi_volt = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_volt
-                        };
-                        facts.vbios_volt_pwm = acpi_volt.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd)
-                        });
-                        let acpi_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(
-                            |addr| acpi_cache.read32(addr, acpi_fetch),
-                        );
-                        let acpi_pwr = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_pwr
-                        };
-                        vbios_pwr_limits = acpi_pwr.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd)
-                        });
-                        let acpi_ina =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(|addr| {
-                                acpi_cache.read32(addr, acpi_fetch)
-                            });
-                        let acpi_ina = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_ina
-                        };
-                        facts.vbios_ina3221 = acpi_ina.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd)
-                        });
-                        let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
-                            |addr| acpi_cache.read32(addr, acpi_fetch),
-                        );
-                        let acpi_oc = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_oc
-                        };
-                        let factory_oc = acpi_oc.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(&rd)
-                        });
-                        facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_factory_oc(
-                            facts.vbios_clocks,
-                            factory_oc,
-                        );
-                        // Last on this page cache: a page this read fails to fetch stays marked
-                        // failed, so it must not come before the independent readers above.
-                        let acpi_volt3x =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(|addr| {
-                                acpi_cache.read32(addr, acpi_fetch)
-                            });
-                        let acpi_volt3x = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_volt3x
-                        };
-                        facts.vbios_volt3x_built = acpi_volt3x.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd)
-                        });
-                        decoded_thermal_device = decode_vbios_thermal_device(|addr| {
-                            let v = acpi_cache.read32(addr, acpi_fetch);
-                            if acpi_cache.take_read_failure() {
-                                None
-                            } else {
-                                Some(v)
-                            }
-                        })
-                        .or_else(|| decode_vbios_thermal_device(try_rd));
-                        let acpi_fan_coolers =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(
-                                |addr| acpi_cache.read32(addr, acpi_fetch),
-                            );
-                        let acpi_fan_coolers = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_fan_coolers
-                        };
-                        facts.vbios_fan_cooler_built = acpi_fan_coolers.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd)
-                        });
-                    }
-                }
-                if bios.is_none() {
-                    facts.vbios_clocks =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
-                    facts.vbios_ecc_capable =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
-                    if decoded_thermal_device.is_none() {
-                        decoded_thermal_device = decode_vbios_thermal_device(try_rd);
-                    }
-                    facts.vbios_volt_pwm =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
-                    facts.vbios_volt3x_built =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
-                    facts.vbios_fan_cooler_built =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
-                    vbios_pwr_limits =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
-                    facts.vbios_ina3221 =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
-                }
-            }
-            if let Some(limits) = vbios_pwr_limits {
-                facts.set_vbios_pwr_limits(limits);
-                set_gpu_vbios_power_limits(gpu_id, limits.min_mw, limits.default_mw, limits.max_mw);
-            } else {
-                facts.clear_vbios_pwr_limits();
-                clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
-            }
-            // Set on every activation: an unreadable SKU must not keep the one an earlier
-            // activation of this record read, so it falls back to "896".
-            facts.vbios_chip_sku =
-                nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+            // VBIOS facts (PROM then ACPI `_ROM`), including the power-limit slot.
+            bios = read_vbios_facts(
+                pci,
+                gpu_id,
+                facts,
+                rd,
+                try_rd,
+                Some(&mut decoded_thermal_device),
+            );
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                 facts.gp100_inforom = None;
                 // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
@@ -10963,4 +10994,95 @@ mod live_pdi_tests {
         refresh_live_pdi_from_fuses(&mut gm200, &|_| Some(0x1234_5678));
         assert_eq!(gm200.gp100_pdi, None);
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
+    fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+        let bytes = value.to_le_bytes();
+        buf[off..off + 4].copy_from_slice(&bytes);
+    }
+    fn prom_token(buf: &mut [u8], off: usize, id: u8, version: u8, size: u16, ptr: u16) {
+        buf[off] = id;
+        buf[off + 1] = version;
+        let size = size.to_le_bytes();
+        buf[off + 2] = size[0];
+        buf[off + 3] = size[1];
+        let ptr = ptr.to_le_bytes();
+        buf[off + 4] = ptr[0];
+        buf[off + 5] = ptr[1];
+    }
+
+    // 4 KiB synthetic VBIOS image: BIT header at 0x100 with tokens B, P and i.
+    let mut prom = [0u8; 0x1000];
+    prom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    prom[0x108] = 12;
+    prom[0x109] = 6;
+    prom[0x10a] = 3;
+    prom_token(&mut prom, 0x10c, b'B', 0, 0, 0x200);
+    prom_token(&mut prom, 0x112, b'P', 2, 0x9c, 0x300);
+    prom_token(&mut prom, 0x118, b'i', 2, 0x60, 0x500);
+    let mut sum = 0u8;
+    for byte in &prom[0x100..0x10b] {
+        sum = sum.wrapping_add(*byte);
+    }
+    prom[0x10b] = 0u8.wrapping_sub(sum);
+
+    // BIOSDATA data: version + OEM byte.
+    put_u32(&mut prom, 0x200, 0x0102_0304);
+    prom[0x204] = 0x02;
+
+    // BIT 'P' v2 data slot 0x2c -> PWR_POLICY table 3.x at 0x400.
+    put_u32(&mut prom, 0x300 + 0x2c, 0x400);
+    prom[0x400] = 0x30;
+    prom[0x401] = 0x0b;
+    prom[0x402] = 14;
+    prom[0x403] = 1;
+    prom[0x40a] = 0;
+    put_u32(&mut prom, 0x40b + 2, 150_000);
+    put_u32(&mut prom, 0x40b + 6, 260_000);
+    put_u32(&mut prom, 0x40b + 10, 260_000);
+
+    // BIT 'i' v2 data: ECC gate byte 0x43 = 1, chip SKU "1E3".
+    prom[0x500 + 0x30] = b'1';
+    prom[0x500 + 0x31] = b'E';
+    prom[0x500 + 0x32] = b'3';
+    prom[0x500 + 0x43] = 1;
+
+    let rd = |addr: u64| -> u32 {
+        let Some(off) = addr.checked_sub(0x30_0000) else {
+            return 0;
+        };
+        let off = off as usize;
+        if off + 4 <= prom.len() {
+            u32::from_le_bytes([
+                prom[off],
+                prom[off + 1],
+                prom[off + 2],
+                prom[off + 3],
+            ])
+        } else {
+            0
+        }
+    };
+
+    let gpu_id = 0xec00_0e30u32;
+    let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1);
+    let expected_limits = nv_rs_core::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 150_000,
+        default_mw: 260_000,
+        max_mw: 260_000,
+    };
+    let try_rd = |addr: u64| -> Option<u32> { Some(rd(addr)) };
+    let bios =
+        unsafe { read_vbios_facts(core::ptr::null_mut(), gpu_id, &mut facts, rd, try_rd, None) };
+    assert_eq!(bios, Some((0x0102_0304, 0x02)));
+    assert_eq!(facts.vbios_ecc_capable, Some(true));
+    assert_eq!(facts.vbios_chip_sku, *b"1E3\0");
+    assert_eq!(facts.power_limit_mw, 260_000);
+    assert_eq!(facts.vbios_pwr_limits, Some(expected_limits));
+    assert_eq!(gpu_vbios_power_limits(gpu_id), Some(expected_limits));
+    reset_gpu_power_limit_slot(gpu_id);
+    assert_eq!(gpu_vbios_power_limits(gpu_id), None);
 }
