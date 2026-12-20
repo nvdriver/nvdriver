@@ -2660,6 +2660,9 @@ impl Ga10xGsp {
                         (self.posted_spill.0.len() - self.posted_spill_head) as u64,
                     );
                 }
+                // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
+                // delayed event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any
+                // context.
                 unsafe { nv_rs_rmapi_engine_events_later() };
             }
             Event::LockdownNotice { engaging } => {
@@ -2699,6 +2702,9 @@ impl Ga10xGsp {
             Event::TriggerBugcheck { code } => {
                 // `_kgspRpcGspTriggerBugcheck` -> osBugCheck -> os_bug_check: panic(OS_BUG_CHECK_BUGCODE_STR[code])
                 let why = abi.bugcode(code);
+                // SAFETY: `self.pci` is this GPU's PCI handle, live for the transport's lifetime. `why` is a
+                // `&'static str`, so its pointer is valid for `why.len()` bytes; ga10x_adapter.c copies at most 64 of
+                // them into its own NUL-terminated buffer before it panics.
                 unsafe { nv_rs_ga10x_bug_check(self.pci, code, why.as_ptr(), why.len() as u32) };
             }
             Event::RecoveryAction { kind, value } => self.recovery_action(abi, kind, value),
@@ -2819,6 +2825,9 @@ impl Ga10xGsp {
                 // (ga10x_events::retry sees [`Self::ecc_ack_owed`]), up to ECC_ACK_RETRIES passes.
                 if !published && self.running && !self.fatal && self.ecc_ack_tries < ECC_ACK_RETRIES {
                     self.ecc_ack_pending = true;
+                    // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
+                    // delayed event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any
+                    // context.
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 } else {
                     self.ecc_ack_tries = 0;

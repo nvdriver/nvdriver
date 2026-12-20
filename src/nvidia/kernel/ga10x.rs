@@ -2063,6 +2063,8 @@ impl Ga10xGpu {
 
     /// An `ECC_NOTIFIER_WRITE_ACK` is still owed to GSP-RM (`Ga10xGsp::ecc_ack_owed`): a deferred pass sends it.
     pub(crate) fn ecc_ack_owed(&self) -> bool {
+        // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, a heap allocation of its own that teardown (`fini`,
+        // `abandon_dma`) frees only after it set the pointer to null; this shared read holds it only for the call.
         !self.gsp.is_null() && unsafe { (*self.gsp).ecc_ack_owed() }
     }
 
@@ -2070,6 +2072,10 @@ impl Ga10xGpu {
     /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send it.
     pub(crate) fn flush_ecc_ack(&self) {
         if !self.gsp.is_null() {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
+            // to null. It is a separate allocation, not borrowed through `&self`, and the one caller
+            // (`ga10x_events::retry`, under `nv_rs_rmapi_node_lock`) holds no other reference to it, so the unique
+            // borrow `flush_async` takes lasts only for the call.
             unsafe { (*self.gsp).flush_async() };
         }
     }
@@ -2192,6 +2198,8 @@ impl Ga10xGpu {
     /// RPCs to it (`Ga10xGsp::fatal`: PMU halted, forced driver shutdown; every later RPC gives `ENODEV`): the readiness
     /// of bring-up. Teardown reads `running` itself.
     fn transport_running(&self) -> bool {
+        // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
+        // null; two plain `bool` fields are read through it, no reference outlives the expression.
         !self.gsp.is_null() && unsafe { (*self.gsp).running && !(*self.gsp).fatal }
     }
 
