@@ -14652,6 +14652,34 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
     assert_eq!(word(&params, 0x004), 0x1000_0003);
     assert_eq!(params[0x027], 0x1c);
+
+    // GV100 and GP100 keep the 13-device fallback on 0x20808536, while Tesla P4 (GP104) with
+    // a decoded VBIOS thermal device table reports device_mask = 0x1 (GPU_SCI).
+    static P4_DEVICE: crate::rmapi::nvml_ctrl::VbiosThermalDevice = {
+        let mut dev = crate::rmapi::nvml_ctrl::VbiosThermalDevice::EMPTY;
+        dev.device_mask = 0x1;
+        dev.entries[0] = crate::rmapi::nvml_ctrl::VbiosThermalDeviceEntry {
+            dev_type: 1,
+            param0: 1,
+        };
+        dev
+    };
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    {
+        let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+        f.vbios_thermal_device = Some(&P4_DEVICE);
+    }
+    let mut dev_params = std::vec![0u8; 1812];
+    assert_eq!(v100.control(0x2080_8536, &mut dev_params), status::OK.0);
+    assert_eq!(word(&dev_params, 0x004), 0xfa7f);
+    assert_eq!(p100.control(0x2080_8536, &mut dev_params), status::OK.0);
+    assert_eq!(word(&dev_params, 0x004), 0xfa7f);
+    assert_eq!(p4.control(0x2080_8536, &mut dev_params), status::OK.0);
+    assert_eq!(word(&dev_params, 0x000), 1);
+    assert_eq!(word(&dev_params, 0x004), 1);
+    assert_eq!(word(&dev_params, 0x014), 1);
+    assert_eq!(word(&dev_params, 0x018), 0x100);
+    assert!(dev_params[0x01c..].iter().all(|&b| b == 0));
 }
 
 mod pr10_tests {
@@ -25928,6 +25956,166 @@ fn node_answers_dma_get_caps_0x19_under_every_abi_table() {
     crate::profile::set_thread_override(None);
 }
 
+/// NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2} on an NVENC_SW_SESSION object: stock
+/// 580.178.04 returns OK up to 60 timestamps and INVALID_ARGUMENT above, or when UPDATE_INFO's
+/// buffer pointer and count are not both zero or both non-zero. That pairing and the 1 MiB
+/// cap are checked at the embedded copy-in, before the object is looked up.
+#[test]
+fn nvenc_sw_session_update_info_is_accepted_like_stock() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let (res, session) = alloc(&mut node, &who, subdevice, CLASS_NVENC_SW_SESSION, &[0; 20]);
+    assert_eq!(res, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let legacy = super::ctrl_ext10::CMD_CLS_A0BC_0101;
+    let v2 = super::ctrl_ext10::CMD_CLS_A0BC_0102;
+    // +0x18 is the legacy buffer pointer and V2's first inline timestamp
+    for (object, cmd, size, entries, buffer, expected) in [
+        (session, legacy, 32, 60u32, 0x2000u64, status::OK),
+        (session, legacy, 32, 61, 0x2000, status::INVALID_ARGUMENT),
+        (session, legacy, 32, 0, 0, status::OK),
+        (session, legacy, 32, 1, 0, status::INVALID_ARGUMENT),
+        (session, legacy, 32, 0, 0x2000, status::INVALID_ARGUMENT),
+        (session, v2, 984, 60, 0, status::OK),
+        (session, v2, 984, 61, 0, status::INVALID_ARGUMENT),
+        (session, v2, 984, 0, 0x2000, status::OK),
+        (0xbad, legacy, 32, 1, 0, status::INVALID_ARGUMENT),
+        (0xbad, legacy, 32, 0, 0x2000, status::INVALID_ARGUMENT),
+        (0xbad, legacy, 32, 0x10001, 0x2000, status::INVALID_ARGUMENT),
+        (0xbad, legacy, 32, 0, 0, status::OBJECT_NOT_FOUND),
+        (0xbad, legacy, 32, 61, 0x2000, status::OBJECT_NOT_FOUND),
+        (0xbad, v2, 984, 0, 0x2000, status::OBJECT_NOT_FOUND),
+    ] {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&object.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let mut params = std::vec![0u8; size];
+        params[16..20].copy_from_slice(&entries.to_le_bytes());
+        params[24..32].copy_from_slice(&buffer.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(
+            word(&top, 28),
+            expected.0,
+            "{cmd:#x} on {object:#x} with {entries} entries at {buffer:#x}"
+        );
+        // the adapter copies the timestamps back out only after OK
+        assert_eq!(Node::nested_copy_out(&top), expected == status::OK);
+        // a serialized request skips the embedded copy-in: its bytes are no count and pointer
+        req[12..16].copy_from_slice(&crate::rmapi::server::CONTROL_FLAG_SERIALIZED.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        let expected = if object == session {
+            status::LIB_RM_VERSION_MISMATCH
+        } else {
+            status::OBJECT_NOT_FOUND
+        };
+        assert_eq!(
+            word(&top, 28),
+            expected.0,
+            "serialized {cmd:#x} on {object:#x} with {entries} entries at {buffer:#x}"
+        );
+    }
+}
+
+/// `embeddedParamCopyIn` returns before its UPDATE_INFO case for a kernel caller
+/// (`PARAM_LOCATION_KERNEL`), so a mismatched buffer pointer and count reach the session.
+#[test]
+fn nvenc_sw_session_update_info_skips_the_pairing_check_for_kernel_callers() {
+    for (owner, mismatch, missing) in [
+        (1, status::INVALID_ARGUMENT, status::INVALID_ARGUMENT),
+        (
+            crate::rmapi::server::KERNEL_MODESET_OWNER,
+            status::OK,
+            status::OBJECT_NOT_FOUND,
+        ),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100(0)).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut who = caller(0, true, 1);
+        who.owner = owner;
+        let client = root(&mut node, &who);
+        let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(res, 0);
+        let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(res, 0);
+        let (res, session) = alloc(&mut node, &who, subdevice, CLASS_NVENC_SW_SESSION, &[0; 20]);
+        assert_eq!(res, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        for (object, expected) in [(session, mismatch), (0xbad, missing)] {
+            let mut req = [0u8; 0x20];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&object.to_le_bytes());
+            req[8..12].copy_from_slice(&super::ctrl_ext10::CMD_CLS_A0BC_0101.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&32u32.to_le_bytes());
+            let mut params = std::vec![0u8; 32];
+            params[24..32].copy_from_slice(&0x2000u64.to_le_bytes());
+            let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+            assert_eq!(rc, 0);
+            assert_eq!(word(&top, 28), expected.0, "{owner:#x} on {object:#x}");
+        }
+    }
+}
+
+/// Stock copies UPDATE_INFO's timestampBuffer in before the handler and out after it
+/// (`embeddedParamCopyIn`), so the adapter is given the same plan; V2's buffer is inline.
+#[test]
+fn nvenc_sw_session_update_info_plans_its_timestamp_buffer() {
+    let plan_flags = |cmd: u32, flags: u32, size: usize, entries: u32, buffer: u64| {
+        let mut top = [0u8; 0x20];
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[12..16].copy_from_slice(&flags.to_le_bytes());
+        let mut params = std::vec![0u8; size];
+        params[16..20].copy_from_slice(&entries.to_le_bytes());
+        params[24..32].copy_from_slice(&buffer.to_le_bytes());
+        Node::nested_plan(&top, &params).map(|n| (n.input, n.output, n.len))
+    };
+    let plan = |cmd: u32, size: usize, entries: u32, buffer: u64| {
+        plan_flags(cmd, 0, size, entries, buffer)
+    };
+    let legacy = super::ctrl_ext10::CMD_CLS_A0BC_0101;
+    assert_eq!(plan(legacy, 32, 1, 0x2000), Some((0x2000, 0x2000, 16)));
+    // a serialized request is not copied in, so it reaches dispatch
+    let serialized = crate::rmapi::server::CONTROL_FLAG_SERIALIZED;
+    assert_eq!(plan_flags(legacy, serialized, 32, 1, 0x1), None);
+    // above the 60 the handler accepts, a bad pointer still faults first, up to 1 MiB
+    assert_eq!(
+        plan(legacy, 32, 0x1_0000, 0x2000),
+        Some((0x2000, 0x2000, 0x10_0000))
+    );
+    assert_eq!(plan(legacy, 32, 0x1_0001, 0x2000), None);
+    assert_eq!(plan(legacy, 32, 0, 0x2000), None);
+    assert_eq!(plan(legacy, 32, 1, 0), None);
+    assert_eq!(
+        plan(super::ctrl_ext10::CMD_CLS_A0BC_0102, 984, 1, 0x2000),
+        None
+    );
+    // what the adapter reports when that copy faults
+    let mut top = [0u8; 0x20];
+    assert_eq!(Node::copy_fault(escape::RM_CONTROL, &mut top, false), 0);
+    assert_eq!(word(&top, 28), status::INVALID_ADDRESS.0);
+}
+
 /// Legacy `ga10x_gsp=0` path: a forwarded device/subdevice lives only in `classes` (`on_gsp_legacy_object_alloc`).
 /// The host-side controls, no longer forwarded, must resolve it (not `OBJECT_NOT_FOUND`) and answer natively.
 #[test]
@@ -26066,4 +26254,52 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     assert_eq!(half(&vp_ctrl, 0x28 + 6 + 8), 3003);
     assert_eq!(half(&vp_ctrl, 0xb0 + 6), 1113);
     assert_eq!(half(&vp_ctrl, 0x1c0 + 6), 1531);
+}
+
+#[test]
+fn passthru_virtualization_mode_matches_580_rm() {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.facts = Some(GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1));
+    let gpu_id = gpu.card.gpu_id;
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let props = &mut node.gpus.facts_mut(gpu_id).unwrap().props;
+    assert!(!props.derive_passthru(false));
+    assert!(props.derive_passthru(true));
+    props.simulation[4] = true;
+    assert!(!props.derive_passthru(true));
+    props.simulation[4] = false;
+    props.is_virtual = true;
+    assert!(!props.derive_passthru(true));
+    props.is_virtual = false;
+    props.passthru = props.derive_passthru(true);
+
+    let owner = caller(99, false, 1);
+    let cl = root(&mut node, &owner);
+    let (st, dev) = alloc(&mut node, &owner, cl, CLASS_DEVICE, &device_block(cl));
+    assert_eq!(st, 0);
+
+    let call = Call {
+        caller: owner,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut params = [0xffu8; 8];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [cl, dev],
+            CMD_VIRTUALIZATION_MODE,
+            &mut params,
+            &mut [],
+        ),
+        0
+    );
+    assert_eq!(word(&params, 0), 1); // NV0080_CTRL_GPU_VIRTUALIZATION_MODE_PASSTHROUGH
+    assert_eq!(params[4], 0); // isGridBuild = false
+    assert_eq!(&params[5..8], &[0xff, 0xff, 0xff]);
 }

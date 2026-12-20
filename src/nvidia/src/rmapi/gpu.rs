@@ -2760,6 +2760,9 @@ pub struct GpuFacts {
     /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
     /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
+    /// VBIOS Thermal Device Table 1.0 (`BIT 'P'` v2 slot `0x14`) used to serve `0x20808536`
+    /// on non-GP100/non-GV100 boards; `None` falls back to the GV100 thermal device table.
+    pub vbios_thermal_device: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalDevice>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -2963,6 +2966,13 @@ impl GpuProps {
         }
     }
 
+    /// Derives GPU+0x4de6 (`passthru`) following `_nv031028rm`:
+    /// `true` on physical PCI GPUs (`!is_virtual && !simulation[4]`) when the
+    /// host hypervisor exposes `is_hvm && is_passthru_capable`.
+    pub const fn derive_passthru(&self, passthru_capable_hypervisor: bool) -> bool {
+        passthru_capable_hypervisor && !self.is_virtual && !self.simulation[4]
+    }
+
     /// Applies a live SPI/PROM InfoROM snapshot into this GPU's compact RM cache,
     /// clearing any previous scan first so stale InfoROM / OBD fields never survive a rescan.
     pub fn apply_inforom(&mut self, ir: &crate::gpu::inforom_spi::LiveInfoRom) {
@@ -3095,6 +3105,7 @@ impl GpuFacts {
             thermal_event_regs: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
+            vbios_thermal_device: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             live_gpc_khz: base_gpc_khz,
@@ -12954,7 +12965,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control(params)
             }
-            CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info(params),
+            CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() || gpu.is_gv100() => {
+                crate::rmapi::nvml_ctrl::thermal_device_info(params)
+            }
+            CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info_with_vbios(
+                gpu.vbios_thermal_device,
+                params,
+            ),
             CMD_THERMAL_CHANNEL_GET_INFO => crate::rmapi::nvml_ctrl::thermal_channel_info(params),
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
@@ -14627,6 +14644,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 if num_indices > 8 {
                     return status::INVALID_PARAMETER;
+                }
+                status::OK
+            }
+            // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}: stock CPU-RM
+            // (`nvencsessionCtrlCmdNvencSwSessionUpdateInfo{,V2}_IMPL`) rejects a
+            // timestampBufferSize (+0x10) above NVA0BC_CTRL_CMD_NVENC_MAX_BUFFER_ENTRIES and
+            // otherwise only updates session statistics, which nvdriver does not keep.
+            ctrl_ext10::CMD_CLS_A0BC_0101 | ctrl_ext10::CMD_CLS_A0BC_0102
+                if object.class == CLASS_NVENC_SW_SESSION =>
+            {
+                const NVENC_MAX_BUFFER_ENTRIES: u32 = 60;
+                if params.len() < 32 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if get(params, 16) > NVENC_MAX_BUFFER_ENTRIES {
+                    return status::INVALID_ARGUMENT;
                 }
                 status::OK
             }
