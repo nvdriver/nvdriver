@@ -2614,6 +2614,10 @@ impl Ga10xGsp {
                 // `ROBUST_CHANNEL_FAST_PATH_ERROR` record with `ECC_NOTIFIER_WRITE_ACK` and stops there
                 if abi.event("ECC_POSSIBLE_ERR_FAST_PATH").is_none() && rc.except_type == gsp_xid::XID_FAST_PATH {
                     self.ecc_ack_pending = true;
+                    // the watched CE scrubber channel still learns of its fault (the scrubber's handoff, not stock's)
+                    if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
+                        self.scrub_rc = true;
+                    }
                     return Ok(());
                 }
                 let rc = rc.xid_report();
