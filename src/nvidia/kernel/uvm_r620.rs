@@ -23,10 +23,11 @@ use core::ptr;
 use core::sync::atomic::{fence, Ordering};
 
 use crate::ga10x::Ga10xGpu;
-use crate::ga10x_gsp::{self, Heap, ENOMEM};
+use crate::ga10x_gsp::{self, Heap, ENOMEM, EOPNOTSUPP};
 use crate::ga10x_kchan::{
-    nv_rs_rmapi_os_alloc_pages, nv_rs_rmapi_os_free_pages, nv_rs_rmapi_os_kernel_address,
-    nv_rs_rmapi_os_kernel_map, nv_rs_rmapi_os_page_dma,
+    nv_rs_rmapi_os_abandon_pages, nv_rs_rmapi_os_alloc_pages, nv_rs_rmapi_os_free_pages,
+    nv_rs_rmapi_os_kernel_address, nv_rs_rmapi_os_kernel_map, nv_rs_rmapi_os_mem_pin_atomic,
+    nv_rs_rmapi_os_mem_unpin_atomic, nv_rs_rmapi_os_page_dma,
 };
 use nv_rs_core::gpu::kchan::MEMORY_CACHED;
 use nv_rs_core::gpu::uvm_push;
@@ -91,6 +92,15 @@ impl BufferIo for Buffer<'_> {
         if cpu.is_null() {
             self.free_pages();
             return Err(ENOMEM);
+        }
+        // The packets are read and their VALID bits cleared straight through the kernel mapping, with no DMA sync
+        // between CPU and GPU, so the pages must stay coherent with every GPU mapping of them, as the UVM kernel
+        // channel's buffer (`ga10x_kchan`): pinned before the first DMA mapping (`page_dma`, the registration's PTEs),
+        // a bounced or non-coherent mapping is then refused and the registration fails with the pages freed. The pin
+        // goes with the pages (`nv_rs_rmapi_alloc_destroy`).
+        if unsafe { nv_rs_rmapi_os_mem_pin_atomic(self.g.gpu_id, token, 0, bytes) } != 0 {
+            self.free_pages();
+            return Err(EOPNOTSUPP);
         }
         // `kgmmuFaultBufferAlloc` zeroes the buffer: no entry is valid before the GPU writes one
         for i in 0..(bytes / 4) as usize {
@@ -390,7 +400,7 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
         u64::from(started),
         0,
     );
-    crate::uvm_node::fault_poll_start();
+    crate::uvm_node::fault_poll_r620(true);
 }
 
 /// One pass on every GPU with a registered buffer; the fault poll worker calls it under the RM API node lock. Returns
@@ -476,6 +486,8 @@ pub(crate) fn unlink(g: &mut Ga10xGpu) {
     r.failed = false;
     if !svc.is_null() {
         drop(unsafe { Heap::from_raw(svc) });
+        // this buffer no longer needs the fault poll worker
+        crate::uvm_node::fault_poll_r620(false);
     }
 }
 
@@ -484,5 +496,28 @@ pub(crate) fn after_gsp_stop(g: &mut Ga10xGpu) {
     if g.uvm_r620.gsp_holds {
         Buffer { g }.free_pages();
         g.uvm_r620.gsp_holds = false;
+    }
+}
+
+/// When the GPU is retired without GSP-RM's stop confirmed (`Ga10xGpu::abandon_dma`): pages GSP-RM may still write
+/// leave the registry still allocated and DMA-mapped (`nv_rs_rmapi_os_abandon_pages`), as the UVM kernel channel's
+/// buffer does (`ga10x_kchan::abandon_pages`), coherence pin first; [`after_gsp_stop`] stays their only free. The
+/// servicer's state, CPU memory only, goes with a teardown that skipped [`unlink`].
+#[inline(never)]
+pub(crate) fn abandon(g: &mut Ga10xGpu) {
+    let r = &mut g.uvm_r620;
+    if r.gsp_holds && r.token != 0 {
+        unsafe {
+            nv_rs_rmapi_os_mem_unpin_atomic(r.token);
+            nv_rs_rmapi_os_abandon_pages(r.token);
+        }
+        (r.token, r.cpu, r.bytes) = (0, ptr::null_mut(), 0);
+    }
+    r.gsp_holds = false;
+    let svc = r.svc;
+    r.svc = ptr::null_mut();
+    if !svc.is_null() {
+        drop(unsafe { Heap::from_raw(svc) });
+        crate::uvm_node::fault_poll_r620(false);
     }
 }

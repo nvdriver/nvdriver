@@ -49,6 +49,7 @@ unsafe extern "C" {
         count: u32,
     ) -> i32;
     fn nv_rs_uvm_fault_poll_start();
+    fn nv_rs_uvm_fault_poll_r620(on: bool);
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64_for_dev(
         dev_ptr: *mut c_void,
@@ -5169,18 +5170,21 @@ impl FaultPageMapper for ManagedFaultMapper {
     }
 }
 
-/// Services pending GV100 replayable MMU faults under `nv_rs_uvm_lock`.
+/// One R620 replayable buffer registered with GSP-RM (`on`) or unregistered (`uvm_r620`): the fault poll worker
+/// (`uvm_node.c`) keeps running while any is, whatever the legacy fault rings ask of it.
+pub(crate) fn fault_poll_r620(on: bool) {
+    unsafe { nv_rs_uvm_fault_poll_r620(on) };
+}
+
+/// Services pending GV100 replayable MMU faults under `nv_rs_uvm_lock`, the legacy fault rings only while they want
+/// the worker (`legacy`), then the R620 buffers.
 /// Returns the raw fault packet count serviced in this pass.
 ///
 /// # Safety
 /// Caller holds `nv_rs_uvm_lock`; `pages_mapped_out` and `replays_out` are optional writable pointers.
-/// Starts the fault poll worker (`uvm_node.c`), for a fault buffer registered elsewhere (`uvm_r620`).
-pub(crate) fn fault_poll_start() {
-    unsafe { nv_rs_uvm_fault_poll_start() };
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
+    legacy: bool,
     pages_mapped_out: *mut u32,
     replays_out: *mut u32,
     cancelled_gpu_id_out: *mut u32,
@@ -5198,7 +5202,13 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
             ptr::write(cancelled_va_out, 0);
         }
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
-        let serviced = with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper));
+        // the legacy rings are skipped once they gave the worker up (a ring disabled, stock nvidia-uvm.ko taking the
+        // interrupt) while an R620 buffer keeps it running
+        let serviced = if legacy {
+            with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper))
+        } else {
+            None
+        };
         // GA10x/AD10x under GSP-RM: the replayable buffers `uvm_r620` registered (none unless uvm_r620_faults=2)
         let r620 = with_rmapi_lock(r620_poll);
         if let Some((summary, cancelled_gpu_id)) = serviced {

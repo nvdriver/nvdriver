@@ -5106,6 +5106,8 @@ impl Ga10xGpu {
     }
 
     fn abandon_dma(&mut self) -> bool {
+        // the R620 replayable fault buffer: OS pages GSP-RM may still write, like the channel buffer below
+        crate::uvm_r620::abandon(self);
         // the UVM kernel channel's buffer is OS pages of its own, owned by neither GSP-RM's memory nor `SysPool`
         crate::uvm_kchan::abandon(self);
         let gsp_ptr = self.gsp;

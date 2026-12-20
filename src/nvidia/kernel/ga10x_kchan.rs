@@ -35,9 +35,9 @@ unsafe extern "C" {
     pub(crate) fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
     pub(crate) fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     pub(crate) fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_mem_pin_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
-    fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64);
-    fn nv_rs_rmapi_os_abandon_pages(token: u64);
+    pub(crate) fn nv_rs_rmapi_os_mem_pin_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64);
+    pub(crate) fn nv_rs_rmapi_os_abandon_pages(token: u64);
     fn nv_rs_os_tgid() -> u32;
 }
 
