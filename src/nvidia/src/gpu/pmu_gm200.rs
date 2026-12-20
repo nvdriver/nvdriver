@@ -34,6 +34,18 @@ pub const BIND_ACK: u32 = 0x10a058;
 /// `_nv059505rm` timeout status.
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 
+/// PMU registers the stock ACR app programs before it loads a client (its
+/// register-prepare routine, runtime 0x1533, PMU self path; see
+/// `analysis/closed-driver-580/pmu-ls-bootstrap-contract.md`). Absolute BAR0
+/// addresses, as elsewhere in this module.
+pub const PMU_CPUCTL: u32 = 0x10a100;
+pub const PMU_HWCFG: u32 = 0x10a108;
+pub const PMU_UNK174: u32 = 0x10a174;
+pub const PMU_SCTL: u32 = 0x10a240;
+pub const PMU_UNK260: u32 = 0x10a260;
+pub const PMU_FBIF_XFER: u32 = 0x10ae6c;
+pub const PMU_FBIF_E70: u32 = 0x10ae70;
+
 /// `_nv052222rm`: the PMU engine is enabled in PMC.
 pub fn engine_enabled(io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
     Ok(io.read32(PMC_ENABLE)? & PMC_PMU != 0)
@@ -89,6 +101,55 @@ pub fn bind_wait(
             return Ok(NvStatus::OK);
         }
     }
+}
+
+/// The PMU register prepare the stock ACR app runs for the PMU client before
+/// its code/data transfers (runtime 0x1533, falcon 0 self path, plus the
+/// caller's rewrites of the 0x280/0x284 values from the context at runtime
+/// 0x638). Every write is a direct falcon-IO write (kind 2 in the app's
+/// register helpers). Returns `NvStatus(8)` when SCTL bit 14 does not read
+/// back set after the 0x7021 write, as the original returns 8 there; a 0x174
+/// readback mismatch only rewrites 0x284 with 0x77 and continues.
+pub fn acr_prepare(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    // Eight 4-bit xfer-config fields of the FBIF register, each set to 1.
+    for field in 0..8u32 {
+        let shift = field * 4;
+        let value = io.read32(PMU_FBIF_XFER)?;
+        io.write32(PMU_FBIF_XFER, (value & !(0xf << shift)) | (1 << shift))?;
+    }
+    for (register, value) in [
+        (0x10a298, 0x47),
+        (PMU_SCTL, 0x4000),
+        (PMU_CPUCTL, 0),
+        (0x10a280, 0x47),
+        (0x10a284, 0x47),
+        (0x10a288, 0x47),
+        (0x10a28c, 0x47),
+        (0x10a290, 0x77),
+        (0x10a294, 0x77),
+        (PMU_FBIF_E70, 0x47),
+        (PMU_SCTL, 0x7021),
+    ] {
+        io.write32(register, value)?;
+    }
+    if io.read32(PMU_SCTL)? & 0x4000 == 0 {
+        return Err(NvStatus(8));
+    }
+    // DMEM page mask at 0x174: HWCFG bits 9..17 (DMEM 256-byte pages) minus
+    // one, duplicated into both 16-bit halves, with a readback check.
+    let pages = (io.read32(PMU_HWCFG)? >> 9) & 0x1ff;
+    let last = pages.wrapping_sub(1);
+    let mask = last | (last << 16);
+    io.write32(PMU_UNK174, mask)?;
+    if io.read32(PMU_UNK174)? != mask {
+        io.write32(0x10a284, 0x77)?;
+    }
+    io.write32(PMU_CPUCTL, 0x40)?;
+    io.write32(PMU_UNK260, 0x1ff)?;
+    // The caller's rewrites from the context words (both 0x47 for the PMU).
+    io.write32(0x10a280, 0x47)?;
+    io.write32(0x10a284, 0x47)?;
+    Ok(())
 }
 
 #[cfg(test)]

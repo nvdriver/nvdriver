@@ -3234,7 +3234,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             // bootstrap FECS and GPCCS (`maxwell_pmu`, stage marks 0x60..0x6f).
                             if let Some(region) = &wpr {
                                 if unsafe { nv_rs_maxwell_wpr() } == 2 && pmu_rtos_chip(profile.id) {
-                                    if crate::maxwell_pmu::start(&mut guard, &pack, region, pmu_ls).is_err() {
+                                    let prepared = crate::maxwell_pmu::acr_prepare(&mut guard).is_ok();
+                                    if !prepared
+                                        || crate::maxwell_pmu::start(&mut guard, &pack, region, pmu_ls).is_err()
+                                    {
                                         mark_gpu_acr_failed(pci);
                                         crate::maxwell_wpr::report_status(&mut guard, region, 3);
                                         return Err(-5);

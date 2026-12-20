@@ -20,6 +20,76 @@ impl RegisterIo for Bus {
 }
 
 #[test]
+fn acr_prepare_matches_the_acr_app_sequence() {
+    // Reads: 8 FBIF field read-modify-writes (register starts at 0 and reads
+    // back each written value), the SCTL readback (bit 14 set), HWCFG, and
+    // the 0x174 readback.
+    let mut bus = Bus {
+        reads: [
+            0, 1, 17, 273, 4369, 69905, 1_118_481, 17_895_697, 0x4000, 0x400d_40c0, 0x009f_009f,
+        ]
+        .into(),
+        ..Default::default()
+    };
+    acr_prepare(&mut bus).unwrap();
+    let mut want = Vec::new();
+    let mut fbif = 0u32;
+    for field in 0..8u32 {
+        want.push(('r', 0x10ae6c, fbif));
+        fbif |= 1 << (field * 4);
+        want.push(('w', 0x10ae6c, fbif));
+    }
+    for (register, value) in [
+        (0x10a298, 0x47),
+        (0x10a240, 0x4000),
+        (0x10a100, 0),
+        (0x10a280, 0x47),
+        (0x10a284, 0x47),
+        (0x10a288, 0x47),
+        (0x10a28c, 0x47),
+        (0x10a290, 0x77),
+        (0x10a294, 0x77),
+        (0x10ae70, 0x47),
+        (0x10a240, 0x7021),
+    ] {
+        want.push(('w', register, value));
+    }
+    want.push(('r', 0x10a240, 0x4000));
+    want.push(('r', 0x10a108, 0x400d_40c0));
+    want.push(('w', 0x10a174, 0x009f_009f));
+    want.push(('r', 0x10a174, 0x009f_009f));
+    want.push(('w', 0x10a100, 0x40));
+    want.push(('w', 0x10a260, 0x1ff));
+    want.push(('w', 0x10a280, 0x47));
+    want.push(('w', 0x10a284, 0x47));
+    assert_eq!(bus.log, want);
+}
+
+#[test]
+fn acr_prepare_stops_when_sctl_bit_14_stays_clear() {
+    let mut bus = Bus {
+        reads: [0, 0, 0, 0, 0, 0, 0, 0, 0x3021].into(),
+        ..Default::default()
+    };
+    assert_eq!(acr_prepare(&mut bus), Err(NvStatus(8)));
+    // 8 field RMWs + 11 writes + the failed readback; nothing after.
+    assert_eq!(bus.log.len(), 8 * 2 + 11 + 1);
+    assert_eq!(bus.log.last(), Some(&('r', 0x10a240, 0x3021)));
+}
+
+#[test]
+fn acr_prepare_rewrites_284_on_174_readback_mismatch() {
+    let mut bus = Bus {
+        reads: [0, 0, 0, 0, 0, 0, 0, 0, 0x4000, 0x400d_40c0, 0].into(),
+        ..Default::default()
+    };
+    acr_prepare(&mut bus).unwrap();
+    let at = bus.log.iter().position(|e| *e == ('r', 0x10a174, 0)).unwrap();
+    assert_eq!(bus.log[at + 1], ('w', 0x10a284, 0x77));
+    assert_eq!(bus.log[at + 2], ('w', 0x10a100, 0x40));
+}
+
+#[test]
 fn engine_enabled_is_pmc_bit_13() {
     let mut bus = Bus {
         reads: [0x2000, 0xffff_dfff].into(),

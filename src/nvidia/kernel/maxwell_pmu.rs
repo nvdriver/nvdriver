@@ -32,7 +32,7 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::Workspace,
     gp106_acr::WprRegion,
-    golden_run_gm200, gr_fecs_start, gr_golden, pmu_dmem,
+    golden_run_gm200, gr_fecs_start, gr_golden, pmu_dmem, pmu_gm200,
     pmu_fbq::{bootstrap_request, region_request},
     pmu_init::{self, Init},
     pmu_level,
@@ -350,6 +350,37 @@ pub(crate) fn zero_fill(guard: &mut LockedGpuRegisters, base: u64, bytes: u64) -
         done += take as u64;
     }
     Ok(())
+}
+
+/// BAR0 adapter for the ACR register prepare (`pmu_gm200::acr_prepare`).
+struct PrepareIo<'a> {
+    guard: &'a mut LockedGpuRegisters,
+}
+
+impl RegisterIo for PrepareIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.guard
+            .write(offset, value)
+            .map_err(|_| NvStatus(0xffff))
+    }
+}
+
+/// Re-runs the stock ACR app's PMU register prepare host-side before the RTOS
+/// start. The ACR already ran this sequence during its bootstrap; the host
+/// Load that follows does not restore these registers, so the prepare is
+/// re-applied verbatim. `Err` after a failure mark (step 0x17).
+pub(crate) fn acr_prepare(guard: &mut LockedGpuRegisters) -> Result<(), ()> {
+    let pci = guard.pci_token();
+    match pmu_gm200::acr_prepare(&mut PrepareIo { guard }) {
+        Ok(()) => {
+            mark(pci, 0xfd, 1);
+            Ok(())
+        }
+        Err(status) => fail(pci, 0x17, status.0),
+    }
 }
 
 /// Starts the PMU RTOS and has it bootstrap FECS and GPCCS. `Err` after a failure mark.
