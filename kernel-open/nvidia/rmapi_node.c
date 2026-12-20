@@ -11238,7 +11238,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (request.command == 0x2b && request.size >= 0x20) {
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
-            if (st != 0)
+            /* libnvidia-glcore probes GT200_DEBUGGER (0x83de) twice with hardcoded
+             * handle 0xc000000b on the same client without freeing the first;
+             * NV_ERR_INSERT_DUPLICATE_NAME (0x19) is expected and must not exhaust
+             * the shared pr_info_ratelimited bucket ahead of real alloc failures. */
+            if (st != 0 && !(hclass == 0x83deu && st == 0x19u))
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);

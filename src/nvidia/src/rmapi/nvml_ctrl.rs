@@ -31,7 +31,7 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
 
 /// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
 const PROM_BASE: u64 = 0x30_0000;
-const PROM_BYTES: u32 = 0x10_0000;
+pub(crate) const PROM_BYTES: u32 = 0x10_0000;
 
 /// 4 KiB-paged PROM reader over `PROM_BASE..PROM_BASE + PROM_BYTES`.
 ///

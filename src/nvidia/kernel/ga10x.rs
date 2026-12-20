@@ -335,6 +335,9 @@ struct Slot {
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
     pending_hbm_baseline: AtomicU32,
+    /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
+    /// the hwmon adapter, so it lives in the slot, which is never freed.
+    rusd_session: AtomicU32,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -346,8 +349,11 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
+    rusd_session: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+/// The last RUSD session handed out: unique across links and GPUs, so a value read in one never matches another.
+static RUSD_SESSIONS: AtomicU32 = AtomicU32::new(0);
 
 /// Permanent physical GPU identity for opt-in laptop TGP rollback records.
 /// Prefers the 128-bit silicon GPU UUID from `GET_GSP_STATIC_INFO` (present even on DSN-less
@@ -983,6 +989,8 @@ pub(crate) struct NvencOverflowSlot {
 /// One GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
+    /// Linux PAGE_SIZE used by nv_rs_rmapi_os_page_dma, independent of GPU pages.
+    pub host_page_size: u64,
     pub pci: *mut c_void,
     gsp: *mut Ga10xGsp,
     pub mem: Ga10xMem,
@@ -1006,6 +1014,8 @@ pub(crate) struct Ga10xGpu {
     /// memory), FECS_EVENT 9 (system memory), PRIV_ACCESS_MAP 10, UNRESTRICTED_PRIV_ACCESS_MAP 11 (video memory).
     pub gr_global_pa: [u64; 12],
     pub gr_global_size: [u64; 12],
+    /// Coherent sysmem backings for the 6 `GR_GLOBAL_VRAM_SLOTS` on `ZERO_FB` Blackwell SoCs.
+    gr_global_dma: [crate::ga10x_gsp::DmaBuf; 6],
     pub gr_global_init: bool,
     pub golden_done: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
@@ -1088,6 +1098,9 @@ pub(crate) struct Ga10xGpu {
     /// Records the unchanged per-GPU `gpc_clk_max_mhz` target superseded by an external `0x2080_e0af`.
     clk_max_yielded_valid: bool,
     clk_max_yielded_target_mhz: u32,
+    /// When each RUSD section the hwmon sample reads last changed (`hwmon_telemetry::RusdFreshness`); reset whenever
+    /// the buffer is linked to a GSP-RM.
+    pub rusd_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdFreshness,
     /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
     ce_mthd_buf_size: u32,
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
@@ -2084,6 +2097,15 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
     }
 
+    /// True for integrated `ZERO_FB` Blackwell SoC GPUs (`GB10B`/`GB20B`/`GB20C`) operating
+    /// without dedicated VRAM (`fb_length == 0`).
+    pub fn is_zero_fb(&self) -> bool {
+        self.mem.zero_fb
+            || (!self.gsp.is_null()
+                && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
+                && self.mem.info.fb_length == 0)
+    }
+
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
     /// `kgraphicsGetMainCtxBufferSize_IMPL` + `kgrctxAlloc{MainCtx,Pm,Patch}Buffer_IMPL`:
     /// `0x20800a32` (`gr_size[0]`, `gr_size[9]`, `gr_size[0x10]`), plus the per-subcontext header
@@ -2224,7 +2246,7 @@ impl Ga10xGpu {
         params: &mut [u8],
     ) -> Result<u32, (i32, bool)> {
         if object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, client, object)
+            crate::ga10x_objects::reconcile_retained_handle(self, client, object)
                 .map_err(|e| (e, false))?;
         }
         let h = RM_ALLOC_HEADER_BYTES;
@@ -2372,6 +2394,16 @@ impl Ga10xGpu {
         self.mem.fb_flush()
     }
 
+    // An unconfirmed registration keeps the range reserved until the pool is
+    // destroyed. Only confirmed success permits host display operations.
+    pub(crate) fn settle_display_instmem(&mut self, pa: u64, reply: Result<u32, (i32, bool)>) {
+        if reply == Ok(0) {
+            self.disp_instmem_pa = pa;
+        } else if !is_ga10x_ambiguous_staged(reply) {
+            self.mem.free(pa, 0x1_0000);
+        }
+    }
+
     pub fn rm_control(
         &mut self,
         client: u32,
@@ -2426,7 +2458,7 @@ impl Ga10xGpu {
         phys_addr: u64,
     ) -> Result<u32, i32> {
         if hdr.memory != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, hdr.client, hdr.memory)?;
+            crate::ga10x_objects::reconcile_retained_handle(self, hdr.client, hdr.memory)?;
         }
         let hdr_bytes = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader::wire_header_bytes();
         let len = hdr_bytes + 8;
@@ -2468,7 +2500,7 @@ impl Ga10xGpu {
         flags: u32,
     ) -> Result<u32, i32> {
         if dst_object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, dst_client, dst_object)?;
+            crate::ga10x_objects::reconcile_retained_handle(self, dst_client, dst_object)?;
         }
         let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
         for (o, v) in [
@@ -3381,10 +3413,10 @@ impl Ga10xGpu {
     #[inline(never)]
     pub(crate) fn poll_hwmon(&mut self) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        // as at bring-up: the PMGR/CLK/PERF/thermal controls are not sent to a GMCAPI-release GSP-RM (their layouts
-        // there are not verified); the sample stays empty, so no hwmon value is valid
+        // a GMCAPI-release GSP-RM is not sent the PMGR/CLK/PERF/thermal controls (their layouts there are not
+        // verified): its sample comes from the RUSD sections GSP-RM writes (`gsp_route::rusd_hwmon_sample`)
         if self.gmc() {
-            return ht::HwmonSample::default();
+            return unsafe { crate::rmapi_node::ga10x_rusd_hwmon_sample(self) };
         }
         let transport_ok = if self.hwmon_disc.should_probe() {
             self.probe_hwmon_static()
@@ -3631,7 +3663,11 @@ impl Ga10xGpu {
             return Err(EIO);
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let mut s = fw::parse_static_info(&b[..fw::static_info::BYTES]).map_err(|_| EIO)?;
+        let zero_fb_allowed =
+            !self.gsp.is_null() && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family });
+        let mut s =
+            fw::parse_static_info_for_zero_fb(&b[..fw::static_info::BYTES], zero_fb_allowed)
+                .map_err(|_| EIO)?;
         if !self.is_gb20x() {
             s.pma = Default::default();
         }
@@ -3736,10 +3772,17 @@ impl Ga10xGpu {
     /// zero alignment waste, plus the sysmem FECS event buffer (`kgraphicsAllocGrGlobalCtxBuffers`).
     #[inline(never)]
     fn alloc_gr_global_buffers(&mut self) -> Result<(), i32> {
-        for (id, sz, align) in fw::gr_global_alloc_order(&self.gr_size, &self.gr_align) {
+        let order = fw::gr_global_alloc_order(&self.gr_size, &self.gr_align);
+        for (slot_idx, &(id, sz, align)) in order.iter().enumerate() {
             self.gr_global_size[id] = sz;
             if sz != 0 {
-                self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                if self.mem.zero_fb {
+                    self.sys
+                        .alloc_dma_buf_aligned(&mut self.gr_global_dma[slot_idx], sz, align)?;
+                    self.gr_global_pa[id] = self.gr_global_dma[slot_idx].addr();
+                } else {
+                    self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                }
             }
         }
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
@@ -3985,6 +4028,7 @@ impl Ga10xGpu {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
+        self.host_page_size = pci.page_size;
         // GSP boot succeeded and the existing owner has obtained these facts.
         unsafe { (*self.gsp).observe_startup(&pci, &info) };
         let ga100 = self.boot_id().profile().is_some_and(|p| {
@@ -4012,14 +4056,23 @@ impl Ga10xGpu {
             gr_ctx_bytes,
             has_display: !self.display_fused_off(),
         };
-        self.mem
-            .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
-        // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
-        // still follows from its heap range and `turing_total_from_usable`.
-        self.mem.turing_580_total = self.mem.info.pma == Default::default()
-            && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
-        if self.mem.turing_580_total {
-            self.mem.cap_client_to_stock_total();
+        self.sys.open(self.pci, self.host_page_size)?;
+        let zero_fb = !self.gsp.is_null()
+            && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
+            && info.fb_length == 0;
+        if zero_fb {
+            self.mem
+                .init_zero_fb(self.pci, info, v3, pool.has_display, &mut self.sys)?;
+        } else {
+            self.mem
+                .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+            // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
+            // still follows from its heap range and `turing_total_from_usable`.
+            self.mem.turing_580_total = self.mem.info.pma == Default::default()
+                && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+            if self.mem.turing_580_total {
+                self.mem.cap_client_to_stock_total();
+            }
         }
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if r580_pma {
@@ -4057,10 +4110,20 @@ impl Ga10xGpu {
                 0,
             );
         }
-        let boot = self.boot_id();
-        self.mem
-            .bar1_identity(boot, self.gpu_id, &mut self.dyn_bar1)?;
-        self.sys.open(self.pci)?;
+        if zero_fb {
+            ga10x_gsp::note(
+                self.pci,
+                b"ZERO_FB: BAR1 VRAM identity window disabled; using coherent sysmem pool\0",
+                self.mem.int_floor,
+                self.mem.int_top.saturating_sub(self.mem.int_floor),
+                0,
+                0,
+            );
+        } else {
+            let boot = self.boot_id();
+            self.mem
+                .bar1_identity(boot, self.gpu_id, &mut self.dyn_bar1)?;
+        }
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
         self.pci_device_id = pci.device;
@@ -4079,7 +4142,7 @@ impl Ga10xGpu {
                 let mut p = [0u8; 24];
                 let _ = fw::wr64(&mut p, 0x00, pa);
                 let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-                let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
+                let _ = fw::wr32(&mut p, 0x10, if self.mem.zero_fb { 1 } else { 2 }); // ADDR_SYSMEM (1) / ADDR_FBMEM (2)
                 let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
                 let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
                 let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
@@ -4096,20 +4159,7 @@ impl Ga10xGpu {
                     note_rc,
                     0,
                 );
-                match rc {
-                    Ok(0) => {
-                        self.disp_instmem_pa = pa;
-                    }
-                    Ok(_) | Err((_, false)) => {
-                        // Confirmed rejection by GSP-RM or transport error before publication.
-                        self.mem.free(pa, 0x1_0000);
-                    }
-                    Err((_, true)) => {
-                        // Published to GSP-RM with unconfirmed outcome: keep backing allocated
-                        // (without exposing `disp_instmem_pa`) until teardown when firmware can no
-                        // longer access the region.
-                    }
-                }
+                self.settle_display_instmem(pa, rc);
             }
         }
         if self.gmc() {
@@ -5391,6 +5441,7 @@ impl Ga10xGpu {
             let _ =
                 self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
             self.rusd_linked = false;
+            rusd_session_end(self.gpu_id);
         }
         // GSP-RM teardown (`gsp.fini()`) tears down the entire internal client; reset only local
         // tracking state here to avoid adding a blocking synchronous `rm_free` wait on suspend.
@@ -5405,9 +5456,11 @@ impl Ga10xGpu {
         let down = crate::ga10x_scrub::teardown(self);
         self.apply_scrub_release(down);
         crate::ga10x_objects::release_all(self);
-        for i in [3usize, 4, 5, 6, 10, 11] {
-            let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
-            self.mem.free(pa, sz);
+        if !self.mem.zero_fb {
+            for i in [3usize, 4, 5, 6, 10, 11] {
+                let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
+                self.mem.free(pa, sz);
+            }
         }
         if self.disp_instmem_pa != 0 {
             self.mem.free(self.disp_instmem_pa, 0x1_0000);
@@ -5425,6 +5478,10 @@ impl Ga10xGpu {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
                 crate::uvm_kchan::free_after_gsp_stop(self);
+                for buf in &mut self.gr_global_dma {
+                    self.sys.free_dma_buf(buf);
+                }
+                self.mem.free_sys_pool_after_gsp_stop(&mut self.sys);
                 dma_leaked = !self.sys.close();
                 self.gsp = ptr::null_mut();
                 drop(unsafe { Heap::from_raw(gsp_ptr) });
@@ -5518,6 +5575,39 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+/// A new RUSD session for `gpu_id`: its buffer was just linked to a GSP-RM, whose values replace any earlier ones.
+/// Called under the RM API node's lock, as the hwmon poll that reads the buffer.
+pub(crate) fn rusd_session_begin(gpu_id: u32) {
+    let session = loop {
+        let n = RUSD_SESSIONS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if n != 0 {
+            break n;
+        }
+    };
+    set_rusd_session(gpu_id, session);
+}
+
+/// `gpu_id`'s buffer is no longer linked: no session.
+pub(crate) fn rusd_session_end(gpu_id: u32) {
+    set_rusd_session(gpu_id, 0);
+}
+
+fn set_rusd_session(gpu_id: u32, session: u32) {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) != FREE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            s.rusd_session.store(session, Ordering::Release);
+        }
+    }
+}
+
+/// `gpu_id`'s RUSD session, 0 when it has none or is not published. Needs no lock (the hwmon adapter's reads).
+pub(crate) fn rusd_session(gpu_id: u32) -> u32 {
+    SLOTS
+        .iter()
+        .find(|s| s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
+        .map_or(0, |s| s.rusd_session.load(Ordering::Acquire))
 }
 
 /// Whether `gpu_id` is an active GSP-RM GPU with dynamic BAR1 VA management enabled.
@@ -5630,7 +5720,7 @@ pub(crate) fn hwmon_poll(
     let Some(g) = get(gpu_id) else {
         return -19; // -ENODEV
     };
-    // a GMCAPI-release GPU gets an empty sample (`poll_hwmon`)
+    // a GMCAPI-release GPU: from its RUSD buffer (`poll_hwmon`)
     let sample = g.poll_hwmon();
     unsafe { core::ptr::write(out, sample) };
     0
@@ -6125,7 +6215,13 @@ fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
         let bar1_state = (g.dyn_bar1.is_active(), g.mem.bar1_mapped);
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, gcx) };
+        // R580 g_gpu_nvoc.c: GB20B/C have SDM, GB10B is iGPU only.
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+        let display = g.mem.zero_fb.then(|| {
+            g.mem.has_display
+                && GspFirmwareChipFamily::from_boot_id(&g.boot_id()) == GspFirmwareChipFamily::Gb20y
+        });
+        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, display, gcx) };
         start_client_heap_scrub(gpu_id, g, base, last);
         Some(bar1_state)
     } else {
@@ -6431,6 +6527,13 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
             }
         })
         .unwrap_or(PM_QUARANTINE_NONE)
+}
+
+pub(crate) fn any_quarantined_gpu(matches: impl Fn(u32) -> bool) -> bool {
+    SLOTS.iter().any(|s| {
+        let gpu = s.gpu_id.load(Ordering::Relaxed);
+        dma_quarantined(gpu) && matches(gpu)
+    })
 }
 
 /// Every GA10x GPU ends (module unload).

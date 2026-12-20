@@ -492,7 +492,7 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     }
     if !g.sys.is_open() {
         g.sys
-            .open(g.pci)
+            .open(g.pci, g.host_page_size)
             .map_err(|e| Fail::errno(Step::MethodBuffer, e))?;
     }
     let mut size = [0u8; 4];

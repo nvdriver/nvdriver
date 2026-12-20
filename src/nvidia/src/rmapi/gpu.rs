@@ -2830,6 +2830,9 @@ pub struct GpuFacts {
     /// `PDB_PROP_GPU_IS_MOBILE` (GPU+0x94c, the MOBILE bit of `NV0000_CTRL_GPU_ID_INFO`): `bIsMobile` of the GSP-RM
     /// static config (`kgspInitRm`).
     pub mobile: bool,
+    /// ZERO_FB SoC, with the SDM display present (true) or iGPU alone (false).
+    /// None until confirmed by GSP, and for discrete GPUs.
+    pub zero_fb_display: Option<bool>,
 }
 
 /// What is known of the copy-engine class update of KernelCE StateLoad.
@@ -3067,6 +3070,7 @@ impl GpuFacts {
         Self {
             primary_device: false,
             mobile: false,
+            zero_fb_display: None,
             boot0,
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,

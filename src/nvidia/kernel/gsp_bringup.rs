@@ -2537,6 +2537,17 @@ pub(crate) fn native_dma_quarantined(gpu_id: u32) -> bool {
     NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id)
 }
 
+/// Include removed GPUs. Registry membership alone cannot establish DMA safety.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn any_gsp_dma_quarantine(matches: impl Fn(u32) -> bool) -> bool {
+    NATIVE_DMA_QUARANTINE.overflow.load(Ordering::Acquire)
+        || NATIVE_DMA_QUARANTINE.entries.iter().any(|entry| {
+            let key = entry.load(Ordering::Acquire);
+            key != 0 && matches((key - 1) as u32)
+        })
+        || crate::ga10x::any_quarantined_gpu(matches)
+}
+
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
 pub fn has_active_session(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_active(gpu_id) }

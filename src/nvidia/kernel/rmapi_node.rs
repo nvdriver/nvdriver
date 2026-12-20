@@ -38,6 +38,10 @@ const EBUSY: i32 = -16;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
+/// Internal owner token holding host memory allocations (such as USERD/error notifiers)
+/// pinned across file close when GSP-RM did not confirm client teardown on live channels.
+#[cfg(not(nv_rs_edu_guest))]
+const RETAINED_GSP_CLOSE_OWNER: u64 = u64::MAX - 1;
 
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
 pub(crate) struct VersionLockGuard;
@@ -218,6 +222,7 @@ pub(crate) unsafe fn ga10x_facts(
     last: u64,
     uuid: Option<[u8; 16]>,
     mobile: bool,
+    zero_fb_display: Option<bool>,
     gcx: nv_rs_core::gpu::ga10x_gsp::GcxSupport,
 ) {
     unsafe {
@@ -234,6 +239,7 @@ pub(crate) unsafe fn ga10x_facts(
             }
         }
         (*node_ptr).gpus.set_mobile(gpu_id, mobile);
+        (*node_ptr).gpus.set_zero_fb(gpu_id, zero_fb_display);
     }
 }
 
@@ -407,6 +413,21 @@ pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
             return;
         }
         crate::gsp_route::rusd_link(&mut *node_ptr, &mut KernelOs, g);
+    }
+}
+
+/// The hwmon sample of a GMCAPI-release GPU from its RUSD buffer (`gsp_route::rusd_hwmon_sample`); empty without
+/// the RM API node. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
+    g: &mut crate::ga10x::Ga10xGpu,
+) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+        }
+        crate::gsp_route::rusd_hwmon_sample(&mut *node_ptr, &mut KernelOs, g)
     }
 }
 
@@ -2293,6 +2314,7 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
+    // SAFETY: the caller holds the node lock throughout GPU and retained client teardown.
     unsafe {
         if ga10x_scrub_armed(gpu_id) {
             ga10x_disarm_scrub(gpu_id);
@@ -2300,7 +2322,12 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.clear_gpu_scheduling(gpu_id);
-            (&mut *ptr).classes.remove_gpu(gpu_id);
+            let node = &mut *ptr;
+            let server = &node.server;
+            node.classes.remove_gpu_except(gpu_id, |client| {
+                client_device_pinned(gpu_id, client, server.client_owner(client))
+            });
+            reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
         }
     }
 }
@@ -6388,6 +6415,13 @@ fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
     crate::gsp_route::sync_fast_nonstall_table(unsafe { &*raw });
     assert!(unsafe { nv_rs_test_fast_nonstall_is_ready() });
 
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    crate::gsp_bringup::mark_native_quarantine_for_test(91);
+    // SAFETY: raw was initialized above and the fixture owns it exclusively.
+    let blocked = unsafe { nv_rs_rmapi_close(raw, CLOSE_SHUTDOWN_OWNER) };
+    crate::gsp_bringup::reset_native_quarantine_for_test();
+    assert_eq!(blocked, EBUSY);
+    // SAFETY: the refused shutdown left the initialized node intact.
     let result = unsafe { nv_rs_rmapi_close(raw, CLOSE_SHUTDOWN_OWNER) };
     assert_eq!(result, 0);
     assert!(!unsafe { nv_rs_test_fast_nonstall_is_ready() });
@@ -6397,6 +6431,121 @@ fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
         drop(std::boxed::Box::from_raw(raw.cast::<mem::MaybeUninit<Node>>()));
         nv_rs_test_fast_nonstall_reset();
     }
+    crate::gsp_route::test_clear_fast_nonstall_state();
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
+    use nv_rs_core::rmapi::{escape, status};
+
+    let _lock = lock_test_engine_pool();
+    // SAFETY: the fixture holds the test engine lock across the reset.
+    unsafe { nv_rs_test_fast_nonstall_reset() };
+    crate::gsp_route::test_clear_fast_nonstall_state();
+
+    const OWNER: u64 = 0xdead_1781_0001;
+    const CLIENT: u32 = 0xc100_1783;
+    const DEV: u32 = 0x0080_1783;
+    const CHAN: u32 = 0xc56f_1783;
+    const USERD_MEM: u32 = 0x5100_1783;
+
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 7, 0x2684, 0x1920_00a1);
+    // SAFETY: test_node owns this initialized node exclusively under the test engine lock.
+    let node = unsafe { &mut *test_node.node };
+    node.gpu_open(0).unwrap();
+
+    let mut writes = UserWrites::default();
+    let call = Call {
+        caller: Caller {
+            owner: OWNER,
+            pid: 4243,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        },
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let mut top = [0u8; 48];
+    top[0..4].copy_from_slice(&CLIENT.to_le_bytes());
+    top[8..12].copy_from_slice(&CLIENT.to_le_bytes());
+    top[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut nv_rs_core::rmapi::memory::NoOs,
+            &mut nv_rs_core::rmapi::channel::NoEngine,
+            &call,
+            &mut top,
+            &mut [],
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), status::OK.0);
+
+    let mut top = [0u8; 48];
+    top[0..4].copy_from_slice(&CLIENT.to_le_bytes());
+    top[4..8].copy_from_slice(&CLIENT.to_le_bytes());
+    top[8..12].copy_from_slice(&DEV.to_le_bytes());
+    top[12..16].copy_from_slice(&0x0080u32.to_le_bytes());
+    top[16..24].copy_from_slice(&0x7000_0100u64.to_le_bytes());
+    let mut dev_params = [0u8; 56];
+    dev_params[4..8].copy_from_slice(&CLIENT.to_le_bytes());
+    dev_params[48] = 2;
+    assert_eq!(
+        node.execute_full(
+            &mut nv_rs_core::rmapi::memory::NoOs,
+            &mut nv_rs_core::rmapi::channel::NoEngine,
+            &call,
+            &mut top,
+            &mut dev_params,
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), status::OK.0);
+
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    crate::gsp_bringup::mark_native_quarantine_for_test(gpu_id + 1);
+    reconcile_gsp_clients(node, OWNER);
+    assert!(node.client_owned_by(CLIENT, OWNER));
+    crate::gsp_bringup::mark_native_quarantine_for_test(gpu_id);
+    reconcile_gsp_clients(node, OWNER);
+    crate::gsp_bringup::reset_native_quarantine_for_test();
+    assert!(node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+    assert!(node.server.set_client_owner(CLIENT, OWNER));
+    drop(_guard);
+
+    crate::gsp_route::test_seed_client_root_and_action(gpu_id, CLIENT, OWNER, DEV, 0, 1);
+
+    let freed = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+        crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+            let g = crate::ga10x::get(gpu_id).unwrap();
+            crate::ga10x_objects::test_seed_channel_userd(g, CLIENT, CHAN, USERD_MEM);
+            assert!(client_device_pinned(gpu_id, CLIENT, Some(OWNER)));
+            assert!(!client_device_pinned(gpu_id, CLIENT + 1, Some(OWNER)));
+            // SAFETY: this fixture serializes node access with the test engine lock.
+            let freed = unsafe { nv_rs_rmapi_close(node, OWNER) };
+            reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
+            assert!(node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+            // SAFETY: the same live test node and engine lock cover device release.
+            assert_eq!(unsafe { nv_rs_rmapi_gpu_release(node, 0) }, 0);
+            assert!(node.classes.find(CLIENT, DEV).is_some());
+            freed
+        })
+    });
+    assert_eq!(freed, 0, "client with live channel USERD must stay retained across failed GSP close");
+    assert!(node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+
+    // The fixture has now unpublished the last GPU slot.
+    reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
+    assert!(!node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+    // SAFETY: the fixture holds the test engine lock across the reset.
+    unsafe { nv_rs_test_fast_nonstall_reset() };
     crate::gsp_route::test_clear_fast_nonstall_state();
 }
 
@@ -6578,9 +6727,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             }
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
-        // Devices bound to the GPU go first, whoever owns them.
+        // Devices bound to the GPU go first; keep all GSP clients pinned while DMA is quarantined.
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+        {
+            (&mut *node).detach_full_except(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu_id,
+                |client, owner| client_device_pinned(gpu_id, client, owner),
+            );
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        reconcile_gsp_clients(&mut *node, RETAINED_GSP_CLOSE_OWNER);
         // Retire internal modeset VRAM objects bound to this GPU instance (already revoked
         // and drained by `nv_rs_modeset_unregister_gpu` above) so surviving GEM objects cannot
         // leak VRAM extents across removal + reprobe while deferred frees remain gated by
@@ -8804,6 +8962,59 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_uvm_unpins() -> u32 {
     }
 }
 
+// Device removal may have erased the routing mirrors. Consult the node's
+// persistent client dependencies before ordinary file cleanup.
+#[cfg(not(nv_rs_edu_guest))]
+fn client_device_pinned(gpu: u32, client: u32, owner: Option<u64>) -> bool {
+    owner == Some(RETAINED_GSP_CLOSE_OWNER)
+        || crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
+            != crate::gsp_bringup::PM_QUARANTINE_NONE
+        || crate::ga10x::get(gpu)
+            .is_some_and(|g| crate::ga10x_objects::has_retained_channel_memory(g, client))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn channel_dma_live(client: u32) -> bool {
+    let mut live = false;
+    crate::ga10x::each_active(|g| {
+        live |= crate::ga10x_objects::has_retained_channel_memory(g, client);
+    });
+    live
+}
+
+// Only the node lock holder may inspect the active slots or retire clients.
+// A different GPU may still reach the same client's USERD or notifier.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn reconcile_gsp_clients(node: &mut Node, owner: u64) {
+    let reclaim = owner == RETAINED_GSP_CLOSE_OWNER;
+    loop {
+        let mut pending = None;
+        node.for_each_client_of_owner(owner, |client| {
+            if pending.is_some() {
+                return;
+            }
+            let busy = channel_dma_live(client)
+                || crate::gsp_bringup::any_gsp_dma_quarantine(|gpu| {
+                    gpu == 0 || node.client_has_gpu_dependency(client, gpu)
+                });
+            if busy != reclaim {
+                pending = Some(client);
+            }
+        });
+        let Some(client) = pending else { break };
+        if reclaim {
+            // SAFETY: the caller holds the node lock and no engine borrow spans reconciliation.
+            let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+            if !node.close_client_full(&mut KernelOs, engines, client) {
+                break;
+            }
+        } else if !node.retain_client_owner(client, RETAINED_GSP_CLOSE_OWNER) {
+            break;
+        }
+    }
+}
+
 /// The file identified by `owner` was released: its clients are freed.
 ///
 /// # Safety
@@ -8825,6 +9036,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 crate::gsp_route::invalidate_fast_nonstall_table();
                 crate::ga10x::end_all();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
+                if crate::gsp_bringup::any_gsp_dma_quarantine(|_| true) {
+                    return EBUSY;
+                }
+                let _ = (&mut *node).close_full(
+                    &mut KernelOs,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    RETAINED_GSP_CLOSE_OWNER,
+                );
                 crate::uvm_interface_ffi::nv_rs_uvm_reclaim_backings();
                 build_versions::clear();
                 RMAPI_NODE_PTR = ptr::null_mut();
@@ -8834,9 +9053,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            // Invalidate the hardirq fast-post snapshot before `gsp_route::close` begins mutating
-            // client routing or non-stall action masks, keeping IRQ-thread fallback active until
-            // Rust teardown and snapshot rebuild complete under the caller's node mutex.
+            if owner == RETAINED_GSP_CLOSE_OWNER {
+                return 0;
+            }
+            // Invalidate the hardirq fast-post snapshot before `gsp_route::close` begins
+            // mutating client routing or non-stall action masks, keeping IRQ-thread fallback active
+            // until Rust teardown and snapshot rebuild complete under the caller's node mutex.
             let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_route::unpublish_fast_semsurf_client(client);
@@ -8845,6 +9067,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
+            reconcile_gsp_clients(&mut *node, owner);
             let freed = (&mut *node).close_full(
                 &mut KernelOs,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -9453,7 +9676,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         if !valid(node) {
             return EINVAL;
         }
-        // the last file: gpu_release_full frees every device of the GPU
+        // On last close, preserve devices still referenced by unconfirmed GSP channels.
         #[cfg(not(nv_rs_edu_guest))]
         let last_open_gpu = (&*node).gpus.last_open_gpu(minor);
         #[cfg(not(nv_rs_edu_guest))]
@@ -9469,10 +9692,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             );
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let freed = (&mut *node).gpu_release_full(
+        let freed = (&mut *node).gpu_release_full_except(
             &mut KernelOs,
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             minor,
+            |client, owner| last_open_gpu.is_some_and(|gpu| client_device_pinned(gpu, client, owner)),
         ) as i32;
         #[cfg(nv_rs_edu_guest)]
         let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;

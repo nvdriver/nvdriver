@@ -7621,18 +7621,53 @@ pub fn usable_on_gpu(obj: &Object, gpu: u32) -> bool {
     obj.gpu == gpu
 }
 
-/// The share of a global `NV_MEMORY_MAPPER` table (`total` entries: mapper slots or queued
-/// operation nodes) that one owner (the kernel glue keys it on the uid) may hold. Stock gives each
-/// mapper its own queue (`memmapperConstruct_IMPL`, mem_mgr/mem_mapper.c), so one tenant cannot
-/// starve another.
-/// ponytail: 1024 nodes and 32 mappers per uid, not measured against a real Vulkan client; set 2
-/// if a real client trips it.
+/// Per-UID share divisor for `NV_MEMORY_MAPPER` tables (`1/4` of `total`): preserves strict
+/// multi-tenant isolation (two non-kernel UIDs can hold at most `50%` of the table, matching the
+/// original quota on both the 2,048-slot mapper table -> 512 mappers/UID and the 4,096-node
+/// pending queue -> 1,024 queued ops/UID).
 pub const MEM_MAPPER_OWNER_SHARE: usize = 4;
+/// Kernel-modeset headroom strictly reserved at shared-table admission (`total / 16`, clamped to
+/// `[1, 64]`), so even 4+ concurrent non-kernel UIDs cannot exhaust the last `64` mapper slots or
+/// `64` pending queue nodes needed by kernel modeset.
+pub const MEM_MAPPER_KERNEL_RESERVE_DIV: usize = 16;
+pub const MEM_MAPPER_KERNEL_RESERVE_MAX: usize = 64;
 
-/// Whether an owner that already holds `owner_used` of `total` entries may take one more.
-/// The kernel's own owner (`kernel`) is not limited.
-pub fn mem_mapper_owner_may_take(owner_used: usize, total: usize, kernel: bool) -> bool {
-    kernel || owner_used < total / MEM_MAPPER_OWNER_SHARE
+/// Entries strictly reserved for kernel modeset in a shared mapper or queue table of size `total`.
+pub fn mem_mapper_kernel_reserve(total: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let max_reserve = if total > 1 {
+        MEM_MAPPER_KERNEL_RESERVE_MAX.min(total - 1)
+    } else {
+        1
+    };
+    (total / MEM_MAPPER_KERNEL_RESERVE_DIV).clamp(1, max_reserve)
+}
+
+/// Collective cap across all non-kernel UIDs combined in a table of size `total`.
+pub fn mem_mapper_non_kernel_cap(total: usize) -> usize {
+    total.saturating_sub(mem_mapper_kernel_reserve(total))
+}
+
+/// Maximum entries (mapper slots or queued ops) one non-kernel UID may hold in a table of size `total`.
+pub fn mem_mapper_owner_cap(total: usize) -> usize {
+    (total / MEM_MAPPER_OWNER_SHARE).min(mem_mapper_non_kernel_cap(total))
+}
+
+/// Whether a caller holding `owner_used` entries may take one more entry in a shared table of
+/// `total` entries where all non-kernel tenants together currently hold `non_kernel_used` entries.
+/// The kernel's own owner (`kernel`) is not limited; non-kernel callers must stay within both
+/// their per-UID share (`total / 4`) and the collective non-kernel cap (`total - kernel_reserve`).
+pub fn mem_mapper_owner_may_take(
+    owner_used: usize,
+    non_kernel_used: usize,
+    total: usize,
+    kernel: bool,
+) -> bool {
+    kernel
+        || (owner_used < mem_mapper_owner_cap(total)
+            && non_kernel_used < mem_mapper_non_kernel_cap(total))
 }
 
 #[cfg(test)]
@@ -9726,21 +9761,40 @@ mod tests {
         assert!(!usable_on_gpu(&duped, 1));
     }
 
-    /// One owner may hold at most 1/MEM_MAPPER_OWNER_SHARE of a mapper table; the kernel
-    /// owner is not limited.
+    /// One non-kernel UID may take up to `mem_mapper_owner_cap(total)` (`total / 4`) entries, and
+    /// all non-kernel UIDs combined may take at most `mem_mapper_non_kernel_cap(total)` entries
+    /// (strictly reserving `mem_mapper_kernel_reserve(total)` entries for kernel modeset).
     #[test]
     fn mem_mapper_owner_quota() {
-        for total in [128usize, 4096] {
-            let cap = total / MEM_MAPPER_OWNER_SHARE;
-            assert!(mem_mapper_owner_may_take(0, total, false));
-            assert!(mem_mapper_owner_may_take(cap - 1, total, false));
+        assert!(!mem_mapper_owner_may_take(0, 0, 0, false));
+        assert!(mem_mapper_owner_may_take(0, 0, 0, true));
+        for total in [128usize, 1024, 2048, 4096] {
+            let cap = mem_mapper_owner_cap(total);
+            let shared_cap = mem_mapper_non_kernel_cap(total);
+            assert!(cap < shared_cap && shared_cap < total, "total {total}");
+            assert!(mem_mapper_owner_may_take(0, 0, total, false));
+            assert!(mem_mapper_owner_may_take(cap - 1, cap - 1, total, false));
             assert!(
-                !mem_mapper_owner_may_take(cap, total, false),
+                !mem_mapper_owner_may_take(cap, cap, total, false),
                 "total {total}"
             );
-            assert!(!mem_mapper_owner_may_take(total, total, false));
-            assert!(mem_mapper_owner_may_take(cap, total, true));
+            assert!(!mem_mapper_owner_may_take(0, shared_cap, total, false));
+            assert!(!mem_mapper_owner_may_take(total, total, total, false));
+            assert!(mem_mapper_owner_may_take(cap, shared_cap, total, true));
         }
+        // CTS-1/CTS-2 scaling + strict multi-tenant & kernel-headroom isolation:
+        // 2048 mapper slots -> 512/UID (16x old 32 cap), 1984 collective non-kernel cap (64 kernel reserve).
+        // 4096 pending queue nodes -> 1024/UID (merge-base isolation), 4032 collective cap (64 kernel reserve).
+        assert_eq!(mem_mapper_owner_cap(2048), 512);
+        assert_eq!(mem_mapper_non_kernel_cap(2048), 1984);
+        assert_eq!(mem_mapper_owner_cap(4096), 1024);
+        assert_eq!(mem_mapper_non_kernel_cap(4096), 4032);
+        assert!(mem_mapper_owner_may_take(128, 128, 2048, false));
+        assert!(mem_mapper_owner_may_take(511, 511, 2048, false));
+        assert!(!mem_mapper_owner_may_take(512, 512, 2048, false));
+        assert!(mem_mapper_owner_may_take(0, 1983, 2048, false));
+        assert!(!mem_mapper_owner_may_take(0, 1984, 2048, false));
+        assert!(mem_mapper_owner_may_take(0, 1984, 2048, true));
     }
 
     /// An OS side that counts page frees and user-page unlocks.
