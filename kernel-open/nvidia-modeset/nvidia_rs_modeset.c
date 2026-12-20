@@ -93,6 +93,13 @@ extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
  * this one; reclaim() retries the client free and only then hands the buffer back. */
 extern void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id,
 				   u32 h_client);
+extern void nv_rs_modeset_kms_mem_park(u32 gpu_id, u32 h_client, bool is_vidmem,
+				       void __iomem *kmap_io, u64 bar1_cookie,
+				       u64 vram_token,
+				       struct sg_table *sysmem_dma_sgt,
+				       struct device *sysmem_dma_dev,
+				       struct page **pages, u32 page_count,
+				       u64 sysmem_pin_token);
 extern u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 /* Settles the buffers parked for a client whose free was confirmed by another path, so they are
  * released with their retention slots instead of waiting for a second free that handle cannot
@@ -2993,22 +3000,33 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		 * confirmed channel/client teardown. If a head may still be scanning
 		 * out on a live client, retain VRAM entries until client teardown is
 		 * confirmed in kms_retire_retained_sessions(). */
-		mutex_lock(&nv_rs_kms_lock);
-		list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
-			list_del(&entry->link);
-			if (entry->mem.is_vidmem && h_client != 0U && !root_freed &&
-			    dev->hw_channels_ready && any_head_unquiesced) {
-				unsigned long flags;
+		/* Detach entries under nv_rs_kms_lock, then drop it before
+		 * performing BAR1 revokes and synchronous RM frees. */
+		{
+			LIST_HEAD(free_list);
+			bool keep_vidmem = (h_client != 0U && !root_freed &&
+					    dev->hw_channels_ready &&
+					    any_head_unquiesced);
 
-				INIT_LIST_HEAD(&entry->link);
-				spin_lock_irqsave(&dev->retained_mem_lock, flags);
-				list_add_tail(&entry->link, &dev->retained_mem_list);
-				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
-				continue;
+			mutex_lock(&nv_rs_kms_lock);
+			list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
+				list_del_init(&entry->link);
+				if (entry->mem.is_vidmem && keep_vidmem) {
+					unsigned long flags;
+
+					spin_lock_irqsave(&dev->retained_mem_lock, flags);
+					list_add_tail(&entry->link, &dev->retained_mem_list);
+					spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+					continue;
+				}
+				list_add_tail(&entry->link, &free_list);
 			}
-			kms_free_memory_entry(dev, entry);
+			mutex_unlock(&nv_rs_kms_lock);
+			list_for_each_entry_safe(entry, tmp, &free_list, link) {
+				list_del_init(&entry->link);
+				kms_free_memory_entry(dev, entry);
+			}
 		}
-		mutex_unlock(&nv_rs_kms_lock);
 		dev->h_client = 0;
 		/* Already-quiesced displays remain eligible for successor adoption; any
 		 * displays still unquiesced after a failed root FREE stay gated until RM
@@ -7087,7 +7105,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (dev->ca_boot_dpy && ca_rgb8 && (head == dev->ca_boot_head || ca_multi)) {
 			/* NVCA7D_HEAD_SET_DITHER_CONTROL: 8-bit dynamic error accumulation. */
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x18U,
-							rgb8 && nvdisp_fourcc_is_10bpc(commit->fb_format) ? 0x11U : 0U);
+							ca_use_rgb8(dev, commit->dpy_id, commit->connector_type) &&
+							nvdisp_fourcc_is_10bpc(commit->fb_format) ? 0x11U : 0U);
 		}
 #endif
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -12567,6 +12586,33 @@ static void __exit nv_rs_modeset_exit(void)
 			if (s->win_pb[i].os_handle)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
+		}
+		{
+			struct nv_rs_kms_mem_entry *m, *mtmp;
+
+			list_for_each_entry_safe(m, mtmp, &s->retained_mem_list, link) {
+				void __iomem *kmap_io = NULL;
+
+				list_del_init(&m->link);
+				if (m->mem.is_vidmem) {
+					if (m->mem.bar1_phys)
+						kms_zap_mem_bar1_revokers(&m->mem);
+					mutex_lock(&m->mem.bar1_lock);
+					if (m->mem.kmap_addr) {
+						kmap_io = (void __iomem __force *)m->mem.kmap_addr;
+						m->mem.kmap_addr = NULL;
+					}
+					mutex_unlock(&m->mem.bar1_lock);
+				}
+				nv_rs_modeset_kms_mem_park(
+					s->gpu_id, s->h_client, m->mem.is_vidmem != 0,
+					kmap_io, m->mem.bar1_cookie, m->mem.vram_token,
+					m->sysmem_dma_sgt, m->sysmem_dma_dev,
+					m->mem.pages, m->mem.page_count,
+					m->mem.sysmem_pin_token);
+				kms_destroy_mem_entry_sync(m);
+				kfree(m);
+			}
 		}
 		kfree(s);
 	}

@@ -1941,7 +1941,8 @@ static void list_splice_init(struct list_head *from, struct list_head *to) {
     }
 }
 /* These close fixtures allocate no scanout memory. */
-static void kms_release_retained_mem_list(struct list_head *list) {
+static void kms_release_retained_mem_list(u32 gpu_id, struct list_head *list) {
+    (void)gpu_id;
     assert(list_empty(list));
 }
 static u32 released_client;
@@ -2113,6 +2114,11 @@ fn main() {{
         )
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         disable_block = extract_block(commit_fn, "\tif (!commit->enable) {", "\t\t\treturn 0;\n\t\t}\n\t}")
+        want_10bpc_stmt = extract_block(
+            commit_fn,
+            "\twant_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format) &&",
+            "!ca_use_rgb8(dev, commit->dpy_id, commit->connector_type);",
+        )
         needs_modeset_stmt = extract_block(
             commit_fn,
             "\tneeds_modeset = !hs->hw_active ||",
@@ -2139,11 +2145,23 @@ static int run_disable(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state
 {disable_block}
     return 0;
 }}
+static bool ca_use_rgb8(const struct nv_rs_kms_device *dev, u32 dpy, u32 type) {{
+    (void)dev; (void)dpy; (void)type;
+    return false;
+}}
+static bool eval_want_10bpc(const struct nv_rs_kms_device *dev,
+                            const struct nv_rs_kms_head_commit *commit) {{
+    bool want_10bpc;
+{want_10bpc_stmt}
+    return want_10bpc;
+}}
 static bool eval_needs_modeset(const struct nv_rs_kms_head_state *hs,
                                const struct nv_rs_kms_head_commit *commit) {{
-    bool want_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format) &&
-                      (commit->connector_type != NV_RS_KMS_CONN_HDMI);
+    struct nv_rs_kms_device dummy_dev;
+    bool want_10bpc;
     bool needs_modeset;
+    memset(&dummy_dev, 0, sizeof(dummy_dev));
+    want_10bpc = eval_want_10bpc(&dummy_dev, commit);
 {needs_modeset_stmt}
     return needs_modeset;
 }}
@@ -2155,7 +2173,13 @@ int main(void) {{
         .head = 0U, .enable = 1, .dpy_id = 0x2000U, .connector_type = NV_RS_KMS_CONN_DP,
         .fb_format = 10U, .mode = {{ .dummy = 42U }}
     }};
+    struct nv_rs_kms_head_commit hdmi_10bpc_commit = {{
+        .head = 0U, .enable = 1, .dpy_id = 0x2000U, .connector_type = NV_RS_KMS_CONN_HDMI,
+        .fb_format = 10U, .mode = {{ .dummy = 42U }}
+    }};
     memset(&dev, 0, sizeof(dev));
+    assert(eval_want_10bpc(&dev, &re_commit) == true);
+    assert(eval_want_10bpc(&dev, &hdmi_10bpc_commit) == false);
     dev.hw_channels_ready = true;
     dev.caps.core_channel_class = 0xc77dU;
     dev.disp_bar0 = &dummy_bar0;
@@ -2429,7 +2453,7 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
          &pos->member != (head); \\
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; struct {{ int is_vidmem; }} mem; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
@@ -3146,7 +3170,7 @@ static bool mock_teardown_return = true;
     pthread_mutex_unlock(&(wq)->m); \\
 }} while (0)
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; struct {{ int is_vidmem; }} mem; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;

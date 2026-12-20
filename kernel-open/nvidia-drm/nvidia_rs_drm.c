@@ -392,9 +392,12 @@ struct nv_rs_drm_file_priv {
 	u64 unique_id;
 };
 
+struct nv_rs_prime_staging_slot;
+
 struct nv_rs_deferred_fb {
 	struct list_head link;
 	struct drm_framebuffer *fb;
+	struct nv_rs_prime_staging_slot *slot;
 };
 
 struct nv_rs_drm_crtc {
@@ -405,6 +408,8 @@ struct nv_rs_drm_crtc {
 	u32 hw_cursor_fb_id;
 	struct drm_framebuffer *hw_primary_fb;
 	struct drm_framebuffer *hw_cursor_fb;
+	struct nv_rs_prime_staging_slot *hw_primary_staging_slot;
+	struct nv_rs_prime_staging_slot *hw_cursor_staging_slot;
 	struct list_head deferred_retired_fbs;
 	bool vblank_on;
 };
@@ -524,23 +529,45 @@ struct nv_rs_semsurf_wait_cb {
 	unsigned int retry_us;
 };
 
+struct nv_rs_drm_fb;
+
+struct nv_rs_prime_staging_slot {
+	struct nv_rs_drm_fb *fb;
+	struct nv_rs_kms_memory *mem;
+	struct nv_rs_kms_bar1_revoker revoker;
+	bool revoker_attached;
+	bool revoked;
+	bool valid;
+	bool copy_busy;
+	unsigned int scanout_pins;
+};
+
 struct nv_rs_drm_fb {
 	struct drm_framebuffer base;
 	struct nv_rs_gem_object *nv_gem;
-	struct nv_rs_kms_memory *prime_staging_mem;
+	struct nv_rs_prime_staging_slot prime_staging[2];
 	u64 prime_staging_row_bytes;
 	u32 prime_staging_pitch;
 	bool has_modifier;
 	bool has_unscannable_import;
-	bool prime_staging_valid;
-	/* Serializes the PRIME staging copy against a BAR1 revoke: the revoker
-	 * drains staging_copy_lock before the staging kmap is unmapped/freed, and
-	 * staging_revoked tells any later copy that the destination is gone. */
+	/* Serializes PRIME staging copies, slot pin transitions, and BAR1 revokes. */
 	struct mutex staging_copy_lock;
-	struct nv_rs_kms_bar1_revoker staging_revoker;
-	bool staging_revoker_attached;
-	bool staging_revoked;
 };
+
+static inline bool nv_rs_fb_has_staging(const struct nv_rs_drm_fb *nv_fb)
+{
+	return nv_fb && (nv_fb->prime_staging[0].mem != NULL ||
+			 nv_fb->prime_staging[1].mem != NULL);
+}
+
+static inline bool nv_rs_cursor_staging_pitch_ok(const struct nv_rs_drm_fb *nv_fb)
+{
+	if (!nv_rs_fb_has_staging(nv_fb))
+		return true;
+	return nv_fb->base.width > 0 &&
+	       (u64)nv_fb->prime_staging_pitch == (u64)nv_fb->base.width * 4ULL &&
+	       nv_fb->prime_staging_row_bytes == (u64)nv_fb->base.width * 4ULL;
+}
 
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
 {
@@ -3097,40 +3124,72 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
  * Atomic KMS Pipeline (FB, Dumb Buffers, Planes, CRTC, Encoders, Connectors)
  * ========================================================================= */
 
-/* BAR1 revoke callback for the private PRIME staging allocation. Runs under
+/* BAR1 revoke callback for a private PRIME staging slot. Runs under
  * mem->bar1_revoke_lock before kms_zap_mem_bar1_revokers() iounmaps kmap_addr.
- * Hold staging_copy_lock across marking staging_revoked so any in-flight copy
+ * Hold staging_copy_lock across marking slot->revoked so any in-flight copy
  * finishes before iounmap() and no later copy touches mem->bar1_lock after
- * revoke completes. Keep prime_staging_mem intact so fb_destroy() still drops
- * this framebuffer's own KMS refcount (kms_revoke_bar1() only holds a temp ref). */
+ * revoke completes. Keep slot->mem intact so fb_destroy() still drops this
+ * framebuffer's own KMS refcount (kms_revoke_bar1() only holds a temp ref). */
 static void nv_rs_fb_staging_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
 {
-	struct nv_rs_drm_fb *nv_fb =
-		container_of(rev, struct nv_rs_drm_fb, staging_revoker);
+	struct nv_rs_prime_staging_slot *slot =
+		container_of(rev, struct nv_rs_prime_staging_slot, revoker);
+	struct nv_rs_drm_fb *nv_fb = slot->fb;
 
+	if (!nv_fb)
+		return;
 	mutex_lock(&nv_fb->staging_copy_lock);
-	WRITE_ONCE(nv_fb->staging_revoked, true);
-	WRITE_ONCE(nv_fb->prime_staging_valid, false);
+	WRITE_ONCE(slot->revoked, true);
+	WRITE_ONCE(slot->valid, false);
+	mutex_unlock(&nv_fb->staging_copy_lock);
+}
+
+static void nv_rs_fb_slot_pin(struct nv_rs_prime_staging_slot *slot)
+{
+	struct nv_rs_drm_fb *nv_fb;
+
+	if (!slot || !slot->fb)
+		return;
+	nv_fb = slot->fb;
+	mutex_lock(&nv_fb->staging_copy_lock);
+	slot->scanout_pins++;
+	mutex_unlock(&nv_fb->staging_copy_lock);
+}
+
+static void nv_rs_fb_slot_unpin(struct nv_rs_prime_staging_slot *slot)
+{
+	struct nv_rs_drm_fb *nv_fb;
+
+	if (!slot || !slot->fb)
+		return;
+	nv_fb = slot->fb;
+	mutex_lock(&nv_fb->staging_copy_lock);
+	if (slot->scanout_pins > 0)
+		slot->scanout_pins--;
 	mutex_unlock(&nv_fb->staging_copy_lock);
 }
 
 static struct nv_rs_kms_memory *
-nv_rs_fb_take_staging_mem(struct nv_rs_drm_fb *nv_fb, bool *out_attached)
+nv_rs_fb_take_staging_slot(struct nv_rs_drm_fb *nv_fb,
+			   struct nv_rs_prime_staging_slot *slot,
+			   bool *out_attached)
 {
 	struct nv_rs_kms_memory *mem;
 	bool attached;
 
-	if (!nv_fb) {
+	if (!nv_fb || !slot) {
 		*out_attached = false;
 		return NULL;
 	}
 	mutex_lock(&nv_fb->staging_copy_lock);
-	mem = nv_fb->prime_staging_mem;
-	attached = nv_fb->staging_revoker_attached;
-	nv_fb->prime_staging_mem = NULL;
-	nv_fb->staging_revoker_attached = false;
-	WRITE_ONCE(nv_fb->staging_revoked, true);
-	WRITE_ONCE(nv_fb->prime_staging_valid, false);
+	mem = slot->mem;
+	attached = slot->revoker_attached;
+	slot->mem = NULL;
+	slot->revoker_attached = false;
+	slot->scanout_pins = 0;
+	slot->copy_busy = false;
+	WRITE_ONCE(slot->revoked, true);
+	WRITE_ONCE(slot->valid, false);
 	mutex_unlock(&nv_fb->staging_copy_lock);
 	*out_attached = attached;
 	return mem;
@@ -3139,21 +3198,70 @@ nv_rs_fb_take_staging_mem(struct nv_rs_drm_fb *nv_fb, bool *out_attached)
 static void nv_rs_fb_release_staging(struct nv_rs_drm_device *nv_dev,
 				     struct nv_rs_drm_fb *nv_fb)
 {
-	struct nv_rs_kms_memory *mem;
-	bool attached;
+	unsigned int i;
 
-	mem = nv_rs_fb_take_staging_mem(nv_fb, &attached);
-	if (!mem)
+	if (!nv_fb)
 		return;
-	/* Detach outside staging_copy_lock to preserve lock order
-	 * (bar1_revoke_lock -> staging_copy_lock). */
-	if (attached) {
-		mutex_lock(&mem->bar1_revoke_lock);
-		list_del_init(&nv_fb->staging_revoker.link);
-		mutex_unlock(&mem->bar1_revoke_lock);
+	for (i = 0; i < ARRAY_SIZE(nv_fb->prime_staging); i++) {
+		struct nv_rs_prime_staging_slot *slot = &nv_fb->prime_staging[i];
+		struct nv_rs_kms_memory *mem;
+		bool attached;
+
+		mem = nv_rs_fb_take_staging_slot(nv_fb, slot, &attached);
+		if (!mem)
+			continue;
+		/* Detach outside staging_copy_lock to preserve lock order
+		 * (bar1_revoke_lock -> staging_copy_lock). */
+		if (attached) {
+			mutex_lock(&mem->bar1_revoke_lock);
+			list_del_init(&slot->revoker.link);
+			mutex_unlock(&mem->bar1_revoke_lock);
+		}
+		if (nv_dev && nv_dev->kms_dev)
+			nv_kms.free_memory(nv_dev->kms_dev, mem);
 	}
-	if (nv_dev && nv_dev->kms_dev)
+}
+
+static struct nv_rs_kms_memory *
+nv_rs_fb_alloc_staging_mem(struct nv_rs_drm_device *nv_dev, u64 alloc_size)
+{
+	struct nv_rs_kms_memory *mem;
+	void __iomem *io;
+
+	mem = nv_kms.alloc_memory(nv_dev->kms_dev, alloc_size, 0, 0, 0);
+	if (!mem)
+		return NULL;
+	if (!mem->is_vidmem || mem->no_scanout || !mem->bar1_phys ||
+	    (nv_dev->caps.window_channel_class < 0xc97eU &&
+	     mem->rm_ctxdma_handle == 0)) {
 		nv_kms.free_memory(nv_dev->kms_dev, mem);
+		return NULL;
+	}
+	io = ioremap_wc(mem->bar1_phys, mem->size);
+	if (!io) {
+		nv_kms.free_memory(nv_dev->kms_dev, mem);
+		return NULL;
+	}
+	mem->kmap_addr = (void __force *)io;
+	return mem;
+}
+
+static void nv_rs_fb_install_staging_slot(struct nv_rs_drm_fb *nv_fb,
+					  struct nv_rs_prime_staging_slot *slot,
+					  struct nv_rs_kms_memory *mem)
+{
+	slot->fb = nv_fb;
+	slot->mem = mem;
+	slot->revoked = false;
+	slot->valid = false;
+	slot->copy_busy = false;
+	slot->scanout_pins = 0;
+	INIT_LIST_HEAD(&slot->revoker.link);
+	slot->revoker.revoke = nv_rs_fb_staging_revoke_bar1;
+	mutex_lock(&mem->bar1_revoke_lock);
+	list_add_tail(&slot->revoker.link, &mem->bar1_revokers);
+	slot->revoker_attached = true;
+	mutex_unlock(&mem->bar1_revoke_lock);
 }
 
 static bool nv_rs_fb_setup_prime_staging(struct nv_rs_drm_device *nv_dev,
@@ -3164,7 +3272,6 @@ static bool nv_rs_fb_setup_prime_staging(struct nv_rs_drm_device *nv_dev,
 {
 	u64 dst_pitch, staging_size, alloc_size;
 	struct nv_rs_kms_memory *mem;
-	void __iomem *io;
 
 	if (!nv_dev || !nv_dev->kms_dev || !nv_fb || !nv_fb->nv_gem ||
 	    !nv_fb->nv_gem->base.import_attach ||
@@ -3183,31 +3290,64 @@ static bool nv_rs_fb_setup_prime_staging(struct nv_rs_drm_device *nv_dev,
 	if (alloc_size < staging_size)
 		return false;
 
-	mem = nv_kms.alloc_memory(nv_dev->kms_dev, alloc_size, 0, 0, 0);
+	mem = nv_rs_fb_alloc_staging_mem(nv_dev, alloc_size);
 	if (!mem)
 		return false;
-	if (!mem->is_vidmem || mem->no_scanout || !mem->bar1_phys ||
-	    (nv_dev->caps.window_channel_class < 0xc97eU &&
-	     mem->rm_ctxdma_handle == 0)) {
-		nv_kms.free_memory(nv_dev->kms_dev, mem);
-		return false;
-	}
-	io = ioremap_wc(mem->bar1_phys, mem->size);
-	if (!io) {
-		nv_kms.free_memory(nv_dev->kms_dev, mem);
-		return false;
-	}
-	mem->kmap_addr = (void __force *)io;
-	nv_fb->prime_staging_mem = mem;
 	nv_fb->prime_staging_pitch = (u32)dst_pitch;
 	nv_fb->prime_staging_row_bytes = plane0_min_pitch;
-	INIT_LIST_HEAD(&nv_fb->staging_revoker.link);
-	nv_fb->staging_revoker.revoke = nv_rs_fb_staging_revoke_bar1;
-	mutex_lock(&mem->bar1_revoke_lock);
-	list_add_tail(&nv_fb->staging_revoker.link, &mem->bar1_revokers);
-	nv_fb->staging_revoker_attached = true;
-	mutex_unlock(&mem->bar1_revoke_lock);
+	nv_rs_fb_install_staging_slot(nv_fb, &nv_fb->prime_staging[0], mem);
 	return true;
+}
+
+static int nv_rs_fb_ensure_spare_staging(struct nv_rs_drm_device *nv_dev,
+					 struct nv_rs_drm_fb *nv_fb)
+{
+	struct nv_rs_kms_memory *mem;
+	u64 staging_size, alloc_size;
+	unsigned int i;
+	int empty_idx = -1;
+
+	if (!nv_dev || !nv_dev->kms_dev || !nv_fb)
+		return -EINVAL;
+	if (check_mul_overflow((u64)nv_fb->base.height,
+			       (u64)nv_fb->prime_staging_pitch, &staging_size))
+		return -EINVAL;
+	alloc_size = PAGE_ALIGN(staging_size);
+	if (alloc_size < staging_size)
+		return -EINVAL;
+
+	mutex_lock(&nv_fb->staging_copy_lock);
+	for (i = 0; i < ARRAY_SIZE(nv_fb->prime_staging); i++) {
+		struct nv_rs_prime_staging_slot *s = &nv_fb->prime_staging[i];
+
+		if (s->mem && !READ_ONCE(s->revoked) &&
+		    s->scanout_pins == 0 && !s->copy_busy) {
+			mutex_unlock(&nv_fb->staging_copy_lock);
+			return 0;
+		}
+		if (!s->mem && empty_idx < 0)
+			empty_idx = (int)i;
+	}
+	mutex_unlock(&nv_fb->staging_copy_lock);
+
+	if (empty_idx < 0)
+		return -EBUSY;
+
+	mem = nv_rs_fb_alloc_staging_mem(nv_dev, alloc_size);
+	if (!mem)
+		return -ENOMEM;
+
+	mutex_lock(&nv_fb->staging_copy_lock);
+	if (!nv_fb->prime_staging[empty_idx].mem) {
+		nv_rs_fb_install_staging_slot(nv_fb,
+					      &nv_fb->prime_staging[empty_idx],
+					      mem);
+		mem = NULL;
+	}
+	mutex_unlock(&nv_fb->staging_copy_lock);
+	if (mem)
+		nv_kms.free_memory(nv_dev->kms_dev, mem);
+	return 0;
 }
 
 static void nv_rs_fb_destroy(struct drm_framebuffer *fb)
@@ -3683,7 +3823,8 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
-	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
+	    (new_state->crtc_w > 256 || new_state->crtc_h > 256 ||
+	     !nv_rs_cursor_staging_pitch_ok(to_nv_fb(new_state->fb))))
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
 		if (((new_state->src_x | new_state->src_y |
@@ -3862,17 +4003,19 @@ static void nv_rs_dma_buf_vunmap(struct dma_buf *dmabuf, nv_rs_dma_buf_map_t *ma
 
 static int nv_rs_fb_validate_prime_staging(struct nv_rs_drm_fb *nv_fb,
 					   struct dma_buf **out_dmabuf,
+					   struct nv_rs_prime_staging_slot **out_slot,
 					   void __iomem **out_dst,
-					   u64 *out_plane_bytes)
+					   u64 *out_plane_bytes,
+					   bool require_spare)
 {
 	struct drm_framebuffer *fb;
 	struct dma_buf *dmabuf;
-	struct nv_rs_kms_memory *mem;
+	struct nv_rs_prime_staging_slot *picked = NULL;
 	void __iomem *dst = NULL;
 	u64 mem_size = 0;
 	u64 src_pitch, dst_pitch, row_bytes, src_off;
 	u64 plane_bytes, required_dmabuf;
-	unsigned int height;
+	unsigned int height, i;
 
 	if (!nv_fb || !nv_fb->nv_gem ||
 	    !nv_fb->nv_gem->base.import_attach ||
@@ -3880,18 +4023,30 @@ static int nv_rs_fb_validate_prime_staging(struct nv_rs_drm_fb *nv_fb,
 		return -EINVAL;
 
 	mutex_lock(&nv_fb->staging_copy_lock);
-	if (!READ_ONCE(nv_fb->staging_revoked) && nv_fb->prime_staging_mem) {
-		mem = nv_fb->prime_staging_mem;
+	for (i = 0; i < ARRAY_SIZE(nv_fb->prime_staging); i++) {
+		struct nv_rs_prime_staging_slot *s = &nv_fb->prime_staging[i];
+		struct nv_rs_kms_memory *mem = s->mem;
+
+		if (!mem || READ_ONCE(s->revoked))
+			continue;
+		if (require_spare && (s->scanout_pins > 0 || s->copy_busy))
+			continue;
 		mutex_lock(&mem->bar1_lock);
 		if (!mem->bar1_revoked && mem->kmap_addr) {
+			picked = s;
 			dst = (void __iomem __force *)mem->kmap_addr;
 			mem_size = mem->size;
 		}
 		mutex_unlock(&mem->bar1_lock);
+		if (dst) {
+			if (out_slot)
+				s->copy_busy = true;
+			break;
+		}
 	}
 	mutex_unlock(&nv_fb->staging_copy_lock);
 	if (!dst)
-		return -EINVAL;
+		return require_spare ? -EBUSY : -EINVAL;
 
 	fb = &nv_fb->base;
 	dmabuf = nv_fb->nv_gem->base.import_attach->dmabuf;
@@ -3905,11 +4060,19 @@ static int nv_rs_fb_validate_prime_staging(struct nv_rs_drm_fb *nv_fb,
 	    check_add_overflow(plane_bytes, row_bytes, &plane_bytes) ||
 	    check_add_overflow(plane_bytes, src_off, &required_dmabuf) ||
 	    required_dmabuf > dmabuf->size ||
-	    (u64)height * dst_pitch > mem_size)
+	    (u64)height * dst_pitch > mem_size) {
+		if (out_slot && picked) {
+			mutex_lock(&nv_fb->staging_copy_lock);
+			picked->copy_busy = false;
+			mutex_unlock(&nv_fb->staging_copy_lock);
+		}
 		return -EINVAL;
+	}
 
 	if (out_dmabuf)
 		*out_dmabuf = dmabuf;
+	if (out_slot)
+		*out_slot = picked;
 	if (out_dst)
 		*out_dst = dst;
 	if (out_plane_bytes)
@@ -3919,6 +4082,7 @@ static int nv_rs_fb_validate_prime_staging(struct nv_rs_drm_fb *nv_fb,
 
 struct nv_rs_prime_sync_ctx {
 	struct nv_rs_drm_fb *nv_fb;
+	struct nv_rs_prime_staging_slot *slot;
 	struct dma_buf *dmabuf;
 	void __iomem *dst;
 	u64 plane_bytes;
@@ -3926,11 +4090,26 @@ struct nv_rs_prime_sync_ctx {
 	bool active;
 };
 
+static void nv_rs_fb_invalidate_all_slots(struct nv_rs_drm_fb *nv_fb)
+{
+	unsigned int i;
+
+	if (!nv_fb)
+		return;
+	mutex_lock(&nv_fb->staging_copy_lock);
+	for (i = 0; i < ARRAY_SIZE(nv_fb->prime_staging); i++) {
+		if (nv_fb->prime_staging[i].scanout_pins == 0)
+			WRITE_ONCE(nv_fb->prime_staging[i].valid, false);
+	}
+	mutex_unlock(&nv_fb->staging_copy_lock);
+}
+
 static int nv_rs_fb_begin_prime_sync(struct nv_rs_drm_fb *nv_fb,
 				     const struct nv_rs_plane_state *nv_ps,
 				     struct nv_rs_prime_sync_ctx *ctx)
 {
 	struct dma_buf *dmabuf;
+	struct nv_rs_prime_staging_slot *slot = NULL;
 	void __iomem *dst;
 	u64 plane_bytes;
 	unsigned int tries;
@@ -3939,21 +4118,23 @@ static int nv_rs_fb_begin_prime_sync(struct nv_rs_drm_fb *nv_fb,
 
 	memset(ctx, 0, sizeof(*ctx));
 	if (!nv_ps || !nv_ps->prime_mapped) {
-		if (nv_fb)
-			WRITE_ONCE(nv_fb->prime_staging_valid, false);
+		nv_rs_fb_invalidate_all_slots(nv_fb);
 		return -EINVAL;
 	}
 
-	ret = nv_rs_fb_validate_prime_staging(nv_fb, &dmabuf, &dst, &plane_bytes);
+	ret = nv_rs_fb_validate_prime_staging(nv_fb, &dmabuf, &slot, &dst,
+					      &plane_bytes, true);
 	if (ret) {
-		if (nv_fb)
-			WRITE_ONCE(nv_fb->prime_staging_valid, false);
+		nv_rs_fb_invalidate_all_slots(nv_fb);
 		return ret;
 	}
 
 	map = nv_ps->prime_map;
 	if (map.is_iomem ? !map.vaddr_iomem : !map.vaddr) {
-		WRITE_ONCE(nv_fb->prime_staging_valid, false);
+		mutex_lock(&nv_fb->staging_copy_lock);
+		slot->copy_busy = false;
+		WRITE_ONCE(slot->valid, false);
+		mutex_unlock(&nv_fb->staging_copy_lock);
 		return -EINVAL;
 	}
 
@@ -3967,11 +4148,15 @@ static int nv_rs_fb_begin_prime_sync(struct nv_rs_drm_fb *nv_fb,
 	if (ret) {
 		pr_warn_ratelimited("nvidia_rs_drm: PRIME dma_buf_begin_cpu_access failed (%d)\n",
 				    ret);
-		WRITE_ONCE(nv_fb->prime_staging_valid, false);
+		mutex_lock(&nv_fb->staging_copy_lock);
+		slot->copy_busy = false;
+		WRITE_ONCE(slot->valid, false);
+		mutex_unlock(&nv_fb->staging_copy_lock);
 		return ret;
 	}
 
 	ctx->nv_fb = nv_fb;
+	ctx->slot = slot;
 	ctx->dmabuf = dmabuf;
 	ctx->dst = dst;
 	ctx->plane_bytes = plane_bytes;
@@ -3982,16 +4167,25 @@ static int nv_rs_fb_begin_prime_sync(struct nv_rs_drm_fb *nv_fb,
 
 static void nv_rs_fb_abort_prime_sync(struct nv_rs_prime_sync_ctx *ctx)
 {
+	struct nv_rs_drm_fb *nv_fb;
+
 	if (!ctx || !ctx->active)
 		return;
+	nv_fb = ctx->nv_fb;
 	dma_buf_end_cpu_access(ctx->dmabuf, DMA_FROM_DEVICE);
-	WRITE_ONCE(ctx->nv_fb->prime_staging_valid, false);
+	if (ctx->slot) {
+		mutex_lock(&nv_fb->staging_copy_lock);
+		ctx->slot->copy_busy = false;
+		WRITE_ONCE(ctx->slot->valid, false);
+		mutex_unlock(&nv_fb->staging_copy_lock);
+	}
 	ctx->active = false;
 }
 
 static int nv_rs_fb_commit_prime_sync(struct nv_rs_prime_sync_ctx *ctx)
 {
 	struct nv_rs_drm_fb *nv_fb;
+	struct nv_rs_prime_staging_slot *slot;
 	struct drm_framebuffer *fb;
 	struct nv_rs_kms_memory *mem;
 	void __iomem *dst = NULL;
@@ -4002,26 +4196,30 @@ static int nv_rs_fb_commit_prime_sync(struct nv_rs_prime_sync_ctx *ctx)
 		return 0;
 
 	nv_fb = ctx->nv_fb;
+	slot = ctx->slot;
 	/*
 	 * Hold staging_copy_lock across the write: a BAR1 revoke drains this lock
-	 * (nv_rs_fb_staging_revoke_bar1) and marks staging_revoked before iounmap().
-	 * Bail before touching prime_staging_mem / bar1_lock if revoked, and re-read
+	 * (nv_rs_fb_staging_revoke_bar1) and marks slot->revoked before iounmap().
+	 * Bail before touching slot->mem / bar1_lock if revoked, and re-read
 	 * kmap_addr under bar1_lock otherwise. Propagate -ENODEV so the caller never
 	 * submits an unpopulated/revoked staging buffer.
 	 */
 	mutex_lock(&nv_fb->staging_copy_lock);
-	if (!READ_ONCE(nv_fb->staging_revoked) && nv_fb->prime_staging_mem) {
-		mem = nv_fb->prime_staging_mem;
+	if (slot && !READ_ONCE(slot->revoked) && slot->mem) {
+		mem = slot->mem;
 		mutex_lock(&mem->bar1_lock);
 		if (!mem->bar1_revoked && mem->kmap_addr)
 			dst = (void __iomem __force *)mem->kmap_addr;
 		mutex_unlock(&mem->bar1_lock);
 	}
 	if (!dst) {
+		if (slot) {
+			slot->copy_busy = false;
+			WRITE_ONCE(slot->valid, false);
+		}
 		mutex_unlock(&nv_fb->staging_copy_lock);
 		dma_buf_end_cpu_access(ctx->dmabuf, DMA_FROM_DEVICE);
 		ctx->active = false;
-		WRITE_ONCE(nv_fb->prime_staging_valid, false);
 		return -ENODEV;
 	}
 	ctx->dst = dst;
@@ -4061,7 +4259,8 @@ static int nv_rs_fb_commit_prime_sync(struct nv_rs_prime_sync_ctx *ctx)
 
 	dma_buf_end_cpu_access(ctx->dmabuf, DMA_FROM_DEVICE);
 	ctx->active = false;
-	WRITE_ONCE(nv_fb->prime_staging_valid, true);
+	slot->copy_busy = false;
+	WRITE_ONCE(slot->valid, true);
 	mutex_unlock(&nv_fb->staging_copy_lock);
 	return 0;
 }
@@ -4097,10 +4296,18 @@ static int nv_rs_plane_prepare_fb(struct drm_plane *plane,
 		return ret;
 
 	nv_fb = to_nv_fb(new_state->fb);
-	if (!nv_fb->prime_staging_mem || nv_ps->prime_mapped)
+	if (!nv_rs_fb_has_staging(nv_fb) || nv_ps->prime_mapped)
 		return 0;
 
-	ret = nv_rs_fb_validate_prime_staging(nv_fb, &dmabuf, NULL, NULL);
+	/* Ensure an inactive staging slot exists before committing so reusing a
+	 * currently scanned-out framebuffer never overwrites visible pixels. */
+	if (plane->dev) {
+		ret = nv_rs_fb_ensure_spare_staging(to_nv_drm_dev(plane->dev), nv_fb);
+		if (ret)
+			return ret;
+	}
+
+	ret = nv_rs_fb_validate_prime_staging(nv_fb, &dmabuf, NULL, NULL, NULL, true);
 	if (ret)
 		return ret;
 
@@ -4221,6 +4428,12 @@ struct nv_rs_crtc_state {
 	struct drm_crtc_state base;
 	struct drm_framebuffer *retired_primary_fb;
 	struct drm_framebuffer *retired_cursor_fb;
+	struct nv_rs_prime_staging_slot *retired_primary_slot;
+	struct nv_rs_prime_staging_slot *retired_cursor_slot;
+	struct nv_rs_prime_staging_slot *pre_staged_pri_slot;
+	struct nv_rs_prime_staging_slot *pre_staged_cur_slot;
+	struct nv_rs_deferred_fb *retired_pri_node;
+	struct nv_rs_deferred_fb *retired_cur_node;
 	bool staging_failed;
 	bool prime_pre_staged;
 	int staging_err;
@@ -4269,10 +4482,24 @@ static struct drm_crtc_state *nv_rs_crtc_duplicate_state(struct drm_crtc *crtc)
 	nv_cs = kzalloc(sizeof(*nv_cs), GFP_KERNEL);
 	if (!nv_cs)
 		return NULL;
+	/* Pre-allocate deferral list nodes before commit acceptance so a timed-out
+	 * window wait can never leak a retired framebuffer reference under OOM. */
+	nv_cs->retired_pri_node = kzalloc(sizeof(*nv_cs->retired_pri_node), GFP_KERNEL);
+	nv_cs->retired_cur_node = kzalloc(sizeof(*nv_cs->retired_cur_node), GFP_KERNEL);
+	if (!nv_cs->retired_pri_node || !nv_cs->retired_cur_node) {
+		kfree(nv_cs->retired_pri_node);
+		kfree(nv_cs->retired_cur_node);
+		kfree(nv_cs);
+		return NULL;
+	}
 
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &nv_cs->base);
 	nv_cs->retired_primary_fb = NULL;
 	nv_cs->retired_cursor_fb = NULL;
+	nv_cs->retired_primary_slot = NULL;
+	nv_cs->retired_cursor_slot = NULL;
+	nv_cs->pre_staged_pri_slot = NULL;
+	nv_cs->pre_staged_cur_slot = NULL;
 	nv_cs->staging_failed = false;
 	nv_cs->prime_pre_staged = false;
 	nv_cs->staging_err = 0;
@@ -4285,6 +4512,22 @@ static void nv_rs_crtc_destroy_state(struct drm_crtc *crtc,
 	struct nv_rs_crtc_state *nv_cs = to_nv_crtc_state(state);
 
 	(void)crtc;
+	if (nv_cs->pre_staged_pri_slot) {
+		nv_rs_fb_slot_unpin(nv_cs->pre_staged_pri_slot);
+		nv_cs->pre_staged_pri_slot = NULL;
+	}
+	if (nv_cs->pre_staged_cur_slot) {
+		nv_rs_fb_slot_unpin(nv_cs->pre_staged_cur_slot);
+		nv_cs->pre_staged_cur_slot = NULL;
+	}
+	if (nv_cs->retired_primary_slot) {
+		nv_rs_fb_slot_unpin(nv_cs->retired_primary_slot);
+		nv_cs->retired_primary_slot = NULL;
+	}
+	if (nv_cs->retired_cursor_slot) {
+		nv_rs_fb_slot_unpin(nv_cs->retired_cursor_slot);
+		nv_cs->retired_cursor_slot = NULL;
+	}
 	if (nv_cs->retired_primary_fb) {
 		drm_framebuffer_put(nv_cs->retired_primary_fb);
 		nv_cs->retired_primary_fb = NULL;
@@ -4293,29 +4536,40 @@ static void nv_rs_crtc_destroy_state(struct drm_crtc *crtc,
 		drm_framebuffer_put(nv_cs->retired_cursor_fb);
 		nv_cs->retired_cursor_fb = NULL;
 	}
+	kfree(nv_cs->retired_pri_node);
+	kfree(nv_cs->retired_cur_node);
+	nv_cs->retired_pri_node = NULL;
+	nv_cs->retired_cur_node = NULL;
 	__drm_atomic_helper_crtc_destroy_state(state);
 	kfree(nv_cs);
 }
 
 static void nv_rs_fb_orphan_staging(struct drm_framebuffer *fb)
 {
-	struct nv_rs_kms_memory *mem;
-	bool attached;
+	struct nv_rs_drm_fb *nv_fb;
+	unsigned int i;
 
 	/*
-	 * Detach was not confirmed: leave the private staging allocation in the
+	 * Detach was not confirmed: leave private staging allocations in the
 	 * KMS device's mem_list (freed by kms_close_device() once quiesced)
-	 * instead of freeing it with the framebuffer while scanout may still
-	 * read it. Detach the BAR1 revoker outside staging_copy_lock so it does
-	 * not outlive the FB.
+	 * instead of freeing them with the framebuffer while scanout may still
+	 * read them. Detach each BAR1 revoker outside staging_copy_lock so it
+	 * does not outlive the FB.
 	 */
 	if (!fb)
 		return;
-	mem = nv_rs_fb_take_staging_mem(to_nv_fb(fb), &attached);
-	if (attached && mem) {
-		mutex_lock(&mem->bar1_revoke_lock);
-		list_del_init(&to_nv_fb(fb)->staging_revoker.link);
-		mutex_unlock(&mem->bar1_revoke_lock);
+	nv_fb = to_nv_fb(fb);
+	for (i = 0; i < ARRAY_SIZE(nv_fb->prime_staging); i++) {
+		struct nv_rs_prime_staging_slot *slot = &nv_fb->prime_staging[i];
+		struct nv_rs_kms_memory *mem;
+		bool attached;
+
+		mem = nv_rs_fb_take_staging_slot(nv_fb, slot, &attached);
+		if (attached && mem) {
+			mutex_lock(&mem->bar1_revoke_lock);
+			list_del_init(&slot->revoker.link);
+			mutex_unlock(&mem->bar1_revoke_lock);
+		}
 	}
 }
 
@@ -4324,17 +4578,25 @@ static void nv_rs_crtc_release_hw_fbs(struct nv_rs_drm_crtc *nv_crtc,
 {
 	struct drm_framebuffer *old_pri;
 	struct drm_framebuffer *old_cur;
+	struct nv_rs_prime_staging_slot *old_pri_slot;
+	struct nv_rs_prime_staging_slot *old_cur_slot;
 	struct nv_rs_deferred_fb *node, *tmp;
 	LIST_HEAD(deferred);
 
 	mutex_lock(&nv_crtc->hw_fb_lock);
 	old_pri = nv_crtc->hw_primary_fb;
 	old_cur = nv_crtc->hw_cursor_fb;
+	old_pri_slot = nv_crtc->hw_primary_staging_slot;
+	old_cur_slot = nv_crtc->hw_cursor_staging_slot;
 	nv_crtc->hw_primary_fb = NULL;
 	nv_crtc->hw_cursor_fb = NULL;
+	nv_crtc->hw_primary_staging_slot = NULL;
+	nv_crtc->hw_cursor_staging_slot = NULL;
 	list_splice_init(&nv_crtc->deferred_retired_fbs, &deferred);
 	mutex_unlock(&nv_crtc->hw_fb_lock);
 
+	nv_rs_fb_slot_unpin(old_pri_slot);
+	nv_rs_fb_slot_unpin(old_cur_slot);
 	if (orphan_staging) {
 		nv_rs_fb_orphan_staging(old_pri);
 		nv_rs_fb_orphan_staging(old_cur);
@@ -4345,6 +4607,7 @@ static void nv_rs_crtc_release_hw_fbs(struct nv_rs_drm_crtc *nv_crtc,
 		drm_framebuffer_put(old_cur);
 	list_for_each_entry_safe(node, tmp, &deferred, link) {
 		list_del(&node->link);
+		nv_rs_fb_slot_unpin(node->slot);
 		if (orphan_staging)
 			nv_rs_fb_orphan_staging(node->fb);
 		drm_framebuffer_put(node->fb);
@@ -4543,13 +4806,12 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 
 	/*
-	 * If modeset pre-staging failed for a CRTC that stays active, skip the
-	 * detach so the existing mode, scanout FBs, and vblank remain live —
-	 * unless another CRTC in the same commit is taking over one of our
-	 * connectors.
+	 * If modeset pre-staging failed on this CRTC or across a connector swap
+	 * involving this CRTC, skip the detach so the existing mode, scanout FBs,
+	 * and vblank remain live — unless a non-failing CRTC is taking over one
+	 * of our connectors.
 	 */
-	if (new_crtc_state && new_crtc_state->active &&
-	    to_nv_crtc_state(new_crtc_state)->staging_failed) {
+	if (new_crtc_state && to_nv_crtc_state(new_crtc_state)->staging_failed) {
 		bool connector_reassigned = false;
 		u32 ci;
 
@@ -4562,12 +4824,30 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 
 			if (old_cs && old_cs->crtc == crtc &&
 			    new_cs && new_cs->crtc && new_cs->crtc != crtc) {
-				connector_reassigned = true;
-				break;
+				struct drm_crtc_state *dest_cs =
+					drm_atomic_get_new_crtc_state(state, new_cs->crtc);
+
+				if (!dest_cs || !to_nv_crtc_state(dest_cs)->staging_failed) {
+					connector_reassigned = true;
+					break;
+				}
 			}
 		}
-		if (!connector_reassigned)
+		if (!connector_reassigned) {
+			if (!new_crtc_state->active && new_crtc_state->event) {
+				unsigned long flags;
+				int err = to_nv_crtc_state(new_crtc_state)->staging_err;
+
+				if (new_crtc_state->event->base.fence)
+					dma_fence_set_error(new_crtc_state->event->base.fence,
+							    err ? err : -EIO);
+				spin_lock_irqsave(&crtc->dev->event_lock, flags);
+				drm_crtc_send_vblank_event(crtc, new_crtc_state->event);
+				new_crtc_state->event = NULL;
+				spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			}
 			return;
+		}
 	}
 
 	/* Detach scanout window and wait for Core UPDATE completion before
@@ -4714,6 +4994,10 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 	struct drm_framebuffer *next_primary_fb = NULL;
 	struct drm_framebuffer *next_cursor_fb = NULL;
+	struct nv_rs_prime_staging_slot *next_pri_slot = NULL;
+	struct nv_rs_prime_staging_slot *next_cur_slot = NULL;
+	bool next_pri_slot_pinned = false;
+	bool next_cur_slot_pinned = false;
 	bool cursor_disable = false;
 	int staging_err = 0;
 	unsigned long flags;
@@ -4729,6 +5013,14 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 		if (nv_cs && nv_cs->staging_failed) {
 			staging_err = nv_cs->staging_err ? nv_cs->staging_err : -EIO;
+			if (nv_cs->pre_staged_pri_slot) {
+				nv_rs_fb_slot_unpin(nv_cs->pre_staged_pri_slot);
+				nv_cs->pre_staged_pri_slot = NULL;
+			}
+			if (nv_cs->pre_staged_cur_slot) {
+				nv_rs_fb_slot_unpin(nv_cs->pre_staged_cur_slot);
+				nv_cs->pre_staged_cur_slot = NULL;
+			}
 			if (crtc_state->event && crtc_state->event->base.fence)
 				dma_fence_set_error(crtc_state->event->base.fence, staging_err);
 			goto out_event;
@@ -4776,21 +5068,45 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.fb_modifier = nv_fb->has_modifier ?
 					     ps->fb->modifier : DRM_FORMAT_MOD_INVALID;
 			commit.fb_offset = ps->fb->offsets[0];
-			if (nv_fb->prime_staging_mem) {
-				bool pre_staged = nv_cs && nv_cs->prime_pre_staged &&
-						  READ_ONCE(nv_fb->prime_staging_valid);
+			if (nv_rs_fb_has_staging(nv_fb)) {
+				struct nv_rs_prime_staging_slot *pre_slot =
+					nv_cs ? nv_cs->pre_staged_pri_slot : NULL;
+				struct nv_rs_prime_staging_slot *active_slot = NULL;
 
-				if (!pre_staged &&
-				    (!crtc->primary ||
-				     drm_atomic_get_new_plane_state(state, crtc->primary) ||
-				     drm_atomic_crtc_needs_modeset(crtc_state) ||
-				     !READ_ONCE(nv_fb->prime_staging_valid))) {
-					staging_err = nv_rs_fb_begin_prime_sync(
-						nv_fb, to_nv_plane_state(ps), &primary_sync);
+				if (pre_slot && pre_slot->fb == nv_fb &&
+				    !READ_ONCE(pre_slot->revoked) &&
+				    READ_ONCE(pre_slot->valid) && pre_slot->mem) {
+					next_pri_slot = pre_slot;
+					next_pri_slot_pinned = true;
+					nv_cs->pre_staged_pri_slot = NULL;
+				} else {
+					if (pre_slot) {
+						nv_rs_fb_slot_unpin(pre_slot);
+						nv_cs->pre_staged_pri_slot = NULL;
+					}
+					mutex_lock(&nv_crtc->hw_fb_lock);
+					if (nv_crtc->hw_primary_fb == ps->fb &&
+					    nv_crtc->hw_primary_staging_slot)
+						active_slot = nv_crtc->hw_primary_staging_slot;
+					mutex_unlock(&nv_crtc->hw_fb_lock);
+
+					if (!active_slot ||
+					    !crtc->primary ||
+					    drm_atomic_get_new_plane_state(state, crtc->primary) ||
+					    drm_atomic_crtc_needs_modeset(crtc_state) ||
+					    READ_ONCE(active_slot->revoked) ||
+					    !READ_ONCE(active_slot->valid) ||
+					    !active_slot->mem) {
+						staging_err = nv_rs_fb_begin_prime_sync(
+							nv_fb, to_nv_plane_state(ps), &primary_sync);
+						if (!staging_err)
+							next_pri_slot = primary_sync.slot;
+					} else {
+						next_pri_slot = active_slot;
+					}
 				}
-				if (!staging_err &&
-				    (primary_sync.active || READ_ONCE(nv_fb->prime_staging_valid))) {
-					commit.primary_mem = nv_fb->prime_staging_mem;
+				if (!staging_err && next_pri_slot && next_pri_slot->mem) {
+					commit.primary_mem = next_pri_slot->mem;
 					commit.fb_pitch = nv_fb->prime_staging_pitch;
 					commit.fb_modifier = DRM_FORMAT_MOD_LINEAR;
 					commit.fb_offset = 0;
@@ -4834,21 +5150,47 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_y = cs->crtc_y;
 				commit.cursor_w = cs->crtc_w;
 				commit.cursor_h = cs->crtc_h;
-				if (cur_fb->prime_staging_mem) {
-					bool pre_staged = nv_cs && nv_cs->prime_pre_staged &&
-							  READ_ONCE(cur_fb->prime_staging_valid);
+				if (nv_rs_fb_has_staging(cur_fb)) {
+					struct nv_rs_prime_staging_slot *pre_slot =
+						nv_cs ? nv_cs->pre_staged_cur_slot : NULL;
+					struct nv_rs_prime_staging_slot *active_slot = NULL;
 
-					if (!pre_staged &&
-					    (!crtc->cursor ||
-					     drm_atomic_get_new_plane_state(state, crtc->cursor) ||
-					     drm_atomic_crtc_needs_modeset(crtc_state) ||
-					     !READ_ONCE(cur_fb->prime_staging_valid))) {
-						staging_err = nv_rs_fb_begin_prime_sync(
-							cur_fb, to_nv_plane_state(cs), &cursor_sync);
+					if (!nv_rs_cursor_staging_pitch_ok(cur_fb)) {
+						staging_err = -EINVAL;
+					} else if (pre_slot && pre_slot->fb == cur_fb &&
+						   !READ_ONCE(pre_slot->revoked) &&
+						   READ_ONCE(pre_slot->valid) && pre_slot->mem) {
+						next_cur_slot = pre_slot;
+						next_cur_slot_pinned = true;
+						nv_cs->pre_staged_cur_slot = NULL;
+					} else {
+						if (pre_slot) {
+							nv_rs_fb_slot_unpin(pre_slot);
+							nv_cs->pre_staged_cur_slot = NULL;
+						}
+						mutex_lock(&nv_crtc->hw_fb_lock);
+						if (nv_crtc->hw_cursor_fb == cs->fb &&
+						    nv_crtc->hw_cursor_staging_slot)
+							active_slot = nv_crtc->hw_cursor_staging_slot;
+						mutex_unlock(&nv_crtc->hw_fb_lock);
+
+						if (!active_slot ||
+						    !crtc->cursor ||
+						    drm_atomic_get_new_plane_state(state, crtc->cursor) ||
+						    drm_atomic_crtc_needs_modeset(crtc_state) ||
+						    READ_ONCE(active_slot->revoked) ||
+						    !READ_ONCE(active_slot->valid) ||
+						    !active_slot->mem) {
+							staging_err = nv_rs_fb_begin_prime_sync(
+								cur_fb, to_nv_plane_state(cs), &cursor_sync);
+							if (!staging_err)
+								next_cur_slot = cursor_sync.slot;
+						} else {
+							next_cur_slot = active_slot;
+						}
 					}
-					if (!staging_err &&
-					    (cursor_sync.active || READ_ONCE(cur_fb->prime_staging_valid))) {
-						commit.cursor_mem = cur_fb->prime_staging_mem;
+					if (!staging_err && next_cur_slot && next_cur_slot->mem) {
+						commit.cursor_mem = next_cur_slot->mem;
 						next_cursor_fb = cs->fb;
 					}
 				} else if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem) {
@@ -4874,15 +5216,29 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 
 		if (staging_err) {
-			/* A failed primary sync skips the cursor sync, leaving the cursor
-			 * staging buffer holding pre-commit pixels while still marked valid.
-			 * Invalidate it when this commit included the cursor so the next
-			 * commit refreshes it instead of reprogramming a stale image. */
-			if (cs && cs->fb && to_nv_fb(cs->fb)->prime_staging_mem &&
+			/* Invalidate the inactive slot of an included staged cursor when
+			 * primary sync fails, without disturbing the active scanout slot. */
+			if (cs && cs->fb && nv_rs_fb_has_staging(to_nv_fb(cs->fb)) &&
 			    (!crtc->cursor ||
 			     drm_atomic_get_new_plane_state(state, crtc->cursor)))
-				WRITE_ONCE(to_nv_fb(cs->fb)->prime_staging_valid, false);
+				nv_rs_fb_invalidate_all_slots(to_nv_fb(cs->fb));
 			mutex_unlock(&nv_crtc->cursor_lock);
+			if (next_pri_slot_pinned) {
+				nv_rs_fb_slot_unpin(next_pri_slot);
+				next_pri_slot_pinned = false;
+			}
+			if (next_cur_slot_pinned) {
+				nv_rs_fb_slot_unpin(next_cur_slot);
+				next_cur_slot_pinned = false;
+			}
+			if (nv_cs && nv_cs->pre_staged_pri_slot) {
+				nv_rs_fb_slot_unpin(nv_cs->pre_staged_pri_slot);
+				nv_cs->pre_staged_pri_slot = NULL;
+			}
+			if (nv_cs && nv_cs->pre_staged_cur_slot) {
+				nv_rs_fb_slot_unpin(nv_cs->pre_staged_cur_slot);
+				nv_cs->pre_staged_cur_slot = NULL;
+			}
 			nv_rs_fb_abort_prime_sync(&cursor_sync);
 			nv_rs_fb_abort_prime_sync(&primary_sync);
 			/*
@@ -4912,52 +5268,98 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					break;
 				usleep_range(1000, 2000);
 			}
-			if (commit_rc == 0) {
+			/* A -ETIMEDOUT from kms_commit_head() occurs after Window kickoff,
+			 * so hardware may still adopt the newly submitted surfaces; retain
+			 * both old (via retired_*) and new (via hw_*) references. */
+			if (commit_rc == 0 || commit_rc == -ETIMEDOUT) {
 				struct drm_framebuffer *drop_pri = NULL;
 				struct drm_framebuffer *drop_cur = NULL;
+				struct nv_rs_prime_staging_slot *drop_pri_slot = NULL;
+				struct nv_rs_prime_staging_slot *drop_cur_slot = NULL;
 
-				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
-					   (commit.cursor_mem && cs && cs->fb) ?
-					   cs->fb->base.id : 0);
+				if (commit_rc == 0)
+					WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
+						   (commit.cursor_mem && cs && cs->fb) ?
+						   cs->fb->base.id : 0);
+				else
+					WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+
+				if (next_pri_slot && !next_pri_slot_pinned) {
+					nv_rs_fb_slot_pin(next_pri_slot);
+					next_pri_slot_pinned = true;
+				}
+				if (next_cur_slot && !next_cur_slot_pinned) {
+					nv_rs_fb_slot_pin(next_cur_slot);
+					next_cur_slot_pinned = true;
+				}
 
 				mutex_lock(&nv_crtc->hw_fb_lock);
 				if (next_primary_fb &&
-				    nv_crtc->hw_primary_fb != next_primary_fb) {
+				    (nv_crtc->hw_primary_fb != next_primary_fb ||
+				     nv_crtc->hw_primary_staging_slot != next_pri_slot)) {
 					drm_framebuffer_get(next_primary_fb);
-					if (nv_cs && !nv_cs->retired_primary_fb)
+					if (nv_cs && !nv_cs->retired_primary_fb) {
 						nv_cs->retired_primary_fb = nv_crtc->hw_primary_fb;
-					else
+						nv_cs->retired_primary_slot = nv_crtc->hw_primary_staging_slot;
+					} else {
 						drop_pri = nv_crtc->hw_primary_fb;
+						drop_pri_slot = nv_crtc->hw_primary_staging_slot;
+					}
 					nv_crtc->hw_primary_fb = next_primary_fb;
+					nv_crtc->hw_primary_staging_slot = next_pri_slot;
+					next_pri_slot_pinned = false;
 				}
 				if (cursor_disable) {
-					if (nv_cs && !nv_cs->retired_cursor_fb)
+					if (nv_cs && !nv_cs->retired_cursor_fb) {
 						nv_cs->retired_cursor_fb = nv_crtc->hw_cursor_fb;
-					else
+						nv_cs->retired_cursor_slot = nv_crtc->hw_cursor_staging_slot;
+					} else {
 						drop_cur = nv_crtc->hw_cursor_fb;
+						drop_cur_slot = nv_crtc->hw_cursor_staging_slot;
+					}
 					nv_crtc->hw_cursor_fb = NULL;
+					nv_crtc->hw_cursor_staging_slot = NULL;
 				} else if (next_cursor_fb &&
-					   nv_crtc->hw_cursor_fb != next_cursor_fb) {
+					   (nv_crtc->hw_cursor_fb != next_cursor_fb ||
+					    nv_crtc->hw_cursor_staging_slot != next_cur_slot)) {
 					drm_framebuffer_get(next_cursor_fb);
-					if (nv_cs && !nv_cs->retired_cursor_fb)
+					if (nv_cs && !nv_cs->retired_cursor_fb) {
 						nv_cs->retired_cursor_fb = nv_crtc->hw_cursor_fb;
-					else
+						nv_cs->retired_cursor_slot = nv_crtc->hw_cursor_staging_slot;
+					} else {
 						drop_cur = nv_crtc->hw_cursor_fb;
+						drop_cur_slot = nv_crtc->hw_cursor_staging_slot;
+					}
 					nv_crtc->hw_cursor_fb = next_cursor_fb;
+					nv_crtc->hw_cursor_staging_slot = next_cur_slot;
+					next_cur_slot_pinned = false;
 				}
 				mutex_unlock(&nv_crtc->hw_fb_lock);
 
+				if (next_pri_slot_pinned)
+					nv_rs_fb_slot_unpin(next_pri_slot);
+				if (next_cur_slot_pinned)
+					nv_rs_fb_slot_unpin(next_cur_slot);
+				nv_rs_fb_slot_unpin(drop_pri_slot);
+				nv_rs_fb_slot_unpin(drop_cur_slot);
 				if (drop_pri)
 					drm_framebuffer_put(drop_pri);
 				if (drop_cur)
 					drm_framebuffer_put(drop_cur);
 
-				if (!nv_crtc->vblank_on &&
+				if (commit_rc == 0 && !nv_crtc->vblank_on &&
 				    !drm_atomic_crtc_needs_modeset(crtc_state)) {
 					drm_crtc_vblank_on(crtc);
 					nv_crtc->vblank_on = true;
 				}
+				if (commit_rc == -ETIMEDOUT)
+					pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit timed out after kickoff; retaining old and new surfaces\n",
+							    commit.head);
 			} else {
+				if (next_pri_slot_pinned)
+					nv_rs_fb_slot_unpin(next_pri_slot);
+				if (next_cur_slot_pinned)
+					nv_rs_fb_slot_unpin(next_cur_slot);
 				/* Force subsequent cursor moves through a full commit
 				 * until hardware programming succeeds again. */
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
@@ -5200,12 +5602,14 @@ static void nv_rs_crtc_prestage_modeset(struct drm_crtc *crtc,
 	if (!drm_atomic_crtc_needs_modeset(new_crtc_state) || !new_crtc_state->active)
 		return;
 
-	need_pri = ps && ps->fb && to_nv_fb(ps->fb)->prime_staging_mem;
-	need_cur = cs && cs->fb && cs->visible && to_nv_fb(cs->fb)->prime_staging_mem;
+	need_pri = ps && ps->fb && nv_rs_fb_has_staging(to_nv_fb(ps->fb));
+	need_cur = cs && cs->fb && cs->visible && nv_rs_fb_has_staging(to_nv_fb(cs->fb));
 	if (!need_pri && !need_cur)
 		return;
 
-	if (need_pri)
+	if (need_cur && !nv_rs_cursor_staging_pitch_ok(to_nv_fb(cs->fb)))
+		err = -EINVAL;
+	if (!err && need_pri)
 		err = nv_rs_fb_begin_prime_sync(to_nv_fb(ps->fb),
 						to_nv_plane_state(ps), &primary_sync);
 	if (!err && need_cur)
@@ -5217,34 +5621,81 @@ static void nv_rs_crtc_prestage_modeset(struct drm_crtc *crtc,
 		err = nv_rs_fb_commit_prime_sync(&cursor_sync);
 	if (err) {
 		if (need_pri)
-			WRITE_ONCE(to_nv_fb(ps->fb)->prime_staging_valid, false);
-		if (cs && cs->fb && to_nv_fb(cs->fb)->prime_staging_mem &&
+			nv_rs_fb_invalidate_all_slots(to_nv_fb(ps->fb));
+		if (cs && cs->fb && nv_rs_fb_has_staging(to_nv_fb(cs->fb)) &&
 		    (!crtc->cursor ||
 		     drm_atomic_get_new_plane_state(state, crtc->cursor)))
-			WRITE_ONCE(to_nv_fb(cs->fb)->prime_staging_valid, false);
+			nv_rs_fb_invalidate_all_slots(to_nv_fb(cs->fb));
 		nv_rs_fb_abort_prime_sync(&cursor_sync);
 		nv_rs_fb_abort_prime_sync(&primary_sync);
 		nv_cs->staging_failed = true;
 		nv_cs->staging_err = err;
 		return;
 	}
+	if (primary_sync.slot) {
+		nv_rs_fb_slot_pin(primary_sync.slot);
+		nv_cs->pre_staged_pri_slot = primary_sync.slot;
+	}
+	if (cursor_sync.slot) {
+		nv_rs_fb_slot_pin(cursor_sync.slot);
+		nv_cs->pre_staged_cur_slot = cursor_sync.slot;
+	}
 	nv_cs->prime_pre_staged = true;
 }
 
-static void nv_rs_crtc_defer_retired_fb(struct nv_rs_drm_crtc *nv_crtc,
-					struct drm_framebuffer *fb)
+static void nv_rs_resolve_modeset_staging_handoff(nv_rs_drm_atomic_state_t *state)
 {
-	struct nv_rs_deferred_fb *node;
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(state->dev);
+	bool changed;
+	u32 iter, ci;
 
-	if (!fb)
-		return;
-	node = kmalloc(sizeof(*node), GFP_KERNEL);
-	if (!node) {
-		pr_warn_ratelimited("nvidia_rs_drm: head %u OOM deferring retired FB; keeping pinned\n",
-				    nv_crtc->head);
+	/* Fixed-point propagation across connector handoffs/swaps: if a destination
+	 * CRTC failed pre-staging, keep the source CRTC active instead of detaching
+	 * a connector that has no ready replacement. */
+	for (iter = 0; iter < nv_dev->num_heads; iter++) {
+		changed = false;
+		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+			struct drm_connector *conn = &nv_dev->connectors[ci].base;
+			struct drm_connector_state *old_conn_st =
+				drm_atomic_get_old_connector_state(state, conn);
+			struct drm_connector_state *new_conn_st =
+				drm_atomic_get_new_connector_state(state, conn);
+			struct drm_crtc_state *old_src_cs, *new_src_cs, *new_dst_cs;
+
+			if (!old_conn_st || !new_conn_st ||
+			    !old_conn_st->crtc || !new_conn_st->crtc ||
+			    old_conn_st->crtc == new_conn_st->crtc)
+				continue;
+			old_src_cs = drm_atomic_get_old_crtc_state(state, old_conn_st->crtc);
+			new_src_cs = drm_atomic_get_new_crtc_state(state, old_conn_st->crtc);
+			new_dst_cs = drm_atomic_get_new_crtc_state(state, new_conn_st->crtc);
+			if (!old_src_cs || !old_src_cs->active || !new_src_cs || !new_dst_cs)
+				continue;
+			if (to_nv_crtc_state(new_dst_cs)->staging_failed &&
+			    !to_nv_crtc_state(new_src_cs)->staging_failed) {
+				to_nv_crtc_state(new_src_cs)->staging_failed = true;
+				to_nv_crtc_state(new_src_cs)->staging_err =
+					to_nv_crtc_state(new_dst_cs)->staging_err;
+				changed = true;
+			}
+		}
+		if (!changed)
+			break;
+	}
+}
+
+static void nv_rs_crtc_queue_retired_fb(struct nv_rs_drm_crtc *nv_crtc,
+					struct drm_framebuffer *fb,
+					struct nv_rs_prime_staging_slot *slot,
+					struct nv_rs_deferred_fb *node)
+{
+	if (!fb) {
+		nv_rs_fb_slot_unpin(slot);
+		kfree(node);
 		return;
 	}
 	node->fb = fb;
+	node->slot = slot;
 	mutex_lock(&nv_crtc->hw_fb_lock);
 	list_add_tail(&node->link, &nv_crtc->deferred_retired_fbs);
 	mutex_unlock(&nv_crtc->hw_fb_lock);
@@ -5263,6 +5714,10 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 	struct nv_rs_drm_crtc *retired_crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_framebuffer *retired_pri[NV_RS_KMS_MAX_HEADS];
 	struct drm_framebuffer *retired_cur[NV_RS_KMS_MAX_HEADS];
+	struct nv_rs_prime_staging_slot *retired_pri_slot[NV_RS_KMS_MAX_HEADS];
+	struct nv_rs_prime_staging_slot *retired_cur_slot[NV_RS_KMS_MAX_HEADS];
+	struct nv_rs_deferred_fb *retired_pri_node[NV_RS_KMS_MAX_HEADS];
+	struct nv_rs_deferred_fb *retired_cur_node[NV_RS_KMS_MAX_HEADS];
 	unsigned int i, n_crtcs = 0, j;
 	bool notify_hotplug = false;
 
@@ -5270,6 +5725,7 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 	 * staging failure leaves the existing mode and scanout untouched. */
 	for_each_new_crtc_in_state(old_state, crtc, new_crtc_state, i)
 		nv_rs_crtc_prestage_modeset(crtc, new_crtc_state, old_state);
+	nv_rs_resolve_modeset_staging_handoff(old_state);
 
 	drm_atomic_helper_commit_modeset_disables(dev, old_state);
 	drm_atomic_helper_commit_modeset_enables(dev, old_state);
@@ -5278,8 +5734,9 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 	drm_atomic_helper_fake_vblank(old_state);
 
 	/*
-	 * Extract retired framebuffer references and failure flags before
-	 * commit_hw_done(), after which a subsequent commit may free new_crtc_state.
+	 * Extract retired framebuffer references, staging slots, pre-allocated
+	 * deferral nodes, and failure flags before commit_hw_done(), after which
+	 * a subsequent commit may free new_crtc_state.
 	 */
 	for_each_new_crtc_in_state(old_state, crtc, new_crtc_state, i) {
 		struct nv_rs_crtc_state *nv_cs = to_nv_crtc_state(new_crtc_state);
@@ -5295,8 +5752,16 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 			retired_crtcs[n_crtcs] = nv_crtc;
 			retired_pri[n_crtcs] = nv_cs->retired_primary_fb;
 			retired_cur[n_crtcs] = nv_cs->retired_cursor_fb;
+			retired_pri_slot[n_crtcs] = nv_cs->retired_primary_slot;
+			retired_cur_slot[n_crtcs] = nv_cs->retired_cursor_slot;
+			retired_pri_node[n_crtcs] = nv_cs->retired_pri_node;
+			retired_cur_node[n_crtcs] = nv_cs->retired_cur_node;
 			nv_cs->retired_primary_fb = NULL;
 			nv_cs->retired_cursor_fb = NULL;
+			nv_cs->retired_primary_slot = NULL;
+			nv_cs->retired_cursor_slot = NULL;
+			nv_cs->retired_pri_node = NULL;
+			nv_cs->retired_cur_node = NULL;
 			n_crtcs++;
 		}
 		if (nv_cs->staging_failed)
@@ -5308,31 +5773,46 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 
 	for (j = 0; j < n_crtcs; j++) {
 		struct nv_rs_drm_crtc *nv_crtc = retired_crtcs[j];
-		bool idle = !nv_dev->kms_dev || !nv_kms.wait_win_idle ||
-			    nv_kms.wait_win_idle(nv_dev->kms_dev, nv_crtc->head);
+		struct nv_rs_deferred_fb *node, *tmp;
+		LIST_HEAD(deferred);
+		bool idle;
+
+		/* Detach deferred entries BEFORE checking idle so a newer commit's
+		 * timed-out retirement added during/after the check is never drained. */
+		mutex_lock(&nv_crtc->hw_fb_lock);
+		list_splice_init(&nv_crtc->deferred_retired_fbs, &deferred);
+		mutex_unlock(&nv_crtc->hw_fb_lock);
+
+		idle = !nv_dev->kms_dev || !nv_kms.wait_win_idle ||
+		       nv_kms.wait_win_idle(nv_dev->kms_dev, nv_crtc->head);
 
 		if (idle) {
-			struct nv_rs_deferred_fb *node, *tmp;
-			LIST_HEAD(deferred);
-
-			mutex_lock(&nv_crtc->hw_fb_lock);
-			list_splice_init(&nv_crtc->deferred_retired_fbs, &deferred);
-			mutex_unlock(&nv_crtc->hw_fb_lock);
-
 			list_for_each_entry_safe(node, tmp, &deferred, link) {
 				list_del(&node->link);
+				nv_rs_fb_slot_unpin(node->slot);
 				drm_framebuffer_put(node->fb);
 				kfree(node);
 			}
+			nv_rs_fb_slot_unpin(retired_pri_slot[j]);
+			nv_rs_fb_slot_unpin(retired_cur_slot[j]);
 			if (retired_pri[j])
 				drm_framebuffer_put(retired_pri[j]);
 			if (retired_cur[j])
 				drm_framebuffer_put(retired_cur[j]);
+			kfree(retired_pri_node[j]);
+			kfree(retired_cur_node[j]);
 		} else {
 			pr_warn_ratelimited("nvidia_rs_drm: head %u window channel not idle after flip_done; deferring FB retirement\n",
 					    nv_crtc->head);
-			nv_rs_crtc_defer_retired_fb(nv_crtc, retired_pri[j]);
-			nv_rs_crtc_defer_retired_fb(nv_crtc, retired_cur[j]);
+			mutex_lock(&nv_crtc->hw_fb_lock);
+			list_splice(&deferred, &nv_crtc->deferred_retired_fbs);
+			mutex_unlock(&nv_crtc->hw_fb_lock);
+			nv_rs_crtc_queue_retired_fb(nv_crtc, retired_pri[j],
+						    retired_pri_slot[j],
+						    retired_pri_node[j]);
+			nv_rs_crtc_queue_retired_fb(nv_crtc, retired_cur[j],
+						    retired_cur_slot[j],
+						    retired_cur_node[j]);
 		}
 	}
 
