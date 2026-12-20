@@ -1475,6 +1475,8 @@ pub enum HbmQuiesceAbortReason {
     PgraphDrainTimeout = 5,
     /// Pre-write quiescence check (busy counters, activity epoch, or concurrent sysfs/ECC change) rejected the write.
     PreWriteBusy = 6,
+    /// `NV_PGRAPH_STATUS` read failed (MMIO error or `0xffff_ffff` bus loss) before draining.
+    PgraphStatusReadFailed = 7,
 }
 
 /// Emit a warning immediately on the first abort (or reason change) and every N repeated ticks.
@@ -5138,7 +5140,16 @@ mod tests {
             def.record_quiesce_abort(HbmQuiesceAbortReason::PgraphDrainTimeout),
             Some(QUIESCE_ABORT_LOG_INTERVAL_TICKS)
         );
-        // Switching abort reason logs immediately with a fresh streak.
+        // Switching abort reason logs immediately with a fresh streak, including transitioning
+        // from an immediate PGRAPH status read failure to an actual drain timeout.
+        assert_eq!(
+            def.record_quiesce_abort(HbmQuiesceAbortReason::PgraphStatusReadFailed),
+            Some(1)
+        );
+        assert_eq!(
+            def.record_quiesce_abort(HbmQuiesceAbortReason::PgraphDrainTimeout),
+            Some(1)
+        );
         assert_eq!(
             def.record_quiesce_abort(HbmQuiesceAbortReason::PreWriteBusy),
             Some(1)

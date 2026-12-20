@@ -3477,6 +3477,7 @@ fn run_runtime_engines(
                                                 false
                                             };
                                             let mut last_pgraph_status = 0u32;
+                                            let mut pgraph_read_failed = false;
                                             let drained = if paused && active_quiesce {
                                                 // Under sustained load (#1538), wait with PFIFO
                                                 // runlists paused for in-flight GR work to drain
@@ -3495,10 +3496,12 @@ fn run_runtime_engines(
                                                         nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS,
                                                     ) else {
                                                         last_pgraph_status = u32::MAX;
+                                                        pgraph_read_failed = true;
                                                         break;
                                                     };
                                                     last_pgraph_status = st;
                                                     if st == u32::MAX {
+                                                        pgraph_read_failed = true;
                                                         break;
                                                     }
                                                     if st == 0 {
@@ -3548,6 +3551,11 @@ fn run_runtime_engines(
                                                         nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::SchedDisableFailed,
                                                         saved_sched.unwrap_or(u32::MAX),
                                                     )
+                                                } else if pgraph_read_failed {
+                                                    (
+                                                        nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::PgraphStatusReadFailed,
+                                                        last_pgraph_status,
+                                                    )
                                                 } else if !drained {
                                                     (
                                                         nv_rs_core::gpu::hbm_clock::HbmQuiesceAbortReason::PgraphDrainTimeout,
@@ -3590,7 +3598,7 @@ fn run_runtime_engines(
                                         if let Some(streak) =
                                             tick_aux.hbm_deferred.record_quiesce_abort(reason)
                                         {
-                                            // SAFETY: pure integer arguments to C pr_warn_ratelimited logger.
+                                            // SAFETY: pure integer arguments to C pr_warn logger.
                                             unsafe {
                                                 nv_rs_hbm_clock_quiesce_abort_log(
                                                     this_gpu_id,

@@ -506,12 +506,18 @@ void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
     case 6:
         why = "pre-write quiescence check busy (counters/activity/epoch changed)";
         break;
+    case 7:
+        why = "NV_PGRAPH_STATUS read failed (MMIO error or bus loss)";
+        break;
     default:
         why = "unknown abort reason";
         break;
     }
 
-    pr_warn_ratelimited(
+    /* Per-GPU rate limiting (first abort, reason change, every 10th repeat) is enforced by
+     * HbmDeferredStep::record_quiesce_abort; avoid a shared call-site ratelimit that could
+     * suppress first-abort or reason-change warnings across multi-GPU nodes. */
+    pr_warn(
         "nvidia_rs: GV100 HBM2 active-quiesce backoff deferred (gpu=0x%08x active_ndiv=%u dbe=%u attempt=%u detail=0x%08x: %s)\n",
         gpu_id, active_ndiv, dbe_urgent ? 1u : 0u, streak, detail, why);
 }
