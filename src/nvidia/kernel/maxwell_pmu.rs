@@ -314,7 +314,17 @@ impl pmu_ls_start::Io for StartIo<'_> {
         Ok(Ok(PMU_CLOCK_KHZ))
     }
     fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus> {
-        Ok((NvStatus::NOT_SUPPORTED, false))
+        // OBJFUSE+150 `_nv028946rm` (GPU+0x92b clear path): the fuse service reads
+        // 0x1373a0 (JTAG word) and 0x21c04 (display fuse word); the stored byte is
+        // "bit 0 clear" of the 0x21c04 value. The RTOS recomputes the same byte in
+        // its init chain (IMEM 0x316e/0x3201) and exits when flags bit 2 disagrees.
+        // Marks 0xfe/0xff record both words for the hardware run.
+        let pci = self.guard.pci_token();
+        let jtag_word = self.guard.read(0x0013_73a0).map_err(|_| NvStatus(0xffff))?;
+        let fuse_word = self.guard.read(0x0002_1c04).map_err(|_| NvStatus(0xffff))?;
+        mark(pci, 0xfe, fuse_word);
+        mark(pci, 0xff, jtag_word);
+        Ok((NvStatus::OK, fuse_word & 1 == 0))
     }
     fn state_dump(&mut self) -> Result<(), NvStatus> {
         Ok(())
