@@ -700,6 +700,24 @@ pub struct ServiceOutcome {
     pub rearmed_mask: u32,
 }
 
+impl ServiceOutcome {
+    /// Keep the bringup note for abnormal or mixed interrupts. A completed
+    /// software method alone is routine and would log at info level on every IRQ.
+    pub fn should_note_irq_serviced(&self, succeeded: bool) -> bool {
+        if self.pgraph_serviced == 0 && self.sw_methods_serviced == 0 {
+            return false;
+        }
+        !succeeded
+            || self.pgraph_serviced != PGRAPH_INTR_SW_METHOD
+            || self.sw_methods_serviced == 0
+            || self.pfifo_serviced != 0
+            || self.pgraph_exception != 0
+            || self.pgraph_sm_global_esr != 0
+            || self.fatal_xid != 0
+            || self.stuck_mask != 0
+    }
+}
+
 /// Resolves the faulting channel's instance-block descriptor (`bit 31 = VALID`,
 /// `bits 27:0 = inst_ptr >> 12`, matching `FECS_CURRENT_CTX` / `NV_PFIFO_PBDMA_STATUS_INST`)
 /// for GV100 PBDMA `p` (`0..14`) while its stalling interrupt is still pending.
@@ -1249,8 +1267,39 @@ mod tests {
         assert_eq!(out.sw_methods_serviced, 1);
         assert_eq!(out.stuck_mask, 0);
         assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert!(!out.should_note_irq_serviced(true));
+        assert!(out.should_note_irq_serviced(false));
         assert_eq!(gpu.get(PGRAPH_SW_0238_0250_REG), 0x1000_0000);
         assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn irq_notes_keep_faults_and_mixed_service() {
+        let mut out = ServiceOutcome::default();
+        assert!(!out.should_note_irq_serviced(false));
+        out.pgraph_serviced = PGRAPH_INTR_SW_METHOD;
+        assert!(out.should_note_irq_serviced(true)); // No completed method yet.
+        out.sw_methods_serviced = 1;
+        for abnormal in [
+            ServiceOutcome {
+                stuck_mask: PMC_BIT_PGRAPH,
+                ..out
+            },
+            ServiceOutcome {
+                fatal_xid: XID_PBDMA_ERROR,
+                ..out
+            },
+            ServiceOutcome {
+                pfifo_serviced: PFIFO_INTR_0_PBDMA_INTR,
+                ..out
+            },
+            ServiceOutcome {
+                pgraph_serviced: PGRAPH_INTR_SW_METHOD | PGRAPH_INTR_EXCEPTION,
+                ..out
+            },
+        ] {
+            assert!(abnormal.should_note_irq_serviced(true));
+        }
     }
 
     #[test]
