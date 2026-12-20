@@ -51,7 +51,7 @@
 use super::{
     pmu_command_memory::{Allocation, CommandMemory},
     pmu_events, pmu_irq_service,
-    pmu_reply::firmware_status,
+    pmu_reply::{self, firmware_status},
 };
 use nv_rs_abi::NvStatus;
 
@@ -601,11 +601,21 @@ impl Transport {
     /// the next element.  These three are refused here, after accesses the
     /// original also makes.
     ///
-    /// Replacement-only bound: the original's loop has none. One call takes at
-    /// most `RECEIVE_LIMIT` messages (twice the queue) and then refuses with
-    /// `INVALID_STATE`, after the same accesses the original made for them, so
-    /// a PMU that posts as fast as the reader consumes cannot hold the caller
-    /// here; every caller checks its own deadline between calls.
+    /// Replacement-only bounds:
+    /// * the original's loop has no message cap; one call takes at most
+    ///   `RECEIVE_LIMIT` messages (twice the queue) and then refuses with
+    ///   `INVALID_STATE`, after the same accesses the original made for them,
+    ///   so a PMU that posts as fast as the reader consumes cannot hold the
+    ///   caller here (every caller checks its own deadline between calls);
+    /// * the original (`_nv028644rm`/`_nv052433rm`) retains its message buffer
+    ///   across reads and reads reply `sequence` (+0x14) and `flags` (+0x15)
+    ///   without checking that the current element covers them; here the
+    ///   retained reply classification (`pmu_events::is_reply`) is preserved,
+    ///   and a classified reply must cover bytes +0x14..=0x15 within its
+    ///   declared length (`length + 4 <= taken`, checked via
+    ///   `pmu_reply::classify`), or it is refused with `NOT_SUPPORTED` after
+    ///   advancing `MSGQ_TAIL` without emitting a synthetic event, completing
+    ///   an active request, or retiring a cancelled slot.
     pub fn receive<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
         let mut taken_messages = 0u32;
         loop {
@@ -654,7 +664,8 @@ impl Transport {
             for (kept, byte) in self.message[..taken].iter_mut().zip(&element[..taken]) {
                 *kept = core::hint::black_box(*byte);
             }
-            if usize::from(message.length) + 4 > taken {
+            let declared = usize::from(message.length) + 4;
+            if declared > taken {
                 io.write32(MSGQ_TAIL, position)?;
                 return Err(NOT_SUPPORTED);
             }
@@ -669,7 +680,11 @@ impl Transport {
                 io.event(pmu_events::handler(key.0, key.1), &self.message)?;
                 continue;
             }
-            let (sequence, flags) = (self.message[0x14], self.message[0x15]);
+            let Ok(pmu_reply::Message::Command { sequence, flags }) =
+                pmu_reply::classify(&self.message[..declared])
+            else {
+                return Err(NOT_SUPPORTED);
+            };
             let pending = match self.pending {
                 Some(pending) if sequence == pending.sequence && !pending.done => pending,
                 _ => {
