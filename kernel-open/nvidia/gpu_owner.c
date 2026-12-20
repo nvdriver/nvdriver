@@ -213,6 +213,10 @@ static bool runtime_engines = true;
 module_param(runtime_engines, bool, 0400);
 MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
+static bool pascal_cold_post_unverified;
+module_param(pascal_cold_post_unverified, bool, 0400);
+MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
+bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -480,6 +484,46 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
                 outcome, requested_ndiv);
         break;
     }
+}
+void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
+                                       u32 detail, u32 dbe_urgent, u32 streak)
+{
+    const char *why;
+
+    switch (reason) {
+    case 1:
+        why = "previous PFIFO scheduler hold still pending";
+        break;
+    case 2:
+        why = "instability tracking slot busy";
+        break;
+    case 3:
+        why = "RMAPI lock contended";
+        break;
+    case 4:
+        why = "NV_PFIFO_SCHED_DISABLE pause failed";
+        break;
+    case 5:
+        why = dbe_urgent ? "NV_PGRAPH_STATUS did not drain within 250 ms"
+                         : "NV_PGRAPH_STATUS did not drain within 50 ms";
+        break;
+    case 6:
+        why = "pre-write quiescence check busy (counters/activity/epoch changed)";
+        break;
+    case 7:
+        why = "NV_PGRAPH_STATUS read failed (MMIO error, PRI fault, or bus loss)";
+        break;
+    default:
+        why = "unknown abort reason";
+        break;
+    }
+
+    /* Per-GPU rate limiting (first abort, reason change, every 10th repeat) is enforced by
+     * HbmDeferredStep::record_quiesce_abort; avoid a shared call-site ratelimit that could
+     * suppress first-abort or reason-change warnings across multi-GPU nodes. */
+    pr_warn(
+        "nvidia_rs: GV100 HBM2 active-quiesce backoff deferred (gpu=0x%08x active_ndiv=%u dbe=%u attempt=%u detail=0x%08x: %s)\n",
+        gpu_id, active_ndiv, dbe_urgent ? 1u : 0u, streak, detail, why);
 }
 static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);

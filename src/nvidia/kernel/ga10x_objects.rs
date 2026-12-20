@@ -189,6 +189,16 @@ struct Vas {
 }
 
 impl Vas {
+    const EMPTY: Self = Self {
+        client: 0,
+        parent: 0,
+        handle: 0,
+        gsp_handle: 0,
+        retained: false,
+        root: 0,
+        space_id: 0,
+    };
+
     #[inline]
     fn is_live(&self) -> bool {
         self.handle != 0 && self.root != 0 && !self.retained
@@ -1206,15 +1216,7 @@ fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
 fn vas_release(g: &mut Ga10xGpu, i: usize) {
     let root = g.objs.vas[i].root;
     let space_id = g.objs.vas[i].space_id;
-    g.objs.vas[i] = Vas {
-        client: 0,
-        parent: 0,
-        handle: 0,
-        gsp_handle: 0,
-        retained: false,
-        root: 0,
-        space_id: 0,
-    };
+    g.objs.vas[i] = Vas::EMPTY;
     g.objs.shrink_vas_end();
     if root != 0
         && !g
@@ -1249,6 +1251,25 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
             vas_release(g, i);
         }
     }
+}
+
+/// Takes the kernel-managed VA space entries tracked under `(client, handle)` out of the object tables without returning
+/// their roots to the allocator, for a VA space GSP-RM may still walk until its unload is confirmed (a kernel channel
+/// held at teardown, `ga10x_kchan::hold_until_gsp_stop`). No flush, invalidate or retirement: the roots stay allocated in
+/// the kernel-side video memory, which goes with the GPU's state (`mem.fini`), so neither [`release_all`] nor a later
+/// allocation can reuse them before GSP-RM stops.
+#[inline(never)]
+pub(crate) fn keep_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let end = g.objs.vas_end;
+    for i in 0..end {
+        if g.objs.vas[i].client == client && g.objs.vas[i].handle == handle {
+            g.objs.vas[i] = Vas::EMPTY;
+        }
+    }
+    g.objs.shrink_vas_end();
 }
 
 // ---- channel groups, context shares, channels ----
