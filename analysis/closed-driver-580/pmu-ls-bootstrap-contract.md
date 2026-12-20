@@ -29,9 +29,12 @@ whose `bootstrap_owner` (+8) equals the ACR's own falcon into a bitmask. The boo
    - 0x10a100 (CPUCTL) = 0, later 0x40
    - 0x10a118 = 0x1ff; a direct `iowrs I[0x174]` of `((r10-1) | (r10-1)<<16)` (r10 from the
      0x14b7 readback helper)
-   - eight xfer-config RMWs (kinds 0..7, 4-bit fields; target register decodes unstably in the
-     disassembly — candidates 0x6c / 0xe6c / ctx+0x18; 0xe6c/0xe70 are in the PMU FBIF block)
-   - tail: 0x10a10c (DMACTL) = 1
+   - eight xfer-config RMWs via 0x12ec (PMU self path: ctx+0x31 = 1, so kind-2 direct IO):
+     fields 0..7 of **PMU IO 0x10ae6c** (FBIF block, 4 bits each) set to 1 → 0x11111111
+   - tail per-falcon (runtime 0x5dc): BOOTVEC (0x104) = LSB imem_offset (0x5e00);
+     0x1261 sets bit 2 of transfer-index reg0 (0x10ae00 |= 4); DMEM byte 0x300 = 1 for the PMU
+     (LSB field 11 bit 2 set, falcon id 0); DMACTL 0x10c = 1 only on the non-PMU path
+     (field 11 bit 2 clear) — the PMU path skips it. [A, CFG-decoded]
 3. **Two xfers** (file 0x4dc xfer helper 0x1c2, FUC5 xfer semantics per envytools: ext_base =
    `$xcbase`/`$xdbase` shifted left by 8; code load copies 0x100-byte pages and maps each page at
    virtual address = ext_offset):
@@ -93,14 +96,56 @@ wait), and nothing in our flow writes 0x10a118/0x10a298/0x10a280..0x10a294 or th
 config. The stub's xcld/xdld and the RTOS's on-demand loader run through those FBIF/xfer
 registers, so the missing prepare is the leading root-cause candidate.
 
+Corrections (review 2026-12-20): `gm200_devinit::pmu_falcon_reset` never touches 0x10a240 —
+it writes PMU+0x048, +0x014, PMC_ENABLE, +0x040, +0x084; the 0x3000 seen in the journal is only
+the stage 0x3e **readback** (adapter_start.rs:1990). So the fix must *add* the stock SCTL
+0x4000 → 0x7021 + bit-14 wait; there is no existing SCTL write to replace. Also note the scope
+limit of our host-side bootstrap: it writes the descriptor and the 0x200 stub directly through
+DMEMC/DMEMD and CODE_INDEX/CODE (`maxwell_pmu.rs`), not through the ACR's xcld page-mapped
+copies — so the loader-owned vTLB entries (PTE bits 24-26) the RTOS walker expects do not
+exist in our flow; a register-prepare-only change may therefore still not let the stub finish
+its copies.
+
 ## 5. Open items
 
-- Exact target register of the 8 xfer-config RMWs and of the direct `D[0x10000000|ctx+0x1c]`
-  write (ctx+0x1c unset in the decoded ctx init); the 0x122f..0x1260 disassembly is suspect
-  (appears to jump into the table builder — possible decoder misalignment around unknown `f5 3c`
-  opcodes).
-- Semantics of PMU IO 0x110/0x114/0x118/0x11c, 0x260, 0x298, 0x280..0x294, 0x70/0x6c/0x24,
-  0xe6c/0xe70 (FBIF block) — not in envytools io.rst; cross-check against the stock driver's own
-  register model before writing them from the host.
+- **Resolved by recursive-descent CFG** (`fuc5_cfg.py`, output `/tmp/opencode/acr_cfg2.txt`):
+  the linear-sweep confusion was an entry-point model error, not a decoder error. Each helper is
+  a clean function in its own entry context: 0x12ec (xfer-config RMW), 0x1170 (register read),
+  0x11a8 (register write), 0x1264 (register table), 0x1433-equivalent prepare, 0x10de ctx init.
+  All are directly called (0x5dc→0x11de/0x1533; 0x14dc/0x1484→0x1364); no indirect pointers
+  exist in `gm204_acr_data.bin` or the image for these targets. Semantics:
+  - 0x1170/0x11a8 take (ctx, kind, reg, [value]): kind 0 → `D[0x10000000|(ctx+8+reg)]`;
+    kind 1 → `D[0x10000000|(ctx+0xc+reg)]`; kind 2 → direct falcon IO `I[reg]` (self only).
+  - PMU ctx (0x11de init): +8 = 0x10a000, +0xc = 0x10ae00, +0x10/+0x14 = 0x174, +0x20 = 0,
+    +0x28/+0x2c = 0x47, bytes +0x30..+0x33 = 1. ctx+0x18/+0x1c are never set and never read on
+    the PMU path (kind-2 branches are taken everywhere) — those fields serve other falcons.
+  - 0x12ec(ctx, kind=r11, field=r12, value=r13): PMU path (ctx+0x31 = 1) or ctx==0 with
+    kind != 0 → RMW of IO 0xe6c field `field` (4 bits at `field*4`) = `value & 0xf`, via
+    0x1170/0x11a8 kind 2. The prepare loop sets fields 0..7 = 1; the xfer helper calls it once
+    per xfer with field/value from the argument block (region-scratch channel id).
+  - 0x1364 table: flag = 2 for the PMU (ctx+0x32 = 1) → register = table[2i+1]. idx19 →
+    0xe70 (the prepare writes 0x10ae70 = 0x47), idx15 → BOOTVEC 0x104, idx16 → 0x260
+    (0x17b3 writes 0x10a260 = 0x1ff), idx17 → 0xc08, idx18 invalid (returns 9), idx20 →
+    (0x6c, 0xe6c), idx21 → (0x24, 0xe6c).
+  - Prepare (0x1533) PMU sequence, host BAR0 equivalents: 0x10ae6c fields 0..7 = 1;
+    0x10a298 = 0x47; 0x10a240 = 0x4000; 0x10a100 = 0; 0x10a280/84/88/8c = 0x47;
+    0x10a290/94 = 0x77; 0x10ae70 = 0x47; 0x10a240 = 0x7021 then **one** readback, bit 14 must
+    be set (else return 8); 0x10a174 = 0x009f009f (HWCFG DMEM pages−1 duplicated in both
+    16-bit halves) with readback verify (mismatch → 0x10a284 = 0x77); 0x10a100 = 0x40;
+    0x10a260 = 0x1ff. After prepare the caller re-writes 0x10a280/0x10a284 = 0x47.
+  - The FECS "kick" (D[0x10409a2c] |= 0x1000000; D[0x10409a20] update) lives only in the
+    non-self wrapper 0x1261 (ctx+0x31 = 0, falcon id 2) — the PMU self path never executes it.
+  - Remaining unknowns: values of the 0x700 region scratch (D[0x708]/D[0x70c] channel id used
+    as the 0xe6c field/value by the xfer helper) and the code-xfer local destination computed
+    from HWCFG pages (0x14c3 path when LSB field 11 bit 0 is clear, as for the PMU).
+- Register names resolved from envytools `rnndb/falcon.xml` (GM204+ PMU):
+  0x110 XFER_EXT_BASE (shr 8), 0x114 XFER_FALCON_ADDR, 0x118 XFER_CTRL (FULL/SEG/DIR/SIZE/PORT),
+  0x11c XFER_EXT_ADDR (also code VA), 0x120 XFER_STATUS, 0x174 UNK174 (v5+, 2 regs; the ACR
+  writes `((HWCFG_DMEM_PAGES-1) | (HWCFG_DMEM_PAGES-1)<<16)` = 0x009f009f — the DMEM 256-byte
+  page mask, HWCFG bits 9:16 = 0xa0 pages), 0x240 SEC_MODE/SCTL (0=NS, 1=LS, 2=HS; GM204+).
+  Still unnamed: 0x260, 0x280..0x294, 0x298, 0x6c, 0x70, 0x24, 0xc08, 0xe6c/0xe70 (FBIF block).
+  The stock driver never touches these (its Load sequence is fully covered by
+  `pmu_ls_start.rs`), so the ACR app is the only source for their semantics — writing them
+  host-side without understanding them risks hanging the card.
 - Whether the FECS "kick" (0x409a20/0x409a2c) is required for the PMU-only flow or is an ACR
   artifact of preparing all falcons through one code path.
