@@ -3398,7 +3398,7 @@ pub(crate) unsafe fn activate_runtime(
             f.uuid = uuid;
             refresh_live_pdi_from_fuses(f, &try_rd);
             refresh_live_fb_geometry(f, &rd);
-            bios = read_vbios_facts(pci, gpu_id, f, rd, try_rd, None);
+            bios = read_vbios_facts(pci, gpu_id, f, rd, try_rd, true, None);
             f.thermal_event_regs =
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             refresh_live_pcie_link_caps(f, pci);
@@ -3451,6 +3451,10 @@ pub(crate) unsafe fn activate_runtime(
 /// ACPI `_ROM` fallback, and returns the BIOS version tuple for `publish_bios_version`.
 /// Both the GSP runtime and the pre-GSP legacy runtime call this so a GSP board carries the
 /// same VBIOS-derived limits and board facts as a legacy one.
+///
+/// `perf_spec_without_bios_version` keeps the runtime path's unconditional PROM perf-test
+/// spec read when the PROM has no readable `B` version token; the legacy path keeps its
+/// version gate.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn read_vbios_facts(
     pci: *mut core::ffi::c_void,
@@ -3458,6 +3462,7 @@ unsafe fn read_vbios_facts(
     facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
     rd: impl Fn(u64) -> u32 + Copy,
     try_rd: impl Fn(u64) -> Option<u32> + Copy,
+    perf_spec_without_bios_version: bool,
     mut thermal_device: Option<&mut Option<crate::nvdec_bringup::Storage>>,
 ) -> Option<(u32, u8)> {
     unsafe {
@@ -3467,10 +3472,15 @@ unsafe fn read_vbios_facts(
         let mut vbios_pwr_limits = None;
         // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
         let mut bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
+        if perf_spec_without_bios_version {
+            facts.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
+        }
         if bios.is_some() {
             facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
-            facts.perf_test_spec =
-                nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
+            if !perf_spec_without_bios_version {
+                facts.perf_test_spec =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
+            }
             facts.vbios_ecc_capable =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
             if let Some(slot) = thermal_device.as_deref_mut() {
@@ -4096,6 +4106,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts,
                 rd,
                 try_rd,
+                false,
                 Some(&mut decoded_thermal_device),
             );
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
@@ -10997,13 +11008,13 @@ mod live_pdi_tests {
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-#[test]
-fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
-    fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+mod vbios_prom_test_support {
+    pub(super) fn put_u32(buf: &mut [u8], off: usize, value: u32) {
         let bytes = value.to_le_bytes();
         buf[off..off + 4].copy_from_slice(&bytes);
     }
-    fn prom_token(buf: &mut [u8], off: usize, id: u8, version: u8, size: u16, ptr: u16) {
+
+    pub(super) fn prom_token(buf: &mut [u8], off: usize, id: u8, version: u8, size: u16, ptr: u16) {
         buf[off] = id;
         buf[off + 1] = version;
         let size = size.to_le_bytes();
@@ -11013,6 +11024,12 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
         buf[off + 4] = ptr[0];
         buf[off + 5] = ptr[1];
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
 
     // 4 KiB synthetic VBIOS image: BIT header at 0x100 with tokens B, P and i.
     let mut prom = [0u8; 0x1000];
@@ -11075,8 +11092,9 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
         max_mw: 260_000,
     };
     let try_rd = |addr: u64| -> Option<u32> { Some(rd(addr)) };
-    let bios =
-        unsafe { read_vbios_facts(core::ptr::null_mut(), gpu_id, &mut facts, rd, try_rd, None) };
+    let bios = unsafe {
+        read_vbios_facts(core::ptr::null_mut(), gpu_id, &mut facts, rd, try_rd, true, None)
+    };
     assert_eq!(bios, Some((0x0102_0304, 0x02)));
     assert_eq!(facts.vbios_ecc_capable, Some(true));
     assert_eq!(facts.vbios_chip_sku, *b"1E3\0");
@@ -11085,4 +11103,93 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
     assert_eq!(gpu_vbios_power_limits(gpu_id), Some(expected_limits));
     reset_gpu_power_limit_slot(gpu_id);
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    use nv_rs_core::rmapi::nvml_ctrl::PerfTestSpec;
+
+    // 4 KiB synthetic VBIOS image: BIT header at 0x100 with only a 'P' token, so
+    // `read_prom_bios_version` finds no 'B' version but the PERF TEST SPEC is valid.
+    let mut prom = [0u8; 0x1000];
+    prom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    prom[0x108] = 12;
+    prom[0x109] = 6;
+    prom[0x10a] = 1;
+    prom_token(&mut prom, 0x10c, b'P', 2, 0x48, 0x300);
+    let mut sum = 0u8;
+    for byte in &prom[0x100..0x10b] {
+        sum = sum.wrapping_add(*byte);
+    }
+    prom[0x10b] = 0u8.wrapping_sub(sum);
+    // BIT 'P' dword 17 -> PERF TEST SPEC table at 0x400 in the 13-byte layout.
+    put_u32(&mut prom, 0x300 + 0x44, 0x400);
+    prom[0x401] = 13;
+    prom[0x402] = 0x12;
+    prom[0x403] = 0x56;
+    prom[0x404] = 0x34;
+    put_u32(&mut prom, 0x405, 0x89ab_cdef);
+    prom[0x409..0x40d].copy_from_slice(&[1, 2, 3, 4]);
+
+    let rd = |addr: u64| -> u32 {
+        let Some(off) = addr.checked_sub(0x30_0000) else {
+            return 0;
+        };
+        let off = off as usize;
+        if off + 4 <= prom.len() {
+            u32::from_le_bytes([prom[off], prom[off + 1], prom[off + 2], prom[off + 3]])
+        } else {
+            0
+        }
+    };
+    let try_rd = |addr: u64| -> Option<u32> { Some(rd(addr)) };
+
+    let mut expected = [0u8; 20];
+    expected[1] = 0x12;
+    expected[4] = 0x56;
+    expected[5] = 0x34;
+    expected[8..12].copy_from_slice(&0x89ab_cdefu32.to_le_bytes());
+    expected[12..16].copy_from_slice(&[1, 2, 3, 4]);
+    let expected = PerfTestSpec { reply: expected };
+    let stale = PerfTestSpec { reply: [0xaa; 20] };
+
+    // Runtime activation (GSP path): the independent PROM spec read still runs and
+    // replaces an earlier activation's record even without a readable 'B' version.
+    let mut runtime_facts =
+        nv_rs_core::rmapi::gpu::GpuFacts::new(0x1600_00a1, 0x1f82_10de, 0x0000_10de, 0xa1);
+    runtime_facts.perf_test_spec = Some(stale);
+    let bios = unsafe {
+        read_vbios_facts(
+            core::ptr::null_mut(),
+            0xec00_0f82,
+            &mut runtime_facts,
+            rd,
+            try_rd,
+            true,
+            None,
+        )
+    };
+    assert_eq!(bios, None);
+    assert_eq!(runtime_facts.perf_test_spec, Some(expected));
+
+    // Legacy activation keeps its version gate: an earlier record is cleared and no
+    // spec is read when the PROM 'B' version is unavailable.
+    let mut legacy_facts =
+        nv_rs_core::rmapi::gpu::GpuFacts::new(0x1600_00a1, 0x1f82_10de, 0x0000_10de, 0xa1);
+    legacy_facts.perf_test_spec = Some(stale);
+    let bios = unsafe {
+        read_vbios_facts(
+            core::ptr::null_mut(),
+            0xec00_0f83,
+            &mut legacy_facts,
+            rd,
+            try_rd,
+            false,
+            None,
+        )
+    };
+    assert_eq!(bios, None);
+    assert_eq!(legacy_facts.perf_test_spec, None);
 }
