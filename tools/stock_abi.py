@@ -7,7 +7,10 @@ supported alongside it.  Setting a target makes the exact stock symbol/CRC gate 
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
+from pathlib import Path
+import subprocess
 
 ENV = "NV_RS_TARGET_STOCK_ABI"
 # nvUvmInterface* symbols stock nvidia-uvm.ko imports from nvidia.ko, per release major.
@@ -48,3 +51,21 @@ def require_stock_release(target: str | None, stock_version: str) -> None:
 
 def uvm_symbol_count(target: str | None) -> int:
     return UVM_SYMBOL_COUNT[(target or "580").split(".")[0]]
+
+
+def stock_module(explicit: str | None, env: str, module: str, *,
+                 run: Callable[..., str], find_tool: Callable[[str], str]) -> Path:
+    """Locate the stock module, accepting Debian's nvidia-current names as fallback."""
+    if explicit:
+        return Path(explicit)
+    from_env = os.environ.get(env)
+    if from_env:
+        return Path(from_env)
+    modinfo = find_tool("modinfo")
+    try:
+        return Path(run(modinfo, "-n", module).strip())
+    except subprocess.CalledProcessError:
+        if module not in ("nvidia", "nvidia-uvm", "nvidia-modeset", "nvidia-drm"):
+            raise
+        alias = module.replace("nvidia", "nvidia-current", 1)
+        return Path(run(modinfo, "-n", alias).strip())

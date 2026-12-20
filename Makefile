@@ -80,6 +80,7 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
+	cd $(ROOT) && python3 tests/vm/test_ga10x_core_parity_cleanup.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py

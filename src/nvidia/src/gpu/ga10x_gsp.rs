@@ -3975,6 +3975,21 @@ pub const fn jt_sbios_caps_enabled(jt_caps: u32) -> bool {
     (jt_caps & 1) != 0 && (rev == 0x103 || rev == 0x200)
 }
 
+/// `NV2080_NOTIFIERS_HOTPLUG` (`cl2080_notification.h`).
+pub const NV2080_NOTIFIERS_HOTPLUG: u32 = 1;
+
+/// The first two little-endian words of `eventData[]` (`+0x1d`, `eventDataSize` bytes at `+0x18`) in an
+/// `rpc_post_event_v17_00` payload, zero-padded, and how many of them arrived.
+pub fn posted_event_words(p: &[u8]) -> ([u32; 2], u8) {
+    let size = rd32(p, 0x18).unwrap_or(0) as usize;
+    let len = size.min(p.len().saturating_sub(0x1d)).min(8);
+    let mut words = [0u32; 2];
+    for i in 0..len {
+        words[i / 4] |= u32::from(p[0x1d + i]) << (8 * (i % 4));
+    }
+    (words, len.div_ceil(4) as u8)
+}
+
 /// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`ctrl2080internal.h:1480`).
 pub const CMD_INTERNAL_INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
 /// Baseline size of `NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS` on R580 / 615.71.09
@@ -4183,6 +4198,21 @@ pub fn write_vram_notification_ordered<E>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn posted_event_words_are_bounded_by_message_and_size() {
+        let words = |size: u32, data: &[u8]| {
+            let mut p = std::vec![0u8; 0x1d];
+            super::wr32(&mut p, 0x18, size).unwrap();
+            p.extend_from_slice(data);
+            super::posted_event_words(&p)
+        };
+        assert_eq!(words(4, &[0, 0, 0x40, 0]), ([0x40_0000, 0], 1));
+        assert_eq!(words(64, &[1, 0, 0, 0, 2, 0, 0, 0, 3]), ([1, 2], 2));
+        assert_eq!(words(3, &[1, 0, 0, 0xff, 2]), ([1, 0], 1));
+        assert_eq!(words(8, &[]), ([0, 0], 0));
+        assert_eq!(super::posted_event_words(&[]), ([0, 0], 0));
+    }
+
     #[test]
     fn ga10x_events_take_msix_then_msi_then_intx() {
         // GA100 (81:00.0) has only MSI-X (Count=6): an MSI-only request gives -EINVAL ("events off"), so the

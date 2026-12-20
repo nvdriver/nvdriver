@@ -201,6 +201,10 @@ const GMC_RX_STALL_RETRIES: u8 = 8;
 const GMC_HEAD_READ_RETRIES: u32 = 3;
 /// `GPU_TIMEOUT_DEFAULT` on bare-metal graphics GPUs.
 pub(crate) const GPU_TIMEOUT_US: u64 = 4_000_000;
+/// How long a heavy-secure ucode (Booter, FWSEC) may run before it halts. `kgspExecuteHsFalcon_GA102` (`0x20ecd0` in
+/// 580.178.04 `kernel-open` `nv-kernel.o_binary`) calls `kflcnWaitForHalt` with timeout 0, the GPU's default. On an
+/// AD107, Booter Load halts after 0.12 s on a fresh GPU but takes 1.07 s on every load after an unload (#720).
+const HS_HALT_TIMEOUT_US: u64 = GPU_TIMEOUT_US;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
@@ -695,8 +699,9 @@ pub(crate) struct PostedEvent {
     pub info16: u16,
     pub status: u32,
     pub notify_list: bool,
-    pub plug_mask: u32,
-    pub unplug_mask: u32,
+    /// The first two words of `eventData[]` (the callee's `pEventData`) and how many arrived.
+    pub ev_data: [u32; 2],
+    pub ev_data_words: u8,
 }
 
 const POSTED_EVENT_RING: usize = 256;
@@ -856,6 +861,13 @@ impl Ga10xGsp {
         let mut v = u32::MAX;
         let st = unsafe { nv_rs_pci_read32_irq(self.regs.0, u64::from(GSP + 0x040), &mut v) };
         st == 0 && v != u32::MAX && v & 0x8000_0000 != 0
+    }
+
+    /// `CPUCTL.HALTED` of the falcon at `b`. A failed BAR0 read or an all-ones word (a GPU off the bus) does not
+    /// confirm a halt: the falcon may still read its image.
+    fn flcn_halted(&self, b: u32) -> bool {
+        let v = self.frd(b, 0x100);
+        v != u32::MAX && v & 0x10 != 0
     }
 
     fn fmask(&self, b: u32, o: u32, m: u32, v: u32) {
@@ -1035,7 +1047,7 @@ impl Ga10xGsp {
         } else {
             self.fwr(b, 0x100, 2);
         }
-        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.flcn_halted(b));
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[usize::from(which.min(3))],
@@ -1234,7 +1246,7 @@ impl Ga10xGsp {
         }
         self.fwr(b, 0x104, u.boot_addr);
         self.fwr(b, 0x100, 2);
-        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.flcn_halted(b));
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[name],
@@ -2579,23 +2591,17 @@ impl Ga10xGsp {
                 // +0x10 info16 (u16), +0x14 status, +0x18 eventDataSize,
                 // +0x1c bNotifyList (u8), +0x1d eventData[].
                 if n >= 0x1d {
-                    let notify_index = fw::rd32(p, 0x08).unwrap_or(0);
-                    let mut plug_mask = 0u32;
-                    let mut unplug_mask = 0u32;
-                    if n >= 0x1d + 8 {
-                        plug_mask = fw::rd32(p, 0x1d).unwrap_or(0);
-                        unplug_mask = fw::rd32(p, 0x21).unwrap_or(0);
-                    }
+                    let (ev_data, ev_data_words) = fw::posted_event_words(p);
                     let ev = PostedEvent {
                         client: fw::rd32(p, 0x00).unwrap_or(0),
                         event: fw::rd32(p, 0x04).unwrap_or(0),
-                        notify_index,
+                        notify_index: fw::rd32(p, 0x08).unwrap_or(0),
                         data: fw::rd32(p, 0x0c).unwrap_or(0),
                         info16: fw::rd16(p, 0x10).unwrap_or(0),
                         status: fw::rd32(p, 0x14).unwrap_or(0),
                         notify_list: p[0x1c] != 0,
-                        plug_mask,
-                        unplug_mask,
+                        ev_data,
+                        ev_data_words,
                     };
                     if !self.push_posted_event(ev) {
                         self.error(
@@ -2741,10 +2747,16 @@ impl Ga10xGsp {
                 && cur.info16 == ev.info16
                 && cur.status == ev.status
                 && cur.notify_list == ev.notify_list
+                && cur.ev_data_words == ev.ev_data_words
             {
-                cur.plug_mask |= ev.plug_mask;
-                cur.unplug_mask |= ev.unplug_mask;
-                return true;
+                if cur.notify_index & 0xffff == fw::NV2080_NOTIFIERS_HOTPLUG {
+                    cur.ev_data[0] |= ev.ev_data[0];
+                    cur.ev_data[1] |= ev.ev_data[1];
+                    return true;
+                }
+                if cur.ev_data == ev.ev_data {
+                    return true;
+                }
             }
         }
         self.reserve_spill_slot() && self.posted_spill.0.push(ev).is_some()
@@ -3454,7 +3466,7 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreWaitForHalt => {
-                    if !poll_sleep(2_000_000, || self.frd(GSP, 0x100) & 0x10 != 0) {
+                    if !poll_sleep(2_000_000, || self.flcn_halted(GSP)) {
                         return Err(ETIMEDOUT);
                     }
                     counts[3] += 1;
@@ -4946,7 +4958,7 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.frd(GSP, 0x100) & 0x10 != 0) {
+        if poll_sleep(GPU_TIMEOUT_US, || g.flcn_halted(GSP)) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)

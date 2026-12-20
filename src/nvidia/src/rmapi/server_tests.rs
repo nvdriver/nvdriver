@@ -1374,3 +1374,369 @@ fn lce_shim_info_needs_no_administrator_under_the_580_interface_only() {
     assert!(!unprivileged_since_r615(LCE_SHIM_INFO));
     set_thread_override(None);
 }
+
+#[test]
+fn resource_nesting_bound_rejects_excess_depth_and_preserves_descendant_first_destruction() {
+    let mut server: Server<4, 32> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let client = client(&mut server, &mut objects);
+
+    // Nest `NV01_EVENT` (`0x05`, `any_parent: true`, 24-byte required params) down to
+    // `MAX_RESOURCE_DEPTH` (depth 1..=8).
+    let mut handles = Vec::new();
+    let mut parent = client;
+    let mut params = [0u8; 24];
+    for depth in 1..=MAX_RESOURCE_DEPTH {
+        let mut req = Alloc {
+            root: client,
+            parent,
+            new: 0x5000 + u32::from(depth),
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut req, true, &mut params, &mut objects),
+            status::OK,
+            "depth {depth} must be allowed"
+        );
+        handles.push(req.new);
+        parent = req.new;
+    }
+
+    // Attempting depth MAX_RESOURCE_DEPTH + 1 must fail with INVALID_OBJECT_PARENT on every
+    // insertion path (`alloc`, `dup_resource`, `import_resource`, `alloc_internal_resource`,
+    // `insert_gsp_mirror`).
+    let mut too_deep = Alloc {
+        root: client,
+        parent,
+        new: 0x5100,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut too_deep, true, &mut params, &mut objects),
+        status::INVALID_OBJECT_PARENT
+    );
+    let mut dup_h = 0x5101;
+    assert_eq!(
+        server.dup_resource(&CALLER, client, parent, &mut dup_h, client, handles[0]),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    let mut imp_h = 0x5102;
+    assert_eq!(
+        server.import_resource(&CALLER, client, parent, &mut imp_h, 0x05, 0xa4ecfc, false),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    let mut int_h = 0x5103;
+    assert_eq!(
+        server.alloc_internal_resource(client, parent, &mut int_h, 0x05),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    assert_eq!(
+        server.insert_gsp_mirror(&CALLER, client, parent, 0x5104, 0x05),
+        status::INVALID_OBJECT_PARENT
+    );
+
+    // Freeing the client must destroy every descendant strictly before its ancestor, then client,
+    // leaving no resources behind.
+    let freed = server.free(&CALLER, client, client, &mut objects);
+    assert_eq!(freed.status, status::OK);
+    assert!(freed.client);
+    let mut expected: Vec<u32> = handles.iter().copied().rev().collect();
+    expected.push(client);
+    assert_eq!(objects.destroyed, expected);
+    assert!(
+        handles.iter().all(|&h| server.object(client, h).is_none()),
+        "all nested handles must be removed on client free"
+    );
+
+    // Static invariant: every non-`any_parent` class hierarchy across all compiled-in tables
+    // (including any component not reachable from a root descriptor) is acyclic and stays within
+    // MAX_RESOURCE_DEPTH < MAX_WALK_DEPTH.
+    fn check_table_depth_bounded(table: &[ResourceDescriptor]) -> Result<u8, u32> {
+        let mut children: std::collections::BTreeMap<u32, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        let mut all_nodes: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for d in table {
+            if d.any_parent {
+                continue;
+            }
+            all_nodes.insert(d.internal_class);
+            for &p in d.parents {
+                all_nodes.insert(p);
+                children.entry(p).or_default().push(d.internal_class);
+            }
+        }
+        fn max_depth(
+            node: u32,
+            children: &std::collections::BTreeMap<u32, Vec<u32>>,
+            visiting: &mut Vec<u32>,
+            memo: &mut std::collections::BTreeMap<u32, u8>,
+        ) -> Result<u8, u32> {
+            if visiting.contains(&node) {
+                return Err(node);
+            }
+            if let Some(&cached) = memo.get(&node) {
+                return Ok(cached);
+            }
+            visiting.push(node);
+            let mut best = 0u8;
+            if let Some(nexts) = children.get(&node) {
+                for &ch in nexts {
+                    let sub = 1u8.saturating_add(max_depth(ch, children, visiting, memo)?);
+                    if sub > best {
+                        best = sub;
+                    }
+                }
+            }
+            visiting.pop();
+            memo.insert(node, best);
+            Ok(best)
+        }
+        let mut visiting = Vec::new();
+        let mut memo = std::collections::BTreeMap::new();
+        let mut worst = 0u8;
+        for &node in &all_nodes {
+            let d = max_depth(node, &children, &mut visiting, &mut memo)?;
+            if d > worst {
+                worst = d;
+            }
+        }
+        Ok(worst)
+    }
+
+    // Negative control: a cycle disconnected from all root descriptors must be caught.
+    const DISCONNECTED_CYCLE: [ResourceDescriptor; 2] = [
+        ResourceDescriptor {
+            class: 0xffe0,
+            internal_class: 0xffe0,
+            parameter_size: 0,
+            required: false,
+            multi_instance: true,
+            any_parent: false,
+            flags: 0,
+            free_priority: 0,
+            required_rights_count: 0,
+            parents: &[0xffe1],
+            class_info_symbol: "cycle_a",
+        },
+        ResourceDescriptor {
+            class: 0xffe1,
+            internal_class: 0xffe1,
+            parameter_size: 0,
+            required: false,
+            multi_instance: true,
+            any_parent: false,
+            flags: 0,
+            free_priority: 0,
+            required_rights_count: 0,
+            parents: &[0xffe0],
+            class_info_symbol: "cycle_b",
+        },
+    ];
+    assert!(
+        check_table_depth_bounded(&DISCONNECTED_CYCLE).is_err(),
+        "disconnected cycle must be rejected"
+    );
+
+    let main_depth = check_table_depth_bounded(&resources::RESOURCES)
+        .expect("580 resource table must be acyclic");
+    assert!(
+        main_depth <= MAX_RESOURCE_DEPTH && MAX_RESOURCE_DEPTH < MAX_WALK_DEPTH,
+        "580 resource table depth {main_depth} exceeds bound {MAX_RESOURCE_DEPTH}/{MAX_WALK_DEPTH}"
+    );
+    for profile in crate::profile::PROFILES {
+        let d = check_table_depth_bounded(profile.tables.resources)
+            .expect("profile resource table must be acyclic");
+        assert!(
+            d <= MAX_RESOURCE_DEPTH && MAX_RESOURCE_DEPTH < MAX_WALK_DEPTH,
+            "profile {} resource table depth {d} exceeds bound {MAX_RESOURCE_DEPTH}/{MAX_WALK_DEPTH}",
+            profile.version
+        );
+    }
+}
+
+#[test]
+fn constructor_internal_children_enforce_max_resource_depth() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        None,
+        UnderOuter,
+        ChainedUnderParent,
+    }
+    struct InternalSpawningAlloc {
+        mode: Mode,
+        spawned: Vec<u32>,
+        destroyed: Vec<u32>,
+    }
+    impl Objects for InternalSpawningAlloc {
+        fn construct(
+            &mut self,
+            object: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            scope: &Scope,
+        ) -> NvStatus {
+            match self.mode {
+                Mode::None => status::OK,
+                Mode::UnderOuter => {
+                    let Some(child) = (scope.internal)(object.handle, 0x05) else {
+                        return status::INSUFFICIENT_RESOURCES;
+                    };
+                    self.spawned.push(child);
+                    status::OK
+                }
+                Mode::ChainedUnderParent => {
+                    let Some(mid) = (scope.internal)(object.parent, 0x05) else {
+                        return status::INSUFFICIENT_RESOURCES;
+                    };
+                    let Some(leaf) = (scope.internal)(mid, 0x05) else {
+                        return status::INSUFFICIENT_RESOURCES;
+                    };
+                    self.spawned.push(mid);
+                    self.spawned.push(leaf);
+                    status::OK
+                }
+            }
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.destroyed.push(object.handle);
+        }
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::OK
+        }
+    }
+
+    let mut server: Server<4, 32> = Server::new();
+    let mut objects = InternalSpawningAlloc {
+        mode: Mode::None,
+        spawned: Vec::new(),
+        destroyed: Vec::new(),
+    };
+    let client = client(&mut server, &mut objects);
+    let mut params = [0u8; 24];
+
+    // Build a chain of depth 1..=7 (`chain[k]` is at depth `k + 1`).
+    let mut chain = Vec::new();
+    let mut parent = client;
+    for depth in 1..MAX_RESOURCE_DEPTH {
+        let mut req = Alloc {
+            root: client,
+            parent,
+            new: 0x6000 + u32::from(depth),
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut req, true, &mut params, &mut objects),
+            status::OK
+        );
+        chain.push(req.new);
+        parent = req.new;
+    }
+    let depth6 = chain[usize::from(MAX_RESOURCE_DEPTH - 3)];
+    let depth7 = chain[usize::from(MAX_RESOURCE_DEPTH - 2)];
+
+    // 1) Internal child under the outer resource:
+    //    - outer at depth 8 (parent at depth 7) -> internal child would be depth 9 -> rejected.
+    objects.mode = Mode::UnderOuter;
+    let mut over_deep_outer = Alloc {
+        root: client,
+        parent: depth7,
+        new: 0x6100,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(
+            &CALLER,
+            &mut over_deep_outer,
+            true,
+            &mut params,
+            &mut objects
+        ),
+        status::INVALID_OBJECT_PARENT
+    );
+    assert!(server.object(client, 0x6100).is_none());
+    assert!(objects.spawned.is_empty());
+
+    //    - outer at depth 7 (parent at depth 6) -> internal child at depth 8 -> accepted.
+    let mut exact_outer = Alloc {
+        root: client,
+        parent: depth6,
+        new: 0x6101,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut exact_outer, true, &mut params, &mut objects),
+        status::OK
+    );
+    let outer_child = objects.spawned.pop().expect("internal child created");
+    assert!(server.object(client, 0x6101).is_some());
+    assert!(server.object(client, outer_child).is_some());
+
+    // 2) Chained internal children (`mid` under `object.parent`, `leaf` under `mid`):
+    //    - parent at depth 7 -> `mid` depth 8, `leaf` would be depth 9 -> rejected with nothing
+    //      committed (neither outer nor `mid`).
+    objects.mode = Mode::ChainedUnderParent;
+    let count_before = server.resource_count();
+    let mut over_deep_chain = Alloc {
+        root: client,
+        parent: depth7,
+        new: 0x6200,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(
+            &CALLER,
+            &mut over_deep_chain,
+            true,
+            &mut params,
+            &mut objects
+        ),
+        status::INVALID_OBJECT_PARENT
+    );
+    assert!(server.object(client, 0x6200).is_none());
+    assert_eq!(server.resource_count(), count_before);
+    assert!(objects.spawned.is_empty());
+
+    //    - parent at depth 6 -> `mid` depth 7, `leaf` depth 8 -> accepted.
+    let mut exact_chain = Alloc {
+        root: client,
+        parent: depth6,
+        new: 0x6201,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut exact_chain, true, &mut params, &mut objects),
+        status::OK
+    );
+    assert_eq!(objects.spawned.len(), 2);
+    let mid = objects.spawned[0];
+    let leaf = objects.spawned[1];
+    assert!(server.object(client, 0x6201).is_some());
+    assert!(server.object(client, mid).is_some());
+    assert!(server.object(client, leaf).is_some());
+
+    // Client teardown destroys every internal descendant strictly before its ancestor.
+    let freed = server.free(&CALLER, client, client, &mut objects);
+    assert_eq!(freed.status, status::OK);
+    let pos = |h: u32| {
+        objects
+            .destroyed
+            .iter()
+            .position(|&x| x == h)
+            .expect("handle destroyed")
+    };
+    assert!(pos(outer_child) < pos(0x6101));
+    assert!(pos(0x6101) < pos(depth6));
+    assert!(pos(leaf) < pos(mid));
+    assert!(pos(mid) < pos(depth6));
+    assert!(pos(depth7) < pos(depth6));
+    assert!(pos(depth6) < pos(client));
+}

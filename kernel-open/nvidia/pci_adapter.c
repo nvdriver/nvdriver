@@ -63,6 +63,19 @@ static void nv_rs_pci_restore_cleared_bar_metadata(struct pci_dev *pdev, int bar
     r->end = size - 1;
 }
 
+/* Try every released PF BAR even if the first assignment fails. Check the resource
+ * tree after VF metadata restoration before deciding whether to roll back. */
+static void nv_rs_pci_reassign_moved_bars(struct pci_dev *pdev, int bar1, int bar3,
+                                          bool release_bar3)
+{
+    int rc1 = pci_assign_resource(pdev, bar1);
+    int rc3 = release_bar3 ? pci_assign_resource(pdev, bar3) : 0;
+
+    if (rc1 || rc3)
+        dev_dbg(&pdev->dev, "SR-IOV BAR reassignment returned BAR1=%d BAR3=%d (BAR3 released=%d)\n",
+                rc1, rc3, release_bar3);
+}
+
 static void nv_rs_pci_assign_rebar_resources(struct pci_dev *pdev,
                                              int bar1, const struct resource *orig_bar1,
                                              int bar3, const struct resource *orig_bar3)
@@ -931,7 +944,7 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
         int error = nv_rs_pci_quiesce_dma_locked(p);
         WRITE_ONCE(p->removed_dma_drained, !error);
         if (error)
-            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d)\n", error);
+            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d); this PCI function remains pinned, and unbind alone did not drain DMA\n", error);
     }
     mutex_unlock(&p->access);
 #ifndef NV_RS_PCI_HOST_FIXTURE
@@ -1101,9 +1114,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                             /* Reassign only this PF's moved BARs so sibling devices and
                              * unassigned VF BARs are not disturbed during shrink; restore
                              * any VF BAR metadata that pci_resize_resource() may have cleared. */
-                            (void)pci_assign_resource(pdev, bar1);
-                            if (release_bar3)
-                                (void)pci_assign_resource(pdev, bar3);
+                            nv_rs_pci_reassign_moved_bars(pdev, bar1, bar3, release_bar3);
 #ifdef CONFIG_PCI_IOV
                             nv_rs_pci_restore_cleared_vf_bars(pdev, vf_snaps);
 #endif
@@ -1138,15 +1149,10 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                                     nv_rs_pci_restore_cleared_bar_metadata(pdev, bar1, &orig_bar1);
                                     if (release_bar3)
                                         nv_rs_pci_restore_cleared_bar_metadata(pdev, bar3, &orig_bar3);
-                                    (void)pci_assign_resource(pdev, bar1);
-                                    if (release_bar3)
-                                        (void)pci_assign_resource(pdev, bar3);
                                 } else {
                                     nv_rs_pci_restore_cleared_bar_metadata(pdev, bar1, &orig_bar1);
-                                    (void)pci_assign_resource(pdev, bar1);
-                                    if (release_bar3)
-                                        (void)pci_assign_resource(pdev, bar3);
                                 }
+                                nv_rs_pci_reassign_moved_bars(pdev, bar1, bar3, release_bar3);
 #ifdef CONFIG_PCI_IOV
                                 nv_rs_pci_restore_cleared_vf_bars(pdev, vf_snaps);
 #endif
@@ -1678,7 +1684,7 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
         }
         p->devinit_dma_retained = true;
         nv_rs_pci_track_retained_dma_locked(p);
-        dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
+        dev_warn(&p->pdev->dev, "Devinit DMA retained on this PCI function; unbind this function before unloading and verify Devinit DMA cleanup complete; unbind may not drain DMA\n");
     }
     mutex_unlock(&p->access);
 }

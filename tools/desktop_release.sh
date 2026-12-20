@@ -1187,159 +1187,20 @@ nv_rs_collect_configured_devfile_args() {
     return 0
 }
 
-# Reads DeviceFile{UID,GID,Mode} from /proc/driver/nvidia/params (kernel-formatted decimal u32)
-# into NV_RS_DEVFILE_{UID,GID,MODE_OCT}. Sets NV_RS_DEVFILE_POLICY_PRESENT=1 on success.
-# If the params file is absent (e.g. CONFIG_PROC_FS=n or mock sandbox), leaves fail-closed
-# 0:0/0600 defaults with NV_RS_DEVFILE_POLICY_PRESENT=0 and returns 0. If the file exists
-# but is unreadable or malformed, fails closed (returns 1).
-nv_rs_load_devnode_policy() {
-    local params="${NV_RS_PROC_PARAMS:-/proc/driver/nvidia/params}"
-    local uid="" gid="" mode_dec="" key val
+# Reads live NVreg_DeviceFile{UID,GID,Mode} parameters from /sys/module/nvidia_rs/parameters
+# into NV_RS_DEVFILE_{UID,GID,MODE_RAW,MODE_OCT}. Sets NV_RS_DEVFILE_POLICY_PRESENT=1 when all
+# three exist and are valid decimal u32 values (rejecting the 4294967295 UID/GID sentinel).
+# Succeeds with NV_RS_DEVFILE_POLICY_PRESENT=0 when none of the three files exist (e.g. stock
+# nvidia.ko boot or an older nvidia_rs.ko predating these parameters); fails closed (returns 1)
+# if any of the three files exists while another is missing, unreadable, or invalid.
+nv_rs_load_devnode_policy_sysfs() {
+    local pdir="${NV_RS_MODULE_PARAMS_DIR:-/sys/module/nvidia_rs/parameters}"
+    local any=0 p pfile val parsed uid="" gid="" mode_dec=""
     NV_RS_DEVFILE_UID=0
     NV_RS_DEVFILE_GID=0
+    NV_RS_DEVFILE_MODE_RAW=384
     NV_RS_DEVFILE_MODE_OCT="0600"
     NV_RS_DEVFILE_POLICY_PRESENT=0
-    if [ ! -e "$params" ]; then
-        return 0
-    fi
-    if [ ! -r "$params" ]; then
-        echo "error: cannot read ${params} for device-file policy" >&2
-        return 1
-    fi
-    while IFS=: read -r key val; do
-        val="${val#"${val%%[![:space:]]*}"}"
-        val="${val%"${val##*[![:space:]]}"}"
-        case "$key" in
-            DeviceFileUID)  uid="$val" ;;
-            DeviceFileGID)  gid="$val" ;;
-            DeviceFileMode) mode_dec="$val" ;;
-        esac
-    done < "$params"
-    # Reject invalid values and the (uid_t)/(gid_t)-1 sentinel (4294967295) that GNU chown rejects.
-    if ! nv_rs_is_u32_dec "$uid" || ! nv_rs_is_u32_dec "$gid" || ! nv_rs_is_u32_dec "$mode_dec" \
-        || [ "$(( 10#$uid ))" -eq 4294967295 ] || [ "$(( 10#$gid ))" -eq 4294967295 ]; then
-        echo "error: incomplete or invalid DeviceFile policy in ${params}" >&2
-        return 1
-    fi
-    NV_RS_DEVFILE_UID="$(( 10#$uid ))"
-    NV_RS_DEVFILE_GID="$(( 10#$gid ))"
-    # Match kernel nv_rs_devnode_initial_mode masking: keep only rw bits (0666).
-    NV_RS_DEVFILE_MODE_OCT="$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")"
-    NV_RS_DEVFILE_POLICY_PRESENT=1
-}
-
-# Applies NV_RS_DEVFILE_{UID,GID,MODE_OCT} to a real character device node (never follows symlinks).
-# When created=0 (pre-existing kernel-created nvidia_rs node):
-#  - skips when procfs params are absent, mode is 0000 (udev-only), or policy is root-owned (0:0),
-#    because the kernel already created the node with nv_rs_devnode_initial_mode and udev owns any
-#    further adjustments (avoiding races or clobbering stricter administrator udev rules);
-#  - when a non-zero UID or GID policy is active, performs ownership+mode handoff ONLY on an
-#    unprovisioned initial kernel node (0:0/0600) or to recover an interrupted/failed helper handoff
-#    recorded for that exact (dev:ino) under NV_RS_HANDOFF_STATE_DIR (/run/nvidia-rs-devnode-handoff);
-#    administrator-closed 0000 nodes and custom-owned nodes are preserved untouched.
-# When created=1 (freshly mknod'd at 0000), removes the half-created node if chown/chmod fails
-# so retries never encounter a stranded 0000 inode.
-nv_rs_apply_devnode_policy() {
-    local dst="$1"
-    local created="${2:-0}"
-    local target_uid="${NV_RS_DEVFILE_UID:-0}"
-    local target_gid="${NV_RS_DEVFILE_GID:-0}"
-    local target_mode="${NV_RS_DEVFILE_MODE_OCT:-0600}"
-    local policy_present="${NV_RS_DEVFILE_POLICY_PRESENT:-0}"
-    local state_dir="${NV_RS_HANDOFF_STATE_DIR:-/run/nvidia-rs-devnode-handoff}"
-    local cur_uid cur_gid cur_mode cur_dev cur_ino cur_mode_oct marker="" marker_key="" prev_id=""
-    [ -c "$dst" ] && [ ! -L "$dst" ] || return 0
-    if [ "$created" -eq 0 ]; then
-        if [ "$policy_present" -eq 0 ] || [ "$target_mode" = "0000" ]; then
-            return 0
-        fi
-        if [ "$target_uid" -eq 0 ] && [ "$target_gid" -eq 0 ]; then
-            return 0
-        fi
-        read -r cur_uid cur_gid cur_mode cur_dev cur_ino < <(stat -c '%u %g %a %d %i' "$dst" 2>/dev/null) || return 1
-        [[ "$cur_uid" =~ ^[0-9]+$ && "$cur_gid" =~ ^[0-9]+$ && "$cur_mode" =~ ^[0-7]{1,4}$ && "$cur_dev" =~ ^[0-9]+$ && "$cur_ino" =~ ^[0-9]+$ ]] || return 1
-        cur_mode_oct="$(printf '%04o' "$(( 8#$cur_mode ))")"
-        marker_key="${dst#/}"
-        marker_key="${marker_key//\//_}"
-        marker="${state_dir}/${marker_key}"
-        if [ -r "$marker" ] && [ ! -L "$marker" ]; then
-            IFS= read -r prev_id < "$marker" || prev_id=""
-        fi
-        if [ "$cur_uid" -eq 0 ] && [ "$cur_gid" -eq 0 ] && [ "$cur_mode_oct" = "0600" ]; then
-            : # Unprovisioned initial kernel node (0:0/0600): proceed to ownership+mode handoff.
-        elif [ -n "$prev_id" ] && [ "$prev_id" = "${cur_dev}:${cur_ino}" ] && [ "$cur_mode_oct" = "0000" ]; then
-            : # Recover a helper-owned failed/interrupted handoff on this exact inode.
-        else
-            if [ -e "$marker" ] && [ ! -L "$marker" ]; then
-                rm -f "$marker" 2>/dev/null || true
-            fi
-            return 0
-        fi
-        mkdir -p -m 0700 "$state_dir" || return 1
-        [ ! -L "$state_dir" ] || return 1
-        rm -f "$marker" || return 1
-        printf '%s:%s\n' "$cur_dev" "$cur_ino" > "$marker" || return 1
-    else
-        # Newly created nodes start at 0000; if params are absent or mode is 0 (udev-only),
-        # leave root-only 0600 until udev runs.
-        if [ "$policy_present" -eq 0 ] || [ "$target_mode" = "0000" ]; then
-            target_uid=0
-            target_gid=0
-            target_mode="0600"
-        fi
-    fi
-    # Drop access before chown so there is no window where a stale mode exposes the node.
-    # Explicit || return 1 preserves fail-closed semantics even if a caller uses || true.
-    if ! chmod 0000 "$dst" \
-        || ! chown --no-dereference "${target_uid}:${target_gid}" "$dst" \
-        || ! chmod "$target_mode" "$dst"; then
-        [ "$created" -eq 1 ] && rm -f "$dst" || true
-        return 1
-    fi
-    if [ -n "$marker" ] && [ -e "$marker" ] && [ ! -L "$marker" ]; then
-        rm -f "$marker" 2>/dev/null || true
-    fi
-}
-
-# Applies the loaded kernel DeviceFile policy to every nvidia_rs control, GPU, UVM, and
-# standalone modeset character node so non-root UID/GID handoff covers all backing devices.
-nv_rs_apply_devnode_policy_all() {
-    local dev_root="${NV_RS_DEV_ROOT:-/dev}"
-    local dev base
-    [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -eq 1 ] || return 0
-    for dev in \
-        "${dev_root}/nvidiactl" \
-        "${dev_root}/nvidia"[0-9]* \
-        "${dev_root}/nvidia-rs-rmapi-ctl" \
-        "${dev_root}/nvidia-rs-rmapi-gpu"[0-9]* \
-        "${dev_root}/nvidia-rs-uvm" \
-        "${dev_root}/nvidia-rs-modeset"; do
-        base="${dev##*/}"
-        case "$base" in
-            nvidiactl|nvidia-rs-rmapi-ctl|nvidia-rs-uvm|nvidia-rs-modeset)
-                nv_rs_apply_devnode_policy "$dev" 0 || return 1
-                ;;
-            nvidia[0-9]*)
-                if [[ "$base" =~ ^nvidia[0-9]+$ ]]; then
-                    nv_rs_apply_devnode_policy "$dev" 0 || return 1
-                fi
-                ;;
-            nvidia-rs-rmapi-gpu[0-9]*)
-                if [[ "$base" =~ ^nvidia-rs-rmapi-gpu[0-9]+$ ]]; then
-                    nv_rs_apply_devnode_policy "$dev" 0 || return 1
-                fi
-                ;;
-        esac
-    done
-}
-
-# Captures live NVreg_DeviceFile{UID,GID,Mode} parameters from sysfs before unloading nvidia_rs.
-# Succeeds with empty SAVED_DEVFILE_ARGS when nvidia_rs is not loaded or predates these parameters;
-# fails closed if any of the three parameter files exists while another is missing or invalid.
-nv_rs_save_live_devfile_args() {
-    local pdir="${NV_RS_MODULE_PARAMS_DIR:-/sys/module/nvidia_rs/parameters}"
-    local any=0 p pfile val parsed
-    SAVED_DEVFILE_ARGS=()
     for p in NVreg_DeviceFileUID NVreg_DeviceFileGID NVreg_DeviceFileMode; do
         if [ -e "${pdir}/${p}" ]; then
             any=1
@@ -1363,6 +1224,158 @@ nv_rs_save_live_devfile_args() {
             echo "error: unsupported sentinel live ${p}=4294967295 in ${pfile}" >&2
             return 1
         fi
-        SAVED_DEVFILE_ARGS+=("${p}=${parsed}")
+        case "$p" in
+            NVreg_DeviceFileUID)  uid="$parsed" ;;
+            NVreg_DeviceFileGID)  gid="$parsed" ;;
+            NVreg_DeviceFileMode) mode_dec="$parsed" ;;
+        esac
     done
+    NV_RS_DEVFILE_UID="$uid"
+    NV_RS_DEVFILE_GID="$gid"
+    NV_RS_DEVFILE_MODE_RAW="$mode_dec"
+    # Match kernel nv_rs_devnode_initial_mode masking: keep only rw bits (0666).
+    NV_RS_DEVFILE_MODE_OCT="$(printf '%04o' "$(( mode_dec & 0666 ))")"
+    NV_RS_DEVFILE_POLICY_PRESENT=1
+}
+
+# Emits udev IMPORT{program} KEY=VALUE properties for nvidia_rs character devices on ACTION=="add".
+# Reads only /sys/module/nvidia_rs/parameters so stock nvidia.ko boots are untouched and events
+# firing before procfs init or under CONFIG_PROC_FS=n still see the live policy. Only emits
+# NV_RS_DEVFILE_APPLY=1 for non-root UID/GID policies with a non-zero rw mode (root-owned policies
+# already receive their initial devtmpfs mode from the kernel, and Mode=0 delegates to admin udev).
+nv_rs_udev_devnode_policy() {
+    nv_rs_load_devnode_policy_sysfs || return 1
+    if [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -ne 1 ] \
+        || [ "${NV_RS_DEVFILE_MODE_OCT}" = "0000" ]; then
+        return 0
+    fi
+    if [ "${NV_RS_DEVFILE_UID}" -eq 0 ] && [ "${NV_RS_DEVFILE_GID}" -eq 0 ]; then
+        return 0
+    fi
+    printf 'NV_RS_DEVFILE_APPLY=1\n'
+    printf 'NV_RS_DEVFILE_UID=%s\n' "${NV_RS_DEVFILE_UID}"
+    printf 'NV_RS_DEVFILE_GID=%s\n' "${NV_RS_DEVFILE_GID}"
+    printf 'NV_RS_DEVFILE_MODE=%s\n' "${NV_RS_DEVFILE_MODE_OCT}"
+}
+
+# Reads DeviceFile{UID,GID,Mode} from /proc/driver/nvidia/params (kernel-formatted decimal u32)
+# into NV_RS_DEVFILE_{UID,GID,MODE_OCT}. Sets NV_RS_DEVFILE_POLICY_PRESENT=1 on success.
+# If the params file is absent (e.g. CONFIG_PROC_FS=n), falls back to live nvidia_rs sysfs
+# parameters unless a caller explicitly pointed NV_RS_PROC_PARAMS at a missing file alone;
+# otherwise leaves fail-closed 0:0/0600 defaults with NV_RS_DEVFILE_POLICY_PRESENT=0 and returns 0.
+# If the params file exists but is unreadable or malformed, fails closed (returns 1).
+nv_rs_load_devnode_policy() {
+    local params="${NV_RS_PROC_PARAMS:-/proc/driver/nvidia/params}"
+    local uid="" gid="" mode_dec="" key val
+    NV_RS_DEVFILE_UID=0
+    NV_RS_DEVFILE_GID=0
+    NV_RS_DEVFILE_MODE_RAW=384
+    NV_RS_DEVFILE_MODE_OCT="0600"
+    NV_RS_DEVFILE_POLICY_PRESENT=0
+    if [ ! -e "$params" ]; then
+        if [ -z "${NV_RS_PROC_PARAMS:-}" ] || [ -n "${NV_RS_MODULE_PARAMS_DIR:-}" ]; then
+            nv_rs_load_devnode_policy_sysfs || return 1
+        fi
+        return 0
+    fi
+    if [ ! -r "$params" ]; then
+        echo "error: cannot read ${params} for device-file policy" >&2
+        return 1
+    fi
+    while IFS=: read -r key val; do
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        case "$key" in
+            DeviceFileUID)  uid="$val" ;;
+            DeviceFileGID)  gid="$val" ;;
+            DeviceFileMode) mode_dec="$val" ;;
+        esac
+    done < "$params"
+    # Reject invalid values and the (uid_t)/(gid_t)-1 sentinel (4294967295) that GNU chown rejects.
+    if ! nv_rs_is_u32_dec "$uid" || ! nv_rs_is_u32_dec "$gid" || ! nv_rs_is_u32_dec "$mode_dec" \
+        || [ "$(( 10#$uid ))" -eq 4294967295 ] || [ "$(( 10#$gid ))" -eq 4294967295 ]; then
+        echo "error: incomplete or invalid DeviceFile policy in ${params}" >&2
+        return 1
+    fi
+    NV_RS_DEVFILE_UID="$(( 10#$uid ))"
+    NV_RS_DEVFILE_GID="$(( 10#$gid ))"
+    NV_RS_DEVFILE_MODE_RAW="$(( 10#$mode_dec ))"
+    # Match kernel nv_rs_devnode_initial_mode masking: keep only rw bits (0666).
+    NV_RS_DEVFILE_MODE_OCT="$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")"
+    NV_RS_DEVFILE_POLICY_PRESENT=1
+}
+
+# Applies NV_RS_DEVFILE_{UID,GID,MODE_OCT} to a freshly mknod'd character device node created at
+# mode 0000 by the caller (never follows symlinks). Removes the half-created node if chown/chmod
+# fails so callers never leave a stranded 0000 inode behind. Kernel-created nvidia_rs nodes are
+# provisioned on ACTION=="add" by udev (72-nvidia-rs.rules + nvidia-rs-devnode-policy), never
+# mutated imperatively here.
+nv_rs_apply_devnode_policy() {
+    local dst="$1"
+    local target_uid="${NV_RS_DEVFILE_UID:-0}"
+    local target_gid="${NV_RS_DEVFILE_GID:-0}"
+    local target_mode="${NV_RS_DEVFILE_MODE_OCT:-0600}"
+    local policy_present="${NV_RS_DEVFILE_POLICY_PRESENT:-0}"
+    [ -c "$dst" ] && [ ! -L "$dst" ] || return 0
+    # Newly created nodes start at 0000; if policy is absent or mode is 0 (udev-only),
+    # leave root-only 0600 until an administrator or udev rule adjusts it.
+    if [ "$policy_present" -eq 0 ] || [ "$target_mode" = "0000" ]; then
+        target_uid=0
+        target_gid=0
+        target_mode="0600"
+    fi
+    # Drop access before chown so there is no window where a stale mode exposes the node.
+    # Explicit || return 1 preserves fail-closed semantics even if a caller uses || true.
+    if ! chmod 0000 "$dst" \
+        || ! chown --no-dereference "${target_uid}:${target_gid}" "$dst" \
+        || ! chmod "$target_mode" "$dst"; then
+        rm -f "$dst" 2>/dev/null || true
+        return 1
+    fi
+}
+
+# Captures live NVreg_DeviceFile{UID,GID,Mode} parameters from sysfs before unloading nvidia_rs.
+# Succeeds with empty SAVED_DEVFILE_ARGS when nvidia_rs is not loaded or predates these parameters;
+# fails closed if any of the three parameter files exists while another is missing or invalid.
+nv_rs_save_live_devfile_args() {
+    SAVED_DEVFILE_ARGS=()
+    nv_rs_load_devnode_policy_sysfs || return 1
+    if [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -eq 1 ]; then
+        SAVED_DEVFILE_ARGS=(
+            "NVreg_DeviceFileUID=${NV_RS_DEVFILE_UID}"
+            "NVreg_DeviceFileGID=${NV_RS_DEVFILE_GID}"
+            "NVreg_DeviceFileMode=${NV_RS_DEVFILE_MODE_RAW}"
+        )
+    fi
+}
+
+# Checks whether staged replacement KO declares NVreg_DeviceFile{UID,GID,Mode} before teardown.
+# If KO predates those parameters:
+#  - when SAVED_DEVFILE_ARGS holds only stock defaults (0:0:438), clears SAVED_DEVFILE_ARGS so a
+#    compatible older replacement loads cleanly without unknown-parameter errors;
+#  - when a non-default live policy is active, refuses the reload before stopping the display
+#    manager so the policy is never silently weakened and teardown does not fail mid-reload.
+nv_rs_filter_saved_devfile_args() {
+    local ko="$1" parms="" p missing=0
+    [ "${#SAVED_DEVFILE_ARGS[@]}" -gt 0 ] || return 0
+    parms="$(modinfo -F parm "$ko" 2>/dev/null)" || {
+        echo "error: cannot inspect module parameters of ${ko} via modinfo" >&2
+        return 1
+    }
+    for p in NVreg_DeviceFileUID NVreg_DeviceFileGID NVreg_DeviceFileMode; do
+        if ! printf '%s\n' "$parms" | grep -qE "^${p}(:|$)"; then
+            missing=1
+            break
+        fi
+    done
+    [ "$missing" -eq 0 ] || {
+        if [ "${SAVED_DEVFILE_ARGS[0]:-}" = "NVreg_DeviceFileUID=0" ] \
+            && [ "${SAVED_DEVFILE_ARGS[1]:-}" = "NVreg_DeviceFileGID=0" ] \
+            && [ "${SAVED_DEVFILE_ARGS[2]:-}" = "NVreg_DeviceFileMode=438" ]; then
+            SAVED_DEVFILE_ARGS=()
+            return 0
+        fi
+        echo "error: staged ${ko} does not support NVreg_DeviceFile* parameters required to preserve live policy (${SAVED_DEVFILE_ARGS[*]})" >&2
+        return 1
+    }
 }
