@@ -2120,14 +2120,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    /// Whether the pending-free list of a whole-client free holds every resource of `client`. It holds each at most
+    /// once and only resources of `client` (dependants are the client's own), so the counts tell.
+    fn lists_every_resource_of(&self, client: u32) -> bool {
+        self.resources
+            .iter()
+            .flatten()
+            .filter(|resource| resource.client == client)
+            .count()
+            == self.order.len()
+    }
+
     fn free_client<O: Objects>(&mut self, client_slot: usize, objects: &mut O) {
         let client = self.clients[client_slot].expect("client slot is live");
         // The list has room for every resource (`alloc_resource_slot`). What the walk's depth limit left out lies below
-        // a listed resource, so it goes first, children first; the sweep after the list destroys anything left.
+        // a listed resource, so it goes first, children first; the sweep after the list destroys anything left. A list
+        // that holds every resource of the client (the usual case) leaves nothing for either: the listed free destroys
+        // all of it, so neither searches the table.
         self.build_free_order(client.handle, None, objects);
-        self.destroy_unlisted(client.handle, true, objects);
+        let complete = self.lists_every_resource_of(client.handle);
+        if !complete {
+            self.destroy_unlisted(client.handle, true, objects);
+        }
         self.destroy_listed(None, objects);
-        self.destroy_unlisted(client.handle, false, objects);
+        if !complete {
+            self.destroy_unlisted(client.handle, false, objects);
+        }
         objects.destruct(&ObjectRef {
             client: client.handle,
             handle: client.handle,
@@ -2148,18 +2166,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// the first one that keeps a child or is listed. A resource whose children are counted but cannot be found is
     /// left by that pass; those go afterwards, leaves first.
     fn destroy_unlisted<O: Objects>(&mut self, client: u32, unlisted_only: bool, objects: &mut O) {
-        // the list holds every resource of the client: nothing was left out (the usual case, without a search)
-        if unlisted_only
-            && self
-                .resources
-                .iter()
-                .flatten()
-                .filter(|resource| resource.client == client)
-                .count()
-                == self.order.len()
-        {
-            return;
-        }
         for start in 0..self.resources.len() {
             let mut next = Some(start);
             while let Some(slot) = next {
