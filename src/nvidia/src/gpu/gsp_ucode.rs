@@ -34,17 +34,27 @@ pub struct GspBootUcode {
     pub version: u32,
 }
 
-/// The GSP-FMC of GB202..GB207, as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
+/// The GSP-FMC of GB202..GB207 (R580), as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
 pub const FMC_GB202_FIRMWARE: &str = "nvidia/gb202/gsp/fmc-580.bin";
 /// The RSA-3K GSP-FMC of GB20B/GB20C (DGX Spark GB10).
 pub const FMC_GB20B_FIRMWARE: &str = "nvidia/gb20b/gsp/fmc-580.bin";
 /// Optional GB20B-specific RISC-V bootloader path (falls back to `bootloader_firmware_name`).
 pub const BOOTLOADER_GB20B_FIRMWARE: &str = "nvidia/gb20b/gsp/bootloader-580.bin";
+/// The GSP-FMC of GB202..GB207 (R620 `620.85.02`), as
+/// `tools/extract_gsp_boot_ucode.py --chip gb202 --suffix 620.85.02` writes it.
+pub const FMC_GB202_FIRMWARE_620: &str = "nvidia/gb202/gsp/fmc-620.85.02.bin";
+/// The RISC-V bootloader of GB202..GB207 (R620 `620.85.02`).
+pub const BOOTLOADER_GB202_FIRMWARE_620: &str = "nvidia/gb202/gsp/bootloader-620.85.02.bin";
 
-/// Returns the external `fmc-580.bin` path for families that boot GSP-FMC via `COTv2`.
-pub const fn fmc_firmware_name(family: GspFirmwareChipFamily) -> Option<&'static str> {
+/// Returns the external GSP-FMC path for families that boot GSP-FMC via `COTv2`; `gmc` selects the
+/// R620 `620.85.02` GB202 FMC under a GMCAPI profile.
+pub const fn fmc_firmware_name(family: GspFirmwareChipFamily, gmc: bool) -> Option<&'static str> {
     match family {
-        GspFirmwareChipFamily::Gb20x => Some(FMC_GB202_FIRMWARE),
+        GspFirmwareChipFamily::Gb20x => Some(if gmc {
+            FMC_GB202_FIRMWARE_620
+        } else {
+            FMC_GB202_FIRMWARE
+        }),
         GspFirmwareChipFamily::Gb20y => Some(FMC_GB20B_FIRMWARE),
         _ => None,
     }
@@ -177,6 +187,24 @@ pub const fn bootloader_firmware_name(family: GspFirmwareChipFamily) -> &'static
         GspFirmwareChipFamily::Gb20x => "nvidia/gb202/gsp/bootloader-580.bin",
         GspFirmwareChipFamily::Gb20y => BOOTLOADER_GB20B_FIRMWARE,
         GspFirmwareChipFamily::Null => "",
+    }
+}
+
+/// Firmware filename for external `request_firmware` loading of `gsp_rm_boot`, selecting the
+/// `620.85.02` GB202 bootloader when booting Blackwell under a GMCAPI (`gmc == true`) profile.
+pub const fn bootloader_firmware_name_for(
+    family: GspFirmwareChipFamily,
+    gmc: bool,
+) -> &'static str {
+    if gmc
+        && matches!(
+            family,
+            GspFirmwareChipFamily::Gb20x | GspFirmwareChipFamily::Gb20y
+        )
+    {
+        BOOTLOADER_GB202_FIRMWARE_620
+    } else {
+        bootloader_firmware_name(family)
     }
 }
 
@@ -325,13 +353,13 @@ mod tests {
     #[test]
     fn fmc_firmware_name_maps_gb20x_and_gb20y() {
         assert_eq!(
-            fmc_firmware_name(GspFirmwareChipFamily::Gb20x),
+            fmc_firmware_name(GspFirmwareChipFamily::Gb20x, false),
             Some(FMC_GB202_FIRMWARE)
         );
         assert_eq!(
-            fmc_firmware_name(GspFirmwareChipFamily::Gb20y),
+            fmc_firmware_name(GspFirmwareChipFamily::Gb20y, false),
             Some(FMC_GB20B_FIRMWARE)
         );
-        assert_eq!(fmc_firmware_name(GspFirmwareChipFamily::Ad10x), None);
+        assert_eq!(fmc_firmware_name(GspFirmwareChipFamily::Ad10x, false), None);
     }
 }

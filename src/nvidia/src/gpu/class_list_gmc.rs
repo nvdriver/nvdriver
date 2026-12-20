@@ -42,8 +42,9 @@ pub enum Eng {
     /// `OBJFIFO` 0xb02365: `mov $1` arm, always supported [A].
     Fifo,
     /// `OBJSEC2` 0x28c408: bit 17 of RM engine caps word 1 (`RM_ENGINE_TYPE_SEC2`) [A], i.e. the static info's
-    /// `NV2080_ENGINE_TYPE_SEC2` bit [S].
-    Sec2,
+    /// `NV2080_ENGINE_TYPE_SEC2` bit [S]. `ENG_SEC2` (`HOPPER_SEC2_WORK_LAUNCH_A` on GB20x+, checked against
+    /// `RM_ENGINE_TYPE_SEC2` caps in `ogkm-620.85.02` `gpu.c:7018-7020`).
+    Sec2(u32),
     /// `Gsp` 0xda3de4, `OBJVMMU` 0xdf8918: no arm, default branch with `bCheckEngineOrder` FALSE: not supported [A].
     Gsp,
     Vmmu,
@@ -74,8 +75,6 @@ impl ReportedEngine {
 pub const GRID_DISPLAYLESS: u32 = 0xa083;
 /// `NV2080_ENGINE_TYPE_GR0`.
 const GR0: u32 = 1;
-/// `NV2080_ENGINE_TYPE_SEC2`.
-const SEC2: u32 = 0x26;
 /// The class of the 580.178.04 AD10x database's `Pmu` row (`_nv042134rm` looks for it in GSP-RM's list).
 pub const PMU_CLASS: u32 = 0x85b6;
 /// `NV0080_CTRL_GPU_CLASSLIST_MAX_SIZE`.
@@ -141,10 +140,9 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
         | Eng::KernelDisplay
         | Eng::Fifo => true,
         Eng::HdaCodec | Eng::Gsp | Eng::Vmmu | Eng::Pmu => false,
-        Eng::Sec2 => ReportedEngine::Caps(SEC2).present(engines),
         Eng::Gr(t) => t == GR0 || ReportedEngine::Fifo(t).present(engines),
         Eng::Ce(t) => ReportedEngine::Fifo(t).present(engines),
-        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) => {
+        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) | Eng::Sec2(t) => {
             ReportedEngine::Caps(t).present(engines)
         }
         Eng::Reported(report) => report.present(engines),
@@ -249,7 +247,11 @@ pub fn chip_db(
 /// Exact chips whose existing local class-list route is retained. This
 /// records dispatch policy, not a physical qualification certificate. New
 /// entries require review of class/report semantics and normal validation.
-pub const LOCAL_CLASS_CHIPS: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
+/// - `0x192..=0x197`: Ada Lovelace (`AD102`, `AD103`, `AD104`, `AD106`, `AD107`)
+/// - `0x1b2..=0x1b7`: Blackwell GeForce/RTX PRO (`GB202`, `GB203`, `GB205`, `GB206`, `GB207`)
+pub const LOCAL_CLASS_CHIPS: &[u32] = &[
+    0x192, 0x193, 0x194, 0x196, 0x197, 0x1b2, 0x1b3, 0x1b5, 0x1b6, 0x1b7,
+];
 
 /// Metadata and dispatch permission are intentionally separate. The caller
 /// supplies the reviewed allowlist; no chip is admitted by metadata alone.
@@ -300,7 +302,8 @@ pub fn ad10x_db_580(implementation: u32) -> Option<&'static [(u32, Eng)]> {
 /// fails and GSP-RM's class list is kept ([O] AD106M; per-chip membership of the other AD10x implementations is the
 /// shared database's, not separately observed).
 pub fn ad10x_580_has_sec2(implementation: u32) -> bool {
-    ad10x_db_580(implementation).is_some_and(|db| db.iter().any(|&(_, e)| matches!(e, Eng::Sec2)))
+    ad10x_db_580(implementation)
+        .is_some_and(|db| db.iter().any(|&(_, e)| matches!(e, Eng::Sec2(_))))
 }
 #[cfg(test)]
 #[path = "class_list_gmc_tests.rs"]
