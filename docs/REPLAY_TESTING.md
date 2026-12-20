@@ -24,10 +24,12 @@ out, confirm that its surviving workload has exited before retrying; never
 remove or replace the lock file to force progress.
 
 Completed run directories are retained because they contain unmasked payloads
-and machine identifiers.  After payload coverage, review, and any baseline
-acceptance are complete and disposal is explicitly approved, the operator may
-remove a completed run directory individually.  Preserve failed runs and runs
-still under review.  Never remove `captures/ours/.replay.lock`.
+and machine identifiers.  Live replay prints its `replay.XXXXXX` directory;
+direct captures print their private `.capture-run.*` evidence directory.  After
+payload coverage, review, and any baseline acceptance are complete and disposal
+is explicitly approved, the operator may remove a completed run directory
+individually.  Preserve failed runs and runs still under review.  Never remove
+`captures/ours/.replay.lock` or the user-private destination-lock directory.
 
 ## Compare saved recordings offline
 
@@ -93,10 +95,19 @@ python3 tools/ioctl_capture/replay_diff.py diff \
   --baseline captures/baseline/cuda-basic.json --update-baseline
 ```
 
+`diff --json-report` uses the same strict destination policy as a baseline
+update: the immediate parent directory must be owned by the updater and must
+not be group/world-writable, and an existing report must be a regular,
+singly linked, updater-owned file without group/other write access.  Use a
+user-owned private directory such as `captures/reports/`, not a shared output
+directory.
+
 `--require-verdict` derives the companion `.verdict` path from the selected
-candidate and refuses a missing, empty, or failed verdict before comparison or
-baseline acceptance.  This keeps retained partial evidence ineligible for
-ordinary baseline approval.
+candidate and refuses a missing, empty, failed, or digest-mismatched verdict
+before comparison or baseline acceptance.  The comparator reads the candidate
+bytes once and verifies the digest recorded in that verdict, so a concurrent
+recapture cannot pair one run's verdict with another run's transcript.  This
+keeps retained partial evidence ineligible for ordinary baseline approval.
 
 Updating a baseline accepts the current differences and leaves the golden
 unchanged. The comparator checks the normalized ioctl sequence and statuses.
@@ -111,11 +122,27 @@ legacy entries are not matched exactly as stored.
 ## Protect raw captures
 
 Raw JSONL files contain unmasked RM payloads and machine-specific identifiers,
-including the GPU UUID.  `capture_stock.sh run` now applies `umask 077` and
-creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
-`0600`; this also tightens the mode of existing files.  `NV_CAPTURE_ROOT`
-lets one invocation use a private artifact root.  The preload library is
-always compiled into a unique mode-`0700` run directory under this checkout's
+including the GPU UUID.  `capture_stock.sh run` applies `umask 077` and
+publishes its raw JSONL, stdout, stderr, and verdict as mode-`0600` files; it
+also tightens the mode of existing final artifacts.  `NV_CAPTURE_ROOT` lets one
+invocation use a private artifact root.  Each direct capture first writes to a
+unique mode-`0700` `.capture-run.*` directory under that root and publishes a
+copy of the staged snapshot; a late descendant can therefore modify only its
+private staged evidence, not a successor's final transcript.  Shim records carry
+a random run identifier, so the transcript digest binds the verdict to one
+capture attempt rather than merely to repeatable bytes.  Run-owned outstanding
+markers survive `exec` and prevent a successor from acknowledging a writer
+whose ioctl was admitted but not recorded.  Before the workload starts, the
+wrapper replaces any previous success verdict with a `capture=failed` verdict;
+it refuses to launch if that invalidation cannot be published.  The replay
+comparator takes the same destination lock while reading a digest-bound
+verdict and candidate, so it cannot combine an old receipt with new bytes.
+The transcript, diagnostics, and final verdict are published through one
+pinned output-directory identity; replacing that directory makes publication
+fail rather than install a verdict beside a different transcript.  The private run
+directory contains the per-writer status records, failure channel, and fork
+records and is retained with the raw evidence.  The preload library is always
+compiled into a separate unique mode-`0700` directory under this checkout's
 trusted `captures/.build` tree and removed after the capture; it is never built
 under the operator-selected artifact root.  Consequently an artifact root may
 contain whitespace, colons, or dollar signs.  The checkout's own build path
@@ -124,17 +151,29 @@ colons and expands loader tokens such as `$ORIGIN`, `$LIB`, and `$PLATFORM`.
 `replay_live.sh` uses the artifact-root control for its run-specific candidate
 captures.
 
-For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
-set `umask 077` **before** either workload starts, then direct both
-recordings into that directory.  The shim creates or appends to the output
-file under the active umask, so the raw payload is protected from creation
-onward.
+Direct captures use a canonical-destination lock in a user-private common
+runtime directory, so two checkouts cannot publish the same final transcript
+concurrently.  The capture root and its directory chain are validated before
+artifact modes or staged files are changed: the chain must not contain
+symlinks, each directory must be owned by the invoking user or root, and it
+must not be group/world-writable (a root-owned sticky directory such as
+`/tmp` is allowed).  The lock covers staging, workload execution, snapshot
+verification, and final publication.  The workload launcher exports the actual
+run-level failure and fork descriptor numbers as `NV_CAPTURE_FAILURE_FD` and
+`NV_CAPTURE_FORK_FD`; a captured workload must not close or reuse those
+descriptors.  Any failure-channel record, missing or
+mismatched writer completion, surviving descendant, or published-digest
+mismatch makes `capture=complete` ineligible.
 
-Run this preparation block before any driver swap, whichever capture workflow
-you choose.  It validates the private directory, compiles the shim, validates
-the bounded timeout and optional elevation command, and pre-creates both
-output files as invoking-user-owned mode-`0600` files.  A preparation failure
-therefore cannot leave the stock driver loaded:
+The supervised `capture_stock.sh run` helper is the only supported capture
+workflow.  It creates each artifact in the private root, compiles the shim in
+a separate private build directory, tracks the complete descendant tree, and
+publishes mode-`0600` snapshots.  Do not launch the shim directly with
+`LD_PRELOAD` or restore the driver from an untracked `timeout` workload.
+
+Run this preparation block before any driver swap.  It validates the private
+directory, the bounded timeout, and the optional elevation command.  A
+preparation failure therefore cannot leave the stock driver loaded:
 
 ```sh
 umask 077
@@ -145,9 +184,6 @@ if [ -z "$raw_dir" ] || [ ! -d "$raw_dir" ]; then
 fi
 chmod 700 "$raw_dir" || exit 1
 printf 'private raw-capture directory: %s\n' "$raw_dir"
-gcc -shared -fPIC -O1 -pthread \
-  -o "$raw_dir/nv_ioctl_capture.so" \
-  tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 1
 
 capture_timeout_s=${CAPTURE_TIMEOUT:-120}
 case "$capture_timeout_s" in
@@ -177,38 +213,28 @@ if [ -n "${CAPTURE_SUDO:-}" ]; then
     exit 1
   }
 fi
-: > "$raw_dir/cuda-basic.jsonl" || exit 1
-: > "$raw_dir/ours.jsonl" || exit 1
-: > "$raw_dir/stock.stdout" || exit 1
-: > "$raw_dir/stock.stderr" || exit 1
-: > "$raw_dir/candidate.stdout" || exit 1
-: > "$raw_dir/candidate.stderr" || exit 1
-chmod 600 "$raw_dir"/* || exit 1
 ```
 
-The direct workflow requires the user's explicit approval and the approved
+The supervised workflow requires the user's explicit approval and the approved
 driver swap/restore procedure described under **Re-recording** below.  After
 preparation, export the approved `NV_RS_CAPTURE_BDF` and use
 `capture_stock.sh swap` to put the stock driver in place.  Keep that exported
-variable set through the restore step.  Then run this capture block.  It
-verifies the
-active driver before each capture, restores `nvidia_rs` between them, bounds
-both workloads, checks their exit statuses, and retains the private
-recordings on failure.  `CAPTURE_SUDO` is applied to both runs so development
-mode's root-only nodes remain accessible; because the output files already
-exist and are owned by the invoking user, an elevated capture does not make
-them root-owned.  If `NV_CAPTURE_LIBRARY_PATH` is set, it must name a trusted
-directory; the capture function applies it inside the elevated workload just
-as `capture_stock.sh` does.
+variable set through the restore step.  The helper blocks below verify the
+active driver before each capture, restore `nvidia_rs` between them, bound
+both workloads, check their exit statuses, and retain the private recordings
+on failure.  `CAPTURE_SUDO` is applied to both runs so development mode's
+root-only nodes remain accessible.  If `NV_CAPTURE_LIBRARY_PATH` is set, it
+must name a trusted directory; the helper applies it inside the elevated
+workload.
 
 Both runs set `NV_CAPTURE_PCI_BUS_ID=$NV_RS_CAPTURE_BDF`.  In that mode
 `cuda_basic.py` selects the device with `cuDeviceGetByPCIBusId`, verifies the
 selected PCI bus ID, and writes `selected_pci_bus_id=...` to its private stdout
-log.  The direct workflow verifies that line before accepting either capture.
-This pinned mode changes the CUDA API call sequence relative to the committed
-golden's historical `cuDeviceGet(0)` path, so compare the two direct captures
-with each other (or regenerate the golden from this stock capture), not with
-the committed golden.
+log.  The supervised workflow verifies that line before accepting either
+capture.  This pinned mode changes the CUDA API call sequence relative to the
+committed golden's historical `cuDeviceGet(0)` path, so compare the two helper
+captures with each other (or regenerate the golden from this stock capture),
+not with the committed golden.
 
 If `capture_stock.sh swap` fails, distinguish a preflight refusal from a
 partial or timed-out swap.  Invalid-BDF, missing-stock-module, and
@@ -229,76 +255,9 @@ Do not resume the capture until restore has completed and the active driver
 has been verified.  The private recordings remain in `$raw_dir` for
 diagnosis.
 
-```sh
-run_cuda_capture() { # output stdout stderr workload...
-  output=$1
-  stdout=$2
-  stderr=$3
-  shift 3
-  if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
-    # Apply the trusted library path inside the elevated workload, as
-    # capture_stock.sh does.
-    set -- bash -p -c \
-      'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' \
-      _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
-  fi
-  ${CAPTURE_SUDO:-} env \
-    NV_CAPTURE_OUT="$output" \
-    NV_CAPTURE_PCI_BUS_ID="$NV_RS_CAPTURE_BDF" \
-    LD_PRELOAD="$raw_dir/nv_ioctl_capture.so" \
-    timeout -k 5 -- "$capture_timeout_s" \
-    "$@" > "$stdout" 2> "$stderr"
-}
-
-# The approved swap must already have put the stock driver in place.
-stock_driver_status=0
-check_driver nvidia nvidia_rs || stock_driver_status=$?
-if [ "$stock_driver_status" -ne 0 ]; then
-  restore_status=0
-  sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
-  echo "stock driver verification failed (restore_status=$restore_status); raw captures retained in $raw_dir" >&2
-  exit 1
-fi
-stock_status=0
-run_cuda_capture \
-  "$raw_dir/cuda-basic.jsonl" "$raw_dir/stock.stdout" "$raw_dir/stock.stderr" \
-  python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
-stock_mode_status=0
-chmod 600 "$raw_dir/cuda-basic.jsonl" || stock_mode_status=$?
-stock_bdf_status=0
-grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
-  "$raw_dir/stock.stdout" || stock_bdf_status=$?
-
-# Always attempt the restore, including after a workload timeout.
-restore_status=0
-sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
-if [ "$stock_status" -ne 0 ] || [ "$stock_mode_status" -ne 0 ] || \
-   [ "$stock_bdf_status" -ne 0 ] || [ "$restore_status" -ne 0 ]; then
-  echo "stock capture or restore failed; retaining $raw_dir" >&2
-  exit 1
-fi
-
-candidate_driver_status=0
-check_driver nvidia_rs nvidia || candidate_driver_status=$?
-if [ "$candidate_driver_status" -ne 0 ]; then
-  echo "candidate driver verification failed; raw captures retained in $raw_dir" >&2
-  exit 1
-fi
-candidate_status=0
-run_cuda_capture \
-  "$raw_dir/ours.jsonl" "$raw_dir/candidate.stdout" "$raw_dir/candidate.stderr" \
-  python3 tools/ioctl_capture/cuda_basic.py || candidate_status=$?
-candidate_mode_status=0
-chmod 600 "$raw_dir/ours.jsonl" || candidate_mode_status=$?
-candidate_bdf_status=0
-grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
-  "$raw_dir/candidate.stdout" || candidate_bdf_status=$?
-if [ "$candidate_status" -ne 0 ] || [ "$candidate_mode_status" -ne 0 ] || \
-   [ "$candidate_bdf_status" -ne 0 ]; then
-  echo "candidate capture failed; retaining $raw_dir" >&2
-  exit 1
-fi
-```
+Do not replace the supervised helper blocks below with a direct `LD_PRELOAD`
+launch.  A plain `timeout` process does not prove that descendants which leave
+its process group have exited, so it cannot safely gate a driver restore.
 
 For helper-created pinned captures, do not stage shared `captures/stock` and
 `captures/ours` files after the fact: moving the transcript and its
@@ -323,25 +282,46 @@ if ! check_driver nvidia nvidia_rs; then
   exit 1
 fi
 stock_status=0
+stock_descendant=0
+stock_wrapper_log=$raw_dir/stock-wrapper.stderr
 CAPTURE_SUDO="${CAPTURE_SUDO:-}" \
 CAPTURE_TIMEOUT="$capture_timeout_s" \
 NV_CAPTURE_LIBRARY_PATH="${NV_CAPTURE_LIBRARY_PATH:-}" \
 NV_CAPTURE_ROOT="$raw_dir" \
   sh tools/ioctl_capture/capture_stock.sh run cuda-basic -- \
-  python3 tools/ioctl_capture/cuda_basic.py || stock_status=$?
+  python3 tools/ioctl_capture/cuda_basic.py \
+  2>"$stock_wrapper_log" || stock_status=$?
+stock_run_dir=$(sed -n 's/^capture run evidence: //p' "$stock_wrapper_log" | tail -n 1)
+if grep -Eq "capture workload left a descendant running|capture could not prove that a recorded descendant exited|capture could not prove that every forked writer registered|capture workload process group is still running|capture could not prove that the workload process group exited|capture could not prove that all workload descendants exited" "$stock_wrapper_log"; then
+  stock_descendant=1
+  echo "stock capture descendant state is unresolved; do not restore yet. Recorded PIDs are in $stock_run_dir/forks, and the supervisor status is in $stock_run_dir/descendants. Confirm that the entire workload stopped, then set stock_descendant=0 and run the restore block below." >&2
+fi
 if [ "$stock_status" -eq 124 ] || [ "$stock_status" -ge 128 ]; then
-  echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then run the restore block below." >&2
+  stock_descendant=1
+  echo "stock capture ended by timeout or signal; do not restore yet. Confirm that no workload process survived, then set stock_descendant=0 and run the restore block below." >&2
 fi
 ```
 
-After the stock capture returns without a timeout or signal termination, run
-the restore and candidate block immediately.  After status 124 or any
-signal-derived status (including 137), first confirm that the workload
-exited; only then run that block.  It restores and verifies
+After the stock capture returns without a timeout, signal termination, or a
+reported surviving descendant, run the restore and candidate block immediately.
+The capture supervisor remains in the timeout-supervised process group and
+waits for the workload tree, including children that create a separate process
+group.  It records `exited` in the run directory only after every descendant
+has exited; a missing or unresolved status fails closed.
+
+After status 124, any signal-derived status (including 137), or the explicit
+descendant diagnostic, first confirm that the workload exited while keeping
+this same shell, with `stock_status`, `raw_dir`, and `check_driver` still
+available.  After confirming the descendant exited, set `stock_descendant=0`
+and rerun the restore block; it refuses to restore while that flag remains 1.
+The block restores and verifies
 `nvidia_rs` before the candidate capture and retains the private artifacts on
 failure:
 
 ```sh
+if [ "$stock_descendant" -ne 0 ]; then
+  echo "refusing to restore while a stock capture descendant may still be running" >&2
+else
 restore_status=0
 sh tools/ioctl_capture/capture_stock.sh restore || restore_status=$?
 if [ "$stock_status" -ne 0 ] || [ "$restore_status" -ne 0 ]; then
@@ -367,6 +347,7 @@ grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
   "$raw_dir/cuda-basic.stdout" || exit 1
 grep -Fqx "selected_pci_bus_id=$NV_RS_CAPTURE_BDF" \
   "$raw_dir/ours.stdout" || exit 1
+fi
 ```
 
 The helper preserves `NV_CAPTURE_PCI_BUS_ID` through `CAPTURE_SUDO` and keeps
@@ -703,9 +684,26 @@ The comparison does not validate GPU execution or memory contents.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `$NV_CAPTURE_ROOT/NAME.jsonl`, default root `captures/`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   The preload library is built under the checkout's trusted `captures/.build` tree, never under the selected artifact root.
+  Each invocation stages into a unique private run directory.  Actual capture
+  writers atomically publish per-instance `status.started.PID.INSTANCE` and
+  `status.done.PID.INSTANCE` records there; forked or exec-replaced writers
+  register a distinct instance before their first transcript write.  An exec
+  handoff carries the pending instance and outstanding-ioctl count, so a
+  normal final exit can acknowledge only an instance whose records were
+  already flushed.  The timeout supervisor does not load the shim.  The
+  run-level failure and fork channels are opened inside the optional elevated
+  context.  The verdict records `capture=complete` only when every registered
+  writer completed, every forked descendant exited, the failure channel is
+  empty, and the published copy matches the staged SHA-256 digest and record
+  count.  Direct captures to one destination are serialized across the whole
+  staging, workload, verification, and publication span, including across
+  separate checkouts.
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
+- `tools/ioctl_capture/capture_fs.py`: validates the capture directory chain, opens
+  the run-level channels through a directory descriptor, and publishes copied
+  snapshots through mode-`0600` descriptor-relative renames.
 - `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
-  `diff` aligns a candidate with it step by step and gates on a baseline.
+  `diff` aligns a candidate with it step by step, can require a digest-bound companion verdict, and gates on a baseline.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.
 - `captures/golden/stock-620.73.04.json`, `controls.tsv`: normalised transcript and the control set.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
@@ -713,7 +711,21 @@ The comparison does not validate GPU execution or memory contents.
 - `captures/baseline/*.json`: divergences of the candidate driver you accept, written locally by
   `replay_live.sh --update` or `replay_diff.py diff --update-baseline` (not committed).
   Ordinary comparisons report new and resolved divergences without rewriting the baseline;
-  an explicit update can add or remove accepted divergences.
+  an explicit update can add or remove accepted divergences.  A proposal is
+  staged in a private mode-`0700` directory and remains mode `000` with no
+  access ACL until the displaced entry's inode and ACL have been verified.
+  A successful publication then restores the exact predecessor owner, group,
+  mode, and access ACL.  If the destination changed concurrently, publication
+  fails without an automatic rollback exchange: the live proposal can remain
+  inaccessible and the displaced version is retained under the reported
+  `.nv-rs-stage.*/proposal` recovery path.  Inspect that recovery file and the
+  live directory entry before retrying; do not assume the previous baseline
+  was restored automatically.  The destination directory must be owned by the
+  updater and must not be group- or world-writable.  A diff JSON output or
+  baseline must be a regular, singly linked file owned by the updater;
+  symlinks and hard links are rejected.  Group/other write bits and named
+  POSIX ACL writers are rejected.  A JSON report that aliases the baseline is
+  rejected before either output is written.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.
