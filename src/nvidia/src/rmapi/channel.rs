@@ -826,8 +826,8 @@ pub trait Engine {
     }
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
-    /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
-    /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
+    /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` -> `_nv018646rm` /
+    /// `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
     /// Returns `Some((peer_id_a, peer_id_b))` when hardware mailbox setup succeeded.
     fn p2p_mailbox_setup(
         &mut self,
@@ -839,6 +839,12 @@ pub trait Engine {
         _bar1_b: u64,
     ) -> Option<(u8, u8)> {
         None
+    }
+
+    /// True when a cross-GPU P2P object must fail if [`Self::p2p_mailbox_setup`] returns
+    /// `None` (the hardware route is required for the object to be usable).
+    fn p2p_mailbox_required(&self) -> bool {
+        false
     }
 
     /// Releases one reference on the GV100 hardware PCIe P2P Mailbox between `gpu_a`
