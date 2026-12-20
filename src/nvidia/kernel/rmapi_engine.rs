@@ -12808,18 +12808,28 @@ impl LiveEnginePool {
                 return Some((peer_a as u8, peer_b as u8));
             }
         }
-        let peer_a = self.engines[idx_a]
-            .p2p_peers
-            .iter()
-            .position(|s| s.remote_gpu_id == 0)? as u8;
-        let peer_b = self.engines[idx_b]
-            .p2p_peers
-            .iter()
-            .position(|s| s.remote_gpu_id == 0)? as u8;
-
         let mask_a = self.nvlink_mask_between(gpu_a, gpu_b);
         let mask_b = self.nvlink_mask_between(gpu_b, gpu_a);
         let use_nvlink = mask_a != 0 && mask_b != 0;
+
+        // GV100 HSHUB_CONFIG0 routes peer IDs 0..3 over NVLink and 4..7 over PCIe
+        // (the stock driver's layout: its 0xfff00000 has bits 16..19 clear). A PCIe
+        // pair placed in a slot below 4 is routed over NVLink through that slot's
+        // stale link mask instead and reads another GPU's memory, so keep the two
+        // classes in their own halves.
+        let (slot_lo, slot_hi) = if use_nvlink {
+            (0usize, 4usize)
+        } else {
+            (4usize, 8usize)
+        };
+        let peer_a = (slot_lo
+            + self.engines[idx_a].p2p_peers[slot_lo..slot_hi]
+                .iter()
+                .position(|s| s.remote_gpu_id == 0)?) as u8;
+        let peer_b = (slot_lo
+            + self.engines[idx_b].p2p_peers[slot_lo..slot_hi]
+                .iter()
+                .position(|s| s.remote_gpu_id == 0)?) as u8;
 
         if use_nvlink {
             let apply_hshub =
@@ -12857,6 +12867,30 @@ impl LiveEnginePool {
                 nv_rs_nvlink_hshub_log(gpu_b, u32::from(peer_b), u32::from(mask_b), c0b, c1b, c2b);
             }
         } else {
+            // Route both peer IDs over PCIe in HSHUB. The boot/stock CONFIG0 may
+            // leave a slot's bit clear (NVLink), and a stale link mask in CONFIG1/2
+            // would then carry the mailbox traffic over NVLink.
+            let route_pcie = |eng: &mut LiveEngine, peer_id: u8| {
+                use nv_rs_core::gpu::nvlink_gv100 as nvl;
+                let mut c0 = eng.rd32(u64::from(nvl::HSHUB_CONFIG0));
+                let mut c1 = eng.rd32(u64::from(nvl::HSHUB_CONFIG1));
+                let mut c2 = eng.rd32(u64::from(nvl::HSHUB_CONFIG2));
+                let c6 = eng.rd32(u64::from(nvl::HSHUB_CONFIG6));
+                c0 |= 1u32 << (16 + u32::from(peer_id));
+                if peer_id < 4 {
+                    c1 &= !(0xffu32 << (u32::from(peer_id) * 8));
+                } else {
+                    c2 &= !(0xffu32 << (u32::from(peer_id - 4) * 8));
+                }
+                let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
+                if rc != 0 {
+                    nvl::clear_hshub_peer(eng, peer_id);
+                } else {
+                    let _ = nvl::set_use_nvlink_peer(eng, peer_id, false);
+                }
+            };
+            route_pcie(&mut self.engines[idx_a], peer_a);
+            route_pcie(&mut self.engines[idx_b], peer_b);
             Self::program_p2p_mailbox_one_way(
                 &self.engines[idx_a],
                 bar0_a,
