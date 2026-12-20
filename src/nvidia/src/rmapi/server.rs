@@ -1261,28 +1261,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Returns `true` when inserting a child under `(client, parent)` keeps the child's
     /// nesting depth within [`MAX_RESOURCE_DEPTH`] (client root is depth 0; direct children are
-    /// depth 1). Allocation-free O([`MAX_RESOURCE_DEPTH`]) parent walk (#1953).
-    fn parent_depth_ok(&self, client: u32, parent: u32) -> bool {
+    /// depth 1). `outer` and `pending` supply parent links for handles not yet committed to
+    /// `self.resources` (the outer resource and earlier `Scope::internal` requests during `alloc`).
+    /// Allocation-free O([`MAX_RESOURCE_DEPTH`]) parent walk (#1953).
+    fn parent_depth_ok_with(
+        &self,
+        client: u32,
+        parent: u32,
+        outer: Option<(u32, u32)>,
+        pending: &[(u32, u32, u32)],
+    ) -> bool {
         if parent == client {
             return true;
         }
         let mut cur = parent;
         for _ in 0..(MAX_RESOURCE_DEPTH - 1) {
-            let Some(slot) = self.resource_slot(client, cur) else {
-                return false;
+            let next = if let Some((_, op)) = outer.filter(|&(oh, _)| oh == cur) {
+                op
+            } else if let Some(&(_, pp, _)) = pending.iter().find(|&&(ph, _, _)| ph == cur) {
+                pp
+            } else {
+                let Some(slot) = self.resource_slot(client, cur) else {
+                    return false;
+                };
+                let Some(res) = self.resources[slot] else {
+                    return false;
+                };
+                res.parent
             };
-            let Some(res) = self.resources[slot] else {
-                return false;
-            };
-            if res.parent == client {
+            if next == client {
                 return true;
             }
-            if res.parent == 0 || res.parent == cur {
+            if next == 0 || next == cur {
                 return false;
             }
-            cur = res.parent;
+            cur = next;
         }
         false
+    }
+
+    fn parent_depth_ok(&self, client: u32, parent: u32) -> bool {
+        self.parent_depth_ok_with(client, parent, None, &[])
     }
 
     fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
@@ -1615,12 +1634,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         );
         let pending = core::cell::Cell::new([(0u32, 0u32, 0u32); INTERNAL_PER_REQUEST]);
         let count = core::cell::Cell::new(0usize);
+        let depth_exceeded = core::cell::Cell::new(false);
         let resources = &self.resources;
         let res_index = &self.res_index;
         let free_slots = resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
         let max_tries = resources.len() + INTERNAL_PER_REQUEST + 1;
+        let outer = Some((handle, resource.parent));
         let internal = |parent: u32, class: u32| {
-            if count.get() >= INTERNAL_PER_REQUEST || count.get() + 1 >= free_slots {
+            let used_count = count.get();
+            if used_count >= INTERNAL_PER_REQUEST || used_count + 1 >= free_slots {
+                return None;
+            }
+            let mut list = pending.get();
+            if !self.parent_depth_ok_with(request.root, parent, outer, &list[..used_count]) {
+                depth_exceeded.set(true);
                 return None;
             }
             let mut tries = 0;
@@ -1628,6 +1655,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 let candidate = RESOURCE_HANDLE_BASE + generator.get() % RESOURCE_HANDLE_COUNT;
                 generator.set(generator.get().wrapping_add(1));
                 let used = candidate == handle
+                    || list[..used_count].iter().any(|&(ph, _, _)| ph == candidate)
                     || if res_index.is_active() {
                         res_index
                             .find(request.root, candidate, |s| {
@@ -1649,10 +1677,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     return None;
                 }
             };
-            let mut list = pending.get();
-            list[count.get()] = (found, parent, class);
+            list[used_count] = (found, parent, class);
             pending.set(list);
-            count.set(count.get() + 1);
+            count.set(used_count + 1);
             Some(found)
         };
         let scope = Scope {
@@ -1662,12 +1689,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal: &internal,
         };
         let constructed = objects.construct(&resource.object(), descriptor, params, &scope);
-        let (generator, pending, count) = (generator.get(), pending.get(), count.get());
+        let (generator, pending, count, depth_exceeded) = (
+            generator.get(),
+            pending.get(),
+            count.get(),
+            depth_exceeded.get(),
+        );
         if let Some(entry) = self.clients[client_slot].as_mut() {
             entry.generator = generator;
         }
         if constructed != status::OK {
-            return constructed;
+            return if depth_exceeded && constructed == status::INSUFFICIENT_RESOURCES {
+                status::INVALID_OBJECT_PARENT
+            } else {
+                constructed
+            };
         }
         self.insert_resource_at(slot, resource);
         for (handle, parent, class) in pending.iter().take(count) {
