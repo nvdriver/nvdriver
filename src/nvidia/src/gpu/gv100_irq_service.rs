@@ -711,6 +711,15 @@ impl ServiceOutcome {
             || self.pgraph_serviced != PGRAPH_INTR_SW_METHOD
             || self.sw_methods_serviced == 0
             || self.pfifo_serviced != 0
+            // A retry can retain detail from before the PFIFO acknowledgement
+            // even if the next pass sees only the software method.
+            || self.pfifo_bind_error != 0
+            || self.pfifo_sched_error != 0
+            || self.pfifo_chsw_error != 0
+            || self.pfifo_lb_error != 0
+            || self.pbdma_id_mask != 0
+            || self.pbdma_intr0 != 0
+            || self.pbdma_intr1 != 0
             || self.pgraph_exception != 0
             || self.pgraph_sm_global_esr != 0
             || self.fatal_xid != 0
@@ -1291,6 +1300,15 @@ mod tests {
             },
             ServiceOutcome {
                 pfifo_serviced: PFIFO_INTR_0_PBDMA_INTR,
+                ..out
+            },
+            ServiceOutcome {
+                pfifo_bind_error: 0x1234,
+                ..out
+            },
+            ServiceOutcome {
+                pbdma_id_mask: 1,
+                pbdma_intr0: PPBDMA_INTR_0_DEVICE,
                 ..out
             },
             ServiceOutcome {
