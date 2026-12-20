@@ -19,6 +19,7 @@
 #if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
 #include <asm/memtype.h>
 #endif
+#include "acpi_power_adapter.h"
 #include "rmapi_node.h"
 #include "pci_adapter.h"
 #include "dma_adapter.h"
@@ -36,6 +37,8 @@
 #else
 #include <asm/unaligned.h>
 #endif
+/* The EDU PCI device has no notebook power controller. */
+bool nv_rs_acpi_nvpcf_present(void) { return false; }
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
