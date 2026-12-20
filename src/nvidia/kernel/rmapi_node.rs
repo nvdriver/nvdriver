@@ -427,6 +427,7 @@ unsafe extern "C" {
         gen_id: u32,
         target_mw: u32,
         failclosed_epoch: u32,
+        rollback_owned: bool,
     );
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
@@ -5031,6 +5032,7 @@ fn publish_power_cap_mw(gpu_id: u32, cap_mw: u32) {
 
 /// Publishes the per-GPU laptop TGP override state to `/proc/driver/nvidia/gpus/<bdf>/power`.
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_laptop_tgp_status(
     gpu_id: u32,
     state: u8,
@@ -5039,10 +5041,11 @@ pub(crate) fn publish_laptop_tgp_status(
     gen_id: u32,
     target_mw: u32,
     failclosed_epoch: u32,
+    rollback_owned: bool,
 ) {
     #[cfg(not(any(test, feature = "host")))]
     {
-        // SAFETY: plain integer values; the C side looks the GPU up under its own lock.
+        // SAFETY: plain integer/boolean values; the C side looks the GPU up under its own lock.
         unsafe {
             nv_rs_rmapi_set_laptop_tgp_status(
                 gpu_id,
@@ -5052,6 +5055,7 @@ pub(crate) fn publish_laptop_tgp_status(
                 gen_id,
                 target_mw,
                 failclosed_epoch,
+                rollback_owned,
             )
         };
     }
@@ -5065,6 +5069,7 @@ pub(crate) fn publish_laptop_tgp_status(
             gen_id,
             target_mw,
             failclosed_epoch,
+            rollback_owned,
         );
     }
 }

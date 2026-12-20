@@ -374,7 +374,6 @@ struct PendingTgpEntry {
     uuid: [u8; 16],
     dsn: u64,
     probe_dsn: u64,
-    last_gpu_id: u32,
     last_status: u32,
     restore_mw: u32,
     ext_gen: u32,
@@ -392,7 +391,6 @@ const EMPTY_PENDING_TGP_ENTRY: PendingTgpEntry = PendingTgpEntry {
     uuid: [0u8; 16],
     dsn: 0,
     probe_dsn: 0,
-    last_gpu_id: 0,
     last_status: 0,
     restore_mw: 0,
     ext_gen: 0,
@@ -418,15 +416,8 @@ impl PendingTgpEntry {
     }
 
     #[inline]
-    fn matches_probe(&self, gpu_id: u32, dsn: u64) -> bool {
-        if !self.is_occupied() || !self.teardown_pending {
-            return false;
-        }
-        if self.probe_dsn != 0 || dsn != 0 {
-            self.probe_dsn != 0 && self.probe_dsn == dsn
-        } else {
-            self.last_gpu_id != 0 && self.last_gpu_id == gpu_id
-        }
+    fn matches_probe(&self, dsn: u64) -> bool {
+        self.is_occupied() && self.teardown_pending && self.probe_dsn != 0 && self.probe_dsn == dsn
     }
 
     fn set(
@@ -436,7 +427,6 @@ impl PendingTgpEntry {
         restore_mw: u32,
         guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
         probe_dsn: u64,
-        last_gpu_id: u32,
         pinned: bool,
     ) {
         match key {
@@ -456,7 +446,6 @@ impl PendingTgpEntry {
         self.eff_policy_plus_1 = eff_policy_plus_1;
         self.restore_mw = restore_mw;
         self.guard_snapshot = guard_snapshot;
-        self.last_gpu_id = last_gpu_id;
         self.last_status = 0;
         self.teardown_pending = false;
         self.ext_ambiguous = false;
@@ -471,16 +460,12 @@ impl PendingTgpEntry {
         eff_policy_plus_1: u8,
         guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
         probe_dsn: u64,
-        last_gpu_id: u32,
     ) {
         if self.eff_policy_plus_1 == 0 {
             self.eff_policy_plus_1 = eff_policy_plus_1;
         }
         if probe_dsn != 0 {
             self.probe_dsn = probe_dsn;
-        }
-        if last_gpu_id != 0 {
-            self.last_gpu_id = last_gpu_id;
         }
         self.guard_snapshot = guard_snapshot;
     }
@@ -494,7 +479,6 @@ impl PendingTgpEntry {
         ext_gen: u32,
         ext_mw: u32,
         probe_dsn: u64,
-        last_gpu_id: u32,
         last_status: u32,
         teardown_pending: bool,
     ) {
@@ -505,9 +489,6 @@ impl PendingTgpEntry {
         self.ext_mw = ext_mw;
         if probe_dsn != 0 {
             self.probe_dsn = probe_dsn;
-        }
-        if last_gpu_id != 0 {
-            self.last_gpu_id = last_gpu_id;
         }
         if teardown_pending {
             self.teardown_pending = true;
@@ -528,7 +509,6 @@ impl PendingTgpEntry {
         nv_rs_core::le::idx::zero(&mut self.uuid);
         self.dsn = 0;
         self.probe_dsn = 0;
-        self.last_gpu_id = 0;
         self.last_status = 0;
         self.restore_mw = 0;
         self.ext_gen = 0;
@@ -596,7 +576,6 @@ fn reserve_pending_tgp_restore(
     restore_mw: u32,
     guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
     probe_dsn: u64,
-    last_gpu_id: u32,
 ) -> bool {
     if restore_mw == 0 {
         return false;
@@ -607,7 +586,7 @@ fn reserve_pending_tgp_restore(
     for (idx, s) in slots.iter_mut().enumerate() {
         if s.is_occupied() {
             if s.matches(key) {
-                s.update_reserved(eff_policy_plus_1, guard_snapshot, probe_dsn, last_gpu_id);
+                s.update_reserved(eff_policy_plus_1, guard_snapshot, probe_dsn);
                 return true;
             }
         } else if free_idx.is_none() {
@@ -621,7 +600,7 @@ fn reserve_pending_tgp_restore(
         let node = unsafe { node_ptr.as_mut() };
         if node.entry.is_occupied() && node.entry.matches(key) {
             node.entry
-                .update_reserved(eff_policy_plus_1, guard_snapshot, probe_dsn, last_gpu_id);
+                .update_reserved(eff_policy_plus_1, guard_snapshot, probe_dsn);
             return true;
         }
         cur = node.next;
@@ -636,7 +615,6 @@ fn reserve_pending_tgp_restore(
             restore_mw,
             guard_snapshot,
             probe_dsn,
-            last_gpu_id,
             true,
         );
         return true;
@@ -660,7 +638,6 @@ fn reserve_pending_tgp_restore(
         restore_mw,
         guard_snapshot,
         probe_dsn,
-        last_gpu_id,
         true,
     );
     PENDING_TGP_OVERFLOW.store(node.into_raw(), Ordering::Release);
@@ -678,7 +655,6 @@ fn sync_pending_tgp_state(
     ext_gen: u32,
     ext_mw: u32,
     probe_dsn: u64,
-    last_gpu_id: u32,
     last_status: u32,
     teardown_pending: bool,
 ) {
@@ -693,7 +669,6 @@ fn sync_pending_tgp_state(
                 ext_gen,
                 ext_mw,
                 probe_dsn,
-                last_gpu_id,
                 last_status,
                 teardown_pending,
             );
@@ -712,7 +687,6 @@ fn sync_pending_tgp_state(
                 ext_gen,
                 ext_mw,
                 probe_dsn,
-                last_gpu_id,
                 last_status,
                 teardown_pending,
             );
@@ -722,14 +696,19 @@ fn sync_pending_tgp_state(
     }
 }
 
-/// Checks at PCI probe time whether `(gpu_id, dsn)` already has an unconfirmed teardown TGP
-/// restore record surviving across unbind/rebind, returning its recorded failure status.
+/// Checks at PCI probe time whether a GPU with non-zero PCIe DSN `dsn` already has an
+/// unconfirmed teardown TGP restore record surviving across unbind/rebind, returning its
+/// recorded failure status. Requires an exact non-zero DSN match so a different DSN-less GPU
+/// placed at the same BDF never inherits a predecessor's report.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
-pub(crate) fn pending_tgp_restore_for_probe(gpu_id: u32, dsn: u64) -> Option<u32> {
+pub(crate) fn pending_tgp_restore_for_probe(dsn: u64) -> Option<u32> {
+    if dsn == 0 {
+        return None;
+    }
     // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_RESTORE`.
     let slots = unsafe { &*PENDING_TGP_RESTORE.0.get() };
     for s in slots.iter() {
-        if s.matches_probe(gpu_id, dsn) {
+        if s.matches_probe(dsn) {
             return Some(s.last_status);
         }
     }
@@ -737,7 +716,7 @@ pub(crate) fn pending_tgp_restore_for_probe(gpu_id: u32, dsn: u64) -> Option<u32
     while let Some(node_ptr) = cur {
         // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_OVERFLOW`.
         let node = unsafe { node_ptr.as_ref() };
-        if node.entry.matches_probe(gpu_id, dsn) {
+        if node.entry.matches_probe(dsn) {
             return Some(node.entry.last_status);
         }
         cur = node.next;
@@ -1135,6 +1114,10 @@ pub(crate) struct Ga10xGpu {
     laptop_tgp_initialized: bool,
     /// Set once this instance has adopted any carried pending-restore record before `ACTIVE`.
     laptop_tgp_adopted: bool,
+    /// Display-only flag: readback after an ambiguous external write showed firmware diverged
+    /// from `applied_mw` without proving external ownership transfer (keeps guard/enforcement
+    /// untouched while preventing procfs from claiming the stale applied value is still live).
+    laptop_tgp_readback_diverged: bool,
     /// Disables further TGP override applications after permanent SET/GET rejection without blocking rollback.
     laptop_tgp_apply_blocked: bool,
     /// Records an external admin `0x2080_e61e` takeover `(valid, sysfs_gen, policy_idx)` (all-zero valid).
@@ -4641,7 +4624,6 @@ impl Ga10xGpu {
                 self.laptop_tgp_ext_ambiguous_gen,
                 self.laptop_tgp_ext_ambiguous_mw,
                 self.pci_dsn(),
-                self.gpu_id,
                 self.laptop_tgp_last_status,
                 teardown_pending,
             );
@@ -4687,6 +4669,7 @@ impl Ga10xGpu {
                     self.laptop_tgp_env.limit_rated_mw,
                 ) {
                     self.laptop_tgp_guard.on_restore_ok();
+                    self.laptop_tgp_readback_diverged = false;
                     if let Some(key) = self.tgp_device_key() {
                         release_pending_tgp_restore(key);
                     }
@@ -4695,13 +4678,11 @@ impl Ga10xGpu {
                     self.laptop_tgp_yielded_policy = self.laptop_tgp_ext_ambiguous_policy;
                     Ok(true)
                 } else {
-                    if cur_mw != self.laptop_tgp_guard.applied_mw() {
-                        // Readback proved firmware is no longer at our applied limit without
-                        // proving external ownership transfer: mark the guard uncertain so
-                        // rollback ownership stays protected while procfs stops claiming the
-                        // stale applied value is still live.
-                        self.laptop_tgp_guard.on_ambiguous_write();
-                    }
+                    // Display-only divergence tracking: keep `laptop_tgp_guard` untouched so
+                    // enforcement does not issue an unsolicited SET on later shared-worker ticks
+                    // while procfs stops claiming the stale applied limit is still live.
+                    self.laptop_tgp_readback_diverged =
+                        cur_mw != self.laptop_tgp_guard.applied_mw();
                     self.sync_pending_tgp_record_locked(false);
                     Ok(false)
                 }
@@ -4756,7 +4737,8 @@ impl Ga10xGpu {
                 ac_online,
                 raw_target_mw,
                 applied_mw: self.laptop_tgp_guard.applied_mw(),
-                uncertain: self.laptop_tgp_guard.is_uncertain(),
+                uncertain: self.laptop_tgp_guard.is_uncertain()
+                    || self.laptop_tgp_readback_diverged,
                 restore_pending,
                 ext_reconcile_pending: self.laptop_tgp_ext_ambiguous,
                 yielded_to_external,
@@ -4773,6 +4755,7 @@ impl Ga10xGpu {
             gen_id,
             raw_target_mw,
             self.laptop_tgp_acked_failclosed_epoch,
+            self.laptop_tgp_guard.is_active(),
         );
     }
 
@@ -5019,7 +5002,6 @@ impl Ga10xGpu {
                         restore_mw,
                         self.laptop_tgp_guard,
                         self.pci_dsn(),
-                        self.gpu_id,
                     ) {
                         self.laptop_tgp_guard.clear_unused_orig();
                         return self.bump_laptop_tgp_apply_retry(restored_this_call);
@@ -5060,6 +5042,7 @@ impl Ga10xGpu {
                     let st = match res {
                         Ok((0, _)) => {
                             self.laptop_tgp_guard.on_apply_ok(clamped);
+                            self.laptop_tgp_readback_diverged = false;
                             self.sync_pending_tgp_record_locked(false);
                             self.laptop_tgp_apply_retries = 0;
                             self.laptop_tgp_last_status = 0;
@@ -5131,6 +5114,7 @@ impl Ga10xGpu {
                     match res {
                         Ok((0, _)) => {
                             self.laptop_tgp_guard.on_restore_ok();
+                            self.laptop_tgp_readback_diverged = false;
                             self.laptop_tgp_acked_failclosed_epoch = failclosed_epoch;
                             self.laptop_tgp_apply_retries = 0;
                             self.laptop_tgp_last_status = 0;
@@ -5224,6 +5208,7 @@ impl Ga10xGpu {
             self.laptop_tgp_ext_ambiguous = false;
             if self.effective_laptop_tgp_policy_idx().is_some() {
                 self.laptop_tgp_guard.on_restore_ok();
+                self.laptop_tgp_readback_diverged = false;
                 if let Some(key) = self.tgp_device_key() {
                     release_pending_tgp_restore(key);
                 }
@@ -5241,7 +5226,7 @@ impl Ga10xGpu {
                 Ok(true) => self
                     .publish_laptop_tgp_for_gen_locked(LaptopTgpSyncOutcome::Settled, gen_before),
                 Ok(false) => {
-                    if self.laptop_tgp_guard.is_uncertain() {
+                    if self.laptop_tgp_guard.is_uncertain() || self.laptop_tgp_readback_diverged {
                         self.publish_laptop_tgp_for_gen_locked(
                             LaptopTgpSyncOutcome::Settled,
                             gen_before,
@@ -5314,6 +5299,7 @@ impl Ga10xGpu {
         );
         if matches!(res, Ok((0, _))) {
             self.laptop_tgp_guard.on_restore_ok();
+            self.laptop_tgp_readback_diverged = false;
             self.laptop_tgp_last_status = 0;
             if let Some(key) = self.tgp_device_key() {
                 release_pending_tgp_restore(key);
@@ -5361,7 +5347,16 @@ impl Ga10xGpu {
         } else {
             (nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_UNSET, 0)
         };
-        crate::rmapi_node::publish_laptop_tgp_status(self.gpu_id, state, 0, last_st, 0, 0, 0);
+        crate::rmapi_node::publish_laptop_tgp_status(
+            self.gpu_id,
+            state,
+            0,
+            last_st,
+            0,
+            0,
+            0,
+            state == nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_RESTORE_PENDING,
+        );
     }
 
     /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
@@ -6865,7 +6860,6 @@ mod tests {
                 100_000 + (i as u32) * 1000,
                 empty_guard,
                 0x1000_0000 + (i as u64),
-                0x100 + (i as u32),
             ));
         }
         let mut overflow_uuid = [0u8; 16];
@@ -6876,7 +6870,6 @@ mod tests {
             135_000,
             empty_guard,
             0x2000_0099,
-            0x200,
         ));
         assert!(reserve_pending_tgp_restore(
             PendingTgpKey::Dsn(0x3000_0001),
@@ -6884,14 +6877,12 @@ mod tests {
             140_000,
             empty_guard,
             0x3000_0001,
-            0x300,
         ));
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
 
         // Non-teardown records do not claim Restore Pending on probe; once marked teardown_pending,
-        // probe lookup matches by DSN (rejecting a different DSN at the same gpu_id) and falls back
-        // to gpu_id only when neither side has a DSN.
-        assert_eq!(pending_tgp_restore_for_probe(0x200, 0x2000_0099), None);
+        // probe lookup requires an exact non-zero PCIe DSN match.
+        assert_eq!(pending_tgp_restore_for_probe(0x2000_0099), None);
 
         // Persist unresolved external write metadata and verify restart peek retains it.
         let mut active_guard = nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty();
@@ -6905,16 +6896,12 @@ mod tests {
             7,
             150_000,
             0,
-            0x200,
             0x65,
             true,
         );
-        assert_eq!(
-            pending_tgp_restore_for_probe(0x999, 0x2000_0099),
-            Some(0x65)
-        );
-        assert_eq!(pending_tgp_restore_for_probe(0x200, 0xdead_beef), None);
-        assert_eq!(pending_tgp_restore_for_probe(0x200, 0), None);
+        assert_eq!(pending_tgp_restore_for_probe(0x2000_0099), Some(0x65));
+        assert_eq!(pending_tgp_restore_for_probe(0xdead_beef), None);
+        assert_eq!(pending_tgp_restore_for_probe(0), None);
 
         // Re-reserving an existing key is idempotent (preserves baseline and pin count).
         assert!(reserve_pending_tgp_restore(
@@ -6923,7 +6910,6 @@ mod tests {
             199_000,
             active_guard,
             0x2000_0099,
-            0x200,
         ));
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
 
@@ -6937,12 +6923,13 @@ mod tests {
 
         release_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid));
         assert!(peek_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid)).is_none());
-        assert_eq!(pending_tgp_restore_for_probe(0x200, 0x2000_0099), None);
+        assert_eq!(pending_tgp_restore_for_probe(0x2000_0099), None);
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 1);
         release_pending_tgp_restore(PendingTgpKey::Dsn(0x3000_0001));
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS);
 
-        // DSN-less UUID entry falls back to last_gpu_id on probe once teardown_pending is set.
+        // DSN-less UUID entry never matches a zero-DSN probe (prevents false attribution on a
+        // different DSN-less replacement GPU at the same BDF).
         let mut dsnless_uuid = [0u8; 16];
         dsnless_uuid[0] = 0xaa;
         assert!(reserve_pending_tgp_restore(
@@ -6951,7 +6938,6 @@ mod tests {
             120_000,
             empty_guard,
             0,
-            0x400,
         ));
         sync_pending_tgp_state(
             PendingTgpKey::Uuid(dsnless_uuid),
@@ -6961,12 +6947,11 @@ mod tests {
             0,
             0,
             0,
-            0x400,
             0x40,
             true,
         );
-        assert_eq!(pending_tgp_restore_for_probe(0x400, 0), Some(0x40));
-        assert_eq!(pending_tgp_restore_for_probe(0x400, 0x1234), None);
+        assert_eq!(pending_tgp_restore_for_probe(0), None);
+        assert_eq!(pending_tgp_restore_for_probe(0x1234), None);
         release_pending_tgp_restore(PendingTgpKey::Uuid(dsnless_uuid));
 
         // Every one of the MAX_GPUS static slots survived without eviction.

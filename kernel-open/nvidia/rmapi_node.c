@@ -137,7 +137,7 @@ extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin
 extern size_t nv_rs_rmapi_reserve_build_version(void);
 extern void nv_rs_rmapi_finish_build_version(size_t reservation, u32 major);
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
-extern bool nv_rs_ga10x_pending_tgp_restore_for_probe(u32 gpu_id, u64 dsn, u32 *last_status_out);
+extern bool nv_rs_ga10x_pending_tgp_restore_for_probe(u64 dsn, u32 *last_status_out);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(void *node, u32 minor, u32 index, bool *optional);
 extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
@@ -834,6 +834,7 @@ struct nv_rs_rmapi_gpu_node {
     u32 laptop_tgp_gen;
     u32 laptop_tgp_target_mw;
     u32 laptop_tgp_failclosed_epoch;
+    bool laptop_tgp_rollback_owned;
     atomic_t tensor_fp32_rate;
     int minor_index;
 #ifdef CONFIG_PROC_FS
@@ -1656,6 +1657,7 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
         u32 tgp_pub_gen = 0u;
         u32 tgp_pub_target = 0u;
         u32 tgp_pub_fc_epoch = 0u;
+        bool tgp_rollback_owned = false;
 
         /* Snapshot the published tuple before reading module configuration (keeping the
          * parameter mutex outside the spinlock) so tgp.gen and tgp.failclosed_epoch are
@@ -1670,6 +1672,7 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
             tgp_pub_gen = node->laptop_tgp_gen;
             tgp_pub_target = node->laptop_tgp_target_mw;
             tgp_pub_fc_epoch = node->laptop_tgp_failclosed_epoch;
+            tgp_rollback_owned = node->laptop_tgp_rollback_owned;
             spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         }
         nv_rs_laptop_tgp_snapshot(&tgp);
@@ -1682,7 +1685,7 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
                 seq_puts(m, "Laptop TGP Override:        Restore Pending\n");
         } else if (!tgp.allow_override) {
             seq_puts(m, "Laptop TGP Override:        Disabled\n");
-        } else if (tgp_applied != 0u && tgp_pub_fc_epoch != tgp.failclosed_epoch) {
+        } else if (tgp_rollback_owned && tgp_pub_fc_epoch != tgp.failclosed_epoch) {
             seq_puts(m, "Laptop TGP Override:        Restore Pending\n");
         } else if (tgp_state != NV_RS_LAPTOP_TGP_STATUS_UNSET &&
                    tgp_state != NV_RS_LAPTOP_TGP_STATUS_NON_MOBILE &&
@@ -12675,7 +12678,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         u64 pci_dsn = 0ULL;
 #endif
 #ifndef NV_RS_PCI_TEST_EDU
-        if (nv_rs_ga10x_pending_tgp_restore_for_probe(gpu_id, pci_dsn, &init_tgp_last_st))
+        if (nv_rs_ga10x_pending_tgp_restore_for_probe(pci_dsn, &init_tgp_last_st))
             init_tgp_state = NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING;
 #else
         (void)pci_dsn;
@@ -12703,6 +12706,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->laptop_tgp_gen = 0u;
         node->laptop_tgp_target_mw = 0u;
         node->laptop_tgp_failclosed_epoch = 0u;
+        node->laptop_tgp_rollback_owned = (init_tgp_state == NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING);
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
@@ -12820,7 +12824,7 @@ void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
-void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32 last_status, u32 gen, u32 target_mw, u32 failclosed_epoch)
+void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32 last_status, u32 gen, u32 target_mw, u32 failclosed_epoch, bool rollback_owned)
 {
     struct nv_rs_rmapi_gpu_node *node;
     unsigned long flags;
@@ -12834,6 +12838,7 @@ void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32
         node->laptop_tgp_gen = gen;
         node->laptop_tgp_target_mw = target_mw;
         node->laptop_tgp_failclosed_epoch = failclosed_epoch;
+        node->laptop_tgp_rollback_owned = rollback_owned;
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
