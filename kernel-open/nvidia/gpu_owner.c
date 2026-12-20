@@ -68,6 +68,7 @@ struct nv_rs_gpu_owner {
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_state; /* 0=idle, 1=queued, 2=claimed/in_flight */
+    u32 runtime_hshub_seq;   /* bumped on completion/start; rejects stale snapshots */
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
@@ -1663,6 +1664,19 @@ void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4)
     out_cfg4[3] = owner->runtime_hshub_cfg[3];
 }
 
+u32 nv_rs_runtime_hshub_seq(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    u32 seq;
+
+    if (!owner)
+        return 0;
+    spin_lock(&owner->runtime_hshub_spin);
+    seq = owner->runtime_hshub_seq;
+    spin_unlock(&owner->runtime_hshub_spin);
+    return seq;
+}
+
 void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1672,13 +1686,17 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc)
     if (owner->runtime_hshub_state != 0) {
         owner->runtime_hshub_rc = rc;
         owner->runtime_hshub_state = 0;
+        /* A completed worker update may have changed the HSHUB registers; bump the
+         * sequence so snapshots captured before it are rejected and rebuilt. */
+        owner->runtime_hshub_seq++;
         WRITE_ONCE(owner->runtime_hshub_req, false);
         complete(&owner->runtime_hshub_done);
     }
     spin_unlock(&owner->runtime_hshub_spin);
 }
 
-int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6)
+int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6,
+                                       u32 seq)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
@@ -1688,6 +1706,12 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     if (owner->runtime_hshub_state != 0) {
         spin_unlock(&owner->runtime_hshub_spin);
         return -EINPROGRESS;
+    }
+    /* The payload carries a snapshot of all peer slots; reject it when a completed
+     * update (or a new runtime session) superseded that snapshot. */
+    if (owner->runtime_hshub_seq != seq) {
+        spin_unlock(&owner->runtime_hshub_spin);
+        return -EAGAIN;
     }
     reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_cfg[0] = cfg0;
@@ -1885,6 +1909,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_state = 0;
+    owner->runtime_hshub_seq++;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);

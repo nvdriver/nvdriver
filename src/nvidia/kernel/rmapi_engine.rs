@@ -102,12 +102,14 @@ unsafe extern "C" {
     fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(gpu_id: u32, inst_ptr: u64);
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
+    fn nv_rs_runtime_hshub_seq(pci: *mut c_void) -> u32;
     fn nv_rs_runtime_request_hshub_update(
         pci: *mut c_void,
         cfg0: u32,
         cfg1: u32,
         cfg2: u32,
         cfg6: u32,
+        seq: u32,
     ) -> i32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_nvlink_link_log(
@@ -11198,9 +11200,13 @@ pub(crate) fn pci_write32_checked(pci: *mut c_void, offset: u64, val: u32) -> Re
 
 /// Checked snapshot of the GV100 HSHUB peer-routing state used by the P2P setup path.
 /// `ltcs` is `FBHUB_NUM_ACTIVE_LTCS` (mirrored to `HSHUB_NUM_ACTIVE_LTCS`); bit `16 + peer`
-/// is the `USE_NVLINK_PEER` flag.
+/// is the `USE_NVLINK_PEER` flag. `seq` is the runtime handoff sequence observed before
+/// the register reads: the request is rejected when a completed worker update (or a new
+/// runtime session) supersedes the snapshot, so a payload cannot restore an older value
+/// for another peer's slot.
 #[derive(Clone, Copy)]
 struct HshubSnapshot {
+    seq: u32,
     c0: u32,
     c1: u32,
     c2: u32,
@@ -11219,7 +11225,9 @@ fn hshub_read32_checked(eng: &LiveEngine, reg: u32) -> Option<u32> {
 
 fn read_hshub_snapshot(eng: &LiveEngine) -> Option<HshubSnapshot> {
     use nv_rs_core::gpu::nvlink_gv100 as nvl;
+    let seq = runtime_hshub_seq(eng.pci);
     Some(HshubSnapshot {
+        seq,
         c0: hshub_read32_checked(eng, nvl::HSHUB_CONFIG0)?,
         c1: hshub_read32_checked(eng, nvl::HSHUB_CONFIG1)?,
         c2: hshub_read32_checked(eng, nvl::HSHUB_CONFIG2)?,
@@ -11313,12 +11321,31 @@ fn write_hshub_direct_checked(eng: &LiveEngine, target: &HshubSnapshot) -> Optio
     Some(())
 }
 
-fn runtime_request_hshub_update(pci: *mut c_void, c0: u32, c1: u32, c2: u32, c6: u32) -> i32 {
+fn runtime_hshub_seq(pci: *mut c_void) -> u32 {
     #[cfg(test)]
-    if let Some(rc) = tests::mock_runtime_request_hshub_update() {
+    {
+        let _ = pci;
+        tests::mock_runtime_hshub_seq()
+    }
+    #[cfg(not(test))]
+    {
+        unsafe { nv_rs_runtime_hshub_seq(pci) }
+    }
+}
+
+fn runtime_request_hshub_update(
+    pci: *mut c_void,
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    c6: u32,
+    seq: u32,
+) -> i32 {
+    #[cfg(test)]
+    if let Some(rc) = tests::mock_runtime_request_hshub_update(seq) {
         return rc;
     }
-    unsafe { nv_rs_runtime_request_hshub_update(pci, c0, c1, c2, c6) }
+    unsafe { nv_rs_runtime_request_hshub_update(pci, c0, c1, c2, c6, seq) }
 }
 
 /// Runtime HSHUB request results that mean the parked runtime worker may still own or
@@ -11328,6 +11355,12 @@ fn runtime_request_hshub_update(pci: *mut c_void, c0: u32, c1: u32, c2: u32, c6:
 const RUNTIME_HSHUB_RC_IN_FLIGHT: i32 = -115;
 const RUNTIME_HSHUB_RC_DRAIN_TIMEOUT: i32 = -16;
 
+/// Returned when a completed worker update (or a new runtime session) superseded the
+/// snapshot carried by the request; the payload must be rebuilt from fresh registers.
+const RUNTIME_HSHUB_RC_STALE_SNAPSHOT: i32 = -11;
+/// Snapshot rebuilds attempted after `-EAGAIN` before failing closed.
+const RUNTIME_HSHUB_STALE_REBUILDS: usize = 4;
+
 fn runtime_hshub_fence_blocks_direct(rc: i32) -> bool {
     rc == RUNTIME_HSHUB_RC_IN_FLIGHT || rc == RUNTIME_HSHUB_RC_DRAIN_TIMEOUT
 }
@@ -11336,7 +11369,9 @@ fn runtime_hshub_fence_blocks_direct(rc: i32) -> bool {
 /// runtime request is rejected or cancelled/timed out, and returns only when the effective
 /// routing readback matches. A request that may still be applied by the runtime worker is
 /// never bypassed: the route update fails closed until the worker completes or is cancelled.
-/// Returns the effective snapshot on success.
+/// A payload whose snapshot predates a completed update (`-EAGAIN`) is rebuilt from a fresh
+/// checked snapshot instead of overwriting the newer route. Returns the effective snapshot
+/// on success.
 fn program_hshub_route(
     eng: &LiveEngine,
     peer_id: u8,
@@ -11344,30 +11379,55 @@ fn program_hshub_route(
     link_mask: u8,
     snapshot: HshubSnapshot,
 ) -> Option<HshubSnapshot> {
-    let target = hshub_route_config(&snapshot, peer_id, use_nvlink, link_mask);
-    let rc = runtime_request_hshub_update(eng.pci, target.c0, target.c1, target.c2, target.c6);
-    if rc == 0 && hshub_route_confirmed(eng, peer_id, use_nvlink, link_mask) {
+    let mut snapshot = snapshot;
+    for rebuild in 0..=RUNTIME_HSHUB_STALE_REBUILDS {
+        let target = hshub_route_config(&snapshot, peer_id, use_nvlink, link_mask);
+        let rc = runtime_request_hshub_update(
+            eng.pci,
+            target.c0,
+            target.c1,
+            target.c2,
+            target.c6,
+            target.seq,
+        );
+        if rc == RUNTIME_HSHUB_RC_STALE_SNAPSHOT {
+            if rebuild == RUNTIME_HSHUB_STALE_REBUILDS {
+                return None;
+            }
+            snapshot = read_hshub_snapshot(eng)?;
+            continue;
+        }
+        if rc == 0 && hshub_route_confirmed(eng, peer_id, use_nvlink, link_mask) {
+            return Some(read_hshub_snapshot(eng).unwrap_or(target));
+        }
+        if runtime_hshub_fence_blocks_direct(rc) {
+            return None;
+        }
+        write_hshub_direct_checked(eng, &target)?;
+        if !hshub_route_confirmed(eng, peer_id, use_nvlink, link_mask) {
+            return None;
+        }
         return Some(read_hshub_snapshot(eng).unwrap_or(target));
     }
-    if runtime_hshub_fence_blocks_direct(rc) {
-        return None;
-    }
-    write_hshub_direct_checked(eng, &target)?;
-    if !hshub_route_confirmed(eng, peer_id, use_nvlink, link_mask) {
-        return None;
-    }
-    Some(read_hshub_snapshot(eng).unwrap_or(target))
+    None
 }
 
 /// Best-effort rollback of one endpoint to its checked snapshot after a partial pair setup.
 /// Returns false when the rollback could not be confirmed and the caller must retain route
-/// cleanup state instead of racing an unfenced runtime update.
+/// cleanup state instead of racing an unfenced runtime update or overwriting a newer one.
 fn restore_hshub_snapshot(eng: &LiveEngine, snapshot: &HshubSnapshot) -> bool {
-    let rc = runtime_request_hshub_update(eng.pci, snapshot.c0, snapshot.c1, snapshot.c2, snapshot.c6);
+    let rc = runtime_request_hshub_update(
+        eng.pci,
+        snapshot.c0,
+        snapshot.c1,
+        snapshot.c2,
+        snapshot.c6,
+        snapshot.seq,
+    );
     if rc == 0 {
         return true;
     }
-    if runtime_hshub_fence_blocks_direct(rc) {
+    if rc == RUNTIME_HSHUB_RC_STALE_SNAPSHOT || runtime_hshub_fence_blocks_direct(rc) {
         return false;
     }
     write_hshub_direct_checked(eng, snapshot).is_some()
@@ -13096,9 +13156,10 @@ impl LiveEnginePool {
     /// most four NVLink peers: the three in its clique plus the one cross-clique link) so
     /// a PCIe pair can never take a slot whose boot link mask routes it over NVLink.
     /// Legacy Pascal/Maxwell pairs have no GV100 HSHUB masks and never use NVLink, so
-    /// they keep the full 0..8 slot range. The route is still programmed explicitly from
-    /// a checked snapshot on GV100; legacy Pascal/Maxwell PCIe mailbox pairs keep the
-    /// snapshot-free path because the GP10x HSHUB/FBHUB registers have different
+    /// they keep the full 0..8 slot range. Each GV100 endpoint (including a GV100 endpoint
+    /// paired with a legacy Pascal/Maxwell endpoint) has its route programmed explicitly
+    /// from a checked snapshot and confirmed before publication; legacy endpoints keep the
+    /// snapshot-free mailbox path because the GP10x HSHUB/FBHUB registers have different
     /// semantics.
     #[inline(never)]
     pub fn setup_p2p_mailbox(
@@ -13277,11 +13338,21 @@ impl LiveEnginePool {
 
         let mut eff_a = None;
         let mut eff_b = None;
-        if gv100 {
-            // Read both snapshots before any routing update; a failed/sentinel read must not
-            // overwrite other peers' masks or leave one endpoint partially programmed.
-            let snap_a = read_hshub_snapshot(&self.engines[idx_a])?;
-            let snap_b = read_hshub_snapshot(&self.engines[idx_b])?;
+        // Program and confirm the route of every GV100 endpoint, including the GV100 side
+        // of a mixed GV100/legacy PCIe pair. Read the snapshots before any routing update;
+        // a failed/sentinel read must not overwrite other peers' masks or leave an endpoint
+        // partially programmed.
+        let snap_a = if a_gv100 {
+            Some(read_hshub_snapshot(&self.engines[idx_a])?)
+        } else {
+            None
+        };
+        let snap_b = if b_gv100 {
+            Some(read_hshub_snapshot(&self.engines[idx_b])?)
+        } else {
+            None
+        };
+        if let Some(snap_a) = snap_a {
             let Some(a) = program_hshub_route(
                 &self.engines[idx_a],
                 peer_a as u8,
@@ -13295,6 +13366,9 @@ impl LiveEnginePool {
                 }
                 return None;
             };
+            eff_a = Some(a);
+        }
+        if let Some(snap_b) = snap_b {
             let Some(b) = program_hshub_route(
                 &self.engines[idx_b],
                 peer_b as u8,
@@ -13302,7 +13376,15 @@ impl LiveEnginePool {
                 mask_b,
                 snap_b,
             ) else {
-                let restored_a = restore_hshub_snapshot(&self.engines[idx_a], &snap_a);
+                // Roll back the first endpoint's own write with the sequence observed after
+                // it; its pre-program snapshot would be rejected as stale.
+                let restored_a = match (eff_a, snap_a) {
+                    (Some(a), Some(snap_a)) => {
+                        let rollback = HshubSnapshot { seq: a.seq, ..snap_a };
+                        restore_hshub_snapshot(&self.engines[idx_a], &rollback)
+                    }
+                    _ => true,
+                };
                 let restored_b = restore_hshub_snapshot(&self.engines[idx_b], &snap_b);
                 if !restored_a {
                     self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, true);
@@ -13312,7 +13394,6 @@ impl LiveEnginePool {
                 }
                 return None;
             };
-            eff_a = Some(a);
             eff_b = Some(b);
         }
 
@@ -13386,10 +13467,12 @@ impl LiveEnginePool {
                     .refcount
                     .saturating_add(1);
         }
-        if gv100 {
+        if a_gv100 {
             // Clear route-cleanup debt only after the confirmed pair is published; a
             // successful snapshot restore during rollback preserves earlier debt.
             self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, false);
+        }
+        if b_gv100 {
             self.engines[idx_b].record_p2p_route_cleanup(peer_b as u8, false);
         }
         Some((
@@ -14673,14 +14756,51 @@ mod tests {
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
         /// Test override for the runtime HSHUB update RPC (`None` calls the extern mock).
         static MOCK_RUNTIME_HSHUB_RC: Cell<Option<i32>> = const { Cell::new(None) };
+        /// Runtime HSHUB handoff sequence observed by the mocked snapshot reader.
+        static MOCK_RUNTIME_HSHUB_SEQ: Cell<u32> = const { Cell::new(0) };
+        /// Number of mocked runtime HSHUB requests admitted in the current test.
+        static MOCK_RUNTIME_HSHUB_CALLS: Cell<usize> = const { Cell::new(0) };
+        /// One-shot simulated worker completion: `(request_index, register, value)`.
+        static MOCK_RUNTIME_HSHUB_REPAIR: Cell<Option<(usize, u64, u32)>> = const { Cell::new(None) };
     }
 
-    pub(super) fn mock_runtime_request_hshub_update() -> Option<i32> {
-        MOCK_RUNTIME_HSHUB_RC.with(Cell::get)
+    pub(super) fn mock_runtime_hshub_seq() -> u32 {
+        MOCK_RUNTIME_HSHUB_SEQ.with(Cell::get)
+    }
+
+    pub(super) fn mock_runtime_request_hshub_update(expected_seq: u32) -> Option<i32> {
+        let configured = MOCK_RUNTIME_HSHUB_RC.with(Cell::get)?;
+        let call = MOCK_RUNTIME_HSHUB_CALLS.with(|cell| {
+            let next = cell.get() + 1;
+            cell.set(next);
+            next
+        });
+        if let Some((at, reg, val)) = MOCK_RUNTIME_HSHUB_REPAIR.with(Cell::get) {
+            if call == at {
+                MOCK_RUNTIME_HSHUB_REPAIR.with(|cell| cell.set(None));
+                MOCK_RUNTIME_HSHUB_SEQ.with(|cell| cell.set(cell.get().wrapping_add(1)));
+                MOCK_PRAMIN.with(|m| {
+                    if let Some(p) = m.borrow_mut().as_mut() {
+                        p.plain_regs.insert(reg, val);
+                    }
+                });
+            }
+        }
+        if expected_seq != MOCK_RUNTIME_HSHUB_SEQ.with(Cell::get) {
+            return Some(-11);
+        }
+        Some(configured)
     }
 
     fn set_mock_runtime_hshub_update(rc: Option<i32>) {
         MOCK_RUNTIME_HSHUB_RC.with(|cell| cell.set(rc));
+        MOCK_RUNTIME_HSHUB_SEQ.with(|cell| cell.set(0));
+        MOCK_RUNTIME_HSHUB_CALLS.with(|cell| cell.set(0));
+        MOCK_RUNTIME_HSHUB_REPAIR.with(|cell| cell.set(None));
+    }
+
+    fn set_mock_runtime_hshub_repair(at_call: usize, reg: u64, val: u32) {
+        MOCK_RUNTIME_HSHUB_REPAIR.with(|cell| cell.set(Some((at_call, reg, val))));
     }
 
     #[unsafe(no_mangle)]
@@ -27538,6 +27658,137 @@ mod tests {
         assert_eq!(pool.engines[0].p2p_route_cleanup_pending, 0);
         assert_eq!(pool.engines[0].gpu_id, 0);
         assert!(pool.engines[0].available());
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_legacy_mixed_pcie_pair_programs_and_confirms_gv100_route() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 91, 92);
+        pool.engines[1].arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        // Slot 4 (the first PCIe slot for a pair involving a GV100) holds a stale
+        // NVLink-class route with a nonzero link mask and LTCS flag.
+        mock.with(|m| {
+            let c0 = m.plain_regs.get_mut(&0x001f_bc00).unwrap();
+            *c0 &= !(1 << 20);
+            let c2 = m.plain_regs.get_mut(&0x001f_bc08).unwrap();
+            *c2 |= 0x3f;
+            m.plain_regs.insert(0x001f_bc20, 0x001f_0010);
+            m.plain_regs.insert(0x0010_0800, 0x001f_0010);
+        });
+        assert_eq!(
+            pool.setup_p2p_mailbox(91, 0x1000, 0x2000, 92, 0x3000, 0x4000),
+            Some((4, 4, 1))
+        );
+        assert_eq!(pool.peer_id_for(91, 92), Some(4));
+        assert_eq!(pool.peer_id_for(92, 91), Some(4));
+        mock.with(|m| {
+            let c0 = *m.plain_regs.get(&0x001f_bc00).unwrap();
+            let c2 = *m.plain_regs.get(&0x001f_bc08).unwrap();
+            let ltcs = *m.plain_regs.get(&0x0010_0800).unwrap();
+            let hshub_ltcs = *m.plain_regs.get(&0x001f_bc20).unwrap();
+            assert_eq!(
+                c0 & (1 << 20),
+                1 << 20,
+                "mixed pair GV100 slot must route over PCIe"
+            );
+            assert_eq!(c2 & 0xff, 0, "mixed pair GV100 slot mask must be cleared");
+            assert_eq!(ltcs & (1 << 20), 0);
+            assert_eq!(hshub_ltcs & (1 << 20), 0);
+        });
+        // Retrying the confirmed pair increments the reference without failing lookup.
+        assert_eq!(
+            pool.setup_p2p_mailbox(91, 0x1000, 0x2000, 92, 0x3000, 0x4000),
+            Some((4, 4, 1))
+        );
+        assert_eq!(pool.engines[0].p2p_peers[4].refcount, 2);
+        assert_eq!(pool.engines[1].p2p_peers[4].refcount, 2);
+        assert_eq!(pool.peer_id_for(91, 92), Some(4));
+
+        // Mixed NVLink pairs remain rejected.
+        let mut mixed_nvlink = hshub_pool(&mock, 93, 94);
+        mixed_nvlink.engines[1].arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        mixed_nvlink.engines[0].nvlink_links[0].active = true;
+        mixed_nvlink.engines[0].nvlink_links[0].remote_gpu_id = 94;
+        mixed_nvlink.engines[1].nvlink_links[0].active = true;
+        mixed_nvlink.engines[1].nvlink_links[0].remote_gpu_id = 93;
+        assert_eq!(
+            mixed_nvlink.setup_p2p_mailbox(93, 0x1000, 0x2000, 94, 0x3000, 0x4000),
+            None
+        );
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_stale_snapshot_payload_is_rebuilt_after_completed_update() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        // Slot 0 belongs to a live NVLink pair; a timed-out worker repair is about to
+        // change its link mask from 0x01 to 0x02 while this setup captures its snapshot.
+        let stale_c1 = (0x2804_0211u32 & !0xff) | 0x01;
+        let repaired_c1 = (0x2804_0211u32 & !0xff) | 0x02;
+        mock.with(|m| {
+            m.plain_regs.insert(0x001f_bc04, stale_c1);
+            m.reg_writes.clear();
+        });
+        set_mock_runtime_hshub_repair(1, 0x001f_bc04, repaired_c1);
+        let mut pool = hshub_pool(&mock, 95, 96);
+        assert_eq!(
+            pool.setup_p2p_mailbox(95, 0x1000, 0x2000, 96, 0x3000, 0x4000),
+            Some((4, 4, 1))
+        );
+        assert_eq!(pool.peer_id_for(95, 96), Some(4));
+        mock.with(|m| {
+            let c1 = *m.plain_regs.get(&0x001f_bc04).unwrap();
+            assert_eq!(c1 & 0xff, 0x02, "slot 0 repair must survive the slot 4 update");
+            assert!(
+                m.reg_writes
+                    .iter()
+                    .filter(|(off, _)| *off == 0x001f_bc04)
+                    .all(|(_, val)| *val & 0xff == 0x02),
+                "a payload predating the completed repair must not be written"
+            );
+        });
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_rollback_rejects_stale_snapshot_and_keeps_cleanup_debt() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 97, 98);
+        // Program A fails confirmation after its direct fallback write; while rollback is
+        // about to restore the pre-setup snapshot, a completed worker update bumps the
+        // sequence and repairs slot 0. Restoring the stale snapshot must be rejected.
+        let stale_c1 = (0x2804_0211u32 & !0xff) | 0x01;
+        let repaired_c1 = (0x2804_0211u32 & !0xff) | 0x02;
+        mock.with(|m| {
+            m.plain_regs.insert(0x001f_bc04, stale_c1);
+            let q = m.read_seq.entry(0x001f_bc00).or_default();
+            q.push_back(0xffe0_0000); // GPU A snapshot (slot 4 routed NVLink)
+            q.push_back(0xffe0_0000); // GPU B snapshot
+            q.push_back(0xffe0_0000); // GPU A confirmation fails
+            q.push_back(0xffe0_0000);
+        });
+        set_mock_runtime_hshub_repair(2, 0x001f_bc04, repaired_c1);
+        assert_eq!(
+            pool.setup_p2p_mailbox(97, 0x1000, 0x2000, 98, 0x3000, 0x4000),
+            None
+        );
+        assert!(pool.engines[0].p2p_peers.iter().all(|s| s.remote_gpu_id == 0));
+        assert_eq!(pool.engines[0].p2p_route_cleanup_pending & (1 << 4), 1 << 4);
+        mock.with(|m| {
+            let c1 = *m.plain_regs.get(&0x001f_bc04).unwrap();
+            assert_eq!(
+                c1 & 0xff,
+                0x02,
+                "rollback must not overwrite the completed repair"
+            );
+        });
         set_mock_runtime_hshub_update(None);
     }
 
