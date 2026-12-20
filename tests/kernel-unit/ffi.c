@@ -33,6 +33,7 @@ u64 nv_rs_clock_monotonic_ns(void)
         abort();
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
 }
+u64 nv_rs_clock_tick_resolution_ns(void) { return 1; }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
@@ -97,6 +98,7 @@ void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_uvm_vid_area_ending(u32) {}
 void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_events_enabled(void) { return false; }
+bool nv_rs_uvm_kchan_enabled(void) { return false; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */
@@ -538,6 +540,10 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_cpu_to_dma, u32, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_cond_resched, void)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_eager_budget_bytes, void)
 
 static u32 test_os_pages_uc_calls;
 static u32 test_os_pages_wc_calls;
@@ -588,4 +594,29 @@ bool nv_rs_rmapi_os_pages_wb(void *pages, u64 count)
     (void)count;
     test_os_pages_wb_calls++;
     return test_os_pages_wb_ok;
+}
+bool nv_rs_acpi_nvpcf_present(void) { return false; }
+
+int nv_rs_acpi_eval_nvpcf_dsm(u32 subfunc,
+                              const uint8_t *in_buf,
+                              uint16_t in_len,
+                              uint8_t *out_buf,
+                              uint16_t *inout_len)
+{
+    (void)subfunc;
+    (void)in_buf;
+    (void)in_len;
+    (void)out_buf;
+    (void)inout_len;
+    return -95;
+}
+u32 nv_rs_pci_relaxed_ordering_mode(void)
+{
+    return 0;
+}
+
+bool nv_rs_pci_relaxed_ordering_active(void *pci)
+{
+    (void)pci;
+    return false;
 }

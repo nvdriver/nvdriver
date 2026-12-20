@@ -228,6 +228,19 @@ pub enum Protection {
     ReadWriteAtomic,
 }
 
+/// Why the VA space is asking a GPU backend to unmap a managed range.
+///
+/// `CpuMigrate` (`UVM_MIGRATE` / `UVM_MIGRATE_RANGE_GROUP` targeting the CPU) allows GPUs
+/// without an active replayable fault buffer to keep coherent-sysmem eager PTEs mapped
+/// (matching stock 580.178.04 `uvm_va_block_make_resident_copy`, `uvm_va_block.c:4919-4928`).
+/// `ExplicitRevoke` (`UVM_DISCARD` with `UVM_DISCARD_FLAGS_UNMAP=1`, CPU-preferred
+/// non-migratable `UVM_SET_RANGE_GROUP`) always revokes GPU translations and flushes TLBs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedUnmapReason {
+    CpuMigrate,
+    ExplicitRevoke,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExternalHostMapFailure {
     pub status: NvStatus,
@@ -584,13 +597,17 @@ pub trait Backend {
         Ok(status::OK)
     }
     /// Unmap/invalidate GPU 5-level PTEs for managed range `[base, base + length)` and
-    /// flush the GPU TLB (`UVM_MIGRATE` -> CPU). Returns runtime errors (such as split `NO_MEMORY`
-    /// or TLB invalidate `TIMEOUT`) as `Ok(NvStatus)` rather than `Err(Unavailable)`.
+    /// flush the GPU TLB. `reason` distinguishes CPU migration (where GPUs without replayable
+    /// fault servicing preserve eager coherent-sysmem PTEs) from explicit revocation
+    /// (`UVM_DISCARD` with `UVM_DISCARD_FLAGS_UNMAP=1` and CPU-preferred non-migratable
+    /// `UVM_SET_RANGE_GROUP`). Returns runtime errors (such as split `NO_MEMORY` or TLB
+    /// invalidate `TIMEOUT`) as `Ok(NvStatus)` rather than `Err(Unavailable)`.
     fn managed_unmap_gpu(
         &mut self,
         _gpu_va_space: u64,
         _base: u64,
         _length: u64,
+        _reason: ManagedUnmapReason,
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
@@ -1385,7 +1402,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         }
                     }
                     ProcessorId::Cpu => {
-                        let st = Self::managed_unmap_all_gpus(&self.gpus, backend, start, len)?;
+                        let st = Self::managed_unmap_all_gpus(
+                            &self.gpus,
+                            backend,
+                            start,
+                            len,
+                            ManagedUnmapReason::ExplicitRevoke,
+                        )?;
                         if st != status::OK {
                             return Ok(st);
                         }
@@ -3436,11 +3459,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         base: u64,
         length: u64,
+        reason: ManagedUnmapReason,
     ) -> Result<NvStatus, Unavailable> {
         let mut first_err: Option<Result<NvStatus, Unavailable>> = None;
         for gpu in gpus.iter().flatten() {
             if let Some(token) = gpu.va_space {
-                match backend.managed_unmap_gpu(token, base, length) {
+                match backend.managed_unmap_gpu(token, base, length, reason) {
                     Ok(st) if st == status::OK => {}
                     other => {
                         if first_err.is_none() {
@@ -3517,7 +3541,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     return Ok(st);
                 }
             } else {
-                let st = Self::managed_unmap_all_gpus(&self.gpus, backend, base, length)?;
+                let st = Self::managed_unmap_all_gpus(
+                    &self.gpus,
+                    backend,
+                    base,
+                    length,
+                    ManagedUnmapReason::CpuMigrate,
+                )?;
                 if st != status::OK {
                     return Ok(st);
                 }
@@ -3579,7 +3609,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     return Ok(st);
                 }
             } else {
-                let st = Self::managed_unmap_all_gpus(&self.gpus, backend, range.start, length)?;
+                let st = Self::managed_unmap_all_gpus(
+                    &self.gpus,
+                    backend,
+                    range.start,
+                    length,
+                    ManagedUnmapReason::CpuMigrate,
+                )?;
                 if st != status::OK {
                     return Ok(st);
                 }
@@ -4302,7 +4338,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     status::INVALID_ARGUMENT
                 } else if self.is_managed_range(base, length) {
                     if flags == 1 {
-                        Self::managed_unmap_all_gpus(&self.gpus, backend, base, length)?
+                        Self::managed_unmap_all_gpus(
+                            &self.gpus,
+                            backend,
+                            base,
+                            length,
+                            ManagedUnmapReason::ExplicitRevoke,
+                        )?
                     } else {
                         status::OK
                     }

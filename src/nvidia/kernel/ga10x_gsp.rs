@@ -79,6 +79,8 @@ unsafe extern "C" {
     fn nv_rs_dyn_bar1_p2p() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
+    fn nv_rs_pci_relaxed_ordering_mode() -> u32;
+    fn nv_rs_pci_relaxed_ordering_active(pci: *mut c_void) -> bool;
     fn nv_rs_ga100_hbm_ndiv() -> u32;
     fn nv_rs_ga100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_arch_log(
@@ -199,6 +201,10 @@ const GMC_RX_STALL_RETRIES: u8 = 8;
 const GMC_HEAD_READ_RETRIES: u32 = 3;
 /// `GPU_TIMEOUT_DEFAULT` on bare-metal graphics GPUs.
 pub(crate) const GPU_TIMEOUT_US: u64 = 4_000_000;
+/// How long a heavy-secure ucode (Booter, FWSEC) may run before it halts. `kgspExecuteHsFalcon_GA102` (`0x20ecd0` in
+/// 580.178.04 `kernel-open` `nv-kernel.o_binary`) calls `kflcnWaitForHalt` with timeout 0, the GPU's default. On an
+/// AD107, Booter Load halts after 0.12 s on a fresh GPU but takes 1.07 s on every load after an unload (#720).
+const HS_HALT_TIMEOUT_US: u64 = GPU_TIMEOUT_US;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
@@ -422,7 +428,13 @@ impl<T> Heap<T> {
     }
 
     pub fn get(&mut self) -> &mut T {
+        // SAFETY: `self.0` is an exclusively owned, non-null, properly aligned `T` allocation.
         unsafe { self.0.as_mut() }
+    }
+
+    pub fn as_ref(&self) -> &T {
+        // SAFETY: `self.0` is an owned, non-null, properly aligned `T` allocation live for `&self`.
+        unsafe { self.0.as_ref() }
     }
 
     pub fn into_raw(self) -> *mut T {
@@ -687,8 +699,9 @@ pub(crate) struct PostedEvent {
     pub info16: u16,
     pub status: u32,
     pub notify_list: bool,
-    pub plug_mask: u32,
-    pub unplug_mask: u32,
+    /// The first two words of `eventData[]` (the callee's `pEventData`) and how many arrived.
+    pub ev_data: [u32; 2],
+    pub ev_data_words: u8,
 }
 
 const POSTED_EVENT_RING: usize = 256;
@@ -848,6 +861,13 @@ impl Ga10xGsp {
         let mut v = u32::MAX;
         let st = unsafe { nv_rs_pci_read32_irq(self.regs.0, u64::from(GSP + 0x040), &mut v) };
         st == 0 && v != u32::MAX && v & 0x8000_0000 != 0
+    }
+
+    /// `CPUCTL.HALTED` of the falcon at `b`. A failed BAR0 read or an all-ones word (a GPU off the bus) does not
+    /// confirm a halt: the falcon may still read its image.
+    fn flcn_halted(&self, b: u32) -> bool {
+        let v = self.frd(b, 0x100);
+        v != u32::MAX && v & 0x10 != 0
     }
 
     fn fmask(&self, b: u32, o: u32, m: u32, v: u32) {
@@ -1027,7 +1047,7 @@ impl Ga10xGsp {
         } else {
             self.fwr(b, 0x100, 2);
         }
-        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.flcn_halted(b));
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[usize::from(which.min(3))],
@@ -1226,7 +1246,7 @@ impl Ga10xGsp {
         }
         self.fwr(b, 0x104, u.boot_addr);
         self.fwr(b, 0x100, 2);
-        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+        let halted = poll_sleep(HS_HALT_TIMEOUT_US, || self.flcn_halted(b));
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[name],
@@ -2571,23 +2591,17 @@ impl Ga10xGsp {
                 // +0x10 info16 (u16), +0x14 status, +0x18 eventDataSize,
                 // +0x1c bNotifyList (u8), +0x1d eventData[].
                 if n >= 0x1d {
-                    let notify_index = fw::rd32(p, 0x08).unwrap_or(0);
-                    let mut plug_mask = 0u32;
-                    let mut unplug_mask = 0u32;
-                    if n >= 0x1d + 8 {
-                        plug_mask = fw::rd32(p, 0x1d).unwrap_or(0);
-                        unplug_mask = fw::rd32(p, 0x21).unwrap_or(0);
-                    }
+                    let (ev_data, ev_data_words) = fw::posted_event_words(p);
                     let ev = PostedEvent {
                         client: fw::rd32(p, 0x00).unwrap_or(0),
                         event: fw::rd32(p, 0x04).unwrap_or(0),
-                        notify_index,
+                        notify_index: fw::rd32(p, 0x08).unwrap_or(0),
                         data: fw::rd32(p, 0x0c).unwrap_or(0),
                         info16: fw::rd16(p, 0x10).unwrap_or(0),
                         status: fw::rd32(p, 0x14).unwrap_or(0),
                         notify_list: p[0x1c] != 0,
-                        plug_mask,
-                        unplug_mask,
+                        ev_data,
+                        ev_data_words,
                     };
                     if !self.push_posted_event(ev) {
                         self.error(
@@ -2733,10 +2747,16 @@ impl Ga10xGsp {
                 && cur.info16 == ev.info16
                 && cur.status == ev.status
                 && cur.notify_list == ev.notify_list
+                && cur.ev_data_words == ev.ev_data_words
             {
-                cur.plug_mask |= ev.plug_mask;
-                cur.unplug_mask |= ev.unplug_mask;
-                return true;
+                if cur.notify_index & 0xffff == fw::NV2080_NOTIFIERS_HOTPLUG {
+                    cur.ev_data[0] |= ev.ev_data[0];
+                    cur.ev_data[1] |= ev.ev_data[1];
+                    return true;
+                }
+                if cur.ev_data == ev.ev_data {
+                    return true;
+                }
             }
         }
         self.reserve_spill_slot() && self.posted_spill.0.push(ev).is_some()
@@ -3446,7 +3466,7 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreWaitForHalt => {
-                    if !poll_sleep(2_000_000, || self.frd(GSP, 0x100) & 0x10 != 0) {
+                    if !poll_sleep(2_000_000, || self.flcn_halted(GSP)) {
                         return Err(ETIMEDOUT);
                     }
                     counts[3] += 1;
@@ -3780,11 +3800,16 @@ impl Ga10xGsp {
             );
         }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
+        // SAFETY: `self.pci` is a live `struct nv_rs_pci` owned for the duration of GSP boot;
+        // only send firmware relaxed-ordering keys when this specific device was authorized.
+        let ro_active = unsafe { nv_rs_pci_relaxed_ordering_active(self.pci) };
+        let ro_mode = unsafe { nv_rs_pci_relaxed_ordering_mode() };
         let reg_opts = fw::BootRegistryOptions {
             enable_resizable_bar: true,
             enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
             disable_ecc: unsafe { nv_rs_disable_ecc() },
+            enable_pcie_relaxed_ordering: ro_active,
         };
         if reg_opts.disable_ecc {
             self.note(
@@ -3795,9 +3820,77 @@ impl Ga10xGsp {
                 0,
             );
         }
-        let mut r = Bytes::zeroed(512)?;
-        let n = fw::write_registry_with_options(r.get(), &reg_opts).map_err(fw_errno)?;
+        if ro_active {
+            self.note(
+                b"SET_REGISTRY: RmSetPCIERelaxedOrdering=1 enabled for device (mode)\0",
+                u64::from(ro_mode),
+                0,
+                0,
+                0,
+            );
+        }
+        let table = self.build_merged_registry(&info, Some(&reg_opts), false)?;
+        let mut r = Bytes::zeroed(table.as_ref().packed_size())?;
+        let n = fw::write_registry_from_table(r.get(), table.as_ref()).map_err(fw_errno)?;
         self.send(function::SET_REGISTRY, &r.get()[..n])
+    }
+
+    #[inline(never)]
+    fn build_merged_registry(
+        &self,
+        info: &PciInfo,
+        boot_opts: Option<&fw::BootRegistryOptions>,
+        gmc_relaxed_ordering: bool,
+    ) -> Result<Heap<nv_rs_core::gpu::registry_options::MergedDwordTable>, i32> {
+        use nv_rs_core::gpu::gv100::load::access::PciAddress;
+        use nv_rs_core::gpu::registry_options::MergedDwordTable;
+
+        // SAFETY: `MergedDwordTable` consists solely of integer primitives and byte arrays,
+        // so the all-zero bit pattern is a valid empty table.
+        let mut table = unsafe { Heap::<MergedDwordTable>::zeroed() }.ok_or(ENOMEM)?;
+        if let Some(opts) = boot_opts {
+            fw::populate_boot_registry(table.get(), opts);
+        } else {
+            gsp_gmc::populate_boot_registry_with_options(table.get(), gmc_relaxed_ordering);
+        }
+        let (_, global, per_device) = crate::irq::module_registry_options();
+        if !global.is_empty() || !per_device.is_empty() {
+            let device = PciAddress {
+                domain: info.domain,
+                bus: ((info.dev_id >> 8) & 0xff) as u8,
+                slot: ((info.dev_id >> 3) & 0x1f) as u8,
+                function: (info.dev_id & 0x7) as u8,
+            };
+            table.get().apply_user_options(global, per_device, device);
+            if boot_opts.is_some_and(|opts| opts.disable_ecc) {
+                if let Some(requested) = table.get().enforce_builtin(b"RMEnableEcc\0", 0) {
+                    self.note(
+                        b"GSP registry (580): disable_ecc=1 overrides user RMEnableEcc (requested)\0",
+                        u64::from(requested),
+                        0,
+                        0,
+                        0,
+                    );
+                }
+            }
+            let user_count = table.as_ref().user_entries();
+            let skipped = table.as_ref().skipped();
+            if user_count > 0 || skipped > 0 {
+                let tag: &'static [u8] = if boot_opts.is_some() {
+                    b"GSP registry (580): user DWORDs merged (forwarded, skipped, total, packed_bytes)\0"
+                } else {
+                    b"GSP registry (gmc): explicit user DWORDs forwarded (forwarded, skipped, total, packed_bytes)\0"
+                };
+                self.note(
+                    tag,
+                    user_count as u64,
+                    skipped as u64,
+                    table.as_ref().len() as u64,
+                    table.as_ref().packed_size() as u64,
+                );
+            }
+        }
+        Ok(table)
     }
     #[inline]
     fn is_fmc_boot(&self) -> bool {
@@ -4865,7 +4958,7 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.frd(GSP, 0x100) & 0x10 != 0) {
+        if poll_sleep(GPU_TIMEOUT_US, || g.flcn_halted(GSP)) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)
@@ -5525,8 +5618,25 @@ impl Ga10xGsp {
             b.get()[0x380] != 0
         };
         let s = Self::build_system_info_gmc(&info, &self.boot_id, self.fw_family, primary);
-        // the 580 path's optional SET_REGISTRY entries are GSP-RM keys no open tree defines: whether a GMCAPI
-        // release still reads them is not verified, so they are not sent; say so when one was asked for
+        // SAFETY: `self.pci` is a live `struct nv_rs_pci` owned for the duration of GSP boot;
+        // only send firmware relaxed-ordering keys when this specific device was authorized.
+        let ro_active = unsafe { nv_rs_pci_relaxed_ordering_active(self.pci) };
+        if ro_active {
+            // SAFETY: read-only module parameter accessor returning `NVreg_EnablePCIERelaxedOrderingMode`.
+            let ro_mode = unsafe { nv_rs_pci_relaxed_ordering_mode() };
+            self.note(
+                b"gmc: RmSetPCIERelaxedOrdering=1 enabled for device (mode)\0",
+                u64::from(ro_mode),
+                0,
+                0,
+                0,
+            );
+        }
+        let table = self.build_merged_registry(&info, None, ro_active)?;
+        // The 580 path's automatic feature-unlock switches (`disable_ecc`, `dyn_bar1_p2p`,
+        // `unpriv_profiling`) are not auto-injected on GMCAPI because open GMC trees do not
+        // verify those keys; explicitly passed `NVreg_RegistryDwords` /
+        // `NVreg_RegistryDwordsPerDevice` entries are forwarded verbatim above.
         let (ecc_off, dyn_bar1, unpriv) = unsafe {
             (
                 nv_rs_disable_ecc(),
@@ -5536,7 +5646,7 @@ impl Ga10xGsp {
         };
         if ecc_off || dyn_bar1 || unpriv {
             self.error(
-                b"gmc: registry options not sent to this GSP-RM release (disable_ecc, dyn_bar1_p2p, unpriv_profiling)\0",
+                b"gmc: automatic 580 feature switches not sent (disable_ecc, dyn_bar1_p2p, unpriv_profiling); explicit NVreg_RegistryDwords still forwarded\0",
                 u64::from(ecc_off),
                 u64::from(dyn_bar1),
                 u64::from(unpriv),
@@ -5548,7 +5658,7 @@ impl Ga10xGsp {
             - nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES)
             & !7;
         let out = &mut elem[ELEM_GMC_DATA..ELEM_GMC_DATA + limit];
-        gsp_gmc::encode_system_info(out, &s).map_err(|e| {
+        gsp_gmc::encode_system_info_with_registry(out, &s, Some(table.as_ref())).map_err(|e| {
             let needed = match e {
                 gsp_gmc::SystemInfoError::BufferTooSmall { needed_words } => needed_words,
                 gsp_gmc::SystemInfoError::RegistryNameTooLong => 0,

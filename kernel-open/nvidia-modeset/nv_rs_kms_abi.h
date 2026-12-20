@@ -322,5 +322,6 @@ void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
+u16 nv_rs_device_file_initial_mode(void);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

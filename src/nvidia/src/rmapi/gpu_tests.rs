@@ -2487,10 +2487,11 @@ fn gpu_info_compression_backing_copy_type_follows_the_gpu_and_memory_manager() {
     }
 }
 
-/// `0x20800102` indices 0x23/0x24 (GPU PDI): on a Tesla P100 PCIe 16 GB stock 580.178.04
-/// prints the value of BAR0 0x21358 (low 16 bits) and 0x21344 [O]; on GP102 and GP104 their fuse
-/// table gives 0x21348 and 0x21344 [D]. Without the words, and on every other board and chip, the
-/// answer stays the first six bytes of the GPU UUID.
+/// `0x20800102` indices 0x23/0x24 (GPU PDI): stock 580.178.04 `_nv005974rm` binds
+/// `OBJFUSE+0x118` + `0x21000` (`_nv029047rm`) to `0x21358`/`0x21344` for all GP100
+/// (`_nv029003rm`), `0x21348`/`0x21344` for GP102/GP104/GP106 (`_nv029004rm`),
+/// GP107/GP108 (`_nv029005rm`), and GV100 (`_nv029006rm`), and leaves Maxwell GM10x/GM20x
+/// (`_nv029001rm`/`_nv029002rm`) without `0xff00008e`/`0xff00008f`.
 #[test]
 fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
     // Made-up fuse words.
@@ -2516,49 +2517,62 @@ fn gp100_pdi_comes_from_the_fuse_words_other_chips_unchanged() {
     let uuid = [
         0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 1, 2, 3, 4, 5, 6, 7, 8,
     ];
-    let mut p100 = Gp100Subdevice::new();
-    p100.facts().uuid = uuid;
-    let before = info(&mut p100);
-    assert_eq!((word(&before, 8), word(&before, 16)), (0x7654_3210, 0xba98));
-    p100.facts().gp100_pdi = Some(0x4567_89ab_cdef);
-    let after = info(&mut p100);
-    assert_eq!((word(&after, 8), word(&after, 16)), (0x89ab_cdef, 0x4567));
-    p100.facts().gp100_pdi = None;
-    assert_eq!(info(&mut p100), before);
+    for (boot0, pci) in [(0x1300_00a1, 0x15f8_10de), (0x1300_00a1, 0x15f7_10de)] {
+        let mut gp100 = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(
+            super::gpu::pdi_fuse_offsets(gp100.facts()),
+            Some((0x2_1344, 0x2_1358))
+        );
+        gp100.facts().uuid = uuid;
+        let before = info(&mut gp100);
+        assert_eq!((word(&before, 8), word(&before, 16)), (0x7654_3210, 0xba98));
+        gp100.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+        let after = info(&mut gp100);
+        assert_eq!((word(&after, 8), word(&after, 16)), (0x89ab_cdef, 0x4567));
+        gp100.facts().gp100_pdi = None;
+        assert_eq!(info(&mut gp100), before);
+    }
     // GP102 reads the GP102 table's words (0x21344, 0x21348). The value is the PDI a
     // Tesla P40 prints on stock; the split into words is derived from it, not read.
     assert_eq!(
         gp100_pdi_from_fuses(0x9b0d_ace3, 0x0000_59ab),
         Some(0x59ab_9b0d_ace3)
     );
-    // GP104 binds the same OBJFUSE table as GP102.
+    // GP102, GP104, GP106 (_nv029004rm), GP107, GP108 (_nv029005rm), and GV100 (_nv029006rm)
+    // all read BAR0 0x21344 and 0x21348.
     for (boot0, pci) in [
         (0x1320_00a1, 0x1b38_10de),
         (0x1320_00a1, 0x1b06_10de),
         (0x1340_00a1, 0x1b80_10de),
+        (0x1340_00a1, 0x1bb3_10de),
+        (0x1360_00a1, 0x1c03_10de),
+        (0x1370_00a1, 0x1c82_10de),
+        (0x1380_00a1, 0x1d01_10de),
+        (0x1400_00a1, 0x1db5_10de),
     ] {
-        let mut gp102 = Gp100Subdevice::with_chip(boot0, pci);
+        let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
         assert_eq!(
-            super::gpu::pdi_fuse_offsets(gp102.facts()),
-            Some((0x2_1344, 0x2_1348))
+            super::gpu::pdi_fuse_offsets(gpu.facts()),
+            Some((0x2_1344, 0x2_1348)),
+            "boot0 {boot0:#x} pci {pci:#x}"
         );
-        gp102.facts().uuid = uuid;
-        gp102.facts().gp100_pdi = Some(0x59ab_9b0d_ace3);
-        let read = info(&mut gp102);
+        gpu.facts().uuid = uuid;
+        gpu.facts().gp100_pdi = Some(0x59ab_9b0d_ace3);
+        let read = info(&mut gpu);
         assert_eq!((word(&read, 8), word(&read, 16)), (0x9b0d_ace3, 0x59ab));
     }
-    assert_eq!(
-        super::gpu::pdi_fuse_offsets(p100.facts()),
-        Some((0x2_1344, 0x2_1358))
-    );
-    // The 12 GB P100 board, GV100 and GP106 (table binding not traced) keep their bytes
-    // even with a PDI in their facts.
+    // Maxwell GM107/GM108 (_nv029001rm), GM200/GM204/GM206 (_nv029002rm), and Turing+
+    // have no 0x21000 PDI fuse table entry here and keep their UUID-derived bytes.
     for (boot0, pci) in [
-        (0x1300_00a1, 0x15f7_10de),
-        (0x1400_00a1, 0x1db5_10de),
-        (0x1360_00a1, 0x1c03_10de),
+        (0x1170_00a1, 0x139b_10de),
+        (0x1180_00a1, 0x1341_10de),
+        (0x1200_00a1, 0x17c8_10de),
+        (0x1240_00a1, 0x13c0_10de),
+        (0x1260_00a1, 0x1401_10de),
+        (0x1620_00a1, 0x1e04_10de),
     ] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(super::gpu::pdi_fuse_offsets(other.facts()), None);
         other.facts().uuid = uuid;
         let before = info(&mut other);
         other.facts().gp100_pdi = Some(0x4567_89ab_cdef);
@@ -4192,6 +4206,34 @@ fn perf_get_info_a034_keeps_the_padding_bytes() {
         status::INVALID_PARAM_STRUCT
     );
     assert_eq!(short, [0xa5u8; 19]);
+}
+
+/// `0x20802605` (`_nv058697rm`): `NOT_SUPPORTED`, with the parameters untouched, once stock built
+/// its VOLT 3.x groups (OBJVOLT `+0x152`); otherwise the 20-byte legacy block, still zero here.
+#[test]
+fn volt_get_rail_info_2605_follows_the_volt3x_groups() {
+    use super::ctrl_ext::volt_get_rail_info_2605;
+
+    let mut params = [0xaau8; 20];
+    assert_eq!(
+        volt_get_rail_info_2605(&mut params, Some(true)),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(params, [0xaau8; 20]);
+    for built in [Some(false), None] {
+        let mut params = [0xaau8; 20];
+        assert_eq!(volt_get_rail_info_2605(&mut params, built), status::OK);
+        assert_eq!(params, [0u8; 20]);
+    }
+    // The size check comes first, whatever the VOLT 3.x state.
+    for built in [Some(true), Some(false), None] {
+        let mut short = [0xaau8; 19];
+        assert_eq!(
+            volt_get_rail_info_2605(&mut short, built),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0xaau8; 19]);
+    }
 }
 
 /// `0x2080a709` (`_nv058610rm`) returns GPU+0x6b40 as a u64. Stock's HAL binder sets it to
@@ -14391,6 +14433,169 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
     }
 }
 
+/// `0x20808546` decodes live `NV_THERM` hardware registers (`0x20054`, `0x204a0`, `0x2070c`,
+/// `0x20714`, `0x20718`) on Pascal/Volta matching `_nv016237rm` + `_nv058936rm`/`_nv059341rm`
+/// + `_nv059331rm`/`_nv059081rm` + `_nv059358rm`/`_nv059359rm`.
+#[test]
+fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
+    use crate::rmapi::nvml_ctrl::{self, ThermalEventRegs};
+
+    let mut gp104 = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    gp104.thermal_event_regs = ThermalEventRegs::read_with(|off| {
+        Some(match off {
+            0x2_0054 => 0x0000_5e00, // 94 C dedicated shutdown
+            0x2_04a0 => 0x0000_0b00, // +11 C TSENSE hotspot offset
+            0x2_070c => 0x0e10_6900, // EXT_OVERT: 105 C raw, flags=1, slow_idx=14 -> factor_a=0x20
+            0x2_0714 => 0x0e10_6800, // THERMAL_0: 104 C raw, flags=1, slow_idx=14 -> factor_a=0x20
+            0x2_0718 => 0x0210_6600, // THERMAL_1: 102 C raw, flags=1, slow_idx=2 -> factor_a=0x80
+            _ => 0,
+        })
+    });
+
+    let mut params = [0u8; 24];
+    for (event, exp_temp, exp_a, exp_b) in [
+        (0x0au8, 94u32 << 8, 0x20u32, 0x100u32),
+        (0x0c, 93 << 8, 0x20, 0x100),
+        (0x0d, 91 << 8, 0x80, 0x100),
+        (0x16, 94 << 8, 0x1, 0x1),
+    ] {
+        params.fill(0);
+        params[0] = event;
+        assert_eq!(
+            nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+            status::OK
+        );
+        assert_eq!(word(&params, 4), exp_temp, "event {event:#x} temp");
+        assert_eq!(word(&params, 0x0c), exp_a, "event {event:#x} factor_a");
+        assert_eq!(word(&params, 0x10), exp_b, "event {event:#x} factor_b");
+        assert_eq!(params[0x14], 0, "event {event:#x} flags");
+    }
+
+    // With apply_offset (`params[8] != 0`), flags=0 events add 0x204a0 and become flags=1,
+    // while already-offset flags=1 events keep their raw threshold and flags=1.
+    params.fill(0);
+    params[0] = 0x16;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 105 << 8);
+    assert_eq!(params[0x14], 1);
+
+    params.fill(0);
+    params[0] = 0x0d;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 102 << 8);
+    assert_eq!(params[0x14], 1);
+
+    // Pre-GP106 `_nv059358rm` forces flags=0 for 0x16 even if bits [23:20] are non-zero,
+    // while GP106/GV100 `_nv059359rm` preserves bits [23:20].
+    gp104.thermal_event_regs = Some(ThermalEventRegs {
+        shutdown_20054: 0x0070_5e00,
+        offset_204a0: 0xbadf_5040,
+        evt_ext_overt_2070c: 0,
+        evt_thermal0_20714: u32::MAX,
+        evt_thermal1_20718: 0x0210_6600,
+    });
+    params.fill(0);
+    params[0] = 0x16;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 94 << 8);
+    assert_eq!(params[0x14], 0);
+    // Unprogrammed / unreadable slots fall back cleanly per event rather than reporting 0 C.
+    params.fill(0);
+    params[0] = 0x0c;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 89 << 8);
+    // Unreadable 0x204a0 falls back when conversion is required, while events not needing
+    // conversion still succeed, and a readable 0x204a0 == 0 converts cleanly.
+    params.fill(0);
+    params[0] = 0x0d;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 87 << 8);
+    assert_eq!(params[0x14], 7);
+    params.fill(0);
+    params[0] = 0x0d;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 102 << 8);
+    assert_eq!(params[0x14], 1);
+    params.fill(0);
+    params[0] = 0x16;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 90 << 8);
+    assert_eq!(params[0x14], 7);
+
+    gp104.thermal_event_regs = Some(ThermalEventRegs {
+        shutdown_20054: 0x0000_5e00,
+        offset_204a0: 0,
+        evt_ext_overt_2070c: 0,
+        evt_thermal0_20714: 0,
+        evt_thermal1_20718: 0x0210_6600,
+    });
+    params.fill(0);
+    params[0] = 0x0d;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 102 << 8);
+    assert_eq!(params[0x14], 0);
+    params.fill(0);
+    params[0] = 0x16;
+    params[8] = 1;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gp104, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 94 << 8);
+    assert_eq!(params[0x14], 1);
+
+    let mut gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+    gv100.thermal_event_regs = ThermalEventRegs::read_with(|off| match off {
+        0x2_0054 => Some(0x0070_5a00),
+        0x2_04a0 => Some(0),
+        0x2_070c..=0x2_0718 => Some(0),
+        _ => None,
+    });
+    params.fill(0);
+    params[0] = 0x16;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&gv100, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 90 << 8);
+    assert_eq!(params[0x14], 7);
+
+    // Unprogrammed hardware snapshot returns None; signed SFXP9.5 decodes negative offsets.
+    assert_eq!(ThermalEventRegs::read_with(|_| Some(0)), None);
+    assert_eq!(
+        ThermalEventRegs::decode_nv_therm_temp_fxp((-5i32 << 8) as u32 & 0x1_fff8),
+        -5 << 8
+    );
+}
+
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
 /// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
@@ -14447,6 +14652,34 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
     assert_eq!(word(&params, 0x004), 0x1000_0003);
     assert_eq!(params[0x027], 0x1c);
+
+    // GV100 and GP100 keep the 13-device fallback on 0x20808536, while Tesla P4 (GP104) with
+    // a decoded VBIOS thermal device table reports device_mask = 0x1 (GPU_SCI).
+    static P4_DEVICE: crate::rmapi::nvml_ctrl::VbiosThermalDevice = {
+        let mut dev = crate::rmapi::nvml_ctrl::VbiosThermalDevice::EMPTY;
+        dev.device_mask = 0x1;
+        dev.entries[0] = crate::rmapi::nvml_ctrl::VbiosThermalDeviceEntry {
+            dev_type: 1,
+            param0: 1,
+        };
+        dev
+    };
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    {
+        let f = p4.node.gpus.facts_mut(p4.gpu_id).unwrap();
+        f.vbios_thermal_device = Some(&P4_DEVICE);
+    }
+    let mut dev_params = std::vec![0u8; 1812];
+    assert_eq!(v100.control(0x2080_8536, &mut dev_params), status::OK.0);
+    assert_eq!(word(&dev_params, 0x004), 0xfa7f);
+    assert_eq!(p100.control(0x2080_8536, &mut dev_params), status::OK.0);
+    assert_eq!(word(&dev_params, 0x004), 0xfa7f);
+    assert_eq!(p4.control(0x2080_8536, &mut dev_params), status::OK.0);
+    assert_eq!(word(&dev_params, 0x000), 1);
+    assert_eq!(word(&dev_params, 0x004), 1);
+    assert_eq!(word(&dev_params, 0x014), 1);
+    assert_eq!(word(&dev_params, 0x018), 0x100);
+    assert!(dev_params[0x01c..].iter().all(|&b| b == 0));
 }
 
 mod pr10_tests {
@@ -25723,6 +25956,166 @@ fn node_answers_dma_get_caps_0x19_under_every_abi_table() {
     crate::profile::set_thread_override(None);
 }
 
+/// NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2} on an NVENC_SW_SESSION object: stock
+/// 580.178.04 returns OK up to 60 timestamps and INVALID_ARGUMENT above, or when UPDATE_INFO's
+/// buffer pointer and count are not both zero or both non-zero. That pairing and the 1 MiB
+/// cap are checked at the embedded copy-in, before the object is looked up.
+#[test]
+fn nvenc_sw_session_update_info_is_accepted_like_stock() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let (res, session) = alloc(&mut node, &who, subdevice, CLASS_NVENC_SW_SESSION, &[0; 20]);
+    assert_eq!(res, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let legacy = super::ctrl_ext10::CMD_CLS_A0BC_0101;
+    let v2 = super::ctrl_ext10::CMD_CLS_A0BC_0102;
+    // +0x18 is the legacy buffer pointer and V2's first inline timestamp
+    for (object, cmd, size, entries, buffer, expected) in [
+        (session, legacy, 32, 60u32, 0x2000u64, status::OK),
+        (session, legacy, 32, 61, 0x2000, status::INVALID_ARGUMENT),
+        (session, legacy, 32, 0, 0, status::OK),
+        (session, legacy, 32, 1, 0, status::INVALID_ARGUMENT),
+        (session, legacy, 32, 0, 0x2000, status::INVALID_ARGUMENT),
+        (session, v2, 984, 60, 0, status::OK),
+        (session, v2, 984, 61, 0, status::INVALID_ARGUMENT),
+        (session, v2, 984, 0, 0x2000, status::OK),
+        (0xbad, legacy, 32, 1, 0, status::INVALID_ARGUMENT),
+        (0xbad, legacy, 32, 0, 0x2000, status::INVALID_ARGUMENT),
+        (0xbad, legacy, 32, 0x10001, 0x2000, status::INVALID_ARGUMENT),
+        (0xbad, legacy, 32, 0, 0, status::OBJECT_NOT_FOUND),
+        (0xbad, legacy, 32, 61, 0x2000, status::OBJECT_NOT_FOUND),
+        (0xbad, v2, 984, 0, 0x2000, status::OBJECT_NOT_FOUND),
+    ] {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&object.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let mut params = std::vec![0u8; size];
+        params[16..20].copy_from_slice(&entries.to_le_bytes());
+        params[24..32].copy_from_slice(&buffer.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(
+            word(&top, 28),
+            expected.0,
+            "{cmd:#x} on {object:#x} with {entries} entries at {buffer:#x}"
+        );
+        // the adapter copies the timestamps back out only after OK
+        assert_eq!(Node::nested_copy_out(&top), expected == status::OK);
+        // a serialized request skips the embedded copy-in: its bytes are no count and pointer
+        req[12..16].copy_from_slice(&crate::rmapi::server::CONTROL_FLAG_SERIALIZED.to_le_bytes());
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!(rc, 0);
+        let expected = if object == session {
+            status::LIB_RM_VERSION_MISMATCH
+        } else {
+            status::OBJECT_NOT_FOUND
+        };
+        assert_eq!(
+            word(&top, 28),
+            expected.0,
+            "serialized {cmd:#x} on {object:#x} with {entries} entries at {buffer:#x}"
+        );
+    }
+}
+
+/// `embeddedParamCopyIn` returns before its UPDATE_INFO case for a kernel caller
+/// (`PARAM_LOCATION_KERNEL`), so a mismatched buffer pointer and count reach the session.
+#[test]
+fn nvenc_sw_session_update_info_skips_the_pairing_check_for_kernel_callers() {
+    for (owner, mismatch, missing) in [
+        (1, status::INVALID_ARGUMENT, status::INVALID_ARGUMENT),
+        (
+            crate::rmapi::server::KERNEL_MODESET_OWNER,
+            status::OK,
+            status::OBJECT_NOT_FOUND,
+        ),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100(0)).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut who = caller(0, true, 1);
+        who.owner = owner;
+        let client = root(&mut node, &who);
+        let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(res, 0);
+        let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(res, 0);
+        let (res, session) = alloc(&mut node, &who, subdevice, CLASS_NVENC_SW_SESSION, &[0; 20]);
+        assert_eq!(res, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        for (object, expected) in [(session, mismatch), (0xbad, missing)] {
+            let mut req = [0u8; 0x20];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&object.to_le_bytes());
+            req[8..12].copy_from_slice(&super::ctrl_ext10::CMD_CLS_A0BC_0101.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&32u32.to_le_bytes());
+            let mut params = std::vec![0u8; 32];
+            params[24..32].copy_from_slice(&0x2000u64.to_le_bytes());
+            let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+            assert_eq!(rc, 0);
+            assert_eq!(word(&top, 28), expected.0, "{owner:#x} on {object:#x}");
+        }
+    }
+}
+
+/// Stock copies UPDATE_INFO's timestampBuffer in before the handler and out after it
+/// (`embeddedParamCopyIn`), so the adapter is given the same plan; V2's buffer is inline.
+#[test]
+fn nvenc_sw_session_update_info_plans_its_timestamp_buffer() {
+    let plan_flags = |cmd: u32, flags: u32, size: usize, entries: u32, buffer: u64| {
+        let mut top = [0u8; 0x20];
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[12..16].copy_from_slice(&flags.to_le_bytes());
+        let mut params = std::vec![0u8; size];
+        params[16..20].copy_from_slice(&entries.to_le_bytes());
+        params[24..32].copy_from_slice(&buffer.to_le_bytes());
+        Node::nested_plan(&top, &params).map(|n| (n.input, n.output, n.len))
+    };
+    let plan = |cmd: u32, size: usize, entries: u32, buffer: u64| {
+        plan_flags(cmd, 0, size, entries, buffer)
+    };
+    let legacy = super::ctrl_ext10::CMD_CLS_A0BC_0101;
+    assert_eq!(plan(legacy, 32, 1, 0x2000), Some((0x2000, 0x2000, 16)));
+    // a serialized request is not copied in, so it reaches dispatch
+    let serialized = crate::rmapi::server::CONTROL_FLAG_SERIALIZED;
+    assert_eq!(plan_flags(legacy, serialized, 32, 1, 0x1), None);
+    // above the 60 the handler accepts, a bad pointer still faults first, up to 1 MiB
+    assert_eq!(
+        plan(legacy, 32, 0x1_0000, 0x2000),
+        Some((0x2000, 0x2000, 0x10_0000))
+    );
+    assert_eq!(plan(legacy, 32, 0x1_0001, 0x2000), None);
+    assert_eq!(plan(legacy, 32, 0, 0x2000), None);
+    assert_eq!(plan(legacy, 32, 1, 0), None);
+    assert_eq!(
+        plan(super::ctrl_ext10::CMD_CLS_A0BC_0102, 984, 1, 0x2000),
+        None
+    );
+    // what the adapter reports when that copy faults
+    let mut top = [0u8; 0x20];
+    assert_eq!(Node::copy_fault(escape::RM_CONTROL, &mut top, false), 0);
+    assert_eq!(word(&top, 28), status::INVALID_ADDRESS.0);
+}
+
 /// Legacy `ga10x_gsp=0` path: a forwarded device/subdevice lives only in `classes` (`on_gsp_legacy_object_alloc`).
 /// The host-side controls, no longer forwarded, must resolve it (not `OBJECT_NOT_FOUND`) and answer natively.
 #[test]
@@ -25861,4 +26254,52 @@ fn non_gp100_pstate_and_vpstate_clock_tables_use_vbios_ratings() {
     assert_eq!(half(&vp_ctrl, 0x28 + 6 + 8), 3003);
     assert_eq!(half(&vp_ctrl, 0xb0 + 6), 1113);
     assert_eq!(half(&vp_ctrl, 0x1c0 + 6), 1531);
+}
+
+#[test]
+fn passthru_virtualization_mode_matches_580_rm() {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.facts = Some(GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1));
+    let gpu_id = gpu.card.gpu_id;
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+
+    let props = &mut node.gpus.facts_mut(gpu_id).unwrap().props;
+    assert!(!props.derive_passthru(false));
+    assert!(props.derive_passthru(true));
+    props.simulation[4] = true;
+    assert!(!props.derive_passthru(true));
+    props.simulation[4] = false;
+    props.is_virtual = true;
+    assert!(!props.derive_passthru(true));
+    props.is_virtual = false;
+    props.passthru = props.derive_passthru(true);
+
+    let owner = caller(99, false, 1);
+    let cl = root(&mut node, &owner);
+    let (st, dev) = alloc(&mut node, &owner, cl, CLASS_DEVICE, &device_block(cl));
+    assert_eq!(st, 0);
+
+    let call = Call {
+        caller: owner,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut params = [0xffu8; 8];
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [cl, dev],
+            CMD_VIRTUALIZATION_MODE,
+            &mut params,
+            &mut [],
+        ),
+        0
+    );
+    assert_eq!(word(&params, 0), 1); // NV0080_CTRL_GPU_VIRTUALIZATION_MODE_PASSTHROUGH
+    assert_eq!(params[4], 0); // isGridBuild = false
+    assert_eq!(&params[5..8], &[0xff, 0xff, 0xff]);
 }
