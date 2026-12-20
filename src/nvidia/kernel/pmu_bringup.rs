@@ -5454,7 +5454,11 @@ fn compute_startup_gpc_and_volt(
     };
     let startup_volt_uv = if override_uv != 0 {
         pmu_volt::clamp_safe_volt_uv(override_uv)
-    } else if auto_volt_enabled && req_gpc > boot_volt_cap {
+    } else if auto_volt_enabled
+        && req_gpc > nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
+    {
+        // Any open-loop P0 boost (GPC and fabric NAFLLs above boot) needs the droop-guarded
+        // rail from the V/F curve, including targets at or below the boot-rail GPC cap.
         vbios_vf
             .and_then(|vf| {
                 pmu_volt::required_volt_uv_for_ndiv(req_gpc, vf.volt_min_uv, vf.volt_max_uv)

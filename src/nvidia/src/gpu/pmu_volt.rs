@@ -98,6 +98,16 @@ pub const MIN_SAFE_VOLT_UV: u32 = 650_000; // 0.65 V
 pub const IDLE_VOLT_UV: u32 = MIN_SAFE_VOLT_UV;
 pub const BOOT_VOLT_UV: u32 = 750_000; // 0.75 V (1290 MHz reference ceiling, +31.25 mV over 0x43 boot rail)
 pub const MAX_SAFE_VOLT_UV: u32 = 1_050_000; // 1.05 V hard compile-time ceiling
+/// Active-P0 LOGIC rail floor for the Tesla V100 [`VfCurveProfile::Standard`] curve while NAFLL
+/// runs open-loop `SW_OVERRIDE_NDIV` (no hardware ADC/LUT `di/dt` droop protection).
+///
+/// Measured on a Tesla V100S-PCIE-32GB (`10de:1df6`, ECC on) at the default P0 boost
+/// (GPC `1290 MHz`, XBAR/NVD/SYS `1380/1350/1410 MHz`): on the `750 mV` rail, same-input FP16
+/// Tensor Core GEMMs returned different results on every run and pinned host round trips
+/// corrupted, at every GPC NDIV down to `100` (`750 MHz`) while the fabric stayed boosted; on
+/// `800 mV` and `850 mV` (`v100_p0_volt_uv`) every run was bit-identical to the proprietary
+/// driver. The floor adds a `+25 mV` (4 PWM quanta) droop guardband above the lowest clean point.
+pub const STANDARD_ACTIVE_P0_FLOOR_UV: u32 = 825_000;
 pub const MAX_VOLT_STEP_UV: u32 = 25_000; // 25 mV max step per RPC
 
 /// `NV2080_CTRL_VOLT_VOLT_POLICY_CLIENT_PERF_CORE_VF_SEQ` (`0x01`).
@@ -121,13 +131,13 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
 /// across all 4 V100-SXM2 silicon bins under dense SM70 Tensor Core GEMMs (`ninfer-serve` /
 /// `llama.cpp`), rounded to exact `VOLT_STEP_UV` (`6_250 uV`) PWM quanta:
 ///
-/// - `NDIV <= 172 (1290.0 MHz)` -> `750_000 uV` (0.7500 V, `duty = 0x48`)
+/// - `NDIV <= 187 (1402.5 MHz)` -> [`STANDARD_ACTIVE_P0_FLOOR_UV`] (`825_000 uV`, droop guardband)
 /// - `NDIV  = 190 (1425.0 MHz)` -> `837_500 uV` (0.8375 V, `duty = 0x56`, +43.75 mV droop margin)
 /// - `NDIV  = 204 (1530.0 MHz)` -> `900_000 uV` (0.9000 V, `duty = 0x60`)
 #[inline]
 pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
     if ndiv <= 172 {
-        return BOOT_VOLT_UV;
+        return STANDARD_ACTIVE_P0_FLOOR_UV;
     }
     if ndiv >= 204 {
         return 900_000;
@@ -142,7 +152,12 @@ pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
     };
     // Round to exact 6,250 uV (`VOLT_STEP_UV`) PWM step resolution matching stock 0x2080b205.
     let rounded = ((uv + VOLT_STEP_UV / 2) / VOLT_STEP_UV) * VOLT_STEP_UV;
-    clamp_safe_volt_uv(rounded)
+    let guarded = if rounded < STANDARD_ACTIVE_P0_FLOOR_UV {
+        STANDARD_ACTIVE_P0_FLOOR_UV
+    } else {
+        rounded
+    };
+    clamp_safe_volt_uv(guarded)
 }
 
 /// Sustained all-bin default P0 GPC NDIV (`180 = 1350.0 MHz @ 1,000.0 mV`) for workstation
@@ -1964,7 +1979,7 @@ mod verified_readback_tests {
         // upper_uv = 750,000 (preserved for rollback accounting).
         let split = VerifiedRail::verify(PwmVoltScale::STANDARD, 746_875, 160, 72).unwrap();
         let req_172 = required_volt_uv_for_ndiv(172, MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV).unwrap();
-        assert_eq!(req_172, 750_000);
+        assert_eq!(req_172, STANDARD_ACTIVE_P0_FLOOR_UV);
         assert!(split.lower_uv() < req_172);
         assert_eq!(split.upper_uv(), 750_000);
     }
@@ -2108,7 +2123,7 @@ mod tests {
     fn voltage_clamps_and_vf_curve_are_safe() {
         assert_eq!(clamp_safe_volt_uv(500_000), MIN_SAFE_VOLT_UV);
         assert_eq!(clamp_safe_volt_uv(1_500_000), MAX_SAFE_VOLT_UV);
-        assert_eq!(target_volt_uv_for_ndiv(172), 750_000);
+        assert_eq!(target_volt_uv_for_ndiv(172), STANDARD_ACTIVE_P0_FLOOR_UV);
         assert_eq!(target_volt_uv_for_ndiv(190), 837_500);
         assert_eq!(target_volt_uv_for_ndiv(204), 900_000);
         for ndiv in 172..=204 {
@@ -2466,12 +2481,17 @@ mod tests {
         assert_eq!(max_ndiv_for_volt_ceiling(0, 650_000), Some(0));
         assert_eq!(max_ndiv_for_volt_ceiling(73, 950_000), None);
         assert_eq!(max_ndiv_for_volt_ceiling(74, 950_000), Some(74));
-        // 800 mV ceiling cannot authorize NDIV 190 (837.5 mV required).
-        assert_eq!(required_volt_uv_for_ndiv(190, 625_000, 800_000), None);
-        let capped = max_ndiv_for_volt_ceiling(190, 800_000).expect("800 mV supports reduced NDIV");
+        // 830 mV ceiling cannot authorize NDIV 190 (837.5 mV required) but backs a reduced NDIV.
+        assert_eq!(required_volt_uv_for_ndiv(190, 625_000, 830_000), None);
+        let capped = max_ndiv_for_volt_ceiling(190, 830_000).expect("830 mV supports reduced NDIV");
         assert!((172..190).contains(&capped));
-        assert!(target_volt_uv_for_ndiv(capped) <= 800_000);
-        assert!(required_volt_uv_for_ndiv(capped, 625_000, 800_000).is_some());
+        assert!(target_volt_uv_for_ndiv(capped) <= 830_000);
+        assert!(required_volt_uv_for_ndiv(capped, 625_000, 830_000).is_some());
+        // A ceiling below the active-P0 droop floor cannot authorize any open-loop boost.
+        assert_eq!(
+            max_ndiv_for_volt_ceiling(190, STANDARD_ACTIVE_P0_FLOOR_UV - 1),
+            None
+        );
         // Ceiling below floor (725 mV < 750 mV required at NDIV 74) returns None.
         assert_eq!(max_ndiv_for_volt_ceiling(190, 725_000), None);
         // Inverted [min, max] envelope is rejected instead of widening to 1.05 V.
@@ -2595,15 +2615,23 @@ mod tests {
         // Measured rail is never clamped upward to MIN_SAFE_VOLT_UV.
         assert!(!std.rail_uv_supports_ndiv(0, 74));
         assert!(!std.rail_uv_supports_ndiv(600_000, 74));
-        assert!(!std.rail_uv_supports_ndiv(749_999, 172));
-        assert!(std.rail_uv_supports_ndiv(750_000, 172));
+        assert!(!std.rail_uv_supports_ndiv(750_000, 172));
+        assert!(!std.rail_uv_supports_ndiv(STANDARD_ACTIVE_P0_FLOOR_UV - 1, 172));
+        assert!(std.rail_uv_supports_ndiv(STANDARD_ACTIVE_P0_FLOOR_UV, 172));
 
         // Exact inverse max_gpc_ndiv_for_rail_uv on 173..=204 (never exceeds 204).
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(0), None);
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(718_750), None);
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(750_000), None);
-        assert_eq!(std.max_gpc_ndiv_for_rail_uv(756_249), None);
-        assert_eq!(std.max_gpc_ndiv_for_rail_uv(756_250), Some(173));
+        assert_eq!(
+            std.max_gpc_ndiv_for_rail_uv(STANDARD_ACTIVE_P0_FLOOR_UV - 1),
+            None
+        );
+        let floor_ndiv = std
+            .max_gpc_ndiv_for_rail_uv(STANDARD_ACTIVE_P0_FLOOR_UV)
+            .expect("floor rail backs a boost NDIV");
+        assert!(target_volt_uv_for_ndiv(floor_ndiv) <= STANDARD_ACTIVE_P0_FLOOR_UV);
+        assert!(target_volt_uv_for_ndiv(floor_ndiv + 1) > STANDARD_ACTIVE_P0_FLOOR_UV);
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(837_500), Some(190));
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(899_999), Some(203));
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(900_000), Some(204));
@@ -2804,13 +2832,14 @@ mod tests {
             Some(204)
         );
         assert_eq!(
-            std.max_ndiv_for_volt_ceiling_capped(190, 749_999, 204),
+            std.max_ndiv_for_volt_ceiling_capped(190, STANDARD_ACTIVE_P0_FLOOR_UV - 1, 204),
             None
         );
-        assert_eq!(
-            std.max_ndiv_for_volt_ceiling_capped(190, 750_000, 204),
-            Some(172)
-        );
+        let at_floor = std
+            .max_ndiv_for_volt_ceiling_capped(190, STANDARD_ACTIVE_P0_FLOOR_UV, 204)
+            .expect("floor rail backs a boost NDIV");
+        assert!(target_volt_uv_for_ndiv(at_floor) <= STANDARD_ACTIVE_P0_FLOOR_UV);
+        assert!(target_volt_uv_for_ndiv(at_floor + 1) > STANDARD_ACTIVE_P0_FLOOR_UV);
         assert_eq!(
             ws.max_ndiv_for_volt_ceiling_capped(189, 1_050_000, 188),
             None
