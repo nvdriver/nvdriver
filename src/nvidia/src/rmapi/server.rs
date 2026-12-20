@@ -313,6 +313,9 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     next_instance_id: u64,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
+    /// The early-free selection [`Self::high_priority_free_roots`] hands out (handles), held with the same room as
+    /// `order`: it lists a subset of one pending-free list, so it never needs more.
+    free_roots: DynVec<u32, A>,
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -790,6 +793,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client_index: 0,
             next_instance_id: 1,
             order: DynVec::new(),
+            free_roots: DynVec::new(),
         }
     }
     pub fn client_count(&self) -> usize {
@@ -1047,7 +1051,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             *dst_handle
         };
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
@@ -1116,7 +1120,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             *dst_handle
         };
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let res = Resource {
@@ -1240,7 +1244,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             *dst_handle
         };
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
@@ -1591,9 +1595,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             request.new
         };
         request.new = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        // The constructor's internal children (`Scope::internal`) are granted only while an empty table slot and its
+        // pending-free-list entry are already held for each one: both are taken here, before the constructor runs,
+        // so every child it is granted can be inserted once it has succeeded. Without room for all it may ask for it is
+        // refused its first child, as for a full table.
+        let child_room = self.reserve_internal_children();
         let resource = Resource {
             instance_id: 0,
             client: request.root,
@@ -1638,12 +1647,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let depth_exceeded = core::cell::Cell::new(false);
         let resources = &self.resources;
         let res_index = &self.res_index;
-        let free_slots = resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
         let max_tries = resources.len() + INTERNAL_PER_REQUEST + 1;
         let outer = Some((handle, resource.parent));
         let internal = |parent: u32, class: u32| {
             let used_count = count.get();
-            if used_count >= INTERNAL_PER_REQUEST || used_count + 1 >= free_slots {
+            if used_count >= child_room {
                 return None;
             }
             let mut list = pending.get();
@@ -1700,6 +1708,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             entry.generator = generator;
         }
         if constructed != status::OK {
+            // the slot `alloc_resource_slot` took stays empty: the next allocation takes it again
+            self.resources.release_empty(slot);
             return if depth_exceeded && constructed == status::INSUFFICIENT_RESOURCES {
                 status::INVALID_OBJECT_PARENT
             } else {
@@ -1711,6 +1721,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let Some(descriptor) = resources::lookup(*class) else {
                 continue;
             };
+            // room was held for every granted child: the next empty slot after the hint, whose list entry exists
             if let Some(child_slot) = self.resources.alloc_slot() {
                 self.insert_resource_at(
                     child_slot,
@@ -1731,6 +1742,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         status::OK
+    }
+
+    /// Holds room for the internal children of the constructor about to run: [`INTERNAL_PER_REQUEST`] empty table slots
+    /// after the slab's free hint (the ones `alloc_slot` takes next, without growing), and the pending-free list for as
+    /// many entries as the table then has slots (the invariant of [`Self::alloc_resource_slot`]). The list room for the
+    /// table as it will be is taken first, so the table grows only with its list room held and a failure changes
+    /// nothing later allocations depend on. All or nothing: `INTERNAL_PER_REQUEST` children (the most one constructor
+    /// asks for) when that room is held, else 0, so a constructor that needs none is never refused for want of it.
+    fn reserve_internal_children(&mut self) -> usize {
+        let need = INTERNAL_PER_REQUEST;
+        let grow = need - self.resources.free_after_hint(need);
+        if !self.reserve_free_lists(self.resources.len() + grow) {
+            return 0;
+        }
+        if !self.resources.grow_after_hint(need) {
+            return 0;
+        }
+        need
     }
 
     /// Inserts a lightweight mirror `Resource` for an object that GSP-RM already allocated
@@ -1773,7 +1802,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.object_exists(root, handle) {
             return status::INSERT_DUPLICATE_NAME;
         }
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
         self.insert_resource_at(
@@ -1793,6 +1822,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             },
         );
         status::OK
+    }
+
+    /// A free slot for a new resource, with room in the pending-free list for as many entries as the resource table
+    /// then has slots (the list only grows; `build_free_order` clears it without freeing). A pending-free list holds each live resource at most once, so every later free (a subtree, a
+    /// client) builds its whole list without allocating: stock prepends list nodes that already exist and its free
+    /// cannot omit one for want of memory, and neither can this one. The list room is taken before the table may grow
+    /// (`alloc_slot` appends at most one slot), so the table never gets longer than its list covers; without room for
+    /// one more, an empty slot the list already covers is still taken. `None` (the allocation fails with
+    /// `NV_ERR_INSUFFICIENT_RESOURCES`, as for a full table) when neither can be had; nothing changes then.
+    fn alloc_resource_slot(&mut self) -> Option<usize> {
+        if self.reserve_free_lists(self.resources.len() + 1) {
+            return self.resources.alloc_slot();
+        }
+        if !self.reserve_free_lists(self.resources.len()) {
+            return None;
+        }
+        self.resources.alloc_slot_in_place()
+    }
+
+    /// Room for `total` entries in the pending-free list and in the early-free selection, which lists a subset of
+    /// one pending-free list. Both or the allocation is refused, so neither a free nor the GSP-RM pre-free step before
+    /// it can find a list shorter than the table.
+    fn reserve_free_lists(&mut self, total: usize) -> bool {
+        self.order.reserve_total(total) && self.free_roots.reserve_total(total)
     }
 
     fn list_len(&self) -> usize {
@@ -2067,10 +2120,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    /// Whether the pending-free list of a whole-client free holds every resource of `client`. It holds each at most
+    /// once and only resources of `client` (dependants are the client's own), so the counts tell.
+    fn lists_every_resource_of(&self, client: u32) -> bool {
+        self.resources
+            .iter()
+            .flatten()
+            .filter(|resource| resource.client == client)
+            .count()
+            == self.order.len()
+    }
+
     fn free_client<O: Objects>(&mut self, client_slot: usize, objects: &mut O) {
         let client = self.clients[client_slot].expect("client slot is live");
+        // The list has room for every resource (`alloc_resource_slot`). What the walk's depth limit left out lies below
+        // a listed resource, so it goes first, children first; the sweep after the list destroys anything left. A list
+        // that holds every resource of the client (the usual case) leaves nothing for either: the listed free destroys
+        // all of it, so neither searches the table.
         self.build_free_order(client.handle, None, objects);
+        let complete = self.lists_every_resource_of(client.handle);
+        if !complete {
+            self.destroy_unlisted(client.handle, true, objects);
+        }
         self.destroy_listed(None, objects);
+        if !complete {
+            self.destroy_unlisted(client.handle, false, objects);
+        }
         objects.destruct(&ObjectRef {
             client: client.handle,
             handle: client.handle,
@@ -2079,6 +2154,66 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: CLIENT_CLASS_ID,
         });
         self.clients[client_slot] = None;
+    }
+
+    /// Destroys resources of `client` that its free list does not hold, children first. The walk that builds the list
+    /// stops 16 levels deep, which a chain of `any_parent` classes can pass. With `unlisted_only`, before the listed
+    /// free: only the resources the list left out, which are all below a listed one, so they go before their listed
+    /// ancestors. Without it, after the listed free: whatever is still in the table, so a later client with the same
+    /// handle sees none of it.
+    ///
+    /// One pass over the table: each childless resource goes, then each ancestor its removal leaves childless, up to
+    /// the first one that keeps a child or is listed. A resource whose children are counted but cannot be found is
+    /// left by that pass; those go afterwards, leaves first.
+    fn destroy_unlisted<O: Objects>(&mut self, client: u32, unlisted_only: bool, objects: &mut O) {
+        for start in 0..self.resources.len() {
+            let mut next = Some(start);
+            while let Some(slot) = next {
+                if !self.unlisted_leaf(slot, client, unlisted_only) {
+                    break;
+                }
+                let Some(resource) = self.remove_resource_at(slot) else {
+                    break;
+                };
+                objects.destruct(&resource.object());
+                next = self.resource_slot(client, resource.parent);
+            }
+        }
+        loop {
+            let mut any = None;
+            let mut leaf = None;
+            for (slot, entry) in self.resources.iter().enumerate() {
+                let Some(resource) = entry else {
+                    continue;
+                };
+                if resource.client != client
+                    || (unlisted_only && self.order.as_slice().contains(&slot))
+                {
+                    continue;
+                }
+                any.get_or_insert(slot);
+                if resource.child_count == 0 {
+                    leaf = Some(slot);
+                    break;
+                }
+            }
+            let Some(slot) = leaf.or(any) else {
+                return;
+            };
+            if let Some(resource) = self.remove_resource_at(slot) {
+                objects.destruct(&resource.object());
+            }
+        }
+    }
+
+    /// Whether `slot` holds a childless resource of `client` that [`Self::destroy_unlisted`] takes (with
+    /// `unlisted_only`, one its free list does not hold).
+    fn unlisted_leaf(&self, slot: usize, client: u32, unlisted_only: bool) -> bool {
+        self.resources[slot].is_some_and(|resource| {
+            resource.client == client
+                && resource.child_count == 0
+                && !(unlisted_only && self.order.as_slice().contains(&slot))
+        })
     }
 
     /// Frees `handle` of `client` and its subtree whoever asks: the adapter of the GPU the
@@ -2096,18 +2231,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// In pending-free-list order, the high-priority resources (class record `freePriority` 1)
     /// whose parent is not high-priority, below `handle` (`handle == client`: in the whole client),
     /// that a free of `handle` through file `owner` (`None`: any) would free. Invalidated dependants
-    /// outside the subtree are not listed. Changes nothing but the scratch list, which a free
-    /// rebuilds: the caller frees them from the returned copy. Out of memory: the ones found so far.
+    /// outside the subtree are not listed. Changes nothing but the scratch lists, which a free
+    /// rebuilds: the caller frees them from the returned selection, which no free changes. The
+    /// selection is complete without allocating: every resource slot comes with room for it
+    /// ([`Self::alloc_resource_slot`]), as for the pending-free list it is taken from.
     pub fn high_priority_free_roots<O: Objects>(
         &mut self,
         owner: Option<u64>,
         client: u32,
         handle: u32,
         objects: &O,
-    ) -> DynVec<u32, A> {
-        let mut roots = DynVec::new();
+    ) -> &[u32] {
+        self.free_roots.clear();
         let Ok((_, target)) = self.free_target(owner, client, handle) else {
-            return roots;
+            return self.free_roots.as_slice();
         };
         self.build_free_order(client, target, objects);
         for position in 0..self.order.len() {
@@ -2124,11 +2261,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let parent_high = self
                 .resource_meta(resource.client, resource.parent)
                 .is_some_and(|(_, _, high)| high);
-            if !parent_high && !roots.try_push(resource.handle) {
+            // never short: the selection has the room of the list it is taken from
+            if !parent_high && !self.free_roots.try_push(resource.handle) {
                 break;
             }
         }
-        roots
+        self.free_roots.as_slice()
     }
 
     /// Whether `slot` holds a client allocated through file `owner`.

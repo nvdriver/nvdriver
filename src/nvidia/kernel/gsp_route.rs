@@ -7197,7 +7197,8 @@ fn free_channel_groups_first(
     let roots = node
         .server
         .high_priority_free_roots(owner, client, object, &bound);
-    for &handle in roots.as_slice() {
+    // the server's own selection, complete without allocating; nothing below frees in the server
+    for &handle in roots {
         // host-side objects are the native walk's alone
         let Some(m) = find(client, handle) else {
             continue;
