@@ -4961,6 +4961,31 @@ impl LiveEngine {
                         self.note(code + 1, (w >> 32) as u32);
                     }
                 }
+                // One-shot: the first poll that sees the VM fault (INTR0 bit 28) dumps the
+                // loaded channel's instance block as built in FB and the raw PFIFO fault
+                // region, to tell a bad instance image from a bad fetch.
+                static INST_DUMPED: AtomicU32 = AtomicU32::new(0);
+                if self.rd32(0x2100) & (1 << 28) != 0
+                    && INST_DUMPED
+                        .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let inst = u64::from(self.rd32(0x2680) & 0x7fff_ffff) << 12;
+                    self.note(0x4d58_02c0, inst as u32);
+                    self.note(0x4d58_02c1, (inst >> 32) as u32);
+                    for i in 0..144u32 {
+                        self.note(
+                            0x4d58_0400 + i,
+                            self.pramin_read32(inst + 4 * u64::from(i)),
+                        );
+                    }
+                    for i in 0..12u32 {
+                        self.note(0x4d58_02c2 + i, self.rd32(0x2580 + 4 * u64::from(i)));
+                    }
+                    for i in 0..16u32 {
+                        self.note(0x4d58_02d2 + i, self.rd32(0x2800 + 4 * u64::from(i)));
+                    }
+                }
             }
         }
         let fifo = self.rd32(0x2100);
