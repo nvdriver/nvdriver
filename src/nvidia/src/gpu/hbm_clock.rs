@@ -1475,7 +1475,7 @@ pub enum HbmQuiesceAbortReason {
     PgraphDrainTimeout = 5,
     /// Pre-write quiescence check (busy counters, activity epoch, or concurrent sysfs/ECC change) rejected the write.
     PreWriteBusy = 6,
-    /// `NV_PGRAPH_STATUS` read failed (MMIO error or `0xffff_ffff` bus loss) before draining.
+    /// `NV_PGRAPH_STATUS` read failed (MMIO error, PRI fault `0xbadf_xxxx`, or `0xffff_ffff` bus loss) before draining.
     PgraphStatusReadFailed = 7,
 }
 

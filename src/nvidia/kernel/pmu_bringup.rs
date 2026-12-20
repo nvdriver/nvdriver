@@ -3500,7 +3500,9 @@ fn run_runtime_engines(
                                                         break;
                                                     };
                                                     last_pgraph_status = st;
-                                                    if st == u32::MAX {
+                                                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
+                                                        st,
+                                                    ) {
                                                         pgraph_read_failed = true;
                                                         break;
                                                     }

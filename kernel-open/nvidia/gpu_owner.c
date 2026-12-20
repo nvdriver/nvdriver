@@ -507,7 +507,7 @@ void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
         why = "pre-write quiescence check busy (counters/activity/epoch changed)";
         break;
     case 7:
-        why = "NV_PGRAPH_STATUS read failed (MMIO error or bus loss)";
+        why = "NV_PGRAPH_STATUS read failed (MMIO error, PRI fault, or bus loss)";
         break;
     default:
         why = "unknown abort reason";
