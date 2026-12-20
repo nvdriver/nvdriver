@@ -1356,6 +1356,9 @@ pub struct P2pPeerSlot {
     pub remote_peer_id: u8,
     pub refcount: u32,
     pub is_nvlink: bool,
+    /// Ownership token for this pair instance; changes when the pair is retired and
+    /// recreated so an old object cannot tear down a replacement route.
+    pub generation: u64,
 }
 
 impl P2pPeerSlot {
@@ -1365,6 +1368,7 @@ impl P2pPeerSlot {
             remote_peer_id: 0,
             refcount: 0,
             is_nvlink: false,
+            generation: 0,
         }
     }
 }
@@ -11301,6 +11305,7 @@ fn restore_hshub_snapshot(eng: &LiveEngine, snapshot: &HshubSnapshot) {
 pub struct LiveEnginePool {
     engines: [LiveEngine; MAX_LIVE_GPUS],
     replayable_cancel_cursor: usize,
+    p2p_next_generation: u64,
 }
 
 impl LiveEnginePool {
@@ -11314,6 +11319,7 @@ impl LiveEnginePool {
         Self {
             engines,
             replayable_cancel_cursor: 0,
+            p2p_next_generation: 0,
         }
     }
 
@@ -12914,24 +12920,29 @@ impl LiveEnginePool {
     /// if a reciprocal P2P peer pair is active and its HSHUB route is confirmed on both
     /// endpoints.
     pub fn peer_id_for(&self, local_gpu: u32, remote_gpu: u32) -> Option<u8> {
+        self.pair_peer_ids(local_gpu, remote_gpu).map(|(a, _)| a)
+    }
+
+    /// Resolves both directions of one active reciprocal pair under a single route check.
+    pub fn pair_peer_ids(&self, gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
         let idx_a = self
             .engines
             .iter()
-            .position(|e| e.active && e.gpu_id == local_gpu)?;
+            .position(|e| e.active && e.gpu_id == gpu_a)?;
         let idx_b = self
             .engines
             .iter()
-            .position(|e| e.active && e.gpu_id == remote_gpu)?;
+            .position(|e| e.active && e.gpu_id == gpu_b)?;
         let peer_a = self.engines[idx_a]
             .p2p_peers
             .iter()
-            .position(|s| s.remote_gpu_id == remote_gpu && s.refcount > 0)?;
+            .position(|s| s.remote_gpu_id == gpu_b && s.refcount > 0)?;
         let peer_b = self.engines[idx_a].p2p_peers[peer_a].remote_peer_id as usize;
         if peer_b >= 8 {
             return None;
         }
-        self.p2p_pair_route_confirmed(idx_a, peer_a, remote_gpu, idx_b, peer_b, local_gpu)
-            .then_some(peer_a as u8)
+        self.p2p_pair_route_confirmed(idx_a, peer_a, gpu_b, idx_b, peer_b, gpu_a)
+            .then_some((peer_a as u8, peer_b as u8))
     }
 
     /// Confirms one reciprocal pair: both slots point at each other, use the same route
@@ -13013,7 +13024,7 @@ impl LiveEnginePool {
         gpu_b: u32,
         bar0_b: u64,
         bar1_b: u64,
-    ) -> Option<(u8, u8)> {
+    ) -> Option<(u8, u8, u64)> {
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return None;
         }
@@ -13081,6 +13092,7 @@ impl LiveEnginePool {
             Some((peer_a, peer_b)) => {
                 use_nvlink = self.engines[idx_a].p2p_peers[peer_a].is_nvlink;
                 if self.p2p_pair_route_confirmed(idx_a, peer_a, gpu_b, idx_b, peer_b, gpu_a) {
+                    let generation = self.engines[idx_a].p2p_peers[peer_a].generation;
                     self.engines[idx_a].p2p_peers[peer_a].refcount =
                         self.engines[idx_a].p2p_peers[peer_a]
                             .refcount
@@ -13089,7 +13101,7 @@ impl LiveEnginePool {
                         self.engines[idx_b].p2p_peers[peer_b]
                             .refcount
                             .saturating_add(1);
-                    return Some((peer_a as u8, peer_b as u8));
+                    return Some((peer_a as u8, peer_b as u8, generation));
                 }
                 (peer_a, peer_b, false)
             }
@@ -13183,17 +13195,21 @@ impl LiveEnginePool {
         }
 
         if is_new {
+            self.p2p_next_generation = self.p2p_next_generation.wrapping_add(1).max(1);
+            let generation = self.p2p_next_generation;
             self.engines[idx_a].p2p_peers[peer_a] = P2pPeerSlot {
                 remote_gpu_id: gpu_b,
                 remote_peer_id: peer_b as u8,
                 refcount: 1,
                 is_nvlink: use_nvlink,
+                generation,
             };
             self.engines[idx_b].p2p_peers[peer_b] = P2pPeerSlot {
                 remote_gpu_id: gpu_a,
                 remote_peer_id: peer_a as u8,
                 refcount: 1,
                 is_nvlink: use_nvlink,
+                generation,
             };
         } else {
             self.engines[idx_a].p2p_peers[peer_a].refcount =
@@ -13205,14 +13221,20 @@ impl LiveEnginePool {
                     .refcount
                     .saturating_add(1);
         }
-        Some((peer_a as u8, peer_b as u8))
+        Some((
+            peer_a as u8,
+            peer_b as u8,
+            self.engines[idx_a].p2p_peers[peer_a].generation,
+        ))
     }
 
     /// Decrements the refcount on the P2P Mailbox link between `gpu_a` and `gpu_b` and
     /// tears down both hardware slots (`_nv018452rm`) when the refcount reaches 0.
+    /// `generation` must match the current pair instance; a stale owner from before a
+    /// deactivate/reactivate cycle is ignored.
     #[inline(never)]
-    pub fn teardown_p2p_mailbox(&mut self, gpu_a: u32, gpu_b: u32) {
-        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+    pub fn teardown_p2p_mailbox(&mut self, gpu_a: u32, gpu_b: u32, generation: u64) {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b || generation == 0 {
             return;
         }
         let Some(idx_a) = self
@@ -13232,14 +13254,19 @@ impl LiveEnginePool {
         if let Some(peer_a) = self.engines[idx_a]
             .p2p_peers
             .iter()
-            .position(|s| s.remote_gpu_id == gpu_b && s.refcount > 0)
+            .position(|s| {
+                s.remote_gpu_id == gpu_b && s.refcount > 0 && s.generation == generation
+            })
         {
             let peer_b = self.engines[idx_a].p2p_peers[peer_a].remote_peer_id as usize;
+            let b_matches = peer_b < 8
+                && self.engines[idx_b].p2p_peers[peer_b].remote_gpu_id == gpu_a
+                && self.engines[idx_b].p2p_peers[peer_b].generation == generation;
             let new_rc = self.engines[idx_a].p2p_peers[peer_a]
                 .refcount
                 .saturating_sub(1);
             self.engines[idx_a].p2p_peers[peer_a].refcount = new_rc;
-            if peer_b < 8 && self.engines[idx_b].p2p_peers[peer_b].remote_gpu_id == gpu_a {
+            if b_matches {
                 self.engines[idx_b].p2p_peers[peer_b].refcount = new_rc;
             }
             if new_rc == 0 {
@@ -13258,7 +13285,7 @@ impl LiveEnginePool {
                     self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
                 }
                 self.engines[idx_a].p2p_peers[peer_a] = P2pPeerSlot::empty();
-                if peer_b < 8 && self.engines[idx_b].p2p_peers[peer_b].remote_gpu_id == gpu_a {
+                if b_matches {
                     if self.engines[idx_b].p2p_peers[peer_b].is_nvlink {
                         clear_hshub(&mut self.engines[idx_b], peer_b as u8);
                     } else {
@@ -14043,19 +14070,20 @@ impl Engine for LiveEnginePool {
         gpu_b: u32,
         bar0_b: u64,
         bar1_b: u64,
-    ) -> Option<(u8, u8)> {
+    ) -> Option<(u8, u8, u64)> {
         if !unsafe { crate::rmapi_node::p2p_transport_allowed(gpu_a, gpu_b) } {
             return None;
         }
         self.setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
     }
 
-    fn p2p_mailbox_required(&self) -> bool {
-        true
+    fn p2p_mailbox_required(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        let active = |gpu: u32| self.engines.iter().any(|e| e.active && e.gpu_id == gpu);
+        active(gpu_a) && active(gpu_b)
     }
 
-    fn p2p_mailbox_teardown(&mut self, gpu_a: u32, gpu_b: u32) {
-        self.teardown_p2p_mailbox(gpu_a, gpu_b);
+    fn p2p_mailbox_teardown(&mut self, gpu_a: u32, gpu_b: u32, generation: u64) {
+        self.teardown_p2p_mailbox(gpu_a, gpu_b, generation);
     }
 
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
@@ -26857,12 +26885,13 @@ mod tests {
 
         assert_eq!(
             pool.setup_p2p_mailbox(21, 0x1000, 0x2000, 22, 0x3000, 0x4000),
-            Some((0, 0))
+            Some((0, 0, 1))
         );
         let slot = pool.engines[0].p2p_peers[0];
         assert_eq!(slot.remote_gpu_id, 22);
         assert_eq!(slot.refcount, 1);
         assert!(!slot.is_nvlink);
+        assert_eq!(slot.generation, 1);
         assert_eq!(pool.peer_id_for(21, 22), Some(0));
         assert_eq!(pool.peer_id_for(22, 21), Some(0));
         mock.with(|m| {
@@ -26881,7 +26910,7 @@ mod tests {
         assert_eq!(pool.peer_id_for(21, 22), None);
         assert_eq!(
             pool.setup_p2p_mailbox(21, 0x1000, 0x2000, 22, 0x3000, 0x4000),
-            Some((0, 0))
+            Some((0, 0, 1))
         );
         assert_eq!(pool.engines[0].p2p_peers[0].refcount, 2);
         assert_eq!(pool.engines[1].p2p_peers[0].refcount, 2);
@@ -26925,12 +26954,14 @@ mod tests {
                 remote_peer_id: peer as u8,
                 refcount: 1,
                 is_nvlink: true,
+                generation: 1,
             };
             pool.engines[1].p2p_peers[peer] = P2pPeerSlot {
                 remote_gpu_id: 200 + peer as u32,
                 remote_peer_id: peer as u8,
                 refcount: 1,
                 is_nvlink: true,
+                generation: 1,
             };
         }
         pool.engines[0].nvlink_links[0].active = true;
@@ -26940,7 +26971,7 @@ mod tests {
 
         assert_eq!(
             pool.setup_p2p_mailbox(41, 0x1000, 0x2000, 42, 0x3000, 0x4000),
-            Some((4, 4))
+            Some((4, 4, 1))
         );
         let slot = pool.engines[0].p2p_peers[4];
         assert!(slot.is_nvlink);
@@ -26965,7 +26996,7 @@ mod tests {
         let mut pool = hshub_pool(&mock, 51, 52);
         assert_eq!(
             pool.setup_p2p_mailbox(51, 0x1000, 0x2000, 52, 0x3000, 0x4000),
-            Some((0, 0))
+            Some((0, 0, 1))
         );
 
         // Simulate endpoint 52 deactivating and clearing only its own slots: 51 keeps an
@@ -26978,7 +27009,7 @@ mod tests {
         pool.engines[1].active = true;
         assert_eq!(
             pool.setup_p2p_mailbox(51, 0x1000, 0x2000, 52, 0x3000, 0x4000),
-            Some((0, 0))
+            Some((0, 0, 2))
         );
         assert_eq!(pool.engines[0].p2p_peers[0].remote_gpu_id, 52);
         assert_eq!(pool.engines[1].p2p_peers[0].remote_gpu_id, 51);
@@ -26986,5 +27017,49 @@ mod tests {
         assert_eq!(pool.engines[1].p2p_peers[0].refcount, 1);
         assert_eq!(pool.peer_id_for(51, 52), Some(0));
         set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_stale_owner_cannot_teardown_replacement_pair() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 61, 62);
+        let (_, _, first_generation) = pool
+            .setup_p2p_mailbox(61, 0x1000, 0x2000, 62, 0x3000, 0x4000)
+            .unwrap();
+
+        // Endpoint 62 restarts; a new owner allocates the same pair with a new generation.
+        pool.engines[1].active = false;
+        pool.engines[1].p2p_peers = [P2pPeerSlot::empty(); 8];
+        pool.engines[1].active = true;
+        let (_, _, replacement_generation) = pool
+            .setup_p2p_mailbox(61, 0x1000, 0x2000, 62, 0x3000, 0x4000)
+            .unwrap();
+        assert_ne!(first_generation, replacement_generation);
+
+        // Releasing the old owner must not decrement the replacement pair.
+        pool.teardown_p2p_mailbox(61, 62, first_generation);
+        assert_eq!(pool.engines[0].p2p_peers[0].refcount, 1);
+        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 1);
+        assert_eq!(pool.peer_id_for(61, 62), Some(0));
+
+        // The current owner releases the replacement normally.
+        pool.teardown_p2p_mailbox(61, 62, replacement_generation);
+        assert_eq!(pool.engines[0].p2p_peers[0].refcount, 0);
+        assert_eq!(pool.engines[1].p2p_peers[0].refcount, 0);
+        assert_eq!(pool.peer_id_for(61, 62), None);
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_mailbox_required_only_for_active_pool_pairs() {
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = 71;
+        assert!(!pool.p2p_mailbox_required(71, 72));
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = 72;
+        assert!(pool.p2p_mailbox_required(71, 72));
     }
 }

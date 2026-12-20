@@ -1738,12 +1738,13 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         let bar1_b = gpus.bar1_phys(remote_gpu)?;
         engines
             .setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, remote_gpu, bar0_b, bar1_b)
-            .map(|(peer_a, _)| peer_a)
+            .map(|(peer_a, _, _)| peer_a)
     }
 }
 
 /// Returns `(peer_a_to_b, peer_b_to_a)` if the hardware PCIe P2P Mailbox is already
-/// programmed between `gpu_a` and `gpu_b` (without allocating a new link).
+/// programmed between `gpu_a` and `gpu_b` (without allocating a new link). Caller must
+/// hold the RMAPI node mutex.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn p2p_peer_ids(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
     unsafe {
@@ -1751,9 +1752,7 @@ pub(crate) unsafe fn p2p_peer_ids(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
             return None;
         }
         let engines = &*ptr::addr_of!(LIVE_ENGINES);
-        let pa = engines.peer_id_for(gpu_a, gpu_b)?;
-        let pb = engines.peer_id_for(gpu_b, gpu_a)?;
-        Some((pa, pb))
+        engines.pair_peer_ids(gpu_a, gpu_b)
     }
 }
 
@@ -1781,9 +1780,9 @@ pub(crate) unsafe fn nvlink_link_count(_gpu_a: u32, _gpu_b: u32) -> u32 {
 }
 
 /// Programs (or increments refcount on) the bidirectional GV100 hardware PCIe P2P Mailbox
-/// between `gpu_a` and `gpu_b`, returning `(peer_a_to_b, peer_b_to_a)`.
+/// between `gpu_a` and `gpu_b`, returning `(peer_a_to_b, peer_b_to_a, generation)`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
+pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8, u64)> {
     unsafe {
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return None;
@@ -1807,25 +1806,26 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn setup_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) -> Option<(u8, u8)> {
+pub(crate) unsafe fn setup_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) -> Option<(u8, u8, u64)> {
     None
 }
 
 /// Decrements refcount and tears down the GV100 hardware PCIe P2P Mailbox between
 /// `gpu_a` and `gpu_b` when the last P2P object referencing the pair is destroyed.
+/// `generation` must match the pair instance that supplied the reference.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
+pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32, generation: u64) {
     unsafe {
-        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b || generation == 0 {
             return;
         }
         let _node_guard = RmapiNodeLockGuard::acquire();
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b);
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b, generation);
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn teardown_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) {}
+pub(crate) unsafe fn teardown_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32, _generation: u64) {}
 
 /// Cross-node lookup of a GPU by its 16-byte UUID, returning `(minor, gpu_id)`.
 #[cfg(not(nv_rs_edu_guest))]

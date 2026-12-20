@@ -6030,6 +6030,9 @@ struct P2pLinkEntry {
     /// True only after `p2p_mailbox_setup` returned a peer pair and this object owns one
     /// reference that its destructor must release.
     mailbox_owned: bool,
+    /// Pair generation returned by `p2p_mailbox_setup`; a stale token cannot tear down a
+    /// replacement pair created after an endpoint restart.
+    mailbox_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10052,6 +10055,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gpu_a,
             gpu_b,
             mailbox_owned: false,
+            mailbox_generation: 0,
         });
         self.classes.p2p_links_live += 1;
         let result = self.child(object, Kind::P2p);
@@ -10072,7 +10076,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 _ => None,
             };
             match setup {
-                Some((peer_a, peer_b)) => {
+                Some((peer_a, peer_b, generation)) => {
                     put(params, 8, 1u32 << peer_a);
                     put(params, 12, 1u32 << peer_b);
                     if let Some(link) = self
@@ -10083,9 +10087,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .find(|l| l.client == object.client && l.handle == object.handle)
                     {
                         link.mailbox_owned = true;
+                        link.mailbox_generation = generation;
                     }
                 }
-                None if self.engine.p2p_mailbox_required() => {
+                None if self.engine.p2p_mailbox_required(gpu_a, gpu_b) => {
                     self.classes.remove(object.client, object.handle);
                     return status::NOT_SUPPORTED;
                 }
@@ -12532,7 +12537,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .copied()
                 {
                     if link.gpu_a != link.gpu_b && link.mailbox_owned {
-                        self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
+                        self.engine.p2p_mailbox_teardown(
+                            link.gpu_a,
+                            link.gpu_b,
+                            link.mailbox_generation,
+                        );
                     }
                 }
             }
