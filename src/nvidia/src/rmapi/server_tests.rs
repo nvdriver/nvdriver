@@ -330,13 +330,12 @@ fn high_priority_free_roots_skip_invalidated_dependants() {
     }
     let mut roots = server
         .high_priority_free_roots(Some(CALLER.owner), root, root, &objects)
-        .as_slice()
         .to_vec();
     roots.sort();
     // Freeing the whole client frees both groups.
     assert_eq!(roots, [0x130, 0x230]);
     let roots = server.high_priority_free_roots(Some(CALLER.owner), root, 0x100, &objects);
-    assert_eq!(roots.as_slice(), [0x130]);
+    assert_eq!(roots, [0x130]);
     assert_eq!(
         server.free(&CALLER, root, 0x100, &mut objects).status,
         status::OK
