@@ -231,7 +231,9 @@ fn high_priority_free_roots_are_the_topmost_groups_and_channels_in_free_order() 
         }
         let handle = if target == 0 { root } else { target };
         let resources = server.resource_count();
-        let roots = server.high_priority_free_roots(Some(CALLER.owner), root, handle, &objects);
+        let roots = server
+            .high_priority_free_roots(Some(CALLER.owner), root, handle, &objects)
+            .to_vec();
         assert_eq!(server.resource_count(), resources);
         assert!(objects.destroyed.is_empty());
 
@@ -280,9 +282,9 @@ fn high_priority_free_roots_are_the_topmost_groups_and_channels_in_free_order() 
     assert_eq!(count(None, root ^ 1, root ^ 1), 0);
 }
 
-/// The kernel frees the roots one by one, and each free can free in this server again, which
-/// rebuilds the scratch list the roots were found in (a walk of that list across the frees read
-/// past its end).
+/// The selection is not the scratch list it is found in, which every free rebuilds (a walk of that
+/// list across frees read past its end): a caller that frees in this server between the roots
+/// frees from a copy, and the copy still names them.
 #[test]
 fn high_priority_free_roots_outlive_a_free_between_them() {
     let mut server = std::boxed::Box::new(Server::<4, 64>::new());
@@ -290,7 +292,9 @@ fn high_priority_free_roots_outlive_a_free_between_them() {
         destroyed: Vec::new(),
     };
     let (root, _) = workload_tree(&mut server, &mut objects);
-    let roots = server.high_priority_free_roots(Some(CALLER.owner), root, 0x100, &objects);
+    let roots = server
+        .high_priority_free_roots(Some(CALLER.owner), root, 0x100, &objects)
+        .to_vec();
     assert!(server.free_object(root, 0x121, &mut objects));
     assert_eq!(roots.as_slice(), [0x130, 0x160]);
     for &h in roots.as_slice() {
@@ -1461,6 +1465,7 @@ fn frees_need_no_allocation_and_leave_nothing_behind() {
         (0x120, 0x40, 0x100),
     ];
     let channel = (0x121u32, 0x3eu32, 0x100u32);
+    let group = (0x130u32, 0xa06cu32, 0x100u32);
 
     // Without room in the pending-free list a resource is refused and leaves nothing.
     VEC_LIMIT.with(|limit| limit.set(0));
@@ -1474,7 +1479,7 @@ fn frees_need_no_allocation_and_leave_nothing_behind() {
     assert_eq!(server.resource_count(), 0);
 
     VEC_LIMIT.with(|limit| limit.set(usize::MAX));
-    for entry in tree.into_iter().chain([channel]) {
+    for entry in tree.into_iter().chain([channel, group]) {
         assert_eq!(
             alloc_child(&mut server, &mut objects, root, entry),
             status::OK,
@@ -1482,10 +1487,15 @@ fn frees_need_no_allocation_and_leave_nothing_behind() {
             entry.0
         );
     }
-    assert_eq!(server.resource_count(), tree.len() + 1);
+    assert_eq!(server.resource_count(), tree.len() + 2);
 
-    // Nothing can be allocated now; a free of the device (not the client) still frees its whole subtree.
+    // Nothing can be allocated now; the GSP-RM pre-free selection is still complete, and a free of the device (not
+    // the client) still frees its whole subtree.
     VEC_LIMIT.with(|limit| limit.set(0));
+    assert_eq!(
+        server.high_priority_free_roots(Some(CALLER.owner), root, 0x100, &objects),
+        [group.0]
+    );
     let freed = server.free(&CALLER, root, 0x100, &mut objects);
     assert_eq!((freed.status, freed.client), (status::OK, false));
     assert_eq!(server.resource_count(), 0);
