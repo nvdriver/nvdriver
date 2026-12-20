@@ -1720,38 +1720,29 @@ fn active_reply_flags_matrix_requires_current_coverage_and_preserves_short_copy(
 
                 let mut reply_buf = [0xaau8; 0x18];
                 reply_buf[5] = 0xbb;
+                let original = reply_buf;
                 let res = transport.receive(&mut io, &mut reply_buf);
                 let declared = usize::from(length) + 4;
                 let taken = usize::from(size).max(4);
-                if declared > taken {
-                    // Declared length exceeds copied bytes: refused with tail
-                    // kept on the malformed reply element.
+                if declared > taken || declared < 22 {
                     assert_eq!(
                         res,
                         Err(NOT_SUPPORTED),
                         "{prev_flags}->{cur_flags} {size}/{length}"
                     );
-                    assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 1) % ELEMENTS);
-                    assert_eq!(reply_buf[5], 0xbb);
+                    assert_eq!(reply_buf, original);
                     assert!(matches!(
                         transport.pending,
                         Some(Pending { done: false, .. })
                     ));
-                } else if declared < 22 {
-                    // Copied/declared bytes stop before +0x14..=0x15: refused
-                    // after advancing tail; never reads stale prev_flags.
-                    assert_eq!(
-                        res,
-                        Err(NOT_SUPPORTED),
-                        "{prev_flags}->{cur_flags} {size}/{length}"
-                    );
-                    assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
-                    assert_eq!(reply_buf[5], 0xbb);
-                    assert!(matches!(
-                        transport.pending,
-                        Some(Pending { done: false, .. })
-                    ));
-                    assert!(command_free(&transport) < before);
+                    if declared > taken {
+                        // The tail stays on the malformed reply.
+                        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 1) % ELEMENTS);
+                    } else {
+                        // The tail advances without reading stale prev_flags.
+                        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
+                        assert!(command_free(&transport) < before);
+                    }
                 } else {
                     // Positive coverage of [20..22]: uses CURRENT cur_flags only.
                     assert_eq!(res, Ok(()), "{prev_flags}->{cur_flags} {size}/{length}");
@@ -1763,7 +1754,7 @@ fn active_reply_flags_matrix_requires_current_coverage_and_preserves_short_copy(
                     assert_eq!(command_free(&transport), before);
                     if cur_flags & 2 != 0 {
                         // Genuine flags&2 private 16-byte copy keeps caller bytes.
-                        assert_eq!(reply_buf[5], 0xbb);
+                        assert_eq!(reply_buf, original);
                     } else {
                         // Full copy overwrites caller buffer with firmware status byte 1.
                         assert_eq!(reply_buf[5], 0x01);
@@ -1779,11 +1770,7 @@ fn active_reply_flags_matrix_requires_current_coverage_and_preserves_short_copy(
 fn retained_reply_short_frames_refuse_without_irqsclr_and_controls_preserve_policy() {
     let gate = pmu_irq_service::Gate::running(pmu_irq_service::STATE_INIT_DONE);
 
-    // 1. Gated service: valid seq 1 reply followed in the same pass by size
-    //    4/0, 5/1, or 6/2 (b5=0x0f) keeps retained reply class (0x0f, 4) and
-    //    must refuse with NOT_SUPPORTED after advancing MSGQ_TAIL, with ZERO
-    //    synthetic events and ZERO IRQSCLR writes.
-    for &(size, length, b5) in &[(4u8, 0u16, 0x03u8), (5, 1, 0x03), (6, 2, 0x0f)] {
+    let service_after_reply = |second: &[u8; MESSAGE_ELEMENT as usize]| {
         let (model, mut transport) = ready();
         let mut io = EventModel::new(model);
         arm_active_lpq_pending(&mut io, &mut transport, 0x00);
@@ -1793,17 +1780,25 @@ fn retained_reply_short_frames_refuse_without_irqsclr_and_controls_preserve_poli
             &mut io.inner,
             &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 1, 0),
         );
-        enqueue_raw(
-            &mut io.inner,
-            &message_element(0x03, size, length, b5, 0, 0, 0, 2, 0),
-        );
+        enqueue_raw(&mut io.inner, second);
         let mut reply_buf = [0u8; 0x18];
+        let result = pmu_irq_service::service(&mut io, &mut transport, &gate, &mut reply_buf);
+        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
+        (io, result)
+    };
+
+    // 1. Gated service: valid seq 1 reply followed in the same pass by size
+    //    4/0, 5/1, or 6/2 (b5=0x0f) keeps retained reply class (0x0f, 4) and
+    //    must refuse with NOT_SUPPORTED after advancing MSGQ_TAIL, with ZERO
+    //    synthetic events and ZERO IRQSCLR writes.
+    for &(size, length, b5) in &[(4u8, 0u16, 0x03u8), (5, 1, 0x03), (6, 2, 0x0f)] {
+        let (io, result) =
+            service_after_reply(&message_element(0x03, size, length, b5, 0, 0, 0, 2, 0));
         assert_eq!(
-            pmu_irq_service::service(&mut io, &mut transport, &gate, &mut reply_buf),
+            result,
             Err(NOT_SUPPORTED),
             "gated post-reply size={size}/{length}"
         );
-        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
         assert!(io.events.is_empty());
         assert!(io.irqsclr_writes.is_empty());
     }
@@ -1812,25 +1807,9 @@ fn retained_reply_short_frames_refuse_without_irqsclr_and_controls_preserve_poli
     //    event (7/3 b5=0x0f b6=0, 24/20 b5=0x0f b6=0, or 6/2 b5=3) overwrites
     //    the retained class, dispatches as event, and writes IRQSCLR = BIT_MESSAGE.
     for &(size, length, b5, b6) in &[(7u8, 3u16, 0x0fu8, 0u8), (24, 20, 0x0f, 0), (6, 2, 0x03, 0)] {
-        let (model, mut transport) = ready();
-        let mut io = EventModel::new(model);
-        arm_active_lpq_pending(&mut io, &mut transport, 0x00);
-
-        let tail_before = io.inner.registers[&MSGQ_TAIL];
-        enqueue_raw(
-            &mut io.inner,
-            &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 1, 0),
-        );
-        enqueue_raw(
-            &mut io.inner,
-            &message_element(0x03, size, length, b5, b6, 0, 0, 2, 0),
-        );
-        let mut reply_buf = [0u8; 0x18];
-        assert!(
-            pmu_irq_service::service(&mut io, &mut transport, &gate, &mut reply_buf).is_ok(),
-            "gated control size={size}/{length}"
-        );
-        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
+        let (io, result) =
+            service_after_reply(&message_element(0x03, size, length, b5, b6, 0, 0, 2, 0));
+        assert!(result.is_ok(), "gated control size={size}/{length}");
         assert_eq!(io.events.len(), 1);
         assert_eq!(io.irqsclr_writes, vec![pmu_irq_service::BIT_MESSAGE]);
     }
