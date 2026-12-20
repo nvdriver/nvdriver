@@ -767,6 +767,12 @@ struct nv_rs_kms_mem_entry {
 	struct sg_table *sysmem_dma_sgt;
 	struct device *sysmem_dma_dev;
 	bool exported;
+	/* Off its device's mem_list (kms_disown_memory): only its host backing is left, freed by
+	 * kms_free_memory() without a device. Under nv_rs_kms_lock. */
+	bool disowned;
+	/* Disowned with a scanout DMA mapping whose RM free was not confirmed: the mapping and its pages are
+	 * kept, as the retained-memory list keeps them for a device that is still there. */
+	bool dma_unconfirmed;
 };
 
 #define NV_SEMSURF_CMD_REF_MEMORY        0x00da0001U
@@ -1010,8 +1016,8 @@ static struct workqueue_struct *nv_rs_kms_wq;
  * GPUs whose removal has begun (nv_rs_ms_cb_remove) and that no probe has brought back: no new KMS device is opened
  * for them. Their live devices carry the mark themselves (nv_rs_kms_device::removing), so no further reference to
  * one is handed out, by an open or by an ioctl's temporary hold, whatever happens to this table. The removal itself
- * retires every modeset file's reference (nv_rs_modeset_revoke_gpu_devices); the DRM device's goes when its last DRM
- * reference does (nv_rs_drm_release). Under nv_rs_kms_lock.
+ * retires every modeset file's reference (nv_rs_modeset_revoke_gpu_devices); the DRM device gives its own back when
+ * it is unplugged (nv_rs_drm_detach_kms). Under nv_rs_kms_lock.
  */
 static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];
 static u32 nv_rs_kms_removing_count;
@@ -1384,9 +1390,9 @@ static void kms_revoke_bar1(u32 gpu_id, bool include_static);
  * The GPU goes (nvidia_rs's removal, before it waits for this GPU's modeset opens to be given back). No new reference
  * to its KMS device is admitted from here on, and every modeset file's device on this GPU is freed as by FREE_DEVICE,
  * so no /dev/nvidia-modeset file keeps the KMS device, and with it the GPU's RM open, after the removal. The DRM device
- * gives its own reference back at its last DRM reference (nv_rs_drm_release), so a DRM client that keeps the unplugged
- * device open still delays the removal. Stock NVKMS instead leaves its clients to userspace and the removal waits for
- * them (615.71.09 nvidia-modeset-linux.c:889-896, nv-pci.c:2822-2858).
+ * gives its own reference back when it is unplugged (nv_rs_drm_detach_kms), as stock nvidia-drm frees its device at
+ * the removal. Stock NVKMS instead leaves its clients to userspace and the removal waits for them (615.71.09
+ * nvidia-modeset-linux.c:889-896, nv-pci.c:2822-2858).
  */
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
@@ -2754,6 +2760,11 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		 * mapping. Confirm the RM/GSP free before unmapping DMA or releasing
 		 * page references; on refusal, transfer ownership to the GPU session's
 		 * retained-memory list so cleanup runs once client teardown is confirmed. */
+		if (entry->dma_unconfirmed) {
+			/* its device is gone, so no confirmation can come any more */
+			pr_warn("nvidia_rs_modeset: keeping a scanout DMA mapping whose RM free was not confirmed\n");
+			return;
+		}
 		if (!kms_release_entry_rm_handles(dev, entry, false)) {
 			if (dev) {
 				unsigned long flags;
@@ -4347,20 +4358,68 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem)
 {
 	struct nv_rs_kms_mem_entry *entry;
+	bool disowned;
 
-	if (!dev || !mem)
+	if (!mem)
 		return;
 
 	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
 	mutex_lock(&nv_rs_kms_lock);
+	disowned = entry->disowned;
+	/* only a disowned entry is freed without its device */
+	if (!dev && !disowned) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return;
+	}
 	if (entry->mem.refcount > 1) {
 		entry->mem.refcount--;
 		mutex_unlock(&nv_rs_kms_lock);
 		return;
 	}
-	list_del(&entry->link);
+	list_del_init(&entry->link);
 	mutex_unlock(&nv_rs_kms_lock);
-	kms_free_memory_entry(dev, entry);
+	kms_free_memory_entry(disowned ? NULL : dev, entry);
+}
+
+/*
+ * The GPU goes while the DRM side still holds `mem`: a PRIME importer or a kernel vmap may still use a system-memory
+ * object's pages and kernel mapping, which have to stay valid until that consumer lets go (stock nvidia-drm keeps a
+ * GEM object's pages until the object's final release, nvidia-drm-gem-nvkms-memory.c:39-76). The entry leaves the
+ * device's list, so the device's final close does not free it, and its RM handles are freed now, while the device's
+ * client is still there (the display is shut down, so nothing scans out of them). The page retention stays with the
+ * entry and keeps the RM allocation's pages until kms_free_memory(NULL, mem) frees the host backing (pages, kernel
+ * mapping, page retention, and a scanout DMA mapping, which holds its own device reference). A handle whose free is
+ * not confirmed is left to the client's free, and its framebuffer slot to the device's slot table; a scanout DMA
+ * mapping behind such a handle is never unmapped (dma_unconfirmed). Video memory has no host backing and is freed
+ * at once. Called under no nv_rs lock.
+ */
+static void kms_disown_memory(struct nv_rs_kms_device *dev,
+			      struct nv_rs_kms_memory *mem)
+{
+	struct nv_rs_kms_mem_entry *entry;
+
+	if (!dev || !mem)
+		return;
+	if (mem->is_vidmem) {
+		kms_free_memory(dev, mem);
+		return;
+	}
+	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
+	mutex_lock(&nv_rs_kms_lock);
+	if (!entry->disowned) {
+		list_del_init(&entry->link);
+		entry->disowned = true;
+		if (!kms_release_entry_rm_handles(dev, entry, false)) {
+			/* left to the device's RM client free at its final close */
+			if (entry->sysmem_dma_sgt)
+				entry->dma_unconfirmed = true;
+			entry->mem.rm_ctxdma_handle = 0;
+			entry->unconfirmed_ctxdma_handle = 0;
+			entry->mem.rm_mem_handle = 0;
+			entry->fb_slot = 0;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
 }
 
 /* ---- NvDisplay Core / Window / CursorImm hardware pushbuffer commit (REA 580.178.04) ---- */
@@ -8133,6 +8192,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->export_memory_fd        = kms_export_memory_fd;
 	out_ops->export_dmabuf_sgt_fd    = kms_export_dmabuf_sgt_fd;
 	out_ops->free_memory             = kms_free_memory;
+	out_ops->disown_memory           = kms_disown_memory;
 	out_ops->commit_head             = kms_commit_head;
 	out_ops->move_cursor             = kms_move_cursor;
 	out_ops->validate_mode           = kms_validate_mode;
