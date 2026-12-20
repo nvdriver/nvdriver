@@ -13,8 +13,9 @@
 # RS_EXTRA_ALLOWED below are taken, each as name=value with the values listed there (booleans 0, 1, Y or N; the UVM
 # fault service only its documented modes), so the load cannot fail on them: the trace switches leave the release,
 # the GPU path and the hardware the script prepared alone, the UVM pair (uvm_kchan=1 uvm_r620_faults=2) only adds
-# the UVM kernel channel and the replayable fault service after GSP-RM is up. Anything else is refused before
-# anything is torn down.
+# the UVM kernel channel and the replayable fault service after GSP-RM is up. Each switch must be a parameter of the
+# nvidia_rs.ko being loaded, and uvm_r620_faults=2 needs uvm_kchan=1 as the last word of each name leaves them.
+# Anything else is refused before anything is torn down.
 # Exit status: 0 the reload completed. A failure before the teardown changes nothing and exits 1. A failure after it
 # restores the removed modules and exits 1 when the stack (and a display manager that was running) is back, 2 when the
 # stack is incomplete, 3 when the stack is back but the display manager did not start. A completed load whose display
@@ -161,9 +162,13 @@ if [ "${NV_RS_FORM}" = 580 ]; then
 fi
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "${NV_RS_FORM}" "${DRIVER_VER}")"
 # The caller's diagnostic switches, checked now, before anything is torn down.
-# name=value pattern per switch: the booleans take 0, 1, Y or N; uvm_r620_faults only 0 (off) or 2 (register and
-# service, needs uvm_kchan=1), the modes ga10x_adapter.c documents.
-RS_EXTRA_ALLOWED=(gsp_route_trace=[01YNyn] open_trace=[01YNyn] uvm_kchan=[01YNyn] uvm_r620_faults=[02])
+# name=value pattern per switch (quoted: a pattern is a regex, never a glob): the booleans take 0, 1, Y or N;
+# uvm_r620_faults only 0 (off) or 2 (register and service, needs uvm_kchan=1), the modes ga10x_adapter.c documents.
+RS_EXTRA_ALLOWED=('gsp_route_trace=[01YNyn]' 'open_trace=[01YNyn]' 'uvm_kchan=[01YNyn]' 'uvm_r620_faults=[02]')
+# The parameters the nvidia_rs.ko about to be loaded declares: a switch it does not know would be ignored by the load.
+RS_KO_PARAMS="$(modinfo -F parm "${RS_KO}" 2>/dev/null | cut -d: -f1 || true)"
+# The value each switch ends up with: the kernel applies module parameters in order, so the last word of a name wins.
+declare -A EXTRA_VALUE=()
 _extra_args="${NV_RS_EXTRA_ARGS:-}"
 read -r -a EXTRA_ARGS <<< "${_extra_args//$'\n'/ }"
 for _extra in "${EXTRA_ARGS[@]}"; do
@@ -178,7 +183,19 @@ for _extra in "${EXTRA_ARGS[@]}"; do
             "${RS_EXTRA_ALLOWED[*]}; refusing to reload" >&2
         exit 1
     fi
+    _name="${_extra%%=*}"
+    if ! grep -qxF -- "${_name}" <<< "${RS_KO_PARAMS}"; then
+        echo "error: NV_RS_EXTRA_ARGS switch ${_name} is not a parameter of ${RS_KO} (a build without it would" \
+            "ignore it); refusing to reload" >&2
+        exit 1
+    fi
+    EXTRA_VALUE["${_name}"]="${_extra#*=}"
 done
+if [ "${EXTRA_VALUE[uvm_r620_faults]:-0}" = 2 ] && [[ ! "${EXTRA_VALUE[uvm_kchan]:-0}" =~ ^[1Yy]$ ]]; then
+    echo "error: NV_RS_EXTRA_ARGS uvm_r620_faults=2 needs uvm_kchan=1 (the last uvm_kchan word, default 0, gives" \
+        "${EXTRA_VALUE[uvm_kchan]:-0}): the fault buffer would not be registered; refusing to reload" >&2
+    exit 1
+fi
 INIT_SYSTEM="$(nv_rs_init_system)"
 DM_SERVICE="$(nv_rs_dm_service "${INIT_SYSTEM}")"
 
