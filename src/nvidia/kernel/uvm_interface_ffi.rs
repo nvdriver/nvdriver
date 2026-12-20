@@ -4535,6 +4535,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
                     // Serialize the whole capability snapshot with engine-pool mutation and
                     // deactivation (lock order: rm_api_lock -> node mutex). Trylock only:
                     // callers retry on BUSY_RETRY rather than parking under the bridge lock.
+                    #[cfg(not(nv_rs_edu_guest))]
                     let Some(_node_guard) = NodeTryGuard::acquire() else {
                         return nv_rs_core::uvm::status::BUSY_RETRY.0;
                     };

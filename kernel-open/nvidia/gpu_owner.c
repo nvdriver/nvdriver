@@ -52,6 +52,7 @@ struct nv_rs_gpu_owner {
     struct completion runtime_stopped;
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
+    spinlock_t runtime_hshub_spin;
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
@@ -66,6 +67,7 @@ struct nv_rs_gpu_owner {
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
+    u32 runtime_hshub_state; /* 0=idle, 1=queued, 2=claimed/in_flight */
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
@@ -1521,6 +1523,22 @@ static void nv_rs_runtime_publish_ready_cb(void *ctx)
     complete(&owner->runtime_ready);
 }
 
+/* Claim a queued HSHUB update for the runtime worker (state 1 -> 2). Returns false
+ * when the requester cancelled it before the worker observed the request. */
+static bool nv_rs_runtime_hshub_claim(struct nv_rs_gpu_owner *owner)
+{
+    bool claimed = false;
+
+    spin_lock(&owner->runtime_hshub_spin);
+    if (owner->runtime_hshub_state == 1 && READ_ONCE(owner->runtime_hshub_req)) {
+        owner->runtime_hshub_state = 2;
+        WRITE_ONCE(owner->runtime_hshub_req, false);
+        claimed = true;
+    }
+    spin_unlock(&owner->runtime_hshub_spin);
+    return claimed;
+}
+
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1564,10 +1582,8 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
     }
-    if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
-        WRITE_ONCE(owner->runtime_hshub_req, false);
+    if (!READ_ONCE(owner->runtime_stop_req) && nv_rs_runtime_hshub_claim(owner))
         return 3;
-    }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
     if (owner->runtime_pm_parked) {
@@ -1628,7 +1644,6 @@ void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci)
             continue;
         }
         if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
-            WRITE_ONCE(owner->runtime_hshub_req, false);
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
             continue;
         }
@@ -1653,8 +1668,14 @@ void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc)
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     if (!owner)
         return;
-    owner->runtime_hshub_rc = rc;
-    complete(&owner->runtime_hshub_done);
+    spin_lock(&owner->runtime_hshub_spin);
+    if (owner->runtime_hshub_state != 0) {
+        owner->runtime_hshub_rc = rc;
+        owner->runtime_hshub_state = 0;
+        WRITE_ONCE(owner->runtime_hshub_req, false);
+        complete(&owner->runtime_hshub_done);
+    }
+    spin_unlock(&owner->runtime_hshub_spin);
 }
 
 int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6)
@@ -1663,18 +1684,38 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     unsigned long left;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    spin_lock(&owner->runtime_hshub_spin);
+    if (owner->runtime_hshub_state != 0) {
+        spin_unlock(&owner->runtime_hshub_spin);
+        return -EINPROGRESS;
+    }
     reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_cfg[0] = cfg0;
     owner->runtime_hshub_cfg[1] = cfg1;
     owner->runtime_hshub_cfg[2] = cfg2;
     owner->runtime_hshub_cfg[3] = cfg6;
     owner->runtime_hshub_rc = -EIO;
+    owner->runtime_hshub_state = 1;
     WRITE_ONCE(owner->runtime_hshub_req, true);
+    spin_unlock(&owner->runtime_hshub_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
-    if (left == 0)
+    if (left != 0)
+        return owner->runtime_hshub_rc;
+    /* Timeout: cancel before the worker claims it, or drain a claimed update so no
+     * stale routing write can land after the caller returns. */
+    spin_lock(&owner->runtime_hshub_spin);
+    if (owner->runtime_hshub_state == 1) {
+        owner->runtime_hshub_state = 0;
+        WRITE_ONCE(owner->runtime_hshub_req, false);
+        spin_unlock(&owner->runtime_hshub_spin);
         return -ETIMEDOUT;
-    return owner->runtime_hshub_rc;
+    }
+    spin_unlock(&owner->runtime_hshub_spin);
+    left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
+    if (left != 0)
+        return owner->runtime_hshub_rc;
+    return -EBUSY;
 }
 
 bool nv_rs_runtime_gr_reset_in_flight(struct nv_rs_pci *pci)
@@ -1843,6 +1884,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     atomic_set(&owner->runtime_gr_reset_state, 0);
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_hshub_req = false;
+    owner->runtime_hshub_state = 0;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);
@@ -2189,6 +2231,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->runtime_lock);
     mutex_init(&owner->runtime_gr_reset_lock);
     spin_lock_init(&owner->runtime_gr_reset_spin);
+    spin_lock_init(&owner->runtime_hshub_spin);
     atomic_set(&owner->runtime_gr_reset_state, 0);
     init_completion(&owner->runtime_stopped);
     atomic_set(&owner->operation_waiters,0);
