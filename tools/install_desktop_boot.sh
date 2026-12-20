@@ -360,6 +360,16 @@ EOF
     fi
     cat <<'EOF'
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "$FORM" "$DRIVER_VER")"
+EOF
+    declare -f nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args nv_rs_filter_devfile_args_for_ko nv_rs_filter_configured_devfile_args nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
+    cat <<'EOF'
+# Validate configured NVreg_DeviceFile* options (and installed module support) before loading
+# dependencies or writing the runtime stock-module mask.
+nv_rs_collect_configured_devfile_args
+if [ ! -d /sys/module/nvidia_rs ]; then
+    nv_rs_filter_configured_devfile_args "${MOD_DIR}/nvidia_rs.ko"
+fi
+
 # Stage 1's stock-module dependencies are looked up and loaded before anything else is changed: a failure leaves
 # this boot without the module mask and without nvidia_rs or the bridge.
 if [ "$STAGE" = "stage1" ]; then
@@ -385,11 +395,6 @@ fi
 
 modprobe drm_ttm_helper || true
 modprobe video || true
-
-EOF
-    declare -f nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
-    cat <<'EOF'
-nv_rs_collect_configured_devfile_args
 
 if [ ! -d /sys/module/nvidia_rs ]; then
     # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)

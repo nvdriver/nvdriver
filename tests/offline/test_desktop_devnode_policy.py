@@ -322,8 +322,9 @@ class DesktopDevnodePolicy(unittest.TestCase):
     def test_embedded_helpers_pass_bash_syntax_check(self):
         for fn_list in (
             "nv_rs_is_u32_dec nv_rs_load_devnode_policy_sysfs nv_rs_udev_devnode_policy",
-            "nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens "
+            "nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens "
             "nv_rs_record_devfile_opt nv_rs_collect_configured_devfile_args "
+            "nv_rs_filter_devfile_args_for_ko nv_rs_filter_configured_devfile_args "
             "nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy",
         ):
             p = self.run_bash(f"declare -f {fn_list}")
@@ -397,12 +398,12 @@ class DesktopDevnodePolicy(unittest.TestCase):
                 ],
             )
 
-            # Unrelated single quote (apostrophe) and double-quoted args in /proc/cmdline match
-            # Linux lib/cmdline.c next_arg() and do not drop subsequent DeviceFile restrictions.
+            # Unrelated single quote (apostrophe), double-quoted args, trailing unclosed quote,
+            # and bare "--" init separator match Linux lib/cmdline.c next_arg() + parse_args().
             showconfig_file.write_text("", encoding="utf-8")
             cmdline.write_text(
                 'root=/dev/sda1 foo=it\'s acpi_osi="Windows 2020" '
-                'nvidia_rs.NVreg_DeviceFileMode="0600"\n',
+                'nvidia_rs.NVreg_DeviceFileMode="0600" -- nvidia_rs.NVreg_DeviceFileMode=0666\n',
                 encoding="utf-8",
             )
             p = self.run_bash(
@@ -412,11 +413,20 @@ class DesktopDevnodePolicy(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout.splitlines(), ["NVreg_DeviceFileMode=384"])
 
-            # Unpaired double quote in /proc/cmdline fails closed instead of silently dropping overrides.
+            # Trailing unclosed quote later on /proc/cmdline does not drop earlier DeviceFile overrides.
             cmdline.write_text(
-                'root=/dev/sda1 broken="unclosed nvidia_rs.NVreg_DeviceFileMode=0600\n',
+                'root=/dev/sda1 nvidia_rs.NVreg_DeviceFileMode=0600 broken="unclosed\n',
                 encoding="utf-8",
             )
+            p = self.run_bash(
+                'nv_rs_collect_configured_devfile_args && printf "%s\\n" "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"',
+                env=base_env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout.splitlines(), ["NVreg_DeviceFileMode=384"])
+
+            # Bare DeviceFile param without '=' fails closed.
+            cmdline.write_text("root=/dev/sda1 nvidia_rs.NVreg_DeviceFileMode\n", encoding="utf-8")
             p = self.run_bash("nv_rs_collect_configured_devfile_args", env=base_env)
             self.assertNotEqual(p.returncode, 0)
 
@@ -499,6 +509,22 @@ class DesktopDevnodePolicy(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout.strip(), "count=0")
 
+            # Configured non-default args are rejected against an older module; default-only args drop cleanly.
+            p = self.run_bash(
+                'modinfo() { printf "pci_target:bdf\\n"; }\n'
+                'NV_RS_CONFIGURED_DEVFILE_ARGS=("NVreg_DeviceFileUID=1000")\n'
+                'nv_rs_filter_configured_devfile_args /fake/nvidia_rs.ko',
+            )
+            self.assertNotEqual(p.returncode, 0)
+            p = self.run_bash(
+                'modinfo() { printf "pci_target:bdf\\n"; }\n'
+                'NV_RS_CONFIGURED_DEVFILE_ARGS=("NVreg_DeviceFileMode=438")\n'
+                'nv_rs_filter_configured_devfile_args /fake/nvidia_rs.ko && '
+                'printf "count=%d\\n" "${#NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"',
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout.strip(), "count=0")
+
             # Partial sysfs fails closed.
             partial_dir = root / "partial"
             partial_dir.mkdir()
@@ -547,10 +573,13 @@ class DesktopDevnodePolicy(unittest.TestCase):
             rules.write_text('KERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"\n', encoding="utf-8")
             self.assertNotEqual(self.run_bash(nonroot, env=base_env).returncode, 0)
 
-            # Valid executable helper + current 72-nvidia-rs.rules passes.
+            # Valid executable helper + current 72-nvidia-rs.rules passes when udevadm settles,
+            # and fails closed if udevadm settle fails (e.g. paused/wedged udev queue).
             rules.write_text(rules_body, encoding="utf-8")
-            p_ok = self.run_bash(nonroot, env=base_env)
+            p_ok = self.run_bash("udevadm() { return 0; }\n" + nonroot, env=base_env)
             self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            p_paused = self.run_bash("udevadm() { return 1; }\n" + nonroot, env=base_env)
+            self.assertNotEqual(p_paused.returncode, 0)
 
     def test_rendered_boot_hook_and_udev_rules(self):
         installer = INSTALL_BOOT.read_text(encoding="utf-8")
@@ -574,6 +603,10 @@ class DesktopDevnodePolicy(unittest.TestCase):
         self.assertIn("nv_rs_collect_configured_devfile_args", rendered.stdout)
         self.assertIn('"${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"', rendered.stdout)
         self.assertIn("nv_rs_apply_devnode_policy /dev/nvidia-modeset", rendered.stdout)
+        # Configured DeviceFile validation runs before writing the runtime stock-module mask.
+        mask_pos = rendered.stdout.index("/run/modprobe.d/nvidia-rs-mask.conf")
+        self.assertLess(rendered.stdout.index("nv_rs_collect_configured_devfile_args"), mask_pos)
+        self.assertLess(rendered.stdout.index("nv_rs_filter_configured_devfile_args"), mask_pos)
 
         # Extract 72-nvidia-rs.rules and validate with udevadm verify when available.
         rules_start = installer.index("cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'\n")
@@ -646,6 +679,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
         # Policy preflight runs before publishing staged modules into ${MOD_DIR}.
         install_pos = reload_src.index('install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"')
         self.assertLess(reload_src.index('nv_rs_filter_saved_devfile_args "${RS_KO}"'), install_pos)
+        self.assertLess(reload_src.index('nv_rs_filter_configured_devfile_args "${RS_KO}"'), install_pos)
         self.assertLess(reload_src.index("nv_rs_check_udev_devnode_integration"), install_pos)
         for path in (DESKTOP_RELEASE, INSTALL_BOOT, UNINSTALL_BOOT, RELOAD_STAGE1):
             p = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True, timeout=5)
