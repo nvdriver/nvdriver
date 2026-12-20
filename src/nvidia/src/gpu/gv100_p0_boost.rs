@@ -816,14 +816,56 @@ pub enum P0RestoreOutcome {
     Incomplete,
 }
 
+/// Converts a bounded GV100 NAFLL NDIV (`<= MAX_SAFE_GPC_NDIV`) to its quantized whole-MHz
+/// 1x grid level `L(n) = floor(7500 * n / 1000)`, matching stock 580.178.04 `_nv014137rm`
+/// (`0x1cca18`, `((n * 405) / 27) >> 1`).
+#[inline]
+const fn ndiv_to_1x_mhz(ndiv: u16) -> u16 {
+    (ndiv_to_khz(ndiv) / 1_000) as u16
+}
+
+/// Quantizes a whole-MHz frequency down (`bFloor = 1`) to a NAFLL NDIV index `>= 1` on the
+/// explicit documented GV100 1x `7.5 MHz` grid (`405 MHz / 27`, `stepDiv = 1`, `pClk+0x7ef = 1`,
+/// `pNafllDev+0x3e = 0`).
+///
+/// Matches stock 580.178.04 `_nv012721rm` (`0x1cc950..0x1cc97f`): greatest `n >= 1` such that
+/// `floor(7500 * n / 1000) <= freq_mhz`, clamping index `0` to `1` (`0x1cc8f7`/`0x1cc972`)
+/// when `freq_mhz < 7`.
+#[inline]
+const fn quantize_1x_mhz_to_ndiv_floor_min1(freq_mhz: u16) -> u16 {
+    let q = ((freq_mhz as u32) * 2 + 1) / 15;
+    if q == 0 {
+        1
+    } else {
+        q as u16
+    }
+}
+
 /// Board-level V/F curve profile and VBIOS `CLK_PROG 1.0` slave fabric clock ratios
 /// (`[XBAR%, NVD%, SYS%]` relative to `GPC`, matching `NAFLLS` domain order
 /// `[XBAR, NVD, SYS, GPC]`).
 ///
-/// A ratio byte of `0` acts as `100%` (cap each fabric domain at `min(P0_*_NDIV, gpc)` without
-/// proportional down-scaling), and any ratio above `100` is clamped to `100%`. Non-zero ratios
-/// scale `gpc` by unsigned integer floor division `(gpc * ratio) / 100`, matching stock
-/// 580.178.04 `CLK_PROG_1X_MASTER_RATIO` (`_nv012735rm` / `_nv012742rm`).
+/// # Stock host arithmetic vs. modeled open-loop policy
+/// - **Verified stock 580.178.04 host frequency-stage calculation (`_nv012735rm` +
+///   `_nv014137rm` / `_nv012721rm`):** for an active nonzero master frequency `master_mhz`
+///   (whole 1x MHz), each slave domain scales in integer MHz via
+///   `scaled_mhz = floor(master_mhz * pct / 100)` and quantizes down (`bFloor = 1`) on the
+///   explicit documented GV100 1x `7.5 MHz` grid (`405 MHz / 27`, `stepDiv = 1`,
+///   `bDomains1xSupported = 1`, `bFreqCtrl1x = 0`, no additional `+0x1f8` slave deltas and no
+///   binding `CLK_PROG` per-program `freqMaxMHz` ceiling), clamping slave index `0` to `1`.
+/// - **Modeled open-loop inputs and local nvdriver policy:**
+///   - [`Self::clock_targets_capped`] / [`Self::clock_targets`] accept a caller-selected
+///     pre-quantized master GPC NDIV (`master_mhz = floor(7500 * g / 1000)`), never
+///     reverse-inferring an unknown pre-ratio master frequency.
+///   - Ratio sentinel `0` and any ratio `> 100` are treated locally as `100%`.
+///   - Explicit zero master (`0`) returns `[0; 4]`.
+///   - Rail voltage caps and [`MAX_SAFE_GPC_NDIV`] are local master safety caps that constrain
+///     the master GPC target (and effective master frequency) before follower scaling; per-domain
+///     `[P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV]` ceilings and `fabric_cap` are applied last
+///     (after follower quantization) so the minimum-one slave index never overrides a zero or
+///     tighter follower safety cap.
+/// - This models only the host frequency-domain scaling stage; it does not model PMU
+///   `SW_FREQ_REQ` realization, closed-loop AVFS LUT droop, or VBIOS NAFLL table parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardClockCal {
     pub profile: pmu_volt::VfCurveProfile,
@@ -839,10 +881,44 @@ impl BoardClockCal {
         ratios: [0; 3],
     };
 
-    /// Computes `[XBAR, NVD, SYS, GPC]` NAFLL NDIV targets for `requested` GPC NDIV backed by
-    /// live rail voltage `uv`, additionally holding XBAR, NVD, and SYS at or below `fabric_cap`
-    /// (for example [`fallback_fabric_cap`] on an unconfirmed-PMU wake, safe-down, retune, or
-    /// power-cap step).
+    #[inline]
+    const fn scale_fabric_from_master_mhz(
+        self,
+        g: u16,
+        master_mhz: u16,
+        fabric_cap: u16,
+    ) -> [u16; 4] {
+        let mut targets = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, g];
+        let mut i = 0usize;
+        while i < 3 {
+            let ratio = self.ratios[i];
+            let pct = if ratio == 0 || ratio > 100 {
+                100u32
+            } else {
+                ratio as u32
+            };
+            let scaled_mhz = ((master_mhz as u32) * pct / 100) as u16;
+            let scaled_ndiv = quantize_1x_mhz_to_ndiv_floor_min1(scaled_mhz);
+            if scaled_ndiv < targets[i] {
+                targets[i] = scaled_ndiv;
+            }
+            if fabric_cap < targets[i] {
+                targets[i] = fabric_cap;
+            }
+            i += 1;
+        }
+        targets
+    }
+
+    /// Computes `[XBAR, NVD, SYS, GPC]` NAFLL NDIV targets for a caller-selected pre-quantized
+    /// `requested` GPC NDIV backed by live rail voltage `uv`, converting the effective capped
+    /// master NDIV `g` to its 1x grid level `floor(7500 * g / 1000)` MHz before frequency-domain
+    /// slave scaling and `bFloor = 1` quantization, then holding XBAR, NVD, and SYS at or below
+    /// `[P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV]` and `fabric_cap` (for example
+    /// [`fallback_fabric_cap`] on an unconfirmed-PMU wake, safe-down, retune, or power-cap step).
+    ///
+    /// Explicit `requested == 0` preserves `[0; 4]`, and `fabric_cap == 0` forces `[0, 0, 0, g]`
+    /// because follower safety caps apply after the active minimum-one slave quantizer.
     ///
     /// # Caller contract
     /// - `uv` must be an already-validated rail reading (`None` when the decoder layer rejects a
@@ -879,30 +955,15 @@ impl BoardClockCal {
         } else {
             MAX_SAFE_GPC_NDIV
         };
-        let mut targets = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, g];
-        let mut i = 0usize;
-        while i < 3 {
-            let ratio = self.ratios[i];
-            let pct = if ratio == 0 || ratio > 100 {
-                100u32
-            } else {
-                ratio as u32
-            };
-            let scaled = ((g as u32) * pct / 100) as u16;
-            if scaled < targets[i] {
-                targets[i] = scaled;
-            }
-            if fabric_cap < targets[i] {
-                targets[i] = fabric_cap;
-            }
-            i += 1;
+        if g == 0 {
+            return Some([0; 4]);
         }
-        Some(targets)
+        Some(self.scale_fabric_from_master_mhz(g, ndiv_to_1x_mhz(g), fabric_cap))
     }
 
-    /// Computes `[XBAR, NVD, SYS, GPC]` NAFLL NDIV targets without an extra unconfirmed-rail
-    /// `fabric_cap` (used for PMU-confirmed rails where [`unconfirmed_rail_margin_uv`] is `None`,
-    /// or steady-state rail-ceiling checks).
+    /// Computes `[XBAR, NVD, SYS, GPC]` NAFLL NDIV targets for a pre-quantized master GPC NDIV
+    /// without an extra unconfirmed-rail `fabric_cap` (used for PMU-confirmed rails where
+    /// [`unconfirmed_rail_margin_uv`] is `None`, or steady-state rail-ceiling checks).
     #[inline]
     pub const fn clock_targets(self, requested: u16, uv: Option<u32>) -> Option<[u16; 4]> {
         self.clock_targets_capped(requested, uv, u16::MAX)
@@ -1750,6 +1811,49 @@ mod tests {
         assert_eq!(fallback_fabric_cap(MIN_SAFE_GPC_NDIV + 1), u16::MAX);
     }
 
+    /// Independent host oracle: whole-MHz level `L(n) = floor(7500 * n / 1000)` on the explicit
+    /// GV100 1x `7.5 MHz` grid, computed directly from the grid step without sharing production
+    /// quantization formulas.
+    fn independent_grid_level_mhz(ndiv: u16) -> u32 {
+        (u32::from(ndiv) * 7_500) / 1_000
+    }
+
+    /// Independent host oracle for stock 580.178.04 `_nv012721rm` (`bFloor = 1`, minimum-1 index):
+    /// finds the greatest positive `n >= 1` such that `L(n) <= freq_mhz` by binary-searching the
+    /// monotone integer MHz level table, defaulting to `1` when `freq_mhz < L(1) = 7`.
+    fn independent_oracle_floor_min1(freq_mhz: u16) -> u16 {
+        let target = u32::from(freq_mhz);
+        if target < independent_grid_level_mhz(1) {
+            return 1;
+        }
+        let mut lo = 1u16;
+        let mut hi = 1u16;
+        while independent_grid_level_mhz(hi) <= target {
+            hi = hi.saturating_mul(2);
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if independent_grid_level_mhz(mid) <= target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Independent host oracle for stock 580.178.04 `_nv012735rm` + `_nv012721rm` (`bFloor = 1`):
+    /// scales `master_mhz` in whole MHz (`floor(master_mhz * ratio / 100)`, cross-checked against
+    /// `_nv012735rm`'s `0x51eb_851f >> 37` reciprocal multiply) and quantizes via level
+    /// enumeration, returning `(scaled_mhz, ndiv)`.
+    fn independent_oracle_slave(master_mhz: u16, ratio: u8) -> (u16, u16) {
+        let scaled_mhz = ((u32::from(master_mhz) * u32::from(ratio)) / 100) as u16;
+        let stock_magic =
+            (((u64::from(master_mhz) * u64::from(ratio)) * 0x51eb_851fu64) >> 37) as u16;
+        assert_eq!(scaled_mhz, stock_magic);
+        (scaled_mhz, independent_oracle_floor_min1(scaled_mhz))
+    }
+
     #[test]
     fn board_clock_targets_domain_order_ratios_rounding_and_standard_profile() {
         let boot = vid_pwm_to_rail_uv(P0_VID_PERIOD, V100_BOOT_VID_DUTY);
@@ -1773,7 +1877,8 @@ mod tests {
         // Domain ordering [XBAR, NVD, SYS, GPC] with CLK_PROG 1.0 prog[4] ratios [95, 90, 93].
         cal.ratios = [95, 90, 93];
         assert_eq!(cal.clock_targets(190, boot), Some([163, 154, 159, 172]));
-        // Conservative floor vs #689 V100-PCIE stock MHz quantization (GPC 167 -> [159,151,155]).
+        // Pre-quantized GPC NDIV 167 (L(167) = 1252 MHz) yields [158, 150, 155, 167] under host
+        // _nv012735rm (bFloor = 1); clock_targets never reverse-infers an unknown pre-ratio MHz.
         assert_eq!(cal.clock_targets(167, boot), Some([158, 150, 155, 167]));
         // Distinct ratios confirm index 0=XBAR, 1=NVD, 2=SYS (no transposition).
         let distinct = BoardClockCal {
@@ -1785,7 +1890,9 @@ mod tests {
             Some([184, 160, 180, 200])
         );
 
-        // Ratio edge cases: 0 and >100 behave as 100%; 1% floors cleanly without underflow.
+        // Local ratio policy (0 sentinel and >100 behave as 100%), minimum-one active slave
+        // quantizer (40 * 1% and g = 1), explicit zero master preservation, and zero fabric cap
+        // applied last so minimum-one never overrides a zero safety cap.
         let clamped_ratios = BoardClockCal {
             profile: pmu_volt::VfCurveProfile::Standard,
             ratios: [0, 101, 255],
@@ -1794,32 +1901,288 @@ mod tests {
             clamped_ratios.clock_targets(172, boot),
             Some([172, 172, 172, 172])
         );
+        assert_eq!(clamped_ratios.clock_targets(0, boot), Some([0, 0, 0, 0]));
         let one_pct = BoardClockCal {
             profile: pmu_volt::VfCurveProfile::Standard,
             ratios: [1, 1, 1],
         };
         assert_eq!(one_pct.clock_targets(172, boot), Some([1, 1, 1, 172]));
+        // Active nonzero master 40 (300 MHz) * 1% = 3 MHz < L(1) = 7 MHz -> min-1 index = 1.
         assert_eq!(
             one_pct.clock_targets(40, Some(650_000)),
+            Some([1, 1, 1, 40])
+        );
+        // Active nonzero master 1 (7 MHz) * [95, 90, 93]% = [6, 6, 6] MHz -> min-1 index = 1.
+        assert_eq!(cal.clock_targets(1, Some(650_000)), Some([1, 1, 1, 1]));
+        // Explicit zero master is preserved as zero; explicit zero fabric_cap overrides min-1.
+        assert_eq!(one_pct.clock_targets(0, Some(650_000)), Some([0, 0, 0, 0]));
+        assert_eq!(cal.clock_targets(0, Some(900_000)), Some([0, 0, 0, 0]));
+        assert_eq!(
+            one_pct.clock_targets_capped(40, Some(650_000), 0),
             Some([0, 0, 0, 40])
         );
+        assert_eq!(cal.clock_targets_capped(167, boot, 0), Some([0, 0, 0, 167]));
 
-        // Exact floor match against stock 580.178.04 _nv012735rm / _nv012742rm magic-multiply
-        // `(master * ratio * 0x51eb851f) >> 37` across all legal GPC NDIVs and ratios 1..=100.
+        // Cross-check production quantizer against both the independent level-enumeration oracle
+        // and the exact stock 580.178.04 _nv012721rm (0x1cc950..0x1cc97f) instruction sequence
+        // (R = 405, D = 27, 7ef = 1, 3e = 0, bFloor = 1) across all 65,536 u16 MHz inputs.
+        for freq_mhz in 0u16..=u16::MAX {
+            let f_adj = u32::from(freq_mhz) * 2 + 1;
+            let num = (f_adj + 1) * 27;
+            let mut stock_q = num / 405;
+            if num % 405 == 0 {
+                stock_q = (f_adj * 27) / 405;
+            }
+            if stock_q == 0 {
+                stock_q = 1;
+            }
+            let oracle_q = independent_oracle_floor_min1(freq_mhz);
+            assert_eq!(oracle_q, stock_q as u16);
+            assert_eq!(quantize_1x_mhz_to_ndiv_floor_min1(freq_mhz), oracle_q);
+        }
+    }
+
+    #[test]
+    fn board_clock_targets_frequency_domain_boundaries_and_prior_regression() {
+        let boot = vid_pwm_to_rail_uv(P0_VID_PERIOD, V100_BOOT_VID_DUTY);
+        assert_eq!(boot, Some(V100_BOOT_RAIL_UV));
+        let prog4 = BoardClockCal {
+            profile: pmu_volt::VfCurveProfile::Standard,
+            ratios: [95, 90, 93],
+        };
+
+        // 1. Single exhaustive sweep across all 20,400 active pairs (g = 1..=204, r = 1..=100)
+        // plus explicit zero master (g = 0): verifies exact agreement with the independent
+        // frequency-domain level-enumeration oracle (and `_nv012735rm` reciprocal multiply) on
+        // GPC and all three fabric domains, while counting prior revision (b7dc0f52) direct-NDIV
+        // `(g * r) / 100` divergences in BOTH directions (including overshooting at P0 points
+        // 179/185 and undershooting at 186, plus 473 direct zeros where the stock minimum-one
+        // quantizer produces 1).
         let p0_caps = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV];
+        let prior_direct_ndiv =
+            |g: u16, ratio: u8| ((u32::from(g) * u32::from(ratio)) / 100) as u16;
+        let mut total_diffs = 0usize;
+        let mut total_higher = 0usize;
+        let mut total_lower = 0usize;
+        let mut direct_zero_total = 0usize;
+        let mut direct_zero_ge_7 = 0usize;
+        let mut direct_zero_lt_7 = 0usize;
+        let mut pos_diffs = 0usize;
+        let mut pos_higher = 0usize;
+        let mut pos_lower = 0usize;
+        let mut max_diff_output = 0u16;
         for r in 1u8..=100 {
             let ratio_cal = BoardClockCal {
                 profile: pmu_volt::VfCurveProfile::Standard,
                 ratios: [r, r, r],
             };
-            for g in 0u16..=MAX_SAFE_GPC_NDIV {
-                let stock_floor = (((u64::from(g) * u64::from(r)) * 0x51eb_851fu64) >> 37) as u16;
-                let got = ratio_cal.clock_targets(g, Some(900_000)).unwrap();
-                assert_eq!(got[3], g);
-                for i in 0..3 {
-                    assert_eq!(got[i], p0_caps[i].min(stock_floor));
+            assert_eq!(
+                ratio_cal.clock_targets(0, Some(900_000)),
+                Some([0, 0, 0, 0])
+            );
+            for g in 1u16..=MAX_SAFE_GPC_NDIV {
+                let master_mhz = independent_grid_level_mhz(g) as u16;
+                let (scaled_mhz, expected_raw) = independent_oracle_slave(master_mhz, r);
+                let got_all = ratio_cal.clock_targets(g, Some(900_000)).unwrap();
+                assert_eq!(got_all[3], g);
+                for (i, &cap) in p0_caps.iter().enumerate() {
+                    assert_eq!(got_all[i], cap.min(expected_raw));
+                }
+                let prior_direct_raw = prior_direct_ndiv(g, r);
+                let prior_direct_xbar = P0_XBAR_NDIV.min(prior_direct_raw);
+                let got = got_all[0];
+                if prior_direct_raw == 0 {
+                    direct_zero_total += 1;
+                    if u32::from(scaled_mhz) >= independent_grid_level_mhz(1) {
+                        direct_zero_ge_7 += 1;
+                    } else {
+                        direct_zero_lt_7 += 1;
+                    }
+                }
+                if got != prior_direct_xbar {
+                    total_diffs += 1;
+                    max_diff_output = max_diff_output.max(got).max(prior_direct_xbar);
+                    if got > prior_direct_xbar {
+                        total_higher += 1;
+                    } else {
+                        total_lower += 1;
+                    }
+                    if prior_direct_xbar > 0 {
+                        pos_diffs += 1;
+                        if got > prior_direct_xbar {
+                            pos_higher += 1;
+                        } else {
+                            pos_lower += 1;
+                        }
+                    }
                 }
             }
+        }
+        assert_eq!(total_diffs, 1_022);
+        assert_eq!(total_higher, 816);
+        assert_eq!(total_lower, 206);
+        assert_eq!(direct_zero_total, 473);
+        assert_eq!(direct_zero_ge_7, 28);
+        assert_eq!(direct_zero_lt_7, 445);
+        assert_eq!(pos_diffs, 549);
+        assert_eq!(pos_higher, 343);
+        assert_eq!(pos_lower, 206);
+        assert_eq!(max_diff_output, 173);
+
+        // All 11 positive-direct divergences for V100 ratios [95, 90, 93] (plus 3 at g = 1):
+        // note the three P0 boost points 179 (prior 170 > 169), 185 (prior 172 > 171), and
+        // 186 (prior 172 < 173).
+        const PROG4_POS_DIFFS: [(u16, usize, u16, u16); 11] = [
+            (19, 0, 18, 17),
+            (59, 0, 56, 55),
+            (71, 2, 66, 65),
+            (72, 2, 66, 67),
+            (99, 0, 94, 93),
+            (139, 0, 132, 131),
+            (157, 2, 146, 145),
+            (158, 2, 146, 147),
+            (179, 0, 170, 169),
+            (185, 2, 172, 171),
+            (186, 2, 172, 173),
+        ];
+        for &(g, domain, prior_direct, expected_freq_domain) in &PROG4_POS_DIFFS {
+            let got = prog4.clock_targets(g, Some(900_000)).unwrap();
+            assert_eq!(prior_direct_ndiv(g, prog4.ratios[domain]), prior_direct);
+            assert_ne!(got[domain], prior_direct);
+            assert_eq!(got[domain], expected_freq_domain);
+        }
+        assert_eq!(
+            prog4.clock_targets(179, Some(900_000)),
+            Some([169, 161, 166, 179])
+        );
+        assert_eq!(
+            prog4.clock_targets(185, Some(900_000)),
+            Some([175, 166, 171, 185])
+        );
+        assert_eq!(
+            prog4.clock_targets(186, Some(900_000)),
+            Some([176, 167, 173, 186])
+        );
+
+        // 2. Adjacent bins 164, 166, 167, 168 and why NDIV = 167 alone does not identify
+        // followers: under GV100 1x 7.5 MHz bFloor = 1, each of these four bins spans 7 or 8
+        // integer MHz values that map to multiple distinct follower tuples under [95, 90, 93].
+        //
+        // #689 reported a 580.196.07 post-PMU AVFS SW_FREQ_REQ readback ([159, 151, 155] alongside
+        // GPC 167, ~1245 MHz realized under AVFS) without a paired pre-ratio master or ROM ratio
+        // dump; it is not an observed 580.178.04 host pre-ratio input. Within bin 167
+        // (1252..=1259 MHz), pre-quantized 1252 MHz yields [158, 150, 155, 167], whereas 1258 MHz
+        // is strictly a conditional pre-ratio witness yielding [159, 151, 155, 167]. No stock
+        // capture parity is claimed here.
+        let bin_164: [(u16, [u16; 4]); 7] = [
+            (1230, [155, 147, 152, 164]),
+            (1231, [155, 147, 152, 164]),
+            (1232, [156, 147, 152, 164]),
+            (1233, [156, 147, 152, 164]),
+            (1234, [156, 148, 153, 164]),
+            (1235, [156, 148, 153, 164]),
+            (1236, [156, 148, 153, 164]),
+        ];
+        let bin_166: [(u16, [u16; 4]); 7] = [
+            (1245, [157, 149, 154, 166]),
+            (1246, [157, 149, 154, 166]),
+            (1247, [157, 149, 154, 166]),
+            (1248, [158, 149, 154, 166]),
+            (1249, [158, 149, 154, 166]),
+            (1250, [158, 150, 155, 166]),
+            (1251, [158, 150, 155, 166]),
+        ];
+        let bin_167: [(u16, [u16; 4]); 8] = [
+            (1252, [158, 150, 155, 167]),
+            (1253, [158, 150, 155, 167]),
+            (1254, [158, 150, 155, 167]),
+            (1255, [159, 150, 155, 167]),
+            (1256, [159, 150, 155, 167]),
+            (1257, [159, 150, 155, 167]),
+            (1258, [159, 151, 155, 167]),
+            (1259, [159, 151, 156, 167]),
+        ];
+        let bin_168: [(u16, [u16; 4]); 7] = [
+            (1260, [159, 151, 156, 168]),
+            (1261, [159, 151, 156, 168]),
+            (1262, [159, 151, 156, 168]),
+            (1263, [159, 151, 156, 168]),
+            (1264, [160, 151, 156, 168]),
+            (1265, [160, 151, 156, 168]),
+            (1266, [160, 151, 157, 168]),
+        ];
+        for (g, rows) in [
+            (164u16, bin_164.as_slice()),
+            (166u16, bin_166.as_slice()),
+            (167u16, bin_167.as_slice()),
+            (168u16, bin_168.as_slice()),
+        ] {
+            // Pre-quantized clock_targets(g) scales from the bin's lower quantized edge L(g)
+            // (`rows[0].0`) as its chosen master frequency input (yielding `rows[0].1`, which
+            // adjacent low MHz values in the same bin can also produce).
+            assert_eq!(u32::from(rows[0].0), independent_grid_level_mhz(g));
+            assert_eq!(prog4.clock_targets(g, boot), Some(rows[0].1));
+            for &(master_mhz, expected) in rows {
+                let prod_g = quantize_1x_mhz_to_ndiv_floor_min1(master_mhz);
+                assert_eq!(independent_oracle_floor_min1(master_mhz), g);
+                assert_eq!(prod_g, g);
+                let oracle = [
+                    independent_oracle_slave(master_mhz, 95).1,
+                    independent_oracle_slave(master_mhz, 90).1,
+                    independent_oracle_slave(master_mhz, 93).1,
+                    g,
+                ];
+                assert_eq!(oracle, expected);
+                assert_eq!(
+                    prog4.scale_fabric_from_master_mhz(prod_g, master_mhz, u16::MAX),
+                    expected
+                );
+            }
+        }
+        // Confirm bin 167 yields 4 distinct follower tuples across 1252..=1259 MHz when the
+        // private production scaling helper is exercised with synthetic pre-ratio master MHz
+        // inputs: pre-quantized 1252 MHz yields [158, 150, 155, 167], while synthetic 1258 MHz
+        // yields [159, 151, 155, 167] and still honors follower fabric_cap.
+        assert_eq!(
+            prog4.scale_fabric_from_master_mhz(167, 1252, u16::MAX),
+            [158, 150, 155, 167]
+        );
+        assert_eq!(
+            prog4.scale_fabric_from_master_mhz(167, 1258, u16::MAX),
+            [159, 151, 155, 167]
+        );
+        assert_eq!(
+            prog4.scale_fabric_from_master_mhz(167, 1258, 0),
+            [0, 0, 0, 167]
+        );
+        assert_eq!(
+            prog4.scale_fabric_from_master_mhz(167, 1258, MIN_SAFE_GPC_NDIV),
+            [MIN_SAFE_GPC_NDIV, MIN_SAFE_GPC_NDIV, MIN_SAFE_GPC_NDIV, 167]
+        );
+        let mut distinct_167 = [[0u16; 4]; 8];
+        let mut n_distinct_167 = 0usize;
+        for &(master_mhz, _) in &bin_167 {
+            let t = prog4.scale_fabric_from_master_mhz(
+                quantize_1x_mhz_to_ndiv_floor_min1(master_mhz),
+                master_mhz,
+                u16::MAX,
+            );
+            if !distinct_167[..n_distinct_167].contains(&t) {
+                distinct_167[n_distinct_167] = t;
+                n_distinct_167 += 1;
+            }
+        }
+        assert_eq!(n_distinct_167, 4);
+
+        // From pre-quantized 1252 MHz, no integer ratio 1..=100 lands on XBAR NDIV 159
+        // (95% -> 1189 MHz -> 158; 96% -> 1201 MHz -> 160), and no single pre-quantized index
+        // 1..=MAX_SAFE_GPC_NDIV yields [159, 151, 155] under [95, 90, 93].
+        for r in 1u8..=100 {
+            assert_ne!(independent_oracle_slave(1252, r).1, 159);
+        }
+        for g in 1u16..=MAX_SAFE_GPC_NDIV {
+            let got = prog4.clock_targets(g, Some(900_000)).unwrap();
+            assert_ne!([got[0], got[1], got[2]], [159, 151, 155]);
         }
     }
 
@@ -1889,9 +2252,10 @@ mod tests {
             quadro.clock_targets(188, Some(956_250)),
             Some([164, 155, 160, 173])
         );
+        // g = 179 (1342 MHz) * 95% = 1274 MHz -> XBAR 169 (prior direct-NDIV overshot to 170).
         assert_eq!(
             quadro.clock_targets(188, Some(999_999)),
-            Some([170, 161, 166, 179])
+            Some([169, 161, 166, 179])
         );
         assert_eq!(
             quadro.clock_targets(188, Some(1_000_000)),
