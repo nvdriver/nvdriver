@@ -509,6 +509,17 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    # The stock nvidia-modeset.ko is the RM ops consumer and is selected on its own (flag or environment): it is held
+    # to the bridge's release too, so a report never passes for a set mixing releases.
+    stock_modeset_version = run(modinfo_bin, "-F", "version", str(stock_modeset_ko)).strip()
+    if target is not None and stock_modeset_version != reference_version:
+        print(
+            f"ERROR: the bridge is built for {reference_version} but the stock nvidia-modeset.ko is "
+            f"{stock_modeset_version or 'of unknown version'} (target stock ABI {target}); it accepts only its own "
+            "release in the RM ops handshake",
+            file=sys.stderr,
+        )
+        return 2
     strict_conformance = (
         target is not None
         or os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"

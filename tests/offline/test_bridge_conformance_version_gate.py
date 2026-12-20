@@ -220,8 +220,19 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                 self._run_615_modeset_check(ms, extra, bridge_version="580.178.04", expect_rc=2)
         self._run_615_modeset_check(ms, [], bridge_version="", expect_rc=2)
 
+    def test_modeset_target_refuses_a_stock_modeset_module_of_another_release(self) -> None:
+        """The stock nvidia-modeset.ko is selected on its own, so a matching stock nvidia.ko does not vouch for it:
+        under a target ABI, one of another release than the bridge is refused (exit 2) before any symbol is
+        compared, as it would refuse the bridge in the RM ops handshake."""
+        ms = load_module("check_modeset_symbol_conformance", "tools/check_modeset_symbol_conformance.py")
+        for target in (["--target-stock-abi", "615"], ["--target-stock-abi", "615.71.09"]):
+            with self.subTest(target=target):
+                self._run_615_modeset_check(ms, target, modeset_version="580.178.04", expect_rc=2)
+                self._run_615_modeset_check(ms, target, modeset_version="", expect_rc=2)
+
     def _run_615_modeset_check(self, ms, extra: list[str], stock_version: str = "615.71.09",
-                               expect_rc: int | str = 0, bridge_version: str = "615.71.09") -> None:
+                               expect_rc: int | str = 0, bridge_version: str = "615.71.09",
+                               modeset_version: str | None = None) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             for name in ("rust.o", "nv_rs.ko", "nv_rs.symvers", "bridge.ko", "bridge.symvers",
@@ -239,6 +250,9 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                     return str(tmp / "stock-nv.ko")
                 if args[1:3] == ("-F", "version") and args[3].endswith("bridge.ko"):
                     return bridge_version + "\n"
+                if (args[1:3] == ("-F", "version") and args[3].endswith("stock-ms.ko")
+                        and modeset_version is not None):
+                    return modeset_version + "\n"
                 if args[1] == "-F" and args[2] == "version":
                     return stock_version + "\n"
                 raise AssertionError(f"unexpected run args: {args}")
