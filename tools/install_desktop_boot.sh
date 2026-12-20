@@ -262,9 +262,9 @@ fi
 cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
 # nvidia_rs desktop device policy, symlinks, and logind/switcheroo seat tags.
 # Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for DRIVERS=="nvidia_rs".
-# Apply non-root NVreg_DeviceFile{UID,GID,Mode} on device add at priority 72 so udev
+# Apply NVreg_DeviceFile{UID,GID,Mode} (when Mode != 0) on device add at priority 72 so udev
 # evaluates all later admin rules (73-..99-*.rules) before touching the node once;
-# covers boot, reload, and subsequent PCI rebinds without mutating pre-existing nodes.
+# covers boot, install-time refresh, reload, and subsequent PCI rebinds.
 ACTION!="add", GOTO="nv_rs_devnode_policy_end"
 SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*", GOTO="nv_rs_devnode_policy_apply"
 SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-modeset|nvidia-modeset", GOTO="nv_rs_devnode_policy_apply"
@@ -282,6 +282,22 @@ SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-g
 EOF
 chmod 0644 /etc/udev/rules.d/72-nvidia-rs.rules
 udevadm control --reload-rules
+if [ -d /sys/module/nvidia_rs ]; then
+    # Apply the newly installed 72-nvidia-rs.rules (and any later admin rules) to already-existing
+    # nvidia_rs devices without broad misc triggers or chmod 0000 windows on live nodes in use.
+    udevadm trigger --action=add \
+        --subsystem-match=nvidia-rs-compat \
+        --sysname-match='nvidiactl' \
+        --sysname-match='nvidia[0-9]*' || true
+    udevadm trigger --action=add \
+        --subsystem-match=misc \
+        --sysname-match='nvidia-rs-rmapi-ctl' \
+        --sysname-match='nvidia-rs-rmapi-gpu[0-9]*' \
+        --sysname-match='nvidia-rs-uvm' \
+        --sysname-match='nvidia-rs-modeset' \
+        --sysname-match='nvidia-modeset' || true
+    udevadm settle --timeout=10 || true
+fi
 
 echo "=== 4. Installing early boot loader (/usr/local/sbin/nvidia-rs-boot.sh, started by ${INIT_SYSTEM}) ==="
 {

@@ -1255,16 +1255,14 @@ nv_rs_load_devnode_policy_sysfs() {
 
 # Emits udev IMPORT{program} KEY=VALUE properties for nvidia_rs character devices on ACTION=="add".
 # Reads only /sys/module/nvidia_rs/parameters so stock nvidia.ko boots are untouched and events
-# firing before procfs init or under CONFIG_PROC_FS=n still see the live policy. Only emits
-# NV_RS_DEVFILE_APPLY=1 for non-root UID/GID policies with a non-zero rw mode (root-owned policies
-# already receive their initial devtmpfs mode from the kernel, and Mode=0 delegates to admin udev).
+# firing before procfs init or under CONFIG_PROC_FS=n still see the live policy. Emits
+# NV_RS_DEVFILE_APPLY=1 for every valid live policy with a non-zero rw mode (both non-root
+# ownership and root-owned modes, so install-time add triggers also tighten stale 0666 nodes);
+# Mode=0 delegates permission management entirely to administrator udev rules.
 nv_rs_udev_devnode_policy() {
     nv_rs_load_devnode_policy_sysfs || return 1
     if [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -ne 1 ] \
         || [ "${NV_RS_DEVFILE_MODE_OCT}" = "0000" ]; then
-        return 0
-    fi
-    if [ "${NV_RS_DEVFILE_UID}" -eq 0 ] && [ "${NV_RS_DEVFILE_GID}" -eq 0 ]; then
         return 0
     fi
     printf 'NV_RS_DEVFILE_APPLY=1\n'
@@ -1407,22 +1405,34 @@ nv_rs_filter_devfile_args_for_ko() {
     }
 }
 
-# Checks whether an already-loaded nvidia_rs module exposes every configured NVreg_DeviceFile*
-# parameter in sysfs, matching nv_rs_filter_configured_devfile_args: drops default-only args for
-# a compatible older loaded core and fails closed on non-default configured policy before masking.
+# Checks whether an already-loaded nvidia_rs module exposes and matches every configured
+# NVreg_DeviceFile* parameter in sysfs before nvidia-rs-boot.sh loads dependencies or writes
+# the runtime stock-module mask: drops default-only args for a compatible older loaded core
+# that predates those parameters, and fails closed on missing parameters for non-default
+# policy, partial/unreadable sysfs, or live value mismatches.
 nv_rs_filter_loaded_devfile_args() {
     local pdir="${NV_RS_MODULE_PARAMS_DIR:-/sys/module/nvidia_rs/parameters}"
-    local arg p missing=0
+    local arg p expected actual missing=0 present=0
     [ "${#NV_RS_CONFIGURED_DEVFILE_ARGS[@]}" -gt 0 ] || return 0
     for arg in "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"; do
         p="${arg%%=*}"
-        if [ ! -r "${pdir}/${p}" ]; then
+        expected="${arg#*=}"
+        if [ ! -e "${pdir}/${p}" ]; then
             missing=1
-            break
+            continue
+        fi
+        present=1
+        if [ ! -r "${pdir}/${p}" ] || ! actual="$(cat "${pdir}/${p}" 2>/dev/null)"; then
+            echo "error: cannot read loaded nvidia_rs parameter '${p}' (${pdir}/${p})" >&2
+            return 1
+        fi
+        if [ "$actual" != "$expected" ]; then
+            echo "error: loaded nvidia_rs parameter ${p}='${actual}' does not match configured '${expected}'" >&2
+            return 1
         fi
     done
     [ "$missing" -eq 0 ] || {
-        if nv_rs_devfile_args_are_defaults NV_RS_CONFIGURED_DEVFILE_ARGS; then
+        if [ "$present" -eq 0 ] && nv_rs_devfile_args_are_defaults NV_RS_CONFIGURED_DEVFILE_ARGS; then
             NV_RS_CONFIGURED_DEVFILE_ARGS=()
             return 0
         fi
@@ -1444,15 +1454,24 @@ nv_rs_filter_configured_devfile_args() {
 }
 
 # Verifies that the installed udev policy helper, 72-nvidia-rs.rules, live udev daemon, and
-# udev event queue are present and active whenever a live non-root DeviceFile UID/GID policy
-# (with non-zero rw mode) is in effect, so Stage 1 reload fails closed before replacing modules
-# or stopping the display manager instead of recreating root-only 0600 nodes.
+# udev event queue are compatible with the live DeviceFile policy before Stage 1 reload replaces
+# modules or stops the display manager: rejects legacy MODE="0666" rules when a stricter mode or
+# Mode=0 is active, and requires executable helper + updated rules + live udev daemon + settled
+# queue whenever a live non-root DeviceFile UID/GID policy (with non-zero rw mode) is in effect.
 nv_rs_check_udev_devnode_integration() {
     local helper="${NV_RS_UDEV_HELPER:-/usr/local/sbin/nvidia-rs-devnode-policy}"
     local rules="${NV_RS_UDEV_RULES:-/etc/udev/rules.d/72-nvidia-rs.rules}"
     local helper_ref="${NV_RS_UDEV_HELPER_REF:-/usr/local/sbin/nvidia-rs-devnode-policy}"
-    if [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -ne 1 ] \
-        || [ "${NV_RS_DEVFILE_MODE_OCT:-0600}" = "0000" ]; then
+    if [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -ne 1 ]; then
+        return 0
+    fi
+    if [ "${NV_RS_DEVFILE_MODE_OCT:-0600}" != "0666" ] \
+        && [ -r "$rules" ] \
+        && grep -qF 'MODE="0666"' "$rules"; then
+        echo "error: live DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) conflicts with legacy MODE=\"0666\" in ${rules}; rerun tools/install_desktop_boot.sh first" >&2
+        return 1
+    fi
+    if [ "${NV_RS_DEVFILE_MODE_OCT:-0600}" = "0000" ]; then
         return 0
     fi
     if [ "${NV_RS_DEVFILE_UID:-0}" -eq 0 ] && [ "${NV_RS_DEVFILE_GID:-0}" -eq 0 ]; then
@@ -1473,13 +1492,13 @@ nv_rs_check_udev_devnode_integration() {
         return 1
     fi
     # Check daemon liveness separately from settle (systemd udevadm settle can return 0 when no
-    # daemon is reachable); fall back to --reload-rules on eudev builds lacking --ping.
+    # daemon is reachable); pass --timeout=5 before the action for eudev v3.2.14 option ordering.
     if udevadm control --help 2>&1 | grep -q -- '--ping'; then
-        if ! udevadm control --ping --timeout=5 >/dev/null 2>&1; then
+        if ! udevadm control --timeout=5 --ping >/dev/null 2>&1; then
             echo "error: udev daemon did not respond to ping; cannot rely on udev to apply non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT})" >&2
             return 1
         fi
-    elif ! udevadm control --reload-rules --timeout=5 >/dev/null 2>&1; then
+    elif ! udevadm control --timeout=5 --reload-rules >/dev/null 2>&1; then
         echo "error: udev daemon is unavailable; cannot rely on udev to apply non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT})" >&2
         return 1
     fi
