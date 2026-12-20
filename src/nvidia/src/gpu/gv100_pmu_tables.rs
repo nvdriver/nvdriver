@@ -1517,7 +1517,8 @@ pub struct VbiosVoltConfig {
     pub boot_uv: u32,
     /// Single-step PWM voltage quantum in µV (`sorted[1] - sorted[0]` per `_nv060679rm`).
     /// Every config returned by `parse_volt_config` has at least two reachable entries in
-    /// `[volt_min_uv, volt_max_uv]`, guaranteeing `1 <= volt_step_uv <= |volt_offset_scale_uv|`.
+    /// `[volt_min_uv, volt_max_uv]` with distinct lowest two sorted voltages, guaranteeing
+    /// `1 <= volt_step_uv <= |volt_offset_scale_uv|`.
     pub volt_step_uv: u32,
 }
 
@@ -1595,13 +1596,15 @@ const fn volt_domain_from_idx(hal: u8, idx: u8) -> u8 {
 }
 
 /// Sweeps `k = 0, stride, ...` through `raw_period` (`_nv000275rm` `0x2a9d30..0x2a9dbc`)
-/// to compute `voltStepuV` (`_nv060679rm` `0x9d0ba7..0x9d0bb3`: `sorted[1] - sorted[0]`).
+/// to compute `voltStepuV` (`_nv060679rm` `0x9d0ba7..0x9d0bb3`: `sorted[1] - sorted[0]` after
+/// `_nv060680rm` ascending sort, retaining duplicate in-range voltages without deduplicating).
 ///
-/// Rejects configurations with fewer than two reachable PWM entries in `[min_uv, max_uv]`
-/// (where stock `_nv060679rm` leaves `voltStepuV == 0`), more than `VOLT_DEVICE_MAX_ENTRIES`
-/// (`256`) in-range entries (`_nv000275rm` `0x2a9d75` -> `NV_ERR_INVALID_STATE`), or
-/// sub-1-µV average step size, avoiding synthetic single-point fallbacks that could exceed
-/// `|scale_uv|`.
+/// Stock 580.178.04 RM has no pre-sweep `stride * |scale| < raw_period` filter (`_nv000275rm`,
+/// `_nv060676rm`, `_nv016580rm`). Rejects configurations with more than
+/// `VOLT_DEVICE_MAX_ENTRIES` (`256`) in-range entries (`_nv000275rm` `0x2a9d75` ->
+/// `NV_ERR_INVALID_STATE`) or where stock `_nv060679rm` leaves `voltStepuV == 0` (fewer than
+/// two reachable entries in `[min_uv, max_uv]` or equal lowest two sorted entries), avoiding
+/// synthetic single-point fallbacks that could exceed `|scale_uv|`.
 fn volt_pwm_step_uv(
     raw_period: u32,
     base_uv: i32,
@@ -1611,11 +1614,6 @@ fn volt_pwm_step_uv(
     stride: u8,
 ) -> Option<u32> {
     let step_k = u32::from(if stride == 0 { 1 } else { stride });
-    let eff_step_k = step_k.min(raw_period);
-    // Reject degenerate sub-microvolt PWM step sizes symmetrically across positive/negative scale.
-    if u64::from(eff_step_k) * u64::from(scale_uv.unsigned_abs()) < u64::from(raw_period) {
-        return None;
-    }
     let period_i64 = i64::from(raw_period);
     let base_i64 = i64::from(base_uv);
     let scale_i64 = i64::from(scale_uv);
@@ -1663,8 +1661,9 @@ fn volt_pwm_step_uv(
 /// Returns `None` on short or truncated BIT `'P'` tokens (`< 0x74` bytes, `_nv037435rm`),
 /// missing or truncated tables, unsupported table versions, invalid HAL/domain mappings,
 /// duplicate or conflicting `LOGIC` default devices (`_nv016645rm`), zero or out-of-range
-/// PWM periods (`_nv000275rm` / `_nv051645rm`), fewer than two or more than 256 reachable
-/// voltages in `[volt_min_uv, volt_max_uv]` (`_nv000275rm` / `_nv060679rm`), or failed
+/// PWM periods (`_nv000275rm` / `_nv051645rm`), more than 256 reachable voltages in
+/// `[volt_min_uv, volt_max_uv]` (`_nv000275rm`), a zero computed step (`count < 2` or
+/// `sorted[0] == sorted[1]`, where `_nv060679rm` leaves `voltStepuV == 0`), or failed
 /// PWM device sanity checks (`_nv060676rm` / `_nv016580rm`).
 pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
     let (rail_ver, rail_hdr4, rails) = volt_table(vb, 0x68)?;

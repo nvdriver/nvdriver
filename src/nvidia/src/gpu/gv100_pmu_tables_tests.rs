@@ -959,6 +959,45 @@ fn parse_volt_config_decodes_v1_v2_hal_slopes_stride_and_extended_rom() {
             },
             (6, 300_000, 1_000_000, 166_666, false),
         ),
+        (
+            "narrow_neg_sub_uv_avg_step1",
+            |s| {
+                // period=6, stride=2, scale=-2 -> [700000,700000,699999,699998];
+                // in-range sorted [699998,699999] -> stock _nv060679rm voltStepuV == 1.
+                s.freq_hz = 0x00ff_ffff;
+                s.stride = 2;
+                s.base_raw24 = 700_000;
+                s.scale_raw24 = (-2i32 as u32) & 0x003f_ffff;
+                s.min_uv = 699_998;
+                s.max_uv = 699_999;
+            },
+            (6, 700_000, -2, 1, true),
+        ),
+        (
+            "narrow_pos_sub_uv_avg_step1",
+            |s| {
+                // Positive mirror: [700000,700000,700001,700002] -> sorted [700001,700002], step 1.
+                s.freq_hz = 0x00ff_ffff;
+                s.stride = 2;
+                s.base_raw24 = 700_000;
+                s.scale_raw24 = 2;
+                s.min_uv = 700_001;
+                s.max_uv = 700_002;
+            },
+            (6, 700_000, 2, 1, false),
+        ),
+        (
+            "broad_neg_sub_uv_avg_step1",
+            |s| {
+                // period=160, stride=0->1, scale=-100 -> 161 entries; lowest sorted
+                // [699900 (k=160), 699901 (k=159)] -> voltStepuV == 1 despite higher duplicates.
+                s.min_uv = 699_900;
+                s.max_uv = 700_000;
+                s.base_raw24 = 700_000;
+                s.scale_raw24 = (-100i32 as u32) & 0x003f_ffff;
+            },
+            (160, 700_000, -100, 1, true),
+        ),
     ];
     for &(name, mutate, want) in good_cases {
         let mut spec = VoltDevSpec::DEFAULT;
@@ -1085,16 +1124,36 @@ fn parse_volt_config_rejects_invalid_truncated_and_mutated_tables() {
         ("zero_base", |s| s.base_raw24 = 0),
         ("zero_scale", |s| s.scale_raw24 = 0),
         ("pos_sub_uv_step", |s| {
+            // Lowest two sorted entries are [700000, 700000] -> _nv060679rm voltStepuV == 0.
             s.min_uv = 700_000;
             s.max_uv = 700_100;
             s.base_raw24 = 700_000;
             s.scale_raw24 = 100;
         }),
-        ("neg_sub_uv_step", |s| {
-            s.min_uv = 699_900;
+        ("neg_zero_first_step_broad", |s| {
+            // Tail excluded: k=158,157 both yield 699902 -> sorted [699902, 699902], step 0.
+            s.min_uv = 699_902;
             s.max_uv = 700_000;
             s.base_raw24 = 700_000;
             s.scale_raw24 = (-100i32 as u32) & 0x003f_ffff;
+        }),
+        ("neg_zero_first_step_narrow", |s| {
+            // period=6, stride=2, scale=-2: k=0,2 both yield 700000 -> sorted [700000, 700000].
+            s.freq_hz = 0x00ff_ffff;
+            s.stride = 2;
+            s.min_uv = 700_000;
+            s.max_uv = 700_000;
+            s.base_raw24 = 700_000;
+            s.scale_raw24 = (-2i32 as u32) & 0x003f_ffff;
+        }),
+        ("pos_zero_first_step_narrow", |s| {
+            // period=6, stride=2, scale=+2: sorted [700000, 700000, 700001, 700002] -> step 0.
+            s.freq_hz = 0x00ff_ffff;
+            s.stride = 2;
+            s.min_uv = 700_000;
+            s.max_uv = 700_002;
+            s.base_raw24 = 700_000;
+            s.scale_raw24 = 2;
         }),
         ("disjoint_pwm_range", |s| {
             s.base_raw24 = 1_500_000;
