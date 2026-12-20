@@ -3065,12 +3065,13 @@ int main(void) {{
         open_fn = extract_function(source, "static int kms_open_device(")
         close_fn = extract_function(source, "static void kms_close_device(")
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
-        # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them)
+        # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them), up to
+        # kms_gpu_removing_locked: kms_dev_removing_locked after it has no caller here (-Wunused-function)
         removal_state = extract_block(
             source,
             "static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];",
-            "return dev->removing || kms_gpu_removing_locked(dev->gpu_id);\n}",
-        )
+            "static bool kms_dev_removing_locked(",
+        ).removesuffix("static bool kms_dev_removing_locked(")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -4688,6 +4689,7 @@ int main(void) {{
         harness = r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <errno.h>
 typedef unsigned u32;
 #define BIT(i) (1U << (i))

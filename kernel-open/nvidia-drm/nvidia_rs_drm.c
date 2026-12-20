@@ -425,6 +425,10 @@ struct nv_rs_drm_device {
 	struct list_head gem_list;
 	/* Completed once the removal has taken every GEM object off its KMS memory (nv_rs_drm_detach_kms). */
 	struct completion kms_detached;
+	/* Semaphore-surface fences of this device taken off nv_rs_active_fences whose RM waiter is still being cancelled
+	 * (nv_rs_semsurf_cancel_hold), under nv_rs_active_fences_lock; the removal waits for none to be left. */
+	unsigned int semsurf_cancels;
+	wait_queue_head_t semsurf_cancels_wq;
 	struct mutex master_lock;
 	struct drm_file *active_master_file;
 	struct file *active_master_filp;
@@ -1391,6 +1395,50 @@ static void nv_rs_semsurf_timeout_work(struct work_struct *work)
 	dma_fence_put(&nf->base); /* Drop timeout_work ref. */
 }
 
+/*
+ * A semaphore-surface fence taken off nv_rs_active_fences to have its RM waiter cancelled is counted on its device, in
+ * the same nv_rs_active_fences_lock section that takes it off, until the cancel is done (nv_rs_semsurf_cancel_done).
+ * The GPU's removal finds every other fence of the device on the list, so after its own pass it waits for the count to
+ * reach 0 before it closes the KMS client the waiters belong to (nv_rs_drm_detach_kms). Returns the device to give
+ * back, NULL for a fence without one (PRIME fences poll host memory and have no RM waiter).
+ */
+static struct nv_rs_drm_device *nv_rs_semsurf_cancel_hold(struct nv_rs_semsurf_fence *nf)
+{
+	struct nv_rs_drm_device *nv_dev;
+
+	lockdep_assert_held(&nv_rs_active_fences_lock);
+	if (!nf->semsurf || !nf->ctx_gem || !nf->ctx_gem->nv_dev)
+		return NULL;
+	nv_dev = nf->ctx_gem->nv_dev;
+	nv_dev->semsurf_cancels++;
+	return nv_dev;
+}
+
+/* The cancel nv_rs_semsurf_cancel_hold counted is done. The wake-up happens under the lock, so a removal that sees the
+ * count reach 0 (it reads it under the lock) can no longer find this caller touching the device. */
+static void nv_rs_semsurf_cancel_done(struct nv_rs_drm_device *nv_dev)
+{
+	unsigned long flags;
+
+	if (!nv_dev)
+		return;
+	spin_lock_irqsave(&nv_rs_active_fences_lock, flags);
+	if (!WARN_ON(!nv_dev->semsurf_cancels) && !--nv_dev->semsurf_cancels)
+		wake_up_all(&nv_dev->semsurf_cancels_wq);
+	spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
+}
+
+static bool nv_rs_semsurf_cancels_idle(struct nv_rs_drm_device *nv_dev)
+{
+	unsigned long flags;
+	bool idle;
+
+	spin_lock_irqsave(&nv_rs_active_fences_lock, flags);
+	idle = !nv_dev->semsurf_cancels;
+	spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
+	return idle;
+}
+
 static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx)
 {
 	bool canceled = false;
@@ -1398,6 +1446,7 @@ static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx)
 	for (;;) {
 		struct nv_rs_semsurf_fence *nf = NULL;
 		struct nv_rs_semsurf_fence *cand, *tmp;
+		struct nv_rs_drm_device *held = NULL;
 		unsigned long flags;
 		bool found = false;
 
@@ -1409,6 +1458,7 @@ static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx)
 			found = true;
 			if (dma_fence_get_rcu(&cand->base)) {
 				nf = cand;
+				held = nv_rs_semsurf_cancel_hold(nf);
 				break;
 			}
 		}
@@ -1422,6 +1472,7 @@ static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx)
 		if (cancel_delayed_work_sync(&nf->timeout_work))
 			nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
 		dma_fence_put(&nf->base);
+		nv_rs_semsurf_cancel_done(held);
 	}
 	return canceled;
 }
@@ -1432,7 +1483,7 @@ static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx)
  * its timeout status, as the last close of its context completes it (nv_rs_gem_close_object). The KMS client's free
  * calls no waiter back, so a waiter left armed would make the fence's later timeout fail its cancel and keep the
  * waiter reference, and with it the fence, its context object and the module. PRIME fences poll host memory the
- * object keeps and are left to their poll.
+ * object keeps and are left to their poll (nv_rs_prime_fence_read_disowned).
  */
 static void nv_rs_cancel_device_semsurf_fences(struct nv_rs_drm_device *nv_dev)
 {
@@ -1467,6 +1518,34 @@ static void nv_rs_cancel_device_semsurf_fences(struct nv_rs_drm_device *nv_dev)
 
 #define NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS 5000U
 
+/*
+ * After the GPU's removal began. Page-backed memory is disowned, not freed (nv_rs_drm_detach_kms), and its kernel
+ * mapping stays with the object until the object's final release, which a fence's reference on its context holds
+ * off. The poll therefore goes on reading the semaphore the GPU last wrote: stock reads its context's mapping on every
+ * channel event and signals a reached fence without an error (615.71.09 nvidia-drm-fence.c:172-203), and
+ * nv_drm_remove() leaves its fence contexts alone. gem_lock orders the read after the removal's walk; until the walk
+ * has disowned the memory, or for video memory whose BAR1 mapping the removal revokes, nothing is readable.
+ */
+static bool nv_rs_prime_fence_read_disowned(struct nv_rs_gem_object *ctx_gem, u32 *out_val)
+{
+	struct nv_rs_drm_device *nv_dev = ctx_gem->nv_dev;
+	struct nv_rs_kms_memory *mem;
+	size_t byte_off = (size_t)ctx_gem->fence_sem_index * 16U;
+	bool ok = false;
+
+	if (!nv_dev)
+		return false;
+	mutex_lock(&nv_dev->gem_lock);
+	mem = ctx_gem->kms_mem;
+	if (ctx_gem->kms_disowned && mem && !mem->is_vidmem && mem->kmap_addr &&
+	    byte_off + sizeof(u32) <= mem->size) {
+		*out_val = READ_ONCE(*(const u32 *)((const u8 *)mem->kmap_addr + byte_off));
+		ok = true;
+	}
+	mutex_unlock(&nv_dev->gem_lock);
+	return ok;
+}
+
 static bool nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *ctx_gem, u32 *out_val)
 {
 	struct nv_rs_kms_memory *mem;
@@ -1477,8 +1556,10 @@ static bool nv_rs_prime_fence_read_sem(struct nv_rs_gem_object *ctx_gem, u32 *ou
 	if (!ctx_gem || !out_val)
 		return false;
 	/* the fence's poll work reads here too: the GPU's removal frees the KMS memory after waiting for the sections */
-	if (!nv_rs_kms_enter(ctx_gem->nv_dev, &idx))
-		goto out;
+	if (!nv_rs_kms_enter(ctx_gem->nv_dev, &idx)) {
+		nv_rs_kms_exit(idx);
+		return nv_rs_prime_fence_read_disowned(ctx_gem, out_val);
+	}
 	mem = ctx_gem->kms_mem;
 	if (!mem)
 		goto out;
@@ -5004,8 +5085,10 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 		return;
 	WRITE_ONCE(nv_dev->kms_dev, NULL);
 	synchronize_srcu(&nv_rs_kms_srcu);
-	/* no ioctl arms another fence now; the armed ones give their RM waiters back before the client goes */
+	/* no ioctl arms another fence now; the armed ones give their RM waiters back before the client goes, those a last
+	 * close of their context took off the list first included */
 	nv_rs_cancel_device_semsurf_fences(nv_dev);
+	wait_event(nv_dev->semsurf_cancels_wq, nv_rs_semsurf_cancels_idle(nv_dev));
 	mutex_lock(&nv_dev->gem_lock);
 	list_for_each_entry_safe(nv_gem, next, &nv_dev->gem_list, dev_link) {
 		/* a CPU mapping of the KMS memory (BAR1 or its pages) goes before the memory; faulting it again
@@ -5103,6 +5186,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	mutex_init(&nv_dev->gem_lock);
 	INIT_LIST_HEAD(&nv_dev->gem_list);
 	init_completion(&nv_dev->kms_detached);
+	init_waitqueue_head(&nv_dev->semsurf_cancels_wq);
 	mutex_init(&nv_dev->master_lock);
 	atomic_set(&nv_dev->master_pid, 0);
 	atomic64_set(&nv_dev->master_start_time, 0);

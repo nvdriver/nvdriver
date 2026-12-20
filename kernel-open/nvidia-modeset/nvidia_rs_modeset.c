@@ -98,6 +98,10 @@ extern u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
  * released with their retention slots instead of waiting for a second free that handle cannot
  * answer. */
 extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
+/* Hands the host backing of a retained scanout entry to the core module at unload; its free follows
+ * the same evidence as a parked buffer's. */
+extern void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id,
+				      u32 h_client);
 /* True while the core module still records that the last teardown of this GPU confirmed the
  * firmware stopped and has not yet settled its parked buffers with that verdict. */
 extern bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
@@ -779,6 +783,9 @@ struct nv_rs_kms_mem_entry {
 	bool dma_unconfirmed;
 	bool rm_pending;
 	bool consumer_held;
+	/* Filled only when this module unloads with the entry still retained (kms_park_retained_mem_list):
+	 * the core module then owns the backing and the entry's allocation, and frees both. */
+	struct nv_rs_modeset_sysmem_park park;
 };
 
 static DEFINE_SPINLOCK(nv_rs_kms_disowned_lock);
@@ -2740,6 +2747,48 @@ static void kms_release_retained_mem_list(struct list_head *list)
 		kms_release_sysmem_pages(entry);
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
+	}
+}
+
+/* This module is unloading while a retained session's client free is still unconfirmed, so the
+ * backings on its list cannot be released yet and nothing here outlives the unload to release them
+ * later.  The core module takes each over (nv_rs_modeset_sysmem_park) with the entry that embeds its
+ * record, and releases it on the evidence the session would have waited for: a confirmed free of the
+ * client on the next open of the GPU, or the GPU's stop verdict.  No DRM consumer can still hold one
+ * here: nvidia_rs_drm links against this module, so it is gone and its last kms_free_memory() has
+ * cleared `consumer_held`.  An entry that still claims a consumer is left alone; it leaks, but
+ * nothing is freed under a holder. */
+static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h_client)
+{
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, list, link) {
+		struct nv_rs_modeset_sysmem_park *p = &entry->park;
+
+		list_del_init(&entry->link);
+		if (entry->dma_unconfirmed) {
+			unsigned long flags;
+			bool held;
+
+			spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
+			held = entry->consumer_held;
+			spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+			if (WARN_ON_ONCE(held))
+				continue;
+		}
+		INIT_LIST_HEAD(&p->link);
+		p->pages = entry->mem.pages;
+		p->page_count = entry->mem.page_count;
+		p->pin_token = entry->mem.sysmem_pin_token;
+		p->sgt = entry->sysmem_dma_sgt;
+		p->dma_dev = entry->sysmem_dma_dev;
+		p->owner = entry;
+		entry->mem.pages = NULL;
+		entry->mem.sysmem_pin_token = 0;
+		entry->sysmem_dma_sgt = NULL;
+		entry->sysmem_dma_dev = NULL;
+		kms_destroy_mem_entry_sync(entry);
+		nv_rs_modeset_sysmem_park(p, gpu_id, h_client);
 	}
 }
 
@@ -12795,8 +12844,8 @@ static void __exit nv_rs_modeset_exit(void)
 {
 	nv_rs_modeset_register_bar1_revoke(NULL);
 	nv_rs_modeset_set_callbacks(NULL);
-	/* Buffers whose client free never confirmed stay parked in the core module: it owns them
-	 * after this unload and releases them once the GPU itself is gone. */
+	/* Buffers and scanout backings whose client free never confirmed stay parked in the core
+	 * module: it owns them after this unload and releases them once the GPU itself is gone. */
 	if (nv_rs_sysfs_nvidia_modeset_linked) {
 		sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_modeset");
 		nv_rs_sysfs_nvidia_modeset_linked = false;
@@ -12832,6 +12881,9 @@ static void __exit nv_rs_modeset_exit(void)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
 		}
+		/* The scanout backings the session retained go the same way: freeing the session
+		 * without them would leave their DMA mappings and pages unreachable. */
+		kms_park_retained_mem_list(&s->retained_mem_list, s->gpu_id, s->h_client);
 		kfree(s);
 	}
 	if (nv_rs_modeset_compat_registered) {

@@ -440,6 +440,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
+                extract_function(source, "static bool nv_rs_prime_fence_read_disowned("),
                 extract_function(source, "static bool nv_rs_prime_fence_read_sem("),
                 extract_function(source, "static void nv_rs_prime_poll_work("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_prime_fence("),
@@ -604,14 +605,17 @@ struct drm_gem_object {
     int refs;
     u32 handle_count;
 };
-/* The section a reader of the KMS device runs in (nv_rs_kms_enter): the device stays there in this harness. */
-struct nv_rs_drm_device;
+/* The section a reader of the KMS device runs in (nv_rs_kms_enter): the device stays there in this harness until
+ * mock_kms_gone models the GPU's removal (nv_rs_drm_detach_kms). */
+struct nv_rs_drm_device { struct mutex gem_lock; };
+static struct nv_rs_drm_device mock_drm_dev;
 struct nv_rs_kms_device { int dummy; };
 static struct nv_rs_kms_device mock_kms_dev;
+static bool mock_kms_gone;
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
     (void)nv_dev;
     *idx = 0;
-    return &mock_kms_dev;
+    return mock_kms_gone ? NULL : &mock_kms_dev;
 }
 static void nv_rs_kms_exit(int idx) { (void)idx; }
 struct nv_rs_gem_object {
@@ -619,6 +623,7 @@ struct nv_rs_gem_object {
     enum nv_rs_gem_kind kind;
     struct nv_rs_drm_device *nv_dev;
     struct nv_rs_kms_memory *kms_mem;
+    bool kms_disowned;
     void __iomem *prime_bar1_io;
     struct nv_rs_kms_semsurf *semsurf;
     u64 fence_ctx_id;
@@ -648,6 +653,21 @@ struct nv_rs_semsurf_fence {
     bool done;
     bool timeout_armed;
 };
+/* The removal's count of waiter cancels in progress (nv_rs_semsurf_cancel_hold/done): balanced in this harness. */
+static int mock_semsurf_cancels_held;
+static struct nv_rs_drm_device *nv_rs_semsurf_cancel_hold(struct nv_rs_semsurf_fence *nf) {
+    if (!nf->semsurf || !nf->ctx_gem || !nf->ctx_gem->nv_dev)
+        return NULL;
+    __atomic_fetch_add(&mock_semsurf_cancels_held, 1, __ATOMIC_SEQ_CST);
+    return nf->ctx_gem->nv_dev;
+}
+static void nv_rs_semsurf_cancel_done(struct nv_rs_drm_device *nv_dev) {
+    if (nv_dev) {
+        int held = __atomic_fetch_sub(&mock_semsurf_cancels_held, 1, __ATOMIC_SEQ_CST);
+
+        assert(held > 0);
+    }
+}
 struct nv_rs_semsurf_wait_cb {
     struct dma_fence_cb cb;
     struct list_head node;
@@ -1228,6 +1248,43 @@ int main(void) {
     assert(pgem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
     nv_rs_gem_close_object(&pgem.base, &fp);
 
+    /* The GPU's removal: the poll reads the semaphore from the host pages the removal disowned and that stay with
+     * the object, so a threshold the GPU reached before it signals without an error, as stock signals a reached
+     * fence. Before the removal's walk has disowned the pages nothing is readable and the fence fails with
+     * -ENODEV. */
+    pgem.nv_dev = &mock_drm_dev;
+    assert(nv_rs_gem_open_object(&pgem.base, &fp) == 0);
+    prime_sem[0] = 0;
+    pf = nv_rs_create_prime_fence(&pgem, 5U);
+    assert(!IS_ERR(pf) && !pf->signaled);
+    mock_kms_gone = true;
+    pgem.kms_disowned = true;
+    prime_sem[0] = 5;
+    pnf = container_of(pf, struct nv_rs_semsurf_fence, base);
+    pnf->timeout_work.pending = false;
+    nv_rs_prime_poll_work(&pnf->timeout_work.work);
+    assert(pf->signaled && pf->error == 0);
+    dma_fence_put(pf);
+    flush_workqueue(nv_rs_fence_wq);
+    assert(pgem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
+    mock_kms_gone = false;
+    pgem.kms_disowned = false;
+    prime_sem[0] = 0;
+    pf = nv_rs_create_prime_fence(&pgem, 5U);
+    assert(!IS_ERR(pf) && !pf->signaled);
+    mock_kms_gone = true;
+    prime_sem[0] = 5;
+    pnf = container_of(pf, struct nv_rs_semsurf_fence, base);
+    pnf->timeout_work.pending = false;
+    nv_rs_prime_poll_work(&pnf->timeout_work.work);
+    assert(pf->signaled && pf->error == -ENODEV);
+    dma_fence_put(pf);
+    flush_workqueue(nv_rs_fence_wq);
+    assert(pgem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
+    mock_kms_gone = false;
+    nv_rs_gem_close_object(&pgem.base, &fp);
+    pgem.nv_dev = NULL;
+
     /* Final global invariant: exact conservation of module references across all paths. */
     assert(g_cancel_waiter_calls >= 5);
     assert(g_mod_get_calls > 0 && g_mod_get_calls == g_mod_put_calls && g_mod_refs == 0);
@@ -1475,6 +1532,23 @@ struct nv_rs_semsurf_fence {
     bool done;
     bool timeout_armed;
 };
+/* The removal's count of waiter cancels in progress (nv_rs_semsurf_cancel_hold/done): balanced in this harness. */
+static int mock_semsurf_cancels_held;
+/* this harness's GEM objects have no device: a token stands for it */
+static char mock_drm_dev_token;
+static struct nv_rs_drm_device *nv_rs_semsurf_cancel_hold(struct nv_rs_semsurf_fence *nf) {
+    if (!nf->semsurf || !nf->ctx_gem)
+        return NULL;
+    __atomic_fetch_add(&mock_semsurf_cancels_held, 1, __ATOMIC_SEQ_CST);
+    return (struct nv_rs_drm_device *)(void *)&mock_drm_dev_token;
+}
+static void nv_rs_semsurf_cancel_done(struct nv_rs_drm_device *nv_dev) {
+    if (nv_dev) {
+        int held = __atomic_fetch_sub(&mock_semsurf_cancels_held, 1, __ATOMIC_SEQ_CST);
+
+        assert(held > 0);
+    }
+}
 struct nv_rs_semsurf_wait_cb {
     struct dma_fence_cb cb;
     struct list_head node;

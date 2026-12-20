@@ -144,6 +144,26 @@ struct nv_rs_modeset_dma_buf {
 	bool  retained;
 };
 
+struct sg_table;
+struct device;
+
+/* The host backing of a scanout sysmem entry that a retained session still holds when the modeset
+ * module unloads: its pages, the RM page pin and the DMA mapping the firmware may still read through.
+ * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park) cannot
+ * fail for want of memory, and `owner` is that entry's allocation, freed together with the backing.
+ * Must match modeset_iface_exports.c. */
+struct nv_rs_modeset_sysmem_park {
+	struct list_head link;
+	u32 gpu_id;
+	u32 h_client;
+	struct page **pages;
+	u32 page_count;
+	u64 pin_token;
+	struct sg_table *sgt;
+	struct device *dma_dev;
+	void *owner;
+};
+
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
  * in the last one.  Shared so the core module can re-issue a free for a client whose notifier
  * buffer it holds, without the modeset module being loaded. */
