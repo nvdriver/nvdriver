@@ -433,6 +433,9 @@ struct Pending {
     gpc: u32,
     /// The PTE became valid: the access succeeds at the next replay (a stale fault).
     stale: bool,
+    /// `NV_PFAULT_FAULT_TYPE_*` (hwref/turing/tu102/dev_fault.h:201-216): `INVALID_PTE` (0x2) unless a test asks
+    /// for a fatal type.
+    kind: u32,
 }
 
 impl Pending {
@@ -445,7 +448,8 @@ impl Pending {
             self.id,
             0,
             64,
-            0x2 | (1 << 7)
+            self.kind
+                | (1 << 7)
                 | (self.client << 8)
                 | (self.access << 16)
                 | (self.gpc << 24)
@@ -836,11 +840,12 @@ impl ServiceIo for Gpu {
             if g.fail_pushes {
                 return Err(-110);
             }
-            // the servicer cancels an instance only for a fault that is not a prefetch
+            // the servicer cancels an instance only for a fault that is not a prefetch, or a prefetch of a fatal type
+            // (only the tests that run the 615 rule, `DecodeCtx::prefetch_fatal`, give a fault such a type)
             assert!(
                 g.pending
                     .iter()
-                    .any(|p| p.inst == instance.address && p.access != PREFETCH),
+                    .any(|p| p.inst == instance.address && (p.access != PREFETCH || p.kind != 0x2)),
                 "a global cancel for prefetch faults only"
             );
             let (keep, gone): (Vec<Pending>, Vec<Pending>) =
@@ -958,8 +963,12 @@ struct Harness {
 
 impl Harness {
     fn new(size: u32, table: Vec<InstanceEntry>) -> Self {
+        Self::with_ctx(size, table, CTX)
+    }
+
+    fn with_ctx(size: u32, table: Vec<InstanceEntry>, ctx: DecodeCtx) -> Self {
         let mut gpu = Gpu::new(size, table);
-        let mut st = ServiceState::new(size, CTX);
+        let mut st = ServiceState::new(size, ctx);
         gpu.locked(|g, l| assert!(start(g, l, &mut st)));
         Self {
             gpu,
@@ -984,6 +993,7 @@ fn pending(id: u32, inst: u64, addr: u64, access: u32) -> Pending {
         client: 0x10,
         gpc: 0,
         stale: false,
+        kind: 0x2,
     }
 }
 
@@ -1098,6 +1108,39 @@ fn an_unknown_instance_with_prefetch_faults_only_is_not_cancelled() {
     h.gpu.fault(pending(4, UNKNOWN, 0x7f00_0000_4000, READ), 0);
     assert!(h.pass().result.is_ok());
     assert!(matches!(h.gpu.pushes[1], Push::Global(_)));
+}
+
+/// Under a release that marks a prefetch of a fatal type fatal (615.71.09, uvm_gpu_replayable_faults.c:900;
+/// `DecodeCtx::prefetch_fatal`), an unknown instance whose faults are all prefetches, one of them of a fatal type
+/// (VA_LIMIT_VIOLATION, 0x3), is cancelled globally; under 620's rule (a prefetch is never fatal) the same batch is
+/// only flushed.
+#[test]
+fn an_unknown_instance_with_a_fatal_prefetch_follows_the_release_rule() {
+    for (prefetch_fatal, cancelled) in [(true, true), (false, false)] {
+        let mut h = Harness::with_ctx(
+            64,
+            vec![entry(KNOWN, PDB)],
+            DecodeCtx {
+                prefetch_fatal,
+                ..CTX
+            },
+        );
+        h.gpu
+            .fault(pending(1, UNKNOWN, 0x7f00_0000_1000, PREFETCH), 0);
+        h.gpu.fault(
+            Pending {
+                kind: 0x3,
+                ..pending(2, UNKNOWN, 0x7f00_0000_2000, PREFETCH)
+            },
+            0,
+        );
+        assert!(h.pass().result.is_ok(), "prefetch_fatal {prefetch_fatal}");
+        assert_eq!(
+            h.gpu.pushes.iter().any(|p| matches!(p, Push::Global(_))),
+            cancelled,
+            "prefetch_fatal {prefetch_fatal}"
+        );
+    }
 }
 
 /// More than 2/3 of `max_batch_size` invalid prefetch faults in a batch set PRF_FILTER to SEND_NONE (the rest of

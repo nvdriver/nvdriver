@@ -107,6 +107,10 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 #define NV_RS_UVM_FAULT_POLL_R620 2
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static DEFINE_MUTEX(nv_rs_uvm_fault_poll_mutex);
+/* Held by the worker across one pass and its fault recovery, under the RM API node lock, with the legacy reason read
+ * inside it: a legacy stop that leaves the worker running for R620 takes it once after clearing the reason, so no pass
+ * that saw the reason set is still in flight when the stop returns (stock nvidia-uvm.ko may own the ring next). */
+static DEFINE_MUTEX(nv_rs_uvm_fault_legacy_mutex);
 static u32 nv_rs_uvm_fault_poll_r620_count;
 /* Set at module exit: the worker is never queued again, whatever is unregistered after. */
 static bool nv_rs_uvm_fault_poll_closed;
@@ -165,9 +169,12 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
     /* only tried: the RM API side may stop this worker while it holds the lock (same order as elsewhere) */
     if (nv_rs_rmapi_node_trylock()) {
         u32 chid = 0, tsg_id = 0, diag[3] = {0, 0, 0}, notified = 0;
+        bool legacy;
+
+        mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
+        legacy = (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_LEGACY) != 0;
         if (mutex_trylock(&nv_rs_uvm_lock)) {
-            raw = nv_rs_uvm_service_replayable_faults((active & NV_RS_UVM_FAULT_POLL_LEGACY) != 0,
-                                                      &mapped, &replays,
+            raw = nv_rs_uvm_service_replayable_faults(legacy, &mapped, &replays,
                                                       &cancelled_gpu_id,
                                                       &cancelled_inst_ptr,
                                                       &cancelled_va);
@@ -179,6 +186,7 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
             notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
                                                     31, &chid, &tsg_id, diag);
         }
+        mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
         nv_rs_rmapi_node_unlock();
         if (raw > 0) {
             pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n",
@@ -220,12 +228,17 @@ void nv_rs_uvm_fault_poll_start(void)
 }
 
 /* The legacy fault rings no longer want the worker: it stops unless an R620 buffer is still registered, and then
- * passes without the legacy rings. */
+ * passes without the legacy rings. Either way no pass that may service them is in flight on return: the cancel
+ * waits for a running one, or, with the worker kept for R620, `nv_rs_uvm_fault_legacy_mutex` does. */
 void nv_rs_uvm_fault_poll_stop(void)
 {
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
     nv_rs_uvm_fault_poll_set_locked(atomic_read(&nv_rs_uvm_fault_poll_active) &
                                     ~NV_RS_UVM_FAULT_POLL_LEGACY);
+    if (atomic_read(&nv_rs_uvm_fault_poll_active)) {
+        mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
+        mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
+    }
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 

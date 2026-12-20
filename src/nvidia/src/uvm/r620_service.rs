@@ -1131,8 +1131,10 @@ enum Pre {
 /// when no channel has the instance pointer (NV_ERR_INVALID_CHANNEL, a stale entry, :1095-1114); here an unknown
 /// instance pointer is cancelled globally too (plan S3: a channel this table misses, U15, would otherwise replay
 /// forever; the SW method checks that the instance's TSG is still the one running, :1065-1071); and an instance
-/// whose faults in the batch are all prefetches is flushed without a cancel (plan S3: prefetch faults are never
-/// cancelled; they are not replayed, so the flush's replay drops them).
+/// whose faults in the batch are all non-fatal prefetches is flushed without a cancel (plan S3: such faults are never
+/// cancelled; they are not replayed, so the flush's replay drops them). A prefetch the release marks fatal
+/// ([`super::r620_faults::DecodeCtx::prefetch_fatal`], 615.71.09 :900) counts as a real fault and has its instance
+/// cancelled, as the release would cancel it.
 fn preprocess(
     io: &mut impl ServiceIo,
     st: &mut ServiceState,
@@ -1180,12 +1182,14 @@ fn preprocess(
         match lookup(table, &w.batch.faults[idx]) {
             Lookup::VaSpace(pdb) => w.pdb[idx] = pdb,
             how => {
-                // prefetch faults are never cancelled (plan S3): an instance whose faults in this batch are all
-                // prefetches is only flushed (they are not replayed, so they do not come back)
+                // non-fatal prefetch faults are never cancelled (plan S3): an instance whose faults in this batch are
+                // all such prefetches is only flushed (they are not replayed, so they do not come back); a prefetch
+                // the release's rule marks fatal (`is_fatal`, `DecodeCtx::prefetch_fatal`) is a real fault
                 let f = w.batch.faults[idx];
                 let real = w.order[..n].iter().any(|&j| {
                     let g = &w.batch.faults[j as usize];
-                    super::r620_faults::same_instance(g, &f) && g.access != Access::Prefetch
+                    super::r620_faults::same_instance(g, &f)
+                        && (g.access != Access::Prefetch || g.is_fatal)
                 });
                 if real {
                     cancel_global(io, st, w, k, how)?;
