@@ -5027,6 +5027,16 @@ fn runtime_hshub_update(
     c2: u32,
     c6: u32,
 ) -> bool {
+    // Reject failed or sentinel LTCS/LTCS2 reads before writing any HSHUB/FBHUB state;
+    // a failed read must not become a sequencer operand (opcodes 0x41/0x42).
+    let cur_ltcs = match regs.read32(0x0010_0800) {
+        Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => v,
+        _ => return false,
+    };
+    let cur_ltcs2 = match regs.read32(0x0010_0804) {
+        Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => v,
+        _ => return false,
+    };
     // 0) Program `NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM_ADDR (0x100c10)`
     // (`_nv041625rm`), HSHUB/FBHUB CG prod (`0x1facb0`, `0x100c98`),
     // and sync HSHUB MMU from FBHUB MMU (`_nv045984rm`).
@@ -5045,8 +5055,6 @@ fn runtime_hshub_update(
     let _ = regs.write32(0x0010_0c98, 0x0000_4242);
     let _ = regs.write32(0x0010_0c9c, 0x0000_0000);
 
-    let cur_ltcs = regs.read32(0x0010_0800).unwrap_or(0x10);
-    let cur_ltcs2 = regs.read32(0x0010_0804).unwrap_or(0);
     let nvlink_peer_mask = (!c0 >> 16) & 0xff;
     let new_ltcs = (cur_ltcs & 0xff00_ffff) | (nvlink_peer_mask << 16);
 
