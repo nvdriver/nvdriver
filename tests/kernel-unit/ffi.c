@@ -33,6 +33,7 @@ u64 nv_rs_clock_monotonic_ns(void)
         abort();
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
 }
+u64 nv_rs_clock_tick_resolution_ns(void) { return 1; }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
@@ -97,6 +98,7 @@ void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_uvm_vid_area_ending(u32) {}
 void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_events_enabled(void) { return false; }
+bool nv_rs_uvm_kchan_enabled(void) { return false; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */

@@ -931,7 +931,7 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
         int error = nv_rs_pci_quiesce_dma_locked(p);
         WRITE_ONCE(p->removed_dma_drained, !error);
         if (error)
-            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d)\n", error);
+            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d); this PCI function remains pinned, and unbind alone did not drain DMA\n", error);
     }
     mutex_unlock(&p->access);
 #ifndef NV_RS_PCI_HOST_FIXTURE
@@ -1678,7 +1678,7 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
         }
         p->devinit_dma_retained = true;
         nv_rs_pci_track_retained_dma_locked(p);
-        dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
+        dev_warn(&p->pdev->dev, "Devinit DMA retained on this PCI function; unbind this function before unloading and verify Devinit DMA cleanup complete; unbind may not drain DMA\n");
     }
     mutex_unlock(&p->access);
 }

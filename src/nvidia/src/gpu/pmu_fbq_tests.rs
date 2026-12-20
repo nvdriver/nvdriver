@@ -23,6 +23,11 @@ struct Model {
     /// Unread elements an injected reply leaves behind it in the message
     /// queue (zeroed, so unit 0).
     trailing: u32,
+    /// Fails the copy of a reply out of its command element.
+    fail_reply_copy: bool,
+    /// With `fail_reply_copy`, also fails every queue-head read after it.
+    fail_head_after_copy: bool,
+    reply_copy_failed: bool,
 }
 
 impl Model {
@@ -36,6 +41,9 @@ impl Model {
             passes: 0,
             reply_sequence: None,
             trailing: 0,
+            fail_reply_copy: false,
+            fail_head_after_copy: false,
+            reply_copy_failed: false,
         }
     }
 
@@ -86,6 +94,9 @@ impl Io for Model {
     type Timeout = ();
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.fail_head_after_copy && self.reply_copy_failed && offset == LPQ_HEAD {
+            return Err(NvStatus(0x999));
+        }
         let value = *self
             .registers
             .get(&offset)
@@ -106,6 +117,10 @@ impl Io for Model {
             SURFACE + u64::from(offset),
             out.len()
         ));
+        if self.fail_reply_copy && offset < MSGQ_OFFSET {
+            self.reply_copy_failed = true;
+            return Err(NvStatus(0x40));
+        }
         out.copy_from_slice(&self.surface[offset as usize..offset as usize + out.len()]);
         Ok(())
     }
@@ -604,10 +619,12 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
     // caller receives with a shorter buffer.
     let (mut model, mut transport) = ready();
     transport.pending = Some(Pending {
-        queue: Queue::Low,
+        slot: Slot {
+            queue: Queue::Low,
+            index: 0,
+            heap_offset: 0x100,
+        },
         sequence: 5,
-        index: 0,
-        heap_offset: 0,
         bytes: 0x18,
         done: false,
     });
@@ -936,11 +953,8 @@ fn every_outstanding_cancellation_releases_its_command_memory() {
     assert_eq!(command_free(&transport), before);
 }
 
-/// The bound is the 64 sequence ids, not a table size: with every id cancelled
-/// each one still has its offset, the next request is refused before the
-/// doorbell for want of a sequence, and the late replies free the whole heap.
-#[test]
-fn all_sixty_four_sequences_can_be_cancelled_and_released() {
+/// A transport with command memory for more requests than a queue holds.
+fn roomy_transport() -> (Model, Transport) {
     let mut model = Model::new(0);
     let mut transport = Transport::default();
     let fields = BTreeMap::from([("size".to_string(), 0x1000)]);
@@ -948,28 +962,150 @@ fn all_sixty_four_sequences_can_be_cancelled_and_released() {
         .copy_from_slice(&init_message(&fields));
     assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
     model.registers.insert(MSGQ_HEAD, 1);
-    let before = command_free(&transport);
-    assert_eq!(before, 0x1000);
+    model.registers.insert(HPQ_HEAD, 0);
+    (model, transport)
+}
 
-    // `_nv028648rm` hands out 1..=63 and then 0.
-    let order = || (1..SEQUENCES).chain([0]);
-    for (nth, sequence) in order().enumerate() {
+/// Posts `count` requests on `queue` that all time out unanswered.
+fn leave_unanswered(model: &mut Model, transport: &mut Transport, queue: Queue, count: u32) {
+    for nth in 0..count {
         model.checks = vec![0x65];
         let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(
+            transport.execute_on(model, queue, &mut request),
+            Ok(TIMEOUT),
+            "request {nth}"
+        );
+        assert!(transport.last_execute_published(), "request {nth}");
+    }
+}
+
+/// `_nv013395rm`: head + 1 at the tail is a full queue. Fifteen commands the
+/// PMU has not answered fill it; the sixteenth waits at line 0x4ea, gets the
+/// 0x65 and publishes nothing: no element is written, the head stays, and
+/// its sequence and command memory are given back.
+#[test]
+fn a_full_queue_never_overwrites_an_unanswered_command() {
+    let (mut model, mut transport) = roomy_transport();
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+    let surface = model.surface.clone();
+    let (free, cancelled) = (command_free(&transport), transport.cancelled_mask);
+    assert_eq!(model.registers[&LPQ_HEAD], ELEMENTS - 1);
+
+    for _ in 0..3 {
+        model.trace.clear();
+        model.checks = vec![0, 0x65];
+        let mut request = bootstrap_request(FALCON_FECS, true);
         assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+        assert!(!transport.last_execute_published());
+        assert_eq!(model.registers[&LPQ_HEAD], ELEMENTS - 1);
+        assert!(
+            model.surface == surface,
+            "a command element was overwritten"
+        );
+        assert_eq!(
+            model.trace.join(" "),
+            "ts:0:0 r:10a804:f r:10a804:f r:10a804:f irq tc:4ea:0 irq tc:4ea:65 irq"
+        );
+        assert_eq!(command_free(&transport), free);
+        assert_eq!(transport.cancelled_mask, cancelled);
+        assert_eq!(transport.pending, None);
+        assert!(!transport.has_failed());
+    }
+    // The other queue has its own elements.
+    leave_unanswered(&mut model, &mut transport, Queue::High, 1);
+}
+
+/// A late reply during the wait for an element frees the oldest one, and the
+/// waiting command is published behind the others in the same call.
+#[test]
+fn a_late_reply_lets_a_command_waiting_on_a_full_queue_through() {
+    let (mut model, mut transport) = roomy_transport();
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+    let oldest = model.element(0).to_vec();
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(2, 1, 1, 0, 0, 0, 4), (3, 2, 2, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(model.registers[&LPQ_HEAD], 0);
+    assert_eq!(model.element(ELEMENTS - 1)[0xb], 16);
+    assert!(model.element(0) == oldest);
+    assert_eq!(transport.cancelled_offset(1), None);
+    // Element 15 is answered, but 1..=14 are not and hold the tail: full.
+    model.checks = vec![0x65];
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(TIMEOUT));
+    assert!(!transport.last_execute_published());
+}
+
+/// `_nv052001rm`: a request that finds the command memory taken by unanswered
+/// commands polls for their late replies (line 0xc3) instead of being refused
+/// unseen, so a PMU that answers again is usable again without a teardown.
+#[test]
+fn a_late_reply_frees_command_memory_for_a_waiting_request() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    leave_unanswered(&mut model, &mut transport, Queue::Low, before / 0x40);
+    assert_eq!(command_free(&transport), 0);
+    let head = model.registers[&LPQ_HEAD];
+
+    let mut rpc = hshub_update();
+    model.trace.clear();
+    model.checks = vec![0, 0x65];
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(TIMEOUT));
+    assert!(!transport.last_execute_published());
+    assert_eq!(model.trace.join(" "), "ts:0:0 irq tc:c3:0 irq tc:c3:65 irq");
+    assert_eq!(model.registers[&LPQ_HEAD], head);
+
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(2, 1, 1, 0, 0, 0, 4), (3, 2, 2, 0, 0, 0, 4)];
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(model.registers[&LPQ_HEAD], head + 1);
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert_eq!(command_free(&transport), 0x40);
+}
+
+/// `_nv013390rm` moves the tail past free elements only: a reply out of
+/// order frees its element but not the older ones in front of it.
+#[test]
+fn the_oldest_unanswered_command_holds_the_tail() {
+    let (mut model, mut transport) = roomy_transport();
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+    let mut scratch = [0u8; 0x18];
+    for sequence in 2..=15u8 {
+        inject_reply(&mut model, sequence, u16::from(sequence));
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    }
+    model.checks = vec![0x65];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(TIMEOUT));
+    assert!(!transport.last_execute_published());
+
+    inject_reply(&mut model, 1, 1);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+}
+
+/// Both queues full, with the ids wrapping past 63: every cancelled sequence
+/// keeps its own offset and element, and the late replies free all of them.
+#[test]
+fn both_full_queues_are_released_by_their_late_replies() {
+    let (mut model, mut transport) = roomy_transport();
+    let before = command_free(&transport);
+    transport.last_sequence = 50;
+    for queue in [Queue::High, Queue::Low] {
+        leave_unanswered(&mut model, &mut transport, queue, ELEMENTS - 1);
+    }
+    let order = || (51..SEQUENCES).chain(0..17);
+    assert_eq!(order().count() as u32, 2 * (ELEMENTS - 1));
+    for (nth, sequence) in order().enumerate() {
         assert_eq!(
             transport.cancelled_offset(sequence),
             Some(0x100 + 0x40 * nth as u16),
             "sequence {sequence}"
         );
     }
-    assert_eq!(transport.cancelled_mask, u64::MAX);
-    assert_eq!(command_free(&transport), 0);
-
-    let mut request = bootstrap_request(FALCON_FECS, true);
-    assert_eq!(transport.execute(&mut model, &mut request), Ok(NO_MEMORY));
-    assert!(!transport.last_execute_published());
-
     for (nth, sequence) in order().enumerate() {
         inject_reply(&mut model, sequence, nth as u16 + 1);
         let mut scratch = [0xaau8; 0x18];
@@ -977,6 +1113,62 @@ fn all_sixty_four_sequences_can_be_cancelled_and_released() {
     }
     assert_eq!(transport.cancelled_mask, 0);
     assert_eq!(command_free(&transport), before);
+    for queue in [Queue::High, Queue::Low] {
+        leave_unanswered(&mut model, &mut transport, queue, ELEMENTS - 1);
+    }
+}
+
+/// A head that is not 0 at set-up (nothing outstanding) is not a full queue.
+#[test]
+fn a_head_next_to_the_initial_tail_is_not_a_full_queue() {
+    let (mut model, mut transport) = roomy_transport();
+    model.registers.insert(LPQ_HEAD, ELEMENTS - 1);
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+    assert_eq!(model.registers[&LPQ_HEAD], ELEMENTS - 2);
+    transport.shut_down();
+    assert_eq!(transport.elements, [Elements::default(); 2]);
+}
+
+/// The reader moves the message tail before it copies the reply, as the
+/// original does, so a reply whose copy fails never comes again. The request
+/// ends there: nothing stays cancelled for a reply that was already taken.
+#[test]
+fn a_reply_whose_copy_fails_still_frees_the_request() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.fail_reply_copy = true;
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Err(NvStatus(0x40)));
+    assert!(transport.last_execute_published());
+    assert_eq!(model.registers[&MSGQ_TAIL], 2);
+    assert_eq!(transport.pending, None);
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+
+    model.fail_reply_copy = false;
+    assert_eq!(
+        execute_taking(&mut model, &mut transport, before),
+        NvStatus::OK
+    );
+    let free = transport.elements[Queue::Low as usize];
+    assert_eq!((free.in_use, free.tail), (0, 2));
+}
+
+/// When giving the slot back fails too, the caller still gets the status of
+/// the copy, which failed first.
+#[test]
+fn a_failed_reply_copy_is_reported_over_a_failed_retirement() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.fail_reply_copy = true;
+    model.fail_head_after_copy = true;
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Err(NvStatus(0x40)));
+    assert!(model.reply_copy_failed);
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.elements[Queue::Low as usize].in_use, 0);
 }
 
 /// A provider failure inside the wait is an `Err` exit after the doorbell: the
@@ -1158,8 +1350,8 @@ fn a_successor_that_fails_before_the_doorbell_returns_its_command_memory() {
 }
 
 /// After the queue-head store the PMU may own the command memory: a failure
-/// from there on releases nothing, and a request for the whole heap is
-/// refused until the reply arrives.
+/// from there on releases nothing, and a request for the whole heap waits for
+/// the reply until its own timeout.
 #[test]
 fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     let (model, mut transport) = ready();
@@ -1177,9 +1369,10 @@ fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     let mut model = broken.0;
     let mut whole = hshub_update();
     let scratch = before as usize - whole.len() - 0x17;
+    model.checks = vec![0x65];
     assert_eq!(
         transport.execute_with_scratch(&mut model, Queue::Low, &mut whole, scratch),
-        Err(NOT_SUPPORTED)
+        Ok(TIMEOUT)
     );
     assert!(!transport.last_execute_published());
     assert_eq!(command_free(&transport), before - 0x40);
