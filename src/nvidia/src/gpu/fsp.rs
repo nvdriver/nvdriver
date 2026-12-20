@@ -154,7 +154,7 @@ const fn fmc_key_sig_sizes(family: GspFirmwareChipFamily) -> Result<(usize, usiz
     }
 }
 
-/// Distance from the end of FB to the FRTS region, below `kfspPrepareBootCommands_GH100`'s reserve.
+/// Distance from the end of FB to the FRTS region, below `kfspPrepareBootCommands_GH100`'s reserve (R580).
 pub const fn frts_offset_from_fb_end(pmu_reserved: u64) -> u64 {
     let off = FB_END_RESERVE + pmu_reserved;
     if pmu_reserved == 0 {
@@ -162,6 +162,13 @@ pub const fn frts_offset_from_fb_end(pmu_reserved: u64) -> u64 {
     } else {
         (off + 0x1f_ffff) & !0x1f_ffff
     }
+}
+
+/// R620 (`620.85.02`) `kfspPrepareBootCommands_GH100` on discrete Blackwell (`GB202..GB207`, where
+/// `kfspGetExtraReservedMemorySize = 0`): `NV_ALIGN_UP(VGA_WORKSPACE_SIZE (128 KiB) + pmu_reserved, 128 KiB)`.
+pub const fn frts_offset_from_fb_end_r620(pmu_reserved: u64) -> u64 {
+    let off = 0x2_0000 + pmu_reserved;
+    (off + 0x1_ffff) & !0x1_ffff
 }
 
 /// The parts of a linux-firmware `fmc-*.bin`.
@@ -575,6 +582,8 @@ mod tests {
     fn frts_sits_below_the_pmu_reserve() {
         assert_eq!(frts_offset_from_fb_end(0), 0x22_0000);
         assert_eq!(frts_offset_from_fb_end(0x192_0000), 0x1c0_0000);
+        assert_eq!(frts_offset_from_fb_end_r620(0), 0x2_0000);
+        assert_eq!(frts_offset_from_fb_end_r620(0x90_0000), 0x92_0000);
     }
 
     /// A register file with an EMEM channel behind EMEMC / EMEMD.
