@@ -2292,6 +2292,11 @@ fn run_legacy_acr_hs_falcon(
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
+    if wpr.is_some() {
+        // Snapshot the PMU boot state the ACR left behind (DMEM 0 descriptor,
+        // IMEM boot vector) before any host-side PMU start touches the falcon.
+        crate::maxwell_pmu::dump_pmu_boot(guard, 0x4c47_0250);
+    }
     Ok(Some(LegacyAcrResult {
         mailbox0: guard.read(falcon_base + 0x040)?,
         mailbox1: guard.read(falcon_base + 0x044)?,

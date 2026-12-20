@@ -500,9 +500,9 @@ fn dmem_word(guard: &mut LockedGpuRegisters, offset: u32) -> u32 {
 /// the top of DMEM, the queue area and RTOS globals, and IMEM words at 0 and the
 /// boot vector. Run at the INIT-wait timeout, with the PMU halted.
 #[inline(never)]
-fn dump_pmu_boot(guard: &mut LockedGpuRegisters) {
+pub(crate) fn dump_pmu_boot(guard: &mut LockedGpuRegisters, key_base: u32) {
     let pci = guard.pci_token();
-    let mut key = 0x4c47_0200u32;
+    let mut key = key_base;
     let mut note = |value: u32| {
         unsafe { nv_rs_bringup_note(pci, key, value) };
         key += 1;
@@ -519,8 +519,14 @@ fn dump_pmu_boot(guard: &mut LockedGpuRegisters) {
     for offset in (0x100..0x140).step_by(4) {
         note(dmem_word(guard, offset));
     }
-    for offset in [0x0u32, 0x4, 0x5e00, 0x5e04] {
+    for offset in [0x0u32, 0x4, 0x5e00, 0x5e04, 0x5e08, 0x5e0c] {
         let _ = guard.write(PMU_CODE_INDEX, offset & 0x00ff_fffc);
+        note(guard.read(PMU_CODE_DATA).unwrap_or(u32::MAX));
+    }
+    // Same words through the virtual window (CODE_INDEX bit 24), in case the
+    // plain (physical) window does not show uploaded pages.
+    for offset in [0x5e00u32, 0x5e04] {
+        let _ = guard.write(PMU_CODE_INDEX, (offset & 0x00ff_fffc) | 0x0100_0000);
         note(guard.read(PMU_CODE_DATA).unwrap_or(u32::MAX));
     }
 }
@@ -546,7 +552,7 @@ fn wait_for_init(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), ()> {
             }
         }
         if past(until) {
-            dump_pmu_boot(guard);
+            dump_pmu_boot(guard, 0x4c47_0200);
             let cpuctl = guard.read(PMU_CPUCTL).unwrap_or(u32::MAX);
             let mailbox = guard.read(PMU_MAILBOX0).unwrap_or(u32::MAX);
             mark(pci, ST_INIT_QUEUE, (head & 0xffff) << 16 | (tail & 0xffff));
