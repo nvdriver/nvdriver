@@ -11370,15 +11370,23 @@ fn runtime_hshub_fence_blocks_direct(rc: i32) -> bool {
 /// routing readback matches. A request that may still be applied by the runtime worker is
 /// never bypassed: the route update fails closed until the worker completes or is cancelled.
 /// A payload whose snapshot predates a completed update (`-EAGAIN`) is rebuilt from a fresh
-/// checked snapshot instead of overwriting the newer route. Returns the effective snapshot
-/// on success.
+/// checked snapshot instead of overwriting the newer route. Returns the effective post-write
+/// snapshot and the pre-write baseline the successful write was derived from (the rebuilt
+/// snapshot after `-EAGAIN`), so a rollback restores that baseline rather than relabeling
+/// the original pre-rebuild words with the newer sequence.
+#[derive(Clone, Copy)]
+struct ProgrammedHshubRoute {
+    effective: HshubSnapshot,
+    baseline: HshubSnapshot,
+}
+
 fn program_hshub_route(
     eng: &LiveEngine,
     peer_id: u8,
     use_nvlink: bool,
     link_mask: u8,
     snapshot: HshubSnapshot,
-) -> Option<HshubSnapshot> {
+) -> Option<ProgrammedHshubRoute> {
     let mut snapshot = snapshot;
     for rebuild in 0..=RUNTIME_HSHUB_STALE_REBUILDS {
         let target = hshub_route_config(&snapshot, peer_id, use_nvlink, link_mask);
@@ -11398,7 +11406,10 @@ fn program_hshub_route(
             continue;
         }
         if rc == 0 && hshub_route_confirmed(eng, peer_id, use_nvlink, link_mask) {
-            return Some(read_hshub_snapshot(eng).unwrap_or(target));
+            return Some(ProgrammedHshubRoute {
+                effective: read_hshub_snapshot(eng).unwrap_or(target),
+                baseline: snapshot,
+            });
         }
         if runtime_hshub_fence_blocks_direct(rc) {
             return None;
@@ -11407,7 +11418,10 @@ fn program_hshub_route(
         if !hshub_route_confirmed(eng, peer_id, use_nvlink, link_mask) {
             return None;
         }
-        return Some(read_hshub_snapshot(eng).unwrap_or(target));
+        return Some(ProgrammedHshubRoute {
+            effective: read_hshub_snapshot(eng).unwrap_or(target),
+            baseline: snapshot,
+        });
     }
     None
 }
@@ -13337,6 +13351,7 @@ impl LiveEnginePool {
         };
 
         let mut eff_a = None;
+        let mut base_a = None;
         let mut eff_b = None;
         // Program and confirm the route of every GV100 endpoint, including the GV100 side
         // of a mixed GV100/legacy PCIe pair. Read the snapshots before any routing update;
@@ -13353,7 +13368,7 @@ impl LiveEnginePool {
             None
         };
         if let Some(snap_a) = snap_a {
-            let Some(a) = program_hshub_route(
+            let Some(route_a) = program_hshub_route(
                 &self.engines[idx_a],
                 peer_a as u8,
                 use_nvlink,
@@ -13366,10 +13381,11 @@ impl LiveEnginePool {
                 }
                 return None;
             };
-            eff_a = Some(a);
+            eff_a = Some(route_a.effective);
+            base_a = Some(route_a.baseline);
         }
         if let Some(snap_b) = snap_b {
-            let Some(b) = program_hshub_route(
+            let Some(route_b) = program_hshub_route(
                 &self.engines[idx_b],
                 peer_b as u8,
                 use_nvlink,
@@ -13377,10 +13393,13 @@ impl LiveEnginePool {
                 snap_b,
             ) else {
                 // Roll back the first endpoint's own write with the sequence observed after
-                // it; its pre-program snapshot would be rejected as stale.
-                let restored_a = match (eff_a, snap_a) {
-                    (Some(a), Some(snap_a)) => {
-                        let rollback = HshubSnapshot { seq: a.seq, ..snap_a };
+                // it, restoring the pre-write baseline that write was derived from (which
+                // may be a rebuilt snapshot after -EAGAIN). Its original pre-rebuild
+                // snapshot would be rejected as stale, and relabeling those older register
+                // words with the new sequence would overwrite a completed unrelated repair.
+                let restored_a = match (eff_a, base_a) {
+                    (Some(a), Some(baseline)) => {
+                        let rollback = HshubSnapshot { seq: a.seq, ..baseline };
                         restore_hshub_snapshot(&self.engines[idx_a], &rollback)
                     }
                     _ => true,
@@ -13394,7 +13413,7 @@ impl LiveEnginePool {
                 }
                 return None;
             };
-            eff_b = Some(b);
+            eff_b = Some(route_b.effective);
         }
 
         if use_nvlink {
@@ -27787,6 +27806,67 @@ mod tests {
                 c1 & 0xff,
                 0x02,
                 "rollback must not overwrite the completed repair"
+            );
+        });
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_rollback_restores_rebuilt_snapshot_baseline() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 101, 102);
+        // Slot 0 belongs to an unrelated live NVLink pair. A completed worker repair changes
+        // its link mask from 0x01 to 0x02 while endpoint A holds its pre-repair snapshot, so
+        // A's first request is rejected with -EAGAIN and rebuilt from the repaired registers.
+        let stale_c1 = (0x2804_0211u32 & !0xff) | 0x01;
+        let repaired_c1 = (0x2804_0211u32 & !0xff) | 0x02;
+        mock.with(|m| {
+            m.plain_regs.insert(0x001f_bc04, stale_c1);
+            // Seed slot 4 as NVLink so A's write changes CONFIG0 and rollback must undo it.
+            let c0 = m.plain_regs.get_mut(&0x001f_bc00).unwrap();
+            *c0 &= !(1 << 20);
+            m.reg_writes.clear();
+        });
+        set_mock_runtime_hshub_repair(1, 0x001f_bc04, repaired_c1);
+        // CONFIG0 reads: A snapshot, B snapshot, A rebuild, A confirmation, A effective
+        // snapshot, B rebuild, then B's confirmation fails (slot 4 reads NVLink again).
+        mock.with(|m| {
+            let q = m.read_seq.entry(0x001f_bc00).or_default();
+            for val in [
+                0xffe0_0000, 0xffe0_0000, 0xffe0_0000, 0xfff0_0000, 0xfff0_0000, 0xfff0_0000,
+                0xffe0_0000,
+            ] {
+                q.push_back(val);
+            }
+        });
+        assert_eq!(
+            pool.setup_p2p_mailbox(101, 0x1000, 0x2000, 102, 0x3000, 0x4000),
+            None
+        );
+        assert!(pool.engines[0].p2p_peers.iter().all(|s| s.remote_gpu_id == 0));
+        assert!(pool.engines[1].p2p_peers.iter().all(|s| s.remote_gpu_id == 0));
+        assert_eq!(pool.engines[1].p2p_route_cleanup_pending & (1 << 4), 1 << 4);
+        mock.with(|m| {
+            let c0 = *m.plain_regs.get(&0x001f_bc00).unwrap();
+            let c1 = *m.plain_regs.get(&0x001f_bc04).unwrap();
+            assert_eq!(
+                c0 & (1 << 20),
+                0,
+                "rollback must restore endpoint A's pre-write route"
+            );
+            assert_eq!(
+                c1 & 0xff,
+                0x02,
+                "rollback baseline must preserve the rebuilt slot 0 repair"
+            );
+            assert!(
+                m.reg_writes
+                    .iter()
+                    .filter(|(off, _)| *off == 0x001f_bc04)
+                    .all(|(_, val)| *val & 0xff == 0x02),
+                "the pre-rebuild snapshot words must never be written"
             );
         });
         set_mock_runtime_hshub_update(None);
