@@ -4985,6 +4985,57 @@ impl LiveEngine {
                     for i in 0..16u32 {
                         self.note(0x4d58_02d2 + i, self.rd32(0x2800 + 4 * u64::from(i)));
                     }
+                    // GPFIFO entries of the loaded channel and the pushbuffer the
+                    // next entry points at, translated through its own PDB.
+                    let gp_lo = self.pramin_read32(inst + 0x48);
+                    let gp_hi = self.pramin_read32(inst + 0x4c);
+                    let gp_va = u64::from(gp_lo) | (u64::from(gp_hi & 0xffff) << 32);
+                    self.note(0x4d58_0500, gp_va as u32);
+                    self.note(0x4d58_0501, (gp_va >> 32) as u32);
+                    let pdb = u64::from(self.pramin_read32(inst + 0x200) & 0xffff_f000)
+                        | (u64::from(self.pramin_read32(inst + 0x204) & 0xff) << 32);
+                    let translate = |va: u64| -> Option<u64> {
+                        let walk = mmu_v1::walk_va(va, 16).ok()?;
+                        let dec = mmu_v1::decode_pde_multi(
+                            self.pramin_peek64(pdb + 8 * u64::from(walk.pde_index)),
+                        );
+                        if dec.addr_small == 0 {
+                            return None;
+                        }
+                        let pte = mmu_v1::decode_pte(
+                            self.pramin_peek64(dec.addr_small + 8 * u64::from(walk.small_pte_index)),
+                        );
+                        if !pte.valid {
+                            return None;
+                        }
+                        Some(pte.phys_addr + (va & 0xfff))
+                    };
+                    if let Some(gp_phys) = translate(gp_va) {
+                        self.note(0x4d58_0502, gp_phys as u32);
+                        let mut first_pb = false;
+                        for e in 0..8u64 {
+                            let w = self.vram_read64(gp_phys + 8 * e).unwrap_or(u64::MAX);
+                            self.note(0x4d58_0504 + 2 * e as u32, w as u32);
+                            self.note(0x4d58_0505 + 2 * e as u32, (w >> 32) as u32);
+                            if e == 1 {
+                                first_pb = true;
+                                let pb_va = w & 0xff_ff_ff_f000;
+                                self.note(0x4d58_0514, pb_va as u32);
+                                self.note(0x4d58_0515, (pb_va >> 32) as u32);
+                                if let Some(pb_phys) = translate(pb_va) {
+                                    self.note(0x4d58_0516, pb_phys as u32);
+                                    self.note(0x4d58_0517, (pb_phys >> 32) as u32);
+                                    for i in 0..32u64 {
+                                        self.note(
+                                            0x4d58_0520 + i as u32,
+                                            self.pramin_read32(pb_phys + 4 * i),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let _ = first_pb;
+                    }
                 }
             }
         }
