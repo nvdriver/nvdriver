@@ -1432,33 +1432,42 @@ nv_rs_devfile_args_are_defaults() {
     return 0
 }
 
+# Succeeds (returns 0) when module KO exposes every named parameter via `modinfo -F parm`.
+# Returns 2 if modinfo cannot inspect KO, or 1 if any named parameter is absent.
+nv_rs_ko_has_params() { # nv_rs_ko_has_params KO PARAM...
+    local ko="$1" parms="" p
+    shift
+    parms="$(modinfo -F parm "$ko" 2>/dev/null)" || return 2
+    for p in "$@"; do
+        printf '%s\n' "$parms" | grep -qE "^${p}(:|$)" || return 1
+    done
+    return 0
+}
+
 # Checks whether module KO declares every NVreg_DeviceFile* parameter in the nameref array
 # (or drops default-only arguments when KO predates those parameters). Fails closed if KO
 # cannot be inspected or lacks parameters needed to enforce a non-default policy.
 nv_rs_filter_devfile_args_for_ko() {
     local ko="$1" arr_name="$2" context="$3"
     local -n _args_ref="$arr_name"
-    local parms="" arg p missing=0
+    local -a param_names=()
+    local arg rc=0
     [ "${#_args_ref[@]}" -gt 0 ] || return 0
-    parms="$(modinfo -F parm "$ko" 2>/dev/null)" || {
+    for arg in "${_args_ref[@]}"; do
+        param_names+=("${arg%%=*}")
+    done
+    nv_rs_ko_has_params "$ko" "${param_names[@]}" || rc=$?
+    if [ "$rc" -eq 2 ]; then
         echo "error: cannot inspect module parameters of ${ko} via modinfo" >&2
         return 1
-    }
-    for arg in "${_args_ref[@]}"; do
-        p="${arg%%=*}"
-        if ! printf '%s\n' "$parms" | grep -qE "^${p}(:|$)"; then
-            missing=1
-            break
-        fi
-    done
-    [ "$missing" -eq 0 ] || {
+    elif [ "$rc" -ne 0 ]; then
         if nv_rs_devfile_args_are_defaults "$arr_name"; then
             _args_ref=()
             return 0
         fi
         echo "error: ${ko} does not support NVreg_DeviceFile* parameters required for ${context} policy (${_args_ref[*]})" >&2
         return 1
-    }
+    fi
 }
 
 # Checks whether an already-loaded nvidia_rs module exposes and matches every configured
@@ -1511,10 +1520,11 @@ nv_rs_filter_configured_devfile_args() {
 
 # Verifies that staged module KO supports the effective NVreg_DeviceFile* options from
 # modprobe.d combined with each published/target GRUB linux command line passed as ENTRY...
-# (refusing unevaluable entries that reference nvidia_rs/nvidia-rs options, and falling back
-# to bare modprobe.d when any entry was skipped without nvidia_rs references; when no ENTRY
-# is passed, checks modprobe.d + /proc/cmdline if the running boot uses nv_rs_desktop=, else
-# bare modprobe.d). Fails closed before signing, withdrawing entries, or publishing modules.
+# When an entry cannot be statically evaluated (e.g. a GRUB $variable), refuses immediately
+# if KO lacks NVreg_DeviceFile* support (since the expanded line could require them), and
+# otherwise validates bare modprobe.d so a supporting core is not blocked by unrelated GRUB
+# variables. When no ENTRY is passed, checks modprobe.d + /proc/cmdline if the running boot
+# uses nv_rs_desktop=, else bare modprobe.d.
 nv_rs_check_entry_devfile_compat() { # nv_rs_check_entry_devfile_compat KO [ENTRY...]
     local ko="$1" entry="" evaluated="" skipped_unmatched=0
     local -a NV_RS_GRUB_WORDS=()
@@ -1544,11 +1554,10 @@ nv_rs_check_entry_devfile_compat() { # nv_rs_check_entry_devfile_compat KO [ENTR
         NV_RS_GRUB_WORDS=()
         NV_RS_GRUB_WHY=""
         if ! nv_rs_grub_words "$entry"; then
-            case "${entry//-/_}" in
-                *nvidia_rs*)
-                    echo "error: cannot statically evaluate GRUB entry (${NV_RS_GRUB_WHY}) containing nvidia_rs options; cannot verify NVreg_DeviceFile* compatibility" >&2
-                    return 1 ;;
-            esac
+            if ! nv_rs_ko_has_params "$ko" NVreg_DeviceFileUID NVreg_DeviceFileGID NVreg_DeviceFileMode; then
+                echo "error: cannot statically evaluate GRUB entry (${NV_RS_GRUB_WHY}) and ${ko} lacks NVreg_DeviceFile* support; cannot verify NVreg_DeviceFile* compatibility" >&2
+                return 1
+            fi
             skipped_unmatched=1
             continue
         fi

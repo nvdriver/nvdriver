@@ -325,7 +325,7 @@ class DesktopDevnodePolicy(unittest.TestCase):
             "nv_rs_is_u32_dec nv_rs_load_devnode_policy_sysfs nv_rs_udev_devnode_policy",
             "nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens "
             "nv_rs_record_devfile_opt nv_rs_parse_modprobe_conf_file nv_rs_collect_configured_devfile_args "
-            "nv_rs_devfile_args_are_defaults nv_rs_filter_devfile_args_for_ko "
+            "nv_rs_devfile_args_are_defaults nv_rs_ko_has_params nv_rs_filter_devfile_args_for_ko "
             "nv_rs_filter_configured_devfile_args nv_rs_filter_loaded_devfile_args "
             "nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy",
         ):
@@ -515,34 +515,36 @@ class DesktopDevnodePolicy(unittest.TestCase):
             )
             self.assertNotEqual(p.returncode, 0)
 
-            # Dynamic GRUB entry ($extra) without nvidia_rs options still checks bare modprobe.d
-            # (even when another entry overrode modprobe.d back to defaults).
-            p = self.run_bash(
-                old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko "/vmlinuz-6.12 ro quiet \\$extra"',
-                env=base_env,
-            )
-            self.assertNotEqual(p.returncode, 0)
-            p = self.run_bash(
-                old_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko '
-                '"/vmlinuz-6.12 ro nvidia_rs.NVreg_DeviceFileMode=0666" '
-                '"/vmlinuz-6.12 ro quiet \\$extra"',
-                env=base_env,
-            )
-            self.assertNotEqual(p.returncode, 0)
-
-            # Unevaluable GRUB entry that references nvidia_rs/nvidia-rs fails closed with a diagnostic
-            # even when modprobe.d is empty and the staged core supports NVreg_DeviceFile*.
+            # Any unevaluable GRUB entry ($extra, $M, or malformed quote) fails closed for an older
+            # core lacking NVreg_DeviceFile* support (even when modprobe.d is empty or another entry
+            # overrides to defaults), while a supporting core is not blocked by unrelated GRUB
+            # variables (still validating modprobe.d).
             (cfg_dir / "10-nv.conf").unlink()
             for dyn_entry in (
+                '/vmlinuz-6.12 ro quiet $M',
                 '/vmlinuz-6.12 ro nvidia_rs.NVreg_DeviceFileMode=$mode',
                 '/vmlinuz-6.12 ro nvidia-rs.NVreg-DeviceFileMode="0600',
             ):
                 p = self.run_bash(
-                    new_modinfo + f'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko {shlex.quote(dyn_entry)}',
+                    old_modinfo + f'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko {shlex.quote(dyn_entry)}',
                     env=base_env,
                 )
                 self.assertNotEqual(p.returncode, 0, dyn_entry)
                 self.assertIn("cannot statically evaluate GRUB entry", p.stderr)
+
+            p = self.run_bash(
+                new_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko '
+                '"/vmlinuz-6.12 ro quiet \\$extra nvidia_rs.NVreg_DeviceFileMode=0600"',
+                env=base_env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            (cfg_dir / "10-nv.conf").write_text("options nvidia_rs NVreg_DeviceFileMode=bogus\n", encoding="utf-8")
+            p = self.run_bash(
+                new_modinfo + 'nv_rs_check_entry_devfile_compat /fake/nvidia_rs.ko '
+                '"/vmlinuz-6.12 ro quiet \\$extra"',
+                env=base_env,
+            )
+            self.assertNotEqual(p.returncode, 0)
 
             # When published entries all override modprobe.d back to defaults, an unrelated stock
             # /proc/cmdline (without nv_rs_desktop=) does not falsely veto reload for an older core.
