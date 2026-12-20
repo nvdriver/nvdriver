@@ -87,10 +87,7 @@ fn gv100_clk_prog_handles_flag_bit7_duplicate_domains_and_exact_bounds() {
     // Exact minimum valid header/record/BIT 'C' v2 bounds + zero slaves + vfs = 0 / 3,
     // and _nv059981rm strict `>` boundary (`pointer <= base` vs `pointer > base`).
     let mut min_rom = vec![0u8; 0x60];
-    min_rom[..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
-    min_rom[11] = min_rom[..11]
-        .iter()
-        .fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    min_rom[..12].copy_from_slice(&base_rom[..12]);
     // BIT 'C' v2 exact minimum size 24 bytes at 0x20; pointer at 0x2c = 0x40.
     min_rom[12..18].copy_from_slice(&[b'C', 2, 24, 0, 0x20, 0]);
     min_rom[0x2c] = 0x40;
