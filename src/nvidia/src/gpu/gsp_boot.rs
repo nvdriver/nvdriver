@@ -1779,6 +1779,16 @@ impl GspFirmwareChipFamily {
         }
     }
 
+    /// Whether a GMCAPI driver profile may boot this family on the decoded hardware architecture.
+    /// `Gb20x` also maps Rubin, which is not admitted by the Ada/discrete-Blackwell profile.
+    pub const fn gmc_profile_supported(self, boot: &super::chip_arch::BootId) -> bool {
+        use super::chip_arch::ArchFamily;
+        matches!(
+            (self, boot.arch_family()),
+            (Self::Ad10x, Some(ArchFamily::Ada)) | (Self::Gb20x, Some(ArchFamily::Blackwell2))
+        )
+    }
+
     /// Resolves the 580.178.04 `nv_firmware_chip_family_t` from a decoded [`super::chip_arch::BootId`].
     pub const fn from_boot_id(boot: &super::chip_arch::BootId) -> Self {
         use super::chip_arch::ArchFamily;
@@ -2560,6 +2570,34 @@ impl GspSrMeta {
 mod ada_class_tests {
     use super::*;
     use crate::gpu::chip_arch::{profile_for, ArchFamily};
+
+    #[test]
+    fn gmc_profile_admission_requires_matching_family_and_architecture() {
+        use crate::gpu::chip_arch::BootId;
+        let boot = |arch: u32, implementation: u32| {
+            BootId::decode(0, ((arch << 4) | implementation) << 20)
+        };
+        let admitted = |arch, implementation| {
+            let b = boot(arch, implementation);
+            GspFirmwareChipFamily::from_boot_id(&b).gmc_profile_supported(&b)
+        };
+        assert!(admitted(0x19, 0)); // Ada -> Ad10x
+        assert!(admitted(0x1b, 0)); // GB202 -> Gb20x
+        assert!(admitted(0x1b, 3)); // GB203 -> Gb20x
+        assert!(!admitted(0x1b, 0xb)); // GB20B -> Gb20y
+        assert!(!admitted(0x1c, 0)); // Rubin maps to Gb20x, but is not admitted
+        assert!(!admitted(0x17, 0)); // Ampere
+        assert!(!admitted(0x1a, 0)); // Blackwell1
+        let rubin = boot(0x1c, 0);
+        assert_eq!(
+            GspFirmwareChipFamily::from_boot_id(&rubin),
+            GspFirmwareChipFamily::Gb20x
+        );
+        assert!(!GspFirmwareChipFamily::Gb20x.gmc_profile_supported(&rubin));
+        assert!(!GspFirmwareChipFamily::Ad10x.gmc_profile_supported(&rubin));
+        let ada = boot(0x19, 0);
+        assert!(!GspFirmwareChipFamily::Gb20x.gmc_profile_supported(&ada));
+    }
 
     #[test]
     fn ada_gsp_classes_match_chip_arch_ampere_dma_copy_b() {

@@ -272,14 +272,16 @@ pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u6
 
 /// A GMCAPI driver profile boots Ada (AD10x) and discrete Blackwell (GB20x: GB202..GB207) only: any other family
 /// is refused with `EOPNOTSUPP` and logged with `PMC_BOOT_0`. `boot` checks it before the DMA context and bus
-/// mastering, `init` again on its own reading.
-fn gmc_family_check(pci: *mut c_void, gmc: bool, family: GspFirmwareChipFamily, boot0: u32) -> Result<(), i32> {
-    if !gmc
-        || matches!(
-            family,
-            GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Gb20x
-        )
-    {
+/// mastering, `init` again on its own reading. `GspFirmwareChipFamily::Gb20x` also maps Rubin, so the decoded
+/// architecture is checked as well.
+fn gmc_family_check(
+    pci: *mut c_void,
+    gmc: bool,
+    family: GspFirmwareChipFamily,
+    boot: &BootId,
+    boot0: u32,
+) -> Result<(), i32> {
+    if !gmc || family.gmc_profile_supported(boot) {
         return Ok(());
     }
     error(pci, b"gmc: a GMCAPI driver profile is for AD10x/GB20x only (PMC_BOOT_0)\0", u64::from(boot0), 0, 0, 0);
@@ -3596,7 +3598,7 @@ impl Ga10xGsp {
         );
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
         // Turing (TU10x/TU11x), Ampere (GA100/GA10x), Ada (AD10x), and discrete Blackwell (GB20x: GB202..GB207).
-        gmc_family_check(self.pci, self.gmc, self.fw_family, boot0)?;
+        gmc_family_check(self.pci, self.gmc, self.fw_family, &self.boot_id, boot0)?;
         if self.fw_family.boot_mode().is_none() {
             self.error(
                 b"PMC_BOOT_0: unsupported GSP booter family\0",
@@ -6635,7 +6637,7 @@ pub(crate) fn boot(
     let (boot0, boot42) = (g.regs.rd(0), g.regs.rd(0xa00));
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot0, boot42);
     let family = GspFirmwareChipFamily::from_boot_id(&boot_id);
-    if let Err(error) = gmc_family_check(pci, g.gmc, family, boot0) {
+    if let Err(error) = gmc_family_check(pci, g.gmc, family, &boot_id, boot0) {
         return Err(BootFailure {
             error,
             dma_leaked: false,
