@@ -2760,6 +2760,9 @@ pub struct GpuFacts {
     /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
     /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
+    /// VBIOS Thermal Device Table 1.0 (`BIT 'P'` v2 slot `0x14`) used to serve `0x20808536`
+    /// on non-GP100/non-GV100 boards; `None` falls back to the GV100 thermal device table.
+    pub vbios_thermal_device: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalDevice>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -2827,6 +2830,9 @@ pub struct GpuFacts {
     /// `PDB_PROP_GPU_IS_MOBILE` (GPU+0x94c, the MOBILE bit of `NV0000_CTRL_GPU_ID_INFO`): `bIsMobile` of the GSP-RM
     /// static config (`kgspInitRm`).
     pub mobile: bool,
+    /// ZERO_FB SoC, with the SDM display present (true) or iGPU alone (false).
+    /// None until confirmed by GSP, and for discrete GPUs.
+    pub zero_fb_display: Option<bool>,
 }
 
 /// What is known of the copy-engine class update of KernelCE StateLoad.
@@ -2963,6 +2969,13 @@ impl GpuProps {
         }
     }
 
+    /// Derives GPU+0x4de6 (`passthru`) following `_nv031028rm`:
+    /// `true` on physical PCI GPUs (`!is_virtual && !simulation[4]`) when the
+    /// host hypervisor exposes `is_hvm && is_passthru_capable`.
+    pub const fn derive_passthru(&self, passthru_capable_hypervisor: bool) -> bool {
+        passthru_capable_hypervisor && !self.is_virtual && !self.simulation[4]
+    }
+
     /// Applies a live SPI/PROM InfoROM snapshot into this GPU's compact RM cache,
     /// clearing any previous scan first so stale InfoROM / OBD fields never survive a rescan.
     pub fn apply_inforom(&mut self, ir: &crate::gpu::inforom_spi::LiveInfoRom) {
@@ -3057,6 +3070,7 @@ impl GpuFacts {
         Self {
             primary_device: false,
             mobile: false,
+            zero_fb_display: None,
             boot0,
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,
@@ -3095,6 +3109,7 @@ impl GpuFacts {
             thermal_event_regs: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
+            vbios_thermal_device: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             live_gpc_khz: base_gpc_khz,
@@ -3863,21 +3878,25 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
 /// BAR0 offsets of the GPU PDI fuse words `(low, high)`, where nvdriver reads them.
 ///
 /// Stock 580.178.04 reads fuse ids `0xff00008e` (low) and `0xff00008f` (high) through the
-/// per-chip OBJFUSE table at `OBJFUSE+0x118` (bound in `_nv005974rm`), on the 0x21000
-/// fuse block:
-/// - GP100 (`_nv029003rm`): `0x344` and `0x358` (`0x066fef30`); the Tesla P100 PCIe 16 GB
-///   mmiotrace shows 0x21344/0x21358 [O]. Kept to that board (10de:15f8).
-/// - GP102 and GP104 (`_nv029004rm`, bound at `0x06d56e8e` for ChipHal 0x1e and 0x1f by
-///   the `0xc0000000` bit test at `0x06d56e7f`): `0x344` (`0x066ff368`) and `0x348`
-///   (`0x066ff9d0`). The PDI a Tesla P40 prints on stock, `0x59ab9b0dace3`, is consistent
-///   with a 16-bit high word and a 32-bit low word [O, #1771 comment 7823354473].
-/// - GP106..GP108: not mapped here. The other table, `_nv028996rm`, also holds
-///   `0x344`/`0x348`, but which chips bind it was not traced.
+/// per-chip `OBJFUSE+0x118` table (`fuseGetStateByCommonOption_HAL`), bound in `_nv005974rm`,
+/// with `OBJFUSE+0x168` (`_nv029047rm`) mapping offsets on top of the `0x21000` fuse block for
+/// ChipHal `0x18..=0x23`:
+/// - `GM107`, `GM108` (`ChipHal 0x18..=0x19`, `_nv029001rm`) and `GM200`, `GM204`, `GM206`
+///   (`ChipHal 0x1a..=0x1c`, `_nv029002rm`): neither fuse id is present (`0x56`), so Maxwell
+///   returns `None` and keeps the UUID-derived PDI.
+/// - `GP100` (`ChipHal 0x1d`, `_nv029003rm`): `0x344` and `0x358`; the Tesla P100 PCIe 16 GB
+///   mmiotrace shows `0x21344`/`0x21358` [O], with no PCI device ID filter in `_nv029324rm`.
+/// - `GP102`, `GP104`, `GP106` (`ChipHal 0x1e..=0x20`, `_nv029004rm` via `0xc0000000` /
+///   `%r8w == 0` at `0xbe767e` and `0xbe7c30`): `0x344` (`0x58fb68`) and `0x348` (`0x5901d0`).
+/// - `GP107`, `GP108` (`ChipHal 0x21..=0x22`, `_nv029005rm` via `bt $0x6` at `0xbe7bd0`):
+///   `0x344` (`0x590518`) and `0x348` (`0x590b80`).
+/// - `GV100` (`ChipHal 0x23`, `_nv029006rm` via `cmp $0x3` at `0xbe67af`): `0x344` (`0x591218`)
+///   and `0x348` (`0x5917c0`).
 pub fn pdi_fuse_offsets(facts: &GpuFacts) -> Option<(u32, u32)> {
     let [architecture, implementation, _] = facts.arch();
     match (architecture, implementation) {
-        (0x130, 0) if facts.pci_device_id >> 16 == 0x15f8 => Some((0x2_1344, 0x2_1358)),
-        (0x130, 2) | (0x130, 4) => Some((0x2_1344, 0x2_1348)),
+        (0x130, 0) => Some((0x2_1344, 0x2_1358)),
+        (0x130, 2 | 4 | 6 | 7 | 8) | (0x140, 0) => Some((0x2_1344, 0x2_1348)),
         _ => None,
     }
 }
@@ -12744,7 +12763,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
-            // Tesla P100 PCIe 16 GB, GP102 and GP104: the fuse PDI stock prints, when the words were read.
+            // Pascal (GP100..GP108) and Volta (GV100): the fuse PDI stock prints, when the words were read.
             CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
                 gpu_info_v2_for_gpu(
                     gpu.gp100_pdi.unwrap_or_default(),
@@ -12950,7 +12969,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control(params)
             }
-            CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info(params),
+            CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() || gpu.is_gv100() => {
+                crate::rmapi::nvml_ctrl::thermal_device_info(params)
+            }
+            CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info_with_vbios(
+                gpu.vbios_thermal_device,
+                params,
+            ),
             CMD_THERMAL_CHANNEL_GET_INFO => crate::rmapi::nvml_ctrl::thermal_channel_info(params),
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
@@ -14623,6 +14648,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 if num_indices > 8 {
                     return status::INVALID_PARAMETER;
+                }
+                status::OK
+            }
+            // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}: stock CPU-RM
+            // (`nvencsessionCtrlCmdNvencSwSessionUpdateInfo{,V2}_IMPL`) rejects a
+            // timestampBufferSize (+0x10) above NVA0BC_CTRL_CMD_NVENC_MAX_BUFFER_ENTRIES and
+            // otherwise only updates session statistics, which nvdriver does not keep.
+            ctrl_ext10::CMD_CLS_A0BC_0101 | ctrl_ext10::CMD_CLS_A0BC_0102
+                if object.class == CLASS_NVENC_SW_SESSION =>
+            {
+                const NVENC_MAX_BUFFER_ENTRIES: u32 = 60;
+                if params.len() < 32 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if get(params, 16) > NVENC_MAX_BUFFER_ENTRIES {
+                    return status::INVALID_ARGUMENT;
                 }
                 status::OK
             }

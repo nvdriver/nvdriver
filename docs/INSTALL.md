@@ -430,9 +430,9 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
 
 ### GP104 recovery after a Devinit DMA timeout
 
-If a Tesla P4 or GTX 1070 logs `Devinit DMA retained`, close its clients and unbind it from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. Cleanup checks for disabled bus mastering and drained PCIe transactions while the function is unbound.
+If a Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
-Binding the function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle. The driver can also release the buffers when PCI reports a physical disconnect.
+Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

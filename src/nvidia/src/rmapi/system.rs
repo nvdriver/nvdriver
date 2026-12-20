@@ -300,11 +300,12 @@ impl GpuTable {
             } else {
                 0
             };
-            let flags = IdFlags {
+            let mut flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
                 mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
                 ..IdFlags::default()
             };
+            flags.set_zero_fb(gpu.facts.as_ref().and_then(|f| f.zero_fb_display));
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
                 gpu_instance: free_instance.ok_or(ENOSPC)?,
@@ -327,6 +328,20 @@ impl GpuTable {
             if let Some(attached) = gpu.attached.as_mut() {
                 if attached.gpu_id == gpu_id {
                     attached.flags.in_use = in_use;
+                }
+            }
+        }
+    }
+    /// GSP can publish the memory topology after attach. Keep the live flags
+    /// and the facts for the next open in sync without disturbing IN_USE.
+    pub fn set_zero_fb(&mut self, gpu_id: u32, display: Option<bool>) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if gpu.card.gpu_id == gpu_id {
+                if let Some(facts) = gpu.facts.as_mut() {
+                    facts.zero_fb_display = display;
+                }
+                if let Some(attached) = gpu.attached.as_mut() {
+                    attached.flags.set_zero_fb(display);
                 }
             }
         }
@@ -746,6 +761,49 @@ pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
 mod tests {
     use super::*;
     use nv_rs_abi::PciInfo;
+    #[test]
+    fn gb20b_id_info_reports_integrated_memory_across_open() {
+        use crate::rmapi::client::{id_info, id_info_v2};
+        use crate::rmapi::gpu::GpuFacts;
+        use crate::rmapi::status;
+        let mut table = GpuTable::new();
+        let mut card = card(1, 0);
+        card.fb_size = 0;
+        card.fb_address = 0;
+        card.pci_info.device_id = 0x2e12;
+        table
+            .add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                opens: 0,
+                facts: Some(GpuFacts::new(0x1bb0_00a1, 0x2e12_10de, 0x10de, 0xa1)),
+            })
+            .unwrap();
+        let check = |table: &GpuTable, expected: u32| {
+            let mut legacy = [0u8; 40];
+            let mut v2 = [0u8; 32];
+            legacy[..4].copy_from_slice(&0x100u32.to_le_bytes());
+            v2[..4].copy_from_slice(&legacy[..4]);
+            assert_eq!(id_info(table, &mut legacy), status::OK);
+            assert_eq!(id_info_v2(table, &mut v2), status::OK);
+            assert_eq!(legacy[4..8], expected.to_le_bytes());
+            assert_eq!(v2[4..8], expected.to_le_bytes());
+        };
+        table.open(0).unwrap();
+        table.set_in_use(0x100, true);
+        check(&table, 1);
+        table.set_zero_fb(0x100, Some(true));
+        check(&table, 0x1a1);
+        table.release(0);
+        table.open(0).unwrap();
+        check(&table, 0x1a0);
+        table.set_zero_fb(0x100, Some(false));
+        check(&table, 0x120);
+        table.set_zero_fb(0x100, None);
+        check(&table, 0);
+    }
     pub fn card(bus: u8, minor: u32) -> CardInfo {
         CardInfo {
             valid: 0,

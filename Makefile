@@ -38,8 +38,6 @@ help:
 	@echo "make modules_install INSTALL_MOD_PATH=/absolute/staging: stage only"
 	@echo "make clean; override KERNEL_UNAME/KERNEL_SOURCES/KERNEL_OUTPUT as needed"
 
-# Honor the active toolchain on PATH and retain the rustup fallback.
-CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
 REA_PYTHON ?= $(or $(wildcard $(HOME)/.local/opt/rea-python/bin/python),python3)
 NV_RS_ANALYSIS_ROOT ?= $(HOME)/nvidia-driver/analysis-580.178.04
 # Captured ioctl payloads of the original driver for the RM API replay test.
@@ -80,6 +78,7 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
+	cd $(ROOT) && python3 tests/vm/test_ga10x_core_parity_cleanup.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py

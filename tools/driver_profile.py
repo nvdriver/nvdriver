@@ -905,7 +905,7 @@ def render_class_db(version: str, data: dict) -> str:
 
 STRUCTS = {"layout": "Layout", "layout.queue": "QueueParams", "layout.rm_args": "RmArgs", "layout.gmc": "Gmc",
            "layout.hs": "HsParams", "layout.rm": "RmLayout", "layout.rm.channel_alloc": "ChannelAlloc",
-           "rusd": "Rusd", "defaults": "Defaults"}
+           "rusd": "Rusd", "rusd.telemetry": "RusdTelemetry", "defaults": "Defaults"}
 
 
 def nest(values: dict) -> dict:

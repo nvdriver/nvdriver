@@ -23,6 +23,11 @@ struct Model {
     /// Unread elements an injected reply leaves behind it in the message
     /// queue (zeroed, so unit 0).
     trailing: u32,
+    /// Fails the copy of a reply out of its command element.
+    fail_reply_copy: bool,
+    /// With `fail_reply_copy`, also fails every queue-head read after it.
+    fail_head_after_copy: bool,
+    reply_copy_failed: bool,
 }
 
 impl Model {
@@ -36,6 +41,9 @@ impl Model {
             passes: 0,
             reply_sequence: None,
             trailing: 0,
+            fail_reply_copy: false,
+            fail_head_after_copy: false,
+            reply_copy_failed: false,
         }
     }
 
@@ -58,20 +66,32 @@ fn init_message(fields: &BTreeMap<String, u32>) -> [u8; MESSAGE_ELEMENT as usize
     message
 }
 
-/// The reply element the oracle harness writes (its `fbq_message`).
-fn reply_message(sequence: u8, reply: Reply) -> [u8; MESSAGE_ELEMENT as usize] {
-    let (_, _, number, flags, _, bad, class) = reply;
+/// Build a 64-byte MSGQ element with arbitrary size, declared length,
+/// classification bytes, sequence, flags, message number and checksum error.
+#[allow(clippy::too_many_arguments)]
+fn message_element(
+    unit: u8,
+    size: u8,
+    length: u16,
+    b5: u8,
+    b6: u8,
+    sequence: u8,
+    flags: u8,
+    number: u16,
+    bad: u16,
+) -> [u8; MESSAGE_ELEMENT as usize] {
     let mut message = [0u8; MESSAGE_ELEMENT as usize];
-    message[0] = 0x0f;
-    message[1] = 0x18;
+    message[0] = unit;
+    message[1] = size;
     message[3] = sequence;
-    message[5] = 0x0f;
-    message[6] = class;
+    message[5] = b5;
+    message[6] = b6;
+    message[0xa..0xc].copy_from_slice(&length.to_le_bytes());
+    message[0xc..0xe].copy_from_slice(&number.to_le_bytes());
     message[0x14] = sequence;
     message[0x15] = flags;
-    message[0xa..0xc].copy_from_slice(&0x14u16.to_le_bytes());
-    message[0xc..0xe].copy_from_slice(&number.to_le_bytes());
-    let total = message[..0x18]
+    let covered = ((usize::from(length) + 7) & !3).min(message.len());
+    let total = message[..covered]
         .as_chunks::<2>()
         .0
         .iter()
@@ -82,10 +102,19 @@ fn reply_message(sequence: u8, reply: Reply) -> [u8; MESSAGE_ELEMENT as usize] {
     message
 }
 
+/// The reply element the oracle harness writes (its `fbq_message`).
+fn reply_message(sequence: u8, reply: Reply) -> [u8; MESSAGE_ELEMENT as usize] {
+    let (_, _, number, flags, _, bad, class) = reply;
+    message_element(0x0f, 0x18, 0x14, 0x0f, class, sequence, flags, number, bad)
+}
+
 impl Io for Model {
     type Timeout = ();
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.fail_head_after_copy && self.reply_copy_failed && offset == LPQ_HEAD {
+            return Err(NvStatus(0x999));
+        }
         let value = *self
             .registers
             .get(&offset)
@@ -106,6 +135,10 @@ impl Io for Model {
             SURFACE + u64::from(offset),
             out.len()
         ));
+        if self.fail_reply_copy && offset < MSGQ_OFFSET {
+            self.reply_copy_failed = true;
+            return Err(NvStatus(0x40));
+        }
         out.copy_from_slice(&self.surface[offset as usize..offset as usize + out.len()]);
         Ok(())
     }
@@ -604,10 +637,12 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
     // caller receives with a shorter buffer.
     let (mut model, mut transport) = ready();
     transport.pending = Some(Pending {
-        queue: Queue::Low,
+        slot: Slot {
+            queue: Queue::Low,
+            index: 0,
+            heap_offset: 0x100,
+        },
         sequence: 5,
-        index: 0,
-        heap_offset: 0,
         bytes: 0x18,
         done: false,
     });
@@ -936,11 +971,8 @@ fn every_outstanding_cancellation_releases_its_command_memory() {
     assert_eq!(command_free(&transport), before);
 }
 
-/// The bound is the 64 sequence ids, not a table size: with every id cancelled
-/// each one still has its offset, the next request is refused before the
-/// doorbell for want of a sequence, and the late replies free the whole heap.
-#[test]
-fn all_sixty_four_sequences_can_be_cancelled_and_released() {
+/// A transport with command memory for more requests than a queue holds.
+fn roomy_transport() -> (Model, Transport) {
     let mut model = Model::new(0);
     let mut transport = Transport::default();
     let fields = BTreeMap::from([("size".to_string(), 0x1000)]);
@@ -948,28 +980,150 @@ fn all_sixty_four_sequences_can_be_cancelled_and_released() {
         .copy_from_slice(&init_message(&fields));
     assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
     model.registers.insert(MSGQ_HEAD, 1);
-    let before = command_free(&transport);
-    assert_eq!(before, 0x1000);
+    model.registers.insert(HPQ_HEAD, 0);
+    (model, transport)
+}
 
-    // `_nv028648rm` hands out 1..=63 and then 0.
-    let order = || (1..SEQUENCES).chain([0]);
-    for (nth, sequence) in order().enumerate() {
+/// Posts `count` requests on `queue` that all time out unanswered.
+fn leave_unanswered(model: &mut Model, transport: &mut Transport, queue: Queue, count: u32) {
+    for nth in 0..count {
         model.checks = vec![0x65];
         let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(
+            transport.execute_on(model, queue, &mut request),
+            Ok(TIMEOUT),
+            "request {nth}"
+        );
+        assert!(transport.last_execute_published(), "request {nth}");
+    }
+}
+
+/// `_nv013395rm`: head + 1 at the tail is a full queue. Fifteen commands the
+/// PMU has not answered fill it; the sixteenth waits at line 0x4ea, gets the
+/// 0x65 and publishes nothing: no element is written, the head stays, and
+/// its sequence and command memory are given back.
+#[test]
+fn a_full_queue_never_overwrites_an_unanswered_command() {
+    let (mut model, mut transport) = roomy_transport();
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+    let surface = model.surface.clone();
+    let (free, cancelled) = (command_free(&transport), transport.cancelled_mask);
+    assert_eq!(model.registers[&LPQ_HEAD], ELEMENTS - 1);
+
+    for _ in 0..3 {
+        model.trace.clear();
+        model.checks = vec![0, 0x65];
+        let mut request = bootstrap_request(FALCON_FECS, true);
         assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+        assert!(!transport.last_execute_published());
+        assert_eq!(model.registers[&LPQ_HEAD], ELEMENTS - 1);
+        assert!(
+            model.surface == surface,
+            "a command element was overwritten"
+        );
+        assert_eq!(
+            model.trace.join(" "),
+            "ts:0:0 r:10a804:f r:10a804:f r:10a804:f irq tc:4ea:0 irq tc:4ea:65 irq"
+        );
+        assert_eq!(command_free(&transport), free);
+        assert_eq!(transport.cancelled_mask, cancelled);
+        assert_eq!(transport.pending, None);
+        assert!(!transport.has_failed());
+    }
+    // The other queue has its own elements.
+    leave_unanswered(&mut model, &mut transport, Queue::High, 1);
+}
+
+/// A late reply during the wait for an element frees the oldest one, and the
+/// waiting command is published behind the others in the same call.
+#[test]
+fn a_late_reply_lets_a_command_waiting_on_a_full_queue_through() {
+    let (mut model, mut transport) = roomy_transport();
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+    let oldest = model.element(0).to_vec();
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(2, 1, 1, 0, 0, 0, 4), (3, 2, 2, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(model.registers[&LPQ_HEAD], 0);
+    assert_eq!(model.element(ELEMENTS - 1)[0xb], 16);
+    assert!(model.element(0) == oldest);
+    assert_eq!(transport.cancelled_offset(1), None);
+    // Element 15 is answered, but 1..=14 are not and hold the tail: full.
+    model.checks = vec![0x65];
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(TIMEOUT));
+    assert!(!transport.last_execute_published());
+}
+
+/// `_nv052001rm`: a request that finds the command memory taken by unanswered
+/// commands polls for their late replies (line 0xc3) instead of being refused
+/// unseen, so a PMU that answers again is usable again without a teardown.
+#[test]
+fn a_late_reply_frees_command_memory_for_a_waiting_request() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    leave_unanswered(&mut model, &mut transport, Queue::Low, before / 0x40);
+    assert_eq!(command_free(&transport), 0);
+    let head = model.registers[&LPQ_HEAD];
+
+    let mut rpc = hshub_update();
+    model.trace.clear();
+    model.checks = vec![0, 0x65];
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(TIMEOUT));
+    assert!(!transport.last_execute_published());
+    assert_eq!(model.trace.join(" "), "ts:0:0 irq tc:c3:0 irq tc:c3:65 irq");
+    assert_eq!(model.registers[&LPQ_HEAD], head);
+
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(2, 1, 1, 0, 0, 0, 4), (3, 2, 2, 0, 0, 0, 4)];
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(model.registers[&LPQ_HEAD], head + 1);
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert_eq!(command_free(&transport), 0x40);
+}
+
+/// `_nv013390rm` moves the tail past free elements only: a reply out of
+/// order frees its element but not the older ones in front of it.
+#[test]
+fn the_oldest_unanswered_command_holds_the_tail() {
+    let (mut model, mut transport) = roomy_transport();
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+    let mut scratch = [0u8; 0x18];
+    for sequence in 2..=15u8 {
+        inject_reply(&mut model, sequence, u16::from(sequence));
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    }
+    model.checks = vec![0x65];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(TIMEOUT));
+    assert!(!transport.last_execute_published());
+
+    inject_reply(&mut model, 1, 1);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+}
+
+/// Both queues full, with the ids wrapping past 63: every cancelled sequence
+/// keeps its own offset and element, and the late replies free all of them.
+#[test]
+fn both_full_queues_are_released_by_their_late_replies() {
+    let (mut model, mut transport) = roomy_transport();
+    let before = command_free(&transport);
+    transport.last_sequence = 50;
+    for queue in [Queue::High, Queue::Low] {
+        leave_unanswered(&mut model, &mut transport, queue, ELEMENTS - 1);
+    }
+    let order = || (51..SEQUENCES).chain(0..17);
+    assert_eq!(order().count() as u32, 2 * (ELEMENTS - 1));
+    for (nth, sequence) in order().enumerate() {
         assert_eq!(
             transport.cancelled_offset(sequence),
             Some(0x100 + 0x40 * nth as u16),
             "sequence {sequence}"
         );
     }
-    assert_eq!(transport.cancelled_mask, u64::MAX);
-    assert_eq!(command_free(&transport), 0);
-
-    let mut request = bootstrap_request(FALCON_FECS, true);
-    assert_eq!(transport.execute(&mut model, &mut request), Ok(NO_MEMORY));
-    assert!(!transport.last_execute_published());
-
     for (nth, sequence) in order().enumerate() {
         inject_reply(&mut model, sequence, nth as u16 + 1);
         let mut scratch = [0xaau8; 0x18];
@@ -977,6 +1131,62 @@ fn all_sixty_four_sequences_can_be_cancelled_and_released() {
     }
     assert_eq!(transport.cancelled_mask, 0);
     assert_eq!(command_free(&transport), before);
+    for queue in [Queue::High, Queue::Low] {
+        leave_unanswered(&mut model, &mut transport, queue, ELEMENTS - 1);
+    }
+}
+
+/// A head that is not 0 at set-up (nothing outstanding) is not a full queue.
+#[test]
+fn a_head_next_to_the_initial_tail_is_not_a_full_queue() {
+    let (mut model, mut transport) = roomy_transport();
+    model.registers.insert(LPQ_HEAD, ELEMENTS - 1);
+    leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+    assert_eq!(model.registers[&LPQ_HEAD], ELEMENTS - 2);
+    transport.shut_down();
+    assert_eq!(transport.elements, [Elements::default(); 2]);
+}
+
+/// The reader moves the message tail before it copies the reply, as the
+/// original does, so a reply whose copy fails never comes again. The request
+/// ends there: nothing stays cancelled for a reply that was already taken.
+#[test]
+fn a_reply_whose_copy_fails_still_frees_the_request() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.fail_reply_copy = true;
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Err(NvStatus(0x40)));
+    assert!(transport.last_execute_published());
+    assert_eq!(model.registers[&MSGQ_TAIL], 2);
+    assert_eq!(transport.pending, None);
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+
+    model.fail_reply_copy = false;
+    assert_eq!(
+        execute_taking(&mut model, &mut transport, before),
+        NvStatus::OK
+    );
+    let free = transport.elements[Queue::Low as usize];
+    assert_eq!((free.in_use, free.tail), (0, 2));
+}
+
+/// When giving the slot back fails too, the caller still gets the status of
+/// the copy, which failed first.
+#[test]
+fn a_failed_reply_copy_is_reported_over_a_failed_retirement() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.fail_reply_copy = true;
+    model.fail_head_after_copy = true;
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Err(NvStatus(0x40)));
+    assert!(model.reply_copy_failed);
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.elements[Queue::Low as usize].in_use, 0);
 }
 
 /// A provider failure inside the wait is an `Err` exit after the doorbell: the
@@ -1158,8 +1368,8 @@ fn a_successor_that_fails_before_the_doorbell_returns_its_command_memory() {
 }
 
 /// After the queue-head store the PMU may own the command memory: a failure
-/// from there on releases nothing, and a request for the whole heap is
-/// refused until the reply arrives.
+/// from there on releases nothing, and a request for the whole heap waits for
+/// the reply until its own timeout.
 #[test]
 fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     let (model, mut transport) = ready();
@@ -1177,9 +1387,10 @@ fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     let mut model = broken.0;
     let mut whole = hshub_update();
     let scratch = before as usize - whole.len() - 0x17;
+    model.checks = vec![0x65];
     assert_eq!(
         transport.execute_with_scratch(&mut model, Queue::Low, &mut whole, scratch),
-        Err(NOT_SUPPORTED)
+        Ok(TIMEOUT)
     );
     assert!(!transport.last_execute_published());
     assert_eq!(command_free(&transport), before - 0x40);
@@ -1197,4 +1408,479 @@ fn mark_failed_blocks_future_execute_without_consuming_command_memory() {
     assert_eq!(transport.execute(&mut model, &mut rpc), Err(INVALID_STATE));
     assert!(!transport.last_execute_published());
     assert_eq!(command_free(&transport), before);
+}
+
+/// Wraps `Model` with event delivery and optional `pmu_irq_service` register
+/// handling so tests can seed `self.message` with real events and verify both
+/// direct `receive` and gated `service` paths.
+struct EventModel {
+    inner: Model,
+    events: Vec<(Option<u32>, u8, u8)>,
+    irqstat: u32,
+    irqsclr_writes: Vec<u32>,
+}
+
+impl EventModel {
+    fn new(inner: Model) -> Self {
+        Self {
+            inner,
+            events: Vec::new(),
+            irqstat: pmu_irq_service::BIT_MESSAGE,
+            irqsclr_writes: Vec::new(),
+        }
+    }
+}
+
+impl Io for EventModel {
+    type Timeout = ();
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        match offset {
+            pmu_irq_service::IRQSTAT => Ok(self.irqstat),
+            pmu_irq_service::IRQMASK => Ok(0x387d),
+            pmu_irq_service::IRQDEST => Ok(0x1_0072),
+            pmu_irq_service::MAILBOX0 => Ok(0),
+            _ => self.inner.read32(offset),
+        }
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        match offset {
+            pmu_irq_service::IRQSCLR => {
+                self.irqsclr_writes.push(value);
+                self.irqstat &= !value;
+                Ok(())
+            }
+            pmu_irq_service::IRQSSET => {
+                self.irqstat |= value;
+                Ok(())
+            }
+            _ => self.inner.write32(offset, value),
+        }
+    }
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        self.inner.surface_read(offset, out)
+    }
+    fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        self.inner.surface_write(offset, bytes)
+    }
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        self.inner.bus_flush()
+    }
+    fn timeout_start(&mut self) -> Result<(), NvStatus> {
+        self.inner.timeout_start()
+    }
+    fn timeout_check(&mut self, timeout: &mut (), line: u32) -> Result<NvStatus, NvStatus> {
+        self.inner.timeout_check(timeout, line)
+    }
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        self.inner.interrupt_pass()
+    }
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        self.inner.init_done()
+    }
+    fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+        self.inner.gpu_section(begin)
+    }
+    fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+        self.inner.falcon_lookup(falcon)
+    }
+    fn event_time(&mut self) -> Result<u32, NvStatus> {
+        Ok(0x1010)
+    }
+    fn event(
+        &mut self,
+        handler: Option<&'static pmu_events::Handler>,
+        message: &[u8; MESSAGE_ELEMENT as usize],
+    ) -> Result<NvStatus, NvStatus> {
+        self.events
+            .push((handler.map(|h| h.function), message[5], message[6]));
+        Ok(NvStatus::OK)
+    }
+}
+
+fn enqueue_raw(model: &mut Model, raw: &[u8; MESSAGE_ELEMENT as usize]) {
+    let head = model.registers[&MSGQ_HEAD];
+    let at = (MSGQ_OFFSET + head * MESSAGE_ELEMENT) as usize;
+    model.surface[at..at + MESSAGE_ELEMENT as usize].copy_from_slice(raw);
+    model.registers.insert(MSGQ_HEAD, (head + 1) % ELEMENTS);
+}
+
+fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_status: u8) {
+    let Allocation::Allocated { offset } = transport.memory.as_mut().unwrap().allocate(0x40) else {
+        panic!("expected command memory allocation");
+    };
+    transport.elements[Queue::Low as usize].in_use |= Elements::bit(0);
+    io.inner.registers.insert(LPQ_HEAD, 1);
+    io.inner.surface[(LPQ_OFFSET + REQUEST_OFFSET + 4) as usize] = 0x00;
+    io.inner.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = fw_status;
+    transport.pending = Some(Pending {
+        slot: Slot {
+            queue: Queue::Low,
+            index: 0,
+            heap_offset: offset as u16,
+        },
+        sequence: 1,
+        bytes: 0x18,
+        done: false,
+    });
+}
+
+/// Ready transport with LPQ seq 1 and HPQ seq 2 both timed out and cancelled.
+fn two_cancelled_queues() -> (Model, Transport, u32) {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.registers.insert(HPQ_HEAD, 0);
+    model.checks = vec![0x65];
+    let mut req1 = hshub_update();
+    assert_eq!(
+        transport.execute_on(&mut model, Queue::Low, &mut req1),
+        Ok(TIMEOUT)
+    );
+    model.checks = vec![0x65];
+    let mut req2 = hshub_update();
+    assert_eq!(
+        transport.execute_on(&mut model, Queue::High, &mut req2),
+        Ok(TIMEOUT)
+    );
+    assert!(transport.cancelled_offset(1).is_some());
+    assert!(transport.cancelled_offset(2).is_some());
+    (model, transport, before)
+}
+
+#[test]
+fn truncated_reply_does_not_complete_active_or_retire_cancelled_from_stale_sequence() {
+    // 1. Active pending command: stale +0x14 from a preceding 24-byte non-reply
+    //    event must never complete an active request when the reply's copied or
+    //    declared extent stops short of bytes +0x14..=0x15.
+    for &(size, length) in &[
+        (7u8, 3u16),
+        (16, 12),
+        (20, 16),
+        (21, 17),
+        (24, 1),
+        (24, 2),
+        (24, 12),
+        (24, 16),
+        (24, 17),
+    ] {
+        let (model, mut transport) = ready();
+        let before = command_free(&transport);
+        let mut io = EventModel::new(model);
+        arm_active_lpq_pending(&mut io, &mut transport, 0x00);
+
+        let seed = message_element(0x0f, 24, 20, 0x0f, 5, 1, 0, 1, 0);
+        let truncated = message_element(0x0f, size, length, 0x0f, 4, 2, 0, 2, 0);
+        let tail_before = io.inner.registers[&MSGQ_TAIL];
+        enqueue_raw(&mut io.inner, &seed);
+        enqueue_raw(&mut io.inner, &truncated);
+
+        let mut reply_buf = [0xaau8; 0x18];
+        assert_eq!(
+            transport.receive(&mut io, &mut reply_buf),
+            Err(NOT_SUPPORTED),
+            "active size={size} length={length}"
+        );
+        // Only the seeding event was dispatched; reply-class (0xf, 4) never
+        // falls through to Io::event even when declared length < 7.
+        assert_eq!(io.events, vec![(None, 0x0f, 5)]);
+        // MSGQ_TAIL advanced past both the event and the malformed reply.
+        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
+        assert!(matches!(
+            transport.pending,
+            Some(Pending {
+                sequence: 1,
+                done: false,
+                ..
+            })
+        ));
+        assert!(reply_buf.iter().all(|&b| b == 0xaa));
+        assert!(command_free(&transport) < before);
+
+        // Subsequent valid 24-byte reply at the next slot completes cleanly.
+        let valid = message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 3, 0);
+        enqueue_raw(&mut io.inner, &valid);
+        assert_eq!(transport.receive(&mut io, &mut reply_buf), Ok(()));
+        assert!(matches!(
+            transport.pending,
+            Some(Pending {
+                sequence: 1,
+                done: true,
+                ..
+            })
+        ));
+        assert_eq!(command_free(&transport), before);
+    }
+
+    // 2. Two cancelled requests (LPQ seq 1 + HPQ seq 2): a truncated foreign
+    //    reply carrying seq 2 after an event carrying stale byte[20] = 1 must
+    //    retire NEITHER seq 1 nor seq 2; unrelated events and subsequent valid
+    //    replies then retire both cleanly and restore all command memory.
+    for &(size, length) in &[
+        (7u8, 3u16),
+        (16, 12),
+        (20, 16),
+        (21, 17),
+        (24, 1),
+        (24, 2),
+        (24, 12),
+        (24, 16),
+        (24, 17),
+    ] {
+        let (model, mut transport, before) = two_cancelled_queues();
+        let free_after_two = command_free(&transport);
+
+        let mut io = EventModel::new(model);
+        let tail_before = io.inner.registers[&MSGQ_TAIL];
+        enqueue_raw(
+            &mut io.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 5, 1, 0, 1, 0),
+        );
+        enqueue_raw(
+            &mut io.inner,
+            &message_element(0x0f, size, length, 0x0f, 4, 2, 0, 2, 0),
+        );
+        let mut scratch = [0u8; 0x20];
+        assert_eq!(
+            transport.receive(&mut io, &mut scratch),
+            Err(NOT_SUPPORTED),
+            "cancelled size={size} length={length}"
+        );
+        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
+        assert_eq!(io.events, vec![(None, 0x0f, 5)]);
+        assert!(transport.cancelled_offset(1).is_some());
+        assert!(transport.cancelled_offset(2).is_some());
+        assert_eq!(command_free(&transport), free_after_two);
+
+        // Unrelated valid event + valid replies for seq 2 then seq 1 retire cleanly.
+        enqueue_raw(
+            &mut io.inner,
+            &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 3, 0),
+        );
+        enqueue_raw(
+            &mut io.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 4, 2, 0, 4, 0),
+        );
+        assert_eq!(transport.receive(&mut io, &mut scratch), Ok(()));
+        assert_eq!(io.events, vec![(None, 0x0f, 5), (Some(43072), 0x03, 0)]);
+        assert!(transport.cancelled_offset(1).is_some());
+        assert!(transport.cancelled_offset(2).is_none());
+
+        enqueue_raw(
+            &mut io.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 5, 0),
+        );
+        assert_eq!(transport.receive(&mut io, &mut scratch), Ok(()));
+        assert_eq!(transport.cancelled_mask, 0);
+        assert_eq!(command_free(&transport), before);
+    }
+
+    // 3. Acceptance boundary: size=22/length=18, size=24/length=18, size=24/length=20
+    //    all positively cover [20..22] and retire ONLY seq 2, keeping seq 1.
+    for &(size, length) in &[(22u8, 18u16), (24, 18), (24, 20)] {
+        let (model, mut transport, _) = two_cancelled_queues();
+        let mut io = EventModel::new(model);
+        enqueue_raw(
+            &mut io.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 5, 1, 0, 1, 0),
+        );
+        enqueue_raw(
+            &mut io.inner,
+            &message_element(0x0f, size, length, 0x0f, 4, 2, 0, 2, 0),
+        );
+        let mut scratch = [0u8; 0x20];
+        assert_eq!(
+            transport.receive(&mut io, &mut scratch),
+            Ok(()),
+            "accepted boundary size={size} length={length}"
+        );
+        assert!(transport.cancelled_offset(1).is_some());
+        assert!(transport.cancelled_offset(2).is_none());
+    }
+}
+
+#[test]
+fn active_reply_flags_matrix_requires_current_coverage_and_preserves_short_copy() {
+    for (prev_flags, cur_flags) in [(2u8, 0u8), (0u8, 2u8)] {
+        for size in [20u8, 21, 22, 24] {
+            for length in [12u16, 16, 17, 18, 20] {
+                let (model, mut transport) = ready();
+                let before = command_free(&transport);
+                let mut io = EventModel::new(model);
+                // Firmware wrote status byte 1 (0x56) into the LPQ command element.
+                arm_active_lpq_pending(&mut io, &mut transport, 0x01);
+
+                let tail_before = io.inner.registers[&MSGQ_TAIL];
+                enqueue_raw(
+                    &mut io.inner,
+                    &message_element(0x0f, 24, 20, 0x0f, 5, 1, prev_flags, 1, 0),
+                );
+                enqueue_raw(
+                    &mut io.inner,
+                    &message_element(0x0f, size, length, 0x0f, 4, 1, cur_flags, 2, 0),
+                );
+
+                let mut reply_buf = [0xaau8; 0x18];
+                reply_buf[5] = 0xbb;
+                let original = reply_buf;
+                let res = transport.receive(&mut io, &mut reply_buf);
+                let declared = usize::from(length) + 4;
+                let taken = usize::from(size).max(4);
+                if declared > taken || declared < 22 {
+                    assert_eq!(
+                        res,
+                        Err(NOT_SUPPORTED),
+                        "{prev_flags}->{cur_flags} {size}/{length}"
+                    );
+                    assert_eq!(reply_buf, original);
+                    assert!(matches!(
+                        transport.pending,
+                        Some(Pending { done: false, .. })
+                    ));
+                    if declared > taken {
+                        // The tail stays on the malformed reply.
+                        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 1) % ELEMENTS);
+                    } else {
+                        // The tail advances without reading stale prev_flags.
+                        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
+                        assert!(command_free(&transport) < before);
+                    }
+                } else {
+                    // Positive coverage of [20..22]: uses CURRENT cur_flags only.
+                    assert_eq!(res, Ok(()), "{prev_flags}->{cur_flags} {size}/{length}");
+                    assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
+                    assert!(matches!(
+                        transport.pending,
+                        Some(Pending { done: true, .. })
+                    ));
+                    assert_eq!(command_free(&transport), before);
+                    if cur_flags & 2 != 0 {
+                        // Genuine flags&2 private 16-byte copy keeps caller bytes.
+                        assert_eq!(reply_buf, original);
+                    } else {
+                        // Full copy overwrites caller buffer with firmware status byte 1.
+                        assert_eq!(reply_buf[5], 0x01);
+                        assert_eq!(firmware_status(reply_buf[5]), NvStatus(0x56));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn retained_reply_short_frames_refuse_without_irqsclr_and_controls_preserve_policy() {
+    let gate = pmu_irq_service::Gate::running(pmu_irq_service::STATE_INIT_DONE);
+
+    let service_after_reply = |second: &[u8; MESSAGE_ELEMENT as usize]| {
+        let (model, mut transport) = ready();
+        let mut io = EventModel::new(model);
+        arm_active_lpq_pending(&mut io, &mut transport, 0x00);
+
+        let tail_before = io.inner.registers[&MSGQ_TAIL];
+        enqueue_raw(
+            &mut io.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 1, 0),
+        );
+        enqueue_raw(&mut io.inner, second);
+        let mut reply_buf = [0u8; 0x18];
+        let result = pmu_irq_service::service(&mut io, &mut transport, &gate, &mut reply_buf);
+        assert_eq!(io.inner.registers[&MSGQ_TAIL], (tail_before + 2) % ELEMENTS);
+        (io, result)
+    };
+
+    // 1. Gated service: valid seq 1 reply followed in the same pass by size
+    //    4/0, 5/1, or 6/2 (b5=0x0f) keeps retained reply class (0x0f, 4) and
+    //    must refuse with NOT_SUPPORTED after advancing MSGQ_TAIL, with ZERO
+    //    synthetic events and ZERO IRQSCLR writes.
+    for &(size, length, b5) in &[(4u8, 0u16, 0x03u8), (5, 1, 0x03), (6, 2, 0x0f)] {
+        let (io, result) =
+            service_after_reply(&message_element(0x03, size, length, b5, 0, 0, 0, 2, 0));
+        assert_eq!(
+            result,
+            Err(NOT_SUPPORTED),
+            "gated post-reply size={size}/{length}"
+        );
+        assert!(io.events.is_empty());
+        assert!(io.irqsclr_writes.is_empty());
+    }
+
+    // 2. Gated service controls: valid seq 1 reply followed by a real non-reply
+    //    event (7/3 b5=0x0f b6=0, 24/20 b5=0x0f b6=0, or 6/2 b5=3) overwrites
+    //    the retained class, dispatches as event, and writes IRQSCLR = BIT_MESSAGE.
+    for &(size, length, b5, b6) in &[(7u8, 3u16, 0x0fu8, 0u8), (24, 20, 0x0f, 0), (6, 2, 0x03, 0)] {
+        let (io, result) =
+            service_after_reply(&message_element(0x03, size, length, b5, b6, 0, 0, 2, 0));
+        assert!(result.is_ok(), "gated control size={size}/{length}");
+        assert_eq!(io.events.len(), 1);
+        assert_eq!(io.irqsclr_writes, vec![pmu_irq_service::BIT_MESSAGE]);
+    }
+
+    // 3. Re-cancelled seq 1 after a prior real reply: size 4/0, 5/1, 6/2 (b5=0x0f)
+    //    never retires seq 1 and emits no synthetic event.
+    for &(size, length, b5) in &[(4u8, 0u16, 0x03u8), (5, 1, 0x03), (6, 2, 0x0f)] {
+        let (model, mut transport) = ready();
+        let mut io = EventModel::new(model);
+        let mut rpc = hshub_update();
+        io.inner.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+        assert_eq!(transport.execute(&mut io, &mut rpc), Ok(NvStatus::OK));
+
+        transport.last_sequence = 0;
+        io.inner.replies.clear();
+        io.inner.checks = vec![0x65];
+        let mut rpc2 = hshub_update();
+        assert_eq!(transport.execute(&mut io, &mut rpc2), Ok(TIMEOUT));
+        assert!(transport.cancelled_offset(1).is_some());
+
+        enqueue_raw(
+            &mut io.inner,
+            &message_element(0x03, size, length, b5, 0, 0, 0, 2, 0),
+        );
+        let mut scratch = [0u8; 0x20];
+        assert_eq!(
+            transport.receive(&mut io, &mut scratch),
+            Err(NOT_SUPPORTED),
+            "post-reply short size={size}/{length}"
+        );
+        assert!(io.events.is_empty());
+        assert!(transport.cancelled_offset(1).is_some());
+    }
+
+    // 4. Header-only (size=4, length=0) after a non-reply event stays accepted
+    //    as an event and writes IRQSCLR.
+    let (model, mut transport) = ready();
+    let mut io = EventModel::new(model);
+    enqueue_raw(
+        &mut io.inner,
+        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 1, 0),
+    );
+    enqueue_raw(
+        &mut io.inner,
+        &message_element(0x03, 4, 0, 0x0f, 4, 0, 0, 2, 0),
+    );
+    let mut scratch = [0u8; 0x18];
+    assert!(pmu_irq_service::service(&mut io, &mut transport, &gate, &mut scratch).is_ok());
+    assert_eq!(io.events.len(), 2);
+    assert_eq!(io.irqsclr_writes, vec![pmu_irq_service::BIT_MESSAGE]);
+
+    // 5. Valid 24-byte reply with irregular checksum and message number still
+    //    increments `irregular_messages` and retires cleanly (policy unchanged).
+    let (mut model, mut transport, before) = timed_out_transport();
+    let irregular = message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 99, 1);
+    enqueue_raw(&mut model, &irregular);
+    let mut scratch = [0xaau8; 0x18];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.irregular_messages, 1);
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+
+    // 6. Valid short-length event (size=24, length=1, b5=3, b6=0) still
+    //    dispatches to its event handler cleanly.
+    let (model, mut transport) = ready();
+    let mut io = EventModel::new(model);
+    enqueue_raw(
+        &mut io.inner,
+        &message_element(0x03, 24, 1, 0x03, 0, 0, 0, 1, 0),
+    );
+    let mut scratch = [0u8; 0x18];
+    assert_eq!(transport.receive(&mut io, &mut scratch), Ok(()));
+    assert_eq!(io.events, vec![(Some(43072), 0x03, 0)]);
 }

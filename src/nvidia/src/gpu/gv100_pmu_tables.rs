@@ -74,6 +74,96 @@ pub const GROUPS: [Group; 9] = [
     },
 ];
 
+/// A CLK_PROG 1.0 MASTER_RATIO entry and its ROM-backed slave records.
+#[derive(Debug)]
+pub struct ClkProgMasterRatio<'a> {
+    /// Source selector from flags[6:4] (PLL, ONE_SRC, NAFLL = 0, 1, 2).
+    pub source: u8,
+    pub max_mhz: u16,
+    slaves: &'a [u8],
+    slave_size: usize,
+}
+
+impl ClkProgMasterRatio<'_> {
+    /// Stock 580.178.04 `_nv013018rm`/`_nv013019rm` unpack each `1b1w` slave record,
+    /// retaining `record[0]` (domain index) and the low byte `record[1]` (ratio percent,
+    /// ignoring `record[2]`); `_nv012735rm`/`_nv012738rm` scan from index 0 and take the
+    /// first matching domain.
+    pub fn slave_ratio_percent(&self, domain: u8) -> Option<u8> {
+        self.slaves
+            .chunks_exact(self.slave_size)
+            .find(|record| record[0] == domain)
+            .map(|record| record[1])
+    }
+}
+
+/// Decode one CLK_PROG 1.0 MASTER_RATIO program by its zero-based index using the BIT 'C'
+/// v2 clock programming pointer (`_nv059981rm` -> `_nv000187rm` -> `_nv013018rm`).
+///
+/// In @h4rm0n1c's nine-ROM GV100 corpus (#1316), program 4 is a 1912 MHz NAFLL master with
+/// XBAR/SYS/NVD ratios of 95/93/90 percent across SKUs. In stock 580.178.04 `_nv013018rm`
+/// (and `_nv013019rm` for shared fields), `flags[3:0]` is the entry type (`0` =
+/// MASTER_RATIO), `flags[6:4]` is the clock source (`0..=2`), `flags[7]` is `bOCOVEnabled`
+/// (valid `0` or `1`, masked out of `source`), base `max_mhz` is the full `u16` (only
+/// `MASTER_TABLE` slave MHz is masked with `0x3fff`), and header bounds require
+/// `version == 0x10`, `header >= 8`, `entry >= 5`, `slave >= 3`, `vf >= 2`, `vfs <= 3`.
+pub fn parse_clk_prog_master_ratio(
+    rom: &[u8],
+    bit: u32,
+    base: u32,
+    expansion: u32,
+    index: usize,
+) -> Option<ClkProgMasterRatio<'_>> {
+    use crate::gpu::rom_bit::{self, BitClockPtrs, BitTokenId};
+
+    if !rom_bit::is_valid_bit_header_at(rom, bit as usize) {
+        return None;
+    }
+    let token = rom_bit::find_bit_token(rom, bit, BitTokenId::Clock).ok()??;
+    let BitClockPtrs::V2 {
+        clock_programming_ptr,
+        ..
+    } = rom_bit::parse_bit_clock_ptrs(rom, &token).ok()?
+    else {
+        return None;
+    };
+    if clock_programming_ptr == 0 {
+        return None;
+    }
+    let start = pmu_rom_offset(rom.len(), clock_programming_ptr, base, expansion)?;
+    let table = rom.get(start..)?;
+    let &[version, header, entry, count, slave, slaves, vf, vfs] = table.first_chunk()?;
+    if version != 0x10 || header < 8 || entry < 5 || slave < 3 || vf < 2 || vfs > 3 {
+        return None;
+    }
+    let slave_size = usize::from(slave);
+    let slave_bytes = slave_size * usize::from(slaves);
+    let stride = usize::from(entry) + slave_bytes + usize::from(vf) * usize::from(vfs);
+    let record =
+        rom_bit::table_entry_offset(table.len(), 0, header.into(), stride, count.into(), index)?;
+    let flags = table[record];
+    let source = (flags >> 4) & 7;
+    if flags & 0xf != 0 || source > 2 {
+        return None;
+    }
+    let first_slave = record + usize::from(entry);
+    Some(ClkProgMasterRatio {
+        source,
+        max_mhz: crate::le::idx::u16(table, record + 1),
+        slaves: &table[first_slave..first_slave + slave_bytes],
+        slave_size,
+    })
+}
+
+fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32) -> Option<usize> {
+    let p = if pointer <= base {
+        pointer
+    } else {
+        pointer.checked_add(expansion)?
+    } as usize;
+    (p < len).then_some(p)
+}
+
 /// A VBIOS image with its BIT 'P' (v2) data located.
 #[derive(Clone, Copy)]
 pub struct Vbios<'a> {
@@ -132,13 +222,7 @@ impl<'a> Vbios<'a> {
         ]))
     }
     fn remap(&self, pointer: u32) -> Option<usize> {
-        let p = if pointer <= self.base {
-            pointer
-        } else {
-            pointer.checked_add(self.expansion)?
-        };
-        let p = p as usize;
-        (p < self.rom.len()).then_some(p)
+        pmu_rom_offset(self.rom.len(), pointer, self.base, self.expansion)
     }
     /// BIT 'P' table pointer at `slot` (byte offset into the 'P' data). A slot outside
     /// the token's declared data size is absent, not read from whatever follows it.

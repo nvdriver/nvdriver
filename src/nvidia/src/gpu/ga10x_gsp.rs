@@ -97,6 +97,33 @@ pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32
     v >> 20 != 0xbad && v & 1 != 0
 }
 
+/// Whether `family` is an integrated `ZERO_FB` Blackwell SoC (`GB10B`/`GB20B`/`GB20C`,
+/// `open-gpu-kernel-modules` `g_gpu_nvoc.c` `PDB_PROP_GPU_ZERO_FB = NV_TRUE`) that operates
+/// with coherent system memory when no dedicated VRAM (`raw_fb_mb == 0`) is present.
+pub const fn is_zero_fb_family(family: GspFirmwareChipFamily) -> bool {
+    matches!(
+        family,
+        GspFirmwareChipFamily::Gb10y | GspFirmwareChipFamily::Gb20y
+    )
+}
+
+/// Whether GR context buffer `buf_id` (`NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*`) lives in
+/// coherent system memory: always for `FECS_EVENT` (`9`), and for every buffer on `ZERO_FB`
+/// (`GB10B`/`GB20B`) so MMU V3 maps it with `PCF` bit 0 (`uncached` / volatile sysmem).
+pub const fn gr_ctx_buf_in_sysmem(zero_fb: bool, buf_id: u16) -> bool {
+    zero_fb || buf_id == 9
+}
+
+/// `NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY.physAttr` for a GR context buffer: `5` for
+/// coherent system memory (uncached), `4` for local VRAM.
+pub const fn gr_ctx_promote_phys_attr(in_sysmem: bool) -> u32 {
+    if in_sysmem {
+        5
+    } else {
+        4
+    }
+}
+
 /// Why a firmware image, the VBIOS or a GSP-RM message was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -897,6 +924,7 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 pub enum VfTlbInvalidate {
     AllPdbs,
     VideoPdb(u64),
+    SysmemPdb(u64),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
@@ -913,21 +941,23 @@ impl VfTlbInvalidate {
     ) -> core::result::Result<(), E> {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
+        const PDB_APERTURE_SYS_MEM: u32 = 1 << 1;
         const TRIGGER_ALL_VA: u32 = 0x8000_0001;
         const ALL_PDBS: u32 = 1 << 1;
         const HUBTLB_ONLY: u32 = 1 << 2;
         const NON_LINK_TLBS: u32 = 2 << 15;
 
-        let (pdb, command) = match self {
-            Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
-            Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
-            Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
-            Self::AmpereBar1(pdb) => (Some(pdb), TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
+        let (pdb, aperture_bit, command) = match self {
+            Self::AllPdbs => (None, 0, TRIGGER_ALL_VA | ALL_PDBS),
+            Self::VideoPdb(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA),
+            Self::SysmemPdb(pdb) => (Some(pdb), PDB_APERTURE_SYS_MEM, TRIGGER_ALL_VA),
+            Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
+            Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
         wait()?;
         if let Some(pdb) = pdb {
-            // ADDR starts at bit 4, with VRAM aperture (bit 1) clear.
-            write(PDB, ((pdb >> 12) as u32) << 4);
+            // ADDR starts at bit 4; APERTURE (bit 1) is 0 for VID_MEM and 1 for SYS_MEM (`dev_vm.h:121-124`).
+            write(PDB, (((pdb >> 12) as u32) << 4) | aperture_bit);
             write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff);
         }
         write(VF_MMU_INVALIDATE, command);
@@ -3034,6 +3064,11 @@ pub trait V3Tables {
     fn wr64(&mut self, pa: u64, v: u64);
     /// A zeroed 4 KiB table; `None` when there is no room.
     fn alloc_table(&mut self) -> Option<u64>;
+    /// `true` when page directory/table allocations reside in local VRAM (`PDE_APERTURE_VIDEO_MEMORY`),
+    /// `false` on `ZERO_FB` SoC GPUs where tables reside in coherent system memory.
+    fn tables_in_vidmem(&self) -> bool {
+        true
+    }
 }
 
 /// `va`'s entry in each MMU version 3 directory from the root down, as byte offsets: PD4 (VA 56), PD3 (55:47),
@@ -3079,9 +3114,10 @@ fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize
         // the new 4 KiB page table.
         t.wr64(t_pa + off - 8, 0);
     }
+    let vidmem = t.tables_in_vidmem();
     t.wr64(
         t_pa + off,
-        mmu_v3::make_single_pde(Some((child, true)), false),
+        mmu_v3::make_single_pde(Some((child, vidmem)), false),
     );
     Some(child)
 }
@@ -3099,6 +3135,7 @@ pub fn v3_set_4k<T: V3Tables>(
     mut entry: impl FnMut(u64, u64) -> u64,
 ) -> core::result::Result<(), u64> {
     use crate::uvm::mmu_v3;
+    let vidmem = t.tables_in_vidmem();
     let mut pt_for = (u64::MAX, None);
     for i in 0..n {
         let cur = va + (i << 12);
@@ -3118,7 +3155,7 @@ pub fn v3_set_4k<T: V3Tables>(
                         let child = t.alloc_table().ok_or(i)?;
                         t.wr64(
                             t_pa + off,
-                            mmu_v3::make_single_pde(Some((child, true)), false),
+                            mmu_v3::make_single_pde(Some((child, vidmem)), false),
                         );
                         Some(child)
                     }
@@ -3145,6 +3182,7 @@ fn v3_ensure_dir<T: V3Tables>(
     target_depth: usize,
 ) -> core::result::Result<Option<u64>, ()> {
     use crate::uvm::mmu_v3;
+    let vidmem = t.tables_in_vidmem();
     let dirs = v3_dirs(va);
     let mut table = root;
     for &off in &dirs[..target_depth] {
@@ -3157,7 +3195,7 @@ fn v3_ensure_dir<T: V3Tables>(
             let child = t.alloc_table().ok_or(())?;
             t.wr64(
                 table + off,
-                mmu_v3::make_single_pde(Some((child, true)), false),
+                mmu_v3::make_single_pde(Some((child, vidmem)), false),
             );
             table = child;
         }
@@ -3397,10 +3435,11 @@ pub const fn pci_config_mirror_for_family(
         | GspFirmwareChipFamily::Ga100
         | GspFirmwareChipFamily::Ga10x
         | GspFirmwareChipFamily::Ad10x => (0x08_8000, 0x1000),
-        GspFirmwareChipFamily::Gh100 | GspFirmwareChipFamily::Gb20x => (0x09_2000, 0x1000),
+        GspFirmwareChipFamily::Gh100
+        | GspFirmwareChipFamily::Gb20x
+        | GspFirmwareChipFamily::Gb20y => (0x09_2000, 0x1000),
         GspFirmwareChipFamily::Gb10x
         | GspFirmwareChipFamily::Gb10y
-        | GspFirmwareChipFamily::Gb20y
         | GspFirmwareChipFamily::Null => (0, 0),
     }
 }
@@ -3856,6 +3895,13 @@ pub fn decode_gid_uuid(length: usize, data: &[u8]) -> Option<[u8; 16]> {
 }
 
 pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
+    parse_static_info_for_zero_fb(b, false)
+}
+
+/// Like [`parse_static_info`], but allows `fb_length == 0` with zero unprotected FB regions
+/// on `ZERO_FB` Blackwell SoCs (`GB10B`/`GB20B`/`GB20C`), where internal allocations live in
+/// coherent system memory instead of a discrete VRAM heap.
+pub fn parse_static_info_for_zero_fb(b: &[u8], zero_fb_allowed: bool) -> Result<StaticInfo> {
     use static_info::*;
     span(b, 0, BYTES)?;
     let mut s = StaticInfo {
@@ -3903,7 +3949,7 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
             s.heap_limit = limit - reserved;
         }
     }
-    if best == 0 {
+    if best == 0 && !(zero_fb_allowed && s.fb_length == 0) {
         return Err(Error::NotFound);
     }
     Ok(s)
@@ -3973,6 +4019,21 @@ pub const fn post_power_state_callback_arg(aux_power_state: u32) -> u32 {
 pub const fn jt_sbios_caps_enabled(jt_caps: u32) -> bool {
     let rev = (jt_caps >> 20) & 0xfff;
     (jt_caps & 1) != 0 && (rev == 0x103 || rev == 0x200)
+}
+
+/// `NV2080_NOTIFIERS_HOTPLUG` (`cl2080_notification.h`).
+pub const NV2080_NOTIFIERS_HOTPLUG: u32 = 1;
+
+/// The first two little-endian words of `eventData[]` (`+0x1d`, `eventDataSize` bytes at `+0x18`) in an
+/// `rpc_post_event_v17_00` payload, zero-padded, and how many of them arrived.
+pub fn posted_event_words(p: &[u8]) -> ([u32; 2], u8) {
+    let size = rd32(p, 0x18).unwrap_or(0) as usize;
+    let len = size.min(p.len().saturating_sub(0x1d)).min(8);
+    let mut words = [0u32; 2];
+    for i in 0..len {
+        words[i / 4] |= u32::from(p[0x1d + i]) << (8 * (i % 4));
+    }
+    (words, len.div_ceil(4) as u8)
 }
 
 /// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`ctrl2080internal.h:1480`).
@@ -4183,6 +4244,21 @@ pub fn write_vram_notification_ordered<E>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn posted_event_words_are_bounded_by_message_and_size() {
+        let words = |size: u32, data: &[u8]| {
+            let mut p = std::vec![0u8; 0x1d];
+            super::wr32(&mut p, 0x18, size).unwrap();
+            p.extend_from_slice(data);
+            super::posted_event_words(&p)
+        };
+        assert_eq!(words(4, &[0, 0, 0x40, 0]), ([0x40_0000, 0], 1));
+        assert_eq!(words(64, &[1, 0, 0, 0, 2, 0, 0, 0, 3]), ([1, 2], 2));
+        assert_eq!(words(3, &[1, 0, 0, 0xff, 2]), ([1, 0], 1));
+        assert_eq!(words(8, &[]), ([0, 0], 0));
+        assert_eq!(super::posted_event_words(&[]), ([0, 0], 0));
+    }
+
     #[test]
     fn ga10x_events_take_msix_then_msi_then_intx() {
         // GA100 (81:00.0) has only MSI-X (Count=6): an MSI-only request gives -EINVAL ("events off"), so the
@@ -4454,6 +4530,146 @@ mod tests {
             // a PRI error with bit 0 set is not fused off
             assert!(!display_fused_off(f, fuse(0x82_0c04, 0xbadf_1101)), "{f:?}");
         }
+    }
+
+    #[test]
+    fn zero_fb_family_crashcat_wpr2_and_uncached_gr_ctx_attrs() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_boot::{
+            calculate_wpr_heap_size, init_wpr_meta_gb10b, wpr_params_for_profile, Gh100WprInputs,
+        };
+        use crate::uvm::mmu_v3;
+        use GspFirmwareChipFamily::*;
+
+        assert!(is_zero_fb_family(Gb10y));
+        assert!(is_zero_fb_family(Gb20y));
+        for f in [Tu10x, Tu11x, Ga100, Ga10x, Ad10x, Gh100, Gb10x, Gb20x, Null] {
+            assert!(!is_zero_fb_family(f), "{f:?}");
+        }
+
+        // ZERO_FB (fb_size = 0) computes valid WPR2 heap size and wires the 4096 B CrashCat buffer.
+        let profile = BootId::decode(0x1bb0_00a1, 0x1bba_1000)
+            .profile()
+            .expect("GB20B profile");
+        let wp = wpr_params_for_profile(&profile, false);
+        let heap = calculate_wpr_heap_size(
+            0,
+            0,
+            wp.heap_min_mb,
+            wp.heap_max_mb,
+            wp.heap_max_mb,
+            wp.heap_extra_bytes,
+            0,
+        );
+        assert!(heap >= (u64::from(wp.heap_min_mb) << 20));
+        let wpr = init_wpr_meta_gb10b(&Gh100WprInputs {
+            pmu_reserved_size: wp.pmu_reserved_size as u32,
+            sysmem_addr_of_radix3_elf: 0x1_0000_0000,
+            size_of_radix3_elf: 0x200_0000,
+            sysmem_addr_of_bootloader: 0x1_0200_0000,
+            size_of_bootloader: 0x6000,
+            bootloader_code_offset: 0x1800,
+            bootloader_data_offset: 0x800,
+            bootloader_manifest_offset: 0,
+            sysmem_addr_of_signature: 0x1_0300_0000,
+            size_of_signature: 0x1000,
+            non_wpr_heap_size: wp.non_wpr_heap_size,
+            gsp_fw_heap_size: heap,
+            frts_size: wp.frts_size,
+            vf_partition_count: 0,
+            sysmem_addr_of_crash_report: 0x2_0000_1000,
+            size_of_crash_report: GSP_PAGE as u32,
+            sriov_enabled: false,
+        });
+        assert_eq!(wpr.sysmem_addr_of_crash_report, 0x2_0000_1000);
+        assert_eq!(wpr.size_of_crash_report, GSP_PAGE as u32);
+        assert_eq!(wpr.vga_workspace_size, 0);
+        assert_eq!(wpr.pmu_reserved_size, 0);
+        assert_eq!(wpr.non_wpr_heap_size, 0);
+
+        // GR context buffer aperture + PROMOTE_CTX physAttr + MMU V3 uncached PCF bit 0.
+        for id in [0u16, 1, 2, 3, 4, 5, 6, 10, 11] {
+            assert!(!gr_ctx_buf_in_sysmem(false, id));
+            assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(false, id)), 4);
+            assert!(gr_ctx_buf_in_sysmem(true, id));
+            assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(true, id)), 5);
+            let pte =
+                mmu_v3::make_rm_pte(0x4000_0000, gr_ctx_buf_in_sysmem(true, id), 0, true, false);
+            assert_eq!((pte >> 1) & 3, 2); // aperture = coherent sysmem
+            assert_ne!((pte >> 3) & 0x1, 0); // NV_MMU_VER3_PTE_PCF bit 0 = uncached
+        }
+        assert!(gr_ctx_buf_in_sysmem(false, 9));
+        assert_eq!(gr_ctx_promote_phys_attr(gr_ctx_buf_in_sysmem(false, 9)), 5);
+
+        // GB20C (`boot42 = 0x1bc0_00a1`) resolves to `Gb20y` (`ZERO_FB`), while GB202 stays `Gb20x`.
+        let gb20c = BootId::decode(0x1bc0_00a1, 0x1bc0_00a1);
+        let gb20c_fam = GspFirmwareChipFamily::from_boot_id(&gb20c);
+        assert_eq!(gb20c_fam, Gb20y);
+        assert!(is_zero_fb_family(gb20c_fam));
+        let gb20c_wp = wpr_params_for_profile(&gb20c.profile().expect("GB20C profile"), false);
+        assert_eq!(
+            (
+                gb20c_wp.frts_size,
+                gb20c_wp.non_wpr_heap_size,
+                gb20c_wp.pmu_reserved_size
+            ),
+            (0, 0, 0)
+        );
+        let gb202 = BootId::decode(0x1b20_00a1, 0x1b20_00a1);
+        let gb202_fam = GspFirmwareChipFamily::from_boot_id(&gb202);
+        assert_eq!(gb202_fam, Gb20x);
+        assert!(!is_zero_fb_family(gb202_fam));
+
+        // VfTlbInvalidate::SysmemPdb sets bit 1 (`APERTURE_SYS_MEM`) while VideoPdb leaves it clear.
+        let mut sys_writes = Vec::new();
+        VfTlbInvalidate::SysmemPdb(0x1_2345_6000)
+            .issue(|| Ok::<(), ()>(()), |r, v| sys_writes.push((r, v)))
+            .unwrap();
+        assert_eq!(sys_writes[0].0, 0xb8_30a0);
+        assert_eq!(sys_writes[0].1 & 0x2, 0x2);
+        let mut vid_writes = Vec::new();
+        VfTlbInvalidate::VideoPdb(0x1_2345_6000)
+            .issue(|| Ok::<(), ()>(()), |r, v| vid_writes.push((r, v)))
+            .unwrap();
+        assert_eq!(vid_writes[0].0, 0xb8_30a0);
+        assert_eq!(vid_writes[0].1 & 0x2, 0);
+
+        // MMU v3 `V3Tables` with `tables_in_vidmem() == false` emits coherent-sysmem PDEs.
+        struct SysV3Mem {
+            next: u64,
+            words: std::collections::BTreeMap<u64, u64>,
+        }
+        impl V3Tables for SysV3Mem {
+            fn rd64(&self, pa: u64) -> u64 {
+                *self.words.get(&pa).unwrap_or(&0)
+            }
+            fn wr64(&mut self, pa: u64, v: u64) {
+                self.words.insert(pa, v);
+            }
+            fn alloc_table(&mut self) -> Option<u64> {
+                let pa = self.next;
+                self.next += 0x1000;
+                Some(pa)
+            }
+            fn tables_in_vidmem(&self) -> bool {
+                false
+            }
+        }
+        let mut sys_mem = SysV3Mem {
+            next: 0x2000_0000,
+            words: std::collections::BTreeMap::new(),
+        };
+        let root = sys_mem.alloc_table().unwrap();
+        v3_set_4k(&mut sys_mem, root, 0x1000_0000, 1, true, |_, _| {
+            mmu_v3::make_rm_pte(0x8000_0000, true, 0, false, false)
+        })
+        .unwrap();
+        let pd4_entry = sys_mem.rd64(root);
+        assert_eq!(
+            pd4_entry & mmu_v3::PDE_APERTURE_SYSTEM_NON_COHERENT_MEMORY,
+            mmu_v3::PDE_APERTURE_SYSTEM_COHERENT_MEMORY
+        );
+        assert!(mmu_v3::pde_child(pd4_entry).is_some());
     }
 
     #[test]
@@ -5126,6 +5342,24 @@ mod tests {
         assert_eq!(
             pci_config_mirror_for_family(GspFirmwareChipFamily::Gb20x),
             (0x09_2000, 0x1000)
+        );
+        assert_eq!(
+            pci_config_mirror_for_family(GspFirmwareChipFamily::Gb20y),
+            (0x09_2000, 0x1000)
+        );
+
+        let zero_fb_buf = vec![0u8; static_info::BYTES];
+        assert_eq!(parse_static_info(&zero_fb_buf), Err(Error::NotFound));
+        let zero_fb = parse_static_info_for_zero_fb(&zero_fb_buf, true).unwrap();
+        assert_eq!(zero_fb.fb_length, 0);
+        assert_eq!(zero_fb.heap_base, 0);
+        assert_eq!(zero_fb.heap_limit, 0);
+        // Negative control: nonzero fb_length with zero unprotected regions is still rejected.
+        let mut bad_fb = vec![0u8; static_info::BYTES];
+        wr64(&mut bad_fb, static_info::FB_LENGTH, 16u64 << 30).unwrap();
+        assert_eq!(
+            parse_static_info_for_zero_fb(&bad_fb, true),
+            Err(Error::NotFound)
         );
 
         let ga100 = fb_layout_for_family(40960, 1, false).unwrap();

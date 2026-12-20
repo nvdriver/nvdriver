@@ -4077,7 +4077,7 @@ impl Backend for KernelUvmBackend {
         if has_pending_unmap_overlap(tree.owner, va, resource.size) {
             return Ok(status::BUSY_RETRY);
         }
-        // bit 63 of a GA10x resource address marks system memory (the FECS event buffer)
+        // Bit 63 marks system memory (FECS events and all ZERO_FB GR buffers).
         let (descriptor, video) = (
             resource.descriptor & !(1u64 << 63),
             resource.descriptor >> 63 == 0,

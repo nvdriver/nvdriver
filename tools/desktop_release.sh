@@ -702,7 +702,8 @@ nv_rs_grub_loader_cmdline() { # nv_rs_grub_loader_cmdline WORD...
 # argument and one around the value are dropped) up to the first bare --, after which they belong to init
 # (parse_args, kernel/params.c).
 nv_rs_kernel_params() { # nv_rs_kernel_params CMDLINE
-    local LC_ALL=C s="$1" n p=0 i c start quoted inq equals arg cut vs param value has_value sp=$' \t\n\v\f\r\xa0'
+    local LC_ALL=C s="$1" n p=0 i c start quoted inq equals arg cut vs param value has_value sp
+    printf -v sp ' \t\n\v\f\r\240'
     NV_RS_KERNEL_PARAM_NAMES=()
     NV_RS_KERNEL_PARAM_VALUES=()
     NV_RS_KERNEL_PARAM_HAS_VALUE=()
@@ -989,4 +990,646 @@ nv_rs_sign_modules() { # nv_rs_sign_modules REPO_ROOT KO...
         optional=1
     fi
     NV_RS_SIGN_OPTIONAL="${optional}" bash "${root}/tools/sign_modules.sh" "$@"
+}
+
+# Unsigned 32-bit decimal check (0..4294967295) without Bash 64-bit wraparound or octal parsing.
+nv_rs_is_u32_dec() {
+    local v="$1"
+    local LC_ALL=C
+    [[ "$v" =~ ^[0-9]+$ ]] || return 1
+    v="${v#"${v%%[!0]*}"}"
+    [ -n "$v" ] || return 0
+    [ "${#v}" -lt 10 ] && return 0
+    [ "${#v}" -eq 10 ] && [[ ! "$v" > "4294967295" ]]
+}
+
+# Parses an unsigned 32-bit integer in Linux kstrtouint(val, 0, ...) format (optional leading '+',
+# decimal, 0-octal, or 0x-hex) without Bash 64-bit wraparound and prints its canonical decimal value.
+nv_rs_parse_u32_any() {
+    local v="$1" body
+    local LC_ALL=C
+    v="${v#+}"
+    [ -n "$v" ] || return 1
+    if [[ "$v" =~ ^0[xX] ]]; then
+        [[ "$v" =~ ^0[xX][0-9a-fA-F]+$ ]] || return 1
+        body="${v:2}"
+        body="${body#"${body%%[!0]*}"}"
+        if [ -z "$body" ]; then
+            printf '0\n'
+            return 0
+        fi
+        [ "${#body}" -le 8 ] || return 1
+        printf '%u\n' "$(( 16#$body ))"
+        return 0
+    fi
+    if [[ "$v" =~ ^0. ]]; then
+        # Once octal syntax is selected (leading '0' followed by more characters), reject
+        # non-octal digits such as '08' instead of falling back to decimal.
+        [[ "$v" =~ ^0[0-7]+$ ]] || return 1
+        body="${v#"${v%%[!0]*}"}"
+        if [ -z "$body" ]; then
+            printf '0\n'
+            return 0
+        fi
+        if [ "${#body}" -lt 11 ] || { [ "${#body}" -eq 11 ] && [[ ! "$body" > "37777777777" ]]; }; then
+            printf '%u\n' "$(( 8#$body ))"
+            return 0
+        fi
+        return 1
+    fi
+    nv_rs_is_u32_dec "$v" || return 1
+    printf '%u\n' "$(( 10#$v ))"
+}
+
+# Splits a modprobe options line into whitespace-separated tokens while keeping single- or
+# double-quoted values intact as single tokens. Fails closed (returns 1) on an unclosed quote.
+nv_rs_split_option_tokens() {
+    local line="$1"
+    local i=0 len=${#line} ch quote="" tok=""
+    NV_RS_OPT_TOKENS=()
+    while [ "$i" -lt "$len" ]; do
+        ch="${line:i:1}"
+        if [ -n "$quote" ]; then
+            if [ "$ch" = "$quote" ]; then
+                quote=""
+            else
+                tok+="$ch"
+            fi
+        else
+            case "$ch" in
+                '"'|"'") quote="$ch" ;;
+                [[:space:]])
+                    if [ -n "$tok" ]; then
+                        NV_RS_OPT_TOKENS+=("$tok")
+                        tok=""
+                    fi
+                    ;;
+                *) tok+="$ch" ;;
+            esac
+        fi
+        i=$(( i + 1 ))
+    done
+    [ -z "$quote" ] || return 1
+    if [ -n "$tok" ]; then
+        NV_RS_OPT_TOKENS+=("$tok")
+    fi
+}
+
+# Records the latest raw NVreg_DeviceFile{UID,GID,Mode} assignment so precedence (later
+# modprobe.d files and /proc/cmdline) is resolved before validating the winning value.
+nv_rs_record_devfile_opt() {
+    local k="${1//-/_}" v="$2"
+    case "$k" in
+        NVreg_DeviceFileUID)  NV_RS_CFG_UID_SET=1;  NV_RS_CFG_UID_RAW="$v" ;;
+        NVreg_DeviceFileGID)  NV_RS_CFG_GID_SET=1;  NV_RS_CFG_GID_RAW="$v" ;;
+        NVreg_DeviceFileMode) NV_RS_CFG_MODE_SET=1; NV_RS_CFG_MODE_RAW="$v" ;;
+    esac
+}
+
+# Parses a single modprobe.d .conf file for `options nvidia_rs ...` lines (handling
+# backslash-newline continuations and full-line # comments per modprobe.d(5)).
+nv_rs_parse_modprobe_conf_file() {
+    local path="$1" raw="" logical="" trail="" trimmed="" kw="" mod="" rest="" tok="" eof=0
+    if [ ! -r "$path" ]; then
+        echo "error: cannot read modprobe config ${path}" >&2
+        return 1
+    fi
+    while [ "$eof" -eq 0 ]; do
+        if IFS= read -r raw; then
+            raw="${raw%$'\r'}"
+            trail="${raw##*[!\\]}"
+            if [ $(( ${#trail} % 2 )) -eq 1 ]; then
+                logical+="${raw%\\}"
+                continue
+            fi
+            logical+="$raw"
+        else
+            eof=1
+            raw="${raw%$'\r'}"
+            logical+="$raw"
+        fi
+        trimmed="${logical#"${logical%%[![:space:]]*}"}"
+        logical=""
+        case "$trimmed" in
+            ""|\#*) continue ;;
+        esac
+        read -r kw mod rest <<< "$trimmed"
+        [ "$kw" = "options" ] || continue
+        mod="${mod//-/_}"
+        [ "$mod" = "nvidia_rs" ] || continue
+        nv_rs_split_option_tokens "$rest" || {
+            echo "error: malformed modprobe options line in ${path} for nvidia_rs" >&2
+            return 1
+        }
+        for tok in "${NV_RS_OPT_TOKENS[@]}"; do
+            if [[ "$tok" == *=* ]]; then
+                nv_rs_record_devfile_opt "${tok%%=*}" "${tok#*=}"
+            else
+                nv_rs_record_devfile_opt "$tok" ""
+            fi
+        done
+    done < "$path"
+}
+
+# Collects configured NVreg_DeviceFile{UID,GID,Mode} options for nvidia_rs from modprobe.d
+# configuration files (without invoking modprobe --showconfig, which also parses /proc/cmdline
+# past bare "--") and a kernel command line (either `--cmdline STR` or /proc/cmdline) into
+# NV_RS_CONFIGURED_DEVFILE_ARGS (canonical decimal key=value arguments for insmod). Applies
+# precedence before validating the winning values; fails closed on unreadable config files,
+# invalid winning values, or the 4294967295 UID/GID sentinel.
+nv_rs_collect_configured_devfile_args() {
+    local use_explicit_cmdline=0 explicit_cmdline=""
+    if [ "${1:-}" = "--cmdline" ]; then
+        use_explicit_cmdline=1
+        explicit_cmdline="${2:-}"
+    fi
+    local cmdline_file="${NV_RS_PROC_CMDLINE:-/proc/cmdline}"
+    local -a cfg_paths=() bases=()
+    local -A seen=() path_by_base=()
+    local p="" f="" base="" parsed=""
+    NV_RS_CFG_UID_SET=0
+    NV_RS_CFG_GID_SET=0
+    NV_RS_CFG_MODE_SET=0
+    NV_RS_CFG_UID_RAW=""
+    NV_RS_CFG_GID_RAW=""
+    NV_RS_CFG_MODE_RAW=""
+    NV_RS_CONFIGURED_DEVFILE_ARGS=()
+
+    if [ -n "${NV_RS_MODPROBE_CONFIG_DIR:-}" ]; then
+        IFS=: read -r -a cfg_paths <<< "${NV_RS_MODPROBE_CONFIG_DIR}"
+    else
+        cfg_paths=(/etc/modprobe.d /run/modprobe.d /usr/local/lib/modprobe.d /usr/lib/modprobe.d /lib/modprobe.d)
+    fi
+    for p in "${cfg_paths[@]}"; do
+        if [ -d "$p" ]; then
+            for f in "$p"/*.conf; do
+                [ -e "$f" ] || [ -L "$f" ] || continue
+                [ -d "$f" ] && continue
+                base="${f##*/}"
+                if [ -z "${seen["$base"]+x}" ]; then
+                    seen["$base"]=1
+                    if [ -e "$f" ]; then
+                        path_by_base["$base"]="$f"
+                        bases+=("$base")
+                    fi
+                fi
+            done
+        elif [ -e "$p" ] && [ ! -d "$p" ]; then
+            nv_rs_parse_modprobe_conf_file "$p" || return 1
+        fi
+    done
+    if [ "${#bases[@]}" -gt 1 ]; then
+        local LC_ALL=C i j key
+        for (( i = 1; i < ${#bases[@]}; i++ )); do
+            key="${bases[i]}"
+            j=$(( i - 1 ))
+            while [ "$j" -ge 0 ] && [[ "${bases[j]}" > "$key" ]]; do
+                bases[j + 1]="${bases[j]}"
+                j=$(( j - 1 ))
+            done
+            bases[j + 1]="$key"
+        done
+    fi
+    for base in "${bases[@]}"; do
+        nv_rs_parse_modprobe_conf_file "${path_by_base["$base"]}" || return 1
+    done
+
+    local cmdline=""
+    if [ "$use_explicit_cmdline" -eq 1 ]; then
+        cmdline="$explicit_cmdline"
+    elif [ -e "$cmdline_file" ]; then
+        if [ ! -r "$cmdline_file" ]; then
+            echo "error: cannot read ${cmdline_file} for configured DeviceFile options" >&2
+            return 1
+        fi
+        IFS= read -r cmdline < "$cmdline_file" || true
+    fi
+    if [ -n "$cmdline" ]; then
+        local k param value has_value
+        local -a NV_RS_KERNEL_PARAM_NAMES=() NV_RS_KERNEL_PARAM_VALUES=() NV_RS_KERNEL_PARAM_HAS_VALUE=()
+        # Parse kernel cmdline identically to Linux lib/cmdline.c next_arg() + kernel/params.c
+        # parse_args() (double quotes only, stopping at the first bare "--").
+        nv_rs_kernel_params "$cmdline"
+        for k in "${!NV_RS_KERNEL_PARAM_NAMES[@]}"; do
+            param="${NV_RS_KERNEL_PARAM_NAMES[k]}"
+            value="${NV_RS_KERNEL_PARAM_VALUES[k]}"
+            has_value="${NV_RS_KERNEL_PARAM_HAS_VALUE[k]}"
+            case "${param//-/_}" in
+                nvidia_rs.NVreg_DeviceFileUID|nvidia_rs.NVreg_DeviceFileGID|nvidia_rs.NVreg_DeviceFileMode)
+                    if [ "${has_value}" = 1 ]; then
+                        nv_rs_record_devfile_opt "${param#*.}" "${value}"
+                    else
+                        nv_rs_record_devfile_opt "${param#*.}" ""
+                    fi
+                    ;;
+            esac
+        done
+    fi
+
+    if [ "$NV_RS_CFG_UID_SET" -eq 1 ]; then
+        parsed="$(nv_rs_parse_u32_any "$NV_RS_CFG_UID_RAW")" || {
+            echo "error: invalid configured NVreg_DeviceFileUID='${NV_RS_CFG_UID_RAW}'" >&2
+            return 1
+        }
+        if [ "$parsed" -eq 4294967295 ]; then
+            echo "error: unsupported sentinel NVreg_DeviceFileUID=4294967295" >&2
+            return 1
+        fi
+        NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileUID=${parsed}")
+    fi
+    if [ "$NV_RS_CFG_GID_SET" -eq 1 ]; then
+        parsed="$(nv_rs_parse_u32_any "$NV_RS_CFG_GID_RAW")" || {
+            echo "error: invalid configured NVreg_DeviceFileGID='${NV_RS_CFG_GID_RAW}'" >&2
+            return 1
+        }
+        if [ "$parsed" -eq 4294967295 ]; then
+            echo "error: unsupported sentinel NVreg_DeviceFileGID=4294967295" >&2
+            return 1
+        fi
+        NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileGID=${parsed}")
+    fi
+    if [ "$NV_RS_CFG_MODE_SET" -eq 1 ]; then
+        parsed="$(nv_rs_parse_u32_any "$NV_RS_CFG_MODE_RAW")" || {
+            echo "error: invalid configured NVreg_DeviceFileMode='${NV_RS_CFG_MODE_RAW}'" >&2
+            return 1
+        }
+        NV_RS_CONFIGURED_DEVFILE_ARGS+=("NVreg_DeviceFileMode=${parsed}")
+    fi
+    return 0
+}
+
+# Reads live NVreg_DeviceFile{UID,GID,Mode} parameters from /sys/module/nvidia_rs/parameters
+# into NV_RS_DEVFILE_{UID,GID,MODE_RAW,MODE_OCT}. Sets NV_RS_DEVFILE_POLICY_PRESENT=1 when all
+# three exist and are valid decimal u32 values (rejecting the 4294967295 UID/GID sentinel).
+# Succeeds with NV_RS_DEVFILE_POLICY_PRESENT=0 when none of the three files exist (e.g. stock
+# nvidia.ko boot or an older nvidia_rs.ko predating these parameters); fails closed (returns 1)
+# if any of the three files exists while another is missing, unreadable, or invalid.
+nv_rs_load_devnode_policy_sysfs() {
+    local pdir="${NV_RS_MODULE_PARAMS_DIR:-/sys/module/nvidia_rs/parameters}"
+    local any=0 p pfile val parsed uid="" gid="" mode_dec=""
+    NV_RS_DEVFILE_UID=0
+    NV_RS_DEVFILE_GID=0
+    NV_RS_DEVFILE_MODE_RAW=384
+    NV_RS_DEVFILE_MODE_OCT="0600"
+    NV_RS_DEVFILE_POLICY_PRESENT=0
+    for p in NVreg_DeviceFileUID NVreg_DeviceFileGID NVreg_DeviceFileMode; do
+        if [ -e "${pdir}/${p}" ]; then
+            any=1
+            break
+        fi
+    done
+    [ "$any" -eq 1 ] || return 0
+    for p in NVreg_DeviceFileUID NVreg_DeviceFileGID NVreg_DeviceFileMode; do
+        pfile="${pdir}/${p}"
+        if [ ! -r "${pfile}" ]; then
+            echo "error: cannot read live ${p} from ${pfile}" >&2
+            return 1
+        fi
+        val="$(cat "${pfile}" 2>/dev/null || true)"
+        if ! nv_rs_is_u32_dec "${val}"; then
+            echo "error: invalid live ${p}='${val}' in ${pfile}" >&2
+            return 1
+        fi
+        parsed="$(( 10#$val ))"
+        if { [ "$p" = "NVreg_DeviceFileUID" ] || [ "$p" = "NVreg_DeviceFileGID" ]; } && [ "$parsed" -eq 4294967295 ]; then
+            echo "error: unsupported sentinel live ${p}=4294967295 in ${pfile}" >&2
+            return 1
+        fi
+        case "$p" in
+            NVreg_DeviceFileUID)  uid="$parsed" ;;
+            NVreg_DeviceFileGID)  gid="$parsed" ;;
+            NVreg_DeviceFileMode) mode_dec="$parsed" ;;
+        esac
+    done
+    NV_RS_DEVFILE_UID="$uid"
+    NV_RS_DEVFILE_GID="$gid"
+    NV_RS_DEVFILE_MODE_RAW="$mode_dec"
+    # Match kernel nv_rs_devnode_initial_mode masking: keep only rw bits (0666).
+    NV_RS_DEVFILE_MODE_OCT="$(printf '%04o' "$(( mode_dec & 0666 ))")"
+    NV_RS_DEVFILE_POLICY_PRESENT=1
+}
+
+# Emits udev IMPORT{program} KEY=VALUE properties for nvidia_rs character devices on ACTION=="add".
+# Reads only /sys/module/nvidia_rs/parameters so stock nvidia.ko boots are untouched and events
+# firing before procfs init or under CONFIG_PROC_FS=n still see the live policy. Emits
+# NV_RS_DEVFILE_APPLY=1 for every valid live policy with a non-zero rw mode (both non-root
+# ownership and root-owned modes, so install-time add triggers also tighten stale 0666 nodes);
+# Mode=0 delegates permission management entirely to administrator udev rules.
+nv_rs_udev_devnode_policy() {
+    nv_rs_load_devnode_policy_sysfs || return 1
+    if [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -ne 1 ] \
+        || [ "${NV_RS_DEVFILE_MODE_OCT}" = "0000" ]; then
+        return 0
+    fi
+    printf 'NV_RS_DEVFILE_APPLY=1\n'
+    printf 'NV_RS_DEVFILE_UID=%s\n' "${NV_RS_DEVFILE_UID}"
+    printf 'NV_RS_DEVFILE_GID=%s\n' "${NV_RS_DEVFILE_GID}"
+    printf 'NV_RS_DEVFILE_MODE=%s\n' "${NV_RS_DEVFILE_MODE_OCT}"
+}
+
+# Reads DeviceFile{UID,GID,Mode} from /proc/driver/nvidia/params (kernel-formatted decimal u32)
+# into NV_RS_DEVFILE_{UID,GID,MODE_OCT}. Sets NV_RS_DEVFILE_POLICY_PRESENT=1 on success.
+# If the params file is absent (e.g. CONFIG_PROC_FS=n), falls back to live nvidia_rs sysfs
+# parameters unless a caller explicitly pointed NV_RS_PROC_PARAMS at a missing file alone;
+# otherwise leaves fail-closed 0:0/0600 defaults with NV_RS_DEVFILE_POLICY_PRESENT=0 and returns 0.
+# If the params file exists but is unreadable or malformed, fails closed (returns 1).
+nv_rs_load_devnode_policy() {
+    local params="${NV_RS_PROC_PARAMS:-/proc/driver/nvidia/params}"
+    local uid="" gid="" mode_dec="" key val
+    NV_RS_DEVFILE_UID=0
+    NV_RS_DEVFILE_GID=0
+    NV_RS_DEVFILE_MODE_RAW=384
+    NV_RS_DEVFILE_MODE_OCT="0600"
+    NV_RS_DEVFILE_POLICY_PRESENT=0
+    if [ ! -e "$params" ]; then
+        if [ -z "${NV_RS_PROC_PARAMS:-}" ] || [ -n "${NV_RS_MODULE_PARAMS_DIR:-}" ]; then
+            nv_rs_load_devnode_policy_sysfs || return 1
+        fi
+        return 0
+    fi
+    if [ ! -r "$params" ]; then
+        echo "error: cannot read ${params} for device-file policy" >&2
+        return 1
+    fi
+    while IFS=: read -r key val; do
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        case "$key" in
+            DeviceFileUID)  uid="$val" ;;
+            DeviceFileGID)  gid="$val" ;;
+            DeviceFileMode) mode_dec="$val" ;;
+        esac
+    done < "$params"
+    # Reject invalid values and the (uid_t)/(gid_t)-1 sentinel (4294967295) that GNU chown rejects.
+    if ! nv_rs_is_u32_dec "$uid" || ! nv_rs_is_u32_dec "$gid" || ! nv_rs_is_u32_dec "$mode_dec" \
+        || [ "$(( 10#$uid ))" -eq 4294967295 ] || [ "$(( 10#$gid ))" -eq 4294967295 ]; then
+        echo "error: incomplete or invalid DeviceFile policy in ${params}" >&2
+        return 1
+    fi
+    NV_RS_DEVFILE_UID="$(( 10#$uid ))"
+    NV_RS_DEVFILE_GID="$(( 10#$gid ))"
+    NV_RS_DEVFILE_MODE_RAW="$(( 10#$mode_dec ))"
+    # Match kernel nv_rs_devnode_initial_mode masking: keep only rw bits (0666).
+    NV_RS_DEVFILE_MODE_OCT="$(printf '%04o' "$(( 10#$mode_dec & 0666 ))")"
+    NV_RS_DEVFILE_POLICY_PRESENT=1
+}
+
+# Applies NV_RS_DEVFILE_{UID,GID,MODE_OCT} to a freshly mknod'd character device node created at
+# mode 0000 by the caller (never follows symlinks). Removes the half-created node if chown/chmod
+# fails so callers never leave a stranded 0000 inode behind. Kernel-created nvidia_rs nodes are
+# provisioned on ACTION=="add" by udev (72-nvidia-rs.rules + nvidia-rs-devnode-policy), never
+# mutated imperatively here.
+nv_rs_apply_devnode_policy() {
+    local dst="$1"
+    local target_uid="${NV_RS_DEVFILE_UID:-0}"
+    local target_gid="${NV_RS_DEVFILE_GID:-0}"
+    local target_mode="${NV_RS_DEVFILE_MODE_OCT:-0600}"
+    local policy_present="${NV_RS_DEVFILE_POLICY_PRESENT:-0}"
+    [ -c "$dst" ] && [ ! -L "$dst" ] || return 0
+    # Newly created nodes start at 0000; if policy is absent or mode is 0 (udev-only),
+    # leave root-only 0600 until an administrator or udev rule adjusts it.
+    if [ "$policy_present" -eq 0 ] || [ "$target_mode" = "0000" ]; then
+        target_uid=0
+        target_gid=0
+        target_mode="0600"
+    fi
+    # Drop access before chown so there is no window where a stale mode exposes the node.
+    # Explicit || return 1 preserves fail-closed semantics even if a caller uses || true.
+    if ! chmod 0000 "$dst" \
+        || ! chown --no-dereference "${target_uid}:${target_gid}" "$dst" \
+        || ! chmod "$target_mode" "$dst"; then
+        rm -f "$dst" 2>/dev/null || true
+        return 1
+    fi
+}
+
+# Captures live NVreg_DeviceFile{UID,GID,Mode} parameters from sysfs before unloading nvidia_rs.
+# Succeeds with empty SAVED_DEVFILE_ARGS when nvidia_rs is not loaded or predates these parameters;
+# fails closed if any of the three parameter files exists while another is missing or invalid.
+nv_rs_save_live_devfile_args() {
+    SAVED_DEVFILE_ARGS=()
+    nv_rs_load_devnode_policy_sysfs || return 1
+    if [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -eq 1 ]; then
+        SAVED_DEVFILE_ARGS=(
+            "NVreg_DeviceFileUID=${NV_RS_DEVFILE_UID}"
+            "NVreg_DeviceFileGID=${NV_RS_DEVFILE_GID}"
+            "NVreg_DeviceFileMode=${NV_RS_DEVFILE_MODE_RAW}"
+        )
+    fi
+}
+
+# Succeeds (returns 0) when every NVreg_DeviceFile* argument in the nameref array equals its
+# stock default (UID=0, GID=0, Mode=438); returns 1 if any non-default policy value is present.
+nv_rs_devfile_args_are_defaults() {
+    local -n _def_ref="$1"
+    local arg
+    for arg in "${_def_ref[@]}"; do
+        case "$arg" in
+            NVreg_DeviceFileUID=0|NVreg_DeviceFileGID=0|NVreg_DeviceFileMode=438) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# Succeeds (returns 0) when module KO exposes every named parameter via `modinfo -F parm`.
+# Returns 2 if modinfo cannot inspect KO, or 1 if any named parameter is absent.
+nv_rs_ko_has_params() { # nv_rs_ko_has_params KO PARAM...
+    local ko="$1" parms="" p
+    shift
+    parms="$(modinfo -F parm "$ko" 2>/dev/null)" || return 2
+    for p in "$@"; do
+        printf '%s\n' "$parms" | grep -qE "^${p}(:|$)" || return 1
+    done
+    return 0
+}
+
+# Checks whether module KO declares every NVreg_DeviceFile* parameter in the nameref array
+# (or drops default-only arguments when KO predates those parameters). Fails closed if KO
+# cannot be inspected or lacks parameters needed to enforce a non-default policy.
+nv_rs_filter_devfile_args_for_ko() {
+    local ko="$1" arr_name="$2" context="$3"
+    local -n _args_ref="$arr_name"
+    local -a param_names=()
+    local arg rc=0
+    [ "${#_args_ref[@]}" -gt 0 ] || return 0
+    for arg in "${_args_ref[@]}"; do
+        param_names+=("${arg%%=*}")
+    done
+    nv_rs_ko_has_params "$ko" "${param_names[@]}" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+        echo "error: cannot inspect module parameters of ${ko} via modinfo" >&2
+        return 1
+    elif [ "$rc" -ne 0 ]; then
+        if nv_rs_devfile_args_are_defaults "$arr_name"; then
+            _args_ref=()
+            return 0
+        fi
+        echo "error: ${ko} does not support NVreg_DeviceFile* parameters required for ${context} policy (${_args_ref[*]})" >&2
+        return 1
+    fi
+}
+
+# Checks whether an already-loaded nvidia_rs module exposes and matches every configured
+# NVreg_DeviceFile* parameter in sysfs before nvidia-rs-boot.sh loads dependencies or writes
+# the runtime stock-module mask: drops default-only args for a compatible older loaded core
+# that predates those parameters, and fails closed on missing parameters for non-default
+# policy, partial/unreadable sysfs, or live value mismatches.
+nv_rs_filter_loaded_devfile_args() {
+    local pdir="${NV_RS_MODULE_PARAMS_DIR:-/sys/module/nvidia_rs/parameters}"
+    local arg p expected actual missing=0 present=0
+    [ "${#NV_RS_CONFIGURED_DEVFILE_ARGS[@]}" -gt 0 ] || return 0
+    for arg in "${NV_RS_CONFIGURED_DEVFILE_ARGS[@]}"; do
+        p="${arg%%=*}"
+        expected="${arg#*=}"
+        if [ ! -e "${pdir}/${p}" ]; then
+            missing=1
+            continue
+        fi
+        present=1
+        if [ ! -r "${pdir}/${p}" ] || ! actual="$(cat "${pdir}/${p}" 2>/dev/null)"; then
+            echo "error: cannot read loaded nvidia_rs parameter '${p}' (${pdir}/${p})" >&2
+            return 1
+        fi
+        if [ "$actual" != "$expected" ]; then
+            echo "error: loaded nvidia_rs parameter ${p}='${actual}' does not match configured '${expected}'" >&2
+            return 1
+        fi
+    done
+    [ "$missing" -eq 0 ] || {
+        if [ "$present" -eq 0 ] && nv_rs_devfile_args_are_defaults NV_RS_CONFIGURED_DEVFILE_ARGS; then
+            NV_RS_CONFIGURED_DEVFILE_ARGS=()
+            return 0
+        fi
+        echo "error: loaded nvidia_rs does not support NVreg_DeviceFile* parameters required for configured policy (${NV_RS_CONFIGURED_DEVFILE_ARGS[*]})" >&2
+        return 1
+    }
+}
+
+# Checks whether staged replacement KO supports the live SAVED_DEVFILE_ARGS before publishing
+# or teardown, dropping default-only args for older compatible modules.
+nv_rs_filter_saved_devfile_args() {
+    nv_rs_filter_devfile_args_for_ko "$1" SAVED_DEVFILE_ARGS "live"
+}
+
+# Checks whether KO supports configured NV_RS_CONFIGURED_DEVFILE_ARGS (from modprobe.d /
+# kernel command line), dropping default-only args for older compatible modules.
+nv_rs_filter_configured_devfile_args() {
+    nv_rs_filter_devfile_args_for_ko "$1" NV_RS_CONFIGURED_DEVFILE_ARGS "configured"
+}
+
+# Verifies that staged module KO supports the effective NVreg_DeviceFile* options from
+# modprobe.d combined with each published/target GRUB linux command line passed as ENTRY...
+# When an entry cannot be statically evaluated (e.g. a GRUB $variable), refuses immediately
+# if KO lacks NVreg_DeviceFile* support (since the expanded line could require them), and
+# otherwise validates bare modprobe.d so a supporting core is not blocked by unrelated GRUB
+# variables. When no ENTRY is passed, checks modprobe.d + /proc/cmdline if the running boot
+# uses nv_rs_desktop=, else bare modprobe.d.
+nv_rs_check_entry_devfile_compat() { # nv_rs_check_entry_devfile_compat KO [ENTRY...]
+    local ko="$1" entry="" evaluated="" skipped_unmatched=0
+    local -a NV_RS_GRUB_WORDS=()
+    local NV_RS_GRUB_WHY=""
+    shift
+    if [ "$#" -eq 0 ]; then
+        local cmdline_file="${NV_RS_PROC_CMDLINE:-/proc/cmdline}" proc_cmdline="" tok=""
+        local -a proc_toks=()
+        if [ -r "$cmdline_file" ]; then
+            IFS= read -r proc_cmdline < "$cmdline_file" || true
+        fi
+        read -r -a proc_toks <<< "$proc_cmdline" || true
+        for tok in "${proc_toks[@]}"; do
+            case "$tok" in
+                nv_rs_desktop=*)
+                    nv_rs_collect_configured_devfile_args || return 1
+                    nv_rs_filter_configured_devfile_args "$ko" || return 1
+                    return 0
+                    ;;
+            esac
+        done
+        nv_rs_collect_configured_devfile_args --cmdline "" || return 1
+        nv_rs_filter_configured_devfile_args "$ko" || return 1
+        return 0
+    fi
+    for entry in "$@"; do
+        NV_RS_GRUB_WORDS=()
+        NV_RS_GRUB_WHY=""
+        if ! nv_rs_grub_words "$entry"; then
+            if ! nv_rs_ko_has_params "$ko" NVreg_DeviceFileUID NVreg_DeviceFileGID NVreg_DeviceFileMode; then
+                echo "error: cannot statically evaluate GRUB entry (${NV_RS_GRUB_WHY}) and ${ko} lacks NVreg_DeviceFile* support; cannot verify NVreg_DeviceFile* compatibility" >&2
+                return 1
+            fi
+            skipped_unmatched=1
+            continue
+        fi
+        evaluated="$(nv_rs_grub_loader_cmdline "${NV_RS_GRUB_WORDS[@]}")"
+        nv_rs_collect_configured_devfile_args --cmdline "$evaluated" || return 1
+        nv_rs_filter_configured_devfile_args "$ko" || return 1
+    done
+    if [ "$skipped_unmatched" -eq 1 ]; then
+        nv_rs_collect_configured_devfile_args --cmdline "" || return 1
+        nv_rs_filter_configured_devfile_args "$ko" || return 1
+    fi
+}
+
+# Returns 0 when udev rules FILE contains literal PATTERN on a non-comment line.
+# Udev only treats full-line `#` comments as comments; ENVIRON avoids awk -v escape handling
+# and single-process awk avoids SIGPIPE under pipefail.
+nv_rs_udev_rules_has() {
+    local rules="$1" pat="$2"
+    NV_RS_UDEV_PAT="$pat" awk '!/^[[:space:]]*#/ && index($0, ENVIRON["NV_RS_UDEV_PAT"]) { found = 1; exit 0 } END { exit !found }' "$rules"
+}
+
+# Verifies that the installed udev policy helper, 72-nvidia-rs.rules, live udev daemon, and
+# udev event queue are compatible with the live DeviceFile policy before Stage 1 reload replaces
+# modules or stops the display manager: rejects legacy MODE="0666" rules when a stricter mode or
+# Mode=0 is active, and requires executable helper + updated rules + live udev daemon + settled
+# queue whenever a live non-root DeviceFile UID/GID policy (with non-zero rw mode) is in effect.
+nv_rs_check_udev_devnode_integration() {
+    local helper="${NV_RS_UDEV_HELPER:-/usr/local/sbin/nvidia-rs-devnode-policy}"
+    local rules="${NV_RS_UDEV_RULES:-/etc/udev/rules.d/72-nvidia-rs.rules}"
+    local helper_ref="${NV_RS_UDEV_HELPER_REF:-/usr/local/sbin/nvidia-rs-devnode-policy}"
+    if [ "${NV_RS_DEVFILE_POLICY_PRESENT:-0}" -ne 1 ]; then
+        return 0
+    fi
+    if [ "${NV_RS_DEVFILE_MODE_OCT:-0600}" != "0666" ] \
+        && [ -r "$rules" ] \
+        && nv_rs_udev_rules_has "$rules" 'MODE="0666"'; then
+        echo "error: live DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) conflicts with legacy MODE=\"0666\" in ${rules}; rerun tools/install_desktop_boot.sh first" >&2
+        return 1
+    fi
+    if [ "${NV_RS_DEVFILE_MODE_OCT:-0600}" = "0000" ]; then
+        return 0
+    fi
+    if [ "${NV_RS_DEVFILE_UID:-0}" -eq 0 ] && [ "${NV_RS_DEVFILE_GID:-0}" -eq 0 ]; then
+        return 0
+    fi
+    if [ ! -f "$helper" ] || [ ! -x "$helper" ]; then
+        echo "error: live non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) requires executable ${helper}; rerun tools/install_desktop_boot.sh first" >&2
+        return 1
+    fi
+    if [ ! -r "$rules" ] \
+        || ! nv_rs_udev_rules_has "$rules" "IMPORT{program}=\"${helper_ref}\"" \
+        || ! nv_rs_udev_rules_has "$rules" 'ENV{NV_RS_DEVFILE_APPLY}=="1"'; then
+        echo "error: live non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) requires updated ${rules} referencing ${helper_ref}; rerun tools/install_desktop_boot.sh first" >&2
+        return 1
+    fi
+    if ! command -v udevadm >/dev/null 2>&1; then
+        echo "error: udevadm is unavailable; cannot rely on udev to apply non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT})" >&2
+        return 1
+    fi
+    # Check daemon liveness separately from settle (systemd udevadm settle can return 0 when no
+    # daemon is reachable); pass --timeout=5 before the action for eudev v3.2.14 option ordering.
+    if udevadm control --help 2>&1 | grep -q -- '--ping'; then
+        if ! udevadm control --timeout=5 --ping >/dev/null 2>&1; then
+            echo "error: udev daemon did not respond to ping; cannot rely on udev to apply non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT})" >&2
+            return 1
+        fi
+    elif ! udevadm control --timeout=5 --reload-rules >/dev/null 2>&1; then
+        echo "error: udev daemon is unavailable; cannot rely on udev to apply non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT})" >&2
+        return 1
+    fi
+    if ! udevadm settle --timeout=5 >/dev/null 2>&1; then
+        echo "error: udev event queue did not settle; cannot rely on udev to apply non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT})" >&2
+        return 1
+    fi
 }
