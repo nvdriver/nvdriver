@@ -279,6 +279,55 @@ pub const fn next_safe_rollback_step_uv(current_uv: u32, target_uv: u32) -> Opti
     }
 }
 
+/// Paces the voltage requests of the runtime tick while the PMU does not answer.
+///
+/// An unanswered request blocks the runtime thread for the GPU's default timeout
+/// (4 s on bare metal), and that thread also serves GR resets and HSHUB updates, whose
+/// requesters give up after 5 s. So after each unanswered request the next one waits
+/// 1, 2, 4, 8, 16 and then every 32 s: at the ceiling the thread is blocked 4 s out of
+/// 36, and a PMU that answers again is noticed within about 32 s. An answer resets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoltAskPacing {
+    wait_s: u32,
+    next_ns: u64,
+}
+
+impl VoltAskPacing {
+    pub const MAX_WAIT_S: u32 = 32;
+
+    pub const fn new() -> Self {
+        Self {
+            wait_s: 0,
+            next_ns: 0,
+        }
+    }
+
+    /// Whether a request may be sent at `now_ns`.
+    pub const fn due(&self, now_ns: u64) -> bool {
+        now_ns >= self.next_ns
+    }
+
+    /// Records how the requests that ended at `now_ns` went.
+    pub const fn record(&mut self, now_ns: u64, answered: bool) {
+        if answered {
+            *self = Self::new();
+            return;
+        }
+        self.wait_s = match self.wait_s {
+            0 => 1,
+            wait_s if wait_s >= Self::MAX_WAIT_S / 2 => Self::MAX_WAIT_S,
+            wait_s => wait_s * 2,
+        };
+        self.next_ns = now_ns.saturating_add(self.wait_s as u64 * 1_000_000_000);
+    }
+}
+
+impl Default for VoltAskPacing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Outcome of GV100 PMU `RM_PMU_UNIT_VOLT` startup initialization and upward voltage
 /// stepping, keeping the upper-bound rollback estimate distinct from the last verified
 /// live voltage reading.
@@ -1156,5 +1205,60 @@ mod tests {
             required_volt_uv_for_ndiv(190, 625_000, 950_000),
             Some(837_500)
         );
+    }
+
+    const S: u64 = 1_000_000_000;
+    /// The default timeout an unanswered request waits out on bare metal.
+    const TIMEOUT_NS: u64 = 4 * S;
+
+    #[test]
+    fn unanswered_voltage_requests_back_off_to_the_ceiling() {
+        let mut pacing = VoltAskPacing::new();
+        let mut now = 7 * S;
+        for wait in [1, 2, 4, 8, 16, 32, 32, 32] {
+            assert!(pacing.due(now));
+            now += TIMEOUT_NS;
+            pacing.record(now, false);
+            assert!(!pacing.due(now));
+            assert!(!pacing.due(now + wait * S - 1));
+            now += wait * S;
+        }
+        assert!(pacing.due(now));
+        pacing.record(u64::MAX - 1, false);
+        assert!(!pacing.due(u64::MAX - 1));
+    }
+
+    #[test]
+    fn an_answer_ends_the_back_off() {
+        let mut pacing = VoltAskPacing::new();
+        for _ in 0..9 {
+            pacing.record(S, false);
+        }
+        pacing.record(40 * S, true);
+        assert_eq!(pacing, VoltAskPacing::new());
+        assert!(pacing.due(40 * S));
+        pacing.record(40 * S, false);
+        assert!(!pacing.due(41 * S - 1));
+        assert!(pacing.due(41 * S));
+    }
+
+    /// Ten minutes of 5 Hz ticks that each want the voltage from a silent PMU: the
+    /// thread stays free for most of the time and is never blocked twice in a row.
+    #[test]
+    fn a_silent_pmu_leaves_the_runtime_thread_mostly_free() {
+        let mut pacing = VoltAskPacing::new();
+        let (mut now, mut blocked, mut asked) = (0, 0, 0);
+        while now < 600 * S {
+            if pacing.due(now) {
+                asked += 1;
+                blocked += TIMEOUT_NS;
+                now += TIMEOUT_NS;
+                pacing.record(now, false);
+                assert!(!pacing.due(now + S / 5));
+            }
+            now += S / 5;
+        }
+        assert!(asked <= 22, "{asked} requests");
+        assert!(blocked * 100 <= 600 * S * 15, "blocked {} s", blocked / S);
     }
 }

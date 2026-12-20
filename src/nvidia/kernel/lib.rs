@@ -145,6 +145,8 @@ mod timer;
 mod timer_event;
 #[allow(dead_code)]
 mod uvm_interface_ffi;
+#[cfg(not(nv_rs_edu_guest))]
+mod uvm_kchan;
 mod uvm_node;
 #[allow(dead_code)]
 mod vram;
@@ -379,9 +381,9 @@ pub extern "C" fn nv_rs_software_manager_init() -> i32 {
     hypervisor::BuildProduct::current()
         .map_err(|_| -95)
         .and_then(|product| {
-            let hypervisor_type =
-                nv_rs_core::hypervisor::detect_current_x86(product.is_vgx_hyper());
-            software_manager::initialize(hypervisor_type)
+            let detection =
+                nv_rs_core::hypervisor::detect_current_with_passthru_x86(product.is_vgx_hyper());
+            software_manager::initialize_detected(detection)
         })
         .and_then(|()| runtime_threads::initialize())
         .map_or_else(|error| error, |()| 0)
@@ -523,5 +525,33 @@ pub extern "C" fn nv_rs_ga10x_sync_laptop_tgp_overrides() -> u32 {
     #[cfg(nv_rs_edu_guest)]
     {
         0
+    }
+}
+
+/// Returns `true` (and writes the recorded failure status to `last_status_out` when non-null) if
+/// a newly probed GPU with PCIe DSN `dsn` already has an unconfirmed teardown laptop TGP restore
+/// obligation surviving across unbind/rebind. Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_pending_tgp_restore_for_probe(
+    dsn: u64,
+    last_status_out: *mut u32,
+) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        match ga10x::pending_tgp_restore_for_probe(dsn) {
+            Some(st) => {
+                if !last_status_out.is_null() {
+                    // SAFETY: caller passes a valid writable `u32` pointer (or null).
+                    unsafe { *last_status_out = st };
+                }
+                true
+            }
+            None => false,
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (dsn, last_status_out);
+        false
     }
 }

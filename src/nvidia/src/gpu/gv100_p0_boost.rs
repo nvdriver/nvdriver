@@ -374,6 +374,65 @@ pub const fn boot_volt_max_gpc_ndiv_for_pwm(pwm0: u32, pwm1: u32) -> u16 {
     }
 }
 
+/// Whether a clock raise has to fall back to the live `VID0_PWM` reading, and how far below
+/// that reading the rail must be assumed to sit.
+///
+/// `None`: the PMU confirmed the voltage for the clock. `Some(0)`: the PMU transport has
+/// failed (halted Falcon), so the PMU can't move the rail any more. Otherwise the PMU did not
+/// confirm the voltage but may still be running, and a `VOLT_SET_VOLTAGE` whose reply timed out
+/// may yet lower the rail by one step. Not more than one: `runtime_pmu_volt_step_live` sends the
+/// next `VOLT_SET_VOLTAGE` only after the PMU has answered a voltage query behind the last one.
+#[inline]
+pub const fn unconfirmed_rail_margin_uv(volt_confirmed: bool, pmu_failed: bool) -> Option<u32> {
+    if pmu_failed {
+        Some(0)
+    } else if volt_confirmed {
+        None
+    } else {
+        Some(super::pmu_volt::MAX_VOLT_STEP_UV)
+    }
+}
+
+/// GPC NDIV ceiling for a clock raise the PMU did not confirm, from the live `VID0_PWM` reading
+/// less `margin_uv` ([`unconfirmed_rail_margin_uv`]). `None` when the rail can't be verified.
+///
+/// The `650 mV` P8 idle rail caps at [`MIN_SAFE_GPC_NDIV`] (555 MHz) instead of the 795 MHz
+/// [`classify_boot_rail_cap`] allows; no `VOLT_SET_VOLTAGE` goes below that rail. With a margin,
+/// any rail that may drop below [`V100_BOOT_RAIL_UV`] gets the same cap: the caller then stays on
+/// P8 fabric clocks ([`fallback_fabric_cap`]), which `boost_gv100_p0` would size from the reading
+/// alone.
+pub fn pwm_fallback_gpc_cap(
+    pwm0: u32,
+    pwm1: u32,
+    boot_volt_cap: u16,
+    margin_uv: u32,
+) -> Option<u16> {
+    let rail_uv = vid_pwm_to_rail_uv(pwm0, pwm1)?;
+    let hw_cap = match classify_boot_rail_cap(pwm0, pwm1) {
+        RailCap::Unknown => return None,
+        RailCap::Nominal if rail_uv.saturating_sub(margin_uv) >= V100_BOOT_RAIL_UV => {
+            BOOT_VOLT_MAX_GPC_NDIV
+        }
+        RailCap::Derated(cap) if margin_uv == 0 && rail_uv > super::pmu_volt::MIN_SAFE_VOLT_UV => {
+            cap
+        }
+        RailCap::Nominal | RailCap::Derated(_) => MIN_SAFE_GPC_NDIV,
+    }
+    .min(boot_volt_cap);
+    (hw_cap >= MIN_SAFE_GPC_NDIV).then_some(hw_cap)
+}
+
+/// XBAR, NVD, and SYS ceiling that goes with a GPC cap from [`pwm_fallback_gpc_cap`]
+/// (`u16::MAX`: no cap). A rail that only carries [`MIN_SAFE_GPC_NDIV`] keeps P8 fabric clocks.
+#[inline]
+pub const fn fallback_fabric_cap(gpc_cap: u16) -> u16 {
+    if gpc_cap <= MIN_SAFE_GPC_NDIV {
+        MIN_SAFE_GPC_NDIV
+    } else {
+        u16::MAX
+    }
+}
+
 /// Applies an explicit boot-voltage GPC cap to a requested P0 GPC NDIV.
 ///
 /// Returns `(effective_ndiv, was_clamped)`. A request above `boot_volt_cap` is honoured
@@ -880,10 +939,22 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
 /// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost.
 ///
 /// Pass `target_gpc_ndiv == 0` to leave clocks at VBIOS boot defaults.
-#[inline(never)]
+#[inline]
 pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     target_gpc_ndiv: u16,
+    delay_us: D,
+) -> P0BoostStatus {
+    boost_gv100_p0_capped(regs, target_gpc_ndiv, u16::MAX, delay_us)
+}
+
+/// [`boost_gv100_p0`] with XBAR, NVD, and SYS held at or below `fabric_cap`
+/// ([`fallback_fabric_cap`]), on top of the limit the live `VID0_PWM` reading gives.
+#[inline(never)]
+pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    target_gpc_ndiv: u16,
+    fabric_cap: u16,
     mut delay_us: D,
 ) -> P0BoostStatus {
     if target_gpc_ndiv == 0 {
@@ -952,9 +1023,9 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         ),
     };
     let safe_down_targets = [
-        orig_ndiv[0].min(pre_xbar),
-        orig_ndiv[1].min(pre_nvd),
-        orig_ndiv[2].min(pre_sys),
+        orig_ndiv[0].min(pre_xbar).min(fabric_cap),
+        orig_ndiv[1].min(pre_nvd).min(fabric_cap),
+        orig_ndiv[2].min(pre_sys).min(fabric_cap),
         orig_ndiv[3].min(pre_gpc),
     ];
     let cur_ndiv = if safe_down_targets != orig_ndiv {
@@ -999,6 +1070,11 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             return P0BoostStatus::NafllNotReady(VID0_PWM_1);
         }
     };
+    let (eff_xbar, eff_nvd, eff_sys) = (
+        eff_xbar.min(fabric_cap),
+        eff_nvd.min(fabric_cap),
+        eff_sys.min(fabric_cap),
+    );
 
     let saved = SavedP0State {
         vid_pwm0,
@@ -1462,6 +1538,124 @@ mod tests {
             self.regs.insert(offset, stored);
             Ok(())
         }
+    }
+
+    /// `VID0_PWM_0/1` for a rail voltage on the 6.25 mV grid.
+    fn pwm_for(rail_uv: u32) -> (u32, u32) {
+        let duty = (rail_uv - 300_000) / 6_250;
+        assert_eq!(vid_pwm_to_rail_uv(P0_VID_PERIOD, duty), Some(rail_uv));
+        (P0_VID_PERIOD, duty)
+    }
+
+    /// The GPC cap of a wake, or `None` when it has to be retried.
+    fn unconfirmed_cap(rail_uv: u32, pmu_failed: bool) -> Option<u16> {
+        let (pwm0, pwm1) = pwm_for(rail_uv);
+        let margin_uv = unconfirmed_rail_margin_uv(false, pmu_failed)?;
+        pwm_fallback_gpc_cap(pwm0, pwm1, BOOT_VOLT_MAX_GPC_NDIV, margin_uv)
+    }
+
+    /// A PMU voltage request that timed out without a halt must not keep the GPU at idle
+    /// clocks: the live PWM reading authorizes the wake as it does for a halted PMU.
+    #[test]
+    fn a_silent_pmu_that_has_not_halted_still_allows_a_wake() {
+        assert_eq!(unconfirmed_cap(650_000, false), Some(MIN_SAFE_GPC_NDIV));
+        assert_eq!(
+            unconfirmed_cap(800_000, false),
+            Some(BOOT_VOLT_MAX_GPC_NDIV)
+        );
+        assert_eq!(unconfirmed_rail_margin_uv(true, false), None);
+    }
+
+    /// The unanswered voltage step may still land, so the rail counts one step lower.
+    #[test]
+    fn an_unanswered_voltage_step_is_allowed_for() {
+        let step = crate::gpu::pmu_volt::MAX_VOLT_STEP_UV;
+        assert_eq!(
+            unconfirmed_cap(V100_BOOT_RAIL_UV + step, false),
+            Some(BOOT_VOLT_MAX_GPC_NDIV)
+        );
+        for rail_uv in (650_000..V100_BOOT_RAIL_UV + step).step_by(6_250) {
+            assert_eq!(
+                unconfirmed_cap(rail_uv, false),
+                Some(MIN_SAFE_GPC_NDIV),
+                "{rail_uv}"
+            );
+        }
+    }
+
+    /// A halted PMU can't move the rail: the reading counts in full.
+    #[test]
+    fn a_halted_pmu_keeps_the_full_pwm_cap() {
+        assert_eq!(unconfirmed_rail_margin_uv(true, true), Some(0));
+        assert_eq!(unconfirmed_cap(650_000, true), Some(MIN_SAFE_GPC_NDIV));
+        assert_eq!(unconfirmed_cap(693_750, true), Some(148));
+        assert_eq!(
+            unconfirmed_cap(V100_BOOT_RAIL_UV, true),
+            Some(BOOT_VOLT_MAX_GPC_NDIV)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_rail_or_a_cap_below_the_safe_clock_allows_nothing() {
+        let (pwm0, pwm1) = pwm_for(800_000);
+        for margin_uv in [0, crate::gpu::pmu_volt::MAX_VOLT_STEP_UV] {
+            assert_eq!(pwm_fallback_gpc_cap(u32::MAX, pwm1, 172, margin_uv), None);
+            assert_eq!(pwm_fallback_gpc_cap(pwm0, 0, 172, margin_uv), None);
+            assert_eq!(pwm_fallback_gpc_cap(pwm0, pwm1, 73, margin_uv), None);
+            assert_eq!(pwm_fallback_gpc_cap(pwm0, pwm1, 148, margin_uv), Some(148));
+        }
+    }
+
+    /// XBAR, NVD, SYS, and GPC after a boost to 555 MHz from `start` on a PRIV-locked rail.
+    fn fabric_after_boost(rail_uv: u32, start: u16, gpc_cap: u16) -> [u16; 4] {
+        struct Locked(MockGv100);
+        impl RegisterIo for Locked {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
+                    return Ok(());
+                }
+                self.0.write32(offset, value)
+            }
+        }
+        let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
+        let (pwm0, pwm1) = pwm_for(rail_uv);
+        gpu.0.regs.insert(VID0_PWM_0, pwm0);
+        gpu.0.regs.insert(VID0_PWM_1, pwm1);
+        for base in NAFLLS {
+            let req = 0x3020_000c | (u32::from(start) << 4);
+            gpu.0.regs.insert(base + NAFLL_OFF_SW_FREQ_REQ, req);
+        }
+        let fabric_cap = fallback_fabric_cap(gpc_cap);
+        let status = boost_gv100_p0_capped(&mut gpu, MIN_SAFE_GPC_NDIV, fabric_cap, |_| {});
+        assert!(
+            matches!(status, P0BoostStatus::Boosted { .. }),
+            "{status:?}"
+        );
+        NAFLLS.map(|base| ((gpu.0.regs[&(base + NAFLL_OFF_SW_FREQ_REQ)] >> 4) & 0x1ff) as u16)
+    }
+
+    /// A retune, a repair of a failed retune, or a power-cap step to 555 MHz keeps P8 fabric
+    /// clocks while the PMU has not confirmed the rail, as the wake does. The second rail reads
+    /// as nominal, but an unanswered step may still take it below the boot voltage.
+    #[test]
+    fn an_unconfirmed_rail_keeps_p8_fabric_clocks_in_every_boost() {
+        for rail_uv in [650_000, V100_BOOT_RAIL_UV + 6_250] {
+            let cap = unconfirmed_cap(rail_uv, false).unwrap();
+            for start in [MIN_SAFE_GPC_NDIV, 106] {
+                assert_eq!(
+                    fabric_after_boost(rail_uv, start, cap),
+                    [MIN_SAFE_GPC_NDIV; 4],
+                    "{rail_uv} from {start}"
+                );
+            }
+            // Once the PMU has answered there is no cap, and the fabric goes up again.
+            let confirmed = fabric_after_boost(rail_uv, MIN_SAFE_GPC_NDIV, u16::MAX);
+            assert!(confirmed[..3].iter().all(|&ndiv| ndiv > MIN_SAFE_GPC_NDIV));
+        }
+        assert_eq!(fallback_fabric_cap(MIN_SAFE_GPC_NDIV + 1), u16::MAX);
     }
 
     #[test]
