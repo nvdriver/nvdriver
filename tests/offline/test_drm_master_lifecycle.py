@@ -95,6 +95,8 @@ struct list_head {
 static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
 struct completion { bool done; };
 static inline void init_completion(struct completion *c) { c->done = false; }
+typedef struct { bool inited; } wait_queue_head_t;
+static inline void init_waitqueue_head(wait_queue_head_t *wq) { wq->inited = true; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     struct list_head *p = h->prev;
     n->next = h;
@@ -196,6 +198,8 @@ struct nv_rs_drm_device {
     struct mutex gem_lock;
     struct list_head gem_list;
     struct completion kms_detached;
+    unsigned int semsurf_cancels;
+    wait_queue_head_t semsurf_cancels_wq;
     struct mutex master_lock;
     struct drm_file *active_master_file;
     struct file *active_master_filp;
