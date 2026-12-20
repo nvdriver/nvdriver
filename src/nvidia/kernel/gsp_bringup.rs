@@ -181,7 +181,10 @@ impl LoadedGspFirmware {
             // Preserve the diagnostic loader's retry policy. NoData stops,
             // while loader errors advance only within the selected ABI.
             let mut ver_buf = [0u8; 64];
-            let ver_len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf);
+            let ver_len = {
+                let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+                nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf)
+            };
             let (_, Requested { handle, data, size }) = probe_gsp_image_with(
                 family,
                 gsp_abi(),
