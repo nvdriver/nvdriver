@@ -8,7 +8,7 @@
 //! Includes a 1 Hz on-die thermal guard (`NV_THERM_TEMPENC_TEMP_FIXED_POINT` `0x20400`)
 //! with hysteresis that smoothly steps GPC clock & voltage down at `>= 75 C` (`1380 MHz`)
 //! and `>= 81 C` (`1200 MHz`), and cleanly restores boot clocks/voltage on teardown.
-use crate::gpu::registers::RegisterIo;
+use crate::gpu::{pmu_volt, registers::RegisterIo};
 
 /// `NV_PMC_BOOT_0` chip-ID canary (`0x000000`).
 pub const PMC_BOOT_0: u32 = 0x0000_0000;
@@ -330,9 +330,13 @@ pub enum RailCap {
 /// [`MIN_SAFE_GPC_NDIV`] (`74` = `555.0 MHz`).
 #[inline]
 pub const fn classify_boot_rail_cap(pwm0: u32, pwm1: u32) -> RailCap {
-    let Some(rail_uv) = vid_pwm_to_rail_uv(pwm0, pwm1) else {
-        return RailCap::Unknown;
-    };
+    match vid_pwm_to_rail_uv(pwm0, pwm1) {
+        Some(rail_uv) => classify_boot_rail_uv(rail_uv),
+        None => RailCap::Unknown,
+    }
+}
+
+const fn classify_boot_rail_uv(rail_uv: u32) -> RailCap {
     if rail_uv >= V100_BOOT_RAIL_UV {
         return RailCap::Nominal;
     }
@@ -810,6 +814,99 @@ pub enum P0RestoreOutcome {
     /// At least one NAFLL domain, LDIV, or `VID0_PWM` restore could not be confirmed;
     /// callers should retain `saved` for a subsequent retry rather than discarding it.
     Incomplete,
+}
+
+/// Board-level V/F curve profile and VBIOS `CLK_PROG 1.0` slave fabric clock ratios
+/// (`[XBAR%, NVD%, SYS%]` relative to `GPC`, matching `NAFLLS` domain order
+/// `[XBAR, NVD, SYS, GPC]`).
+///
+/// A ratio byte of `0` acts as `100%` (cap each fabric domain at `min(P0_*_NDIV, gpc)` without
+/// proportional down-scaling), and any ratio above `100` is clamped to `100%`. Non-zero ratios
+/// scale `gpc` by unsigned integer floor division `(gpc * ratio) / 100`, matching stock
+/// 580.178.04 `CLK_PROG_1X_MASTER_RATIO` (`_nv012735rm` / `_nv012742rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardClockCal {
+    pub profile: pmu_volt::VfCurveProfile,
+    pub ratios: [u8; 3],
+}
+
+impl BoardClockCal {
+    /// Default Tesla V100 calibration: [`pmu_volt::VfCurveProfile::Standard`] with
+    /// unscaled (`[0; 3]`, effectively `100%`) fabric limits bounded by
+    /// `[P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV]` and the effective GPC NDIV.
+    pub const STANDARD: Self = Self {
+        profile: pmu_volt::VfCurveProfile::Standard,
+        ratios: [0; 3],
+    };
+
+    /// Computes `[XBAR, NVD, SYS, GPC]` NAFLL NDIV targets for `requested` GPC NDIV backed by
+    /// live rail voltage `uv`, additionally holding XBAR, NVD, and SYS at or below `fabric_cap`
+    /// (for example [`fallback_fabric_cap`] on an unconfirmed-PMU wake, safe-down, retune, or
+    /// power-cap step).
+    ///
+    /// # Caller contract
+    /// - `uv` must be an already-validated rail reading (`None` when the decoder layer rejects a
+    ///   bus error or invalid/unsettled hardware reading); measured overvoltage readings above
+    ///   `MAX_SAFE_VOLT_UV` still yield bounded targets so downclock/rollback paths can operate.
+    /// - `requested` must already be limited by the caller (e.g. via [`pwm_fallback_gpc_cap`] and
+    ///   [`unconfirmed_rail_margin_uv`] when the PMU has not confirmed the rail).
+    /// - **A computed target does not authorize active P0 clocks.** On [`RailCap::Nominal`]
+    ///   (`uv >= V100_BOOT_RAIL_UV`), falling back to [`BOOT_VOLT_MAX_GPC_NDIV`] preserves
+    ///   monotonicity across `718_749 -> 718_750 uV` as well as P8 idle and boot-rail restore;
+    ///   active-P0 workstation callers (`gpc > MIN_SAFE_GPC_NDIV`) must separately verify
+    ///   [`pmu_volt::VfCurveProfile::rail_uv_supports_ndiv`].
+    #[inline]
+    pub const fn clock_targets_capped(
+        self,
+        requested: u16,
+        uv: Option<u32>,
+        fabric_cap: u16,
+    ) -> Option<[u16; 4]> {
+        let Some(rail_uv) = uv else {
+            return None;
+        };
+        let cap = match classify_boot_rail_uv(rail_uv) {
+            RailCap::Unknown => return None,
+            RailCap::Derated(cap) => cap,
+            RailCap::Nominal => match self.profile.max_gpc_ndiv_for_rail_uv(rail_uv) {
+                Some(cap) => cap,
+                None => BOOT_VOLT_MAX_GPC_NDIV,
+            },
+        };
+        let capped = if requested < cap { requested } else { cap };
+        let g = if capped < MAX_SAFE_GPC_NDIV {
+            capped
+        } else {
+            MAX_SAFE_GPC_NDIV
+        };
+        let mut targets = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, g];
+        let mut i = 0usize;
+        while i < 3 {
+            let ratio = self.ratios[i];
+            let pct = if ratio == 0 || ratio > 100 {
+                100u32
+            } else {
+                ratio as u32
+            };
+            let scaled = ((g as u32) * pct / 100) as u16;
+            if scaled < targets[i] {
+                targets[i] = scaled;
+            }
+            if fabric_cap < targets[i] {
+                targets[i] = fabric_cap;
+            }
+            i += 1;
+        }
+        Some(targets)
+    }
+
+    /// Computes `[XBAR, NVD, SYS, GPC]` NAFLL NDIV targets without an extra unconfirmed-rail
+    /// `fabric_cap` (used for PMU-confirmed rails where [`unconfirmed_rail_margin_uv`] is `None`,
+    /// or steady-state rail-ceiling checks).
+    #[inline]
+    pub const fn clock_targets(self, requested: u16, uv: Option<u32>) -> Option<[u16; 4]> {
+        self.clock_targets_capped(requested, uv, u16::MAX)
+    }
 }
 
 fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> bool {
@@ -1651,6 +1748,422 @@ mod tests {
             assert!(confirmed[..3].iter().all(|&ndiv| ndiv > MIN_SAFE_GPC_NDIV));
         }
         assert_eq!(fallback_fabric_cap(MIN_SAFE_GPC_NDIV + 1), u16::MAX);
+    }
+
+    #[test]
+    fn board_clock_targets_domain_order_ratios_rounding_and_standard_profile() {
+        let boot = vid_pwm_to_rail_uv(P0_VID_PERIOD, V100_BOOT_VID_DUTY);
+        assert_eq!(boot, Some(V100_BOOT_RAIL_UV));
+
+        // Standard profile ([0; 3]) bounds fabric domains at min(P0_*_NDIV, gpc).
+        let mut cal = BoardClockCal::STANDARD;
+        assert_eq!(cal.profile, pmu_volt::VfCurveProfile::Standard);
+        assert_eq!(cal.ratios, [0, 0, 0]);
+        assert_eq!(cal.clock_targets(190, boot), Some([172; 4]));
+        assert_eq!(cal.clock_targets(180, Some(900_000)), Some([180; 4]));
+        assert_eq!(
+            cal.clock_targets(190, Some(837_500)),
+            Some([P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, 190])
+        );
+        assert_eq!(
+            cal.clock_targets(204, Some(900_000)),
+            Some([P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, MAX_SAFE_GPC_NDIV])
+        );
+
+        // Domain ordering [XBAR, NVD, SYS, GPC] with CLK_PROG 1.0 prog[4] ratios [95, 90, 93].
+        cal.ratios = [95, 90, 93];
+        assert_eq!(cal.clock_targets(190, boot), Some([163, 154, 159, 172]));
+        // Conservative floor vs #689 V100-PCIE stock MHz quantization (GPC 167 -> [159,151,155]).
+        assert_eq!(cal.clock_targets(167, boot), Some([158, 150, 155, 167]));
+        // Distinct ratios confirm index 0=XBAR, 1=NVD, 2=SYS (no transposition).
+        let distinct = BoardClockCal {
+            profile: pmu_volt::VfCurveProfile::Standard,
+            ratios: [95, 80, 90],
+        };
+        assert_eq!(
+            distinct.clock_targets(200, Some(900_000)),
+            Some([184, 160, 180, 200])
+        );
+
+        // Ratio edge cases: 0 and >100 behave as 100%; 1% floors cleanly without underflow.
+        let clamped_ratios = BoardClockCal {
+            profile: pmu_volt::VfCurveProfile::Standard,
+            ratios: [0, 101, 255],
+        };
+        assert_eq!(
+            clamped_ratios.clock_targets(172, boot),
+            Some([172, 172, 172, 172])
+        );
+        let one_pct = BoardClockCal {
+            profile: pmu_volt::VfCurveProfile::Standard,
+            ratios: [1, 1, 1],
+        };
+        assert_eq!(one_pct.clock_targets(172, boot), Some([1, 1, 1, 172]));
+        assert_eq!(
+            one_pct.clock_targets(40, Some(650_000)),
+            Some([0, 0, 0, 40])
+        );
+
+        // Exact floor match against stock 580.178.04 _nv012735rm / _nv012742rm magic-multiply
+        // `(master * ratio * 0x51eb851f) >> 37` across all legal GPC NDIVs and ratios 1..=100.
+        let p0_caps = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV];
+        for r in 1u8..=100 {
+            let ratio_cal = BoardClockCal {
+                profile: pmu_volt::VfCurveProfile::Standard,
+                ratios: [r, r, r],
+            };
+            for g in 0u16..=MAX_SAFE_GPC_NDIV {
+                let stock_floor = (((u64::from(g) * u64::from(r)) * 0x51eb_851fu64) >> 37) as u16;
+                let got = ratio_cal.clock_targets(g, Some(900_000)).unwrap();
+                assert_eq!(got[3], g);
+                for i in 0..3 {
+                    assert_eq!(got[i], p0_caps[i].min(stock_floor));
+                }
+            }
+        }
+    }
+
+    const QUADRO_PROG4: BoardClockCal = BoardClockCal {
+        profile: pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+        ratios: [95, 90, 93],
+    };
+
+    #[test]
+    fn board_clock_targets_live_voltage_ceiling_missing_rail_and_safety_cap() {
+        let quadro = QUADRO_PROG4;
+
+        // Missing rail fails closed for both uncapped and capped entry points.
+        for cal in [BoardClockCal::STANDARD, quadro] {
+            assert_eq!(cal.clock_targets(190, None), None);
+            assert_eq!(cal.clock_targets_capped(190, None, MIN_SAFE_GPC_NDIV), None);
+            for (pwm0, pwm1) in [
+                (0x360, 0),
+                (0, 0x43),
+                (P0_VID_PERIOD, 0x1ff),
+                (u32::MAX, 0x43),
+                (P0_VID_PERIOD, 0xbad0_0001),
+            ] {
+                assert_eq!(cal.clock_targets(190, vid_pwm_to_rail_uv(pwm0, pwm1)), None);
+            }
+        }
+
+        // Derated low-boot rails and continuous transition across 718_749 -> 718_750 uV.
+        assert_eq!(quadro.clock_targets(180, Some(0)), Some([70, 66, 68, 74]));
+        assert_eq!(
+            quadro.clock_targets(180, vid_pwm_to_rail_uv(0xa0, 0x2d)),
+            Some([70, 66, 68, MIN_SAFE_GPC_NDIV])
+        );
+        assert_eq!(
+            quadro.clock_targets(180, vid_pwm_to_rail_uv(0xa0, 0x3b)),
+            Some([117, 111, 115, 124])
+        );
+        assert_eq!(
+            quadro.clock_targets(180, vid_pwm_to_rail_uv(0xa0, 0x3f)),
+            Some([140, 133, 137, 148])
+        );
+        assert_eq!(
+            BoardClockCal::STANDARD.clock_targets(190, Some(V100_BOOT_RAIL_UV - 1)),
+            Some([171; 4])
+        );
+        assert_eq!(
+            BoardClockCal::STANDARD.clock_targets(190, Some(V100_BOOT_RAIL_UV)),
+            Some([172; 4])
+        );
+
+        // Elevated Standard thresholds.
+        assert_eq!(
+            BoardClockCal::STANDARD.clock_targets(190, Some(756_249)),
+            Some([172; 4])
+        );
+        assert_eq!(
+            BoardClockCal::STANDARD.clock_targets(190, Some(756_250)),
+            Some([173; 4])
+        );
+
+        // Elevated WorkstationStaticNafll thresholds (+/- 1 uV around 173, 180, 188).
+        assert_eq!(
+            quadro.clock_targets(188, Some(956_249)),
+            Some([163, 154, 159, 172])
+        );
+        assert_eq!(
+            quadro.clock_targets(188, Some(956_250)),
+            Some([164, 155, 160, 173])
+        );
+        assert_eq!(
+            quadro.clock_targets(188, Some(999_999)),
+            Some([170, 161, 166, 179])
+        );
+        assert_eq!(
+            quadro.clock_targets(188, Some(1_000_000)),
+            Some([171, 162, 167, 180])
+        );
+        assert_eq!(
+            quadro.clock_targets(204, Some(1_050_000)),
+            Some([178, 169, 174, pmu_volt::WORKSTATION_MAX_GUARDED_GPC_NDIV])
+        );
+
+        // Hard safety cap (MAX_SAFE_GPC_NDIV = 204), measured overvoltage (0x79=1056250,
+        // 0xa0=1300000), and u32::MAX at both high and legal NDIVs.
+        let over_step = vid_pwm_to_rail_uv(P0_VID_PERIOD, 0x79).unwrap();
+        let over_full = vid_pwm_to_rail_uv(P0_VID_PERIOD, P0_VID_PERIOD).unwrap();
+        assert_eq!(over_step, 1_056_250);
+        assert_eq!(over_full, 1_300_000);
+        for uv in [1_050_000, over_step, over_full, u32::MAX] {
+            for req in [204, 205, 217, AUTO_VBIOS_GPC_NDIV, u16::MAX] {
+                assert_eq!(
+                    BoardClockCal::STANDARD.clock_targets(req, Some(uv)),
+                    Some([P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, MAX_SAFE_GPC_NDIV])
+                );
+            }
+            for req in [188, 189, 204, AUTO_VBIOS_GPC_NDIV, u16::MAX] {
+                assert_eq!(
+                    quadro.clock_targets(req, Some(uv)),
+                    Some([178, 169, 174, pmu_volt::WORKSTATION_MAX_GUARDED_GPC_NDIV])
+                );
+            }
+            // Legal NDIV below ceiling passes through bounded by requested.
+            assert_eq!(
+                quadro.clock_targets(180, Some(uv)),
+                Some([171, 162, 167, 180])
+            );
+            assert_eq!(
+                BoardClockCal::STANDARD.clock_targets(180, Some(uv)),
+                Some([180; 4])
+            );
+        }
+
+        // Monotonicity in both requested NDIV and rail voltage.
+        let mut uvs = [0u32; 84];
+        let mut n = 0usize;
+        uvs[n] = 0;
+        n += 1;
+        let mut v = 575_000u32;
+        while v <= 1_062_500 {
+            uvs[n] = v;
+            n += 1;
+            v += 6_250;
+        }
+        uvs[n] = over_full;
+        n += 1;
+        uvs[n] = u32::MAX;
+        n += 1;
+        for cal in [BoardClockCal::STANDARD, quadro] {
+            for &uv in &uvs[..n] {
+                let mut prev = [0u16; 4];
+                for req in 0u16..=220 {
+                    let cur = cal.clock_targets(req, Some(uv)).unwrap();
+                    assert!(cur[3] <= req && cur[3] <= MAX_SAFE_GPC_NDIV);
+                    for i in 0..4 {
+                        assert!(cur[i] >= prev[i]);
+                    }
+                    prev = cur;
+                }
+            }
+            for req in [40u16, 74, 172, 180, 188, 190, 204, 217] {
+                let mut prev = [0u16; 4];
+                for &uv in &uvs[..n] {
+                    let cur = cal.clock_targets(req, Some(uv)).unwrap();
+                    for i in 0..4 {
+                        assert!(cur[i] >= prev[i]);
+                    }
+                    prev = cur;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn board_clock_targets_separate_workstation_active_p0_guard_and_idle_boot_exceptions() {
+        let quadro = QUADRO_PROG4;
+        // Mirrors e9dd1620's pure rail-authorization contract: active P0 (> MIN_SAFE_GPC_NDIV)
+        // requires VfCurveProfile::rail_uv_supports_ndiv in addition to live <= clock_targets,
+        // while P8 idle and boot-floor clocks (<= MIN_SAFE_GPC_NDIV) are governed by clock_targets.
+        let active_p0_permitted = |live: [u16; 4], uv: u32| -> bool {
+            if quadro.profile.is_workstation()
+                && live[3] > MIN_SAFE_GPC_NDIV
+                && !quadro.profile.rail_uv_supports_ndiv(uv, live[3])
+            {
+                return false;
+            }
+            quadro
+                .clock_targets(live[3], Some(uv))
+                .is_some_and(|caps| live.iter().zip(caps).all(|(&clock, cap)| clock <= cap))
+        };
+
+        // 0x67 (943_750 uV) vs 0x68 (950_000 uV): clock_targets preserves the Nominal boot
+        // fallback [163, 154, 159, 172] at both voltages, but PR 4's active-P0 guard rejects
+        // 943_750 uV and admits 950_000 uV.
+        let sub_guard_uv = vid_pwm_to_rail_uv(P0_VID_PERIOD, 0x67).unwrap();
+        let guard_uv = vid_pwm_to_rail_uv(P0_VID_PERIOD, 0x68).unwrap();
+        assert_eq!(sub_guard_uv, 943_750);
+        assert_eq!(guard_uv, pmu_volt::WORKSTATION_BOOT_GUARD_VOLT_UV);
+        assert_eq!(
+            quadro.clock_targets(188, Some(sub_guard_uv)),
+            Some([163, 154, 159, BOOT_VOLT_MAX_GPC_NDIV])
+        );
+        assert!(!quadro.profile.rail_uv_supports_ndiv(sub_guard_uv, 172));
+        assert!(!active_p0_permitted([163, 154, 159, 172], sub_guard_uv));
+
+        assert_eq!(
+            quadro.clock_targets(188, Some(guard_uv)),
+            Some([163, 154, 159, BOOT_VOLT_MAX_GPC_NDIV])
+        );
+        assert!(quadro.profile.rail_uv_supports_ndiv(guard_uv, 172));
+        assert!(active_p0_permitted([163, 154, 159, 172], guard_uv));
+
+        // Nominal boot rail (718_750 uV) retains the boot-ceiling fallback in clock_targets
+        // while still failing active-P0 workstation authorization.
+        assert_eq!(
+            quadro.clock_targets(172, Some(V100_BOOT_RAIL_UV)),
+            Some([163, 154, 159, 172])
+        );
+        assert!(!active_p0_permitted(
+            [163, 154, 159, 172],
+            V100_BOOT_RAIL_UV
+        ));
+
+        // Default workstation P0 step (180): 993_750 rejected, 1_000_000 admitted.
+        assert!(!active_p0_permitted([171, 162, 167, 180], 993_750));
+        assert!(active_p0_permitted([171, 162, 167, 180], 1_000_000));
+
+        // P8 low-power idle (300 MHz GPC + proportional fabric) permits 650 mV, while high
+        // fabric clocks still fail clock_targets even when GPC is already at P8.
+        assert_eq!(
+            quadro.clock_targets(DEFAULT_IDLE_P8_GPC_NDIV, Some(pmu_volt::IDLE_VOLT_UV)),
+            Some([38, 36, 37, DEFAULT_IDLE_P8_GPC_NDIV])
+        );
+        assert!(active_p0_permitted(
+            [38, 36, 37, DEFAULT_IDLE_P8_GPC_NDIV],
+            pmu_volt::IDLE_VOLT_UV
+        ));
+        assert!(!active_p0_permitted(
+            [171, 162, 167, DEFAULT_IDLE_P8_GPC_NDIV],
+            pmu_volt::IDLE_VOLT_UV
+        ));
+
+        // Teardown boot floor (555 MHz GPC + proportional fabric) permits Quadro 0x3d boot rail.
+        assert_eq!(
+            quadro.clock_targets(MIN_SAFE_GPC_NDIV, Some(681_250)),
+            Some([70, 66, 68, MIN_SAFE_GPC_NDIV])
+        );
+        assert!(active_p0_permitted(
+            [70, 66, 68, MIN_SAFE_GPC_NDIV],
+            681_250
+        ));
+    }
+
+    #[test]
+    fn board_clock_targets_compose_with_unconfirmed_pmu_fallback_and_resumption() {
+        let std_prog4 = BoardClockCal {
+            profile: pmu_volt::VfCurveProfile::Standard,
+            ratios: [95, 90, 93],
+        };
+        let quadro = QUADRO_PROG4;
+
+        // #1994 unconfirmed-PMU fallback grid: 650_000 (P8), 725_000 (nominal minus 25 mV step
+        // drops below 718_750), and 743_750 (V100_BOOT_RAIL_UV + 25 mV step).
+        for (cal, at_74, at_106, at_172, at_p8) in [
+            (
+                BoardClockCal::STANDARD,
+                [74, 74, 74, 74],
+                [106, 106, 106, 106],
+                [172, 172, 172, 172],
+                [40, 40, 40, 40],
+            ),
+            (
+                std_prog4,
+                [70, 66, 68, 74],
+                [100, 95, 98, 106],
+                [163, 154, 159, 172],
+                [38, 36, 37, 40],
+            ),
+            (
+                quadro,
+                [70, 66, 68, 74],
+                [100, 95, 98, 106],
+                [163, 154, 159, 172],
+                [38, 36, 37, 40],
+            ),
+        ] {
+            for (rail_uv, quiet_expected, halt_expected, resumed_expected) in [
+                (650_000u32, at_74, at_74, at_106),
+                (725_000u32, at_74, at_172, at_172),
+                (743_750u32, at_172, at_172, at_172),
+            ] {
+                let (pwm0, pwm1) = pwm_for(rail_uv);
+
+                // Quiet PMU (unanswered, 25 mV margin): compose gpc_cap + fallback_fabric_cap.
+                let quiet_margin = unconfirmed_rail_margin_uv(false, false).unwrap();
+                let quiet_gpc =
+                    pwm_fallback_gpc_cap(pwm0, pwm1, BOOT_VOLT_MAX_GPC_NDIV, quiet_margin).unwrap();
+                let quiet_fcap = fallback_fabric_cap(quiet_gpc);
+                let quiet_targets = cal
+                    .clock_targets_capped(190u16.min(quiet_gpc), Some(rail_uv), quiet_fcap)
+                    .unwrap();
+                assert_eq!(quiet_targets, quiet_expected);
+
+                // Safe-down from higher active clocks ([106; 4] or [172; 4]) preserves fabric_cap
+                // and final limits on every domain.
+                for orig in [[106u16; 4], [172u16; 4]] {
+                    let pre = cal
+                        .clock_targets_capped(quiet_gpc.min(orig[3]), Some(rail_uv), quiet_fcap)
+                        .unwrap();
+                    let safe_down = [
+                        orig[0].min(pre[0]),
+                        orig[1].min(pre[1]),
+                        orig[2].min(pre[2]),
+                        orig[3].min(pre[3]),
+                    ];
+                    for i in 0..3 {
+                        assert!(safe_down[i] <= quiet_fcap);
+                        assert!(safe_down[i] <= quiet_targets[i]);
+                    }
+                    assert!(safe_down[3] <= quiet_targets[3]);
+                }
+
+                // Halted PMU (0 mV margin): full live PWM cap applies.
+                let halt_margin = unconfirmed_rail_margin_uv(false, true).unwrap();
+                let halt_gpc =
+                    pwm_fallback_gpc_cap(pwm0, pwm1, BOOT_VOLT_MAX_GPC_NDIV, halt_margin).unwrap();
+                let halt_fcap = fallback_fabric_cap(halt_gpc);
+                assert_eq!(
+                    cal.clock_targets_capped(190u16.min(halt_gpc), Some(rail_uv), halt_fcap),
+                    Some(halt_expected)
+                );
+
+                // PMU resumption (volt confirmed, no fallback cap): uncapped wrapper matches
+                // u16::MAX and fabric clocks rise cleanly above MIN_SAFE_GPC_NDIV.
+                assert_eq!(unconfirmed_rail_margin_uv(true, false), None);
+                let resumed = cal.clock_targets(190, Some(rail_uv)).unwrap();
+                assert_eq!(
+                    Some(resumed),
+                    cal.clock_targets_capped(190, Some(rail_uv), u16::MAX)
+                );
+                assert_eq!(resumed, resumed_expected);
+                assert!(resumed[..3].iter().all(|&ndiv| ndiv > MIN_SAFE_GPC_NDIV));
+            }
+
+            // P8 idle under the 650 mV rail and fabric_cap = 74 keeps proportional P8 fabric clocks.
+            assert_eq!(
+                cal.clock_targets_capped(
+                    DEFAULT_IDLE_P8_GPC_NDIV,
+                    Some(pmu_volt::IDLE_VOLT_UV),
+                    MIN_SAFE_GPC_NDIV,
+                ),
+                Some(at_p8)
+            );
+        }
+
+        // Explicit fabric_cap tighter than proportional targets caps only XBAR/NVD/SYS.
+        assert_eq!(
+            quadro.clock_targets_capped(180, Some(1_000_000), 160),
+            Some([160, 160, 160, 180])
+        );
+        // Even with un-capped requested=172 at 725_000 uV, fabric_cap=74 still caps XBAR/NVD/SYS.
+        assert_eq!(
+            BoardClockCal::STANDARD.clock_targets_capped(172, Some(725_000), MIN_SAFE_GPC_NDIV),
+            Some([74, 74, 74, 172])
+        );
     }
 
     #[test]
