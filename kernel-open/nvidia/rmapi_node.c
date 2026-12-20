@@ -137,6 +137,7 @@ extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin
 extern size_t nv_rs_rmapi_reserve_build_version(void);
 extern void nv_rs_rmapi_finish_build_version(size_t reservation, u32 major);
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
+extern bool nv_rs_ga10x_pending_tgp_restore_for_probe(u32 gpu_id, u64 dsn, u32 *last_status_out);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(void *node, u32 minor, u32 index, bool *optional);
 extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
@@ -832,6 +833,7 @@ struct nv_rs_rmapi_gpu_node {
     u32 laptop_tgp_last_status;
     u32 laptop_tgp_gen;
     u32 laptop_tgp_target_mw;
+    u32 laptop_tgp_failclosed_epoch;
     atomic_t tensor_fp32_rate;
     int minor_index;
 #ifdef CONFIG_PROC_FS
@@ -1653,9 +1655,11 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
         u32 tgp_last_st = 0u;
         u32 tgp_pub_gen = 0u;
         u32 tgp_pub_target = 0u;
+        u32 tgp_pub_fc_epoch = 0u;
 
         /* Snapshot the published tuple before reading module configuration (keeping the
-         * parameter mutex outside the spinlock) so tgp.gen is never older than tgp_pub_gen. */
+         * parameter mutex outside the spinlock) so tgp.gen and tgp.failclosed_epoch are
+         * never older than the published tuple. */
         if (node) {
             unsigned long flags;
 
@@ -1665,6 +1669,7 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
             tgp_last_st = node->laptop_tgp_last_status;
             tgp_pub_gen = node->laptop_tgp_gen;
             tgp_pub_target = node->laptop_tgp_target_mw;
+            tgp_pub_fc_epoch = node->laptop_tgp_failclosed_epoch;
             spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         }
         nv_rs_laptop_tgp_snapshot(&tgp);
@@ -1677,6 +1682,8 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
                 seq_puts(m, "Laptop TGP Override:        Restore Pending\n");
         } else if (!tgp.allow_override) {
             seq_puts(m, "Laptop TGP Override:        Disabled\n");
+        } else if (tgp_applied != 0u && tgp_pub_fc_epoch != tgp.failclosed_epoch) {
+            seq_puts(m, "Laptop TGP Override:        Restore Pending\n");
         } else if (tgp_state != NV_RS_LAPTOP_TGP_STATUS_UNSET &&
                    tgp_state != NV_RS_LAPTOP_TGP_STATUS_NON_MOBILE &&
                    tgp_pub_gen != tgp.gen) {
@@ -1705,14 +1712,26 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
                            tgp_pub_target);
                 break;
             case NV_RS_LAPTOP_TGP_STATUS_UNSUPPORTED:
-                if (tgp_last_st != 0u)
+                if (tgp_applied != 0u && tgp_last_st != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Supported (status 0x%x, active %u mW)\n",
+                               tgp_last_st, tgp_applied);
+                else if (tgp_applied != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Supported (active %u mW)\n",
+                               tgp_applied);
+                else if (tgp_last_st != 0u)
                     seq_printf(m, "Laptop TGP Override:        Not Supported (status 0x%x)\n",
                                tgp_last_st);
                 else
                     seq_puts(m, "Laptop TGP Override:        Not Supported\n");
                 break;
             case NV_RS_LAPTOP_TGP_STATUS_NOT_APPLIED:
-                if (tgp_last_st != 0u)
+                if (tgp_applied != 0u && tgp_last_st != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Applied (status 0x%x, target %u mW, active %u mW)\n",
+                               tgp_last_st, tgp_pub_target, tgp_applied);
+                else if (tgp_applied != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Not Applied (target %u mW, active %u mW)\n",
+                               tgp_pub_target, tgp_applied);
+                else if (tgp_last_st != 0u)
                     seq_printf(m, "Laptop TGP Override:        Not Applied (status 0x%x, target %u mW)\n",
                                tgp_last_st, tgp_pub_target);
                 else
@@ -1720,7 +1739,13 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
                                tgp_pub_target);
                 break;
             case NV_RS_LAPTOP_TGP_STATUS_PENDING:
-                if (tgp_last_st != 0u)
+                if (tgp_applied != 0u && tgp_last_st != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Pending (last status 0x%x, target %u mW, active %u mW)\n",
+                               tgp_last_st, tgp_pub_target, tgp_applied);
+                else if (tgp_applied != 0u)
+                    seq_printf(m, "Laptop TGP Override:        Pending (%u mW target, active %u mW)\n",
+                               tgp_pub_target, tgp_applied);
+                else if (tgp_last_st != 0u)
                     seq_printf(m, "Laptop TGP Override:        Pending (last status 0x%x, target %u mW)\n",
                                tgp_last_st, tgp_pub_target);
                 else
@@ -12640,10 +12665,20 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     {
         unsigned long flags;
         u32 gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
+        u8 init_tgp_state = NV_RS_LAPTOP_TGP_STATUS_UNSET;
+        u32 init_tgp_last_st = 0u;
 #ifdef CONFIG_PCI
         struct pci_dev *pdev = (desc->dev && dev_is_pci(desc->dev)) ? to_pci_dev(desc->dev) : NULL;
+        u64 pci_dsn = pdev ? pci_get_dsn(pdev) : 0ULL;
 #else
         struct pci_dev *pdev = NULL;
+        u64 pci_dsn = 0ULL;
+#endif
+#ifndef NV_RS_PCI_TEST_EDU
+        if (nv_rs_ga10x_pending_tgp_restore_for_probe(gpu_id, pci_dsn, &init_tgp_last_st))
+            init_tgp_state = NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING;
+#else
+        (void)pci_dsn;
 #endif
         node->generation = nv_rs_gpu_slot_activate((u32)minor, gpu_id,
                                                    gpu.bar0, gpu.bar0_size,
@@ -12662,11 +12697,12 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic64_set(&node->idle_pstate_transitions, 0);
         atomic64_set(&node->idle_pstate_total_secs, 0);
         atomic64_set(&node->power_cap_mw, 0);
-        node->laptop_tgp_state = NV_RS_LAPTOP_TGP_STATUS_UNSET;
+        node->laptop_tgp_state = init_tgp_state;
         node->laptop_tgp_applied_mw = 0u;
-        node->laptop_tgp_last_status = 0u;
+        node->laptop_tgp_last_status = init_tgp_last_st;
         node->laptop_tgp_gen = 0u;
         node->laptop_tgp_target_mw = 0u;
+        node->laptop_tgp_failclosed_epoch = 0u;
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
@@ -12784,7 +12820,7 @@ void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
-void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32 last_status, u32 gen, u32 target_mw)
+void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32 last_status, u32 gen, u32 target_mw, u32 failclosed_epoch)
 {
     struct nv_rs_rmapi_gpu_node *node;
     unsigned long flags;
@@ -12797,6 +12833,7 @@ void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32
         node->laptop_tgp_last_status = last_status;
         node->laptop_tgp_gen = gen;
         node->laptop_tgp_target_mw = target_mw;
+        node->laptop_tgp_failclosed_epoch = failclosed_epoch;
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }

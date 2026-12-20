@@ -510,3 +510,32 @@ pub extern "C" fn nv_rs_ga10x_sync_laptop_tgp_overrides() -> u32 {
         0
     }
 }
+
+/// Returns `true` (and writes the recorded failure status to `last_status_out` when non-null) if
+/// a newly probed GPU `(gpu_id, dsn)` already has an unconfirmed teardown laptop TGP restore
+/// obligation surviving across unbind/rebind. Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_pending_tgp_restore_for_probe(
+    gpu_id: u32,
+    dsn: u64,
+    last_status_out: *mut u32,
+) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        match ga10x::pending_tgp_restore_for_probe(gpu_id, dsn) {
+            Some(st) => {
+                if !last_status_out.is_null() {
+                    // SAFETY: caller passes a valid writable `u32` pointer (or null).
+                    unsafe { *last_status_out = st };
+                }
+                true
+            }
+            None => false,
+        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, dsn, last_status_out);
+        false
+    }
+}

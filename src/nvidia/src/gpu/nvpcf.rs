@@ -539,13 +539,9 @@ pub const fn classify_laptop_tgp_status(inp: LaptopTgpStatusInput) -> (u8, u32, 
     if inp.ext_reconcile_pending {
         return (LAPTOP_TGP_STATUS_PENDING, 0, inp.last_status);
     }
-    if inp.applied_mw != 0
-        && !inp.uncertain
-        && !inp.pending_retry
-        && !inp.retries_exhausted
-        && !inp.unsupported
-    {
-        return (LAPTOP_TGP_STATUS_APPLIED, inp.applied_mw, 0);
+    let active_mw = if inp.uncertain { 0 } else { inp.applied_mw };
+    if active_mw != 0 && !inp.pending_retry && !inp.retries_exhausted && !inp.unsupported {
+        return (LAPTOP_TGP_STATUS_APPLIED, active_mw, 0);
     }
     if inp.raw_target_mw == 0 {
         return (LAPTOP_TGP_STATUS_DEFAULT, 0, 0);
@@ -557,15 +553,15 @@ pub const fn classify_laptop_tgp_status(inp: LaptopTgpStatusInput) -> (u8, u32, 
         return (LAPTOP_TGP_STATUS_DC_INACTIVE, 0, 0);
     }
     if inp.unsupported {
-        return (LAPTOP_TGP_STATUS_UNSUPPORTED, 0, inp.last_status);
+        return (LAPTOP_TGP_STATUS_UNSUPPORTED, active_mw, inp.last_status);
     }
     if inp.retries_exhausted {
-        return (LAPTOP_TGP_STATUS_NOT_APPLIED, 0, inp.last_status);
+        return (LAPTOP_TGP_STATUS_NOT_APPLIED, active_mw, inp.last_status);
     }
     if inp.pending_retry {
-        return (LAPTOP_TGP_STATUS_PENDING, 0, inp.last_status);
+        return (LAPTOP_TGP_STATUS_PENDING, active_mw, inp.last_status);
     }
-    (LAPTOP_TGP_STATUS_NOT_APPLIED, 0, inp.last_status)
+    (LAPTOP_TGP_STATUS_NOT_APPLIED, active_mw, inp.last_status)
 }
 
 /// Parses the primary TGP policy index and VBIOS `[limitMin, limitRated, limitMax]` envelope
@@ -1458,8 +1454,9 @@ mod tests {
             }),
             (LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x40)
         );
-        // External-write reconciliation stays PENDING even if apply retries are exhausted or
-        // apply was permanently blocked, while restore_pending still takes priority over it.
+        // External-write reconciliation stays PENDING (with active_mw=0 since firmware state is
+        // unconfirmed) even if apply retries are exhausted or apply was permanently blocked,
+        // while restore_pending still takes priority over it.
         assert_eq!(
             classify_laptop_tgp_status(LaptopTgpStatusInput {
                 applied_mw: 80_000,
@@ -1470,6 +1467,36 @@ mod tests {
                 ..base
             }),
             (LAPTOP_TGP_STATUS_PENDING, 0, 0x65)
+        );
+        // Failed replacement target preserves a still-confirmed previous applied_mw, while an
+        // uncertain guard drops applied_mw so stale values are never reported as active.
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                applied_mw: 125_000,
+                retries_exhausted: true,
+                last_status: 0x40,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_NOT_APPLIED, 125_000, 0x40)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                applied_mw: 125_000,
+                uncertain: true,
+                retries_exhausted: true,
+                last_status: 0x40,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_NOT_APPLIED, 0, 0x40)
+        );
+        assert_eq!(
+            classify_laptop_tgp_status(LaptopTgpStatusInput {
+                applied_mw: 125_000,
+                unsupported: true,
+                last_status: 0x56,
+                ..base
+            }),
+            (LAPTOP_TGP_STATUS_UNSUPPORTED, 125_000, 0x56)
         );
         assert_eq!(
             classify_laptop_tgp_status(LaptopTgpStatusInput {

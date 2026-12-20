@@ -426,6 +426,7 @@ unsafe extern "C" {
         last_status: u32,
         gen_id: u32,
         target_mw: u32,
+        failclosed_epoch: u32,
     );
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
@@ -5037,6 +5038,7 @@ pub(crate) fn publish_laptop_tgp_status(
     last_status: u32,
     gen_id: u32,
     target_mw: u32,
+    failclosed_epoch: u32,
 ) {
     #[cfg(not(any(test, feature = "host")))]
     {
@@ -5049,12 +5051,21 @@ pub(crate) fn publish_laptop_tgp_status(
                 last_status,
                 gen_id,
                 target_mw,
+                failclosed_epoch,
             )
         };
     }
     #[cfg(any(test, feature = "host"))]
     {
-        let _ = (gpu_id, state, applied_mw, last_status, gen_id, target_mw);
+        let _ = (
+            gpu_id,
+            state,
+            applied_mw,
+            last_status,
+            gen_id,
+            target_mw,
+            failclosed_epoch,
+        );
     }
 }
 

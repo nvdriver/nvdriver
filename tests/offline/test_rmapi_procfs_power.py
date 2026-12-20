@@ -67,6 +67,7 @@ struct nv_rs_rmapi_gpu_node {
     u32 laptop_tgp_last_status;
     u32 laptop_tgp_gen;
     u32 laptop_tgp_target_mw;
+    u32 laptop_tgp_failclosed_epoch;
 };
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static int nv_rs_rmapi_gpu_dev_lock;
@@ -152,28 +153,35 @@ int main(void)
     laptop_tgp_snap.target_mw = 140000;
     show(node);
     /* 7: Applied (clamped 125000 mW, target 140000 mW) */
-    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_APPLIED, 125000, 0, 1, 140000);
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_APPLIED, 125000, 0, 1, 140000, 0);
     show(node);
-    /* 8: Stale generation after async sysfs target update reports Pending for new target */
+    /* 8: ACPI fail-closed epoch advances while Applied -> immediately reports Restore Pending */
+    laptop_tgp_snap.failclosed_epoch = 1;
+    show(node);
+    /* 9: Stale generation after async sysfs target update reports Pending for new target */
+    laptop_tgp_snap.failclosed_epoch = 0;
     laptop_tgp_snap.gen = 2;
     laptop_tgp_snap.target_mw = 150000;
     show(node);
-    /* 9: Not Applied after NV_ERR_INVALID_STATE (0x40) on gen 2 */
-    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_NOT_APPLIED, 0, 0x40, 2, 150000);
+    /* 10: Not Applied after NV_ERR_INVALID_STATE (0x40) on gen 2 (no prior active limit) */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_NOT_APPLIED, 0, 0x40, 2, 150000, 0);
     show(node);
-    /* 10: Not Supported (status 0x56) */
-    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_UNSUPPORTED, 0, 0x56, 2, 150000);
+    /* 11: Not Applied on replacement target while previous 125000 mW limit stays active */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_NOT_APPLIED, 125000, 0x40, 2, 150000, 0);
     show(node);
-    /* 11: Yielded to external writer */
-    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_YIELDED, 0, 0, 2, 150000);
+    /* 12: Not Supported (status 0x56) */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_UNSUPPORTED, 0, 0x56, 2, 150000, 0);
     show(node);
-    /* 12: Inactive on battery */
-    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_DC_INACTIVE, 0, 0, 2, 150000);
+    /* 13: Yielded to external writer */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_YIELDED, 0, 0, 2, 150000, 0);
     show(node);
-    /* 13: Unconfirmed restore recovery reports Restore Pending even when override is disabled */
+    /* 14: Inactive on battery */
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_DC_INACTIVE, 0, 0, 2, 150000, 0);
+    show(node);
+    /* 15: Unconfirmed restore recovery reports Restore Pending even when override is disabled */
     laptop_tgp_snap.allow_override = 0;
     laptop_tgp_snap.target_mw = 0;
-    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x65, 2, 0);
+    nv_rs_rmapi_set_laptop_tgp_status(0x100, NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING, 0, 0x65, 2, 0, 0);
     show(node);
     return 0;
 }
@@ -254,9 +262,19 @@ class ProcfsPowerTest(unittest.TestCase):
                 stock(True, False, False, dynamic_boost=True)
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Applied (125000 mW, target 140000 mW)"),
                 stock(True, False, False, dynamic_boost=True)
+                + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Restore Pending"),
+                stock(True, False, False, dynamic_boost=True)
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Pending (150000 mW target)"),
                 stock(True, False, False, dynamic_boost=True)
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Not Applied (status 0x40, target 150000 mW)"),
+                stock(True, False, False, dynamic_boost=True)
+                + extras(
+                    "low-power",
+                    7,
+                    42,
+                    "35.250 W (35250 mW)",
+                    "Not Applied (status 0x40, target 150000 mW, active 125000 mW)",
+                ),
                 stock(True, False, False, dynamic_boost=True)
                 + extras("low-power", 7, 42, "35.250 W (35250 mW)", "Not Supported (status 0x56)"),
                 stock(True, False, False, dynamic_boost=True)
