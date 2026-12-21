@@ -5273,6 +5273,12 @@ impl LiveEngine {
                     self.note(0x4d58_0b35, self.rd32(0x41_a0d0));
                     self.note(0x4d58_0b36, self.rd32(0x41_a040));
                     self.note(0x4d58_0b37, self.rd32(0x40_90d0));
+                    // Bring-up probe: bundle CB bases (FE bundle load source).
+                    self.note(0x4d58_0b38, self.rd32(0x40_8004));
+                    self.note(0x4d58_0b39, self.rd32(0x40_8008));
+                    self.note(0x4d58_0b3a, self.rd32(0x41_8e24));
+                    self.note(0x4d58_0b3b, self.rd32(0x41_8e28));
+                    self.note(0x4d58_0b3c, self.rd32(0x40_0208));
                     // Bring-up probe: same walk in the active UVM tree root (may differ
                     // from the channel PDB if two directories exist).
                     let tree_root = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
