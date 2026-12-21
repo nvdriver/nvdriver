@@ -1,8 +1,9 @@
 # Field report follow-up: Quadro RTX 6000 (TU102) production CUDA matrix and root causes
 
-Status: **observed on physical silicon, 2026-12-17.** This follow-up to
-`docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md` and
-`docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio-matched-580.md` records the pass/fail production CUDA matrix for
+Status: **observed on physical silicon, 2026-12-17.** This follow-up to the two earlier TU102 reports
+(`docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md`, added by PR #1861, and
+`docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio-matched-580.md`, added by PR #1878; this PR depends on both)
+records the pass/fail production CUDA matrix for
 the Quadro RTX 6000 (TU102GL, `10de:1e30`) in the Debian 13 `6.12.122` VFIO guest on matched 580.178.04
 userspace, with root causes for the two nvdriver-vs-stock gaps. `[O]` = observed on this hardware, `[T]` =
 stock driver observed on the same hardware, `[A]` = derived from source or arithmetic.
@@ -11,7 +12,7 @@ stock driver observed on the same hardware, `[A]` = derived from source or arith
 
 Run on the matched 580.178.04 stack in the VFIO guest (`6.12.122` held kernel; stock 580 userspace; CUDA 13.2
 cuBLAS/cuBLASLt libraries staged in the guest for the math tests; fan 98–100 %, 220 W cap confirmed with
-`nvidia-smi -pm 1` + `-pl 220`). The nvdriver arm used `master` plus the two follow-up fixes
+`nvidia-smi -pm 1` + `-pl 220`). The nvdriver arm used `master` `c25c91a1` plus the two follow-up fixes
 (`nvidia_rs.ko` sha256 `3429a610…`) with **`disable_cuda_p2=1`** and `driver_version=580.178.04`; the stock
 arm used stock 580.178.04 modules on the same card/guest. The matrix harness is a small CUDA program
 exercising cuBLAS/cuBLASLt, the runtime API, fork, streams/events/graphs, managed memory, a 20 GiB
@@ -31,24 +32,31 @@ allocation, pinned async copies and a 31 s kernel, an NVML query script, and the
 | Managed memory 256 MiB + GPU/CPU prefetch | OK, value verified | OK, value verified | **PASS** |
 | Pinned host 256 MiB `cudaMemcpyAsync` | H2D 13.05 / D2H 13.17 GB/s | H2D 13.03 / D2H 13.17 GB/s | **PASS** |
 | Large allocation `cudaMalloc(20 GiB)` + memset + first/mid/last verify | alloc 1.6 ms, memset 35.7 ms, verified | alloc 1.4 ms, memset 33.0 ms, verified | **PASS** |
-| Managed oversubscription: 4 GiB managed while 20 GiB device held | PASS, 621.9 ms | **FAIL** `cudaMallocManaged` error 999; kernel `rt UVM mmap ... rc=-12` | **FAIL** (Finding 1) |
+| Managed oversubscription: 4 GiB managed while 20 GiB device held | PASS, 621.9 ms | **FAIL** `cudaMallocManaged` error 999; kernel `rt UVM mmap ... rc=-12` | **FAIL** at `c25c91a1` (Finding 1) |
 | Long kernel > 30 s (mapped-flag spin, 1 block) | 31.00 s, OK | 31.00 s, OK | **PASS** |
 | Xid reporting: deliberate bad-address kernel (separate process) | sync 700; `NVRM: Xid (PCI:0000:01:00): 31 ...` | sync 700; GSP-RM MMU fault/RC lines + stock-format `NVRM: Xid (PCI:0000:01:00): 31, pid=…, name=…, channel …`; `nvidia-smi` healthy after | **PASS** |
 | `cuda-parity-suite` (`sm_75` cubin) | all present-lib checks pass (cuFFT/cuRAND/NVRTC/cuSPARSE/cuSOLVER keys false because those CUDA libs are not installed in the guest) | stopped at `cuCtxCreate(&ctx_b, 0, dev): status=1`; kernel logged `rt RM_MAP_MEMORY handle=0x5c000015 status=0x1f` and `handle=0x5c0000a1 status=0x1f` | **FAIL** (Finding 2) |
 
-### Finding 1: single managed allocation > 256 MiB returns CUDA error 999 / `UVM mmap rc=-12` `[O]` `[A]`
+### Finding 1: single managed allocation > 256 MiB returns CUDA error 999 / `UVM mmap rc=-12` at `c25c91a1` `[O]` `[A]`
 
-With 20 GiB of `cudaMalloc` held, `cudaMallocManaged(4 GiB)` fails (`cudaMallocManaged=unknown error`, CUDA
-error 999) and the kernel logs `nvidia_rs: rt UVM mmap [...] rc=-12`. A size sweep without the 20 GiB
-allocation confirms the boundary: 64 MiB and 256 MiB succeed, while `256 MiB + 4 KiB`, 512 MiB, 1 GiB and
-4 GiB all fail with 999. A 256 MiB managed allocation while 20 GiB of device memory is held succeeds, so the
-20 GiB device allocation is not the cause. Source `[A]`: `KernelUvmBackend::managed_map_cpu_gpu`
-(`src/nvidia/kernel/uvm_node.rs`) backs every managed mmap eagerly and calls `eager_pages_admit_now`, whose
-`eager_pages_admit` rejects `request > EAGER_MAX_BYTES` (`256 << 20`, `src/nvidia/src/uvm/managed.rs:831`,
-`va_space.rs:877`). Stock UVM has no such per-mmap bound (`uvm_va_range_create_mmap` allocates only the range
-metadata); the lazy managed mode (`uvm_managed=2` / stage S4b) that would remove it is not wired in master
-`c25c91a1`. This is a real nvdriver limitation vs stock; fixing it needs the lazy managed mmap path (a separate
-follow-up), not a raised cap.
+Observed at `c25c91a1`: with 20 GiB of `cudaMalloc` held, `cudaMallocManaged(4 GiB)` fails
+(`cudaMallocManaged=unknown error`, CUDA error 999) and the kernel logs `nvidia_rs: rt UVM mmap [...] rc=-12`.
+A size sweep without the 20 GiB allocation confirms the boundary: 64 MiB and 256 MiB succeed, while
+`256 MiB + 4 KiB`, 512 MiB, 1 GiB and 4 GiB all fail with 999. A 256 MiB managed allocation while 20 GiB of
+device memory is held succeeds, so the 20 GiB device allocation is not the cause. Source `[A]` at
+`c25c91a1`: `KernelUvmBackend::managed_map_cpu_gpu` (`src/nvidia/kernel/uvm_node.rs`) backs every managed
+mmap eagerly and calls `eager_pages_admit_now`, whose `eager_pages_admit` rejects
+`request > EAGER_MAX_BYTES` (`256 << 20`, `src/nvidia/src/uvm/managed.rs:831`, `va_space.rs:877`). Stock UVM
+has no such per-mmap bound (`uvm_va_range_create_mmap` allocates only the range metadata); the lazy managed
+mode (`uvm_managed=2` / stage S4b) that would remove it is not wired in master `c25c91a1`. On `c25c91a1` this
+was a real nvdriver limitation vs stock; fixing it needs the lazy managed mmap path (a separate follow-up),
+not a raised cap.
+
+The reviewed tree no longer has `EAGER_MAX_BYTES`: `eager_pages_admit`
+(`src/nvidia/src/uvm/va_space.rs`) and `eager_pages_admit_now` (`src/nvidia/kernel/uvm_node.rs`) now admit a
+request under the host-RAM budget with no per-request cap. The error 999 / `rc=-12` results above are
+therefore historical observations at `c25c91a1`; the 4 GiB case was not re-run on the reviewed revision, so
+this report does not claim a current-tree cause or fix.
 
 ### Finding 2: second `cuCtxCreate` in one process fails with `RM_MAP_MEMORY` status `0x1f` on a 256 MiB BAR1 `[O]` `[A]`
 
@@ -67,13 +75,15 @@ The `Quadro RTX / TITAN RTX / T-Series (RTX 8000–3000, T1200–T400)` row of t
 rates Core 50 % and CUDA 25 %, based on historical Quadro RTX 6000 items `#39`/`#544` and no current
 master TU102 Quadro live verification. This report provides live TU102 (Quadro RTX 6000, `10de:1e30`) VFIO
 evidence on bare `master` `c25c91a1`: default GSP-RM `580.178.04` boot, `nvidia-smi`/`-q` enumeration,
-CUDA context/kernels, memory-bandwidth parity with stock `620.73.04`, and clean unload/stock restore.
+CUDA context/kernels and the production CUDA matrix above (cuBLAS/cuBLASLt GEMMs, streams/graphs, concurrent
+processes, pinned copies, managed memory, a 20 GiB allocation and a 31 s kernel) compared with stock
+`580.178.04`, and clean unload/stock restore.
 
 A possible edit (the report does not change the matrix itself):
 - Core 50 % → 75 %: "Verified live GSP-RM 580.178.04 boot on Quadro RTX 6000 (TU102, VFIO, this report)".
-- CUDA 25 % → 50 %: "CUDA context + kernel and memory-bandwidth parity with stock 620.73.04 on Quadro RTX
-  6000 (TU102, VFIO, this report); `cuda-parity-suite` ran and stopped at the second `cuCtxCreate`
-  failure (see the matrix above)".
+- CUDA 25 % → 50 %: "CUDA context/kernels and the measured CUDA matrix tests above compared with stock
+  `580.178.04` on Quadro RTX 6000 (TU102, VFIO, this report); `cuda-parity-suite` ran and stopped at the
+  second `cuCtxCreate` failure (see the matrix above)".
 - Graphics and Display stay as they are: this was a headless VFIO guest with no monitor on the GPU.
 
 Caveats for the maintainers: the first telemetry arm used 620.73.04 userspace against 580.178.04 GSP-RM
@@ -87,7 +97,8 @@ nvdriver open followed a stock-module unload in the same boot) or 580.196.07.
 - VFIO guest only; the matrix did not test bare-metal boot, cold GPU power-on before any stock driver,
   display/modeset, Vulkan/graphics, NVENC/NVDEC, cuFFT/cuRAND/NVRTC/cuSPARSE/cuSOLVER, suspend/resume, ECC
   error injection, multi-GPU, or 580.196.07.
-- The matrix found two nvdriver-vs-stock gaps on this card: managed allocations above 256 MiB fail
-  (Finding 1) and a second CUDA context in one process fails with a 256 MiB-BAR1 map refusal (Finding 2).
+- On `c25c91a1`, the matrix found two nvdriver-vs-stock gaps on this card: managed allocations above 256 MiB
+  failed (Finding 1, historical source state described above) and a second CUDA context in one process
+  failed with a 256 MiB-BAR1 map refusal (Finding 2).
   Single-context CUDA, cuBLAS/cuBLASLt GEMMs (FP16/BF16/INT8), 3-process concurrency, 20 GiB allocation,
   pinned async copies, graphs/streams/events, a 31 s kernel and Xid reporting all matched stock.
