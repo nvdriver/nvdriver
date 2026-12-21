@@ -3454,6 +3454,14 @@ pub(crate) fn pre(
         }
     } else if cmd == 0x0080_1307 && params.len() >= 3 {
         patch_fb_caps_gsp(params);
+    } else if copied_back
+        && cmd == nv_rs_core::gpu::mig_partitions::CMD_GPU_DESCRIBE_PARTITIONS
+        && m.class == 0x2080
+        && nv_rs_core::gpu::mig_partitions::needs_memory_size_patch(params)
+    {
+        if let Some(sizes) = g.mig_partition_mem_sizes() {
+            sizes.patch_describe_partitions_reply(params);
+        }
     } else if mirror_hwmon
         && matches!(
             cmd,
@@ -19683,6 +19691,365 @@ mod tests {
             assert_eq!(rd(&sent, 16), size as u32);
             assert_eq!(&sent[H..], &want_params[..]);
         }
+    }
+
+    #[test]
+    fn mig_describe_partitions_populates_memory_size_and_caches() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::gpu::mig_partitions as mp;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let vmmu_seg = 128 * MIB;
+        let fb_length = 96 * GIB;
+        let client_base = 64 * MIB;
+        let client_last = fb_length - 1024 * MIB - 1;
+
+        let make_ctrl_reply = |cmd: u32, status: u32, payload: &[u8]| -> std::vec::Vec<u8> {
+            let mut reply = std::vec![0u8; H + payload.len()];
+            wr(&mut reply, 8, cmd);
+            wr(&mut reply, 12, status);
+            if !payload.is_empty() {
+                fw::copy(&mut reply[H..], payload);
+            }
+            reply
+        };
+
+        let make_describe_payload = || -> std::vec::Vec<u8> {
+            let mut p = std::vec![0u8; mp::DESCRIBE_PARTITIONS_BYTES];
+            fw::wr32(&mut p, 0, 3).unwrap();
+            // 1g.24gb (QUARTER = 2), 2g.48gb (HALF = 1), 4g.96gb (FULL = 0)
+            let flags = [0x0010_0002u32, 0x0020_0001, 0x0030_0000];
+            for (i, &f) in flags.iter().enumerate() {
+                let off = mp::DESCRIBE_PARTITIONS_HEADER_BYTES + i * mp::PARTITION_DESC_BYTES;
+                fw::wr32(&mut p, off, f).unwrap();
+                fw::wr32(&mut p, off + 28, 46 * (1u32 << i)).unwrap();
+            }
+            p
+        };
+
+        // 1. Hopper/Blackwell path (GB202 96 GiB): 0x2080_0185 -> 0x2080_017e -> 0x2080_0a51
+        //    -> 0x2080_0a66, then second 0x2080_0185 reuses cached sizes without extra RPCs.
+        let desc_reply = make_ctrl_reply(mp::CMD_GPU_DESCRIBE_PARTITIONS, 0, &make_describe_payload());
+        let mut seg_payload = [0u8; mp::VMMU_SEGMENT_SIZE_BYTES];
+        fw::wr64(&mut seg_payload, 0, vmmu_seg).unwrap();
+        let seg_reply = make_ctrl_reply(mp::CMD_GPU_GET_VMMU_SEGMENT_SIZE, 0, &seg_payload);
+
+        let mut part_payload = [0u8; mp::SET_PARTITIONABLE_MEM_BYTES];
+        fw::wr64(&mut part_payload, 24, 128 * MIB).unwrap();
+        fw::wr64(&mut part_payload, 32, client_last).unwrap();
+        let part_reply = make_ctrl_reply(
+            mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+            0,
+            &part_payload,
+        );
+
+        let mut range_payload = [0u8; mp::SWIZZ_ID_RANGE_BYTES];
+        for id in 0..mp::MAX_SWIZZ_ID {
+            fw::wr64(&mut range_payload, id * 16, 1).unwrap();
+            fw::wr64(&mut range_payload, id * 16 + 8, 0).unwrap();
+        }
+        // FULL=756 segs (94.5 GiB), HALF=378 segs (47.25 GiB), QUARTER=189 segs (23.625 GiB)
+        fw::wr64(&mut range_payload, 0, 1).unwrap();
+        fw::wr64(&mut range_payload, 8, 756).unwrap();
+        fw::wr64(&mut range_payload, 16, 1).unwrap();
+        fw::wr64(&mut range_payload, 24, 378).unwrap();
+        fw::wr64(&mut range_payload, 3 * 16, 1).unwrap();
+        fw::wr64(&mut range_payload, 3 * 16 + 8, 189).unwrap();
+        let range_reply = make_ctrl_reply(
+            mp::CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
+            0,
+            &range_payload,
+        );
+
+        let gpu = 0x0007_0f01u32;
+        let owner = 0x7790u64;
+        let client = 0xc1e0_0f01u32;
+        let subdev = 0x2080_0f01u32;
+        let mut node = Node::new();
+        let (first_sizes, second_sizes, sent_part) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &desc_reply),
+                (fw::function::GSP_RM_CONTROL, &seg_reply),
+                (fw::function::GSP_RM_CONTROL, &part_reply),
+                (fw::function::GSP_RM_CONTROL, &range_reply),
+                // Second 0x2080_0185 must use cached sizes (only 1 RPC reply queued!).
+                (fw::function::GSP_RM_CONTROL, &desc_reply),
+            ],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.mem.info.client = 0xc1d0_0001;
+                    g.mem.info.subdevice = 0x2080_0001;
+                    g.mem.info.fb_length = fb_length;
+                    g.mem.client_base = client_base;
+                    g.mem.client_last = client_last;
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+
+                    let mut call_once = || -> [u64; 3] {
+                        let mut params = std::vec![0u8; mp::DESCRIBE_PARTITIONS_BYTES];
+                        let mut top = [0u8; 32];
+                        wr(&mut top, 0, client);
+                        wr(&mut top, 4, subdev);
+                        wr(&mut top, 8, mp::CMD_GPU_DESCRIBE_PARTITIONS);
+                        wr(&mut top, 24, mp::DESCRIBE_PARTITIONS_BYTES as u32);
+                        wr(&mut top, 28, ST_BUSY_RETRY);
+                        let mut nested = [0u8; 0];
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        assert_eq!(r, Some(0));
+                        assert_eq!(rd(&top, 28), 0);
+                        let mut out = [0u64; 3];
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            let off = mp::DESCRIBE_PARTITIONS_HEADER_BYTES
+                                + i * mp::PARTITION_DESC_BYTES
+                                + mp::PARTITION_DESC_MEMORY_SIZE_OFF;
+                            *slot = fw::rd64(&params, off).unwrap();
+                        }
+                        out
+                    };
+
+                    let first = call_once();
+                    let second = call_once();
+                    drop_client(gpu, client);
+                    (first, second)
+                });
+                // 0x2080_0185 (5768 B) spans 2 cmdq pages (0..=1), 0x2080_017e is at page 2,
+                // and 0x2080_0a51 is at page 3.
+                let sent_part = gsp.test_cmdq_payload(3, H + mp::SET_PARTITIONABLE_MEM_BYTES);
+                (res.0, res.1, sent_part)
+            },
+        );
+        let want_gb202 = [189 * 128 * MIB, 378 * 128 * MIB, 756 * 128 * MIB];
+        assert_eq!(first_sizes, want_gb202);
+        assert_eq!(second_sizes, want_gb202);
+        // Verify 0x2080_0a51 was sent with internal handles and exact FB partitionable split.
+        assert_eq!(
+            [rd(&sent_part, 0), rd(&sent_part, 4), rd(&sent_part, 8)],
+            [
+                0xc1d0_0001,
+                0x2080_0001,
+                mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM
+            ]
+        );
+        assert_eq!(fw::rd64(&sent_part, H).unwrap(), client_last - client_base + 1);
+        assert_eq!(fw::rd64(&sent_part, H + 8).unwrap(), client_base);
+        assert_eq!(fw::rd64(&sent_part, H + 16).unwrap(), 1024 * MIB);
+
+        // 2. Ampere (GA100) fallback when 0x2080_0a66 returns NV_ERR_NOT_SUPPORTED (0x56).
+        let not_sup_reply = make_ctrl_reply(
+            mp::CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
+            ST_NOT_SUPPORTED,
+            &[],
+        );
+        let gpu2 = 0x0007_0f02u32;
+        let client2 = 0xc1e0_0f02u32;
+        let subdev2 = 0x2080_0f02u32;
+        let ga100_sizes = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &desc_reply),
+                (fw::function::GSP_RM_CONTROL, &seg_reply),
+                (fw::function::GSP_RM_CONTROL, &part_reply),
+                (fw::function::GSP_RM_CONTROL, &not_sup_reply),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu2, gsp, || {
+                    let g = ga10x::get(gpu2).unwrap();
+                    g.mem.info.client = 0xc1d0_0002;
+                    g.mem.info.subdevice = 0x2080_0002;
+                    g.mem.info.fb_length = fb_length;
+                    g.mem.client_base = client_base;
+                    g.mem.client_last = client_last;
+                    assert!(add(Mirror {
+                        gpu: gpu2,
+                        owner,
+                        client: client2,
+                        object: client2,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu: gpu2,
+                        owner,
+                        client: client2,
+                        parent: client2,
+                        object: subdev2,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let mut params = std::vec![0u8; mp::DESCRIBE_PARTITIONS_BYTES];
+                    let mut top = [0u8; 32];
+                    wr(&mut top, 0, client2);
+                    wr(&mut top, 4, subdev2);
+                    wr(&mut top, 8, mp::CMD_GPU_DESCRIBE_PARTITIONS);
+                    wr(&mut top, 24, mp::DESCRIBE_PARTITIONS_BYTES as u32);
+                    wr(&mut top, 28, ST_BUSY_RETRY);
+                    let mut nested = [0u8; 0];
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut nested,
+                    );
+                    assert_eq!(r, Some(0));
+                    assert_eq!(rd(&top, 28), 0);
+                    drop_client(gpu2, client2);
+                    let mut out = [0u64; 3];
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        let off = mp::DESCRIBE_PARTITIONS_HEADER_BYTES
+                            + i * mp::PARTITION_DESC_BYTES
+                            + mp::PARTITION_DESC_MEMORY_SIZE_OFF;
+                        *slot = fw::rd64(&params, off).unwrap();
+                    }
+                    out
+                })
+            },
+        );
+        let expected_ga100 =
+            mp::MigPartitionMemSizes::from_partitionable_range_ga100(vmmu_seg, 128 * MIB, client_last)
+                .unwrap();
+        assert_eq!(
+            ga100_sizes,
+            [
+                expected_ga100.bytes[2],
+                expected_ga100.bytes[1],
+                expected_ga100.bytes[0],
+            ]
+        );
+
+        // 3. Transient or undecodable 0x2080_0a51 replies must stay retryable and never
+        // finalize the cache (even if 0x2080_0a66 would return NOT_SUPPORTED).
+        let part_busy_reply = make_ctrl_reply(
+            mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+            ST_BUSY_RETRY,
+            &[],
+        );
+        let mut bad_part_payload = [0u8; mp::SET_PARTITIONABLE_MEM_BYTES];
+        fw::wr64(&mut bad_part_payload, 24, client_last).unwrap();
+        fw::wr64(&mut bad_part_payload, 32, 128 * MIB).unwrap(); // lo > hi -> undecodable
+        let part_bad_reply = make_ctrl_reply(
+            mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+            0,
+            &bad_part_payload,
+        );
+        let gpu3 = 0x0007_0f03u32;
+        let client3 = 0xc1e0_0f03u32;
+        let subdev3 = 0x2080_0f03u32;
+        let (after_busy, after_bad, after_retry) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                // Attempt 1: SET_PARTITIONABLE_MEM returns transient error -> stops immediately.
+                (fw::function::GSP_RM_CONTROL, &desc_reply),
+                (fw::function::GSP_RM_CONTROL, &seg_reply),
+                (fw::function::GSP_RM_CONTROL, &part_busy_reply),
+                // Attempt 2: SET_PARTITIONABLE_MEM returns status 0 with invalid lo > hi -> stops immediately.
+                (fw::function::GSP_RM_CONTROL, &desc_reply),
+                (fw::function::GSP_RM_CONTROL, &seg_reply),
+                (fw::function::GSP_RM_CONTROL, &part_bad_reply),
+                // Attempt 3: SET_PARTITIONABLE_MEM succeeds and GA100 fallback computes aligned sizes.
+                (fw::function::GSP_RM_CONTROL, &desc_reply),
+                (fw::function::GSP_RM_CONTROL, &seg_reply),
+                (fw::function::GSP_RM_CONTROL, &part_reply),
+                (fw::function::GSP_RM_CONTROL, &not_sup_reply),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu3, gsp, || {
+                    let g = ga10x::get(gpu3).unwrap();
+                    g.mem.info.client = 0xc1d0_0003;
+                    g.mem.info.subdevice = 0x2080_0003;
+                    g.mem.info.fb_length = fb_length;
+                    g.mem.client_base = client_base;
+                    g.mem.client_last = client_last;
+                    assert!(add(Mirror {
+                        gpu: gpu3,
+                        owner,
+                        client: client3,
+                        object: client3,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu: gpu3,
+                        owner,
+                        client: client3,
+                        parent: client3,
+                        object: subdev3,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let mut call_once = || -> [u64; 3] {
+                        let mut params = std::vec![0u8; mp::DESCRIBE_PARTITIONS_BYTES];
+                        let mut top = [0u8; 32];
+                        wr(&mut top, 0, client3);
+                        wr(&mut top, 4, subdev3);
+                        wr(&mut top, 8, mp::CMD_GPU_DESCRIBE_PARTITIONS);
+                        wr(&mut top, 24, mp::DESCRIBE_PARTITIONS_BYTES as u32);
+                        wr(&mut top, 28, ST_BUSY_RETRY);
+                        let mut nested = [0u8; 0];
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        assert_eq!(r, Some(0));
+                        assert_eq!(rd(&top, 28), 0);
+                        let mut out = [0u64; 3];
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            let off = mp::DESCRIBE_PARTITIONS_HEADER_BYTES
+                                + i * mp::PARTITION_DESC_BYTES
+                                + mp::PARTITION_DESC_MEMORY_SIZE_OFF;
+                            *slot = fw::rd64(&params, off).unwrap();
+                        }
+                        out
+                    };
+                    let r1 = call_once();
+                    let r2 = call_once();
+                    let r3 = call_once();
+                    drop_client(gpu3, client3);
+                    (r1, r2, r3)
+                })
+            },
+        );
+        assert_eq!(after_busy, [0, 0, 0]);
+        assert_eq!(after_bad, [0, 0, 0]);
+        assert_eq!(
+            after_retry,
+            [
+                expected_ga100.bytes[2],
+                expected_ga100.bytes[1],
+                expected_ga100.bytes[0],
+            ]
+        );
     }
 
     /// Host-side `NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS` sibling `0x2080_3d08`:
