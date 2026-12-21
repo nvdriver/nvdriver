@@ -149,11 +149,12 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
   blacklist the stock driver, so a reboot returns to the stock `nvidia` driver. Use `AUTOLOAD=1 ./install.sh`
   only on a dedicated machine whose bring-up you have verified; then rebuild the initramfs per INSTALL.md
   Step 5.
-- `uvm_sysfs_compat=1` exposes `/sys/module/nvidia_uvm` when `nvidia_rs` owns the major-195 device nodes.
-  CUDA userspace probes `/sys/module/nvidia_uvm/initstate`; without that link, `cuInit` can fail with error
-  999 (notably as root in a VFIO guest) even though `nvidia-smi` works. The parameter defaults to `0`; if you
-  do not set it, run CUDA workloads through `tools/rmapi_namespace_launcher.py` as shown in
-  [docs/INSTALL.md](INSTALL.md) Troubleshooting instead.
+- `uvm_sysfs_compat` (default `1`) exposes `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs`
+  when `nvidia_rs` owns the major-195 device nodes. CUDA userspace probes `/sys/module/nvidia_uvm/initstate`;
+  without that link, `cuInit` can fail with error 999 (notably as root in a VFIO guest) even though
+  `nvidia-smi` works. Keep the default, or set `uvm_sysfs_compat=0` on a host where stock `nvidia_uvm` owns
+  that name; where the link cannot be used, run CUDA workloads through `tools/rmapi_namespace_launcher.py`
+  as shown in [docs/INSTALL.md](INSTALL.md) Troubleshooting.
 - Add `disable_cuda_p2=1` only if you want the opt-in CUDA memory-clock behaviour described in Section 5.
 
 ### Option B — manual load for development or a single test
@@ -215,7 +216,7 @@ load-time options (set them at `insmod` or in `/etc/modprobe.d/nvdriver.conf`).
 | `ga10x_gsp_rm` | `580` | GMCAPI profiles are AD10x-only on `master`; keep `580` on Turing there. On the unmerged #1818 stack, `620.73.04` selects the Turing 620 profile (see Section 2). |
 | `driver_version` | `auto` | On the default `ga10x_gsp=1` path this selects the GSP-RM release (`580.178.04` or `580.196.07`) and the reported NVIDIA version. Pin it to match your installed userspace. |
 | `gsp_abi` | `620` | Wire-protocol selector for the `gsp_bringup` path only; the default Turing path does not read it. |
-| `uvm_sysfs_compat` | `0` | With `1`, links `/sys/module/nvidia_uvm` when `nvidia_rs` owns major-195 nodes so CUDA's UVM presence probe succeeds (see Section 4). |
+| `uvm_sysfs_compat` | `1` | Links `/sys/module/nvidia_uvm` to `/sys/module/nvidia_rs` when `nvidia_rs` owns major-195 nodes so CUDA's UVM presence probe succeeds; set `0` where stock `nvidia_uvm` owns that name (see Section 4). |
 | `disable_cuda_p2` | `0` | **Opt-in.** Ignore the CUDA force-P2 memory-downclock control (`0x0080_1909`) and keep full P0 memory clocks during CUDA compute. On the TU102 Quadro RTX 6000 in a VFIO guest this held P0 / 7000 MHz and raised measured read bandwidth from 610.6 to 658.7 GB/s (+7.9%) and copy from 511.2 to 545.1 GB/s (+6.6%) at the 220 W cap. Stock `580.178.04` measured 610.5 / 511.5 GB/s. |
 | `unlock_nvenc_sessions` | `1` | Removes the 8-session concurrent NVENC software cap; on the TU117 card, 12 staggered sessions succeeded (12/12) where stock stopped at 8. Simultaneous sessions can still hit the 256 MiB BAR1 map limit noted in Section 8. |
 | `gpc_clk_offset_mhz`, `mem_clk_offset_mhz` | `0` | VBIOS-clamped GSP-RM GPU-core / memory VF offsets, applied at boot. On the TU102 Quadro RTX 6000 the GSP-RM domains were exposed but the VBIOS/GFW delta bounds read `[0, 0]` kHz, so nonzero requests clamped to a no-op; leave at `0` unless you are intentionally testing clock offsets. The VBIOS clamp is not a safety guarantee. |
@@ -349,31 +350,38 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
   #1818 GMCAPI stack boots GSP-RM 620.73.04 on TU102 through `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` with
   580.196.07 booters (Section 2); full 620.73.04 userspace, CUDA, telemetry, reload and soak validation is
   still pending, so do not treat 620 on Turing as supported.
-- **Single managed allocations above 256 MiB fail** on Turing at the time of the CUDA matrix run: a
-  `cuMemAllocManaged` request of 256 MiB + 4 KiB, 512 MiB, 1 GiB or 4 GiB returns CUDA error 999 with
-  `rt UVM mmap ... rc=-12`, while 64/256 MiB succeed. Eager managed mappings are capped per request on that
-  tree; check current `master` for the follow-up that removes the cap. The 24 GiB TU102 card drove a 20 GiB
-  device allocation and a 31 s kernel in the CUDA matrix.
-- **Multi-context in one process is limited by the static BAR1 window.** Turing CPU mappings of VRAM go
-  through the 1:1 BAR1 window; dynamic BAR1 is not enabled for Turing. On a 256 MiB BAR1 card, a second
-  `cuCtxCreate` in one process failed with CUDA status 1 and `rt RM_MAP_MEMORY ... status=0x1f` on the 24 GiB
-  Quadro RTX 6000 in the field arm, and the 3rd/4th context in one process failed the same way on the 4 GiB
-  GTX 1650 at the time of the TU117 report. Separate processes (one context each) and two contexts on the
-  GTX 1650 work. Video objects placed above the 256 MiB window cannot be CPU-mapped; a placement workaround
-  is under development.
-- **`cuDeviceTotalMem` / reserved-memory accounting can differ from stock.** Stock's reserved-heap carve
-  (GR-context reserve, PMA, access map, CPU-RM reserved memory) is larger than nvdriver's on some Turing
-  boards at the time of the reports (TU117 report: 3,895,132,160 B stock vs 4,024,893,440 B nvdriver; NVML FB
-  Reserved 382 vs 258 MiB). A model and follow-up are tracked around issue
-  [#1188](https://github.com/nvdriver/nvdriver/issues/1188). This affects how much VRAM CUDA reports, not the
-  card's physical capacity.
-- **Fresh multi-GiB `cuMemAlloc` latency:** reported slow on GTX 1650 with older trees (3 GiB taking 44.2 s vs
-  52.9 ms on stock) and tracked as [#839](https://github.com/nvdriver/nvdriver/issues/839); the CE scrubber
-  work on the current tree targets the zeroing cost. Measure on your tree/card before relying on allocation
-  latency.
-- **Simultaneous NVENC sessions can hit the BAR1 map limit.** On the 4 GiB GTX 1650, 12 staggered sessions
+- **Managed allocations above 256 MiB:** on the tree used for the CUDA matrix run, a single
+  `cuMemAllocManaged` request of 256 MiB + 4 KiB, 512 MiB, 1 GiB or 4 GiB returned CUDA error 999 with
+  `rt UVM mmap ... rc=-12`, while 64/256 MiB succeeded. Current `master` removes that per-request cap and
+  allows managed mmaps larger than 256 MiB within the host-RAM budget
+  ([#1886](https://github.com/nvdriver/nvdriver/pull/1886), which reports the 4 GiB managed case on TU102 in
+  a VFIO guest passing). Re-run the managed case on your tree; a request above the host-RAM budget is still
+  rejected. The 24 GiB TU102 card drove a 20 GiB device allocation and a 31 s kernel in the CUDA matrix.
+- **Multi-context and large video mappings on 256 MiB BAR1 cards:** on the earlier trees used for the field
+  reports, Turing CPU mappings of VRAM went through the static 1:1 BAR1 window. On a 256 MiB BAR1 card, a
+  second `cuCtxCreate` in one process failed with CUDA status 1 and `rt RM_MAP_MEMORY ... status=0x1f` on the
+  24 GiB Quadro RTX 6000 in the field arm, and the 3rd/4th context in one process failed the same way on the
+  4 GiB GTX 1650 at the time of the TU117 report; separate processes (one context each) and two contexts on
+  the GTX 1650 worked. Current `master` enables hybrid static-low + dynamic-high BAR1 on non-ReBAR MMU v2
+  GSP-RM GPUs ([#1913](https://github.com/nvdriver/nvdriver/pull/1913)): a small static prefix stays 1:1
+  mapped and the rest of the BAR1 aperture maps allocations above it dynamically, with a fail-closed fallback
+  to static 1:1 on error. Re-test multi-context, large video mappings and concurrent-encoder workloads on
+  your tree; the 0x1f failures above predate #1913.
+- **`cuDeviceTotalMem` / reserved-memory accounting:** on the earlier trees used for the field reports,
+  stock's reserved-heap carve (GR-context reserve, PMA, access map, CPU-RM reserved memory) was larger than
+  nvdriver's on some Turing boards (TU117 report: 3,895,132,160 B stock vs 4,024,893,440 B nvdriver; NVML FB
+  Reserved 382 vs 258 MiB). Current `master` models the stock CPU-RM total on the 580 Turing path
+  ([#1887](https://github.com/nvdriver/nvdriver/pull/1887), matching stock on TU102 and TU117); re-check on
+  your tree. This affects how much VRAM CUDA reports, not the card's physical capacity.
+- **Fresh multi-GiB `cuMemAlloc` latency:** older trees took 44.2 s for a fresh 3 GiB allocation on GTX 1650
+  against 52.9 ms on stock ([#839](https://github.com/nvdriver/nvdriver/issues/839)); the CE scrubber on
+  current `master` targets that zeroing cost, and the TU117 field report records a fresh 3 GiB allocation in
+  26 ms (stock 26–28 ms). Measure on your tree/card before relying on allocation latency.
+- **Simultaneous NVENC sessions and the BAR1 map limit.** On the 4 GiB GTX 1650, 12 staggered sessions
   succeeded, but 12 started at once or a single encoder alongside a 100 MiB CUDA filler could fail with
-  `RM_MAP_MEMORY` 0x1f; this is the 256 MiB window limitation above, not an NVENC session-count cap.
+  `RM_MAP_MEMORY` 0x1f at the time of the report; that was the static BAR1 window above, not an NVENC
+  session-count cap (`unlock_nvenc_sessions=1`). The hybrid dynamic BAR1 work (#1913) targets this; re-test
+  on your tree.
 - **Xid reporting and recovery:** stock-format `NVRM: Xid` printing for GSP-RM Xids and MMU-fault recovery are
   on the current tree (for example `Xid 31` on a deliberate bad-address kernel). See the field reports for
   the per-tree evidence; an Xid is always a stop signal for the load.
@@ -390,12 +398,12 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
 |---|---|
 | `nvidia-smi`: `No devices found`, or first open fails with `-ENOENT` for `gsp_tu10x.bin` | The chosen release's `gsp_tu10x.bin` is missing or in the wrong version directory. Install `/lib/firmware/nvidia/<release>/gsp_tu10x.bin` (or the retained `nvdriver/<release>/` store) for the release selected by `driver_version`. Do not rename a different release's file into the directory. |
 | `nvidia-smi -q` shows `Invalid Argument` for temperature/power/fan/clocks, summary shows `ERR!` for power, and `dmesg` has lines like `rt RM_CONTROL cmd=0x2080014b status=0x57` | **Likely/contributing cause: userspace/GSP-RM release mismatch** (cross-version replies also include `NOT_SUPPORTED`/`OBJECT_NOT_FOUND`). Install NVIDIA userspace for the same release as the booted GSP-RM (`580.178.04` or `580.196.07`) and pin `driver_version` to that release. Do not rely on `driver_version=auto` for this fix: with both R580 firmware images installed it selects `580.178.04`, and client negotiation does not change the booted release. |
-| `cuInit` returns 999 while `nvidia-smi` works, especially as root in a VFIO guest | CUDA's UVM sysfs probe could not find `/sys/module/nvidia_uvm/initstate`. Load `nvidia_rs` with `uvm_sysfs_compat=1` (when it owns major 195), or run the workload through `tools/rmapi_namespace_launcher.py` per [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
+| `cuInit` returns 999 while `nvidia-smi` works, especially as root in a VFIO guest | CUDA's UVM sysfs probe could not find `/sys/module/nvidia_uvm/initstate`. The link is on by default (`uvm_sysfs_compat=1`) when `nvidia_rs` owns major 195; if it was turned off with `uvm_sysfs_compat=0`, load `nvidia_rs` with `uvm_sysfs_compat=1`, or run the workload through `tools/rmapi_namespace_launcher.py` per [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | `Failed to initialize NVML: GPU access blocked by the operating system` | The NVIDIA userspace library did not see `/sys/module/nvidia/initstate == "live"`, usually because `nvidia_rs` does not own `/dev/nvidia*` or stock `nvidia` reloaded. Follow the namespace-launcher / modprobe steps in [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | Manual `insmod nvidia_rs.ko` fails with `File exists`, or your parameters were ignored | A `/dev/nvidia*` open auto-modprobed `nvidia_rs` with default options (after `install.sh` wrote the char-major alias). Stop holders, use `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF`, check `/sys/module/nvidia_rs/parameters/`, or temporarily add `install nvidia_rs /bin/false` to modprobe.d for manual loads. |
 | `rmmod nvidia_rs` reports the module is in use | A process still holds `/dev/nvidia*` (CUDA, `nvidia-smi`, containers, or a session node). Stop it, unbind the GPU first (`echo <bdf> > /sys/bus/pci/drivers/nvidia_rs/unbind`), then `rmmod nvidia_rs`. |
 | First open with `ga10x_gsp=0 gsp_abi=620` stops after stage 2 with `ETIMEDOUT`; or `ga10x_gsp_rm=615` is refused | The `gsp_bringup` 620 arm is not wired and GMCAPI profiles are AD10x-only on `master`. Use the default `ga10x_gsp=1 ga10x_gsp_rm=580` with a 580 GSP-RM image; the unmerged #1818 stack uses `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` instead (Section 2). |
-| `RM_MAP_MEMORY ... status=0x1f` during a second context or concurrent encoder | A video object was placed above the 256 MiB static BAR1 window. One context per process works; see Section 8 for the limitation and current workaround status. |
+| `RM_MAP_MEMORY ... status=0x1f` during a second context or concurrent encoder | On earlier trees a video object was placed above the 256 MiB static BAR1 window. Current `master` enables hybrid dynamic BAR1 on non-ReBAR MMU v2 GSP-RM GPUs ([#1913](https://github.com/nvdriver/nvdriver/pull/1913)); check dmesg for a BAR1 fallback, and note that one context per process works. See Section 8. |
 | Cold boot halts with `booter-load ... mbox0 = 0xb` on a laptop/MX Turing part | Open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252) (reported on TU117M/TU116/TU106M). Desktop cards did not show it in the TU117 report. |
 | Any `Xid`, `Oops`, `BUG:` or hang | Stop the load, save `dmesg`, unload or reboot the guest, and report with the details from [docs/GPU_BRINGUP_GUIDE.md](GPU_BRINGUP_GUIDE.md) Section 6 (GPU PCI ID, kernel, userspace version, driver commit, logs). |
 
