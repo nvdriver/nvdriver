@@ -1321,7 +1321,7 @@ static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 /// today). Keyed by ctx_vram so channel_range dedups the descriptor — the register
 /// window libcuda passes (0x47000) fits only one sema page next to the ctx resource.
 /// `(ctx_vram, dma)`
-static mut SEMA_PAGES: [Option<(u64, u64)>; 16] = [None; 16];
+static mut SEMA_PAGES: [Option<(u64, u64, usize)>; 16] = [None; 16];
 /// VA assigned to the semaphore resource at bind (poll walk watch).
 static SEMA_VA_WATCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1339,12 +1339,24 @@ pub(crate) fn sema_watch_va() -> u64 {
     SEMA_VA_WATCH.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// CPU pointer of the first shared semaphore page (poll contents dump).
+pub(crate) fn sema_watch_cpu() -> usize {
+    unsafe {
+        for slot in &*ptr::addr_of!(SEMA_PAGES) {
+            if let Some((_, _, cpu)) = slot {
+                return *cpu;
+            }
+        }
+        0
+    }
+}
+
 /// Allocates (once per RM channel) a zeroed DMA page used as the channel semaphore
 /// page: libcuda's PB0 tail releases into it (method 0x426c0).
 unsafe fn alloc_sema_page(client: u32, object: u32, ctx_vram: u64) -> Option<u64> {
     unsafe {
         for slot in &*ptr::addr_of!(SEMA_PAGES) {
-            if let Some((key, dma)) = slot {
+            if let Some((key, dma, _)) = slot {
                 if *key == ctx_vram {
                     return Some(*dma);
                 }
@@ -1368,7 +1380,7 @@ unsafe fn alloc_sema_page(client: u32, object: u32, ctx_vram: u64) -> Option<u64
         let table = &mut *ptr::addr_of_mut!(SEMA_PAGES);
         for slot in table.iter_mut() {
             if slot.is_none() {
-                *slot = Some((ctx_vram, dma));
+                *slot = Some((ctx_vram, dma, cpu as usize));
                 break;
             }
         }
@@ -2003,6 +2015,32 @@ impl Backend for KernelUvmBackend {
                     }
                 }
                 tree.globals_mapped = true;
+            }
+            // Bring-up overlay: libcuda's PB0 tail releases into its stock-layout
+            // semaphore VA (0x1_02a0fff0 page 0x1_02a0f000, or 0x02a0f000 if the
+            // hi word is sequence not address). Map the shared sema page at both
+            // candidates so the release lands regardless of derivation.
+            if resources.iter().any(|&(rid, _)| rid == 1) {
+                if let Ok((_, _, _, _, ctx_vram, _)) =
+                    unsafe { rmapi_node::lookup_channel(client, handle) }
+                {
+                    if let Some(dma) = unsafe { alloc_sema_page(client, handle, ctx_vram) } {
+                        tree.map_page_4k(
+                            0x1_02a0_f000,
+                            dma,
+                            false,
+                            Protection::ReadWriteAtomic,
+                            true,
+                        );
+                        tree.map_page_4k(
+                            0x02a0_f000,
+                            dma,
+                            false,
+                            Protection::ReadWriteAtomic,
+                            true,
+                        );
+                    }
+                }
             }
         }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };

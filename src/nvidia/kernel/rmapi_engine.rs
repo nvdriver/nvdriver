@@ -5248,6 +5248,20 @@ impl LiveEngine {
                         pdb_phys,
                         if sema_va_poll != 0 { sema_va_poll } else { 0x1_02a0_f000 },
                     );
+                    // Bring-up probe: semaphore page contents via its CPU pointer
+                    // (release payload 2 + seq 1 at +0xff0 when PB0 tail executed).
+                    let sema_cpu = crate::uvm_node::sema_watch_cpu();
+                    self.note(0x4d58_0750, sema_cpu as u32);
+                    if sema_cpu != 0 {
+                        for i in 0..4u32 {
+                            let w = unsafe {
+                                core::ptr::read_volatile(
+                                    (sema_cpu as *const u32).add(0x3fc_usize + i as usize),
+                                )
+                            };
+                            self.note(0x4d58_0751 + i, w);
+                        }
+                    }
                     // Bring-up probe: GR interrupt + FE ctxsw state.
                     self.note(0x4d58_0b30, self.rd32(0x40_0100));
                     self.note(0x4d58_0b31, self.rd32(0x40_4154));
