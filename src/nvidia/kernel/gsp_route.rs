@@ -19941,7 +19941,7 @@ mod tests {
 
     #[test]
     fn clock_lock_e0af_pre_keeps_gsp_rm_not_supported_and_preserves_cache() {
-        use nv_rs_core::gpu::gsp_rpc::{GspAbiVersion, RM_CONTROL_HEADER_BYTES as H};
+        use nv_rs_core::gpu::gsp_rpc::{func::CONTINUATION_RECORD, GspAbiVersion, RM_CONTROL_HEADER_BYTES as H};
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::status::NOT_SUPPORTED as GSP_NOT_SUPPORTED;
 
@@ -19952,15 +19952,18 @@ mod tests {
         let owner = KERNEL_MODESET_OWNER;
         let cmd = 0x2080_e0afu32;
         let want_params: std::vec::Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
-        // Complete error reply: header plus a distinct 12-byte body. A regression that copied
-        // complete error bodies into the caller's parameters would change want_params.
-        let mut reply = std::vec![0u8; H + 12];
+        // Complete error reply: header plus a request-sized body. `rm_control_reply()` only
+        // copies bytes back once the reply covers the full parameter buffer, so a short error
+        // body would leave the untouched-parameters assertion below passing even if the
+        // no-copyback-on-error policy allowed this command. The header-only reply shape
+        // remains covered by the clock-offset control cases above.
+        let mut reply = std::vec![0u8; H + SIZE];
         wr(&mut reply, 8, cmd);
         wr(&mut reply, 12, GSP_NOT_SUPPORTED.0);
-        for (i, b) in reply[H..].iter_mut().enumerate() {
-            *b = 0xa0 + i as u8;
-        }
-        let want_reply_body = reply[H..].to_vec();
+        reply[H..].fill(0x3c);
+        let max_payload = fw::max_rpc_payload(GspAbiVersion::R580);
+        let reply0: &[u8] = &reply[..max_payload];
+        let reply1: &[u8] = &reply[max_payload..];
 
         let mut top = [0u8; 32];
         wr(&mut top, 0, client);
@@ -19971,7 +19974,10 @@ mod tests {
         let mut nested = [0u8; 0];
         let mut node = Node::new();
         let (out, sent0, sent1) = crate::ga10x_gsp::with_test_rm_replies(
-            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            &[
+                (fw::function::GSP_RM_CONTROL, reply0),
+                (CONTINUATION_RECORD, reply1),
+            ],
             |gsp| {
                 let out = ga10x::with_test_control_gpu(gpu, gsp, || {
                     assert!(add(Mirror {
@@ -20019,7 +20025,6 @@ mod tests {
                     drop_client(gpu, client);
                     (r, params, cache_kept)
                 });
-                let max_payload = fw::max_rpc_payload(GspAbiVersion::R580);
                 let rest = H + SIZE - max_payload;
                 let s0 = gsp.test_cmdq_payload(0, max_payload);
                 let s1 = gsp.test_cmdq_payload(
@@ -20038,8 +20043,7 @@ mod tests {
         );
         assert_eq!(
             got_params, want_params,
-            "refused request left untouched (error body {:?} must not be copied back)",
-            want_reply_body
+            "refused request left untouched (complete error body must not be copied back)"
         );
         assert!(cache_kept, "a definite rejection leaves cached 0x2080_a026 in place");
         let mut sent = sent0;
@@ -20060,26 +20064,47 @@ mod tests {
         let owner = 0x777bu64;
         let cmd = 0x2080_206fu32;
 
-        // 1) GSP-RM NOT_SUPPORTED carrying a full 12-byte body: the reply is ignored (the
-        //    pre-GSP handler would clear flags 7 to 0 and return OK), and cached a026 stays.
+        // The 12-byte request is client (`u32@0`, valid `1..=4`), mode (`u32@4`), flags
+        // (`u32@8`); see `ctrl_ext6::perf_206f`. Every case supplies a complete 12-byte reply
+        // body: a reply shorter than the parameters is never copied back, so only a full
+        // error body lets the untouched-params assertion exercise the copyback policy.
+        // 1) GSP-RM NOT_SUPPORTED (client=2, flags=7): the reply is ignored (the pre-GSP
+        //    handler would clear flags 7 to 0 and return OK), and cached a026 stays.
         // 2) GSP-RM INVALID_ARGUMENT: returned unchanged, params and cache untouched.
-        // 3) GSP-RM OK: copies its reply params back and invalidates cached a026.
-        let cases: [(u32, [u8; 12], Option<[u8; 12]>, bool); 3] = [
-            (GSP_NOT_SUPPORTED.0, [2, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0], None, true),
-            (GSP_INVALID_ARGUMENT.0, [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], None, true),
-            (0, [2, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0], Some([0xa5u8; 12]), false),
+        // 3) GSP-RM OK: copies its reply body back and invalidates cached a026.
+        let error_body = [0x3cu8; 12];
+        let cases: [(u32, [u8; 12], [u8; 12], Option<[u8; 12]>, bool); 3] = [
+            (
+                GSP_NOT_SUPPORTED.0,
+                [2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0],
+                error_body,
+                None,
+                true,
+            ),
+            (
+                GSP_INVALID_ARGUMENT.0,
+                [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                error_body,
+                None,
+                true,
+            ),
+            (
+                0,
+                [2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0],
+                [0xa5u8; 12],
+                Some([0xa5u8; 12]),
+                false,
+            ),
         ];
-        for (idx, (gsp_status, req_params, ok_reply_params, expect_cache_kept)) in
+        for (idx, (gsp_status, req_params, reply_body, want_reply_params, expect_cache_kept)) in
             cases.into_iter().enumerate()
         {
             let client = 0xc1e0_0d04u32 + ((idx as u32) << 16);
             let subdev = 0x2080_0d04u32 + ((idx as u32) << 16);
-            let mut reply = std::vec![0u8; if ok_reply_params.is_some() { H + 12 } else { H }];
+            let mut reply = std::vec![0u8; H + 12];
             wr(&mut reply, 8, cmd);
             wr(&mut reply, 12, gsp_status);
-            if ok_reply_params.is_some() {
-                reply[H..H + 12].copy_from_slice(&[0xa5; 12]);
-            }
+            reply[H..H + 12].copy_from_slice(&reply_body);
             let mut top = [0u8; 32];
             wr(&mut top, 0, client);
             wr(&mut top, 4, subdev);
@@ -20143,7 +20168,7 @@ mod tests {
             let (res, got_params, cache_kept) = out;
             assert_eq!(res, Some(0), "case {idx}");
             assert_eq!(rd(&top, 28), gsp_status, "case {idx}");
-            let want_params = ok_reply_params.unwrap_or(req_params);
+            let want_params = want_reply_params.unwrap_or(req_params);
             assert_eq!(got_params, want_params, "case {idx}");
             assert_eq!(cache_kept, expect_cache_kept, "case {idx}: cache");
             assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
