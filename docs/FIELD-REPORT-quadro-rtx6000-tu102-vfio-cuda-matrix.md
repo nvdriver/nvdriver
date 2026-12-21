@@ -72,7 +72,8 @@ CUDA context/kernels, memory-bandwidth parity with stock `620.73.04`, and clean 
 A possible edit (the report does not change the matrix itself):
 - Core 50 % → 75 %: "Verified live GSP-RM 580.178.04 boot on Quadro RTX 6000 (TU102, VFIO, this report)".
 - CUDA 25 % → 50 %: "CUDA context + kernel and memory-bandwidth parity with stock 620.73.04 on Quadro RTX
-  6000 (TU102, VFIO, this report); full CUDA parity suite not run".
+  6000 (TU102, VFIO, this report); `cuda-parity-suite` ran and stopped at the second `cuCtxCreate`
+  failure (see the matrix above)".
 - Graphics and Display stay as they are: this was a headless VFIO guest with no monitor on the GPU.
 
 Caveats for the maintainers: the first telemetry arm used 620.73.04 userspace against 580.178.04 GSP-RM
