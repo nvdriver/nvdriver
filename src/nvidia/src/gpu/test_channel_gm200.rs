@@ -81,10 +81,11 @@ pub const GR_INTR: u32 = 0x40_0100;
 /// FIFO state read after the run attempt, before teardown (diagnostic only):
 /// PMC enable, BAR1 block, PBDMA map 0, scheduler disable, 0x2254
 /// (host load), bind error code, runlist 0 info, PFIFO intr enable.
-pub const FIFO_REGS: [u32; 11] = [
+pub const FIFO_REGS: [u32; 15] = [
     0x200, BAR1_BLOCK, 0x2390, 0x2630, 0x2254, 0x252c, 0x2284, 0x2140,
-    // Bring-up probe: PBDMA0 fetch/GET state — did the PBDMA finish entry 0?
-    0x40_0050, 0x40_0048, 0x40_004c,
+    // Bring-up probe: all three PBDMA GET/fetch regs — which PBDMA served the
+    // test channel, and did its GET advance past entry 0?
+    0x40_0050, 0x42_0050, 0x44_0050, 0x42_0048, 0x42_004c, 0x44_0048, 0x44_004c,
 ];
 /// `FIFO_REGS` values, then the channel CCSR instance word.
 pub const FIFO_WORDS: usize = FIFO_REGS.len() + 1;
