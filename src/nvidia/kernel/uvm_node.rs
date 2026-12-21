@@ -64,9 +64,12 @@ unsafe extern "C" {
 /// is identifiable. Capped globally.
 /// Bring-up probe: note on either gpu id (970 is whichever engine is live).
 fn note_any_gpu(id: u32, value: u32) {
-    unsafe {
-        crate::rmapi_node::gpu_note(0, id, value);
-        crate::rmapi_node::gpu_note(1, id, value);
+    // Fan out to every live engine slot: the 970's gpu_id is not reliably 0/1
+    // across the device tree vs VA-space trees, and missing engines are no-ops.
+    for gpu_id in 0..8u32 {
+        unsafe {
+            crate::rmapi_node::gpu_note(gpu_id, id, value);
+        }
     }
 }
 
@@ -76,10 +79,9 @@ fn note_dma_site(gpu_id: u32, site: u32, dma: u64) {
     if dma < 0xe000_0000 || SEEN.fetch_add(1, Ordering::Relaxed) >= 32 {
         return;
     }
-    unsafe {
-        crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0f40 + site, dma as u32);
-        crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0f48 + site, (dma >> 32) as u32);
-    }
+    let _ = gpu_id;
+    note_any_gpu(0x4d58_0f40 + site, dma as u32);
+    note_any_gpu(0x4d58_0f48 + site, (dma >> 32) as u32);
 }
 
 /// Bring-up probe: recorded sysmem external maps (base VA / token / start page /
