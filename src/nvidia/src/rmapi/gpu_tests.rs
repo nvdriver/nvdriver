@@ -4175,6 +4175,41 @@ fn nvml_complete_parity_controls() {
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
 }
 
+/// Stock 580.178.04 on the Quadro RTX 6000 (`10de:1e30`) answers `GPU_GET_INFOROM_OBJECT_VERSION`
+/// (`0x2080014b`): OBD 1.1, ECC 5.0, EEN 1.0 and PBL 3.0 with status OK, PWR/CFG with status
+/// `0x57` OBJECT_NOT_FOUND [T]. The generic table already matches; pin the captured answers.
+#[test]
+fn tu102_580_inforom_object_versions_match_stock_capture() {
+    use super::nvml_ctrl;
+
+    let dev = (0x1e30u32 << 16) | 0x10de;
+    for (tag, want) in [
+        (*b"OBD", (1u8, 1u8)),
+        (*b"ECC", (5, 0)),
+        (*b"EEN", (1, 0)),
+        (*b"PBL", (3, 0)),
+    ] {
+        let mut v = [tag[0], tag[1], tag[2], 0xff, 0xff];
+        assert_eq!(
+            nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+            status::OK
+        );
+        assert_eq!((v[3], v[4]), want);
+    }
+    for tag in [*b"PWR", *b"CFG"] {
+        let mut v = [tag[0], tag[1], tag[2], 0, 0];
+        assert_eq!(
+            nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+            status::OBJECT_NOT_FOUND
+        );
+    }
+    let mut unknown = [b'Z', b'Z', b'Z', 0, 0];
+    assert_eq!(
+        nvml_ctrl::gpu_inforom_object_version(&mut unknown, dev),
+        status::OBJECT_NOT_FOUND
+    );
+}
+
 /// `0x2080a034` (`_nv058407rm`) writes bytes 0-5 and 8-19 and never bytes 6-7, with or without
 /// a PERF TEST SPEC record; a buffer under 20 bytes is refused before anything is written.
 #[test]
@@ -7361,6 +7396,44 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
     assert_eq!(
         u32::from_le_bytes(gsp_bar1[16..20].try_into().unwrap()),
         (0x600_0000u64 >> 10) as u32
+    );
+}
+
+#[test]
+fn gsp_fb_info_v2_bar1_avail_matches_stock_cpu_rm_cap() {
+    // Stock 580.178.04 on a Quadro RTX 6000 (10de:1e30, 256 MiB BAR1) answers BAR1_SIZE
+    // 262144 KiB, BAR1_AVAIL_SIZE (0x1d) 259456 KiB and BAR1_MAX_CONTIGUOUS_AVAIL (0x1f)
+    // 259392 KiB: 2688 and 2752 KiB below the aperture, with a 64 KiB gap between them.
+    let stats = turing_580_bar1_avail_stats(256u64 << 20);
+    assert_eq!(stats, (259_456u64 << 10, 259_392u64 << 10));
+    let mut fb = [0u8; 4 + 3 * 8];
+    fb[0..4].copy_from_slice(&3u32.to_le_bytes());
+    fb[4..8].copy_from_slice(&0x05u32.to_le_bytes());
+    fb[12..16].copy_from_slice(&0x1du32.to_le_bytes());
+    fb[20..24].copy_from_slice(&0x1fu32.to_le_bytes());
+    // GSP-RM reports the whole aperture as available.
+    fb[8..12].copy_from_slice(&262_144u32.to_le_bytes());
+    fb[16..20].copy_from_slice(&262_144u32.to_le_bytes());
+    fb[24..28].copy_from_slice(&262_144u32.to_le_bytes());
+    patch_fb_info_v2_gsp_reply_with_bar1(&mut fb, 0, 0, 0, 0, Some(stats));
+    let val = |at: usize| u32::from_le_bytes(fb[at..at + 4].try_into().unwrap());
+    assert_eq!(val(8), 262_144); // BAR1_SIZE unchanged
+    assert_eq!(val(16), 259_456); // BAR1_AVAIL_SIZE, stock exact
+    assert_eq!(val(24), 259_392); // BAR1_MAX_CONTIGUOUS_AVAIL, stock exact
+                                  // Below a 1 MiB aperture the stock helper's 32 GiB fallback aperture is used.
+    assert_eq!(
+        turing_580_bar1_avail_stats(0),
+        ((0x200_0000u64 - 2_688) << 10, (0x200_0000u64 - 2_752) << 10)
+    );
+    // A non-BAR1 index is untouched.
+    let mut other = [0u8; 4 + 8];
+    other[0..4].copy_from_slice(&1u32.to_le_bytes());
+    other[4..8].copy_from_slice(&0x05u32.to_le_bytes());
+    other[8..12].copy_from_slice(&262_144u32.to_le_bytes());
+    patch_fb_info_v2_gsp_reply_with_bar1(&mut other, 0, 0, 0, 0, Some(stats));
+    assert_eq!(
+        u32::from_le_bytes(other[8..12].try_into().unwrap()),
+        262_144
     );
 }
 

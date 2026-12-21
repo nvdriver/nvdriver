@@ -8,6 +8,9 @@ use crate::gpu::hbm_clock::is_bus_error;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
+mod ownership;
+pub use ownership::PmuFanOwnership;
+
 /// `NV_THERM_PWM0` shared/active thermal fan PWM period register (`0x200d8`;
 /// verified in 580.178.04 `_nv059252rm` / `_nv059264rm`: `[12:0]` = period,
 /// bit `24` = active/shared).
