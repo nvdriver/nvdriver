@@ -376,10 +376,11 @@ pub const fn effective_vram_limit_bytes(physical_fb_bytes: u64, limit_mb: u32) -
 
 /// Fixed RM-internal reserve baseline for GV100 (MiB), matching stock 580.178.04
 /// `_nv043851rm`/`_nv043815rm`/`_nv043944rm` fixed terms (~210 MiB rounded to a 2 MiB boundary)
-/// before adding the FB-proportional page-table array (`FB / 512`).
+/// before adding the FB-proportional page-table array (`FB / 512`) (stock divergence SD-31).
 pub const GV100_INTERNAL_RESERVE_MB_BASE: u32 = 212;
 /// Default size of the GV100 top-of-VRAM region on a 32 GiB board (`212 + 32 GiB / 512 = 276` MiB,
-/// within 2.125 MiB of stock 580.178.04's 273.875 MiB reserve on Tesla V100-SXM2-32GB), in MiB.
+/// within 2.125 MiB of stock 580.178.04's 273.875 MiB reserve on Tesla V100-SXM2-32GB), in MiB
+/// (stock divergence SD-31).
 pub const GV100_INTERNAL_RESERVE_MB_DEFAULT: u32 = 276;
 /// Lower bound for `v100_internal_vram_mb`: 48 MiB top guard + 16 MiB PT reserve + bring-up/runtime headroom.
 pub const GV100_INTERNAL_RESERVE_MB_MIN: u32 = 192;
@@ -388,7 +389,7 @@ pub const GV100_INTERNAL_RESERVE_MB_MAX: u32 = 1024;
 
 /// Computes the stock-aligned automatic GV100 internal reserve in MiB for `vram_usable`:
 /// `212 MiB + FB / 512` (rounded up to an even MiB and clamped to `[MIN, MAX]`), yielding
-/// `276 MiB` on 32 GiB (or unprobed `0` fallback) and `244 MiB` on 16 GiB.
+/// `276 MiB` on 32 GiB (or unprobed `0` fallback) and `244 MiB` on 16 GiB (stock divergence SD-31).
 #[inline]
 pub const fn default_gv100_internal_reserve_mb(vram_usable: u64) -> u32 {
     if vram_usable == 0 {

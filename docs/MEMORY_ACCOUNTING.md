@@ -113,7 +113,7 @@ Volta (GV100) uses a separate window, `gv100_vram_window` / `gv100_vram_window_w
 a configurable top-of-VRAM reservation controlled by the read-only module parameter
 `v100_internal_vram_mb` (default `0` = automatic stock-aligned FB-scaled reserve
 `212 MiB + FB / 512`, i.e. `276` MiB on 32 GiB matching stock 580.178.04's `273.875` MiB within
-`2.125` MiB and `244` MiB on 16 GiB; explicit non-zero values are clamped to `192..1024` MiB and
+`2.125` MiB and `244` MiB on 16 GiB — see `docs/STOCK_DIVERGENCES.md` `SD-31`; explicit non-zero values are clamped to `192..1024` MiB and
 rounded up to an even MiB for 2 MiB BAR1 huge-page alignment, with a 48 MiB top guard inside it),
 so the Maxwell/Pascal formula above must not be applied to GV100 boards. Setting
 `v100_internal_vram_mb=512` restores the historical 512 MiB layout, while
