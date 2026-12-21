@@ -5094,6 +5094,13 @@ impl LiveEngine {
                         pdb_phys,
                         if main_va_poll != 0 { main_va_poll } else { 0xf002_0000 },
                     );
+                    // Bring-up probe: PB0 tail semaphore VA (0x02a0fff0) must be mapped
+                    // in this PDB or the GR faults on the release write.
+                    self.note_va_walk(0x4d58_0b20, pdb_phys, 0x02a0_f000);
+                    // Bring-up probe: GR interrupt + FE ctxsw state.
+                    self.note(0x4d58_0b30, self.rd32(0x40_0100));
+                    self.note(0x4d58_0b31, self.rd32(0x40_4154));
+                    self.note(0x4d58_0b32, self.rd32(0x40_4170));
                     // Bring-up probe: same walk in the active UVM tree root (may differ
                     // from the channel PDB if two directories exist).
                     let tree_root = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
