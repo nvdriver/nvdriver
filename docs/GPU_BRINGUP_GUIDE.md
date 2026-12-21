@@ -51,7 +51,7 @@ unload. The render nodes matter because a compositor or a compute process can ho
   # Example (Volta GV100; use --family gm20x|gp100|gp10x|all for Maxwell/Pascal):
   sudo python3 tools/extract_gv100_firmware.py --family gv100 --out /lib/firmware/nvidia-rs/580.178.04/gv100.fw
   ```
-- **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `580.178.04` `gsp_*.bin` under `/lib/firmware/nvidia/580.178.04/` (and extract RISC-V boot ucode if needed via `python3 tools/extract_gsp_boot_ucode.py --help`), then boot with `gsp_abi=580`.
+- **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `gsp_tu10x.bin` (Turing, GA100) or `gsp_ga10x.bin` under `/lib/firmware/nvidia/<release>/` for the release you boot (`580.178.04` by default; `580.196.07` when `driver_version=580.196.07` is set). On the default `ga10x_gsp=1` path the driver chooses the R580 release from `driver_version` and does not read `gsp_abi`; `gsp_abi` and external boot ucode extraction (`python3 tools/extract_gsp_boot_ucode.py --help` where needed) belong to the `ga10x_gsp=0` `gsp_bringup` path. Turing booters for both R580 releases are bundled in the module; see [GSP_FIRMWARE.md](GSP_FIRMWARE.md) and [DRIVER_PROFILES.md](DRIVER_PROFILES.md).
 
 ---
 
@@ -117,7 +117,7 @@ sudo python3 tools/vm/run_vfio_guest.py \
 # for Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_86/sm_89)
 sudo python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:01:00.0 \
-  --modparams 'gsp_abi=580' \
+  --modparams 'ga10x_gsp=1 driver_version=580.178.04 uvm_sysfs_compat=1' \
   --cmd 'timeout 15 nvidia-smi && timeout 15 /repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 ```
 
