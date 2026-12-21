@@ -484,9 +484,9 @@ mod tests {
                 "NVENC class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
             );
         }
-        // #1894 follow-up: GM204 hides unimplemented Maxwell video classes on this branch, while
-        // GP100 keeps the legacy media IDs its allocator accepts (0xc3b0/0xc3b7 instead of
-        // MediaEngineProfile's 0xc1b0/0xc1b7).
+        // #1894 follow-up: GM204 advertises NVB0B0/NVD0B7 (implemented by the GM20x video
+        // allocator), while GP100 keeps the legacy media IDs its allocator accepts (0xc3b0/0xc3b7
+        // instead of MediaEngineProfile's 0xc1b0/0xc1b7).
         for (boot42_arch, boot42_impl) in [(0x12u32, 4u32), (0x13, 0)] {
             let arch = [boot42_arch << 4, boot42_impl, 0xa1];
             let prof = MediaEngineProfile::for_chip(
@@ -494,8 +494,8 @@ mod tests {
                 boot42_impl,
             );
             if (boot42_arch, boot42_impl) == (0x12, 4) {
-                assert_eq!(map_class_for_arch(arch, 0xc3b0), None);
-                assert_eq!(map_class_for_arch(arch, 0xc3b7), None);
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(0xb0b0));
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xd0b7));
                 assert_eq!(prof.nvdec_class, 0xb6b0);
                 assert_eq!(prof.nvenc_class, Some(0xd0b7));
             } else {
