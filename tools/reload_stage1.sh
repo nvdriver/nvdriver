@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Safely reload Stage 1 live desktop stack:
 #   nvidia_rs.ko + nvidia_rs_modeset_bridge.ko + stock nvidia-modeset.ko + stock nvidia-drm.ko
-# for the installed driver release (tools/desktop_release.sh: 580.x or 615.71.09; NV_RS_DRIVER_VERSION
-# overrides). For 615.71.09 build the bridge with `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`.
+# for the installed driver release (tools/desktop_release.sh: 580.x or a compiled-in driver profile's release such as
+# 615.71.09; NV_RS_DRIVER_VERSION overrides). For a driver profile build the bridge with
+# `make modeset-bridge NV_RS_MODESET_RELEASE=<release>`.
 # Run from an SSH session (stopping the display manager ends any active graphical session): gdm3 under systemd,
 # the enabled display manager service under runit (tools/desktop_release.sh, nv_rs_dm_service).
 # The replacements must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh).
@@ -97,7 +98,7 @@ if [ "${NV_RS_FORM}" = 580 ]; then
         exit 1
     fi
 fi
-if [ "${NV_RS_FORM}" = 615 ]; then
+if [ "${NV_RS_FORM}" != 580 ]; then
     # The stock modules and the bridge (its NV_RS_MODESET_RELEASE as MODULE_VERSION) must be this release; checked on
     # the copies, which are the bytes installed and loaded below.
     for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
@@ -111,7 +112,8 @@ fi
 # A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
 # boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset, 580 only) has no stock nvidia_modeset
-# version to compare: it needs a 580 reload and its own modules still installed, which a 615 install withdraws.
+# version to compare: it needs a 580 reload and its own modules still installed, which a driver profile's install
+# withdraws.
 if [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; then
     if [ "${NV_RS_FORM}" != 580 ] || [ ! -f "${MOD_DIR}/nvidia_rs_modeset.ko" ] || [ ! -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
         echo "error: Stage 2 (nvidia_rs_modeset) is running and this reload (${DRIVER_VER}) could not restore it" \
@@ -287,9 +289,9 @@ module_matches_mok() {
 
 # On the 580.178.04 path (NV_RS_FORM 580: no ga10x_gsp_rm) the modeset bridge loads only when it is built for that
 # interface (NV_RS_MODESET_RELEASE 580.x, its MODULE_VERSION). A bridge built for a driver profile (make modeset-bridge
-# NV_RS_MODESET_RELEASE=615.71.09) shares the output path, so the bridge this run installs and loads, its staged copy
-# (BRIDGE_KO), is checked here, before any module is replaced or the desktop is stopped. The 615 form checks the same
-# copy against the release above.
+# NV_RS_MODESET_RELEASE=<release>) shares the output path, so the bridge this run installs and loads, its staged copy
+# (BRIDGE_KO), is checked here, before any module is replaced or the desktop is stopped. A driver profile's form
+# checks the same copy against the release above.
 if [ "${NV_RS_FORM}" = 580 ]; then
     BRIDGE_RELEASE="$(modinfo -F version "${BRIDGE_KO}" 2>/dev/null || true)"
     case "${BRIDGE_RELEASE}" in

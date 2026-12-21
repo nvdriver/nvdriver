@@ -2067,17 +2067,40 @@ static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
     writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
 #endif
 }
+/*
+ * 64-bit BAR1 WC PTE write/zero with a single trailing WC flush.
+ * Non-tearing per PTE on native 64-bit kernel builds (`CONFIG_64BIT`, via
+ * `writeq_relaxed`); the 32-bit/host-fixture `writel_relaxed` fallback emits
+ * two 32-bit stores and is not atomic across DWORDs.
+ */
+static int nv_rs_pci_bar1_wc_write64_common(struct nv_rs_pci *p, u64 rel_off,
+                                            const u64 *vals, u32 count, bool zero)
+{
+    u32 i;
+    char __iomem *dst;
+    if (!p || (!zero && !vals) || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (!count) return 0;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    dst = (char __iomem *)p->bar1_wc + rel_off;
+    for (i = 0; i < count; i++)
+        nv_rs_pci_write_pte64(zero ? 0 : vals[i], dst + (u64)i * 8);
+    nv_rs_pci_context_wc_flush();
+    return 0;
+}
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
 {
-    if (!p || (rel_off & 7)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
-    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
-    {
-        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
-        nv_rs_pci_write_pte64(value, dst);
-        nv_rs_pci_context_wc_flush();
-    }
-    return 0;
+    return nv_rs_pci_bar1_wc_write64_common(p, rel_off, &value, 1, false);
+}
+int nv_rs_pci_bar1_wc_write64_batch(struct nv_rs_pci *p, u64 rel_off,
+                                    const u64 *vals, u32 count)
+{
+    return nv_rs_pci_bar1_wc_write64_common(p, rel_off, vals, count, false);
+}
+int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *p, u64 rel_off, u32 count)
+{
+    return nv_rs_pci_bar1_wc_write64_common(p, rel_off, NULL, count, true);
 }
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *words, u32 count)
 {

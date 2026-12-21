@@ -3630,11 +3630,13 @@ fn dma_map_read_only_decision() {
         lock: 1,
         pages: 1,
         writable: false,
+        gpu_cacheable: false,
     };
     let rw = Backing::UserPages {
         lock: 1,
         pages: 1,
         writable: true,
+        gpu_cacheable: false,
     };
     for flags in [0u32, 2, 3, 0x8_0000] {
         assert_eq!(
@@ -3673,6 +3675,13 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     for arm in [system, user_pages] {
         assert!(arm.contains("nv_rs_rmapi_os_page_dma_batch(g.gpu_id,"));
     }
+    assert!(user_pages.contains("gpu_cacheable,"));
+    let rmapi = include_str!("../../kernel/rmapi_node.rs");
+    let lookup = fn_body(rmapi, "lookup_memory");
+    let (_, lookup_user) = lookup.split_once("Backing::UserPages {").unwrap();
+    let lookup_user = lookup_user.split_once("Backing::Video").unwrap().0;
+    assert!(lookup_user.contains("gpu_cacheable"));
+    assert!(lookup_user.contains("(false, pages, 0, !writable, gpu_cacheable)"));
 }
 
 #[test]

@@ -647,7 +647,7 @@ fn a_kill_for_a_released_channel_is_never_sent() {
             assert_eq!(d.kq.len(), 1);
             match how {
                 0 => assert!(t.remove(TOKEN).is_some()),
-                1 => assert_eq!(t.remove_pdb(PDB), 1),
+                1 => assert_eq!(t.remove_pdb(PDB).0, 1),
                 _ => assert_eq!(t.remove_client(CLIENT), (1, false)),
             }
             if purge {

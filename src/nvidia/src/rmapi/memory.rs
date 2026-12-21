@@ -1789,7 +1789,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
         page,
         contiguous,
         cache,
-        gpu_cacheable: params.attr2 >> 2 & 3 == 1,
+        gpu_cacheable: attr2_gpu_cacheable(params.attr2),
         kernel_mapping: params.kind == 13,
         node: if params.attr2 & 0x80 != 0 {
             word(block, 120) as i32
@@ -2719,6 +2719,7 @@ pub enum Backing {
         lock: OsToken,
         pages: OsToken,
         writable: bool,
+        gpu_cacheable: bool,
     },
 }
 
@@ -2870,6 +2871,12 @@ fn sparse_ext_key(gpu: u32, ext: Extent) -> (u32, u32) {
 }
 
 pub const ATTR2_PROTECTION_DEVICE_READ_ONLY: u32 = 1 << 23;
+
+/// `NVOS32_ATTR2_GPU_CACHEABLE` (bits 3:2): `1` is `_YES`, `0` (`_DEFAULT`) and `2` (`_NO`) are
+/// non-cacheable (`os_desc_mem.c:94` -> `rmapi_deprecated_utils.c:269-281`, `osmemdesc.c:234-250`).
+pub const fn attr2_gpu_cacheable(attr2: u32) -> bool {
+    attr2 >> 2 & 3 == 1
+}
 
 /// One memory object (the resource server holds its handle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7333,6 +7340,7 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             lock,
             pages,
             writable,
+            ..
         } => {
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
@@ -7781,6 +7789,7 @@ mod tests {
             lock: 0x1234,
             pages: 0x5678,
             writable: true,
+            gpu_cacheable: false,
         };
         let object = |handle| Object {
             client: 1,
@@ -7804,6 +7813,7 @@ mod tests {
                 lock: 0x9abc,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             }
         ));
         assert!(!table.has_backing_ref(
@@ -9935,6 +9945,7 @@ mod tests {
                 lock: 1,
                 pages: 2,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -9974,6 +9985,7 @@ mod tests {
                 lock,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -10113,6 +10125,7 @@ mod tests {
             lock: 0xcafe_0001,
             pages: 16,
             writable: true,
+            gpu_cacheable: false,
         };
         let empty_vid = Backing::Video {
             offset: 0,

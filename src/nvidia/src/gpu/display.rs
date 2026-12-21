@@ -1003,9 +1003,71 @@ impl Default for ModesetRegistry {
     }
 }
 
+/// Whether a free of `(client, target)` acknowledges a retired `NV9010_VBLANK_CALLBACK` registration of `client`
+/// whose callback object is `callback`, with `ancestors` its ancestors below the client root as recorded at
+/// allocation (parent first, 0-padded). Exact (`subtree` false: the free of a registered callback, or an `NVOS61`
+/// remove that frees nothing) selects only `callback == target`. A generic free (`subtree` true) also selects a
+/// callback below `target`, or every one of the client when `target` is its root. Handle 0 selects nothing, so the
+/// padding never matches.
+pub fn vblank_drain_selects(
+    client: u32,
+    target: u32,
+    subtree: bool,
+    callback: u32,
+    ancestors: &[u32],
+) -> bool {
+    target != 0
+        && (callback == target || (subtree && (target == client || ancestors.contains(&target))))
+}
+
+/// Whether a vblank dispatch of a head, whose edge count was `edges` when it was dispatched, notifies a registration
+/// that has seen `seen` edges: the count when it was installed, then the count its latest notification read (the
+/// caller stores `edges` as the new `seen` when it notifies). Only an edge counted after that is the registration's
+/// own: one already queued before it existed is not delivered to it, and a dispatch whose edges an earlier
+/// notification already covered (it read a count that included them) does not notify it again. The pending head bits
+/// coalesce edges, so a dispatch stands for at least one edge up to `edges`. Counts are 64 bits and never wrap.
+pub const fn vblank_edge_reaches(edges: u64, armed: u64) -> bool {
+    edges > armed
+}
+
+/// [`vblank_edge_reaches`] for a dispatch whose head count may be unknown: `None` (the GPU has no edge entry, so no
+/// registration of it exists) notifies nobody.
+pub fn vblank_dispatch_reaches(edges: Option<u64>, seen: u64) -> bool {
+    edges.is_some_and(|edges| vblank_edge_reaches(edges, seen))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vblank_edge_reaches_only_registrations_installed_before_it() {
+        // Installed after edge 7 was counted (and possibly queued): edge 7 is not its own, edge 8 is.
+        assert!(!vblank_edge_reaches(7, 7));
+        assert!(vblank_edge_reaches(8, 7));
+        // Before any edge of the head.
+        assert!(!vblank_edge_reaches(0, 0));
+        assert!(vblank_edge_reaches(1, 0));
+        // A dispatch that coalesced edges 5..=9 reaches a registration installed after edge 6.
+        assert!(vblank_edge_reaches(9, 6));
+
+        // Edge 1 is taken for dispatch, a registration is installed (seen 1), edge 2 is counted before the edge-1
+        // dispatch reads the count: that dispatch reads 2 and notifies it once (for edge 2, seen becomes 2); the
+        // edge-2 dispatch then reads 2 and does not notify it again.
+        let mut seen = 1;
+        let mut notified = 0;
+        for edges in [2, 2] {
+            if vblank_edge_reaches(edges, seen) {
+                seen = edges;
+                notified += 1;
+            }
+        }
+        assert_eq!(notified, 1);
+
+        // Without an edge entry nobody is notified.
+        assert!(!vblank_dispatch_reaches(None, 0));
+        assert!(vblank_dispatch_reaches(Some(1), 0));
+    }
 
     #[test]
     fn reviewed_layout_reuse_keeps_the_target_family() {
@@ -1288,5 +1350,41 @@ mod tests {
             DisplayProfile::opt_display_fuse_reg(ArchFamily::Blackwell1),
             REG_FUSE_STATUS_OPT_DISPLAY_GA100
         );
+    }
+
+    #[test]
+    fn vblank_drain_selection_is_exact_for_removes_and_by_subtree_for_frees() {
+        const CLIENT: u32 = 0xc1d0_0001;
+        const DEVICE: u32 = 0x0080_0001;
+        const SUBDEVICE: u32 = 0x2080_0001;
+        const CALLBACK: u32 = 0x9010_0001;
+        let under_device = [DEVICE, 0, 0];
+        let under_subdevice = [SUBDEVICE, DEVICE, 0];
+        let exact = |target, ancestors: &[u32]| {
+            vblank_drain_selects(CLIENT, target, false, CALLBACK, ancestors)
+        };
+        let subtree = |target, ancestors: &[u32]| {
+            vblank_drain_selects(CLIENT, target, true, CALLBACK, ancestors)
+        };
+
+        // An NVOS61 remove or callback free naming the device waits for no callback below it, a repeated remove of
+        // the callback itself still waits for it, and naming the root is not a subtree in that mode.
+        assert!(!exact(DEVICE, &under_device));
+        assert!(!exact(DEVICE, &under_subdevice));
+        assert!(exact(CALLBACK, &under_device));
+        assert!(!exact(CLIENT, &under_device));
+
+        // A generic free selects the callback itself, anything below the freed object, and all at the root.
+        assert!(subtree(CALLBACK, &under_device));
+        assert!(subtree(DEVICE, &under_device));
+        assert!(subtree(DEVICE, &under_subdevice));
+        assert!(subtree(SUBDEVICE, &under_subdevice));
+        assert!(!subtree(SUBDEVICE, &under_device));
+        assert!(subtree(CLIENT, &under_device));
+
+        // Handle 0 never matches the zero padding, on either path.
+        assert!(!exact(0, &under_device));
+        assert!(!subtree(0, &under_device));
+        assert!(!subtree(0, &[0, 0, 0]));
     }
 }

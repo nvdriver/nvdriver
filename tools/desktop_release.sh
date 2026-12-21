@@ -7,14 +7,23 @@
 # Supported releases; any other is refused:
 # - 580.x: nvidia_rs presents the 580 RM API (gsp_abi=580 driver_version=<release>); the stock modules come from
 #   Ubuntu's kernel/nvidia-580{,srv}{-open,} (unchanged). Stage 2 (own nvidia_rs_modeset.ko, 580's nvkms-api.h) too.
-# - 615.71.09: nvidia_rs boots GSP-RM 615 through its driver profile (ga10x_gsp_rm=<release>, as
+# - the release of a compiled-in driver profile (src/nvidia/src/profile/v<major>_<minor>_<patch>.rs, e.g. 615.71.09):
+#   nvidia_rs boots that release's GSP-RM through its profile (ga10x_gsp_rm=<release>, as
 #   `GSP_RM=615 tools/ada_single_gpu_trial.sh run`); the bridge must be built for it
-#   (`make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`, MODULE_VERSION = the release); the stock modules are
-#   where modinfo finds them. Stage 1 only: Stage 2's nvkms-api.h is 580's.
+#   (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`, MODULE_VERSION = the release); the stock modules are
+#   where modinfo finds them. Stage 1 only: Stage 2's nvkms-api.h is 580's. Its form (NV_RS_FORM, the FORM= of the
+#   boot hook) is the release's major; every form other than 580 is a driver profile's.
 
-# The exact release, not the major: `ga10x_gsp_rm=615` would pick the newest compiled-in 615 profile, and the
-# firmware nvidia_rs loads is nvidia/<release>/ (as in tools/ada_single_gpu_trial.sh).
-NV_RS_RELEASE_615=615.71.09
+# The driver profiles compiled into this tree's nvidia_rs.ko: a profile file (src/nvidia/src/profile/
+# v<major>_<minor>_<patch>.rs, the file names the Makefile's modeset-bridge target and tools/stock_abi.py glob) that
+# the profile registry (src/nvidia/src/profile.rs) compiles in. The registry's profile block is generated
+# (`tools/driver_profile.py generate`) and `tools/driver_profile.py registry` reads it: the releases it declares, and
+# a refusal when the block is not exactly what `generate` writes for them, so a hand edit (a comment, a cfg attribute,
+# a different layout) never makes a release look compiled in. NV_RS_PROFILE_DIR and NV_RS_PROFILE_RS override the
+# directory and the registry (tests).
+NV_RS_DESKTOP_TOOLS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+NV_RS_PROFILE_DIR="${NV_RS_PROFILE_DIR:-${NV_RS_DESKTOP_TOOLS%/*}/src/nvidia/src/profile}"
+NV_RS_PROFILE_RS="${NV_RS_PROFILE_RS:-${NV_RS_PROFILE_DIR}.rs}"
 # Used when no stock nvidia-modeset.ko is installed, as the 580 scripts always did (Stage 2 needs none).
 NV_RS_RELEASE_DEFAULT=580.178.04
 
@@ -67,8 +76,37 @@ nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
     modinfo -k "$1" -n "$2" 2>/dev/null
 }
 
-# Sets NV_RS_RELEASE and NV_RS_FORM (580 or 615). The release is NV_RS_DRIVER_VERSION when set, else the version
-# of the installed stock nvidia-modeset.ko (the module Stage 1 loads), else NV_RS_RELEASE_DEFAULT.
+# Prints the releases of the compiled-in driver profiles (a file in NV_RS_PROFILE_DIR whose release the registry
+# NV_RS_PROFILE_RS compiles in, `tools/driver_profile.py registry`), one per line, sorted; none, with the registry's
+# error on stderr, when the registry's profile block was edited by hand.
+nv_rs_profile_releases() {
+    local f name registered
+    registered="$(python3 "${NV_RS_DESKTOP_TOOLS}/driver_profile.py" registry --profile-rs "${NV_RS_PROFILE_RS}")" ||
+        return 0
+    for f in "${NV_RS_PROFILE_DIR}"/v*_*_*.rs; do
+        [ -f "${f}" ] || continue
+        name="$(basename -- "${f}" .rs)"
+        name="${name#v}"
+        [[ "${name}" =~ ^[0-9]+_[0-9]+_[0-9]+$ ]] || continue
+        grep -Fxq -- "${name//_/.}" <<<"${registered}" || continue
+        printf '%s\n' "${name//_/.}"
+    done | sort -V
+}
+
+# 0 when RELEASE is exactly the release of a compiled-in driver profile. The exact release, not the major:
+# `ga10x_gsp_rm=<major>` would pick the newest compiled-in profile of that major, and the firmware nvidia_rs loads is
+# nvidia/<release>/ (as in tools/ada_single_gpu_trial.sh).
+nv_rs_is_profile_release() { # nv_rs_is_profile_release RELEASE
+    local r
+    while IFS= read -r r; do
+        [ "${r}" = "$1" ] && return 0
+    done <<< "$(nv_rs_profile_releases)"
+    return 1
+}
+
+# Sets NV_RS_RELEASE and NV_RS_FORM (580, or the major of a compiled-in driver profile's release). The release is
+# NV_RS_DRIVER_VERSION when set, else the version of the installed stock nvidia-modeset.ko (the module Stage 1 loads),
+# else NV_RS_RELEASE_DEFAULT.
 nv_rs_desktop_release() { # nv_rs_desktop_release KVER
     local ko
     NV_RS_RELEASE="${NV_RS_DRIVER_VERSION:-}"
@@ -85,23 +123,26 @@ nv_rs_desktop_release() { # nv_rs_desktop_release KVER
     # shellcheck disable=SC2034 # NV_RS_FORM is read by the scripts that source this file
     case "${NV_RS_RELEASE}" in
         580.*) NV_RS_FORM=580 ;;
-        "${NV_RS_RELEASE_615}") NV_RS_FORM=615 ;;
         *)
-            echo "error: driver release '${NV_RS_RELEASE}' is not supported by the nvidia_rs desktop" \
-                "(580.x or ${NV_RS_RELEASE_615}); for the 580 Stage 2 stack alone set NV_RS_DRIVER_VERSION=580.178.04" >&2
-            return 1
+            if ! nv_rs_is_profile_release "${NV_RS_RELEASE}"; then
+                echo "error: driver release '${NV_RS_RELEASE}' is not supported by the nvidia_rs desktop (580.x or" \
+                    "a compiled-in driver profile: $(nv_rs_profile_releases | paste -sd ' ' -)); for the 580 Stage 2" \
+                    "stack alone set NV_RS_DRIVER_VERSION=580.178.04" >&2
+                return 1
+            fi
+            NV_RS_FORM="${NV_RS_RELEASE%%.*}"
             ;;
     esac
 }
 
 # The nvidia_rs parameters that select the release, on top of compat_chardev_major, pci_target and
-# runtime_engines. 615: as the 615 trial (tools/ada_single_gpu_trial.sh INSMOD_ARGS, GSP_RM=615), which keeps
-# gsp_abi=580.
+# runtime_engines. A driver profile's form: as the trial of a profile (tools/ada_single_gpu_trial.sh INSMOD_ARGS,
+# GSP_RM=<release>), which keeps gsp_abi=580.
 nv_rs_release_args() { # nv_rs_release_args FORM DRIVER_VERSION
     case "$1" in
         580) printf '%s\n' "gsp_abi=580 driver_version=$2" ;;
-        615) printf '%s\n' "gsp_abi=580 ga10x_gsp_rm=$2 driver_version=$2" ;;
-        *) echo "error: unknown desktop release form '$1'" >&2; return 1 ;;
+        '' | *[!0-9]*) echo "error: unknown desktop release form '$1'" >&2; return 1 ;;
+        *) printf '%s\n' "gsp_abi=580 ga10x_gsp_rm=$2 driver_version=$2" ;;
     esac
 }
 
@@ -123,8 +164,8 @@ nv_rs_check_release() { # nv_rs_check_release KO RELEASE
 # bridge stand in for: `insmod <path>` resolves no dependencies. Without the stock nvidia.ko nothing else pulls in
 # helpers such as drm_display_helper or drm_client_lib (on the user's Void 7.3 kernel nvidia_drm uses both, and
 # `insmod nvidia-drm.ko` failed with "Unknown symbol in module" while only drm_ttm_helper and video were loaded).
-# The list is read from the very file Stage 1 loads (an absolute path in the root-owned module tree: 615's as
-# modinfo resolved it at install, 580's canonical one), so a later change of the module index cannot pair the loaded
+# The list is read from the very file Stage 1 loads (an absolute path in the root-owned module tree: a driver
+# profile's as modinfo resolved it at install, 580's canonical one), so a later change of the module index cannot pair the loaded
 # file with another build's dependencies.
 # nv_rs_stock_deps prints the list, one per line, and fails when the file cannot be read; a module without
 # dependencies prints nothing and succeeds. Install and reload check both stock modules with it before any
@@ -272,11 +313,12 @@ fw_file_exists() { # fw_file_exists KVER RELATIVE_PATH
 }
 
 # Prints the firmware files of the release that are missing (empty for 580: its files are checked per chip by
-# the callers). 615: GSP-RM and its ucodes, both required on AD10x (src/nvidia/kernel/ga10x_gsp.rs,
-# RmFetchGspRmImages), installed by the 615 driver itself.
+# the callers). A driver profile's release: GSP-RM and its ucodes, both required on AD10x (src/nvidia/kernel/
+# ga10x_gsp.rs, RmFetchGspRmImages; the same names in 615.71.09, 620.85.02 and 621.73.03 nv-firmware.h), installed
+# by that driver itself.
 nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE
     local fw
-    [ "$2" = 615 ] || return 0
+    [ "$2" != 580 ] || return 0
     for fw in gsp_ga10x.bin ucodes_ga10x.bin; do
         nv_rs_fw_problem "$1" "nvidia/$3/${fw}" "nvidia/$3/${fw}"
     done
@@ -366,15 +408,16 @@ nv_rs_desktop_lock() {
 }
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
-# Prints the form the installed boot hook loads and, for 615, its release ("580 " or "615 615.71.09"); nothing
-# without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes with printf %q (FORM=
-# and, for 615, DRIVER_VER=); the hook is never executed. A hook without FORM= was written by the 580-only scripts.
+# Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or
+# "615 615.71.09"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes
+# with printf %q (FORM= and, for a driver profile, DRIVER_VER=); the hook is never executed. A hook without FORM= was
+# written by the 580-only scripts.
 nv_rs_hook_release() {
     local form ver=""
     [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
     form="$(sed -n 's/^FORM=\([0-9][0-9]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
     form="${form:-580}"
-    if [ "${form}" = 615 ]; then
+    if [ "${form}" != 580 ]; then
         ver="$(sed -n 's/^DRIVER_VER=\([0-9][0-9.]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
     fi
     printf '%s %s\n' "${form}" "${ver}"
@@ -392,12 +435,12 @@ nv_rs_hook_target() {
     sed -n 's/^PCI_BDF=\(.*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1
 }
 
-# 0 when an installed boot hook loads another form than FORM, or for 615 another release than RELEASE: it would
-# refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
+# 0 when an installed boot hook loads another form than FORM, or for a driver profile's form another release than
+# RELEASE: it would refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
 nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
     read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
     [ -n "${HOOK_FORM}" ] || return 1
-    [ "${HOOK_FORM}" != "$1" ] || { [ "$1" = 615 ] && [ "${HOOK_VER}" != "$2" ]; }
+    [ "${HOOK_FORM}" != "$1" ] || { [ "$1" != 580 ] && [ "${HOOK_VER}" != "$2" ]; }
 }
 
 # 0 when an installed 580 boot hook does not know how to resolve stock modules under STOCK_DIR
@@ -459,8 +502,8 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
 # 0 when the nvidia_rs entries the menu offers are withdrawn before an install of FORM/RELEASE for kernel KVER
 # replaces anything: the installed hook would refuse what the install puts in its place (nv_rs_hook_differs), there is
 # no hook (an interrupted uninstall removes it first: the entries left have no known owner and may select a kernel the
-# new hook refuses), or both are 615 and the hook was written for another kernel (a 615 hook loads nothing in a kernel
-# other than its INSTALL_KVER, whose stock modules it pins). A 580 hook loads from the booted kernel's module tree
+# new hook refuses), or both are of a driver profile and the hook was written for another kernel (such a hook loads
+# nothing in a kernel other than its INSTALL_KVER, whose stock modules it pins). A 580 hook loads from the booted kernel's module tree
 # whatever kernel it was written for, so the entries of another kernel keep working with the hook a 580 install
 # writes and stay published until its final regeneration, as long as that hook binds the same GPU (PCI_BDF): with
 # another target an entry of another kernel would run a hook that may not bind there, so they are withdrawn. Sets

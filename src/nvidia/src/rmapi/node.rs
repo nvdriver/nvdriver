@@ -1304,6 +1304,88 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let _ = self.server.free(&caller, client, object, &mut bound);
     }
 
+    /// Frees `(client, object)` from `Server` and `GpuClasses` only, for an object that has no
+    /// GSP-RM or hardware side (a `mirror_gsp_placeholder` reservation), and returns the status.
+    /// A CPU-only reservation (`reserve_cpu_object`) takes no children (`server::is_childless_class`), so this is a
+    /// leaf free: no operating-system or engine side and no event cancellation are needed.
+    pub fn free_placeholder(&mut self, owner: u64, client: u32, object: u32) -> NvStatus {
+        let caller = Caller {
+            owner,
+            admin: true,
+            gpu_access: !0u32,
+            pid: 0,
+            pinned: false,
+        };
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        let st = self.server.free(&caller, client, object, &mut bound).status;
+        // The pending-free list has room for every resource (`Server::alloc_resource_slot`); a reservation still in
+        // the table after an OK free is reported, never left behind silently.
+        if st == status::OK && self.server.object(client, object).is_some() {
+            return status::NO_MEMORY;
+        }
+        st
+    }
+
+    /// Reserves `(client, handle)` for a CPU-only object such as `NV9010_VBLANK_CALLBACK` (a placeholder in `Server`
+    /// and `GpuClasses`, see [`Self::mirror_gsp_placeholder`]). A handle already in `GpuClasses` is refused with
+    /// `NV_ERR_INSERT_DUPLICATE_NAME` even when `Server` does not have it: an object a gsp_bringup GPU allocated in
+    /// GSP-RM is recorded only there. Its release (a leaf: nothing is allocated, duplicated or mirrored beneath NV9010,
+    /// `server::is_childless_class`, and it cannot be duplicated) needs no allocation: `Server` takes the room every
+    /// free needs in the pending-free list when a resource is inserted.
+    pub fn reserve_cpu_object(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+    ) -> NvStatus {
+        if self.classes.find(client, handle).is_some() {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        self.mirror_gsp_placeholder(caller, client, parent, handle, class)
+    }
+
+    /// Whether `(client, handle)` is a [`Self::reserve_cpu_object`] reservation of `class`.
+    pub fn is_cpu_reservation(&self, client: u32, handle: u32, class: u32) -> bool {
+        self.classes
+            .find(client, handle)
+            .is_some_and(|e| e.kind == Kind::BinaryApi && e.instance == class)
+    }
+
+    /// For an `NV_ESC_RM_ALLOC` or `NV_ESC_RM_DUP_OBJECT` that is forwarded to GSP-RM without the local duplicate
+    /// check (gsp_bringup): when its new handle is a [`Self::reserve_cpu_object`] reservation of `class` of the same
+    /// client, writes `NV_ERR_INSERT_DUPLICATE_NAME` as the escape status and returns true. GSP-RM does not see
+    /// CPU-only objects, so the handle would otherwise name two objects. When its parent is such a reservation, writes
+    /// `NV_ERR_INVALID_OBJECT_PARENT` and returns true: the reservation takes no children
+    /// (`server::is_childless_class`).
+    pub fn refuse_forward_onto_reservation(&self, esc: u32, top: &mut [u8], class: u32) -> bool {
+        if !matches!(esc, escape::RM_ALLOC | escape::RM_DUP_OBJECT) || top.len() < 12 {
+            return false;
+        }
+        let client = word(top, 0);
+        let st = if self.is_cpu_reservation(client, word(top, 8), class) {
+            status::INSERT_DUPLICATE_NAME
+        } else if self.is_cpu_reservation(client, word(top, 4), class) {
+            status::INVALID_OBJECT_PARENT
+        } else {
+            return false;
+        };
+        let Some(off) = status_offset(esc, top.len()) else {
+            return false;
+        };
+        set_word(top, off, st.0);
+        true
+    }
+
     /// Mirrors a GSP-RM-allocated channel hierarchy object (`0xa06c`, `0x9067`, `0xc36f..=0xcb6f`)
     /// into `Server` and `GpuClasses` without R580 parameter-size validation so local CPU-RM
     /// controls (such as `0x00da_0002` `BIND_CHANNEL` and `0x59` `RM_BIND_CONTEXT_DMA`)
@@ -2870,13 +2952,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     status::INVALID_ARGUMENT
                 }
             }
-            Backing::UserPages { pages, .. } => {
+            Backing::UserPages {
+                pages,
+                gpu_cacheable,
+                ..
+            } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
                     plan.turing_plus,
                     plan.flags,
                     plan.kind_override,
                     true,
-                    false,
+                    gpu_cacheable,
                     0,
                     plan.virt_kind,
                 ) {
@@ -4378,12 +4464,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(bars) = gpu.bars else {
             return status::NOT_SUPPORTED;
         };
-        let usable_vram = if gpu.vram_total_bytes != 0 {
-            gpu.vram_total_bytes
-        } else {
-            gpu.video
-                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000))
-        };
+        let usable_vram = gpu.usable_vram_bytes();
         let mut fb_params = [0u8; 12];
         set_word(&mut fb_params, 0, 1);
         set_word(&mut fb_params, 4, 0x09); // heap size in KiB
@@ -5899,6 +5980,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             lock: token,
             pages: token,
             writable: true,
+            gpu_cacheable: false,
         };
         self.register_external(
             client,
@@ -8569,6 +8651,7 @@ mod version_negotiation_tests {
                     lock: DESCRIPTOR_TOKEN,
                     pages: DESCRIPTOR_TOKEN,
                     writable: true,
+                    gpu_cacheable: false,
                 })
             )
         );
