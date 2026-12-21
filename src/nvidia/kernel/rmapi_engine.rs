@@ -1811,6 +1811,9 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
         ))
     }
     fn keep_sched_disabled(&self, runlist: u32) -> bool {
+        if runlist == 0 && is_gr_reset_in_flight(self.engine.pci) {
+            return false;
+        }
         (self.engine.ce_topo_hw_dirty && (6..=12).contains(&runlist))
             || self.hbm_owns_sched_disable(runlist)
     }
@@ -11772,7 +11775,7 @@ impl LiveEnginePool {
             // Async CE runlists 6..=12 (`GV100_ASYNC_CE_RUNLIST_MASK`).
             mask |= 0x1fc0;
         }
-        if eng.ce_topo_gr0_sched_restore.is_some() {
+        if eng.ce_topo_gr0_sched_restore.is_some() || is_gr_reset_in_flight(eng.pci) {
             mask |= 1;
         }
         mask
@@ -24568,6 +24571,28 @@ mod tests {
         }));
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
         assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+
+        // Even when HBM concurrently owns bit 0, nested recovery while GR0 reset is in flight
+        // must NOT treat HBM's pause as a completed restore or clear the RC journal, and
+        // `other_sched_held_mask` must keep bit 0 held so HBM release cannot re-enable GR0.
+        crate::rmapi_node::set_hbm_sched_pause_mask(0x100, 1);
+        let writes_before_hbm = mock.with(|m| m.reg_writes.len());
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert!(mock.with(|m| {
+            m.reg_writes[writes_before_hbm..]
+                .iter()
+                .all(|&(off, val)| off != SCHED_DISABLE_REG || (val & 1) != 0)
+        }));
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+        crate::rmapi_node::set_hbm_sched_pause_mask(0x100, 0);
+        {
+            let mut pool = LiveEnginePool::new();
+            pool.engines[0].active = true;
+            pool.engines[0].gpu_id = 0x100;
+            pool.engines[0].pci = mock.pci();
+            assert_eq!(pool.other_sched_held_mask(0x100) & 1, 1);
+        }
 
         // Once the runtime GR0 reset finishes, `retry_pending_rc_sched_restores()` restores bit 0.
         // SAFETY: clears host-test in-flight GR reset hook.
