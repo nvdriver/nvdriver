@@ -5653,17 +5653,21 @@ unsafe fn rc_recover_fault_inner(
                     // contexts' ESRs via unconditional broadcast clears, forwarding any distinct
                     // context's pending fatal fault into `follow_up_faults` (skip PGRAPH access while
                     // the runtime kthread owns an in-flight GR0 reset).
-                    if !pre_reset_in_flight {
-                        let _ = eng.rc_clear_pgraph_exceptions_into(
+                    let pre_clear_vetoed = if !pre_reset_in_flight {
+                        eng.rc_clear_pgraph_exceptions_into(
                             false,
                             inst_ptr,
                             Some(&mut follow_up_faults),
-                        );
-                    }
+                        ) == crate::rmapi_engine::PgraphClearStatus::CaptureRefused
+                    } else {
+                        true
+                    };
+                    eng.rc_shared_gr_capture_vetoed = pre_clear_vetoed;
                     let res = node.classes.channels.rc_recover_by_instance(
                         eng, &mut os, gpu_id, inst_ptr, xid_code,
                         1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
                     );
+                    eng.rc_shared_gr_capture_vetoed = false;
                     let cancel_mmu =
                         !deferred && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
                     let rl = res.map_or(0, |(_, _, r, _)| r);
@@ -5882,10 +5886,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
-            if deferred_rearm
-                && let Some(eng) = engines.by_gpu_mut(gpu_id)
-            {
-                eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+            if let Some(eng) = engines.by_gpu_mut(gpu_id) {
+                if eng.retry_pending_rc_sched_restores() {
+                    crate::uvm_interface_ffi::queue_backing_reclaim();
+                }
+                if deferred_rearm {
+                    eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+                }
             }
             engines.service_interrupts_for_gpu(gpu_id);
             engines
@@ -5904,6 +5911,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             }
         }
     }
+}
+
+/// Retries any pending RC `SCHED_DISABLE` restore holds across active engines under the
+/// RMAPI lock (invoked by the UVM deferred reclaim worker so occupied runlists do not wait
+/// for fresh workload submissions).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retry_pending_rc_sched_restores() -> bool {
+    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).retry_pending_rc_sched_restores() }
 }
 
 /// PCI facts of a GPU this driver has bound, as the PCI probe saw them.

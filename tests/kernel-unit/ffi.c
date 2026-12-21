@@ -455,11 +455,16 @@ void nv_rs_gsp_log(void *, u32, u32, u32) {}
 static bool test_gr_reset_armed = false;
 static int test_gr_reset_rc = 0;
 static u32 test_gr_reset_calls = 0;
+static bool test_gr_reset_in_flight = false;
 void nv_rs_test_gr_reset_arm(bool armed, int rc)
 {
     test_gr_reset_armed = armed;
     test_gr_reset_rc = rc;
     test_gr_reset_calls = 0;
+}
+void nv_rs_test_gr_reset_set_in_flight(bool in_flight)
+{
+    test_gr_reset_in_flight = in_flight;
 }
 u32 nv_rs_test_gr_reset_calls(void) { return test_gr_reset_calls; }
 int nv_rs_runtime_request_gr_reset(void *pci)
@@ -591,7 +596,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
-bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
+bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_cpu_to_dma, u32, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)
