@@ -785,8 +785,9 @@ impl CapturedRom {
 fn read_prom_image(
     first: u32,
     read_prom32: &mut impl FnMut(u32) -> Result<u32, i32>,
+    alloc_buf: &mut impl FnMut(usize) -> Option<HeapBuf>,
 ) -> Result<CapturedRom, i32> {
-    let mut buf = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES).ok_or(-12)?;
+    let mut buf = alloc_buf(GV100_DEVINIT_PROM_BYTES).ok_or(-12)?;
     let dst = buf.as_mut_slice();
     nv_rs_core::le::idx::put_u32(dst, 0, first);
     let mut index = 1usize;
@@ -820,16 +821,20 @@ fn read_prom_image(
 /// `u32::MAX`, nor a `0xbad*` PRI fault), falls back to BAR0 PROM so headerless /
 /// `NVGI`-prefixed raw PROM images remain usable by `parse_devinit_from_rom`.
 /// Returns `(rom, from_acpi)`.
-fn capture_rom_prom_or_acpi(
+fn capture_rom_prom_or_acpi_with_alloc(
     mut read_prom32: impl FnMut(u32) -> Result<u32, i32>,
     mut read_acpi_chunk: impl FnMut(u32, &mut [u8]) -> Result<(), AcpiRomReadError>,
+    mut alloc_buf: impl FnMut(usize) -> Option<HeapBuf>,
 ) -> Result<(CapturedRom, bool), i32> {
     let first = read_prom32(rom::PROM_BASE)?;
     if rom_validate::is_image_signature(first & 0xffff) {
-        return Ok((read_prom_image(first, &mut read_prom32)?, false));
+        return Ok((
+            read_prom_image(first, &mut read_prom32, &mut alloc_buf)?,
+            false,
+        ));
     }
-    {
-        let mut buf = HeapBuf::alloc(nv_rs_core::gpu::rom_acpi::CAPACITY).ok_or(-12)?;
+    let mut acpi_oom = false;
+    if let Some(mut buf) = alloc_buf(nv_rs_core::gpu::rom_acpi::CAPACITY) {
         let dst = buf.as_mut_slice();
         let mut off = 0usize;
         let mut step = 4096usize;
@@ -860,11 +865,23 @@ fn capture_rom_prom_or_acpi(
                 Err(AcpiRomReadError::Status(_)) => break,
             }
         }
+    } else {
+        acpi_oom = true;
     }
     if first != 0 && first != u32::MAX && (first >> 20) != 0xbad {
-        return Ok((read_prom_image(first, &mut read_prom32)?, false));
+        return Ok((
+            read_prom_image(first, &mut read_prom32, &mut alloc_buf)?,
+            false,
+        ));
     }
-    Err(-5)
+    Err(if acpi_oom { -12 } else { -5 })
+}
+
+fn capture_rom_prom_or_acpi(
+    read_prom32: impl FnMut(u32) -> Result<u32, i32>,
+    read_acpi_chunk: impl FnMut(u32, &mut [u8]) -> Result<(), AcpiRomReadError>,
+) -> Result<(CapturedRom, bool), i32> {
+    capture_rom_prom_or_acpi_with_alloc(read_prom32, read_acpi_chunk, HeapBuf::alloc)
 }
 
 #[inline(never)]
@@ -1131,6 +1148,58 @@ mod rom_capture_tests {
             |_, _| Err(AcpiRomReadError::Transport(-19)),
         );
         assert_eq!(transport_err.err(), Some(-19));
+    }
+
+    #[test]
+    fn acpi_buffer_alloc_failure_preserves_headerless_bar0_fallback() {
+        use super::{
+            capture_rom_prom_or_acpi_with_alloc, rom, HeapBuf, GV100_DEVINIT_PROM_BYTES,
+        };
+        use crate::rom_acquire::AcpiRomReadError;
+
+        let mut acpi_calls = 0u32;
+        let (captured, from_acpi) = capture_rom_prom_or_acpi_with_alloc(
+            |reg| {
+                let off = (reg - rom::PROM_BASE) as usize;
+                Ok(if off == 0 {
+                    0x4947_564e // "NVGI" headerless readable BAR0 PROM
+                } else {
+                    0x3000_0000 | (off as u32)
+                })
+            },
+            |_, _| {
+                acpi_calls += 1;
+                Err(AcpiRomReadError::Status(0x56))
+            },
+            |bytes| {
+                if bytes > GV100_DEVINIT_PROM_BYTES {
+                    None
+                } else {
+                    HeapBuf::alloc(bytes)
+                }
+            },
+        )
+        .expect("512 KiB ACPI buffer OOM must fall back to 256 KiB headerless BAR0 PROM");
+        assert!(!from_acpi);
+        assert_eq!(acpi_calls, 0);
+        assert_eq!(captured.as_slice().len(), GV100_DEVINIT_PROM_BYTES);
+        assert_eq!(&captured.as_slice()[..4], b"NVGI");
+
+        // When BAR0 is unreadable/unmapped and the 512 KiB ACPI buffer fails to allocate,
+        // preserve `-ENOMEM` (`-12`) instead of masking it as `-EIO`.
+        for unreadable_first in [0u32, u32::MAX, 0xbadf_1000] {
+            let err = capture_rom_prom_or_acpi_with_alloc(
+                |_| Ok(unreadable_first),
+                |_, _| Ok(()),
+                |_| None,
+            );
+            assert_eq!(err.err(), Some(-12));
+        }
+
+        // If both the 512 KiB ACPI allocation and the 256 KiB BAR0 allocation fail, return `-12`.
+        let both_oom =
+            capture_rom_prom_or_acpi_with_alloc(|_| Ok(0x4947_564e), |_, _| Ok(()), |_| None);
+        assert_eq!(both_oom.err(), Some(-12));
     }
 
     #[test]
