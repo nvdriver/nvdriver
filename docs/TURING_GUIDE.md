@@ -168,10 +168,19 @@ GPU users and unload the stock modules (`sudo rmmod nvidia_uvm nvidia_drm nvidia
 sudo insmod kernel-open/nvidia_rs.ko \
   pci_target=0000:01:00.0 runtime_engines=1 ga10x_gsp=1 \
   driver_version=580.178.04 uvm_sysfs_compat=1
+sudo bash tools/bind_dev_nodes.sh --bind
 ```
 
-For repeated reloads while developing, use `tools/dev_reload.sh` with
-`NV_RS_DEV_RELOAD_BDF=0000:01:00.0`; it unbinds only that GPU and refuses other devices. Note the
+The bind step exposes nvdriver's device nodes under the standard `/dev/nvidia*` names that unmodified
+CUDA/NVML userspace opens, including `/dev/nvidia-uvm`; the `uvm_sysfs_compat` link alone only covers
+`/sys/module/nvidia_uvm/initstate` and does not connect `/dev/nvidia-uvm`.
+
+For repeated reloads while developing, use
+`NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh driver_version=580.178.04`; it unbinds only that
+GPU and refuses other devices. The helper defaults only `pci_target` and `runtime_engines` (plus an enabled
+`uvm_sysfs_compat` and loaded modeset/DRM options), does not read modprobe.d, and does not preserve
+`driver_version`, so pass your pinned release and any other required load-time options as arguments (for
+example `driver_version=580.196.07`). Note the
 autoload race in the TU117 report: after `./install.sh`, opening any `/dev/nvidia*` node (even
 `nvidia-smi --version`) can modprobe `nvidia_rs` with default options, after which a manual `insmod` fails
 with `File exists` and the test silently runs with default parameters. Check
@@ -186,6 +195,12 @@ sudo rmmod nvidia_rs
 ```
 
 Unbind first: the runtime worker keeps a module reference while a GPU is bound.
+
+If the one-command installer loaded the companion modules (`nvidia_rs_drm`, `nvidia_rs_modeset`,
+`nvidia_rs_peermem`, or the UVM/modeset bridges), `rmmod nvidia_rs` fails while they remain loaded. Run
+`sudo ./uninstall.sh` before a raw unload, or unload the companions first in reverse dependency order
+(`nvidia_rs_drm`, `nvidia_rs_modeset`, `nvidia_rs_peermem`, `nvidia_rs_modeset_bridge`,
+`nvidia_rs_uvm_bridge`), then `sudo rmmod nvidia_rs`.
 
 Before loading the stock driver again, remove any boot policy that keeps it out. A trial install
 (`AUTOLOAD=0`, the default) leaves the stock modules loadable. An `AUTOLOAD=1` install writes
@@ -296,8 +311,12 @@ done
 Start with the minimal driver-API round trip (no `nvcc` needed; needs the matching `libcuda.so.1`):
 
 ```sh
-python3 tools/ioctl_capture/cuda_basic.py
+NV_CAPTURE_PCI_BUS_ID=0000:01:00.0 python3 tools/ioctl_capture/cuda_basic.py
 ```
+
+`NV_CAPTURE_PCI_BUS_ID` selects and verifies that exact GPU, so on a multi-GPU host the run does not
+silently test CUDA device 0; replace `0000:01:00.0` with your GPU PCI address. Without the variable the
+script keeps its historical device-0 selection.
 
 It performs `cuInit`, context creation, a host-to-device and device-to-host copy, and destroy. For a fuller
 side-by-side comparison, from the repository root run `make native-hello`: it creates
