@@ -141,7 +141,8 @@ fn post_os_file_data(
 /// overwritten by an earlier one.
 ///
 /// Whether the GPU's Xid lines may print now: stock writes the notifier before the Xid is reported, so the lines wait
-/// while the head record is busy, for a bounded time ([`crate::ga10x_gsp::RcNotify::holds_xids`]).
+/// while the head record is busy, for a bounded time counted from the first busy pass whichever records are busy in
+/// turn ([`crate::ga10x_gsp::RcXidHold::busy`]); a pass that writes every record ends the wait.
 #[must_use]
 fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
@@ -153,7 +154,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
             notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
         });
         if st == ST_BUSY_RETRY {
-            let hold = rc.holds_xids(crate::ga10x_gsp::now_ns());
+            let hold = g.rc_busy_holds_xids(crate::ga10x_gsp::now_ns());
             if !hold {
                 trace(
                     b"RC: error notifier still busy, Xid lines no longer wait for it (chid, type)\0",
@@ -178,6 +179,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
             );
         }
     }
+    g.rc_not_busy();
     true
 }
 

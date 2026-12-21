@@ -765,26 +765,38 @@ pub(crate) struct RcNotify {
     pub tsg_limit: u64,
     /// TSG scope: the first listener failure of a member an earlier pass finished; the record ends with it.
     pub notify_err: u32,
-    /// When a write of the record first found the notifier memory busy (`0`: never), so the Xid lines wait for its
-    /// notifier only a bounded time ([`Self::holds_xids`]).
-    pub busy_since_ns: u64,
+}
+
+/// How long a GPU's Xid lines have waited for a busy RC notifier ([`Ga10xGsp::rc_busy_holds_xids`]): the first pass
+/// that found the queue's head busy, `0` while no write is busy. Kept for the GPU rather than per record, so busy
+/// records that follow one another do not restart the wait. Plain fields: lives in zero-initialised memory.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RcXidHold {
+    since_ns: u64,
+}
+
+impl RcXidHold {
+    /// A pass found the queue's head busy at `now_ns`: whether the GPU's Xid lines still wait for it. Stock writes the
+    /// notifier in `_kgspRpcRCTriggered`, before the Xid is reported, so the line follows the notifier; a busy
+    /// notifier (an overlapping DMA unmap) holds the lines from the first busy pass of the episode for at most
+    /// [`gsp_xid::EMPTY_LOG_HOLD_NS`], the bound the Xid queue already gives a report that waits for its RC, whichever
+    /// records are busy in turn. After that the lines print before the notifier is written, and the notifier follows
+    /// when the memory is free.
+    pub(crate) fn busy(&mut self, now_ns: u64) -> bool {
+        if self.since_ns == 0 {
+            self.since_ns = now_ns.max(1);
+            return true;
+        }
+        now_ns.saturating_sub(self.since_ns) < gsp_xid::EMPTY_LOG_HOLD_NS
+    }
+
+    /// A pass wrote every queued record without a busy write: the next busy one starts a new wait.
+    pub(crate) fn clear(&mut self) {
+        self.since_ns = 0;
+    }
 }
 
 impl RcNotify {
-    /// A write of the record found the notifier memory busy at `now_ns`: whether the GPU's Xid lines still wait for
-    /// its notifier. Stock writes the notifier in `_kgspRpcRCTriggered`, before the Xid is reported, so the line
-    /// follows the notifier; a busy notifier (an overlapping DMA unmap) holds the lines from the first busy pass for
-    /// at most [`gsp_xid::EMPTY_LOG_HOLD_NS`], the bound the Xid queue already gives a report that waits for its RC,
-    /// so an unmap that stays busy cannot hold every later Xid of the GPU. After that the lines print before the
-    /// notifier is written, and the notifier follows when the memory is free.
-    pub(crate) fn holds_xids(&mut self, now_ns: u64) -> bool {
-        if self.busy_since_ns == 0 {
-            self.busy_since_ns = now_ns.max(1);
-            return true;
-        }
-        now_ns.saturating_sub(self.busy_since_ns) < gsp_xid::EMPTY_LOG_HOLD_NS
-    }
-
     /// The record names the channel with `chid` and instance block `inst`: by `chid`
     /// (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`), else by its instance block in video memory
     /// (`INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0, where nvidia_rs puts every channel's instance block).
@@ -963,6 +975,8 @@ pub(crate) struct Ga10xGsp {
     /// front before it grows.
     rc_notify: AutoKernelVec<RcNotify>,
     rc_notify_head: usize,
+    /// How long the Xid lines have waited for a busy head of `rc_notify`.
+    rc_xid_hold: RcXidHold,
 }
 
 impl Ga10xGsp {
@@ -2797,7 +2811,6 @@ impl Ga10xGsp {
                         tsg_done: 0,
                         tsg_limit: u64::MAX,
                         notify_err: 0,
-                        busy_since_ns: 0,
                     });
                 }
             }
@@ -2986,6 +2999,16 @@ impl Ga10xGsp {
             .as_slice()
             .get(self.rc_notify_head)
             .copied()
+    }
+
+    /// A pass found the head of the RC queue busy at `now_ns`: whether the Xid lines still wait ([`RcXidHold::busy`]).
+    pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
+        self.rc_xid_hold.busy(now_ns)
+    }
+
+    /// A pass wrote every queued RC without a busy write ([`RcXidHold::clear`]).
+    pub(crate) fn rc_not_busy(&mut self) {
+        self.rc_xid_hold.clear();
     }
 
     /// Stores the progress of a record [`Self::peek_rc_notify`] returned and leaves it queued ([`RcNotify::tsg_done`]).
@@ -7018,18 +7041,21 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
 }
 
 #[cfg(test)]
-/// A busy notifier holds the Xid lines from its first busy pass for at most `EMPTY_LOG_HOLD_NS`.
+/// A busy notifier holds the Xid lines from the first busy pass for at most `EMPTY_LOG_HOLD_NS`, also when another
+/// record becomes the busy head in between; a pass without a busy write ends the wait.
 #[test]
 fn a_busy_rc_notifier_holds_the_xid_lines_for_a_bounded_time() {
-    let mut rc = RcNotify::default();
-    assert!(rc.holds_xids(1_000));
-    assert_eq!(rc.busy_since_ns, 1_000);
-    assert!(rc.holds_xids(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS - 1));
-    assert!(!rc.holds_xids(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS));
-    // a clock at 0 still starts the hold
-    let mut rc = RcNotify::default();
-    assert!(rc.holds_xids(0));
-    assert_eq!(rc.busy_since_ns, 1);
+    let mut hold = RcXidHold::default();
+    assert!(hold.busy(1_000));
+    // record A is written, record B is the next busy head: the wait goes on from the first pass
+    assert!(hold.busy(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS - 1));
+    assert!(!hold.busy(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS));
+    hold.clear();
+    assert!(hold.busy(5 * gsp_xid::EMPTY_LOG_HOLD_NS));
+    // a clock at 0 still starts the wait
+    let mut hold = RcXidHold::default();
+    assert!(hold.busy(0));
+    assert!(!hold.busy(gsp_xid::EMPTY_LOG_HOLD_NS + 1));
 }
 
 #[test]
