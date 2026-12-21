@@ -1,10 +1,11 @@
 # Turing (TU102) clock/memory offsets and V/F control under GSP-RM — research note and test plan
 
-Status: research note on `master` `c25c91a1` (2026-12-17). No register writes were performed for this note.
-`[A]` = static analysis of this tree / upstream docs, `[O]` = observed on the Quadro RTX 6000
-(`10de:1e30`, TU102, VBIOS `90.02.4A.00.02`) in a VFIO guest, `[T]` = stock driver observed on the same card.
-Live clock-offset experiments are proposed as approval-gated items in the test plan; nothing here authorizes raw
-BAR0/register writes, VBIOS edits, or fan/voltage experiments.
+Status: research note on `master` `c25c91a1` (2026-12-17), updated with the approved live VF-offset probe
+result below. No raw register writes were performed. `[A]` = static analysis of this tree / upstream docs,
+`[O]` = observed on the Quadro RTX 6000 (`10de:1e30`, TU102, VBIOS `90.02.4A.00.02`) in a VFIO guest,
+`[T]` = stock driver observed on the same card. The approved live probe found that the GSP-RM domains are
+exposed but their VBIOS/GFW delta bounds are `[0, 0]` kHz, so the existing clamped offset parameters are
+no-ops on this card; nothing here authorizes raw BAR0/register writes, VBIOS edits, or fan/voltage experiments.
 
 ## Summary
 
@@ -144,11 +145,36 @@ combine a large GPC and memory step, and watch dmesg after each arm. Known pre-e
 not wired on Turing) are documented in `docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md` and are out of
 scope for this clock note.
 
+## Live probe result (approved live probe, VFIO guest, 2026-12-17) `[O]`
+
+The user approved the live probe; it ran in a VFIO guest with nvdriver `master` plus the two follow-up fixes (matched 580.178.04
+userspace/GSP-RM, fan 100 %, `-pm 1` + `-pl 220` read back as 220 W, abort at >=82 °C, no register/VBIOS
+writes) and `disable_cuda_p2=1`:
+
+| Arm (loaded module parameters) | Read GB/s | Copy GB/s | fp32 GFLOPS | P-state / mem | Temp max | GSP clock log |
+|---|---:|---:|---:|---|---:|---|
+| 0: `disable_cuda_p2=1` | 659.0 | 546.3 | 15771.0 | P0 / 7000 | 75 °C | none (no offsets requested) |
+| 1: + `mem_clk_offset_mhz=500` | 659.1 | 545.4 | 15923.6 | P0 / 7000 | 69 °C | `bounds gpc 0 0 0 0`, `bounds mclk 0 0 1 0`; no offsets line |
+| 2: + `gpc_clk_offset_mhz=100` | 659.1 | 545.5 | 15896.2 | P0 / 7000 | 71 °C | same zero bounds; no offsets line |
+
+- `0x2080_9029` returns both programmable domains (GPCCLK index 0, MCLK index 1), but their
+  `freq_delta_min_khz..freq_delta_max_khz` bounds are **0..0 kHz** on this TU102 card/VBIOS/GFW.
+  `DomainRange::clamp_khz` therefore clamps the requested +500 MHz effective MCLK / +100 MHz GPCCLK
+  offsets to 0 kHz; `patch_control_offsets` produces `patched_mask = 0`, so no `0x2080_d031` SET_CONTROL is
+  sent (hence no `GSP clock offsets ...` log line; arm logs are available on request).
+- Within noise the three arms are identical, confirming the parameters are silent no-ops here. No Xid,
+  MMU fault, RC, CUDA error or temperature abort occurred; teardown was clean (`rmmod` 0, `fwsec-sb` 0 0,
+  `booter-unload` result 0, WPR2 hi 0) and stock 580.178.04 restored.
+- This matches the earlier `[T]` observation that the Quadro RTX 6000 offers a `0 - 0` clock-offset range
+  under stock. Working runtime core/memory offset support on TU102 would therefore need a new user-approved
+  design that either sends offsets beyond these zero VBIOS bounds (if GSP-RM accepts them) or finds another
+  GSP-RM path; simply passing the existing module parameters cannot change clocks on this card.
+
 ## Approval items
 
-- **Live offset probe (TU102):** approval to boot nvdriver with `mem_clk_offset_mhz=500` /
-  `gpc_clk_offset_mhz=100` in a VFIO guest under the thermal rules above and verify whether GSP-RM 580.178.04 on
-  TU102 exposes the GPCCLK/MCLK domains (arms 2–6). No register writes, no VBIOS changes.
+- **Live offset probe (TU102) — approved and executed:** result above: domains exposed but VBIOS
+  bounds are `[0, 0]` kHz; existing clamped offset parameters are no-ops on this card. Any attempt to bypass
+  or override the zero bounds is a separate approval item (not attempted).
 - **Anything beyond the GSP-RM controls:** raw PLL/NDIV/voltage register work, VBIOS V/F edits,
   or fan-curve overrides are out of scope for nvdriver (upstream safety rules / user decision); the GV100
   NDIV code is not applicable to GSP-RM Turing and would need a separate design and explicit user approval.
