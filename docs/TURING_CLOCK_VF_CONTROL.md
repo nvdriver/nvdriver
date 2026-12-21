@@ -11,8 +11,9 @@ no-ops on this card; nothing here authorizes raw BAR0/register writes, VBIOS edi
 
 - nvdriver already has two GSP-RM VF offset module parameters, `gpc_clk_offset_mhz` and
   `mem_clk_offset_mhz`, and they are **not chip-gated**: on the default `ga10x_gsp=1` path (which TU102 uses)
-  they run the same GSP-RM control sequence used on Ada. Whether Turing's 580.178.04 `gsp_tu10x` firmware
-  and this card's VBIOS expose programmable GPCCLK/MCLK domains is **not yet observed on TU102**.
+  they run the same GSP-RM control sequence used on Ada. The approved live probe below observed both
+  domains on TU102 (GPCCLK index 0, MCLK index 1) with VBIOS/GFW delta bounds `[0, 0]` kHz, so the
+  existing clamped offset parameters are no-ops on this card.
 - The `disable_cuda_p2=1` opt-in (#1059) is a separate, already-proven TU102 gain: stock and nvdriver
   default hold P2 / 6500 MHz under CUDA; `disable_cuda_p2=1` keeps P0 / 7000 MHz and raises `cudaload`
   read from 610.6 to 658.7 GB/s (+7.9 %) and copy from 511.2 to 545.1 GB/s (+6.6 %) on this card `[O]`.
@@ -102,17 +103,20 @@ kernel, 220 W cap, fan 98–100 %; see `docs/FIELD-REPORT-quadro-rtx6000-tu102-v
   **545.1 GB/s** (+6.6 %), fp32 15857.2 at the 220 W cap (66–72 °C), no Xid. Stock 620 with application
   profile key `0x166c5e=0` gave 659.1 / 545.5.
 - The CUDA matrix additionally showed the CUDA limit control dominates the stock default P2 behaviour; the
-  offset parameters have not been tested on TU102 yet.
+  approved live probe below confirmed that the offset parameters are no-ops on this TU102 card because
+  their VBIOS bounds are `[0, 0]` kHz.
 
 Why power cap matters: fp32 GEMM already draws 214–223 W at P0, so the board is power-bound and GSP-RM
 backs clocks off to stay inside the cap; a GPC V/F offset moves the target curve but is expected to yield
 ≈0 on compute-bound work. GDDR6 clock power is a small share of 220 W and read/copy are bandwidth-bound,
 so a memory offset can still convert to GB/s if the MCLK domain is exposed and the card tolerates it.
 
-## Test plan for the VFIO guest (proposed; approval-gated live experiments)
+## Test plan for the VFIO guest (historical plan; live probe approved and executed)
 
 Rules: fan 100 % via `nvmlDeviceSetFanSpeed_v2` and readback (98–100 %), `nvidia-smi -pm 1` + `-pl 220`
-verified (`Current Power Limit 220.00 W`), abort and cool at **≥ 83 °C**, stop on any Xid/oops/RC and
+verified (`Current Power Limit 220.00 W`), abort and cool at **≥ 90 °C** or at (GPU slowdown temperature − 2 °C) if lower, or on any thermal/HW
+slowdown event, logging 83–89 °C as normal (current rule); the approved probe below ran under the earlier,
+more conservative ≥ 82 °C envelope that applied before this rule was raised. Stop on any Xid/oops/RC and
 restore stock 580.178.04 modules. No VBIOS/sysfs reset, no raw BAR0/register writes. Because the offsets are
 0444 module parameters, each arm is an `rmmod`/`insmod nvidia_rs` with
 `pci_target=0000:01:00.0 runtime_engines=1 uvm_sysfs_compat=1 driver_version=580.178.04` plus the arm
@@ -120,11 +124,11 @@ parameters; stock userspace/libcuda 580.178.04 stays. Per arm: verify `nvidia-sm
 `Invalid Argument`, run `cudaload read/copy/fp32` (4–6 s each, fan 100 %, cap verified) and record
 P-state, memory/gfx/SM clocks, power, temperature, throttle reasons, and dmesg error scan.
 
-The first live step is **Probe 1 — does TU102 expose the clock domains at all?** (arm 2 below): dmesg must
-show `GSP clock VBIOS bounds gpc ...` and `... mclk ...` (`ga10x.rs:499-500`) and
-`GSP clock offsets (gpc_khz, mclk_khz, mask, status)` (`ga10x.rs:526`) with status 0 and the mask bits set.
-If those lines are absent/zero, the 580.178.04 Turing firmware does not expose the domains; all offset arms
-are no-ops and should be reported as such, without further negative experiments.
+The first live step was **Probe 1 — does TU102 expose the clock domains at all?** (arm 2 below; executed by
+the approved probe): dmesg was expected to show `GSP clock VBIOS bounds gpc ...` and `... mclk ...`
+(`ga10x.rs:499-500`) and `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` (`ga10x.rs:526`) with status 0
+and the mask bits set. The probe observed both domains with `[0, 0]` kHz bounds, so the remaining offset arms
+are no-ops on this card and no further negative experiments are needed.
 
 | Arm | Parameters (in addition to defaults above) | Expected | Risk / note |
 |---|---|---|---|
@@ -148,8 +152,8 @@ scope for this clock note.
 ## Live probe result (approved live probe, VFIO guest, 2026-12-17) `[O]`
 
 The user approved the live probe; it ran in a VFIO guest with nvdriver `master` plus the two follow-up fixes (matched 580.178.04
-userspace/GSP-RM, fan 100 %, `-pm 1` + `-pl 220` read back as 220 W, abort at >=82 °C, no register/VBIOS
-writes) and `disable_cuda_p2=1`:
+userspace/GSP-RM, fan 100 %, `-pm 1` + `-pl 220` read back as 220 W, abort at >=82 °C under the historical envelope that applied before the rule was raised to >= 90 °C or
+(slowdown temperature - 2 °C), no register/VBIOS writes) and `disable_cuda_p2=1`:
 
 | Arm (loaded module parameters) | Read GB/s | Copy GB/s | fp32 GFLOPS | P-state / mem | Temp max | GSP clock log |
 |---|---:|---:|---:|---|---:|---|
