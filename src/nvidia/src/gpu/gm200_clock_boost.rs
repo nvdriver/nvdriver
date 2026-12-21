@@ -250,18 +250,20 @@ fn restore_onesrc_dividers_to_405(
     let mut ok = true;
     if any_540 {
         for (idx, &(reg, _)) in regs.iter().enumerate() {
-            if need_540[idx] {
-                ok &= wr(io, reg, ONESRC_DIV_540);
+            if need_540[idx] && !wr(io, reg, ONESRC_DIV_540) {
+                ok = false;
+                need_405[idx] = false;
             }
         }
         for (idx, &(reg, _)) in regs.iter().enumerate() {
-            if need_540[idx] {
-                ok &= rd(io, reg) == Some(ONESRC_DIV_540);
+            if need_540[idx] && rd(io, reg) != Some(ONESRC_DIV_540) {
+                ok = false;
+                need_405[idx] = false;
             }
         }
         delay_us(20);
     }
-    if any_405 {
+    if any_405 && need_405.iter().any(|&needed| needed) {
         for (idx, &(reg, _)) in regs.iter().enumerate() {
             if need_405[idx] {
                 ok &= wr(io, reg, ONESRC_DIV_405);
@@ -506,9 +508,7 @@ fn disable_and_restore_gpc_pll(
     }
     wr_verify(io, GPC_COEFF, orig_gpc_coeff)
         && wr_verify(io, GPC_DVFS1, orig_gpc_dvfs1)
-        && wr(io, GPC_PLL, orig_gpc_pll)
-        && rd(io, GPC_PLL)
-            .is_some_and(|v| (v & PLL_ACTIVE_MASK) == (orig_gpc_pll & PLL_ACTIVE_MASK))
+        && wr_verify(io, GPC_PLL, orig_gpc_pll)
 }
 
 /// Boosts idle P8 GM200 clocks (`405 MHz` -> `1012.5 MHz` GPC, `810 MHz`
@@ -864,8 +864,10 @@ mod tests {
         stick_gpc_active: bool,
         ignore_gpc_coeff_write: bool,
         ignore_gpc_dvfs1_write: bool,
+        ignore_gpc_pll_restore_write: bool,
         ignore_gpc_alt_src_revert: bool,
         ignore_xbar_div_write: bool,
+        ignore_xbar_div_540_write: bool,
         ignore_xbar_div_810_write: bool,
         ignore_dram_alt_src_write: bool,
         ignore_dram_ldiv_restore: bool,
@@ -922,8 +924,10 @@ mod tests {
                 stick_gpc_active: false,
                 ignore_gpc_coeff_write: false,
                 ignore_gpc_dvfs1_write: false,
+                ignore_gpc_pll_restore_write: false,
                 ignore_gpc_alt_src_revert: false,
                 ignore_xbar_div_write: false,
+                ignore_xbar_div_540_write: false,
                 ignore_xbar_div_810_write: false,
                 ignore_dram_alt_src_write: false,
                 ignore_dram_ldiv_restore: false,
@@ -969,11 +973,15 @@ mod tests {
             if offset == GPC_DVFS1 && self.ignore_gpc_dvfs1_write {
                 return Ok(());
             }
+            if offset == GPC_PLL && self.ignore_gpc_pll_restore_write && value == 0x0001_0020 {
+                return Ok(());
+            }
             if offset == GPC_ALT_SRC && self.ignore_gpc_alt_src_revert && value == 3 {
                 return Ok(());
             }
             if offset == XBAR_ALT_DIV
                 && (self.ignore_xbar_div_write
+                    || (self.ignore_xbar_div_540_write && value == ONESRC_DIV_540)
                     || (self.ignore_xbar_div_810_write && value == ONESRC_DIV_810))
             {
                 return Ok(());
@@ -1299,5 +1307,57 @@ mod tests {
             restore_gm200_clocks(&mut io_ldiv, &mut saved_ldiv, |_| {}),
             Err(Gm200RestoreError::MclkRestoreIncomplete)
         );
+    }
+
+    #[test]
+    fn dropped_gpc_pll_restore_write_keeps_gpc_restore_needed() {
+        let mut io = MockGm200Regs::idle_p8();
+        let boot_snap = io.regs;
+        let mut saved = boost_gm200_clocks(&mut io, |_| {}).unwrap();
+
+        // Allow PLL_IDLE (0x0001_0000) shutdown write to succeed, but silently drop the final
+        // restore write of orig_gpc_pll (0x0001_0020). Teardown must NOT report Ok(()) or clear
+        // saved.gpc_restore_needed.
+        io.ignore_gpc_pll_restore_write = true;
+        assert_eq!(
+            restore_gm200_clocks(&mut io, &mut saved, |_| {}),
+            Err(Gm200RestoreError::GpcRestoreIncomplete)
+        );
+        assert!(saved.gpc_restore_needed);
+        assert!(saved.needs_restore());
+        assert_eq!(io.get(GPC_PLL), Some(PLL_IDLE));
+
+        // Once the write succeeds, retry restores the exact boot snapshot.
+        io.ignore_gpc_pll_restore_write = false;
+        assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+        assert!(!saved.needs_restore());
+        assert_eq!(io.regs, boot_snap);
+    }
+
+    #[test]
+    fn dropped_onesrc_540_restore_skips_405_for_that_domain() {
+        let mut io = MockGm200Regs::idle_p8();
+        let boot_snap = io.regs;
+        let mut saved = boost_gm200_clocks(&mut io, |_| {}).unwrap();
+
+        // Drop only XBAR's 540 MHz intermediate step while allowing 405 MHz writes to succeed.
+        // Restore must NOT step XBAR directly from 810 MHz to 405 MHz.
+        io.ignore_xbar_div_540_write = true;
+        assert_eq!(
+            restore_gm200_clocks(&mut io, &mut saved, |_| {}),
+            Err(Gm200RestoreError::OneSrcRestoreIncomplete)
+        );
+        assert!(saved.onesrc_restore_needed);
+        assert!(saved.needs_restore());
+        assert_eq!(io.get(GPC_ALT_DIV), Some(ONESRC_DIV_405));
+        assert_eq!(io.get(LTC_ALT_DIV), Some(ONESRC_DIV_405));
+        assert_eq!(io.get(SYS_ALT_DIV), Some(ONESRC_DIV_405));
+        assert_eq!(io.get(XBAR_ALT_DIV), Some(ONESRC_DIV_810));
+
+        // Once 540 MHz writes succeed, retry steps XBAR cleanly 810 -> 540 -> 405 MHz.
+        io.ignore_xbar_div_540_write = false;
+        assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+        assert!(!saved.needs_restore());
+        assert_eq!(io.regs, boot_snap);
     }
 }
