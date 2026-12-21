@@ -61,6 +61,12 @@ mapping will succeed. Each native requester needs a DMA IOMMU domain.
 A missing or identity domain fails mapping with `-ERANGE` and logs
 `reason=domain`. Bidirectional access requires a DMA domain on both GPUs.
 
+The UVM bridge can query a duplicated video allocation's physical
+segments even when peer mapping is disabled. Those addresses describe
+the owner's backing. The query grants no peer access and supplies no
+requester DMA address. Creating peer page-table entries still requires
+an allowed route.
+
 The module allows up to 1,024 simultaneous native DMA attachments. It
 reserves 16 for each enabled direction. With all five pairs enabled,
 864 more are shared, so one direction can use at most 880. Disabled
