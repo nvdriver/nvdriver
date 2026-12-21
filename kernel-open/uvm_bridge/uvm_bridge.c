@@ -106,7 +106,7 @@ extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 
 static UvmPmaStatistics g_pma_stats;
-static bool debug_trace;
+static bool debug_trace = true;
 module_param(debug_trace, bool, 0644);
 #define UVM_TRACE(fmt, ...) do { if (debug_trace) pr_info("uvm_bridge: " fmt "\n", ##__VA_ARGS__); } while (0)
 
@@ -720,6 +720,9 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 		}
 	}
 
+	UVM_TRACE("MemoryAllocSys: len=0x%llx pages=%llu page0_phys=0x%llx",
+		  (u64)length, (unsigned long long)num_pages,
+		  num_pages ? phys_arr[0] : 0);
 	st = nv_rs_uvm_iface_memory_alloc_sys(h2u(vaSpace), length, phys_arr, num_pages, gpuPointer, allocInfo);
 	kvfree(phys_arr);
 	if (st != NV_OK || !gpuPointer) {
@@ -914,6 +917,8 @@ NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 	}
 	userd_phys = (u64)virt_to_phys(userd_cpu);
 	gpfifo_phys = (u64)virt_to_phys(gpfifo_cpu);
+	UVM_TRACE("ChannelAllocate: entries=%zu userd_phys=0x%llx gpfifo_phys=0x%llx gpfifo_sz=0x%zx",
+		  entries, userd_phys, gpfifo_phys, gpfifo_sz);
 
 	st = nv_rs_uvm_iface_channel_allocate(h2u(tsg), allocParams, userd_phys, gpfifo_phys,
 					      gpfifo_sz, &h, &hw_runlist, &hw_chid, &bar0_vaddr);

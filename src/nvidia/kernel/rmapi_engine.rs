@@ -1130,8 +1130,41 @@ impl LiveEngine {
     }
 
     fn pramin_write64(&self, phys: u64, val: u64) {
+        self.note_pde_hole(phys, val);
         self.pramin_write32(phys, val as u32);
         self.pramin_write32(phys + 4, (val >> 32) as u32);
+    }
+
+    /// Bring-up diagnostic: a 64-bit PRAMIN store whose value decodes as a PTE pointing at a
+    /// physical page in the e820-reserved window `[0xe000_0000, 0x1_0000_0000)` (neither VRAM
+    /// below the 3584 MiB limit nor host RAM on this board) cannot be a legal mapping. Both
+    /// PTE layouts are checked: MMU v1 (sysmem aperture bits 34:33, address bits 31:4) and
+    /// MMU v2 (aperture bits 2:1, address bits 53:8). Notes the target address and the raw
+    /// value for the first 16 hits, then only counts.
+    fn note_pde_hole(&self, phys: u64, val: u64) {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static EVENTS: AtomicU32 = AtomicU32::new(0);
+        if val & 1 == 0 {
+            return;
+        }
+        // v1: phys[39:12] in bits 31:4 (sys), aperture bits 34:33; v2: phys bits 53:12 at
+        // bits 53:8, aperture bits 2:1.
+        let v1_pfn = (val & 0xffff_fff0) >> 4;
+        let v2_pfn = (val >> 20) & 0x1f_ffff;
+        let in_hole = |pfn: u64| (0xe_0000..0x10_0000).contains(&pfn);
+        let v2_sys = (val >> 1) & 3 == 2;
+        if !(in_hole(v1_pfn) || (v2_sys && in_hole(v2_pfn))) {
+            return;
+        }
+        let event = EVENTS.fetch_add(1, Ordering::Relaxed);
+        if event >= 16 {
+            return;
+        }
+        self.note(0x4d58_0e00, phys as u32);
+        self.note(0x4d58_0e01, (phys >> 32) as u32);
+        self.note(0x4d58_0e02, val as u32);
+        self.note(0x4d58_0e03, (val >> 32) as u32);
+        self.note(0x4d58_0e04, event);
     }
 
     /// One 64-bit VRAM read through the PRAMIN window, as two 32-bit reads.
