@@ -851,7 +851,9 @@ unsafe fn dispatch_irq_locked(
                     // and each notification consumes the edges counted up to the count used here: the one the taken
                     // batch carries (a later edge is its own batch's), or the current one without a batch. A GPU
                     // without an edge entry has no registration (`vblank_edges_arm` refuses one), so nobody is
-                    // notified.
+                    // notified. One callback can stand for several edges (`vblank_edge_reaches`): the head's pending
+                    // bit coalesces them, and an older batch that a newer one overtook (the worker held it while the
+                    // IRQ thread dispatched the newer) notifies nobody, since the newer count already covered it.
                     #[cfg(not(nv_rs_edu_guest))]
                     let edges = match vblank_edges {
                         Some(0) => None,

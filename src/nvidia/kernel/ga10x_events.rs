@@ -325,27 +325,35 @@ struct VblankEdges {
 /// Closing the GPU's interrupt (`stop`) does not give it back: a registration that outlives the interrupt keeps its
 /// counts, so edges counted once the interrupt is armed again still reach it (615 keeps a `VBLANKCALLBACK` on its
 /// head's list until `vblcbDestruct_IMPL`). Entries outnumber the GA10x slots plus the registrations, so a GPU always
-/// finds one, whatever came and went before. The counts are never reset: they only grow, so a registration on the
-/// entry's next GPU arms at whatever count it finds.
+/// finds one, whatever came and went before. The counts are not per entry: every counted edge takes the next number
+/// of one sequence of the whole table (`seq`), and a head's count is the number of its latest edge. A registration
+/// arms at the sequence's current number, so an edge counted before it was installed, on its GPU or under an earlier
+/// lifetime of the entry it claims (a batch a worker still holds), never reaches it, and counts of different entry
+/// lifetimes are never compared as if they were one GPU's.
 ///
 /// A vblank registration claims its GPU's entry and notes its head's count when it is installed, then the count each
 /// of its notifications read; it is notified only once the count has moved past that
 /// (`nv_rs_core::gpu::display::vblank_edge_reaches`). An edge counted before it was installed (queued or not) is
 /// therefore never its own, and edges one notification covered are not notified again by a later dispatch. A GPU
 /// without an entry has no registration: its dispatches notify nobody.
-struct VblankEdgeTable<const N: usize>([VblankEdges; N]);
+struct VblankEdgeTable<const N: usize> {
+    entries: [VblankEdges; N],
+    /// The number of the latest edge counted in any entry; 64 bits, never wraps.
+    seq: AtomicU64,
+}
 
 impl<const N: usize> VblankEdgeTable<N> {
     const fn new() -> Self {
-        Self(
-            [const {
+        Self {
+            entries: [const {
                 VblankEdges {
                     key: AtomicU32::new(0),
                     holders: AtomicU32::new(0),
                     edges: [const { AtomicU64::new(0) }; MAX_DISP_HEADS as usize],
                 }
             }; N],
-        )
+            seq: AtomicU64::new(0),
+        }
     }
 
     /// The entry of `gpu_id`; with `claim` (under the RM API node lock), a free entry is claimed for it when it has
@@ -355,13 +363,13 @@ impl<const N: usize> VblankEdgeTable<N> {
         if key == 0 {
             return None;
         }
-        if let Some(entry) = self.0.iter().find(|entry| entry.key.load(Ordering::Acquire) == key) {
+        if let Some(entry) = self.entries.iter().find(|entry| entry.key.load(Ordering::Acquire) == key) {
             return Some(entry);
         }
         if !claim {
             return None;
         }
-        self.0.iter().find(|entry| {
+        self.entries.iter().find(|entry| {
             match entry.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => true,
                 Err(current) => current == key,
@@ -369,24 +377,27 @@ impl<const N: usize> VblankEdgeTable<N> {
         })
     }
 
-    /// Counts a vblank edge of `head` of `gpu_id` and returns the head's new count. Without an entry for the GPU the
-    /// edge is not counted (`None`): no registration of the GPU exists then, and one claiming the entry later arms at a
-    /// count that excludes this edge, which came before it.
+    /// Counts a vblank edge of `head` of `gpu_id` and returns its number, now the head's count. Without an entry for the
+    /// GPU the edge is not counted (`None`): no registration of the GPU exists then, and one claiming the entry later
+    /// arms at a number that excludes this edge, which came before it.
     fn count(&self, gpu_id: u32, head: u32) -> Option<u64> {
         let edges = self.entry(gpu_id, false)?.edges.get(head as usize)?;
-        Some(edges.fetch_add(1, Ordering::AcqRel).wrapping_add(1))
+        let n = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        edges.fetch_max(n, Ordering::AcqRel);
+        Some(n)
     }
 
     /// For a registration being installed (under the RM API node lock): claims the GPU's entry, counts the
-    /// registration as one of its holders and returns the head's count. `None` (the registration is refused, nothing
-    /// held) when no entry can be had or `head` is out of range. Each `Some` is matched by one [`Self::unhold`].
+    /// registration as one of its holders and returns the sequence's current number, which every edge counted from
+    /// the claim on exceeds. `None` (the registration is refused, nothing held) when no entry can be had or `head` is
+    /// out of range. Each `Some` is matched by one [`Self::unhold`].
     fn arm(&self, gpu_id: u32, head: u32) -> Option<u64> {
         if head >= MAX_DISP_HEADS {
             return None;
         }
         let entry = self.entry(gpu_id, true)?;
         entry.holders.fetch_add(1, Ordering::AcqRel);
-        Some(entry.edges[head as usize].load(Ordering::Acquire))
+        Some(self.seq.load(Ordering::Acquire))
     }
 
     /// A registration of `gpu_id` is gone (under the RM API node lock): the last one gives the GPU's entry back. A
@@ -451,7 +462,8 @@ mod vblank_edge_tests {
         let table = VblankEdgeTable::<2>::new();
         assert_eq!(table.arm(0x100, 0), Some(0));
         assert_eq!(table.count(0x100, 0), Some(1));
-        assert_eq!(table.arm(0x200, 0), Some(0));
+        // a registration arms at the table's sequence, whichever GPU counted the edges
+        assert_eq!(table.arm(0x200, 0), Some(1));
         assert_eq!(table.arm(0x300, 0), None);
         assert_eq!(table.count(0x300, 0), None);
         assert_eq!(table.edges(0x300, 0), None);
@@ -498,7 +510,7 @@ mod vblank_edge_tests {
             });
             let seen = table.arm(0x100, 0).unwrap();
             irq.join().unwrap();
-            let claimed = table.0.iter().filter(|entry| entry.key.load(Ordering::Acquire) != 0).count();
+            let claimed = table.entries.iter().filter(|entry| entry.key.load(Ordering::Acquire) != 0).count();
             assert_eq!(claimed, 1);
             let edges = table.edges(0x100, 0).unwrap();
             assert!(seen <= edges && edges <= 16);
@@ -515,7 +527,7 @@ mod vblank_edge_tests {
         for gpu in 0..64u32 {
             table.count(0x1000 + gpu, 0);
         }
-        assert!(table.0.iter().all(|entry| entry.key.load(Ordering::Acquire) == 0));
+        assert!(table.entries.iter().all(|entry| entry.key.load(Ordering::Acquire) == 0));
         let mut live = [0x100u32, 0x200];
         for gpu in live {
             assert!(table.arm(gpu, 0).is_some());
@@ -535,6 +547,34 @@ mod vblank_edge_tests {
         }
     }
 
+    /// A worker holds a batch of GPU A while A's and B's last registrations go and A registers again, claiming B's
+    /// earlier entry: the held batch's edge came before the new registration, so it does not reach it, and it does
+    /// not hold back the edges counted after it.
+    #[test]
+    fn a_batch_of_an_earlier_entry_lifetime_never_reaches_a_new_registration() {
+        let table = VblankEdgeTable::<2>::new();
+        let b = 0x200u32;
+        let a = 0x100u32;
+        assert!(table.arm(b, 0).is_some());
+        assert!(table.arm(a, 0).is_some());
+        let mut held = 0;
+        for _ in 0..100 {
+            held = table.count(a, 0).unwrap();
+        }
+        // the batch the worker took, still undelivered
+        assert_eq!(held, 100);
+        table.unhold(b);
+        table.unhold(a);
+        // A's new registration claims the first free entry, B's old one
+        let seen = table.arm(a, 0).unwrap();
+        assert_eq!(table.entries[0].key.load(Ordering::Acquire), a + 1);
+        assert!(!vblank_dispatch_reaches(Some(held), seen));
+        assert!(!vblank_dispatch_reaches(table.edges(a, 0), seen));
+        // the first edge counted afterwards is its own
+        let next = table.count(a, 0).unwrap();
+        assert!(vblank_dispatch_reaches(Some(next), seen));
+    }
+
     /// Two registrations of one GPU: the entry stays while either is left, and its counts go on, so the one left is
     /// still notified (#1481: a registration that outlives the GPU's interrupt keeps its entry).
     #[test]
@@ -545,15 +585,15 @@ mod vblank_edge_tests {
         assert_eq!(table.count(0x100, 0), Some(1));
         table.unhold(0x100);
         assert!(vblank_dispatch_reaches(table.edges(0x100, 0), first));
-        assert_eq!(table.count(0x100, 2), Some(1));
+        assert_eq!(table.count(0x100, 2), Some(2));
         assert!(vblank_dispatch_reaches(table.edges(0x100, 2), second));
         table.unhold(0x100);
         assert_eq!(table.edges(0x100, 0), None);
         // an unmatched unhold changes nothing
         table.unhold(0x100);
-        assert!(table.0.iter().all(|entry| entry.key.load(Ordering::Acquire) == 0));
+        assert!(table.entries.iter().all(|entry| entry.key.load(Ordering::Acquire) == 0));
         assert_eq!(table.arm(0x100, MAX_DISP_HEADS), None);
-        assert!(table.0.iter().all(|entry| entry.holders.load(Ordering::Acquire) == 0));
+        assert!(table.entries.iter().all(|entry| entry.holders.load(Ordering::Acquire) == 0));
     }
 }
 
@@ -663,7 +703,10 @@ impl Events {
         for (head, edges) in vblank_edges.iter_mut().enumerate() {
             if vblank_heads & (1 << head) != 0 {
                 // An edge counted after its bit was taken stores a count above this one and sets the bit again: the
-                // next batch takes it. One counted before the take but stored after it is covered by this count.
+                // next batch takes it. One counted before the take but stored after it is covered by this count. One
+                // whose count lands between the two swaps goes with this batch, and the next batch (its bit) then
+                // carries 0 and notifies nobody: this batch's callback covers both edges, as the head's pending bit
+                // coalesces edges anyway, and the registration's count includes the later one.
                 *edges = self.vblank_pending_edges[head].swap(0, Ordering::AcqRel);
             }
         }
