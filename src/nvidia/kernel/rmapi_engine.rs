@@ -5311,6 +5311,16 @@ impl LiveEngine {
                     }
                     // Bring-up probe: PB0 bisect patch (countdown -> sema tail), once.
                     crate::uvm_node::debug_patch_pb0(self.gpu_id);
+                    // Bring-up experiment: FE_CTXSW_HALT bit11 (0x800) reads set in
+                    // every poll while GET==1 — clear it so FE can proceed (golden
+                    // writes 0 during replay). Note 0b6e counts clears.
+                    {
+                        let halt = self.rd32(0x40_4154);
+                        if self.rd32(0x40_0050) == 1 && halt & 0x800 != 0 {
+                            self.wr32(0x40_4154, halt & !0x800);
+                            self.note(0x4d58_0b6e, 1);
+                        }
+                    }
                     // Bring-up probe: GPFIFO entry 0 + pushbuffer words, CPU-side.
                     crate::uvm_node::debug_dump_channel(self.gpu_id, false);
                     // PFIFO scheduling surface: the runlist block mask, the three gates a
