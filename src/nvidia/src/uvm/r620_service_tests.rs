@@ -1383,10 +1383,25 @@ fn an_owed_release_flush_runs_before_the_pass_reads_an_entry() {
     let p = h.pass();
     assert_eq!(p.result, Ok(()));
     assert!(!h.st.flush_owed);
-    assert_eq!(p.fetched, 0);
+    assert_eq!((p.fetched, p.replays), (0, 1));
     assert_eq!(h.gpu.get, 3);
     assert_eq!(h.gpu.pushes, [Push::Replay(Replay::Start)]);
     assert!(h.gpu.cancelled.is_empty());
+    // with faults left after it, the owed flush's replay is counted beside the pass's own
+    h.gpu.locked(|_, l| owe_flush(l, &mut h.st));
+    h.gpu.fault(pending(9, UNKNOWN, 0x9000, WRITE), 0);
+    h.gpu.pushes.clear();
+    let p = h.pass();
+    assert_eq!(p.result, Ok(()));
+    assert!(!h.st.flush_owed);
+    let starts = h
+        .gpu
+        .pushes
+        .iter()
+        .filter(|p| **p == Push::Replay(Replay::Start))
+        .count();
+    assert_eq!(p.replays as usize, starts);
+    assert!(p.replays >= 2);
     // a failed release flush is owed too; a completed one clears it
     h.gpu.fail_pushes = true;
     let (st, w) = (&mut h.st, &mut *h.w);

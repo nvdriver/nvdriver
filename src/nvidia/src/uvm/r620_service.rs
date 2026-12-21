@@ -1613,6 +1613,9 @@ pub fn service_pass(
         replays: 0,
         result: Ok(()),
     };
+    // the replay START of an owed release flush this pass completed: counted in `Pass::replays`, apart from the pass's
+    // own replays (it does not stand in for the pass's at least one, :3098-3101)
+    let mut owed_replays = 0u32;
     if st.flush_owed {
         // a release flush that failed or could not run first: no entry is read while it still fails
         if let Err(e) = buffer_flush(io, lock, st, w) {
@@ -1620,8 +1623,10 @@ pub fn service_pass(
             pass.result = Err(e);
             return pass;
         }
+        owed_replays = 1;
     }
     if !st.ring.pending(io) {
+        pass.replays = owed_replays;
         return pass;
     }
     pass.pending = true;
@@ -1717,7 +1722,7 @@ pub fn service_pass(
         st.stats.errors = st.stats.errors.saturating_add(1);
     }
     st.stats.batches = st.stats.batches.saturating_add(u64::from(pass.batches));
-    pass.replays = num_replays;
+    pass.replays = num_replays.saturating_add(owed_replays);
     pass
 }
 
