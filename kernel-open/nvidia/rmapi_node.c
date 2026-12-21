@@ -6712,6 +6712,20 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
         nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm, DMA_ATTR_SKIP_CPU_SYNC);
         return rc;
     }
+    /* Bring-up probe: batch exit — device, first handle, raw phys, page contents. */
+    if (!rc && dmas_out[0] >= 0xe0000000ULL) {
+        static unsigned int probe_count;
+        if (probe_count++ < 12) {
+            u64 *w = page_address(alloc->pages[start_page]);
+            pr_info("nv_rs batch_exit: gpu=%u dev=%s tok=0x%llx start=%llu count=%llu dma0=0x%llx phys0=0x%llx w0=0x%016llx w1=0x%016llx w2=0x%016llx w3=0x%016llx\n",
+                gpu_id, dev_name(dm->dev), (unsigned long long)token,
+                (unsigned long long)start_page, (unsigned long long)count,
+                (unsigned long long)dmas_out[0],
+                (unsigned long long)page_to_phys(alloc->pages[start_page]),
+                (unsigned long long)w[0], (unsigned long long)w[1],
+                (unsigned long long)w[2], (unsigned long long)w[3]);
+        }
+    }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
 }
