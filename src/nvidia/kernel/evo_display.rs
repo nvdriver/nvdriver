@@ -2230,13 +2230,15 @@ unsafe fn resume_supervisor(pci: *mut c_void) {
 }
 
 /// Powers down a detached Maxwell2 SOR once no active or pending-detach head owns it.
-/// Returns `0` when powered down (or no longer eligible / re-owned), or `1` when power-down
-/// failed so callers can keep a retry flag without invalidating the confirmed Core detach.
+/// Returns `0` when powered down (or no longer eligible / re-owned when `retry_if_reserved` is
+/// false), or `1` when power-down failed (or when `retry_if_reserved` is true and the SOR is
+/// still reserved in topology) so callers keep the retry bit until the reservation clears.
 #[inline(never)]
 unsafe fn try_power_down_detached_sor(
     pci: *mut c_void,
     topo: &PreGspDisplayTopology,
     sor: u32,
+    retry_if_reserved: bool,
 ) -> i32 {
     unsafe {
         if sor >= 4 || topo.family != ArchFamily::Maxwell2 {
@@ -2263,7 +2265,7 @@ unsafe fn try_power_down_detached_sor(
             }
         }
         if sor_still_in_use {
-            return 0;
+            return if retry_if_reserved { 1 } else { 0 };
         }
         let mut io = EvoPciBar0 { pci };
         let mut delay = |us: u32| delay_us(us);
@@ -2312,7 +2314,7 @@ pub(crate) unsafe fn service_supervisor(
         let enable_mode = enable_word & 0xff;
         let proto_hint = (enable_word >> 8) & 0xff;
         if enable_mode == 4 {
-            return try_power_down_detached_sor(slot.pci, &slot.topo, sor);
+            return try_power_down_detached_sor(slot.pci, &slot.topo, sor, true);
         }
         if enable_mode == 3 {
             // Fast check for handle-only flips: verify no supervisor stage is pending
@@ -2515,7 +2517,7 @@ pub(crate) unsafe fn service_supervisor(
                 slot.topo.set_head_active(head, submitted_dpy, true);
             } else if enable_mode == 2 {
                 slot.topo.set_head_active(head, 0, false);
-                rc = try_power_down_detached_sor(pci, &slot.topo, sor);
+                rc = try_power_down_detached_sor(pci, &slot.topo, sor, false);
             }
         } else if enable_mode == 1 {
             slot.topo.clear_head_active_keep_sor(head, submitted_dpy, sor);
