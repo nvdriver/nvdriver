@@ -411,30 +411,45 @@ nv_rs_desktop_lock() {
 # manager may take along), and SIGTERM no longer stop it half way, where it has withdrawn the boot entries without
 # publishing new ones, or torn the stack down with the display manager stopped. INT, TERM and HUP are ignored by the
 # script and by the commands it starts (an ignored signal stays ignored across exec); every failure path the script
-# has restores what it changed. Writes to a terminal that has gone fail, and under `set -e` such a failed echo would
-# stop the script, so its standard output and standard error go to LOG from here on: a regular file the script writes
-# itself, with no process in between that could stall it, die with the terminal, or hold the lock (fd 9) after the
-# script has ended. LOG is opened, and written once, before the script changes anything: a LOG that cannot be written
-# (a full /run) returns 1 here, and the caller stops with nothing changed. The operator can follow LOG with tail -f;
-# nv_rs_show_log, from the script's EXIT trap, shows it on the original standard error when the run ends.
-nv_rs_finish_uninterrupted() { # nv_rs_finish_uninterrupted LOG
-    local note="note: from here on this run ignores Ctrl+C and a closed terminal and finishes on its own; its output goes to $1 (follow it with: tail -f $1) and is shown here when the run ends"
-    if ! exec 3> "$1" || ! printf '%s\n' "${note}" >&3; then
-        exec 3>&-
-        echo "error: cannot write $1; stopping before any change" >&2
+# has restores what it changed.
+#
+# Writes to a terminal that has gone fail, and under `set -e` such a failed echo would stop the script, so its
+# standard output and standard error go, in order, through one pipe to a cat of its own that appends them to this
+# run's log, PREFIX.XXXXXX (mktemp: a file of its own per run, which no later run truncates). The cat writes a regular
+# file, so it neither stalls the script nor goes away with the terminal; it does not hold the lock (fd 9). Should the
+# log stop taking writes later (a full /run), the cat drains the rest to /dev/null, and the script still runs to its
+# end. The log is created and written once before the script changes anything: if that fails, this returns 1 and the
+# caller stops with nothing changed. The operator can follow the log with tail -f; nv_rs_show_log, from the script's
+# EXIT trap, shows it on the original standard error when the run ends. The logs stay in /run until the next boot.
+nv_rs_finish_uninterrupted() { # nv_rs_finish_uninterrupted PREFIX
+    local log note
+    if ! log="$(mktemp -- "$1.XXXXXX" 2>/dev/null)"; then
+        echo "error: cannot create a log $1.XXXXXX; stopping before any change" >&2
+        return 1
+    fi
+    note="note: from here on this run ignores Ctrl+C and a closed terminal and finishes on its own; its output goes to ${log} (follow it with: tail -f ${log}) and is shown here when the run ends"
+    if ! printf '%s\n' "${note}" >> "${log}"; then
+        echo "error: cannot write ${log}; stopping before any change" >&2
         return 1
     fi
     (echo "${note}" >&2) || true # a subshell: a reader that has gone may end it with SIGPIPE, not the script
     trap '' INT TERM HUP
-    NV_RS_FINISH_LOG="$1"
-    exec 7>&2 >&3 2>&3 3>&-
+    # the original standard error for nv_rs_show_log; /dev/null when the caller closed it (the failed dup's message
+    # goes to that closed descriptor)
+    exec 7>&2 || exec 7>/dev/null
+    NV_RS_FINISH_LOG="${log}"
+    exec > >(exec 9>&- 7>&-; cat >> "${log}" 2>/dev/null || exec cat > /dev/null) 2>&1
+    NV_RS_FINISH_PID=$!
 }
 
-# The EXIT trap of a script that called nv_rs_finish_uninterrupted: releases the lock, makes the remaining process
-# interruptible again (all work is done), and copies LOG, past the note already shown, to the original standard error.
-# A terminal that has gone is ignored, and the script's exit status stays what it was. Nothing before that call.
+# The EXIT trap of a script that called nv_rs_finish_uninterrupted: waits until the log has everything the script
+# wrote, releases the lock, makes the remaining process interruptible again (all work is done), and copies the log,
+# past the note already shown, to the original standard error. A terminal that has gone is ignored, and the script's
+# exit status stays what it was. Nothing before that call.
 nv_rs_show_log() {
     [ -n "${NV_RS_FINISH_LOG:-}" ] || return 0
+    exec >&7 2>&7
+    wait "${NV_RS_FINISH_PID}" 2>/dev/null || true
     exec 9>&-
     trap - INT TERM HUP
     tail -n +2 -- "${NV_RS_FINISH_LOG}" >&7 2>/dev/null || true
@@ -444,14 +459,15 @@ nv_rs_show_log() {
 # part of it: the script writes the new content to the hidden copy beside FILE that nv_rs_staged prints (.NAME.new,
 # which none of the globs of GRUB's /etc/grub.d or runit's core-services matches), as a command of its own under
 # `set -e`, and nv_rs_publish then renames the copy over FILE. A write that fails stops the script before
-# nv_rs_publish, with FILE unchanged; a later run overwrites the stale copy.
+# nv_rs_publish, with FILE unchanged; a later run overwrites the stale copy. A FILE that is a directory fails the rename
+# (mv -T) rather than taking the copy inside it.
 nv_rs_staged() { # nv_rs_staged FILE
     printf '%s/.%s.new\n' "$(dirname -- "$1")" "$(basename -- "$1")"
 }
 nv_rs_publish() { # nv_rs_publish FILE MODE
     local staged
     staged="$(nv_rs_staged "$1")"
-    chmod "$2" "${staged}" && mv -f -- "${staged}" "$1"
+    chmod "$2" "${staged}" && mv -fT -- "${staged}" "$1"
 }
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh

@@ -1,6 +1,7 @@
 """tools/desktop_release.sh: nv_rs_publish replaces a file in one rename, and after nv_rs_finish_uninterrupted the
-script runs to its end through Ctrl+C, SIGTERM, a closed terminal, a reader that went away or stalled, with its output
-in a log that is shown when it ends; a log that cannot be written stops the script before it changes anything."""
+script runs to its end through Ctrl+C, SIGTERM, a closed terminal, a reader that went away or stalled, and a log that
+stops taking writes, with its output in a log of its own that is shown when it ends; a log that cannot be created
+stops the script before it changes anything."""
 import os
 from pathlib import Path
 import shlex
@@ -53,6 +54,16 @@ class PublishTests(unittest.TestCase):
             self.assertNotIn("published", result.stdout)
             self.assertEqual(target.read_text(), "old\n")
 
+    def test_a_directory_in_place_of_the_file_fails_the_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "42_nvidia_rs"
+            target.mkdir()
+            q = shlex.quote(str(target))
+            result = bash(f'printf "new\\n" > "$(nv_rs_staged {q})"\nnv_rs_publish {q} 0755 || echo status=$?',
+                          capture_output=True)
+            self.assertRegex(result.stdout, r"status=[1-9]")
+            self.assertEqual(os.listdir(target), [])
+
     def test_a_failed_rename_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "42_nvidia_rs"
@@ -62,68 +73,113 @@ class PublishTests(unittest.TestCase):
             self.assertFalse(target.exists())
 
 
-def finish_script(log, body, lock=None, before="echo before"):
+def finish_script(tmp, body, before="echo before", prefix=None):
     # The way install_desktop_boot.sh and reload_stage1.sh use the helpers: a lock on fd 9, the EXIT trap, the call.
-    lock = lock or f"{log}.lock"
+    prefix = prefix or Path(tmp) / "run.log"
     return (f"set -euo pipefail\nsource {shlex.quote(str(DESKTOP_RELEASE))}\n"
-            f"exec 9> {shlex.quote(str(lock))}\nflock -n 9\n"
+            f"exec 9> {shlex.quote(str(Path(tmp) / 'lock'))}\nflock -n 9\n"
             "trap 'nv_rs_show_log' EXIT\n"
             f"{before}\n"
-            f"nv_rs_finish_uninterrupted {shlex.quote(str(log))} || exit 1\n{body}\n")
+            f"nv_rs_finish_uninterrupted {shlex.quote(str(prefix))} || exit 1\n{body}\n")
+
+
+def run_logs(tmp):
+    return sorted(Path(tmp).glob("run.log.*"))
 
 
 class FinishUninterruptedTests(unittest.TestCase):
     def test_signals_are_ignored_by_the_script_and_its_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
-            log = Path(tmp) / "run.log"
             result = subprocess.run(
                 ["bash", "-c", finish_script(
-                    log,
+                    tmp,
                     "kill -INT $$; kill -TERM $$; kill -HUP $$\n"
                     # a command the script starts inherits the ignored signals
                     "bash -c 'kill -INT $$; kill -TERM $$; kill -HUP $$; echo child-finished'\n"
                     "echo script-finished\n"
                     "echo to-stderr >&2\n"
                     "exit 7")],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=30, check=False,
             )
             # The exit status survives the EXIT trap that shows the log.
             self.assertEqual(result.returncode, 7, result.stderr)
-            # Output before the call goes where it went; after it, to the log, which is shown on standard error once,
-            # in order, after the note.
+            # Output before the call goes where it went; after it, to the run's own log, which is shown on standard
+            # error once, in order, after the note.
             self.assertEqual(result.stdout, "before\n")
+            logs = run_logs(tmp)
+            self.assertEqual(len(logs), 1)
             lines = result.stderr.splitlines()
             self.assertEqual(len(lines), 4, result.stderr)
             self.assertIn("ignores Ctrl+C", lines[0])
-            self.assertIn(f"tail -f {log}", lines[0])
+            self.assertIn(f"tail -f {logs[0]}", lines[0])
             self.assertEqual(lines[1:], ["child-finished", "script-finished", "to-stderr"])
-            text = log.read_text().splitlines()
-            self.assertEqual(text, lines)
+            self.assertEqual(logs[0].read_text().splitlines(), lines)
 
-    def test_a_log_that_cannot_be_written_stops_before_any_change(self):
+    def test_each_run_has_a_log_of_its_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(2):
+                result = subprocess.run(["bash", "-c", finish_script(tmp, f"echo run-{i}")],
+                                        capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"run-{i}", result.stderr)
+            texts = [log.read_text() for log in run_logs(tmp)]
+            self.assertEqual(len(texts), 2)
+            self.assertEqual(sorted("run-0" in t for t in texts), [False, True])
+            self.assertEqual(sorted("run-1" in t for t in texts), [False, True])
+
+    def test_a_log_that_cannot_be_created_stops_before_any_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             changed = Path(tmp) / "changed"
-            for log in (Path(tmp) / "missing" / "run.log", Path("/dev/full")):
-                with self.subTest(log=str(log)):
-                    result = subprocess.run(
-                        ["bash", "-c", finish_script(log, f"touch {shlex.quote(str(changed))}", lock=Path(tmp) / "lock")],
-                        capture_output=True, text=True, timeout=30,
-                    )
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn(f"error: cannot write {log}; stopping before any change", result.stderr)
-                    self.assertNotIn("ignores Ctrl+C", result.stderr)
-                    self.assertFalse(changed.exists())
+            result = subprocess.run(
+                ["bash", "-c", finish_script(tmp, f"touch {shlex.quote(str(changed))}",
+                                             prefix=Path(tmp) / "missing" / "run.log")],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("stopping before any change", result.stderr)
+            self.assertNotIn("ignores Ctrl+C", result.stderr)
+            self.assertFalse(changed.exists())
+
+    def test_a_log_that_stops_taking_writes_does_not_stop_the_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = Path(tmp) / "done"
+            # The log stops taking writes after a few KiB (a file size limit here, a full /run on a desktop): the cat
+            # that writes it drains the rest, and the script runs to its end.
+            result = subprocess.run(
+                ["bash", "-c", finish_script(
+                    tmp,
+                    "for i in $(seq 1 2000); do echo line-$i; echo err-$i >&2; done\n"
+                    f"touch {shlex.quote(str(done))}",
+                    before="trap '' XFSZ; ulimit -f 4")],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(done.exists())
+            text = run_logs(tmp)[0].read_text()
+            self.assertIn("line-1\n", text)
+            self.assertNotIn("line-2000", text)
+
+    def test_a_closed_standard_error_is_no_reason_to_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = Path(tmp) / "done"
+            result = subprocess.run(
+                ["bash", "-c", finish_script(tmp, f"echo out; echo err >&2; touch {shlex.quote(str(done))}",
+                                             before="exec 2>&-")],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(done.exists())
+            self.assertIn("err", run_logs(tmp)[0].read_text())
 
     def test_a_reader_that_went_away_does_not_stop_the_script(self):
         with tempfile.TemporaryDirectory() as tmp:
-            log = Path(tmp) / "run.log"
             done = Path(tmp) / "done"
             # The terminal or SSH session closes: writes to the script's original output fail (here already the note,
             # which then ends only the subshell that prints it). Under set -e an echo that failed would stop the script;
-            # the script writes the log instead.
+            # the script writes to the log's cat instead.
             process = subprocess.Popen(
                 ["bash", "-c", finish_script(
-                    log,
+                    tmp,
                     "sleep 0.5\n"
                     "for i in $(seq 1 2000); do echo line-$i; echo err-$i >&2; done\n"
                     f"touch {shlex.quote(str(done))}",
@@ -134,20 +190,20 @@ class FinishUninterruptedTests(unittest.TestCase):
             process.stderr.close()
             self.assertEqual(process.wait(timeout=30), 0)
             self.assertTrue(done.exists())
-            text = log.read_text()
+            # the EXIT trap waited for the cat: the log is complete when the script has ended
+            text = run_logs(tmp)[0].read_text()
             self.assertIn("line-2000", text)
             self.assertIn("err-2000", text)
 
     def test_a_stalled_reader_neither_blocks_the_script_nor_holds_the_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
-            log = Path(tmp) / "run.log"
             done = Path(tmp) / "done"
             # A reader that stays open and reads nothing (a terminal stopped with Ctrl+S, a stalled SSH session): the
             # script writes far more than a pipe holds and still reaches its end; only the final copy of the log waits
             # for the reader, after the lock is released, and it can be interrupted again.
             process = subprocess.Popen(
                 ["bash", "-c", finish_script(
-                    log,
+                    tmp,
                     "for i in $(seq 1 20000); do echo line-$i-padding-padding-padding; done\n"
                     f"touch {shlex.quote(str(done))}")],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
@@ -160,7 +216,7 @@ class FinishUninterruptedTests(unittest.TestCase):
                 self.assertTrue(done.exists())
                 # The lock is free while the copy of the log waits for the reader.
                 for _ in range(200):
-                    lock = subprocess.run(["flock", "-n", f"{log}.lock", "true"], timeout=10)
+                    lock = subprocess.run(["flock", "-n", str(Path(tmp) / "lock"), "true"], timeout=10, check=False)
                     if lock.returncode == 0:
                         break
                     time.sleep(0.05)
