@@ -4757,6 +4757,21 @@ impl LiveEngine {
         {
             unsafe { nv_rs_bringup_note(pci, NOTE_TEST_CHANNEL + 0x1000 + i as u32, w) };
         }
+        // Control: a SECOND graphics run. If this also fails at step 3, the compute
+        // failure is 'second run in a boot' (FE/ctx state not reset), not the class.
+        let second = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
+        self.flush_bus();
+        for (i, &w) in [
+            second.status.0,
+            second.step,
+            second.gr_sem,
+            second.host_sem,
+        ]
+        .iter()
+        .enumerate()
+        {
+            unsafe { nv_rs_bringup_note(pci, NOTE_TEST_CHANNEL + 0x1300 + i as u32, w) };
+        }
         // Bring-up probe: FECS ctxsw state right after the compute-class run —
         // the ctxsw log (0x409c18) should name the failure (graphics.md:427).
         for (i, reg) in [
