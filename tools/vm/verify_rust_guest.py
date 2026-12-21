@@ -75,6 +75,21 @@ def main(argv=None):
         "entrypoint_present": has_defined_symbol(nm_output, "vm_rust_backing"),
     }
     compiler = resolve_rustc()
+    # The selected kernel may differ from the one running the build.
+    output = os.environ.get("KERNEL_OUTPUT")
+    if output and (config := Path(output) / ".config").is_file():
+        options = set(config.read_text().splitlines())
+        if "CONFIG_X86_KERNEL_IBT=y" in options:
+            flags = args.build_flags or ""
+            checks["target_kernel_ibt_flags"] = (
+                "-Z cf-protection=branch" in flags and "-C jump-tables=no" in flags
+            )
+        if options & {"CONFIG_RETHUNK=y", "CONFIG_MITIGATION_RETHUNK=y"}:
+            checks["no_naked_ret_under_rethunk"] = not re.search(r"\tretq?\b", assembly)
+        if options & {"CONFIG_RETPOLINE=y", "CONFIG_MITIGATION_RETPOLINE=y"}:
+            checks["no_bare_indirect_branch_under_retpoline"] = not re.search(
+                r"\t(?:callq?|jmpq?)\s+\*", assembly
+            )
     d = {
         "passed": all(checks.values()),
         "checks": checks,
