@@ -492,10 +492,13 @@ fn clear_pgraph_exceptions_impl(
                             | ((tpc & 0xf) << 24)
                             | ((g_esr & 0xff) << 16)
                             | (lrf_st & 0xffff);
-                        if !out.gpc_detail_valid {
-                            out.gpc_detail = detail;
-                            out.gpc_detail_valid = true;
-                        }
+                        merge_gpc_detail_fields(
+                            &mut out.gpc_detail,
+                            &mut out.gpc_detail_valid,
+                            &mut out.gpc_detail_fatal,
+                            detail,
+                            false,
+                        );
                         let mut uncorr = 0u32;
                         if (lrf_st & SM_LRF_ECC_UNCORRECTED_MASK) != 0 {
                             uncorr |= SM_ECC_UNIT_LRF;
@@ -516,11 +519,13 @@ fn clear_pgraph_exceptions_impl(
                             uncorr |= SM_ECC_UNIT_TPC_SUMMARY;
                         }
                         if uncorr != 0 {
-                            if out.sm_ecc_uncorrected == 0 {
-                                out.gpc_detail = detail;
-                                out.gpc_detail_valid = true;
-                                out.gpc_detail_fatal = true;
-                            }
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
                             out.sm_ecc_uncorrected |= uncorr;
                         }
                         // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
@@ -531,27 +536,30 @@ fn clear_pgraph_exceptions_impl(
                         let w0 = sm0_warp & 0x0000_ffff;
                         let w1 = sm1_warp & 0x0000_ffff;
                         let w = if w0 != 0 { w0 } else { w1 };
-                        if w != 0 && out.warp_esr == 0 {
-                            out.warp_esr = w;
-                            if out.sm_ecc_uncorrected == 0 {
-                                out.gpc_detail = detail;
-                                out.gpc_detail_valid = true;
-                                out.gpc_detail_fatal = true;
+                        if w != 0 {
+                            if out.warp_esr == 0 {
+                                out.warp_esr = w;
                             }
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
                         }
                         let sm0_global = read_optional_snapshot_reg(io, base + 0x734);
                         let sm1_global = read_optional_snapshot_reg(io, base + 0x7b4);
                         out.sm_global_esr |= sm0_global | sm1_global | g_esr;
                         let g_fatal = (sm0_global | sm1_global) & SM_HWW_GLOBAL_ESR_FATAL_MASK;
                         if g_fatal != 0 {
-                            if out.sm_global_esr_fatal == 0
-                                && out.sm_ecc_uncorrected == 0
-                                && out.warp_esr == 0
-                            {
-                                out.gpc_detail = detail;
-                                out.gpc_detail_valid = true;
-                                out.gpc_detail_fatal = true;
-                            }
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
                             out.sm_global_esr_fatal |= g_fatal;
                         }
                     }
@@ -3271,6 +3279,30 @@ mod tests {
         assert_eq!(
             summary.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+
+        // 6. Volta single pass: fatal global ESR on GPC0/TPC0 (detail=0) followed by
+        //    warp ESR + uncorrectable ECC on GPC0/TPC1 keeps GPC0/TPC0 as first fatal detail
+        //    while still capturing TPC1's warp_esr and sm_ecc_uncorrected.
+        let mut first_fatal = FakeGpu::new();
+        first_fatal.set(PMC_BOOT_0, 0x1400_00a1);
+        first_fatal.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        first_fatal.set(PGRAPH_EXCEPTION1, 1);
+        first_fatal.set(FECS_CURRENT_CTX, 0x8000_0400);
+        first_fatal.set(gpc0_tpc0 + 0x508, 2);
+        first_fatal.set(gpc0_tpc0 + 0x734, 0x0004); // MULTIPLE_WARP_ERRORS on TPC0 (detail == 0)
+        first_fatal.set(gpc0_tpc1 + 0x508, 2);
+        first_fatal.set(gpc0_tpc1 + 0x358, 0x8000); // uncorrectable LRF ECC on TPC1
+        first_fatal.set(gpc0_tpc1 + 0x730, 0x000d); // warp ESR on TPC1
+        let summary2 = clear_pgraph_exceptions(&mut first_fatal, false).unwrap();
+        assert_eq!(summary2.gpc_detail, 0);
+        assert!(summary2.gpc_detail_valid);
+        assert!(summary2.gpc_detail_fatal);
+        assert_eq!(summary2.warp_esr, 0x000d);
+        assert_eq!(summary2.sm_ecc_uncorrected, SM_ECC_UNIT_LRF);
+        assert_eq!(
+            summary2.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         );
     }
 }
