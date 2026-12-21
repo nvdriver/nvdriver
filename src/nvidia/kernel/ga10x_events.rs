@@ -316,6 +316,10 @@ struct VblankEdges {
     key: AtomicU32,
     /// The GPU's vblank registrations (changed under the RM API node lock): the entry is the GPU's while one exists.
     holders: AtomicU32,
+    /// Hard-IRQ counts in flight on the entry ([`VblankEdgeTable::count`]): a registration arms only once none is,
+    /// so a count that found the entry under its previous GPU has written its number before the new GPU's
+    /// registration takes its mark.
+    counting: AtomicU32,
     edges: [AtomicU64; MAX_DISP_HEADS as usize],
 }
 
@@ -329,7 +333,10 @@ struct VblankEdges {
 /// of one sequence of the whole table (`seq`), and a head's count is the number of its latest edge. A registration
 /// arms at the sequence's current number, so an edge counted before it was installed, on its GPU or under an earlier
 /// lifetime of the entry it claims (a batch a worker still holds), never reaches it, and counts of different entry
-/// lifetimes are never compared as if they were one GPU's.
+/// lifetimes are never compared as if they were one GPU's. A count still in flight when its GPU gives the entry back
+/// would write its number into the entry after another GPU claimed it; [`Self::arm`] therefore waits for the entry's
+/// counts in flight (`VblankEdges::counting`) before it takes the sequence's number, so that number is at or above
+/// every number such a count writes.
 ///
 /// A vblank registration claims its GPU's entry and notes its head's count when it is installed, then the count each
 /// of its notifications read; it is notified only once the count has moved past that
@@ -349,6 +356,7 @@ impl<const N: usize> VblankEdgeTable<N> {
                 VblankEdges {
                     key: AtomicU32::new(0),
                     holders: AtomicU32::new(0),
+                    counting: AtomicU32::new(0),
                     edges: [const { AtomicU64::new(0) }; MAX_DISP_HEADS as usize],
                 }
             }; N],
@@ -370,7 +378,7 @@ impl<const N: usize> VblankEdgeTable<N> {
             return None;
         }
         self.entries.iter().find(|entry| {
-            match entry.key.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+            match entry.key.compare_exchange(0, key, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(_) => true,
                 Err(current) => current == key,
             }
@@ -381,22 +389,58 @@ impl<const N: usize> VblankEdgeTable<N> {
     /// GPU the edge is not counted (`None`): no registration of the GPU exists then, and one claiming the entry later
     /// arms at a number that excludes this edge, which came before it.
     fn count(&self, gpu_id: u32, head: u32) -> Option<u64> {
-        let edges = self.entry(gpu_id, false)?.edges.get(head as usize)?;
-        let n = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        edges.fetch_max(n, Ordering::AcqRel);
-        Some(n)
+        let entry = self.begin_count(gpu_id)?;
+        let n = Self::finish_count(&self.seq, entry, head);
+        Some(n).filter(|&n| n != 0)
+    }
+
+    /// The first half of [`Self::count`]: the GPU's entry with the count marked in flight (`counting`), `None` (nothing
+    /// marked) when the GPU has none. The entry's key is read again once the mark is visible: a GPU giving the entry
+    /// back after that is seen by [`Self::arm`]'s wait (all `SeqCst`: the mark, this read, the release of the key in
+    /// [`Self::unhold`], the claim and the wait's read are in one order).
+    fn begin_count(&self, gpu_id: u32) -> Option<&VblankEdges> {
+        let entry = self.entry(gpu_id, false)?;
+        entry.counting.fetch_add(1, Ordering::SeqCst);
+        if entry.key.load(Ordering::SeqCst) != gpu_id.wrapping_add(1) {
+            entry.counting.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// The second half of [`Self::count`]: the edge's number, now the head's count (0, nothing counted, for a head out
+    /// of range); the count is no longer in flight once the number is written.
+    fn finish_count(seq: &AtomicU64, entry: &VblankEdges, head: u32) -> u64 {
+        let n = match entry.edges.get(head as usize) {
+            Some(edges) => {
+                let n = seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                edges.fetch_max(n, Ordering::AcqRel);
+                n
+            }
+            None => 0,
+        };
+        entry.counting.fetch_sub(1, Ordering::Release);
+        n
     }
 
     /// For a registration being installed (under the RM API node lock): claims the GPU's entry, counts the
     /// registration as one of its holders and returns the sequence's current number, which every edge counted from
     /// the claim on exceeds. `None` (the registration is refused, nothing held) when no entry can be had or `head` is
     /// out of range. Each `Some` is matched by one [`Self::unhold`].
+    ///
+    /// The number is taken once the entry has no count in flight: a count of the entry's previous GPU that found it
+    /// before that GPU gave it back has then written its number, which is not above the one returned. The wait is
+    /// for hard-IRQ code a few atomic operations long; a count on this CPU cannot be in flight here, since it would
+    /// have finished before this code resumed.
     fn arm(&self, gpu_id: u32, head: u32) -> Option<u64> {
         if head >= MAX_DISP_HEADS {
             return None;
         }
         let entry = self.entry(gpu_id, true)?;
         entry.holders.fetch_add(1, Ordering::AcqRel);
+        while entry.counting.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
         Some(self.seq.load(Ordering::Acquire))
     }
 
@@ -411,7 +455,7 @@ impl<const N: usize> VblankEdgeTable<N> {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .unwrap_or(0);
         if prev == 1 {
-            let _ = entry.key.compare_exchange(gpu_id.wrapping_add(1), 0, Ordering::AcqRel, Ordering::Acquire);
+            let _ = entry.key.compare_exchange(gpu_id.wrapping_add(1), 0, Ordering::SeqCst, Ordering::Acquire);
         }
     }
 
@@ -573,6 +617,31 @@ mod vblank_edge_tests {
         // the first edge counted afterwards is its own
         let next = table.count(a, 0).unwrap();
         assert!(vblank_dispatch_reaches(Some(next), seen));
+    }
+
+    /// A count of GPU A found its entry, then A's last registration went and B's registration claimed the entry before
+    /// the count wrote its number: B's arm waits for the count, so its mark is at or above that number, the number
+    /// never reaches B, and B's own next edge does.
+    #[test]
+    fn a_count_in_flight_across_a_claim_never_reaches_the_new_gpu() {
+        let table: &'static VblankEdgeTable<1> = std::boxed::Box::leak(std::boxed::Box::new(VblankEdgeTable::new()));
+        let (a, b) = (0x100u32, 0x200u32);
+        assert!(table.arm(a, 0).is_some());
+        let entry = table.begin_count(a).unwrap();
+        table.unhold(a);
+        let arm_b = std::thread::spawn(move || table.arm(b, 0));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!arm_b.is_finished(), "B arms only once A's count is written");
+        let stale = VblankEdgeTable::<1>::finish_count(&table.seq, entry, 0);
+        let seen = arm_b.join().unwrap().unwrap();
+        assert!(stale <= seen);
+        assert_eq!(table.entries[0].key.load(Ordering::Acquire), b + 1);
+        assert!(!vblank_dispatch_reaches(table.edges(b, 0), seen));
+        let next = table.count(b, 0).unwrap();
+        assert!(vblank_dispatch_reaches(Some(next), seen));
+        // a count that finds the entry gone marks nothing
+        assert!(table.begin_count(a).is_none());
+        assert_eq!(table.entries[0].counting.load(Ordering::Acquire), 0);
     }
 
     /// Two registrations of one GPU: the entry stays while either is left, and its counts go on, so the one left is
