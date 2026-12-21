@@ -6380,6 +6380,18 @@ static noinline u32 nv_rs_rmapi_os_page_dma_batch_per_page_locked(
                 }
             }
             dm->encoded[pg] = (u64)dma + 1;
+            /* Bring-up probe: first page of a batch — device, handle, page contents. */
+            if (i == 0) {
+                static unsigned int probe_count;
+                if (probe_count++ < 8) {
+                    u64 *w = page_address(alloc->pages[pg]);
+                    pr_info("nv_rs batch_map: gpu=%u dev=%s dma=0x%llx phys=0x%llx w0=0x%016llx w1=0x%016llx w2=0x%016llx w3=0x%016llx\n",
+                        gpu_id, dev_name(dm->dev), (unsigned long long)dma,
+                        (unsigned long long)page_to_phys(alloc->pages[pg]),
+                        (unsigned long long)w[0], (unsigned long long)w[1],
+                        (unsigned long long)w[2], (unsigned long long)w[3]);
+                }
+            }
             nv_rs_rmapi_dma_map_note_page_mapped(dm, alloc, pg);
             if (newly_mapped_bits) {
                 __set_bit((unsigned long)i, newly_mapped_bits);
