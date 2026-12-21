@@ -9179,6 +9179,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		if (sv_rc != 0) {
 			pr_warn("nvidia_rs_modeset: EVO SV timeout/err=%d head=%u sor=%u pclk=%u\n",
 				sv_rc, head, sor, m->pixel_clock_khz);
+			if (moved_sor && prev_sor < 32U)
+				dev->evo_sor_dpms_pending_mask |= BIT(prev_sor);
 			hs->hw_active = false;
 			hs->hw_detach_pending = true;
 			/* Retain previous hw_dpy_id / hw_sor until detach is confirmed,
