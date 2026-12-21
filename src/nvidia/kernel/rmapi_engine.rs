@@ -15971,6 +15971,7 @@ impl LiveEngine {
     }
 
     fn request_non_gr_recovery_poll_if_needed(&self) {
+        #[cfg(not(nv_rs_edu_guest))]
         if self.gpu_id != 0
             && ((self.pending_non_gr_sched_restore_mask & !self.hbm_sched_held()) != 0
                 || self.non_gr_rollback_blocked_mask() != 0)
