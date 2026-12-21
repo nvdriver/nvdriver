@@ -93,7 +93,9 @@ pub const fn make_pde(big: Option<(u64, bool)>, small: Option<(u64, bool)>) -> u
 /// Exact `make_pte_maxwell` (`uvm_maxwell_mmu.c:213-287`).
 #[inline]
 pub const fn make_pte(aperture: Aperture, phys: u64, prot: Protection, cached: bool) -> u64 {
-    let mut pte = PTE_VALID_TRUE;
+    // Bring-up probe (2026-12-21): privilege bit set — tests whether the PBDMA
+    // GPFIFO fetch faults on an unprivileged sysmem PTE. Revert if no effect.
+    let mut pte = PTE_VALID_TRUE | PTE_PRIVILEGE_TRUE;
     if matches!(prot, Protection::ReadOnly) {
         pte |= PTE_READ_ONLY_TRUE | PTE_WRITE_DISABLE_TRUE;
     }

@@ -365,6 +365,14 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
     rc = nv_rs_uvm_dma_insert(cpu_ptr, page, gpu_id, dev, (u64)dma, &existing);
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    /* Bring-up probe: log hole-window DMA handles with device + raw phys (capped). */
+    if ((u64)dma >= 0xe0000000ULL) {
+        static unsigned int probe_count;
+        if (probe_count++ < 16)
+            pr_info("nv_rs_uvm cpu_to_dma: gpu=%u dev=%s dma=0x%llx phys=0x%llx cpu=%p\n",
+                gpu_id, dev_name(dev), (unsigned long long)dma,
+                (unsigned long long)PFN_PHYS(page_to_pfn(page)), cpu_ptr);
+    }
     if (rc == 0)
         return (u64)dma;
 

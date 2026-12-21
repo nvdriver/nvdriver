@@ -58,6 +58,21 @@ unsafe extern "C" {
     ) -> u32;
 }
 
+/// Bring-up probe: note a hole-window DMA handle at its map call site (site id in
+/// the low nibble block 0x4d58_0f40+), so the writer of the faulting GPFIFO PTEs
+/// is identifiable. Capped globally.
+fn note_dma_site(gpu_id: u32, site: u32, dma: u64) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    if dma < 0xe000_0000 || SEEN.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    unsafe {
+        crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0f40 + site, dma as u32);
+        crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0f48 + site, (dma >> 32) as u32);
+    }
+}
+
 const MAX_RANGES: usize = FILE_RANGES;
 const MAX_CHANNELS: usize = FILE_CHANNELS;
 const MAX_MANAGED_BYTES: u64 = 256 * 1024 * 1024;
@@ -1554,7 +1569,10 @@ impl Backend for KernelUvmBackend {
                     out.as_mut_ptr(),
                 ) == 0
             },
-            |bytes, dma| tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind),
+            |bytes, dma| {
+                note_dma_site(tree.gpu_id, 0, dma);
+                tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind)
+            },
         );
         if let Err(failure) = result {
             if failure.mapped_bytes > 0 {
@@ -1775,6 +1793,7 @@ impl Backend for KernelUvmBackend {
             if slot.pool == pool_idx as u32 {
                 let va = base + u64::from(slot.index) * PAGE_4K;
                 let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, slot.cpu) };
+                note_dma_site(tree.gpu_id, 1, dma);
                 if dma == 0 || !tree.map_page_4k(va, dma, false, protection, cached) {
                     return Ok(status::NO_MEMORY);
                 }
@@ -1920,6 +1939,7 @@ impl Backend for KernelUvmBackend {
                 for tree in trees.iter_mut() {
                     if takes_owner_mappings(tree, owner) {
                         let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                        note_dma_site(tree.gpu_id, 2, dma);
                         if dma == 0
                             || !tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
                         {
@@ -2056,6 +2076,7 @@ impl Backend for KernelUvmBackend {
             }
             let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+            note_dma_site(tree.gpu_id, 3, phys);
             if !tree.map_page_4k(base, phys, false, Protection::ReadWriteAtomic, false) {
                 return Ok(status::NO_MEMORY);
             }
@@ -2097,6 +2118,7 @@ impl Backend for KernelUvmBackend {
             let page_idx = ((va - range.base) / PAGE_4K) as usize;
             let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+            note_dma_site(tree.gpu_id, 6, phys);
             if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
                 if i > 0 {
                     unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
@@ -2314,6 +2336,7 @@ impl FaultPageMapper for ManagedFaultMapper {
                     let base_cpu = unsafe { ptr::read(range.cpu_pages.add(base_idx)) };
                     if !base_cpu.is_null() {
                         let base_dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, base_cpu) };
+                        note_dma_site(tree.gpu_id, 4, base_dma);
                         if base_dma != 0 && (base_dma & (PAGE_2M - 1)) == 0 {
                             let mut contiguous = true;
                             for i in 1..512usize {
@@ -2347,6 +2370,7 @@ impl FaultPageMapper for ManagedFaultMapper {
                     }
                 }
                 let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                note_dma_site(tree.gpu_id, 7, dma);
                 if dma != 0 && tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
                 {
                     mapped_any = true;
