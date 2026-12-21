@@ -1325,6 +1325,16 @@ static mut SEMA_PAGES: [Option<(u64, u64)>; 16] = [None; 16];
 /// VA assigned to the semaphore resource at bind (poll walk watch).
 static SEMA_VA_WATCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Bring-up probe: last tree gpu_id seen (delivery for pre-tree guard-exit notes).
+static LAST_TREE_GPU: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn note_last_gpu(id: u32, value: u32) {
+    let gid = LAST_TREE_GPU.load(core::sync::atomic::Ordering::Relaxed);
+    if gid != 0 {
+        unsafe { crate::rmapi_node::gpu_note(gid, id, value) };
+    }
+}
+
 pub(crate) fn sema_watch_va() -> u64 {
     SEMA_VA_WATCH.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -1515,29 +1525,35 @@ impl Backend for KernelUvmBackend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
-        // Bring-up probe: every external-map entry (base/length) + early-exit stage.
-        note_any_gpu(0x4d58_0b50, (base >> 12) as u32);
-        note_any_gpu(0x4d58_0b51, (base >> 32) as u32);
-        note_any_gpu(0x4d58_0b52, (length >> 12) as u32);
+
         let st = unsafe {
             rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
         };
         if st != status::OK {
-            note_any_gpu(0x4d58_0b54, st.0);
+            note_last_gpu(0x4d58_0b54, st.0);
             return Ok(st);
         }
         let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
             (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
         else {
+            note_last_gpu(0x4d58_0b54, 0xfffe);
             return Ok(status::INVALID_ARGUMENT);
         };
         if offset.checked_add(length).is_none_or(|end| end > size) {
+            note_last_gpu(0x4d58_0b54, 0xfffd);
             return Ok(status::INVALID_ARGUMENT);
         }
         let Some(tree) = find_tree_mut(gpu_va_space) else {
-            note_any_gpu(0x4d58_0b54, 0xfffe);
+            note_last_gpu(0x4d58_0b54, 0xfffc);
             return Ok(status::INVALID_STATE);
         };
+        LAST_TREE_GPU.store(tree.gpu_id, core::sync::atomic::Ordering::Relaxed);
+        // Bring-up probe: external-map entry (only reachable past all guards).
+        unsafe {
+            crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0b50, (base >> 12) as u32);
+            crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0b51, (base >> 32) as u32);
+            crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0b52, (length >> 12) as u32);
+        }
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
         let pte_is_video = is_video && !is_peer_vram;
         let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
