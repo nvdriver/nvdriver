@@ -133,6 +133,34 @@ class FinishUninterruptedTests(unittest.TestCase):
             self.assertNotIn("run-0", new.read_text())
             self.assertNotIn("incomplete", first.stderr + second.stderr)
 
+    def test_the_log_is_opened_before_the_lock_is_released(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # The next run waits on the lock while this one holds it, takes it as soon as it is released, and removes
+            # this run's log as a run does: the copy still has the whole log, through the descriptor opened under
+            # the lock. (The next run's output goes elsewhere, so it is not part of this run's.)
+            lock = shlex.quote(str(Path(tmp) / "lock"))
+            prune = shlex.quote(str(Path(tmp) / "run.log")) + ".??????"
+            taken = Path(tmp) / "taken"
+            result = subprocess.run(
+                ["bash", "-c", finish_script(
+                    tmp,
+                    f"( exec 9> {lock} >/dev/null 2>&1 7>&-; flock 9; rm -f -- {prune}; "
+                    f"touch {shlex.quote(str(taken))} ) &\n"
+                    # the copy starts only once the next run has had the lock: the gap made wide
+                    "tail() { sleep 0.5; command tail \"$@\"; }\n"
+                    "echo the-report")],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            for _ in range(200):
+                if taken.exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(taken.exists())
+            self.assertEqual(run_logs(tmp), [])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("the-report", result.stderr)
+            self.assertNotIn("incomplete", result.stderr)
+
     def test_a_log_that_cannot_be_created_stops_before_any_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             changed = Path(tmp) / "changed"

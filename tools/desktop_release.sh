@@ -453,18 +453,21 @@ nv_rs_finish_uninterrupted() { # nv_rs_finish_uninterrupted PREFIX
     NV_RS_FINISH_PID=$!
 }
 
-# The EXIT trap of a script that called nv_rs_finish_uninterrupted: waits until the log's reader is done, releases the
-# lock, makes the remaining process interruptible again (all work is done), and copies the log, past the note already
-# shown, to the original standard error, followed by a note if the log is incomplete. A terminal that has gone is
-# ignored, and the script's exit status stays what it was. Nothing before that call.
+# The EXIT trap of a script that called nv_rs_finish_uninterrupted: waits until the log's reader is done, opens the log
+# (fd 6) while the lock still keeps the next run from removing it, releases the lock, makes the remaining process
+# interruptible again (all work is done), and copies the log through fd 6, past the note already shown, to the original
+# standard error, followed by a note if the log is incomplete. A terminal that has gone is ignored, and the script's
+# exit status stays what it was. Nothing before that call.
 nv_rs_show_log() {
     [ -n "${NV_RS_FINISH_LOG:-}" ] || return 0
     local complete=1
     exec >&7 2>&7
     wait "${NV_RS_FINISH_PID}" 2>/dev/null || complete=0
+    exec 6< "${NV_RS_FINISH_LOG}" || { complete=0; exec 6< /dev/null; }
     exec 9>&-
     trap - INT TERM HUP
-    tail -n +2 -- "${NV_RS_FINISH_LOG}" >&7 2>/dev/null || true
+    tail -n +2 <&6 >&7 2>/dev/null || true
+    exec 6<&-
     if [ "${complete}" -eq 0 ]; then
         # a subshell, as for the note: a reader that has gone ends only it
         (echo "note: ${NV_RS_FINISH_LOG} is incomplete: it took no more writes (${NV_RS_RUN_LOG_MAX} bytes, or /run is full); the exit status is the run's" >&7) 2>/dev/null || true
