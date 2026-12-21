@@ -142,10 +142,17 @@ pub(crate) fn debug_patch_pb0(gpu_id: u32) {
         None
     };
     let mut retry = false;
-    // PB VA 0x2_0020_0000 sits just past the 2 MiB external range starting at the
-    // GPFIFO VA 0x2_0000_0000; locate via that slot + 512 pages (as the dump does).
-    if let Some((token, gpage)) = find(0x2_0000_0000) {
-        let page = gpage + 512;
+    // Mirror the dump's two-step locate: GPFIFO entry 0 names the pushbuffer VA
+    // in a different sysmem allocation (token), so +512 pages on the GPFIFO
+    // token reads garbage.
+    let located = find(0x2_0000_0000).and_then(|(gtok, gpage)| {
+        let e0 = debug_token_read(gtok, gpage, 0);
+        if e0 == u64::MAX {
+            return None;
+        }
+        find(e0 & 0xff_ff_ff_f000)
+    });
+    if let Some((token, page)) = located {
         let w0 = debug_token_read(token, page, 0);
         let w8 = debug_token_read(token, page, 32);
         unsafe {
