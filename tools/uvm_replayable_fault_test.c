@@ -145,8 +145,7 @@ int main(int argc, char **argv) {
     CHECK(cuInit(0));
     CUdevice dev = 0;
     if (bdf[0] != '\0') {
-        if (cuDeviceGetByPCIBusId(&dev, bdf) != 0)
-            CHECK(cuDeviceGet(&dev, 0));
+        CHECK(cuDeviceGetByPCIBusId(&dev, bdf));
     } else {
         CHECK(cuDeviceGet(&dev, 0));
     }
