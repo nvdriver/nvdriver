@@ -156,50 +156,70 @@ size_t nv_rs_uvm_copy_from_user(void *dst, u64 user, size_t len);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
-    u32 mapped = 0;
-    u32 replays = 0;
-    u32 raw = 0;
-    u32 cancelled_gpu_id = 0;
-    u64 cancelled_inst_ptr = 0;
-    u64 cancelled_va = 0;
     int active = atomic_read(&nv_rs_uvm_fault_poll_active);
+    u32 pass;
     (void)work;
     if (!active)
         return;
-    /* only tried: the RM API side may stop this worker while it holds the lock (same order as elsewhere) */
-    if (nv_rs_rmapi_node_trylock()) {
-        u32 chid = 0, tsg_id = 0, diag[3] = {0, 0, 0}, notified = 0;
-        bool legacy;
+    /* Drain queued cancelled-fault recoveries across channels/GPUs within the same
+     * worker tick (bounded to 16 passes, dropping locks between passes so teardown
+     * and concurrent RM ioctls are never starved). */
+    for (pass = 0; pass < 16u; pass++) {
+        u32 mapped = 0;
+        u32 replays = 0;
+        u32 raw = 0;
+        u32 cancelled_gpu_id = 0;
+        u64 cancelled_inst_ptr = 0;
+        u64 cancelled_va = 0;
+        bool has_cancelled = false;
 
-        mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
-        legacy = (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_LEGACY) != 0;
-        if (mutex_trylock(&nv_rs_uvm_lock)) {
-            raw = nv_rs_uvm_service_replayable_faults(legacy, &mapped, &replays,
-                                                      &cancelled_gpu_id,
-                                                      &cancelled_inst_ptr,
-                                                      &cancelled_va);
-            mutex_unlock(&nv_rs_uvm_lock);
+        if (!atomic_read(&nv_rs_uvm_fault_poll_active))
+            break;
+        /* only tried: the RM API side may stop this worker while it holds the lock (same order as elsewhere) */
+        if (!nv_rs_rmapi_node_trylock())
+            break;
+        {
+            u32 chid = 0, tsg_id = 0, diag[3] = {0, 0, 0}, notified = 0;
+            bool legacy;
+
+            mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
+            legacy = (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_LEGACY) != 0;
+            if (mutex_trylock(&nv_rs_uvm_lock)) {
+                raw = nv_rs_uvm_service_replayable_faults(legacy, &mapped, &replays,
+                                                          &cancelled_gpu_id,
+                                                          &cancelled_inst_ptr,
+                                                          &cancelled_va);
+                mutex_unlock(&nv_rs_uvm_lock);
+            }
+            has_cancelled = (cancelled_inst_ptr != 0 || cancelled_gpu_id != 0);
+            if (cancelled_inst_ptr != 0) {
+                extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
+                                                        u32 *ch_out, u32 *tsg_out, u32 *diag_out);
+                notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
+                                                        31, &chid, &tsg_id, diag);
+            }
+            mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
+            nv_rs_rmapi_node_unlock();
+            if (raw > 0) {
+                pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n",
+                        raw, mapped, replays);
+            }
+            if (cancelled_inst_ptr != 0) {
+                pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
+                       (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
+                       cancelled_gpu_id & 0xffu,
+                       chid, tsg_id, (unsigned long long)cancelled_va,
+                       (unsigned long long)cancelled_inst_ptr, notified,
+                       diag[0], diag[1], diag[2]);
+            } else if (cancelled_gpu_id != 0) {
+                pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, unattributable replayable MMU fault, FaultVA 0x%llx (inst=0x0)\n",
+                       (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
+                       cancelled_gpu_id & 0xffu,
+                       (unsigned long long)cancelled_va);
+            }
         }
-        if (cancelled_inst_ptr != 0) {
-            extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
-                                                    u32 *ch_out, u32 *tsg_out, u32 *diag_out);
-            notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
-                                                    31, &chid, &tsg_id, diag);
-        }
-        mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
-        nv_rs_rmapi_node_unlock();
-        if (raw > 0) {
-            pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n",
-                    raw, mapped, replays);
-        }
-        if (cancelled_inst_ptr != 0) {
-            pr_err("NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
-                   (cancelled_gpu_id >> 16) & 0xffffu, (cancelled_gpu_id >> 8) & 0xffu,
-                   cancelled_gpu_id & 0xffu,
-                   chid, tsg_id, (unsigned long long)cancelled_va,
-                   (unsigned long long)cancelled_inst_ptr, notified,
-                   diag[0], diag[1], diag[2]);
-        }
+        if (!has_cancelled)
+            break;
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);

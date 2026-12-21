@@ -2104,9 +2104,8 @@ impl LiveEngine {
         {
             return;
         }
-        let mut ring = self.fault_ring;
-        if ring.enable(self, phys, entries, false).is_ok() {
-            self.fault_ring = ring;
+        let mut io = IrqCheckedIo(self.pci);
+        if self.fault_ring.enable(&mut io, phys, entries, false).is_ok() {
             self.fault_ring_phys = phys;
             self.fault_ring_cpu = cpu;
             self.fault_ring_dev = dev;
@@ -2128,12 +2127,13 @@ impl LiveEngine {
                 self.exec_legacy_mmio(op);
             }
             self.fault_ring.enabled = false;
+            self.fault_ring.clear_pending_cancel();
         } else if self.fault_ring.enabled && !self.pci.is_null() {
-            let mut ring = self.fault_ring;
-            let _ = ring.disable(self);
-            self.fault_ring = ring;
+            let mut io = IrqCheckedIo(self.pci);
+            let _ = self.fault_ring.disable(&mut io);
         } else {
             self.fault_ring.enabled = false;
+            self.fault_ring.clear_pending_cancel();
         }
         if !self.fault_ring_cpu.is_null() || !self.fault_ring_dev.is_null() {
             let dev = self.fault_ring_dev;
@@ -2162,38 +2162,39 @@ impl LiveEngine {
         {
             return None;
         }
+        // SAFETY: `fault_ring_cpu` is a live coherent allocation of `fault_ring_entries` 32-byte
+        // hardware fault packets owned by this active engine until `disable_replayable_fault_buffer`.
         let entries = unsafe {
             core::slice::from_raw_parts_mut(
                 self.fault_ring_cpu.cast::<[u32; 8]>(),
                 self.fault_ring_entries as usize,
             )
         };
-        let mut ring = self.fault_ring;
-        let pending = matches!(ring.has_pending_faults(self, entries), Ok(true));
+        let mut io = IrqCheckedIo(self.pci);
+        let pending = matches!(self.fault_ring.has_pending_faults(&mut io, entries), Ok(true));
         if !pending {
-            self.fault_ring = ring;
             return None;
         }
+        // SAFETY: caller serializes all replayable-fault passes under `nv_rs_uvm_lock`.
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(FAULT_BATCH_SCRATCH) };
         mapper.set_faulting_gpu(self.gpu_id);
-        let res = match ring.service_batch(self, entries, scratch, mapper) {
+        match self.fault_ring.service_batch(&mut io, entries, scratch, mapper) {
             Ok(summary) => Some(summary),
             Err(st) => {
+                // SAFETY: `nv_rs_gv100_irq_diag_log` is a pure kernel printk helper taking scalar values.
                 unsafe {
                     nv_rs_gv100_irq_diag_log(
                         self.gpu_id,
                         5,
                         st.0,
-                        ring.cached_get,
-                        ring.cached_put,
-                        ring.max_entries,
+                        self.fault_ring.cached_get,
+                        self.fault_ring.cached_put,
+                        self.fault_ring.max_entries,
                     );
                 }
                 None
             }
-        };
-        self.fault_ring = ring;
-        res
+        }
     }
 
     /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
@@ -10780,9 +10781,13 @@ impl LiveEnginePool {
                     if s.replay_issued != ReplayType::None {
                         total.replay_issued = s.replay_issued;
                     }
-                    if total.first_cancelled.is_none() && s.first_cancelled.is_some() {
-                        total.first_cancelled = s.first_cancelled;
-                        cancelled_gpu_id = eng.gpu_id;
+                    if let Some(cancelled) = s.first_cancelled {
+                        if total.first_cancelled.is_none() {
+                            total.first_cancelled = Some(cancelled);
+                            cancelled_gpu_id = eng.gpu_id;
+                        } else {
+                            let _ = eng.fault_ring.requeue_ready_cancelled(cancelled);
+                        }
                     }
                 }
             }
@@ -24224,5 +24229,176 @@ mod tests {
         let slot2 = batch2.get(0).expect("upgraded slot");
         assert_eq!(slot2.detail, 0);
         assert_eq!(slot2.warp_esr, 0x000d);
+    }
+
+    struct RejectAllFaults;
+
+    impl FaultPageMapper for RejectAllFaults {
+        fn map_fault_page(
+            &mut self,
+            _fault: &CoalescedFault,
+        ) -> nv_rs_core::uvm::replayable_faults::FaultMapResult {
+            nv_rs_core::uvm::replayable_faults::FaultMapResult::Cancel
+        }
+    }
+
+    fn fatal_replayable_fault_packet(inst_ptr: u64, fault_addr: u64) -> [u32; 8] {
+        let mut packet = [0u32; 8];
+        packet[0] = (inst_ptr as u32) & !0xfff;
+        packet[1] = (inst_ptr >> 32) as u32;
+        packet[2] = (fault_addr as u32) & !0xfff;
+        packet[3] = (fault_addr >> 32) as u32;
+        packet[4] = 0x1111_2222;
+        packet[5] = 1;
+        packet[6] = 64; // NV_PFAULT_MMU_ENG_ID_GRAPHICS
+        // fault_type=1 (fatal), replayable (bit 7), client 0x0b,
+        // virtual write access (bits 19:16 = 1), replayable_en (bit 30), valid (bit 31).
+        packet[7] = 1 | (1 << 7) | (0x0b << 8) | (1 << 16) | (1 << 30) | (1 << 31);
+        packet
+    }
+
+    fn install_replayable_fault_ring(
+        engine: &mut LiveEngine,
+        gpu_id: u32,
+        pci: *mut c_void,
+        ring: &mut [[u32; 8]; 8],
+    ) {
+        engine.active = true;
+        engine.gpu_id = gpu_id;
+        engine.pci = pci;
+        engine.fault_ring = ReplayableFaultRing::new();
+        engine.fault_ring.enabled = true;
+        engine.fault_ring.max_entries = ring.len() as u32;
+        engine.fault_ring_cpu = ring.as_mut_ptr().cast();
+        engine.fault_ring_entries = ring.len() as u32;
+    }
+
+    fn drain_cancelled_gpu_faults(
+        pool: &mut LiveEnginePool,
+        mapper: &mut RejectAllFaults,
+    ) -> Vec<(u32, u64)> {
+        let mut reported = Vec::new();
+        while let Some((summary, gpu_id)) = pool.service_all_replayable_faults(&mut *mapper) {
+            let Some(fault) = summary.first_cancelled else {
+                break;
+            };
+            reported.push((gpu_id, fault.inst_ptr));
+        }
+        reported
+    }
+
+    #[test]
+    fn one_pass_reports_all_cancelled_faults_across_two_gpus() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, 1);
+        });
+
+        const GPU_A: u32 = 0x0000_0e00;
+        const GPU_B: u32 = 0x0000_0f00;
+        const INST_A: u64 = 0x7_fc12_0000;
+        const INST_B: u64 = 0x7_fc0e_2000;
+
+        let mut ring_a = [[0u32; 8]; 8];
+        let mut ring_b = [[0u32; 8]; 8];
+        ring_a[0] = fatal_replayable_fault_packet(INST_A, 0x7b9b_a080_0000);
+        ring_b[0] = fatal_replayable_fault_packet(INST_B, 0x7b9b_a0c0_0000);
+
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU_A, mock.pci(), &mut ring_a);
+        install_replayable_fault_ring(&mut pool.engines[1], GPU_B, mock.pci(), &mut ring_b);
+
+        let mut mapper = RejectAllFaults;
+        let (summary, first_gpu_id) = pool
+            .service_all_replayable_faults(&mut mapper)
+            .expect("both GPUs have a pending replayable fault");
+        assert_eq!(summary.raw_fetched, 2);
+        assert_eq!(summary.coalesced_count, 2);
+        assert_eq!(summary.cancelled, 2);
+        assert_eq!(first_gpu_id, GPU_A);
+        let first = summary.first_cancelled.expect("first cancelled fault identified");
+        assert_eq!(first.inst_ptr, INST_A);
+        assert_eq!(
+            mock.with(|m| {
+                m.tlb_commands
+                    .iter()
+                    .filter(|(_, _, value)| *value == 0x8000_00e3)
+                    .count()
+            }),
+            2
+        );
+
+        let mut reported = vec![(first_gpu_id, first.inst_ptr)];
+        reported.extend(drain_cancelled_gpu_faults(&mut pool, &mut mapper));
+        let mut expected = vec![(GPU_A, INST_A), (GPU_B, INST_B)];
+        expected.sort_unstable();
+        reported.sort_unstable();
+        assert_eq!(reported, expected);
+        // Draining the second GPU's queued identity must not issue a redundant hardware cancel.
+        assert_eq!(
+            mock.with(|m| {
+                m.tlb_commands
+                    .iter()
+                    .filter(|(_, _, value)| *value == 0x8000_00e3)
+                    .count()
+            }),
+            2
+        );
+    }
+
+    #[test]
+    fn one_pass_reports_all_cancelled_faults_from_two_channels_of_one_gpu() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, 2);
+        });
+
+        const GPU: u32 = 0x0000_0e00;
+        const CH0_INST: u64 = 0x7_fc12_0000;
+        const CH1_INST: u64 = 0x7_fc12_4000;
+
+        let mut ring = [[0u32; 8]; 8];
+        ring[0] = fatal_replayable_fault_packet(CH0_INST, 0x7b9b_a080_0000);
+        ring[1] = fatal_replayable_fault_packet(CH1_INST, 0x7b9b_a0c0_0000);
+
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], GPU, mock.pci(), &mut ring);
+
+        let mut mapper = RejectAllFaults;
+        let (summary, gpu_id) = pool
+            .service_all_replayable_faults(&mut mapper)
+            .expect("GPU has two pending fatal replayable faults");
+        assert_eq!(gpu_id, GPU);
+        assert_eq!(summary.raw_fetched, 2);
+        assert_eq!(summary.coalesced_count, 2);
+        assert_eq!(summary.cancelled, 2);
+        let first = summary.first_cancelled.expect("first cancelled fault identified");
+        assert_eq!(first.inst_ptr, CH0_INST);
+        assert_eq!(
+            mock.with(|m| {
+                m.tlb_commands
+                    .iter()
+                    .filter(|(_, _, value)| *value == 0x8000_00e3)
+                    .count()
+            }),
+            1
+        );
+
+        let mut reported = vec![(gpu_id, first.inst_ptr)];
+        reported.extend(drain_cancelled_gpu_faults(&mut pool, &mut mapper));
+        let mut expected = vec![(GPU, CH0_INST), (GPU, CH1_INST)];
+        expected.sort_unstable();
+        reported.sort_unstable();
+        assert_eq!(reported, expected);
+        // Draining the second channel's queued identity must not issue a redundant hardware cancel.
+        assert_eq!(
+            mock.with(|m| {
+                m.tlb_commands
+                    .iter()
+                    .filter(|(_, _, value)| *value == 0x8000_00e3)
+                    .count()
+            }),
+            1
+        );
     }
 }
