@@ -156,7 +156,8 @@ so a memory offset could improve throughput only if the card permits a positive 
 
 Rules: fan 100 % via `nvmlDeviceSetFanSpeed_v2` and readback (98–100 %), `nvidia-smi -pm 1` + `-pl 220`
 verified (`Current Power Limit 220.00 W`), abort and cool at **≥ 90 °C** or at (GPU slowdown temperature − 2 °C) if lower, or on any thermal/HW
-slowdown event, logging 83–89 °C as normal (current rule); the approved probe below ran under the earlier,
+slowdown event; readings of 83–89 °C count as normal only while below the GPU's applicable abort threshold,
+so a GPU with an 87 °C slowdown temperature aborts at 85 °C (current rule); the approved probe below ran under the earlier,
 more conservative ≥ 82 °C envelope that applied before this rule was raised. Stop on any Xid/oops/RC and
 restore stock 580.178.04 modules. No VBIOS/sysfs reset, no raw BAR0/register writes. On the tree used for
 the probe the offsets were 0444 module parameters, so each arm was an `rmmod`/`insmod nvidia_rs` with
