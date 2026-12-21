@@ -4169,6 +4169,41 @@ fn nvml_complete_parity_controls() {
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
 }
 
+/// Stock 580.178.04 on the Quadro RTX 6000 (`10de:1e30`) answers `GPU_GET_INFOROM_OBJECT_VERSION`
+/// (`0x2080014b`): OBD 1.1, ECC 5.0, EEN 1.0 and PBL 3.0 with status OK, PWR/CFG with status
+/// `0x57` OBJECT_NOT_FOUND [T]. The generic table already matches; pin the captured answers.
+#[test]
+fn tu102_580_inforom_object_versions_match_stock_capture() {
+    use super::nvml_ctrl;
+
+    let dev = (0x1e30u32 << 16) | 0x10de;
+    for (tag, want) in [
+        (*b"OBD", (1u8, 1u8)),
+        (*b"ECC", (5, 0)),
+        (*b"EEN", (1, 0)),
+        (*b"PBL", (3, 0)),
+    ] {
+        let mut v = [tag[0], tag[1], tag[2], 0xff, 0xff];
+        assert_eq!(
+            nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+            status::OK
+        );
+        assert_eq!((v[3], v[4]), want);
+    }
+    for tag in [*b"PWR", *b"CFG"] {
+        let mut v = [tag[0], tag[1], tag[2], 0, 0];
+        assert_eq!(
+            nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+            status::OBJECT_NOT_FOUND
+        );
+    }
+    let mut unknown = [b'Z', b'Z', b'Z', 0, 0];
+    assert_eq!(
+        nvml_ctrl::gpu_inforom_object_version(&mut unknown, dev),
+        status::OBJECT_NOT_FOUND
+    );
+}
+
 /// `0x2080a034` (`_nv058407rm`) writes bytes 0-5 and 8-19 and never bytes 6-7, with or without
 /// a PERF TEST SPEC record; a buffer under 20 bytes is refused before anything is written.
 #[test]
