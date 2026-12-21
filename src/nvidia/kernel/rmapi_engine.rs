@@ -4757,6 +4757,24 @@ impl LiveEngine {
         {
             unsafe { nv_rs_bringup_note(pci, NOTE_TEST_CHANNEL + 0x1000 + i as u32, w) };
         }
+        // Bring-up probe: FECS ctxsw state right after the compute-class run —
+        // the ctxsw log (0x409c18) should name the failure (graphics.md:427).
+        for (i, reg) in [
+            0x40_9c18u32,
+            0x40_9c24,
+            0x40_9c20,
+            0x40_4170,
+            0x40_060c,
+            0x40_0700,
+            0x40_4154,
+            0x41_a018,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let value = nv_rs_core::gpu::gr_golden::Io::read32(self, reg);
+            unsafe { nv_rs_bringup_note(pci, NOTE_TEST_CHANNEL + 0x1200 + i as u32, value) };
+        }
         let words = [
             out.status.0,
             out.step,
