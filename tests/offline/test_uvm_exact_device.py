@@ -19,6 +19,11 @@ MOCK_LIBCUDA_C = r"""
 #include <stdlib.h>
 #include <string.h>
 
+__attribute__((constructor))
+static void mock_cuda_loaded(void) {
+    fprintf(stderr, "cuda_loaded\n");
+}
+
 int cuInit(unsigned int flags) {
     (void)flags;
     return 0;
@@ -144,14 +149,16 @@ class UvmExactDeviceTests(unittest.TestCase):
                 self.assertNotIn("ordinal:", res.stderr)
 
     def test_empty_bdf_argument_is_rejected(self) -> None:
-        for name, args in (
-            ("prefetch", ("",)),
-            ("prefetch", ("", "0000:0a:00.0")),
-            ("fault", ("",)),
+        for name, args, expected_err in (
+            ("prefetch", ("",), "empty PCI BDF argument"),
+            ("prefetch", ("", "0000:0a:00.0"), "empty PCI BDF argument"),
+            ("fault", ("",), "usage:"),
         ):
             with self.subTest(tool=name, args=args):
                 res = self._run_tool(name, *args)
                 self.assertEqual(res.returncode, 2)
+                self.assertIn(expected_err, res.stderr)
+                self.assertNotIn("cuda_loaded", res.stderr)
                 self.assertNotIn("requested:", res.stderr)
                 self.assertNotIn("ordinal:", res.stderr)
                 self.assertNotIn("context:", res.stderr)
