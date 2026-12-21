@@ -5021,6 +5021,22 @@ fn runtime_prepare_ce_and_video(
     true
 }
 
+/// A BAR0 word read is usable only when it is neither the all-ones nor the
+/// PRI-error (`0xbadx_xxxx`) sentinel a failed PCIe read can return.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn hshub_word_readable(value: u32) -> bool {
+    value != u32::MAX && (value >> 20) != 0xbad
+}
+
+/// Next `0x100ec0` value with the NVLink peer mask in bits `23:16`, or `None`
+/// when the current read is a sentinel (the optional peer-mask write is skipped).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn hshub_peer_mask_value(ec0: u32, nvlink_peer_mask: u32) -> Option<u32> {
+    hshub_word_readable(ec0).then_some((ec0 & 0xff00_ffff) | (nvlink_peer_mask << 16))
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_hshub_update(
@@ -5100,10 +5116,13 @@ fn runtime_hshub_update(
     // Update `0x100ec0` bits `23:16` and Level-2 `FBHUB/HSHUB_NUM_ACTIVE_LTCS`
     // (`0x100800`/`0x1fbc20`) via PMU Sequencer RPC (`RM_PMU_UNIT_SEQ`,
     // opcodes `0x41`/`0x42`/`0x16`, super-surface `0x206f60`).
+    // The peer-mask word is best-effort: some boards return the all-ones or a
+    // PRI-error sentinel (e.g. `0xbadf5040`) there, so skip the write instead of
+    // turning a failed read into a peer mask. The routing words below stay mandatory.
     if let Ok(ec0) = tmp_io.registers.read32(0x0010_0ec0) {
-        let _ = tmp_io
-            .registers
-            .write32(0x0010_0ec0, (ec0 & 0xff00_ffff) | (nvlink_peer_mask << 16));
+        if let Some(next) = hshub_peer_mask_value(ec0, nvlink_peer_mask) {
+            let _ = tmp_io.registers.write32(0x0010_0ec0, next);
+        }
     }
     let words: [u32; 6] = [
         0x0002_0041, // LTCS (opcode 0x41, size=2 dwords)
@@ -5140,6 +5159,23 @@ fn runtime_hshub_update(
 
     *field!(tmp_io, budget) = saved_budget;
     hshub_ok && seq_ok
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod hshub_peer_mask_tests {
+    use super::{hshub_peer_mask_value, hshub_word_readable};
+
+    #[test]
+    fn hshub_peer_mask_write_skips_sentinels() {
+        // g005 boards read 0xbadf5040 at 0x100ec0; all-ones is the other sentinel.
+        for sentinel in [0xffff_ffffu32, 0xbadf_5040, 0xbad0_0000] {
+            assert!(!hshub_word_readable(sentinel));
+            assert_eq!(hshub_peer_mask_value(sentinel, 0x5a), None);
+        }
+        // A valid word keeps its unrelated bits and takes the peer mask in bits 23:16.
+        assert!(hshub_word_readable(0x1234_0000));
+        assert_eq!(hshub_peer_mask_value(0x1234_5678, 0x5a), Some(0x125a_5678));
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
