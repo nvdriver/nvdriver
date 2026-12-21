@@ -1910,12 +1910,28 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        // Bring-up probe: look the tree up first so outcomes are noteable.
+        let tree_opt = find_tree_mut(gpu_va_space);
+        if let Some(tree) = tree_opt.as_deref() {
+            unsafe {
+                crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0b46, (base >> 12) as u32);
+                crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0b47, (owner & 0xffff) as u32);
+            }
+        }
         let Some(pool_idx) = table.find_pool(owner, base) else {
+            if let Some(tree) = tree_opt.as_deref() {
+                unsafe {
+                    crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0b48, 1);
+                }
+            }
             return Ok(status::INVALID_ADDRESS);
         };
-        let Some(tree) = find_tree_mut(gpu_va_space) else {
+        let Some(tree) = tree_opt else {
             return Ok(status::INVALID_STATE);
         };
+        unsafe {
+            crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0b48, 2);
+        }
         for slot in table.pages.iter() {
             if slot.pool == pool_idx as u32 {
                 let va = base + u64::from(slot.index) * PAGE_4K;
