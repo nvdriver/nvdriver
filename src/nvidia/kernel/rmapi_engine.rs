@@ -5303,7 +5303,7 @@ impl LiveEngine {
                         }
                     }
                     // Bring-up probe: GPFIFO entry 0 + pushbuffer words, CPU-side.
-                    crate::uvm_node::debug_dump_channel(self.gpu_id);
+                    crate::uvm_node::debug_dump_channel(self.gpu_id, false);
                     // PFIFO scheduling surface: the runlist block mask, the three gates a
                     // submission needs (PFIFO enable, GR→PBDMA assignment), the runlist
                     // interrupt status, and the PBDMA's own fault/pointer registers.

@@ -117,10 +117,10 @@ fn debug_token_read(token: u64, page: u64, off: u64) -> u64 {
 /// Bring-up probe: dump the channel GPFIFO entry 0 and the pushbuffer it points
 /// at, read CPU-side through the recorded sysmem maps. Called from the poll
 /// diagnostic; internally decimated.
-pub(crate) fn debug_dump_channel(gpu_id: u32) {
+pub(crate) fn debug_dump_channel(gpu_id: u32, force: bool) {
     use core::sync::atomic::{AtomicU32, Ordering};
     static CALLS: AtomicU32 = AtomicU32::new(0);
-    if CALLS.fetch_add(1, Ordering::Relaxed) % 4 != 0 {
+    if !force && CALLS.fetch_add(1, Ordering::Relaxed) % 4 != 0 {
         return;
     }
     let note = |id: u32, v: u64| unsafe {
@@ -2039,6 +2039,8 @@ impl Backend for KernelUvmBackend {
                             Protection::ReadWriteAtomic,
                             true,
                         );
+                        // Bring-up probe: full PB0 dump at bind (headers decode).
+                        debug_dump_channel(gpu_id, true);
                     }
                 }
             }
