@@ -136,8 +136,8 @@ fn post_os_file_data(
 /// The CPU-RM half of `_kgspRpcRCTriggered` for each queued RC, oldest first ([`objs::rc_triggered`]): the channel's
 /// error notifier (615.71.09+), its clients (`krcErrorNotifyClients`), then the subdevices. A record whose write found
 /// the notifier memory busy stays at the head for a later pass, with the TSG members it finished (they are not
-/// written or notified again) and a listener failure of theirs; any other outcome completes it (a stop is traced: the
-/// record names no channel nvidia_rs holds, or a listener could not be woken after the write). Records stay in order:
+/// written or notified again); any other outcome completes it (a stop is traced: the record names no channel nvidia_rs
+/// holds, or a notifier could not be written). Records stay in order:
 /// a later RC of the same channel must not be overwritten by an earlier one.
 ///
 /// Whether the GPU's Xid lines may print now: stock writes the notifier before the Xid is reported, so the lines wait
@@ -316,12 +316,27 @@ fn record_subdevice_action(gpu: u32, client: u32, subdevice: u32, ev_idx: u32, a
         .map_or(NOTIFY_ACTION_DISABLE, |e| e.action);
     match action {
         1 | 2 if current != NOTIFY_ACTION_DISABLE => ST_INVALID_STATE,
+        1 | 2 if !nonstall_action_fits(gpu, client, subdevice, ev_idx) => ST_INSUFFICIENT_RESOURCES,
+        // no record is DISABLE already
+        0 if !nonstall_action_fits(gpu, client, subdevice, ev_idx) => 0,
         0..=2 => {
             set_nonstall_action(client, gpu, subdevice, ev_idx, action);
             0
         }
         _ => ST_INVALID_ARGUMENT,
     }
+}
+
+/// `NONSTALL_ACTIONS` can keep an action for `client`'s `source` index `ev_idx` on `gpu`: it has its record, or a free
+/// one. Stock keeps a subdevice's actions in an array of its own (`Subdevice::notifyActions`), which never runs full;
+/// the shared table here can.
+fn nonstall_action_fits(gpu: u32, client: u32, source: u32, ev_idx: u32) -> bool {
+    // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the controls calling this hold; the
+    // shared borrow ends before any write.
+    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
+    table
+        .iter()
+        .any(|e| !e.used || (e.gpu == gpu && e.client == client && e.source == source && e.ev_idx == ev_idx))
 }
 
 /// Drops CPU-RM's notification actions of `client`'s subdevice `subdevice` on `gpu` (they belong to the object).
@@ -414,6 +429,7 @@ fn notify_subdevices<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
 
 const CLASS_ROOT: u32 = 0;
 const ST_BUSY_RETRY: u32 = 0x03;
+const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_CLIENT: u32 = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
@@ -1653,6 +1669,10 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
         let e = table()[i];
         if e.used && e.gpu == gpu {
             clear_mirror_slot(i);
+            // as `drop_mirror_slot`: a subdevice's notification actions go with it
+            if e.class == 0x2080 {
+                clear_subdevice_actions(gpu, e.client, e.object);
+            }
         }
     }
     match gpu_nice {
@@ -2983,6 +3003,19 @@ pub(crate) fn pre(
                     ST_INVALID_ARGUMENT
                 };
                 wr(top, 28, st);
+                return Some(0);
+            }
+            // a SINGLE or REPEAT action that CPU-RM could not keep after GSP-RM accepted it is refused before GSP-RM
+            // applies it, so the two do not disagree ([`record_subdevice_action`])
+            if matches!(action, 1 | 2) && !nonstall_action_fits(m.gpu, client, object, ev_idx) {
+                trace(
+                    b"EVENT_SET_NOTIFICATION: action table full (client, subdevice, index)\0",
+                    client,
+                    object,
+                    ev_idx,
+                    0,
+                );
+                wr(top, 28, ST_INSUFFICIENT_RESOURCES);
                 return Some(0);
             }
         }

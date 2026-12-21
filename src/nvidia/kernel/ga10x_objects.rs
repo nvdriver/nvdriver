@@ -3125,9 +3125,13 @@ pub(crate) enum RcOutcome {
 ///
 /// [`RcOutcome::Busy`] when a notifier write found the memory busy: the caller applies the record again later. For a
 /// TSG-scope record, `rc.tsg_done` then names the members already written and notified, and the retry resumes after
-/// them, so no listener is notified twice for one RC; `rc.tsg_limit` keeps out members allocated after the record was
-/// queued, in the writes and in the client notifications; `rc.notify_err` keeps a listener failure of a finished
-/// member, which stops the record once its writes are done.
+/// them, so no listener is notified twice by the writes for one RC; `rc.tsg_limit` keeps out members allocated after
+/// the record was queued, in the writes and in the client notifications.
+///
+/// A listener that cannot be woken stops nothing: stock's writer ignores `notifyEvents`' status
+/// (`krcErrorWriteNotifier_CPU`, kernel_rc_notification.c:180-186 of 615.71.09), and so do
+/// `krcErrorSendEventNotificationsCtxDma_FWCLIENT` (:455-469) and `gpuNotifySubDeviceEvent` (gpu_rmapi.c:720). A
+/// channel's error context DMA is woken twice, as in stock: once by the writer, once by `krcErrorNotifyClients`.
 ///
 /// `wake_ctxdma(g, client, ctxdma, id)` wakes the events of an error context DMA, `wake_channel(g, client, channel)`
 /// a channel's RC event (index 0).
@@ -3161,7 +3165,7 @@ pub(crate) fn rc_triggered(
         let mut members = TsgMembers {
             done: rc.tsg_done,
             limit: rc.tsg_limit,
-            notify_err: rc.notify_err,
+            notify_err: 0,
         };
         let st = write_error_notifiers(
             g,
@@ -3176,10 +3180,12 @@ pub(crate) fn rc_triggered(
                 busy |= st == ST_BUSY_RETRY;
                 st
             },
-            |g, err_ctxdma, err_ctxdma_id| wake_ctxdma(g, client, err_ctxdma, err_ctxdma_id),
+            |g, err_ctxdma, err_ctxdma_id| {
+                let _ = wake_ctxdma(g, client, err_ctxdma, err_ctxdma_id);
+                0
+            },
         );
         rc.tsg_done = members.done;
-        rc.notify_err = members.notify_err;
         if busy {
             return RcOutcome::Busy;
         }

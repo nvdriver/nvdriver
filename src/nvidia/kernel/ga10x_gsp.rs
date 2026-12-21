@@ -763,8 +763,6 @@ pub(crate) struct RcNotify {
     /// TSG scope: the highest `alloc_seq` a member may have, the last channel allocated before the record was queued
     /// (`u64::MAX` until a channel is allocated after it).
     pub tsg_limit: u64,
-    /// TSG scope: the first listener failure of a member an earlier pass finished; the record ends with it.
-    pub notify_err: u32,
     /// `partitionAttributionId`, the `info16` of `NV2080_NOTIFIERS_RC_ERROR`.
     pub partition: u16,
     /// The record has `rcChannelInfoType`: the release's handler is the 615.71.09 one (CPU-RM writes the PF channel's
@@ -804,10 +802,14 @@ impl RcXidHold {
 impl RcNotify {
     /// The record names the channel with `chid` and instance block `inst`: by `chid`
     /// (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`), else by its instance block in video memory
-    /// (`INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0, where nvidia_rs puts every channel's instance block).
+    /// (`INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0, where nvidia_rs puts every channel's instance block). Only a PF record
+    /// (`gfid` 0) names one of nvidia_rs's channels: a VF's CHIDs and instance blocks are the VF's own
+    /// (`_kgspRpcRCTriggered` looks a channel up only under `IS_GFID_PF`).
     pub(crate) fn names(&self, chid: u32, inst: u64) -> bool {
         const INST_BLOCK_APERTURE_VIDEO_MEMORY: u32 = 0;
-        if self.info_type == nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
+        if self.gfid != 0 {
+            false
+        } else if self.info_type == nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
             self.chid == chid
         } else {
             self.instblk_aperture == INST_BLOCK_APERTURE_VIDEO_MEMORY && self.instblk != 0 && self.instblk == inst
@@ -2814,7 +2816,6 @@ impl Ga10xGsp {
                     handler_615: rc.channel_info_type.is_some(),
                     tsg_done: 0,
                     tsg_limit: u64::MAX,
-                    notify_err: 0,
                 });
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
@@ -7095,6 +7096,11 @@ fn rc_notify_keeps_every_record_in_order_until_popped_and_purges_by_channel() {
         instblk: 0x7_0000_3000,
         ..RcNotify::default()
     });
+    // a VF's record with the same ChID names the VF's channel, not the freed one
+    gsp.push_rc_notify(RcNotify {
+        gfid: 1,
+        ..by_chid(50)
+    });
     gsp.purge_rc_notify(50, 0x7_0000_2000);
     let mut got = std::vec::Vec::new();
     while let Some(rc) = gsp.peek_rc_notify() {
@@ -7105,6 +7111,7 @@ fn rc_notify_keeps_every_record_in_order_until_popped_and_purges_by_channel() {
         (40..100u32).filter(|&c| c != 50).map(|c| (c, 0)).collect();
     // the record naming its channel by instance block 0x7_0000_3000 is of another channel: kept
     want.push((51, 0x7_0000_3000));
+    want.push((50, 0));
     assert_eq!(got, want);
     assert!(!gsp.has_rc_notify());
     assert_eq!(gsp.rc_notify_head, 0);
