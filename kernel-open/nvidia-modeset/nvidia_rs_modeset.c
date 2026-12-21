@@ -9055,6 +9055,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		u32 vp = ((m->vdisplay & 0x7fffU) << 16) | (m->hdisplay & 0x7fffU);
 		u32 pclk_hz = (m->pixel_clock_khz * 1000U) & 0x7ffffff8U;
 		u32 sor = 4U, sor_proto = 0, or_index = 4U, assign_st;
+		u32 prev_sor = 4U;
+		bool moved_sor = false;
 		u32 flip_wh = 0U, flip_storage = 0U;
 		int proto_rc, sv_rc;
 
@@ -9089,8 +9091,10 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		 * retain this head's bit after `hs->hw_sor` is updated. */
 		if ((hs->hw_active || hs->hw_detach_pending) &&
 		    hs->hw_sor < 4U && hs->hw_sor != sor) {
+			prev_sor = hs->hw_sor;
+			moved_sor = true;
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					0x200U + hs->hw_sor * 0x20U, 0U);
+					0x200U + prev_sor * 0x20U, 0U);
 		}
 
 		/* NV957D_SOR_SET_CONTROL(sor) */
@@ -9201,6 +9205,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_evo_wh = flip_wh;
 		hs->hw_evo_storage = flip_storage;
+		if (moved_sor && prev_sor < 32U)
+			dev->evo_sor_dpms_pending_mask |= BIT(prev_sor);
 		kms_evo_retry_pending_sor_dpms(dev, head);
 		return 0;
 	}
