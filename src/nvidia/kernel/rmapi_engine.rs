@@ -5273,10 +5273,20 @@ impl LiveEngine {
                     self.note(0x4d58_0b3a, self.rd32(0x41_8e24));
                     self.note(0x4d58_0b3b, self.rd32(0x41_8e28));
                     self.note(0x4d58_0b3c, self.rd32(0x40_0208));
-                    // Bring-up probe: PB0 method-target GR regs (0x12040/85/c4) — did FE run past method 1?
-                    self.note(0x4d58_0b4c, self.rd32(0x40_12085));
-                    self.note(0x4d58_0b4d, self.rd32(0x40_120c4));
-                    self.note(0x4d58_0b4e, self.rd32(0x40_12040));
+                    // Bring-up probe: RAMFC VEID words — PBDMA-stamped VEID vs promoted ctx.
+                    let loaded_inst = u64::from(self.rd32(0x2680) & 0x7fff_ffff) << 12;
+                    self.note(
+                        0x4d58_0bb0,
+                        self.pramin_read32(loaded_inst + 0x218) & 0x3f,
+                    );
+                    let watched_inst = u64::from(self.rd32(CCSR_BASE) & 0x0fff_ffff) << 12;
+                    self.note(0x4d58_0bb1, self.pramin_read32(watched_inst + 0x218) & 0x3f);
+                    // Bring-up probe: FE/GR exception status (create_golden reads
+                    // 0x40060c as FE/class error code).
+                    self.note(0x4d58_0ba0, self.rd32(0x40_060c));
+                    self.note(0x4d58_0ba1, self.rd32(0x40_0108));
+                    self.note(0x4d58_0ba2, self.rd32(0x40_0110));
+                    self.note(0x4d58_0ba3, self.rd32(0x40_9c18));
                     // Bring-up probe: one-shot dump of the legacy bundle CB (globals[0])
                     // — did the golden-activation sw_bundle_init stores land?
                     {
