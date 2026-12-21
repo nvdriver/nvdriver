@@ -5269,6 +5269,10 @@ impl LiveEngine {
                     // Bring-up probe: FE bundle/method pointers (load progress).
                     self.note(0x4d58_0b33, self.rd32(0x40_0200));
                     self.note(0x4d58_0b34, self.rd32(0x40_4488));
+                    // Bring-up probe: GPCCS/FECS exception + GPCCS scratch0 (ctxsw load state).
+                    self.note(0x4d58_0b35, self.rd32(0x41_a0d0));
+                    self.note(0x4d58_0b36, self.rd32(0x41_a040));
+                    self.note(0x4d58_0b37, self.rd32(0x40_90d0));
                     // Bring-up probe: same walk in the active UVM tree root (may differ
                     // from the channel PDB if two directories exist).
                     let tree_root = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
