@@ -1852,6 +1852,66 @@ impl LiveEngine {
     /// if rollback invalidation cannot be confirmed.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    /// Maxwell default-space single-page map into the UVM tree PD (the PD channels
+    /// actually walk). VOL=0 always: a VOL=1 sysmem PTE reads as non-resident to the
+    /// GPU MMU and faults (the Dec-21 GPFIFO stall). Mirrors `uvm_map_range`'s
+    /// Maxwell loop minus its `volatile = !is_video`.
+    fn map_default_v1_page(
+        &mut self,
+        pdb: u64,
+        va: u64,
+        phys: u64,
+        is_video: bool,
+        read_only: bool,
+        kind: u8,
+    ) -> bool {
+        let walk = match mmu_v1::walk_va(va, 16) {
+            Ok(w) => w,
+            Err(_) => return false,
+        };
+        let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+        let raw_pde = u64::from(self.pramin_read32(pde_addr))
+            | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+        let dec = mmu_v1::decode_pde_multi(raw_pde);
+        let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+            && dec.addr_small != 0
+        {
+            dec.addr_small
+        } else {
+            let Some(pt) = self.alloc_vram(0x2_0000, 0x1000) else {
+                return false;
+            };
+            self.pramin_zero(pt, 0x2_0000);
+            let mut next = dec;
+            next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
+            next.addr_small = pt;
+            next.vol_small = false;
+            self.pramin_write64(pde_addr, mmu_v1::encode_pde_multi(next));
+            pt
+        };
+        let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+            valid: true,
+            privilege: false,
+            read_only,
+            encrypted: false,
+            phys_addr: phys,
+            peer_id: 0,
+            volatile: false,
+            aperture: if is_video {
+                mmu_v1::PteAperture::VideoMemory
+            } else {
+                mmu_v1::PteAperture::SysMemCoh
+            },
+            lock: false,
+            kind,
+            comptagline: 0,
+            read_disable: false,
+            write_disable: false,
+        });
+        self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
+        true
+    }
+
     pub fn map_rm_default_sysmem_with_flags(
         &mut self,
         va_base: u64,
@@ -1863,6 +1923,36 @@ impl LiveEngine {
         restore_sparse: bool,
     ) -> Result<(), NvStatus> {
         let gpu_id = self.gpu_id;
+        // Maxwell: the channel PD is the UVM tree PD (v1 format); the v2
+        // rm-default PD below is invisible to channels. Map there instead.
+        if self.arch_mode.is_maxwell() {
+            let pdb = unsafe { crate::uvm_node::legacy_tree_root(gpu_id) };
+            if pdb != 0 {
+                self.note(0x4d58_0b40, (pdb >> 12) as u32);
+                for page in 0..page_count {
+                    let mut phys = 0u64;
+                    if unsafe {
+                        nv_rs_rmapi_os_page_dma(gpu_id, os_token, start_page + page, &mut phys)
+                    } != 0
+                    {
+                        return Err(status::NO_MEMORY);
+                    }
+                    if !self.map_default_v1_page(
+                        pdb,
+                        va_base + page * 0x1000,
+                        phys,
+                        false,
+                        read_only,
+                        0,
+                    ) {
+                        return Err(status::NO_MEMORY);
+                    }
+                }
+                self.flush_bus();
+                let _ = self.flush_tlb(pdb);
+                return Ok(());
+            }
+        }
         self.map_rm_default_ptes(
             va_base,
             page_count,
@@ -1963,6 +2053,33 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
         }
+        // Maxwell: default-space maps live in the UVM tree PD (see
+        // map_rm_default_sysmem_with_flags); clear them there.
+        if self.arch_mode.is_maxwell() {
+            let pdb = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
+            if pdb != 0 {
+                let pages = size.div_ceil(0x1000);
+                for page in 0..pages {
+                    let va = va_base + page * 0x1000;
+                    let Ok(walk) = mmu_v1::walk_va(va, 16) else {
+                        continue;
+                    };
+                    let pde_addr = pdb + u64::from(walk.pde_index) * 8;
+                    let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                        | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+                    let dec = mmu_v1::decode_pde_multi(raw_pde);
+                    if dec.addr_small != 0 {
+                        self.pramin_write64(
+                            dec.addr_small + u64::from(walk.small_pte_index) * 8,
+                            0,
+                        );
+                    }
+                }
+                self.flush_bus();
+                let _ = self.flush_tlb(pdb);
+                return status::OK;
+            }
+        }
         if self.rm_default_pdb == 0 {
             return status::OK;
         }
@@ -2038,6 +2155,28 @@ impl LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> Result<(), NvStatus> {
+        if self.arch_mode.is_maxwell() {
+            let pdb = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
+            if pdb != 0 {
+                self.note(0x4d58_0b41, (pdb >> 12) as u32);
+                let pages = size.div_ceil(0x1000);
+                for page in 0..pages {
+                    if !self.map_default_v1_page(
+                        pdb,
+                        va_base + page * 0x1000,
+                        vram_phys + page * 0x1000,
+                        true,
+                        read_only,
+                        pte_kind,
+                    ) {
+                        return Err(status::NO_MEMORY);
+                    }
+                }
+                self.flush_bus();
+                let _ = self.flush_tlb(pdb);
+                return Ok(());
+            }
+        }
         self.map_rm_default_ptes(
             va_base,
             size.div_ceil(0x1000),
