@@ -135,22 +135,37 @@ fn post_os_file_data(
 
 /// `_kgspRpcRCTriggered` (615.71.09+): CPU-RM writes the error notifier of each queued RC's channel and wakes the
 /// events of its error context DMA, oldest first. A record whose write found the notifier memory busy stays at the
-/// head for a later pass, with the TSG members it finished (they are not written or notified again); any other status
-/// completes it (traced: the record names no channel nvidia_rs holds, or a listener could not be woken after the
-/// write). Records stay in order: a later RC of the same channel must not be overwritten by an earlier one.
+/// head for a later pass, with the TSG members it finished (they are not written or notified again) and a listener
+/// failure of theirs; any other status completes it (traced: the record names no channel nvidia_rs holds, or a
+/// listener could not be woken after the write). Records stay in order: a later RC of the same channel must not be
+/// overwritten by an earlier one.
+///
+/// Whether the GPU's Xid lines may print now: stock writes the notifier before the Xid is reported, so the lines wait
+/// while the head record is busy, for a bounded time ([`crate::ga10x_gsp::RcNotify::holds_xids`]).
+#[must_use]
 fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
     gpu: u32,
     classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
-) {
+) -> bool {
     while let Some(mut rc) = g.peek_rc_notify() {
         let st = objs::rc_set_error_notifier(g, &mut rc, |g, client, err_ctxdma, err_ctxdma_id| {
             notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
         });
         if st == ST_BUSY_RETRY {
+            let hold = rc.holds_xids(crate::ga10x_gsp::now_ns());
+            if !hold {
+                trace(
+                    b"RC: error notifier still busy, Xid lines no longer wait for it (chid, type)\0",
+                    rc.chid,
+                    rc.except_type,
+                    0,
+                    0,
+                );
+            }
             g.keep_rc_notify(rc);
             schedule_events_later();
-            return;
+            return !hold;
         }
         g.pop_rc_notify();
         if st != 0 {
@@ -163,6 +178,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
             );
         }
     }
+    true
 }
 
 #[inline]
@@ -11529,8 +11545,9 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         let classes = unsafe { &(*(node as *mut Node)).classes };
         ga10x::each_active(|g| {
             let gpu = g.gpu_id;
-            write_rc_notifiers(g, gpu, classes);
-            g.log_gsp_xids(gpu);
+            if write_rc_notifiers(g, gpu, classes) {
+                g.log_gsp_xids(gpu);
+            }
         });
     }
     if still_waiting {
@@ -11670,8 +11687,9 @@ unsafe fn gpu_events(
                     }
                 }
             }
-            write_rc_notifiers(g, gpu, &node.classes);
-            g.log_gsp_xids(gpu);
+            if write_rc_notifiers(g, gpu, &node.classes) {
+                g.log_gsp_xids(gpu);
+            }
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
                 let awaken_win = g.ev.take_awaken_win();
                 let awaken_core = g.ev.take_awaken_core();

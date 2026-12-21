@@ -763,9 +763,28 @@ pub(crate) struct RcNotify {
     /// TSG scope: the highest `alloc_seq` a member may have, the last channel allocated before the record was queued
     /// (`u64::MAX` until a channel is allocated after it).
     pub tsg_limit: u64,
+    /// TSG scope: the first listener failure of a member an earlier pass finished; the record ends with it.
+    pub notify_err: u32,
+    /// When a write of the record first found the notifier memory busy (`0`: never), so the Xid lines wait for its
+    /// notifier only a bounded time ([`Self::holds_xids`]).
+    pub busy_since_ns: u64,
 }
 
 impl RcNotify {
+    /// A write of the record found the notifier memory busy at `now_ns`: whether the GPU's Xid lines still wait for
+    /// its notifier. Stock writes the notifier in `_kgspRpcRCTriggered`, before the Xid is reported, so the line
+    /// follows the notifier; a busy notifier (an overlapping DMA unmap) holds the lines from the first busy pass for
+    /// at most [`gsp_xid::EMPTY_LOG_HOLD_NS`], the bound the Xid queue already gives a report that waits for its RC,
+    /// so an unmap that stays busy cannot hold every later Xid of the GPU. After that the lines print before the
+    /// notifier is written, and the notifier follows when the memory is free.
+    pub(crate) fn holds_xids(&mut self, now_ns: u64) -> bool {
+        if self.busy_since_ns == 0 {
+            self.busy_since_ns = now_ns.max(1);
+            return true;
+        }
+        now_ns.saturating_sub(self.busy_since_ns) < gsp_xid::EMPTY_LOG_HOLD_NS
+    }
+
     /// The record names the channel with `chid` and instance block `inst`: by `chid`
     /// (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`), else by its instance block in video memory
     /// (`INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0, where nvidia_rs puts every channel's instance block).
@@ -2777,6 +2796,8 @@ impl Ga10xGsp {
                         instblk_aperture: rc.instblk_aperture.unwrap_or(0),
                         tsg_done: 0,
                         tsg_limit: u64::MAX,
+                        notify_err: 0,
+                        busy_since_ns: 0,
                     });
                 }
             }
@@ -6997,6 +7018,20 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
 }
 
 #[cfg(test)]
+/// A busy notifier holds the Xid lines from its first busy pass for at most `EMPTY_LOG_HOLD_NS`.
+#[test]
+fn a_busy_rc_notifier_holds_the_xid_lines_for_a_bounded_time() {
+    let mut rc = RcNotify::default();
+    assert!(rc.holds_xids(1_000));
+    assert_eq!(rc.busy_since_ns, 1_000);
+    assert!(rc.holds_xids(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS - 1));
+    assert!(!rc.holds_xids(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS));
+    // a clock at 0 still starts the hold
+    let mut rc = RcNotify::default();
+    assert!(rc.holds_xids(0));
+    assert_eq!(rc.busy_since_ns, 1);
+}
+
 #[test]
 fn rc_notify_keeps_every_record_in_order_until_popped_and_purges_by_channel() {
     use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;

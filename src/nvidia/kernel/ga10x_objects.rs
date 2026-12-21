@@ -2966,15 +2966,22 @@ fn set_error_notifier_with(
 /// Which TSG members [`write_error_notifiers`] still writes: those with `alloc_seq` above `done` (an earlier pass of
 /// the same RC already wrote and notified the others) and at most `limit` (a channel allocated later joined after
 /// the RC). It advances `done` past each member it finished, so a retry resumes at the member whose write failed.
+/// `notify_err` is the first listener failure of a member already finished: a retry does not notify that member
+/// again, and the record still ends with that status.
 #[derive(Clone, Copy)]
 pub(crate) struct TsgMembers {
     pub done: u64,
     pub limit: u64,
+    pub notify_err: u32,
 }
 
 impl TsgMembers {
     /// Every live member, as one call of the control does.
-    pub(crate) const ALL: Self = Self { done: 0, limit: u64::MAX };
+    pub(crate) const ALL: Self = Self {
+        done: 0,
+        limit: u64::MAX,
+        notify_err: 0,
+    };
 }
 
 /// `krcErrorSetNotifier_IMPL` on channel `c`: slot 0 of the error notifier of the channel, or of every live member
@@ -3002,7 +3009,6 @@ fn write_error_notifiers(
     if each_in_tsg && ch_tsg != 0 {
         // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
         // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
-        let mut notify_err = 0u32;
         loop {
             let prev_seq = members.done;
             let mut next: Option<(u64, usize)> = None;
@@ -3028,18 +3034,19 @@ fn write_error_notifiers(
             let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
             let st = write_slot(g, member, &rec);
             if st != 0 {
-                return if notify_err != 0 { notify_err } else { st };
+                return if members.notify_err != 0 { members.notify_err } else { st };
             }
             if member.err_ctxdma != 0 {
                 let notify_st = on_write(g, member.err_ctxdma, member.err_ctxdma_id);
-                if notify_st != 0 && notify_err == 0 {
-                    notify_err = notify_st;
+                if notify_st != 0 && members.notify_err == 0 {
+                    members.notify_err = notify_st;
                 }
             }
-            // written and its listeners notified: a retry of the same record resumes after it
+            // written and its listeners notified (or their failure kept in `notify_err`): a retry of the same record
+            // resumes after it
             members.done = seq;
         }
-        notify_err
+        members.notify_err
     } else {
         let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
         let st = write_slot(g, &g.objs.chan[c], &rec);
@@ -3083,7 +3090,8 @@ pub(crate) fn set_error_notifier(
 /// busy (an overlapping DMA unmap, `nv_rs_rmapi_os_kernel_write`), whatever else failed: the caller applies the
 /// record again later. For a TSG-scope record, `rc.tsg_done` then names the members already written and notified,
 /// and the retry resumes after them, so no listener is notified twice for one RC; `rc.tsg_limit` keeps out members
-/// allocated after the record was queued.
+/// allocated after the record was queued; `rc.notify_err` keeps a listener failure of a finished member, which the
+/// record returns once its writes are done.
 pub(crate) fn rc_set_error_notifier(
     g: &mut Ga10xGpu,
     rc: &mut crate::ga10x_gsp::RcNotify,
@@ -3108,6 +3116,7 @@ pub(crate) fn rc_set_error_notifier(
     let mut members = TsgMembers {
         done: rc.tsg_done,
         limit: rc.tsg_limit,
+        notify_err: rc.notify_err,
     };
     let st = write_error_notifiers(
         g,
@@ -3125,6 +3134,7 @@ pub(crate) fn rc_set_error_notifier(
         |g, err_ctxdma, err_ctxdma_id| on_write(g, client, err_ctxdma, err_ctxdma_id),
     );
     rc.tsg_done = members.done;
+    rc.notify_err = members.notify_err;
     if busy { ST_BUSY_RETRY } else { st }
 }
 
@@ -4295,8 +4305,21 @@ mod tests {
 
     /// A TSG-scope RC retried after a busy write resumes at the member that failed: the members already written are
     /// neither written nor notified again, and a channel allocated after the record was queued is not reached.
-    #[test]
-    fn a_retried_tsg_record_resumes_after_its_finished_members() {
+    /// Members A/B/C (`alloc_seq` 1/2/3) of one TSG with error context DMAs 0x2001/0x2002/0x2003; C joined after the
+    /// RC (limit 2). B's first write is busy, and A's listeners fail with `a_listener`. Two passes of the record: each
+    /// one's status and progress, then the members written and the context DMAs notified.
+    #[allow(clippy::type_complexity)]
+    fn retry_tsg_record(
+        a_listener: u32,
+    ) -> (
+        u32,
+        TsgMembers,
+        u32,
+        TsgMembers,
+        std::vec::Vec<u32>,
+        std::vec::Vec<u32>,
+    ) {
+        let mut out = None;
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             crate::ga10x::with_test_control_gpu(1, gsp, || {
                 let g = crate::ga10x::get(1).unwrap();
@@ -4306,7 +4329,6 @@ mod tests {
                 g.objs.tsg[0].handle = tsg;
                 g.objs.tsg[0].engine = 1;
                 g.objs.note_tsg_used(0);
-                // A and B were members when the RC was queued (limit 2); C joined afterwards
                 for (slot, handle, err_ctxdma, alloc_seq) in [
                     (0usize, 0xc36f_0001u32, 0x2001u32, 1u64),
                     (1, 0xc36f_0002, 0x2002, 2),
@@ -4323,7 +4345,11 @@ mod tests {
                     ch.alloc_seq = alloc_seq;
                     g.objs.note_chan_used(slot);
                 }
-                let mut members = TsgMembers { done: 0, limit: 2 };
+                let mut members = TsgMembers {
+                    done: 0,
+                    limit: 2,
+                    notify_err: 0,
+                };
                 let mut written = std::vec::Vec::new();
                 let mut notified = std::vec::Vec::new();
                 let mut busy_b = true;
@@ -4346,18 +4372,44 @@ mod tests {
                         },
                         |_, ctxdma, _| {
                             notified.push(ctxdma);
-                            0
+                            if ctxdma == 0x2001 { a_listener } else { 0 }
                         },
                     )
                 };
-                assert_eq!(pass(g, &mut members), ST_BUSY_RETRY);
-                assert_eq!(members.done, 1);
-                assert_eq!(pass(g, &mut members), 0);
-                assert_eq!(members.done, 2);
-                assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002]);
-                assert_eq!(notified, std::vec![0x2001, 0x2002]);
+                let first = pass(g, &mut members);
+                let after_first = members;
+                let second = pass(g, &mut members);
+                out = Some((first, after_first, second, members, written, notified));
             });
         });
+        out.unwrap()
+    }
+
+    #[test]
+    fn a_retried_tsg_record_resumes_after_its_finished_members() {
+        let (first, after_first, second, after_second, written, notified) = retry_tsg_record(0);
+        assert_eq!((first, after_first.done), (ST_BUSY_RETRY, 1));
+        assert_eq!((second, after_second.done), (0, 2));
+        assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002]);
+        assert_eq!(notified, std::vec![0x2001, 0x2002]);
+    }
+
+    /// A listener failure of a member finished before a busy write survives the retry: the member is not notified
+    /// again, and the record still ends with the failure.
+    #[test]
+    fn a_listener_failure_survives_a_busy_retry() {
+        let (first, after_first, second, after_second, written, notified) =
+            retry_tsg_record(ST_NO_MEMORY);
+        assert_eq!(
+            (first, after_first.done, after_first.notify_err),
+            (ST_NO_MEMORY, 1, ST_NO_MEMORY)
+        );
+        assert_eq!(
+            (second, after_second.done, after_second.notify_err),
+            (ST_NO_MEMORY, 2, ST_NO_MEMORY)
+        );
+        assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002]);
+        assert_eq!(notified, std::vec![0x2001, 0x2002]);
     }
 
     #[test]
