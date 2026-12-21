@@ -10715,7 +10715,7 @@ fn preempt_wait_loop(
     let mut elapsed = 0u32;
     loop {
         let v = read_preempt();
-        if v == u32::MAX {
+        if v == u32::MAX || (v >> 20) == 0xbad {
             return NvStatus(0x65);
         }
         if (v & (1 << 20)) == 0 {
@@ -11404,6 +11404,10 @@ impl Engine for LiveEngine {
         };
         target_pdb != 0
             && ((self.shared_globals_retained_in_default && target_pdb == self.rm_default_pdb)
+                || self
+                    .bound_gr_instances
+                    .iter()
+                    .any(|b| b.evict_pending && b.pde3 == target_pdb)
                 || self.tsg_gr_mappings.iter().any(|m| {
                     m.pde3 == target_pdb
                         && self
@@ -11925,28 +11929,51 @@ impl Engine for LiveEngine {
             ) {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
-                let sched = self.rd32(SCHED_DISABLE_REG);
-                self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+                let Ok(sched) = self.pci_read32_checked(SCHED_DISABLE_REG) else {
+                    return NvStatus(0x65);
+                };
+                if sched == u32::MAX || (sched >> 20) == 0xbad {
+                    return NvStatus(0x65);
+                }
+                if let Err(st) = self.pci_write32_checked(SCHED_DISABLE_REG, sched | rl_bit) {
+                    return st;
+                }
                 self.clear_pfifo_pbdma_intrs();
                 let held = self.hbm_sched_held() | self.torn_wfi_sched_held();
                 if (sched & rl_bit) == 0 && (self.torn_wfi_sched_held() & rl_bit) != 0 {
                     self.pending_runlist_reenable_mask |= rl_bit;
                 }
                 let clear = rl_bit & !held;
-                self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
-                self.flush_bus();
+                if self
+                    .pci_write32_checked(SCHED_DISABLE_REG, (sched | rl_bit) & !clear)
+                    .is_err()
+                    && (sched & rl_bit) == 0
+                    && clear != 0
+                {
+                    self.pending_runlist_reenable_mask |= rl_bit;
+                }
+                if let Err(st) = self.flush_bus_checked() {
+                    return st;
+                }
                 return status::OK;
             }
         }
-        self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+        if let Err(st) = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff)) {
+            return st;
+        }
         if wait {
             let st = preempt_wait_loop(
                 timeout_us,
-                || self.rd32(TSG_PREEMPT_REG),
+                || self.pci_read32_checked(TSG_PREEMPT_REG).unwrap_or(u32::MAX),
                 || unsafe { nv_rs_os_busy_us(1) },
             );
-            self.flush_bus();
-            return st;
+            if st != status::OK {
+                return st;
+            }
+            if let Err(flush_st) = self.flush_bus_checked() {
+                return flush_st;
+            }
+            return status::OK;
         }
         status::OK
     }
@@ -27925,5 +27952,65 @@ mod tests {
         let slot2 = batch2.get(0).expect("upgraded slot");
         assert_eq!(slot2.detail, 0);
         assert_eq!(slot2.warp_esr, 0x000d);
+    }
+
+    #[test]
+    fn has_retained_rm_gr_ctx_in_pdb_covers_pending_evict_without_mapping_record() {
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        let sibling_pdb = 0x20_0000;
+        assert!(!eng.has_retained_rm_gr_ctx_in_pdb(0x100, sibling_pdb));
+        assert!(eng
+            .bound_gr_instances
+            .push(BoundGrInstance {
+                group_id: 7,
+                channel: 3,
+                instance_addr: 0x30_0000,
+                instance_aperture: Aperture::Video,
+                pde3: sibling_pdb,
+                evict_pending: true,
+                wfi_cleared: false,
+                wfi_restored: false,
+                wfi_may_be_torn: false,
+                disable_confirmed: true,
+            })
+            .is_some());
+        assert!(eng.has_retained_rm_gr_ctx_in_pdb(0x100, sibling_pdb));
+        assert!(!eng.has_retained_rm_gr_ctx_in_pdb(0x100, sibling_pdb + 0x1000));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn evict_ctx_inner_refuses_wfi_clear_on_failed_tsg_preempt_write() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        let inst = Instance {
+            address: 0x40_0000,
+            aperture: Aperture::Video,
+        };
+        mock.with(|m| {
+            m.vram.insert(inst.address + 0x210, 0x1234_5678);
+            m.vram.insert(inst.address + 0x214, 0x0000_0001);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.fail_tsg_preempt_write = true;
+        });
+        let (st, torn, disable_confirmed) = eng.evict_ctx_inner(0x100, 5, 2, inst);
+        assert_ne!(st, status::OK);
+        assert!(!torn);
+        assert!(disable_confirmed);
+        // WFI words must remain untouched when TSG_PREEMPT write failed.
+        assert_eq!(
+            mock.with(|m| m.vram.get(&(inst.address + 0x210)).copied().unwrap_or(0)),
+            0x1234_5678
+        );
+        assert_eq!(
+            mock.with(|m| m.vram.get(&(inst.address + 0x214)).copied().unwrap_or(0)),
+            0x0000_0001
+        );
+        eng.clear_and_free();
     }
 }
