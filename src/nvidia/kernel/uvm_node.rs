@@ -142,7 +142,10 @@ pub(crate) fn debug_patch_pb0(gpu_id: u32) {
         None
     };
     let mut retry = false;
-    if let Some((token, page)) = find(0x2_0020_0000) {
+    // PB VA 0x2_0020_0000 sits just past the 2 MiB external range starting at the
+    // GPFIFO VA 0x2_0000_0000; locate via that slot + 512 pages (as the dump does).
+    if let Some((token, gpage)) = find(0x2_0000_0000) {
+        let page = gpage + 512;
         let w0 = debug_token_read(token, page, 0);
         let w8 = debug_token_read(token, page, 32);
         unsafe {
