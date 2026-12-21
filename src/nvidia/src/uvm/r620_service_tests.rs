@@ -1357,6 +1357,47 @@ fn a_buffer_flush_skips_every_entry_and_replays() {
     assert!(h.gpu.mem.iter().all(|e| e[7] >> 31 == 0));
 }
 
+/// A release flush that failed or could not run stays owed: the next pass flushes before it reads an entry, so no
+/// packet of the released instance block reaches a channel that reuses it, and while the flush fails the pass reads
+/// nothing and the flush stays owed.
+#[test]
+fn an_owed_release_flush_runs_before_the_pass_reads_an_entry() {
+    // the released channel's instance block, already registered again by a new channel
+    let mut h = Harness::new(16, vec![entry(KNOWN, PDB)]);
+    for i in 0..3 {
+        h.gpu
+            .report(pending(i, KNOWN, 0x1000 * u64::from(i + 1), WRITE), 0);
+    }
+    // the release could not flush (no channel to push the replay)
+    h.gpu.locked(|_, l| owe_flush(l, &mut h.st));
+    // the owed flush fails: the pass ends there, reads no entry, and the flush stays owed
+    h.gpu.fail_pushes = true;
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    assert_eq!((p.fetched, p.batches), (0, 0));
+    assert!(h.st.flush_owed);
+    assert_eq!(h.st.stats.errors, 1);
+    // the flush succeeds on the next pass: every stale entry skipped, one replay START, nothing cancelled
+    h.gpu.fail_pushes = false;
+    h.gpu.pushes.clear();
+    let p = h.pass();
+    assert_eq!(p.result, Ok(()));
+    assert!(!h.st.flush_owed);
+    assert_eq!(p.fetched, 0);
+    assert_eq!(h.gpu.get, 3);
+    assert_eq!(h.gpu.pushes, [Push::Replay(Replay::Start)]);
+    assert!(h.gpu.cancelled.is_empty());
+    // a failed release flush is owed too; a completed one clears it
+    h.gpu.fail_pushes = true;
+    let (st, w) = (&mut h.st, &mut *h.w);
+    assert!(h.gpu.locked(|g, l| buffer_flush(g, l, st, w)).is_err());
+    assert!(h.st.flush_owed);
+    h.gpu.fail_pushes = false;
+    let (st, w) = (&mut h.st, &mut *h.w);
+    h.gpu.locked(|g, l| buffer_flush(g, l, st, w)).unwrap();
+    assert!(!h.st.flush_owed);
+}
+
 /// A full buffer drops faults and sets OVERFLOW; the uTLBs keep them; the servicer's GET writes clear OVERFLOW and its
 /// replays bring the dropped faults back, so every fault ends cancelled.
 #[test]

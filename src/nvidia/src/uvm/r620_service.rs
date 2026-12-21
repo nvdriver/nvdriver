@@ -839,6 +839,10 @@ pub struct ServiceState {
     /// Mode 3 (managed plan S4a): faults are serviced through [`ServiceIo::service_fault`] before anything is
     /// cancelled; false: cancel-only (S3b).
     pub servicing: bool,
+    /// A channel's release flush ([`buffer_flush`]) failed or could not run: the buffer may still hold packets of its
+    /// instance block, which RM may give to another channel. The next [`service_pass`] does the flush before it reads
+    /// any entry, and reads none while it fails.
+    pub flush_owed: bool,
 }
 
 impl Stats {
@@ -875,6 +879,7 @@ impl ServiceState {
             prefetch_disabled_at_ns: 0,
             stats: Stats::ZERO,
             servicing: false,
+            flush_owed: false,
         }
     }
 
@@ -1498,14 +1503,24 @@ pub fn stop(io: &mut impl ServiceIo, _lock: &ServiceLock, st: &mut ServiceState)
 
 /// `uvm_gpu_replayable_buffer_flush` (uvm_gpu_replayable_faults.c:660-677) under the service lock: every entry up to
 /// PUT skipped and a replay START, as a channel's release does before RM may reuse its instance pointer
-/// (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066).
+/// (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066). Stock ignores a failure there; here a failed flush
+/// stays owed ([`ServiceState::flush_owed`]), so no packet of the released instance block is read before a flush
+/// completes.
 pub fn buffer_flush(
     io: &mut impl ServiceIo,
     _lock: &ServiceLock,
     st: &mut ServiceState,
     w: &mut Work,
 ) -> Result<(), ServiceError> {
-    flush(io, st, w, FlushMode::WaitUpdatePut, Replay::Start)
+    let r = flush(io, st, w, FlushMode::WaitUpdatePut, Replay::Start);
+    st.flush_owed = r.is_err();
+    r
+}
+
+/// A channel's release could not flush the buffer now (GSP-RM does not hold it, or no channel can push the replay):
+/// the flush stays owed to the next [`service_pass`] ([`ServiceState::flush_owed`]).
+pub fn owe_flush(_lock: &ServiceLock, st: &mut ServiceState) {
+    st.flush_owed = true;
 }
 
 /// `service_fault_batch_for_cancel` (uvm_gpu_replayable_faults.c:2138-2318) for the VA space rooted at `va`: the
@@ -1582,10 +1597,11 @@ fn cancel_precise_body(
 /// cancel-only, the prefetch filter adjusted, then either the precise cancel of the first fatal VA space or the
 /// BATCH_FLUSH policy's flush (CACHED_PUT, or UPDATE_PUT past [`REPLAY_UPDATE_PUT_RATIO`] percent duplicates) with a
 /// replay START; and at least one replay START per pass (:3098-3101). Errors end the pass (stock breaks out of the
-/// loop too); the replay at the end is still pushed.
+/// loop too); the replay at the end is still pushed. An owed release flush ([`ServiceState::flush_owed`]) runs before
+/// anything else; while it fails the pass reads no entry.
 pub fn service_pass(
     io: &mut impl ServiceIo,
-    _lock: &ServiceLock,
+    lock: &ServiceLock,
     st: &mut ServiceState,
     w: &mut Work,
     table: &[InstanceEntry],
@@ -1597,6 +1613,14 @@ pub fn service_pass(
         replays: 0,
         result: Ok(()),
     };
+    if st.flush_owed {
+        // a release flush that failed or could not run first: no entry is read while it still fails
+        if let Err(e) = buffer_flush(io, lock, st, w) {
+            st.stats.errors = st.stats.errors.saturating_add(1);
+            pass.result = Err(e);
+            return pass;
+        }
+    }
     if !st.ring.pending(io) {
         return pass;
     }

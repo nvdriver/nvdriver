@@ -609,13 +609,19 @@ pub(crate) fn va_space_gone(gpu_id: u32, va_space: u64) {
 }
 
 /// `uvm_gpu_replayable_buffer_flush` under the service lock, when GSP-RM writes the buffer and the UVM kernel channel
-/// can push the replay.
+/// can push the replay. Otherwise, or when it fails, the flush stays owed ([`rs::owe_flush`], [`rs::buffer_flush`]):
+/// the next poll pass does it before it reads an entry, so no packet of the released instance block reaches a channel
+/// that reuses it.
 fn flush_buffer(g: &mut Ga10xGpu, svc: *mut Service) {
+    let lock = ServiceLock::taken();
+    // SAFETY: the callers pass the GPU's non-null `svc`, its live `Service`, a heap allocation of its own (not borrowed
+    // through `g`); they run under the RM API node lock, which the poll worker and teardown also hold, so this borrow
+    // is unique.
+    let svc = unsafe { &mut *svc };
     if !g.uvm_r620.gsp_holds || !crate::uvm_kchan::ready(g) {
+        rs::owe_flush(&lock, &mut svc.st);
         return;
     }
-    let lock = ServiceLock::taken();
-    let svc = unsafe { &mut *svc };
     let flushed = rs::buffer_flush(
         &mut Hw {
             g,
@@ -628,7 +634,7 @@ fn flush_buffer(g: &mut Ga10xGpu, svc: *mut Service) {
     if let Err(e) = flushed {
         service_error(
             g,
-            b"uvm r620: buffer flush at a channel's release failed (kind 1 push 2 spin, errno)\0",
+            b"uvm r620: buffer flush at a channel's release failed, owed to the next pass (kind, errno)\0",
             e,
         );
     }
