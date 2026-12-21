@@ -5266,6 +5266,9 @@ impl LiveEngine {
                     self.note(0x4d58_0b30, self.rd32(0x40_0100));
                     self.note(0x4d58_0b31, self.rd32(0x40_4154));
                     self.note(0x4d58_0b32, self.rd32(0x40_4170));
+                    // Bring-up probe: FE bundle/method pointers (load progress).
+                    self.note(0x4d58_0b33, self.rd32(0x40_0200));
+                    self.note(0x4d58_0b34, self.rd32(0x40_4488));
                     // Bring-up probe: same walk in the active UVM tree root (may differ
                     // from the channel PDB if two directories exist).
                     let tree_root = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
