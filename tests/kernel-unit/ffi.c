@@ -452,7 +452,26 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_pci_info, void *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_read_vbios, void *, uint8_t *, size_t, size_t *)
 void nv_rs_gsp_log(void *, u32, u32, u32) {}
-UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
+static bool test_gr_reset_armed = false;
+static int test_gr_reset_rc = 0;
+static u32 test_gr_reset_calls = 0;
+void nv_rs_test_gr_reset_arm(bool armed, int rc)
+{
+    test_gr_reset_armed = armed;
+    test_gr_reset_rc = rc;
+    test_gr_reset_calls = 0;
+}
+u32 nv_rs_test_gr_reset_calls(void) { return test_gr_reset_calls; }
+int nv_rs_runtime_request_gr_reset(void *pci)
+{
+    (void)pci;
+    if (!test_gr_reset_armed) {
+        fprintf(stderr, "unexpected kernel call: nv_rs_runtime_request_gr_reset\n");
+        abort();
+    }
+    test_gr_reset_calls++;
+    return test_gr_reset_rc;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
