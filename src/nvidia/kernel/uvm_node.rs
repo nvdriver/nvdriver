@@ -145,6 +145,16 @@ pub(crate) fn debug_dump_channel(gpu_id: u32) {
             note(0x4d58_0610 + 2 * i as u32, w);
         }
     }
+    // Semaphore candidate page: PB0 tail carried 0x02a0fff0 — dump its page.
+    if let Some((stok, spage)) = find(0x02a0_f000) {
+        for i in 0..8u64 {
+            let w = debug_token_read(stok, spage, i * 8);
+            note(0x4d58_0700 + 2 * i as u32, w);
+        }
+        // scheduler: also the qword at the exact candidate offset 0xff0.
+        let w = debug_token_read(stok, spage, 0xff0);
+        note(0x4d58_0710, w);
+    }
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
