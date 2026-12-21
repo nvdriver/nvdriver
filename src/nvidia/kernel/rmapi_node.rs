@@ -3377,6 +3377,7 @@ pub(crate) unsafe fn activate_runtime(
             refresh_invalidated_ce_states(node);
         }
         let mut bios = None;
+        let mut vbios_power_limits: Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> = None;
         let mut gv100_reg: Option<([u8; 16], u32, bool)> = None;
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
@@ -3398,7 +3399,9 @@ pub(crate) unsafe fn activate_runtime(
             f.uuid = uuid;
             refresh_live_pdi_from_fuses(f, &try_rd);
             refresh_live_fb_geometry(f, &rd);
-            bios = read_vbios_facts(pci, gpu_id, f, rd, try_rd, true, None);
+            let (vbios, power_limits) = read_vbios_facts(pci, f, rd, try_rd, true, None);
+            bios = vbios;
+            vbios_power_limits = power_limits;
             f.thermal_event_regs =
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             refresh_live_pcie_link_caps(f, pci);
@@ -3417,6 +3420,12 @@ pub(crate) unsafe fn activate_runtime(
             {
                 let _ = deactivate_runtime(pci);
                 return Err(err);
+            }
+            // InfoROM retired-page installation is activation's last fallible step, so the
+            // runtime will start from here: publish the VBIOS power-policy envelope only now.
+            // A failed activation must not leave a changed power-limit slot or hwmon cap.
+            if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                apply_vbios_power_limits(f, gpu_id, vbios_power_limits);
             }
             let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
             let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
@@ -3446,9 +3455,12 @@ pub(crate) unsafe fn activate_runtime(
 }
 
 /// Reads VBIOS PROM facts into `facts`: BIOS version, P0 clocks, perf test spec, ECC gate,
-/// factory OC, voltage/PWM table, `PWR_POLICY` limits (also published to the per-GPU power
-/// limit slot), INA3221 configuration and chip SKU. Reads the chip's PROM first, then the
-/// ACPI `_ROM` fallback, and returns the BIOS version tuple for `publish_bios_version`.
+/// factory OC, voltage/PWM table, `PWR_POLICY` limits, INA3221 configuration and chip SKU.
+/// Reads the chip's PROM first, then the ACPI `_ROM` fallback, and returns the BIOS version
+/// tuple for `publish_bios_version` plus the `PWR_POLICY` limits for
+/// [`apply_vbios_power_limits`]. The read does not change `facts.vbios_pwr_limits`, the
+/// per-GPU power-limit slot or the published power cap: the caller publishes the limits, so
+/// the runtime path does it only after activation has passed its last fallible step.
 /// Both the GSP runtime and the pre-GSP legacy runtime call this so a GSP board carries the
 /// same VBIOS-derived limits and board facts as a legacy one.
 ///
@@ -3458,13 +3470,12 @@ pub(crate) unsafe fn activate_runtime(
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn read_vbios_facts(
     pci: *mut core::ffi::c_void,
-    gpu_id: u32,
     facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
     rd: impl Fn(u64) -> u32 + Copy,
     try_rd: impl Fn(u64) -> Option<u32> + Copy,
     perf_spec_without_bios_version: bool,
     mut thermal_device: Option<&mut Option<crate::nvdec_bringup::Storage>>,
-) -> Option<(u32, u8)> {
+) -> (Option<(u32, u8)>, Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits>) {
     unsafe {
         // A record from an earlier activation must not survive a failed read below.
         facts.perf_test_spec = None;
@@ -3676,18 +3687,30 @@ unsafe fn read_vbios_facts(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             }
         }
-        if let Some(limits) = vbios_pwr_limits {
-            facts.set_vbios_pwr_limits(limits);
-            set_gpu_vbios_power_limits(gpu_id, limits.min_mw, limits.default_mw, limits.max_mw);
-        } else {
-            facts.clear_vbios_pwr_limits();
-            clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
-        }
         // Set on every activation: an unreadable SKU must not keep the one an earlier
         // activation of this record read, so it falls back to "896".
         facts.vbios_chip_sku =
             nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
-        bios
+        (bios, vbios_pwr_limits)
+    }
+}
+
+/// Publishes the `PWR_POLICY` limits returned by [`read_vbios_facts`] into `facts` and the
+/// per-GPU power-limit slot (`set_gpu_vbios_power_limits`, which also republishes the effective
+/// power cap to RMAPI and hwmon when it changed); `None` clears both and reconciles the
+/// published cap with the board fallback.
+#[cfg(not(nv_rs_edu_guest))]
+fn apply_vbios_power_limits(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    gpu_id: u32,
+    limits: Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits>,
+) {
+    if let Some(limits) = limits {
+        facts.set_vbios_pwr_limits(limits);
+        set_gpu_vbios_power_limits(gpu_id, limits.min_mw, limits.default_mw, limits.max_mw);
+    } else {
+        facts.clear_vbios_pwr_limits();
+        clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
     }
 }
 
@@ -4099,16 +4122,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
-            // VBIOS facts (PROM then ACPI `_ROM`), including the power-limit slot.
-            bios = read_vbios_facts(
+            // VBIOS facts (PROM then ACPI `_ROM`). The legacy path publishes the power-policy
+            // envelope here, as it always did (before the InfoROM retired-page check below).
+            let (vbios, vbios_power_limits) = read_vbios_facts(
                 pci,
-                gpu_id,
                 facts,
                 rd,
                 try_rd,
                 false,
                 Some(&mut decoded_thermal_device),
             );
+            bios = vbios;
+            apply_vbios_power_limits(facts, gpu_id, vbios_power_limits);
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                 facts.gp100_inforom = None;
                 // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
@@ -11092,12 +11117,33 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
         max_mw: 260_000,
     };
     let try_rd = |addr: u64| -> Option<u32> { Some(rd(addr)) };
-    let bios = unsafe {
-        read_vbios_facts(core::ptr::null_mut(), gpu_id, &mut facts, rd, try_rd, true, None)
+    // An earlier envelope in the slot must survive the read itself: the reader returns the
+    // PWR_POLICY limits, and the caller publishes them with apply_vbios_power_limits.
+    let prior_limits = nv_rs_core::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 100_000,
+        default_mw: 200_000,
+        max_mw: 250_000,
+    };
+    set_gpu_vbios_power_limits(
+        gpu_id,
+        prior_limits.min_mw,
+        prior_limits.default_mw,
+        prior_limits.max_mw,
+    );
+    let (bios, power_limits) = unsafe {
+        read_vbios_facts(core::ptr::null_mut(), &mut facts, rd, try_rd, true, None)
     };
     assert_eq!(bios, Some((0x0102_0304, 0x02)));
     assert_eq!(facts.vbios_ecc_capable, Some(true));
     assert_eq!(facts.vbios_chip_sku, *b"1E3\0");
+    assert_eq!(power_limits, Some(expected_limits));
+    assert_eq!(facts.vbios_pwr_limits, None, "the read does not publish the envelope");
+    assert_eq!(
+        gpu_vbios_power_limits(gpu_id),
+        Some(prior_limits),
+        "the read does not change the power-limit slot"
+    );
+    apply_vbios_power_limits(&mut facts, gpu_id, power_limits);
     assert_eq!(facts.power_limit_mw, 260_000);
     assert_eq!(facts.vbios_pwr_limits, Some(expected_limits));
     assert_eq!(gpu_vbios_power_limits(gpu_id), Some(expected_limits));
@@ -11160,10 +11206,22 @@ fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
     let mut runtime_facts =
         nv_rs_core::rmapi::gpu::GpuFacts::new(0x1600_00a1, 0x1f82_10de, 0x0000_10de, 0xa1);
     runtime_facts.perf_test_spec = Some(stale);
-    let bios = unsafe {
+    // A prior envelope in the slot is neither replaced nor cleared by the read; the caller's
+    // apply clears it when the PROM has no PWR_POLICY.
+    let prior_limits = nv_rs_core::rmapi::nvml_ctrl::PwrLimits {
+        min_mw: 100_000,
+        default_mw: 200_000,
+        max_mw: 250_000,
+    };
+    set_gpu_vbios_power_limits(
+        0xec00_0f82,
+        prior_limits.min_mw,
+        prior_limits.default_mw,
+        prior_limits.max_mw,
+    );
+    let (bios, power_limits) = unsafe {
         read_vbios_facts(
             core::ptr::null_mut(),
-            0xec00_0f82,
             &mut runtime_facts,
             rd,
             try_rd,
@@ -11172,17 +11230,21 @@ fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
         )
     };
     assert_eq!(bios, None);
+    assert_eq!(power_limits, None);
     assert_eq!(runtime_facts.perf_test_spec, Some(expected));
+    assert_eq!(gpu_vbios_power_limits(0xec00_0f82), Some(prior_limits));
+    apply_vbios_power_limits(&mut runtime_facts, 0xec00_0f82, power_limits);
+    assert_eq!(gpu_vbios_power_limits(0xec00_0f82), None);
+    reset_gpu_power_limit_slot(0xec00_0f82);
 
     // Legacy activation keeps its version gate: an earlier record is cleared and no
     // spec is read when the PROM 'B' version is unavailable.
     let mut legacy_facts =
         nv_rs_core::rmapi::gpu::GpuFacts::new(0x1600_00a1, 0x1f82_10de, 0x0000_10de, 0xa1);
     legacy_facts.perf_test_spec = Some(stale);
-    let bios = unsafe {
+    let (bios, _) = unsafe {
         read_vbios_facts(
             core::ptr::null_mut(),
-            0xec00_0f83,
             &mut legacy_facts,
             rd,
             try_rd,
