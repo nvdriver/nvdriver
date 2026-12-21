@@ -19952,9 +19952,15 @@ mod tests {
         let owner = KERNEL_MODESET_OWNER;
         let cmd = 0x2080_e0afu32;
         let want_params: std::vec::Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
-        let mut reply = std::vec![0u8; H];
+        // Complete error reply: header plus a distinct 12-byte body. A regression that copied
+        // complete error bodies into the caller's parameters would change want_params.
+        let mut reply = std::vec![0u8; H + 12];
         wr(&mut reply, 8, cmd);
         wr(&mut reply, 12, GSP_NOT_SUPPORTED.0);
+        for (i, b) in reply[H..].iter_mut().enumerate() {
+            *b = 0xa0 + i as u8;
+        }
+        let want_reply_body = reply[H..].to_vec();
 
         let mut top = [0u8; 32];
         wr(&mut top, 0, client);
@@ -20030,7 +20036,11 @@ mod tests {
             GSP_NOT_SUPPORTED.0,
             "GSP-RM NOT_SUPPORTED must not be replaced by the pre-GSP INVALID_STATE"
         );
-        assert_eq!(got_params, want_params, "refused request left untouched");
+        assert_eq!(
+            got_params, want_params,
+            "refused request left untouched (error body {:?} must not be copied back)",
+            want_reply_body
+        );
         assert!(cache_kept, "a definite rejection leaves cached 0x2080_a026 in place");
         let mut sent = sent0;
         sent.extend_from_slice(&sent1);
