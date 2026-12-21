@@ -38,13 +38,15 @@ moving.
   max 72 °C.
 - nvdriver, default options (`disable_cuda_p2=0`): first open now logs
   `ga10x: gsp_tu10x.bin: .fwimage bytes, ... 1d0eea0 1d0f f 1000` (log-label fix), FWSEC-FRTS `0 0`,
-  booter-load `1 0 0 840000`, GSP-RM up **503 ms**, result 0. `nvidia-smi -L` lists the Quadro RTX 6000;
+  booter-load `1 0 0 840000`, GSP-RM up **1283 ms** (`503` in the hexadecimal log line, i.e. `0x503`),
+  result 0. `nvidia-smi -L` lists the Quadro RTX 6000;
   `nvidia-smi -q` reports `GSP Firmware Version 580.178.04`, 24576 MiB FB, 256 MiB BAR1, ECC disabled,
   Temperature 35 °C, Instantaneous Power Draw 67.35 W, Fan 97 %, valid max clocks and no `Invalid Argument`
   fields (**0 `Invalid Argument`, 68 `: N/A`** — the same count as stock 580). `-pm 1` + `-pl 220` then
   showed Current/Requested Power Limit 220 W, and `nvmlDeviceSetFanSpeed_v2` works under nvdriver with 580
   userspace (fan ramps to 98 %, slow under 580). The 620-userspace-only `0x1f` size-reject controls
-  (`0x2080a613`, `0x2080853a`, `0x2080a647`) are gone. During the `-L`/`-q` enumeration 10 non-fatal
+  (`0x2080a613`, `0x2080853a`) are gone, and `0x2080a647` (status `0x56`, not a size reject) is gone too.
+  During the `-L`/`-q` enumeration 10 non-fatal
   `rt RM_CONTROL` lines are still logged: `0x2080014b` status `0x57` ×4, `0x20801357` `0x56` ×2,
   `0x208f1105` `0x56`, `0x90e70113` `0x55`, `0x20808546` `0x56` ×2 (object-not-found / not-supported /
   not-ready); the `-q` output is complete and shows no `Invalid Argument`, so these are optional-query status
