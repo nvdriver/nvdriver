@@ -401,6 +401,11 @@ pub trait Engine {
         true
     }
 
+    /// True while `gpu` holds an active RM-managed TSG GR context slot for `group`.
+    fn has_active_rm_gr_ctx(&self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
+
     /// True while `gpu` holds an active or unconfirmed-retired RM GR context
     /// mapped into hardware page directory `space_pdb` (`0` = `rm_default_pdb`).
     fn has_retained_rm_gr_ctx_in_pdb(&self, _gpu: u32, _space_pdb: u64) -> bool {
@@ -3716,8 +3721,9 @@ impl<A: RmAlloc> Table<A> {
             rm_managed_gr = !external_space;
             let first_rm_in_group =
                 !external_space && !self.has_group_rm_gr_object(request.client, ch_group);
-            let release_on_rollback =
-                first_in_group && !self.has_retiring_group_member(ch_gpu, group.id);
+            let had_rm_gr_ctx = first_rm_in_group && engine.has_active_rm_gr_ctx(ch_gpu, group.id);
+            let release_on_rollback = (first_in_group || (first_rm_in_group && !had_rm_gr_ctx))
+                && !self.has_retiring_group_member(ch_gpu, group.id);
             let primary = GrObject {
                 group: group.id,
                 channel: ch_id,

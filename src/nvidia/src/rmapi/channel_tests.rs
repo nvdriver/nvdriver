@@ -72,6 +72,7 @@ pub(super) struct RecordingEngine {
     retained_gr_pdbs: Vec<u64>,
     rm_bound_channels: Vec<(u32, u32)>,
     rm_active_groups: Vec<u32>,
+    fail_gr_alloc_channel: Option<u32>,
     allow_vram_dma_map: bool,
     can_recover_retained_gr: bool,
     instances: u64,
@@ -113,6 +114,7 @@ impl Default for RecordingEngine {
             retained_gr_pdbs: Vec::new(),
             rm_bound_channels: Vec::new(),
             rm_active_groups: Vec::new(),
+            fail_gr_alloc_channel: None,
             allow_vram_dma_map: false,
             can_recover_retained_gr: false,
             instances: 0,
@@ -284,6 +286,9 @@ impl Engine for RecordingEngine {
     fn group_id_available(&self, _: u32, group: u32) -> bool {
         !self.quarantined_groups.contains(&group)
     }
+    fn has_active_rm_gr_ctx(&self, _: u32, group: u32) -> bool {
+        self.rm_active_groups.contains(&group)
+    }
     fn has_retained_rm_gr_ctx_in_pdb(&self, _: u32, space_pdb: u64) -> bool {
         self.retained_gr_pdbs.contains(&space_pdb)
             || (space_pdb == 0 && self.default_pdb.is_some() && !self.rm_active_groups.is_empty())
@@ -438,7 +443,11 @@ impl Engine for RecordingEngine {
             u8::from(object.external_space),
             u8::from(object.first_in_group)
         ));
-        let st = self.result("gr-alloc");
+        let st = if self.fail_gr_alloc_channel == Some(object.channel) {
+            status::INVALID_STATE
+        } else {
+            self.result("gr-alloc")
+        };
         if st == status::OK && !object.external_space {
             if !self.rm_active_groups.contains(&object.group) {
                 self.rm_active_groups.push(object.group);
@@ -8047,6 +8056,127 @@ fn retiring_sibling_holds_rm_gr_ctx_until_runlist_recovery() {
         .recover_retired_channels(&mut world.engine, GPU);
     assert!(world.engine.rm_bound_channels.is_empty());
     assert!(!world.engine.rm_active_groups.contains(&gid));
+}
+
+#[test]
+fn mixed_tsg_failed_first_rm_gr_alloc_releases_newly_created_context_on_sibling_failure() {
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    let rm_space = 0x5c00_0501;
+    let mixed_tsg = 0x5c00_0502;
+    let sh_rm_a = 0x5c00_0503;
+    let sh_ext_b = 0x5c00_0504;
+    let sh_rm_c = 0x5c00_0505;
+    let ch_rm_a = 0x5c00_0506;
+    let ch_ext = 0x5c00_0507;
+    let ch_rm_b = 0x5c00_0508;
+    let obj_ext = 0x5c00_0509;
+    let obj_rm = 0x5c00_050a;
+    let mut space_params = [0u8; 56];
+    space_params[40..48].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+    assert_eq!(
+        world
+            .alloc(DEVICE, rm_space, vaspace::CLASS_VASPACE, &space_params)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                mixed_tsg,
+                channel::CLASS_GROUP,
+                &group_params(0, 0, 1)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                mixed_tsg,
+                sh_rm_a,
+                channel::CLASS_SHARE,
+                &share_params(rm_space, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                mixed_tsg,
+                sh_ext_b,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                mixed_tsg,
+                sh_rm_c,
+                channel::CLASS_SHARE,
+                &share_params(rm_space, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(mixed_tsg, ch_rm_a, &ChannelParams::workload(0, 0, sh_rm_a))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(mixed_tsg, ch_ext, &ChannelParams::workload(1, 0, sh_ext_b))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(mixed_tsg, ch_rm_b, &ChannelParams::workload(2, 0, sh_rm_c))
+            .0,
+        0
+    );
+    // External GR object is already present in the mixed TSG, but no RM GR context exists yet.
+    assert_eq!(
+        world.alloc(ch_ext, obj_ext, channel::CLASS_3D_VOLTA, &[]).0,
+        0
+    );
+    let gid = world
+        .node
+        .classes
+        .channels
+        .group(world.client, mixed_tsg)
+        .unwrap()
+        .id;
+    assert!(!world.engine.rm_active_groups.contains(&gid));
+
+    // First RM GR alloc succeeds on primary ch_rm_a (creating the RM GR context), then fails
+    // on sibling ch_rm_b: rollback must unbind ch_rm_a AND release the newly created RM GR ctx.
+    world.engine.fail_gr_alloc_channel = Some(
+        world
+            .node
+            .classes
+            .channels
+            .channel(world.client, ch_rm_b)
+            .unwrap()
+            .id,
+    );
+    assert_ne!(
+        world.alloc(ch_rm_a, obj_rm, channel::CLASS_3D_VOLTA, &[]).0,
+        0
+    );
+    world.engine.fail_gr_alloc_channel = None;
+    assert!(world.engine.rm_bound_channels.is_empty());
+    assert!(
+        !world.engine.rm_active_groups.contains(&gid),
+        "failed first RM GR allocation in mixed TSG leaked newly created RM GR context"
+    );
 }
 
 #[test]

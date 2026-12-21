@@ -2858,7 +2858,17 @@ pub(crate) unsafe fn stop_channel_context_by_uvm_pin(
         if let Some((client, handle, _)) =
             node.classes.channels.live_channel_handles_by_uvm_pin(retained)
         {
-            return stop_channel_context(client, handle, immediate);
+            if stop_channel_context(client, handle, immediate) != ChannelStop::Stopped {
+                return ChannelStop::Unconfirmed;
+            }
+            if (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).has_pending_gr_evict_for_instance(
+                pin.gpu,
+                pin.address,
+                &node.classes.channels,
+            ) {
+                return ChannelStop::Unconfirmed;
+            }
+            return ChannelStop::Stopped;
         }
         if let Some((gpu, runlist, _, _, _)) =
             node.classes.channels.retiring_channel_by_uvm_pin_full(retained)

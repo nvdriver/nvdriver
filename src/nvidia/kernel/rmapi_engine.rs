@@ -1315,6 +1315,7 @@ pub struct BoundGrInstance {
     pub channel: u32,
     pub instance_addr: u64,
     pub instance_aperture: Aperture,
+    pub pde3: u64,
     pub evict_pending: bool,
     pub wfi_cleared: bool,
     pub wfi_restored: bool,
@@ -7788,32 +7789,53 @@ impl LiveEngine {
                 b.instance_addr,
             )
         };
-        let is_wfi_done = |b: &BoundGrInstance, gpu_id: u32| -> bool {
-            if has_surviving_gr(b, gpu_id) {
+        let can_restore_wfi = |b: &BoundGrInstance, gpu_id: u32, mappings: &[TsgGrMapping]| -> bool {
+            has_surviving_gr(b, gpu_id)
+                && (b.pde3 == 0
+                    || mappings.iter().any(|m| {
+                        m.group_id == group_id && m.pde3 == b.pde3 && !m.rollback_unmap_pending
+                    }))
+        };
+        let is_wfi_done = |b: &BoundGrInstance, gpu_id: u32, mappings: &[TsgGrMapping]| -> bool {
+            if can_restore_wfi(b, gpu_id, mappings) {
                 b.wfi_restored
             } else {
                 b.wfi_cleared
             }
         };
+        let waiting_for_rollback_unmap =
+            |b: &BoundGrInstance, gpu_id: u32, mappings: &[TsgGrMapping]| -> bool {
+                has_surviving_gr(b, gpu_id)
+                    && !can_restore_wfi(b, gpu_id, mappings)
+                    && b.wfi_cleared
+                    && !b.wfi_may_be_torn
+            };
         // First retry CCSR enable restoration for any records whose WFI clear or surviving-GR
         // binding restore + flush already succeeded on an earlier pass, settling each record
         // once its enable state is confirmed.
         let mut idx = 0;
         while idx < self.bound_gr_instances.len() {
             let b = self.bound_gr_instances.as_slice()[idx];
+            let restore_ok = can_restore_wfi(&b, self.gpu_id, self.tsg_gr_mappings.as_slice());
             if b.group_id == group_id
                 && b.evict_pending
                 && !b.wfi_may_be_torn
-                && is_wfi_done(&b, self.gpu_id)
+                && is_wfi_done(&b, self.gpu_id, self.tsg_gr_mappings.as_slice())
             {
-                if !should_reenable(&b, self.gpu_id) || self.enable_channel_checked(b.channel) {
-                    if has_surviving_gr(&b, self.gpu_id) {
+                let needs_reenable = should_reenable(&b, self.gpu_id)
+                    && (!has_surviving_gr(&b, self.gpu_id) || restore_ok);
+                if !needs_reenable || self.enable_channel_checked(b.channel) {
+                    if restore_ok {
                         let slot = &mut self.bound_gr_instances.as_mut_slice()[idx];
                         slot.evict_pending = false;
                         slot.wfi_cleared = false;
                         slot.wfi_restored = false;
                         slot.wfi_may_be_torn = false;
                         slot.disable_confirmed = false;
+                        idx += 1;
+                    } else if has_surviving_gr(&b, self.gpu_id) {
+                        // Distinct-PDB sibling whose MAIN mapping is pending rollback:
+                        // keep disabled with cleared WFI until mapping recovery finishes.
                         idx += 1;
                     } else {
                         let last = self.bound_gr_instances.len() - 1;
@@ -7825,20 +7847,25 @@ impl LiveEngine {
             }
             idx += 1;
         }
-        let needs_wfi_op = self
-            .bound_gr_instances
-            .iter()
-            .any(|b| b.group_id == group_id && b.evict_pending && !is_wfi_done(b, self.gpu_id));
+        let needs_wfi_op = self.bound_gr_instances.iter().any(|b| {
+            b.group_id == group_id
+                && b.evict_pending
+                && !is_wfi_done(b, self.gpu_id, self.tsg_gr_mappings.as_slice())
+        });
         if !needs_wfi_op {
-            return !self
-                .bound_gr_instances
-                .iter()
-                .any(|b| b.group_id == group_id && b.evict_pending);
+            return !self.bound_gr_instances.iter().any(|b| {
+                b.group_id == group_id
+                    && b.evict_pending
+                    && !waiting_for_rollback_unmap(b, self.gpu_id, self.tsg_gr_mappings.as_slice())
+            });
         }
         let b_len = self.bound_gr_instances.len();
         for i in 0..b_len {
             let b = self.bound_gr_instances.as_slice()[i];
-            if b.group_id == group_id && b.evict_pending && !is_wfi_done(&b, self.gpu_id) {
+            if b.group_id == group_id
+                && b.evict_pending
+                && !is_wfi_done(&b, self.gpu_id, self.tsg_gr_mappings.as_slice())
+            {
                 let dis_ok = if owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr)
                 {
                     self.disable_channel_checked(b.channel)
@@ -7853,9 +7880,11 @@ impl LiveEngine {
                 let b = self.bound_gr_instances.as_slice()[i];
                 if b.group_id == group_id
                     && b.evict_pending
-                    && !is_wfi_done(&b, self.gpu_id)
+                    && !is_wfi_done(&b, self.gpu_id, self.tsg_gr_mappings.as_slice())
                     && !b.wfi_may_be_torn
                     && should_reenable(&b, self.gpu_id)
+                    && (!has_surviving_gr(&b, self.gpu_id)
+                        || can_restore_wfi(&b, self.gpu_id, self.tsg_gr_mappings.as_slice()))
                     && self.enable_channel_checked(b.channel)
                 {
                     self.bound_gr_instances.as_mut_slice()[i].disable_confirmed = false;
@@ -7873,7 +7902,10 @@ impl LiveEngine {
         let mut any_written = false;
         for i in 0..b_len {
             let b = self.bound_gr_instances.as_slice()[i];
-            if b.group_id == group_id && b.evict_pending && !is_wfi_done(&b, self.gpu_id) {
+            if b.group_id == group_id
+                && b.evict_pending
+                && !is_wfi_done(&b, self.gpu_id, self.tsg_gr_mappings.as_slice())
+            {
                 if !b.disable_confirmed
                     && owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr)
                 {
@@ -7881,7 +7913,7 @@ impl LiveEngine {
                     self.bound_gr_instances.as_mut_slice()[i].disable_confirmed = dis_ok;
                 }
                 self.bound_gr_instances.as_mut_slice()[i].wfi_may_be_torn = true;
-                if has_surviving_gr(&b, self.gpu_id) {
+                if can_restore_wfi(&b, self.gpu_id, self.tsg_gr_mappings.as_slice()) {
                     let restored = group_restore_va.is_some_and(|ctx_va| {
                         let lo = ((ctx_va as u32) & !0xfff) | 0x4;
                         let hi = ((ctx_va >> 32) as u32) & 0xff;
@@ -7923,16 +7955,24 @@ impl LiveEngine {
             let mut i = 0;
             while i < self.bound_gr_instances.len() {
                 let b = self.bound_gr_instances.as_slice()[i];
-                if b.group_id == group_id && b.evict_pending && is_wfi_done(&b, self.gpu_id) {
+                let restore_ok = can_restore_wfi(&b, self.gpu_id, self.tsg_gr_mappings.as_slice());
+                if b.group_id == group_id
+                    && b.evict_pending
+                    && is_wfi_done(&b, self.gpu_id, self.tsg_gr_mappings.as_slice())
+                {
                     self.bound_gr_instances.as_mut_slice()[i].wfi_may_be_torn = false;
-                    if !should_reenable(&b, self.gpu_id) || self.enable_channel_checked(b.channel) {
-                        if has_surviving_gr(&b, self.gpu_id) {
+                    let needs_reenable = should_reenable(&b, self.gpu_id)
+                        && (!has_surviving_gr(&b, self.gpu_id) || restore_ok);
+                    if !needs_reenable || self.enable_channel_checked(b.channel) {
+                        if restore_ok {
                             let slot = &mut self.bound_gr_instances.as_mut_slice()[i];
                             slot.evict_pending = false;
                             slot.wfi_cleared = false;
                             slot.wfi_restored = false;
                             slot.wfi_may_be_torn = false;
                             slot.disable_confirmed = false;
+                            i += 1;
+                        } else if has_surviving_gr(&b, self.gpu_id) {
                             i += 1;
                         } else {
                             let last = self.bound_gr_instances.len() - 1;
@@ -7957,10 +7997,11 @@ impl LiveEngine {
             }
         }
         self.reenable_runlist(0, we_disabled);
-        !self
-            .bound_gr_instances
-            .iter()
-            .any(|b| b.group_id == group_id && b.evict_pending)
+        !self.bound_gr_instances.iter().any(|b| {
+            b.group_id == group_id
+                && b.evict_pending
+                && !waiting_for_rollback_unmap(b, self.gpu_id, self.tsg_gr_mappings.as_slice())
+        })
     }
 
     #[inline(never)]
@@ -8402,6 +8443,7 @@ impl LiveEngine {
                             && b.instance_aperture == object.instance.aperture
                         {
                             b.group_id = object.group;
+                            b.pde3 = pde3;
                             b.evict_pending = true;
                             b.wfi_cleared = false;
                             b.wfi_restored = false;
@@ -8415,6 +8457,7 @@ impl LiveEngine {
                         channel: object.channel,
                         instance_addr: object.instance.address,
                         instance_aperture: object.instance.aperture,
+                        pde3,
                         evict_pending: true,
                         wfi_cleared: false,
                         wfi_restored: false,
@@ -8434,6 +8477,7 @@ impl LiveEngine {
                     && b.instance_aperture == object.instance.aperture
                 {
                     b.group_id = object.group;
+                    b.pde3 = pde3;
                     b.evict_pending = false;
                     b.wfi_cleared = false;
                     b.wfi_restored = false;
@@ -8447,6 +8491,7 @@ impl LiveEngine {
                 channel: object.channel,
                 instance_addr: object.instance.address,
                 instance_aperture: object.instance.aperture,
+                pde3,
                 evict_pending: false,
                 wfi_cleared: false,
                 wfi_restored: false,
@@ -8952,7 +8997,7 @@ impl LiveEngine {
             self.clear_and_free();
         } else {
             self.clear_runtime_vecs_preserving_unconfirmed(
-                gr_idle_clean,
+                quiesced,
                 runlist_clean,
                 quiesced && bar2_method_bufs_clean,
             );
@@ -8966,7 +9011,7 @@ impl LiveEngine {
             }
         };
         self.active = false;
-        if gr_idle_clean {
+        if quiesced {
             self.gr_ctx_vram = 0;
             self.gr_golden_ready = false;
             self.shared_globals_retained_in_default = false;
@@ -11200,6 +11245,12 @@ impl Engine for LiveEngine {
             .any(|b| b.group_id == group && b.evict_pending)
     }
 
+    fn has_active_rm_gr_ctx(&self, _gpu: u32, group: u32) -> bool {
+        self.tsg_gr_ctxs
+            .iter()
+            .any(|s| s.active && s.group_id == group)
+    }
+
     fn has_retained_rm_gr_ctx_in_pdb(&self, _gpu: u32, space_pdb: u64) -> bool {
         let target_pdb = if space_pdb != 0 {
             space_pdb
@@ -11207,13 +11258,14 @@ impl Engine for LiveEngine {
             self.rm_default_pdb
         };
         target_pdb != 0
-            && self.tsg_gr_mappings.iter().any(|m| {
-                m.pde3 == target_pdb
-                    && self
-                        .tsg_gr_ctxs
-                        .iter()
-                        .any(|s| s.active && s.group_id == m.group_id)
-            })
+            && ((self.shared_globals_retained_in_default && target_pdb == self.rm_default_pdb)
+                || self.tsg_gr_mappings.iter().any(|m| {
+                    m.pde3 == target_pdb
+                        && self
+                            .tsg_gr_ctxs
+                            .iter()
+                            .any(|s| s.active && s.group_id == m.group_id)
+                }))
     }
 
     fn release_group_rm_gr_ctx(&mut self, _gpu: u32, group: u32, channels: &dyn RunlistOwner) {
@@ -14306,6 +14358,11 @@ impl Engine for LiveEnginePool {
     fn group_id_available(&self, gpu: u32, group: u32) -> bool {
         self.by_gpu(gpu)
             .is_none_or(|engine| engine.group_id_available(gpu, group))
+    }
+
+    fn has_active_rm_gr_ctx(&self, gpu: u32, group: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|engine| engine.has_active_rm_gr_ctx(gpu, group))
     }
 
     fn has_retained_rm_gr_ctx_in_pdb(&self, gpu: u32, space_pdb: u64) -> bool {
@@ -26322,6 +26379,17 @@ mod tests {
             assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&EnabledChannelOwner)));
             assert!(eng.group_id_available(gpu_id, 3));
             assert!(!eng.has_retained_rm_gr_ctx_in_pdb(gpu_id, 0));
+
+            // Retained default-root shared globals (`shared_globals_retained_in_default == true`)
+            // must also keep `has_retained_rm_gr_ctx_in_pdb` true for the default PDB even after
+            // `tsg_gr_mappings` is empty, so fixed DMA maps cannot overwrite shared slot-0 PTEs.
+            eng.shared_globals_retained_in_default = true;
+            assert!(eng.has_retained_rm_gr_ctx_in_pdb(gpu_id, 0));
+            assert!(eng.has_retained_rm_gr_ctx_in_pdb(gpu_id, pde3));
+            assert!(!eng.has_retained_rm_gr_ctx_in_pdb(gpu_id, pde3 + 0x1000));
+            eng.shared_globals_retained_in_default = false;
+            assert!(!eng.has_retained_rm_gr_ctx_in_pdb(gpu_id, 0));
+
             for va in [GOLDEN_BUNDLE_CB_VA, GOLDEN_PAGEPOOL_VA, ctx_va] {
                 if let Some(leaf) = eng.walk_v2_pte4k_checked(pde3, va).unwrap() {
                     assert_eq!(
@@ -26653,6 +26721,7 @@ mod tests {
                 channel: ch2_id,
                 instance_addr: pin_info.address,
                 instance_aperture: Aperture::Video,
+                pde3: 0,
                 evict_pending: true,
                 wfi_cleared: false,
                 wfi_restored: false,
@@ -26698,6 +26767,42 @@ mod tests {
             !m.ccsr_disables.contains(&ccsr_ch2_ctrl) && !m.ccsr_unbinds.contains(&ccsr_ch2_bind)
         }));
         unsafe { crate::rmapi_node::uvm_unpin_channel(retained) };
+
+        // Live-channel pin over a parked/inactive engine with pending GR eviction must ALSO
+        // return `ChannelStop::Unconfirmed` (not bypass the pending-eviction check via the
+        // live-channel branch of `stop_channel_context_by_uvm_pin`).
+        let ch2_info = unsafe { (*rm.node).classes.channels.channel_info(client2, ch2).unwrap() };
+        let retained_live = unsafe {
+            crate::rmapi_node::uvm_pin_native_channel(client2, ch2).expect("pin live ch2")
+        };
+        unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            let _ = eng.bound_gr_instances.push(BoundGrInstance {
+                group_id: 98,
+                channel: ch2_info.id,
+                instance_addr: ch2_info.instance.address,
+                instance_aperture: ch2_info.instance.aperture,
+                pde3: 0,
+                evict_pending: true,
+                wfi_cleared: false,
+                wfi_restored: false,
+                wfi_may_be_torn: true,
+                disable_confirmed: true,
+            });
+            eng.active = false;
+        }
+        assert_eq!(
+            unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained_live, true) },
+            ChannelStop::Unconfirmed
+        );
+        unsafe {
+            (*fixture.pool).engines[0].active = true;
+        }
+        assert_eq!(
+            unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained_live, true) },
+            ChannelStop::Stopped
+        );
+        unsafe { crate::rmapi_node::uvm_unpin_channel(retained_live) };
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
