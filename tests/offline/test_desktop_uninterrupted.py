@@ -1,7 +1,7 @@
 """tools/desktop_release.sh: nv_rs_publish replaces a file in one rename, and after nv_rs_finish_uninterrupted the
 script runs to its end through Ctrl+C, SIGTERM, a closed terminal, a reader that went away or stalled, and a log that
-stops taking writes, with its output in a log of its own that is shown when it ends; a log that cannot be created
-stops the script before it changes anything."""
+stops taking writes, with its output in a bounded log of its own that is shown when it ends (and said to be incomplete
+when it is); a log that cannot be created stops the script before it changes anything."""
 import os
 from pathlib import Path
 import shlex
@@ -115,17 +115,23 @@ class FinishUninterruptedTests(unittest.TestCase):
             self.assertEqual(lines[1:], ["child-finished", "script-finished", "to-stderr"])
             self.assertEqual(logs[0].read_text().splitlines(), lines)
 
-    def test_each_run_has_a_log_of_its_own(self):
+    def test_a_run_gets_a_new_log_and_removes_the_earlier_ones(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for i in range(2):
-                result = subprocess.run(["bash", "-c", finish_script(tmp, f"echo run-{i}")],
+            first = subprocess.run(["bash", "-c", finish_script(tmp, "echo run-0")],
+                                   capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            [old] = run_logs(tmp)
+            # the earlier run's log is still open for its copy: it stays readable through that descriptor
+            with old.open() as held:
+                second = subprocess.run(["bash", "-c", finish_script(tmp, "echo run-1")],
                                         capture_output=True, text=True, timeout=30, check=False)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn(f"run-{i}", result.stderr)
-            texts = [log.read_text() for log in run_logs(tmp)]
-            self.assertEqual(len(texts), 2)
-            self.assertEqual(sorted("run-0" in t for t in texts), [False, True])
-            self.assertEqual(sorted("run-1" in t for t in texts), [False, True])
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertIn("run-0", held.read())
+            [new] = run_logs(tmp)
+            self.assertNotEqual(new, old)
+            self.assertIn("run-1", new.read_text())
+            self.assertNotIn("run-0", new.read_text())
+            self.assertNotIn("incomplete", first.stderr + second.stderr)
 
     def test_a_log_that_cannot_be_created_stops_before_any_change(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -155,9 +161,25 @@ class FinishUninterruptedTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(done.exists())
-            text = run_logs(tmp)[0].read_text()
+            [log] = run_logs(tmp)
+            text = log.read_text()
             self.assertIn("line-1\n", text)
             self.assertNotIn("line-2000", text)
+            self.assertIn(f"note: {log} is incomplete", result.stderr.splitlines()[-1])
+
+    def test_the_log_is_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                ["bash", "-c", finish_script(tmp, "for i in $(seq 1 2000); do echo line-$i; done")],
+                capture_output=True, text=True, timeout=30, check=False,
+                env={**os.environ, "NV_RS_RUN_LOG_MAX": "4096"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            [log] = run_logs(tmp)
+            # the note the script writes itself, then at most the limit
+            note = log.read_text().splitlines(keepends=True)[0]
+            self.assertLessEqual(log.stat().st_size, len(note) + 4096)
+            self.assertIn(f"note: {log} is incomplete", result.stderr.splitlines()[-1])
 
     def test_a_closed_standard_error_is_no_reason_to_stop(self):
         with tempfile.TemporaryDirectory() as tmp:

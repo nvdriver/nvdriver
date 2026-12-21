@@ -414,15 +414,20 @@ nv_rs_desktop_lock() {
 # has restores what it changed.
 #
 # Writes to a terminal that has gone fail, and under `set -e` such a failed echo would stop the script, so its
-# standard output and standard error go, in order, through one pipe to a cat of its own that appends them to this
-# run's log, PREFIX.XXXXXX (mktemp: a file of its own per run, which no later run truncates). The cat writes a regular
-# file, so it neither stalls the script nor goes away with the terminal; it does not hold the lock (fd 9). Should the
-# log stop taking writes later (a full /run), the cat drains the rest to /dev/null, and the script still runs to its
-# end. The log is created and written once before the script changes anything: if that fails, this returns 1 and the
-# caller stops with nothing changed. The operator can follow the log with tail -f; nv_rs_show_log, from the script's
-# EXIT trap, shows it on the original standard error when the run ends. The logs stay in /run until the next boot.
+# standard output and standard error go, in order, through one pipe to a reader of its own that appends them to this
+# run's log, PREFIX.XXXXXX (mktemp: a file of its own per run, which no later run truncates). The reader writes a
+# regular file, so it neither stalls the script nor goes away with the terminal; it does not hold the lock (fd 9). It
+# writes at most NV_RS_RUN_LOG_MAX bytes (the run writes a few KiB), and the logs of earlier runs of the same script
+# are removed first (under the lock; one still being shown stays readable to that run), so the logs take little of
+# /run. Should the log stop taking writes (the limit, or a full /run), the reader drains the rest, the script still
+# runs to its end, and nv_rs_show_log says that the log is incomplete. The log is created and written once before the
+# script changes anything: if that fails, this returns 1 and the caller stops with nothing changed. The operator can
+# follow the log with tail -f; nv_rs_show_log, from the script's EXIT trap, shows it on the original standard error
+# when the run ends. The last run's log stays in /run until the next run or boot.
+NV_RS_RUN_LOG_MAX="${NV_RS_RUN_LOG_MAX:-262144}"
 nv_rs_finish_uninterrupted() { # nv_rs_finish_uninterrupted PREFIX
     local log note
+    rm -f -- "$1".??????
     if ! log="$(mktemp -- "$1.XXXXXX" 2>/dev/null)"; then
         echo "error: cannot create a log $1.XXXXXX; stopping before any change" >&2
         return 1
@@ -438,21 +443,32 @@ nv_rs_finish_uninterrupted() { # nv_rs_finish_uninterrupted PREFIX
     # goes to that closed descriptor)
     exec 7>&2 || exec 7>/dev/null
     NV_RS_FINISH_LOG="${log}"
-    exec > >(exec 9>&- 7>&-; cat >> "${log}" 2>/dev/null || exec cat > /dev/null) 2>&1
+    # the reader's status: 0 when everything the script wrote is in the log
+    exec > >(
+        exec 9>&- 7>&-
+        st=0
+        head -c "${NV_RS_RUN_LOG_MAX}" >> "${log}" 2>/dev/null || st=$?
+        [ "$(wc -c)" -eq 0 ] && [ "${st}" -eq 0 ]
+    ) 2>&1
     NV_RS_FINISH_PID=$!
 }
 
-# The EXIT trap of a script that called nv_rs_finish_uninterrupted: waits until the log has everything the script
-# wrote, releases the lock, makes the remaining process interruptible again (all work is done), and copies the log,
-# past the note already shown, to the original standard error. A terminal that has gone is ignored, and the script's
-# exit status stays what it was. Nothing before that call.
+# The EXIT trap of a script that called nv_rs_finish_uninterrupted: waits until the log's reader is done, releases the
+# lock, makes the remaining process interruptible again (all work is done), and copies the log, past the note already
+# shown, to the original standard error, followed by a note if the log is incomplete. A terminal that has gone is
+# ignored, and the script's exit status stays what it was. Nothing before that call.
 nv_rs_show_log() {
     [ -n "${NV_RS_FINISH_LOG:-}" ] || return 0
+    local complete=1
     exec >&7 2>&7
-    wait "${NV_RS_FINISH_PID}" 2>/dev/null || true
+    wait "${NV_RS_FINISH_PID}" 2>/dev/null || complete=0
     exec 9>&-
     trap - INT TERM HUP
     tail -n +2 -- "${NV_RS_FINISH_LOG}" >&7 2>/dev/null || true
+    if [ "${complete}" -eq 0 ]; then
+        # a subshell, as for the note: a reader that has gone ends only it
+        (echo "note: ${NV_RS_FINISH_LOG} is incomplete: it took no more writes (${NV_RS_RUN_LOG_MAX} bytes, or /run is full); the exit status is the run's" >&7) 2>/dev/null || true
+    fi
 }
 
 # A file that GRUB, runit or a boot runs is replaced in one step, so a crash or a concurrent grub-mkconfig never sees

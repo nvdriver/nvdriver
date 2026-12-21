@@ -354,6 +354,14 @@ for ko in "${RS_KO}" "${BRIDGE_KO}"; do
         exit 1
     fi
 done
+# The modprobe mask the teardown needs (step 3) is written now, while nothing is changed yet, beside the staged modules
+# in /run, and after the teardown only renamed into /run/modprobe.d: a rename within /run needs no space, so neither
+# this run's log nor anything else that fills /run in between can make it fail.
+mkdir -p /run/modprobe.d
+cat > "${STAGE}/nvidia-rs-mask.conf" <<'MASK'
+install nvidia /bin/true
+install nvidia_uvm /bin/true
+MASK
 # Everything was checked; from here on the reload replaces the installed modules, stops the display manager and tears
 # the stack down. It runs to its end, where a failure restores the removed modules and restarts the display manager
 # (finish_recovery): an interruption between the stop and that point would leave the display manager stopped.
@@ -551,13 +559,9 @@ if [ -e /sys/module/nvidia_rs ]; then
 fi
 
 echo "=== 3. Loading Stage 1 modules ==="
-# Written after the teardown, so a reload refused before it leaves no mask behind. nvidia_rs is gone at this point:
-# a failure here leaves an incomplete stack.
-if ! { mkdir -p /run/modprobe.d && cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
-install nvidia /bin/true
-install nvidia_uvm /bin/true
-MASK
-}; then
+# Put in place after the teardown, so a reload refused before it leaves no mask behind (the staged copy goes with
+# ${STAGE}). nvidia_rs is gone at this point: a failure here leaves an incomplete stack.
+if ! mv -fT -- "${STAGE}/nvidia-rs-mask.conf" /run/modprobe.d/nvidia-rs-mask.conf; then
     echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
     finish_recovery 1
 fi
