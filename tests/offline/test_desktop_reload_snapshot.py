@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
+from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,7 +62,8 @@ class ReloadSnapshotTests(unittest.TestCase):
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
-                 "--bind", tmp, "/work",
+                 "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+                 "--bind", tmp, "/work", *profile_registry_binds(),
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
                  "--setenv", "CP_VANISH", "1" if vanish else "0",

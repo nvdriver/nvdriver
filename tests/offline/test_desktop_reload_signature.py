@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
+from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,7 +67,7 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
                  "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                  "--tmpfs", "/usr/local/sbin",
                  "--dir", "/run/systemd/system",
-                 "--bind", tmp, "/work", "--bind", str(work / "boot"), "/boot",
+                 "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "boot"), "/boot",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
