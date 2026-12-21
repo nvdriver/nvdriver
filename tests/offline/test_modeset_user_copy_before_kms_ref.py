@@ -42,7 +42,12 @@ class UserCopyBeforeKmsRefTests(unittest.TestCase):
         override = body.index("(const u8 __user *)(uintptr_t)p->address + 22u")
         drop = body.index("if (kms_dev && (!connected || ignore_edid || override_edid)) {")
         self.assertLess(get, drop)
-        self.assertLess(drop, override)
+        # the guarded block itself releases the reference, then forgets it, and ends before the override copy
+        block_end = body.index("\n\t}\n", drop)
+        block = body[drop:block_end]
+        close = block.index("kms_close_device(kms_dev);")
+        self.assertLess(close, block.index("kms_dev = NULL;"))
+        self.assertLess(block_end, override)
 
 
 if __name__ == "__main__":
