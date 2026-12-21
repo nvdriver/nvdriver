@@ -244,6 +244,12 @@ static inline void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *d) { (v
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
     return d ? (struct nv_rs_drm_device *)d->dev_private : NULL;
 }
+struct nv_rs_kms_device;
+static inline struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) {
+    *idx = 0;
+    return d ? (struct nv_rs_kms_device *)d->kms_dev : NULL;
+}
+static inline void nv_rs_kms_exit(int idx) { (void)idx; }
 static inline u64 nv_rs_drm_issuer_id(struct drm_file *fp) { (void)fp; return 0; }
 
 /* Event log to verify exact ordering of set_drm_master, poll stop/fini, and unplug calls. */
@@ -611,8 +617,11 @@ class TestDrmMasterLifecycle(unittest.TestCase):
         source = DRM_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
+                extract_function(source, "static int nv_rs_conn_get_modes_kms("),
                 extract_function(source, "static int nv_rs_conn_get_modes("),
+                extract_function(source, "static enum drm_connector_status nv_rs_conn_detect_kms("),
                 extract_function(source, "static enum drm_connector_status nv_rs_conn_detect("),
+                extract_function(source, "static enum drm_mode_status nv_rs_conn_mode_valid_kms("),
                 extract_function(source, "static enum drm_mode_status nv_rs_conn_mode_valid("),
                 extract_function(source, "static int nv_rs_conn_fill_modes("),
             ]
@@ -693,6 +702,12 @@ static inline struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *c) {
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
     return d ? (struct nv_rs_drm_device *)d->dev_private : NULL;
 }
+struct nv_rs_kms_device;
+static inline struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) {
+    *idx = 0;
+    return d ? (struct nv_rs_kms_device *)d->kms_dev : NULL;
+}
+static inline void nv_rs_kms_exit(int idx) { (void)idx; }
 
 static int g_kms_calls = 0;
 static int stub_query_connectors(void *k, struct nv_rs_kms_connector_info *c, u32 m, u32 *out) {

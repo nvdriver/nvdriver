@@ -650,7 +650,7 @@ DEFINE_STATIC_SRCU(nv_rs_kms_srcu);
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx)
 {
 	*idx = srcu_read_lock(&nv_rs_kms_srcu);
-	return READ_ONCE(nv_dev->kms_dev);
+	return nv_dev ? READ_ONCE(nv_dev->kms_dev) : NULL;
 }
 
 static void nv_rs_kms_exit(int idx)
@@ -4884,6 +4884,7 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 					  nv_rs_drm_atomic_state_t *state,
 					  struct nv_rs_kms_device *kms)
 {
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct nv_rs_kms_head_commit commit;
 	int disable_rc = 0;
@@ -5368,6 +5369,7 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 				    struct nv_rs_kms_device *kms)
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
 	u8 *edid_buf;
 	u32 edid_len = 0;
 	int count = 0;

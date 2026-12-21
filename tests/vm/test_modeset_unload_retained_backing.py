@@ -176,6 +176,12 @@ static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
     buf->os_handle = NULL;
     dma_free_calls++;
 }
+
+static void nv_rs_retained_dma_release(struct nv_rs_retained_dma *r)
+{
+    if (r && !r->is_mem_backing)
+        nv_rs_modeset_dma_free(&r->buf);
+}
 """
 
 ENTRY = r"""
