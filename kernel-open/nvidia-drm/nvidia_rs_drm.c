@@ -4250,8 +4250,10 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		 * so concurrent GPU removal cannot free KMS backing underneath this check.
 		 * If a post-resume rebind previously failed, retry lazy rebind here. */
 		kms_dev = nv_rs_kms_enter(nv_dev, &kms_idx);
-		if (!kms_dev)
+		if (!kms_dev) {
+			nv_rs_kms_exit(kms_idx);
 			return -ENODEV;
+		}
 		kms_mem = nv_fb->nv_gem ? READ_ONCE(nv_fb->nv_gem->kms_mem) : NULL;
 		if (!nv_fb->nv_gem || nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF || !kms_mem) {
 			nv_rs_kms_exit(kms_idx);
