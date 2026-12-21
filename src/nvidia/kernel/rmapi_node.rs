@@ -5805,11 +5805,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
     inst_ptr: u64,
     page_va: u64,
 ) {
-    // SAFETY: caller holds `nv_rs_rmapi_node_lock`, serializing `LIVE_ENGINES`.
-    let _ = unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .requeue_replayable_cancelled(gpu_id, inst_ptr, page_va)
-    };
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, inst_ptr, page_va);
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: caller holds `nv_rs_rmapi_node_lock`, serializing `LIVE_ENGINES`.
+        let _ = unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .requeue_replayable_cancelled(gpu_id, inst_ptr, page_va)
+        };
+    }
 }
 
 /// # Safety

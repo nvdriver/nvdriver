@@ -9967,10 +9967,25 @@ impl Engine for LiveEngine {
 
     /// Called after `unbind` (the core defers it while removal from a runlist is pending).
     fn instance_free(&mut self, gpu: u32, _channel: u32, instance: Instance) {
-        // Scrub any queued replayable-fault cancellation referencing this instance block
-        // before it can be recycled to a successor channel; the entry remains queued with
-        // `inst_ptr = 0` so the fault is still reported as unattributable.
+        // Scrub any queued or backpressured unread replayable-fault entries referencing this
+        // instance block before it can be recycled to a successor channel; each entry keeps
+        // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
         self.fault_ring.invalidate_cancelled_inst(instance.address);
+        if self.fault_ring.enabled && !self.fault_ring_cpu.is_null() && self.fault_ring_entries > 0
+        {
+            // SAFETY: `fault_ring_cpu` is a live coherent allocation of `fault_ring_entries`
+            // 32-byte hardware fault packets owned by this engine until
+            // `disable_replayable_fault_buffer`, and `instance_free` runs under
+            // `nv_rs_rmapi_node_lock` serialized with `service_replayable_faults`.
+            let entries = unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.fault_ring_cpu.cast::<[u32; 8]>(),
+                    self.fault_ring_entries as usize,
+                )
+            };
+            self.fault_ring
+                .invalidate_unread_ring_inst(entries, instance.address);
+        }
         if instance.aperture == Aperture::Video {
             // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
             // instance address before returning the block to the free pool so a late
@@ -24561,5 +24576,62 @@ mod tests {
         assert_eq!(g3, GPU);
         let f3 = s3.first_cancelled.unwrap();
         assert_eq!((f3.inst_ptr, f3.page_va), (CH1_INST, VA1));
+    }
+
+    #[test]
+    fn instance_free_invalidates_unread_hardware_ring_packets() {
+        let mock = MockPraminGuard::install();
+        let total = nv_rs_core::uvm::replayable_faults::MAX_QUEUED_CANCELLED_FAULTS + 1;
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e44, total as u32);
+        });
+
+        const GPU: u32 = 0x0000_0e00;
+        let mut ring = [[0u32; 8]; 32];
+        for (i, slot) in ring.iter_mut().enumerate().take(total) {
+            *slot = fatal_replayable_fault_packet(
+                0x7_fc12_0000 + ((i as u64) << 12),
+                0x7b9b_a080_0000 + ((i as u64) << 12),
+            );
+        }
+
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = GPU;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].fault_ring = ReplayableFaultRing::new();
+        pool.engines[0].fault_ring.enabled = true;
+        pool.engines[0].fault_ring.max_entries = ring.len() as u32;
+        pool.engines[0].fault_ring_cpu = ring.as_mut_ptr().cast();
+        pool.engines[0].fault_ring_entries = ring.len() as u32;
+
+        let mut mapper = RejectAllFaults;
+        // First pass fills the 16-slot queue and leaves entry 16 unread in `ring`.
+        let (s1, g1) = pool.service_all_replayable_faults(&mut mapper).unwrap();
+        assert_eq!(g1, GPU);
+        assert_eq!(s1.raw_fetched, 16);
+
+        let retired_inst = 0x7_fc12_0000 + ((16u64) << 12);
+        let retired_va = 0x7b9b_a080_0000 + ((16u64) << 12);
+        pool.instance_free(
+            GPU,
+            0,
+            Instance {
+                address: retired_inst,
+                aperture: Aperture::Video,
+            },
+        );
+
+        let mut reported = vec![(s1.first_cancelled.unwrap().inst_ptr, s1.first_cancelled.unwrap().page_va)];
+        while let Some((s, g)) = pool.service_all_replayable_faults(&mut mapper) {
+            assert_eq!(g, GPU);
+            let Some(f) = s.first_cancelled else {
+                break;
+            };
+            reported.push((f.inst_ptr, f.page_va));
+        }
+        assert_eq!(reported.len(), total);
+        assert!(reported.contains(&(0, retired_va)));
+        assert!(!reported.iter().any(|&(inst, _)| inst == retired_inst));
     }
 }
