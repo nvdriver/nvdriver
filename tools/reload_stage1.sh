@@ -354,6 +354,10 @@ for ko in "${RS_KO}" "${BRIDGE_KO}"; do
         exit 1
     fi
 done
+# Everything was checked; from here on the reload replaces the installed modules, stops the display manager and tears
+# the stack down. It runs to its end, where a failure restores the removed modules and restarts the display manager
+# (finish_recovery): an interruption between the stop and that point would leave the display manager stopped.
+nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log
 # The installed files are the verified copies, which are also the ones loaded below.
 install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"

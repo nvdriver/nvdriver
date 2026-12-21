@@ -407,6 +407,33 @@ nv_rs_desktop_lock() {
     fi
 }
 
+# From here on the script runs to its own end: Ctrl+C, a closed SSH session or terminal (which a stopped display
+# manager may take along), and SIGTERM no longer stop it half way, where it has withdrawn the boot entries without
+# publishing new ones, or torn the stack down with the display manager stopped. INT, TERM and HUP are ignored by the
+# script and by the commands it starts (an ignored signal stays ignored across exec); every failure path the script
+# has restores what it changed. Its output also goes to LOG: writes to a terminal that has gone fail, and under
+# `set -e` such a failed echo would stop the script, so the script writes to tee, which keeps writing LOG (-p: a
+# terminal or pipe that went away stops neither tee nor the script). Standard error stays standard error.
+nv_rs_finish_uninterrupted() { # nv_rs_finish_uninterrupted LOG
+    trap '' INT TERM HUP
+    exec > >(tee -p -a -- "$1") 2> >(tee -p -a -- "$1" >&2)
+    echo "note: this run now ignores Ctrl+C and a closed terminal and finishes on its own; output also in $1"
+}
+
+# A file that GRUB, runit or a boot runs is replaced in one step, so a crash or a concurrent grub-mkconfig never sees
+# part of it: the script writes the new content to the hidden copy beside FILE that nv_rs_staged prints (.NAME.new,
+# which none of the globs of GRUB's /etc/grub.d or runit's core-services matches), as a command of its own under
+# `set -e`, and nv_rs_publish then renames the copy over FILE. A write that fails stops the script before
+# nv_rs_publish, with FILE unchanged; a later run overwrites the stale copy.
+nv_rs_staged() { # nv_rs_staged FILE
+    printf '%s/.%s.new\n' "$(dirname -- "$1")" "$(basename -- "$1")"
+}
+nv_rs_publish() { # nv_rs_publish FILE MODE
+    local staged
+    staged="$(nv_rs_staged "$1")"
+    chmod "$2" "${staged}" && mv -f -- "${staged}" "$1"
+}
+
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
 # Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or
 # "615 615.71.09"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes
