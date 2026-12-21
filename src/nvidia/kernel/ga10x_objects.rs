@@ -3200,6 +3200,8 @@ pub(crate) fn unpin_gsp_retained(retained: u64) {
             unpin_retained_channel(g, idx as usize);
         }
     }
+}
+
 /// The CPU-RM half of an `RC_TRIGGERED` (`_kgspRpcRCTriggered`, 615.71.09 and later): for a PF record
 /// (`gfid` 0) whose engine has a CHID manager, the channel is found by `chid` (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`) or by its instance block
 /// (`kfifoConvertInstToKernelChannel_GM107`: video-memory aperture, the same `gfid`, the instance block address),
