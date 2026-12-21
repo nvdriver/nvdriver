@@ -759,9 +759,35 @@ pub(crate) struct RcNotify {
     pub instblk_aperture: u32,
 }
 
-/// `RC_TRIGGERED` records waiting for the GPU level ([`RcNotify`]); one RC per channel error, taken in every event
-/// pass. A full queue drops the record with an error (stock handles each one inside the drain).
-const RC_NOTIFY_RING: usize = 64;
+impl RcNotify {
+    /// The record names the channel with `chid` and instance block `inst`: by `chid`
+    /// (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`), else by its instance block in video memory
+    /// (`INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0, where nvidia_rs puts every channel's instance block).
+    pub(crate) fn names(&self, chid: u32, inst: u64) -> bool {
+        const INST_BLOCK_APERTURE_VIDEO_MEMORY: u32 = 0;
+        if self.info_type == nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
+            self.chid == chid
+        } else {
+            self.instblk_aperture == INST_BLOCK_APERTURE_VIDEO_MEMORY && self.instblk != 0 && self.instblk == inst
+        }
+    }
+}
+
+/// Keeps the records of the FIFO `q` not yet taken (from index `*head`) that `keep` accepts, in order, from its
+/// front; `*head` becomes 0.
+fn retain_untaken<T: Copy>(
+    q: &mut crate::kernel_vec::KernelVec<T>,
+    head: &mut usize,
+    mut keep: impl FnMut(&T) -> bool,
+) {
+    let taken = *head;
+    let mut idx = 0usize;
+    q.retain(|ev| {
+        idx += 1;
+        idx > taken && keep(ev)
+    });
+    *head = 0;
+}
 
 /// See [`Ga10xGsp::recovery`]. Plain fields: lives in zero-initialised memory.
 #[derive(Clone, Copy, Default)]
@@ -906,10 +932,12 @@ pub(crate) struct Ga10xGsp {
     pub recovery: RecoveryState,
     /// Events whose subsystem nvidia_rs does not construct, by `NV_VGPU_MSG_EVENT_*` - 0x1000: logged once each.
     absent_seen: u64,
-    /// `RC_TRIGGERED` records whose channel's error notifier CPU-RM writes, oldest at `rc_notify_head`.
-    rc_notify: [RcNotify; RC_NOTIFY_RING],
-    rc_notify_head: u8,
-    rc_notify_count: u8,
+    /// `RC_TRIGGERED` records whose channel's error notifier CPU-RM writes, oldest at `rc_notify_head` (the records
+    /// before it are taken). It grows rather than drop one: stock writes each notifier as it reads the record
+    /// (`_kgspRpcRCTriggered`), and MSGQ has already moved past it. The records already taken are dropped from the
+    /// front before it grows.
+    rc_notify: AutoKernelVec<RcNotify>,
+    rc_notify_head: usize,
 }
 
 impl Ga10xGsp {
@@ -2899,11 +2927,16 @@ impl Ga10xGsp {
         }
     }
 
-    /// Queues an RC for [`crate::ga10x_objects::rc_set_error_notifier`] and asks for an event pass.
+    /// Queues an RC for [`crate::ga10x_objects::rc_set_error_notifier`] and asks for an event pass. Only a failed
+    /// allocation loses the record.
     fn push_rc_notify(&mut self, rc: RcNotify) {
-        if usize::from(self.rc_notify_count) >= RC_NOTIFY_RING {
+        let q = &mut self.rc_notify.0;
+        if q.len() == q.cap() && self.rc_notify_head > 0 {
+            retain_untaken(q, &mut self.rc_notify_head, |_| true);
+        }
+        if !q.reserve_one() || q.push(rc).is_none() {
             self.error(
-                b"GSP-RM: RC queue full, error notifier not written (engine, chid, type)\0",
+                b"GSP-RM: RC not queued (no memory), error notifier not written (engine, chid, type)\0",
                 u64::from(rc.engine),
                 u64::from(rc.chid),
                 u64::from(rc.except_type),
@@ -2911,25 +2944,47 @@ impl Ga10xGsp {
             );
             return;
         }
-        let tail = (usize::from(self.rc_notify_head) + usize::from(self.rc_notify_count)) % RC_NOTIFY_RING;
-        self.rc_notify[tail] = rc;
-        self.rc_notify_count += 1;
+        // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
+        // event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any context.
         unsafe { nv_rs_rmapi_engine_events_later() };
     }
 
-    /// The oldest RC waiting for its error notifier ([`Self::push_rc_notify`]).
-    pub(crate) fn take_rc_notify(&mut self) -> Option<RcNotify> {
-        if self.rc_notify_count == 0 {
-            return None;
+    /// The oldest RC waiting for its error notifier ([`Self::push_rc_notify`]); it stays queued until
+    /// [`Self::pop_rc_notify`].
+    pub(crate) fn peek_rc_notify(&self) -> Option<RcNotify> {
+        self.rc_notify
+            .0
+            .as_slice()
+            .get(self.rc_notify_head)
+            .copied()
+    }
+
+    /// Drops the record [`Self::peek_rc_notify`] returned. A queue whose records are all taken is emptied, so
+    /// `rc_notify_head` is 0 whenever nothing waits.
+    pub(crate) fn pop_rc_notify(&mut self) {
+        if !self.has_rc_notify() {
+            return;
         }
-        let rc = self.rc_notify[usize::from(self.rc_notify_head)];
-        self.rc_notify_head = ((usize::from(self.rc_notify_head) + 1) % RC_NOTIFY_RING) as u8;
-        self.rc_notify_count -= 1;
-        Some(rc)
+        self.rc_notify_head += 1;
+        if self.rc_notify_head == self.rc_notify.0.len() {
+            // all taken: the allocation stays for the next burst
+            self.rc_notify.0.clear_len();
+            self.rc_notify_head = 0;
+        }
     }
 
     pub(crate) fn has_rc_notify(&self) -> bool {
-        self.rc_notify_count != 0
+        self.rc_notify_head < self.rc_notify.0.len()
+    }
+
+    /// The channel with `chid` and instance block `inst` is freed, or a new channel takes them: the queued RCs
+    /// naming them were of the earlier channel, and none is written to another channel's notifier.
+    pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
+        if self.has_rc_notify() {
+            retain_untaken(&mut self.rc_notify.0, &mut self.rc_notify_head, |rc| {
+                !rc.names(chid, inst)
+            });
+        }
     }
 
     /// The chips whose `gpuWritePBusScratch` is `gpuWritePBusScratch_TU102` (`NV_PBUS_SW_SCRATCH(i)` at
@@ -3133,14 +3188,8 @@ impl Ga10xGsp {
     }
 
     /// Keeps the overflow records not yet taken that `keep` accepts, in order, from the overflow's front.
-    fn retain_spilled(&mut self, mut keep: impl FnMut(&PostedEvent) -> bool) {
-        let taken = self.posted_spill_head;
-        let mut idx = 0usize;
-        self.posted_spill.0.retain(|ev| {
-            idx += 1;
-            idx > taken && keep(ev)
-        });
-        self.posted_spill_head = 0;
+    fn retain_spilled(&mut self, keep: impl FnMut(&PostedEvent) -> bool) {
+        retain_untaken(&mut self.posted_spill.0, &mut self.posted_spill_head, keep);
     }
 
     /// Room for one more `EVENT_POST_EVENT` record: a free ring slot, or else a free overflow slot.
@@ -6919,6 +6968,63 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
         assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
         assert_eq!(gsp.posted_spill.0.len(), 0);
     });
+}
+
+#[cfg(test)]
+#[test]
+fn rc_notify_keeps_every_record_in_order_until_popped_and_purges_by_channel() {
+    use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    let by_chid = |chid| RcNotify {
+        chid,
+        info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+        ..RcNotify::default()
+    };
+    // more records than the earlier fixed ring held (64): none is dropped
+    for chid in 0..100u32 {
+        gsp.push_rc_notify(by_chid(chid));
+    }
+    // a record stays at the head until popped (a busy write retries it)
+    assert_eq!(gsp.peek_rc_notify().map(|rc| rc.chid), Some(0));
+    assert_eq!(gsp.peek_rc_notify().map(|rc| rc.chid), Some(0));
+    for chid in 0..40u32 {
+        assert_eq!(gsp.peek_rc_notify().map(|rc| rc.chid), Some(chid));
+        gsp.pop_rc_notify();
+    }
+    // an instance-block record, then the channel of ChID 50 and the one at 0x7_0000_2000 go away
+    gsp.push_rc_notify(RcNotify {
+        info_type: 1,
+        chid: 50,
+        instblk: 0x7_0000_2000,
+        ..RcNotify::default()
+    });
+    gsp.push_rc_notify(RcNotify {
+        info_type: 1,
+        chid: 51,
+        instblk: 0x7_0000_3000,
+        ..RcNotify::default()
+    });
+    gsp.purge_rc_notify(50, 0x7_0000_2000);
+    let mut got = std::vec::Vec::new();
+    while let Some(rc) = gsp.peek_rc_notify() {
+        got.push((rc.chid, rc.instblk));
+        gsp.pop_rc_notify();
+    }
+    let mut want: std::vec::Vec<(u32, u64)> =
+        (40..100u32).filter(|&c| c != 50).map(|c| (c, 0)).collect();
+    // the record naming its channel by instance block 0x7_0000_3000 is of another channel: kept
+    want.push((51, 0x7_0000_3000));
+    assert_eq!(got, want);
+    assert!(!gsp.has_rc_notify());
+    assert_eq!(gsp.rc_notify_head, 0);
+    assert_eq!(gsp.rc_notify.0.len(), 0);
+    // the emptied queue keeps its allocation and starts again from its front
+    gsp.push_rc_notify(by_chid(7));
+    assert_eq!(gsp.peek_rc_notify().map(|rc| rc.chid), Some(7));
+    gsp.pop_rc_notify();
+    gsp.pop_rc_notify();
+    assert!(!gsp.has_rc_notify());
 }
 
 #[cfg(test)]

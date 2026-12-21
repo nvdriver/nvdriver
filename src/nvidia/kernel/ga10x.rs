@@ -2076,17 +2076,39 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }
     }
 
-    /// The oldest `RC_TRIGGERED` whose channel's error notifier CPU-RM writes (`Ga10xGsp::take_rc_notify`).
-    pub(crate) fn take_rc_notify(&mut self) -> Option<crate::ga10x_gsp::RcNotify> {
+    /// The oldest `RC_TRIGGERED` whose channel's error notifier CPU-RM writes (`Ga10xGsp::peek_rc_notify`); it
+    /// stays queued until [`Self::pop_rc_notify`].
+    pub(crate) fn peek_rc_notify(&self) -> Option<crate::ga10x_gsp::RcNotify> {
         if self.gsp.is_null() {
             None
         } else {
-            unsafe { (*self.gsp).take_rc_notify() }
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, a heap allocation of its own that teardown
+            // (`fini`, `abandon_dma`) frees only after it set the pointer to null; this shared read holds it only for
+            // the call.
+            unsafe { (*self.gsp).peek_rc_notify() }
         }
     }
 
-    /// True while RC records wait for [`Self::take_rc_notify`].
+    /// Drops the record [`Self::peek_rc_notify`] returned.
+    pub(crate) fn pop_rc_notify(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+            unsafe { (*self.gsp).pop_rc_notify() };
+        }
+    }
+
+    /// The channel with `chid` and instance block `inst` is freed, or a new channel takes them: the RCs still queued
+    /// for them are dropped ([`crate::ga10x_gsp::Ga10xGsp::purge_rc_notify`]).
+    pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).purge_rc_notify(chid, inst) };
+        }
+    }
+
+    /// True while RC records wait for [`Self::peek_rc_notify`].
     pub(crate) fn has_rc_notify(&self) -> bool {
+        // SAFETY: as in `peek_rc_notify`.
         !self.gsp.is_null() && unsafe { (*self.gsp).has_rc_notify() }
     }
 

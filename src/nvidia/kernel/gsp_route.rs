@@ -133,6 +133,36 @@ fn post_os_file_data(
     unsafe { nv_rs_rmapi_file_post_data(owner, h_object, notify_index, info32, info16) }
 }
 
+/// `_kgspRpcRCTriggered` (615.71.09+): CPU-RM writes the error notifier of each queued RC's channel and wakes the
+/// events of its error context DMA, oldest first. A record whose write found the notifier memory busy stays at the
+/// head for a later pass; any other status completes it (traced: the record names no channel nvidia_rs holds, or a
+/// listener could not be woken after the write).
+fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+) {
+    while let Some(rc) = g.peek_rc_notify() {
+        let st = objs::rc_set_error_notifier(g, &rc, |g, client, err_ctxdma, err_ctxdma_id| {
+            notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
+        });
+        if st == ST_BUSY_RETRY {
+            schedule_events_later();
+            return;
+        }
+        g.pop_rc_notify();
+        if st != 0 {
+            trace(
+                b"RC: error notifier not fully applied (chid, type, status)\0",
+                rc.chid,
+                rc.except_type,
+                st,
+                0,
+            );
+        }
+    }
+}
+
 #[inline]
 fn schedule_events_later() {
     #[cfg(test)]
@@ -11489,9 +11519,17 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         out_slice,
     ) as u32;
     if !node.is_null() {
-        // Xids an RPC wait read from MSGQ (`Ga10xGsp::xids_later`): `retry` posts only GPUs whose events are on and
-        // pending, so print them here whatever the GPU's event state.
-        ga10x::each_active(|g| g.log_gsp_xids(g.gpu_id));
+        // RCs and Xids an RPC wait read from MSGQ (`Ga10xGsp::push_rc_notify`, `Ga10xGsp::xids_later`): `retry` posts
+        // only GPUs whose events are on and pending, so handle them here whatever the GPU's event state, the error
+        // notifier before the Xid line as in the event pass.
+        // SAFETY: a non-null `node` is the RM API node rmapi_node.c passes under its lock; `gpu_events` above no
+        // longer holds a reference into it.
+        let classes = unsafe { &(*(node as *mut Node)).classes };
+        ga10x::each_active(|g| {
+            let gpu = g.gpu_id;
+            write_rc_notifiers(g, gpu, classes);
+            g.log_gsp_xids(gpu);
+        });
     }
     if still_waiting {
         unsafe extern "C" {
@@ -11630,23 +11668,7 @@ unsafe fn gpu_events(
                     }
                 }
             }
-            // `_kgspRpcRCTriggered` (615.71.09+): CPU-RM writes the channel's error notifier and wakes the events of
-            // its error context DMA
-            while let Some(rc) = g.take_rc_notify() {
-                let classes = &node.classes;
-                let st = objs::rc_set_error_notifier(g, &rc, |g, client, err_ctxdma, err_ctxdma_id| {
-                    notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
-                });
-                if st != 0 {
-                    trace(
-                        b"RC: error notifier not written (chid, type, status)\0",
-                        rc.chid,
-                        rc.except_type,
-                        st,
-                        0,
-                    );
-                }
-            }
+            write_rc_notifiers(g, gpu, &node.classes);
             g.log_gsp_xids(gpu);
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
                 let awaken_win = g.ev.take_awaken_win();

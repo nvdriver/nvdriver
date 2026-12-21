@@ -55,6 +55,7 @@ fn chan_mem_bucket(client: u32, memory: u32) -> usize {
     ((h ^ (h >> 11)) as usize) & (CHAN_MEM_BUCKETS - 1)
 }
 
+const ST_BUSY_RETRY: u32 = nv_rs_core::rmapi::status::BUSY_RETRY.0;
 const ST_INSERT_DUPLICATE_NAME: u32 = nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
 const ST_NO_MEMORY: u32 = 0x51;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
@@ -430,16 +431,10 @@ impl Objects {
     /// `INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0 like `NV_MMU_PTE_APERTURE_VIDEO_MEMORY`, where nvidia_rs puts every
     /// channel's instance block; then the address). A PF record only (`gfid` 0, the caller's check).
     pub(crate) fn rc_channel(&self, rc: &crate::ga10x_gsp::RcNotify) -> Option<usize> {
-        use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
-        const INST_BLOCK_APERTURE_VIDEO_MEMORY: u32 = 0;
-        let live = |ch: &Chan| ch.handle != 0 && !ch.host_retired;
-        if rc.info_type == RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
-            (0..self.chan_end).find(|&i| live(&self.chan[i]) && self.chan[i].chid == rc.chid)
-        } else if rc.instblk_aperture == INST_BLOCK_APERTURE_VIDEO_MEMORY && rc.instblk != 0 {
-            (0..self.chan_end).find(|&i| live(&self.chan[i]) && self.chan[i].inst == rc.instblk)
-        } else {
-            None
-        }
+        (0..self.chan_end).find(|&i| {
+            let ch = &self.chan[i];
+            ch.handle != 0 && !ch.host_retired && rc.names(ch.chid, ch.inst)
+        })
     }
 
     /// The process of the channel with `chid` (`kfifoChidMgrGetKernelChannel` -> `KernelChannel::ProcessID` and the
@@ -1336,6 +1331,8 @@ pub(crate) fn keep_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
     let c = g.objs.chan[i];
     g.xid_channel_freed(c.chid, c.process);
+    // an RC still queued for this channel names no channel of it any more, and must not reach the next one
+    g.purge_rc_notify(c.chid, c.inst);
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -1912,6 +1909,7 @@ pub(crate) fn channel_alloc(
     record_channel(g, false);
     // events GSP-RM sent before this allocation returned were of the ChID's earlier channel
     g.xid_channel_allocated(chid);
+    g.purge_rc_notify(chid, inst);
     if user.len() >= l.cid + 4 {
         fw::wr32(user, l.cid, chid).map_err(e)?;
     }
@@ -3061,7 +3059,9 @@ pub(crate) fn set_error_notifier(
 /// (`kfifoConvertInstToKernelChannel_GM107`: video-memory aperture, the same `gfid`, the instance block address),
 /// and its error notifier is written (`krcErrorSetNotifier`, scope as the record says). A channel nvidia_rs does not
 /// hold is `NV_ERR_INVALID_CHANNEL`, as stock, and nothing is written. A VF record is not CPU-RM's. `on_write` gets
-/// the channel's client with the error context DMA it wakes.
+/// the channel's client with the error context DMA it wakes. `ST_BUSY_RETRY` when a notifier write found the memory
+/// busy (an overlapping DMA unmap, `nv_rs_rmapi_os_kernel_write`), whatever else failed: the caller applies the
+/// whole record again later, which writes the same record with a new timestamp.
 pub(crate) fn rc_set_error_notifier(
     g: &mut Ga10xGpu,
     rc: &crate::ga10x_gsp::RcNotify,
@@ -3082,16 +3082,22 @@ pub(crate) fn rc_set_error_notifier(
     };
     // every channel `write_error_notifiers` writes is of this one's client (a TSG's members are)
     let client = g.objs.chan[c].client;
-    write_error_notifiers(
+    let mut busy = false;
+    let st = write_error_notifiers(
         g,
         c,
         rc.scope == RC_NOTIFIER_SCOPE_TSG,
         rc.except_type,
         rc.engine,
         ptimer,
-        write_error_notifier_slot0,
+        |g, ch, rec| {
+            let st = write_error_notifier_slot0(g, ch, rec);
+            busy |= st == ST_BUSY_RETRY;
+            st
+        },
         |g, err_ctxdma, err_ctxdma_id| on_write(g, client, err_ctxdma, err_ctxdma_id),
-    )
+    );
+    if busy { ST_BUSY_RETRY } else { st }
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
