@@ -936,6 +936,9 @@ pub struct Work {
     pub num_invalid_prefetch_faults: u32,
     pub num_duplicate_faults: u32,
     pub num_replays: u32,
+    /// Every replay START pushed since [`service_pass`] began (the release flush's and the precise cancel's included):
+    /// [`Pass::replays`]. Unlike `num_replays` it survives [`Work::reset_counters`].
+    pub starts: u32,
     pub has_fatal: bool,
     /// `fatal_va_space`, when `has_fatal`.
     pub fatal_va_space: u64,
@@ -957,6 +960,7 @@ impl Default for Work {
             num_invalid_prefetch_faults: 0,
             num_duplicate_faults: 0,
             num_replays: 0,
+            starts: 0,
             has_fatal: false,
             fatal_va_space: 0,
         }
@@ -1057,6 +1061,8 @@ pub struct Pass {
     pub batches: u32,
     /// Entries fetched in this pass: the poller runs again at once while this is not 0.
     pub fetched: u32,
+    /// Replay STARTs the pass pushed, whichever path pushed them (an owed release flush, a precise cancel, a batch's
+    /// flush, the closing replay), also when the pass ended with an error: as many as `Stats::replays` gained for them.
     pub replays: u32,
     pub result: Result<(), ServiceError>,
 }
@@ -1101,6 +1107,7 @@ pub fn flush(
     st.stats.replays = st.stats.replays.saturating_add(1);
     if replay == Replay::Start {
         w.num_replays = w.num_replays.saturating_add(1);
+        w.starts = w.starts.saturating_add(1);
     }
     Ok(())
 }
@@ -1613,9 +1620,9 @@ pub fn service_pass(
         replays: 0,
         result: Ok(()),
     };
-    // the replay START of an owed release flush this pass completed: counted in `Pass::replays`, apart from the pass's
-    // own replays (it does not stand in for the pass's at least one, :3098-3101)
-    let mut owed_replays = 0u32;
+    // `Pass::replays` counts every START pushed from here on; `num_replays` below is stock's own count, which decides
+    // the closing replay
+    w.starts = 0;
     if st.flush_owed {
         // a release flush that failed or could not run first: no entry is read while it still fails
         if let Err(e) = buffer_flush(io, lock, st, w) {
@@ -1623,14 +1630,16 @@ pub fn service_pass(
             pass.result = Err(e);
             return pass;
         }
-        owed_replays = 1;
     }
     if !st.ring.pending(io) {
-        pass.replays = owed_replays;
+        // an owed release flush's START does not stand in for the pass's at least one (:3098-3101): no fault was pending
+        pass.replays = w.starts;
         return pass;
     }
     pass.pending = true;
     st.stats.passes = st.stats.passes.saturating_add(1);
+    // stock's `num_replays` (:2990-3101): the precise cancel's STARTs are not added to it (:3051-3064), so a pass whose
+    // last batch was cancelled precisely still ends with the closing replay START
     let mut num_replays = 0u32;
     let mut fetches = 0u32;
     let result = loop {
@@ -1700,7 +1709,7 @@ pub fn service_pass(
         match io.replay(Replay::Start) {
             Ok(()) => {
                 st.stats.replays = st.stats.replays.saturating_add(1);
-                num_replays = 1;
+                w.starts = w.starts.saturating_add(1);
             }
             Err(e) => {
                 if result.is_ok() {
@@ -1722,7 +1731,7 @@ pub fn service_pass(
         st.stats.errors = st.stats.errors.saturating_add(1);
     }
     st.stats.batches = st.stats.batches.saturating_add(u64::from(pass.batches));
-    pass.replays = num_replays.saturating_add(owed_replays);
+    pass.replays = w.starts;
     pass
 }
 

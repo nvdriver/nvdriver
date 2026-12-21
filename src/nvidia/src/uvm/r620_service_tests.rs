@@ -507,6 +507,8 @@ struct Gpu {
     held: Vec<Lock>,
     taken: BTreeSet<u8>,
     fail_pushes: bool,
+    /// Only the cancels by VA fail (-110).
+    fail_cancel_va: bool,
     // ---- mode 3 (managed plan S4a): the driver's block service ----
     /// The live managed blocks (2 MiB windows) of each tree's owner, by the tree's PDB; a tree not here is gone.
     managed: Vec<(u64, BTreeSet<u64>)>,
@@ -570,6 +572,7 @@ impl Gpu {
             held: Vec::new(),
             taken: BTreeSet::new(),
             fail_pushes: false,
+            fail_cancel_va: false,
             managed: Vec::new(),
             ptes_written: BTreeSet::new(),
             mapped: BTreeSet::new(),
@@ -891,7 +894,7 @@ impl ServiceIo for Gpu {
         self.producer(|g| {
             g.pushes
                 .push(Push::Va(pdb, fault_address, mmu_engine_id, mode));
-            if g.fail_pushes {
+            if g.fail_pushes || g.fail_cancel_va {
                 return Err(-110);
             }
             assert_eq!(pdb.aperture, PhysAperture::Sys);
@@ -1079,6 +1082,28 @@ fn a_known_instance_is_cancelled_by_va_with_its_pdb() {
     );
     assert!(h.gpu.pending.is_empty());
     assert_eq!(h.gpu.cancelled.len(), 1);
+    // `Pass::replays` counts all three STARTs, the precise cancel's two among them, as `Stats::replays` does
+    assert_eq!((p.replays, h.st.stats.replays), (3, 3));
+}
+
+/// A precise cancel whose cancel by VA fails ends the pass with the error; the STARTs pushed before it (the cancel's
+/// first flush) and the closing one stay counted in `Pass::replays`.
+#[test]
+fn a_failed_precise_cancel_keeps_its_replays_counted() {
+    let mut h = Harness::new(64, vec![entry(KNOWN, PDB)]);
+    h.gpu.fault(pending(1, KNOWN, 0x7f00_0000_1000, WRITE), 0);
+    h.gpu.fail_cancel_va = true;
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    let starts = h
+        .gpu
+        .pushes
+        .iter()
+        .filter(|p| **p == Push::Replay(Replay::Start))
+        .count();
+    assert_eq!(starts, 2);
+    assert_eq!(p.replays as usize, starts);
+    assert_eq!(h.st.stats.replays, 2);
 }
 
 /// A fault whose PTE became valid before the cancel (a stale one) is replayed, not cancelled: only what comes back
