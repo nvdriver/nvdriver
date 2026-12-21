@@ -8921,6 +8921,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         })
     }
 
+    pub(super) fn retire_user_page_cache<'a>(
+        &'a mut self,
+        gpu: u32,
+        exports: impl Iterator<Item = (u32, &'a mut Backing)>,
+        evict: impl FnOnce() -> bool,
+    ) {
+        let maps = self
+            .dma_maps
+            .iter_mut()
+            .flatten()
+            .filter_map(|rec| Some((rec.phys_gpu, rec.phys_backing.as_mut()?)));
+        self.memory
+            .retire_user_page_cache(gpu, exports.chain(maps), evict);
+    }
+
     pub(super) fn reserve_unconfirmed_dma_map(&mut self, record: DmaMapRecord) -> Option<usize> {
         #[cfg(test)]
         if self.fail_dma_map_record {
@@ -10294,6 +10309,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // A cache preference must not reject an otherwise usable descriptor.
+        // Explicit cached DMA still requires a writeback-capable owner.
+        let gpu_cacheable =
+            (attr2 >> 2) & 3 == 1 && self.os.supports_user_page_cache(device.gpu_id);
         let count = 1 + limit / 0x1000;
         let pages =
             match self
@@ -10314,6 +10333,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     lock,
                     pages,
                     writable: attr2 & 0x40_0000 == 0,
+                    gpu_cacheable,
                 },
                 p2p: 0,
                 device_read_only: attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,

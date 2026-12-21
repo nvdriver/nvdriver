@@ -821,6 +821,13 @@ fn cleanup_pending_tgp_restores_for_test() {
     }
 }
 impl Slot {
+    fn begin_boot(&self, gpu_id: u32) {
+        crate::rmapi_node::memory_os::invalidate_suspended_cache(gpu_id);
+        self.gpu_id.store(gpu_id, Ordering::Relaxed);
+        self.dma_leaked.store(false, Ordering::Relaxed);
+        self.state.store(BOOTING, Ordering::Release);
+    }
+
     fn same_device(&self, pci: usize, dsn: u64) -> bool {
         let token = self.pci_token.load(Ordering::Relaxed);
         (token != 0 && token == pci) || (dsn != 0 && self.dsn.load(Ordering::Relaxed) == dsn)
@@ -5985,9 +5992,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         .iter()
         .find(|s| s.state.load(Ordering::Acquire) == FREE)
         .ok_or(-28)?;
-    slot.gpu_id.store(gpu_id, Ordering::Relaxed);
-    slot.dma_leaked.store(false, Ordering::Relaxed);
-    slot.state.store(BOOTING, Ordering::Release);
+    slot.begin_boot(gpu_id);
     // recorded only here, once every check that refuses without touching the GPU has passed: an open refused
     // above (quarantine, no slot, a racing boot) does not use up the GPU's one GMCAPI boot
     if ga10x_gsp::gmc_active() && gmc_tried_before(gpu_id, cur_dsn) {
@@ -6417,10 +6422,15 @@ fn end_with_restore(
             let mut dsn = 0u64;
             let mut gmc = false;
             let mut stopped = false;
+            let mut retiring_regs = None;
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 pci_raw = h.get().pci;
                 gmc = h.get().gmc();
                 dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
+                // The boot ID lives in GSP state, but BAR0 is leased until PCI removal.
+                if h.get().is_gb20x() {
+                    retiring_regs = Some(h.get().mem.regs);
+                }
                 (dma_leaked, pending_hbm) = h.get().teardown();
                 stopped = true;
                 if dma_leaked {
@@ -6430,7 +6440,13 @@ fn end_with_restore(
             dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if stopped && !dma_leaked {
-                unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+                unsafe {
+                    crate::rmapi_node::on_ga10x_dma_quiesced(
+                        gpu_id,
+                        retiring_regs,
+                        !removing,
+                    )
+                };
             }
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
@@ -6820,6 +6836,27 @@ mod tests {
             },
         );
         assert_eq!(pd_res, Err((ga10x_gsp::ETIMEDOUT, true)));
+    }
+
+    #[test]
+    fn suspended_writeback_expires_before_reboot_even_in_another_slot() {
+        use crate::rmapi_node::memory_os::{confirm_suspended_cache, suspended_cache_clean};
+
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        confirm_suspended_cache(7);
+        assert!(suspended_cache_clean(7));
+        assert!(!suspended_cache_clean(0));
+        SLOTS[1].begin_boot(8);
+        assert!(suspended_cache_clean(7));
+        confirm_suspended_cache(8);
+        SLOTS[1].finish_teardown(0, 0, false, 0);
+        SLOTS[0].begin_boot(7);
+        assert!(!suspended_cache_clean(7));
+        assert!(suspended_cache_clean(8));
+        SLOTS[1].begin_boot(8);
+        assert!(!suspended_cache_clean(8));
+        reset_slots_for_test();
     }
 
     #[test]

@@ -307,6 +307,113 @@ pub(crate) fn read_kernel_callback_ex_ptr(addr: u64) -> Option<(u64, u64)> {
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
 pub struct KernelOs;
 
+// Indexed by GPU identity, independent of the reusable runtime slots.
+// The node mutex serializes updates. Zero denotes an empty entry.
+const OWNER_COUNT: usize = nv_rs_core::rmapi::alloc_registry::MAX_GPU_SLOTS;
+struct GpuOwners([AtomicU64; OWNER_COUNT]);
+
+impl GpuOwners {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; OWNER_COUNT])
+    }
+
+    fn contains(&self, gpu: u32) -> bool {
+        self.0.iter().any(|id| id.load(Ordering::Acquire) == u64::from(gpu) + 1)
+    }
+
+    fn record(&self, gpu: u32) -> bool {
+        self.contains(gpu) || self.0.iter().any(|id| {
+            id.compare_exchange(0, u64::from(gpu) + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        })
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn forget(&self, gpu: u32) {
+        for id in &self.0 {
+            let _ = id.compare_exchange(u64::from(gpu) + 1, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static SUSPENDED: GpuOwners = GpuOwners::new();
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn invalidate_suspended_cache(gpu: u32) {
+    SUSPENDED.forget(gpu);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn confirm_suspended_cache(gpu: u32) {
+    // If the table is full, retain existing owners and require a fresh flush.
+    let _ = SUSPENDED.record(gpu);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn suspended_cache_clean(gpu: u32) -> bool {
+    gpu != 0 && SUSPENDED.contains(gpu)
+}
+
+struct PinFailures {
+    owners: GpuOwners,
+    overflow: core::sync::atomic::AtomicBool,
+}
+
+impl PinFailures {
+    const fn new() -> Self {
+        Self { owners: GpuOwners::new(), overflow: core::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn blocked(&self, gpu: u32) -> bool {
+        self.overflow.load(Ordering::Acquire) || self.owners.contains(gpu)
+    }
+
+    fn flush(&self, gpu: u32, evict: impl FnOnce() -> bool) -> bool {
+        if self.blocked(gpu) {
+            return false;
+        }
+        if evict() {
+            return true;
+        }
+        // Never retry a timed-out eviction for every export under the node mutex.
+        // Fail closed if hotplug exhausts the table of quarantined GPU identities.
+        if !self.owners.record(gpu) {
+            self.overflow.store(true, Ordering::Release);
+        }
+        false
+    }
+}
+
+static PIN_FAILURES: PinFailures = PinFailures::new();
+
+pub(super) fn user_pins_quarantined() -> bool {
+    PIN_FAILURES.owners.0.iter().any(|id| id.load(Ordering::Acquire) != 0)
+}
+
+/// The node mutex keeps the published GPU alive until eviction completes.
+fn evict_sysmem(_gpu: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
+        return evict_sysmem_regs(g.mem.regs);
+    }
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(super) fn flush_retiring_user_pages(gpu: u32, regs: crate::ga10x_gsp::Regs) -> bool {
+    PIN_FAILURES.flush(gpu, || evict_sysmem_regs(regs))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn evict_sysmem_regs(regs: crate::ga10x_gsp::Regs) -> bool {
+    use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
+    let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
+    nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+        |reg| regs.try_rd(reg).ok(),
+        || now_ns() >= deadline,
+    )
+}
+
 /// The offset inside BAR1 of a video-memory mapping request (`offset` is the video-memory
 /// byte offset, or a channel USERD offset), refusing requests outside the identity window.
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
@@ -684,17 +791,23 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// The node mutex keeps the published GPU alive until eviction completes.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
+    fn supports_user_page_cache(&self, _gpu: u32) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
-            use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
-            let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-            nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
-                |reg| g.mem.regs.try_rd(reg).ok(),
-                || now_ns() >= deadline,
-            );
-        }
+        return !PIN_FAILURES.blocked(_gpu) && crate::ga10x::get(_gpu).is_some_and(|g| g.is_gb20x());
+        #[cfg(nv_rs_edu_guest)]
+        false
+    }
+    fn flush_user_page_cache(&mut self, gpu: u32) -> bool {
+        PIN_FAILURES.flush(gpu, || {
+            #[cfg(not(nv_rs_edu_guest))]
+            if suspended_cache_clean(gpu) {
+                return true;
+            }
+            evict_sysmem(gpu)
+        })
+    }
+    fn flush_gpu_cache(&mut self, gpu: u32) {
+        let _ = evict_sysmem(gpu);
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }
@@ -2446,6 +2559,47 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_release_storage() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_writeback_is_sticky_only_for_its_gpu() {
+        let failures = PinFailures::new();
+        let mut attempts = 0;
+        for _ in 0..3 {
+            assert!(!failures.flush(7, || {
+                attempts += 1;
+                false
+            }));
+        }
+        assert_eq!(attempts, 1);
+        assert!(failures.flush(8, || true));
+        assert!(!failures.flush(7, || panic!("must not poll again")));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn writeback_owners_reuse_only_expired_entries() {
+        let owners = GpuOwners::new();
+        for gpu in 0..OWNER_COUNT as u32 {
+            assert!(owners.record(gpu));
+            assert!(owners.record(gpu));
+        }
+        assert!(!owners.record(u32::MAX));
+        assert!(owners.contains(0));
+        owners.forget(1);
+        assert!(owners.record(u32::MAX));
+        assert!(owners.contains(u32::MAX));
+        assert!(!owners.contains(1));
+        assert!(owners.contains(0));
+    }
+
+    #[test]
+    fn writeback_failure_overflow_cannot_reenable_polling() {
+        let failures = PinFailures::new();
+        for gpu in 0..=OWNER_COUNT as u32 {
+            assert!(!failures.flush(gpu, || false));
+        }
+        assert!(!failures.flush(OWNER_COUNT as u32, || panic!("untracked failure")));
+    }
 
     #[test]
     fn ffi_pool_trim_target_fresh_and_map_fresh_need_reclaim_path() {

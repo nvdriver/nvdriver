@@ -2274,6 +2274,14 @@ pub trait OsMemory {
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
     fn flush_gpu_cache(&mut self, gpu: u32);
+
+    /// Imported pages need a confirmed writeback before dropping the pin.
+    fn supports_user_page_cache(&self, _gpu: u32) -> bool {
+        false
+    }
+    fn flush_user_page_cache(&mut self, _gpu: u32) -> bool {
+        false
+    }
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
@@ -2719,6 +2727,8 @@ pub enum Backing {
         lock: OsToken,
         pages: OsToken,
         writable: bool,
+        /// NVOS32_ATTR2_GPU_CACHEABLE_YES. NVOS46 can override per mapping.
+        gpu_cacheable: bool,
     },
 }
 
@@ -6486,6 +6496,51 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot]
     }
+    /// All copies refer to the same hardware cache. Evict once after DMA stops,
+    /// even when the last descriptor is held only by an export or a recovery pin.
+    pub(super) fn retire_user_page_cache<'a>(
+        &'a mut self,
+        gpu: u32,
+        retained: impl Iterator<Item = (u32, &'a mut Backing)>,
+        evict: impl FnOnce() -> bool,
+    ) {
+        let handles = self
+            .objects
+            .iter_mut()
+            .flatten()
+            .map(|o| (o.gpu, &mut o.backing));
+        let pins = self
+            .export_pins
+            .iter_mut()
+            .flatten()
+            .map(|(owner, b)| (*owner, b));
+        let cpu = self
+            .cpu_map_pins
+            .iter_mut()
+            .flatten()
+            .map(|(_, owner, b)| (*owner, b));
+        let mut cached =
+            handles
+                .chain(pins)
+                .chain(cpu)
+                .chain(retained)
+                .filter_map(|(owner, backing)| match backing {
+                    Backing::UserPages { gpu_cacheable, .. } if owner == gpu && *gpu_cacheable => {
+                        Some(gpu_cacheable)
+                    }
+                    _ => None,
+                });
+        let Some(first) = cached.next() else {
+            return;
+        };
+        if evict() {
+            *first = false;
+            for flag in &mut cached {
+                *flag = false;
+            }
+        }
+    }
+
     pub fn client_has_gpu(&self, client: u32, gpu_id: u32) -> bool {
         if client == 0 || gpu_id == 0 {
             return false;
@@ -7329,7 +7384,16 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             lock,
             pages,
             writable,
+            gpu_cacheable,
         } => {
+            // As for System, evict cached lines before the DMA mapping
+            // disappears and the pinned pages can be reused.
+            if gpu_cacheable && !os.flush_user_page_cache(object.gpu) {
+                // Detach the allocation and its DMA maps from both removal
+                // drains. Even unmapping a bounce buffer could copy stale data.
+                os.abandon_pages(object.gpu, pages);
+                return;
+            }
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
         }
@@ -7615,6 +7679,39 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
     Ok(flags & !(3 << 15) | 1 << 15)
 }
 
+/// Only the allocation GPU can confirm writeback on release. Neither
+/// ForceCached nor an unidentified VA space may add a new cache owner.
+pub fn user_page_cache_allowed(owner: u32, target: u32, gpu_cacheable: bool) -> bool {
+    gpu_cacheable && owner != 0 && owner == target
+}
+
+/// Inherit the uncached default on a foreign GPU. A forced cached
+/// mapping must have a matching release-time writeback owner.
+pub fn user_page_pte_attrs(
+    turing_plus: bool,
+    flags: u32,
+    kind_override: u32,
+    virt_kind: u8,
+    owner: u32,
+    target: u32,
+    gpu_cacheable: bool,
+) -> Result<(u8, bool, bool), NvStatus> {
+    let eligible = user_page_cache_allowed(owner, target, gpu_cacheable);
+    let attrs = resolve_mapping_pte_attrs(
+        turing_plus,
+        flags,
+        kind_override,
+        true,
+        eligible,
+        0,
+        virt_kind,
+    )?;
+    if !eligible && !attrs.2 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    Ok(attrs)
+}
+
 /// Tests whether the object belongs to the GPU. Video memory is local to its GPU.
 /// Stock maps system memory, including pinned user pages, through the target GPU's IOMMU.
 pub fn usable_on_gpu(obj: &Object, gpu: u32) -> bool {
@@ -7777,6 +7874,7 @@ mod tests {
             lock: 0x1234,
             pages: 0x5678,
             writable: true,
+            gpu_cacheable: false,
         };
         let object = |handle| Object {
             client: 1,
@@ -7800,6 +7898,7 @@ mod tests {
                 lock: 0x9abc,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             }
         ));
         assert!(!table.has_backing_ref(
@@ -9931,11 +10030,42 @@ mod tests {
                 lock: 1,
                 pages: 2,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
             duped: false,
         }
+    }
+
+    #[test]
+    fn retiring_cache_requires_confirmation_for_the_original_gpu() {
+        let mut table: Table = Table::new();
+        table.retire_user_page_cache(5, core::iter::empty(), || panic!("no cached pages"));
+        for handle in 1..=3 {
+            let mut obj = user_pages_object(1, handle);
+            if let Backing::UserPages { gpu_cacheable, .. } = &mut obj.backing {
+                *gpu_cacheable = true;
+            }
+            if handle == 3 {
+                obj.gpu = 6;
+            }
+            table.insert(obj).unwrap();
+        }
+        let cached = |table: &Table, handle| {
+            matches!(
+                table.find(1, handle).unwrap().backing,
+                Backing::UserPages {
+                    gpu_cacheable: true,
+                    ..
+                }
+            )
+        };
+        table.retire_user_page_cache(5, core::iter::empty(), || false);
+        assert!(cached(&table, 1) && cached(&table, 2));
+        table.retire_user_page_cache(5, core::iter::empty(), || true);
+        assert!(!cached(&table, 1) && !cached(&table, 2) && cached(&table, 3));
+        table.retire_user_page_cache(5, core::iter::empty(), || panic!("already evicted"));
     }
 
     #[test]
@@ -9970,6 +10100,7 @@ mod tests {
                 lock,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -10109,6 +10240,7 @@ mod tests {
             lock: 0xcafe_0001,
             pages: 16,
             writable: true,
+            gpu_cacheable: false,
         };
         let empty_vid = Backing::Video {
             offset: 0,

@@ -3546,11 +3546,13 @@ fn dma_map_read_only_decision() {
         lock: 1,
         pages: 1,
         writable: false,
+        gpu_cacheable: false,
     };
     let rw = Backing::UserPages {
         lock: 1,
         pages: 1,
         writable: true,
+        gpu_cacheable: false,
     };
     for flags in [0u32, 2, 3, 0x8_0000] {
         assert_eq!(
