@@ -263,7 +263,9 @@ pub const fn decode_external_attrs(
         1 => false, // ForceUncached
         2 => true,  // ForceCached
         // 0 = Default: vidmem is cached in L2, sysmem is uncached (volatile)
-        _ => is_video,
+        // Bring-up probe (2026-12-21): default cached=true for sysmem too — a
+        // VOL=1 sysmem PTE tests as non-resident to the PBDMA (VM fault, no DMA).
+        _ => true,
     };
     (prot, cached)
 }

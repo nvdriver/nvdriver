@@ -1369,6 +1369,21 @@ impl Backend for KernelUvmBackend {
             attributes.caching_type,
             pte_is_video,
         );
+        // Bring-up probe: attributes libcuda actually passed (first 8 maps).
+        {
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static SEEN: AtomicU32 = AtomicU32::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                unsafe {
+                    crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0f50, attributes.caching_type);
+                    crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0f51, attributes.mapping_type);
+                    crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0f52, attributes.format_type);
+                    crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0f53, u32::from(pte_is_video));
+                    crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0f54, base as u32);
+                    crate::rmapi_node::gpu_note(tree.gpu_id, 0x4d58_0f55, (base >> 32) as u32);
+                }
+            }
+        }
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
             // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
