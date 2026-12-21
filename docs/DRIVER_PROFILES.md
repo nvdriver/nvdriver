@@ -173,9 +173,11 @@ The Stage 1 desktop scripts (`tools/install_desktop_boot.sh` and `tools/reload_s
 `NV_RS_DRIVER_VERSION`) when it is 580.x or exactly the release of a profile compiled into the tree, and refuse any
 other, naming the profiles they know. A profile counts as compiled in when its file
 (`src/nvidia/src/profile/v<major>_<minor>_<patch>.rs`) exists and the registry (`src/nvidia/src/profile.rs`, written
-by `tools/driver_profile.py generate`) both declares it as `pub mod v<major>_<minor>_<patch>;` and lists it in
-`PROFILES`. The scripts read the registry as Rust: a declaration or `PROFILES` entry inside a comment, or under a
-`#[cfg(...)]`/`#[cfg_attr(...)]` attribute, does not count. `make modeset-bridge` and
+by `tools/driver_profile.py generate`) compiles it in. The scripts take that list from
+`python3 tools/driver_profile.py registry`, which prints the releases of the registry's generated profile block and
+refuses the block unless it is exactly what `generate` writes for them, as code (not inside a comment or string, no
+attribute before it). A hand edit there (a comment, a `#[cfg(...)]`, another layout) makes the scripts accept no
+profile release until `generate` runs again. `make modeset-bridge` and
 `tools/stock_abi.py` look at the file names only, so a profile file added by hand without a registry entry counts for
 them and not for the desktop scripts (rustc does not compile it). Build the bridge for the release first
 (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware

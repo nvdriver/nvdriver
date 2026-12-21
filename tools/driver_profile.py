@@ -11,6 +11,7 @@ that need REA-first porting (AGENTS.md section 1).
                                         [--firmware-dir DIR] [--base RELEASE]
     python3 tools/driver_profile.py generate [--check]
     python3 tools/driver_profile.py report RELEASE [--base RELEASE]
+    python3 tools/driver_profile.py registry [--profile-rs PATH]
 
 `add` needs the open-gpu-kernel-modules checkout at the release's tag (`git clone --branch <release>
 https://github.com/NVIDIA/open-gpu-kernel-modules`) and the release's RM object: the `.run` (unpacked here with its
@@ -20,9 +21,11 @@ NVIDIA publishes as `--run-sha256`, required, so a different file is refused bef
 `analysis/driver-profiles/<release>/` (every extracted fact, as JSON), the oracle vectors
 `src/nvidia/src/profile/v<release>/vectors/`, renders the Rust (`generate`) and writes the report
 (`reports/driver-profiles/<release>.md`). `generate` renders every profile from `analysis/driver-profiles/*` without
-any source tree (`--check`: fail when a rendered file is stale; a step of its own, not part of `make check`). In a
-checkout without the Rust profile module (`src/nvidia/src/profile.rs`) `add` publishes the extracted files and says
-that the Rust step was left out.
+any source tree (`--check`: fail when a rendered file is stale; a step of its own, not part of `make check`).
+`registry` prints the releases the registry (`src/nvidia/src/profile.rs`) compiles in, oldest first, and fails unless
+its generated block is exactly what `generate` writes for them (the desktop scripts' supported releases,
+tools/desktop_release.sh). In a checkout without the Rust profile module (`src/nvidia/src/profile.rs`) `add`
+publishes the extracted files and says that the Rust step was left out.
 
 A release's extracted files and its vectors are one generation: `facts.json`, written last, lists the digest of each,
 and a release whose files do not match it (an interrupted or overlapping `add`) is refused until `add` runs again.
@@ -1629,6 +1632,75 @@ def render_report(version: str, base: str, items: list) -> str:
     return "\n".join(lines)
 
 
+def rust_comment_depth(text: str) -> int:
+    """How many block comments are still open at the end of `text` (Rust source); -1 inside a `//` comment or a
+    string, char or byte literal. Lifetimes and labels (`'a`) are not char literals."""
+    depth, i, n = 0, 0, len(text)
+    while i < n:
+        two = text[i:i + 2]
+        if depth:
+            if two == "*/":
+                depth, i = depth - 1, i + 2
+            elif two == "/*":
+                depth, i = depth + 1, i + 2
+            else:
+                i += 1
+            continue
+        raw = re.match(r'b?r(#*)"', text[i:])
+        if two == "//":
+            j = text.find("\n", i)
+            if j < 0:
+                return -1
+            i = j + 1
+        elif two == "/*":
+            depth, i = 1, i + 2
+        elif raw and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = text.find('"' + raw.group(1), i + raw.end())
+            if j < 0:
+                return -1
+            i = j + 1 + len(raw.group(1))
+        elif text[i] == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            if j >= n:
+                return -1
+            i = j + 1
+        elif text[i] == "'":
+            lit = re.match(r"'(\\(x..|u\{[0-9a-fA-F]+\}|.)|[^\\'])'", text[i:], re.DOTALL)
+            i += lit.end() if lit else 1
+        else:
+            i += 1
+    return depth
+
+
+def registered(profile_rs: Path) -> list:
+    """The releases the registry compiles in, oldest first: the `pub mod` items of its generated block, which must be
+    exactly what `generate` writes for them, start a line outside any comment or literal, and follow no attribute (an
+    attribute before it would apply to the block's first item)."""
+    text = profile_rs.read_text()
+    if text.count(BEGIN) != 1 or text.count(END) != 1:
+        die(f"{profile_rs}: no generated profile block ({BEGIN!r} ... {END!r})")
+    a, b = text.index(BEGIN), text.index(END) + len(END)
+    block, before = text[a:b], text[:a]
+    if a > b or not (before == "" or before.endswith("\n")) or rust_comment_depth(before) != 0:
+        die(f"{profile_rs}: the generated profile block does not start a line of code")
+    lines = [line.strip() for line in before.splitlines() if line.strip()]
+    if lines and lines[-1].startswith("#["):
+        die(f"{profile_rs}: an attribute stands before the generated profile block")
+    versions = [m[1:].replace("_", ".") for m in re.findall(r"^pub mod (v\d+_\d+_\d+);$", block, re.MULTILINE)]
+    if block != render_registry(versions):
+        die(f"{profile_rs}: the generated profile block was edited by hand; run `python3 tools/driver_profile.py "
+            "generate`")
+    return versions
+
+
+def cmd_registry(args) -> int:
+    for version in registered(Path(args.profile_rs) if args.profile_rs else PROFILE_RS):
+        print(version)
+    return 0
+
+
 def cmd_report(args) -> int:
     base = args.base or previous(args.release)
     if not base:
@@ -1656,6 +1728,8 @@ def main() -> int:
     r = sub.add_parser("report", help="write the report of a release against another")
     r.add_argument("release")
     r.add_argument("--base")
+    rg = sub.add_parser("registry", help="print the releases the profile registry compiles in")
+    rg.add_argument("--profile-rs", help=f"the registry (default {PROFILE_RS.relative_to(ROOT)})")
     args = ap.parse_args()
     if args.cmd == "add":
         if args.run_sha256 and not args.run:
@@ -1665,6 +1739,8 @@ def main() -> int:
         return cmd_add(args)
     if args.cmd == "generate":
         return generate(args.check)
+    if args.cmd == "registry":
+        return cmd_registry(args)
     return cmd_report(args)
 
 
