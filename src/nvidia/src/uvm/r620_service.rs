@@ -545,7 +545,9 @@ impl InstanceTable {
         inst_ptr: u64,
     ) -> Option<(InstanceEntry, bool)> {
         let i = (0..self.len as usize).find(|&i| {
-            self.tokens[i] == token && self.entries[i].aperture == aperture && self.entries[i].inst_ptr == inst_ptr
+            self.tokens[i] == token
+                && self.entries[i].aperture == aperture
+                && self.entries[i].inst_ptr == inst_ptr
         })?;
         let out = (self.entries[i], self.gr[i]);
         self.swap_remove(i);

@@ -592,7 +592,9 @@ pub(crate) fn channel_gone_registration(
     if svc.is_null() {
         return;
     }
-    if let Some((_, true)) = unsafe { &mut (*svc).table }.remove_registration_inst(token, aperture, inst_ptr) {
+    if let Some((_, true)) =
+        unsafe { &mut (*svc).table }.remove_registration_inst(token, aperture, inst_ptr)
+    {
         flush_buffer(g, svc);
     }
 }
