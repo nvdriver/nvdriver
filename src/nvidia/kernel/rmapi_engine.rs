@@ -6402,14 +6402,54 @@ impl Engine for LiveEngine {
                 }
                 unsafe { nv_rs_bringup_note(self.pci, 0x4d58_0010, (ctx >> 12) as u32) };
             }
-            let main_va = entries
-                .iter()
-                .find(|e| e.buffer_id == 0)
-                .map_or(0, |e| e.gpu_virt_addr);
+            let main_entry = entries.iter().find(|e| e.buffer_id == 0);
+            let main_va = main_entry.map_or(0, |e| e.gpu_virt_addr);
             unsafe {
                 nv_rs_bringup_note(self.pci, 0x4d58_0011, (instance.address >> 12) as u32);
                 nv_rs_bringup_note(self.pci, 0x4d58_0012, group);
                 nv_rs_bringup_note(self.pci, 0x4d58_0013, (main_va >> 12) as u32);
+                // Bring-up probe: every promote entry (phys/va lo/hi packed, size, attr).
+                for (i, e) in entries.iter().enumerate() {
+                    let base = 0x4d58_0020 + (i as u32) * 6;
+                    nv_rs_bringup_note(self.pci, base, e.gpu_phys_addr as u32);
+                    nv_rs_bringup_note(self.pci, base + 1, (e.gpu_phys_addr >> 32) as u32);
+                    nv_rs_bringup_note(self.pci, base + 2, e.gpu_virt_addr as u32);
+                    nv_rs_bringup_note(self.pci, base + 3, e.size as u32);
+                    nv_rs_bringup_note(self.pci, base + 4, e.phys_attr);
+                    nv_rs_bringup_note(self.pci, base + 5, u32::from(e.buffer_id));
+                }
+            }
+            // The FE/GPCCS load the main context through its VA in this channel's
+            // PDB (WFI_PTR below): map that VA to the group slot ctx (or the phys
+            // libcuda named) so the load does not walk an unmapped PDE.
+            if main_va != 0 {
+                if let Some(ctx) = self
+                    .tsg_gr_ctxs
+                    .iter()
+                    .find(|s| s.active && s.group_id == group)
+                    .map(|s| s.vram)
+                {
+                    let entry_phys = main_entry.map_or(0, |e| e.gpu_phys_addr);
+                    let entry_size = main_entry.map_or(0, |e| e.size);
+                    let phys = if entry_phys != 0 { entry_phys } else { ctx };
+                    let size = if entry_size != 0 {
+                        entry_size
+                    } else {
+                        self.gr_ctx_sizes[0].size
+                    };
+                    let w200 = self.pramin_read32(instance.address + 0x200);
+                    let w204 = self.pramin_read32(instance.address + 0x204);
+                    let pdb_phys =
+                        u64::from(w200 & 0xffff_f000) | (u64::from(w204 & 0xff) << 32);
+                    if pdb_phys != 0 && size != 0 {
+                        let _ = self.uvm_map_range(pdb_phys, pdb_phys, main_va, phys, size, true);
+                    }
+                    unsafe {
+                        nv_rs_bringup_note(self.pci, 0x4d58_0014, (phys >> 12) as u32);
+                        nv_rs_bringup_note(self.pci, 0x4d58_0015, size as u32);
+                        nv_rs_bringup_note(self.pci, 0x4d58_0016, (pdb_phys >> 12) as u32);
+                    }
+                }
             }
         }
         for entry in entries {
