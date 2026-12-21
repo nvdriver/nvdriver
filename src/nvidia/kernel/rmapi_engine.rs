@@ -5316,7 +5316,10 @@ impl LiveEngine {
                     // writes 0 during replay). Note 0b6e counts clears.
                     {
                         let halt = self.rd32(0x40_4154);
-                        if self.rd32(0x40_0050) == 1 && halt & 0x800 != 0 {
+                        let get_now = self.rd32(0x40_0050);
+                        self.note(0x4d58_0b6d, get_now);
+                        self.note(0x4d58_0b6f, halt);
+                        if halt & 0x800 != 0 {
                             self.wr32(0x40_4154, halt & !0x800);
                             self.note(0x4d58_0b6e, 1);
                         }
