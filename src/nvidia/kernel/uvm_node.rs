@@ -358,6 +358,14 @@ impl SysmemPageTree {
         let pde = mmu_v1::make_pde(big, small);
         let at = slice[0].phys + u64::from(pdi) * 8;
         unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, pde) };
+        // Bring-up probe: who rewrites directory slot 60 (main ctx VA slot)?
+        if pdi == 60 {
+            unsafe {
+                crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_001d, pde as u32);
+                crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_001e, (pde >> 32) as u32);
+                crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_001f, (at >> 12) as u32);
+            }
+        }
         pde
     }
 
@@ -503,6 +511,11 @@ impl SysmemPageTree {
             self.alloc_page(0)
         };
         if let Some(root) = root {
+            // Bring-up probe: tree root (re)initialisation can zero the shared PDB.
+            unsafe {
+                crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0030, (self.pages.as_slice()[root].phys >> 12) as u32);
+                crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0031, token as u32);
+            }
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = gpu_id;
