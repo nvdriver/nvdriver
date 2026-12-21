@@ -3259,8 +3259,9 @@ impl LiveEngine {
                 }
             };
             match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-                ScrubCeOutcome::Done => {}
+                ScrubCeOutcome::Done => unsafe { nv_rs_bringup_note(self.pci, 0x4d58_0016, 0) },
                 ScrubCeOutcome::Unavailable => {
+                    unsafe { nv_rs_bringup_note(self.pci, 0x4d58_0016, 1) };
                     self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
                     self.flush_bus();
                 }
@@ -3288,8 +3289,9 @@ impl LiveEngine {
             None => return Err(status::NO_MEMORY),
         };
         match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
-            ScrubCeOutcome::Done => {}
+            ScrubCeOutcome::Done => unsafe { nv_rs_bringup_note(self.pci, 0x4d58_0016, 0) },
             ScrubCeOutcome::Unavailable => {
+                unsafe { nv_rs_bringup_note(self.pci, 0x4d58_0016, 1) };
                 self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
                 self.flush_bus();
             }
@@ -4929,6 +4931,11 @@ impl LiveEngine {
                         }
                         self.note(0x4d58_0859, self.legacy_patch.1);
                         self.note(0x4d58_085a, (self.legacy_patch.0 >> 12) as u32);
+                        // Bring-up probe: slot ctx vs golden template at depth offsets.
+                        for (i, off) in [0x1000u64, 0x1_0000, 0x8_0000].iter().enumerate() {
+                            self.note(0x4d58_0880 + i as u32, self.pramin_read32(slot.vram + off));
+                            self.note(0x4d58_0890 + i as u32, self.pramin_read32(self.gr_ctx_vram + off));
+                        }
                     }
                     // Instance block words stock writes (`_nv028300rm`): PDB, limit, signature,
                     // subdevice mask, ChID, and the RAMFC GP_PUT/GP_GET slots.
