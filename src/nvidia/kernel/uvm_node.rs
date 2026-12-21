@@ -357,6 +357,9 @@ impl SysmemPageTree {
         let small = self.find_child(0, pdi).map(|i| (slice[i].phys, true));
         let pde = mmu_v1::make_pde(big, small);
         let at = slice[0].phys + u64::from(pdi) * 8;
+        if pdi == 960 {
+            crate::rmapi_engine::watch_pde960(at);
+        }
         unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, pde) };
         // Bring-up probe: who rewrites directory slot 960 (main ctx VA 0xf00200000)?
         if pdi == 960 || pde == 0 {

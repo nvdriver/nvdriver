@@ -98,6 +98,11 @@ static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
 /// Bring-up probe: PDE slot address (main ctx VA) watched in pramin_write32/pramin_zero.
 static PDE960_WATCH: AtomicU64 = AtomicU64::new(0);
 
+/// Bring-up probe: arm the PDE960 watchpoint (called from tree PDE writes too).
+pub(crate) fn watch_pde960(addr: u64) {
+    PDE960_WATCH.store(addr, Ordering::Relaxed);
+}
+
 /// Returns the scratch instance block VRAM physical address and global CB layout
 /// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
 pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
@@ -969,6 +974,16 @@ impl LiveEngine {
     }
 
     fn pramin_write64_checked(&self, phys: u64, val: u64) -> Result<(), (NvStatus, bool)> {
+        // Bring-up probe: same PDE960 watchpoint on the checked path.
+        let watch = PDE960_WATCH.load(Ordering::Relaxed);
+        if watch != 0 && (phys == watch || phys == watch + 4) {
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static SEEN: AtomicU32 = AtomicU32::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 32 {
+                self.note(0x4d58_0035, phys as u32);
+                self.note(0x4d58_0036, val as u32);
+            }
+        }
         let saved = self
             .pci_read32_checked(PRAMIN_WIN_REG)
             .map_err(|st| (st, false))?;
@@ -1212,6 +1227,12 @@ impl LiveEngine {
         };
         let pde_addr = pdb_phys + 8 * u64::from(walk.pde_index);
         let raw_pde = self.pramin_peek64(pde_addr);
+        if id == 0x4d58_08c0 {
+            // Cross-check with the checked read path (window-race detector).
+            let chk = self.pramin_read64_checked(pde_addr).unwrap_or(u64::MAX);
+            self.note(id + 0x40, chk as u32);
+            self.note(id + 0x41, (chk >> 32) as u32);
+        }
         let dec = mmu_v1::decode_pde_multi(raw_pde);
         self.note(id, raw_pde as u32);
         self.note(id + 1, (raw_pde >> 32) as u32);
