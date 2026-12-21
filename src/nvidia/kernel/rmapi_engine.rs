@@ -6869,29 +6869,23 @@ impl LiveEngine {
         }
     }
 
-    /// Disables scheduling on `runlist` in `SCHED_DISABLE_REG` (`0x2630`) and returns
-    /// whether the caller owns re-enabling bit `runlist`, or `None` if `0x2630` could not
-    /// be read (`u32::MAX`).
-    fn pause_runlist_for_rc(&self, runlist: u32) -> Option<bool> {
-        let rl_bit = 1u32 << (runlist & 31);
-        let sched = self.rd32(SCHED_DISABLE_REG);
-        if sched == u32::MAX {
-            return None;
-        }
-        self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-        Some((sched & rl_bit) == 0)
+    /// Journals and disables scheduling on `runlist` in `SCHED_DISABLE_REG` (`0x2630`) via
+    /// checked PCI I/O + readback, returning `Some(orig_disabled)` only when hardware confirms
+    /// the pause latched cleanly. Retains the journaled restoration hold on write/readback error.
+    fn pause_runlist_for_rc(&mut self, runlist: u32) -> Option<bool> {
+        let mut io = self.scrub_ce_io(None);
+        nv_rs_core::gpu::gv100_ce_scrub::pause_runlist_sched_disable(&mut io, runlist)
     }
 
-    fn restore_runlist_after_rc(&self, runlist: u32, should_restore: bool) {
-        if !should_restore {
-            return;
-        }
-        let rl_bit = 1u32 << (runlist & 31);
-        let cur_sched = self.rd32(SCHED_DISABLE_REG);
-        if cur_sched != u32::MAX {
-            let clear = rl_bit & !self.hbm_sched_held();
-            self.wr32(SCHED_DISABLE_REG, cur_sched & !clear);
-        }
+    /// Restores `runlist` in `SCHED_DISABLE_REG` (`0x2630`) to `orig_disabled` via checked
+    /// PCI I/O + readback, clearing the journaled hold only after confirmation.
+    fn restore_runlist_after_rc(&mut self, runlist: u32, orig_disabled: bool) -> bool {
+        let mut io = self.scrub_ce_io(None);
+        nv_rs_core::gpu::gv100_ce_scrub::restore_or_release_sched_bit(
+            &mut io,
+            runlist,
+            orig_disabled,
+        )
     }
 
     /// Bounded single-runlist engine/PFIFO/MMU RC recovery when `preempt_group` times out during
@@ -6924,17 +6918,17 @@ impl LiveEngine {
             )
         };
         if runlist == 0 {
-            let Some(should_restore) = self.pause_runlist_for_rc(0) else {
-                return cleared;
+            let Some(orig_disabled) = self.pause_runlist_for_rc(0) else {
+                return false;
             };
             let fecs_ctx = self.pci_read32_checked(0x40_9b00).ok();
             let gr_st = self.rd32(0x40_0700);
             let preempt_st = self.rd32(TSG_PREEMPT_REG);
             let eng_st = self.rd32(0x2640);
-            let gr_stuck = !cleared
-                || (!is_pri_fault_word(gr_st) && gr_st != 0)
+            let hw_gr_stuck = (!is_pri_fault_word(gr_st) && gr_st != 0)
                 || (!is_pri_fault_word(preempt_st) && (preempt_st & (1 << 20)) != 0)
                 || (!is_pri_fault_word(eng_st) && (eng_st & 0x8000_0000) != 0);
+            let gr_stuck = hw_gr_stuck || (allow_shared_gr_reset && !cleared);
             let may_reset = match (fecs_ctx, is_faulting_context) {
                 (Some(ctx), Some(pred)) => nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
                     allow_shared_gr_reset,
@@ -6950,12 +6944,12 @@ impl LiveEngine {
                 (None, _) => allow_shared_gr_reset && gr_stuck,
             };
             if !may_reset {
-                self.restore_runlist_after_rc(0, should_restore);
-                return cleared;
+                let restored = self.restore_runlist_after_rc(0, orig_disabled);
+                return cleared && restored;
             }
             if unsafe { nv_rs_runtime_request_gr_reset(self.pci) } != 0 {
                 // Do not treat a failed or unacknowledged runtime GR reset as completed recovery.
-                self.restore_runlist_after_rc(0, should_restore);
+                let _ = self.restore_runlist_after_rc(0, orig_disabled);
                 return false;
             }
             let cur_ctx = self.rd32(0x40_9b00);
@@ -6965,10 +6959,11 @@ impl LiveEngine {
             let pgraph_cleared = self.rc_clear_pgraph_exceptions();
             self.clear_pfifo_pbdma_intrs();
             let bus_ok = self.flush_bus_checked().is_ok();
-            self.restore_runlist_after_rc(0, should_restore);
+            let restored = self.restore_runlist_after_rc(0, orig_disabled);
             let preempt = self.rd32(TSG_PREEMPT_REG);
             let eng_rl = self.rd32(0x2284);
-            return pgraph_cleared
+            return restored
+                && pgraph_cleared
                 && bus_ok
                 && preempt != u32::MAX
                 && (preempt & (1 << 20)) == 0
@@ -8797,8 +8792,8 @@ impl LiveEngine {
         }
         let mut gr_reset_in_flight = is_gr_reset_in_flight(self.pci);
         let rl_bit = 1u32 << (runlist & 31);
-        // 1. Disable scheduling on the faulting runlist (`0x2630`).
-        let Some(_should_restore_sched) = self.pause_runlist_for_rc(runlist) else {
+        // 1. Disable scheduling on the faulting runlist (`0x2630`) with verified readback.
+        let Some(orig_sched_disabled) = self.pause_runlist_for_rc(runlist) else {
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         };
 
@@ -8848,7 +8843,7 @@ impl LiveEngine {
         let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
         let saved_intr_en = self.rd32(0x2140);
         if saved_intr_en == u32::MAX {
-            self.restore_runlist_after_rc(runlist, true);
+            let _ = self.restore_runlist_after_rc(runlist, orig_sched_disabled);
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
@@ -8957,7 +8952,7 @@ impl LiveEngine {
                 unsafe { nv_rs_os_busy_us(1) };
             }
         }
-        self.restore_runlist_after_rc(runlist, true);
+        let _ = self.restore_runlist_after_rc(runlist, orig_sched_disabled);
 
         // 7. Acknowledge PFIFO runlist and top-level PFIFO interrupts.
         let rl_evt = self.rd32(0x2a00);
@@ -10333,6 +10328,10 @@ impl Engine for LiveEngine {
         self.runlist_flip[rl] ^= 1;
         // Wait for PFIFO to finish parsing the new runlist before CCSR unbind.
         let st = self.runlist_wait(gpu, runlist);
+        if st == status::OK && (self.scrub_ce.pending_sched_restore_mask & (1u32 << rl)) != 0 {
+            let mut io = self.scrub_ce_io(None);
+            let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, runlist);
+        }
         if st == status::TIMEOUT && self.arch_mode.is_pascal() {
             let pending = self.rd32(0x2284u64 + 8 * u64::from(runlist));
             unsafe {
@@ -13732,6 +13731,7 @@ mod tests {
         fecs_golden_ok: bool,
         fecs_last_method: u32,
         sched_disabled: u32,
+        fail_sched_disable_write: bool,
         fail_sched_restore_read: bool,
         fail_sched_restore_write: bool,
         runlist_writes: Vec<(u64, u32)>,
@@ -13804,6 +13804,7 @@ mod tests {
                 fecs_golden_ok: false,
                 fecs_last_method: 0,
                 sched_disabled: 0,
+                fail_sched_disable_write: false,
                 fail_sched_restore_read: false,
                 fail_sched_restore_write: false,
                 runlist_writes: Vec::new(),
@@ -13991,6 +13992,9 @@ mod tests {
                 return Ok(());
             }
             if offset == SCHED_DISABLE_REG {
+                if val != 0 && self.fail_sched_disable_write {
+                    return Err(status::INVALID_STATE);
+                }
                 if val == 0 && self.fail_sched_restore_write {
                     return Err(status::INVALID_STATE);
                 }
@@ -24293,6 +24297,85 @@ mod tests {
         // SAFETY: reads the host-test reset call counter armed above.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 4. Failed SCHED_DISABLE pause write refuses shared GR0 reset in both recovery
+        //    paths and retains the journaled scheduler restoration obligation (`bit 0`).
+        // SAFETY: resets and re-arms the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.fail_sched_disable_write = true;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(0x2640, 0x9009_d009);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+        assert_eq!(eng.scrub_ce.pending_sched_orig_mask & 1, 0);
+
+        let (gr_s, fecs_s, eng_s, _) =
+            eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        assert_eq!((gr_s, fecs_s, eng_s), (u32::MAX, u32::MAX, u32::MAX));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        mock.with(|m| m.fail_sched_disable_write = false);
+        eng.scrub_ce.pending_sched_restore_mask = 0;
+        eng.scrub_ce.pending_sched_orig_mask = 0;
+
+        // 5. Failed SCHED_DISABLE restore on the no-reset path returns `false`, retains
+        //    the journaled hold, and is cleared on a later successful `runlist_submit(0)`.
+        // SAFETY: resets and re-arms the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.fail_sched_restore_write = true;
+            m.plain_regs.insert(0x40_9b00, other_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0x0124_2081);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+        assert_eq!(eng.scrub_ce.pending_sched_orig_mask & 1, 0);
+
+        mock.with(|m| m.fail_sched_restore_write = false);
+        assert_eq!(eng.runlist_submit(0x100, 0), status::OK);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 0);
+
+        // 6. CE/MMU cleanup error (`!cleared` from PRI fault on PMC_ENABLE `0x200`) with
+        //    idle GR/preempt/engine status MUST NOT trigger a shared GR0 reset, while
+        //    sole-occupant recovery (`allow_shared_gr_reset = true`) still resets GR0.
+        // SAFETY: resets and re-arms the host-test GR reset hook.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x200, 0xbad0_0001);
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0);
+            m.plain_regs.insert(0x2640, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 0);
+            m.plain_regs.insert(0x2284, 0);
+        });
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, true, &is_faulting));
+        // SAFETY: reads the host-test reset call counter armed above.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 1);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        mock.with(|m| {
+            m.plain_regs.remove(&0x200);
+        });
 
         // SAFETY: disarms the host-test GR reset hook before exiting the test.
         unsafe { nv_rs_test_gr_reset_arm(false, 0) };
