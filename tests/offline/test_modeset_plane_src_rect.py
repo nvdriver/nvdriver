@@ -104,6 +104,12 @@ static inline bool nv_rs_has_window(const struct nv_rs_drm_device *nv_dev) {
     (void)nv_dev;
     return true;
 }
+#define READ_ONCE(x) (x)
+static inline struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
+    *idx = 0;
+    return nv_dev ? nv_dev->kms_dev : NULL;
+}
+static inline void nv_rs_kms_exit(int idx) { (void)idx; }
 static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 } nv_kms;

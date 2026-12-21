@@ -4238,20 +4238,34 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		u64 mod = nv_fb->has_modifier ?
 			  new_state->fb->modifier : DRM_FORMAT_MOD_INVALID;
 		u32 pitch = new_state->fb->pitches[0];
+		struct nv_rs_kms_device *kms_dev;
+		struct nv_rs_kms_memory *kms_mem;
+		int kms_idx;
+		bool block_linear;
 		bool is_bl;
 
 		/* Physical EVO primary scanout requires a KMS memory object with a bound
 		 * ContextDMA and 256-byte-aligned offset (`fb_offset >> 8` hardware field).
+		 * Hold the KMS SRCU read section while dereferencing `kms_mem` / `kms_dev`
+		 * so concurrent GPU removal cannot free KMS backing underneath this check.
 		 * If a post-resume rebind previously failed, retry lazy rebind here. */
-		if (!nv_fb->nv_gem || nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF ||
-		    !nv_fb->nv_gem->kms_mem)
+		kms_dev = nv_rs_kms_enter(nv_dev, &kms_idx);
+		if (!kms_dev)
+			return -ENODEV;
+		kms_mem = nv_fb->nv_gem ? READ_ONCE(nv_fb->nv_gem->kms_mem) : NULL;
+		if (!nv_fb->nv_gem || nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF || !kms_mem) {
+			nv_rs_kms_exit(kms_idx);
 			return -EINVAL;
-		if (nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U &&
-		    nv_dev->kms_dev && nv_kms.prepare_scanout)
-			(void)nv_kms.prepare_scanout(nv_dev->kms_dev,
-						     nv_fb->nv_gem->kms_mem);
-		if (nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U)
+		}
+		if (kms_mem->rm_ctxdma_handle == 0U && nv_kms.prepare_scanout)
+			(void)nv_kms.prepare_scanout(kms_dev, kms_mem);
+		if (kms_mem->rm_ctxdma_handle == 0U) {
+			nv_rs_kms_exit(kms_idx);
 			return -EINVAL;
+		}
+		block_linear = (kms_mem->block_linear != 0);
+		nv_rs_kms_exit(kms_idx);
+
 		if ((new_state->fb->offsets[0] & 0xffU) != 0U)
 			return -EINVAL;
 		if (new_state->src_x != 0U || new_state->src_y != 0U)
@@ -4260,7 +4274,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		is_bl = (mod == 0ULL) ? false :
 			(((mod >> 56) == 0x03ULL) ?
 			 ((mod & 0x10ULL) != 0ULL) :
-			 (nv_fb->nv_gem->kms_mem->block_linear != 0));
+			 block_linear);
 
 		if (is_bl) {
 			if (pitch < 64U || (pitch & 0x3fU) != 0U || (pitch >> 6) > 0x1fffU)

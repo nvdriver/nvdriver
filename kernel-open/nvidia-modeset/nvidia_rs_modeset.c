@@ -8976,12 +8976,21 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		if (sor >= 4U)
 			return -EOPNOTSUPP;
 
-		/* Up to 35 nvdisp_pb_push1 calls (280 bytes) when will_flip is true. */
+		/* Up to 36 nvdisp_pb_push1 calls (288 bytes) when detaching old SOR + will_flip. */
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 320U)) {
 			pr_warn("nvidia_rs_modeset: EVO modeset pb full core_put=0x%x hw_put=0x%x hw_get=0x%x disp_class=0x%x bar0=0x%llx\n",
 				dev->core_put, readl(core_ctrl), readl(core_ctrl + 4U),
 				dev->caps.disp_class, (unsigned long long)dev->caps.bar0_phys);
 			return -EBUSY;
+		}
+
+		/* If this head is moving off another SOR, detach the previous SOR in the
+		 * same UPDATE batch before attaching the new SOR so the old SOR does not
+		 * retain this head's bit after `hs->hw_sor` is updated. */
+		if ((hs->hw_active || hs->hw_detach_pending) &&
+		    hs->hw_sor < 4U && hs->hw_sor != sor) {
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					0x200U + hs->hw_sor * 0x20U, 0U);
 		}
 
 		/* NV957D_SOR_SET_CONTROL(sor) */

@@ -24,6 +24,7 @@ typedef uint64_t u64;
 #define check_add_overflow __builtin_add_overflow
 #define kzalloc(size, flags) calloc(1, size)
 #define kfree free
+#define READ_ONCE(x) (x)
 #define DRM_PLANE_TYPE_PRIMARY 1
 #define DRM_PLANE_TYPE_CURSOR 2
 #define DRM_PLANE_NO_SCALING (1 << 16)
