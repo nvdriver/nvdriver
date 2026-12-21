@@ -38,6 +38,9 @@ const MAX_CHAN: usize = CHIDS;
 // A CUDA context takes 16 channels in 3 groups, so 256 groups are enough for 85 contexts.
 const MAX_TSG: usize = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
 const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
+// every channel of the GPU fits in UVM's fault-handler instance table (`uvm_r620`), so a registration is never refused
+// for want of an entry while its channels are live
+const _: () = assert!(MAX_CHAN <= nv_rs_core::uvm::r620_service::INSTANCE_TABLE_ENTRIES);
 const MAX_SHARE: usize = 1024;
 const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
