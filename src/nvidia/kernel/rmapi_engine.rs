@@ -5377,6 +5377,17 @@ impl LiveEngine {
                         let get_now = self.rd32(0x40_0050);
                         self.note(0x4d58_0b6d, get_now);
                         self.note(0x4d58_0b6f, halt);
+                        // Bring-up probe: FECS ctxsw-notification enable. gr_unload
+                        // clears 0x409c24 after golden creation; FECS then never loads
+                        // contexts on the first runlist switch. Note it, and restore
+                        // 0xe0002 once (gr_load_sequence.rs:744 value) to test.
+                        let fecs_notify = self.rd32(0x40_9c24);
+                        self.note(0x4d58_0bc0, fecs_notify);
+                        if fecs_notify != 0xe0002 {
+                            self.wr32(0x40_9c24, 0xe0002);
+                            self.note(0x4d58_0bc1, 1);
+                        }
+                        self.note(0x4d58_0bc2, self.rd32(0x40_4170));
                         if halt & 0x800 != 0 {
                             self.wr32(0x40_4154, halt & !0x800);
                             self.note(0x4d58_0b6e, 1);
