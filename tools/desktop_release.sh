@@ -454,24 +454,35 @@ nv_rs_finish_uninterrupted() { # nv_rs_finish_uninterrupted PREFIX
 }
 
 # The EXIT trap of a script that called nv_rs_finish_uninterrupted: waits until the log's reader is done, opens the log
-# (fd 6) while the lock still keeps the next run from removing it, releases the lock, makes the remaining process
-# interruptible again (all work is done), and copies the log through fd 6, past the note already shown, to the original
-# standard error, followed by a note if the log is incomplete. A terminal that has gone is ignored, and the script's
-# exit status stays what it was. Nothing before that call.
+# (fd 6) while the lock still keeps the next run from removing it, releases the lock, and copies the log through fd 6,
+# past the note already shown, to the original standard error, followed by a note if the log is incomplete. All work is
+# done by then: each of these writes is a process of its own that Ctrl+C, SIGTERM or a hangup ends (the script catches
+# them for that, skips what is left of the report and stays to exit), so a stalled terminal or a caller's timeout cuts
+# the report short but never changes the script's exit status. A terminal that has gone is ignored, and no diagnostic
+# of this trap goes to it (a reader that has gone would end the shell with SIGPIPE). Nothing before that call.
 nv_rs_show_log() {
     [ -n "${NV_RS_FINISH_LOG:-}" ] || return 0
-    local complete=1
+    local complete=1 copy="" cut=0
     exec >&7 2>&7
     wait "${NV_RS_FINISH_PID}" 2>/dev/null || complete=0
-    exec 6< "${NV_RS_FINISH_LOG}" || { complete=0; exec 6< /dev/null; }
+    { exec 6< "${NV_RS_FINISH_LOG}"; } 2>/dev/null || { complete=0; exec 6< /dev/null; }
     exec 9>&-
-    trap - INT TERM HUP
-    tail -n +2 <&6 >&7 2>/dev/null || true
+    # caught, not ignored, before a write starts: the write gets the default action, and the script ends only it
+    trap 'cut=1; [ -z "${copy}" ] || kill -TERM "${copy}" 2>/dev/null || true' INT TERM HUP
+    tail -n +2 <&6 >&7 2>/dev/null &
+    nv_rs_wait_report $!
     exec 6<&-
-    if [ "${complete}" -eq 0 ]; then
-        # a subshell, as for the note: a reader that has gone ends only it
-        (echo "note: ${NV_RS_FINISH_LOG} is incomplete: it took no more writes (${NV_RS_RUN_LOG_MAX} bytes, or /run is full); the exit status is the run's" >&7) 2>/dev/null || true
+    if [ "${complete}" -eq 0 ] && [ "${cut}" -eq 0 ]; then
+        printf '%s\n' "note: ${NV_RS_FINISH_LOG} is incomplete: it took no more writes (${NV_RS_RUN_LOG_MAX} bytes, or /run is full); the exit status is the run's" >&7 2>/dev/null &
+        nv_rs_wait_report $!
     fi
+}
+nv_rs_wait_report() { # nv_rs_wait_report PID: waits for one write of nv_rs_show_log (its `copy`)
+    copy="$1"
+    while kill -0 "${copy}" 2>/dev/null; do
+        wait "${copy}" 2>/dev/null || true
+    done
+    copy=""
 }
 
 # A file that GRUB, runit or a boot runs is replaced in one step, so a crash or a concurrent grub-mkconfig never sees

@@ -161,6 +161,51 @@ class FinishUninterruptedTests(unittest.TestCase):
             self.assertIn("the-report", result.stderr)
             self.assertNotIn("incomplete", result.stderr)
 
+    def test_a_timeout_during_the_copy_keeps_the_runs_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # A caller's timeout sends SIGTERM to the script alone while the copy waits for a stalled reader: the copy
+            # ends, and the script exits with the run's own status.
+            done = Path(tmp) / "done"
+            process = subprocess.Popen(
+                ["bash", "-c", finish_script(tmp, "for i in $(seq 1 4000); do echo line-$i-padding-padding; done\n"
+                                                  f"touch {shlex.quote(str(done))}\nexit 3")],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+            try:
+                # the run has done its work (before that, the lock may be free only because it is not taken yet)
+                for _ in range(200):
+                    if done.exists():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(done.exists())
+                for _ in range(200):
+                    lock = subprocess.run(["flock", "-n", str(Path(tmp) / "lock"), "true"], timeout=10, check=False)
+                    if lock.returncode == 0:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(lock.returncode, 0)
+                self.assertIsNone(process.poll())
+                process.terminate()
+                self.assertEqual(process.wait(timeout=10), 3)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                process.stderr.close()
+
+    def test_a_removed_log_with_a_reader_gone_keeps_the_runs_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # the log is gone before the EXIT trap and the original standard error has no reader: no diagnostic of the
+            # trap reaches that pipe, and the run's status stays
+            process = subprocess.Popen(
+                ["bash", "-c", finish_script(tmp, "sleep 0.5\n" + f"rm -f -- {shlex.quote(str(Path(tmp) / 'run.log'))}.??????\n"
+                                                  "exit 4", before="sleep 0.5")],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            process.stdout.close()
+            process.stderr.close()
+            self.assertEqual(process.wait(timeout=30), 4)
+
     def test_a_log_that_cannot_be_created_stops_before_any_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             changed = Path(tmp) / "changed"
@@ -249,12 +294,13 @@ class FinishUninterruptedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             done = Path(tmp) / "done"
             # A reader that stays open and reads nothing (a terminal stopped with Ctrl+S, a stalled SSH session): the
-            # script writes far more than a pipe holds and still reaches its end; only the final copy of the log waits
+            # script writes far more than a pipe holds (within the log's limit) and still reaches its end; only the final copy
+            # of the log waits
             # for the reader, after the lock is released, and it can be interrupted again.
             process = subprocess.Popen(
                 ["bash", "-c", finish_script(
                     tmp,
-                    "for i in $(seq 1 20000); do echo line-$i-padding-padding-padding; done\n"
+                    "for i in $(seq 1 4000); do echo line-$i-padding-padding-padding; done\n"
                     f"touch {shlex.quote(str(done))}")],
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True,
             )
@@ -272,9 +318,9 @@ class FinishUninterruptedTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertEqual(lock.returncode, 0)
                 self.assertIsNone(process.poll())
-                # Ctrl+C reaches the terminal's whole process group.
+                # Ctrl+C reaches the terminal's whole process group: it ends the copy, and the run's status stays
                 os.killpg(process.pid, signal.SIGINT)
-                process.wait(timeout=10)
+                self.assertEqual(process.wait(timeout=10), 0)
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
