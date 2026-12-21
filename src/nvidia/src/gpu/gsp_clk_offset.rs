@@ -1168,6 +1168,8 @@ mod tests {
         let mut ctrl = [0x5au8; CONTROL_BYTES];
         set::u32(&mut ctrl, 0, 0xc000_0000);
         set::u32(&mut ctrl, 4, 0xc000_0000);
+        // Snapshot the initialized request: only the two delta fields may change.
+        let before = ctrl;
         let applied = patch_control_offsets(&domains, &mut ctrl, 125, 600);
         assert_eq!(applied.gpc_khz, 125_000);
         assert_eq!(applied.mclk_khz, 300_000);
@@ -1178,17 +1180,15 @@ mod tests {
         assert!(gpc_off >= CONTROL_BYTES - 40);
         assert_eq!(get::u32(&ctrl, gpc_off), Some(125_000));
         assert_eq!(get::u32(&ctrl, mclk_off), Some(300_000));
-        // Every other byte stays as it was: only the two 4-byte delta fields changed.
+        // The control masks (bytes 0-7) are not cleared or rewritten by the patch.
+        assert_eq!(get::u32(&ctrl, 0), Some(0xc000_0000));
+        assert_eq!(get::u32(&ctrl, 4), Some(0xc000_0000));
+        // Every byte outside the two 4-byte delta fields, masks included, stays as initialized.
         for (i, &b) in ctrl.iter().enumerate() {
-            let expected = if (i < 8)
-                || (gpc_off..gpc_off + 4).contains(&i)
-                || (mclk_off..mclk_off + 4).contains(&i)
-            {
+            if (gpc_off..gpc_off + 4).contains(&i) || (mclk_off..mclk_off + 4).contains(&i) {
                 continue;
-            } else {
-                0x5a
-            };
-            assert_eq!(b, expected, "byte {i:#x}");
+            }
+            assert_eq!(b, before[i], "byte {i:#x}");
         }
     }
 
