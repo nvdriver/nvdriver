@@ -120,7 +120,7 @@ nvidia_rs 0000:01:00.0: ga10x: CE scrubber: client heap zero queued, allocs wait
 nvidia_rs 0000:01:00.0: ga10x: RUSD buffer linked (DMA address, status, default poll interval ms, 620 shadow) 1ac7000 0 1f4 1
 ```
 
-- GSP-RM up **502 ms** after booter-load; WPR2 hi was 0 at attach; `fwsec-frts` result/error 0 0;
+- GSP-RM up **1282 ms** (`502` in the hexadecimal log line above, i.e. `0x502`) after booter-load; WPR2 hi was 0 at attach; `fwsec-frts` result/error 0 0;
   `booter-load` halted 1, mbox0/1 0 0.
 - FB sees the full 24 GiB: `FB length 0x600000000`; user heap `0x8f40000..0x5ec3fffff`; BAR1 window
   256 MiB (`0x10000000`) with the identity check passing both ways.
@@ -178,9 +178,14 @@ rt RM_CONTROL cmd=0x208f1105 status=0x56 size=8
 rt RM_CONTROL cmd=0x2080853a status=0x1f size=17392
 ```
 
-This is the same class of 620-userspace-vs-580-GSP-RM mismatch documented on GA102GL and GA10x; the 580
-userspace build was not available here to repeat a same-release telemetry arm. CUDA (`libcuda.so.1` 620.73.04)
-still initialises and runs, so the memory-bandwidth parity above is unaffected.
+The rejected controls mix statuses: `0x2080a613` and `0x2080853a` are `0x1f` size rejects, while
+`0x20801357`, `0x2080a647` and `0x208f1105` are `0x56` (not supported) and `0x2080014b` is `0x57`
+(object not found). The GA102GL field report documents size mismatches for different controls, so this
+resembles that 620-userspace-vs-580-GSP-RM mismatch; however, matched 580 userspace was not tested here
+(the 580 userspace build was not available) and the TU102 statuses are not all size rejects. A version
+mismatch is therefore a possible contributor, not an established cause of all 14 `Invalid Argument`
+fields. CUDA (`libcuda.so.1` 620.73.04) still initialises and runs, so the memory-bandwidth parity above
+is unaffected.
 
 ## What fails
 
