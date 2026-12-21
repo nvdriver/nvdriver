@@ -193,6 +193,16 @@ class FinishUninterruptedTests(unittest.TestCase):
                     process.wait()
                 process.stderr.close()
 
+    def test_a_signal_before_the_write_is_named_still_ends_it(self):
+        # The signal came after the report started its write but before `copy` named it: the handler found nothing to
+        # end and only recorded `cut`. Waiting for that write (here one that would take 30 s, as a stalled terminal
+        # would) ends it at once.
+        start = time.monotonic()
+        result = bash("cut=1\ncopy=\"\"\nsleep 30 &\nnv_rs_wait_report $!\necho waited", capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("waited", result.stdout)
+        self.assertLess(time.monotonic() - start, 10)
+
     def test_a_removed_log_with_a_reader_gone_keeps_the_runs_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             # the log is gone before the EXIT trap and the original standard error has no reader: no diagnostic of the

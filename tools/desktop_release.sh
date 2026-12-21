@@ -479,6 +479,10 @@ nv_rs_show_log() {
 }
 nv_rs_wait_report() { # nv_rs_wait_report PID: waits for one write of nv_rs_show_log (its `copy`)
     copy="$1"
+    # a signal that came before `copy` named the write found none to end: it ends the write now
+    if [ "${cut}" -ne 0 ]; then
+        kill -TERM "${copy}" 2>/dev/null || true
+    fi
     while kill -0 "${copy}" 2>/dev/null; do
         wait "${copy}" 2>/dev/null || true
     done
