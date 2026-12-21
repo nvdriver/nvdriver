@@ -143,6 +143,19 @@ class UvmExactDeviceTests(unittest.TestCase):
                 self.assertIn("context:7", res.stderr)
                 self.assertNotIn("ordinal:", res.stderr)
 
+    def test_empty_bdf_argument_is_rejected(self) -> None:
+        for name, args in (
+            ("prefetch", ("",)),
+            ("prefetch", ("", "0000:0a:00.0")),
+            ("fault", ("",)),
+        ):
+            with self.subTest(tool=name, args=args):
+                res = self._run_tool(name, *args)
+                self.assertEqual(res.returncode, 2)
+                self.assertNotIn("requested:", res.stderr)
+                self.assertNotIn("ordinal:", res.stderr)
+                self.assertNotIn("context:", res.stderr)
+
     def test_omitted_bdf_uses_device_zero(self) -> None:
         for name in ("prefetch", "fault"):
             with self.subTest(tool=name):
