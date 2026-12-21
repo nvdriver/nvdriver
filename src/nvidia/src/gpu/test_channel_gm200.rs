@@ -350,6 +350,11 @@ pub const fn method(subch: u32, mthd: u32, count: u32) -> u32 {
 /// channel was fetched before any GR method (FECS state at that moment is
 /// reported, `REPORT_AT_HOST`).
 pub fn push_words(gr_sem_va: u64, host_sem_va: u64) -> [u32; PUSH_WORDS] {
+    push_words_class(gr_sem_va, host_sem_va, MAXWELL_B)
+}
+
+/// [`push_words`] binding an arbitrary class (bring-up probe: compute 0xb1c0).
+pub fn push_words_class(gr_sem_va: u64, host_sem_va: u64, class: u32) -> [u32; PUSH_WORDS] {
     let host = |va: u64, payload: u32, release: u32| {
         [
             method(0, 0x10, 4),
@@ -374,7 +379,7 @@ pub fn push_words(gr_sem_va: u64, host_sem_va: u64) -> [u32; PUSH_WORDS] {
     };
     put(&host(host_sem_va, HOST_PAYLOAD, HOST_RELEASE));
     put(&mark(0));
-    put(&[method(0, 0, 1), MAXWELL_B]);
+    put(&[method(0, 0, 1), class]);
     put(&mark(1));
     put(&[
         method(0, 0x1b00, 4),
@@ -474,6 +479,16 @@ fn alloc_zeroed<V: Vram>(v: &mut V, bytes: u64) -> Option<u64> {
 /// Builds the channel on `chid`, runs it and tears it down. `golden` is the
 /// golden run's memory; its context is copied, the global buffers are shared.
 pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings) -> Outcome {
+    run_class(e, chid, golden, MAXWELL_B)
+}
+
+/// [`run`] binding an arbitrary class (bring-up probe: compute 0xb1c0).
+pub fn run_class<E: Io + Vram + Bar1 + Report>(
+    e: &mut E,
+    chid: u32,
+    golden: &Backings,
+    class: u32,
+) -> Outcome {
     let mut out = Outcome {
         status: NvStatus::OK,
         step: 0,
@@ -640,7 +655,7 @@ pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings
     for (off, value) in ramfc_words(chid, work_va + GPFIFO_OFFSET, userd) {
         Vram::write32(e, inst + u64::from(off), value);
     }
-    let push = push_words(work_va + GR_SEM_OFFSET, work_va + HOST_SEM_OFFSET);
+    let push = push_words_class(work_va + GR_SEM_OFFSET, work_va + HOST_SEM_OFFSET, class);
     for (i, &w) in push.iter().enumerate() {
         Vram::write32(e, work + PUSH_OFFSET + 4 * i as u64, w);
     }

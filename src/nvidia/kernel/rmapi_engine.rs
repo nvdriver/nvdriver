@@ -4734,6 +4734,29 @@ impl LiveEngine {
         let chid = self.num_channels.saturating_sub(1).min(0xfff);
         let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
         self.flush_bus();
+        // Bring-up probe: same test channel binding the COMPUTE class 0xb1c0 —
+        // libcuda's cuCtxCreate channels are compute; if this stalls while the
+        // graphics run passes, compute-class handling is the blocker.
+        let compute = nv_rs_core::gpu::test_channel_gm200::run_class(self, chid, golden, 0xb1c0);
+        self.flush_bus();
+        let compute_words = [
+            compute.status.0,
+            compute.step,
+            compute.gr_sem,
+            compute.host_sem,
+            compute.ccsr,
+            compute.pfifo_intr,
+            compute.gr_intr,
+            compute.gr_status,
+        ];
+        for (i, &w) in compute_words
+            .iter()
+            .chain(compute.fifo.iter())
+            .chain(compute.bar1.iter())
+            .enumerate()
+        {
+            unsafe { nv_rs_bringup_note(pci, NOTE_TEST_CHANNEL + 0x1000 + i as u32, w) };
+        }
         let words = [
             out.status.0,
             out.step,
