@@ -172,21 +172,28 @@ ssize_t readlink(const char *path, char *buf, size_t n) {
 }
 static int reply(int fd, unsigned long req, ...) {
     (void)fd;
-    return req == 0x25 ? -1 : 0;
+    va_list ap;
+    va_start(ap, req);
+    unsigned char *block = va_arg(ap, void *);
+    va_end(ap);
+    if (req == 0x17) block[8] = 7;
+    if (req == 0x21) block[9260] = 6;
+    return req == 0x25 || req == 0x44 ? -1 : 0;
 }
 int main(void) {
     pthread_once(&ioctl_once, resolve_real_ioctl);
     real_ioctl = reply;
-    unsigned char block[9264] = {[8] = 3, [16] = 4, [24] = 5, [9260] = 6};
-    unsigned long requests[] = {0x17, 0x18, 0x1c, 0x22, 0x21, 0x25, 0x26, 0xffff};
-    for (size_t i = 0; i < sizeof requests / sizeof *requests; i++)
+    unsigned long requests[] = {0x17, 0x18, 0x1c, 0x22, 0x21, 0x25, 0x26, 0x44, 0xffff};
+    for (size_t i = 0; i < sizeof requests / sizeof *requests; i++) {
+        unsigned char block[9264] = {[8] = 3, [16] = 4, [24] = 5};
         ioctl(7, requests[i], (void *)block);
+    }
 }
 """)
             subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
                             "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
             for abi, expected in (
-                ("580", [(16, 3), (16, 3), (512, None), (512, None)]),
+                ("580", [(16, 7), (16, 3), (512, None), (512, None)]),
                 ("620", [(512, None)] * 4),
                 ("unknown", [(512, None)] * 4),
             ):
@@ -194,8 +201,12 @@ int main(void) {
                 env = dict(os.environ, NV_CAPTURE_UVM_ABI=abi, NV_CAPTURE_OUT=str(trace))
                 subprocess.run([str(probe)], env=env, check=True)
                 rows = [json.loads(line) for line in trace.read_text().splitlines()]
-                rest = [(512, None)] * 4 if abi == "unknown" else [
-                    (9264, 6), (40, None), (20, 4), (512, None),
+                self.assertLessEqual(max(len(r["in"]) for r in rows), 512 * 2)
+                if abi == "580":
+                    self.assertEqual(bytes.fromhex(rows[0]["in"])[8], 3)
+                    self.assertEqual(bytes.fromhex(rows[0]["out"])[8], 7)
+                rest = [(512, None)] * 5 if abi == "unknown" else [
+                    (512, 6), (40, None), (20, 4), (512, None), (512, None),
                 ]
                 self.assertEqual([(len(r["out"]) // 2, r.get("rm_status")) for r in rows],
                                  expected + rest)

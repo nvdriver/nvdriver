@@ -32,7 +32,7 @@ static int (*real_ioctl)(int, unsigned long, ...);
 
 static int uvm_abi;
 
-enum { RM_TOP_MAX = 1024, UVM_TOP_MAX = 0x2430 };
+enum { RM_TOP_MAX = 1024, UVM_TOP_MAX = 512 };
 
 struct uvm_layout { size_t size, status; };
 
@@ -149,7 +149,7 @@ int ioctl(int fd, unsigned long req, ...) {
     size_t limit = uvm.size ? UVM_TOP_MAX : RM_TOP_MAX;
     if (cap > limit) cap = limit;
 
-    static __thread unsigned char top_in[UVM_TOP_MAX], top_out[UVM_TOP_MAX], pin[1 << 16], pout[1 << 16];
+    static __thread unsigned char top_in[RM_TOP_MAX], top_out[RM_TOP_MAX], pin[1 << 16], pout[1 << 16];
     size_t top_in_n = 0, plen = 0;
     uint64_t pptr = 0;
     if (out) {
@@ -207,10 +207,18 @@ int ioctl(int fd, unsigned long req, ...) {
         fprintf(out, "\",\"out\":\"");
         hex(top_out, top_out_n);
         fprintf(out, "\"");
-        if (uvm.size && rc == 0 && top_out_n >= uvm.status + sizeof(uint32_t)) {
+        if (uvm.size && rc == 0 && top_out_n == cap) {
             uint32_t status;
-            memcpy(&status, top_out + uvm.status, sizeof status);
-            fprintf(out, ",\"rm_status\":%u", status);
+            /* Keep the 512-byte capture limit. For large blocks only read the
+             * trailing status word after a successful call. */
+            int have = uvm.status + sizeof status <= top_out_n;
+            if (have)
+                memcpy(&status, top_out + uvm.status, sizeof status);
+            else
+                have = safe_read((const void *)((uintptr_t)arg + uvm.status),
+                                 &status, sizeof status) == sizeof status;
+            if (have)
+                fprintf(out, ",\"rm_status\":%u", status);
         }
         if (plen) {
             fprintf(out, ",\"pin\":\"");
