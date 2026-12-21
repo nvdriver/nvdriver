@@ -1871,6 +1871,18 @@ impl Backend for KernelUvmBackend {
         } else {
             out.resource_count = 0;
         }
+        // Bring-up probe: retain outcome per REGISTER_CHANNEL (3rd fails later in
+        // core with INVALID_ADDRESS; count>0 + no bind => channel_range window).
+        {
+            let gid = unsafe { rmapi_node::channel_gpu_id(channel.client, channel.object) }
+                .unwrap_or(0);
+            unsafe {
+                crate::rmapi_node::gpu_note(gid, 0x4d58_0b63, runlist_id);
+                crate::rmapi_node::gpu_note(gid, 0x4d58_0b64, (ctx_size >> 12) as u32);
+                crate::rmapi_node::gpu_note(gid, 0x4d58_0b65, out.resource_count as u32);
+                crate::rmapi_node::gpu_note(gid, 0x4d58_0b66, channel.object);
+            }
+        }
         Ok(status::OK)
     }
 
