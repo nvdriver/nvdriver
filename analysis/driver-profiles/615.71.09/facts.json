@@ -310,6 +310,7 @@
   "rusd.telemetry.pstate_current": 2288,
   "rusd.telemetry.temp_gpu": 2312,
   "rusd.telemetry.temp_gpu_bytes": 16,
-  "rusd.telemetry.temp_gpu_value": 2320
+  "rusd.telemetry.temp_gpu_value": 2320,
+  "uvm_faults.prefetch_fatal": true
  }
 }

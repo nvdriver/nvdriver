@@ -3499,6 +3499,9 @@ pub struct SystemInfo {
     pub revision: u8,
     /// `OOR_ARCH` (`g_gpu_nvoc.h:362-366`): 0 = X86_64, 3 = AARCH64, 4 = NONE.
     pub oor_arch: u8,
+    pub cl_pdb_properties: u64,
+    pub chipset: u32,
+    pub chipset_l1ss_enable: u32,
     pub behind_bridge: bool,
     pub flr_supported: bool,
     pub bar0_64b: bool,
@@ -3532,6 +3535,9 @@ impl Default for SystemInfo {
             subsystem_device: 0,
             revision: 0,
             oor_arch: 0,
+            cl_pdb_properties: 1, // PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE
+            chipset: 0,
+            chipset_l1ss_enable: 0,
             behind_bridge: false,
             flr_supported: false,
             bar0_64b: false,
@@ -3544,6 +3550,60 @@ impl Default for SystemInfo {
             is_passthru: false,
             link_cap: 0,
             host_page_size: 0,
+        }
+    }
+}
+
+impl SystemInfo {
+    /// 580.178.04 clFindFHBAndGetChipsetInfoIndex and clSyncWithGsp.
+    /// Preserve the existing PCIe configuration access policy. Port support
+    /// and chipset setup are independent of whether the OS enables ASPM.
+    pub fn set_pcie_chipset(
+        &mut self,
+        upstream_l1: bool,
+        upstream_ltr: bool,
+        l1ss_control: u32,
+        mut bridge_subsystem: impl FnMut(u16, u16) -> Option<(u16, u16)>,
+    ) {
+        self.cl_pdb_properties =
+            1 | (u64::from(upstream_l1) << 13) | (u64::from(upstream_ltr) << 27);
+        self.chipset_l1ss_enable = l1ss_control;
+        let host = self.fhb_bus_info;
+        // The chipset copy of BUSINFO contains the four PCI IDs only.
+        self.chipset_id_info = BusInfo {
+            revision_id: 0,
+            ..host
+        };
+        self.chipset = 0;
+        if host.vendor_id != 0x1022 {
+            return;
+        }
+
+        // All AMD entries in the 580 chipset table, in table order. For
+        // example a 790e matches before 14d8 even if 14d8 has the lower BDF.
+        const ASPM_POR: u64 = 1 << 7;
+        const L1_DISABLED: u64 = 1 << 9;
+        const WAR_4802761: u64 = 1 << 10;
+        const WAR_AMD_5107271: u64 = 1 << 37;
+        for (device_id, chipset, flags) in [
+            (0x9601, 0x1041, ASPM_POR),                   // GX890
+            (0x9600, 0x1038, ASPM_POR | L1_DISABLED),     // RS780
+            (0x790e, 0x1042, ASPM_POR | WAR_AMD_5107271), // X370
+            (0x14d8, 0x106a, WAR_4802761),                // Raphael
+        ] {
+            if let Some((subvendor_id, subdevice_id)) = bridge_subsystem(host.vendor_id, device_id)
+            {
+                self.chipset_id_info = BusInfo {
+                    device_id,
+                    vendor_id: host.vendor_id,
+                    subdevice_id,
+                    subvendor_id,
+                    revision_id: 0,
+                };
+                self.chipset = chipset;
+                self.cl_pdb_properties |= flags;
+                break;
+            }
         }
     }
 }
@@ -3576,10 +3636,12 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
     )?;
     wr32(out, 0x60, u32::from(s.revision))?;
     wr8(out, 0x68, s.oor_arch)?; // oorArch
-    wr64(out, 0x70, 1)?; // clPdbProperties bit 0 (PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE)
+    wr64(out, 0x70, s.cl_pdb_properties)?;
+    wr32(out, 0x78, s.chipset)?;
     wr8(out, 0x7c, u8::from(s.behind_bridge))?; // bGpuBehindBridge
     wr8(out, 0x7d, u8::from(s.flr_supported))?; // bFlrSupported
     wr8(out, 0x7e, u8::from(s.bar0_64b))?; // b64bBar0Supported
+    wr32(out, 0x80, s.chipset_l1ss_enable)?;
     wr8(out, 0x84, u8::from(s.upstream_l0s_unsupported))?; // bUpstreamL0sUnsupported
     wr8(out, 0x85, u8::from(s.upstream_l1_unsupported))?; // bUpstreamL1Unsupported
     wr8(out, 0x89, u8::from(s.upstream_address_valid))?; // upstreamAddressValid
@@ -5324,6 +5386,75 @@ mod tests {
             let gb10x = BootId::from_pmc_boot(0, boot42);
             assert_eq!(pci_config_mirror_for_boot(&gb10x), (0, 0), "{boot42:#x}");
         }
+    }
+
+    #[test]
+    fn system_info_580_uses_amd_chipset_and_link_properties() {
+        // 580.178.04 _nv019449rm -> _nv000019rm -> _nv019483rm. The 790e
+        // LPC bridge takes precedence over a 14d8 host bridge (issue #2110).
+        let mut s = SystemInfo {
+            fhb_bus_info: BusInfo {
+                device_id: 0x14d8,
+                vendor_id: 0x1022,
+                subdevice_id: 0x8809,
+                subvendor_id: 0x1043,
+                revision_id: 0x21,
+            },
+            upstream_address_valid: true,
+            ..SystemInfo::default()
+        };
+        s.set_pcie_chipset(true, true, 0x2003_000a, |vendor, device| {
+            assert_eq!(vendor, 0x1022);
+            match device {
+                0x790e => Some((0x1043, 0x87c0)),
+                0x14d8 => Some((0x1043, 0x8809)),
+                _ => None,
+            }
+        });
+        let mut buf = vec![0u8; SYSTEM_INFO_BYTES];
+        write_system_info(&mut buf, &s).unwrap();
+        assert_eq!(rd64(&buf, 0x70).unwrap(), 0x0020_0800_2081);
+        assert_eq!(rd32(&buf, 0x78).unwrap(), 0x1042);
+        assert_eq!(buf[0x7c], 0);
+        assert_eq!(rd32(&buf, 0x80).unwrap(), 0x2003_000a);
+        assert_eq!(buf[0x89], 1);
+        assert_eq!(rd64(&buf, 0x8a).unwrap(), 0x1043_8809_1022_14d8);
+        assert_eq!(buf[0x92], 0x21);
+        assert_eq!(rd64(&buf, 0x94).unwrap(), 0x1043_87c0_1022_790e);
+        assert_eq!(buf[0x9c], 0);
+    }
+
+    #[test]
+    fn system_info_580_keeps_port_support_independent_of_chipset_setup() {
+        for (host, expected_class, expected_flags) in [
+            (0x9601, 0x1041, 0x81),
+            (0x9600, 0x1038, 0x281),
+            (0x14d8, 0x106a, 0x401),
+            (0x1480, 0, 1), // Unknown chipset falls back to the host IDs.
+        ] {
+            let mut s = SystemInfo::default();
+            s.fhb_bus_info.vendor_id = 0x1022;
+            s.fhb_bus_info.device_id = host;
+            for (l1, ltr, ports) in [
+                (false, false, 0),
+                (true, false, 0x2000),
+                (false, true, 0x0800_0000),
+                (true, true, 0x0800_2000),
+            ] {
+                s.set_pcie_chipset(l1, ltr, 0, |_, id| (id == host).then_some((0, 0)));
+                assert_eq!(s.chipset, expected_class);
+                assert_eq!(s.cl_pdb_properties, expected_flags | ports);
+                assert_eq!(s.chipset_id_info, s.fhb_bus_info);
+            }
+        }
+
+        // Hygon also has a 790e. Never apply the AMD setup by device ID alone.
+        let mut s = SystemInfo::default();
+        s.fhb_bus_info.vendor_id = 0x1d94;
+        s.fhb_bus_info.device_id = 0x790e;
+        s.set_pcie_chipset(false, false, 0, |_, _| unreachable!());
+        assert_eq!(s.cl_pdb_properties, 1);
+        assert_eq!(s.chipset, 0);
     }
 
     #[test]

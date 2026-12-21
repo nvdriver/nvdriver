@@ -1,4 +1,5 @@
-//! Kernel C-ABI FFI bridge for `nvidia-modeset` (`nv-modeset-interface.h`, 580.178.04).
+//! Kernel C-ABI FFI bridge for `nvidia-modeset` (`nv-modeset-interface.h`, 580.178.04 and the 615 form of the
+//! driver profiles, `nv_rs_core::gpu::display::ModesetInterface`).
 //!
 //! Exposes `nv_rs_modeset_*` entry points backed by `nv_rs_core::gpu::display::ModesetRegistry`,
 //! synchronized via `nv_rs_rm_api_lock`/`unlock`. Prefixed `nv_rs_modeset_*` so `nvidia_rs.ko`
@@ -14,16 +15,16 @@ use nv_rs_core::gpu::display::display_channels::{
     NV_OK,
 };
 use nv_rs_core::gpu::display::{
-    DisplayProfile, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks, NvModesetRmOps,
-    NvModesetSystemInfo, NV_MAX_GPUS, NV_MODESET_VERSION_STRING,
+    DisplayProfile, ModesetInterface, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks,
+    NvModesetRmOps, NvModesetSystemInfo, NV_MAX_GPUS,
 };
 
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_trylock() -> bool;
     fn nv_rs_rm_api_unlock();
-    fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
-    fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
+    fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_client: bool) -> i32;
+    fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32, external_client: bool);
     fn nv_rs_rmapi_os_free_pages(token: u64);
 }
 
@@ -296,6 +297,7 @@ pub(crate) unsafe fn register_live_gpu(gpu_id: u32) {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
             os_device_ptr: 0,
         };
         let _ = reg_mut().register_gpu(info);
@@ -321,6 +323,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
                 function,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
             os_device_ptr: os_device_ptr as usize,
         };
         let (ok, probe_fn) = {
@@ -342,24 +345,44 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
     }
 }
 
+/// First half of a GPU's removal, as stock 615 `nv_pci_remove` (`nv-pci.c:2791`, `nvidia_modeset_remove`): the GPU
+/// takes no new open, and NVKMS is told while the GPU is still registered, so the closes it makes in response release
+/// their RM API node opens. Returns whether the GPU was registered. The caller then waits until
+/// [`nv_rs_modeset_retire_gpu`] succeeds.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_unregister_gpu(gpu_id: u32) -> bool {
     unsafe {
-        let (removed, remove_fn) = {
+        let (present, remove_fn) = {
             let _guard = LockGuard::acquire();
-            let removed = reg_mut().unregister_gpu(gpu_id);
-            let remove_fn = if removed {
+            let present = reg_mut().begin_remove(gpu_id);
+            let remove_fn = if present {
                 reg_mut().callbacks().map_or(0, |cb| cb.remove)
             } else {
                 0
             };
-            (removed, remove_fn)
+            (present, remove_fn)
         };
         if remove_fn != 0 {
             let cb: extern "C" fn(u32) = core::mem::transmute(remove_fn);
             cb(gpu_id);
         }
-        removed
+        present
+    }
+}
+
+/// Second half of a GPU's removal: unregisters the GPU once no open, and no close still releasing one, is left, and
+/// returns true; else returns false and the caller waits and asks again, as stock waits for the usage count to reach
+/// 0 (615 `nv-pci.c:2822-2858`). No successor at the same address can exist while an open of this one is held, so a
+/// close by GPU ID always finds the registration whose open it gives back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_retire_gpu(gpu_id: u32) -> bool {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        if reg_mut().in_use(gpu_id) {
+            return false;
+        }
+        reg_mut().unregister_gpu(gpu_id);
+        true
     }
 }
 
@@ -632,38 +655,78 @@ pub unsafe extern "C" fn nv_rs_modeset_enumerate_gpus(gpu_info: *mut NvGpuInfo) 
     }
 }
 
+/// `open_gpu` of the 615 form (`nvidia_dev_get(gpu_id, sp, reset_aware)`, [OGKM 615] `nv.c:5476-5496`):
+/// `reset_aware` nonzero keeps the open out of the external kernel client count (`gpuIsInUse`), which the RM API
+/// node keeps with the open (`nv_rs_rmapi_kernel_open_gpu`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) -> i32 {
+pub unsafe extern "C" fn nv_rs_modeset_open_gpu_reset_aware(
+    gpu_id: u32,
+    _sp: *mut core::ffi::c_void,
+    reset_aware: u8,
+) -> i32 {
     unsafe {
-        let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id);
-        if rc != 0 {
-            return rc;
-        }
+        let external_client = reset_aware == 0;
+        // The registration is taken first: while it is held the GPU is not removed, so the RM API node opened by
+        // address below, and released on failure or at close, belongs to this registration.
         let open_res = {
             let _guard = LockGuard::acquire();
             reg_mut().open_gpu(gpu_id)
         };
-        match open_res {
-            Ok(_) => 0,
-            Err(errno) => {
-                nv_rs_rmapi_kernel_close_gpu(gpu_id);
-                errno
-            }
+        if let Err(errno) = open_res {
+            return errno;
         }
+        let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id, external_client);
+        if rc != 0 {
+            let _guard = LockGuard::acquire();
+            reg_mut().cancel_open(gpu_id);
+            return rc;
+        }
+        0
     }
 }
 
+/// `close_gpu` of the 615 form (`nvidia_dev_put(gpu_id, sp, reset_aware)`, [OGKM 615] `nv.c:5502-5519`).
+/// The RM API node is released, and the external client uncounted, only for an open this GPU registration holds
+/// (`ModesetRegistry::close_gpu`). The registration stays until the release is done (`close_done`), and a GPU is not
+/// removed while it has opens or closes in flight (`nv_rs_modeset_retire_gpu`), so the node released by address is
+/// this registration's.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) {
+pub unsafe extern "C" fn nv_rs_modeset_close_gpu_reset_aware(
+    gpu_id: u32,
+    _sp: *mut core::ffi::c_void,
+    reset_aware: u8,
+) {
     unsafe {
         let was_open = {
             let _guard = LockGuard::acquire();
             reg_mut().close_gpu(gpu_id).is_ok()
         };
         if was_open {
-            nv_rs_rmapi_kernel_close_gpu(gpu_id);
+            nv_rs_rmapi_kernel_close_gpu(gpu_id, reset_aware == 0);
+            let _guard = LockGuard::acquire();
+            reg_mut().close_done(gpu_id);
         }
     }
+}
+
+/// `open_gpu` of the 580 form: 580.178.04 `nvidia_dev_get` has no `reset_aware` and always counts the client
+/// ([OGKM 580] `nv.c:5191-5207`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_open_gpu(gpu_id: u32, sp: *mut core::ffi::c_void) -> i32 {
+    unsafe { nv_rs_modeset_open_gpu_reset_aware(gpu_id, sp, 0) }
+}
+
+/// `close_gpu` of the 580 form ([OGKM 580] `nv.c:5215-5229`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, sp: *mut core::ffi::c_void) {
+    unsafe { nv_rs_modeset_close_gpu_reset_aware(gpu_id, sp, 0) }
+}
+
+/// The interface form (`ModesetInterface::id`: 580 or 615) of the RM API interface in effect, for the modeset
+/// bridge to refuse a build for the other form.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_modeset_interface() -> u32 {
+    ModesetInterface::current().id()
 }
 
 /// Handles `NV0073` (`DispCommon`) RM control commands directly when invoked via
@@ -1485,15 +1548,33 @@ unsafe fn publish_modeset_version_cstr(ver: &[u8]) -> usize {
     }
 }
 
-/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the exact
-/// in-kernel callback ABI implemented by this table (`NV_MODESET_VERSION_STRING`).
+/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the release whose
+/// in-kernel callback ABI this table implements (`ModesetInterface::expected_version`): the driver
+/// profile's release with the 615 form (`open_gpu`/`close_gpu` with `reset_aware`), else the
+/// 580.178.04 form.
 ///
 /// Permissive userspace RMAPI negotiation (`strict_version_check=0`) intentionally does NOT
-/// relax this kernel-to-kernel callback handshake: newer `nvidia-modeset.ko` releases (e.g.
-/// 610+/620+) declare incompatible `open_gpu`/`close_gpu` signatures (`reset_aware` arg) that
-/// this 580-ABI table does not implement.
+/// relax this kernel-to-kernel callback handshake: a `nvidia-modeset.ko` of another branch
+/// declares `open_gpu`/`close_gpu` signatures this table does not implement.
+///
+/// This entry point is the 580 form's (`nvidia_rs_modeset.ko`, and a modeset bridge built before the
+/// form was named): with a driver profile in effect it is refused like another release's version
+/// string, so such a caller cannot install two-argument `open_gpu`/`close_gpu` over the 615 table.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -> u32 {
+    unsafe { get_rm_ops(rm_ops, ModesetInterface::R580.id()) }
+}
+
+/// `nv_rs_modeset_get_rm_ops` for a caller that names the interface form it implements (`form`:
+/// `ModesetInterface::id`, the bridge's `NV_RS_MODESET_INTERFACE`). A form other than the one in effect
+/// is refused like another release's version string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops_form(rm_ops: *mut NvModesetRmOps, form: u32) -> u32 {
+    unsafe { get_rm_ops(rm_ops, form) }
+}
+
+#[inline(never)]
+unsafe fn get_rm_ops(rm_ops: *mut NvModesetRmOps, form: u32) -> u32 {
     unsafe {
         if rm_ops.is_null() {
             return NvStatus(0x1f).0; // NV_ERR_INVALID_ARGUMENT
@@ -1515,25 +1596,17 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
             caller_len += 1;
         }
         let _guard = LockGuard::acquire();
-        // Honor the module-configured 580.x driver_version (e.g. `driver_version=580.196.07`
-        // for Ubuntu 580-open stock `nvidia-modeset.ko`), while strictly enforcing the 580.x
-        // ABI branch (`"580."` prefix) so incompatible 610+/620+ `open_gpu` ABIs remain rejected.
+        // On the 580 path honor the module-configured 580.x driver_version (e.g.
+        // `driver_version=580.196.07` for Ubuntu 580-open stock `nvidia-modeset.ko`); with a driver
+        // profile the profile's release (`ModesetInterface::expected_version`).
+        let interface = ModesetInterface::current();
         let mut cfg_ver = [0u8; 64];
         let cfg_len = {
             let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut cfg_ver)
         };
-        let expected: &[u8] = if cfg_len >= 4
-            && cfg_ver[0] == b'5'
-            && cfg_ver[1] == b'8'
-            && cfg_ver[2] == b'0'
-            && cfg_ver[3] == b'.'
-        {
-            &cfg_ver[..cfg_len]
-        } else {
-            NV_MODESET_VERSION_STRING.as_bytes()
-        };
-        let mut matched = found_nul && caller_len == expected.len();
+        let expected = interface.expected_version(&cfg_ver[..cfg_len]);
+        let mut matched = form == interface.id() && found_nul && caller_len == expected.len();
         if matched {
             let mut i = 0usize;
             while i < caller_len {
@@ -1554,8 +1627,18 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         (*rm_ops).alloc_stack = nv_rs_modeset_alloc_stack as *const () as usize;
         (*rm_ops).free_stack = nv_rs_modeset_free_stack as *const () as usize;
         (*rm_ops).enumerate_gpus = nv_rs_modeset_enumerate_gpus as *const () as usize;
-        (*rm_ops).open_gpu = nv_rs_modeset_open_gpu as *const () as usize;
-        (*rm_ops).close_gpu = nv_rs_modeset_close_gpu as *const () as usize;
+        let (open_gpu, close_gpu) = match interface {
+            ModesetInterface::R580 => (
+                nv_rs_modeset_open_gpu as *const () as usize,
+                nv_rs_modeset_close_gpu as *const () as usize,
+            ),
+            ModesetInterface::R615 => (
+                nv_rs_modeset_open_gpu_reset_aware as *const () as usize,
+                nv_rs_modeset_close_gpu_reset_aware as *const () as usize,
+            ),
+        };
+        (*rm_ops).open_gpu = open_gpu;
+        (*rm_ops).close_gpu = close_gpu;
         (*rm_ops).op = nv_rs_modeset_op as *const () as usize;
         (*rm_ops).set_callbacks = nv_rs_modeset_set_callbacks as *const () as usize;
         0

@@ -3967,13 +3967,7 @@ impl VbiosVoltPwmV50 {
     }
 }
 
-/// Sign-extends the 22-bit signed voltage field in Voltage Device Table 5.0
-/// (`_nv000251rm` `0x2a74f3..0x2a7506`: `shl $10; sar $31; shl $22; or (raw & 0xffffff)`).
-#[inline(always)]
-const fn sign_extend_volt_v50_22(raw: u32) -> i32 {
-    let sign = (((raw << 10) as i32) >> 31) as u32;
-    ((raw & 0x00ff_ffff) | (sign << 22)) as i32
-}
+use crate::gpu::gv100_pmu_tables::sign_extend_volt_22 as sign_extend_volt_v50_22;
 
 /// Reads Maxwell/Kepler VBIOS Voltage Device Table 5.0 (`BIT 'P'` slot `0x0c`,
 /// header version `0x50`, format `6b5d1b1w`, mode `3` = PWM) through 32-bit BAR0 reads

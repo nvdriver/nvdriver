@@ -159,8 +159,9 @@ pub enum RegisterFail {
     Params,
     /// GSP-RM refused the control (its status); freed, as stock frees on a refused control (kern_gmmu.c:1290-1295).
     Status(u32),
-    /// No answer (the transport's errno): GSP-RM may have taken the buffer, so its pages are kept (deviation:
-    /// stock's RPC either answers or fails the GPU).
+    /// No answer (an errno: the transport failed, or the reply carried no control status or `NV_ERR_TIMEOUT`, see
+    /// [`BufferIo::internal_control`]): GSP-RM may have taken the buffer, so its pages are kept (deviation: stock's
+    /// RPC either answers or fails the GPU).
     NoAnswer(i32),
 }
 
@@ -187,7 +188,8 @@ pub enum Unregistered {
 /// What the registration asks of the driver.
 pub trait BufferIo {
     /// `pRmApi->Control(pRmApi, hInternalClient, hInternalSubdevice, cmd, params, len)`: the RM status, or an errno
-    /// when nothing came back.
+    /// when nothing authoritative came back: no reply, a reply without its control status, or `NV_ERR_TIMEOUT` (the
+    /// request may still take effect). A status other than 0 is taken as a refusal and frees the pages.
     fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32>;
     /// `kgmmuFaultBufferAlloc` (kern_gmmu.c:1150-1192) for the replayable buffer: `pages` 4 KiB pages of system memory,
     /// CPU-cached, GPU-uncached (`kgmmuFaultBufferGetAddressSpace` ADDR_SYSMEM + NV_MEMORY_CACHED, kern_gmmu.c:
@@ -847,6 +849,7 @@ impl ServiceState {
             utlb_per_gpc: 0,
             utlb_count: 0,
             cpu_va_bits: 48,
+            prefetch_fatal: false,
         },
     );
 }
@@ -872,6 +875,7 @@ pub const fn decode_ctx(max_gpc: u32, max_tpc_per_gpc: u32, cpu_va_bits: u32) ->
         } else {
             cpu_va_bits as u8
         },
+        prefetch_fatal: false,
     }
 }
 
@@ -1119,6 +1123,53 @@ enum Pre {
     Flushed,
 }
 
+/// Before [`preprocess`] flushes for an instance that finds no VA space (ordered fault `first` on): every instance of
+/// the ordered batch from there on that finds none either is cancelled globally, once, when it has a real fault in
+/// the batch. Non-fatal prefetch faults are never cancelled (plan S3): an instance whose faults are all such prefetches
+/// is only flushed (they are not replayed, so they do not come back); a prefetch the release's rule marks fatal
+/// (`is_fatal`, `DecodeCtx::prefetch_fatal`) is a real fault, and would not come back after the flush either. An
+/// instance with a VA space is left to the next pass, as its faults come back with the flush's replay. The ordered
+/// batch holds each instance's faults together (sorted by instance when it has more than one). The instances are told
+/// apart with their VEID, as the lookup is, but the cancel names only the instance block ([`instance_phys`]): VEIDs
+/// of one instance block are cancelled once, by the first of them with a real fault (sorted by aperture and address
+/// before VEID, they are adjacent). A VEID with prefetch faults only cancels nothing, so a later one of the same
+/// instance block still can.
+fn cancel_unserviceable(
+    io: &mut impl ServiceIo,
+    st: &mut ServiceState,
+    w: &Work,
+    table: &[InstanceEntry],
+    first: usize,
+    n: usize,
+) -> Result<(), ServiceError> {
+    let mut head: Option<Fault> = None;
+    let mut cancelled: Option<Phys> = None;
+    for k in first..n {
+        let f = w.batch.faults[w.at(k)];
+        if head.is_some_and(|h| super::r620_faults::same_instance(&h, &f)) {
+            continue;
+        }
+        head = Some(f);
+        let how = match lookup(table, &f) {
+            Lookup::VaSpace(_) => continue,
+            how => how,
+        };
+        let real = w.order[..n].iter().any(|&j| {
+            let g = &w.batch.faults[j as usize];
+            super::r620_faults::same_instance(g, &f) && (g.access != Access::Prefetch || g.is_fatal)
+        });
+        if real {
+            let phys = instance_phys(&f);
+            if phys.is_some() && phys == cancelled {
+                continue;
+            }
+            cancel_global(io, st, w, k, how)?;
+            cancelled = phys;
+        }
+    }
+    Ok(())
+}
+
 /// `preprocess_fault_batch` (uvm_gpu_replayable_faults.c:1141-1185): the ordered view of the coalesced faults, sorted by
 /// instance pointer (aperture, address, VEID; `cmp_fault_instance_ptr` :679-688) when the batch has more than one,
 /// each translated to its VA space (`translate_instance_ptrs` :1035-1122, `uvm_parent_gpu_fault_entry_to_va_space`
@@ -1129,8 +1180,11 @@ enum Pre {
 /// when no channel has the instance pointer (NV_ERR_INVALID_CHANNEL, a stale entry, :1095-1114); here an unknown
 /// instance pointer is cancelled globally too (plan S3: a channel this table misses, U15, would otherwise replay
 /// forever; the SW method checks that the instance's TSG is still the one running, :1065-1071); and an instance
-/// whose faults in the batch are all prefetches is flushed without a cancel (plan S3: prefetch faults are never
-/// cancelled; they are not replayed, so the flush's replay drops them).
+/// whose faults in the batch are all non-fatal prefetches is flushed without a cancel (plan S3: such faults are never
+/// cancelled; they are not replayed, so the flush's replay drops them). A prefetch the release marks fatal
+/// ([`super::r620_faults::DecodeCtx::prefetch_fatal`], 615.71.09 :900) counts as a real fault and has its instance
+/// cancelled, as the release would cancel it. Every such instance of the batch is cancelled before the flush
+/// ([`cancel_unserviceable`]), not only the first: a fatal prefetch of a later one would not come back after it.
 fn preprocess(
     io: &mut impl ServiceIo,
     st: &mut ServiceState,
@@ -1177,17 +1231,8 @@ fn preprocess(
         }
         match lookup(table, &w.batch.faults[idx]) {
             Lookup::VaSpace(pdb) => w.pdb[idx] = pdb,
-            how => {
-                // prefetch faults are never cancelled (plan S3): an instance whose faults in this batch are all
-                // prefetches is only flushed (they are not replayed, so they do not come back)
-                let f = w.batch.faults[idx];
-                let real = w.order[..n].iter().any(|&j| {
-                    let g = &w.batch.faults[j as usize];
-                    super::r620_faults::same_instance(g, &f) && g.access != Access::Prefetch
-                });
-                if real {
-                    cancel_global(io, st, w, k, how)?;
-                }
+            _ => {
+                cancel_unserviceable(io, st, w, table, k, n)?;
                 flush(io, st, w, FlushMode::UpdatePut, Replay::Start)?;
                 return Ok(Pre::Flushed);
             }
@@ -1871,6 +1916,7 @@ mod r13_tests {
             utlb_per_gpc: 2,
             utlb_count: 8,
             cpu_va_bits: 48,
+            prefetch_fatal: false,
         };
 
         // Two distinct 2 MiB windows in one batch: both blocks run in Stage 1, then FinishBatch(false),

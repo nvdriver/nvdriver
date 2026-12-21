@@ -66,6 +66,8 @@ pub struct GpuTable {
     /// reused the same `gpu_id`.
     instance_gens: [u32; MAX_GPUS],
     next_instance_gen: u32,
+    /// Per-GPU `externalKernelClientCount` (see [`GpuTable::set_external_kernel_client`]).
+    kernel_clients: [u32; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -130,6 +132,7 @@ impl GpuTable {
             translating_iommu: [false; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
+            kernel_clients: [0; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             lab_vmm: false,
@@ -164,6 +167,7 @@ impl GpuTable {
         let next = instance_gen.wrapping_add(1);
         self.next_instance_gen = if next == 0 { 1 } else { next };
         self.instance_gens[slot] = instance_gen;
+        self.kernel_clients[slot] = 0;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -187,6 +191,7 @@ impl GpuTable {
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
         self.instance_gens[slot] = 0;
+        self.kernel_clients[slot] = 0;
         let position = self
             .order
             .iter()
@@ -203,6 +208,31 @@ impl GpuTable {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// `gpuSetExternalKernelClientCount_IMPL` ([OGKM 615] `gpu_rmapi.c:43-56`, the same in 580) on the GPU behind
+    /// device node `minor`: an external kernel client (`nvidia_dev_get` without `reset_aware`, `nvidia_dev_get_uuid`)
+    /// took (`incr`) or released the GPU. Stock refuses to take the count below zero (`NV_ERR_INVALID_OPERATION`,
+    /// here `EINVAL`); its increment has no bound, here the count stops at `u32::MAX` (`EBUSY`) instead of wrapping.
+    pub fn set_external_kernel_client(&mut self, minor: u32, incr: bool) -> Result<(), i32> {
+        let slot = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.minor_number == minor))
+            .ok_or(ENOENT)?;
+        let count = self.kernel_clients[slot];
+        self.kernel_clients[slot] = if incr {
+            count.checked_add(1).ok_or(EBUSY)?
+        } else {
+            count.checked_sub(1).ok_or(EINVAL)?
+        };
+        Ok(())
+    }
+    /// `pGpu->externalKernelClientCount` of `gpu_id`; 0 for a GPU that is not in the table.
+    pub fn external_kernel_clients(&self, gpu_id: u32) -> u32 {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .map_or(0, |slot| self.kernel_clients[slot])
     }
     pub fn set_attached(&mut self, gpu_id: u32, attached: Option<AttachedGpu>) -> Result<(), i32> {
         let gpu = self
@@ -887,6 +917,36 @@ mod tests {
             minor_number: minor,
             dev_name: [0; 10],
         }
+    }
+    /// [OGKM 615] `gpuSetExternalKernelClientCount_IMPL` (`gpu_rmapi.c:43-56`): the count follows each take and
+    /// release, never goes below zero, and starts again at zero for a GPU added in a freed slot.
+    #[test]
+    fn external_kernel_clients_follow_takes_and_releases() {
+        let mut table = GpuTable::new();
+        let gpu = |bus, minor| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        assert_eq!(table.add(gpu(0x01, 0)), Ok(0));
+        assert_eq!(table.add(gpu(0x02, 1)), Ok(1));
+        assert_eq!(table.set_external_kernel_client(0, true), Ok(()));
+        assert_eq!(table.set_external_kernel_client(0, true), Ok(()));
+        assert_eq!(table.external_kernel_clients(0x100), 2);
+        assert_eq!(table.external_kernel_clients(0x200), 0);
+        assert_eq!(table.set_external_kernel_client(0, false), Ok(()));
+        assert_eq!(table.set_external_kernel_client(0, false), Ok(()));
+        assert_eq!(table.set_external_kernel_client(0, false), Err(EINVAL));
+        assert_eq!(table.external_kernel_clients(0x100), 0);
+        assert_eq!(table.set_external_kernel_client(7, true), Err(ENOENT));
+        assert_eq!(table.external_kernel_clients(0xdead), 0);
+        assert_eq!(table.set_external_kernel_client(1, true), Ok(()));
+        assert_eq!(table.remove(0x200), Ok(()));
+        assert_eq!(table.add(gpu(0x03, 2)), Ok(1));
+        assert_eq!(table.external_kernel_clients(0x300), 0);
     }
     #[test]
     fn table_keeps_probe_order() {

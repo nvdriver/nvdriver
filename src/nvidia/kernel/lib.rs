@@ -147,6 +147,8 @@ mod timer_event;
 mod uvm_interface_ffi;
 #[cfg(not(nv_rs_edu_guest))]
 mod uvm_kchan;
+#[cfg(not(nv_rs_edu_guest))]
+mod uvm_r620;
 mod uvm_node;
 #[allow(dead_code)]
 mod vram;

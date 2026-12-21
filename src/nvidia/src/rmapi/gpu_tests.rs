@@ -24768,6 +24768,30 @@ mod pr10_tests {
         let (st, h_common) = alloc(&mut node, &who, dev0, 0x0073, &[]);
         assert_eq!(st, status::OK.0);
         assert_ne!(h_common, 0);
+        // The numerical FRL query is CPU-local. Route it through a real
+        // DispCommon allocation, including the control table and copyback.
+        let mut frl = [0u8; 132];
+        frl[0] = 4;
+        crate::le::idx::put_u32(&mut frl, 96, 118);
+        crate::le::idx::put_u32(&mut frl, 104, 10);
+        let frl_call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut NoEngine,
+                &frl_call,
+                [cl, h_common],
+                crate::rmapi::ctrl_ext9::CMD_DISP73_02A8,
+                &mut frl,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert_eq!(word(&frl, 108), 5);
         // Pre-GSP display-class gate rejects display classes that do not belong to GV100's
         // DisplayProfile (Maxwell 0x9470, Pascal 0x9870, Turing 0xc570, Ampere 0xc671) BEFORE
         // allocating 0xc370 (so single-instance Disp checks don't mask the class gate).

@@ -1546,6 +1546,297 @@ pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
     }
 }
 
+// ------------------------------------------------------------------- VOLT config (BIT 'P' +0x68/+0x6c)
+
+/// GV100 `THERM_VID_PWM_0` clock frequency in Hz (`108 MHz` `UTILSCLK`, matching
+/// `[A]` `_nv020519rm` `108_000 kHz` and `[D]` `_nv051645rm` `imul $0x3e8`).
+const VOLT_UTILSCLK_HZ: u32 = 108_000_000;
+
+/// Minimum BIT `'P'` v2 token size required by `[D]` 580.178.04 `_nv037435rm`
+/// (`0x2625bf: cmp $0x73,%eax; ja` -> `"29d"` format) to populate dwords 26..=28
+/// (`VOLT_RAIL` `+0x68`, `VOLT_DEVICE` `+0x6c`, `VOLT_POLICY` `+0x70`).
+const VOLT_BIT_P_MIN_BYTES: usize = 0x74;
+
+/// Maximum 12-bit hardware period in `NV_THERM_VID0_PWM_0` (`0x20340[11:0]`,
+/// `[D]` `_nv059252rm` `0xa88426: and $0xfff,%eax`).
+const VOLT_PWM_PERIOD_MAX: u32 = 0x0fff;
+
+/// Maximum in-range PWM voltage entries per `VOLT_DEVICE` in stock 580.178.04
+/// (`[D]` `_nv000275rm` `0x2a9d75: cmp $0x100,%r15d; je 2aa1c1` -> `NV_ERR_INVALID_STATE`).
+const VOLT_DEVICE_MAX_ENTRIES: u32 = 256;
+
+/// `NV2080_CTRL_VOLT_VOLT_DOMAIN_LOGIC` (`[D]` `_nv060958rm`).
+const VOLT_DOMAIN_LOGIC: u8 = 1;
+
+/// Read-only GV100 VBIOS VOLT 3.x configuration parsed from `BIT 'P'` v2 `VOLT_RAIL`
+/// (`+0x68`) and `VOLT_DEVICE` (`+0x6c`) for the `LOGIC` rail's default PWM device.
+///
+/// Evidence: `[D]` static disassembly of stock 580.178.04 `nv-kernel.o_binary`
+/// (`_nv037435rm`, `_nv060103rm`, `_nv060101rm`, `_nv000277rm`, `_nv000915rm`,
+/// `_nv000916rm`, `_nv060958rm`, `_nv000275rm`, `_nv051645rm`, `_nv060676rm`,
+/// `_nv016580rm`, `_nv060679rm`, `_nv016645rm`). Read-only configuration only:
+/// no PMU uploads, no wire serialization, and no hardware register access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosVoltConfig {
+    /// Mapped `NV2080_CTRL_VOLT_VOLT_DOMAIN_HAL_*` from `VOLT_RAIL` header byte 4
+    /// (`0` = SINGLE_RAIL, `1` = v1.x DUAL_RAIL, `2` = v2.x DUAL_RAIL_NVVDD_MSVDD).
+    pub volt_domain_hal: u8,
+    /// Zero-based `VOLT_RAIL` entry index mapped to `LOGIC` (`_nv060958rm(hal, idx) == 1`).
+    pub logic_rail_idx: u8,
+    /// Zero-based `VOLT_DEVICE` entry index of the `LOGIC` rail's default (`op = 1`) PWM device.
+    pub default_pwm_dev_idx: u8,
+    /// 12-bit hardware PWM period (`108_000_000 / freq_hz`, `1..=0x0fff`) from `param0[23:0]`.
+    pub raw_period: u32,
+    /// Signed 22-bit-extended PWM base voltage in µV from `param3[23:0]` (`_nv000275rm`).
+    pub volt_base_uv: i32,
+    /// Signed 22-bit-extended PWM offset scale in µV from `param4[23:0]` (`_nv000275rm`).
+    /// Negative values invert hardware duty (`eff_duty = period - hw_duty`,
+    /// `_nv000275rm` `0x2a9d69`, `_nv000251rm` `0x2a7662`).
+    pub volt_offset_scale_uv: i32,
+    /// Device minimum voltage clamp in µV from `param1[23:0]`.
+    pub volt_min_uv: u32,
+    /// Device maximum voltage clamp in µV from `param2[23:0]`.
+    pub volt_max_uv: u32,
+    /// `LOGIC` rail VBIOS boot voltage in µV (`VOLT_RAIL` entry bytes `0..4`).
+    pub boot_uv: u32,
+    /// Single-step PWM voltage quantum in µV (`sorted[1] - sorted[0]` per `_nv060679rm`).
+    /// Every config returned by `parse_volt_config` has at least two reachable entries in
+    /// `[volt_min_uv, volt_max_uv]` with distinct lowest two sorted voltages, guaranteeing
+    /// `1 <= volt_step_uv <= |volt_offset_scale_uv|`.
+    pub volt_step_uv: u32,
+}
+
+impl VbiosVoltConfig {
+    /// Returns the parsed PWM voltage quantum in µV without substituting a default.
+    ///
+    /// `parse_volt_config` validates VBIOS structure and guarantees a non-zero quantum
+    /// bounded by `|volt_offset_scale_uv|`; downstream rail-verification consumers still
+    /// enforce board-specific validity bounds (for example settled rail range or maximum
+    /// accepted quantum).
+    #[inline]
+    pub const fn pwm_quantum_uv(&self) -> u32 {
+        self.volt_step_uv
+    }
+
+    /// Returns `true` when the PWM transfer curve has a negative slope
+    /// (`volt_offset_scale_uv < 0`), where stock 580.178.04 (`_nv000275rm` `0x2a9d69`,
+    /// `_nv000251rm` `0x2a7662`) inverts hardware duty (`eff_duty = period - hw_duty`).
+    #[inline]
+    pub const fn pwm_scale_inverted(&self) -> bool {
+        self.volt_offset_scale_uv < 0
+    }
+}
+
+/// Sign-extends the 22-bit signed voltage field used by stock 580.178.04 VBIOS voltage
+/// device tables (`_nv000275rm` `0x2a9968..0x2a9998`, `_nv000251rm` `0x2a74f3..0x2a7506`:
+/// `shl $10; sar $31; shl $22; or (raw & 0xffffff)`). Shared with `rmapi::nvml_ctrl`.
+#[inline(always)]
+pub(crate) const fn sign_extend_volt_22(raw: u32) -> i32 {
+    let sign = (((raw << 10) as i32) >> 31) as u32;
+    ((raw & 0x00ff_ffff) | (sign << 22)) as i32
+}
+
+fn volt_table<'a>(
+    vb: &Vbios<'a>,
+    slot: usize,
+) -> Option<(u8, u8, core::slice::ChunksExact<'a, u8>)> {
+    if vb.p_len < VOLT_BIT_P_MIN_BYTES || vb.p.checked_add(vb.p_len)? > vb.rom.len() {
+        return None;
+    }
+    let at = vb.table(slot).filter(|&at| at != 0)?;
+    let &[ver, hs, es, n] = vb.rom.get(at..)?.first_chunk::<4>()?;
+    let ver_hi = ver >> 4;
+    let (min_hs, min_es) = match (slot, ver_hi) {
+        (0x68, 1) => (5usize, 7usize),
+        (0x68, 2) => (5, 17),
+        (0x6c, 1) => (4, 24),
+        _ => return None,
+    };
+    let (hs, es, n) = (usize::from(hs), usize::from(es), usize::from(n));
+    if hs < min_hs || es < min_es || !(1..=32).contains(&n) {
+        return None;
+    }
+    let table = crate::gpu::rom_bit::table_slice(vb.rom, at, hs, es, n)?;
+    let hdr4 = table[..hs].get(4).copied().unwrap_or(0);
+    Some((ver_hi, hdr4, table[hs..].chunks_exact(es)))
+}
+
+const fn volt_rail_hal(ver_hi: u8, hdr4: u8) -> Option<u8> {
+    match (ver_hi, hdr4) {
+        (1 | 2, 0) => Some(0),
+        (1, 1) => Some(1),
+        (2, 1) => Some(2),
+        _ => None,
+    }
+}
+
+const fn volt_domain_from_idx(hal: u8, idx: u8) -> u8 {
+    match (hal, idx) {
+        (0..=2, 0) => VOLT_DOMAIN_LOGIC,
+        (1, 1) => 2,
+        (2, 1) => 3,
+        _ => 0,
+    }
+}
+
+/// Sweeps `k = 0, stride, ...` through `raw_period` (`_nv000275rm` `0x2a9d30..0x2a9dbc`)
+/// to compute `voltStepuV` (`_nv060679rm` `0x9d0ba7..0x9d0bb3`: `sorted[1] - sorted[0]` after
+/// `_nv060680rm` ascending sort, retaining duplicate in-range voltages without deduplicating).
+///
+/// Stock 580.178.04 RM has no pre-sweep `stride * |scale| < raw_period` filter (`_nv000275rm`,
+/// `_nv060676rm`, `_nv016580rm`). Rejects configurations with more than
+/// `VOLT_DEVICE_MAX_ENTRIES` (`256`) in-range entries (`_nv000275rm` `0x2a9d75` ->
+/// `NV_ERR_INVALID_STATE`) or where stock `_nv060679rm` leaves `voltStepuV == 0` (fewer than
+/// two reachable entries in `[min_uv, max_uv]` or equal lowest two sorted entries), avoiding
+/// synthetic single-point fallbacks that could exceed `|scale_uv|`.
+fn volt_pwm_step_uv(
+    raw_period: u32,
+    base_uv: i32,
+    scale_uv: i32,
+    min_uv: u32,
+    max_uv: u32,
+    stride: u8,
+) -> Option<u32> {
+    let step_k = u32::from(if stride == 0 { 1 } else { stride });
+    let period_i64 = i64::from(raw_period);
+    let base_i64 = i64::from(base_uv);
+    let scale_i64 = i64::from(scale_uv);
+    let min_i64 = i64::from(min_uv);
+    let max_i64 = i64::from(max_uv);
+
+    let mut count = 0u32;
+    let mut lo0 = 0u32;
+    let mut lo1 = 0u32;
+    let mut k = 0u32;
+    loop {
+        let uv_i64 = base_i64 + (i64::from(k) * scale_i64) / period_i64;
+        if (min_i64..=max_i64).contains(&uv_i64) {
+            if count == VOLT_DEVICE_MAX_ENTRIES {
+                return None;
+            }
+            let uv = uv_i64 as u32;
+            if scale_uv > 0 {
+                if count == 0 {
+                    lo0 = uv;
+                } else if count == 1 {
+                    lo1 = uv;
+                }
+            } else {
+                lo1 = lo0;
+                lo0 = uv;
+            }
+            count += 1;
+        }
+        if k == raw_period {
+            break;
+        }
+        k = k.saturating_add(step_k).min(raw_period);
+    }
+    if count < 2 {
+        return None;
+    }
+    let step = lo1.saturating_sub(lo0);
+    (step > 0).then_some(step)
+}
+
+/// Parses read-only GV100 VBIOS VOLT 3.x (`BIT 'P'` v2 `VOLT_RAIL` `+0x68` and
+/// `VOLT_DEVICE` `+0x6c`) configuration for the `LOGIC` rail's default PWM device.
+///
+/// Returns `None` on short or truncated BIT `'P'` tokens (`< 0x74` bytes, `_nv037435rm`),
+/// missing or truncated tables, unsupported table versions, invalid HAL/domain mappings,
+/// duplicate or conflicting `LOGIC` default devices (`_nv016645rm`), zero or out-of-range
+/// PWM periods (`_nv000275rm` / `_nv051645rm`), more than 256 reachable voltages in
+/// `[volt_min_uv, volt_max_uv]` (`_nv000275rm`), a zero computed step (`count < 2` or
+/// `sorted[0] == sorted[1]`, where `_nv060679rm` leaves `voltStepuV == 0`), or failed
+/// PWM device sanity checks (`_nv060676rm` / `_nv016580rm`).
+pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
+    let (rail_ver, rail_hdr4, rails) = volt_table(vb, 0x68)?;
+    let hal = volt_rail_hal(rail_ver, rail_hdr4)?;
+    let (logic_rail_idx, boot_uv) = rails.enumerate().find_map(|(i, rec)| {
+        (volt_domain_from_idx(hal, i as u8) == VOLT_DOMAIN_LOGIC)
+            .then(|| (i as u8, crate::le::idx::u32(rec, 0)))
+    })?;
+
+    let (_, _, devices) = volt_table(vb, 0x6c)?;
+    let mut found: Option<VbiosVoltConfig> = None;
+    for (idx, rec) in devices.enumerate() {
+        let dev_type = rec[0];
+        // `_nv000275rm`: only VBIOS types 1 (VID) and 2 (PWM) construct devices;
+        // all other values (including 0 = invalid and PMU class 3) are skipped.
+        if dev_type != 1 && dev_type != 2 {
+            continue;
+        }
+        // `_nv000275rm` (`0x2a948c: cmp $0x3ffffff,%eax`): PWM `raw_op > 3` is invalid
+        // before domain filtering.
+        let raw_op = rec[11];
+        if dev_type == 2 && raw_op > 3 {
+            return None;
+        }
+        // `_nv000275rm` (`0x2a99fc..0x2a9a1b`, `0x2a95c7..0x2a95e0`): domain 0 (`INVALID`
+        // for this HAL) fails with `NV_ERR_INVALID_STATE`; VID (`dev_type == 1`) additionally
+        // accepts only domains `1` (LOGIC, which conflicts with PWM default below) and `2`
+        // (SRAM), rejecting domain `3` (`0x2a9de8`). Valid non-LOGIC entries are skipped.
+        let domain = volt_domain_from_idx(hal, rec[1]);
+        if domain == 0 || (dev_type == 1 && domain != 2) {
+            return None;
+        }
+        if domain != VOLT_DOMAIN_LOGIC {
+            continue;
+        }
+        if raw_op != 0 {
+            continue;
+        }
+        // `_nv016645rm` (`0x9ca640`): a second DEFAULT (`op = 1`) device on the same
+        // rail fails registration with NV_ERR_INVALID_STATE.
+        if found.is_some() {
+            return None;
+        }
+        let switch_delay_us = crate::le::idx::u16(rec, 2);
+        let freq_hz = crate::le::idx::u32(rec, 4) & 0x00ff_ffff;
+        let volt_min_uv = crate::le::idx::u32(rec, 8) & 0x00ff_ffff;
+        let volt_max_uv = crate::le::idx::u32(rec, 12) & 0x00ff_ffff;
+        let param3 = crate::le::idx::u32(rec, 16);
+        let param4 = crate::le::idx::u32(rec, 20);
+        let volt_base_uv = sign_extend_volt_22(param3);
+        let volt_offset_scale_uv = sign_extend_volt_22(param4);
+        // `_nv060676rm` (`0x9cf871..0x9cf89a`) & `_nv016580rm` (`0x9d2eda..0x9d2eec`).
+        if switch_delay_us == 0
+            || volt_min_uv == 0
+            || volt_max_uv == 0
+            || volt_min_uv > volt_max_uv
+            || volt_base_uv == 0
+            || volt_offset_scale_uv == 0
+        {
+            return None;
+        }
+        let raw_period = VOLT_UTILSCLK_HZ.checked_div(freq_hz)?;
+        if raw_period == 0 || raw_period > VOLT_PWM_PERIOD_MAX {
+            return None;
+        }
+        let volt_step_uv = volt_pwm_step_uv(
+            raw_period,
+            volt_base_uv,
+            volt_offset_scale_uv,
+            volt_min_uv,
+            volt_max_uv,
+            rec[19],
+        )?;
+        found = Some(VbiosVoltConfig {
+            volt_domain_hal: hal,
+            logic_rail_idx,
+            default_pwm_dev_idx: idx as u8,
+            raw_period,
+            volt_base_uv,
+            volt_offset_scale_uv,
+            volt_min_uv,
+            volt_max_uv,
+            boot_uv,
+            volt_step_uv,
+        });
+    }
+    found
+}
+
 #[cfg(test)]
 #[path = "gv100_pmu_tables_tests.rs"]
 mod tests;

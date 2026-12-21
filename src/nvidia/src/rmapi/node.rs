@@ -5172,7 +5172,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // Commands of the client object read the GPU table and no object state; the id info's IN_USE bit
             // (`gpuIsInUse`, the same in 580 and 615) of the GPU asked for (`gpuId`, +0 in both) comes from the
             // node: a device of a client that is not the kernel's (`_gpuGetUserClientCount` skips
-            // `CLIENT_TYPE_KERNEL`) or a file with the GPU attached (`externalKernelClientCount`).
+            // `CLIENT_TYPE_KERNEL`), a file with the GPU attached, or an external kernel client
+            // (`externalKernelClientCount`: `nvidia-modeset` opens without `reset_aware`).
             if matches!(request.cmd, client::CMD_ID_INFO | client::CMD_ID_INFO_V2)
                 && params.len() >= 4
             {
@@ -5185,7 +5186,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .attached_owners
                     .iter()
                     .flatten()
-                    .any(|a| a.has(gpu_id));
+                    .any(|a| a.has(gpu_id))
+                    || self.gpus.external_kernel_clients(gpu_id) > 0;
                 self.gpus.set_in_use(gpu_id, in_use);
             }
             self.server.control_with_version(

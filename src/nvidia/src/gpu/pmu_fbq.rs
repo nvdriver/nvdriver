@@ -90,6 +90,7 @@ pub const MEMORY_CHECK_LINE: u32 = 0xc3;
 pub const STATUS_PRESET: u8 = 0x1b;
 
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
+pub const STATE_IN_USE: NvStatus = NvStatus::STATE_IN_USE;
 pub const NOT_READY: NvStatus = NvStatus(0x55);
 pub const INVALID_STATE: NvStatus = NvStatus(0x40);
 pub const NO_MEMORY: NvStatus = NvStatus(0x1a);
@@ -128,6 +129,15 @@ impl Queue {
             Self::Low => LPQ_OFFSET,
         }
     }
+}
+
+/// Fixed super-surface regions shared across requests whose host staging
+/// storage cannot be overwritten until a cancelled command referencing the
+/// region retires via its late reply (or `Transport::shut_down`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FixedSurface {
+    /// `VOLT_RAIL` `CMD_GET_STATUS` (`0x1e6da0`, `0xc10` bytes).
+    VoltRailStatus,
 }
 
 pub trait Io {
@@ -378,6 +388,7 @@ struct Pending {
     sequence: u8,
     bytes: usize,
     done: bool,
+    fixed_surface: Option<FixedSurface>,
 }
 
 /// The driver's side of one command queue: which elements hold a command
@@ -432,6 +443,12 @@ pub struct Transport {
     /// The queue element of the same sequence (`Slot::element_byte`). Not a
     /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
     cancelled_element: [u8; SEQUENCES as usize],
+    /// Cancelled sequence that still owns the fixed `VOLT_RAIL` `GET_STATUS`
+    /// super-surface region (`0x1e6da0`), if any. Set only in
+    /// `cancel_published` for a command explicitly scoped to that region, and
+    /// cleared only when that exact sequence retires in `take_cancelled` or in
+    /// `shut_down`.
+    volt_rail_status_owner: Option<u8>,
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
     /// The region command was accepted (OBJACR+37d).
@@ -471,6 +488,7 @@ impl Default for Transport {
             // a memset call, which check_kernel_module.py refuses.
             cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
+            volt_rail_status_owner: None,
             elements: [Elements::default(); 2],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
@@ -514,6 +532,56 @@ impl Transport {
         self.last_execute_published
     }
 
+    fn fixed_surface_owner(&self, surface: FixedSurface) -> Option<u8> {
+        match surface {
+            FixedSurface::VoltRailStatus => self.volt_rail_status_owner,
+        }
+    }
+
+    fn fixed_surface_owner_mut(&mut self, surface: FixedSurface) -> &mut Option<u8> {
+        match surface {
+            FixedSurface::VoltRailStatus => &mut self.volt_rail_status_owner,
+        }
+    }
+
+    /// Returns whether `surface` is still held by an unretired cancelled
+    /// command and therefore cannot be overwritten yet.
+    pub fn is_fixed_surface_held(&self, surface: FixedSurface) -> bool {
+        self.fixed_surface_owner(surface).is_some()
+    }
+
+    /// Ensures `surface` is not still held by an unretired cancelled command
+    /// before the caller writes into that fixed super-surface region.
+    ///
+    /// When `surface` is held, runs at most one non-blocking interrupt service
+    /// pass (if `Io::interrupt_pass()` reports a pending PMU interrupt) so an
+    /// already-queued late reply can retire the cancelled owner, then rechecks
+    /// ownership. Does not start a timeout wait or publish any command.
+    pub fn try_acquire_fixed_surface<S: Io>(
+        &mut self,
+        io: &mut S,
+        surface: FixedSurface,
+    ) -> Result<NvStatus, NvStatus> {
+        if self.failed || self.pending.is_some() {
+            return Err(INVALID_STATE);
+        }
+        if !self.ready {
+            return Ok(NOT_READY);
+        }
+        if !self.is_fixed_surface_held(surface) {
+            return Ok(NvStatus::OK);
+        }
+        if io.interrupt_pass()? {
+            let mut scratch = [0u8; 0x18];
+            self.pass(io, &mut scratch)?;
+        }
+        Ok(if self.is_fixed_surface_held(surface) {
+            STATE_IN_USE
+        } else {
+            NvStatus::OK
+        })
+    }
+
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
     /// shift only runs once the range check has passed, so it can't overflow.
     fn cancelled_bit(sequence: u8) -> Option<u64> {
@@ -540,6 +608,7 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.cancelled_mask = 0;
+        self.volt_rail_status_owner = None;
         self.memory = None;
         self.elements = [Elements::default(); 2];
     }
@@ -828,6 +897,36 @@ impl Transport {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, None)
+    }
+
+    /// Like [`Self::execute_with_scratch`], scoped to a shared fixed
+    /// super-surface region.
+    ///
+    /// Returns `Ok(STATE_IN_USE)` without allocating or publishing if `surface`
+    /// is still held by an unretired cancelled command. If the published
+    /// command exits before its reply arrives, `cancel_published` associates
+    /// `surface` with that cancelled sequence until its matching late reply
+    /// retires in `take_cancelled` or `shut_down` runs.
+    pub fn execute_with_scratch_for_fixed_surface<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        surface: FixedSurface,
+    ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, Some(surface))
+    }
+
+    fn execute_with_scratch_scoped<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+        fixed_surface: Option<FixedSurface>,
+    ) -> Result<NvStatus, NvStatus> {
         self.last_execute_published = false;
         if self.failed {
             return Err(INVALID_STATE);
@@ -837,6 +936,9 @@ impl Transport {
         }
         if !self.ready {
             return Ok(NOT_READY);
+        }
+        if fixed_surface.is_some_and(|surface| self.is_fixed_surface_held(surface)) {
+            return Ok(STATE_IN_USE);
         }
         if request.len() > REQUEST_BYTES_LIMIT {
             return Ok(TOO_LARGE);
@@ -910,6 +1012,7 @@ impl Transport {
             sequence,
             bytes: request.len(),
             done: false,
+            fixed_surface,
         });
         // The pending record ends with this call on every exit: a provider
         // failure inside the wait must not leave it for a later caller's
@@ -1017,6 +1120,9 @@ impl Transport {
         let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
+        if self.volt_rail_status_owner == Some(sequence) {
+            self.volt_rail_status_owner = None;
+        }
         Some(Slot::from_element_byte(element, offset))
     }
 
@@ -1035,6 +1141,9 @@ impl Transport {
         *offset = pending.slot.heap_offset;
         *element = pending.slot.element_byte();
         self.cancelled_mask |= bit;
+        if let Some(surface) = pending.fixed_surface {
+            *self.fixed_surface_owner_mut(surface) = Some(pending.sequence);
+        }
     }
 
     /// _nv043191rm -> _nv016743rm for a GPU without SEC2-managed bootstrap:

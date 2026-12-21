@@ -1,8 +1,10 @@
 """Offline tests for desktop boot/reload device-node policy helpers (PR B of #1970 split)."""
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -860,9 +862,21 @@ class DesktopDevnodePolicy(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 rfile = Path(td) / "72-nvidia-rs.rules"
                 rfile.write_text(rules_body, encoding="utf-8")
-                v = subprocess.run(["udevadm", "verify", str(rfile)], capture_output=True, text=True, timeout=5)
-                if v.returncode != 0 and "Unknown command" not in v.stderr:
-                    self.fail(f"udevadm verify failed: {v.stdout}\n{v.stderr}")
+                version = subprocess.run(
+                    ["udevadm", "--version"], capture_output=True, text=True, timeout=5
+                )
+                match = re.match(r"\s*(\d+)", version.stdout) if version.returncode == 0 else None
+                if match and int(match.group(1)) < 254:
+                    print(
+                        f"udevadm verify unavailable (systemd {match.group(1)}); "
+                        "skipping rules verification",
+                        file=sys.stderr,
+                    )
+                else:
+                    v = subprocess.run(
+                        ["udevadm", "verify", str(rfile)], capture_output=True, text=True, timeout=5
+                    )
+                    self.assertEqual(v.returncode, 0, f"udevadm verify failed: {v.stdout}\n{v.stderr}")
 
     def test_reload_restore_module_returns_2_on_modeset_policy_error(self):
         reload_src = RELOAD_STAGE1.read_text(encoding="utf-8")

@@ -118,6 +118,7 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
-void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
+/* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
+void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
 #endif

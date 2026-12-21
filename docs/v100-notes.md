@@ -4,6 +4,8 @@ This page summarizes what works today on **Tesla V100** (`SXM2`, `SXM3`, `PCIe 1
 
 For raw parity tables and disassembly notes, see [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md#verified-workloads--subsystem-parity-gv100-tesla-v100). Power management, VBIOS V/F (`1530 MHz` explicit + P8 idle), 4-GPU NVLink CE topology, multi-replica TSG preemption, SM ECC / PBDMA RC recovery, and automatic per-GPU calibration (`nvdriver-tune`) are merged on `master` ([#1196](https://github.com/nvdriver/nvdriver/pull/1196), [#1216](https://github.com/nvdriver/nvdriver/pull/1216), [#1676](https://github.com/nvdriver/nvdriver/pull/1676), [#1697](https://github.com/nvdriver/nvdriver/pull/1697), [#1703](https://github.com/nvdriver/nvdriver/pull/1703), [#1862](https://github.com/nvdriver/nvdriver/pull/1862), [#1871](https://github.com/nvdriver/nvdriver/pull/1871)).
 
+For the 7.5 MHz clock grid and worked examples, see [GV100 fabric clock rounding](gv100-fabric-clocks.md).
+
 ---
 
 ## Performance vs. NVIDIA's Official Driver (Tesla V100-SXM2-32GB)

@@ -664,13 +664,21 @@ pub struct NvGpuPciInfo {
     pub function: u8,
 }
 
-/// Exact 580.178.04 C-ABI layout of `nv_gpu_info_t` (`common/inc/nv-gpu-info.h`, 24 bytes).
+/// C-ABI layout of `nv_gpu_info_t` (`common/inc/nv-gpu-info.h`, 24 bytes) in both interface forms
+/// ([`ModesetInterface`]).
+///
+/// [OGKM 615] `nv-gpu-info.h:36` adds `NvBool is_soc_disp` after `needs_numa_setup`, at offset 13, which 580.178.04
+/// leaves as padding; size and the other offsets are unchanged. The field is always written (0 for every GPU
+/// nvidia_rs drives), so a 615 `nvidia-modeset.ko` never reads an unset byte and a 580 one ignores it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NvGpuInfo {
     pub gpu_id: u32,
     pub pci_info: NvGpuPciInfo,
     pub needs_numa_setup: u8,
+    /// `NV_IS_SOC_DISPLAY_DEVICE(nv)` ([OGKM 615] `nv-modeset-interface.c:101`): set only for the Tegra display
+    /// platform device (`nv-platform.c:860`), never for a PCI GPU.
+    pub is_soc_disp: u8,
     pub os_device_ptr: usize,
 }
 
@@ -691,6 +699,7 @@ impl NvGpuInfo {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
             os_device_ptr: 0,
         }
     }
@@ -713,7 +722,8 @@ pub struct NvModesetSystemInfo {
     pub allow_write_combining: u8,
 }
 
-/// Exact 580.178.04 C-ABI layout of `nvidia_modeset_rm_ops_t` (`nv-modeset-interface.h`, 72 bytes).
+/// Exact C-ABI layout of `nvidia_modeset_rm_ops_t` (`nv-modeset-interface.h`, 72 bytes); the same in both interface
+/// forms ([`ModesetInterface`]), which differ only in the signatures behind `open_gpu` and `close_gpu`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NvModesetRmOps {
@@ -733,16 +743,76 @@ const _: () = {
     assert!(core::mem::offset_of!(NvGpuInfo, gpu_id) == 0);
     assert!(core::mem::offset_of!(NvGpuInfo, pci_info) == 4);
     assert!(core::mem::offset_of!(NvGpuInfo, needs_numa_setup) == 12);
+    assert!(core::mem::offset_of!(NvGpuInfo, is_soc_disp) == 13);
     assert!(core::mem::offset_of!(NvGpuInfo, os_device_ptr) == 16);
     assert!(core::mem::size_of::<NvModesetCallbacks>() == 32);
     assert!(core::mem::size_of::<NvModesetRmOps>() == 72);
 };
+
+/// The form of the RM <-> `nvidia-modeset` interface (`nv-modeset-interface.h`, `nv-gpu-info.h`) a stock
+/// `nvidia-modeset.ko` of the running release is built against.
+///
+/// [OGKM 615] Against 580.178.04 the header changes only `open_gpu` and `close_gpu`, which take a third argument
+/// `NvBool reset_aware` (`nv-modeset-interface.h:117-118`), and `nv_gpu_info_t` gains `is_soc_disp`
+/// ([`NvGpuInfo`]). [OGKM 620/621] Both headers are identical to 615's. Every compiled-in driver profile
+/// (`crate::profile::PROFILES`, 615.71.09 and later) therefore has the 615 form, and the 580.178.04 path the 580
+/// form: the form follows the RM API interface in effect ([`crate::rmapi::abi::current`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModesetInterface {
+    /// `open_gpu(gpu_id, sp)` / `close_gpu(gpu_id, sp)`, which always count the client ([OGKM 580] `nv.c:5191-5229`).
+    R580,
+    /// `open_gpu(gpu_id, sp, reset_aware)` / `close_gpu(gpu_id, sp, reset_aware)` ([OGKM 615] `nv.c:5476-5519`).
+    R615,
+}
+
+impl ModesetInterface {
+    /// The form of the RM API interface in effect.
+    pub fn current() -> Self {
+        match crate::rmapi::abi::current() {
+            crate::rmapi::abi::Abi::R580 => Self::R580,
+            crate::rmapi::abi::Abi::Gmc => Self::R615,
+        }
+    }
+
+    /// The number the modeset bridge is built for (`NV_RS_MODESET_INTERFACE` in
+    /// `kernel-open/modeset_bridge/nv_modeset_abi.h`).
+    pub const fn id(self) -> u32 {
+        match self {
+            Self::R580 => 580,
+            Self::R615 => 615,
+        }
+    }
+
+    /// The version string `nvidia_get_rm_ops` requires of the caller and hands back to it.
+    ///
+    /// Stock compares the caller's `version_string` with `NV_VERSION_STRING`, the release nvidia.ko is built from
+    /// ([OGKM 580] `nv-modeset-interface.c:160`, [OGKM 615] `:162`). With a driver profile that release is the profile's. On the
+    /// 580.178.04 path it is the module-configured version (`driver_version=`, `configured`) when it is a 580.x
+    /// release (e.g. `580.196.07` for a distribution's 580 `nvidia-modeset.ko`), else `NV_MODESET_VERSION_STRING`:
+    /// another branch has another `open_gpu` signature, which the 580 table does not implement.
+    pub fn expected_version(self, configured: &[u8]) -> &[u8] {
+        match self {
+            Self::R580 => {
+                if configured.len() >= 4 && crate::le::idx::eq(&configured[..4], b"580.") {
+                    configured
+                } else {
+                    NV_MODESET_VERSION_STRING.as_bytes()
+                }
+            }
+            Self::R615 => crate::rmapi::abi::identity(crate::rmapi::abi::Abi::Gmc).driver_version,
+        }
+    }
+}
 
 /// Zero-allocation `nvidia-modeset` RM-side GPU registry matching `nv-modeset-interface.c`.
 #[derive(Clone, Copy, Debug)]
 pub struct ModesetRegistry {
     gpus: [NvGpuInfo; NV_MAX_GPUS],
     open_refs: [u32; NV_MAX_GPUS],
+    /// Closes that gave up their open but still release it in the RM API node.
+    closing: [u32; NV_MAX_GPUS],
+    /// The GPU is being removed: it takes no new open ([`Self::begin_remove`]).
+    removing: [bool; NV_MAX_GPUS],
     count: usize,
     callbacks: Option<NvModesetCallbacks>,
 }
@@ -752,6 +822,8 @@ impl ModesetRegistry {
         Self {
             gpus: [NvGpuInfo::zeroed(); NV_MAX_GPUS],
             open_refs: [0; NV_MAX_GPUS],
+            closing: [0; NV_MAX_GPUS],
+            removing: [false; NV_MAX_GPUS],
             count: 0,
             callbacks: None,
         }
@@ -773,6 +845,8 @@ impl ModesetRegistry {
         }
         self.gpus[self.count] = info;
         self.open_refs[self.count] = 0;
+        self.closing[self.count] = 0;
+        self.removing[self.count] = false;
         self.count += 1;
         true
     }
@@ -784,8 +858,12 @@ impl ModesetRegistry {
                 let last = self.count - 1;
                 self.gpus[i] = self.gpus[last];
                 self.open_refs[i] = self.open_refs[last];
+                self.closing[i] = self.closing[last];
+                self.removing[i] = self.removing[last];
                 self.gpus[last] = NvGpuInfo::zeroed();
                 self.open_refs[last] = 0;
+                self.closing[last] = 0;
+                self.removing[last] = false;
                 self.count = last;
                 return true;
             }
@@ -820,28 +898,74 @@ impl ModesetRegistry {
         n
     }
 
-    pub fn open_gpu(&mut self, gpu_id: u32) -> Result<u32, i32> {
+    fn index_of(&self, gpu_id: u32) -> Option<usize> {
         let mut i = 0;
         while i < self.count {
             if self.gpus[i].gpu_id == gpu_id {
-                self.open_refs[i] = self.open_refs[i].saturating_add(1);
-                return Ok(self.open_refs[i]);
+                return Some(i);
             }
             i += 1;
         }
-        Err(-19) // -ENODEV
+        None
     }
 
-    pub fn close_gpu(&mut self, gpu_id: u32) -> Result<u32, i32> {
-        let mut i = 0;
-        while i < self.count {
-            if self.gpus[i].gpu_id == gpu_id {
-                self.open_refs[i] = self.open_refs[i].saturating_sub(1);
-                return Ok(self.open_refs[i]);
+    /// Takes an open of `gpu_id`, before the RM API node is opened: the open holds this registration, whose removal
+    /// waits for it ([`Self::in_use`]), so the node opened next, and released at close or on failure, is this
+    /// registration's. A GPU being removed takes no new open (`-ENODEV`), as stock's device list no longer has it.
+    pub fn open_gpu(&mut self, gpu_id: u32) -> Result<u32, i32> {
+        match self.index_of(gpu_id) {
+            Some(i) if !self.removing[i] => {
+                self.open_refs[i] = self.open_refs[i].saturating_add(1);
+                Ok(self.open_refs[i])
             }
-            i += 1;
+            _ => Err(-19), // -ENODEV
         }
-        Err(-19) // -ENODEV
+    }
+
+    /// Gives back an open of [`Self::open_gpu`] whose RM API node open failed.
+    pub fn cancel_open(&mut self, gpu_id: u32) {
+        if let Some(i) = self.index_of(gpu_id) {
+            self.open_refs[i] = self.open_refs[i].saturating_sub(1);
+        }
+    }
+
+    /// Drops one open of `gpu_id`. A close for which no open is held is refused (`-EINVAL`, or `-ENODEV` without a
+    /// registration), so the caller releases no RM API node open it did not take. A close that is accepted keeps the
+    /// registration in use until [`Self::close_done`], so the node it releases is still this registration's.
+    pub fn close_gpu(&mut self, gpu_id: u32) -> Result<u32, i32> {
+        let Some(i) = self.index_of(gpu_id) else {
+            return Err(-19); // -ENODEV
+        };
+        if self.open_refs[i] == 0 {
+            return Err(-22); // -EINVAL
+        }
+        self.open_refs[i] -= 1;
+        self.closing[i] = self.closing[i].saturating_add(1);
+        Ok(self.open_refs[i])
+    }
+
+    /// An accepted [`Self::close_gpu`] released its RM API node open.
+    pub fn close_done(&mut self, gpu_id: u32) {
+        if let Some(i) = self.index_of(gpu_id) {
+            self.closing[i] = self.closing[i].saturating_sub(1);
+        }
+    }
+
+    /// Starts the removal of `gpu_id`: it takes no new open. Returns whether it is registered.
+    pub fn begin_remove(&mut self, gpu_id: u32) -> bool {
+        match self.index_of(gpu_id) {
+            Some(i) => {
+                self.removing[i] = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `gpu_id` still has an open, or a close still releasing one.
+    pub fn in_use(&self, gpu_id: u32) -> bool {
+        self.index_of(gpu_id)
+            .is_some_and(|i| self.open_refs[i] != 0 || self.closing[i] != 0)
     }
 
     pub fn set_callbacks(&mut self, cb: Option<NvModesetCallbacks>) -> i32 {
@@ -1029,6 +1153,7 @@ mod tests {
                 function: 0,
             },
             needs_numa_setup: 0,
+            is_soc_disp: 0,
             os_device_ptr: 0x1000,
         };
         assert!(reg.register_gpu(gpu));
@@ -1050,6 +1175,88 @@ mod tests {
         assert_eq!(reg.enumerate_gpus(&mut out), 1);
         assert!(reg.unregister_gpu(0x0000_b300));
         assert_eq!(reg.enumerate_gpus(&mut out), 0);
+        // a close after the removal, and after a reprobe at the same address, finds no open of this registration
+        assert_eq!(reg.close_gpu(0x0000_b300), Err(-19));
+        assert!(reg.register_gpu(gpu));
+        assert_eq!(reg.close_gpu(0x0000_b300), Err(-22));
+        assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
+        assert_eq!(reg.close_gpu(0x0000_b300), Ok(0));
+        reg.close_done(0x0000_b300);
+        assert!(!reg.in_use(0x0000_b300));
+    }
+
+    /// Stock 615 `nv_pci_remove` waits until the device's usage count is 0 before it goes (`nv-pci.c:2822-2858`), so
+    /// no successor exists while an open or close of the old registration is in flight.
+    #[test]
+    fn a_registration_stays_until_its_opens_and_closes_are_done() {
+        let mut reg = ModesetRegistry::new();
+        let gpu = NvGpuInfo {
+            gpu_id: 0x0000_b300,
+            ..NvGpuInfo::zeroed()
+        };
+        assert!(reg.register_gpu(gpu));
+        // an open holds the registration before the RM API node is opened; a failed node open gives it back
+        assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
+        reg.cancel_open(0x0000_b300);
+        assert!(!reg.in_use(0x0000_b300));
+        assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
+        assert_eq!(reg.open_gpu(0x0000_b300), Ok(2));
+        // the removal refuses new opens and waits for the two held ones
+        assert!(reg.begin_remove(0x0000_b300));
+        assert!(!reg.begin_remove(0x0000_b400));
+        assert_eq!(reg.open_gpu(0x0000_b300), Err(-19));
+        assert!(reg.in_use(0x0000_b300));
+        assert_eq!(reg.close_gpu(0x0000_b300), Ok(1));
+        assert_eq!(reg.close_gpu(0x0000_b300), Ok(0));
+        // both closes still release their node opens: still in use
+        assert!(reg.in_use(0x0000_b300));
+        reg.close_done(0x0000_b300);
+        assert!(reg.in_use(0x0000_b300));
+        reg.close_done(0x0000_b300);
+        assert!(!reg.in_use(0x0000_b300));
+        assert_eq!(reg.close_gpu(0x0000_b300), Err(-22));
+        assert!(reg.unregister_gpu(0x0000_b300));
+        // a reprobe at the same address starts clean and takes opens again
+        assert!(reg.register_gpu(gpu));
+        assert!(!reg.in_use(0x0000_b300));
+        assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
+    }
+
+    /// [OGKM 615] `nv-gpu-info.h:36` puts `is_soc_disp` in the padding byte after `needs_numa_setup`.
+    #[test]
+    fn gpu_info_is_soc_disp_fills_the_580_padding_byte() {
+        assert_eq!(core::mem::offset_of!(NvGpuInfo, is_soc_disp), 13);
+        assert_eq!(NvGpuInfo::zeroed().is_soc_disp, 0);
+    }
+
+    /// The interface form and the version `nvidia_get_rm_ops` requires follow the RM API interface in effect: the
+    /// 580.178.04 path keeps its 580.x rule, a driver profile requires its own release.
+    #[test]
+    fn modeset_interface_follows_the_driver_profile() {
+        use crate::profile::set_thread_override;
+
+        set_thread_override(Some(None));
+        let iface = ModesetInterface::current();
+        assert_eq!(iface, ModesetInterface::R580);
+        assert_eq!(iface.id(), 580);
+        assert_eq!(iface.expected_version(b"580.196.07"), b"580.196.07");
+        assert_eq!(iface.expected_version(b"580."), b"580.");
+        assert_eq!(iface.expected_version(b"615.71.09"), b"580.178.04");
+        assert_eq!(iface.expected_version(b"58"), b"580.178.04");
+        assert_eq!(iface.expected_version(b""), b"580.178.04");
+
+        for profile in crate::profile::PROFILES.iter().copied() {
+            set_thread_override(Some(Some(profile)));
+            let iface = ModesetInterface::current();
+            assert_eq!(iface, ModesetInterface::R615);
+            assert_eq!(iface.id(), 615);
+            assert_eq!(
+                iface.expected_version(b"580.178.04"),
+                profile.version.as_bytes()
+            );
+            assert_eq!(iface.expected_version(b""), profile.version.as_bytes());
+        }
+        set_thread_override(None);
     }
 
     #[test]

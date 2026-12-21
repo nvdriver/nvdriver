@@ -125,7 +125,7 @@
  },
  "rpc:dispatch:RC_TRIGGERED": {
   "evidence": "c28377eb00f237b2",
-  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gsp/kernel_gsp.c and g_rpc-structures.h: rpc_rc_triggered_v17_02 gains bHangDebugDumpStaged after instblkAddrHi, and the handler collects the ctxsw hang-debug journal (_kgspCtxswDumpJournal) when it is set. nvidia_rs reads only nv2080EngineType..mmuFaultAddrHi (gsp_xid::RcTriggered, +0x00..+0x24), which keep their offsets in 580.178.04 to 621.73.03 (rpc.json). The journal is diagnostics only; nvidia_rs keeps no RC journal (rcdbAddRcDiagRecFromGsp is not done for 615.71.09 either). No code change. Layout in rpc.json: bHangDebugDumpStaged at +0x3c, rcJournalBufferSize +0x3c -> +0x40, rcJournalBuffer +0x40 -> +0x44, 64 -> 68 B; +0x00..+0x24 unchanged."
+  "note": "[OGKM 615.71.09 / 620.85.02] kernel/gpu/gsp/kernel_gsp.c and g_rpc-structures.h: rpc_rc_triggered_v17_02 gains bHangDebugDumpStaged after instblkAddrHi, and the handler collects the ctxsw hang-debug journal (_kgspCtxswDumpJournal) when it is set. nvidia_rs decodes the record by field name in each release's layout (gsp_event::decode); the Xid line uses nv2080EngineType..mmuFaultAddrHi (gsp_xid::RcTriggered), which keep their offsets in 580.178.04 to 621.73.03 (rpc.json). The journal is diagnostics only; nvidia_rs keeps no RC journal (rcdbAddRcDiagRecFromGsp is not done for 615.71.09 either). No code change. Layout in rpc.json: bHangDebugDumpStaged at +0x3c, rcJournalBufferSize +0x3c -> +0x40, rcJournalBuffer +0x40 -> +0x44, 64 -> 68 B; +0x00..+0x24 unchanged."
  },
  "rpc:request:rpc_init_gsp_trace_crash_buffer": {
   "evidence": "7be14a67662e7d85",

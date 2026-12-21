@@ -1364,6 +1364,7 @@ pub(crate) fn retry(
         if e.on.load(Ordering::Acquire) {
             let mut p = e.pending.swap(0, Ordering::AcqRel);
             if g.has_posted_events()
+                || g.ecc_ack_owed()
                 || g.has_pending_gsp_msgq()
                 || crate::gsp_route::has_deferred_kcbs(g.gpu_id)
             {
@@ -1384,6 +1385,11 @@ pub(crate) fn retry(
                 modeset_n += 1;
             }
         } else {
+            // no GSP slot is posted while events are off: an owed ECC ack is sent here (flush_async reschedules a
+            // send that published nothing, up to its retry limit)
+            if g.ecc_ack_owed() {
+                g.flush_ecc_ack();
+            }
             if crate::gsp_route::has_deferred_kcbs(g.gpu_id)
                 && !crate::gsp_route::flush_deferred_kcbs(g, g.gpu_id)
             {

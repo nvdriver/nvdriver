@@ -6840,6 +6840,45 @@ fn pmu_stage_volt_group(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn pmu_encode_rpc_status(result: Result<NvStatus, NvStatus>) -> u32 {
+    match result {
+        Ok(NvStatus::OK) => 0,
+        Ok(st) => (st.0 & 0x7f).max(1),
+        Err(st) => 0x80 | (st.0 & 0x7f),
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_exec_boardobjgrp_rpc(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    rpc: &mut [u8; pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD],
+    scratch_bytes: usize,
+    fixed_surface: Option<pmu_fbq::FixedSurface>,
+) -> u32 {
+    let result = {
+        let transport = field!(io, transport);
+        match fixed_surface {
+            Some(surface) => transport.execute_with_scratch_for_fixed_surface(
+                io,
+                pmu_fbq::Queue::Low,
+                rpc,
+                scratch_bytes,
+                surface,
+            ),
+            None => transport.execute_with_scratch(io, pmu_fbq::Queue::Low, rpc, scratch_bytes),
+        }
+    };
+    let st = pmu_encode_rpc_status(result);
+    if st != 0 {
+        pmu_handle_if_halted(io, gpu_id);
+    }
+    st
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_exec_unit_grp_rpc(
     io: &mut PmuIo<'_, '_>,
@@ -6850,18 +6889,7 @@ fn pmu_exec_unit_grp_rpc(
     scratch_bytes: usize,
 ) -> u32 {
     let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(unit_id, class_id, copy_out);
-    let st = match {
-        let transport = field!(io, transport);
-        transport.execute_with_scratch(io, pmu_fbq::Queue::Low, &mut rpc, scratch_bytes)
-    } {
-        Ok(NvStatus::OK) => 0,
-        Ok(st) => (st.0 & 0x7f).max(1),
-        Err(st) => 0x80 | (st.0 & 0x7f),
-    };
-    if st != 0 {
-        pmu_handle_if_halted(io, gpu_id);
-    }
-    st
+    pmu_exec_boardobjgrp_rpc(io, gpu_id, &mut rpc, scratch_bytes, None)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6966,6 +6994,21 @@ fn runtime_pmu_volt_rail_status(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
 ) -> (u32, Option<pmu_volt::VoltRailStatus>) {
+    // Do not overwrite the fixed `0x1e6da0` status buffer while a previously
+    // cancelled `VOLT_RAIL` `GET_STATUS` request has not retired. Run at most
+    // one bounded interrupt service pass when held so a queued late reply can
+    // retire it before staging; bail out with zero BAR2 writes otherwise.
+    let acquire = {
+        let transport = field!(io, transport);
+        transport.try_acquire_fixed_surface(io, pmu_fbq::FixedSurface::VoltRailStatus)
+    };
+    let acquire_st = pmu_encode_rpc_status(acquire);
+    if acquire_st != 0 {
+        pmu_handle_if_halted(io, gpu_id);
+        // SAFETY: `nv_rs_pmu_power_log` only logs scalar diagnostic values.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 9, acquire_st, 0, 0) };
+        return (acquire_st, None);
+    }
     let mut hdr = [0u8; pmu_volt::VOLT_RAIL_STATUS_HDR_BYTES];
     pmu_volt::write_volt_rail_status_grp_hdr(&mut hdr, 0x01);
     if !pmu_stage_volt_group(
@@ -6978,12 +7021,13 @@ fn runtime_pmu_volt_rail_status(
         unsafe { nv_rs_pmu_power_log(gpu_id, 9, 0x84, 0, 0) };
         return (0x84, None);
     }
-    let st = pmu_exec_volt_grp_rpc(
+    let mut rpc = pmu_volt::build_volt_boardobjgrp_get_status_rpc(pmu_volt::CLASS_VOLT_RAIL);
+    let st = pmu_exec_boardobjgrp_rpc(
         io,
         gpu_id,
-        pmu_volt::CLASS_VOLT_RAIL,
-        true,
+        &mut rpc,
         pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES,
+        Some(pmu_fbq::FixedSurface::VoltRailStatus),
     );
     if st != 0 {
         unsafe { nv_rs_pmu_power_log(gpu_id, 9, st, 0, 0) };
@@ -7137,8 +7181,13 @@ fn runtime_pmu_volt_ask(
     };
     let (status, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
     let Some(max_limit_uv) = rail_status.map(|s| s.max_limit_uv) else {
-        let known = (!field!(io, transport).has_failed()).then_some(cur_uv);
-        return (known, status != pmu_fbq::TIMEOUT.0);
+        let transport = field!(io, transport);
+        let known = (!transport.has_failed()).then_some(cur_uv);
+        let held = transport.is_fixed_surface_held(pmu_fbq::FixedSurface::VoltRailStatus);
+        return (
+            known,
+            !held && status != pmu_fbq::TIMEOUT.0 && status != pmu_fbq::STATE_IN_USE.0,
+        );
     };
     let mut steps = 0u32;
     let mut result = Some(cur_uv);
@@ -7295,14 +7344,11 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     }
 
     let mut load_rpc = pmu_volt::build_volt_load_rpc();
-    let load_st = match {
+    let load_res = {
         let transport = field!(io, transport);
         transport.execute(io, &mut load_rpc)
-    } {
-        Ok(NvStatus::OK) => 0,
-        Ok(st) => (st.0 & 0x7f).max(1),
-        Err(st) => 0x80 | (st.0 & 0x7f),
     };
+    let load_st = pmu_encode_rpc_status(load_res);
     if load_st != 0 {
         pmu_handle_if_halted(io, gpu_id);
     }

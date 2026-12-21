@@ -129,6 +129,19 @@ if [ "${NV_RS_FORM}" = 615 ]; then
     fi
     STOCK_DESC="$(dirname "${STOCK_MODESET}")"
 else
+    # The bridge Stage 1 loads must be of the 580 form (NV_RS_MODESET_RELEASE 580.x, its MODULE_VERSION): a bridge built
+    # for a driver profile (make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09) shares the output path and refuses
+    # the 580 nvidia_rs at boot. Checked on the staged copy, the bytes installed, before anything is changed, as
+    # reload_stage1.sh does; the boot hook still checks it against the stock release at each boot.
+    BRIDGE_RELEASE="$(modinfo -F version "${BRIDGE_KO}" 2>/dev/null || true)"
+    case "${BRIDGE_RELEASE}" in
+        580.*) ;;
+        *)
+            echo "error: the modeset bridge is built for ${BRIDGE_RELEASE:-an unknown release}, not a 580 release;" \
+                "rebuild it with make modeset-bridge (NV_RS_MODESET_RELEASE unset or 580.x). Nothing was changed." >&2
+            exit 1
+            ;;
+    esac
     # 580 also installs Stage 2, which loads no stock module: without readable stock modules at their canonical
     # paths, or with a dependency of theirs missing from this kernel's module tree, the install goes on and only the
     # Stage 1 entry refuses at boot, before it changes anything.

@@ -645,6 +645,7 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         sequence: 5,
         bytes: 0x18,
         done: false,
+        fixed_surface: None,
     });
     let tail = model.registers[&MSGQ_TAIL];
     let message = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
@@ -1417,7 +1418,13 @@ struct EventModel {
     inner: Model,
     events: Vec<(Option<u32>, u8, u8)>,
     irqstat: u32,
+    mailbox0: u32,
     irqsclr_writes: Vec<u32>,
+    fail_msgq_head: bool,
+    fail_irqsclr: bool,
+    halted_calls: u32,
+    halted_result: Result<(), NvStatus>,
+    auto_pass_when_queued: bool,
 }
 
 impl EventModel {
@@ -1426,31 +1433,57 @@ impl EventModel {
             inner,
             events: Vec::new(),
             irqstat: pmu_irq_service::BIT_MESSAGE,
+            mailbox0: 0,
             irqsclr_writes: Vec::new(),
+            fail_msgq_head: false,
+            fail_irqsclr: false,
+            halted_calls: 0,
+            halted_result: Err(NOT_SUPPORTED),
+            auto_pass_when_queued: false,
         }
+    }
+
+    fn gated() -> (Self, Transport) {
+        let (model, mut transport) = ready();
+        transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
+            pmu_irq_service::STATE_INIT_DONE,
+        ));
+        let mut io = Self::new(model);
+        io.auto_pass_when_queued = true;
+        (io, transport)
     }
 }
 
 impl Io for EventModel {
     type Timeout = ();
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if self.fail_msgq_head && offset == MSGQ_HEAD {
+            return Err(INVALID_STATE);
+        }
         match offset {
             pmu_irq_service::IRQSTAT => Ok(self.irqstat),
             pmu_irq_service::IRQMASK => Ok(0x387d),
             pmu_irq_service::IRQDEST => Ok(0x1_0072),
-            pmu_irq_service::MAILBOX0 => Ok(0),
+            pmu_irq_service::MAILBOX0 => Ok(self.mailbox0),
             _ => self.inner.read32(offset),
         }
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         match offset {
             pmu_irq_service::IRQSCLR => {
+                if self.fail_irqsclr {
+                    return Err(INVALID_STATE);
+                }
                 self.irqsclr_writes.push(value);
                 self.irqstat &= !value;
                 Ok(())
             }
             pmu_irq_service::IRQSSET => {
                 self.irqstat |= value;
+                Ok(())
+            }
+            pmu_irq_service::MAILBOX0 => {
+                self.mailbox0 = value;
                 Ok(())
             }
             _ => self.inner.write32(offset, value),
@@ -1472,6 +1505,13 @@ impl Io for EventModel {
         self.inner.timeout_check(timeout, line)
     }
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        if self.auto_pass_when_queued
+            && (self.fail_msgq_head
+                || self.mailbox0 == pmu_irq_service::MAILBOX_MARKER
+                || self.inner.registers[&MSGQ_HEAD] != self.inner.registers[&MSGQ_TAIL])
+        {
+            return Ok(true);
+        }
         self.inner.interrupt_pass()
     }
     fn init_done(&mut self) -> Result<(), NvStatus> {
@@ -1494,6 +1534,10 @@ impl Io for EventModel {
         self.events
             .push((handler.map(|h| h.function), message[5], message[6]));
         Ok(NvStatus::OK)
+    }
+    fn halted(&mut self) -> Result<(), NvStatus> {
+        self.halted_calls += 1;
+        self.halted_result
     }
 }
 
@@ -1521,6 +1565,7 @@ fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_sta
         sequence: 1,
         bytes: 0x18,
         done: false,
+        fixed_surface: None,
     });
 }
 
@@ -1883,4 +1928,685 @@ fn retained_reply_short_frames_refuse_without_irqsclr_and_controls_preserve_poli
     let mut scratch = [0u8; 0x18];
     assert_eq!(transport.receive(&mut io, &mut scratch), Ok(()));
     assert_eq!(io.events, vec![(Some(43072), 0x03, 0)]);
+}
+
+fn volt_rail_status_rpc() -> [u8; crate::gpu::pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD] {
+    crate::gpu::pmu_volt::build_volt_boardobjgrp_get_status_rpc(
+        crate::gpu::pmu_volt::CLASS_VOLT_RAIL,
+    )
+}
+
+/// Fixed-surface ownership attaches strictly at `cancel_published`: answered
+/// firmware errors (including 4/0x13 mapped to 0x65), pre-publication failures
+/// (queue/heap full, doorbell/flush/copy errors), and post-reply errors
+/// (reply copy, ack, mixed HALT callback, trailing refusal) never hold it.
+#[test]
+fn fixed_surface_attaches_only_on_actual_cancellation() {
+    let surface = FixedSurface::VoltRailStatus;
+    let scratch = crate::gpu::pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES;
+
+    // 1) Normal OK and answered firmware statuses (1 -> 0x56, 4/0x13 -> 0x65).
+    for (fw_status, expected) in [
+        (0u8, NvStatus::OK),
+        (1, NOT_SUPPORTED),
+        (4, TIMEOUT),
+        (0x13, TIMEOUT),
+    ] {
+        let (mut model, mut transport) = ready();
+        model.replies = vec![(1, 1, 1, 0, fw_status, 0, 4)];
+        let mut rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut model,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            Ok(expected),
+            "fw_status={fw_status:#x}"
+        );
+        assert!(transport.last_execute_published());
+        assert_eq!(transport.cancelled_mask, 0);
+        assert!(!transport.is_fixed_surface_held(surface));
+    }
+
+    // 2) Pre-publication failures (all 5 unpublished exits + full LPQ + full heap).
+    for (exit, arrange) in UNPUBLISHED_EXITS.iter().enumerate() {
+        let (model, mut transport) = ready();
+        let mut io = FailDoorbell {
+            inner: model,
+            fail_head_read: false,
+            fail_head_write: false,
+            fail_surface_write: false,
+            fail_bus_flush: false,
+        };
+        arrange(&mut io);
+        let mut rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut io,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            Err(INVALID_STATE),
+            "unpublished exit {exit}"
+        );
+        assert!(!transport.last_execute_published(), "exit {exit}");
+        assert!(!transport.is_fixed_surface_held(surface), "exit {exit}");
+    }
+
+    // Full LPQ (QUEUE_CHECK_LINE -> Ok(TIMEOUT), !published) and full heap (MEMORY_CHECK_LINE).
+    {
+        let (mut model, mut transport) = roomy_transport();
+        leave_unanswered(&mut model, &mut transport, Queue::Low, ELEMENTS - 1);
+        model.checks = vec![0x65];
+        let mut rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut model,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            Ok(TIMEOUT)
+        );
+        assert!(!transport.last_execute_published());
+        assert!(!transport.is_fixed_surface_held(surface));
+    }
+    {
+        let (mut model, mut transport) = ready();
+        let before = command_free(&transport);
+        leave_unanswered(&mut model, &mut transport, Queue::Low, before / 0x40);
+        model.checks = vec![0x65];
+        let mut rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut model,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            Ok(TIMEOUT)
+        );
+        assert!(!transport.last_execute_published());
+        assert!(!transport.is_fixed_surface_held(surface));
+    }
+
+    // 3) Post-reply errors: reply copy fail, trailing refusal, IRQSCLR fail, mixed HALT.
+    {
+        let (mut model, mut transport) = ready();
+        model.fail_reply_copy = true;
+        model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+        let mut rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut model,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(transport.last_execute_published());
+        assert_eq!(transport.cancelled_mask, 0);
+        assert!(!transport.is_fixed_surface_held(surface));
+    }
+    {
+        let (mut model, mut transport) = ready();
+        model.trailing = 1;
+        model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+        let mut rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut model,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            Err(NOT_SUPPORTED)
+        );
+        assert_eq!(transport.cancelled_mask, 0);
+        assert!(!transport.is_fixed_surface_held(surface));
+    }
+    for mixed_halt in [false, true] {
+        let (mut gated, mut transport) = EventModel::gated();
+        gated.inner.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+        if mixed_halt {
+            gated.irqstat = pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT;
+        } else {
+            gated.fail_irqsclr = true;
+        }
+        let mut rpc = volt_rail_status_rpc();
+        let expected = if mixed_halt {
+            Err(NOT_SUPPORTED)
+        } else {
+            Err(INVALID_STATE)
+        };
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut gated,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            expected
+        );
+        assert!(transport.last_execute_published());
+        assert_eq!(transport.cancelled_mask, 0);
+        assert!(!transport.is_fixed_surface_held(surface));
+        assert!(!transport.has_failed());
+    }
+
+    // 4) Actual cancellations: reply timeout, pre-reply provider Err, unknown-seq refusal.
+    {
+        let (mut model, mut transport) = ready();
+        model.checks = vec![0x65];
+        let mut rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut model,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            Ok(TIMEOUT)
+        );
+        assert!(transport.last_execute_published());
+        assert_eq!(transport.cancelled_mask, 2);
+        assert_eq!(transport.volt_rail_status_owner, Some(1));
+        assert!(transport.is_fixed_surface_held(surface));
+    }
+    {
+        let (model, mut transport) = ready();
+        let mut broken = Broken(model);
+        let mut rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut broken,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            Err(NvStatus(0x999))
+        );
+        assert!(transport.last_execute_published());
+        assert_eq!(transport.volt_rail_status_owner, Some(1));
+        assert!(transport.is_fixed_surface_held(surface));
+    }
+    {
+        let (mut gated, mut transport) = EventModel::gated();
+        gated.fail_msgq_head = true;
+        let mut rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut gated,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                surface,
+            ),
+            Err(INVALID_STATE)
+        );
+        assert!(transport.last_execute_published());
+        assert_eq!(transport.volt_rail_status_owner, Some(1));
+        assert!(transport.is_fixed_surface_held(surface));
+    }
+}
+
+/// `try_acquire_fixed_surface` performs zero I/O when free, blocks with
+/// `STATE_IN_USE` while held with no reply or marker, preserves ownership on
+/// pre-retire service failure, retires via one bounded pass when a late reply
+/// is queued, and defense-in-depth refuses direct re-execution while held.
+#[test]
+fn fixed_surface_acquire_and_bounded_service_behavior() {
+    let surface = FixedSurface::VoltRailStatus;
+    let scratch = crate::gpu::pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES;
+
+    // Unready transport -> Ok(NOT_READY), zero IO.
+    let mut unready_model = Model::new(0);
+    let mut unready = Transport::default();
+    assert_eq!(
+        unready.try_acquire_fixed_surface(&mut unready_model, surface),
+        Ok(NOT_READY)
+    );
+    assert!(unready_model.trace.is_empty());
+
+    // Ready & free -> Ok(OK), zero IO.
+    let (mut gated, mut transport) = EventModel::gated();
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut gated, surface),
+        Ok(NvStatus::OK)
+    );
+    assert!(gated.inner.trace.is_empty());
+
+    // Time out a fixed-surface command on seq 1.
+    let before = command_free(&transport);
+    gated.inner.checks = vec![0x65];
+    let mut rpc = volt_rail_status_rpc();
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut gated,
+            Queue::Low,
+            &mut rpc,
+            scratch,
+            surface,
+        ),
+        Ok(TIMEOUT)
+    );
+    assert_eq!(transport.volt_rail_status_owner, Some(1));
+
+    // Direct re-execution while held refuses without allocating or publishing.
+    let head = gated.inner.registers[&LPQ_HEAD];
+    let held_free = command_free(&transport);
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut gated,
+            Queue::Low,
+            &mut rpc,
+            scratch,
+            surface,
+        ),
+        Ok(STATE_IN_USE)
+    );
+    assert!(!transport.last_execute_published());
+    assert_eq!(gated.inner.registers[&LPQ_HEAD], head);
+    assert_eq!(command_free(&transport), held_free);
+    assert_eq!(transport.volt_rail_status_owner, Some(1));
+
+    // Bounded acquire with no pending IRQ: exactly one interrupt_pass, still held.
+    let passes = gated.inner.passes;
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut gated, surface),
+        Ok(STATE_IN_USE)
+    );
+    assert_eq!(gated.inner.passes, passes + 1);
+    assert!(transport.is_fixed_surface_held(surface));
+
+    // Bounded acquire seeing MAILBOX_MARKER: clears marker, owner stays held.
+    gated.mailbox0 = pmu_irq_service::MAILBOX_MARKER;
+    gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut gated, surface),
+        Ok(STATE_IN_USE)
+    );
+    assert_eq!(gated.mailbox0, 0);
+    assert!(transport.is_fixed_surface_held(surface));
+
+    // Bounded acquire seeing pre-retire service failure: returns Err, owner stays held.
+    inject_reply(&mut gated.inner, 1, 1);
+    gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+    gated.fail_msgq_head = true;
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut gated, surface),
+        Err(INVALID_STATE)
+    );
+    assert!(transport.is_fixed_surface_held(surface));
+    assert_eq!(command_free(&transport), held_free);
+
+    // Clear the injected BAR0 fault: one bounded pass retires seq 1 and frees the surface.
+    gated.fail_msgq_head = false;
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut gated, surface),
+        Ok(NvStatus::OK)
+    );
+    assert!(!transport.is_fixed_surface_held(surface));
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+
+    // Mixed BIT_MESSAGE | BIT_HALT on late reply: retires owner (consumed from MSGQ),
+    // returns Err(NOT_SUPPORTED) so this call does not stage, and keeps !has_failed.
+    gated.inner.checks = vec![0x65];
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut gated,
+            Queue::Low,
+            &mut rpc,
+            scratch,
+            surface,
+        ),
+        Ok(TIMEOUT)
+    );
+    assert_eq!(transport.volt_rail_status_owner, Some(2));
+    inject_reply(&mut gated.inner, 2, 2);
+    gated.irqstat = pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT;
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut gated, surface),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(gated.halted_calls, 1);
+    assert!(!transport.has_failed());
+    assert!(!transport.is_fixed_surface_held(surface));
+    assert_eq!(command_free(&transport), before);
+
+    // Failed transport refuses acquire immediately with Err(INVALID_STATE).
+    transport.mark_failed();
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut gated, surface),
+        Err(INVALID_STATE)
+    );
+}
+
+/// Disjoint RPCs keep running while the fixed surface is held; a disjoint wait
+/// retiring the owner releases it; wrapping all 64 sequence IDs and cancelling
+/// an unrelated RPC on the old sequence ID never aliases ownership; and
+/// retiring a foreign cancelled sequence never clears a newer fixed-surface owner.
+#[test]
+fn fixed_surface_survives_disjoint_rpcs_and_64_sequence_wrap() {
+    let surface = FixedSurface::VoltRailStatus;
+    let scratch = crate::gpu::pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES;
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+
+    // 1) Fixed-surface command times out on seq 1.
+    model.checks = vec![0x65];
+    let mut status_rpc = volt_rail_status_rpc();
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut model,
+            Queue::Low,
+            &mut status_rpc,
+            scratch,
+            surface,
+        ),
+        Ok(TIMEOUT)
+    );
+    assert_eq!(transport.volt_rail_status_owner, Some(1));
+
+    // 2) Disjoint inline RPC runs and succeeds on seq 2 while seq 1 holds fixed surface.
+    model.passes = 0;
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut inline_rpc = hshub_update();
+    assert_eq!(
+        transport.execute(&mut model, &mut inline_rpc),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(transport.volt_rail_status_owner, Some(1));
+
+    // 3) Next disjoint RPC's wait receives late reply for seq 1, clearing ownership.
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(1, 2, 2, 0, 0, 0, 4), (2, 3, 3, 0, 0, 0, 4)];
+    assert_eq!(
+        transport.execute(&mut model, &mut inline_rpc),
+        Ok(NvStatus::OK)
+    );
+    assert!(!transport.is_fixed_surface_held(surface));
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+
+    // 4) Run 61 more healthy inline RPCs (seqs 4..=63, 0 -> wraps next seq to 1).
+    let mut msg_num = 4u16;
+    for expected_seq in (4..SEQUENCES).chain([0]) {
+        let tail = model.registers[&MSGQ_TAIL];
+        model.passes = 0;
+        model.replies = vec![(1, tail, msg_num, 0, 0, 0, 4)];
+        msg_num += 1;
+        assert_eq!(
+            transport.execute(&mut model, &mut inline_rpc),
+            Ok(NvStatus::OK)
+        );
+        let posted_idx = (model.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
+        assert_eq!(model.element(posted_idx)[0xb], expected_seq);
+    }
+
+    // 5) Unrelated inline RPC times out on wrapped seq 1 (same seq/slot/heap as old owner!).
+    model.passes = 0;
+    model.replies.clear();
+    model.checks = vec![0x65];
+    assert_eq!(transport.execute(&mut model, &mut inline_rpc), Ok(TIMEOUT));
+    assert_eq!(transport.cancelled_mask, 2);
+    assert!(!transport.is_fixed_surface_held(surface));
+
+    // 6) Fixed-surface acquire succeeds with zero IO and publishes on seq 2, then times out.
+    model.trace.clear();
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut model, surface),
+        Ok(NvStatus::OK)
+    );
+    assert!(model.trace.is_empty());
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut model,
+            Queue::Low,
+            &mut status_rpc,
+            scratch,
+            surface,
+        ),
+        Ok(TIMEOUT)
+    );
+    assert_eq!(transport.cancelled_mask, 0b110);
+    assert_eq!(transport.volt_rail_status_owner, Some(2));
+
+    // 7) Retiring foreign cancelled seq 1 must NOT clear fixed-surface owner seq 2.
+    inject_reply(&mut model, 1, msg_num);
+    msg_num += 1;
+    let tail_before = model.registers[&MSGQ_TAIL];
+    model.passes = 0;
+    model.replies = vec![];
+    // Deliver through receive (same take_cancelled path) and verify owner stays seq 2.
+    let mut scratch_buf = [0xaau8; 0x18];
+    assert_eq!(transport.receive(&mut model, &mut scratch_buf), Ok(()));
+    assert_eq!(model.registers[&MSGQ_TAIL], (tail_before + 1) % ELEMENTS);
+    assert_eq!(transport.cancelled_mask, 0b100);
+    assert_eq!(transport.volt_rail_status_owner, Some(2));
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut model, surface),
+        Ok(STATE_IN_USE)
+    );
+
+    // 8) Retiring seq 2 frees fixed-surface ownership.
+    inject_reply(&mut model, 2, msg_num);
+    assert_eq!(transport.receive(&mut model, &mut scratch_buf), Ok(()));
+    assert_eq!(transport.cancelled_mask, 0);
+    assert!(!transport.is_fixed_surface_held(surface));
+    assert_eq!(command_free(&transport), before);
+}
+
+/// `shut_down` clears fixed-surface ownership so a fresh session reusing the
+/// `Transport` via `receive_init` is never wedged by a pre-reset cancellation.
+#[test]
+fn fixed_surface_owner_clears_on_shut_down_and_reinit() {
+    let surface = FixedSurface::VoltRailStatus;
+    let scratch = crate::gpu::pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES;
+    let (mut model, mut transport) = ready();
+    model.checks = vec![0x65];
+    let mut rpc = volt_rail_status_rpc();
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut model,
+            Queue::Low,
+            &mut rpc,
+            scratch,
+            surface,
+        ),
+        Ok(TIMEOUT)
+    );
+    assert!(transport.is_fixed_surface_held(surface));
+
+    transport.shut_down();
+    assert!(!transport.is_fixed_surface_held(surface));
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut model, surface),
+        Ok(NOT_READY)
+    );
+
+    let mut fresh = Model::new(0);
+    fresh.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&BTreeMap::new()));
+    assert_eq!(transport.receive_init(&mut fresh), Ok(NvStatus::OK));
+    fresh.registers.insert(MSGQ_HEAD, 1);
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut fresh, surface),
+        Ok(NvStatus::OK)
+    );
+    fresh.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut fresh,
+            Queue::Low,
+            &mut rpc,
+            scratch,
+            surface,
+        ),
+        Ok(NvStatus::OK)
+    );
+    assert!(!transport.is_fixed_surface_held(surface));
+}
+
+/// Truncated replies (copied size or declared length below 22 bytes) after an
+/// event carrying the owner's sequence at +0x14 must never release
+/// `FixedSurface::VoltRailStatus` ownership, neither for an active wait nor
+/// when two requests (LPQ VOLT_RAIL status + HPQ inline) are cancelled.
+#[test]
+fn truncated_reply_preserves_fixed_surface_ownership_until_valid_retirement() {
+    let surface = FixedSurface::VoltRailStatus;
+    let scratch = crate::gpu::pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES;
+
+    // 1) Cancelled two-request discrimination through gated IRQ service:
+    //    LPQ VOLT_RAIL_GET_STATUS seq 1 + HPQ inline seq 2.
+    for &(size, length) in &[
+        (16u8, 12u16),
+        (20, 16),
+        (21, 17),
+        (24, 12),
+        (24, 16),
+        (24, 17),
+    ] {
+        let (mut gated, mut transport) = EventModel::gated();
+        gated.inner.registers.insert(HPQ_HEAD, 0);
+        let before = command_free(&transport);
+
+        gated.inner.checks = vec![0x65];
+        let mut status_rpc = volt_rail_status_rpc();
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut gated,
+                Queue::Low,
+                &mut status_rpc,
+                scratch,
+                surface,
+            ),
+            Ok(TIMEOUT)
+        );
+        assert!(transport.is_fixed_surface_held(surface));
+
+        gated.inner.checks = vec![0x65];
+        let mut hpq_rpc = hshub_update();
+        assert_eq!(
+            transport.execute_on(&mut gated, Queue::High, &mut hpq_rpc),
+            Ok(TIMEOUT)
+        );
+        assert!(transport.cancelled_offset(1).is_some());
+        assert!(transport.cancelled_offset(2).is_some());
+
+        // Seed self.message[20] = 1 with a 24-byte non-reply event, then
+        // deliver a truncated reply for seq 2.
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 5, 1, 0, 1, 0),
+        );
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x0f, size, length, 0x0f, 4, 2, 0, 2, 0),
+        );
+        gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+        assert_eq!(
+            transport.try_acquire_fixed_surface(&mut gated, surface),
+            Err(NOT_SUPPORTED),
+            "size={size} length={length}"
+        );
+        assert!(transport.is_fixed_surface_held(surface));
+        assert!(transport.cancelled_offset(1).is_some());
+        assert!(transport.cancelled_offset(2).is_some());
+
+        // Valid 24-byte reply for foreign seq 2 retires only seq 2; owner 1
+        // stays held.
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 4, 2, 0, 3, 0),
+        );
+        gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+        assert_eq!(
+            transport.try_acquire_fixed_surface(&mut gated, surface),
+            Ok(STATE_IN_USE)
+        );
+        assert!(transport.is_fixed_surface_held(surface));
+        assert!(transport.cancelled_offset(1).is_some());
+        assert!(transport.cancelled_offset(2).is_none());
+
+        // Genuine 24-byte late reply for seq 1 retires owner 1 and releases the
+        // fixed surface.
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 4, 0),
+        );
+        gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+        assert_eq!(
+            transport.try_acquire_fixed_surface(&mut gated, surface),
+            Ok(NvStatus::OK)
+        );
+        assert!(!transport.is_fixed_surface_held(surface));
+        assert_eq!(transport.cancelled_mask, 0);
+        assert_eq!(command_free(&transport), before);
+    }
+
+    // 2) Active VOLT_RAIL_GET_STATUS wait receiving an event with [20]=1
+    //    followed by a truncated reply: wait fails with NOT_SUPPORTED,
+    //    `cancel_published` retains VoltRailStatus ownership on seq 1, and only
+    //    the subsequent valid 24-byte reply releases it.
+    let (mut gated, mut transport) = EventModel::gated();
+    let before = command_free(&transport);
+    enqueue_raw(
+        &mut gated.inner,
+        &message_element(0x0f, 24, 20, 0x0f, 5, 1, 0, 1, 0),
+    );
+    enqueue_raw(
+        &mut gated.inner,
+        &message_element(0x0f, 20, 16, 0x0f, 4, 2, 0, 2, 0),
+    );
+    gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+    let mut rpc = volt_rail_status_rpc();
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut gated,
+            Queue::Low,
+            &mut rpc,
+            scratch,
+            surface,
+        ),
+        Err(NOT_SUPPORTED)
+    );
+    assert!(transport.last_execute_published());
+    assert!(transport.is_fixed_surface_held(surface));
+    assert!(transport.cancelled_offset(1).is_some());
+
+    // Without a valid reply, reacquire stays STATE_IN_USE.
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut gated, surface),
+        Ok(STATE_IN_USE)
+    );
+    // Genuine 24-byte reply for seq 1 clears ownership and restores heap.
+    enqueue_raw(
+        &mut gated.inner,
+        &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 3, 0),
+    );
+    gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut gated, surface),
+        Ok(NvStatus::OK)
+    );
+    assert!(!transport.is_fixed_surface_held(surface));
+    assert_eq!(command_free(&transport), before);
 }

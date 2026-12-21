@@ -285,6 +285,23 @@ module_matches_mok() {
     return "${rc}"
 }
 
+# On the 580.178.04 path (NV_RS_FORM 580: no ga10x_gsp_rm) the modeset bridge loads only when it is built for that
+# interface (NV_RS_MODESET_RELEASE 580.x, its MODULE_VERSION). A bridge built for a driver profile (make modeset-bridge
+# NV_RS_MODESET_RELEASE=615.71.09) shares the output path, so the bridge this run installs and loads, its staged copy
+# (BRIDGE_KO), is checked here, before any module is replaced or the desktop is stopped. The 615 form checks the same
+# copy against the release above.
+if [ "${NV_RS_FORM}" = 580 ]; then
+    BRIDGE_RELEASE="$(modinfo -F version "${BRIDGE_KO}" 2>/dev/null || true)"
+    case "${BRIDGE_RELEASE}" in
+        580.*) ;;
+        *)
+            echo "error: the modeset bridge is built for ${BRIDGE_RELEASE:-an unknown release}, not a 580 release;" \
+                "rebuild it with make modeset-bridge (NV_RS_MODESET_RELEASE unset or 580.x). Nothing was changed." >&2
+            exit 1
+            ;;
+    esac
+fi
+
 # Install freshly built & signed modules from repo if present, and ensure
 # required Stage 1 modules verify against the selected MOK before teardown.
 SIGN_TARGETS=()
