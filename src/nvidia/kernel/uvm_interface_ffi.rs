@@ -4533,21 +4533,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
             match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
                 (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
                     // Serialize the whole capability snapshot with engine-pool mutation and
-                    // deactivation (lock order: rm_api_lock -> node mutex). Trylock only:
-                    // callers retry on BUSY_RETRY rather than parking under the bridge lock.
-                    #[cfg(not(nv_rs_edu_guest))]
-                    let Some(_node_guard) = NodeTryGuard::acquire() else {
-                        return nv_rs_core::uvm::status::BUSY_RETRY.0;
-                    };
-                    let nvl_ab = crate::rmapi_node::nvlink_link_count(g_a, g_b);
-                    let nvl_ba = crate::rmapi_node::nvlink_link_count(g_b, g_a);
-                    let nvl = if nvl_ab > 0 && nvl_ba > 0 {
-                        nvl_ab.min(nvl_ba)
-                    } else {
-                        0
-                    };
-                    let ok = crate::rmapi_node::pcie_p2p_allowed(g_a, g_b);
-                    match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
+                    // deactivation (lock order: rm_api_lock -> node mutex). This blocks for
+                    // the node mutex: stock UVM treats a non-OK status from
+                    // nvUvmInterfaceGetP2PCaps as a setup failure, not a retry.
+                    let (nvl, ok, peer_ids) = crate::rmapi_node::p2p_caps_snapshot(g_a, g_b);
+                    match peer_ids {
                         Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl, ok),
                         None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl, ok),
                     }

@@ -1029,6 +1029,15 @@ class TestNodeLockOrder(unittest.TestCase):
         offenders = [name for name, body in self.bodies.items() if blocking.search(body)]
         self.assertFalse(offenders, f"Blocking lock in {', '.join(offenders)}")
 
+    def test_get_p2p_caps_blocks_for_node_mutex(self):
+        # Stock UVM callers treat a non-OK nvUvmInterfaceGetP2PCaps status as a setup
+        # failure, so this bridge entry point must wait for the node mutex rather than
+        # return BUSY_RETRY from a trylock.
+        body = self.bodies["get_p2p_caps"]
+        self.assertNotIn("BUSY_RETRY", body)
+        self.assertNotIn("NodeTryGuard", body)
+        self.assertIn("p2p_caps_snapshot", body)
+
     def test_e_removing_dup_memory_guard_is_detected(self):
         self.assertIn("dup_memory", self.bodies)
         body = self.bodies["dup_memory"]
