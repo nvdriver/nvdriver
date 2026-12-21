@@ -276,6 +276,8 @@ ARCH=arm64 make modules
 python3 tools/mock_gv100_diff.py
 make uvm-bridge && python3 tools/check_uvm_symbol_conformance.py
 make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
+# bridge for the stock nvidia-modeset.ko of a driver profile (ga10x_gsp_rm=615.71.09; 615 interface form)
+make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09
 ```
 
 ### Install & Module Options
@@ -302,6 +304,7 @@ Key module parameters:
 - `disable_cuda_p2=0` *(opt-in)*: Ignores CUDA Force-P2 memory downclocking (`0x00801909`) on GSP-RM GPUs to keep full factory P0 memory clocks during CUDA compute.
 - `gpc_clk_offset_mhz=0` / `mem_clk_offset_mhz=0` *(opt-in)*: GSP-RM core and effective memory VF offsets in MHz, clamped to VBIOS safety bounds.
 - `dmabuf_p2p_dynamic=0` *(opt-in)*: Enables dynamic `move_notify` `dma-buf` P2P importers.
+- `pascal_cold_post_unverified=0` *(opt-in, read-only `0400`, module-wide)*: Permit VBIOS cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400. For an unverified board in a fresh or idle state, cold POST starts only when its POST marker is readable and clear; a posted or unreadable marker returns to the ordinary geometry probe. A board this driver already launched Devinit on continues through its retry and recovery states. GP102 and GTX 1080 remain refused, and chip selection still uses live `PMC_BOOT_0`. If a kernel log reports `Devinit DMA retained`, unbind the PCI function named by that line's device prefix. Unbind alone may not drain DMA; before unloading or reloading the module, wait for that function's existing `Devinit DMA cleanup complete; BAR0 released` line. The line means the retained PCI owner was released after DMA quiescence or physical disconnect.
 - `unlock_ada_tensor=0` *(alias `unlock_tensor_fp32_acc=0`, opt-in)*: Multi-gen SM Speed-Select FP32-accumulate Tensor Core unlock (PLM-guarded).
 - `dyn_bar1_p2p=1` *(default)*: Enables Dynamic BAR1 P2P (`RMDynBar1P2PEnable=1` + `RMDisableFeatureDisablement=1` + `RMForceP2PType=2`) in the GSP-RM registry alongside `EnableResizableBar=1`.
 - `unpriv_profiling=1` *(default)*: Allows non-root CUPTI / `ncu` / `nsys` hardware performance counters (`RMRestrictProfilingToAdminUsers=0`).
