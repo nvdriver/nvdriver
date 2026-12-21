@@ -358,12 +358,13 @@ impl SysmemPageTree {
         let pde = mmu_v1::make_pde(big, small);
         let at = slice[0].phys + u64::from(pdi) * 8;
         unsafe { rmapi_node::legacy_vram_write64(self.gpu_id, at, pde) };
-        // Bring-up probe: who rewrites directory slot 60 (main ctx VA slot)?
-        if pdi == 60 {
+        // Bring-up probe: who rewrites directory slot 960 (main ctx VA 0xf00200000)?
+        if pdi == 960 || pde == 0 {
             unsafe {
                 crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_001d, pde as u32);
                 crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_001e, (pde >> 32) as u32);
                 crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_001f, (at >> 12) as u32);
+                crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_0032, u32::from(pdi));
             }
         }
         pde
