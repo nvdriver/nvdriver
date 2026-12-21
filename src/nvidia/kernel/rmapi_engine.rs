@@ -146,7 +146,7 @@ pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::
         inst,
         nv_rs_core::gpu::gr_golden::GlobalCtxBuffers {
             bundle_cb_va: GOLDEN_BUNDLE_CB_VA,
-            bundle_cb_size: GOLDEN_BUNDLE_CB_SIZE,
+            bundle_cb_size: GOLDEN_BUNDLE_CB_REG_SIZE,
             pagepool_va: GOLDEN_PAGEPOOL_VA,
             attrib_cb_va: GOLDEN_ATTRIB_CB_VA,
             attrib_cb_size: GOLDEN_ATTRIB_CB_SIZE,
@@ -340,7 +340,15 @@ const MMU_INVALIDATE_PDB_REG: u64 = 0x10_0cb8;
 const MMU_INVALIDATE_REG: u64 = 0x10_0cbc;
 const MMU_INVALIDATE_UPPER_REG: u64 = 0x10_0cec;
 const GOLDEN_BUNDLE_CB_VA: u64 = 0x1_0000_6000;
-const GOLDEN_BUNDLE_CB_SIZE: u32 = 0x3000;
+/// The FE addresses the GLOBAL bundle CB up to at least 0x1e100 (the captured
+/// activation writes; graphics.md:313 spans the bundle region to the pagepool VA),
+/// far beyond the per-ctx 0x3000 the 0x408008 register reports. The activation's
+/// writes beyond a 12 KiB mapping scribbled adjacent VRAM and the FE's later
+/// compute-class fetches stalled — so allocate/map the full span everywhere.
+const GOLDEN_BUNDLE_CB_SIZE: u32 = 0x2_0000;
+/// The per-ctx size the SCC_RM_BUNDLE_CB_SIZE register reports (info34 << 8) —
+/// register semantics stay stock; only our allocation/mapping grows.
+const GOLDEN_BUNDLE_CB_REG_SIZE: u32 = 0x3000;
 const GOLDEN_PAGEPOOL_VA: u64 = 0x1_0020_0000;
 const GOLDEN_PAGEPOOL_SIZE: u64 = 0x2_0000;
 const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
@@ -2646,7 +2654,7 @@ impl LiveEngine {
         self.flush_bus();
         Some(nv_rs_core::gpu::gr_golden::GlobalCtxBuffers {
             bundle_cb_va: GOLDEN_BUNDLE_CB_VA,
-            bundle_cb_size: GOLDEN_BUNDLE_CB_SIZE,
+            bundle_cb_size: GOLDEN_BUNDLE_CB_REG_SIZE,
             pagepool_va: GOLDEN_PAGEPOOL_VA,
             attrib_cb_va: GOLDEN_ATTRIB_CB_VA,
             attrib_cb_size: GOLDEN_ATTRIB_CB_SIZE,
@@ -3603,7 +3611,10 @@ impl LiveEngine {
     ) -> bool {
         let page = |b: u64| b.div_ceil(0x1000) * 0x1000;
         let bundle_va = LEGACY_GLOBALS_VA;
-        let pagepool_va = (bundle_va + page(m.bundle_bytes) + 0xffff) & !0xffff;
+        // The FE's global bundle address space reaches 0x1e100+ (activation
+        // writes) — map the full span, and place pagepool/attrib beyond it.
+        let bundle_span = page(u64::from(GOLDEN_BUNDLE_CB_SIZE)).max(page(m.bundle_bytes));
+        let pagepool_va = (bundle_va + bundle_span + 0xffff) & !0xffff;
         let attrib_va = (pagepool_va + page(m.pagepool_bytes) + 0xffff) & !0xffff;
         if m.bundle == 0
             || m.pagepool == 0
@@ -3613,7 +3624,7 @@ impl LiveEngine {
             return false;
         }
         let globals = [
-            (bundle_va, m.bundle, page(m.bundle_bytes)),
+            (bundle_va, m.bundle, bundle_span),
             (pagepool_va, m.pagepool, page(m.pagepool_bytes)),
             (attrib_va, m.attrib, page(m.attrib_bytes)),
         ];

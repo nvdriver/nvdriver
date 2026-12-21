@@ -416,7 +416,8 @@ pub fn run<E: Io + Vram>(
     let mut sizes = Sizes::gm200_defaults();
     sizes.clamp(u32::from(KEYS.tpc_per_pes_limit));
     let attrib_bytes = attrib_cb_bytes(&sizes, topo.tpc_total()).div_ceil(0x1000) * 0x1000;
-    let bundle_bytes = bundle_cb_bytes(&sizes);
+    // The activation addresses the global CB up to 0x1e100+ — allocate the full span.
+    let bundle_bytes = bundle_cb_bytes(&sizes).max(0x2_0000);
     let mem = (|| {
         let inst = alloc_zeroed(e, 0x1000)?;
         let dir = alloc_zeroed(e, directory_bytes(BIG_PAGE_SHIFT))?;
