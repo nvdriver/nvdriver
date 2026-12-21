@@ -1923,6 +1923,12 @@ impl LiveEngine {
         restore_sparse: bool,
     ) -> Result<(), NvStatus> {
         let gpu_id = self.gpu_id;
+        // Bring-up probe: entry conditions for the Maxwell tree-PD branch below.
+        self.note(0x4d58_0b42, u32::from(self.arch_mode.is_maxwell()));
+        self.note(
+            0x4d58_0b43,
+            (unsafe { crate::uvm_node::legacy_tree_root(gpu_id) } >> 12) as u32,
+        );
         // Maxwell: the channel PD is the UVM tree PD (v1 format); the v2
         // rm-default PD below is invisible to channels. Map there instead.
         if self.arch_mode.is_maxwell() {
@@ -5861,6 +5867,9 @@ impl Engine for LiveEngine {
         volatile: bool,
         restore_sparse: bool,
     ) -> NvStatus {
+        // Bring-up probe: provider entry (pdb_phys must be 0=pendant default space).
+        self.note(0x4d58_0b44, (pdb_phys >> 12) as u32);
+        self.note(0x4d58_0b45, u32::from(pte_kind));
         if pdb_phys != 0 || pte_kind != 0 {
             return status::NOT_SUPPORTED;
         }
