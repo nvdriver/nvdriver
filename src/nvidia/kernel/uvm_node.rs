@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
+    fn nv_rs_rmapi_debug_token_read(token: u64, page_index: u64, byte_off: u64, out: *mut u64) -> u32;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64_for_dev(
@@ -70,6 +71,79 @@ fn note_dma_site(gpu_id: u32, site: u32, dma: u64) {
     unsafe {
         crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0f40 + site, dma as u32);
         crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0f48 + site, (dma >> 32) as u32);
+    }
+}
+
+/// Bring-up probe: recorded sysmem external maps (base VA / token / start page /
+/// length) so the poll diagnostic can read GPFIFO/pushbuffer pages CPU-side.
+pub(crate) static SITE0_VA: [core::sync::atomic::AtomicU64; 16] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+pub(crate) static SITE0_TOK: [core::sync::atomic::AtomicU64; 16] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+pub(crate) static SITE0_PAGE: [core::sync::atomic::AtomicU64; 16] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+pub(crate) static SITE0_LEN: [core::sync::atomic::AtomicU64; 16] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+static SITE0_NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn record_site0_map(va: u64, token: u64, start_page: u64, length: u64) {
+    use core::sync::atomic::Ordering;
+    let slot = (SITE0_NEXT.fetch_add(1, Ordering::Relaxed) % 16) as usize;
+    SITE0_VA[slot].store(va, Ordering::Relaxed);
+    SITE0_TOK[slot].store(token, Ordering::Relaxed);
+    SITE0_PAGE[slot].store(start_page, Ordering::Relaxed);
+    SITE0_LEN[slot].store(length, Ordering::Relaxed);
+}
+
+fn debug_token_read(token: u64, page: u64, off: u64) -> u64 {
+    let mut v = u64::MAX;
+    if unsafe { nv_rs_rmapi_debug_token_read(token, page, off, &mut v) } == 0 {
+        v
+    } else {
+        u64::MAX
+    }
+}
+
+/// Bring-up probe: dump the channel GPFIFO entry 0 and the pushbuffer it points
+/// at, read CPU-side through the recorded sysmem maps. Called from the poll
+/// diagnostic; internally decimated.
+pub(crate) fn debug_dump_channel(gpu_id: u32) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    if CALLS.fetch_add(1, Ordering::Relaxed) % 4 != 0 {
+        return;
+    }
+    let note = |id: u32, v: u64| unsafe {
+        crate::rmapi_node::gpu_note(gpu_id, id, v as u32);
+        crate::rmapi_node::gpu_note(gpu_id, id + 1, (v >> 32) as u32);
+    };
+    let find = |va: u64| -> Option<(u64, u64)> {
+        for slot in 0..16 {
+            let b = SITE0_VA[slot].load(Ordering::Relaxed);
+            let l = SITE0_LEN[slot].load(Ordering::Relaxed);
+            if b != 0 && va >= b && va < b.saturating_add(l) {
+                return Some((
+                    SITE0_TOK[slot].load(Ordering::Relaxed),
+                    SITE0_PAGE[slot].load(Ordering::Relaxed) + (va - b) / 0x1000,
+                ));
+            }
+        }
+        None
+    };
+    let Some((gtok, gpage)) = find(0x2_0000_0000) else {
+        return;
+    };
+    let e0 = debug_token_read(gtok, gpage, 0);
+    note(0x4d58_0600, e0);
+    let pb_va = e0 & 0xff_ff_ff_f000;
+    note(0x4d58_0602, pb_va);
+    if let Some((ptok, ppage)) = find(pb_va) {
+        for i in 0..8u64 {
+            let w = debug_token_read(ptok, ppage + i / 512, (i % 512) * 8);
+            note(0x4d58_0610 + 2 * i as u32, w);
+        }
+        // also note which pushbuffer words step over a page boundary is unneeded;
+        // PB is within one page in practice for the first words.
     }
 }
 
@@ -1603,6 +1677,7 @@ impl Backend for KernelUvmBackend {
             return Ok(failure.status);
         }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        record_site0_map(base, token_or_vram, start_page, length);
         Ok(status::OK)
     }
 

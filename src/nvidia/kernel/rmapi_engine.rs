@@ -4903,6 +4903,8 @@ impl LiveEngine {
                     // ioctl trace) is in the same space: if either walk comes back
                     // `aperture = Invalid`, the directory itself is the blocker.
                     self.note_va_walk(0x4d58_02d4, pdb_phys, 0x2_02b0_0000);
+                    // Bring-up probe: GPFIFO entry 0 + pushbuffer words, CPU-side.
+                    crate::uvm_node::debug_dump_channel(self.gpu_id);
                     // PFIFO scheduling surface: the runlist block mask, the three gates a
                     // submission needs (PFIFO enable, GR→PBDMA assignment), the runlist
                     // interrupt status, and the PBDMA's own fault/pointer registers.
