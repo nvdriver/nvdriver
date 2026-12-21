@@ -16,9 +16,10 @@
 
 # The driver profiles compiled into this tree's nvidia_rs.ko: a profile file (src/nvidia/src/profile/
 # v<major>_<minor>_<patch>.rs, the file names the Makefile's modeset-bridge target and tools/stock_abi.py glob) that
-# the profile registry (src/nvidia/src/profile.rs) also declares as a module (`pub mod v<...>;`); a file the registry
-# does not declare is not compiled. NV_RS_PROFILE_DIR and NV_RS_PROFILE_RS override the directory and the registry
-# (tests).
+# the profile registry (src/nvidia/src/profile.rs) both declares as a module (`pub mod v<...>;`) and lists in
+# `PROFILES`, the table profile::request picks from; a file the registry does not declare is not compiled, and a
+# module missing from `PROFILES` is never selected (nv_rs_registered_profiles). NV_RS_PROFILE_DIR and NV_RS_PROFILE_RS
+# override the directory and the registry (tests).
 NV_RS_PROFILE_DIR="${NV_RS_PROFILE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/src/nvidia/src/profile}"
 NV_RS_PROFILE_RS="${NV_RS_PROFILE_RS:-${NV_RS_PROFILE_DIR}.rs}"
 # Used when no stock nvidia-modeset.ko is installed, as the 580 scripts always did (Stage 2 needs none).
@@ -73,16 +74,82 @@ nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
     modinfo -k "$1" -n "$2" 2>/dev/null
 }
 
-# Prints the releases of the compiled-in driver profiles (NV_RS_PROFILE_DIR, declared in NV_RS_PROFILE_RS), one per
-# line, sorted.
+# Prints the profile modules (v<major>_<minor>_<patch>) the registry REGISTRY_RS compiles in and selects, one per line:
+# each declared by a `pub mod <m>;` item and listed as `&<m>::PROFILE` in the `PROFILES` array. The registry is read
+# as Rust, not as lines: `//` and (nested) `/* */` comments are dropped first, so a declaration inside either does not
+# count, and an item or array element under a `#[cfg(...)]` or `#[cfg_attr(...)]` attribute does not count either
+# (whether its predicate holds is the build's to decide). Other attributes and doc comments leave an item as it is.
+nv_rs_registered_profiles() { # nv_rs_registered_profiles REGISTRY_RS
+    awk '
+        # the code of each line outside comments; `depth` carries an open block comment to the next line
+        function code_of(line,    out, i, c, d) {
+            out = ""
+            for (i = 1; i <= length(line); i++) {
+                c = substr(line, i, 1); d = substr(line, i, 2)
+                if (depth > 0) {
+                    if (d == "*/") { depth--; i++ } else if (d == "/*") { depth++; i++ }
+                } else if (d == "//") {
+                    break
+                } else if (d == "/*") {
+                    depth++; i++
+                } else {
+                    out = out c
+                }
+            }
+            return out
+        }
+        # one item or array element (attributes stripped); `cfg` says a cfg attribute stood before it
+        function item(text) {
+            if (!in_array && text ~ /^pub static PROFILES[^=]*=[[:space:]]*\[/) {
+                in_array = 1
+                sub(/^pub static PROFILES[^=]*=[[:space:]]*\[/, "", text)
+            }
+            if (!cfg && text ~ /^pub mod v[0-9]+_[0-9]+_[0-9]+;$/) {
+                sub(/^pub mod /, "", text); sub(/;$/, "", text)
+                declared[text] = 1
+            }
+            if (in_array) {
+                while (match(text, /&v[0-9]+_[0-9]+_[0-9]+::PROFILE/)) {
+                    m = substr(text, RSTART + 1, RLENGTH - 10)
+                    if (!cfg) listed[m] = 1
+                    text = substr(text, RSTART + RLENGTH)
+                }
+                if (text ~ /\]/) in_array = 0
+            }
+            cfg = 0
+        }
+        {
+            text = code_of($0)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", text)
+            # an attribute spanning lines continues until its closing `]`
+            if (attr != "") {
+                attr = attr " " text
+                if (attr !~ /\]/) next
+                text = attr; attr = ""
+            }
+            while (text ~ /^#\[/) {
+                if (text !~ /\]/) { attr = text; next }
+                if (text ~ /^#\[[[:space:]]*cfg(_attr)?[[:space:]]*\(/) cfg = 1
+                sub(/^#\[[^]]*\][[:space:]]*/, "", text)
+            }
+            if (text == "") next
+            item(text)
+        }
+        END { for (m in declared) if (m in listed) print m }
+    ' "$1" 2>/dev/null
+}
+
+# Prints the releases of the compiled-in driver profiles (a file in NV_RS_PROFILE_DIR that the registry
+# NV_RS_PROFILE_RS compiles in and selects: nv_rs_registered_profiles), one per line, sorted.
 nv_rs_profile_releases() {
-    local f mod name
+    local f mod name registered
+    registered="$(nv_rs_registered_profiles "${NV_RS_PROFILE_RS}")"
     for f in "${NV_RS_PROFILE_DIR}"/v*_*_*.rs; do
         [ -f "${f}" ] || continue
         mod="$(basename -- "${f}" .rs)"
         name="${mod#v}"
         [[ "${name}" =~ ^[0-9]+_[0-9]+_[0-9]+$ ]] || continue
-        grep -Eq "^pub mod ${mod};[[:space:]]*$" "${NV_RS_PROFILE_RS}" 2>/dev/null || continue
+        grep -Fxq -- "${mod}" <<<"${registered}" || continue
         printf '%s\n' "${name//_/.}"
     done | sort -V
 }
