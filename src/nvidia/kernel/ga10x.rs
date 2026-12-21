@@ -1148,6 +1148,15 @@ pub(crate) struct Ga10xGpu {
     laptop_tgp_ext_ambiguous_policy: u8,
     laptop_tgp_ext_ambiguous_gen: u32,
     laptop_tgp_ext_ambiguous_mw: u32,
+    /// Cached MIG GPU instance memory sizes (`[FULL, HALF, QUARTER, EIGHTH]`) for patching
+    /// `NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS` (`0x2080_0185`) replies where GSP-RM leaves
+    /// `memorySize == 0`. All-zero valid for `Heap::zeroed()`.
+    mig_mem_sizes_probed: bool,
+    mig_partitionable_set: bool,
+    mig_partitionable_range_valid: bool,
+    mig_partitionable_start: u64,
+    mig_partitionable_end: u64,
+    mig_mem_sizes: nv_rs_core::gpu::mig_partitions::MigPartitionMemSizes,
     /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
     #[cfg(test)]
     pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
@@ -1320,6 +1329,143 @@ impl Ga10xGpu {
             Some(m) => m.param_size as usize == bytes,
             None => self.gmc(),
         }
+    }
+
+    /// Queries and caches MIG GPU instance memory sizes (`[FULL, HALF, QUARTER, EIGHTH]`)
+    /// matching stock 580.178.04 `memmgrSetPartitionableMem_IMPL` (`0x2080_0a51`) +
+    /// `kmigmgrLoadStaticInfo_KERNEL` (`0x2080_0a66`) + `gpuGetVmmuSegmentSize` (`0x2080_017e`)
+    /// + `kmemsysPopulateMIGGPUInstanceMemConfig_KERNEL`.
+    ///
+    /// Caches only on definite outcomes (`NV_OK` or `NV_ERR_NOT_SUPPORTED`); transient RM or
+    /// transport failures return `None` without caching so a subsequent `0x2080_0185` can retry.
+    #[inline(never)]
+    pub(crate) fn mig_partition_mem_sizes(
+        &mut self,
+    ) -> Option<nv_rs_core::gpu::mig_partitions::MigPartitionMemSizes> {
+        use nv_rs_core::gpu::mig_partitions as mp;
+        const ST_NOT_SUPPORTED: u32 = 0x56;
+
+        if self.mem.zero_fb {
+            return None;
+        }
+        if self.mig_mem_sizes_probed {
+            return Some(self.mig_mem_sizes);
+        }
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        if c == 0 || s == 0 {
+            return None;
+        }
+        if !self.ctrl_size_matches(mp::CMD_GPU_GET_VMMU_SEGMENT_SIZE, mp::VMMU_SEGMENT_SIZE_BYTES)
+        {
+            self.mig_mem_sizes = mp::MigPartitionMemSizes::ZERO;
+            self.mig_mem_sizes_probed = true;
+            return Some(self.mig_mem_sizes);
+        }
+        let mut scratch = crate::ga10x_mem::params(mp::SWIZZ_ID_RANGE_BYTES).ok()?;
+
+        let seg_buf = &mut scratch.get()[..mp::VMMU_SEGMENT_SIZE_BYTES];
+        let vmmu_seg = match self.rm_control_with_copyback(
+            c,
+            s,
+            mp::CMD_GPU_GET_VMMU_SEGMENT_SIZE,
+            seg_buf,
+        ) {
+            Ok((0, true)) => {
+                let seg = fw::rd64(seg_buf, 0).unwrap_or(0);
+                if seg == 0 {
+                    self.mig_mem_sizes = mp::MigPartitionMemSizes::ZERO;
+                    self.mig_mem_sizes_probed = true;
+                    return Some(self.mig_mem_sizes);
+                }
+                seg
+            }
+            Ok((ST_NOT_SUPPORTED, _)) => {
+                self.mig_mem_sizes = mp::MigPartitionMemSizes::ZERO;
+                self.mig_mem_sizes_probed = true;
+                return Some(self.mig_mem_sizes);
+            }
+            Ok(_) | Err(_) => return None,
+        };
+
+        // Inform Physical RM of the CPU-RM FB partitionable bounds before querying swizzId
+        // page ranges (`memmgrSetPartitionableMem_IMPL` -> `0x2080_0a51`) so GSP-RM's
+        // AMAPLIB context is initialized and aligned bounds are available for Ampere fallback.
+        if !self.mig_partitionable_set
+            && self.ctrl_size_matches(
+                mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+                mp::SET_PARTITIONABLE_MEM_BYTES,
+            )
+            && let Some((part_size, bot_rsvd, top_rsvd)) = mp::compute_partitionable_mem_inputs(
+                self.mem.info.fb_length,
+                self.mem.client_base,
+                self.mem.client_last,
+                self.mem.pma_total(),
+            )
+        {
+            let part_buf = &mut scratch.get()[..mp::SET_PARTITIONABLE_MEM_BYTES];
+            mp::encode_set_partitionable_mem(part_buf, part_size, bot_rsvd, top_rsvd);
+            match self.rm_control_with_copyback(
+                c,
+                s,
+                mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+                part_buf,
+            ) {
+                Ok((0, true)) => {
+                    if let Some((lo, hi)) = mp::decode_set_partitionable_mem_reply(part_buf) {
+                        self.mig_partitionable_start = lo;
+                        self.mig_partitionable_end = hi;
+                        self.mig_partitionable_range_valid = true;
+                        self.mig_partitionable_set = true;
+                    }
+                }
+                Ok((ST_NOT_SUPPORTED, _)) => {
+                    self.mig_partitionable_set = true;
+                }
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+
+        let range_supported = self.ctrl_size_matches(
+            mp::CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
+            mp::SWIZZ_ID_RANGE_BYTES,
+        );
+        if range_supported {
+            let range_buf = scratch.get();
+            fw::zero(range_buf);
+            match self.rm_control_with_copyback(
+                c,
+                s,
+                mp::CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
+                range_buf,
+            ) {
+                Ok((0, true)) => {
+                    let sizes = mp::MigPartitionMemSizes::from_swizz_id_ranges(vmmu_seg, range_buf)?;
+                    // Only cache an all-zero table when partitionable memory was already accepted
+                    // or unsupported, so a transient 0x2080_0a51 error can retry cleanly.
+                    if sizes.any_nonzero() || self.mig_partitionable_set {
+                        self.mig_mem_sizes = sizes;
+                        self.mig_mem_sizes_probed = true;
+                    }
+                    return Some(sizes);
+                }
+                Ok((ST_NOT_SUPPORTED, _)) => {}
+                Ok(_) | Err(_) => return None,
+            }
+        }
+
+        // Ampere (GA100) fallback when 0x2080_0a66 returns NV_ERR_NOT_SUPPORTED.
+        let (lo, hi) = if self.mig_partitionable_range_valid {
+            (self.mig_partitionable_start, self.mig_partitionable_end)
+        } else if self.mem.client_base <= self.mem.client_last {
+            (self.mem.client_base, self.mem.client_last)
+        } else {
+            return None;
+        };
+        let sizes = mp::MigPartitionMemSizes::from_partitionable_range_ga100(vmmu_seg, lo, hi)?;
+        self.mig_mem_sizes = sizes;
+        self.mig_mem_sizes_probed = true;
+        Some(sizes)
     }
 
     /// Applies changed `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM's
