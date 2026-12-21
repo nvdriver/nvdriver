@@ -5165,13 +5165,26 @@ impl LiveEngine {
                     self.note(0x4d58_0598, self.rd32(0x40108));
                     self.note(0x4d58_0599, self.rd32(0x40140));
                     // Bring-up probe: FE/GPCCS/FECS engine state (PB0 execution stall).
+                    // Mailbox0 is at base+0x800 on GM204 FECS/GPCCS (the working
+                    // request_and_start query polls 0x409800).
                     self.note(0x4d58_0b00, self.rd32(0x409100));
-                    self.note(0x4d58_0b01, self.rd32(0x409040));
+                    self.note(0x4d58_0b01, self.rd32(0x409800));
                     self.note(0x4d58_0b02, self.rd32(0x41a100));
-                    self.note(0x4d58_0b03, self.rd32(0x41a040));
+                    self.note(0x4d58_0b03, self.rd32(0x41a800));
                     self.note(0x4d58_0b04, self.rd32(0x400700));
                     self.note(0x4d58_0b05, self.rd32(0x41a104));
                     self.note(0x4d58_0b06, self.rd32(0x409104));
+                    // GPCCS IMEM probe: loader stub at physical 0x5e00 (like FECS)
+                    // vs app code at 0 — identifies why BOOTVEC reads 0.
+                    for (i, off) in [0x5e00u32, 0x5e04, 0x5e08, 0x5e0c].iter().enumerate() {
+                        self.wr32(0x41a180, *off);
+                        self.note(0x4d58_0b07 + i as u32, self.rd32(0x41a184));
+                    }
+                    for (i, off) in [0u32, 4].iter().enumerate() {
+                        self.wr32(0x41a180, *off);
+                        self.note(0x4d58_0b0b + i as u32, self.rd32(0x41a184));
+                    }
+                    self.wr32(0x41a180, 0);
                     // Which channel/instance each engine has loaded (rnndb 0x680
                     // ENGINE_CHANNEL_INST, RO, one per engine slot): if GR (slot 0) shows
                     // nothing, the method crossbar has nowhere to deliver and the method
