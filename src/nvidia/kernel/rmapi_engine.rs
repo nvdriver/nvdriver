@@ -3258,6 +3258,12 @@ impl LiveEngine {
     /// golden-template copy into a slot, since a reactivating copy would
     /// otherwise wipe the header promote wrote.
     fn write_patch_header(&mut self, ctx: u64) {
+        // Bring-up experiment (2026-12-21): patch attach disabled — PDE960 reads
+        // zero ~1s after promote with no host writer; tests FE patch application
+        // as the zeroing agent. Revert if golden breaks_engines.
+        let _ = ctx;
+        return;
+        #[allow(unreachable_code)]
         if !self.uses_mmu_v1() {
             return;
         }
