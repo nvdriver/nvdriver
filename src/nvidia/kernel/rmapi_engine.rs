@@ -103,6 +103,33 @@ pub(crate) fn watch_pde960(addr: u64) {
     PDE960_WATCH.store(addr, Ordering::Relaxed);
 }
 
+/// PRAMIN window serialization: the save/set/access/restore sequence on
+/// PRAMIN_WIN_REG is not atomic, and trap-thread polls race ioctl-thread
+/// writes (misdirected writes land in the wrong 64 KiB page — observed as
+/// PDE960 zeroing 1s after promote with no host writer). Leaf spinlock:
+/// acquired only around raw window sequences, never nested (write64 takes
+/// it per 32-bit half via write32/read32). Threaded-IRQ contexts only.
+static PRAMIN_WIN_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+struct PraminWinGuard;
+impl PraminWinGuard {
+    fn acquire() -> Self {
+        while PRAMIN_WIN_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        PraminWinGuard
+    }
+}
+impl Drop for PraminWinGuard {
+    fn drop(&mut self) {
+        PRAMIN_WIN_LOCK.store(false, Ordering::Release);
+    }
+}
+
 /// Returns the scratch instance block VRAM physical address and global CB layout
 /// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
 pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
@@ -952,6 +979,7 @@ impl LiveEngine {
     }
 
     fn pramin_read64_checked(&self, phys: u64) -> Result<u64, NvStatus> {
+        let _win_guard = PraminWinGuard::acquire();
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -974,6 +1002,7 @@ impl LiveEngine {
     }
 
     fn pramin_write64_checked(&self, phys: u64, val: u64) -> Result<(), (NvStatus, bool)> {
+        let _win_guard = PraminWinGuard::acquire();
         // Bring-up probe: same PDE960 watchpoint on the checked path.
         let watch = PDE960_WATCH.load(Ordering::Relaxed);
         if watch != 0 && (phys == watch || phys == watch + 4) {
@@ -1010,6 +1039,7 @@ impl LiveEngine {
     }
 
     fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
+        let _win_guard = PraminWinGuard::acquire();
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -1127,6 +1157,7 @@ impl LiveEngine {
                 self.note(0x4d58_0036, val);
             }
         }
+        let _win_guard = PraminWinGuard::acquire();
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
@@ -1134,6 +1165,7 @@ impl LiveEngine {
     }
 
     fn pramin_read32(&self, phys: u64) -> u32 {
+        let _win_guard = PraminWinGuard::acquire();
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         let val = self.rd32(PRAMIN_BASE + (phys & 0xffff));
@@ -1152,6 +1184,7 @@ impl LiveEngine {
                 self.note(0x4d58_0039, bytes as u32);
             }
         }
+        let _win_guard = PraminWinGuard::acquire();
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut off = 0u64;
         let mut cur_win = u32::MAX;
@@ -1273,6 +1306,7 @@ impl LiveEngine {
     /// window in 256-byte chunks to minimize window switches while keeping stack tiny.
     #[inline(never)]
     fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) {
+        let _win_guard = PraminWinGuard::acquire();
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
         let mut off = 0u64;
@@ -4020,6 +4054,7 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
+        let _win_guard = PraminWinGuard::acquire();
         let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
         let word = self
@@ -4035,6 +4070,7 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        let _win_guard = PraminWinGuard::acquire();
         let saved = self.read_pascal_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let result = (|| {
             let mut selected = None;
