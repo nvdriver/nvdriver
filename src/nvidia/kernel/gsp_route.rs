@@ -19941,5 +19941,112 @@ mod tests {
                 expected_ga100.bytes[0],
             ]
         );
+
+        // 3. Transient or undecodable 0x2080_0a51 replies must stay retryable and never
+        // finalize the cache (even if 0x2080_0a66 would return NOT_SUPPORTED).
+        let part_busy_reply = make_ctrl_reply(
+            mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+            ST_BUSY_RETRY,
+            &[],
+        );
+        let mut bad_part_payload = [0u8; mp::SET_PARTITIONABLE_MEM_BYTES];
+        fw::wr64(&mut bad_part_payload, 24, client_last).unwrap();
+        fw::wr64(&mut bad_part_payload, 32, 128 * MIB).unwrap(); // lo > hi -> undecodable
+        let part_bad_reply = make_ctrl_reply(
+            mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+            0,
+            &bad_part_payload,
+        );
+        let gpu3 = 0x0007_0f03u32;
+        let client3 = 0xc1e0_0f03u32;
+        let subdev3 = 0x2080_0f03u32;
+        let (after_busy, after_bad, after_retry) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                // Attempt 1: SET_PARTITIONABLE_MEM returns transient error -> stops immediately.
+                (fw::function::GSP_RM_CONTROL, &desc_reply),
+                (fw::function::GSP_RM_CONTROL, &seg_reply),
+                (fw::function::GSP_RM_CONTROL, &part_busy_reply),
+                // Attempt 2: SET_PARTITIONABLE_MEM returns status 0 with invalid lo > hi -> stops immediately.
+                (fw::function::GSP_RM_CONTROL, &desc_reply),
+                (fw::function::GSP_RM_CONTROL, &seg_reply),
+                (fw::function::GSP_RM_CONTROL, &part_bad_reply),
+                // Attempt 3: SET_PARTITIONABLE_MEM succeeds and GA100 fallback computes aligned sizes.
+                (fw::function::GSP_RM_CONTROL, &desc_reply),
+                (fw::function::GSP_RM_CONTROL, &seg_reply),
+                (fw::function::GSP_RM_CONTROL, &part_reply),
+                (fw::function::GSP_RM_CONTROL, &not_sup_reply),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu3, gsp, || {
+                    let g = ga10x::get(gpu3).unwrap();
+                    g.mem.info.client = 0xc1d0_0003;
+                    g.mem.info.subdevice = 0x2080_0003;
+                    g.mem.info.fb_length = fb_length;
+                    g.mem.client_base = client_base;
+                    g.mem.client_last = client_last;
+                    assert!(add(Mirror {
+                        gpu: gpu3,
+                        owner,
+                        client: client3,
+                        object: client3,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu: gpu3,
+                        owner,
+                        client: client3,
+                        parent: client3,
+                        object: subdev3,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let mut call_once = || -> [u64; 3] {
+                        let mut params = std::vec![0u8; mp::DESCRIBE_PARTITIONS_BYTES];
+                        let mut top = [0u8; 32];
+                        wr(&mut top, 0, client3);
+                        wr(&mut top, 4, subdev3);
+                        wr(&mut top, 8, mp::CMD_GPU_DESCRIBE_PARTITIONS);
+                        wr(&mut top, 24, mp::DESCRIBE_PARTITIONS_BYTES as u32);
+                        wr(&mut top, 28, ST_BUSY_RETRY);
+                        let mut nested = [0u8; 0];
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        assert_eq!(r, Some(0));
+                        assert_eq!(rd(&top, 28), 0);
+                        let mut out = [0u64; 3];
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            let off = mp::DESCRIBE_PARTITIONS_HEADER_BYTES
+                                + i * mp::PARTITION_DESC_BYTES
+                                + mp::PARTITION_DESC_MEMORY_SIZE_OFF;
+                            *slot = fw::rd64(&params, off).unwrap();
+                        }
+                        out
+                    };
+                    let r1 = call_once();
+                    let r2 = call_once();
+                    let r3 = call_once();
+                    drop_client(gpu3, client3);
+                    (r1, r2, r3)
+                })
+            },
+        );
+        assert_eq!(after_busy, [0, 0, 0]);
+        assert_eq!(after_bad, [0, 0, 0]);
+        assert_eq!(
+            after_retry,
+            [
+                expected_ga100.bytes[2],
+                expected_ga100.bytes[1],
+                expected_ga100.bytes[0],
+            ]
+        );
     }
 }

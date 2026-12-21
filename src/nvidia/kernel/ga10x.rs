@@ -1390,39 +1390,41 @@ impl Ga10xGpu {
         // Inform Physical RM of the CPU-RM FB partitionable bounds before querying swizzId
         // page ranges (`memmgrSetPartitionableMem_IMPL` -> `0x2080_0a51`) so GSP-RM's
         // AMAPLIB context is initialized and aligned bounds are available for Ampere fallback.
-        if !self.mig_partitionable_set
-            && self.ctrl_size_matches(
+        // Any transient error, missing copyback, or malformed bounds returns `None` so the
+        // next describe request retries setup rather than finalizing a stale cache.
+        if !self.mig_partitionable_set {
+            if !self.ctrl_size_matches(
                 mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
                 mp::SET_PARTITIONABLE_MEM_BYTES,
-            )
-            && let Some((part_size, bot_rsvd, top_rsvd)) = mp::compute_partitionable_mem_inputs(
-                self.mem.info.fb_length,
-                self.mem.client_base,
-                self.mem.client_last,
-                self.mem.pma_total(),
-            )
-        {
-            let part_buf = &mut scratch.get()[..mp::SET_PARTITIONABLE_MEM_BYTES];
-            mp::encode_set_partitionable_mem(part_buf, part_size, bot_rsvd, top_rsvd);
-            match self.rm_control_with_copyback(
-                c,
-                s,
-                mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
-                part_buf,
             ) {
-                Ok((0, true)) => {
-                    if let Some((lo, hi)) = mp::decode_set_partitionable_mem_reply(part_buf) {
+                self.mig_partitionable_set = true;
+            } else {
+                let (part_size, bot_rsvd, top_rsvd) = mp::compute_partitionable_mem_inputs(
+                    self.mem.info.fb_length,
+                    self.mem.client_base,
+                    self.mem.client_last,
+                    self.mem.pma_total(),
+                )?;
+                let part_buf = &mut scratch.get()[..mp::SET_PARTITIONABLE_MEM_BYTES];
+                mp::encode_set_partitionable_mem(part_buf, part_size, bot_rsvd, top_rsvd);
+                match self.rm_control_with_copyback(
+                    c,
+                    s,
+                    mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+                    part_buf,
+                ) {
+                    Ok((0, true)) => {
+                        let (lo, hi) = mp::decode_set_partitionable_mem_reply(part_buf)?;
                         self.mig_partitionable_start = lo;
                         self.mig_partitionable_end = hi;
                         self.mig_partitionable_range_valid = true;
                         self.mig_partitionable_set = true;
                     }
+                    Ok((ST_NOT_SUPPORTED, _)) => {
+                        self.mig_partitionable_set = true;
+                    }
+                    Ok(_) | Err(_) => return None,
                 }
-                Ok((ST_NOT_SUPPORTED, _)) => {
-                    self.mig_partitionable_set = true;
-                }
-                Ok(_) => {}
-                Err(_) => return None,
             }
         }
 
@@ -1441,12 +1443,8 @@ impl Ga10xGpu {
             ) {
                 Ok((0, true)) => {
                     let sizes = mp::MigPartitionMemSizes::from_swizz_id_ranges(vmmu_seg, range_buf)?;
-                    // Only cache an all-zero table when partitionable memory was already accepted
-                    // or unsupported, so a transient 0x2080_0a51 error can retry cleanly.
-                    if sizes.any_nonzero() || self.mig_partitionable_set {
-                        self.mig_mem_sizes = sizes;
-                        self.mig_mem_sizes_probed = true;
-                    }
+                    self.mig_mem_sizes = sizes;
+                    self.mig_mem_sizes_probed = true;
                     return Some(sizes);
                 }
                 Ok((ST_NOT_SUPPORTED, _)) => {}
