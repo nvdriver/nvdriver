@@ -1717,6 +1717,16 @@ pub(crate) unsafe fn legacy_vram_free(gpu_id: u32, phys: u64, bytes: u64) {
     }
 }
 
+/// Bring-up diagnostic note on `gpu_id`'s engine (no-op without a live engine).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_note(gpu_id: u32, id: u32, value: u32) {
+    unsafe {
+        if let Some(eng) = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) {
+            eng.note(id, value);
+        }
+    }
+}
+
 /// Maxwell UVM page tables: one 64-bit entry written through PRAMIN.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn legacy_vram_write64(gpu_id: u32, phys: u64, value: u64) {

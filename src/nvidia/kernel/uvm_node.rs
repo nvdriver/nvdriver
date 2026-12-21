@@ -639,6 +639,20 @@ impl SysmemPageTree {
         cached: bool,
         kind: u64,
     ) -> bool {
+        // Bring-up diagnostic: a sysmem phys in the e820 hole window or above 4 GiB
+        // cannot survive the v1 PTE's 28-bit PFN mask. Note the raw phys + VA (first 8).
+        if !is_video && phys >= 0xe000_0000 {
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static SEEN: AtomicU32 = AtomicU32::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                unsafe {
+                    crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_0f30, phys as u32);
+                    crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_0f31, (phys >> 32) as u32);
+                    crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_0f32, va as u32);
+                    crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_0f33, (va >> 32) as u32);
+                }
+            }
+        }
         if self.v1 {
             // MMU v1 PTE, pitch kind (the v2 kind numbering does not apply).
             let aperture = if is_video {

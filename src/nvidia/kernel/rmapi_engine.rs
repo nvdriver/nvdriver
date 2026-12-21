@@ -1524,6 +1524,19 @@ impl LiveEngine {
                     self.pramin_write64(pde_addr, mmu_v1::encode_pde_multi(next));
                     pt
                 };
+                // Bring-up diagnostic: raw phys in the e820 hole window or above 4 GiB
+                // cannot survive the v1 PTE's 28-bit PFN mask (uvm_map_range site).
+                if !is_video && phys_base + p * 0x1000 >= 0xe000_0000 {
+                    use core::sync::atomic::{AtomicU32, Ordering};
+                    static SEEN: AtomicU32 = AtomicU32::new(0);
+                    if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                        let raw = phys_base + p * 0x1000;
+                        self.note(0x4d58_0f10, raw as u32);
+                        self.note(0x4d58_0f11, (raw >> 32) as u32);
+                        self.note(0x4d58_0f12, va as u32);
+                        self.note(0x4d58_0f13, (va >> 32) as u32);
+                    }
+                }
                 let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
                     valid: true,
                     privilege: false,
@@ -1775,6 +1788,23 @@ impl LiveEngine {
                 } != 0
                 {
                     return None;
+                }
+                // Bring-up diagnostic: dma handle in the e820 hole window or above
+                // 4 GiB (rm-default sysmem site; first 8 hits).
+                if phys >= 0xe000_0000 {
+                    use core::sync::atomic::{AtomicU32, Ordering};
+                    static SEEN: AtomicU32 = AtomicU32::new(0);
+                    if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                        unsafe {
+                            crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0f20, phys as u32);
+                            crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0f21, (phys >> 32) as u32);
+                            crate::rmapi_node::gpu_note(
+                                gpu_id,
+                                0x4d58_0f22,
+                                (start_page + page) as u32,
+                            );
+                        }
+                    }
                 }
                 Some(default_space_sysmem_pte(phys, read_only, volatile))
             },
