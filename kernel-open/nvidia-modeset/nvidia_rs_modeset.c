@@ -10851,6 +10851,16 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		return -EINVAL;
 	}
 
+	/* Write the zero reply before mutating ev_f->fd_role or linking the waiter so a
+	 * fault here leaves zero side effects and cannot clobber concurrent registrations.
+	 * It also goes before the KMS reference: the GPU's removal waits for every one of
+	 * them, and a user page that faults or never resolves must not hold it. The device
+	 * is taken afterwards and revalidated under f->lock below. */
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 16u, &zero, sizeof(zero))) {
+		fput(filp);
+		return -EFAULT;
+	}
+
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev) {
 		fput(filp);
 		return -EINVAL;
@@ -10865,15 +10875,6 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	waiter->owner_file = f;
 	waiter->owner_device_handle = req[0];
 	waiter->ev_filp = filp;
-
-	/* Write the zero reply before mutating ev_f->fd_role or linking the waiter so a
-	 * fault here leaves zero side effects and cannot clobber concurrent registrations. */
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 16u, &zero, sizeof(zero))) {
-		kfree(waiter);
-		kms_close_device(kms_dev);
-		fput(filp);
-		return -EFAULT;
-	}
 
 	/* Follow lock order (f->lock -> nv_rs_kms_lock) and revalidate the device slot so
 	 * concurrent FREE_DEVICE either removes our linked waiter or causes us to reject. */
@@ -11677,15 +11678,15 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 		u32 num_heads = 0;
 		u32 fh_hdr[2] = { 0, 0 }; /* NvKmsFlipRequestOneHead: sd, head */
 
+		/* Read before the KMS reference: the GPU's removal waits for every one of them, and
+		 * a user page that faults or never resolves must not hold it. */
+		if (copy_from_user(fh_hdr, (const void __user *)(uintptr_t)req.p_flip_head,
+				   sizeof(fh_hdr)))
+			return -EFAULT;
 		if (!nv_rs_modeset_get_device_info(f, req.device_handle, NULL, NULL, &num_heads,
 						   &kms_dev) ||
 		    !kms_dev)
 			return -ENODEV;
-		if (copy_from_user(fh_hdr, (const void __user *)(uintptr_t)req.p_flip_head,
-				   sizeof(fh_hdr))) {
-			kms_close_device(kms_dev);
-			return -EFAULT;
-		}
 		if (fh_hdr[0] != 0 || fh_hdr[1] >= num_heads) {
 			kms_close_device(kms_dev);
 			return -EINVAL;
