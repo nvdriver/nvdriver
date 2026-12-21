@@ -5753,7 +5753,8 @@ unsafe fn rc_recover_fault_inner(
 }
 
 /// # Safety
-/// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, and `diag_out` are optional writable pointers.
+/// Caller holds `nv_rs_rmapi_lock`. `ch_out`, `tsg_out`, `diag_out`, and `retry_out` are
+/// optional writable pointers.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
@@ -5763,7 +5764,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
+    retry_out: *mut bool,
 ) -> u32 {
+    if !retry_out.is_null() {
+        // SAFETY: caller passed an optional writable `bool` out-pointer.
+        unsafe { ptr::write(retry_out, false) };
+    }
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = (gpu_id, inst_ptr, xid_code, ch_out, tsg_out, diag_out);
@@ -5781,9 +5787,29 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             tsg_out,
             diag_out,
             ptr::null_mut(),
-            ptr::null_mut(),
+            retry_out,
         )
     }
+}
+
+/// Re-inserts a popped replayable cancelled fault identity at the front of `gpu_id`'s
+/// recovery queue when RC recovery requested a retry (for example because IRQ quiesce was
+/// busy).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock`, serializing all `LIVE_ENGINES` access.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
+    gpu_id: u32,
+    inst_ptr: u64,
+    page_va: u64,
+) {
+    // SAFETY: caller holds `nv_rs_rmapi_node_lock`, serializing `LIVE_ENGINES`.
+    let _ = unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .requeue_replayable_cancelled(gpu_id, inst_ptr, page_va)
+    };
 }
 
 /// # Safety

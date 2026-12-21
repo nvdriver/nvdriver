@@ -672,9 +672,7 @@ impl ReplayableFaultRing {
         let head = usize::from(self.cancelled_head);
         for offset in 0..len {
             let slot = self.cancelled_queue[(head + offset) % MAX_QUEUED_CANCELLED_FAULTS];
-            if (fault.inst_ptr != 0 && slot.inst_ptr == fault.inst_ptr)
-                || (fault.inst_ptr == 0 && slot.inst_ptr == 0 && slot.page_va == fault.page_va)
-            {
+            if slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va {
                 return true;
             }
         }
@@ -690,6 +688,29 @@ impl ReplayableFaultRing {
         true
     }
 
+    /// Scrubs any queued or pending cancelled fault referencing `inst_ptr` before that
+    /// channel's instance block is returned to the free pool. Preserves `page_va` with
+    /// `inst_ptr = 0` so the fault is still reported as unattributable instead of being
+    /// silently dropped or misattributed to a successor channel reusing the instance block.
+    pub fn invalidate_cancelled_inst(&mut self, inst_ptr: u64) {
+        if inst_ptr == 0 {
+            return;
+        }
+        let len = usize::from(self.cancelled_len);
+        let head = usize::from(self.cancelled_head);
+        for offset in 0..len {
+            let slot = &mut self.cancelled_queue[(head + offset) % MAX_QUEUED_CANCELLED_FAULTS];
+            if slot.inst_ptr == inst_ptr {
+                slot.inst_ptr = 0;
+            }
+        }
+        if let Some(ref mut first) = self.pending_first_cancelled
+            && first.inst_ptr == inst_ptr
+        {
+            first.inst_ptr = 0;
+        }
+    }
+
     fn pop_ready_cancelled(&mut self) -> Option<CoalescedFault> {
         if self.cancelled_ready_len == 0 || self.cancelled_len == 0 {
             return None;
@@ -702,15 +723,22 @@ impl ReplayableFaultRing {
         Some(entry.to_coalesced())
     }
 
-    /// Re-inserts a ready cancelled fault at the front of the queue when a multi-GPU
-    /// aggregator already selected another engine's cancelled fault for this return slot.
+    /// Re-inserts a ready cancelled fault at the front of the queue (for example when RC
+    /// recovery could not quiesce the GPU's IRQ line and requested a retry on the next tick).
     pub fn requeue_ready_cancelled(&mut self, fault: CoalescedFault) -> bool {
+        let ready = usize::from(self.cancelled_ready_len);
+        let head = usize::from(self.cancelled_head);
+        for offset in 0..ready {
+            let slot = self.cancelled_queue[(head + offset) % MAX_QUEUED_CANCELLED_FAULTS];
+            if slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va {
+                return true;
+            }
+        }
         let len = usize::from(self.cancelled_len);
         if len >= MAX_QUEUED_CANCELLED_FAULTS {
             return false;
         }
-        let new_head = (usize::from(self.cancelled_head) + MAX_QUEUED_CANCELLED_FAULTS - 1)
-            % MAX_QUEUED_CANCELLED_FAULTS;
+        let new_head = (head + MAX_QUEUED_CANCELLED_FAULTS - 1) % MAX_QUEUED_CANCELLED_FAULTS;
         self.cancelled_head = new_head as u8;
         self.cancelled_queue[new_head] = CancelledFault {
             inst_ptr: fault.inst_ptr,
@@ -723,9 +751,12 @@ impl ReplayableFaultRing {
 
     /// Retries any retained MMU replay/cancel operations from a prior timeout,
     /// returning `(replay_issued, cancelled_count, first_cancelled)` once completed.
+    /// When `deliver_cancelled` is `false`, newly flushed cancelled identities remain
+    /// ready in the queue without being popped.
     fn flush_pending_replays(
         &mut self,
         io: &mut impl RegisterIo,
+        deliver_cancelled: bool,
     ) -> Result<(ReplayType, u32, Option<CoalescedFault>), NvStatus> {
         let mut issued = ReplayType::None;
         let mut cancelled = 0u32;
@@ -748,7 +779,9 @@ impl ReplayableFaultRing {
             self.pending_cancel_global = false;
             self.pending_cancel_count = 0;
             self.cancelled_ready_len = self.cancelled_len;
-            first_cancelled = self.pop_ready_cancelled().or(fallback_first);
+            if deliver_cancelled {
+                first_cancelled = self.pop_ready_cancelled().or(fallback_first);
+            }
             self.total_cancels = self.total_cancels.saturating_add(1);
             if issued == ReplayType::None {
                 issued = ReplayType::CancelGlobal;
@@ -940,19 +973,22 @@ impl ReplayableFaultRing {
         scratch: &mut [CoalescedFault],
         mapper: &mut impl FaultPageMapper,
     ) -> Result<ServiceSummary, NvStatus> {
-        if self.cancelled_ready_len > 0 && !self.pending_replay_start && !self.pending_cancel_global
-        {
-            return Ok(ServiceSummary {
-                raw_fetched: 0,
-                coalesced_count: 0,
-                pages_mapped: 0,
-                already_mapped: 0,
-                cancelled: 0,
-                replay_issued: ReplayType::None,
-                first_cancelled: self.pop_ready_cancelled(),
-            });
-        }
+        self.service_batch_with_cancel_delivery(io, ring, scratch, mapper, true)
+    }
 
+    /// Like [`Self::service_batch`], but only pops one ready cancelled fault into
+    /// `ServiceSummary::first_cancelled` when `deliver_cancelled` is `true`. Engines called
+    /// with `deliver_cancelled == false` still fetch, map, and replay new faults whenever
+    /// their cancelled-fault queue has spare capacity, keeping multi-GPU progress independent
+    /// of another GPU's cancellation backlog.
+    pub fn service_batch_with_cancel_delivery(
+        &mut self,
+        io: &mut impl RegisterIo,
+        ring: &mut [[u32; 8]],
+        scratch: &mut [CoalescedFault],
+        mapper: &mut impl FaultPageMapper,
+        deliver_cancelled: bool,
+    ) -> Result<ServiceSummary, NvStatus> {
         // Never consume more distinct hardware faults than remaining cancelled-queue slots so
         // every cancelled fault identity is guaranteed to reach RC recovery even if every entry
         // in the batch cancels or the hardware cancel flush times out.
@@ -970,12 +1006,19 @@ impl ReplayableFaultRing {
             self.fetch_and_coalesce(io, ring, &mut scratch[..fetch_cap], max_raw)?
         };
         if fetched.raw_fetched == 0 {
-            let (replay_issued, cancelled, first_cancelled) =
+            let (replay_issued, cancelled, flushed_cancelled) =
                 if self.pending_replay_start || self.pending_cancel_global {
-                    self.flush_pending_replays(io)?
+                    self.flush_pending_replays(io, deliver_cancelled)?
                 } else {
-                    (ReplayType::None, 0, self.pop_ready_cancelled())
+                    (ReplayType::None, 0, None)
                 };
+            let first_cancelled = flushed_cancelled.or_else(|| {
+                if deliver_cancelled {
+                    self.pop_ready_cancelled()
+                } else {
+                    None
+                }
+            });
             return Ok(ServiceSummary {
                 raw_fetched: 0,
                 coalesced_count: 0,
@@ -1057,8 +1100,15 @@ impl ReplayableFaultRing {
             let target_pdb = if multi_pdb { None } else { single_pdb };
             self.record_pending_replay_pdb(target_pdb, multi_pdb);
         }
-        let (replay_issued, cancelled, flushed_cancelled) = self.flush_pending_replays(io)?;
-        let first_cancelled = flushed_cancelled.or_else(|| self.pop_ready_cancelled());
+        let (replay_issued, cancelled, flushed_cancelled) =
+            self.flush_pending_replays(io, deliver_cancelled)?;
+        let first_cancelled = flushed_cancelled.or_else(|| {
+            if deliver_cancelled {
+                self.pop_ready_cancelled()
+            } else {
+                None
+            }
+        });
 
         Ok(ServiceSummary {
             raw_fetched: fetched.raw_fetched,
@@ -1940,5 +1990,125 @@ mod tests {
         }
         let expected: std::vec::Vec<u64> = (1..=20u64).map(|i| i << 16).collect();
         assert_eq!(recovered, expected);
+    }
+
+    #[test]
+    fn cancelled_queue_dedup_includes_page_va_and_invalidation_preserves_va() {
+        struct RejectAll;
+        impl FaultPageMapper for RejectAll {
+            fn map_fault_page(&mut self, _fault: &CoalescedFault) -> FaultMapResult {
+                FaultMapResult::Cancel
+            }
+        }
+
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 16, false).unwrap();
+        let mut buf = [[0u32; 8]; 16];
+        // Same channel, two distinct fault addresses + one exact duplicate + a second channel.
+        buf[0] = make_pkt(0x10_0000, 0x7000_0000, 1, 0, true);
+        buf[1] = make_pkt(0x10_0000, 0x7000_1000, 1, 0, true);
+        buf[2] = make_pkt(0x10_0000, 0x7000_1000, 1, 0, true);
+        buf[3] = make_pkt(0x20_0000, 0x8000_0000, 1, 0, true);
+        gpu.put = 4;
+
+        let mut scratch = [CoalescedFault::empty(); 16];
+        let mut mapper = RejectAll;
+        let s1 = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(
+            s1.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x10_0000, 0x7000_0000))
+        );
+
+        // Freeing channel 0x10_0000 invalidates its remaining queued entry's inst_ptr -> 0
+        // while preserving page_va and leaving channel 0x20_0000 untouched.
+        ring_state.invalidate_cancelled_inst(0x10_0000);
+        let s2 = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(
+            s2.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0, 0x7000_1000))
+        );
+        let s3 = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(
+            s3.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x20_0000, 0x8000_0000))
+        );
+        assert_eq!(ring_state.has_pending_faults(&mut gpu, &buf), Ok(false));
+    }
+
+    #[test]
+    fn non_delivering_pass_still_maps_new_faults_while_keeping_ready_cancelled() {
+        struct MapAddr {
+            ok_va: u64,
+        }
+        impl FaultPageMapper for MapAddr {
+            fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+                if fault.page_va == self.ok_va {
+                    FaultMapResult::Mapped {
+                        pdb_phys: 0x3000_0000,
+                    }
+                } else {
+                    FaultMapResult::Cancel
+                }
+            }
+        }
+
+        let mut gpu = MockGpu::new();
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 16, false).unwrap();
+        let mut buf = [[0u32; 8]; 16];
+        buf[0] = make_pkt(0x10_0000, 0x7000_0000, 1, 0, true);
+        gpu.put = 1;
+
+        let mut scratch = [CoalescedFault::empty(); 16];
+        let mut mapper = MapAddr { ok_va: 0x9000_0000 };
+        // Non-delivering pass cancels and flushes buf[0], keeping it ready in the queue.
+        let s1 = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        assert_eq!(s1.cancelled, 1);
+        assert!(s1.first_cancelled.is_none());
+        assert!(ring_state.has_ready_cancelled());
+
+        // New serviceable fault arrives while buf[0] is still queued as ready.
+        // A second non-delivering pass MUST still fetch, map, and replay the serviceable fault.
+        buf[1] = make_pkt(0x30_0000, 0x9000_0000, 2, 0, true);
+        gpu.put = 2;
+        let s2 = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut mapper,
+                false,
+            )
+            .unwrap();
+        assert_eq!(s2.raw_fetched, 1);
+        assert_eq!(s2.pages_mapped, 1);
+        assert_eq!(s2.replay_issued, ReplayType::Start);
+        assert!(s2.first_cancelled.is_none());
+        assert!(ring_state.has_ready_cancelled());
+
+        // Next delivering pass drains the queued cancelled identity cleanly.
+        let s3 = ring_state
+            .service_batch_with_cancel_delivery(&mut gpu, &mut buf, &mut scratch, &mut mapper, true)
+            .unwrap();
+        assert_eq!(
+            s3.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x10_0000, 0x7000_0000))
+        );
+        assert!(!ring_state.has_ready_cancelled());
     }
 }
