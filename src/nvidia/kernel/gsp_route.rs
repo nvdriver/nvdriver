@@ -317,8 +317,7 @@ fn record_subdevice_action(gpu: u32, client: u32, subdevice: u32, ev_idx: u32, a
     match action {
         1 | 2 if current != NOTIFY_ACTION_DISABLE => ST_INVALID_STATE,
         1 | 2 if !nonstall_action_fits(gpu, client, subdevice, ev_idx) => ST_INSUFFICIENT_RESOURCES,
-        // no record is DISABLE already
-        0 if !nonstall_action_fits(gpu, client, subdevice, ev_idx) => 0,
+        // DISABLE frees the record, if there is one ([`set_nonstall_action`])
         0..=2 => {
             set_nonstall_action(client, gpu, subdevice, ev_idx, action);
             0
@@ -329,7 +328,7 @@ fn record_subdevice_action(gpu: u32, client: u32, subdevice: u32, ev_idx: u32, a
 
 /// `NONSTALL_ACTIONS` can keep an action for `client`'s `source` index `ev_idx` on `gpu`: it has its record, or a free
 /// one. Stock keeps a subdevice's actions in an array of its own (`Subdevice::notifyActions`), which never runs full;
-/// the shared table here can.
+/// the shared table here can, with SINGLE and REPEAT actions only (DISABLE holds no record).
 fn nonstall_action_fits(gpu: u32, client: u32, source: u32, ev_idx: u32) -> bool {
     // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the controls calling this hold; the
     // shared borrow ends before any write.
@@ -418,7 +417,8 @@ fn notify_subdevices<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         }
         let _ = notify_object_events(g, gpu, classes, a.client, a.source, index, info);
         if a.action == NOTIFY_ACTION_SINGLE {
-            a.action = NOTIFY_ACTION_DISABLE;
+            // back to DISABLE, which holds no record
+            *a = EMPTY_NONSTALL_ACTION;
             changed = true;
         }
     }
@@ -7605,6 +7605,8 @@ static mut FAST_NONSTALL_GPUS: [FastNonstallGpu; FAST_NONSTALL_MAX_GPUS] = [Fast
     fallback_mask: 0,
 }; FAST_NONSTALL_MAX_GPUS];
 
+/// Sets `client`'s action for `source` index `ev_idx` on `gpu`. DISABLE is the absence of a record (stock's
+/// `notifyActions[]` starts DISABLE): it frees the record, so DISABLE never holds one of the shared slots.
 fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: u32) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
     if let Some(slot) = table
@@ -7617,10 +7619,16 @@ fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: 
                 && e.ev_idx == ev_idx
         })
     {
-        if slot.action != action {
+        if action == NOTIFY_ACTION_DISABLE {
+            *slot = EMPTY_NONSTALL_ACTION;
+            NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        } else if slot.action != action {
             slot.action = action;
             NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
+        return;
+    }
+    if action == NOTIFY_ACTION_DISABLE {
         return;
     }
     if let Some(slot) = table.iter_mut().find(|e| !e.used) {
@@ -7648,7 +7656,7 @@ fn nonstall_action(gpu: u32, client: u32, source: u32, ev_idx: u32) -> u32 {
                 && e.source == source
                 && e.ev_idx == ev_idx
         })
-        .map_or(2, |e| e.action)
+        .map_or(NOTIFY_ACTION_DISABLE, |e| e.action)
 }
 
 /// Drops the nonstall action records of `client`, but only on the GPUs this session was authorized
@@ -15129,6 +15137,36 @@ mod tests {
         clear_subdevice_actions(gpu + 1, client, sub);
     }
 
+    /// DISABLE holds none of the shared slots: a DISABLE without a record adds none, and one that ends a SINGLE or
+    /// REPEAT action frees its record, so the table holds enabled actions only.
+    #[test]
+    fn disabled_subdevice_actions_hold_no_slot() {
+        // a GPU id no other test uses: the action table is shared by the tests
+        let (gpu, client) = (0x00de_ad38u32, 0xc1d0_0038u32);
+        let rc = NV2080_NOTIFIERS_RC_ERROR;
+        let held = |sub: u32| {
+            // SAFETY: test only; the records of this GPU id are this test's own
+            let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
+            table.iter().any(|e| e.used && e.gpu == gpu && e.client == client && e.source == sub)
+        };
+        for sub in 0x5c00_0000..0x5c00_0000 + 2 * MAX_NONSTALL_ACTIONS as u32 {
+            assert_eq!(record_subdevice_action(gpu, client, sub, rc, 0), 0);
+            assert!(!held(sub));
+        }
+        for action in [1, 2] {
+            assert_eq!(record_subdevice_action(gpu, client, 0x5c00_0001, rc, action), 0);
+            assert!(held(0x5c00_0001));
+            assert_eq!(record_subdevice_action(gpu, client, 0x5c00_0001, rc, 0), 0);
+            assert!(!held(0x5c00_0001));
+            assert_eq!(nonstall_action(gpu, client, 0x5c00_0001, rc), NOTIFY_ACTION_DISABLE);
+        }
+        // the host non-stall setter as well
+        set_nonstall_action(client, gpu, 0x5c00_0002, 0x17, 2);
+        assert!(held(0x5c00_0002));
+        set_nonstall_action(client, gpu, 0x5c00_0002, 0x17, 0);
+        assert!(!held(0x5c00_0002));
+    }
+
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn fast_nonstall_posts_in_hardirq_with_async_waiters_and_kcb_without_double_post() {
@@ -15310,14 +15348,15 @@ mod tests {
             unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }
         };
         let gen0 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
-        set_nonstall_action(1, gpu, 0x2080, 0x17, 0);
+        set_nonstall_action(1, gpu, 0x2080, 0x17, 2);
         let gen1 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
         assert_ne!(gen1, gen0);
-        let disabled = post(&node);
-        set_nonstall_action(1, gpu, 0x2080, 0x17, 2);
+        let enabled = post(&node);
+        // DISABLE frees the record: a change as well
+        set_nonstall_action(1, gpu, 0x2080, 0x17, 0);
         let gen2 = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
         assert_ne!(gen2, gen1);
-        let enabled = post(&node);
+        let disabled = post(&node);
 
         // 5) A replacement FIFO listener still receives both paths after a subdevice disable.
         let (_, ce) = node.classes.events.release(1, 0x11, 0).unwrap();

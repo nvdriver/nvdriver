@@ -768,6 +768,9 @@ pub(crate) struct RcNotify {
     /// The record has `rcChannelInfoType`: the release's handler is the 615.71.09 one (CPU-RM writes the PF channel's
     /// error notifier, a VF record notifies nobody, a channel without an error context DMA gets its own RC event).
     pub handler_615: bool,
+    /// The PF channel the record named was freed while the record waited ([`Ga10xGsp::release_rc_notify`]): it names
+    /// no channel any more, and only the subdevices are notified.
+    pub channel_gone: bool,
 }
 
 /// How long a GPU's Xid lines have waited for a busy RC notifier ([`Ga10xGsp::rc_busy_holds_xids`]): the first pass
@@ -807,7 +810,7 @@ impl RcNotify {
     /// (`_kgspRpcRCTriggered` looks a channel up only under `IS_GFID_PF`).
     pub(crate) fn names(&self, chid: u32, inst: u64) -> bool {
         const INST_BLOCK_APERTURE_VIDEO_MEMORY: u32 = 0;
-        if self.gfid != 0 {
+        if self.gfid != 0 || self.channel_gone {
             false
         } else if self.info_type == nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
             self.chid == chid
@@ -2816,6 +2819,7 @@ impl Ga10xGsp {
                     handler_615: rc.channel_info_type.is_some(),
                     tsg_done: 0,
                     tsg_limit: u64::MAX,
+                    channel_gone: false,
                 });
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
@@ -3051,8 +3055,23 @@ impl Ga10xGsp {
         self.rc_notify_head < self.rc_notify.0.len()
     }
 
-    /// The channel with `chid` and instance block `inst` is freed, or a new channel takes them: the queued RCs
-    /// naming them were of the earlier channel, and none is written to another channel's notifier.
+    /// The channel with `chid` and instance block `inst` is freed. Stock handles an `RC_TRIGGERED` that arrives
+    /// while it waits for the free's reply right away (`_kgspRpcDrainOneEvent` -> `_kgspProcessRpcEvent`, kernel_gsp.c
+    /// of 615.71.09), with the channel still there; nvidia_rs queues it for the event pass, which may come after the
+    /// channel's memory is released. The queued RCs naming the channel are kept for their subdevice notification
+    /// ([`RcNotify::channel_gone`]) and name no channel any more, so none reaches a channel that takes the ChID or
+    /// the instance block next. Their channel-level writes and wakes are not made: the channel's memory is gone.
+    pub(crate) fn release_rc_notify(&mut self, chid: u32, inst: u64) {
+        let head = self.rc_notify_head;
+        if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
+            for rc in waiting.iter_mut().filter(|rc| rc.names(chid, inst)) {
+                rc.channel_gone = true;
+            }
+        }
+    }
+
+    /// A new channel takes `chid` and instance block `inst`: the queued RCs naming them arrived before it existed
+    /// and were of no live channel (stock finds none: `NV_ERR_INVALID_CHANNEL`), and none is written to its notifier.
     pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
         if self.has_rc_notify() {
             retain_untaken(&mut self.rc_notify.0, &mut self.rc_notify_head, |rc| {
@@ -7060,6 +7079,41 @@ fn a_busy_rc_notifier_holds_the_xid_lines_for_a_bounded_time() {
     let mut hold = RcXidHold::default();
     assert!(hold.busy(0));
     assert!(!hold.busy(gsp_xid::EMPTY_LOG_HOLD_NS + 1));
+}
+
+/// A freed channel's queued RCs stay queued for their subdevice notification and name no channel any more, so a
+/// channel that takes the ChID or the instance block next is not purged of them and is not reached by them.
+#[test]
+fn rc_notify_of_a_freed_channel_keeps_its_records_without_a_channel() {
+    use nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO;
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    let by_chid = |chid| RcNotify {
+        chid,
+        info_type: RC_CHANNEL_INFO_TYPE_CHANNEL_INFO,
+        ..RcNotify::default()
+    };
+    gsp.push_rc_notify(by_chid(3));
+    gsp.push_rc_notify(by_chid(4));
+    gsp.push_rc_notify(RcNotify {
+        info_type: 1,
+        chid: 9,
+        instblk: 0x7_0000_4000,
+        ..RcNotify::default()
+    });
+    // a VF's record with the same ChID is the VF's channel's
+    gsp.push_rc_notify(RcNotify { gfid: 1, ..by_chid(4) });
+    gsp.release_rc_notify(4, 0x7_0000_9000);
+    gsp.release_rc_notify(5, 0x7_0000_4000);
+    // a new channel takes ChID 4 and the instance block: nothing left names them
+    gsp.purge_rc_notify(4, 0x7_0000_4000);
+    let mut got = std::vec::Vec::new();
+    while let Some(rc) = gsp.peek_rc_notify() {
+        assert!(!rc.names(4, 0x7_0000_4000) || rc.gfid != 0);
+        got.push((rc.chid, rc.gfid, rc.channel_gone));
+        gsp.pop_rc_notify();
+    }
+    assert_eq!(got, [(3, 0, false), (4, 0, true), (9, 0, true), (4, 1, false)]);
 }
 
 #[test]

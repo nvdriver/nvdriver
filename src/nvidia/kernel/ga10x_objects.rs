@@ -1358,8 +1358,8 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     // out of UVM's instance table before the instance block can be another channel's
     crate::uvm_r620::channel_gone(g, (u64::from(c.client) << 32) | u64::from(c.handle));
     g.xid_channel_freed(c.chid, c.process);
-    // an RC still queued for this channel names no channel of it any more, and must not reach the next one
-    g.purge_rc_notify(c.chid, c.inst);
+    // an RC still queued for this channel keeps its subdevice notification and names no channel any more
+    g.release_rc_notify(c.chid, c.inst);
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -3115,9 +3115,11 @@ pub(crate) enum RcOutcome {
 /// - 615.71.09 and later (`rc.handler_615`; kernel_gsp.c:717-840, the same in 620.85.02): a VF record (`gfid` != 0)
 ///   ends there. For a PF record the engine needs a CHID manager (a reported runlist, `kfifoGetChidMgrFromType`,
 ///   :734-744), then the channel is found by `chid` or by its instance block (`Objects::rc_channel`); none is
-///   `NV_ERR_INVALID_CHANNEL`. Its error notifier is written (`krcErrorSetNotifier`, the record's scope), then
-///   `krcErrorNotifyClients_KERNEL`: per channel of the scope the events of its error context DMA, or, without one,
-///   its own RC event (`kchannelNotifyEvent`, `rcNotifierIndex` 0 for every GPFIFO class).
+///   `NV_ERR_INVALID_CHANNEL`, unless the record's channel was freed while it waited
+///   ([`crate::ga10x_gsp::RcNotify::channel_gone`]: the subdevice notification is next). Its error notifier is written
+///   (`krcErrorSetNotifier`, the record's scope), then `krcErrorNotifyClients_KERNEL`: per channel of the scope the
+///   events of its error context DMA, or, without one, its own RC event (`kchannelNotifyEvent`, `rcNotifierIndex` 0
+///   for every GPFIFO class).
 /// - 580.178.04: the engine's CHID manager first, for any record; a PF record's channel by `chid` (none:
 ///   `NV_ERR_INVALID_CHANNEL`); GSP-RM writes the notifier (CPU-RM only with Confidential Computing, not run here);
 ///   `krcErrorSendEventNotifications_KERNEL`: the error context DMAs of the scope, no fallback, and the subdevice
@@ -3155,7 +3157,13 @@ pub(crate) fn rc_triggered(
         return RcOutcome::NotifySubdevices;
     }
     let Some(c) = g.objs.rc_channel(rc) else {
-        return RcOutcome::Stopped(ST_INVALID_CHANNEL);
+        // freed while the record waited: stock handled it with the channel still there
+        // (`Ga10xGsp::release_rc_notify`), and the subdevices are notified as then
+        return if rc.channel_gone {
+            RcOutcome::NotifySubdevices
+        } else {
+            RcOutcome::Stopped(ST_INVALID_CHANNEL)
+        };
     };
     let each_in_tsg = rc.scope == RC_NOTIFIER_SCOPE_TSG;
     // every channel of the scope is of this one's client (a TSG's members are)
