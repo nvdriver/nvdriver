@@ -1,96 +1,130 @@
 # Turing (TU102) clock/memory offsets and V/F control under GSP-RM — research note and test plan
 
-Status: research note on `master` `c25c91a1` (2026-12-17), updated with the approved live VF-offset probe
-result below. No raw register writes were performed. `[A]` = static analysis of this tree / upstream docs,
-`[O]` = observed on the Quadro RTX 6000 (`10de:1e30`, TU102, VBIOS `90.02.4A.00.02`) in a VFIO guest,
-`[T]` = stock driver observed on the same card. The approved live probe found that the GSP-RM domains are
-exposed but their VBIOS/GFW delta bounds are `[0, 0]` kHz, so the existing clamped offset parameters are
-no-ops on this card; nothing here authorizes raw BAR0/register writes, VBIOS edits, or fan/voltage experiments.
+Status: research note first written on `master` `c25c91a1` (2026-12-17) and refreshed on `master`
+`61385153` (2026-12-20), including the approved live VF-offset probe result below. No raw register writes
+were performed. `[A]` = static analysis of this tree / upstream docs, `[O]` = observed on the Quadro RTX
+6000 (`10de:1e30`, TU102, VBIOS `90.02.4A.00.02`) in a VFIO guest, `[T]` = stock driver observed on the
+same card. The approved live probe found that the GSP-RM domains are exposed but their VBIOS/GFW delta
+bounds are `[0, 0]` kHz, so the existing clamped offset parameters are no-ops on this card; nothing here
+authorizes raw BAR0/register writes, VBIOS edits, or fan/voltage experiments.
 
 ## Summary
 
-- nvdriver already has two GSP-RM VF offset module parameters, `gpc_clk_offset_mhz` and
-  `mem_clk_offset_mhz`, and they are **not chip-gated**: on the default `ga10x_gsp=1` path (which TU102 uses)
-  they run the same GSP-RM control sequence used on Ada. The approved live probe below observed both
-  domains on TU102 (GPCCLK index 0, MCLK index 1) with VBIOS/GFW delta bounds `[0, 0]` kHz, so the
-  existing clamped offset parameters are no-ops on this card.
+- nvdriver has GSP-RM clock controls: `gpc_clk_offset_mhz`, `mem_clk_offset_mhz`, per-PCI-BDF override
+  maps and the `gpc_clk_max_mhz` ceiling, all runtime-writable through sysfs (0644) on current master, and
+  they are **not chip-gated**: on the default `ga10x_gsp=1` path (which TU102 uses) they run the same
+  GSP-RM control sequence used on Ada. The approved live probe below (run on an earlier tree where the
+  offsets were load-time 0444 parameters) observed both domains on TU102 (GPCCLK index 0, MCLK index 1)
+  with VBIOS/GFW delta bounds `[0, 0]` kHz, so the clamped offset path is a no-op on this card.
 - The `disable_cuda_p2=1` opt-in (#1059) is a separate, already-proven TU102 gain: stock and nvdriver
   default hold P2 / 6500 MHz under CUDA; `disable_cuda_p2=1` keeps P0 / 7000 MHz and raises `cudaload`
   read from 610.6 to 658.7 GB/s (+7.9 %) and copy from 511.2 to 545.1 GB/s (+6.6 %) on this card `[O]`.
 - The GV100 V/F / HBM NDIV work (`v100_hbm_ndiv`, `v100_p0_gpc_ndiv`, NAFLL and PMU V/F code) is pre-GSP
   Volta raw-register/PLL machinery and does **not** transfer to Turing GSP-RM, where clocks, V/F and power
-  control live in GSP-RM firmware. On Turing the host-side GSP-RM surface is the clock-domain offset
-  control trio plus ordinary routed device controls.
+  control live in GSP-RM firmware. On Turing the host-side GSP-RM surface is the clock-domain offset and
+  ceiling controls plus ordinary routed device controls.
 - Under the 220 W board cap the card is power-bound on fp32 GEMM (214–223 W observed), so core V/F offsets
   are expected to have little or no effect on compute-bound work; memory offsets act on a much smaller
-  power share and could still improve decode/bandwidth-bound work if the domains exist.
+  power share but would require positive MCLK headroom to improve decode/bandwidth-bound work, which this
+  card's `[0, 0]` MCLK bounds do not provide.
 
 ## What is already implemented for GSP-RM
 
 ### Module parameters `[A]`
 
-`kernel-open/nvidia/gpu_owner.c:724-731`: both are load-time `int` module parameters, default 0, mode 0444
-(not runtime-writable), with accessors `nv_rs_gpc_clk_offset_mhz` / `nv_rs_mem_clk_offset_mhz`
-(`gpu_owner.h:55-56`, consumed by `src/nvidia/kernel/ga10x.rs:55-68`). Description:
-- `gpc_clk_offset_mhz`: "GPCCLK VF offset in MHz, clamped to VBIOS bounds".
-- `mem_clk_offset_mhz`: "effective VF offset matching NVML `nvmlDeviceSetMemClkVfOffset` (1000 = +500 MHz
-  real GDDR6), clamped to VBIOS bounds".
+Current master exposes the GSP-RM clock controls as runtime-writable (`0644`) sysfs parameters in
+`kernel-open/nvidia/gpu_owner.c:1134-1145` (defaults 0):
+- `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` (`gpu_owner.c:775-776`): GPCCLK VF offset in MHz and the
+  NVML-effective memory VF offset (`1000 = +500 MHz` real GDDR6), clamped to VBIOS bounds;
+- `gpc_clk_offset_map` / `mem_clk_offset_map` / `gpc_clk_max_map`: optional per-PCI-BDF overrides;
+- `gpc_clk_max_mhz` (`gpu_owner.c:777`): GPCCLK frequency ceiling in MHz (`0` = unlocked, `210..5000`
+  MHz) via `0x2080_e0af`.
 
-`disable_cuda_p2` is `gpu_owner.c:720-723` (default 0): it intercepts
+The accessors are `nv_rs_gpc_clk_offset_mhz` / `nv_rs_mem_clk_offset_mhz` / `nv_rs_gpc_clk_max_mhz`
+(`gpu_owner.h:69-71`, `gpu_owner.c:1162-1164`) plus the atomic snapshot
+`nv_rs_gsp_clk_override_snapshot` (`gpu_owner.c:1169-1186`) consumed by
+`read_clock_override_targets` (`src/nvidia/kernel/ga10x.rs:238-317`). Sysfs writes bump a generation
+counter and queue a delayed sync work item (`gpu_owner.c:846-861`, `:795-844`). The approved live probe
+below ran on an earlier tree where the two offset parameters were load-time `0444` module parameters, so
+it loaded one module build per arm.
+
+`disable_cuda_p2` is `gpu_owner.c:767-770` (bool, default 0): it intercepts
 `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`) in `gsp_route::pre`
-(`src/nvidia/kernel/gsp_route.rs:2119-2126`) and returns NV_OK without forwarding to GSP-RM; the native
-fallback reconcile path is `gsp_route.rs:4080`. There is no chip gate.
+(`src/nvidia/kernel/gsp_route.rs:2252-2253`) and returns NV_OK without forwarding to GSP-RM; the native
+fallback reconcile path is `gsp_route.rs:4274`. There is no chip gate.
 
 ### Where the offsets are applied `[A]`
 
-`Ga10xGpu::apply_boot_clock_offsets_locked()` (`src/nvidia/kernel/ga10x.rs:454-540`) runs once per GSP-RM
-session from `publish_facts()` (`ga10x.rs:3052-3060`) — i.e. the `ga10x*.rs` path that TU102 uses with
-default `ga10x_gsp=1` (`kernel-open/nvidia/ga10x_adapter.c:34-36`). There is **no chip-family or GSP-release
-gate**; the only conditions are:
-- both offsets zero → skip before any RPC (`ga10x.rs:461-465`), so the default path sends nothing;
-- the three control IDs must have the expected parameter size in the active ABI's table (`ga10x.rs:469-486`).
-  On the 580 path `0x2080_9029` (904 bytes, `src/nvidia/src/rmapi/control_table.rs:1382`),
-  `0x2080_9030` (1544, `:1387`) and `0x2080_d031` (1544, `:1644`) are all present, so `sizes_ok` is true
-  for Turing just as for Ada; in GMCAPI/615 mode an absent entry is tolerated (`ga10x.rs:467-474`);
-- a live client/subdevice (`ga10x.rs:487-490`).
+`Ga10xGpu::apply_clock_offsets_locked()` (`src/nvidia/kernel/ga10x.rs:1327-1485`) is called from
+`sync_clock_overrides_locked()` (`ga10x.rs:1944-1987`), which runs at boot from `publish_facts()`
+(`ga10x.rs:6257-6298`) and again on live sysfs generation changes (the queued work in `gpu_owner.c`), on
+the `ga10x*.rs` path that TU102 uses with default `ga10x_gsp=1`
+(`kernel-open/nvidia/ga10x_adapter.c:37-39`). There is **no chip-family or GSP-release gate**; the
+conditions are:
+- no pending domain sync for either offset → skip before any RPC (`ga10x.rs:1336-1340`), so the default
+  path sends nothing (per-domain applied/uncertain state lives in `ClkDomainTracker`,
+  `src/nvidia/src/gpu/gsp_clk_offset.rs:418-574`);
+- the three control IDs must have the expected parameter size in the active ABI's table
+  (`ctrl_size_matches`, `ga10x.rs:1313-1321`, `:1341-1346`): on the 580 path `0x2080_9029` (904 bytes),
+  `0x2080_9030` (1544) and `0x2080_d031` (1544) are all present at those sizes; in GMCAPI/615 mode an
+  absent table entry is tolerated;
+- a live client/subdevice (`ga10x.rs:1347-1350`).
 
 The sequence is pure GSP-RM RPCs (no BAR0 writes):
-1. `0x2080_9029` GET_INFO → parse the programmable-domain mask and per-domain VBIOS `[min_khz, max_khz]`
-   for GPCCLK (`0x1`) and MCLK (`0x10`) (`src/nvidia/src/gpu/gsp_clk_offset.rs:23-34,75-107`);
-2. `0x2080_9030` GET_CONTROL → patch the `delta_khz` field at `+0x08` of the 48-byte domain records,
-   clamped to the VBIOS range (`gsp_clk_offset.rs:46-58` `clamp_khz`, `:128+` `patch_control_offsets`;
-   GPC is MHz × 1000 kHz, MCLK is offset × 500 kHz per the NVML effective-offset semantics);
-3. `0x2080_d031` SET_CONTROL (`ga10x.rs:492-533`).
+1. `0x2080_9029` GET_INFO (`904 B`) → `parse_prog_domains` (`gsp_clk_offset.rs:88-122`) takes
+   `progMask = reply.progMask & objMask` (`+0x00`/`+0x04`) and parses only selected domain descriptors
+   (`+0x08 + i*28`), recording per-domain VBIOS `[min_khz, max_khz]` (`+0x10` maximum, `+0x14` minimum)
+   for GPCCLK (`0x1`) and MCLK (`0x10`);
+2. `0x2080_9030` GET_CONTROL (`1544 B`) → `prepare_get_control` (`gsp_clk_offset.rs:127-130`) writes
+   `progMask` at `+0x04` in the zeroed request; `patch_control_offsets_with_reset`
+   (`gsp_clk_offset.rs:195-253`, wrapper `patch_control_offsets` `:258-272`) patches the `delta_khz`
+   field at `+0x08` of the 48-byte domain records for domains selected by `GET_CONTROL`'s masked
+   `progMask`, clamped by `DomainRange::clamp_khz` (`gsp_clk_offset.rs:59-66`; GPC is MHz × 1000 kHz,
+   MCLK is offset × 500 kHz per the NVML effective-offset semantics);
+3. `0x2080_d031` SET_CONTROL (`ga10x.rs:1437-1480`), only when `patched_mask != 0`.
 
-The failure and partial-domain paths differ and are logged separately. If the `0x2080_9029` RPC itself
-fails (non-zero status or no copyback), or its reply does not parse, the block is skipped,
-`boot_clk_offsets_applied` stays unset, no bounds log is emitted, and no GET_CONTROL/SET_CONTROL is sent.
-If `0x2080_9029` succeeds, `ga10x.rs:499-500` logs `GSP clock VBIOS bounds gpc (min_khz, max_khz, index)`
-and `... mclk ...` for each domain present; a missing domain or an empty `progMask` leaves only that
-domain unpatched while a present domain can still be patched. `0x2080_9030` GET_CONTROL then runs;
-`patch_control_offsets` patches only domains that are present, programmable and have a non-zero clamped
-value. `patched_mask == 0` marks the parameters applied and skips `0x2080_d031` SET_CONTROL with no
-offsets log; a non-zero mask sends SET_CONTROL and logs `GSP clock offsets (gpc_khz, mclk_khz, mask,
-status)` (`ga10x.rs:526`). A missing offsets log alone does not distinguish a zero clamp from an RPC or
-GET_CONTROL failure: diagnose each domain from its bounds log and the GET_INFO/GET_CONTROL status.
+The failure and partial-domain paths differ and are logged separately:
+- If the `0x2080_9029` RPC itself fails (non-zero status or no copyback), or its reply does not parse
+  (`domains` is `None`), the block is skipped: no bounds log is emitted, no GET_CONTROL/SET_CONTROL is
+  sent, and `completed` stays `false` so `sync_clock_overrides_locked` reports failure, leaves
+  `clk_overrides_initialized` unset, and schedules a bounded delayed retry (`ga10x.rs:1353-1362`,
+  `:1944-1987`; retry work `gpu_owner.c:795-844`).
+- If `0x2080_9029` succeeds, `ga10x.rs:1364-1387` records the discovered domain slots and, on the first
+  successful sync (`!clk_overrides_initialized`), logs `GSP clock VBIOS bounds gpc (min_khz, max_khz,
+  index)` or `... mclk ...` for each domain present with valid bounds (`min_khz <= max_khz`). A missing
+  domain or an empty `progMask` leaves only that domain unpatched while a present domain can still be
+  patched (`gsp_clk_offset.rs:195-253`).
+- `0x2080_9030` GET_CONTROL then runs; `patch_control_offsets` patches only domains that are present,
+  programmable (bit set in `GET_CONTROL`'s masked `progMask`) and have a non-zero clamped value, or an
+  explicit clear-to-zero when sysfs owns a settled offset (`force_*_zero` in
+  `patch_control_offsets_with_reset`). `patched_mask == 0` completes without `0x2080_d031` SET_CONTROL
+  and emits no offsets log (if an owned clear-to-zero could not be satisfied, `completed` stays `false`
+  and the sync retries); a non-zero mask sends SET_CONTROL, updates the tracker, and logs `GSP clock
+  offsets (gpc_khz, mclk_khz, mask, status)` (`ga10x.rs:1472-1479`). A missing offsets log alone does
+  not prove domain absence and does not distinguish a zero clamp from an RPC or GET_CONTROL failure:
+  diagnose each domain from its bounds log and the GET_INFO/GET_CONTROL status.
+- `gpc_clk_max_mhz` is separate: `apply_gpc_clk_max_locked` (`ga10x.rs:1491-1606`) sends `0x2080_e0af`
+  (`PERF_LIMITS_SET_STATUS_V2`) and, when clearing to `0`, tracks the companion `0x2080_206f`
+  locked-clock reset, logging `GSP clock ceiling (max_mhz, freq_khz, status, reset_status)`.
 
 ### Other GSP-RM clock/perf controls in this tree `[A]`
 
 - NVML `nvmlDeviceSetGpcClkVfOffset` / `SetMemClkVfOffset` route as ordinary device controls to GSP-RM; the
   615-mode report notes they "work on master as they are" (`docs/FIELD-REPORT-rtx-4050-laptop-ad107-615.md:44-47`).
   No `RmEnableDynamicPstate` or `0x2080_029c` implementation exists in the tree (grep finds none).
-- `unlock_ada_tensor` / `unlock_tensor_fp32_acc` (`gpu_owner.c:705-709`) is the Turing/Ampere/Ada SM
-  speed-select FP32-accumulate Tensor Core unlock, run on the GSP paths (`ga10x_gsp.rs:4115-4163`, with
+- `unlock_ada_tensor` / `unlock_tensor_fp32_acc` (`gpu_owner.c:752-757`) is the Turing/Ampere/Ada SM
+  speed-select FP32-accumulate Tensor Core unlock, run on the GSP paths (`ga10x_gsp.rs:4607-4624`, with
   a read-only `pre-GSP tensor speed-select probe` log). A Quadro workstation die is expected to report
   `AlreadyUnlocked` or `PlmLocked`; it is not a clock/V-F control.
-- No partition/dynamic-pstate registry keys are wired beyond the clock-domain offsets above.
+- No partition/dynamic-pstate registry keys are wired beyond the clock-domain offset and ceiling controls
+  above.
 
 ## GV100 V/F framework and applicability to Turing `[A]`
 
-- `v100_hbm_ndiv` (`gpu_owner.c:228-272`, runtime 0644 per-BDF map), `v100_p0_gpc_ndiv`
-  (`gpu_owner.c:481-497`, default 511 = VBIOS VPSTATE auto, hard cap 172 = 1290 MHz) and `v100_pmu_power`
-  (`gpu_owner.c:522-525`) feed the pre-GSP GV100 bring-up path (`src/nvidia/kernel/pmu_bringup.rs:5738+`).
-- `src/nvidia/src/gpu/hbm_clock.rs:1-24` implements the GV100 HBM2 NDIV unlock via a write-only multicast
+- `v100_hbm_ndiv` (runtime 0644, with a per-BDF map), `v100_p0_gpc_ndiv` (default 511 = VBIOS VPSTATE
+  auto, hard cap 172 = 1290 MHz) and `v100_pmu_power` (`kernel-open/nvidia/gpu_owner.c`) feed the pre-GSP
+  GV100 bring-up path (`src/nvidia/kernel/pmu_bringup.rs`, calling `hbm_clock`).
+- `src/nvidia/src/gpu/hbm_clock.rs` implements the GV100 HBM2 NDIV unlock via a write-only multicast
   PLL write (`0x98BC98`) with `PMC_BOOT_0` canary, 16-FBPA lock polling, readback and rollback
   (78/80/82 = 1053/1080/1107 MHz). NAFLL `SW_OVERRIDE_NDIV`, PMU VOLT V/F scaling and the 5 Hz power-cap
   governor are GV100-only (`docs/v100-notes.md`, `docs/PARITY_AND_UNLOCKS.md`).
@@ -115,7 +149,8 @@ kernel, 220 W cap, fan 98–100 %; see the TU102 field report, PR #1861 and foll
 Why power cap matters: fp32 GEMM already draws 214–223 W at P0, so the board is power-bound and GSP-RM
 backs clocks off to stay inside the cap; a GPC V/F offset moves the target curve but is expected to yield
 ≈0 on compute-bound work. GDDR6 clock power is a small share of 220 W and read/copy are bandwidth-bound,
-so a memory offset can still convert to GB/s if the MCLK domain is exposed and the card tolerates it.
+so a memory offset could improve throughput only if the card permits a positive MCLK delta; this card's
+`[0, 0]` MCLK bounds do not.
 
 ## Test plan for the VFIO guest (historical plan; live probe approved and executed)
 
@@ -123,17 +158,19 @@ Rules: fan 100 % via `nvmlDeviceSetFanSpeed_v2` and readback (98–100 %), `nvid
 verified (`Current Power Limit 220.00 W`), abort and cool at **≥ 90 °C** or at (GPU slowdown temperature − 2 °C) if lower, or on any thermal/HW
 slowdown event, logging 83–89 °C as normal (current rule); the approved probe below ran under the earlier,
 more conservative ≥ 82 °C envelope that applied before this rule was raised. Stop on any Xid/oops/RC and
-restore stock 580.178.04 modules. No VBIOS/sysfs reset, no raw BAR0/register writes. Because the offsets are
-0444 module parameters, each arm is an `rmmod`/`insmod nvidia_rs` with
+restore stock 580.178.04 modules. No VBIOS/sysfs reset, no raw BAR0/register writes. On the tree used for
+the probe the offsets were 0444 module parameters, so each arm was an `rmmod`/`insmod nvidia_rs` with
 `pci_target=0000:01:00.0 runtime_engines=1 uvm_sysfs_compat=1 driver_version=580.178.04` plus the arm
-parameters; stock userspace/libcuda 580.178.04 stays. Per arm: verify `nvidia-smi -q` has 0
+parameters (current master exposes them runtime-writable at 0644, so no reload is needed); stock
+userspace/libcuda 580.178.04 stays. Per arm: verify `nvidia-smi -q` has 0
 `Invalid Argument`, run `cudaload read/copy/fp32` (4–6 s each, fan 100 %, cap verified) and record
 P-state, memory/gfx/SM clocks, power, temperature, throttle reasons, and dmesg error scan.
 
 The first live step was **Probe 1 — does TU102 expose the clock domains at all?** (arm 2 below; executed by
 the approved probe): dmesg was expected to show `GSP clock VBIOS bounds gpc ...` and `... mclk ...`
-(`ga10x.rs:499-500`) and `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` (`ga10x.rs:526`) with status 0
-and the mask bits set. The probe observed both bounds logs with `[0, 0]` kHz bounds; the clamped offsets
+and `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` with status 0 and the mask bits set (current
+master logs these at `ga10x.rs:1364-1387` and `:1472-1479`). The probe observed both bounds logs with
+`[0, 0]` kHz bounds; the clamped offsets
 therefore produced `patched_mask == 0`, no SET_CONTROL and no offsets log. A missing offsets log alone does
 not prove domain absence (zero bounds clamp to the same outcome, and a failed RPC or GET_CONTROL also emits
 no offsets log): diagnose each domain from its bounds log and distinguish an RPC failure from a zero clamp.
@@ -144,10 +181,10 @@ negative experiments are needed.
 |---|---|---|---|
 | 0 | none (baseline, already have) | 610.6 / 511.2 / 15996 | none |
 | 1 | `disable_cuda_p2=1` | P0/7000, 658.7 / 545.1 (re-verify) | low; proven |
-| 2 | `disable_cuda_p2=1 mem_clk_offset_mhz=500` | +~2–4 % bandwidth **iff** domains exposed; check `GSP clock offsets` log | low–med; probe 1 |
-| 3 | `disable_cuda_p2=1 mem_clk_offset_mhz=1000` | further bandwidth if stable, watch temp/power and Xid | med |
-| 4 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100` | fp32 ≈0 at 220 W; check whether gfx clock rises under load | med; stability |
-| 5 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100 mem_clk_offset_mhz=500` | combined conservative step | med |
+| 2 | `disable_cuda_p2=1 mem_clk_offset_mhz=500` | probe saw `[0, 0]` MCLK bounds, so clamped to 0 with no bandwidth change | low–med; probe 1 |
+| 3 | `disable_cuda_p2=1 mem_clk_offset_mhz=1000` | further bandwidth only with nonzero MCLK headroom (none on this card) | med |
+| 4 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100` | fp32 ≈0 at 220 W; probe saw `[0, 0]` GPC bounds (clamped to 0) | med; stability |
+| 5 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100 mem_clk_offset_mhz=500` | combined conservative step (clamped to 0 on this card) | med |
 | 6 | live NVML `-lgc/-lmc` on a running session (no reload) | informational: whether 580 GSP-RM Turing accepts live controls | low |
 
 The VBIOS clamp itself is exercised by offline host unit tests for `clamp_khz` and
@@ -155,7 +192,7 @@ The VBIOS clamp itself is exercised by offline host unit tests for `clamp_khz` a
 
 Caveats from other Turing/Ada reports: the VBIOS clamp is not a safety guarantee — on AD106 the bounds
 read `[-1000000,+1000000]` kHz GPC / `[-1000000,+3000000]` kHz MCLK and `+400` MHz GPC alone caused an MMU
-fault + RC (`docs/FIELD-REPORT-rtx-4070-mobile-ad106.md:51-56`). Start with one small memory step, never
+fault + RC (`docs/FIELD-REPORT-rtx-4070-mobile-ad106.md:51-57`). Start with one small memory step, never
 combine a large GPC and memory step, and watch dmesg after each arm. Known pre-existing nvdriver gaps
 (managed allocation >256 MiB error 999; second context in one process `RM_MAP_MEMORY 0x1f`; 620 GSP-RM
 not wired on Turing) are documented in the TU102 field report (PR #1861 and follow-ups) and are out of
@@ -198,10 +235,13 @@ userspace/GSP-RM, fan 100 %, `-pm 1` + `-pl 220` read back as 220 W, abort at >=
 
 ## References
 
-- `src/nvidia/kernel/ga10x.rs` (`apply_boot_clock_offsets_locked`, `publish_facts`), `ga10x_adapter.c`
-- `src/nvidia/src/gpu/gsp_clk_offset.rs` (`clamp_khz`, `patch_control_offsets`)
+- `src/nvidia/kernel/ga10x.rs` (`apply_clock_offsets_locked`, `apply_gpc_clk_max_locked`,
+  `sync_clock_overrides_locked`, `publish_facts`), `ga10x_adapter.c`
+- `src/nvidia/src/gpu/gsp_clk_offset.rs` (`clamp_khz`, `parse_prog_domains`,
+  `patch_control_offsets_with_reset`, `ClkDomainTracker`, `encode_gpc_clk_max_ceiling`)
 - `kernel-open/nvidia/gpu_owner.c` (`disable_cuda_p2`, `gpc_clk_offset_mhz`, `mem_clk_offset_mhz`,
-  `v100_hbm_ndiv`, `v100_p0_gpc_ndiv`, `v100_pmu_power`), `src/nvidia/kernel/pmu_bringup.rs`
+  `gpc_clk_max_mhz`, `*_map`, `v100_hbm_ndiv`, `v100_p0_gpc_ndiv`, `v100_pmu_power`),
+  `src/nvidia/kernel/pmu_bringup.rs`
 - `src/nvidia/src/gpu/hbm_clock.rs`, `docs/PARITY_AND_UNLOCKS.md`, `docs/v100-notes.md`
 - TU102 field report in PR #1861 and follow-ups (bring-up, matched 580, CUDA matrix),
   `docs/FIELD-REPORT-rtx-4060-ad107-desktop-video.md`, `docs/FIELD-REPORT-rtx-4070-mobile-ad106.md`
