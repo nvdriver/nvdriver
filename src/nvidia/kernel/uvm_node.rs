@@ -4049,15 +4049,8 @@ impl Backend for KernelUvmBackend {
         // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
         #[cfg(not(nv_rs_edu_guest))]
         if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
-            // the fault handler's instance table, keyed by the GPU VA space's page tree
-            if let Some(tree) = find_tree(gpu_va_space) {
-                r620_table::retained(
-                    channel.client,
-                    channel.object,
-                    tree.gpu_id,
-                    tree.va_space_key(),
-                );
-            }
+            // the fault handler's instance table learns it only once the registration is admitted
+            // (`add_user_channel`)
             return Ok(status::OK);
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
@@ -4144,6 +4137,20 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
+    fn add_user_channel(
+        &mut self,
+        gpu_va_space: u64,
+        rm: &RmUserObject,
+        _channel: u64,
+    ) -> Result<(), Unavailable> {
+        // the fault handler's instance table, keyed by the GPU VA space's page tree (a GA10x
+        // channel only: `channel_retained` finds no other)
+        if let Some(tree) = find_tree(gpu_va_space) {
+            r620_table::retained(rm.client, rm.object, tree.gpu_id, tree.va_space_key());
+        }
+        Ok(())
+    }
+
     fn bind_channel(
         &mut self,
         channel: u64,
@@ -4193,8 +4200,12 @@ impl Backend for KernelUvmBackend {
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
     }
 
-    fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+    fn remove_user_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         r620_table::released(channel);
+        Ok(())
+    }
+
+    fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
         Ok(())
     }
 

@@ -534,8 +534,28 @@ pub trait Backend {
         va: u64,
         size: u64,
     ) -> Result<(), Unavailable>;
-    /// `uvm_parent_gpu_add_user_channel` and `bind_channel_resources`
-    /// (`BindChannelResources` with one (resource id, VA) pair per buffer).
+    /// `uvm_parent_gpu_add_user_channel` (uvm_user_channel.c:684): the registration of the
+    /// channel `rm`, retained as `channel` in `gpu_va_space`, passed its checks and its buffers
+    /// are mapped; the GPU's fault handler learns its instance block now, so a refused
+    /// registration (a duplicate among them) never touches the entry of one already in place.
+    /// Undone by `remove_user_channel`.
+    fn add_user_channel(
+        &mut self,
+        _gpu_va_space: u64,
+        _rm: &RmUserObject,
+        _channel: u64,
+    ) -> Result<(), Unavailable> {
+        Ok(())
+    }
+    /// `uvm_parent_gpu_remove_user_channel` (uvm_user_channel.c:815-819): the channel that
+    /// `add_user_channel` entered leaves the fault handler's instance table, before its
+    /// `release_channel`. Only a channel this registration entered: a refused one never removes
+    /// the entry of the channel already registered under the same handles.
+    fn remove_user_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
+    /// `bind_channel_resources` (`BindChannelResources` with one (resource id, VA) pair per
+    /// buffer).
     fn bind_channel(
         &mut self,
         channel: u64,
@@ -2813,6 +2833,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             resource_count: 0,
         };
         let mut created = [false; MAX_CHANNEL_RESOURCES];
+        let mut added = false;
         if result == status::OK && count > 0 {
             let end = base + length - 1;
             // The numeric limit stays `1 << 57`. The hole under that limit is not
@@ -2839,9 +2860,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             result = Self::map_and_bind_channel(
                 backend,
                 token,
+                &rm,
                 &info,
                 &channel.ranges[..count],
                 &created[..count],
+                &mut added,
             )?;
         }
         if let (true, Some(slot)) = (result == status::OK, slot) {
@@ -2860,7 +2883,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             return Ok(status::OK);
         }
-        // Error paths: drop the range references taken above and the retained channel.
+        // Error paths: the instance table entry this attempt made, the range references taken
+        // above and the retained channel.
+        if added {
+            backend.remove_user_channel(info.token)?;
+        }
         self.release_channel_ranges(backend, &channel)?;
         backend.release_channel(info.token)?;
         Ok(result)
@@ -2871,9 +2898,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     fn map_and_bind_channel(
         backend: &mut impl Backend,
         token: u64,
+        rm: &RmUserObject,
         info: &ChannelInfo,
         ranges: &[u64],
         created: &[bool],
+        added: &mut bool,
     ) -> Result<NvStatus, Unavailable> {
         let count = ranges.len();
         let mut result = status::OK;
@@ -2885,6 +2914,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         if result == status::OK {
+            // uvm_register_channel: map, then uvm_parent_gpu_add_user_channel, then bind
+            backend.add_user_channel(token, rm, info.token)?;
+            *added = true;
             result = backend.bind_channel(info.token, &bindings[..count])?;
         }
         Ok(result)
@@ -3040,6 +3072,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if keep {
             return Ok(());
         }
+        backend.remove_user_channel(token)?;
         backend.release_channel(token)
     }
 
