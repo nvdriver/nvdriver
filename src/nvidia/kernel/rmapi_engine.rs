@@ -95,6 +95,9 @@ unsafe extern "C" {
 
 static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
 
+/// Bring-up probe: PDE slot address (main ctx VA) watched in pramin_write32/pramin_zero.
+static PDE960_WATCH: AtomicU64 = AtomicU64::new(0);
+
 /// Returns the scratch instance block VRAM physical address and global CB layout
 /// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
 pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::GlobalCtxBuffers)> {
@@ -1098,9 +1101,10 @@ impl LiveEngine {
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
-        // Bring-up probe: watchpoint on PDE slot 960 of the shared PD at 0xdc5af000
-        // (addr 0xdc5b0e00) — catches host writers zeroing the main-ctx PDE.
-        if phys == 0xdc5b_0e00 || phys == 0xdc5b_0e04 {
+        // Bring-up probe: watchpoint on the main-ctx PDE slot (set at promote) —
+        // catches host writers zeroing it. Address is dynamic (PD base varies).
+        let watch = PDE960_WATCH.load(Ordering::Relaxed);
+        if watch != 0 && (phys == watch || phys == watch + 4) {
             use core::sync::atomic::{AtomicU32, Ordering};
             static SEEN: AtomicU32 = AtomicU32::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 32 {
@@ -1123,8 +1127,9 @@ impl LiveEngine {
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
-        // Bring-up probe: zero-range overlapping PDE slot 960 (0xdc5b0e00..0xdc5b0e08)?
-        if phys < 0xdc5b_0e08 && phys + bytes > 0xdc5b_0e00 {
+        // Bring-up probe: zero-range overlapping the watched PDE slot?
+        let watch = PDE960_WATCH.load(Ordering::Relaxed);
+        if watch != 0 && phys < watch + 8 && phys + bytes > watch {
             use core::sync::atomic::{AtomicU32, Ordering};
             static SEEN: AtomicU32 = AtomicU32::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -6472,6 +6477,7 @@ impl Engine for LiveEngine {
                         u64::from(w200 & 0xffff_f000) | (u64::from(w204 & 0xff) << 32);
                     if pdb_phys != 0 && size != 0 {
                         let slot60 = pdb_phys + 8 * u64::from((main_va >> 26) & 0x3fff);
+                        PDE960_WATCH.store(slot60, Ordering::Relaxed);
                         self.note(0x4d58_0018, self.pramin_read32(slot60));
                         self.note(0x4d58_0019, self.pramin_read32(slot60 + 4));
                         let res = self.uvm_map_range(pdb_phys, pdb_phys, main_va, phys, size, true);
