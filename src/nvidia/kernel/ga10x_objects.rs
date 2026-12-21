@@ -1359,7 +1359,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     crate::uvm_r620::channel_gone(g, (u64::from(c.client) << 32) | u64::from(c.handle));
     g.xid_channel_freed(c.chid, c.process);
     // an RC still queued for this channel keeps what its handler needs of it and names no channel any more
-    queued_rcs_lose_channel(g, &c);
+    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -2848,10 +2848,11 @@ pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Opti
 #[inline(never)]
 pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option<u32>) {
     for i in 0..g.objs.chan_end {
-        let c = g.objs.chan[i];
+        // the fields read in place: no copy of the slot
+        let c = &g.objs.chan[i];
         if c.handle != 0 && !c.host_retired && c.client == client && object.is_none_or(|h| c.handle == h) {
-            // while the channel is still found: the records naming it are matched to its TSG first
-            queued_rcs_lose_channel(g, &c);
+            let (chid, inst, seq, gone) = (c.chid, c.inst, c.alloc_seq, gone_channel(c));
+            queued_rcs_lose_channel(g, chid, inst, seq, gone);
             g.objs.chan[i].host_retired = true;
         }
     }
@@ -2866,22 +2867,24 @@ fn gone_channel(c: &Chan) -> crate::ga10x_gsp::GoneChannel {
     }
 }
 
-/// Channel `c` is freed or retired on the host. Stock handles an RC that arrives during the free with the channel
-/// still there (`Ga10xGsp::release_rc_notify`), so the RCs still queued keep what it would have changed in their
-/// handler:
+/// The channel with `chid`, instance block `inst` and `alloc_seq` `seq` is freed or retired on the host; `gone` is
+/// [`gone_channel`] of it. Stock handles an RC that arrives during the free with the channel still there
+/// (`Ga10xGsp::release_rc_notify`), so the RCs still queued keep what it would have changed in their handler:
 ///
-/// - The records naming `c` keep what their handler needs of it and name no channel any more
+/// - The records naming the channel keep what their handler needs of it and name no channel any more
 ///   ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
-/// - Without notifier backing, `c` is where stock's TSG walk (`krcErrorSetNotifier_IMPL`) would have stopped with
-///   `NV_ERR_OBJECT_NOT_FOUND`: each 615.71.09 TSG-scope PF record of `c`'s TSG, whichever member it names (found
+/// - Without notifier backing, the channel is where stock's TSG walk (`krcErrorSetNotifier_IMPL`) would have stopped
+///   with `NV_ERR_OBJECT_NOT_FOUND`: each 615.71.09 TSG-scope PF record of its TSG, whichever member it names (found
 ///   live, or kept by a release, this one included), stops there ([`crate::ga10x_gsp::RcNotify::tsg_gate`]). A
 ///   member with backing would have been written and its listeners woken; nothing is left of it to write or wake.
-fn queued_rcs_lose_channel(g: &mut Ga10xGpu, c: &Chan) {
-    // released first: a record naming `c` that no lookup finds any more (queued after `c` was retired on the host)
-    // then reaches its TSG through what the release kept, and is gated as well
-    g.release_rc_notify(c.chid, c.inst, gone_channel(c));
-    if c.tsg != 0 && !slot0_notifier_backed(c) {
-        g.gate_rc_notify(c.client, c.tsg, c.alloc_seq);
+///
+/// Takes the channel's fields rather than its slot, so no caller copies a slot to pass it.
+fn queued_rcs_lose_channel(g: &mut Ga10xGpu, chid: u32, inst: u64, seq: u64, gone: crate::ga10x_gsp::GoneChannel) {
+    // released first: a record naming the channel that no lookup finds any more (queued after it was retired on the
+    // host) then reaches its TSG through what the release kept, and is gated as well
+    g.release_rc_notify(chid, inst, gone);
+    if gone.tsg != 0 && !gone.backed {
+        g.gate_rc_notify(gone.client, gone.tsg, seq);
     }
 }
 
@@ -4771,7 +4774,7 @@ mod tests {
                     if slot == 2 {
                         c.err_mem = 0;
                     }
-                    queued_rcs_lose_channel(g, &c);
+                    queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
                     g.objs.chan[slot].handle = 0;
                 }
                 let mut got = std::vec::Vec::new();
