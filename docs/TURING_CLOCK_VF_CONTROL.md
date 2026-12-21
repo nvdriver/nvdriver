@@ -62,11 +62,17 @@ The sequence is pure GSP-RM RPCs (no BAR0 writes):
    GPC is MHz × 1000 kHz, MCLK is offset × 500 kHz per the NVML effective-offset semantics);
 3. `0x2080_d031` SET_CONTROL (`ga10x.rs:492-533`).
 
-If GSP-RM rejects `0x2080_9029` (or returns an empty `progMask` / lacks the GPCCLK or MCLK domain), the
-code silently leaves the "applied" flag set and skips SET_CONTROL — i.e. on firmware/card without the
-domains the parameters are a silent no-op. Audit hooks exist: `ga10x.rs:499-500` logs
-`GSP clock VBIOS bounds gpc (min_khz, max_khz, index)` and `... mclk ...`, and `:526` logs
-`GSP clock offsets (gpc_khz, mclk_khz, mask, status)`.
+The failure and partial-domain paths differ and are logged separately. If the `0x2080_9029` RPC itself
+fails (non-zero status or no copyback), or its reply does not parse, the block is skipped,
+`boot_clk_offsets_applied` stays unset, no bounds log is emitted, and no GET_CONTROL/SET_CONTROL is sent.
+If `0x2080_9029` succeeds, `ga10x.rs:499-500` logs `GSP clock VBIOS bounds gpc (min_khz, max_khz, index)`
+and `... mclk ...` for each domain present; a missing domain or an empty `progMask` leaves only that
+domain unpatched while a present domain can still be patched. `0x2080_9030` GET_CONTROL then runs;
+`patch_control_offsets` patches only domains that are present, programmable and have a non-zero clamped
+value. `patched_mask == 0` marks the parameters applied and skips `0x2080_d031` SET_CONTROL with no
+offsets log; a non-zero mask sends SET_CONTROL and logs `GSP clock offsets (gpc_khz, mclk_khz, mask,
+status)` (`ga10x.rs:526`). A missing offsets log alone does not distinguish a zero clamp from an RPC or
+GET_CONTROL failure: diagnose each domain from its bounds log and the GET_INFO/GET_CONTROL status.
 
 ### Other GSP-RM clock/perf controls in this tree `[A]`
 
@@ -95,7 +101,7 @@ domains the parameters are a silent no-op. Audit hooks exist: `ga10x.rs:499-500`
 ## What TU102 measurements already show `[O]` `[T]`
 
 On the Quadro RTX 6000 in a VFIO guest, matched 580.178.04 userspace and GSP-RM `580.178.04` (held 6.12.122
-kernel, 220 W cap, fan 98–100 %; see `docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md`):
+kernel, 220 W cap, fan 98–100 %; see the TU102 field report, PR #1861 and follow-ups):
 - stock 580 default: `cudaload` read **610.5 GB/s**, copy **511.5 GB/s**, fp32 **15927.6 GFLOPS**,
   P2 / 6500 MHz; stock 620 default: 610.7 / 511.4 / 16058, P2 / 6500.
 - nvdriver default (`disable_cuda_p2=0`): 610.6 / 511.2 / 15996.1, P2 / 6500 in-kernel.
@@ -127,8 +133,12 @@ P-state, memory/gfx/SM clocks, power, temperature, throttle reasons, and dmesg e
 The first live step was **Probe 1 — does TU102 expose the clock domains at all?** (arm 2 below; executed by
 the approved probe): dmesg was expected to show `GSP clock VBIOS bounds gpc ...` and `... mclk ...`
 (`ga10x.rs:499-500`) and `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` (`ga10x.rs:526`) with status 0
-and the mask bits set. The probe observed both domains with `[0, 0]` kHz bounds, so the remaining offset arms
-are no-ops on this card and no further negative experiments are needed.
+and the mask bits set. The probe observed both bounds logs with `[0, 0]` kHz bounds; the clamped offsets
+therefore produced `patched_mask == 0`, no SET_CONTROL and no offsets log. A missing offsets log alone does
+not prove domain absence (zero bounds clamp to the same outcome, and a failed RPC or GET_CONTROL also emits
+no offsets log): diagnose each domain from its bounds log and distinguish an RPC failure from a zero clamp.
+With both domains present and zero-bounded, the remaining offset arms are no-ops on this card and no further
+negative experiments are needed.
 
 | Arm | Parameters (in addition to defaults above) | Expected | Risk / note |
 |---|---|---|---|
@@ -138,15 +148,17 @@ are no-ops on this card and no further negative experiments are needed.
 | 3 | `disable_cuda_p2=1 mem_clk_offset_mhz=1000` | further bandwidth if stable, watch temp/power and Xid | med |
 | 4 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100` | fp32 ≈0 at 220 W; check whether gfx clock rises under load | med; stability |
 | 5 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100 mem_clk_offset_mhz=500` | combined conservative step | med |
-| 6 | `gpc_clk_offset_mhz=100000` (negative control) | applied value equals VBIOS max, no fault (clamp proof) | low |
-| 7 | live NVML `-lgc/-lmc` on a running session (no reload) | informational: whether 580 GSP-RM Turing accepts live controls | low |
+| 6 | live NVML `-lgc/-lmc` on a running session (no reload) | informational: whether 580 GSP-RM Turing accepts live controls | low |
+
+The VBIOS clamp itself is exercised by offline host unit tests for `clamp_khz` and
+`patch_control_offsets`; no live negative-control arm is needed.
 
 Caveats from other Turing/Ada reports: the VBIOS clamp is not a safety guarantee — on AD106 the bounds
 read `[-1000000,+1000000]` kHz GPC / `[-1000000,+3000000]` kHz MCLK and `+400` MHz GPC alone caused an MMU
 fault + RC (`docs/FIELD-REPORT-rtx-4070-mobile-ad106.md:51-56`). Start with one small memory step, never
 combine a large GPC and memory step, and watch dmesg after each arm. Known pre-existing nvdriver gaps
 (managed allocation >256 MiB error 999; second context in one process `RM_MAP_MEMORY 0x1f`; 620 GSP-RM
-not wired on Turing) are documented in `docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md` and are out of
+not wired on Turing) are documented in the TU102 field report (PR #1861 and follow-ups) and are out of
 scope for this clock note.
 
 ## Live probe result (approved live probe, VFIO guest, 2026-12-17) `[O]`
@@ -165,7 +177,8 @@ userspace/GSP-RM, fan 100 %, `-pm 1` + `-pl 220` read back as 220 W, abort at >=
   `freq_delta_min_khz..freq_delta_max_khz` bounds are **0..0 kHz** on this TU102 card/VBIOS/GFW.
   `DomainRange::clamp_khz` therefore clamps the requested +500 MHz effective MCLK / +100 MHz GPCCLK
   offsets to 0 kHz; `patch_control_offsets` produces `patched_mask = 0`, so no `0x2080_d031` SET_CONTROL is
-  sent (hence no `GSP clock offsets ...` log line; arm logs are available on request).
+  sent. The missing `GSP clock offsets ...` log line is consistent with `patched_mask == 0`; the zero
+  bounds logs above, not the missing offsets log, establish the zero clamp.
 - Within noise the three arms are identical, confirming the parameters are silent no-ops here. No Xid,
   MMU fault, RC, CUDA error or temperature abort occurred; teardown was clean (`rmmod` 0, `fwsec-sb` 0 0,
   `booter-unload` result 0, WPR2 hi 0) and stock 580.178.04 restored.
@@ -190,6 +203,6 @@ userspace/GSP-RM, fan 100 %, `-pm 1` + `-pl 220` read back as 220 W, abort at >=
 - `kernel-open/nvidia/gpu_owner.c` (`disable_cuda_p2`, `gpc_clk_offset_mhz`, `mem_clk_offset_mhz`,
   `v100_hbm_ndiv`, `v100_p0_gpc_ndiv`, `v100_pmu_power`), `src/nvidia/kernel/pmu_bringup.rs`
 - `src/nvidia/src/gpu/hbm_clock.rs`, `docs/PARITY_AND_UNLOCKS.md`, `docs/v100-notes.md`
-- `docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md` (TU102 bring-up, matched 580, CUDA matrix),
+- TU102 field report in PR #1861 and follow-ups (bring-up, matched 580, CUDA matrix),
   `docs/FIELD-REPORT-rtx-4060-ad107-desktop-video.md`, `docs/FIELD-REPORT-rtx-4070-mobile-ad106.md`
   (clock offset precedent and 220 W/power-cap caveats)
