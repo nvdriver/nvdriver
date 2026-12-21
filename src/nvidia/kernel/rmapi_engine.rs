@@ -5067,13 +5067,13 @@ impl LiveEngine {
                     self.note_va_walk(0x4d58_02d4, pdb_phys, 0x2_02b0_0000);
                     // Bring-up probe: the GR main-context VA GPCCS loads through this
                     // PDB (promote main_va) must decode to the group slot ctx phys.
-                    self.note_va_walk(0x4d58_08c0, pdb_phys, 0xf002_0000);
+                    self.note_va_walk(0x4d58_08c0, pdb_phys, 0xf0_0020_0000);
                     // Bring-up probe: same walk in the active UVM tree root (may differ
                     // from the channel PDB if two directories exist).
                     let tree_root = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
                     self.note(0x4d58_0034, (tree_root >> 12) as u32);
                     if tree_root != 0 {
-                        self.note_va_walk(0x4d58_08d0, tree_root, 0xf002_0000);
+                        self.note_va_walk(0x4d58_08d0, tree_root, 0xf0_0020_0000);
                     }
                     // Bring-up probe: GPFIFO entry 0 + pushbuffer words, CPU-side.
                     crate::uvm_node::debug_dump_channel(self.gpu_id);
@@ -5109,6 +5109,14 @@ impl LiveEngine {
                     self.note(0x4d58_0597, self.rd32(0x40154));
                     self.note(0x4d58_0598, self.rd32(0x40108));
                     self.note(0x4d58_0599, self.rd32(0x40140));
+                    // Bring-up probe: FE/GPCCS/FECS engine state (PB0 execution stall).
+                    self.note(0x4d58_05a0, self.rd32(0x409100));
+                    self.note(0x4d58_05a1, self.rd32(0x409040));
+                    self.note(0x4d58_05a2, self.rd32(0x40a100));
+                    self.note(0x4d58_05a3, self.rd32(0x40a040));
+                    self.note(0x4d58_05a4, self.rd32(0x400700));
+                    self.note(0x4d58_05a5, self.rd32(0x40a104));
+                    self.note(0x4d58_05a6, self.rd32(0x409104));
                     // Which channel/instance each engine has loaded (rnndb 0x680
                     // ENGINE_CHANNEL_INST, RO, one per engine slot): if GR (slot 0) shows
                     // nothing, the method crossbar has nowhere to deliver and the method
