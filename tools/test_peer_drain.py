@@ -122,6 +122,7 @@ fn main(){
 }
 """)
 print('production drain: missing pin and six failure points PASS')
+distinct=function('uvm_node.rs','fn distinct_peer_cookies(')
 destroy=function('uvm_node.rs','fn destroy_detached(')
 check(blocker+"""
 use std::sync::atomic::{AtomicBool,Ordering};
@@ -137,27 +138,28 @@ struct Tree{peer_mappings:Vec<Option<Lease>>,drain:bool,destroyed:bool,peer_retr
 impl Tree{
  fn detached_drain(&self)->Result<(),PeerBlocker>{self.drain.then_some(()).ok_or(PeerBlocker::TimedRetry)}
  fn destroy(&mut self,_:&mut SemaphorePoolTable){assert!(LOCKED.load(Ordering::SeqCst));assert!(!self.destroyed);self.destroyed=true;}
-"""+destroy+"""}
+"""+distinct+destroy+"""}
 fn main(){
  for (owners,ok) in [(vec![1,2,3,4,5],true),(vec![1,2,0],false),(vec![1,2,2],false),(vec![1,2,3,4,5,6,7,8,9,10],true),((1..=11).collect(),false)] {
  let mut t=Tree{peer_mappings:owners.into_iter().map(|owner|Some(Lease{owner})).collect(),drain:true,destroyed:false,peer_retry_pending:false};
- assert_eq!(t.destroy_detached(&mut SemaphorePoolTable),ok);assert_eq!(t.destroyed,ok);assert!(!LOCKED.load(Ordering::SeqCst));
+ assert_eq!(t.distinct_peer_cookies() && t.destroy_detached(&mut SemaphorePoolTable),ok);assert_eq!(t.destroyed,ok);assert!(!LOCKED.load(Ordering::SeqCst));
  }
  NATIVE.store(true,Ordering::SeqCst);
  for n in [6,1024,1025] {
     let mut t=Tree{peer_mappings:(1..=n).map(|owner|Some(Lease{owner})).collect(),drain:true,destroyed:false,peer_retry_pending:false};
-    assert_eq!(t.destroy_detached(&mut SemaphorePoolTable),n<=1024);assert_eq!(t.destroyed,n<=1024);assert!(!LOCKED.load(Ordering::SeqCst));
+    assert_eq!(t.distinct_peer_cookies() && t.destroy_detached(&mut SemaphorePoolTable),n<=1024);assert_eq!(t.destroyed,n<=1024);assert!(!LOCKED.load(Ordering::SeqCst));
  }
  for (drain,owner,extra,ok) in [(false,1,false,false),(true,0,false,false),(true,1,true,false),(true,1,false,true)] {
  let mut t=Tree{peer_mappings:vec![Some(Lease{owner}),extra.then_some(Lease{owner})],drain,destroyed:false,peer_retry_pending:false};
- assert_eq!(t.destroy_detached(&mut SemaphorePoolTable),ok);assert_eq!(t.peer_retry_pending,!drain);assert_eq!(t.destroyed,ok);assert!(!LOCKED.load(Ordering::SeqCst));
+ assert_eq!(t.distinct_peer_cookies() && t.destroy_detached(&mut SemaphorePoolTable),ok);assert_eq!(t.peer_retry_pending,!drain);assert_eq!(t.destroyed,ok);assert!(!LOCKED.load(Ordering::SeqCst));
  }
 }
 """)
 print('endpoint removal race, duplicate lease and locked teardown PASS')
 
 lifecycle = "\n".join(function('uvm_node.rs', 'fn ' + name + '(') for name in (
-    'publish_peer_leases', 'finish_installing_peer_leases', 'pci_retirement_safe', 'has_retired_leases', 'reclaim_retired'))
+    'publish_peer_leases', 'finish_installing_peer_leases', 'pci_retirement_safe', 'has_retired_leases', 'reclaim_retired',
+    'retire_detached_peers', 'retry_detached_invalidation'))
 check("""
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering::SeqCst};
 static LOCKED:AtomicBool=AtomicBool::new(false);
@@ -172,7 +174,7 @@ unsafe fn nv_rs_peer_valid(owner:usize)->bool{
 }
 unsafe fn nv_rs_peer_retire_end(){assert!(LOCKED.swap(false,SeqCst))}
 #[derive(PartialEq,Eq,Clone,Copy)]
-enum PeerLeaseState {Installing,Mapped,Retired}
+enum PeerLeaseState {Installing,Mapped,Retired,Uncleared}
 static FENCES:AtomicUsize=AtomicUsize::new(0);
 static IDLE:AtomicBool=AtomicBool::new(true);
 static PENDING:AtomicUsize=AtomicUsize::new(0);
@@ -194,13 +196,39 @@ impl Lease{
   RELEASES.fetch_add(1,SeqCst);
  }
 }
-struct Tree{peer_fence_retries:u8,gpu_id:u32,rm_space_id:u64,peer_mappings:Vec<Option<Lease>>,dev:usize,tlb_rollback_pending:bool}
+static ROOT_BUSY:AtomicBool=AtomicBool::new(false);
+static CLEARS:AtomicUsize=AtomicUsize::new(0);
+fn rm_root_in_use(_:u64,_:u32,_:u64,_:bool)->bool{ROOT_BUSY.load(SeqCst)}
+fn native_bar1_enabled()->bool{true}
+fn gpu_dma_retained(_:u32)->bool{false}
+unsafe fn nv_rs_peer_dma_drainable(owner:usize)->bool{owner!=0}
+mod rmapi_node{pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{panic!("unexpected flush")}}
+type NvStatus=u32;
+mod status{pub const BUSY_RETRY:u32=1;}
+struct SemaphorePoolTable;
+#[derive(Default)]
+struct Tree{
+ peer_fence_retries:u8,gpu_id:u32,rm_space_id:u64,peer_mappings:Vec<Option<Lease>>,dev:usize,
+ tlb_rollback_pending:bool,peer_retry_pending:bool,vid_lost:bool,quarantine_unset_pending:bool,root_phys:u64
+}
 """+f+"""impl Tree{
-"""+batch+lifecycle+"""}
+ fn root_vid(&self)->bool{false}
+ fn clear_inbound_ptes(&mut self, index:usize)->bool{
+    let m=self.peer_mappings[index].as_ref().unwrap();
+    assert!(m.owner_session==1 && m.requester_session==1 && m.state==PeerLeaseState::Mapped);
+    CLEARS.fetch_add(1,SeqCst);
+    m.owner!=3
+ }
+ fn destroy(&mut self,_:&mut SemaphorePoolTable){panic!("stale lease must keep the tree")}
+ fn retry(&mut self){
+    assert_eq!(self.retry_detached_invalidation(&mut SemaphorePoolTable,|_,_|panic!("plain flush")),Err(status::BUSY_RETRY));
+    assert!(!LOCKED.load(SeqCst));
+ }
+"""+drain+distinct+destroy+lifecycle+"""}
 fn main(){
  use PeerLeaseState::*;
  let new=|owner|Some(Lease{state:Installing,owner,pin:Some(Pin{gpu:2}),requester_session:1,owner_session:1});
- let mut t=Tree{peer_fence_retries:0,gpu_id:1,rm_space_id:1,peer_mappings:vec![new(1),new(2)],dev:1,tlb_rollback_pending:false};
+ let mut t=Tree{peer_fence_retries:0,gpu_id:1,rm_space_id:1,peer_mappings:vec![new(1),new(2)],dev:1,..Tree::default()};
  assert!(!t.pci_retirement_safe(true) && t.pci_retirement_safe(false));
  for blocked in [1,2] {
   BLOCK.store(blocked,SeqCst);
@@ -244,9 +272,40 @@ fn main(){
  BLOCK.store(0,SeqCst);
  assert!(!t.reclaim_retired());
  assert_eq!(t.peer_mappings.iter().flatten().map(|m|m.owner).collect::<Vec<_>>(),[1,2,3]);
+ // Detach without a prior unmap. One replaced owner must not retain
+ // another owner's mapping. Keep failed stores and stale requester pins.
+ for stale_state in [Mapped,Retired] {
+    t.peer_mappings=(1..=4).map(new).collect();
+    for m in t.peer_mappings.iter_mut().flatten(){m.state=Mapped;}
+    let stale=t.peer_mappings[0].as_mut().unwrap();
+    stale.pin=Some(Pin{gpu:3});
+    stale.owner_session=0;
+    stale.state=stale_state;
+    t.peer_mappings[3].as_mut().unwrap().requester_session=0;
+    CLEARS.store(0,SeqCst);
+    RELEASES.store(0,SeqCst);
+    ROOT_BUSY.store(true,SeqCst);t.retry();
+    ROOT_BUSY.store(false,SeqCst);
+    t.tlb_rollback_pending=true;t.retry();t.tlb_rollback_pending=false;
+    t.peer_mappings[1].as_mut().unwrap().owner=1;t.retry();
+    t.peer_mappings[1].as_mut().unwrap().owner=2;
+    assert_eq!(CLEARS.load(SeqCst),0);
+    PENDING.store(2,SeqCst);t.retry();
+    assert!(t.peer_retry_pending);
+    assert_eq!(RELEASES.load(SeqCst),0);
+    PENDING.store(0,SeqCst);BLOCK.store(2,SeqCst);t.retry();
+    assert_eq!(RELEASES.load(SeqCst),0);
+    BLOCK.store(0,SeqCst);t.retry();t.retry();
+    assert_eq!(CLEARS.load(SeqCst),2);
+    assert_eq!(RELEASES.load(SeqCst),1);
+    assert!(t.peer_mappings[0].as_ref().unwrap().state==stale_state);
+    assert!(t.peer_mappings[1].is_none());
+    assert!(t.peer_mappings[2].as_ref().unwrap().state==Uncleared);
+    assert!(t.peer_mappings[3].as_ref().unwrap().state==Mapped);
+ }
 }
 """)
-print('publication under endpoint gate and 1025 drained slot reuses PASS')
+print('publication under endpoint gate, 1025 drained slot reuses and mixed-owner detach PASS')
 
 check(r"""
 use std::{ptr, sync::atomic::{AtomicBool,AtomicUsize,Ordering::SeqCst}};

@@ -125,7 +125,12 @@ fence resets this separate budget. A lost acknowledgement after submission
 blocks further peer invalidates until firmware replacement. A new mapping
 also attempts reclamation.
 A stale owner does not prevent another owner's retired leases from
-draining on the same requester.
+draining on the same requester. After the page directory is detached
+and no RM users remain, a stale owner can still keep the tree pinned.
+The driver clears the remaining peer entries for current owners and
+checks each lease before releasing its backing. A failed page-table
+clear keeps that lease pinned. The stale owner's backing stays pinned
+with the tree.
 
 If individual channel cleanup is incomplete, a new lease generation
 requires both an explicit successful bulk client FREE acknowledgement

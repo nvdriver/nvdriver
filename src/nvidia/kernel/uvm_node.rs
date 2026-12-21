@@ -487,6 +487,15 @@ fn peer_read_drain(
 }
 
 impl SysmemPageTree {
+    // RM and UVM keep the cookie set stable. Check before any individual
+    // release so a duplicate cannot leave a dangling cookie on the tree.
+    fn distinct_peer_cookies(&self) -> bool {
+        let limit = if native_bar1_enabled() { 1024 } else { 10 };
+        self.peer_mappings.iter().flatten().enumerate().all(|(i, m)| {
+            i < limit && !self.peer_mappings.iter().flatten().take(i).any(|p| p.owner == m.owner)
+        })
+    }
+
     fn destroy_detached(&mut self, pools: &mut SemaphorePoolTable) -> bool {
         if let Err(blocker) = self.detached_drain() {
             self.peer_retry_pending |= blocker == PeerBlocker::TimedRetry;
@@ -497,12 +506,9 @@ impl SysmemPageTree {
             if !unsafe { nv_rs_peer_retire_begin(first.owner) } {
                 return false;
             }
-            // The gate is held for the complete batch. Never partially free a
-            // detached root if a second lease or endpoint became invalid.
-            let valid = leases.enumerate().all(|(i, m)| {
-                i < (if native_bar1_enabled() {1023} else {9}) && !self.peer_mappings.iter().flatten().take(i + 1).any(|p| p.owner == m.owner)
-                    && unsafe { nv_rs_peer_drainable(m.owner) }
-            });
+            // SAFETY: the first cookie holds the gate. RM and UVM keep
+            // every remaining cookie alive until the whole batch is checked.
+            let valid = leases.all(|m| unsafe { nv_rs_peer_drainable(m.owner) });
             if !valid {
                 unsafe { nv_rs_peer_retire_end() };
                 return false;
@@ -1522,6 +1528,40 @@ impl SysmemPageTree {
         self.retry_detached_invalidation(pools, invalidate)
     }
 
+    // Only after UNSET and root retirement. A stale owner can keep this
+    // root forever. Clear the other owners' remaining PTEs so their leases
+    // can use the regular per-cookie drain without destroying the root.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn retire_detached_peers(&mut self) {
+        use crate::gsp_route::peer_session;
+        if self.vid_lost || self.quarantine_unset_pending || !native_bar1_enabled() {
+            return;
+        }
+        let stale = self.peer_mappings.iter().flatten().any(|m| {
+            m.pin.as_ref().is_some_and(|pin| peer_session(pin.gpu) != m.owner_session)
+        });
+        if !stale || !crate::gsp_route::peer_space_idle(self.gpu_id, self.rm_space_id)
+            || rm_root_in_use(self.rm_space_id, self.gpu_id, self.root_phys, !self.root_vid()) {
+            return;
+        }
+        let session = peer_session(self.gpu_id);
+        for index in 0..self.peer_mappings.len() {
+            let Some(m) = &self.peer_mappings.as_slice()[index] else { continue };
+            if m.state != PeerLeaseState::Mapped || session != m.requester_session
+                || m.pin.as_ref().is_none_or(|pin| peer_session(pin.gpu) != m.owner_session)
+                // SAFETY: RM and UVM keep the cookie alive through this pass.
+                || !unsafe { nv_rs_peer_dma_drainable(m.owner) } {
+                continue;
+            }
+            let cleared = self.clear_inbound_ptes(index);
+            if let Some(m) = self.peer_mappings.as_mut_slice()[index].as_mut() {
+                m.state = if cleared { PeerLeaseState::Retired } else { PeerLeaseState::Uncleared };
+            }
+            if self.tlb_rollback_pending { break; }
+        }
+    }
+
     fn retry_detached_invalidation(
         &mut self,
         pools: &mut SemaphorePoolTable,
@@ -1531,10 +1571,12 @@ impl SysmemPageTree {
         if gpu_dma_retained(self.gpu_id) {
             return Err(status::BUSY_RETRY);
         }
-        // The root may be retained by a stale peer. Reclaim already
-        // unmapped leases independently before the all-or-nothing teardown.
+        if !self.peer_mappings.is_empty() && !self.distinct_peer_cookies() {
+            return Err(status::BUSY_RETRY);
+        }
         #[cfg(not(nv_rs_edu_guest))]
-        if !self.tlb_rollback_pending {
+        if !self.tlb_rollback_pending && self.peer_mappings.iter().any(Option::is_some) {
+            self.retire_detached_peers();
             self.peer_retry_pending = self.reclaim_retired();
             // The full drain would retry the same blocked lease immediately.
             if self.has_retired_leases() {
