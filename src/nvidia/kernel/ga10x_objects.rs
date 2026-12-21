@@ -1910,6 +1910,8 @@ pub(crate) fn channel_alloc(
     // events GSP-RM sent before this allocation returned were of the ChID's earlier channel
     g.xid_channel_allocated(chid);
     g.purge_rc_notify(chid, inst);
+    // the RCs queued before this channel existed reach no TSG it joins (`alloc_seq` only grows)
+    g.limit_rc_notify_members(g.objs.next_chan_seq.saturating_sub(1));
     if user.len() >= l.cid + 4 {
         fw::wr32(user, l.cid, chid).map_err(e)?;
     }
@@ -2954,10 +2956,25 @@ fn set_error_notifier_with(
         each_in_tsg,
         fw::ROBUST_CHANNEL_GR_EXCEPTION,
         engine,
+        &mut TsgMembers::ALL,
         sample_time,
         write_slot,
         on_write,
     )
+}
+
+/// Which TSG members [`write_error_notifiers`] still writes: those with `alloc_seq` above `done` (an earlier pass of
+/// the same RC already wrote and notified the others) and at most `limit` (a channel allocated later joined after
+/// the RC). It advances `done` past each member it finished, so a retry resumes at the member whose write failed.
+#[derive(Clone, Copy)]
+pub(crate) struct TsgMembers {
+    pub done: u64,
+    pub limit: u64,
+}
+
+impl TsgMembers {
+    /// Every live member, as one call of the control does.
+    pub(crate) const ALL: Self = Self { done: 0, limit: u64::MAX };
 }
 
 /// `krcErrorSetNotifier_IMPL` on channel `c`: slot 0 of the error notifier of the channel, or of every live member
@@ -2971,6 +2988,7 @@ fn write_error_notifiers(
     each_in_tsg: bool,
     except_type: u32,
     engine: u32,
+    members: &mut TsgMembers,
     mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
     mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
@@ -2984,9 +3002,9 @@ fn write_error_notifiers(
     if each_in_tsg && ch_tsg != 0 {
         // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
         // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
-        let mut prev_seq = 0u64;
         let mut notify_err = 0u32;
         loop {
+            let prev_seq = members.done;
             let mut next: Option<(u64, usize)> = None;
             for i in 0..g.objs.chan_end {
                 let member = &g.objs.chan[i];
@@ -2995,6 +3013,7 @@ fn write_error_notifiers(
                     && member.client == ch_client
                     && member.tsg == ch_tsg
                     && member.alloc_seq > prev_seq
+                    && member.alloc_seq <= members.limit
                     && next.is_none_or(|(best_seq, _)| member.alloc_seq < best_seq)
                 {
                     next = Some((member.alloc_seq, i));
@@ -3017,7 +3036,8 @@ fn write_error_notifiers(
                     notify_err = notify_st;
                 }
             }
-            prev_seq = seq;
+            // written and its listeners notified: a retry of the same record resumes after it
+            members.done = seq;
         }
         notify_err
     } else {
@@ -3061,10 +3081,12 @@ pub(crate) fn set_error_notifier(
 /// hold is `NV_ERR_INVALID_CHANNEL`, as stock, and nothing is written. A VF record is not CPU-RM's. `on_write` gets
 /// the channel's client with the error context DMA it wakes. `ST_BUSY_RETRY` when a notifier write found the memory
 /// busy (an overlapping DMA unmap, `nv_rs_rmapi_os_kernel_write`), whatever else failed: the caller applies the
-/// whole record again later, which writes the same record with a new timestamp.
+/// record again later. For a TSG-scope record, `rc.tsg_done` then names the members already written and notified,
+/// and the retry resumes after them, so no listener is notified twice for one RC; `rc.tsg_limit` keeps out members
+/// allocated after the record was queued.
 pub(crate) fn rc_set_error_notifier(
     g: &mut Ga10xGpu,
-    rc: &crate::ga10x_gsp::RcNotify,
+    rc: &mut crate::ga10x_gsp::RcNotify,
     mut on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
 ) -> u32 {
     /// `RC_NOTIFIER_SCOPE_TSG` (`RC_NOTIFIER_SCOPE_CHANNEL` is 0).
@@ -3083,12 +3105,17 @@ pub(crate) fn rc_set_error_notifier(
     // every channel `write_error_notifiers` writes is of this one's client (a TSG's members are)
     let client = g.objs.chan[c].client;
     let mut busy = false;
+    let mut members = TsgMembers {
+        done: rc.tsg_done,
+        limit: rc.tsg_limit,
+    };
     let st = write_error_notifiers(
         g,
         c,
         rc.scope == RC_NOTIFIER_SCOPE_TSG,
         rc.except_type,
         rc.engine,
+        &mut members,
         ptimer,
         |g, ch, rec| {
             let st = write_error_notifier_slot0(g, ch, rec);
@@ -3097,6 +3124,7 @@ pub(crate) fn rc_set_error_notifier(
         },
         |g, err_ctxdma, err_ctxdma_id| on_write(g, client, err_ctxdma, err_ctxdma_id),
     );
+    rc.tsg_done = members.done;
     if busy { ST_BUSY_RETRY } else { st }
 }
 
@@ -4261,6 +4289,73 @@ mod tests {
                 // a system-memory instance block is none of nvidia_rs's channels
                 assert_eq!(g.objs.rc_channel(&by_inst(0x7_0000_2000, 2)), None);
                 assert_eq!(g.objs.rc_channel(&by_inst(0, 0)), None);
+            });
+        });
+    }
+
+    /// A TSG-scope RC retried after a busy write resumes at the member that failed: the members already written are
+    /// neither written nor notified again, and a channel allocated after the record was queued is not reached.
+    #[test]
+    fn a_retried_tsg_record_resumes_after_its_finished_members() {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                let client = 0xc1d0_0001;
+                let tsg = 0xa06c_0001;
+                g.objs.tsg[0].client = client;
+                g.objs.tsg[0].handle = tsg;
+                g.objs.tsg[0].engine = 1;
+                g.objs.note_tsg_used(0);
+                // A and B were members when the RC was queued (limit 2); C joined afterwards
+                for (slot, handle, err_ctxdma, alloc_seq) in [
+                    (0usize, 0xc36f_0001u32, 0x2001u32, 1u64),
+                    (1, 0xc36f_0002, 0x2002, 2),
+                    (2, 0xc36f_0003, 0x2003, 3),
+                ] {
+                    let ch = &mut g.objs.chan[slot];
+                    ch.client = client;
+                    ch.handle = handle;
+                    ch.parent = tsg;
+                    ch.tsg = tsg;
+                    ch.err_mem = 0x3000 + slot as u32;
+                    ch.err_ctxdma = err_ctxdma;
+                    ch.err_size = 64;
+                    ch.alloc_seq = alloc_seq;
+                    g.objs.note_chan_used(slot);
+                }
+                let mut members = TsgMembers { done: 0, limit: 2 };
+                let mut written = std::vec::Vec::new();
+                let mut notified = std::vec::Vec::new();
+                let mut busy_b = true;
+                let mut pass = |g: &mut Ga10xGpu, members: &mut TsgMembers| {
+                    write_error_notifiers(
+                        g,
+                        0,
+                        true,
+                        fw::ROBUST_CHANNEL_GR_EXCEPTION,
+                        1,
+                        members,
+                        |_| 1,
+                        |_, ch, _| {
+                            if ch.handle == 0xc36f_0002 && busy_b {
+                                busy_b = false;
+                                return ST_BUSY_RETRY;
+                            }
+                            written.push(ch.handle);
+                            0
+                        },
+                        |_, ctxdma, _| {
+                            notified.push(ctxdma);
+                            0
+                        },
+                    )
+                };
+                assert_eq!(pass(g, &mut members), ST_BUSY_RETRY);
+                assert_eq!(members.done, 1);
+                assert_eq!(pass(g, &mut members), 0);
+                assert_eq!(members.done, 2);
+                assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002]);
+                assert_eq!(notified, std::vec![0x2001, 0x2002]);
             });
         });
     }

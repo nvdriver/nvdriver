@@ -2089,6 +2089,23 @@ impl Ga10xGpu {
         }
     }
 
+    /// Keeps the record [`Self::peek_rc_notify`] returned queued with its progress (`Ga10xGsp::keep_rc_notify`).
+    pub(crate) fn keep_rc_notify(&mut self, rc: crate::ga10x_gsp::RcNotify) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).keep_rc_notify(rc) };
+        }
+    }
+
+    /// A channel was allocated with `alloc_seq` `last + 1`: the queued RCs reach no TSG member allocated from now on
+    /// (`Ga10xGsp::limit_rc_notify_members`).
+    pub(crate) fn limit_rc_notify_members(&mut self, last: u64) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).limit_rc_notify_members(last) };
+        }
+    }
+
     /// Drops the record [`Self::peek_rc_notify`] returned.
     pub(crate) fn pop_rc_notify(&mut self) {
         if !self.gsp.is_null() {

@@ -135,18 +135,20 @@ fn post_os_file_data(
 
 /// `_kgspRpcRCTriggered` (615.71.09+): CPU-RM writes the error notifier of each queued RC's channel and wakes the
 /// events of its error context DMA, oldest first. A record whose write found the notifier memory busy stays at the
-/// head for a later pass; any other status completes it (traced: the record names no channel nvidia_rs holds, or a
-/// listener could not be woken after the write).
+/// head for a later pass, with the TSG members it finished (they are not written or notified again); any other status
+/// completes it (traced: the record names no channel nvidia_rs holds, or a listener could not be woken after the
+/// write). Records stay in order: a later RC of the same channel must not be overwritten by an earlier one.
 fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
     gpu: u32,
     classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
 ) {
-    while let Some(rc) = g.peek_rc_notify() {
-        let st = objs::rc_set_error_notifier(g, &rc, |g, client, err_ctxdma, err_ctxdma_id| {
+    while let Some(mut rc) = g.peek_rc_notify() {
+        let st = objs::rc_set_error_notifier(g, &mut rc, |g, client, err_ctxdma, err_ctxdma_id| {
             notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
         });
         if st == ST_BUSY_RETRY {
+            g.keep_rc_notify(rc);
             schedule_events_later();
             return;
         }

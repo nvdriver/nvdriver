@@ -757,6 +757,12 @@ pub(crate) struct RcNotify {
     pub info_type: u32,
     pub instblk: u64,
     pub instblk_aperture: u32,
+    /// TSG scope: the members up to this `alloc_seq` are written and notified (an earlier pass that a busy write
+    /// stopped); the next pass resumes after them.
+    pub tsg_done: u64,
+    /// TSG scope: the highest `alloc_seq` a member may have, the last channel allocated before the record was queued
+    /// (`u64::MAX` until a channel is allocated after it).
+    pub tsg_limit: u64,
 }
 
 impl RcNotify {
@@ -2769,6 +2775,8 @@ impl Ga10xGsp {
                         info_type,
                         instblk: rc.instblk_addr.unwrap_or(0),
                         instblk_aperture: rc.instblk_aperture.unwrap_or(0),
+                        tsg_done: 0,
+                        tsg_limit: u64::MAX,
                     });
                 }
             }
@@ -2957,6 +2965,24 @@ impl Ga10xGsp {
             .as_slice()
             .get(self.rc_notify_head)
             .copied()
+    }
+
+    /// Stores the progress of a record [`Self::peek_rc_notify`] returned and leaves it queued ([`RcNotify::tsg_done`]).
+    pub(crate) fn keep_rc_notify(&mut self, rc: RcNotify) {
+        let head = self.rc_notify_head;
+        if let Some(slot) = self.rc_notify.0.as_mut_slice().get_mut(head) {
+            *slot = rc;
+        }
+    }
+
+    /// A channel was allocated with `alloc_seq` `last + 1`: no RC queued before it reaches it as a TSG member.
+    pub(crate) fn limit_rc_notify_members(&mut self, last: u64) {
+        let head = self.rc_notify_head;
+        if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
+            for rc in waiting {
+                rc.tsg_limit = rc.tsg_limit.min(last);
+            }
+        }
     }
 
     /// Drops the record [`Self::peek_rc_notify`] returned. A queue whose records are all taken is emptied, so
