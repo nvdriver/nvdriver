@@ -18,7 +18,7 @@ use nv_rs_core::{
         nvdec_hs_run::{self as flcn, GpuFlags},
         registers::RegisterIo,
         rom, rom_validate,
-        vbios_devinit::{self, GV100_DEVINIT_PROM_BYTES},
+        vbios_devinit::{self, PascalDevinitChip, GV100_DEVINIT_PROM_BYTES},
     },
 };
 
@@ -27,7 +27,7 @@ use crate::{
     dma::LinuxDma,
     firmware_pack::LoadedPack,
     gpu::LockedGpuRegisters,
-    rom_acquire::{AcpiRomReadError, read_acpi_rom_chunk},
+    rom_acquire::{read_acpi_rom_chunk, AcpiRomReadError},
 };
 
 unsafe extern "C" {
@@ -662,12 +662,15 @@ fn run_gp104_devinit(
         guard,
         monotonic_timeout: true,
     };
-    io.guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
+    io.guard
+        .devinit_progress()
+        .set(DevinitProgress::LaunchIncomplete);
     // The chip was validated against PMC_BOOT_0 by gp104_runtime_vram before any
-    // chip-specific register is programmed; GP107 takes its own pre-Devinit sequence.
-    let prepared = match chip {
-        PascalDevinitChip::Gp107 => vbios_devinit::gp107_prepare_devinit(&mut io),
-        PascalDevinitChip::Gp104 => vbios_devinit::gp104_prepare_devinit(&mut io, false),
+    // chip-specific register is programmed; GP107/GP108 take their stock sequence.
+    let prepared = if chip.uses_gp107_sequence() {
+        vbios_devinit::gp107_prepare_devinit(&mut io)
+    } else {
+        vbios_devinit::gp104_prepare_devinit(&mut io, false)
     };
     if prepared.is_err() {
         return Err(-5);
@@ -701,7 +704,9 @@ fn run_gp104_devinit(
     let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
     unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
     if !halted {
-        io.guard.devinit_progress().set(DevinitProgress::DmaRetained);
+        io.guard
+            .devinit_progress()
+            .set(DevinitProgress::DmaRetained);
         return Err(-5);
     }
 
@@ -941,7 +946,14 @@ fn gp104_cold_post(
             code_dma.as_ref().ok_or(-5)?.1.address,
             data_dma.as_ref().ok_or(-5)?.1.address,
         );
-        run_gp104_devinit(guard, &pack, workspace, scratch.as_mut_slice(), &descriptor, chip)
+        run_gp104_devinit(
+            guard,
+            &pack,
+            workspace,
+            scratch.as_mut_slice(),
+            &descriptor,
+            chip,
+        )
     })();
     if guard.devinit_progress().get() != DevinitProgress::DmaRetained {
         for (backing, mapping) in [data_dma, code_dma].into_iter().flatten() {
@@ -958,48 +970,8 @@ fn gp104_cold_post(
     Err(-5)
 }
 
-/// Pre-Devinit sequence selected for a cold-POST board.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PascalDevinitChip {
-    Gp104,
-    Gp107,
-}
-
-/// Expected chip for an admitted cold-POST device, cross-checked with `PMC_BOOT_0`
-/// (arch 0x134 GP104, 0x137 GP107). `None` for an unreadable, faulting or conflicting
-/// identity, so no chip-specific register is written on a guess.
-fn pascal_devinit_chip(device: u16, boot0: Option<u32>) -> Option<PascalDevinitChip> {
-    let boot0 = boot0.filter(|&v| v != u32::MAX && v >> 20 != 0xbad)?;
-    let (chip, arch) = match device {
-        0x1cb3 => (PascalDevinitChip::Gp107, 0x137),
-        0x1bb3 | 0x1b81 => (PascalDevinitChip::Gp104, 0x134),
-        _ => return None,
-    };
-    ((boot0 >> 20) & 0x1ff == arch).then_some(chip)
-}
-
 #[cfg(test)]
-mod pascal_devinit_chip_tests {
-    use super::{pascal_devinit_chip, PascalDevinitChip};
-
-    #[test]
-    fn chip_follows_the_admitted_device_and_boot0() {
-        // Quadro P400 PMC_BOOT_0 0x137000a1, GTX 1070 0x134000a1.
-        assert_eq!(pascal_devinit_chip(0x1cb3, Some(0x1370_00a1)), Some(PascalDevinitChip::Gp107));
-        assert_eq!(pascal_devinit_chip(0x1b81, Some(0x1340_00a1)), Some(PascalDevinitChip::Gp104));
-        assert_eq!(pascal_devinit_chip(0x1bb3, Some(0x1340_00a1)), Some(PascalDevinitChip::Gp104));
-    }
-
-    #[test]
-    fn unreadable_or_conflicting_identity_is_refused() {
-        assert_eq!(pascal_devinit_chip(0x1cb3, None), None);
-        assert_eq!(pascal_devinit_chip(0x1cb3, Some(u32::MAX)), None);
-        assert_eq!(pascal_devinit_chip(0x1cb3, Some(0xbadf_1002)), None);
-        assert_eq!(pascal_devinit_chip(0x1cb3, Some(0x1340_00a1)), None);
-        assert_eq!(pascal_devinit_chip(0x1b81, Some(0x1370_00a1)), None);
-        assert_eq!(pascal_devinit_chip(0x1234, Some(0x1370_00a1)), None);
-    }
-
+mod rom_capture_tests {
     #[test]
     fn prom_with_aa55_signature_reads_bar0_without_calling_acpi() {
         use super::{capture_rom_prom_or_acpi, rom, GV100_DEVINIT_PROM_BYTES};
@@ -1030,13 +1002,7 @@ mod pascal_devinit_chip_tests {
         );
     }
 
-    fn write_pci_rom_header(
-        rom: &mut [u8],
-        off: usize,
-        blocks: u16,
-        code_type: u8,
-        last: bool,
-    ) {
+    fn write_pci_rom_header(rom: &mut [u8], off: usize, blocks: u16, code_type: u8, last: bool) {
         rom[off..off + 2].copy_from_slice(&0xaa55u16.to_le_bytes());
         rom[off + 0x18..off + 0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
         let pcir = off + 0x40;
@@ -1361,8 +1327,9 @@ mod pascal_devinit_chip_tests {
         .expect("multi-image NPDE ACPI _ROM capture must succeed");
         assert!(from_acpi);
         assert!(captured.from_acpi());
-        let parsed = vbios_devinit::parse_devinit_from_acpi_rom(captured.as_slice())
-            .expect("captured NPDE multi-image ACPI ROM must parse with parse_devinit_from_acpi_rom");
+        let parsed = vbios_devinit::parse_devinit_from_acpi_rom(captured.as_slice()).expect(
+            "captured NPDE multi-image ACPI ROM must parse with parse_devinit_from_acpi_rom",
+        );
         assert_eq!(parsed.ucode_rom_offset, 0x2230);
         assert_eq!(parsed.tables_rom_off, 0x2400);
         assert_eq!(parsed.scripts_rom_off, 0x2440);
@@ -1380,19 +1347,42 @@ mod pascal_devinit_chip_tests {
 pub(crate) fn gp104_runtime_vram(
     guard: &mut LockedGpuRegisters,
     device: u16,
+    allow_unverified: bool,
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
     const TESLA_P4: u16 = 0x1bb3;
     const GTX_1070: u16 = 0x1b81;
     // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
     const QUADRO_P400: u16 = 0x1cb3;
-    if !matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400) {
+    if vbios_devinit::is_gtx_1080(device) {
         return Ok(None);
+    }
+    let verified_device = matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400);
+    if !allow_unverified && !verified_device {
+        return Ok(None);
+    }
+    let progress = guard.devinit_progress().get();
+    let mut prechecked_posted = None;
+    if allow_unverified
+        && !verified_device
+        && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle)
+    {
+        // Use PR #1788's posted-marker leg; its additional scratch-bit gate is absent here.
+        match vbios_devinit::gp104_posted(guard) {
+            Some(false) => prechecked_posted = Some(false),
+            Some(true) | None => return Ok(None),
+        }
     }
     // Bind the chip-specific Devinit preparation to the device that admitted this path:
     // refuse before programming anything when PMC_BOOT_0 cannot be read or disagrees.
-    let chip = pascal_devinit_chip(device, guard.read(0x0).ok()).ok_or(-5)?;
-    let progress = guard.devinit_progress().get();
+    let chip = PascalDevinitChip::from_boot0(guard.read(0x0).ok()).ok_or(-5)?;
+    if verified_device && !chip.matches_verified_device(device) {
+        return Err(-5);
+    }
+    if !vbios_devinit::cold_post_admitted(device, chip, allow_unverified) {
+        // #545 reports cold GP102 and GTX 1080 legacy-path failures; #545/#1580 own those boards.
+        return Ok(None);
+    }
     if progress == DevinitProgress::DmaRetained {
         return Err(-5);
     }
@@ -1410,7 +1400,7 @@ pub(crate) fn gp104_runtime_vram(
             return Ok(Some(bytes));
         }
     }
-    let posted = match vbios_devinit::gp104_posted(guard) {
+    let posted = match prechecked_posted.or_else(|| vbios_devinit::gp104_posted(guard)) {
         Some(posted) => posted,
         // An unreadable completion marker is not evidence of a cold board: on a P400 that this
         // driver has not touched yet, fall back to the plain geometry probe (the pre-cold-POST
@@ -1432,5 +1422,11 @@ pub(crate) fn gp104_runtime_vram(
     } else {
         reconcile_gp104_bus(guard)?;
     }
-    vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
+    vbios_devinit::gp104_posted_vram_bytes(guard)
+        .map(Some)
+        .ok_or(-5)
 }
+
+#[cfg(test)]
+#[path = "devinit_bringup_tests.rs"]
+mod runtime_vram_tests;
