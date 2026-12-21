@@ -300,6 +300,7 @@ impl Engine for RecordingEngine {
         if self.can_recover_retained_gr {
             self.retained_gr_pdbs.clear();
             self.quarantined_groups.clear();
+            self.rm_active_groups.clear();
         }
     }
     fn map_default_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
@@ -8283,4 +8284,63 @@ fn sibling_without_own_gr_object_retains_shared_rm_gr_binding_until_group_or_cha
         .classes
         .channels
         .channel_instance_needs_rm_gr_binding(GPU, gid, info_b.id, info_b.instance.address));
+}
+
+#[test]
+fn first_rm_gr_alloc_snapshots_had_rm_gr_ctx_after_retained_cleanup() {
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    let dev2 = 0x5c00_7100;
+    let tsg = 0x5c00_7101;
+    let ch_a = 0x5c00_7102;
+    let ch_b = 0x5c00_7103;
+    let obj_a = 0x5c00_7104;
+    let client2 = world.root(0x5555);
+    world.client = client2;
+    world.who.owner = 0x5555;
+    let mut dev_params = [0u8; 56];
+    put(&mut dev_params, 4, client2);
+    assert_eq!(world.alloc(client2, dev2, 0x80, &dev_params).0, 0);
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client2);
+    assert_eq!(world.alloc(dev2, USERD, memory::CLASS_VIDEO, &video).0, 0);
+    assert_eq!(
+        world
+            .alloc(dev2, tsg, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg, ch_a, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg, ch_b, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
+    );
+    let gid = world.node.classes.channels.group(client2, tsg).unwrap().id;
+    let ch_b_id = world
+        .node
+        .classes
+        .channels
+        .channel(client2, ch_b)
+        .unwrap()
+        .id;
+    // Simulate a previously release-requested retained RM GR context for `gid` that
+    // `retry_retained_rm_gr_ctxs` releases cleanly right before primary alloc runs.
+    // Failing sibling `ch_b`'s bind must roll back and release the newly created GR context.
+    world.engine.rm_active_groups.push(gid);
+    world.engine.can_recover_retained_gr = true;
+    world.engine.fail_gr_alloc_channel = Some(ch_b_id);
+    assert_ne!(world.alloc(ch_a, obj_a, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    world.engine.fail_gr_alloc_channel = None;
+    assert!(world.engine.rm_bound_channels.is_empty());
+    assert!(
+        !world.engine.rm_active_groups.contains(&gid),
+        "failed first RM GR alloc after retained cleanup leaked newly created RM GR context"
+    );
 }

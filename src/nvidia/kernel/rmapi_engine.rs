@@ -7434,9 +7434,11 @@ impl LiveEngine {
 
     #[inline]
     pub fn has_pending_gr_evict_for_instance(&self, instance_addr: u64) -> bool {
+        // Any retained binding on an inactive/parked engine came from unconfirmed
+        // deactivation quiescence and must still block UVM channel detach.
         self.bound_gr_instances
             .iter()
-            .any(|b| b.instance_addr == instance_addr && b.evict_pending)
+            .any(|b| b.instance_addr == instance_addr && (b.evict_pending || !self.active))
     }
 
     #[inline]
@@ -7793,7 +7795,11 @@ impl LiveEngine {
             has_surviving_gr(b, gpu_id)
                 && (b.pde3 == 0
                     || mappings.iter().any(|m| {
-                        m.group_id == group_id && m.pde3 == b.pde3 && !m.rollback_unmap_pending
+                        m.group_id == group_id
+                            && m.pde3 == b.pde3
+                            && m.main_sz != 0
+                            && !m.rollback_unmap_pending
+                            && !m.live_repair_pending
                     }))
         };
         let is_wfi_done = |b: &BoundGrInstance, gpu_id: u32, mappings: &[TsgGrMapping]| -> bool {
@@ -7803,9 +7809,13 @@ impl LiveEngine {
                 b.wfi_cleared
             }
         };
-        let waiting_for_rollback_unmap =
+        let has_live_join_recovery = self.tsg_gr_ctxs.iter().any(|s| {
+            s.active && !s.release_requested && s.join_recovery_pending && s.group_id == group_id
+        });
+        let waiting_for_mapping_recovery =
             |b: &BoundGrInstance, gpu_id: u32, mappings: &[TsgGrMapping]| -> bool {
-                has_surviving_gr(b, gpu_id)
+                has_live_join_recovery
+                    && has_surviving_gr(b, gpu_id)
                     && !can_restore_wfi(b, gpu_id, mappings)
                     && b.wfi_cleared
                     && !b.wfi_may_be_torn
@@ -7856,7 +7866,11 @@ impl LiveEngine {
             return !self.bound_gr_instances.iter().any(|b| {
                 b.group_id == group_id
                     && b.evict_pending
-                    && !waiting_for_rollback_unmap(b, self.gpu_id, self.tsg_gr_mappings.as_slice())
+                    && !waiting_for_mapping_recovery(
+                        b,
+                        self.gpu_id,
+                        self.tsg_gr_mappings.as_slice(),
+                    )
             });
         }
         let b_len = self.bound_gr_instances.len();
@@ -8000,8 +8014,72 @@ impl LiveEngine {
         !self.bound_gr_instances.iter().any(|b| {
             b.group_id == group_id
                 && b.evict_pending
-                && !waiting_for_rollback_unmap(b, self.gpu_id, self.tsg_gr_mappings.as_slice())
+                && !waiting_for_mapping_recovery(b, self.gpu_id, self.tsg_gr_mappings.as_slice())
         })
+    }
+
+    /// Re-establishes the 3 global circular buffers and MAIN context mapping for `pde3`,
+    /// clears matching `failed_pte_restores`, retries unresolved PT detaches, and flushes
+    /// any pending invalidation. Returns `(repaired_ok, touched_or_unconfirmed)`.
+    #[inline(never)]
+    fn repair_tsg_gr_mapping_in_pde3(
+        &mut self,
+        pde3: u64,
+        ctx_va: u64,
+        ctx_vram: u64,
+        main_sz: u64,
+        globals: &[(u64, u64, u64); 3],
+    ) -> (bool, bool) {
+        use nv_rs_core::uvm::{mmu_v2, va_space::Protection};
+
+        self.last_map_unconfirmed = false;
+        self.last_map_touched_ptes = false;
+        if self.uvm_map_global_ctx_in_pde3(pde3).is_err() {
+            return (false, self.last_map_unconfirmed || self.last_map_touched_ptes);
+        }
+        self.failed_pte_restores.retain_unordered(|r| {
+            if r.pdb != pde3 {
+                return true;
+            }
+            !globals.iter().any(|&(va, phys, sz)| {
+                phys != 0 && sz != 0 && (va..va + sz.div_ceil(0x1000) * 0x1000).contains(&r.va)
+            })
+        });
+        if main_sz != 0 && ctx_vram != 0 {
+            let pages = main_sz.div_ceil(mmu_v2::PAGE_4K);
+            self.last_map_unconfirmed = false;
+            self.last_map_touched_ptes = false;
+            let st = self.map_ptes_in_pdb(
+                pde3,
+                &[(ctx_va, pages)],
+                pages as usize,
+                false,
+                |_, page| {
+                    mmu_v2::make_pte_4k(
+                        ctx_vram + page * mmu_v2::PAGE_4K,
+                        true,
+                        Protection::ReadWriteAtomic,
+                        true,
+                    ) | mmu_v2::PTE_PRIVILEGE_TRUE
+                },
+            );
+            if st != status::OK {
+                return (false, true);
+            }
+            let main_end = ctx_va + pages * mmu_v2::PAGE_4K;
+            self.failed_pte_restores
+                .retain_unordered(|r| !(r.pdb == pde3 && (ctx_va..main_end).contains(&r.va)));
+        }
+        self.retry_unresolved_pt_detaches_for_pdb(pde3);
+        if self.has_pending_unmap_invalidation_for(pde3) {
+            if self.flush_bus_checked().is_ok() && self.flush_tlb_checked(pde3).is_ok() {
+                let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+            } else {
+                return (false, true);
+            }
+        }
+        self.release_empty_pte_restore_capacity();
+        (true, true)
     }
 
     #[inline(never)]
@@ -8010,8 +8088,6 @@ impl LiveEngine {
         group_id: u32,
         channels: Option<&dyn RunlistOwner>,
     ) -> bool {
-        use nv_rs_core::uvm::{mmu_v2, va_space::Protection};
-
         let Some(slot_idx) = self
             .tsg_gr_ctxs
             .iter()
@@ -8079,60 +8155,104 @@ impl LiveEngine {
                     continue;
                 }
                 self.tsg_gr_mappings.as_mut_slice()[i].rollback_unmap_pending = false;
+                self.tsg_gr_mappings.as_mut_slice()[i].live_repair_pending = false;
             } else if entry.live_repair_pending {
-                if self.uvm_map_global_ctx_in_pde3(entry.pde3).is_err() {
+                let (repaired, _) = self.repair_tsg_gr_mapping_in_pde3(
+                    entry.pde3,
+                    entry.ctx_va,
+                    ctx_vram,
+                    entry.main_sz,
+                    &globals,
+                );
+                if !repaired {
                     unconfirmed = true;
                     continue;
                 }
-                self.failed_pte_restores.retain_unordered(|r| {
-                    if r.pdb != entry.pde3 {
-                        return true;
-                    }
-                    !globals.iter().any(|&(va, phys, sz)| {
-                        phys != 0 && sz != 0 && (va..va + sz.div_ceil(0x1000) * 0x1000).contains(&r.va)
-                    })
-                });
-                if entry.main_sz != 0 && ctx_vram != 0 {
-                    let pages = entry.main_sz.div_ceil(mmu_v2::PAGE_4K);
-                    let st = self.map_ptes_in_pdb(
-                        entry.pde3,
-                        &[(entry.ctx_va, pages)],
-                        pages as usize,
-                        false,
-                        |_, page| {
-                            mmu_v2::make_pte_4k(
-                                ctx_vram + page * mmu_v2::PAGE_4K,
-                                true,
-                                Protection::ReadWriteAtomic,
-                                true,
-                            ) | mmu_v2::PTE_PRIVILEGE_TRUE
-                        },
-                    );
-                    if st != status::OK {
-                        unconfirmed = true;
-                        continue;
-                    }
-                    let main_end = entry.ctx_va + pages * mmu_v2::PAGE_4K;
-                    self.failed_pte_restores
-                        .retain_unordered(|r| !(r.pdb == entry.pde3 && (entry.ctx_va..main_end).contains(&r.va)));
-                }
-                self.retry_unresolved_pt_detaches_for_pdb(entry.pde3);
-                if self.has_pending_unmap_invalidation_for(entry.pde3) {
-                    if self.flush_bus_checked().is_ok() && self.flush_tlb_checked(entry.pde3).is_ok()
-                    {
-                        let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
-                    } else {
-                        unconfirmed = true;
-                        continue;
-                    }
-                }
-                self.release_empty_pte_restore_capacity();
                 self.tsg_gr_mappings.as_mut_slice()[i].live_repair_pending = false;
             }
         }
         self.tsg_gr_mappings.retain_unordered(|m| {
             m.main_sz != 0 || m.global_pending || m.rollback_unmap_pending || m.live_repair_pending
         });
+        // If any surviving RM-GR sibling still needs its distinct PDB mapping after rollback
+        // removed a failed install's mapping, re-establish MAIN + globals for that `pde3`
+        // before retrying WFI restore and CCSR re-enable.
+        if let Some(owner) = channels {
+            let main_sz = self.gr_ctx_sizes[0].size;
+            let ctx_va_opt = rm_gr_ctx_va(group_id, main_sz);
+            let b_len = self.bound_gr_instances.len();
+            for i in 0..b_len {
+                let b = self.bound_gr_instances.as_slice()[i];
+                if b.group_id != group_id
+                    || !b.evict_pending
+                    || b.pde3 == 0
+                    || !owner.channel_instance_needs_rm_gr_binding(
+                        self.gpu_id,
+                        group_id,
+                        b.channel,
+                        b.instance_addr,
+                    )
+                {
+                    continue;
+                }
+                let has_healthy = self.tsg_gr_mappings.iter().any(|m| {
+                    m.group_id == group_id
+                        && m.pde3 == b.pde3
+                        && m.main_sz != 0
+                        && !m.rollback_unmap_pending
+                        && !m.live_repair_pending
+                });
+                if has_healthy {
+                    continue;
+                }
+                let has_any_record = self
+                    .tsg_gr_mappings
+                    .iter()
+                    .any(|m| m.group_id == group_id && m.pde3 == b.pde3);
+                if has_any_record {
+                    // Pending rollback/repair entry still unresolved on this pass.
+                    unconfirmed = true;
+                    continue;
+                }
+                let Some(ctx_va) = ctx_va_opt else {
+                    unconfirmed = true;
+                    continue;
+                };
+                if ctx_vram == 0 || main_sz == 0 || !self.tsg_gr_mappings.reserve_one() {
+                    unconfirmed = true;
+                    continue;
+                }
+                let (repaired, touched) = self.repair_tsg_gr_mapping_in_pde3(
+                    b.pde3, ctx_va, ctx_vram, main_sz, &globals,
+                );
+                if repaired {
+                    self.upsert_tsg_gr_mapping(group_id, b.pde3, ctx_va, main_sz, true);
+                } else {
+                    if touched {
+                        self.upsert_tsg_gr_mapping_flags(
+                            group_id, b.pde3, ctx_va, main_sz, true, false, true,
+                        );
+                    }
+                    unconfirmed = true;
+                }
+            }
+        }
+        if self
+            .bound_gr_instances
+            .iter()
+            .any(|b| b.group_id == group_id && b.evict_pending)
+        {
+            if !self.try_evict_pending_gr_instances(group_id, channels) {
+                unconfirmed = true;
+            }
+            if self
+                .bound_gr_instances
+                .iter()
+                .any(|b| b.group_id == group_id && b.evict_pending)
+            {
+                unconfirmed = true;
+            }
+        }
         if unconfirmed {
             false
         } else {
@@ -26802,6 +26922,37 @@ mod tests {
             unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained_live, true) },
             ChannelStop::Stopped
         );
+        // Parked/inactive engine with a normal retained GR binding (`evict_pending == false`,
+        // preserved when deactivation cannot confirm quiescence) must ALSO return `Unconfirmed`.
+        unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            let _ = eng.bound_gr_instances.push(BoundGrInstance {
+                group_id: 97,
+                channel: ch2_info.id,
+                instance_addr: ch2_info.instance.address,
+                instance_aperture: ch2_info.instance.aperture,
+                pde3: 0,
+                evict_pending: false,
+                wfi_cleared: false,
+                wfi_restored: false,
+                wfi_may_be_torn: false,
+                disable_confirmed: false,
+            });
+            eng.active = false;
+        }
+        assert_eq!(
+            unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained_live, true) },
+            ChannelStop::Unconfirmed
+        );
+        unsafe {
+            let eng = &mut (*fixture.pool).engines[0];
+            eng.active = true;
+            eng.bound_gr_instances.retain_unordered(|b| b.group_id != 97);
+        }
+        assert_eq!(
+            unsafe { crate::rmapi_node::stop_channel_context_by_uvm_pin(retained_live, true) },
+            ChannelStop::Stopped
+        );
         unsafe { crate::rmapi_node::uvm_unpin_channel(retained_live) };
     }
 
@@ -27551,6 +27702,134 @@ mod tests {
             eng.gr_object_free(gpu_id, &obj_en);
             assert_eq!(eng.pramin_read32(inst_sib + 0x210), 0x4);
             assert_eq!(eng.pramin_read32(inst_sib + 0x214), 0);
+            assert!(eng.bound_gr_instances.is_empty());
+            assert!(eng.group_id_available(gpu_id, 4));
+
+            // (11) Round-13 checks:
+            //      (a) A mapping with `live_repair_pending == true` must be excluded from
+            //          `can_restore_wfi` so a surviving sibling stays disabled with cleared WFI
+            //          until global+MAIN repair completes;
+            //      (b) A distinct-PDB surviving sibling whose `TsgGrMapping` was unmapped by
+            //          rollback recovery must have its globals + MAIN re-established before
+            //          WFI restore and CCSR re-enable, staying disabled and `retire_unconfirmed`
+            //          while remap fails and settling cleanly once remap succeeds.
+            let pde3_sib = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            eng.pramin_zero(pde3_sib, 0x1000);
+            eng.pramin_write32(inst_sib + 0x200, (pde3_sib as u32) | 0xc00);
+            eng.pramin_write32(inst_sib + 0x204, (pde3_sib >> 32) as u32);
+            assert_eq!(eng.gr_object_alloc(gpu_id, &obj_en), status::OK);
+            let _ = eng.enable(gpu_id, obj_en.channel, obj_en.instance);
+            let _ = eng.enable(gpu_id, obj_sib.channel, obj_sib.instance);
+
+            // Fail WFI install + restore on distinct-PDB sibling B so `rollback_unmap_pending`
+            // is recorded alongside `BoundGrInstance { evict_pending: true, pde3: pde3_sib }`.
+            mock.with(|m| {
+                m.fail_write_phys = Some(inst_sib + 0x210);
+                m.fail_write_remaining = Some(2);
+            });
+            assert_ne!(eng.gr_object_alloc(gpu_id, &obj_sib), status::OK);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch11)), Ok(0));
+            assert!(eng.tsg_gr_mappings.iter().any(|m| {
+                m.group_id == 4 && m.pde3 == pde3_sib && m.rollback_unmap_pending
+            }));
+            mock.with(|m| {
+                m.fail_write_phys = None;
+                m.fail_write_remaining = None;
+            });
+            let owner_sib = SiblingGroupOwner {
+                group_live: true,
+                sib_addr: inst_sib,
+            };
+            // (11b-i) Clean recovery after rollback unmaps `pde3_sib`: surviving-sibling repair
+            //         re-establishes globals + MAIN in `pde3_sib`, restores WFI to `ctx_va` +
+            //         RAMFC bit, re-enables channel B, and settles `retire_unconfirmed`.
+            assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&owner_sib)));
+            assert_eq!(
+                eng.pramin_read32(inst_sib + 0x210),
+                ((ctx_va as u32) & !0xfff) | 0x4
+            );
+            assert_eq!(
+                eng.pramin_read32(inst_sib + 0x214),
+                ((ctx_va >> 32) as u32) & 0xff
+            );
+            assert_ne!(eng.pramin_read32(inst_sib + 0xac) & 0x1_0000, 0);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch11)), Ok(1));
+            assert!(eng.tsg_gr_mappings.iter().any(|m| {
+                m.group_id == 4
+                    && m.pde3 == pde3_sib
+                    && m.main_sz != 0
+                    && !m.rollback_unmap_pending
+                    && !m.live_repair_pending
+            }));
+
+            // (11b-ii) Simulate post-rollback state where `pde3_sib`'s mapping has been removed
+            //          while sibling B still needs its surviving RM GR binding, and fail the
+            //          follow-up remap write to `pde3_sib`: recovery MUST remain unconfirmed,
+            //          keep WFI cleared (`0x4/0`), and keep channel B disabled (`0`).
+            assert!(eng.disable_channel_checked(obj_sib.channel));
+            eng.pramin_write32(inst_sib + 0x210, 0x4);
+            eng.pramin_write32(inst_sib + 0x214, 0);
+            eng.pramin_write32(inst_sib + 0xac, 0);
+            eng.pramin_zero(pde3_sib, 0x1000);
+            eng.tsg_gr_mappings
+                .retain_unordered(|m| !(m.group_id == 4 && m.pde3 == pde3_sib));
+            for b in eng.bound_gr_instances.iter_mut() {
+                if b.channel == obj_sib.channel && b.instance_addr == inst_sib {
+                    b.evict_pending = true;
+                    b.wfi_cleared = true;
+                    b.wfi_restored = false;
+                    b.wfi_may_be_torn = false;
+                    b.disable_confirmed = true;
+                }
+            }
+            eng.mark_tsg_gr_ctx_retire_unconfirmed(4, false);
+            mock.with(|m| {
+                m.fail_write_phys = Some(pde3_sib);
+                m.fail_write_remaining = None;
+            });
+            assert!(eng.retry_quarantined_tsg_gr_ctxs(Some(&owner_sib)));
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch11)), Ok(0));
+            assert_eq!(eng.pramin_read32(inst_sib + 0x210), 0x4);
+            assert_eq!(eng.pramin_read32(inst_sib + 0x214), 0);
+            assert!(!eng.group_id_available(gpu_id, 4));
+
+            // (11a) Verify `live_repair_pending == true` is excluded from `can_restore_wfi`:
+            //       even with a recorded MAIN mapping, WFI stays cleared (`0x4/0`) and channel B
+            //       stays disabled (`0`) while global+MAIN repair fails.
+            let main_sz = eng.gr_ctx_sizes[0].size;
+            eng.upsert_tsg_gr_mapping_flags(4, pde3_sib, ctx_va, main_sz, true, false, true);
+            assert!(eng.retry_quarantined_tsg_gr_ctxs(Some(&owner_sib)));
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch11)), Ok(0));
+            assert_eq!(eng.pramin_read32(inst_sib + 0x210), 0x4);
+            assert_eq!(eng.pramin_read32(inst_sib + 0x214), 0);
+            assert!(!eng.group_id_available(gpu_id, 4));
+
+            // Clear PRAMIN write fault: recovery repairs `pde3_sib` globals + MAIN, restores WFI
+            // to `ctx_va` + RAMFC bit, re-enables channel B, and settles `retire_unconfirmed`.
+            mock.with(|m| {
+                m.fail_write_phys = None;
+                m.fail_write_remaining = None;
+            });
+            assert!(!eng.retry_quarantined_tsg_gr_ctxs(Some(&owner_sib)));
+            assert_eq!(
+                eng.pramin_read32(inst_sib + 0x210),
+                ((ctx_va as u32) & !0xfff) | 0x4
+            );
+            assert_eq!(
+                eng.pramin_read32(inst_sib + 0x214),
+                ((ctx_va >> 32) as u32) & 0xff
+            );
+            assert_ne!(eng.pramin_read32(inst_sib + 0xac) & 0x1_0000, 0);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch11)), Ok(1));
+            assert!(eng.tsg_gr_mappings.iter().any(|m| {
+                m.group_id == 4
+                    && m.pde3 == pde3_sib
+                    && m.main_sz != 0
+                    && !m.rollback_unmap_pending
+                    && !m.live_repair_pending
+            }));
+            eng.gr_object_free(gpu_id, &obj_sib);
+            eng.gr_object_free(gpu_id, &obj_en);
             assert!(eng.bound_gr_instances.is_empty());
             assert!(eng.group_id_available(gpu_id, 4));
         }

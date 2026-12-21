@@ -2851,16 +2851,23 @@ pub(crate) unsafe fn stop_channel_context_by_uvm_pin(
         if ptr.is_null() {
             return ChannelStop::Stopped;
         }
-        let node = &mut *ptr;
-        let Some(pin) = node.classes.channels.uvm_pin_info(retained) else {
-            return ChannelStop::Stopped;
+        let (pin, live_handles) = {
+            let node = &*ptr;
+            let Some(pin) = node.classes.channels.uvm_pin_info(retained) else {
+                return ChannelStop::Stopped;
+            };
+            let live_handles = node
+                .classes
+                .channels
+                .live_channel_handles_by_uvm_pin(retained)
+                .map(|(client, handle, _)| (client, handle));
+            (pin, live_handles)
         };
-        if let Some((client, handle, _)) =
-            node.classes.channels.live_channel_handles_by_uvm_pin(retained)
-        {
+        if let Some((client, handle)) = live_handles {
             if stop_channel_context(client, handle, immediate) != ChannelStop::Stopped {
                 return ChannelStop::Unconfirmed;
             }
+            let node = &*ptr;
             if (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).has_pending_gr_evict_for_instance(
                 pin.gpu,
                 pin.address,
@@ -2870,6 +2877,7 @@ pub(crate) unsafe fn stop_channel_context_by_uvm_pin(
             }
             return ChannelStop::Stopped;
         }
+        let node = &mut *ptr;
         if let Some((gpu, runlist, _, _, _)) =
             node.classes.channels.retiring_channel_by_uvm_pin_full(retained)
         {
