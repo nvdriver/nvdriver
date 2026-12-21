@@ -578,20 +578,6 @@ pub(crate) fn channel_released(gpu_id: u32, va_space: u64, token: u64) {
     }
 }
 
-/// RM freed the channel `token`: its entry leaves `g`'s instance table before its instance block can be another
-/// channel's, whichever GPU VA space registered it; for a GR channel the replayable buffer is flushed then, as at
-/// UVM's release ([`channel_released`]).
-#[inline(never)]
-pub(crate) fn channel_gone(g: &mut Ga10xGpu, token: u64) {
-    let svc = g.uvm_r620.svc;
-    if svc.is_null() {
-        return;
-    }
-    if let Some((_, true)) = unsafe { &mut (*svc).table }.remove(token) {
-        flush_buffer(g, svc);
-    }
-}
-
 /// RM freed one channel whose `(client, handle)` a newer channel may since have reused (its deferred
 /// release completing after the reuse): only this channel's own registration — the entry for its instance
 /// block — leaves, so the newer channel's instance-table entry under the same token stays findable.
