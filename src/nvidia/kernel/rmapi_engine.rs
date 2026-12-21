@@ -5167,10 +5167,10 @@ impl LiveEngine {
                     // Bring-up probe: FE/GPCCS/FECS engine state (PB0 execution stall).
                     self.note(0x4d58_0b00, self.rd32(0x409100));
                     self.note(0x4d58_0b01, self.rd32(0x409040));
-                    self.note(0x4d58_0b02, self.rd32(0x40a100));
-                    self.note(0x4d58_0b03, self.rd32(0x40a040));
+                    self.note(0x4d58_0b02, self.rd32(0x41a100));
+                    self.note(0x4d58_0b03, self.rd32(0x41a040));
                     self.note(0x4d58_0b04, self.rd32(0x400700));
-                    self.note(0x4d58_0b05, self.rd32(0x40a104));
+                    self.note(0x4d58_0b05, self.rd32(0x41a104));
                     self.note(0x4d58_0b06, self.rd32(0x409104));
                     // Which channel/instance each engine has loaded (rnndb 0x680
                     // ENGINE_CHANNEL_INST, RO, one per engine slot): if GR (slot 0) shows
