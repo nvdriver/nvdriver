@@ -25,6 +25,7 @@ systemctl() { :; }
 grub-set-default() { :; }
 modinfo() {
     case "$*" in
+        *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo "${STOCK_DEPENDS:-}" ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
