@@ -150,7 +150,7 @@ userspace and userspace libraries.
 | VBIOS / Serial / Board / ECC | `90.02.4A.00.02` / reported / `900-5G150-0050-000` / Disabled | same |
 | `GSP Firmware Version` (`-q`) | **580.178.04** | 620.73.04 |
 | FB total / BAR1 total | 24576 MiB / 256 MiB | 24576 MiB / 256 MiB |
-| Fan / temperature / power in `nvidia-smi -q` | Fan 98 %; temperature and power `Invalid Argument` (14 fields, cross-version) | full telemetry; 220 W cap set |
+| Fan / temperature / power in `nvidia-smi -q` | Fan 98 %; temperature and power `Invalid Argument` (14 fields; version mismatch is a possible contributor, matched-580 arm not tested) | full telemetry; 220 W cap set |
 | CUDA context + kernel | works (`72` SMs, `25.3 GB`); `cudaload` runs | works |
 | `cudaload read` (4 GB, 4 s) | **610.5 GB/s**, P2 6500 MHz (gfx 1905 MHz) | **610.7 GB/s**, P2 6500 MHz (gfx 1905–1920 MHz) |
 | `cudaload copy` (4 GB, 4 s) | **511.4 GB/s**, P2 6500 MHz (gfx 1890–1905 MHz) | **511.4 GB/s**, P2 6500 MHz (gfx 1890–1905 MHz) |
