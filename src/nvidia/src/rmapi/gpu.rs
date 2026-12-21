@@ -330,7 +330,7 @@ pub const CMD_NVLINK_SYNC_LINKS: u32 = 0x2080_303a;
 pub const CMD_GRMGR_FS_INFO: u32 = 0x2080_3801;
 
 /// Commands on GPU-bound objects that have a body here.
-pub const IMPLEMENTED: [u32; 2077] = [
+pub const IMPLEMENTED: [u32; 2076] = [
     CMD_DEBUG_SET_EXCEPTION_MASK,
     CMD_DEBUG_READ_ALL_SM_ERROR_STATES,
     CMD_NUM_SUBDEVICES,
@@ -1543,7 +1543,6 @@ pub const IMPLEMENTED: [u32; 2077] = [
     ctrl_ext7::CMD_ROOT_0A03,
     ctrl_ext7::CMD_ROOT_0B01,
     ctrl_ext7::CMD_ROOT_0B03,
-    ctrl_ext7::CMD_ROOT_0B04,
     ctrl_ext7::CMD_ROOT_0B05,
     ctrl_ext7::CMD_ROOT_0C02,
     ctrl_ext7::CMD_ROOT_0C03,

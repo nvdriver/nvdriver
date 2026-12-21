@@ -4167,6 +4167,43 @@ fn nvml_complete_parity_controls() {
         status::OK
     );
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
+
+    // 10. Accounting PIDs (0x00000b04): exact 16012-byte buffer, count at +16008.
+    let mut pids = [0xa5u8; 16012];
+    pids[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_accounting_pids(&OneGpu, &mut pids),
+        status::OK
+    );
+    assert_eq!(&pids[0..4], &0x0000_0100u32.to_le_bytes());
+    assert!(pids[4..16008].iter().all(|&b| b == 0xa5));
+    assert_eq!(
+        u32::from_le_bytes(pids[16008..16012].try_into().unwrap()),
+        0
+    );
+
+    let mut unknown = [0xa5u8; 16012];
+    unknown[0..4].copy_from_slice(&0x0000_9999u32.to_le_bytes());
+    let unknown_before = unknown;
+    assert_eq!(
+        super::client::get_accounting_pids(&OneGpu, &mut unknown),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(unknown, unknown_before);
+
+    for len in [0usize, 4, 8, 16008, 16016] {
+        let mut short = [0xa5u8; 16016];
+        if len >= 4 {
+            short[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+        }
+        let before = short;
+        assert_eq!(
+            super::client::get_accounting_pids(&OneGpu, &mut short[..len]),
+            status::INVALID_ARGUMENT,
+            "len {len}"
+        );
+        assert_eq!(short, before, "len {len}");
+    }
 }
 
 /// Stock 580.178.04 on the Quadro RTX 6000 (`10de:1e30`) answers `GPU_GET_INFOROM_OBJECT_VERSION`
@@ -5379,7 +5416,7 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     use std::collections::BTreeSet;
 
     // 1. Verify 100.0% coverage of all 2,096 unique control IDs in 580.178.04 control_table::METHODS
-    //    across gpu::IMPLEMENTED (2,077) + client::IMPLEMENTED (19 in table) with 0 duplicates.
+    //    across gpu::IMPLEMENTED (2,076) + client::IMPLEMENTED (20 in table) with 0 duplicates.
     let table_ids: BTreeSet<u32> = control_table::METHODS.iter().map(|m| m.id).collect();
     assert_eq!(table_ids.len(), 2096);
 
@@ -5401,8 +5438,8 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
             client_in_table += 1;
         }
     }
-    assert_eq!(gpu::IMPLEMENTED.len(), 2077);
-    assert_eq!(client_in_table, 19);
+    assert_eq!(gpu::IMPLEMENTED.len(), 2076);
+    assert_eq!(client_in_table, 20);
     assert_eq!(seen.len(), 2096);
     assert_eq!(seen, table_ids);
 
