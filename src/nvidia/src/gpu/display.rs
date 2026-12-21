@@ -11,6 +11,8 @@ use crate::gpu::chip_arch::{kepler_class_set, ArchFamily, KeplerClassSet};
 pub mod display_channels;
 #[path = "nvdisp_pushbuf.rs"]
 pub mod nvdisp_pushbuf;
+#[path = "pdisp_evo.rs"]
+pub mod pdisp_evo;
 
 /// BAR0 register offsets used by attach-time display fuse probing (`class_db::DisplayFuse`).
 pub const REG_PDISP_FUSE_1373A0: u32 = 0x0013_73a0;
@@ -394,47 +396,119 @@ impl DisplayProfile {
         }
     }
 
-    /// Returns true if `rm_class` has a complete local display-allocation path.
-    ///
-    /// The Kepler `0x9170`/`0x9171` and `0x9270`/`0x9271` object classes are
-    /// metadata only.  They stay out of this classifier until Kepler admission,
-    /// display qualification, and the complete local allocation path exist; a
-    /// class table by itself is not runtime support.
-    pub const fn is_display_rm_class(rm_class: u32) -> bool {
-        if matches!(
+    /// Returns true if `rm_class` is an EVO or NvDisplay `OBJDISP` root class (`*70`).
+    pub const fn is_objdisp_class(rm_class: u32) -> bool {
+        matches!(
             rm_class,
-            0x0073
-                | 0xc372
-                | 0x9470
-                | 0x9471
+            0x9470
                 | 0x9570
-                | 0x9571
                 | 0x9770
                 | 0x9870
                 | 0xc370
-                | 0xc371
-                | 0xc373
                 | 0xc570
-                | 0xc573
                 | 0xc670
-                | 0xc671
-                | 0xc673
                 | 0xc770
-                | 0xc771
-                | 0xc773
                 | 0xc970
-                | 0xc971
-                | 0xc973
                 | 0xca70
-                | 0xca71
-                | 0xca73
                 | 0xcb70
-                | 0xcb71
-                | 0xcb73
-        ) {
-            return true;
+        )
+    }
+
+    /// Returns true if `rm_class` is a Maxwell/Pascal EVO `DispSfUser` class (`0x9471`/`0x9571`).
+    pub const fn is_evo_sf_user_class(rm_class: u32) -> bool {
+        matches!(rm_class, 0x9471 | 0x9571)
+    }
+
+    /// Returns true if `rm_class` is an NvDisplay `DispSfUser` class (`0xc371`..`0xcb71`).
+    pub const fn is_nvdisp_sf_user_class(rm_class: u32) -> bool {
+        matches!(
+            rm_class,
+            0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71
+        )
+    }
+
+    /// Returns true if `rm_class` is an NvDisplay `DispCapabilities` class (`0xc373`..`0xcb73`).
+    pub const fn is_capabilities_class(rm_class: u32) -> bool {
+        matches!(
+            rm_class,
+            0xc373 | 0xc573 | 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73
+        )
+    }
+
+    /// Returns true if `rm_class` is an EVO display channel class (`Core`, `Base`, `Overlay`,
+    /// `OverlayImm`, or `CursorImm`).
+    pub const fn is_evo_channel_class(rm_class: u32) -> bool {
+        matches!(
+            rm_class,
+            0x947d | 0x957d | 0x977d | 0x987d | 0x927c | 0x917e | 0x917b | 0x917a
+        )
+    }
+
+    /// Returns true if `rm_class` is an NvDisplay channel class (`Core`, `Window`, `WindowImm`,
+    /// or `CursorImm`).
+    pub const fn is_nvdisp_channel_class(rm_class: u32) -> bool {
+        matches!(
+            rm_class,
+            0xc37d
+                | 0xc57d
+                | 0xc67d
+                | 0xc77d
+                | 0xc97d
+                | 0xca7d
+                | 0xcb7d
+                | 0xc37e
+                | 0xc57e
+                | 0xc67e
+                | 0xc97e
+                | 0xca7e
+                | 0xcb7e
+                | 0xc37b
+                | 0xc57b
+                | 0xc67b
+                | 0xc97b
+                | 0xca7b
+                | 0xcb7b
+                | 0xc37a
+                | 0xc57a
+                | 0xc67a
+                | 0xc97a
+                | 0xca7a
+                | 0xcb7a
+        )
+    }
+
+    /// Fixed 4 KiB BAR0 register window base for `DispSfUser` (`0x69_0000` EVO `_nv040108rm`,
+    /// `0x6f_0000` NvDisplay `_nv040109rm`) and NvDisplay `DispCapabilities` (`0x64_0000`),
+    /// or `None` for non-fixed display classes.
+    pub const fn fixed_register_window_base(rm_class: u32) -> Option<u32> {
+        if Self::is_evo_sf_user_class(rm_class) {
+            Some(display_channels::regs::NV_UDISP_EVO_SFUSER_BASE)
+        } else if Self::is_nvdisp_sf_user_class(rm_class) {
+            Some(display_channels::regs::NV_UDISP_NVDISP_SFUSER_BASE)
+        } else if Self::is_capabilities_class(rm_class) {
+            Some(0x0064_0000)
+        } else {
+            None
         }
-        display_channels::DispChannelClass::from_rm_class(rm_class).is_ok()
+    }
+
+    /// Returns true if `rm_class` registers a BAR0 MMIO window (`DispSfUser`, `DispCapabilities`,
+    /// or an EVO/NvDisplay channel) rather than a plain `BinaryApi` display object.
+    pub const fn is_register_window_display_class(rm_class: u32) -> bool {
+        Self::fixed_register_window_base(rm_class).is_some()
+            || Self::is_evo_channel_class(rm_class)
+            || Self::is_nvdisp_channel_class(rm_class)
+    }
+
+    /// Returns true if `rm_class` is a recognized display object class (`DispCommon`,
+    /// `DispSw`, `OBJDISP`, `DispSfUser`, `DispCapabilities`, or any EVO/NvDisplay channel).
+    pub const fn is_display_rm_class(rm_class: u32) -> bool {
+        matches!(rm_class, 0x0073 | 0xc372)
+            || Self::is_objdisp_class(rm_class)
+            || Self::is_evo_sf_user_class(rm_class)
+            || Self::is_nvdisp_sf_user_class(rm_class)
+            || Self::is_capabilities_class(rm_class)
+            || display_channels::DispChannelClass::from_rm_class(rm_class).is_ok()
     }
 
     /// Returns true if `rm_class` is supported by this GPU's display profile
@@ -1288,5 +1362,85 @@ mod tests {
             DisplayProfile::opt_display_fuse_reg(ArchFamily::Blackwell1),
             REG_FUSE_STATUS_OPT_DISPLAY_GA100
         );
+    }
+
+    #[test]
+    fn display_profile_class_predicates_partition_evo_and_nvdisplay() {
+        let layouts = [
+            (ArchFamily::Maxwell1, DisplayLayout::Evo9470),
+            (ArchFamily::Maxwell2, DisplayLayout::Evo9570),
+            (ArchFamily::Pascal, DisplayLayout::Evo9770),
+            (ArchFamily::Pascal, DisplayLayout::Evo9870),
+            (ArchFamily::Volta, DisplayLayout::NvC370),
+            (ArchFamily::Turing, DisplayLayout::NvC570),
+            (ArchFamily::Ampere, DisplayLayout::NvC670),
+            (ArchFamily::Ada, DisplayLayout::NvC770),
+            (ArchFamily::Blackwell1, DisplayLayout::NvC970),
+            (ArchFamily::Blackwell2, DisplayLayout::NvCa70),
+            (ArchFamily::Blackwell2, DisplayLayout::NvCb70),
+        ];
+        for (fam, layout) in layouts {
+            let p = DisplayProfile::for_layout(fam, layout);
+            assert!(DisplayProfile::is_objdisp_class(p.disp_class));
+            assert!(!DisplayProfile::is_register_window_display_class(
+                p.disp_class
+            ));
+            assert!(DisplayProfile::is_display_rm_class(p.disp_class));
+            assert!(DisplayProfile::is_register_window_display_class(
+                p.sf_user_class
+            ));
+            assert!(DisplayProfile::is_register_window_display_class(
+                p.core_channel_class
+            ));
+            assert!(DisplayProfile::is_register_window_display_class(
+                p.window_channel_class
+            ));
+            assert!(DisplayProfile::is_register_window_display_class(
+                p.window_imm_channel_class
+            ));
+            assert!(DisplayProfile::is_register_window_display_class(
+                p.cursor_channel_class
+            ));
+            if p.is_nvdisplay {
+                assert!(DisplayProfile::is_nvdisp_sf_user_class(p.sf_user_class));
+                assert_eq!(
+                    DisplayProfile::fixed_register_window_base(p.sf_user_class),
+                    Some(display_channels::regs::NV_UDISP_NVDISP_SFUSER_BASE)
+                );
+                assert!(DisplayProfile::is_capabilities_class(p.capabilities_class));
+                assert_eq!(
+                    DisplayProfile::fixed_register_window_base(p.capabilities_class),
+                    Some(0x0064_0000)
+                );
+                assert!(DisplayProfile::is_nvdisp_channel_class(
+                    p.core_channel_class
+                ));
+                assert!(!DisplayProfile::is_evo_channel_class(p.core_channel_class));
+            } else {
+                assert!(DisplayProfile::is_evo_sf_user_class(p.sf_user_class));
+                assert_eq!(
+                    DisplayProfile::fixed_register_window_base(p.sf_user_class),
+                    Some(display_channels::regs::NV_UDISP_EVO_SFUSER_BASE)
+                );
+                assert_eq!(p.capabilities_class, 0);
+                assert!(DisplayProfile::is_evo_channel_class(p.core_channel_class));
+                assert!(DisplayProfile::is_evo_channel_class(
+                    p.overlay_channel_class
+                ));
+                assert!(DisplayProfile::is_register_window_display_class(
+                    p.overlay_channel_class
+                ));
+                assert!(!DisplayProfile::is_nvdisp_channel_class(
+                    p.core_channel_class
+                ));
+            }
+            assert_eq!(
+                DisplayProfile::fixed_register_window_base(p.core_channel_class),
+                None
+            );
+        }
+        assert!(!DisplayProfile::is_register_window_display_class(0x0073));
+        assert!(!DisplayProfile::is_register_window_display_class(0xc372));
+        assert!(!DisplayProfile::is_display_rm_class(0xc3c0));
     }
 }
