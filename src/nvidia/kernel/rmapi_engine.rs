@@ -4874,6 +4874,10 @@ impl LiveEngine {
                     let userd = u64::from(self.pramin_read32(inst + 0x08) & !0x3);
                     self.note(0x4d58_00bb, self.pramin_read32(userd + 0x8c));
                     self.note(0x4d58_00bc, self.pramin_read32(userd + 0x88));
+                    // Bring-up probe: USERD page contents (notification/completion words).
+                    for wi in 0..32u64 {
+                        self.note(0x4d58_0800 + wi as u32, self.pramin_read32(userd + 4 * wi));
+                    }
                     // Instance block words stock writes (`_nv028300rm`): PDB, limit, signature,
                     // subdevice mask, ChID, and the RAMFC GP_PUT/GP_GET slots.
                     self.note(0x4d58_00c8, self.pramin_read32(inst + 0x200));
