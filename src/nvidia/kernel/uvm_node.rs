@@ -141,7 +141,6 @@ pub(crate) fn debug_patch_pb0(gpu_id: u32) {
         }
         None
     };
-    let miss = |s: &mut bool| *s = false;
     let mut retry = false;
     if let Some((token, page)) = find(0x2_0020_0000) {
         let w0 = debug_token_read(token, page, 0);
@@ -165,7 +164,6 @@ pub(crate) fn debug_patch_pb0(gpu_id: u32) {
     } else {
         retry = true;
     }
-    miss(&mut retry);
     if retry {
         DONE.store(false, Ordering::Relaxed);
     }
