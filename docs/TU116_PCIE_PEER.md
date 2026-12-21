@@ -100,14 +100,21 @@ A timeout on an individual channel FREE also blocks shared-buffer
 preflight on the other GPUs until the affected channel is reconciled.
 Retrying the buffer release cannot clear that uncertainty.
 
-An unsent or refused STOP or EVICT blocks peer cleanup until a successful
-retry or confirmed channel removal. During that time, a different client
-can still create a native mapping in a known, independent requester
-address space. If the driver cannot identify the channel's address space,
-it blocks new native mappings on that requester. The memory owner only
-supplies pinned backing, so its retryable channel errors do not block
-new native mappings. A lost outcome after submission still blocks the
-GPU across channel retries.
+When the driver has a local channel record, an unsent or refused STOP
+or EVICT blocks peer cleanup until a successful retry or confirmed
+channel removal. The scope of the block on new native mappings depends
+on what the driver knows about the channel.
+
+- **Known address space.** The requester can still create mappings in
+  other address spaces.
+- **Known channel, unknown address space.** The driver blocks new
+  mappings in every address space on that requester. In both cases,
+  the GPU can still supply pinned memory as an owner.
+- **Missing local channel record.** If STOP finds only a firmware mirror,
+  the driver marks the entire GPU uncertain. This blocks new mappings
+  for all clients involving that GPU, whether it requests access or owns
+  the memory. A lost outcome after submission also blocks both roles.
+  A channel retry cannot clear GPU-wide uncertainty.
 
 An unsent STOP returns `Unconfirmed` to UVM even if EVICT answered.
 UVM then holds the affected address space. A successful retry clears
