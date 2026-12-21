@@ -2878,24 +2878,22 @@ fn gone_channel(c: &Chan) -> crate::ga10x_gsp::GoneChannel {
 ///   ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
 fn queued_rcs_lose_channel(g: &mut Ga10xGpu, c: &Chan) {
     if c.tsg != 0 && !slot0_notifier_backed(c) {
-        for k in 0..g.rc_notify_waiting() {
-            let Some(rc) = g.rc_notify_at(k) else {
-                break;
-            };
-            if !rc.handler_615 || rc.gfid != 0 || rc.scope != RC_NOTIFIER_SCOPE_TSG {
-                continue;
-            }
-            let of = if rc.channel_gone {
-                Some((rc.gone.client, rc.gone.tsg))
-            } else {
-                g.objs.rc_channel(&rc).map(|i| (g.objs.chan[i].client, g.objs.chan[i].tsg))
-            };
-            if of == Some((c.client, c.tsg)) {
-                g.gate_rc_notify(k, c.alloc_seq);
-            }
-        }
+        g.gate_rc_notify(c.client, c.tsg, c.alloc_seq);
     }
     g.release_rc_notify(c.chid, c.inst, gone_channel(c));
+}
+
+/// The queued RC `rc` is a 615.71.09 TSG-scope PF record that reaches `client`'s TSG `tsg`: the channel it names is a
+/// member, found live or kept by an earlier release ([`queued_rcs_lose_channel`]).
+pub(crate) fn rc_reaches_tsg(objs: &Objects, rc: &crate::ga10x_gsp::RcNotify, client: u32, tsg: u32) -> bool {
+    if !rc.handler_615 || rc.gfid != 0 || rc.scope != RC_NOTIFIER_SCOPE_TSG {
+        false
+    } else if rc.channel_gone {
+        (rc.gone.client, rc.gone.tsg) == (client, tsg)
+    } else {
+        objs.rc_channel(rc)
+            .is_some_and(|i| (objs.chan[i].client, objs.chan[i].tsg) == (client, tsg))
+    }
 }
 
 /// `RC_NOTIFIER_SCOPE_TSG` (`RC_NOTIFIER_SCOPE_CHANNEL` is 0).
@@ -4761,30 +4759,30 @@ mod tests {
                     g.objs.note_chan_used(slot);
                 }
                 // A (backed) is freed first, then B (no backing): the record naming A is matched through what A's
-                // release kept
-                let a = g.objs.chan[0];
-                queued_rcs_lose_channel(g, &a);
-                g.objs.chan[0].handle = 0;
-                let b = g.objs.chan[1];
-                queued_rcs_lose_channel(g, &b);
-                g.objs.chan[1].handle = 0;
-                let got: std::vec::Vec<(bool, u64)> = (0..g.rc_notify_waiting())
-                    .map(|k| {
-                        let rc = g.rc_notify_at(k).unwrap();
-                        (rc.channel_gone, rc.tsg_gate)
-                    })
-                    .collect();
+                // release kept. C, freed last without backing, moves no gate already set; the record already past B
+                // stops at C.
+                for slot in 0..3 {
+                    let mut c = g.objs.chan[slot];
+                    if slot == 2 {
+                        c.err_mem = 0;
+                    }
+                    queued_rcs_lose_channel(g, &c);
+                    g.objs.chan[slot].handle = 0;
+                }
+                let mut got = std::vec::Vec::new();
+                let mut first = None;
+                while let Some(rc) = g.peek_rc_notify() {
+                    first.get_or_insert(rc);
+                    got.push((rc.channel_gone, rc.tsg_gate));
+                    g.pop_rc_notify();
+                }
                 assert_eq!(
                     got,
-                    std::vec![(true, 2), (false, 2), (false, 0), (false, 0), (false, 0), (false, 0), (false, 0)]
+                    std::vec![(true, 2), (true, 2), (true, 0), (false, 0), (false, 0), (true, 3), (true, 0)]
                 );
-                // a later member without backing does not move a gate already set
-                let mut c = g.objs.chan[2];
-                c.err_mem = 0;
-                queued_rcs_lose_channel(g, &c);
-                assert_eq!(g.rc_notify_at(0).map(|rc| rc.tsg_gate), Some(2));
-                // the record naming A stops at B: C is neither written nor notified
-                let rc = g.rc_notify_at(0).unwrap();
+                // the record naming A stops at B: C would not have been written or woken
+                g.objs.chan[2].handle = 0xc36f_000c;
+                let rc = first.unwrap();
                 let mut members = TsgMembers { done: rc.tsg_done, limit: rc.tsg_limit, notify_err: 0 };
                 let mut written = std::vec::Vec::new();
                 let st = write_tsg_notifiers(

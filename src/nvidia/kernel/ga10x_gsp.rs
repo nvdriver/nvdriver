@@ -3030,30 +3030,18 @@ impl Ga10xGsp {
             .copied()
     }
 
-    /// How many RCs wait, the head ([`Self::peek_rc_notify`]) first.
-    pub(crate) fn rc_notify_waiting(&self) -> usize {
-        self.rc_notify.0.len().saturating_sub(self.rc_notify_head)
-    }
-
-    /// The waiting RC `k` places after the head.
-    pub(crate) fn rc_notify_at(&self, k: usize) -> Option<RcNotify> {
-        let i = self.rc_notify_head.checked_add(k)?;
-        self.rc_notify.0.as_slice().get(i).copied()
-    }
-
-    /// A member of the TSG the waiting RC `k` places after the head reaches, with `alloc_seq` `seq` and no notifier
-    /// backing, is freed or retired on the host: where the record had not passed it yet, its walk stops there
-    /// ([`RcNotify::tsg_gate`]; the lowest such member, since the walk stops at the first).
-    pub(crate) fn gate_rc_notify(&mut self, k: usize, seq: u64) {
-        let Some(i) = self.rc_notify_head.checked_add(k) else {
-            return;
-        };
-        if let Some(rc) = self.rc_notify.0.as_mut_slice().get_mut(i)
-            && seq > rc.tsg_done
-            && seq <= rc.tsg_limit
-            && (rc.tsg_gate == 0 || seq < rc.tsg_gate)
-        {
-            rc.tsg_gate = seq;
+    /// A TSG member with `alloc_seq` `seq` and no notifier backing is freed or retired on the host: the walk of each
+    /// waiting RC that `reaches` (the member's TSG) stops there where the record had not passed it yet
+    /// ([`RcNotify::tsg_gate`]; the lowest such member, since the walk stops at the first). The records are matched
+    /// in place.
+    pub(crate) fn gate_rc_notify(&mut self, seq: u64, mut reaches: impl FnMut(&RcNotify) -> bool) {
+        let head = self.rc_notify_head;
+        if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
+            for rc in waiting.iter_mut() {
+                if seq > rc.tsg_done && seq <= rc.tsg_limit && (rc.tsg_gate == 0 || seq < rc.tsg_gate) && reaches(rc) {
+                    rc.tsg_gate = seq;
+                }
+            }
         }
     }
 

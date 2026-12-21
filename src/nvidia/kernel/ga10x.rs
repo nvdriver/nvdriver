@@ -2142,33 +2142,18 @@ impl Ga10xGpu {
         }
     }
 
-    /// How many RCs wait (`Ga10xGsp::rc_notify_waiting`); 0 without GSP-RM state.
-    pub(crate) fn rc_notify_waiting(&self) -> usize {
-        if self.gsp.is_null() {
-            0
-        } else {
-            // SAFETY: as in `peek_rc_notify`.
-            unsafe { (*self.gsp).rc_notify_waiting() }
-        }
-    }
-
-    /// The waiting RC `k` places after the head (`Ga10xGsp::rc_notify_at`).
-    pub(crate) fn rc_notify_at(&self, k: usize) -> Option<crate::ga10x_gsp::RcNotify> {
-        if self.gsp.is_null() {
-            None
-        } else {
-            // SAFETY: as in `peek_rc_notify`.
-            unsafe { (*self.gsp).rc_notify_at(k) }
-        }
-    }
-
-    /// The walk of the waiting RC `k` places after the head stops at the TSG member with `alloc_seq` `seq`
+    /// A member of `client`'s TSG `tsg` with `alloc_seq` `seq` and no notifier backing is freed or retired on the
+    /// host: the waiting RCs that reach that TSG ([`crate::ga10x_objects::rc_reaches_tsg`]) stop there
     /// (`Ga10xGsp::gate_rc_notify`).
-    pub(crate) fn gate_rc_notify(&mut self, k: usize, seq: u64) {
-        if !self.gsp.is_null() {
-            // SAFETY: as in `pop_rc_notify`.
-            unsafe { (*self.gsp).gate_rc_notify(k, seq) };
+    pub(crate) fn gate_rc_notify(&mut self, client: u32, tsg: u32, seq: u64) {
+        let gsp = self.gsp;
+        if gsp.is_null() {
+            return;
         }
+        let objs = &self.objs;
+        // SAFETY: as in `pop_rc_notify`. The `Ga10xGsp` is a heap allocation of its own, not part of `self`, so the
+        // shared borrow of `self.objs` the matcher holds does not alias it.
+        unsafe { (*gsp).gate_rc_notify(seq, |rc| crate::ga10x_objects::rc_reaches_tsg(objs, rc, client, tsg)) };
     }
 
     /// A new channel takes `chid` and instance block `inst`: the RCs still queued for them are dropped
