@@ -98,6 +98,11 @@ static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
 /// Bring-up probe: PDE slot address (main ctx VA) watched in pramin_write32/pramin_zero.
 static PDE960_WATCH: AtomicU64 = AtomicU64::new(0);
 
+/// Bring-up probe: main-ctx VA/phys/size recorded at promote (poll re-map probe).
+static MAIN_VA_WATCH: AtomicU64 = AtomicU64::new(0);
+static CTX_PHYS_WATCH: AtomicU64 = AtomicU64::new(0);
+static CTX_SIZE_WATCH: AtomicU64 = AtomicU64::new(0);
+
 /// Bring-up probe: arm the PDE960 watchpoint (called from tree PDE writes too).
 pub(crate) fn watch_pde960(addr: u64) {
     PDE960_WATCH.store(addr, Ordering::Relaxed);
@@ -5067,13 +5072,47 @@ impl LiveEngine {
                     self.note_va_walk(0x4d58_02d4, pdb_phys, 0x2_02b0_0000);
                     // Bring-up probe: the GR main-context VA GPCCS loads through this
                     // PDB (promote main_va) must decode to the group slot ctx phys.
-                    self.note_va_walk(0x4d58_08c0, pdb_phys, 0xf0_0020_0000);
+                    let main_va_poll = MAIN_VA_WATCH.load(Ordering::Relaxed);
+                    self.note_va_walk(
+                        0x4d58_08c0,
+                        pdb_phys,
+                        if main_va_poll != 0 { main_va_poll } else { 0xf002_0000 },
+                    );
                     // Bring-up probe: same walk in the active UVM tree root (may differ
                     // from the channel PDB if two directories exist).
                     let tree_root = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
                     self.note(0x4d58_0034, (tree_root >> 12) as u32);
                     if tree_root != 0 {
-                        self.note_va_walk(0x4d58_08d0, tree_root, 0xf0_0020_0000);
+                        self.note_va_walk(
+                            0x4d58_08d0,
+                            tree_root,
+                            if main_va_poll != 0 { main_va_poll } else { 0xf002_0000 },
+                        );
+                    }
+                    // Bring-up probe: if the main-ctx PDE vanished after promote,
+                    // re-map it (diagnostic mitigation; counts each re-map).
+                    if main_va_poll != 0 {
+                        let ctx_phys = CTX_PHYS_WATCH.load(Ordering::Relaxed);
+                        let ctx_size = CTX_SIZE_WATCH.load(Ordering::Relaxed);
+                        if ctx_phys != 0 && ctx_size != 0 {
+                            let slot =
+                                pdb_phys + 8 * u64::from((main_va_poll >> 26) & 0x3fff);
+                            if self.pramin_read64_checked(slot).unwrap_or(1) == 0 {
+                                let res = self.uvm_map_range(
+                                    pdb_phys,
+                                    pdb_phys,
+                                    main_va_poll,
+                                    ctx_phys,
+                                    ctx_size,
+                                    true,
+                                );
+                                use core::sync::atomic::AtomicU32;
+                                static REMAPS: AtomicU32 = AtomicU32::new(0);
+                                let n = REMAPS.fetch_add(1, Ordering::Relaxed);
+                                self.note(0x4d58_003c, n);
+                                self.note(0x4d58_003d, u32::from(res.is_some()));
+                            }
+                        }
                     }
                     // Bring-up probe: GPFIFO entry 0 + pushbuffer words, CPU-side.
                     crate::uvm_node::debug_dump_channel(self.gpu_id);
@@ -5110,13 +5149,13 @@ impl LiveEngine {
                     self.note(0x4d58_0598, self.rd32(0x40108));
                     self.note(0x4d58_0599, self.rd32(0x40140));
                     // Bring-up probe: FE/GPCCS/FECS engine state (PB0 execution stall).
-                    self.note(0x4d58_05a0, self.rd32(0x409100));
-                    self.note(0x4d58_05a1, self.rd32(0x409040));
-                    self.note(0x4d58_05a2, self.rd32(0x40a100));
-                    self.note(0x4d58_05a3, self.rd32(0x40a040));
-                    self.note(0x4d58_05a4, self.rd32(0x400700));
-                    self.note(0x4d58_05a5, self.rd32(0x40a104));
-                    self.note(0x4d58_05a6, self.rd32(0x409104));
+                    self.note(0x4d58_0b00, self.rd32(0x409100));
+                    self.note(0x4d58_0b01, self.rd32(0x409040));
+                    self.note(0x4d58_0b02, self.rd32(0x40a100));
+                    self.note(0x4d58_0b03, self.rd32(0x40a040));
+                    self.note(0x4d58_0b04, self.rd32(0x400700));
+                    self.note(0x4d58_0b05, self.rd32(0x40a104));
+                    self.note(0x4d58_0b06, self.rd32(0x409104));
                     // Which channel/instance each engine has loaded (rnndb 0x680
                     // ENGINE_CHANNEL_INST, RO, one per engine slot): if GR (slot 0) shows
                     // nothing, the method crossbar has nowhere to deliver and the method
@@ -6549,6 +6588,9 @@ impl Engine for LiveEngine {
                     if pdb_phys != 0 && size != 0 {
                         let slot60 = pdb_phys + 8 * u64::from((main_va >> 26) & 0x3fff);
                         PDE960_WATCH.store(slot60, Ordering::Relaxed);
+                        MAIN_VA_WATCH.store(main_va, Ordering::Relaxed);
+                        CTX_PHYS_WATCH.store(phys, Ordering::Relaxed);
+                        CTX_SIZE_WATCH.store(size, Ordering::Relaxed);
                         self.note(0x4d58_0018, self.pramin_read32(slot60));
                         self.note(0x4d58_0019, self.pramin_read32(slot60 + 4));
                         let res = self.uvm_map_range(pdb_phys, pdb_phys, main_va, phys, size, true);
