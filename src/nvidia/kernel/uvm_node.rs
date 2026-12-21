@@ -135,15 +135,15 @@ pub(crate) fn debug_dump_channel(gpu_id: u32) {
     };
     let e0 = debug_token_read(gtok, gpage, 0);
     note(0x4d58_0600, e0);
+    let e1 = debug_token_read(gtok, gpage, 8);
+    note(0x4d58_0604, e1);
     let pb_va = e0 & 0xff_ff_ff_f000;
     note(0x4d58_0602, pb_va);
     if let Some((ptok, ppage)) = find(pb_va) {
-        for i in 0..8u64 {
+        for i in 0..64u64 {
             let w = debug_token_read(ptok, ppage + i / 512, (i % 512) * 8);
             note(0x4d58_0610 + 2 * i as u32, w);
         }
-        // also note which pushbuffer words step over a page boundary is unneeded;
-        // PB is within one page in practice for the first words.
     }
 }
 
