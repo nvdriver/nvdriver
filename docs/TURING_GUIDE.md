@@ -153,8 +153,10 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
 
 ### Option B — manual load for development or a single test
 
-After stopping GPU users and unloading the stock modules (`sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset
-nvidia`):
+First build `kernel-open/nvidia_rs.ko` with the build-only steps in
+[docs/INSTALL.md](INSTALL.md#option-b-build-only--safe-offline-verification-does-not-touch-your-running-gpu)
+(`cargo test --workspace --lib` and `make modules`); the manual load below needs that file. Then stop
+GPU users and unload the stock modules (`sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia`):
 
 ```sh
 sudo insmod kernel-open/nvidia_rs.ko \
@@ -291,10 +293,19 @@ python3 tools/ioctl_capture/cuda_basic.py
 ```
 
 It performs `cuInit`, context creation, a host-to-device and device-to-host copy, and destroy. For a fuller
-side-by-side comparison, build the CUDA parity suite from `tools/cuda_parity_suite.c` (its header gives the
-build and run lines; it takes a cubin/PTX and the GPU's PCI address, and `sm_70` is valid on Turing) and
-compare its JSON output against the stock driver on the same guest. The TU117 field report records 25/25
-parity digests equal to stock on both R580 releases; the TU102 VFIO runs matched stock read/copy bandwidth.
+side-by-side comparison, from the repository root run `make native-hello`: it creates
+`target/hardware-hello/` and builds the native test binary and `native_hello.sm70.cubin` with `nvcc`.
+Then build the CUDA parity suite from `tools/cuda_parity_suite.c` and run it with that cubin and the
+GPU's PCI address, as shown in the file header:
+
+```sh
+cc -O2 -Wall -Wextra tools/cuda_parity_suite.c -ldl -o target/hardware-hello/cuda-parity-suite
+target/hardware-hello/cuda-parity-suite target/hardware-hello/native_hello.sm70.cubin <pci_bdf>
+```
+
+`sm_70` is valid on Turing. Compare the suite's JSON output against the stock driver on the same guest.
+The TU117 field report records 25/25 parity digests equal to stock on both R580 releases; the TU102 VFIO
+runs matched stock read/copy bandwidth.
 
 ### 6.4 Clean unload check
 
