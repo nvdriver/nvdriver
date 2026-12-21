@@ -3382,13 +3382,22 @@ pub(crate) fn pre(
         && cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_FB_1320
         && m.class == 0x2080
         && !g.gmc()
-        && g.is_gb20x()
+        && (g.is_gb20x() || g.mem.turing_580_total)
         && g.mem.vram_limit_bytes == 0
     {
-        g.mem
-            .info
-            .pma
-            .patch_single_region_reply(params, g.mem.pma_total(), g.mem.client_last);
+        // A decoded region table (615/R580 GB20x), or the 580 Turing static-info heap, which has no decoded
+        // `pma`: the stock CPU-RM carves its reserved memory and reserved heap off the top of the single region.
+        let pma = if g.mem.turing_580_total {
+            nv_rs_core::gpu::fb_heap_gmc::PmaRegions::single_region(
+                g.mem.info.heap_base,
+                g.mem.info.heap_limit,
+            )
+        } else {
+            Some(g.mem.info.pma)
+        };
+        if let Some(pma) = pma {
+            pma.patch_single_region_reply(params, g.mem.pma_total(), g.mem.client_last);
+        }
     } else if cmd == 0x0080_1307 && params.len() >= 3 {
         patch_fb_caps_gsp(params);
     } else if mirror_hwmon
