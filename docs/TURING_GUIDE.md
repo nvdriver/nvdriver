@@ -278,7 +278,8 @@ timeout 15 nvidia-smi -q > /tmp/smi.txt
 Expected with matched userspace: the card's name, the full memory size, VBIOS version, `GSP Firmware Version`
 equal to the selected release (`580.178.04` or `580.196.07`), and populated temperature, power, fan and clock
 fields with no `Invalid Argument` entries. With matched `580.178.04` userspace, `nvidia-smi -pm 1` and
-`nvidia-smi -pl <watts>` change the persistence mode and power limit (verify with `nvidia-smi -q -d POWER`),
+`nvidia-smi -pl 220` (replace `220` with your card's safe limit) change the persistence mode and power limit
+(verify with `nvidia-smi -q -d POWER`),
 and NVML fan control (`nvmlDeviceSetFanSpeed_v2`) works.
 
 Native `hwmon` telemetry works without NVML:
@@ -306,8 +307,10 @@ GPU's PCI address, as shown in the file header:
 
 ```sh
 cc -O2 -Wall -Wextra tools/cuda_parity_suite.c -ldl -o target/hardware-hello/cuda-parity-suite
-target/hardware-hello/cuda-parity-suite target/hardware-hello/native_hello.sm70.cubin <pci_bdf>
+target/hardware-hello/cuda-parity-suite target/hardware-hello/native_hello.sm70.cubin 0000:01:00.0
 ```
+
+Replace `0000:01:00.0` with your GPU PCI address (same domain:bus:device.function form as above).
 
 `sm_70` is valid on Turing. Compare the suite's JSON output against the stock driver on the same guest.
 The TU117 field report records 25/25 parity digests equal to stock on both R580 releases; the TU102 VFIO
@@ -401,7 +404,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
 | `cuInit` returns 999 while `nvidia-smi` works, especially as root in a VFIO guest | CUDA's UVM sysfs probe could not find `/sys/module/nvidia_uvm/initstate`. The link is on by default (`uvm_sysfs_compat=1`) when `nvidia_rs` owns major 195; if it was turned off with `uvm_sysfs_compat=0`, load `nvidia_rs` with `uvm_sysfs_compat=1`, or run the workload through `tools/rmapi_namespace_launcher.py` per [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | `Failed to initialize NVML: GPU access blocked by the operating system` | The NVIDIA userspace library did not see `/sys/module/nvidia/initstate == "live"`, usually because `nvidia_rs` does not own `/dev/nvidia*` or stock `nvidia` reloaded. Follow the namespace-launcher / modprobe steps in [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | Manual `insmod nvidia_rs.ko` fails with `File exists`, or your parameters were ignored | A `/dev/nvidia*` open auto-modprobed `nvidia_rs` with default options (after `install.sh` wrote the char-major alias). Stop holders, use `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF`, check `/sys/module/nvidia_rs/parameters/`, or temporarily add `install nvidia_rs /bin/false` to modprobe.d for manual loads. |
-| `rmmod nvidia_rs` reports the module is in use | A process still holds `/dev/nvidia*` (CUDA, `nvidia-smi`, containers, or a session node). Stop it, unbind the GPU first (`echo <bdf> > /sys/bus/pci/drivers/nvidia_rs/unbind`), then `rmmod nvidia_rs`. |
+| `rmmod nvidia_rs` reports the module is in use | A process still holds `/dev/nvidia*` (CUDA, `nvidia-smi`, containers, or a session node). Stop it, unbind the GPU first (`echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind`, replacing the address with your GPU's PCI address), then `rmmod nvidia_rs`. |
 | First open with `ga10x_gsp=0 gsp_abi=620` stops after stage 2 with `ETIMEDOUT`; or `ga10x_gsp_rm=615` is refused | The `gsp_bringup` 620 arm is not wired and GMCAPI profiles are AD10x-only on `master`. Use the default `ga10x_gsp=1 ga10x_gsp_rm=580` with a 580 GSP-RM image; the unmerged #1818 stack uses `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` instead (Section 2). |
 | `RM_MAP_MEMORY ... status=0x1f` during a second context or concurrent encoder | On earlier trees a video object was placed above the 256 MiB static BAR1 window. Current `master` enables hybrid dynamic BAR1 on non-ReBAR MMU v2 GSP-RM GPUs ([#1913](https://github.com/nvdriver/nvdriver/pull/1913)); check dmesg for a BAR1 fallback, and note that one context per process works. See Section 8. |
 | Cold boot halts with `booter-load ... mbox0 = 0xb` on a laptop/MX Turing part | Open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252) (reported on TU117M/TU116/TU106M). Desktop cards did not show it in the TU117 report. |
