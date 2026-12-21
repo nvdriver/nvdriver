@@ -168,6 +168,14 @@ only: a kernel panic still restarts the host after 30 seconds, through the `pani
 kernel command line. The script knows `GSP_RM=580` and `615` (615.71.09) only: its
 firmware and userspace checks are per release, so a new release needs them added first.
 
+The Stage 1 desktop scripts (`tools/install_desktop_boot.sh` and `tools/reload_stage1.sh`, through
+`tools/desktop_release.sh`) need no change for a new profile: they accept the installed release (or
+`NV_RS_DRIVER_VERSION`) when it is 580.x or exactly the release of a profile compiled into the tree
+(`src/nvidia/src/profile/v<major>_<minor>_<patch>.rs`, as `make modeset-bridge` finds them), and refuse any other,
+naming the profiles they know. Build the bridge for the release first
+(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
+(`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
+
 ## Regenerating
 
 ```sh

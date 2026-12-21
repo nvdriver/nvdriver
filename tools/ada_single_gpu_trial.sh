@@ -110,7 +110,7 @@ case "$GSP_RM" in
     580) INSMOD_ARGS="$INSMOD_ARGS $(nv_rs_release_args 580 "$NV_VER")" ;;
     # the exact release, not the major: the firmware and userspace checks are for 615.71.09, and `615` would pick
     # the newest compiled-in 615 profile
-    615) INSMOD_ARGS="$INSMOD_ARGS $(nv_rs_release_args 615 "$NV_RS_RELEASE_615")" ;;
+    615) INSMOD_ARGS="$INSMOD_ARGS $(nv_rs_release_args 615 615.71.09)" ;;
     *) echo "ABORT: GSP_RM must be 580 (580.178.04) or 615 (615.71.09)" >&2; exit 1 ;;
 esac
 # EXTRA_INSMOD: further module parameters for a diagnostic run, e.g. EXTRA_INSMOD="gsp_route_trace=1". The ones
