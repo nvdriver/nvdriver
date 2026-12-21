@@ -2132,8 +2132,17 @@ impl Ga10xGpu {
         }
     }
 
-    /// The channel with `chid` and instance block `inst` is freed, or a new channel takes them: the RCs still queued
-    /// for them are dropped ([`crate::ga10x_gsp::Ga10xGsp::purge_rc_notify`]).
+    /// The channel with `chid` and instance block `inst` is freed: the RCs still queued for it keep their subdevice
+    /// notification and name no channel any more ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
+    pub(crate) fn release_rc_notify(&mut self, chid: u32, inst: u64) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).release_rc_notify(chid, inst) };
+        }
+    }
+
+    /// A new channel takes `chid` and instance block `inst`: the RCs still queued for them are dropped
+    /// ([`crate::ga10x_gsp::Ga10xGsp::purge_rc_notify`]).
     pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
         if !self.gsp.is_null() {
             // SAFETY: as in `pop_rc_notify`.
