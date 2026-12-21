@@ -5073,6 +5073,22 @@ impl LiveEngine {
                     // Bring-up probe: the GR main-context VA GPCCS loads through this
                     // PDB (promote main_va) must decode to the group slot ctx phys.
                     let main_va_poll = MAIN_VA_WATCH.load(Ordering::Relaxed);
+                    // Bring-up probe: watch values + pre-walk checked read of the slot.
+                    self.note(0x4d58_003e, (main_va_poll >> 12) as u32);
+                    self.note(
+                        0x4d58_003f,
+                        (CTX_PHYS_WATCH.load(Ordering::Relaxed) >> 12) as u32,
+                    );
+                    if main_va_poll != 0 {
+                        let slot_pre =
+                            pdb_phys + 8 * u64::from((main_va_poll >> 26) & 0x3fff);
+                        let pre_lo = self
+                            .pramin_read64_checked(slot_pre)
+                            .map(|v| v as u32)
+                            .unwrap_or(0xffff_ffff);
+                        self.note(0x4d58_0041, pre_lo);
+                        self.note(0x4d58_0042, self.pramin_peek64(slot_pre) as u32);
+                    }
                     self.note_va_walk(
                         0x4d58_08c0,
                         pdb_phys,
