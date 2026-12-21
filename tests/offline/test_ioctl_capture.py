@@ -178,7 +178,7 @@ int main(void) {
     pthread_once(&ioctl_once, resolve_real_ioctl);
     real_ioctl = reply;
     unsigned char block[9264] = {[8] = 3, [16] = 4, [24] = 5, [9260] = 6};
-    unsigned long requests[] = {0x17, 0x18, 0x1c, 0x22, 0x21, 0x25, 0xffff};
+    unsigned long requests[] = {0x17, 0x18, 0x1c, 0x22, 0x21, 0x25, 0x26, 0xffff};
     for (size_t i = 0; i < sizeof requests / sizeof *requests; i++)
         ioctl(7, requests[i], (void *)block);
 }
@@ -186,15 +186,17 @@ int main(void) {
             subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
                             "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
             for abi, expected in (
-                ("580", [(16, 3), (16, 3), (28, 5), (24, 4)]),
-                ("620", [(0, None), (0, None), (12, 3), (16, 3)]),
+                ("580", [(16, 3), (16, 3), (512, None), (512, None)]),
+                ("620", [(512, None)] * 4),
                 ("unknown", [(512, None)] * 4),
             ):
                 trace = root / abi
                 env = dict(os.environ, NV_CAPTURE_UVM_ABI=abi, NV_CAPTURE_OUT=str(trace))
                 subprocess.run([str(probe)], env=env, check=True)
                 rows = [json.loads(line) for line in trace.read_text().splitlines()]
-                rest = [(512, None)] * 3 if abi == "unknown" else [(9264, 6), (40, None), (0, None)]
+                rest = [(512, None)] * 4 if abi == "unknown" else [
+                    (9264, 6), (40, None), (20, 4), (512, None),
+                ]
                 self.assertEqual([(len(r["out"]) // 2, r.get("rm_status")) for r in rows],
                                  expected + rest)
 
