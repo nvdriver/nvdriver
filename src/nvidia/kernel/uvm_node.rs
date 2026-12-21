@@ -1317,9 +1317,11 @@ impl SemaphorePoolTable {
 
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 
-/// Bring-up: per-channel semaphore page (leaked for the module lifetime; release is a
-/// no-op today). `(client, object, dma)`
-static mut SEMA_PAGES: [Option<(u32, u32, u64)>; 16] = [None; 16];
+/// Bring-up: semaphore page shared per group ctx buffer (leaked; release is a no-op
+/// today). Keyed by ctx_vram so channel_range dedups the descriptor — the register
+/// window libcuda passes (0x47000) fits only one sema page next to the ctx resource.
+/// `(ctx_vram, dma)`
+static mut SEMA_PAGES: [Option<(u64, u64)>; 16] = [None; 16];
 /// VA assigned to the semaphore resource at bind (poll walk watch).
 static SEMA_VA_WATCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1329,11 +1331,11 @@ pub(crate) fn sema_watch_va() -> u64 {
 
 /// Allocates (once per RM channel) a zeroed DMA page used as the channel semaphore
 /// page: libcuda's PB0 tail releases into it (method 0x426c0).
-unsafe fn alloc_sema_page(client: u32, object: u32) -> Option<u64> {
+unsafe fn alloc_sema_page(client: u32, object: u32, ctx_vram: u64) -> Option<u64> {
     unsafe {
         for slot in &*ptr::addr_of!(SEMA_PAGES) {
-            if let Some((c, o, dma)) = slot {
-                if *c == client && *o == object {
+            if let Some((key, dma)) = slot {
+                if *key == ctx_vram {
                     return Some(*dma);
                 }
             }
@@ -1356,7 +1358,7 @@ unsafe fn alloc_sema_page(client: u32, object: u32) -> Option<u64> {
         let table = &mut *ptr::addr_of_mut!(SEMA_PAGES);
         for slot in table.iter_mut() {
             if slot.is_none() {
-                *slot = Some((client, object, dma));
+                *slot = Some((ctx_vram, dma));
                 break;
             }
         }
@@ -1850,7 +1852,7 @@ impl Backend for KernelUvmBackend {
             // sysmem page it expects mapped in the channel window (base+0x2a0fff0
             // in the stock layout). Report it as resource 1; va_space assigns its
             // VA and map_channel_resource maps the DMA handle (bit63 = sysmem).
-            if let Some(dma) = unsafe { alloc_sema_page(channel.client, channel.object) } {
+            if let Some(dma) = unsafe { alloc_sema_page(channel.client, channel.object, ctx_vram) } {
                 out.resources[1] = ChannelResource {
                     id: 1,
                     descriptor: (1u64 << 63) | dma,
