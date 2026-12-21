@@ -4885,6 +4885,21 @@ impl LiveEngine {
                     for wi in 0..32u64 {
                         self.note(0x4d58_0800 + wi as u32, self.pramin_read32(userd + 4 * wi));
                     }
+                    // Bring-up probe: live GR context header (patch VA/count words).
+                    if let Some(slot) = self.tsg_gr_ctxs.iter().find(|s| s.active) {
+                        self.note(0x4d58_084f, (slot.vram >> 12) as u32);
+                        for (i, off) in [0x10u64, 0x14, 0x18, 0x1c, 0x20, 0x28, 0x2c, 0xf4, 0xf8]
+                            .iter()
+                            .enumerate()
+                        {
+                            self.note(
+                                0x4d58_0850 + i as u32,
+                                self.pramin_read32(slot.vram + off),
+                            );
+                        }
+                        self.note(0x4d58_0859, self.legacy_patch.1);
+                        self.note(0x4d58_085a, (self.legacy_patch.0 >> 12) as u32);
+                    }
                     // Instance block words stock writes (`_nv028300rm`): PDB, limit, signature,
                     // subdevice mask, ChID, and the RAMFC GP_PUT/GP_GET slots.
                     self.note(0x4d58_00c8, self.pramin_read32(inst + 0x200));
