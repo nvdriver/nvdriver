@@ -2125,6 +2125,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u64 dsc_teardown_gen;
+    u32 evo_sor_dpms_pending_mask;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
@@ -2243,6 +2244,7 @@ DETACH_WINDOW_STUB = "static void kms_hw_detach_window(struct nv_rs_kms_device *
 
 def detach_head_core(source, detach_window=DETACH_WINDOW_STUB):
     return "\n".join((
+        "#ifndef BIT\n#define BIT(n) (1U << (n))\n#endif\n"
         "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n#define NVDISP_SOR_NONE 0xffffffffU",
         detach_window,
         extract_function(source, "static void ca_independent_core_update("),
@@ -2893,6 +2895,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u64 dsc_teardown_gen;
+    u32 evo_sor_dpms_pending_mask;
     struct nv_rs_kms_retained_session *session_retention;
     int hotplug_irq_slot, hotplug_work;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -4404,6 +4407,7 @@ struct nv_rs_kms_device {{
     u64 dsc_teardown_gen;
     u64 detach_clear_gen;
     int pending_free_mem_list;
+    u32 evo_sor_dpms_pending_mask;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 }};
 static inline bool list_empty(const int *l) {{ (void)l; return true; }}
