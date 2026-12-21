@@ -186,7 +186,7 @@ struct Chan {
     /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
     /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
     host_retired: bool,
-    /// An answered STOP or EVICT refusal blocks drain until retry or retirement.
+    /// An unsent or refused STOP or EVICT blocks drain until retry or retirement.
     stop_refused: bool,
     /// ALLOC was ambiguous and FREE did not confirm removal. Reserve the ChID
     /// and memory dependencies, but never expose this slot as a usable channel.
@@ -201,6 +201,17 @@ impl Chan {
     fn occupied(&self) -> bool {
         self.handle != 0
     }
+
+    fn may_use_space(&self, id: u64) -> bool {
+        self.peer_space_id == 0 || self.peer_space_id == id
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PeerCheck {
+    Drain,
+    MapRequester(u64),
+    MapOwner,
 }
 
 #[derive(Clone, Copy)]
@@ -299,15 +310,23 @@ impl Objects {
 
     pub(crate) fn space_idle(&self, id: u64) -> bool {
         id != 0 && self.chan.iter().all(|c|
-            !c.occupied() || (c.peer_space_id != 0 && c.peer_space_id != id))
+            !c.occupied() || !c.may_use_space(id))
     }
 
     pub(crate) fn tracks_channel(&self, client: u32, handle: u32) -> bool {
         self.chan(client, handle).is_some()
     }
 
-    pub(crate) fn has_channel_drain_blocker(&self) -> bool {
-        self.active_channels().iter().any(|c| c.stop_refused || c.alloc_pending)
+    pub(crate) fn has_peer_blocker(&self, check: PeerCheck) -> bool {
+        // Only the requester installs peer PTEs. The owner supplies pinned
+        // backing. Keep both endpoints conservative when retiring mappings.
+        self.active_channels().iter().any(|c| {
+            c.alloc_pending || c.stop_refused && match check {
+                PeerCheck::Drain => true,
+                PeerCheck::MapRequester(id) => c.may_use_space(id),
+                PeerCheck::MapOwner => false,
+            }
+        })
     }
 
     pub(crate) fn has_channel_reservation(&self, client: u32, handle: u32) -> bool {
@@ -3792,6 +3811,37 @@ mod tests {
         fw::wr32(&mut user, channel_layout(g).h_userd_memory, 4).unwrap();
         channel_alloc(g, 1, 3, 2, 0xc56f, &mut user, 0x10_0000, false,
                       0x20_0000, 0, 0, 64, false, 5, 0, 0, 0, |_| 0)
+    }
+
+    #[test]
+    fn unsent_stop_isolates_native_map_admission_but_keeps_drain_blocked() {
+        use crate::gsp_route::{peer_evidence_ready, peer_evidence_ready_for, peer_session_published};
+        use PeerCheck::{MapOwner, MapRequester};
+
+        let gpu = 0x2500;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                peer_session_published(gpu);
+                let g = crate::ga10x::get(gpu).unwrap();
+                g.objs.test_seed_chan(0, 1, 0, 42, CHID_MIN as u32);
+                g.objs.chan[0].engine = 2;
+                g.objs.chan[0].peer_space_id = 7;
+                assert_eq!(stop_channel(g, 1, 0, 42, false), ChannelStop::Unconfirmed);
+                assert!(!peer_evidence_ready(gpu));
+                assert!(!peer_evidence_ready_for(gpu, MapRequester(7)));
+                assert!(peer_evidence_ready_for(gpu, MapRequester(8)));
+                assert!(peer_evidence_ready_for(gpu, MapOwner));
+
+                // An unknown requester identity could alias either tree.
+                crate::ga10x::get(gpu).unwrap().objs.chan[0].peer_space_id = 0;
+                assert!(!peer_evidence_ready_for(gpu, MapRequester(8)));
+                crate::ga10x::get(gpu).unwrap().objs.chan[0].peer_space_id = 7;
+                crate::gsp_route::channel_uncertain(gpu);
+                assert!(!peer_evidence_ready_for(gpu, MapRequester(8)));
+                assert!(!peer_evidence_ready_for(gpu, MapOwner));
+                peer_session_published(gpu);
+            });
+        });
     }
 
     #[test]

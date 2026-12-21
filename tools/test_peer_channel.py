@@ -68,13 +68,13 @@ mod fw {
  pub fn rd32(b:&[u8],i:usize)->Result<u32,()>{Ok(u32::from_le_bytes(b.get(i..i+4).ok_or(())?.try_into().unwrap()))}
 }
 #[derive(Copy,Clone)] struct Chan{stop_refused:bool,alloc_pending:bool,client:u32,peer_space_id:u64,handle:u32,tsg:u32,engine:u32}
-impl Chan {""" + function(objs,'fn occupied(') + r"""}
+impl Chan {""" + function(objs,'fn occupied(') + function(objs,'fn may_use_space(') + '}' + '#[derive(Clone,Copy)]' + function(objs,'enum PeerCheck') + r"""
 struct Objects{chan:[Chan;1],tsg:[Chan;1]}
 impl Objects {
  fn active_channels(&self)->&[Chan]{&self.chan}
 """ + function(objs,'fn channel_slot(') + function(objs,'fn chan(') + r"""
  fn chan_tsg(&self,_:usize)->Option<usize>{None}
-""" + function(objs,'fn has_channel_drain_blocker(') + function(objs,'fn no_live_channels(') + function(objs,'fn tracks_channel(') + function(objs,'fn space_idle(') + r"""}
+""" + function(objs,'fn has_peer_blocker(') + function(objs,'fn no_live_channels(') + function(objs,'fn tracks_channel(') + function(objs,'fn space_idle(') + r"""}
 struct Golden{held:bool}
 struct Ga10xGpu{golden_held:Golden,gpu_id:u32,objs:Objects,scratch:*mut u8,rpc:Result<(u32,usize),i32>,status:u32,published:bool,pci:u32,stop:Reply,evict:Reply}
 impl Ga10xGpu {
@@ -259,7 +259,7 @@ mod gsp_route {
  pub fn endpoint(on:bool,gpu:u32)->bool {
    native_endpoint(&nv_rs_core::rmapi::system::GpuTable(on),gpu)
  }
-""" + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + 'pub ' + function(objs,'fn rm_free_confirmed(') + r"""}
+""" + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_evidence_ready_for(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + 'pub ' + function(objs,'fn rm_free_confirmed(') + r"""}
 unsafe fn nv_rs_peer_drainable(_:usize)->bool{true}
 unsafe fn nv_rs_peer_read_status(_:usize)->i32{0}
 mod rmapi_node {pub fn tu116_pair(_:u32,_:u32)->bool{true} pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}}
@@ -454,11 +454,15 @@ fn check(g:u32,good:bool){
     g.stop=s;g.evict=e;g.published=false;
     let outcome=stop_channel(&mut g,1,2,42,false);
     if s.is_err(){assert_eq!(outcome,ChannelStop::Unconfirmed);}
-    assert!(g.objs.has_channel_drain_blocker());
+    assert!(g.objs.has_peer_blocker(PeerCheck::Drain));
     assert!(gsp_route::channel_evidence_intact(id));
+    g.objs.chan[0].peer_space_id=7;
+    assert!(g.objs.has_peer_blocker(PeerCheck::MapRequester(7)));
+    assert!(!g.objs.has_peer_blocker(PeerCheck::MapRequester(8)));
+    assert!(!g.objs.has_peer_blocker(PeerCheck::MapOwner));
     g.stop=Ok(0);g.evict=Ok(0);g.published=true;
     assert_eq!(stop_channel(&mut g,1,2,42,false),ChannelStop::Stopped);
-    assert!(!g.objs.has_channel_drain_blocker());
+    assert!(!g.objs.has_peer_blocker(PeerCheck::Drain));
     check(id,true);
  }
 }
@@ -468,10 +472,10 @@ fn check(g:u32,good:bool){
  let outcome=stop_channel(&mut g,1,2,42,false);
  if id==17 {assert!(outcome==ChannelStop::Unconfirmed);}
  if matches!(id,13|15){
-    assert!(g.objs.has_channel_drain_blocker());
+    assert!(g.objs.has_peer_blocker(PeerCheck::Drain));
     g.stop=Ok(0);g.evict=Ok(0);
     let _=stop_channel(&mut g,1,2,42,false);
-    assert!(!g.objs.has_channel_drain_blocker());
+    assert!(!g.objs.has_peer_blocker(PeerCheck::Drain));
     check(id,true);
  } else {
     g.objs.chan[0].handle=0;check(id,good);

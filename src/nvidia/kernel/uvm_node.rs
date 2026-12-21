@@ -4540,6 +4540,8 @@ impl Backend for KernelUvmBackend {
             tree.reclaim_retired();
             let native=rmapi_node::native_pair(tree.gpu_id,owner);
             if native {
+                use crate::ga10x_objects::PeerCheck::{MapOwner, MapRequester};
+                use crate::gsp_route::peer_evidence_ready_for;
                 unsafe {nv_rs_probe_stage(tree.gpu_id,16,length)};
                 let reasons = u64::from(tree.v3)
                     | (u64::from(!matches!(kind, 0 | 6)) << 1)
@@ -4547,8 +4549,8 @@ impl Backend for KernelUvmBackend {
                     | (u64::from(attributes.caching_type > 1) << 3)
                     | (u64::from(attributes.compression_type != 0) << 4)
                     | (u64::from(attributes.format_type != 0) << 5)
-                    | (u64::from(!crate::gsp_route::peer_evidence_ready(tree.gpu_id)) << 6)
-                    | (u64::from(!crate::gsp_route::peer_evidence_ready(owner)) << 7);
+                    | (u64::from(!peer_evidence_ready_for(tree.gpu_id, MapRequester(tree.rm_space_id))) << 6)
+                    | (u64::from(!peer_evidence_ready_for(owner, MapOwner)) << 7);
                 if reasons != 0 {
                     unsafe { nv_rs_probe_stage(tree.gpu_id, 17, reasons) };
                     return Err(status::NOT_SUPPORTED);

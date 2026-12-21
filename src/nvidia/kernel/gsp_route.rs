@@ -11,7 +11,7 @@
 //! client); the controls that are the kernel side's own are answered here; when GSP-RM refuses one, nvdriver's own
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
 use crate::ga10x::{self, is_ga10x_ambiguous_staged, Ga10xGpu};
-use crate::ga10x_objects::{self as objs, rm_free_confirmed};
+use crate::ga10x_objects::{self as objs, rm_free_confirmed, PeerCheck};
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -12314,9 +12314,13 @@ pub(crate) fn channel_evidence_intact(gpu: u32) -> bool {
 /// A retained golden client is recoverable. An acknowledged retry clears
 /// its hold without clearing any independent terminal channel error.
 pub(crate) fn peer_evidence_ready(gpu: u32) -> bool {
+    peer_evidence_ready_for(gpu, PeerCheck::Drain)
+}
+
+pub(crate) fn peer_evidence_ready_for(gpu: u32, check: PeerCheck) -> bool {
     if !channel_evidence_intact(gpu) { return false; }
     let g = ga10x::get(gpu);
-    !g.as_ref().is_some_and(|g| g.golden_held.held || g.objs.has_channel_drain_blocker())
+    !g.as_ref().is_some_and(|g| g.golden_held.held || g.objs.has_peer_blocker(check))
         && table()[..mirror_hi()].iter().all(|m| {
             !m.used || m.gpu != gpu || !is_gsp_channel_class(m.class)
                 || g.as_ref().is_some_and(|g| g.objs.tracks_channel(m.client, m.object))
@@ -14853,11 +14857,13 @@ mod tests {
                 let g = ga10x::get(gpu).unwrap();
                 objs::test_seed_memory_user(g, client, 0, 11, 0, false);
                 objs::test_seed_memory_user(g, client, 1, 11, 12, true);
-                assert!(g.objs.has_channel_drain_blocker());
+                assert!(g.objs.has_peer_blocker(PeerCheck::Drain));
+                assert!(!peer_evidence_ready_for(gpu, PeerCheck::MapRequester(9)));
+                assert!(!peer_evidence_ready_for(gpu, PeerCheck::MapOwner));
                 assert_eq!(free_memory_users(&mut nice, client, owner, 11), None);
                 let g = ga10x::get(gpu).unwrap();
                 assert!(g.objs.no_live_channels());
-                assert!(!g.objs.has_channel_drain_blocker());
+                assert!(!g.objs.has_peer_blocker(PeerCheck::Drain));
                 assert_eq!(objs::channel_using_memory(g, client, 12), None);
                 drop_client(gpu, client);
             });
