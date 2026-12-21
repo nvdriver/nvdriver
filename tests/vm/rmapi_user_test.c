@@ -5,6 +5,7 @@
  * gives it the PMC_BOOT_0 of a GV100). Expected values come from the original driver's
  * behaviour as recorded by tools/check_rmapi_binary.py (status codes, handle values,
  * reply layouts). */
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -62,6 +63,14 @@ struct xfer { uint32_t cmd, size; uint64_t pointer; };
 struct memory { uint32_t owner, type, flags, width, height, pitch, attr, attr2, format, compr, zcull, pad; uint64_t range_lo, range_hi, size, alignment, offset, limit, address; uint32_t ctag, space, internal, tag, node, pad2; };
 struct nvos33 { uint32_t client, device, memory, pad; uint64_t offset, length, address; uint32_t status, flags; int32_t fd; uint32_t pad2; };
 struct nvos34 { uint32_t client, device, memory, pad; uint64_t address; uint32_t status, flags; };
+
+/* The EDU runner exposes either KVM (pass-through) or TCG (none). */
+static uint32_t edu_virtualization_mode(void)
+{
+    uint32_t hv[4];
+    __cpuid(0x40000000, hv[0], hv[1], hv[2], hv[3]);
+    return memcmp(hv + 1, "KVMKVMKVM\0\0", 12) == 0;
+}
 
 static int control(int fd, uint32_t client, uint32_t object, uint32_t cmd, void *params, uint32_t size, uint32_t *status)
 {
@@ -570,7 +579,8 @@ int main(void)
     words[0] = 0xa5a5a5a5;
     CHECK(control(fd, client, hdev, 0x800280, words, 4, &status) == 0 && status == 0 && words[0] == 1);
     memset(words, 0xa5, 8);
-    CHECK(control(fd, client, hdev, 0x800289, words, 8, &status) == 0 && status == 0 && words[0] == 0 && words[1] == 0xa5a5a500);
+    CHECK(control(fd, client, hdev, 0x800289, words, 8, &status) == 0 && status == 0 &&
+          words[0] == edu_virtualization_mode() && words[1] == 0xa5a5a500);
     memset(words, 0xa5, 16);
     CHECK(control(fd, client, hsub, 0x20801701, words, 16, &status) == 0 && status == 0);
     CHECK(words[0] == 0x140 && words[1] == 0 && words[2] == 0xa1 && words[3] == 0);
