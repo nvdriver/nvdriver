@@ -7359,6 +7359,44 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
 }
 
 #[test]
+fn gsp_fb_info_v2_bar1_avail_matches_stock_cpu_rm_cap() {
+    // Stock 580.178.04 on a Quadro RTX 6000 (10de:1e30, 256 MiB BAR1) answers BAR1_SIZE
+    // 262144 KiB, BAR1_AVAIL_SIZE (0x1d) 259456 KiB and BAR1_MAX_CONTIGUOUS_AVAIL (0x1f)
+    // 259392 KiB: 2688 and 2752 KiB below the aperture, with a 64 KiB gap between them.
+    let stats = turing_580_bar1_avail_stats(256u64 << 20);
+    assert_eq!(stats, (259_456u64 << 10, 259_392u64 << 10));
+    let mut fb = [0u8; 4 + 3 * 8];
+    fb[0..4].copy_from_slice(&3u32.to_le_bytes());
+    fb[4..8].copy_from_slice(&0x05u32.to_le_bytes());
+    fb[12..16].copy_from_slice(&0x1du32.to_le_bytes());
+    fb[20..24].copy_from_slice(&0x1fu32.to_le_bytes());
+    // GSP-RM reports the whole aperture as available.
+    fb[8..12].copy_from_slice(&262_144u32.to_le_bytes());
+    fb[16..20].copy_from_slice(&262_144u32.to_le_bytes());
+    fb[24..28].copy_from_slice(&262_144u32.to_le_bytes());
+    patch_fb_info_v2_gsp_reply_with_bar1(&mut fb, 0, 0, 0, 0, Some(stats));
+    let val = |at: usize| u32::from_le_bytes(fb[at..at + 4].try_into().unwrap());
+    assert_eq!(val(8), 262_144); // BAR1_SIZE unchanged
+    assert_eq!(val(16), 259_456); // BAR1_AVAIL_SIZE, stock exact
+    assert_eq!(val(24), 259_392); // BAR1_MAX_CONTIGUOUS_AVAIL, stock exact
+                                  // Below a 1 MiB aperture the stock helper's 32 GiB fallback aperture is used.
+    assert_eq!(
+        turing_580_bar1_avail_stats(0),
+        ((0x200_0000u64 - 2_688) << 10, (0x200_0000u64 - 2_752) << 10)
+    );
+    // A non-BAR1 index is untouched.
+    let mut other = [0u8; 4 + 8];
+    other[0..4].copy_from_slice(&1u32.to_le_bytes());
+    other[4..8].copy_from_slice(&0x05u32.to_le_bytes());
+    other[8..12].copy_from_slice(&262_144u32.to_le_bytes());
+    patch_fb_info_v2_gsp_reply_with_bar1(&mut other, 0, 0, 0, 0, Some(stats));
+    assert_eq!(
+        u32::from_le_bytes(other[8..12].try_into().unwrap()),
+        262_144
+    );
+}
+
+#[test]
 fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     use crate::rmapi::nvml_ctrl;
     // 1. Newly constructed GpuFacts must NOT fabricate a plausible healthy temperature (30/35 C):

@@ -2846,16 +2846,18 @@ pub(crate) fn pre(
         }
         // NV2080_CTRL_CMD_FB_GET_INFO_V2 (`0x2080_1303`): when every requested index is a host-
         // managed VRAM heap or dynamic BAR1 metric (`0x09`, `0x12`, `0x16`, and `0x1d`/`0x1f`
-        // when dynamic BAR1 is active), answer directly on the host without a GSP-RM RPC.
+        // when dynamic BAR1 is active or on the 580 Turing BAR1-availability path), answer
+        // directly on the host without a GSP-RM RPC.
         0x2080_1303 if m.class == 0x2080 && params.len() >= 4 => {
             let count = rd(params, 0) as usize;
+            let bar1_580 = g.mem.turing_580_total && !g.gmc();
             let dyn_bar1 = g.dyn_bar1.is_active();
             if count > 0
                 && count <= 128
                 && params.len() >= 4 + count * 8
                 && (0..count).all(|i| match rd(params, 4 + i * 8) {
                     0x09 | 0x12 | 0x16 => true,
-                    0x1d | 0x1f => dyn_bar1,
+                    0x1d | 0x1f => dyn_bar1 || bar1_580,
                     _ => false,
                 })
             {
@@ -4149,6 +4151,8 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
 /// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
 /// (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the kernel-side client heap
 /// `[client_base, client_last]`, effective `vram_limit_bytes`, and `Node`'s live video-memory accounting.
+/// On the 580 Turing path (`turing_580_total` and non-GMC) the BAR1 availability indices
+/// `0x1d`/`0x1f` instead answer the stock CPU-RM aperture-based value, not the dynamic window.
 #[inline(never)]
 fn patch_fb_info_v2_heap(
     g: &Ga10xGpu,
@@ -4160,7 +4164,13 @@ fn patch_fb_info_v2_heap(
     if params.len() < 4 + count * 8 {
         return Ok(());
     }
-    let bar1_stats = g.dyn_bar1.stats();
+    let bar1_stats = if g.mem.turing_580_total && !g.gmc() {
+        Some(nv_rs_core::rmapi::gpu::turing_580_bar1_avail_stats(
+            g.mem.bar1_size,
+        ))
+    } else {
+        g.dyn_bar1.stats()
+    };
     let mut needs_ram = false;
     let mut needs_total = false;
     let mut needs_free = false;
@@ -13310,6 +13320,42 @@ mod tests {
         assert_eq!(channel_host_page(0x11e00, 0x10000), Some((1, 0x1e00)));
         assert_eq!(channel_host_page(0, 0), None);
         assert_eq!(channel_host_page(0, 0x1800), None);
+    }
+
+    #[test]
+    fn fb_info_v2_turing_580_bar1_avail_matches_stock_not_dynamic_window() {
+        let mut params = [0u8; 4 + 3 * 8];
+        wr(&mut params, 0, 3);
+        wr(&mut params, 4, 0x05);
+        wr(&mut params, 12, 0x1d);
+        wr(&mut params, 20, 0x1f);
+        // A GSP-RM reply reporting the full aperture as available, as nvidia-smi's query does.
+        wr(&mut params, 8, 262_144);
+        wr(&mut params, 16, 262_144);
+        wr(&mut params, 24, 262_144);
+        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.gmc = false;
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let g = ga10x::get(1).expect("test gpu");
+                g.mem.turing_580_total = true;
+                g.mem.bar1_size = 256u64 << 20;
+                // An active dynamic BAR1 window on the 256 MiB aperture: its own free
+                // range is 106,432 KiB, which must not replace the stock BAR1 availability.
+                g.dyn_bar1
+                    .init_range(1, 1, 0x0980_0000, 256u64 << 20, true)
+                    .expect("dynamic BAR1 active");
+                assert_eq!(
+                    g.dyn_bar1.stats().map(|(avail, _)| avail >> 10),
+                    Some(106_432)
+                );
+                let mut node = Node::new();
+                patch_fb_info_v2_heap(g, &mut node, 1, &mut params).expect("patch");
+                assert_eq!(rd(&params, 8), 262_144); // BAR1_SIZE unchanged
+                assert_eq!(rd(&params, 16), 259_456); // BAR1_AVAIL_SIZE, stock exact
+                assert_eq!(rd(&params, 24), 259_392); // BAR1_MAX_CONTIGUOUS_AVAIL, stock exact
+            })
+        });
+        let _ = result;
     }
 
     #[test]
