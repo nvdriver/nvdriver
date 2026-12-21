@@ -535,6 +535,23 @@ impl InstanceTable {
         Some(out)
     }
 
+    /// One registration leaves by identity: the entry for `token` whose instance block is
+    /// (`aperture`, `inst_ptr`). A deferred release whose handles a newer channel reused finds only its
+    /// own registration; the newer channel's entry under the same token stays.
+    pub fn remove_registration_inst(
+        &mut self,
+        token: u64,
+        aperture: Aperture,
+        inst_ptr: u64,
+    ) -> Option<(InstanceEntry, bool)> {
+        let i = (0..self.len as usize).find(|&i| {
+            self.tokens[i] == token && self.entries[i].aperture == aperture && self.entries[i].inst_ptr == inst_ptr
+        })?;
+        let out = (self.entries[i], self.gr[i]);
+        self.swap_remove(i);
+        Some(out)
+    }
+
     /// Every entry of the GPU VA space whose page tree is rooted at `pdb` leaves (a tree destroyed with channels still
     /// entered); how many, and whether one of them ran on GR.
     pub fn remove_pdb(&mut self, pdb: u64) -> (u32, bool) {

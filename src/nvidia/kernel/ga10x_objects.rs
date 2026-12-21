@@ -378,10 +378,13 @@ impl Objects {
         if !self.chan_mem_may_exist(client, memory) {
             return None;
         }
+        // Free-deferred slots stay in retained-memory accounting but are not live users: their handles
+        // may already name a replacement channel, and freeing this memory must not free that channel.
         self.active_channels()
             .iter()
             .find(|c| {
                 c.handle != 0
+                    && !c.free_deferred
                     && c.client == client
                     && (c.userd_mem == memory || c.err_mem == memory)
             })
@@ -1357,8 +1360,20 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
         return;
     }
     let c = g.objs.chan[i];
-    // out of UVM's instance table before the instance block can be another channel's
-    crate::uvm_r620::channel_gone(g, (u64::from(c.client) << 32) | u64::from(c.handle));
+    // Out of UVM's instance table before the instance block can be another channel's, by this slot's
+    // own registration identity: a deferred release can complete after a newer channel reused these
+    // handles, and token-only removal would delete the newer channel's entry instead.
+    let aperture = if g.mem.zero_fb {
+        nv_rs_core::uvm::r620_faults::Aperture::Sys
+    } else {
+        nv_rs_core::uvm::r620_faults::Aperture::Vid
+    };
+    crate::uvm_r620::channel_gone_registration(
+        g,
+        (u64::from(c.client) << 32) | u64::from(c.handle),
+        aperture,
+        c.inst,
+    );
     g.xid_channel_freed(c.chid, c.process);
     // an RC still queued for this channel names no channel of it any more, and must not reach the next one
     g.purge_rc_notify(c.chid, c.inst);

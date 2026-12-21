@@ -592,6 +592,25 @@ pub(crate) fn channel_gone(g: &mut Ga10xGpu, token: u64) {
     }
 }
 
+/// RM freed one channel whose `(client, handle)` a newer channel may since have reused (its deferred
+/// release completing after the reuse): only this channel's own registration — the entry for its instance
+/// block — leaves, so the newer channel's instance-table entry under the same token stays findable.
+#[inline(never)]
+pub(crate) fn channel_gone_registration(
+    g: &mut Ga10xGpu,
+    token: u64,
+    aperture: nv_rs_core::uvm::r620_faults::Aperture,
+    inst_ptr: u64,
+) {
+    let svc = g.uvm_r620.svc;
+    if svc.is_null() {
+        return;
+    }
+    if let Some((_, true)) = unsafe { &mut (*svc).table }.remove_registration_inst(token, aperture, inst_ptr) {
+        flush_buffer(g, svc);
+    }
+}
+
 /// The GPU VA space named `va_space` lost its page tree on the GPU `gpu_id`: its channels leave the table
 /// (`destroy_gpu_va_space` detaches them first, uvm_va_space.c:500-512), the buffer flushed when one ran on GR.
 #[inline(never)]
