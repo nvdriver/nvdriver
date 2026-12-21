@@ -388,14 +388,17 @@ pub const GV100_INTERNAL_RESERVE_MB_MIN: u32 = 192;
 pub const GV100_INTERNAL_RESERVE_MB_MAX: u32 = 1024;
 
 /// Computes the stock-aligned automatic GV100 internal reserve in MiB for `vram_usable`:
-/// `212 MiB + FB / 512` (rounded up to an even MiB and clamped to `[MIN, MAX]`), yielding
+/// `212 MiB + ceil(FB / 512)` (rounded up to an even MiB and clamped to `[MIN, MAX]`), yielding
 /// `276 MiB` on 32 GiB (or unprobed `0` fallback) and `244 MiB` on 16 GiB (stock divergence SD-31).
 #[inline]
 pub const fn default_gv100_internal_reserve_mb(vram_usable: u64) -> u32 {
     if vram_usable == 0 {
         return GV100_INTERNAL_RESERVE_MB_DEFAULT;
     }
-    let pt_mb_u64 = vram_usable >> 29; // FB / 512 in MiB (64 MiB at 32 GiB, 32 MiB at 16 GiB)
+    // Round FB / 512 upward to whole MiB before the even-MiB clamp so fractional MiB terms
+    // (for example `vram_limit_mb=1026`, where `212 + 1026/512 = 214.0039 MiB`) round up to
+    // the next even MiB (`216 MiB`) instead of truncating downward.
+    let pt_mb_u64 = vram_usable.saturating_add((1u64 << 29) - 1) >> 29;
     let pt_mb = if pt_mb_u64 > u32::MAX as u64 {
         u32::MAX
     } else {
@@ -1342,6 +1345,8 @@ mod tests {
         assert_eq!(default_gv100_internal_reserve_mb(32u64 << 30), 276);
         assert_eq!(default_gv100_internal_reserve_mb(16u64 << 30), 244);
         assert_eq!(default_gv100_internal_reserve_mb(1u64 << 30), 214);
+        assert_eq!(default_gv100_internal_reserve_mb(1026u64 << 20), 216);
+        assert_eq!(default_gv100_internal_reserve_mb(u64::MAX), 1024);
         assert_eq!(clamp_gv100_internal_reserve_mb(0), 276);
         assert_eq!(clamp_gv100_internal_reserve_mb(1), 192);
         assert_eq!(clamp_gv100_internal_reserve_mb(257), 258);
