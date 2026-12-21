@@ -159,6 +159,14 @@ pub(crate) fn debug_patch_pb0(gpu_id: u32) {
             crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0b71, w0 as u32);
             crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0b72, w8 as u32);
         }
+        // Class-swap probe: rewrite the SET_OBJECT data 0xb1c0 (compute) -> 0xb197
+        // (graphics). The FE latched the header and stalled; if it re-reads the data
+        // word, the channel proceeds with the graphics class and PB0 commits.
+        let w1 = debug_token_read(token, page, 8);
+        if (w1 as u32) == 0x0000_b1c0 {
+            debug_token_write(token, page, 8, 0x0000_0000_0000_b197);
+            unsafe { crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0b73, 0xc1a9) };
+        }
         if (w0 as u32) == 0x2001_2000 && (w8 as u32) == 0x2001_2092 {
             debug_token_write(token, page, 32, 0x0000_0002_2004_26c0);
             debug_token_write(token, page, 40, 0x0000_0001_02a0_fff0);
