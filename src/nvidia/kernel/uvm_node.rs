@@ -140,7 +140,7 @@ pub(crate) fn debug_dump_channel(gpu_id: u32) {
     let pb_va = e0 & 0xff_ff_ff_f000;
     note(0x4d58_0602, pb_va);
     if let Some((ptok, ppage)) = find(pb_va) {
-        for i in 0..64u64 {
+        for i in 0..384u64 {
             let w = debug_token_read(ptok, ppage + i / 512, (i % 512) * 8);
             note(0x4d58_0610 + 2 * i as u32, w);
         }
