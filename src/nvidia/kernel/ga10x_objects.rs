@@ -1402,6 +1402,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
         }
     }
     let pages = [(c.inst, 0x1000), falcon];
+    let was_pending = c.alloc_pending;
     let old_client = c.client;
     let old_userd_mem = c.userd_mem;
     let old_err_mem = c.err_mem;
@@ -1447,6 +1448,11 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.objs.chan_mem_remove(old_client, old_err_mem);
     g.objs.shrink_chan_end();
     g.mem.retire_channel_pages(&pages);
+    // A pending channel has no mirror to wake parked peer mappings.
+    // This also covers a confirmed FREE of its parent or client.
+    if was_pending {
+        crate::gsp_route::retry_native_drain();
+    }
 }
 #[inline(never)]
 fn unmap_ctx_bufs(
@@ -3742,6 +3748,7 @@ pub(crate) fn seed_test_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT as RECLAIM_REQUESTS;
 
     fn with_zero_fb_replies(replies: &[(u32, &[u8])], test: impl FnOnce(&mut Ga10xGpu)) {
         unsafe extern "C" {
@@ -3797,8 +3804,11 @@ mod tests {
                 assert_eq!(channel_using_memory(g, 1, mem), Some(ChannelMemoryUser::Pending(2)));
             }
             assert_ne!(g.objs.free_chid(CHID_MIN), Some(first));
+            let before = RECLAIM_REQUESTS.get();
             assert_eq!(allocate_test_channel(g), Err(EBUSY));
+            assert_eq!(RECLAIM_REQUESTS.get(), before);
             assert_eq!(allocate_test_channel(g), Ok(0));
+            assert_eq!(RECLAIM_REQUESTS.get(), before + 1);
             assert_eq!(channel_chid(g, 1, 2), Some(first as u32));
             assert_eq!(g.objs.test_count_chan(1, 2), 1);
             obj_free(g, 1, 2);
@@ -3818,8 +3828,10 @@ mod tests {
             g.objs.test_seed_tsg(0, 1, 3, 1);
             assert!(allocate_test_channel(g).is_err());
             let Some(ChannelMemoryUser::Pending(chan)) = channel_using_memory(g, 1, 5) else { panic!() };
+            let before = RECLAIM_REQUESTS.get();
             assert_eq!(release_pending_channel(g, 1, chan), Some(Ok(0)));
             assert_eq!(release_pending_channel(g, 1, chan), None);
+            assert_eq!(RECLAIM_REQUESTS.get(), before + 1);
             assert_eq!(channel_using_memory(g, 1, 4), None);
             assert_eq!(channel_using_memory(g, 1, 5), None);
             assert_eq!(g.objs.chan_mem_count, 0);
@@ -3836,10 +3848,13 @@ mod tests {
             let first = g.objs.free_chid(CHID_MIN);
             assert!(allocate_test_channel(g).is_err());
             retire_channels_host(g, 1, Some(3));
+            let before = RECLAIM_REQUESTS.get();
             obj_free(g, 2, 3);
+            assert_eq!(RECLAIM_REQUESTS.get(), before);
             assert_ne!(g.objs.free_chid(CHID_MIN), first);
             assert!(has_retained_channel_memory(g, 1));
             obj_free(g, 1, 3);
+            assert_eq!(RECLAIM_REQUESTS.get(), before + 1);
             assert_eq!(g.objs.free_chid(CHID_MIN), first);
             assert!(!has_retained_channel_memory(g, 1));
             assert_eq!(g.objs.chan_mem_count, 0);

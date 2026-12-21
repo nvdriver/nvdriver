@@ -85,8 +85,12 @@ the affected resources pinned until the driver can confirm retirement.
 For shared USERD or error notification buffers, the driver checks every
 GPU owned by the client before freeing a live channel. A pending channel
 allocation can be reconciled by a confirmed firmware FREE or a reply
-that the object is absent. A lost FREE reply on a live channel blocks
-buffer release even when another GPU reuses the same handle.
+that the object is absent. Removing a pending channel wakes the peer
+cleanup worker, even when firmware confirmed removal of the parent.
+If firmware refuses a live channel FREE or the driver fails to submit it,
+the channel and buffer stay live for retry. A timeout reported by firmware
+or a lost reply after submission also blocks new peer work on that GPU.
+Retrying the buffer release cannot clear that uncertainty.
 
 After a full unmap the driver can reuse a lease slot once the requester
 has no channels using that address space, the GPU flush and global
@@ -118,7 +122,9 @@ backing. A reboot may be needed to recover those leases and memory.
 
 Suspend gates new peer work on the affected endpoints until resume. A
 PCI error or removal closes admission on that endpoint for the rest
-of the module lifetime. PCI error recovery checks both inbound and
+of the module lifetime. PCI error recovery revokes the DMA lease before
+waiting for peer admission so an overlapping runtime or diagnostic boot
+cannot re-enable bus mastering. Recovery checks both inbound and
 outbound DMA before allowing a slot reset. A retained backing pin
 alone still prevents suspend but allows ordinary PCI recovery.
 Before provider teardown, removal clears the

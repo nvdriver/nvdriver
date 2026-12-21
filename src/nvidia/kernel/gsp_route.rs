@@ -6990,7 +6990,8 @@ fn free_memory_users(
             let objs::ChannelMemoryUser::Live(chan, tsg) = user else {
                 return Some(ST_INVALID_STATE);
             };
-            let r = g.rm_free(client, tsg, chan);
+            let staged = g.rm_free_staged(client, tsg, chan);
+            let r = staged.map_err(|(e, _)| e);
             trace(
                 b"free channel before its memory (channel, memory, status)\0",
                 chan,
@@ -6999,7 +7000,11 @@ fn free_memory_users(
                 0,
             );
             if r != Ok(0) {
-                channel_uncertain(gpu);
+                // A definite refusal or an unsent FREE leaves the channel
+                // live for retry. Only a lost outcome invalidates peer evidence.
+                if is_ga10x_ambiguous_staged(staged) {
+                    channel_uncertain(gpu);
+                }
                 return Some(status(r));
             }
             drop_subtree(gpu_nice, Some(&mut *g), true, gpu, client, chan);
@@ -14762,6 +14767,58 @@ mod tests {
                 assert_eq!(ga10x_stop_channel(client, 43, false), Some(ChannelStop::Unconfirmed));
                 drop_client(gpu + 1, client);
             });
+        });
+    }
+
+    #[test]
+    fn live_memory_free_preserves_retryable_evidence() {
+        for published in [false, true] {
+            crate::ga10x_gsp::with_test_enodev_transport(published, |gsp| {
+                check_live_memory_free(gsp, ST_INVALID_STATE, published, false);
+            });
+        }
+        for status in [ST_INVALID_STATE, ST_TIMEOUT] {
+            let mut reply = [0; 16];
+            fw::wr32(&mut reply, 12, status).unwrap();
+            crate::ga10x_gsp::with_test_rm_replies(&[
+                (fw::function::FREE, &reply),
+                (fw::function::FREE, &[0; 16]),
+            ], |gsp| {
+                check_live_memory_free(gsp, status, status == ST_TIMEOUT, true);
+            });
+        }
+    }
+
+    fn check_live_memory_free(
+        gsp: &mut crate::ga10x_gsp::Ga10xGsp, expected: u32, ambiguous: bool, retry: bool,
+    ) {
+        let gpu = 0x2100;
+        let client = 0xc1e0_2100;
+        let owner = 0xfeed_1001;
+        let mut nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        ga10x::with_test_control_gpu(gpu, gsp, || {
+            peer_session_published(gpu);
+            assert!(add(Mirror {
+                used: true, gpu, owner, client, parent: client, object: client,
+                class: CLASS_ROOT, ..EMPTY
+            }));
+            assert!(add(Mirror {
+                used: true, gpu, owner, client, parent: client, object: 42,
+                class: 0xc46f, ..EMPTY
+            }));
+            objs::test_seed_memory_user(ga10x::get(gpu).unwrap(), client, 0, 11, 12, false);
+            assert!(peer_evidence_ready(gpu));
+            assert_eq!(free_memory_users(&mut nice, client, owner, 11), Some(expected));
+            assert!(ga10x::get(gpu).unwrap().objs.tracks_channel(client, 42));
+            assert_eq!(peer_evidence_ready(gpu), !ambiguous);
+            if retry {
+                // Retry via the notifier. Success must not erase a lost acknowledgment.
+                assert_eq!(free_memory_users(&mut nice, client, owner, 12), None);
+                assert!(ga10x::get(gpu).unwrap().objs.no_live_channels());
+                assert_eq!(peer_evidence_ready(gpu), !ambiguous);
+            }
+            drop_client(gpu, client);
+            peer_session_published(gpu);
         });
     }
 
