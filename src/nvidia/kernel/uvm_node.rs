@@ -1464,10 +1464,15 @@ impl Backend for KernelUvmBackend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
+        // Bring-up probe: every external-map entry (base/length) + early-exit stage.
+        note_any_gpu(0x4d58_0b50, (base >> 12) as u32);
+        note_any_gpu(0x4d58_0b51, (base >> 32) as u32);
+        note_any_gpu(0x4d58_0b52, (length >> 12) as u32);
         let st = unsafe {
             rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
         };
         if st != status::OK {
+            note_any_gpu(0x4d58_0b54, st.0);
             return Ok(st);
         }
         let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
@@ -1479,6 +1484,7 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_ARGUMENT);
         }
         let Some(tree) = find_tree_mut(gpu_va_space) else {
+            note_any_gpu(0x4d58_0b54, 0xfffe);
             return Ok(status::INVALID_STATE);
         };
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
@@ -1705,6 +1711,14 @@ impl Backend for KernelUvmBackend {
             },
             |bytes, dma| {
                 note_dma_site(tree.gpu_id, 0, dma);
+                // Bring-up probe: every sysmem page mapped (catches sub-0xe0000000 dmas).
+                unsafe {
+                    crate::rmapi_node::gpu_note(
+                        tree.gpu_id,
+                        0x4d58_0b53,
+                        ((base + bytes) >> 12) as u32,
+                    );
+                }
                 tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind)
             },
         );
