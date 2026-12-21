@@ -19,7 +19,7 @@ per-card status, and this guide is limited to behaviour verified on real hardwar
 | **TU117** | GeForce GTX 1650, GTX 1630 (also MX450/MX550 laptops) | GTX 1650 (`10de:1f82`, 4 GiB, 256 MiB BAR1) in a VFIO guest on GSP-RM `580.178.04` and `580.196.07`: cold boot, `nvidia-smi`, `hwmon`, 10/10 warm reloads, hard-stop/FLR recovery, 25/25 CUDA parity digests equal to stock on the same VM, H.264/HEVC NVENC/NVDEC bitstream parity, and a 30-minute mixed soak. See [the TU117 field report](FIELD-REPORT-gtx1650-tu117-vfio.md). |
 | **TU116** | GeForce GTX 1660 / 1660 SUPER / 1660 Ti, GTX 1650 SUPER, Turing mining parts | GTX 1660 SUPER (`10de:21c4`) reported GSP-RM boot, native CUDA kernel checks and clean unload in a VFIO guest in [#845](https://github.com/nvdriver/nvdriver/pull/845). |
 | **TU106** | GeForce RTX 2060 / 2070 / 2080, Quadro RTX 3000 | RTX 2060 reported GSP-RM boot and CUDA parity checks (25/25 equal digests) in [#436](https://github.com/nvdriver/nvdriver/issues/436). Separate RTX 2070 field reports cover compute, media and display on stacked integration branches, not bare `master`: [compute/display](FIELD-REPORT-rtx-2070-tu106-580-display-compute.md), [R13.2 follow-up](FIELD-REPORT-rtx-2070-tu106-580-r13-2.md). |
-| **TU102** | Quadro RTX 6000 / 8000, TITAN RTX, RTX 2080 Ti | Quadro RTX 6000 (`10de:1e30`, 24 GiB, 256 MiB BAR1) in a VFIO guest on bare `master` with GSP-RM `580.178.04`: first open through the Turing FWSEC-FRTS / SEC2 booter / GSP-RM sequence, full 24 GiB and 256 MiB BAR1 visible, `nvidia-smi`/`-q` enumeration, CUDA context and kernel execution, read/copy bandwidth equal to stock `580.178.04` on the same guest, clean unload and stock restore without a reboot. Matched `580.178.04` userspace removed the cross-version telemetry errors. Evidence is in the open TU102 field-report PR [#1861](https://github.com/nvdriver/nvdriver/pull/1861). |
+| **TU102** | Quadro RTX 6000 / 8000, TITAN RTX, RTX 2080 Ti | Quadro RTX 6000 (`10de:1e30`, 24 GiB, 256 MiB BAR1) in a VFIO guest on bare `master` with GSP-RM `580.178.04`: first open through the Turing FWSEC-FRTS / SEC2 booter / GSP-RM sequence, full 24 GiB and 256 MiB BAR1 visible, `nvidia-smi`/`-q` enumeration, CUDA context and kernel execution, read/copy bandwidth equal to stock `580.178.04` on the same guest, clean unload and stock restore without a reboot. In the matched `580.178.04` userspace arm, `nvidia-smi -q` reported no `Invalid Argument` fields (the earlier 620-userspace arm had 14, alongside rejected optional-query controls). Evidence is in the open TU102 field-report PR [#1861](https://github.com/nvdriver/nvdriver/pull/1861). |
 | **TU104** | Tesla T4, Quadro RTX 4000 / 5000 | Bring-up only in this project's current reports (see the README matrix, #3 and #544); no CUDA parity result is claimed in this guide. |
 | **Turing mining** | CMP 50HX / 40HX / 30HX | Admitted in the unlocked product list with the Turing booters; offline coverage only in the README matrix. |
 
@@ -79,12 +79,14 @@ the **same release** that nvdriver boots:
 | Alternative R580 release | `driver_version=580.196.07` | NVIDIA `580.196.07` |
 | Auto | `driver_version=auto` (default) | Matches negotiated clients; pin the release on mixed hosts |
 
-A release mismatch does not necessarily stop CUDA, but it breaks telemetry and controls. On a TU102 VFIO
-guest with **620.73.04 userspace against nvdriver's 580.178.04 GSP-RM**, `nvidia-smi -q` reported 14
-`Invalid Argument` fields (including temperature, power and requested power limit) and the kernel logged six
-rejected RM controls; switching to matched `580.178.04` userspace cleared all of them (0 `Invalid Argument`
-fields) and made persistence mode, the power limit and NVML fan control work. `./install.sh` warns when the
-installed userspace version differs from a configured `driver_version` (#1473).
+A release mismatch does not necessarily stop CUDA, but it can leave cross-version telemetry noise and
+rejected optional-query controls. On a TU102 VFIO guest with **620.73.04 userspace against nvdriver's
+580.178.04 GSP-RM**, `nvidia-smi -q` reported 14 `Invalid Argument` fields (including temperature, power and
+requested power limit) and the kernel logged six rejected RM controls (a mix of `NOT_SUPPORTED` and
+`OBJECT_NOT_FOUND`, not only size rejections); in the matched `580.178.04` userspace arm the `Invalid
+Argument` count was 0 and persistence mode, the power limit and NVML fan control worked. Treat mismatched
+userspace as a likely or contributing cause of such telemetry errors rather than the only possible one.
+`./install.sh` warns when the installed userspace version differs from a configured `driver_version` (#1473).
 
 On hosts with mixed userspace versions, pin `driver_version` explicitly instead of relying on `auto`; a
 620-series `nvidia-smi` opening the card can change the reported version for a later 580-series CUDA process
@@ -228,8 +230,9 @@ A healthy first open logs, in order:
 
 - `ga10x: PMC_BOOT_0, GFW boot, WPR2 hi, GSP debug fuse ...`
 - `ga10x: fwsec-frts ...` and `ga10x: fwsec-frts: result, error, WPR2 lo, hi 0 0 ...`
-- `ga10x: booter-load ...` and `ga10x: GSP-RM up: ms after booter-load, result ...` (Turing typically comes
-  up about half a second after booter-load; the value varies by card)
+- `ga10x: booter-load ...` and `ga10x: GSP-RM up: ms after booter-load, result ...` — the logged
+  milliseconds value is hexadecimal: for example `0x502` is about 1282 ms, not 502 ms; the value varies by
+  card
 - `ga10x: static info: FB length, heap base, limit, BAR1 root ...` — `FB length` should show the card's full
   VRAM (for example `0x600000000` on a 24 GiB Quadro RTX 6000)
 - `ga10x: heap split: user video memory from, to, kernel-side from, to ...`
@@ -358,7 +361,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
 | Symptom | Likely cause and fix |
 |---|---|
 | `nvidia-smi`: `No devices found`, or first open fails with `-ENOENT` for `gsp_tu10x.bin` | The chosen release's `gsp_tu10x.bin` is missing or in the wrong version directory. Install `/lib/firmware/nvidia/<release>/gsp_tu10x.bin` (or the retained `nvdriver/<release>/` store) for the release selected by `driver_version`. Do not rename a different release's file into the directory. |
-| `nvidia-smi -q` shows `Invalid Argument` for temperature/power/fan/clocks, summary shows `ERR!` for power, and `dmesg` has lines like `rt RM_CONTROL cmd=0x2080014b status=0x57` | **Userspace/GSP-RM release mismatch.** Install NVIDIA userspace for the same release as the booted GSP-RM (`580.178.04` or `580.196.07`) and pin `driver_version`, or set `driver_version=auto` on a single-version host. |
+| `nvidia-smi -q` shows `Invalid Argument` for temperature/power/fan/clocks, summary shows `ERR!` for power, and `dmesg` has lines like `rt RM_CONTROL cmd=0x2080014b status=0x57` | **Likely/contributing cause: userspace/GSP-RM release mismatch** (cross-version replies also include `NOT_SUPPORTED`/`OBJECT_NOT_FOUND`). Install NVIDIA userspace for the same release as the booted GSP-RM (`580.178.04` or `580.196.07`) and pin `driver_version`, or set `driver_version=auto` on a single-version host. |
 | `cuInit` returns 999 while `nvidia-smi` works, especially as root in a VFIO guest | CUDA's UVM sysfs probe could not find `/sys/module/nvidia_uvm/initstate`. Load `nvidia_rs` with `uvm_sysfs_compat=1` (when it owns major 195), or run the workload through `tools/rmapi_namespace_launcher.py` per [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | `Failed to initialize NVML: GPU access blocked by the operating system` | The NVIDIA userspace library did not see `/sys/module/nvidia/initstate == "live"`, usually because `nvidia_rs` does not own `/dev/nvidia*` or stock `nvidia` reloaded. Follow the namespace-launcher / modprobe steps in [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | Manual `insmod nvidia_rs.ko` fails with `File exists`, or your parameters were ignored | A `/dev/nvidia*` open auto-modprobed `nvidia_rs` with default options (after `install.sh` wrote the char-major alias). Stop holders, use `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF`, check `/sys/module/nvidia_rs/parameters/`, or temporarily add `install nvidia_rs /bin/false` to modprobe.d for manual loads. |
