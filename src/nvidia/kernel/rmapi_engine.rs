@@ -4931,6 +4931,15 @@ impl LiveEngine {
                         }
                         self.note(0x4d58_0859, self.legacy_patch.1);
                         self.note(0x4d58_085a, (self.legacy_patch.0 >> 12) as u32);
+                        // Bring-up probe: template header words + main ctx size.
+                        for (i, off) in [0x10u64, 0x14, 0x18, 0x1c].iter().enumerate() {
+                            self.note(
+                                0x4d58_08a0 + i as u32,
+                                self.pramin_read32(self.gr_ctx_vram + off),
+                            );
+                        }
+                        self.note(0x4d58_08b0, self.gr_ctx_sizes[0].size as u32);
+                        self.note(0x4d58_08b1, (self.gr_ctx_vram >> 12) as u32);
                         // Bring-up probe: slot ctx vs golden template at depth offsets.
                         for (i, off) in [0x1000u64, 0x1_0000, 0x8_0000].iter().enumerate() {
                             self.note(0x4d58_0880 + i as u32, self.pramin_read32(slot.vram + off));
@@ -4966,6 +4975,9 @@ impl LiveEngine {
                     // ioctl trace) is in the same space: if either walk comes back
                     // `aperture = Invalid`, the directory itself is the blocker.
                     self.note_va_walk(0x4d58_02d4, pdb_phys, 0x2_02b0_0000);
+                    // Bring-up probe: the GR main-context VA GPCCS loads through this
+                    // PDB (promote main_va) must decode to the group slot ctx phys.
+                    self.note_va_walk(0x4d58_08c0, pdb_phys, 0xf002_0000);
                     // Bring-up probe: GPFIFO entry 0 + pushbuffer words, CPU-side.
                     crate::uvm_node::debug_dump_channel(self.gpu_id);
                     // PFIFO scheduling surface: the runlist block mask, the three gates a
