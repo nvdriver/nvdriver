@@ -4746,8 +4746,12 @@ impl LiveEngine {
         // Bring-up probe order (Dec 22): COMPUTE first — the second-graphics control
         // failed with an unrelated 0x56/step-0 error, so run the compute class on the
         // virgin FE to discriminate 'compute class fails' from 'second run fails'.
+        // Report offset 0x800 keeps the compute run's ERR/FAIL/MARK block separate
+        // from the graphics run's (both write NOTE+0x14+idx).
+        TEST_REPORT_OFFSET.store(0x800, Ordering::Relaxed);
         let compute = nv_rs_core::gpu::test_channel_gm200::run_class(self, chid, golden, 0xb1c0);
         self.flush_bus();
+        TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
         let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
         self.flush_bus();
         let compute_words = [
@@ -5789,9 +5793,22 @@ pub struct GoldenFeed<'a> {
 }
 
 /// GM200 test channel diagnostics as bring-up notes 0x4348_0015 + index.
+/// Bring-up probe: per-run Report note offset (graphics 0, compute 0x800) so the
+/// two runs' report blocks don't overwrite each other.
+static TEST_REPORT_OFFSET: AtomicU32 = AtomicU32::new(0);
+
 impl nv_rs_core::gpu::test_channel_gm200::Report for LiveEngine {
     fn report(&mut self, index: usize, value: u32) {
-        unsafe { nv_rs_bringup_note(self.pci, NOTE_TEST_CHANNEL + 0x14 + index as u32, value) };
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                NOTE_TEST_CHANNEL
+                    + 0x14
+                    + TEST_REPORT_OFFSET.load(Ordering::Relaxed)
+                    + index as u32,
+                value,
+            );
+        }
     }
 }
 
