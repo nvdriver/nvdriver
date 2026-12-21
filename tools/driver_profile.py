@@ -1633,8 +1633,9 @@ def render_report(version: str, base: str, items: list) -> str:
 
 
 def rust_code(text: str):
-    """The code of `text` (Rust source) with comments dropped and each string, char or byte literal emptied (`""`);
-    None when `text` ends inside a comment or a literal. Lifetimes and labels (`'a`) are not char literals."""
+    """The code of `text` (Rust source) with comments dropped and each string, byte, C or char literal (raw ones too)
+    emptied (`""`); None when `text` ends inside a comment or a literal. Lifetimes and labels (`'a`) are not char
+    literals."""
     out, depth, i, n = [], 0, 0, len(text)
     while i < n:
         two = text[i:i + 2]
@@ -1646,7 +1647,7 @@ def rust_code(text: str):
             else:
                 i += 1
             continue
-        raw = re.match(r'b?r(#*)"', text[i:])
+        raw = re.match(r'[bc]?r(#*)"', text[i:])  # raw string, raw byte string, raw C string
         if two == "//":
             j = text.find("\n", i)
             if j < 0:
@@ -1696,6 +1697,9 @@ def registered(profile_rs: Path) -> list:
         die(f"{profile_rs}: the generated profile block does not start an item (the code before it ends inside a "
             "comment, a literal or an unfinished item, or with an attribute that would apply to the block)")
     versions = [m[1:].replace("_", ".") for m in re.findall(r"^pub mod (v\d+_\d+_\d+);$", block, re.MULTILINE)]
+    if versions != sorted(set(versions), key=version_key):
+        die(f"{profile_rs}: the generated profile block lists releases out of order or twice; run `python3 "
+            "tools/driver_profile.py generate`")
     if block != render_registry(versions):
         die(f"{profile_rs}: the generated profile block was edited by hand; run `python3 tools/driver_profile.py "
             "generate`")

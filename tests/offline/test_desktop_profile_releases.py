@@ -115,6 +115,9 @@ class DesktopProfileReleaseTests(unittest.TestCase):
             ("element commented out", plain.replace("    &v621_73_03::PROFILE,", "    // &v621_73_03::PROFILE,")),
             ("initializer on the next line", plain.replace("; 3] = [", "; 3] =\n[")),
             ("declaration dropped", plain.replace("pub mod v620_85_02;\n", "")),
+            # what `generate` would write for the parsed list, but not for any list of releases it is given
+            ("releases out of order", _registry(["620.85.02", "615.71.09", "621.73.03"])),
+            ("a release twice", _registry(["615.71.09", "620.85.02", "620.85.02", "621.73.03"])),
             # outside the block: an attribute before it applies to its first item, an open comment swallows it
             ("cfg attribute before the block", _registry(all_three, "pub mod gmc_keys;\n#[cfg(any())]\n")),
             ("spaced cfg attribute before the block", _registry(all_three, "pub mod gmc_keys;\n# [cfg(any())]\n")),
@@ -130,6 +133,8 @@ class DesktopProfileReleaseTests(unittest.TestCase):
             ("closed comments, comment marks in a string", _registry(all_three, '/* a /* b */ */\nconst S: &str = "/*";\n')),
             ("a lifetime", _registry(all_three, "fn f<'a>(x: &'a u8) -> &'a u8 { x }\n")),
             ("an attribute its own item consumed", _registry(all_three, "#[allow(dead_code)] pub mod gmc_keys;\n")),
+            ("brackets in raw literals",
+             _registry(all_three, 'const A: &[u8] = br#"[("#;\nconst C: &CStr = cr#"{"#;\n')),
             ("brackets in literals", _registry(all_three, "const C: char = '{';\nconst S: &str = \"[(\";\n")),
             ("the generated registry", plain),
         ]
