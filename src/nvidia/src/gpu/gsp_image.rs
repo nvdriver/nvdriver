@@ -1075,6 +1075,92 @@ mod tests {
         }
     }
 
+    /// 620.73.04 / 580.196.07 / 580.173.02 / 620.70.06 / 620.85.02 firmware path coverage:
+    /// every non-Null family gets the image and (R620 only) ucodes file of the same release directory,
+    /// and no family falls back to another release's file.
+    #[test]
+    fn ucodes_paths_match_release_and_container_without_wrong_release_fallback() {
+        use GspFirmwareChipFamily::*;
+        const FAMILIES: [GspFirmwareChipFamily; 11] = [
+            Tu10x, Tu11x, Ga100, Ga10x, Ad10x, Gh100, Gb10x, Gb20x, Gb10y, Gb20y, Null,
+        ];
+        const RELEASES: [GspFwRelease; 6] = [
+            GspFwRelease::V580_178_04,
+            GspFwRelease::V580_196_07,
+            GspFwRelease::V580_173_02,
+            GspFwRelease::V620_70_06,
+            GspFwRelease::V620_73_04,
+            GspFwRelease::V620_85_02,
+        ];
+        for family in FAMILIES {
+            let container = FirmwareContainer::for_family(family);
+            for release in RELEASES {
+                let image = ucodes_filename_cstr_for_release(family, release);
+                match (family, container, release) {
+                    (Null, _, _) => {
+                        assert!(image.is_none(), "{family:?} {release:?}");
+                        assert!(FirmwareFiles::for_family(family, release).is_none());
+                    }
+                    (
+                        _,
+                        Some(_),
+                        GspFwRelease::V580_178_04
+                        | GspFwRelease::V580_196_07
+                        | GspFwRelease::V580_173_02,
+                    ) => {
+                        // R580 containers carry their ucode inside gsp_*.bin; no ucodes_*.bin file.
+                        assert!(image.is_none(), "{family:?} {release:?}");
+                        let files = FirmwareFiles::for_family(family, release).unwrap();
+                        assert!(files.ucodes_cstr.is_none());
+                        assert_eq!(
+                            files.image_cstr,
+                            firmware_filename_cstr_for_release(family, release).unwrap()
+                        );
+                    }
+                    (_, Some(kind), _) => {
+                        // R620 containers load a per-release ucodes_<container>.bin beside the image.
+                        let files = FirmwareFiles::for_family(family, release).unwrap();
+                        let ucodes = image.expect("R620 ucodes path");
+                        let ucodes_s = core::str::from_utf8(&ucodes[..ucodes.len() - 1]).unwrap();
+                        let kind_name = match kind {
+                            FirmwareContainer::Tu10x => "tu10x",
+                            FirmwareContainer::Ga10x => "ga10x",
+                        };
+                        assert_eq!(
+                            ucodes_s,
+                            std::format!("nvidia/{}/ucodes_{kind_name}.bin", release.dir()),
+                            "{family:?} {release:?}"
+                        );
+                        assert_eq!(ucodes[ucodes.len() - 1], 0);
+                        assert_eq!(files.ucodes_cstr, Some(ucodes));
+                        let image_s = firmware_filename_for_release(family, release).unwrap();
+                        assert_eq!(
+                            image_s,
+                            std::format!("nvidia/{}/gsp_{kind_name}.bin", release.dir()),
+                            "{family:?} {release:?}"
+                        );
+                        assert!(image_s.starts_with("nvidia/"));
+                        assert!(image_s.contains(release.dir()));
+                    }
+                    (_, None, _) => panic!("non-Null family {family:?} has no container"),
+                }
+            }
+        }
+        // Exact requested Turing paths: 620.73.04 needs the ucodes pair; 580.196.07 has no ucodes file.
+        assert_eq!(
+            ucodes_filename_cstr_for_release(Tu10x, GspFwRelease::V620_73_04),
+            Some(&b"nvidia/620.73.04/ucodes_tu10x.bin\0"[..])
+        );
+        assert_eq!(
+            firmware_filename_cstr_for_release(Tu10x, GspFwRelease::V580_196_07),
+            Some(&b"nvidia/580.196.07/gsp_tu10x.bin\0"[..])
+        );
+        assert_eq!(
+            ucodes_filename_cstr_for_release(Tu10x, GspFwRelease::V580_196_07),
+            None
+        );
+    }
+
     /// A firmware container is external input: every truncated prefix and every
     /// corrupted section-table field must be rejected, never panic.
     #[test]
