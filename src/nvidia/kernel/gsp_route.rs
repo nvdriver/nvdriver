@@ -7003,6 +7003,7 @@ fn free_memory_users(
                 // A definite refusal or an unsent FREE leaves the channel
                 // live for retry. Only a lost outcome invalidates peer evidence.
                 if is_ga10x_ambiguous_staged(staged) {
+                    mark_free_reply_lost(gpu, client, chan);
                     channel_uncertain(gpu);
                 }
                 return Some(status(r));
@@ -7090,6 +7091,14 @@ fn rm_free_object(
     rm_free_one(gpu_nice, root, parent, object, drop_on_failure, explicit_group)
 }
 
+// Keep the unresolved object visible to shared-buffer preflight. Different
+// GPUs can have the same client and object handles. RM excludes slot reuse.
+fn mark_free_reply_lost(gpu: u32, client: u32, object: u32) {
+    if let Some(i) = find_slot_matching(client, object, |m| m.gpu == gpu) {
+        table()[i].free_reply_lost = true;
+    }
+}
+
 /// Only a scoped retry of an already deleted host group may resolve a
 /// lost FREE reply as confirmed absence. Never restore channel evidence.
 fn group_retry_result(
@@ -7098,22 +7107,18 @@ fn group_retry_result(
     staged: Result<u32, (i32, bool)>,
 ) -> Result<u32, i32> {
     let result = staged.map_err(|(e, _)| e);
-    if !explicit {
-        if matches!(staged, Err((_, true))) && is_gsp_channel_class(m.class) {
+    let channel = is_gsp_channel_class(m.class);
+    if is_ga10x_ambiguous_staged(staged) && (explicit || channel) {
+        mark_free_reply_lost(m.gpu, m.client, m.object);
+        if !explicit {
             channel_uncertain(m.gpu);
         }
+    }
+    if !explicit {
         return result;
     }
-    // The host server returns OK for an already deleted handle. Track a lost
-    // reply only after submission, never infer it from errno or NVOS00 status.
-    // The RM node lock excludes concurrent removal and handle reuse.
-    if matches!(staged, Err((_, true))) {
-        if let Some(i) = find_slot_matching(m.client, m.object, |entry| entry.gpu == m.gpu) {
-            table()[i].free_reply_lost = true;
-        }
-    }
     if m.free_reply_lost && result == Ok(objs::ST_OBJECT_NOT_FOUND) {
-        if is_gsp_channel_class(m.class) {
+        if channel {
             channel_uncertain(m.gpu);
         }
         Ok(0)
@@ -9159,7 +9164,7 @@ fn close_native_channels(
             continue;
         }
         let staged = g.rm_free_staged(client, m.parent, m.object);
-        if matches!(staged, Err((_, true))) {
+        if is_ga10x_ambiguous_staged(staged) {
             table()[i].free_reply_lost = true;
         }
         let result = staged.map_err(|(err, _)| err);
@@ -14811,8 +14816,14 @@ mod tests {
             assert_eq!(free_memory_users(&mut nice, client, owner, 11), Some(expected));
             assert!(ga10x::get(gpu).unwrap().objs.tracks_channel(client, 42));
             assert_eq!(peer_evidence_ready(gpu), !ambiguous);
+            assert_eq!(channel_free_reply_lost(gpu, client, 42), ambiguous);
             if retry {
-                // Retry via the notifier. Success must not erase a lost acknowledgment.
+                // A lost acknowledgment blocks both buffers until a direct
+                // channel FREE, which still cannot erase terminal uncertainty.
+                if ambiguous {
+                    assert_eq!(free_memory_users(&mut nice, client, owner, 12), Some(ST_INVALID_STATE));
+                    assert_eq!(rm_free_one(&mut nice, client, 0, 42, false, false), Some(Ok(0)));
+                }
                 assert_eq!(free_memory_users(&mut nice, client, owner, 12), None);
                 assert!(ga10x::get(gpu).unwrap().objs.no_live_channels());
                 assert_eq!(peer_evidence_ready(gpu), !ambiguous);
@@ -14855,12 +14866,13 @@ mod tests {
 
     #[test]
     fn lost_channel_reply_blocks_buffer_free() {
-        for lost_alloc in [true, false] {
-            check_unconfirmed_memory_user(lost_alloc);
+        for free in [None, Some(Err((-5, true))), Some(Ok(ST_TIMEOUT))] {
+            check_unconfirmed_memory_user(free);
         }
     }
 
-    fn check_unconfirmed_memory_user(lost_alloc: bool) {
+    fn check_unconfirmed_memory_user(free: Option<Result<u32, (i32, bool)>>) {
+        let lost_alloc = free.is_none();
         let gpu = 0x0007_0003;
         let client = 0xc1e0_0003;
         let owner = 0xfeed_1001;
@@ -14890,7 +14902,7 @@ mod tests {
                 assert_eq!(objs::channel_using_memory(g, client, 11),
                     Some(objs::ChannelMemoryUser::Live(42, 0)));
                 objs::test_seed_memory_user(g, client, 1, 11, 12, lost_alloc);
-                if !lost_alloc {
+                if let Some(reply) = free {
                     let retained = Mirror {
                         used: true, gpu, owner, client, parent: client, object: 43,
                         class: 0xc46f, ..EMPTY
@@ -14900,7 +14912,7 @@ mod tests {
                         used: true, gpu: first, owner, client, parent: client, object: 43,
                         class: 0xc46f, ..EMPTY
                     }));
-                    assert_eq!(group_retry_result(retained, true, Err((-5, true))), Err(-5));
+                    assert_eq!(group_retry_result(retained, true, reply), reply.map_err(|(e, _)| e));
                     assert!(channel_free_reply_lost(gpu, client, 43));
                     assert!(!channel_free_reply_lost(first, client, 43));
                 }

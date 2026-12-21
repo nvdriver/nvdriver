@@ -52,6 +52,11 @@ mod alloc {
 mod ga10x_objects {
  pub fn reconcile_retained_handle(_:&mut crate::alloc::Gpu,_:u32,_:u32)->Result<(),i32>{Ok(())}
 }
+mod nv_rs_core {pub mod rmapi {pub mod status {
+ pub struct Status(pub u32);
+ pub const TIMEOUT:Status=Status(0x65);
+}}}
+""" + function('ga10x.rs','fn is_ga10x_ambiguous_staged(') + r"""
 type Reply=Result<u32,i32>;
 const FREE_PAYLOAD_BYTES:usize=16;
 const SCRATCH_BYTES:usize=16;
@@ -78,7 +83,10 @@ impl Ga10xGpu {
   let object=unsafe{core::ptr::read_unaligned(self.scratch.add(8) as *const u32)};
   gsp_route::record_rpc(object);
   if matches!(self.rpc,Ok((_,16))){unsafe{std::ptr::copy_nonoverlapping(self.status.to_le_bytes().as_ptr(),self.scratch.add(12),4)}}self.rpc.map_err(|e|(e,self.published))}
- fn rm_control(&self,_:u32,_:u32,cmd:u32,_:&mut[u8])->Reply{if cmd==channel_stop::STOP_CHANNEL{self.stop}else{self.evict}}
+ fn rm_control_staged(&self,_:u32,_:u32,cmd:u32,_:&mut[u8])->Result<u32,(i32,bool)>{
+    let reply=if cmd==channel_stop::STOP_CHANNEL{self.stop}else{self.evict};
+    reply.map_err(|e|(e,self.published))
+ }
 """ + function('ga10x.rs','fn rm_free(') + function('ga10x.rs','fn rm_free_staged(') + r"""}
 mod ga10x_gsp {pub fn error(_:u32,_:&[u8],_:u64,_:u64,_:u64,_:u64){}}
 mod ga10x {
@@ -216,7 +224,7 @@ mod gsp_route {
     assert_eq!(free(11),want);
     assert!(table()[0].used);
     assert_eq!(table()[1].used,target==42);
-    assert_eq!(table()[usize::from(target==42)].free_reply_lost,matches!(reply,Err((_,true))));
+    assert_eq!(table()[usize::from(target==42)].free_reply_lost,matches!(reply,Err((_,true))|Ok(0x65)));
     assert_eq!(free(12),ST_INVALID_OBJECT_HANDLE);
     *CHILD_REPLY.lock().unwrap()=(target,last);
     if reply==Err((-110,false)) {
@@ -234,7 +242,7 @@ mod gsp_route {
     assert!(!table()[0].used&&!table()[1].used);
     CALLS.lock().unwrap().clear();
  }
-""" + function(route,'fn group_retry_result(') + function(route,'fn explicit_native_group_free(') + function(route,'fn status(') + function(route,'fn rm_free_object(') + r"""
+""" + function(route,'fn mark_free_reply_lost(') + function(route,'fn group_retry_result(') + function(route,'fn explicit_native_group_free(') + function(route,'fn status(') + function(route,'fn rm_free_object(') + r"""
  pub fn device_close(g:&mut Ga10xGpu, native:bool)->Vec<u32>{
     let mut node=Node{gpus:nv_rs_core::rmapi::system::GpuTable(native),gpu_nice:nv_rs_core::gpu_nice::GpuNiceTable};
     let d=Mirror{owner:0,used:true,gpu:g.gpu_id,client:1,parent:1,object:5,class:0x80,free_reply_lost:false};
@@ -274,6 +282,10 @@ fn check(g:u32,good:bool){
     assert_eq!(calls,vec![42,0,43,8]);
     check(0x2900,true);
  }
+ let (reply,calls)=gsp_route::group_close(0x2900,true,Ok(0x65),false);
+ assert_eq!((reply,calls),(Some(Ok(0x65)),vec![42]));
+ check(0x2900,false);
+ gsp_route::peer_session_published(0x2900);
  let (reply,calls)=gsp_route::group_close(0x2900,true,Err(-110),false);
  assert_eq!((reply,calls),(Some(Err(-110)),vec![42]));
  check(0x2900,false);
@@ -287,6 +299,7 @@ fn check(g:u32,good:bool){
  gsp_route::check_retry(42,Ok(5),5,Ok(0));
  check(0x2800,true);
  for target in [42,8] {
+    gsp_route::check_retry(target,Ok(0x65),0x65,Ok(objs::ST_OBJECT_NOT_FOUND));
     for published in [false,true] {
         gsp_route::check_retry(target,Err((-110,published)),0x40,Ok(objs::ST_OBJECT_NOT_FOUND));
     }
@@ -300,7 +313,7 @@ fn check(g:u32,good:bool){
     assert_eq!(gsp_route::endpoint(true,gpu),gpu==0x2800||gpu==0x2900);
  }
  for (id,rpc,status,success) in [(41,Ok((0,16)),0,true),(42,Err(-110),0,false),
-     (43,Ok((0,16)),5,false),(44,Ok((0,15)),0,false),(45,Ok((7,16)),0,false),(46,Err(-110),0,false)] {
+     (43,Ok((0,16)),5,false),(44,Ok((0,15)),0,false),(45,Ok((7,16)),0,false),(46,Err(-110),0,false),(47,Ok((0,16)),0x65,false)] {
     let mut buf=[0u8;16]; let mut g=ga10x::get(id).unwrap();
     g.scratch=buf.as_mut_ptr();g.rpc=rpc;g.status=status;g.published=id!=46;
     let m=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu:id,class:0xc46f,used:true,free_reply_lost:false};
@@ -310,7 +323,7 @@ fn check(g:u32,good:bool){
     assert_eq!(gsp_route::close_channels(&mut g),success);
     assert_eq!(g.objs.no_live_channels(),success);
     assert_eq!(gsp_route::table()[0].used,!success);
-    assert_eq!(gsp_route::table()[0].free_reply_lost,matches!(id,42|44));
+    assert_eq!(gsp_route::table()[0].free_reply_lost,matches!(id,42|44|47));
     assert!(!gsp_route::table()[1].free_reply_lost);
     assert!(gsp_route::table()[1].used);
     assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()),42);
@@ -434,8 +447,23 @@ fn check(g:u32,good:bool){
  let mut ce=ga10x::get(32).unwrap();ce.objs.chan[0].handle=42;ce.objs.chan[0].engine=2;
  let _=stop_channel(&mut ce,1,0,42,false);check(32,true);
 }
+#[test] fn unsent_controls_only_block_the_channel_until_retry(){
+ for (id,s,e) in [(201,Err(-110),Ok(0)),(202,Ok(0),Err(-110)),(203,Err(-110),Err(-110))] {
+    let mut g=ga10x::get(id).unwrap();
+    g.objs.chan[0].handle=42;
+    g.stop=s;g.evict=e;g.published=false;
+    let outcome=stop_channel(&mut g,1,2,42,false);
+    if s.is_err(){assert_eq!(outcome,ChannelStop::Unconfirmed);}
+    assert!(g.objs.has_channel_drain_blocker());
+    assert!(gsp_route::channel_evidence_intact(id));
+    g.stop=Ok(0);g.evict=Ok(0);g.published=true;
+    assert_eq!(stop_channel(&mut g,1,2,42,false),ChannelStop::Stopped);
+    assert!(!g.objs.has_channel_drain_blocker());
+    check(id,true);
+ }
+}
 #[test] fn stops(){
- for (id,s,e,good) in [(11,Ok(0),Ok(0),true),(12,Err(-110),Ok(0),false),(13,Ok(9),Ok(0),false),(14,Ok(0),Err(-110),false),(15,Ok(0),Ok(8),false),(16,Err(-110),Err(-110),false),(17,Ok(0),Ok(0),false)]{
+ for (id,s,e,good) in [(11,Ok(0),Ok(0),true),(12,Err(-110),Ok(0),false),(13,Ok(9),Ok(0),false),(14,Ok(0),Err(-110),false),(15,Ok(0),Ok(8),false),(16,Err(-110),Err(-110),false),(17,Ok(0),Ok(0),false),(18,Ok(0x65),Ok(0),false),(19,Ok(0),Ok(0x65),false)]{
  let mut g=ga10x::get(id).unwrap();g.stop=s;g.evict=e;if id!=17{g.objs.chan[0].handle=42;}
  let outcome=stop_channel(&mut g,1,2,42,false);
  if id==17 {assert!(outcome==ChannelStop::Unconfirmed);}

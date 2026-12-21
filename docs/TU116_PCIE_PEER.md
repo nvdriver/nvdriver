@@ -90,7 +90,14 @@ cleanup worker, even when firmware confirmed removal of the parent.
 If firmware refuses a live channel FREE or the driver fails to submit it,
 the channel and buffer stay live for retry. A timeout reported by firmware
 or a lost reply after submission also blocks new peer work on that GPU.
+A timeout on an individual channel FREE also blocks shared-buffer
+preflight on the other GPUs until the affected channel is reconciled.
 Retrying the buffer release cannot clear that uncertainty.
+
+If STOP or EVICT cannot be submitted, the channel blocks peer cleanup
+until a successful retry or confirmed channel removal. Even an answered
+EVICT cannot prove that an unsent STOP ran. A lost outcome after
+submission keeps the GPU blocked across channel retries.
 
 After a full unmap the driver can reuse a lease slot once the requester
 has no channels using that address space, the GPU flush and global

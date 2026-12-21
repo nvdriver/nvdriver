@@ -3305,7 +3305,7 @@ pub(crate) fn work_submit_token(
 /// the channel's own client and subdevice (`channel_stop::gsp_stop_channel`). EVICT_CTX goes out whatever
 /// STOP_CHANNEL returned, as in stock (each control is only `NV_ASSERT_OK`, nv_gpu_ops.c:10961-10988).
 ///
-/// `Unconfirmed` when neither control was answered: nothing shows that GSP-RM finished the stop, and the integrated
+/// `Unconfirmed` when STOP was never submitted or neither control was answered. In either case the integrated
 /// UVM then keeps the channel's GPU VA space instead of unmapping it (`VaSpace::remove_gpu_va_space`). Logged once
 /// here. A GSP mirror without a matching channel record cannot prove a stop either.
 #[inline(never)]
@@ -3338,8 +3338,17 @@ pub(crate) fn stop_channel(
     // EVICT_CTX. GSP-RM answers in order (620.73.04 kernel_gsp.c:3957-3961, :1852-1854), so EVICT_CTX's reply
     // comes only after GSP-RM has finished the stop; the late STOP_CHANNEL reply is dropped as stale
     // (`Ga10xGsp::wait`).
+    let mut ambiguous = false;
+    let mut stop_unsent = false;
     let r = channel_stop::gsp_stop_channel(
-        &mut |object, cmd, p: &mut [u8]| g.rm_control(client, object, cmd, p),
+        &mut |object, cmd, p: &mut [u8]| {
+            let staged = g.rm_control_staged(client, object, cmd, p);
+            ambiguous |= is_ga10x_ambiguous_staged(staged);
+            if cmd == channel_stop::STOP_CHANNEL {
+                stop_unsent = matches!(staged, Err((_, false)));
+            }
+            staged.map_err(|(e, _)| e)
+        },
         client,
         subdevice,
         handle,
@@ -3357,24 +3366,26 @@ pub(crate) fn stop_channel(
             0,
         );
     }
-    // Keep UVM's answer-based outcome. A missing reply or required
-    // eviction loses evidence independently of any later channel retry.
-    if r.stop.is_err() || (engine == 1 && !matches!(r.evict, Some(Ok(_)))) {
+    // A lost outcome or missing GR subdevice invalidates peer evidence.
+    // Definite refusals and unsent controls can be retried on this channel.
+    if ambiguous || (engine == 1 && r.evict.is_none()) {
         crate::gsp_route::channel_uncertain(g.gpu_id);
     } else {
-        let refused = st != 0 || st2 != 0;
+        let refused = r.stop != Ok(0) || r.evict.is_some_and(|e| e != Ok(0));
         g.objs.chan[c].stop_refused = refused;
         if ch.stop_refused && !refused {
             crate::gsp_route::retry_native_drain();
         }
     }
-    let outcome = r.outcome();
+    // stock divergence SD-29. An ordered EVICT reply can only witness a
+    // STOP that was submitted. Otherwise UVM must retain the mappings.
+    let outcome = if stop_unsent { ChannelStop::Unconfirmed } else { r.outcome() };
     if outcome == ChannelStop::Unconfirmed {
         let errno =
             |reply: Result<u32, i32>| reply.err().map_or(0, |e| u64::from(e.unsigned_abs()));
         ga10x_gsp::error(
             g.pci,
-            b"stop channel: no answer to STOP_CHANNEL or EVICT_CTX, not confirmed stopped (errno, errno, handle)\0",
+            b"stop channel: STOP_CHANNEL not confirmed (stop errno, evict errno, handle)\0",
             errno(r.stop),
             r.evict.map_or(0, errno),
             u64::from(handle),
