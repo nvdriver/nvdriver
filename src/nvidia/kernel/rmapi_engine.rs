@@ -5241,7 +5241,13 @@ impl LiveEngine {
                     );
                     // Bring-up probe: PB0 tail semaphore VA (0x02a0fff0) must be mapped
                     // in this PDB or the GR faults on the release write.
-                    self.note_va_walk(0x4d58_0b20, pdb_phys, 0x02a0_f000);
+                    let sema_va_poll = crate::uvm_node::sema_watch_va();
+                    self.note(0x4d58_0b21, (sema_va_poll >> 12) as u32);
+                    self.note_va_walk(
+                        0x4d58_0b20,
+                        pdb_phys,
+                        if sema_va_poll != 0 { sema_va_poll } else { 0x1_02a0_f000 },
+                    );
                     // Bring-up probe: GR interrupt + FE ctxsw state.
                     self.note(0x4d58_0b30, self.rd32(0x40_0100));
                     self.note(0x4d58_0b31, self.rd32(0x40_4154));

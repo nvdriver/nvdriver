@@ -1316,6 +1316,53 @@ impl SemaphorePoolTable {
 }
 
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
+
+/// Bring-up: per-channel semaphore page (leaked for the module lifetime; release is a
+/// no-op today). `(client, object, dma)`
+static mut SEMA_PAGES: [Option<(u32, u32, u64)>; 16] = [None; 16];
+/// VA assigned to the semaphore resource at bind (poll walk watch).
+static SEMA_VA_WATCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn sema_watch_va() -> u64 {
+    SEMA_VA_WATCH.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Allocates (once per RM channel) a zeroed DMA page used as the channel semaphore
+/// page: libcuda's PB0 tail releases into it (method 0x426c0).
+unsafe fn alloc_sema_page(client: u32, object: u32) -> Option<u64> {
+    unsafe {
+        for slot in &*ptr::addr_of!(SEMA_PAGES) {
+            if let Some((c, o, dma)) = slot {
+                if *c == client && *o == object {
+                    return Some(*dma);
+                }
+            }
+        }
+        let gpu_id = rmapi_node::channel_gpu_id(client, object).ok()?;
+        let dev = nv_rs_uvm_dev_get(gpu_id);
+        if dev.is_null() {
+            return None;
+        }
+        let mut dma = 0u64;
+        let mut cpu: *mut c_void = ptr::null_mut();
+        let mut coherent = false;
+        if nv_rs_uvm_alloc_pt_page_for_dev(dev, &mut dma, &mut cpu, &mut coherent) != 0
+            || dma == 0
+        {
+            nv_rs_uvm_dev_put(dev);
+            return None;
+        }
+        // Page is zeroed by the allocator (GFP_ZERO / coherent memset in C).
+        let table = &mut *ptr::addr_of_mut!(SEMA_PAGES);
+        for slot in table.iter_mut() {
+            if slot.is_none() {
+                *slot = Some((client, object, dma));
+                break;
+            }
+        }
+        Some(dma)
+    }
+}
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
 
@@ -1799,6 +1846,28 @@ impl Backend for KernelUvmBackend {
                 page_size: PAGE_4K,
             };
             out.resource_count = 1;
+            // Semaphore page: libcuda's PB0 tail releases (method 0x426c0) into a
+            // sysmem page it expects mapped in the channel window (base+0x2a0fff0
+            // in the stock layout). Report it as resource 1; va_space assigns its
+            // VA and map_channel_resource maps the DMA handle (bit63 = sysmem).
+            if let Some(dma) = unsafe { alloc_sema_page(channel.client, channel.object) } {
+                out.resources[1] = ChannelResource {
+                    id: 1,
+                    descriptor: (1u64 << 63) | dma,
+                    alignment: PAGE_4K,
+                    size: PAGE_4K,
+                    page_size: PAGE_4K,
+                };
+                out.resource_count = 2;
+                unsafe {
+                    crate::rmapi_node::gpu_note(
+                        unsafe { rmapi_node::channel_gpu_id(channel.client, channel.object) }
+                            .unwrap_or(0),
+                        0x4d58_0b62,
+                        (dma >> 12) as u32,
+                    );
+                }
+            }
         } else {
             out.resource_count = 0;
         }
@@ -1875,6 +1944,16 @@ impl Backend for KernelUvmBackend {
             Ok(id) => id,
             Err(st) => return Ok(st),
         };
+        // Bring-up probe: record the semaphore resource VA for the poll walk.
+        for &(rid, rva) in resources {
+            unsafe {
+                crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0b60, (rva >> 12) as u32);
+                crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0b61, rid);
+            }
+            if rid == 1 {
+                SEMA_VA_WATCH.store(rva, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
             // referenced by the saved golden context image once per V2 VA space, before
