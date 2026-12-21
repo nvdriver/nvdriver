@@ -5525,6 +5525,7 @@ pub(crate) fn gpu_locked_gpc_clocks(
 unsafe fn rc_recover_fault_inner(
     gpu_id: u32,
     deferred: bool,
+    mmu_already_cancelled: bool,
     expected_runtime_gen: u64,
     inst_ptr: u64,
     xid_code: u32,
@@ -5663,8 +5664,9 @@ unsafe fn rc_recover_fault_inner(
                         eng, &mut os, gpu_id, inst_ptr, xid_code,
                         1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
                     );
-                    let cancel_mmu =
-                        !deferred && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+                    let cancel_mmu = !deferred
+                        && !mmu_already_cancelled
+                        && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
                     let rl = res.map_or(0, |(_, _, r, _)| r);
                     let diag = {
                         let table = &node.classes.channels;
@@ -5756,10 +5758,12 @@ unsafe fn rc_recover_fault_inner(
 /// optional writable pointers.
 #[unsafe(no_mangle)]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     gpu_id: u32,
     inst_ptr: u64,
     xid_code: u32,
+    mmu_already_cancelled: bool,
     ch_out: *mut u32,
     tsg_out: *mut u32,
     diag_out: *mut u32,
@@ -5771,7 +5775,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = (gpu_id, inst_ptr, xid_code, ch_out, tsg_out, diag_out);
+        let _ = (
+            gpu_id,
+            inst_ptr,
+            xid_code,
+            mmu_already_cancelled,
+            ch_out,
+            tsg_out,
+            diag_out,
+        );
         0
     }
     #[cfg(not(nv_rs_edu_guest))]
@@ -5779,6 +5791,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
         rc_recover_fault_inner(
             gpu_id,
             false,
+            mmu_already_cancelled,
             0,
             inst_ptr,
             xid_code,
@@ -5855,6 +5868,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph_fault(
         rc_recover_fault_inner(
             gpu_id,
             true,
+            false,
             runtime_gen,
             inst_ptr,
             xid_code,

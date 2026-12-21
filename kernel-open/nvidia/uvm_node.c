@@ -60,8 +60,8 @@ extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_ou
                                                u64 *cancelled_inst_ptr_out,
                                                u64 *cancelled_va_out);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
-                                        u32 *ch_out, u32 *tsg_out, u32 *diag_out,
-                                        bool *retry_out);
+                                        bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
+                                        u32 *diag_out, bool *retry_out);
 extern void nv_rs_rmapi_requeue_replayable_cancelled(u32 gpu_id, u64 inst_ptr, u64 page_va);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
@@ -198,8 +198,11 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
             }
             has_cancelled = (cancelled_inst_ptr != 0 || cancelled_gpu_id != 0);
             if (cancelled_inst_ptr != 0) {
+                /* ReplayableFaultRing already flushed REPLAY_CANCEL_GLOBAL in hardware before
+                 * surfacing this identity, so channel recovery must not issue another global
+                 * all-VA MMU cancel or clear unrelated pending HUB faults. */
                 notified = nv_rs_rmapi_rc_recover_fault(cancelled_gpu_id, cancelled_inst_ptr,
-                                                        31, &chid, &tsg_id, diag, &retry);
+                                                        31, true, &chid, &tsg_id, diag, &retry);
                 if (retry) {
                     nv_rs_rmapi_requeue_replayable_cancelled(cancelled_gpu_id,
                                                              cancelled_inst_ptr,

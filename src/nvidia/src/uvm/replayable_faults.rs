@@ -1118,7 +1118,26 @@ impl ReplayableFaultRing {
         } else {
             let fetch_cap = scratch.len().min(free_slots);
             let max_raw = (fetch_cap as u32).saturating_mul(8).max(16);
-            self.fetch_and_coalesce_inner(io, ring, &mut scratch[..fetch_cap], max_raw, true)?
+            match self.fetch_and_coalesce_inner(io, ring, &mut scratch[..fetch_cap], max_raw, true)
+            {
+                Ok(summary) => summary,
+                Err(err) => {
+                    // Deliver any already-flushed ready cancelled fault even when the next
+                    // hardware PUT/GET BAR0 access fails, keeping all unfinished MMU work intact.
+                    if deliver_cancelled && self.has_ready_cancelled() {
+                        return Ok(ServiceSummary {
+                            raw_fetched: 0,
+                            coalesced_count: 0,
+                            pages_mapped: 0,
+                            already_mapped: 0,
+                            cancelled: 0,
+                            replay_issued: ReplayType::None,
+                            first_cancelled: self.pop_ready_cancelled(),
+                        });
+                    }
+                    return Err(err);
+                }
+            }
         };
         if fetched.raw_fetched == 0 {
             let (replay_issued, cancelled, first_cancelled) =
@@ -2462,5 +2481,67 @@ mod tests {
             Some((0x20_0000, 0x8000_0000))
         );
         assert_eq!(ring_state.has_pending_faults(&mut gpu, &buf), Ok(false));
+    }
+
+    #[test]
+    fn read_put_failure_still_delivers_ready_cancelled_and_preserves_unfinished_work() {
+        struct FailPutReadGpu {
+            inner: MockGpu,
+            fail_put_reads: bool,
+        }
+        impl RegisterIo for FailPutReadGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == FAULT_BUFFER_PUT && self.fail_put_reads {
+                    return Err(NvStatus(0x65));
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        struct RejectAll;
+        impl FaultPageMapper for RejectAll {
+            fn map_fault_page(&mut self, _fault: &CoalescedFault) -> FaultMapResult {
+                FaultMapResult::Cancel
+            }
+        }
+
+        let mut gpu = FailPutReadGpu {
+            inner: MockGpu::new(),
+            fail_put_reads: false,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 16, false).unwrap();
+        let mut buf = [[0u32; 8]; 16];
+        buf[0] = make_pkt(0x10_0000, 0x7000_0000, 1, 0, true);
+        buf[1] = make_pkt(0x20_0000, 0x8000_0000, 1, 0, true);
+        gpu.inner.put = 2;
+
+        let mut scratch = [CoalescedFault::empty(); 16];
+        let mut mapper = RejectAll;
+        let s1 = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(
+            s1.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x10_0000, 0x7000_0000))
+        );
+        assert_eq!(ring_state.cached_get, ring_state.cached_put);
+        assert!(ring_state.has_ready_cancelled());
+
+        // Even if hardware PUT reads now fail AND pending_get_sync is set, the already-flushed
+        // second cancelled identity is still delivered while unfinished MMU work stays retained.
+        ring_state.pending_get_sync = true;
+        gpu.fail_put_reads = true;
+        let s2 = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut mapper)
+            .unwrap();
+        assert_eq!(
+            s2.first_cancelled.map(|f| (f.inst_ptr, f.page_va)),
+            Some((0x20_0000, 0x8000_0000))
+        );
+        assert!(ring_state.pending_get_sync);
+        assert_eq!(ring_state.has_pending_faults(&mut gpu, &buf), Ok(true));
     }
 }
