@@ -1791,6 +1791,7 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     }
     fn defer_sched_enable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_held() >> (runlist & 31)) & 1) != 0
+            || (runlist == 0 && is_gr_reset_in_flight(self.engine.pci))
     }
     fn hbm_owns_sched_disable(&self, runlist: u32) -> bool {
         ((self.engine.hbm_sched_pause_owned() >> (runlist & 31)) & 1) != 0
@@ -6923,6 +6924,14 @@ impl LiveEngine {
             || (!is_pri_fault_word(eng_st) && (eng_st & 0x8000_0000) != 0)
     }
 
+    /// Returns `true` when `NV_PGRAPH_INTR` (`0x40_0100`) cannot be confirmed clear of
+    /// bit 21 (`EXCEPTION`), vetoing shared GR0 reset so another client's fatal fault is
+    /// never erased before capture.
+    fn has_unacknowledged_pgraph_intr(&self) -> bool {
+        self.pci_read32_checked(0x40_0100)
+            .map_or(true, |v| is_pri_fault_word(v) || (v & 0x0020_0000) != 0)
+    }
+
     /// Keeps the journaled runlist-0 `SCHED_DISABLE` hold across an asynchronous runtime
     /// GR0 reset and arranges immediate post-reset wakeup + background reclaim retry.
     fn defer_sched_restore_after_gr_reset(&self) {
@@ -6938,7 +6947,7 @@ impl LiveEngine {
 
     /// Retries any journaled RC `SCHED_DISABLE` restore holds on this engine, keeping
     /// runlist 0 paused while an asynchronous runtime GR0 reset is still in flight.
-    /// Returns `true` if any non-in-flight restore hold still needs background retry.
+    /// Returns `true` while any hold remains pending (re-queued on the 100 ms reclaim cadence).
     pub(crate) fn retry_pending_rc_sched_restores(&mut self) -> bool {
         let pending = self.scrub_ce.pending_sched_restore_mask;
         if pending == 0 || !self.active || self.pci.is_null() {
@@ -6953,12 +6962,7 @@ impl LiveEngine {
             let mut io = self.scrub_ce_io(None);
             let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, rl);
         }
-        let remaining = self.scrub_ce.pending_sched_restore_mask;
-        if gr_in_flight {
-            (remaining & !1) != 0
-        } else {
-            remaining != 0
-        }
+        self.scrub_ce.pending_sched_restore_mask != 0
     }
 
     /// Bounded single-runlist engine/PFIFO/MMU RC recovery when `preempt_group` times out during
@@ -7001,10 +7005,7 @@ impl LiveEngine {
                 return false;
             }
             let uncaptured_pgraph_exc = !allow_shared_gr_reset
-                && (self.rc_shared_gr_capture_vetoed
-                    || self
-                        .pci_read32_checked(0x40_0100)
-                        .map_or(true, |v| is_pri_fault_word(v) || (v & 0x0020_0000) != 0));
+                && (self.rc_shared_gr_capture_vetoed || self.has_unacknowledged_pgraph_intr());
             let fecs_ctx = self.pci_read32_checked(0x40_9b00).ok();
             let hw_gr_stuck = self.is_hw_gr0_stuck();
             let gr_stuck = hw_gr_stuck || (allow_shared_gr_reset && !cleared);
@@ -8932,7 +8933,12 @@ impl LiveEngine {
         let eng_reg = 0x2a30u64 + u64::from(runlist & 31) * 4;
         let saved_intr_en = self.rd32(0x2140);
         if saved_intr_en == u32::MAX {
-            let _ = self.restore_runlist_after_rc(runlist, orig_sched_disabled);
+            if runlist == 0 && (gr_reset_in_flight || is_gr_reset_in_flight(self.pci)) {
+                gr_reset_in_flight = true;
+                self.defer_sched_restore_after_gr_reset();
+            } else {
+                let _ = self.restore_runlist_after_rc(runlist, orig_sched_disabled);
+            }
             return (u32::MAX, u32::MAX, u32::MAX, gr_reset_in_flight);
         }
         self.wr32(0x2140, saved_intr_en & 0xefff_ffff);
@@ -8946,10 +8952,14 @@ impl LiveEngine {
         //    is race-free against PFIFO switching in another TSG. Permit GR0 reset via
         //    `rc_may_reset_shared_gr`: either as sole occupant, or on shared GR0 (`runlist == 0`)
         //    ONLY when GR0 is physically stuck on a valid resident context of the faulting TSG
-        //    (proving all other TSGs are saved in VRAM and leaving GR0 unreset wedges the GPU).
+        //    and no unacknowledged PGRAPH exception (bit 21) or capture veto is pending.
+        let shared_pgraph_vetoed = !allow_gr0_reset
+            && (pre_clear == PgraphClearStatus::CaptureRefused
+                || self.has_unacknowledged_pgraph_intr());
         let maybe_fecs_ctx = if !gr_reset_in_flight
             && (allow_gr0_reset || runlist == 0)
             && pre_clear != PgraphClearStatus::CaptureRefused
+            && !shared_pgraph_vetoed
         {
             self.pci_read32_checked(0x40_9b00).ok()
         } else {
@@ -11864,6 +11874,9 @@ impl LiveEnginePool {
                                 eng.scrub_ce.pending_sched_restore_mask &= !bit;
                                 eng.scrub_ce.pending_sched_orig_mask &= !bit;
                             }
+                            continue;
+                        }
+                        if rl == 0 && is_gr_reset_in_flight(eng.pci) {
                             continue;
                         }
                         let orig_disabled = (orig & bit) != 0;
@@ -24508,12 +24521,20 @@ mod tests {
         assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
 
         // While reset remains in flight, `runlist_submit(0)` and `retry_pending_rc_sched_restores`
-        // must NOT lift bit 0.
+        // must NOT lift bit 0, and `retry_pending_rc_sched_restores` keeps returning `true` so
+        // the 100 ms reclaim worker keeps polling until reset finishes and restoration succeeds.
         // SAFETY: sets host-test in-flight GR reset hook.
         unsafe { nv_rs_test_gr_reset_set_in_flight(true) };
         assert_eq!(eng.runlist_submit(0x100, 0), status::OK);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
-        assert!(!eng.retry_pending_rc_sched_restores());
+        assert!(eng.retry_pending_rc_sched_restores());
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
+        assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
+
+        // Re-entering `rc_recover_preempt_timeout_local` while GR0 reset is ALREADY in flight
+        // must keep runlist 0 disabled throughout `reset_ce_and_clear_faults` (never briefly
+        // lifting bit 0) and keep the journal intact.
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
         assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
 
@@ -24581,7 +24602,29 @@ mod tests {
         // SAFETY: reads host-test GR reset call counter.
         assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+
+        // 10. `rc_clear_engine_faults` also vetoes shared GR0 reset when `NV_PGRAPH_INTR`
+        //     bit 21 remains asserted after a pre-clear `IoError` even with `TSG_PREEMPT` set.
+        // SAFETY: arms host-test GR reset hook to succeed.
+        unsafe { nv_rs_test_gr_reset_arm(true, 0) };
         mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(0x40_0700, 0);
+            m.plain_regs.insert(0x2640, 0);
+            m.plain_regs.insert(TSG_PREEMPT_REG, 1 << 20);
+            m.plain_regs.insert(0x2140, 0x1000_0000);
+            m.read_seq.insert(
+                0x40_0100,
+                std::collections::VecDeque::from([u32::MAX, 0x0020_0000]),
+            );
+        });
+        let _ = eng.rc_clear_engine_faults(0, true, false, fault_inst, &is_faulting, None);
+        // SAFETY: reads host-test GR reset call counter.
+        assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, 0);
+        assert_eq!(mock.with(|m| m.sched_disabled & 1), 0);
+        mock.with(|m| {
+            m.read_seq.remove(&0x40_0100);
             m.plain_regs.remove(&0x40_0100);
         });
 

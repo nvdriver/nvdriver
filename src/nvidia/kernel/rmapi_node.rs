@@ -5671,6 +5671,7 @@ unsafe fn rc_recover_fault_inner(
                     let cancel_mmu =
                         !deferred && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
                     let rl = res.map_or(0, |(_, _, r, _)| r);
+                    let has_live_owner = res.is_some();
                     let diag = {
                         let table = &node.classes.channels;
                         eng.rc_clear_engine_faults(
@@ -5678,7 +5679,9 @@ unsafe fn rc_recover_fault_inner(
                             cancel_mmu,
                             allow_gr0_reset,
                             inst_ptr,
-                            &|inst| table.same_group_instance(gpu_id, inst, inst_ptr),
+                            &|inst| {
+                                has_live_owner && table.same_group_instance(gpu_id, inst, inst_ptr)
+                            },
                             Some(&mut follow_up_faults),
                         )
                     };
