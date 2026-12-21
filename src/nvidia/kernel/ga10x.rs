@@ -2132,12 +2132,13 @@ impl Ga10xGpu {
         }
     }
 
-    /// The channel with `chid` and instance block `inst` is freed: the RCs still queued for it keep their subdevice
-    /// notification and name no channel any more ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
-    pub(crate) fn release_rc_notify(&mut self, chid: u32, inst: u64) {
+    /// The channel with `chid` and instance block `inst` is freed or retired on the host: the RCs still queued for it
+    /// keep what their handler needs of it and name no channel any more
+    /// ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
+    pub(crate) fn release_rc_notify(&mut self, chid: u32, inst: u64, gone: crate::ga10x_gsp::GoneChannel) {
         if !self.gsp.is_null() {
             // SAFETY: as in `pop_rc_notify`.
-            unsafe { (*self.gsp).release_rc_notify(chid, inst) };
+            unsafe { (*self.gsp).release_rc_notify(chid, inst, gone) };
         }
     }
 

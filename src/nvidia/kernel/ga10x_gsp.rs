@@ -768,9 +768,24 @@ pub(crate) struct RcNotify {
     /// The record has `rcChannelInfoType`: the release's handler is the 615.71.09 one (CPU-RM writes the PF channel's
     /// error notifier, a VF record notifies nobody, a channel without an error context DMA gets its own RC event).
     pub handler_615: bool,
-    /// The PF channel the record named was freed while the record waited ([`Ga10xGsp::release_rc_notify`]): it names
-    /// no channel any more, and only the subdevices are notified.
+    /// The PF channel the record named was freed (or retired on the host) while the record waited
+    /// ([`Ga10xGsp::release_rc_notify`]): it names no channel any more, and `gone` keeps what the handler needs of it.
     pub channel_gone: bool,
+    pub gone: GoneChannel,
+}
+
+/// What an `RC_TRIGGERED` handler needs of the channel its record named once the channel is freed
+/// ([`Ga10xGsp::release_rc_notify`]). Plain fields: lives in zero-initialised memory.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct GoneChannel {
+    pub client: u32,
+    /// Its TSG handle, 0 without one: a TSG-scope record still reaches the surviving members.
+    pub tsg: u32,
+    /// Its `alloc_seq`: its place in the TSG's member order.
+    pub seq: u64,
+    /// Slot 0 of its error notifier had backing: `krcErrorSetNotifier` would have written it rather than stopping
+    /// with `NV_ERR_OBJECT_NOT_FOUND`.
+    pub backed: bool,
 }
 
 /// How long a GPU's Xid lines have waited for a busy RC notifier ([`Ga10xGsp::rc_busy_holds_xids`]): the first pass
@@ -2820,6 +2835,7 @@ impl Ga10xGsp {
                     tsg_done: 0,
                     tsg_limit: u64::MAX,
                     channel_gone: false,
+                    gone: GoneChannel::default(),
                 });
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
@@ -3055,17 +3071,19 @@ impl Ga10xGsp {
         self.rc_notify_head < self.rc_notify.0.len()
     }
 
-    /// The channel with `chid` and instance block `inst` is freed. Stock handles an `RC_TRIGGERED` that arrives
-    /// while it waits for the free's reply right away (`_kgspRpcDrainOneEvent` -> `_kgspProcessRpcEvent`, kernel_gsp.c
-    /// of 615.71.09), with the channel still there; nvidia_rs queues it for the event pass, which may come after the
-    /// channel's memory is released. The queued RCs naming the channel are kept for their subdevice notification
-    /// ([`RcNotify::channel_gone`]) and name no channel any more, so none reaches a channel that takes the ChID or
-    /// the instance block next. Their channel-level writes and wakes are not made: the channel's memory is gone.
-    pub(crate) fn release_rc_notify(&mut self, chid: u32, inst: u64) {
+    /// The channel with `chid` and instance block `inst` is freed, or retired on the host after a free GSP-RM did not
+    /// confirm. Stock handles an `RC_TRIGGERED` that arrives while it waits for the free's reply right away
+    /// (`_kgspRpcDrainOneEvent` -> `_kgspProcessRpcEvent`, kernel_gsp.c of 615.71.09), with the channel still there;
+    /// nvidia_rs queues it for the event pass, which may come after the channel's memory is released. The queued RCs
+    /// naming the channel are kept ([`RcNotify::channel_gone`], with `gone`) and name no channel any more, so none
+    /// reaches a channel that takes the ChID or the instance block next. The handler then makes everything but the
+    /// freed channel's own write and wakes ([`crate::ga10x_objects::rc_triggered`]).
+    pub(crate) fn release_rc_notify(&mut self, chid: u32, inst: u64, gone: GoneChannel) {
         let head = self.rc_notify_head;
         if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
             for rc in waiting.iter_mut().filter(|rc| rc.names(chid, inst)) {
                 rc.channel_gone = true;
+                rc.gone = gone;
             }
         }
     }
@@ -7103,17 +7121,22 @@ fn rc_notify_of_a_freed_channel_keeps_its_records_without_a_channel() {
     });
     // a VF's record with the same ChID is the VF's channel's
     gsp.push_rc_notify(RcNotify { gfid: 1, ..by_chid(4) });
-    gsp.release_rc_notify(4, 0x7_0000_9000);
-    gsp.release_rc_notify(5, 0x7_0000_4000);
+    let a = GoneChannel { client: 0xc1d0_0001, tsg: 0xa06c_0001, seq: 7, backed: true };
+    let b = GoneChannel { client: 0xc1d0_0002, ..GoneChannel::default() };
+    gsp.release_rc_notify(4, 0x7_0000_9000, a);
+    gsp.release_rc_notify(5, 0x7_0000_4000, b);
+    // released twice (retired on the host, then freed): the first release's channel stays the record's
+    gsp.release_rc_notify(4, 0x7_0000_9000, b);
     // a new channel takes ChID 4 and the instance block: nothing left names them
     gsp.purge_rc_notify(4, 0x7_0000_4000);
     let mut got = std::vec::Vec::new();
     while let Some(rc) = gsp.peek_rc_notify() {
         assert!(!rc.names(4, 0x7_0000_4000) || rc.gfid != 0);
-        got.push((rc.chid, rc.gfid, rc.channel_gone));
+        got.push((rc.chid, rc.gfid, rc.channel_gone, rc.gone));
         gsp.pop_rc_notify();
     }
-    assert_eq!(got, [(3, 0, false), (4, 0, true), (9, 0, true), (4, 1, false)]);
+    let none = GoneChannel::default();
+    assert_eq!(got, [(3, 0, false, none), (4, 0, true, a), (9, 0, true, b), (4, 1, false, none)]);
 }
 
 #[test]

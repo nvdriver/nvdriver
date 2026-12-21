@@ -1358,8 +1358,8 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     // out of UVM's instance table before the instance block can be another channel's
     crate::uvm_r620::channel_gone(g, (u64::from(c.client) << 32) | u64::from(c.handle));
     g.xid_channel_freed(c.chid, c.process);
-    // an RC still queued for this channel keeps its subdevice notification and names no channel any more
-    g.release_rc_notify(c.chid, c.inst);
+    // an RC still queued for this channel keeps what its handler needs of it and names no channel any more
+    g.release_rc_notify(c.chid, c.inst, gone_channel(&c));
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -2843,12 +2843,26 @@ pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Opti
 /// Marks channel slot(s) whose host mirror was dropped after an unconfirmed GSP-RM free as
 /// ineligible for host-side control lookup and TSG error-notifier fan-out, while retaining
 /// firmware-owned backing resources until `client_free`/`release_all`.
+/// An RC still queued for such a channel keeps what its handler needs of it, as when the channel is freed
+/// ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
 #[inline(never)]
 pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option<u32>) {
-    for c in &mut g.objs.chan[..g.objs.chan_end] {
-        if c.handle != 0 && c.client == client && object.is_none_or(|h| c.handle == h) {
-            c.host_retired = true;
+    for i in 0..g.objs.chan_end {
+        let c = g.objs.chan[i];
+        if c.handle != 0 && !c.host_retired && c.client == client && object.is_none_or(|h| c.handle == h) {
+            g.objs.chan[i].host_retired = true;
+            g.release_rc_notify(c.chid, c.inst, gone_channel(&c));
         }
+    }
+}
+
+/// What a queued RC's handler needs of channel `c` once it is freed or retired ([`crate::ga10x_gsp::GoneChannel`]).
+fn gone_channel(c: &Chan) -> crate::ga10x_gsp::GoneChannel {
+    crate::ga10x_gsp::GoneChannel {
+        client: c.client,
+        tsg: c.tsg,
+        seq: c.alloc_seq,
+        backed: slot0_notifier_backed(c),
     }
 }
 
@@ -2963,6 +2977,14 @@ fn write_notifier_slot(
     ST_OBJECT_NOT_FOUND
 }
 
+/// Slot 0 of `ch`'s error notifier has backing: [`write_notifier_slot`] would write it rather than return
+/// `NV_ERR_OBJECT_NOT_FOUND`.
+fn slot0_notifier_backed(ch: &Chan) -> bool {
+    ch.err_mem != 0
+        && ch.err_size >= fw::NV_NOTIFICATION_BYTES as u64
+        && (ch.err != 0 || (ch.err_vram && ch.err_pa != 0))
+}
+
 fn write_error_notifier_slot0(
     g: &Ga10xGpu,
     ch: &Chan,
@@ -3041,28 +3063,18 @@ fn write_error_notifiers(
         g.objs.chan[c].err_ctxdma_id,
     );
     if each_in_tsg && ch_tsg != 0 {
-        // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
-        // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
-        while let Some((seq, idx)) = g.objs.next_tsg_member(ch_client, ch_tsg, members.done, members.limit) {
-            let member = &g.objs.chan[idx];
-            // Stock `krcErrorSetNotifier_IMPL` invokes the notifier writer per TSG member,
-            // sampling PTIMER independently inside each member's write (`method_notification.c`).
-            let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
-            let st = write_slot(g, member, &rec);
-            if st != 0 {
-                return if members.notify_err != 0 { members.notify_err } else { st };
-            }
-            if member.err_ctxdma != 0 {
-                let notify_st = on_write(g, member.err_ctxdma, member.err_ctxdma_id);
-                if notify_st != 0 && members.notify_err == 0 {
-                    members.notify_err = notify_st;
-                }
-            }
-            // written and its listeners notified (or their failure kept in `notify_err`): a retry of the same record
-            // resumes after it
-            members.done = seq;
-        }
-        members.notify_err
+        write_tsg_notifiers(
+            g,
+            ch_client,
+            ch_tsg,
+            None,
+            except_type,
+            engine,
+            members,
+            sample_time,
+            write_slot,
+            on_write,
+        )
     } else {
         let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
         let st = write_slot(g, &g.objs.chan[c], &rec);
@@ -3071,6 +3083,61 @@ fn write_error_notifiers(
         }
         st
     }
+}
+
+/// The TSG half of [`write_error_notifiers`]: slot 0 of every live member of `client`'s TSG `tsg` in insertion order.
+/// `gone` is a member freed while an RC waited (its `alloc_seq`, and whether its notifier had backing): it is not
+/// written, but where stock would have written it, a member without backing stops the walk as it would have
+/// (`NV_ERR_OBJECT_NOT_FOUND`), and one with backing lets the walk go on.
+#[allow(clippy::too_many_arguments)]
+fn write_tsg_notifiers(
+    g: &mut Ga10xGpu,
+    client: u32,
+    tsg: u32,
+    gone: Option<(u64, bool)>,
+    except_type: u32,
+    engine: u32,
+    members: &mut TsgMembers,
+    mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
+    mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
+    mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
+) -> u32 {
+    // the freed member's place, unless an earlier pass of the record already went past it
+    let mut gone = gone.filter(|&(seq, _)| seq > members.done && seq <= members.limit);
+    // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
+    // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
+    loop {
+        let next = g.objs.next_tsg_member(client, tsg, members.done, members.limit);
+        if let Some((gone_seq, backed)) = gone
+            && next.is_none_or(|(seq, _)| seq > gone_seq)
+        {
+            if !backed {
+                return if members.notify_err != 0 { members.notify_err } else { ST_OBJECT_NOT_FOUND };
+            }
+            gone = None;
+        }
+        let Some((seq, idx)) = next else {
+            break;
+        };
+        let member = &g.objs.chan[idx];
+        // Stock `krcErrorSetNotifier_IMPL` invokes the notifier writer per TSG member,
+        // sampling PTIMER independently inside each member's write (`method_notification.c`).
+        let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
+        let st = write_slot(g, member, &rec);
+        if st != 0 {
+            return if members.notify_err != 0 { members.notify_err } else { st };
+        }
+        if member.err_ctxdma != 0 {
+            let notify_st = on_write(g, member.err_ctxdma, member.err_ctxdma_id);
+            if notify_st != 0 && members.notify_err == 0 {
+                members.notify_err = notify_st;
+            }
+        }
+        // written and its listeners notified (or their failure kept in `notify_err`): a retry of the same record
+        // resumes after it
+        members.done = seq;
+    }
+    members.notify_err
 }
 
 /// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`): CPU-RM only on GSP-RM
@@ -3115,11 +3182,13 @@ pub(crate) enum RcOutcome {
 /// - 615.71.09 and later (`rc.handler_615`; kernel_gsp.c:717-840, the same in 620.85.02): a VF record (`gfid` != 0)
 ///   ends there. For a PF record the engine needs a CHID manager (a reported runlist, `kfifoGetChidMgrFromType`,
 ///   :734-744), then the channel is found by `chid` or by its instance block (`Objects::rc_channel`); none is
-///   `NV_ERR_INVALID_CHANNEL`, unless the record's channel was freed while it waited
-///   ([`crate::ga10x_gsp::RcNotify::channel_gone`]: the subdevice notification is next). Its error notifier is written
-///   (`krcErrorSetNotifier`, the record's scope), then `krcErrorNotifyClients_KERNEL`: per channel of the scope the
-///   events of its error context DMA, or, without one, its own RC event (`kchannelNotifyEvent`, `rcNotifierIndex` 0
-///   for every GPFIFO class).
+///   `NV_ERR_INVALID_CHANNEL`. Its error notifier is written (`krcErrorSetNotifier`, the record's scope), then
+///   `krcErrorNotifyClients_KERNEL`: per channel of the scope the events of its error context DMA, or, without one,
+///   its own RC event (`kchannelNotifyEvent`, `rcNotifierIndex` 0 for every GPFIFO class).
+/// - A channel freed or retired while its record waited ([`crate::ga10x_gsp::RcNotify::channel_gone`]; stock handled
+///   the record before the free returned): the same steps for the scope's surviving channels, without the freed
+///   one's write and wakes. Where stock would have written the freed channel's notifier, one without backing stops
+///   the handler with `NV_ERR_OBJECT_NOT_FOUND` as it would have (615.71.09 handler only).
 /// - 580.178.04: the engine's CHID manager first, for any record; a PF record's channel by `chid` (none:
 ///   `NV_ERR_INVALID_CHANNEL`); GSP-RM writes the notifier (CPU-RM only with Confidential Computing, not run here);
 ///   `krcErrorSendEventNotifications_KERNEL`: the error context DMAs of the scope, no fallback, and the subdevice
@@ -3156,18 +3225,16 @@ pub(crate) fn rc_triggered(
         // 580.178.04: no channel for a VF record, the subdevices are still notified
         return RcOutcome::NotifySubdevices;
     }
-    let Some(c) = g.objs.rc_channel(rc) else {
-        // freed while the record waited: stock handled it with the channel still there
-        // (`Ga10xGsp::release_rc_notify`), and the subdevices are notified as then
-        return if rc.channel_gone {
-            RcOutcome::NotifySubdevices
-        } else {
-            RcOutcome::Stopped(ST_INVALID_CHANNEL)
-        };
+    let found = g.objs.rc_channel(rc);
+    // every channel of the scope is of this one's client (a TSG's members are)
+    let (client, tsg) = match found {
+        Some(c) => (g.objs.chan[c].client, g.objs.chan[c].tsg),
+        // freed while the record waited (`Ga10xGsp::release_rc_notify`): stock handled the record with the channel
+        // still there, so everything but that channel's own write and wakes is made
+        None if rc.channel_gone => (rc.gone.client, rc.gone.tsg),
+        None => return RcOutcome::Stopped(ST_INVALID_CHANNEL),
     };
     let each_in_tsg = rc.scope == RC_NOTIFIER_SCOPE_TSG;
-    // every channel of the scope is of this one's client (a TSG's members are)
-    let (client, tsg) = (g.objs.chan[c].client, g.objs.chan[c].tsg);
     if rc.handler_615 {
         let mut busy = false;
         let mut members = TsgMembers {
@@ -3175,24 +3242,35 @@ pub(crate) fn rc_triggered(
             limit: rc.tsg_limit,
             notify_err: 0,
         };
-        let st = write_error_notifiers(
-            g,
-            c,
-            each_in_tsg,
-            rc.except_type,
-            rc.engine,
-            &mut members,
-            ptimer,
-            |g, ch, rec| {
-                let st = write_error_notifier_slot0(g, ch, rec);
-                busy |= st == ST_BUSY_RETRY;
-                st
-            },
-            |g, err_ctxdma, err_ctxdma_id| {
-                let _ = wake_ctxdma(g, client, err_ctxdma, err_ctxdma_id);
-                0
-            },
-        );
+        let write = |g: &Ga10xGpu, ch: &Chan, rec: &[u8; fw::NV_NOTIFICATION_BYTES]| {
+            let st = write_error_notifier_slot0(g, ch, rec);
+            busy |= st == ST_BUSY_RETRY;
+            st
+        };
+        let wake = |g: &Ga10xGpu, err_ctxdma: u32, err_ctxdma_id: u64| {
+            let _ = wake_ctxdma(g, client, err_ctxdma, err_ctxdma_id);
+            0
+        };
+        let st = match found {
+            Some(c) => {
+                write_error_notifiers(g, c, each_in_tsg, rc.except_type, rc.engine, &mut members, ptimer, write, wake)
+            }
+            // the freed member is not written; where stock would have, a missing notifier stops as it would have
+            None if each_in_tsg && tsg != 0 => write_tsg_notifiers(
+                g,
+                client,
+                tsg,
+                Some((rc.gone.seq, rc.gone.backed)),
+                rc.except_type,
+                rc.engine,
+                &mut members,
+                ptimer,
+                write,
+                wake,
+            ),
+            None if rc.gone.backed => 0,
+            None => ST_OBJECT_NOT_FOUND,
+        };
         rc.tsg_done = members.done;
         if busy {
             return RcOutcome::Busy;
@@ -3216,7 +3294,7 @@ pub(crate) fn rc_triggered(
             notify(g, i);
             prev_seq = seq;
         }
-    } else {
+    } else if let Some(c) = found {
         notify(g, c);
     }
     RcOutcome::NotifySubdevices
@@ -4525,6 +4603,73 @@ mod tests {
         assert_eq!((second, after_second.done), (0, 2));
         assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002]);
         assert_eq!(notified, std::vec![0x2001, 0x2002]);
+    }
+
+    /// A TSG-scope RC whose named member B was freed while it waited: the surviving members A and C (`alloc_seq` 1 and
+    /// 3) are written and notified, B is not. Where stock would have written B, a B without notifier backing stops the
+    /// walk with `NV_ERR_OBJECT_NOT_FOUND` as stock's writer would have; once a pass is past B, nothing stops there.
+    #[test]
+    fn a_freed_member_is_skipped_and_gates_the_walk_at_its_place() {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                let (client, tsg) = (0xc1d0_0001u32, 0xa06c_0001u32);
+                for (slot, handle, err_ctxdma, alloc_seq) in
+                    [(0usize, 0xc36f_0001u32, 0x2001u32, 1u64), (2, 0xc36f_0003, 0x2003, 3)]
+                {
+                    let ch = &mut g.objs.chan[slot];
+                    ch.client = client;
+                    ch.handle = handle;
+                    ch.parent = tsg;
+                    ch.tsg = tsg;
+                    ch.err_mem = 0x3000 + slot as u32;
+                    ch.err_ctxdma = err_ctxdma;
+                    ch.err_size = 64;
+                    ch.alloc_seq = alloc_seq;
+                    g.objs.note_chan_used(slot);
+                }
+                let run = |g: &mut Ga10xGpu, done: u64, backed: bool| {
+                    let mut members = TsgMembers { done, limit: u64::MAX, notify_err: 0 };
+                    let (mut written, mut notified) = (std::vec::Vec::new(), std::vec::Vec::new());
+                    let st = write_tsg_notifiers(
+                        g,
+                        client,
+                        tsg,
+                        Some((2, backed)),
+                        fw::ROBUST_CHANNEL_GR_EXCEPTION,
+                        1,
+                        &mut members,
+                        |_| 1,
+                        |_, ch, _| {
+                            written.push(ch.handle);
+                            0
+                        },
+                        |_, ctxdma, _| {
+                            notified.push(ctxdma);
+                            0
+                        },
+                    );
+                    (st, members.done, written, notified)
+                };
+                assert_eq!(
+                    run(g, 0, true),
+                    (0, 3, std::vec![0xc36f_0001, 0xc36f_0003], std::vec![0x2001, 0x2003])
+                );
+                assert_eq!(run(g, 0, false), (ST_OBJECT_NOT_FOUND, 1, std::vec![0xc36f_0001], std::vec![0x2001]));
+                // an earlier pass already went past B
+                assert_eq!(run(g, 2, false), (0, 3, std::vec![0xc36f_0003], std::vec![0x2003]));
+
+                // what a release keeps of a channel: its TSG, its place, and whether slot 0 has backing
+                let mut ch = g.objs.chan[0];
+                assert!(!slot0_notifier_backed(&ch));
+                ch.err = 0x4000;
+                assert!(slot0_notifier_backed(&ch));
+                ch.err_size = fw::NV_NOTIFICATION_BYTES as u64 - 1;
+                assert!(!slot0_notifier_backed(&ch));
+                let gone = gone_channel(&g.objs.chan[2]);
+                assert_eq!((gone.client, gone.tsg, gone.seq, gone.backed), (client, tsg, 3, false));
+            });
+        });
     }
 
     /// A listener failure of a member finished before a busy write survives the retry: the member is not notified
