@@ -11249,6 +11249,9 @@ pub(crate) fn pci_write32_checked(pci: *mut c_void, offset: u64, val: u32) -> Re
 /// for another peer's slot.
 /// `0x100ec0` bits `23:16` carry the NVLink peer mask that the parked runtime worker
 /// derives from `HSHUB_CONFIG0` and writes alongside the HSHUB/FBHUB LTCS words.
+/// Some boards return a PRI-error sentinel (e.g. `0xbadf5040`) or no value for this
+/// register, so it is best-effort: `None` skips its restore/compare while the routing
+/// words stay mandatory.
 const HSHUB_PEER_MASK_REG: u32 = 0x0010_0ec0;
 const HSHUB_PEER_MASK_BITS: u32 = 0x00ff_0000;
 
@@ -11261,7 +11264,7 @@ struct HshubSnapshot {
     c6: u32,
     ltcs: u32,
     ltcs2: u32,
-    ec0: u32,
+    ec0: Option<u32>,
 }
 
 /// Checked BAR0 read that also rejects the all-ones and PRI-error sentinels a failed PCIe
@@ -11283,7 +11286,7 @@ fn read_hshub_snapshot(eng: &LiveEngine) -> Option<HshubSnapshot> {
         c6: hshub_read32_checked(eng, nvl::HSHUB_CONFIG6)?,
         ltcs: hshub_read32_checked(eng, nvl::FBHUB_NUM_ACTIVE_LTCS)?,
         ltcs2: hshub_read32_checked(eng, nvl::FBHUB_NUM_ACTIVE_LTCS2)?,
-        ec0: hshub_read32_checked(eng, HSHUB_PEER_MASK_REG)?,
+        ec0: hshub_read32_checked(eng, HSHUB_PEER_MASK_REG),
     })
 }
 
@@ -11317,7 +11320,9 @@ fn hshub_route_config(
         let shift = u32::from(peer_id - 4) * 8;
         out.c2 = (out.c2 & !(0xffu32 << shift)) | (mask << shift);
     }
-    out.ec0 = (out.ec0 & !HSHUB_PEER_MASK_BITS) | ((!out.c0) & HSHUB_PEER_MASK_BITS);
+    if let Some(ec0) = out.ec0 {
+        out.ec0 = Some((ec0 & !HSHUB_PEER_MASK_BITS) | ((!out.c0) & HSHUB_PEER_MASK_BITS));
+    }
     out
 }
 
@@ -11377,12 +11382,15 @@ fn write_hshub_direct_checked(eng: &LiveEngine, target: &HshubSnapshot) -> Optio
         .ok()?;
     eng.pci_write32_checked(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS2), target.ltcs2)
         .ok()?;
-    let cur_ec0 = hshub_read32_checked(eng, HSHUB_PEER_MASK_REG)?;
-    eng.pci_write32_checked(
-        u64::from(HSHUB_PEER_MASK_REG),
-        (cur_ec0 & !HSHUB_PEER_MASK_BITS) | (target.ec0 & HSHUB_PEER_MASK_BITS),
-    )
-    .ok()?;
+    if let Some(target_ec0) = target.ec0 {
+        if let Some(cur_ec0) = hshub_read32_checked(eng, HSHUB_PEER_MASK_REG) {
+            eng.pci_write32_checked(
+                u64::from(HSHUB_PEER_MASK_REG),
+                (cur_ec0 & !HSHUB_PEER_MASK_BITS) | (target_ec0 & HSHUB_PEER_MASK_BITS),
+            )
+            .ok()?;
+        }
+    }
     Some(())
 }
 
@@ -11503,10 +11511,10 @@ fn program_hshub_route(
 }
 
 /// Best-effort rollback of one endpoint to its checked snapshot after a partial pair setup.
-/// Returns true only when the restored state (including the runtime worker's `0x100ec0`
-/// peer-mask bits) reads back matching the snapshot; returns false when the rollback could
-/// not be confirmed and the caller must retain route cleanup state instead of racing an
-/// unfenced runtime update or overwriting a newer one.
+/// Returns true only when the restored state reads back matching the snapshot (including
+/// the runtime worker's `0x100ec0` peer-mask bits when both reads are valid); returns false
+/// when the rollback could not be confirmed and the caller must retain route cleanup state
+/// instead of racing an unfenced runtime update or overwriting a newer one.
 fn restore_hshub_snapshot(eng: &LiveEngine, snapshot: &HshubSnapshot) -> bool {
     let rc = runtime_request_hshub_update(
         eng.pci,
@@ -11538,6 +11546,12 @@ fn hshub_snapshot_restored(eng: &LiveEngine, want: &HshubSnapshot) -> bool {
     let Some(hshub_ltcs2) = hshub_read32_checked(eng, nvl::HSHUB_NUM_ACTIVE_LTCS2) else {
         return false;
     };
+    let ec0_matches = match (want.ec0, got.ec0) {
+        (Some(want_ec0), Some(got_ec0)) => {
+            (got_ec0 & HSHUB_PEER_MASK_BITS) == (want_ec0 & HSHUB_PEER_MASK_BITS)
+        }
+        _ => true,
+    };
     got.c0 == want.c0
         && got.c1 == want.c1
         && got.c2 == want.c2
@@ -11546,7 +11560,7 @@ fn hshub_snapshot_restored(eng: &LiveEngine, want: &HshubSnapshot) -> bool {
         && got.ltcs2 == want.ltcs2
         && hshub_ltcs == want.ltcs
         && hshub_ltcs2 == want.ltcs2
-        && (got.ec0 & HSHUB_PEER_MASK_BITS) == (want.ec0 & HSHUB_PEER_MASK_BITS)
+        && ec0_matches
 }
 
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
@@ -27927,7 +27941,7 @@ mod tests {
             assert_eq!(ec0 & 0xff00_ffff, 0x1200_0000, "unrelated ec0 bits preserved");
             assert_eq!(
                 ec0 & HSHUB_PEER_MASK_BITS,
-                snapshot.ec0 & HSHUB_PEER_MASK_BITS,
+                snapshot.ec0.unwrap() & HSHUB_PEER_MASK_BITS,
                 "rollback must restore the 0x100ec0 peer mask"
             );
         });
@@ -27980,6 +27994,87 @@ mod tests {
             *ec0 ^= 1 << 16;
         });
         assert!(!restore_hshub_snapshot(&pool.engines[0], &snapshot));
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_snapshot_treats_sentinel_peer_mask_as_best_effort() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        // g005 boards return the PRI-error sentinel at `0x100ec0` on every GPU; it must
+        // not fail the HSHUB snapshot or disable the P2P mailbox setup path.
+        mock.with(|m| {
+            m.plain_regs.insert(0x0010_0ec0, 0xbadf_5040);
+        });
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 141, 142);
+
+        let snapshot = read_hshub_snapshot(&pool.engines[0]).unwrap();
+        assert_eq!(snapshot.ec0, None);
+        assert_eq!(snapshot.c0, 0xfff0_0000);
+        assert_eq!(snapshot.c1, 0x2804_0211);
+        assert_eq!(snapshot.ltcs, 0x000f_0010);
+
+        // Direct-MMIO route programming proceeds without reading back or writing ec0.
+        mock.with(|m| m.reg_writes.clear());
+        assert_eq!(
+            pool.setup_p2p_mailbox(141, 0x1000, 0x2000, 142, 0x3000, 0x4000),
+            Some((4, 4, 1))
+        );
+        mock.with(|m| {
+            let c0 = *m.plain_regs.get(&0x001f_bc00).unwrap();
+            assert_eq!(c0 & (1 << 20), 1 << 20, "slot 4 must route over PCIe");
+            assert!(
+                m.reg_writes.iter().all(|(off, _)| *off != 0x0010_0ec0),
+                "sentinel peer mask must not be written"
+            );
+        });
+
+        // Rollback confirms the routing words and skips the sentinel peer mask.
+        let snapshot = read_hshub_snapshot(&pool.engines[0]).unwrap();
+        mock.with(|m| m.reg_writes.clear());
+        assert!(restore_hshub_snapshot(&pool.engines[0], &snapshot));
+        mock.with(|m| {
+            assert!(
+                m.reg_writes.iter().all(|(off, _)| *off != 0x0010_0ec0),
+                "sentinel peer mask must not be written on rollback"
+            );
+        });
+
+        // All-ones is likewise skipped, while a sentinel routing word still fails closed.
+        mock.with(|m| {
+            m.plain_regs.insert(0x0010_0ec0, u32::MAX);
+            m.read_seq.clear();
+        });
+        assert_eq!(read_hshub_snapshot(&pool.engines[0]).unwrap().ec0, None);
+        mock.with(|m| {
+            m.read_seq
+                .entry(0x001f_bc00)
+                .or_default()
+                .push_back(0xbadf_5040);
+        });
+        assert!(read_hshub_snapshot(&pool.engines[0]).is_none());
+
+        // A snapshot with a valid peer mask whose later read becomes a sentinel also
+        // skips the ec0 restore/compare instead of failing the rollback.
+        install_hshub_stock_regs(&mock);
+        mock.with(|m| m.read_seq.clear());
+        let snapshot = read_hshub_snapshot(&pool.engines[0]).unwrap();
+        assert_eq!(snapshot.ec0, Some(0x000f_0000));
+        mock.with(|m| {
+            m.plain_regs.insert(0x001f_bc00, 0xffe0_0000);
+            m.reg_writes.clear();
+            let q = m.read_seq.entry(0x0010_0ec0).or_default();
+            q.push_back(0xbadf_5040); // direct write's RMW read
+            q.push_back(0xbadf_5040); // readback compare
+        });
+        assert!(restore_hshub_snapshot(&pool.engines[0], &snapshot));
+        mock.with(|m| {
+            assert!(
+                m.reg_writes.iter().all(|(off, _)| *off != 0x0010_0ec0),
+                "unreadable peer mask must not be written"
+            );
+        });
         set_mock_runtime_hshub_update(None);
     }
 
