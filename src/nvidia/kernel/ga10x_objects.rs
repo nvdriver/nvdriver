@@ -423,9 +423,14 @@ impl Objects {
     }
 
     fn channel_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        // A free-deferred slot keeps its client/handle for retained-memory
+        // accounting (`has_retained_channel_memory` scans slots directly), but it is
+        // already retired: skipping it here lets a reused handle allocate while the
+        // deferred release waits for the last unpin, and keeps the pending-release
+        // and obj_free lookups from matching the deferred slot first.
         self.active_channels()
             .iter()
-            .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
+            .position(|c| c.handle != 0 && !c.free_deferred && c.client == client && c.handle == handle)
     }
 
     fn chan(&self, client: u32, handle: u32) -> Option<usize> {
