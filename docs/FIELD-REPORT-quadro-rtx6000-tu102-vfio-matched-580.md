@@ -1,14 +1,15 @@
 # Field report follow-up: Quadro RTX 6000 (TU102) in a VFIO guest, matched 580.178.04 userspace re-run
 
-Status: **observed on physical silicon, 2026-12-17.** This follow-up to
-`docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md` re-runs the Quadro RTX 6000 (TU102GL, `10de:1e30`) checks
+Status: **observed on physical silicon, 2026-12-17.** This follow-up to the base TU102 field report
+`docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md` (added by PR #1861; this PR depends on #1861) re-runs the
+Quadro RTX 6000 (TU102GL, `10de:1e30`) checks
 in the same Debian 13 `6.12.122` VFIO guest after switching from the shipped 620.73.04 userspace to the
 matched 580.178.04 userspace stack. `[O]` = observed on this hardware, `[T]` = stock driver observed on the
 same hardware.
 
 ## Matched 580.178.04 userspace re-run (follow-up, 2026-12-17) `[O]` `[T]`
 
-After the first arm in `docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md`, the VFIO guest was switched to the
+After the first arm in `docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md` (PR #1861), the VFIO guest was switched to the
 NVIDIA **580.178.04** stack that nvdriver targets for parity, to separate cross-version user-space noise
 from real nvdriver failures. The guest kernel was held at `6.12.122+deb13-cloud-amd64` (`apt-mark hold` on
 the image/headers meta and versioned packages; unattended kernel upgrades disabled) so the test kernel stops
