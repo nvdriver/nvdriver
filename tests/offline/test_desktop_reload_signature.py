@@ -6,9 +6,10 @@ import subprocess
 import tempfile
 import unittest
 
-from desktop_sandbox import desktop_mounts
+from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
+ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "615.71.09"
 
 # Every step that would change the running stack or the installed files is recorded. The running kernel loads
@@ -20,6 +21,7 @@ done
 mokutil() { echo "SecureBoot disabled"; }
 modinfo() {
     case "$*" in
+        *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -42,6 +44,10 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
         PUBLISHED_ARGUMENTS on its command line."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
+            (work / "tools").mkdir()
+            for script in ("reload_stage1.sh", "desktop_release.sh"):
+                shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
+            (work / "tools/sign_modules.sh").write_text("exit 0\n")
             bridge = work / "kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
             bridge.parent.mkdir(parents=True)
             bridge.touch()
@@ -62,12 +68,9 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
                  "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                  "--tmpfs", "/usr/local/sbin",
                  "--dir", "/run/systemd/system",
-                 "--bind", tmp, "/work", "--bind", str(work / "boot"), "/boot",
+                 "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "boot"), "/boot",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
-                 # On Debian /usr/bin/awk points through /etc/alternatives, outside the fixture.
-                 "--ro-bind", str(Path(shutil.which("awk")).resolve()), "/test-bin/awk",
-                 *desktop_mounts(work),
-                 "--clearenv", "--setenv", "PATH", "/test-bin:/usr/bin:/bin",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
                  "--setenv", "NV_RS_ALLOW_UNSIGNED", "1",
                  "--setenv", "NV_RS_ALLOW_MISSING_FW", "1",

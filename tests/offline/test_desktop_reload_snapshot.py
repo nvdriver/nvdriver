@@ -5,9 +5,10 @@ import subprocess
 import tempfile
 import unittest
 
-from desktop_sandbox import desktop_mounts
+from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
+ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "615.71.09"
 
 # Every step that would change the running stack is recorded; none may run. cp hides nvidia-drm.ko while it is being
@@ -18,6 +19,7 @@ for cmd in rmmod insmod modprobe sv systemctl install depmod udevadm; do
 done
 modinfo() {
     case "$*" in
+        *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -43,6 +45,9 @@ class ReloadSnapshotTests(unittest.TestCase):
     def reload(self, drm_present=True, vanish=False):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
+            (work / "tools").mkdir()
+            for script in ("reload_stage1.sh", "desktop_release.sh"):
+                shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
             bridge = work / "kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
             bridge.parent.mkdir(parents=True)
             bridge.touch()
@@ -58,8 +63,8 @@ class ReloadSnapshotTests(unittest.TestCase):
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
-                 "--bind", tmp, "/work",
-                 *desktop_mounts(work),
+                 "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+                 "--bind", tmp, "/work", *profile_registry_binds(),
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
                  "--setenv", "CP_VANISH", "1" if vanish else "0",

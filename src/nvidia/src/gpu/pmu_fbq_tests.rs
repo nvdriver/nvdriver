@@ -27,7 +27,12 @@ struct Model {
     fail_reply_copy: bool,
     /// With `fail_reply_copy`, also fails every queue-head read after it.
     fail_head_after_copy: bool,
+    /// Fails `LPQ_HEAD` reads after a successful command-element reply copy.
+    fail_head_after_successful_copy: bool,
     reply_copy_failed: bool,
+    reply_copy_succeeded: bool,
+    /// Byte written to `REQUEST_OFFSET + 4` by `interrupt_pass` (default `0`).
+    reply_byte4: u8,
 }
 
 impl Model {
@@ -43,7 +48,10 @@ impl Model {
             trailing: 0,
             fail_reply_copy: false,
             fail_head_after_copy: false,
+            fail_head_after_successful_copy: false,
             reply_copy_failed: false,
+            reply_copy_succeeded: false,
+            reply_byte4: 0,
         }
     }
 
@@ -112,7 +120,10 @@ impl Io for Model {
     type Timeout = ();
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        if self.fail_head_after_copy && self.reply_copy_failed && offset == LPQ_HEAD {
+        if offset == LPQ_HEAD
+            && ((self.fail_head_after_copy && self.reply_copy_failed)
+                || (self.fail_head_after_successful_copy && self.reply_copy_succeeded))
+        {
             return Err(NvStatus(0x999));
         }
         let value = *self
@@ -135,9 +146,12 @@ impl Io for Model {
             SURFACE + u64::from(offset),
             out.len()
         ));
-        if self.fail_reply_copy && offset < MSGQ_OFFSET {
-            self.reply_copy_failed = true;
-            return Err(NvStatus(0x40));
+        if offset < MSGQ_OFFSET {
+            if self.fail_reply_copy {
+                self.reply_copy_failed = true;
+                return Err(NvStatus(0x40));
+            }
+            self.reply_copy_succeeded = true;
         }
         out.copy_from_slice(&self.surface[offset as usize..offset as usize + out.len()]);
         Ok(())
@@ -191,7 +205,7 @@ impl Io for Model {
             .reply_sequence
             .take()
             .unwrap_or(self.surface[start + 0xb]);
-        self.surface[start + 0x18] = 0;
+        self.surface[start + 0x18] = self.reply_byte4;
         self.surface[start + 0x19] = reply.4;
         self.surface[start + 0x24] = 0x77;
         let message = (MSGQ_OFFSET + reply.1 * MESSAGE_ELEMENT) as usize;
@@ -645,6 +659,7 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         sequence: 5,
         bytes: 0x18,
         done: false,
+        reply_copy: ReplyCopy::None,
         fixed_surface: None,
     });
     let tail = model.registers[&MSGQ_TAIL];
@@ -657,6 +672,14 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         transport.receive(&mut model, &mut short),
         Err(INVALID_STATE)
     );
+    assert!(matches!(
+        transport.pending,
+        Some(Pending {
+            done: true,
+            reply_copy: ReplyCopy::None,
+            ..
+        })
+    ));
 }
 
 /// Fails the interrupt query of the wait.
@@ -1178,16 +1201,45 @@ fn a_reply_whose_copy_fails_still_frees_the_request() {
 /// the copy, which failed first.
 #[test]
 fn a_failed_reply_copy_is_reported_over_a_failed_retirement() {
+    for flags in [0u8, 2] {
+        let (mut model, mut transport) = ready();
+        let before = command_free(&transport);
+        model.fail_reply_copy = true;
+        model.fail_head_after_copy = true;
+        model.replies = vec![(1, 1, 1, flags, 0, 0, 4)];
+        let mut rpc = hshub_update();
+        let outcome =
+            transport.execute_with_scratch_scoped(&mut model, Queue::Low, &mut rpc, 0, None);
+        assert_eq!(
+            outcome,
+            outcome_of(Err(INVALID_STATE), true, ReplyCopy::None, false)
+        );
+        assert_eq!(
+            classify_pmu_fan_load_reply(outcome, transport.has_failed()),
+            PmuFanLoadReply::Uncertain(0x8000_0040)
+        );
+        assert!(model.reply_copy_failed);
+        assert_eq!(command_free(&transport), before);
+        assert_eq!(transport.elements[Queue::Low as usize].in_use, 0);
+    }
+
+    // Retire failure AFTER a successful `CallerFull` copy still fails closed.
     let (mut model, mut transport) = ready();
     let before = command_free(&transport);
-    model.fail_reply_copy = true;
-    model.fail_head_after_copy = true;
+    model.fail_head_after_successful_copy = true;
     model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
     let mut rpc = hshub_update();
-    assert_eq!(transport.execute(&mut model, &mut rpc), Err(NvStatus(0x40)));
-    assert!(model.reply_copy_failed);
+    let outcome = transport.execute_with_scratch_scoped(&mut model, Queue::Low, &mut rpc, 0, None);
+    assert_eq!(
+        outcome,
+        outcome_of(Err(NvStatus(0x999)), true, ReplyCopy::CallerFull, false)
+    );
+    assert_eq!(
+        classify_pmu_fan_load_reply(outcome, transport.has_failed()),
+        PmuFanLoadReply::Uncertain(0x8000_0999)
+    );
+    assert!(model.reply_copy_succeeded);
     assert_eq!(command_free(&transport), before);
-    assert_eq!(transport.elements[Queue::Low as usize].in_use, 0);
 }
 
 /// A provider failure inside the wait is an `Err` exit after the doorbell: the
@@ -1200,8 +1252,11 @@ fn a_failed_wait_cancels_the_published_sequence() {
     let mut broken = Broken(model);
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
-        transport.execute(&mut broken, &mut request),
-        Err(NvStatus(0x999))
+        run_checked(&mut transport, &mut broken, &mut request),
+        (
+            outcome_of(Err(NvStatus(0x999)), true, ReplyCopy::None, false),
+            PmuFanLoadReply::Uncertain(0x8000_0999),
+        )
     );
     assert!(transport.last_execute_published());
     assert_eq!(transport.pending, None);
@@ -1256,9 +1311,16 @@ fn a_refusal_after_the_reply_cancels_nothing() {
     model.trailing = 1;
     model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
     let mut request = bootstrap_request(FALCON_FECS, true);
+    let outcome =
+        transport.execute_with_scratch_scoped(&mut model, Queue::Low, &mut request, 0, None);
+    // The trailing zeroed slot has number 0 != expected 2 before unit 0 refusal.
     assert_eq!(
-        transport.execute(&mut model, &mut request),
-        Err(NOT_SUPPORTED)
+        outcome,
+        outcome_of(Err(NOT_SUPPORTED), true, ReplyCopy::CallerFull, true)
+    );
+    assert_eq!(
+        classify_pmu_fan_load_reply(outcome, transport.has_failed()),
+        PmuFanLoadReply::Uncertain(0x8000_0056)
     );
     assert_eq!(transport.pending, None);
     assert_eq!(transport.cancelled_mask, 0);
@@ -1294,9 +1356,15 @@ fn fail_before_the_doorbell(model: Model, transport: &mut Transport) -> Model {
         let head = io.inner.registers[&LPQ_HEAD];
         arrange(&mut io);
         let mut rpc = hshub_update();
+        let outcome = transport.execute_with_scratch_scoped(&mut io, Queue::Low, &mut rpc, 0, None);
         assert_eq!(
-            transport.execute(&mut io, &mut rpc),
-            Err(NvStatus(0x40)),
+            outcome,
+            outcome_of(Err(INVALID_STATE), false, ReplyCopy::None, false),
+            "exit {exit}"
+        );
+        assert_eq!(
+            classify_pmu_fan_load_reply(outcome, transport.has_failed()),
+            PmuFanLoadReply::Rejected(INVALID_STATE.0),
             "exit {exit}"
         );
         assert!(!transport.last_execute_published(), "exit {exit}");
@@ -1406,7 +1474,13 @@ fn mark_failed_blocks_future_execute_without_consuming_command_memory() {
     assert!(transport.has_failed());
 
     let mut rpc = hshub_update();
-    assert_eq!(transport.execute(&mut model, &mut rpc), Err(INVALID_STATE));
+    assert_eq!(
+        run_checked(&mut transport, &mut model, &mut rpc),
+        (
+            outcome_of(Err(INVALID_STATE), false, ReplyCopy::None, false),
+            PmuFanLoadReply::Rejected(INVALID_STATE.0),
+        )
+    );
     assert!(!transport.last_execute_published());
     assert_eq!(command_free(&transport), before);
 }
@@ -1565,6 +1639,7 @@ fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_sta
         sequence: 1,
         bytes: 0x18,
         done: false,
+        reply_copy: ReplyCopy::None,
         fixed_surface: None,
     });
 }
@@ -1945,26 +2020,27 @@ fn fixed_surface_attaches_only_on_actual_cancellation() {
     let surface = FixedSurface::VoltRailStatus;
     let scratch = crate::gpu::pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES;
 
-    // 1) Normal OK and answered firmware statuses (1 -> 0x56, 4/0x13 -> 0x65).
-    for (fw_status, expected) in [
-        (0u8, NvStatus::OK),
-        (1, NOT_SUPPORTED),
-        (4, TIMEOUT),
-        (0x13, TIMEOUT),
+    // 1) Normal OK, short copy, and answered firmware statuses (1 -> 0x56, 4/0x13 -> 0x65).
+    for (flags, fw_status, expected, copy) in [
+        (0u8, 0u8, NvStatus::OK, ReplyCopy::CallerFull),
+        (2, 1, NvStatus::OK, ReplyCopy::PrivateShort),
+        (0, 1, NOT_SUPPORTED, ReplyCopy::CallerFull),
+        (0, 4, TIMEOUT, ReplyCopy::CallerFull),
+        (0, 0x13, TIMEOUT, ReplyCopy::CallerFull),
     ] {
         let (mut model, mut transport) = ready();
-        model.replies = vec![(1, 1, 1, 0, fw_status, 0, 4)];
+        model.replies = vec![(1, 1, 1, flags, fw_status, 0, 4)];
         let mut rpc = volt_rail_status_rpc();
         assert_eq!(
-            transport.execute_with_scratch_for_fixed_surface(
+            transport.execute_with_scratch_scoped(
                 &mut model,
                 Queue::Low,
                 &mut rpc,
                 scratch,
-                surface,
+                Some(surface),
             ),
-            Ok(expected),
-            "fw_status={fw_status:#x}"
+            outcome_of(Ok(expected), true, copy, false),
+            "flags={flags} fw_status={fw_status:#x}"
         );
         assert!(transport.last_execute_published());
         assert_eq!(transport.cancelled_mask, 0);
@@ -2084,20 +2160,25 @@ fn fixed_surface_attaches_only_on_actual_cancellation() {
             gated.fail_irqsclr = true;
         }
         let mut rpc = volt_rail_status_rpc();
-        let expected = if mixed_halt {
-            Err(NOT_SUPPORTED)
+        let err = if mixed_halt {
+            NOT_SUPPORTED
         } else {
-            Err(INVALID_STATE)
+            INVALID_STATE
         };
+        let outcome = transport.execute_with_scratch_scoped(
+            &mut gated,
+            Queue::Low,
+            &mut rpc,
+            scratch,
+            Some(surface),
+        );
         assert_eq!(
-            transport.execute_with_scratch_for_fixed_surface(
-                &mut gated,
-                Queue::Low,
-                &mut rpc,
-                scratch,
-                surface,
-            ),
-            expected
+            outcome,
+            outcome_of(Err(err), true, ReplyCopy::CallerFull, false)
+        );
+        assert_eq!(
+            classify_pmu_fan_load_reply(outcome, transport.has_failed()),
+            PmuFanLoadReply::Uncertain(0x8000_0000 | err.0)
         );
         assert!(transport.last_execute_published());
         assert_eq!(transport.cancelled_mask, 0);
@@ -2111,19 +2192,30 @@ fn fixed_surface_attaches_only_on_actual_cancellation() {
         model.checks = vec![0x65];
         let mut rpc = volt_rail_status_rpc();
         assert_eq!(
-            transport.execute_with_scratch_for_fixed_surface(
+            transport.execute_with_scratch_scoped(
                 &mut model,
                 Queue::Low,
                 &mut rpc,
                 scratch,
-                surface,
+                Some(surface),
             ),
-            Ok(TIMEOUT)
+            outcome_of(Ok(TIMEOUT), true, ReplyCopy::None, false)
         );
         assert!(transport.last_execute_published());
         assert_eq!(transport.cancelled_mask, 2);
         assert_eq!(transport.volt_rail_status_owner, Some(1));
         assert!(transport.is_fixed_surface_held(surface));
+        assert_eq!(
+            transport.execute_with_scratch_scoped(
+                &mut model,
+                Queue::Low,
+                &mut rpc,
+                scratch,
+                Some(surface),
+            ),
+            outcome_of(Ok(STATE_IN_USE), false, ReplyCopy::None, false)
+        );
+        assert!(!transport.last_execute_published());
     }
     {
         let (model, mut transport) = ready();
@@ -2578,15 +2670,20 @@ fn truncated_reply_preserves_fixed_surface_ownership_until_valid_retirement() {
     );
     gated.irqstat = pmu_irq_service::BIT_MESSAGE;
     let mut rpc = volt_rail_status_rpc();
+    let outcome = transport.execute_with_scratch_scoped(
+        &mut gated,
+        Queue::Low,
+        &mut rpc,
+        scratch,
+        Some(surface),
+    );
     assert_eq!(
-        transport.execute_with_scratch_for_fixed_surface(
-            &mut gated,
-            Queue::Low,
-            &mut rpc,
-            scratch,
-            surface,
-        ),
-        Err(NOT_SUPPORTED)
+        outcome,
+        outcome_of(Err(NOT_SUPPORTED), true, ReplyCopy::None, false)
+    );
+    assert_eq!(
+        classify_pmu_fan_load_reply(outcome, transport.has_failed()),
+        PmuFanLoadReply::Uncertain(0x8000_0056)
     );
     assert!(transport.last_execute_published());
     assert!(transport.is_fixed_surface_held(surface));
@@ -2609,4 +2706,586 @@ fn truncated_reply_preserves_fixed_surface_ownership_until_valid_retirement() {
     );
     assert!(!transport.is_fixed_surface_held(surface));
     assert_eq!(command_free(&transport), before);
+}
+
+fn outcome_of(
+    status: Result<NvStatus, NvStatus>,
+    published: bool,
+    reply_copy: ReplyCopy,
+    irregular: bool,
+) -> ExecuteOutcome {
+    ExecuteOutcome {
+        status,
+        published,
+        reply_copy,
+        irregular,
+    }
+}
+
+fn run_checked<S: Io>(
+    transport: &mut Transport,
+    io: &mut S,
+    req: &mut [u8],
+) -> (ExecuteOutcome, PmuFanLoadReply) {
+    let out = transport.execute_with_scratch_scoped(io, Queue::Low, req, 0, None);
+    (
+        out,
+        classify_pmu_fan_load_reply(out, transport.has_failed()),
+    )
+}
+
+#[track_caller]
+fn check_reply(
+    transport: &mut Transport,
+    model: &mut Model,
+    req: &mut [u8],
+    replies: Vec<Reply>,
+    exp_out: ExecuteOutcome,
+    exp_reply: PmuFanLoadReply,
+) {
+    model.passes = 0;
+    model.replies = replies;
+    assert_eq!(run_checked(transport, model, req), (exp_out, exp_reply));
+}
+
+fn full_wait_transport(wait_queue: bool) -> (Model, Transport) {
+    if wait_queue {
+        let (mut m, mut t) = roomy_transport();
+        leave_unanswered(&mut m, &mut t, Queue::Low, ELEMENTS - 1);
+        (m, t)
+    } else {
+        let (mut m, mut t) = ready();
+        let before = command_free(&t);
+        leave_unanswered(&mut m, &mut t, Queue::Low, before / 0x40);
+        (m, t)
+    }
+}
+
+#[test]
+fn classify_pmu_fan_load_reply_matrix() {
+    assert!(!ReplyCopy::None.is_caller_full() && !ReplyCopy::PrivateShort.is_caller_full());
+    assert!(ReplyCopy::CallerFull.is_caller_full());
+    assert_eq!(
+        (firmware_status(0x04), firmware_status(0x13)),
+        (TIMEOUT, TIMEOUT)
+    );
+    let statuses = [
+        Ok(NvStatus::OK),
+        Ok(TIMEOUT),
+        Ok(firmware_status(0x04)),
+        Ok(firmware_status(0x13)),
+        Ok(NOT_SUPPORTED),
+        Ok(NOT_READY),
+        Ok(GENERIC),
+        Err(INVALID_STATE),
+        Err(NOT_SUPPORTED),
+    ];
+    let mut counts = (0u32, 0u32, 0u32);
+    for status in statuses {
+        let code = match status {
+            Ok(st) | Err(st) => st.0,
+        };
+        for published in [false, true] {
+            for failed in [false, true] {
+                for copy in [
+                    ReplyCopy::None,
+                    ReplyCopy::PrivateShort,
+                    ReplyCopy::CallerFull,
+                ] {
+                    for irregular in [false, true] {
+                        let outcome = outcome_of(status, published, copy, irregular);
+                        let clean = !failed && copy == ReplyCopy::CallerFull && !irregular;
+                        let expected = if !published {
+                            PmuFanLoadReply::Rejected(code)
+                        } else if status == Ok(NvStatus::OK) && clean {
+                            PmuFanLoadReply::AckOk
+                        } else if status.is_ok() && status != Ok(TIMEOUT) && clean {
+                            PmuFanLoadReply::Rejected(code)
+                        } else {
+                            PmuFanLoadReply::Uncertain(0x8000_0000 | code)
+                        };
+                        let actual = classify_pmu_fan_load_reply(outcome, failed);
+                        assert_eq!(actual, expected, "{outcome:?} failed={failed}");
+                        match actual {
+                            PmuFanLoadReply::AckOk => counts.0 += 1,
+                            PmuFanLoadReply::Rejected(_) => counts.1 += 1,
+                            PmuFanLoadReply::Uncertain(_) => counts.2 += 1,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 9 * 24 = 216: 1 AckOk, 108 unpublished + 3 clean rejections = 111, 104 Uncertain.
+    assert_eq!(counts, (1, 111, 104));
+}
+
+/// Sweeps 256 firmware statuses across both 20-byte direction payloads (`+0x10`
+/// = `1`/`0`) and both copy modes (`flags = 0` full with alternating byte-4
+/// `STATUS_PRESET` vs `flags = 2` private short) via default `Io`, plus 16-byte
+/// and HPQ command-slot trace controls.
+#[test]
+fn execute_outcome_all_256_statuses_both_directions_full_vs_short() {
+    let (mut model, mut transport) = ready();
+    let mut msg_num = 1u16;
+    for dir in [true, false] {
+        for fw in 0u8..=u8::MAX {
+            let mapped = match firmware_status(fw) {
+                NvStatus(0x2a) => NOT_SUPPORTED,
+                st => st,
+            };
+            let full_reply = if mapped == NvStatus::OK {
+                PmuFanLoadReply::AckOk
+            } else if mapped == TIMEOUT {
+                PmuFanLoadReply::Uncertain(0x8000_0000 | mapped.0)
+            } else {
+                PmuFanLoadReply::Rejected(mapped.0)
+            };
+            let cases = [
+                (
+                    0u8,
+                    if fw & 1 == 0 { 0 } else { STATUS_PRESET },
+                    mapped,
+                    ReplyCopy::CallerFull,
+                    full_reply,
+                    fw,
+                ),
+                (
+                    2,
+                    0,
+                    NvStatus::OK,
+                    ReplyCopy::PrivateShort,
+                    PmuFanLoadReply::Uncertain(0x8000_0000),
+                    0,
+                ),
+            ];
+            for (flags, b4, st, copy, reply, exp_b5) in cases {
+                let mut req = [0u8; 0x14];
+                (req[1], req[2], req[0x10]) = (UNIT_INIT, 0x09, u8::from(dir));
+                let tail = model.registers[&MSGQ_TAIL];
+                model.reply_byte4 = b4;
+                check_reply(
+                    &mut transport,
+                    &mut model,
+                    &mut req,
+                    vec![(1, tail, msg_num, flags, fw, 0, 4)],
+                    outcome_of(Ok(st), true, copy, false),
+                    reply,
+                );
+                assert_eq!(req[5], exp_b5);
+                msg_num = msg_num.wrapping_add(1);
+            }
+        }
+    }
+    assert_eq!(transport.irregular_messages, 0);
+
+    // 16-byte caller buffer (same length as private scratch) and HPQ read-size trace controls.
+    for (flags, copy, st) in [
+        (0u8, ReplyCopy::CallerFull, NOT_SUPPORTED),
+        (2, ReplyCopy::PrivateShort, NvStatus::OK),
+    ] {
+        let mut req16 = [0u8; 0x10];
+        (req16[1], req16[2]) = (UNIT_INIT, 0x09);
+        let tail = model.registers[&MSGQ_TAIL];
+        model.passes = 0;
+        model.replies = vec![(1, tail, msg_num, flags, 1, 0, 4)];
+        msg_num = msg_num.wrapping_add(1);
+        assert_eq!(
+            run_checked(&mut transport, &mut model, &mut req16).0,
+            outcome_of(Ok(st), true, copy, false)
+        );
+    }
+
+    let (mut hpq_io, mut hpq_t) = EventModel::gated();
+    hpq_io.inner.registers.insert(HPQ_HEAD, 0);
+    for (idx, (flags, copy, read_len)) in [
+        (0u8, ReplyCopy::CallerFull, 0x20usize),
+        (2, ReplyCopy::PrivateShort, 0x10),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        hpq_io.inner.trace.clear();
+        enqueue_raw(
+            &mut hpq_io.inner,
+            &message_element(
+                0x0f,
+                24,
+                20,
+                0x0f,
+                4,
+                (idx + 1) as u8,
+                flags,
+                (idx + 1) as u16,
+                0,
+            ),
+        );
+        hpq_io.irqstat = pmu_irq_service::BIT_MESSAGE;
+        assert_eq!(
+            hpq_t.execute_with_scratch_scoped(
+                &mut hpq_io,
+                Queue::High,
+                &mut hshub_update(),
+                0,
+                None
+            ),
+            outcome_of(Ok(NvStatus::OK), true, copy, false)
+        );
+        let tok = format!(
+            "l:{:x}+{:x}",
+            SURFACE + u64::from(HPQ_OFFSET + (idx as u32) * COMMAND_ELEMENT + REQUEST_OFFSET),
+            read_len
+        );
+        assert!(
+            hpq_io.inner.trace.contains(&tok),
+            "{:?}",
+            hpq_io.inner.trace
+        );
+    }
+}
+
+/// Whole-call irregular and queue-rejected framing controls: bad
+/// checksum/number, irregular rejection, interleaved event, gated trailing
+/// rejected frames (clean, all three checksum-valid rejected forms, corrupt,
+/// and saturated `u32::MAX` with clean follow-up), saturated `u32::MAX` across
+/// post-doorbell and pre-publication heap/queue waits, standalone `receive`
+/// isolation, and preserved generic `Transport::execute` status.
+#[test]
+fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
+    let ok_full = outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, false);
+    let ok_irreg = outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true);
+    let unc_ok = PmuFanLoadReply::Uncertain(0x8000_0000);
+
+    for (num, fw, bad, next_num, st) in [
+        (1u16, 0u8, 1u16, 2u16, NvStatus::OK),
+        (9, 0, 0, 10, NvStatus::OK),
+        (1, 1, 1, 2, NOT_SUPPORTED),
+    ] {
+        let (mut model, mut transport) = ready();
+        check_reply(
+            &mut transport,
+            &mut model,
+            &mut hshub_update(),
+            vec![(1, 1, num, 0, fw, bad, 4)],
+            outcome_of(Ok(st), true, ReplyCopy::CallerFull, true),
+            PmuFanLoadReply::Uncertain(0x8000_0000 | st.0),
+        );
+        assert_eq!(transport.irregular_messages, 1);
+        check_reply(
+            &mut transport,
+            &mut model,
+            &mut hshub_update(),
+            vec![(1, 2, next_num, 0, 0, 0, 4)],
+            ok_full,
+            PmuFanLoadReply::AckOk,
+        );
+    }
+
+    // Interleaved irregular event before clean matched reply -> Uncertain.
+    let (mut gated, mut transport) = EventModel::gated();
+    enqueue_raw(
+        &mut gated.inner,
+        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 1, 1),
+    );
+    enqueue_raw(
+        &mut gated.inner,
+        &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 2, 0),
+    );
+    gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+    assert_eq!(
+        run_checked(&mut transport, &mut gated, &mut hshub_update()),
+        (ok_irreg, unc_ok)
+    );
+
+    // Gated trailing MSGQ frame after clean matched reply: clean control vs
+    // checksum-valid rejected forms (`size > 0x30`, `unit >= 0x22`,
+    // `length + 4 >= 0x40`), corrupt rejected form, and saturated
+    // `rejected_messages = u32::MAX` (raw copy/status/counters stay separate;
+    // clearing the stuck slot lets a clean follow-up classify `AckOk`).
+    let msg_irq = pmu_irq_service::BIT_MESSAGE;
+    let ack_ok = PmuFanLoadReply::AckOk;
+    let gated_with_trailing = |trailing: [u8; MESSAGE_ELEMENT as usize]| {
+        let (mut gated, transport) = EventModel::gated();
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 1, 0),
+        );
+        enqueue_raw(&mut gated.inner, &trailing);
+        gated.irqstat = msg_irq;
+        (gated, transport)
+    };
+    for (unit, size, len, bad, init_rej, out, reply, exp_rej, exp_irreg, tail, irq) in [
+        (
+            3u8, 24u8, 20u16, 0u16, 0u32, ok_full, ack_ok, 0u32, 0u32, 3u32, 0u32,
+        ),
+        (3, 49, 20, 0, 0, ok_irreg, unc_ok, 1, 0, 2, msg_irq),
+        (0x22, 24, 20, 0, 0, ok_irreg, unc_ok, 1, 0, 2, msg_irq),
+        (3, 24, 60, 0, 0, ok_irreg, unc_ok, 1, 0, 2, msg_irq),
+        (3, 49, 20, 1, 0, ok_irreg, unc_ok, 1, 1, 2, msg_irq),
+        (
+            3,
+            49,
+            20,
+            0,
+            u32::MAX,
+            ok_irreg,
+            unc_ok,
+            u32::MAX,
+            0,
+            2,
+            msg_irq,
+        ),
+    ] {
+        let (mut gated, mut transport) =
+            gated_with_trailing(message_element(unit, size, len, 3, 0, 0, 0, 2, bad));
+        transport.rejected_messages = init_rej;
+        assert_eq!(
+            run_checked(&mut transport, &mut gated, &mut hshub_update()),
+            (out, reply)
+        );
+        assert_eq!(
+            (
+                transport.rejected_messages,
+                transport.irregular_messages,
+                gated.inner.registers[&MSGQ_TAIL],
+                gated.inner.registers[&MSGQ_HEAD],
+                gated.irqstat,
+            ),
+            (exp_rej, exp_irreg, tail, 3, irq)
+        );
+        gated.inner.registers.insert(MSGQ_TAIL, 3);
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 4, 2, 0, 3, 0),
+        );
+        gated.irqstat = msg_irq;
+        assert_eq!(
+            run_checked(&mut transport, &mut gated, &mut hshub_update()),
+            (ok_full, PmuFanLoadReply::AckOk)
+        );
+    }
+
+    // Saturated `u32::MAX`: clean -> irregular -> clean, plus standalone `receive` isolation.
+    let (mut model, mut transport) = ready();
+    transport.irregular_messages = u32::MAX;
+    for (pos, num, bad, out, reply) in [
+        (1u32, 1u16, 0u16, ok_full, PmuFanLoadReply::AckOk),
+        (2, 2, 1, ok_irreg, unc_ok),
+        (3, 3, 0, ok_full, PmuFanLoadReply::AckOk),
+    ] {
+        check_reply(
+            &mut transport,
+            &mut model,
+            &mut hshub_update(),
+            vec![(1, pos, num, 0, 0, bad, 4)],
+            out,
+            reply,
+        );
+        assert_eq!(transport.irregular_messages, u32::MAX);
+    }
+    let mut ev_io = EventModel::new(model);
+    enqueue_raw(
+        &mut ev_io.inner,
+        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 4, 1),
+    );
+    enqueue_raw(
+        &mut ev_io.inner,
+        &message_element(0x03, 49, 20, 0x03, 0, 0, 0, 5, 0),
+    );
+    assert_eq!(transport.receive(&mut ev_io, &mut [0u8; 0x18]), Ok(()));
+    assert_eq!(transport.rejected_messages, 1);
+    ev_io.inner.registers.insert(MSGQ_TAIL, 6);
+    ev_io.inner.passes = 0;
+    ev_io.inner.replies = vec![(1, 6, 6, 0, 0, 0, 4)];
+    assert_eq!(
+        run_checked(&mut transport, &mut ev_io, &mut hshub_update()),
+        (ok_full, PmuFanLoadReply::AckOk)
+    );
+
+    // Pre-publication `MEMORY_CHECK_LINE` and `QUEUE_CHECK_LINE` waits at `u32::MAX`.
+    for wait_queue in [false, true] {
+        let (mut model, mut transport) = full_wait_transport(wait_queue);
+        transport.irregular_messages = u32::MAX;
+        model.reply_sequence = Some(1);
+        check_reply(
+            &mut transport,
+            &mut model,
+            &mut hshub_update(),
+            vec![(2, 1, 1, 0, 0, 1, 4), (3, 2, 2, 0, 0, 0, 4)],
+            ok_irreg,
+            unc_ok,
+        );
+        assert_eq!(transport.irregular_messages, u32::MAX);
+        let next = if wait_queue {
+            model.reply_sequence = Some(2);
+            vec![(1, 3, 3, 0, 0, 0, 4), (2, 4, 4, 0, 0, 0, 4)]
+        } else {
+            vec![(1, 3, 3, 0, 0, 0, 4)]
+        };
+        check_reply(
+            &mut transport,
+            &mut model,
+            &mut hshub_update(),
+            next,
+            ok_full,
+            PmuFanLoadReply::AckOk,
+        );
+    }
+    let (mut model, mut transport) = full_wait_transport(true);
+    transport.irregular_messages = u32::MAX;
+    model.reply_sequence = Some(2);
+    model.checks = vec![0, 0x65];
+    check_reply(
+        &mut transport,
+        &mut model,
+        &mut hshub_update(),
+        vec![(1, 1, 1, 0, 0, 1, 4)],
+        outcome_of(Ok(TIMEOUT), false, ReplyCopy::None, true),
+        PmuFanLoadReply::Rejected(TIMEOUT.0),
+    );
+
+    // Public `Transport::execute` preserves stock irregular and trailing-rejected policy (`Ok(OK)`).
+    let (mut model, mut transport) = ready();
+    model.replies = vec![(1, 1, 99, 0, 0, 1, 4)];
+    assert_eq!(
+        transport.execute(&mut model, &mut hshub_update()),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(transport.irregular_messages, 1);
+    let (mut gated, mut transport) =
+        gated_with_trailing(message_element(0x03, 49, 20, 0x03, 0, 0, 0, 2, 0));
+    assert_eq!(
+        transport.execute(&mut gated, &mut hshub_update()),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(
+        (transport.rejected_messages, transport.irregular_messages),
+        (1, 0)
+    );
+}
+
+/// Non-sticky copy evidence, preserved public `execute` semantics, and
+/// late/unrelated reply controls.
+#[test]
+fn execute_outcome_late_short_non_sticky_and_unrelated_controls() {
+    let ok_full = outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, false);
+    let ok_short = outcome_of(Ok(NvStatus::OK), true, ReplyCopy::PrivateShort, false);
+    let unc_ok = PmuFanLoadReply::Uncertain(0x8000_0000);
+
+    // Non-sticky copy evidence across sequential calls + preserved public `execute`.
+    let (mut model, mut transport) = ready();
+    check_reply(
+        &mut transport,
+        &mut model,
+        &mut hshub_update(),
+        vec![(1, 1, 1, 0, 0, 0, 4)],
+        ok_full,
+        PmuFanLoadReply::AckOk,
+    );
+    check_reply(
+        &mut transport,
+        &mut model,
+        &mut hshub_update(),
+        vec![(1, 2, 2, 2, 1, 0, 4)],
+        ok_short,
+        unc_ok,
+    );
+    assert_eq!(
+        run_checked(&mut transport, &mut model, &mut [0u8; 8]),
+        (
+            outcome_of(
+                Err(NvStatus::INVALID_ARGUMENT),
+                false,
+                ReplyCopy::None,
+                false
+            ),
+            PmuFanLoadReply::Rejected(NvStatus::INVALID_ARGUMENT.0),
+        )
+    );
+    assert_eq!(
+        run_checked(
+            &mut Transport::default(),
+            &mut Model::new(0),
+            &mut hshub_update()
+        ),
+        (
+            outcome_of(Ok(NOT_READY), false, ReplyCopy::None, false),
+            PmuFanLoadReply::Rejected(NOT_READY.0),
+        )
+    );
+    let (mut pub_m, mut pub_t) = ready();
+    pub_m.replies = vec![(1, 1, 1, 2, 1, 0, 4)];
+    let mut pub_rpc = hshub_update();
+    assert_eq!(pub_t.execute(&mut pub_m, &mut pub_rpc), Ok(NvStatus::OK));
+    assert_eq!(pub_rpc[5], 0);
+    pub_m.passes = 0;
+    pub_m.replies = vec![(1, 2, 2, 0, 0x15, 0, 4)];
+    assert_eq!(pub_t.execute(&mut pub_m, &mut pub_rpc), Ok(NOT_SUPPORTED));
+
+    // Cancelled seq 1 late reply (`flags=0`) during seq 2 wait never forges `CallerFull`.
+    for (r2, out, reply) in [
+        (
+            Some((2u32, 2u32, 2u16, 2u8, 0u8, 0u16, 4u8)),
+            ok_short,
+            unc_ok,
+        ),
+        (
+            Some((2, 2, 2, 0, 1, 0, 4)),
+            outcome_of(Ok(NOT_SUPPORTED), true, ReplyCopy::CallerFull, false),
+            PmuFanLoadReply::Rejected(NOT_SUPPORTED.0),
+        ),
+        (
+            None,
+            outcome_of(Ok(TIMEOUT), true, ReplyCopy::None, false),
+            PmuFanLoadReply::Uncertain(0x8000_0065),
+        ),
+    ] {
+        let (mut model, mut transport, before) = timed_out_transport();
+        model.reply_sequence = Some(1);
+        let mut replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+        if let Some(second) = r2 {
+            replies.push(second);
+            model.checks.clear();
+        } else {
+            model.checks = vec![0, 0x65];
+        }
+        check_reply(
+            &mut transport,
+            &mut model,
+            &mut hshub_update(),
+            replies,
+            out,
+            reply,
+        );
+        assert_eq!(transport.cancelled_offset(1), None);
+        if r2.is_some() {
+            assert_eq!(
+                (transport.cancelled_mask, command_free(&transport)),
+                (0, before)
+            );
+        } else {
+            assert!(transport.cancelled_offset(2).is_some());
+        }
+    }
+
+    // Unrelated clean event before matched reply under gated IRQ service.
+    for (flags, out, reply) in [
+        (0u8, ok_full, PmuFanLoadReply::AckOk),
+        (2, ok_short, unc_ok),
+    ] {
+        let (mut gated, mut transport) = EventModel::gated();
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 1, 0),
+        );
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 4, 1, flags, 2, 0),
+        );
+        gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+        assert_eq!(
+            run_checked(&mut transport, &mut gated, &mut hshub_update()),
+            (out, reply)
+        );
+    }
 }

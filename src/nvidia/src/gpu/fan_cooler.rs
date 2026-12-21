@@ -297,6 +297,104 @@ impl PwmSource {
     }
 }
 
+/// Verification state of the VBIOS `BIT 'P'` v2 Fan Cooler (`0x58`) and Fan Policy (`0x5c`)
+/// tables prior to GV100 cooling classification (`_nv027163rm` / `_nv013029rm` / `_nv013030rm`).
+///
+/// Defaults to [`Self::MissingOrInvalid`] so absent, skipped, or failed VBIOS evidence never
+/// defaults to passive cooling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VbiosFanTableEvidence {
+    /// Capture skipped/failed, `BIT 'P'` v2 absent/corrupt, structural parsing failed, or upstream
+    /// table/policy validation failed (including unsupported or unrepresentable modes).
+    #[default]
+    MissingOrInvalid,
+    /// Complete VBIOS image with a valid `BIT 'P'` v2 token whose slots `0x58` and `0x5c` passed
+    /// structural parsing and upstream validation (explicitly absent/zero or valid v1.x tables).
+    Verified,
+}
+
+/// Post-validation summary of decoded VBIOS `BIT 'P'` Fan Cooler (`0x58`) and Fan Policy (`0x5c`)
+/// tables plus resolved Volta `SCI_FAN` status (`_nv027163rm` / `_nv013029rm` / `_nv013030rm`).
+///
+/// Policy slots (`active_policy_mask`) and cooler indices (`active_cooler_mask`,
+/// `policy_target_cooler_mask`, `active_sci_fan_cooler_mask`) are distinct index spaces; callers
+/// must mark unsupported/unrepresentable modes unrecognized or leave `evidence` unverified rather
+/// than treating them as empty or fabricating target bits.
+///
+/// `Copy + Eq` lets session callers detect same-class mask changes directly; aggregate masks
+/// cannot distinguish per-row swaps or parameter updates that preserve all four masks (such as two
+/// policies swapping targets with an identical union), which require independent invalidation or a
+/// fresh PMU generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct VbiosFanTableSummary {
+    /// Must be [`VbiosFanTableEvidence::Verified`] before accepting passive or active status.
+    pub evidence: VbiosFanTableEvidence,
+    /// Cooler-index mask of active Fan Cooler entries (types `1`/`2` in `_nv013029rm`, table `0x58`).
+    pub active_cooler_mask: u32,
+    /// `true` if any unrecognized or unrepresentable cooler entry appeared in table `0x58`.
+    pub unrecognized_cooler_present: bool,
+    /// Policy-slot mask of active Fan Policy entries (type `1` in `_nv013030rm`, table `0x5c`).
+    pub active_policy_mask: u32,
+    /// Cooler-index mask targeted by active Fan Policy entries in `active_policy_mask`.
+    pub policy_target_cooler_mask: u32,
+    /// `true` if any unrecognized, unrepresentable, or orphaned policy entry appeared in `0x5c`.
+    pub unrecognized_policy_present: bool,
+    /// Cooler-index mask of active coolers resolved to [`PwmSource::SciFan`].
+    pub active_sci_fan_cooler_mask: u32,
+}
+
+/// VBIOS cooling classification derived from [`VbiosFanTableSummary`].
+///
+/// Defaults to [`Self::Unknown`] (fail-closed). Describes VBIOS table structure only; presence
+/// alone never implies runtime cooling authority or PMU `FAN_LOAD` ownership (in stock 580.178.04
+/// `_nv027163rm` sets `OBJFAN+0x139` during setup without implying a `FAN_LOAD` acknowledgement).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VbiosCoolingConfig {
+    /// Missing, unvalidated, malformed, unrecognized, or mismatched fan tables.
+    #[default]
+    Unknown,
+    /// Validated VBIOS explicitly declaring zero active coolers and zero active policies.
+    ConfirmedPassive,
+    /// Validated VBIOS with active coolers and policies; `sci_fan` is `true` only when an active
+    /// [`PwmSource::SciFan`] cooler is directly targeted by an active Fan Policy.
+    Active { sci_fan: bool },
+}
+
+impl VbiosCoolingConfig {
+    /// Derives [`VbiosCoolingConfig`] fail-closed from a post-validation summary.
+    ///
+    /// Multi-policy masks are accepted here; stock `_nv013030rm`'s conditional single-policy count
+    /// gate depends on board/RM flags outside this summary and belongs upstream before setting
+    /// [`VbiosFanTableEvidence::Verified`].
+    #[must_use]
+    pub const fn from_summary(summary: VbiosFanTableSummary) -> Self {
+        if !matches!(summary.evidence, VbiosFanTableEvidence::Verified)
+            || summary.unrecognized_cooler_present
+            || summary.unrecognized_policy_present
+            || (summary.policy_target_cooler_mask & !summary.active_cooler_mask) != 0
+            || (summary.active_sci_fan_cooler_mask & !summary.active_cooler_mask) != 0
+            || (summary.active_policy_mask != 0) != (summary.policy_target_cooler_mask != 0)
+            || summary.policy_target_cooler_mask.count_ones()
+                > summary.active_policy_mask.count_ones()
+        {
+            return Self::Unknown;
+        }
+        match (
+            summary.active_cooler_mask != 0,
+            summary.active_policy_mask != 0,
+        ) {
+            (false, false) => Self::ConfirmedPassive,
+            (true, true) => Self::Active {
+                sci_fan: (summary.active_cooler_mask
+                    & summary.policy_target_cooler_mask
+                    & summary.active_sci_fan_cooler_mask)
+                    != 0,
+            },
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +751,184 @@ mod gv100_pwm_source_tests {
             Some(PwmSource::SciFan)
         );
         assert_eq!((io.sci_reads, io.other_reads, io.writes), (1, 0, 0));
+    }
+}
+
+#[cfg(test)]
+mod gv100_vbios_cooling_tests {
+    use super::gv100_pwm_source_tests::RoSciBar0Io;
+    use super::*;
+
+    const fn verified_summary(
+        active_cooler_mask: u32,
+        active_policy_mask: u32,
+        policy_target_cooler_mask: u32,
+        active_sci_fan_cooler_mask: u32,
+    ) -> VbiosFanTableSummary {
+        VbiosFanTableSummary {
+            evidence: VbiosFanTableEvidence::Verified,
+            active_cooler_mask,
+            unrecognized_cooler_present: false,
+            active_policy_mask,
+            policy_target_cooler_mask,
+            unrecognized_policy_present: false,
+            active_sci_fan_cooler_mask,
+        }
+    }
+
+    #[test]
+    fn vbios_cooling_defaults_resolved_sci_and_boundaries() {
+        // Unverified default fails closed to Unknown; verified explicit empty is ConfirmedPassive.
+        let missing = VbiosFanTableSummary::default();
+        let empty = verified_summary(0, 0, 0, 0);
+        assert_eq!(missing.evidence, VbiosFanTableEvidence::MissingOrInvalid);
+        assert_eq!(VbiosCoolingConfig::default(), VbiosCoolingConfig::Unknown);
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(missing),
+            VbiosCoolingConfig::Unknown
+        );
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(empty),
+            VbiosCoolingConfig::ConfirmedPassive
+        );
+        assert_ne!(missing, empty);
+
+        // Single resolved SCI_FAN example reusing existing cached-GPIO helper and RoSciBar0Io.
+        let mut bar0 = RoSciBar0Io::new(Ok(SCI_FAN_CFG0_ENABLE | 0x438), Ok(0x59));
+        let sci = PwmSource::resolve_from_cached_gpio(
+            &mut bar0,
+            Some(CachedGpioPwmInput {
+                pin: SCI_FAN_GPIO_PIN,
+                out_hw_enum: 0,
+                pin_enables: Some((1, 1)),
+            }),
+        );
+        let sci_mask = u32::from(sci.is_some_and(PwmSource::is_sci_fan)) << 1;
+        assert_eq!(sci_mask, 0b10);
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(verified_summary(0b11, 1 << 2, 0b10, sci_mask)),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        );
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(verified_summary(0b11, 1 << 2, 0b01, sci_mask)),
+            VbiosCoolingConfig::Active { sci_fan: false }
+        );
+
+        // Sparse/high-bit masks (slot/cooler 31 and full u32::MAX) across distinct index spaces.
+        for high in [
+            verified_summary(1, 1 << 31, 1, 1),
+            verified_summary(1 << 31, 1, 1 << 31, 1 << 31),
+            verified_summary(u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            assert_eq!(
+                VbiosCoolingConfig::from_summary(high),
+                VbiosCoolingConfig::Active { sci_fan: true }
+            );
+        }
+
+        // Beyond the 2-cooler sweep: 3-cooler policy count overflow and out-of-mask bit 2 target.
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(verified_summary(0b111, 0b101, 0b111, 0b001)),
+            VbiosCoolingConfig::Unknown
+        );
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(verified_summary(0b11, 0b001, 0b100, 0b10)),
+            VbiosCoolingConfig::Unknown
+        );
+
+        // Same-class SCI retarget 0 -> 1 shares VbiosCoolingConfig but differs by summary Eq.
+        let slot0 = verified_summary(0b01, 0b01, 0b01, 0b01);
+        let slot1 = verified_summary(0b10, 0b01, 0b10, 0b10);
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(slot0),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        );
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(slot1),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        );
+        assert_ne!(slot0, slot1);
+    }
+
+    #[test]
+    fn vbios_cooling_exhaustive_2048_combinations_and_counts() {
+        // Independent set-membership oracle over cooler slots {0, 1} and policy slots {0, 2}
+        // (2 * 4 * 2 * 4 * 4 * 2 * 4 = 2,048 combinations) with exact variant counts.
+        let expected_2x2 = |s: VbiosFanTableSummary| -> VbiosCoolingConfig {
+            let has = |mask: u32, idx: u32| (mask >> idx) & 1 != 0;
+            let coolers = [has(s.active_cooler_mask, 0), has(s.active_cooler_mask, 1)];
+            let targets = [
+                has(s.policy_target_cooler_mask, 0),
+                has(s.policy_target_cooler_mask, 1),
+            ];
+            let sci = [
+                has(s.active_sci_fan_cooler_mask, 0),
+                has(s.active_sci_fan_cooler_mask, 1),
+            ];
+            let c_n = u8::from(coolers[0]) + u8::from(coolers[1]);
+            let t_n = u8::from(targets[0]) + u8::from(targets[1]);
+            let p_n =
+                u8::from(has(s.active_policy_mask, 0)) + u8::from(has(s.active_policy_mask, 2));
+            let valid = s.evidence == VbiosFanTableEvidence::Verified
+                && !s.unrecognized_cooler_present
+                && !s.unrecognized_policy_present
+                && !(0..2).any(|i| (targets[i] || sci[i]) && !coolers[i])
+                && (p_n == 0) == (t_n == 0)
+                && t_n <= p_n;
+            match (valid, c_n, p_n) {
+                (true, 0, 0) => VbiosCoolingConfig::ConfirmedPassive,
+                (true, 1.., 1..) => VbiosCoolingConfig::Active {
+                    sci_fan: (0..2).any(|i| coolers[i] && targets[i] && sci[i]),
+                },
+                _ => VbiosCoolingConfig::Unknown,
+            }
+        };
+
+        let mut counts = (0u32, 0u32, 0u32, 0u32);
+        for verified in [false, true] {
+            for active_cooler_mask in 0u32..4 {
+                for unrecognized_cooler_present in [false, true] {
+                    for active_policy_mask in [0u32, 0b001, 0b100, 0b101] {
+                        for policy_target_cooler_mask in 0u32..4 {
+                            for unrecognized_policy_present in [false, true] {
+                                for active_sci_fan_cooler_mask in 0u32..4 {
+                                    let summary = VbiosFanTableSummary {
+                                        evidence: if verified {
+                                            VbiosFanTableEvidence::Verified
+                                        } else {
+                                            VbiosFanTableEvidence::MissingOrInvalid
+                                        },
+                                        active_cooler_mask,
+                                        unrecognized_cooler_present,
+                                        active_policy_mask,
+                                        policy_target_cooler_mask,
+                                        unrecognized_policy_present,
+                                        active_sci_fan_cooler_mask,
+                                    };
+                                    let actual = VbiosCoolingConfig::from_summary(summary);
+                                    assert_eq!(
+                                        actual,
+                                        expected_2x2(summary),
+                                        "summary={summary:?}"
+                                    );
+                                    match actual {
+                                        VbiosCoolingConfig::ConfirmedPassive => counts.0 += 1,
+                                        VbiosCoolingConfig::Active { sci_fan: true } => {
+                                            counts.1 += 1;
+                                        }
+                                        VbiosCoolingConfig::Active { sci_fan: false } => {
+                                            counts.2 += 1;
+                                        }
+                                        VbiosCoolingConfig::Unknown => counts.3 += 1,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(counts.0 + counts.1 + counts.2 + counts.3, 2048);
+        assert_eq!(counts, (1, 21, 19, 2007));
     }
 }

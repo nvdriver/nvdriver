@@ -7,9 +7,10 @@ import subprocess
 import tempfile
 import unittest
 
-from desktop_sandbox import desktop_mounts
+from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
+ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "615.71.09"
 
 DESKTOP_MODULES = ("nvidia_rs.ko", "nvidia_rs_peermem.ko", "modeset_bridge/nvidia_rs_modeset_bridge.ko")
@@ -25,6 +26,7 @@ systemctl() { :; }
 grub-set-default() { :; }
 modinfo() {
     case "$*" in
+        *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo "${STOCK_DEPENDS:-}" ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -101,7 +103,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
         kernel's vmlinuz."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            for directory in ("etc/default/grub.d", "etc/grub.d", "etc/udev/rules.d",
+            for directory in ("tools", "etc/default/grub.d", "etc/grub.d", "etc/udev/rules.d",
                               "etc/systemd/system", "sbin", "boot/grub", "stock"):
                 (work / directory).mkdir(parents=True)
             for relative in DESKTOP_MODULES:
@@ -125,6 +127,9 @@ class DesktopInstallRetryTests(unittest.TestCase):
                 for name in ("bootloader-580.bin", "booter_load-580.bin", "booter_unload-580.bin",
                              "scrubber-580.bin"):
                     (work / "firmware" / "nvidia" / "ad102" / "gsp" / name).touch()
+            for script in ("install_desktop_boot.sh", "desktop_release.sh"):
+                shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
+            (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/os-release").write_text("ID=ubuntu\nID_LIKE=debian\n")
             (work / "etc/default/grub").write_text(f'GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX="{grub_cmdline}"\n')
             if not after_uninstall or source_left:
@@ -150,15 +155,12 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                 "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
+                 "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "etc"), "/etc",
                  "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                  "--bind", str(work / "sbin"), "/usr/local/sbin",
                  "--bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
-                 # On Debian /usr/bin/awk points through /etc/alternatives, outside the fixture.
-                 "--ro-bind", str(Path(shutil.which("awk")).resolve()), "/test-bin/awk",
-                 *desktop_mounts(work),
-                 "--clearenv", "--setenv", "PATH", "/test-bin:/usr/bin:/bin",
+                 "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "NV_RS_ALLOW_UNSIGNED", "1" if allow_unsigned else "0",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
                  "--setenv", "NV_RS_FIRMWARE_DIR", "/work/firmware",
