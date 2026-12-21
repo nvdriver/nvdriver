@@ -170,9 +170,12 @@ firmware and userspace checks are per release, so a new release needs them added
 
 The Stage 1 desktop scripts (`tools/install_desktop_boot.sh` and `tools/reload_stage1.sh`, through
 `tools/desktop_release.sh`) need no change for a new profile: they accept the installed release (or
-`NV_RS_DRIVER_VERSION`) when it is 580.x or exactly the release of a profile compiled into the tree
-(`src/nvidia/src/profile/v<major>_<minor>_<patch>.rs`, as `make modeset-bridge` finds them), and refuse any other,
-naming the profiles they know. Build the bridge for the release first
+`NV_RS_DRIVER_VERSION`) when it is 580.x or exactly the release of a profile compiled into the tree, and refuse any
+other, naming the profiles they know. A profile counts as compiled in when its file
+(`src/nvidia/src/profile/v<major>_<minor>_<patch>.rs`) exists and the registry (`src/nvidia/src/profile.rs`, written
+by `tools/driver_profile.py generate`) declares it as `pub mod v<major>_<minor>_<patch>;`. `make modeset-bridge` and
+`tools/stock_abi.py` look at the file names only, so a profile file added by hand without a registry entry counts for
+them and not for the desktop scripts (rustc does not compile it). Build the bridge for the release first
 (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
 (`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
 

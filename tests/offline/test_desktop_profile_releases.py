@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DESKTOP_RELEASE = ROOT / "tools/desktop_release.sh"
 PROFILE_DIR = ROOT / "src/nvidia/src/profile"
+PROFILE_RS = ROOT / "src/nvidia/src/profile.rs"
 
 
 def _bash(
@@ -25,22 +26,33 @@ def _bash(
     )
 
 
-def _fake_profiles(tmp: Path, releases: list[str]) -> Path:
+def _fake_profiles(tmp: Path, releases: list[str], unregistered: list[str] | None = None) -> Path:
+    """A profile directory and its registry (`<dir>.rs`, the default NV_RS_PROFILE_RS) declaring `releases`; the
+    `unregistered` releases get a profile file the registry does not declare."""
     d = tmp / "profile"
     d.mkdir()
     # the profile directory also holds a non-release module and the per-release data directories
     (d / "gmc_keys.rs").write_text("")
-    for r in releases:
+    registry = ["pub mod gmc_keys;"]
+    for r in releases + (unregistered or []):
         stem = "v" + r.replace(".", "_")
         (d / f"{stem}.rs").write_text("")
         (d / stem).mkdir()
+        if r in releases:
+            registry.append(f"pub mod {stem};")
+    (tmp / "profile.rs").write_text("\n".join(registry) + "\n")
     return d
 
 
 class DesktopProfileReleaseTests(unittest.TestCase):
     def test_the_tree_lists_its_own_profiles(self):
+        registered = set(PROFILE_RS.read_text().splitlines())
         expected = sorted(
-            (p.stem[1:].replace("_", ".") for p in PROFILE_DIR.glob("v*_*_*.rs")),
+            (
+                p.stem[1:].replace("_", ".")
+                for p in PROFILE_DIR.glob("v*_*_*.rs")
+                if f"pub mod {p.stem};" in registered
+            ),
             key=lambda r: tuple(int(x) for x in r.split(".")),
         )
         self.assertTrue(expected, "the tree compiles in at least one driver profile")
@@ -69,6 +81,19 @@ class DesktopProfileReleaseTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, release)
                 self.assertIn(f"'{release}' is not supported", r.stderr)
                 self.assertIn("615.71.09 620.85.02", r.stderr)
+
+    def test_a_profile_file_the_registry_does_not_declare_is_not_compiled_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _fake_profiles(Path(tmp), ["615.71.09", "620.85.02"], unregistered=["999.1.1"])
+            r = _bash("nv_rs_profile_releases", profile_dir=d)
+            self.assertEqual(r.stdout.split(), ["615.71.09", "620.85.02"])
+            r = _bash("nv_rs_desktop_release test-kernel", profile_dir=d, env={"NV_RS_DRIVER_VERSION": "999.1.1"})
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("'999.1.1' is not supported", r.stderr)
+            # a commented-out or differently named declaration does not count either
+            (Path(tmp) / "profile.rs").write_text("// pub mod v615_71_09;\npub mod v620_85_02_old;\n")
+            r = _bash("nv_rs_profile_releases", profile_dir=d)
+            self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
 
     def test_release_args_select_the_profile_for_every_profile_form(self):
         for form, release in [("615", "615.71.09"), ("620", "620.85.02")]:

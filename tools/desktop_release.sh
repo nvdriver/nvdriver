@@ -14,9 +14,13 @@
 #   where modinfo finds them. Stage 1 only: Stage 2's nvkms-api.h is 580's. Its form (NV_RS_FORM, the FORM= of the
 #   boot hook) is the release's major; every form other than 580 is a driver profile's.
 
-# The driver profiles compiled into this tree's nvidia_rs.ko, as the Makefile's modeset-bridge target and
-# tools/stock_abi.py find them. NV_RS_PROFILE_DIR overrides the directory (tests).
+# The driver profiles compiled into this tree's nvidia_rs.ko: a profile file (src/nvidia/src/profile/
+# v<major>_<minor>_<patch>.rs, the file names the Makefile's modeset-bridge target and tools/stock_abi.py glob) that
+# the profile registry (src/nvidia/src/profile.rs) also declares as a module (`pub mod v<...>;`); a file the registry
+# does not declare is not compiled. NV_RS_PROFILE_DIR and NV_RS_PROFILE_RS override the directory and the registry
+# (tests).
 NV_RS_PROFILE_DIR="${NV_RS_PROFILE_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/src/nvidia/src/profile}"
+NV_RS_PROFILE_RS="${NV_RS_PROFILE_RS:-${NV_RS_PROFILE_DIR}.rs}"
 # Used when no stock nvidia-modeset.ko is installed, as the 580 scripts always did (Stage 2 needs none).
 NV_RS_RELEASE_DEFAULT=580.178.04
 
@@ -69,14 +73,16 @@ nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
     modinfo -k "$1" -n "$2" 2>/dev/null
 }
 
-# Prints the releases of the compiled-in driver profiles (NV_RS_PROFILE_DIR), one per line, sorted.
+# Prints the releases of the compiled-in driver profiles (NV_RS_PROFILE_DIR, declared in NV_RS_PROFILE_RS), one per
+# line, sorted.
 nv_rs_profile_releases() {
-    local f name
+    local f mod name
     for f in "${NV_RS_PROFILE_DIR}"/v*_*_*.rs; do
         [ -f "${f}" ] || continue
-        name="$(basename -- "${f}" .rs)"
-        name="${name#v}"
+        mod="$(basename -- "${f}" .rs)"
+        name="${mod#v}"
         [[ "${name}" =~ ^[0-9]+_[0-9]+_[0-9]+$ ]] || continue
+        grep -Eq "^pub mod ${mod};[[:space:]]*$" "${NV_RS_PROFILE_RS}" 2>/dev/null || continue
         printf '%s\n' "${name//_/.}"
     done | sort -V
 }
