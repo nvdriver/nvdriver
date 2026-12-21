@@ -5279,8 +5279,8 @@ impl LiveEngine {
                     self.note(0x4d58_0b42, self.rd32(0x40_0204));
                     self.note(0x4d58_0b43, self.rd32(0x41_a044));
                     self.note(0x4d58_0b44, self.rd32(0x41_a018));
-                    self.note_va_walk(0x4d58_0b80, pdb_phys, 0x0404_5000);
-                    if let Ok(w) = mmu_v1::walk_va(0x0404_5000, 16) {
+                    self.note_va_walk(0x4d58_0b80, pdb_phys, 0x1_1801_0000);
+                    if let Ok(w) = mmu_v1::walk_va(0x1_1801_0000, 16) {
                         let raw_pde = self.pramin_peek64(pdb_phys + 8 * u64::from(w.pde_index));
                         let dec = mmu_v1::decode_pde_multi(raw_pde);
                         if dec.addr_small != 0 {
