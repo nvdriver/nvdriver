@@ -4981,6 +4981,13 @@ impl LiveEngine {
                     // Bring-up probe: the GR main-context VA GPCCS loads through this
                     // PDB (promote main_va) must decode to the group slot ctx phys.
                     self.note_va_walk(0x4d58_08c0, pdb_phys, 0xf002_0000);
+                    // Bring-up probe: same walk in the active UVM tree root (may differ
+                    // from the channel PDB if two directories exist).
+                    let tree_root = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
+                    self.note(0x4d58_0034, (tree_root >> 12) as u32);
+                    if tree_root != 0 {
+                        self.note_va_walk(0x4d58_08d0, tree_root, 0xf002_0000);
+                    }
                     // Bring-up probe: GPFIFO entry 0 + pushbuffer words, CPU-side.
                     crate::uvm_node::debug_dump_channel(self.gpu_id);
                     // PFIFO scheduling surface: the runlist block mask, the three gates a

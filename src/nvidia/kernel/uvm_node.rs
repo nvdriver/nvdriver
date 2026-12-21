@@ -365,6 +365,7 @@ impl SysmemPageTree {
                 crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_001e, (pde >> 32) as u32);
                 crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_001f, (at >> 12) as u32);
                 crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_0032, u32::from(pdi));
+                crate::rmapi_node::gpu_note(self.gpu_id, 0x4d58_0033, (slice[0].phys >> 12) as u32);
             }
         }
         pde
@@ -973,6 +974,15 @@ pub(crate) fn release_flush_page(gpu_id: u32) {
         nv_rs_uvm_free_pt_page_for_dev(page.dev, page.cpu, page.phys, page.coherent);
         nv_rs_uvm_dev_put(page.dev);
     }
+}
+
+/// Bring-up probe helper: root phys of the first active tree for `gpu_id` (0 if none).
+pub(crate) unsafe fn legacy_tree_root(gpu_id: u32) -> u64 {
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees
+        .iter()
+        .find(|t| t.active && t.gpu_id == gpu_id)
+        .map_or(0, |t| t.root_phys)
 }
 
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
