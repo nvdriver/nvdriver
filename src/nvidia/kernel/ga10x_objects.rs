@@ -2866,21 +2866,23 @@ fn gone_channel(c: &Chan) -> crate::ga10x_gsp::GoneChannel {
     }
 }
 
-/// Channel `c` is freed or retired on the host, still found by [`Objects::rc_channel`]. Stock handles an RC that
-/// arrives during the free with the channel still there (`Ga10xGsp::release_rc_notify`), so the RCs still queued
-/// keep what it would have changed in their handler:
+/// Channel `c` is freed or retired on the host. Stock handles an RC that arrives during the free with the channel
+/// still there (`Ga10xGsp::release_rc_notify`), so the RCs still queued keep what it would have changed in their
+/// handler:
 ///
-/// - Without notifier backing, `c` is where stock's TSG walk (`krcErrorSetNotifier_IMPL`) would have stopped with
-///   `NV_ERR_OBJECT_NOT_FOUND`: each 615.71.09 TSG-scope PF record of `c`'s TSG, whichever member it names
-///   (found live, or kept by an earlier release), stops there ([`crate::ga10x_gsp::RcNotify::tsg_gate`]). A member
-///   with backing would have been written and its listeners woken; nothing is left of it to write or wake.
 /// - The records naming `c` keep what their handler needs of it and name no channel any more
 ///   ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
+/// - Without notifier backing, `c` is where stock's TSG walk (`krcErrorSetNotifier_IMPL`) would have stopped with
+///   `NV_ERR_OBJECT_NOT_FOUND`: each 615.71.09 TSG-scope PF record of `c`'s TSG, whichever member it names (found
+///   live, or kept by a release, this one included), stops there ([`crate::ga10x_gsp::RcNotify::tsg_gate`]). A
+///   member with backing would have been written and its listeners woken; nothing is left of it to write or wake.
 fn queued_rcs_lose_channel(g: &mut Ga10xGpu, c: &Chan) {
+    // released first: a record naming `c` that no lookup finds any more (queued after `c` was retired on the host)
+    // then reaches its TSG through what the release kept, and is gated as well
+    g.release_rc_notify(c.chid, c.inst, gone_channel(c));
     if c.tsg != 0 && !slot0_notifier_backed(c) {
         g.gate_rc_notify(c.client, c.tsg, c.alloc_seq);
     }
-    g.release_rc_notify(c.chid, c.inst, gone_channel(c));
 }
 
 /// The queued RC `rc` is a 615.71.09 TSG-scope PF record that reaches `client`'s TSG `tsg`: the channel it names is a
@@ -4735,6 +4737,7 @@ mod tests {
             gsp.test_push_rc_notify(tsg_rc(20)); // 4: another TSG's channel
             gsp.test_push_rc_notify(RcNotify { tsg_done: 2, ..tsg_rc(12) }); // 5: past B already
             gsp.test_push_rc_notify(RcNotify { tsg_limit: 1, ..tsg_rc(10) }); // 6: B joined after it
+            gsp.test_push_rc_notify(tsg_rc(11)); // 7: names B, retired on the host: no lookup finds it
             crate::ga10x::with_test_control_gpu(1, gsp, || {
                 let g = crate::ga10x::get(1).unwrap();
                 let client = 0xc1d0_0001u32;
@@ -4758,6 +4761,8 @@ mod tests {
                     }
                     g.objs.note_chan_used(slot);
                 }
+                // B was retired on the host before record 7 arrived; its free comes now
+                g.objs.chan[1].host_retired = true;
                 // A (backed) is freed first, then B (no backing): the record naming A is matched through what A's
                 // release kept. C, freed last without backing, moves no gate already set; the record already past B
                 // stops at C.
@@ -4778,7 +4783,7 @@ mod tests {
                 }
                 assert_eq!(
                     got,
-                    std::vec![(true, 2), (true, 2), (true, 0), (false, 0), (false, 0), (true, 3), (true, 0)]
+                    std::vec![(true, 2), (true, 2), (true, 0), (false, 0), (false, 0), (true, 3), (true, 0), (true, 2)]
                 );
                 // the record naming A stops at B: C would not have been written or woken
                 g.objs.chan[2].handle = 0xc36f_000c;
