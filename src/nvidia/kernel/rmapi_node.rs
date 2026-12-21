@@ -2724,7 +2724,7 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
+pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
     // SAFETY: the caller holds the node lock throughout GPU and retained client teardown.
     unsafe {
         if ga10x_scrub_armed(gpu_id) {
@@ -2738,7 +2738,9 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
             node.classes.remove_gpu_except(gpu_id, |client| {
                 client_device_pinned(gpu_id, client, server.client_owner(client))
             });
-            reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
+            if dma_quiesced {
+                reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
+            }
         }
     }
 }

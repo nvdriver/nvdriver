@@ -2086,7 +2086,11 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
     clear_nonstall_actions(|a| a.gpu == gpu);
     match gpu_nice {
         Some(tbl) => tbl.clear_gpu_scheduling(gpu),
-        None => unsafe { crate::rmapi_node::on_gsp_gpu_teardown(gpu) },
+        None => unsafe {
+            let dma_quiesced = crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
+                == crate::gsp_bringup::PM_QUARANTINE_NONE;
+            crate::rmapi_node::on_gsp_gpu_teardown(gpu, dma_quiesced);
+        },
     }
 }
 /// Why [`fail_channels`] ends the channels.
@@ -8255,6 +8259,120 @@ fn channel_host_page(offset: u64, page_size: u64) -> Option<(u64, u64)> {
     Some((offset >> page_size.trailing_zeros(), offset & (page_size - 1)))
 }
 
+#[inline(never)]
+fn userd_owned_by_gpu(node: &Node, client: u32, handle: u32, gpu_id: u32) -> bool {
+    let mut cur = handle;
+    for _ in 0..16 {
+        let Some(entry) = node.classes.find(client, cur) else {
+            return false;
+        };
+        if matches!(
+            entry.kind,
+            nv_rs_core::rmapi::gpu::Kind::Device | nv_rs_core::rmapi::gpu::Kind::Subdevice
+        ) {
+            return entry.gpu_id == gpu_id;
+        }
+        if entry.parent == 0 || entry.parent == cur || entry.parent == client {
+            return false;
+        }
+        cur = entry.parent;
+    }
+    false
+}
+
+/// Resolve and authorize `hUserdMemory` for `gpu_id`, returning `(pa, in_vram)` or an RM status.
+#[allow(clippy::too_many_arguments)]
+fn resolve_userd_pa(
+    node: &Node,
+    gpu_id: u32,
+    zero_fb: bool,
+    host_page_size: u64,
+    client: u32,
+    userd_raw: u32,
+    userd_h: u32,
+    userd_off: u64,
+) -> Result<(u64, bool), u32> {
+    let userd_mem_obj = node.classes.memory.find(client, userd_h);
+    let userd = userd_mem_obj.map(|m| (m.gpu, m.backing, m.size, m.device_read_only));
+    match userd {
+        Some((
+            mem_gpu,
+            nv_rs_core::rmapi::memory::Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                ..
+            },
+            _,
+            false,
+        )) if mem_gpu == gpu_id
+            && userd_owned_by_gpu(node, client, userd_h, gpu_id)
+            && userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) =>
+        {
+            Ok((offset + userd_off, true))
+        }
+        Some((
+            mem_gpu,
+            nv_rs_core::rmapi::memory::Backing::System {
+                pages,
+                shared: false,
+                ..
+            },
+            mem_size,
+            false,
+        )) if zero_fb
+            && mem_gpu == gpu_id
+            && userd_owned_by_gpu(node, client, userd_h, gpu_id)
+            && !node.classes.rusd.is_buffer(mem_gpu, pages)
+            && !node.classes.rusd.is_buffer(gpu_id, pages)
+            && userd_off
+                .checked_add(0x200)
+                .is_some_and(|end| end <= mem_size)
+            && ((userd_off & 0xfff) + 0x200) <= 0x1000 =>
+        {
+            let Some((index, within)) = channel_host_page(userd_off, host_page_size) else {
+                return Err(ST_INVALID_STATE);
+            };
+            let mut dma_pa = 0u64;
+            if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, index, &mut dma_pa) } != 0 {
+                return Err(ST_INVALID_ARGUMENT);
+            }
+            let Some(addr) = dma_pa.checked_add(within) else {
+                return Err(ST_INVALID_ARGUMENT);
+            };
+            Ok((addr, false))
+        }
+        other => {
+            // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
+            let (kind, bytes, scatter) = match other.map(|(_, b, _, _)| b) {
+                None => (0, 0, 0),
+                Some(nv_rs_core::rmapi::memory::Backing::Video {
+                    bytes, scatter_id, ..
+                }) => (1, bytes, scatter_id),
+                Some(nv_rs_core::rmapi::memory::Backing::Register { .. }) => (2, 0, 0),
+                Some(nv_rs_core::rmapi::memory::Backing::System { .. }) => (3, 0, 0),
+                Some(nv_rs_core::rmapi::memory::Backing::Virtual { .. }) => (4, 0, 0),
+                Some(_) => (5, 0, 0),
+            };
+            trace(
+                b"channel refused: USERD (hUserdMemory, resolved, kind, scatter)\0",
+                userd_raw,
+                userd_h,
+                kind,
+                scatter,
+            );
+            trace(
+                b"channel refused: USERD (bytes lo, bytes hi, offset lo, offset hi)\0",
+                bytes as u32,
+                (bytes >> 32) as u32,
+                userd_off as u32,
+                (userd_off >> 32) as u32,
+            );
+            Err(ST_INVALID_ARGUMENT)
+        }
+    }
+}
+
 /// `AMPERE_CHANNEL_GPFIFO_A`: USERD = hUserdMemory[0] + userdOffset[0] (+0x20 / +0x40 on 580, +0x24 / +0x48 on 615:
 /// [`objs::channel_layout`]), in video memory or ZERO_FB system memory; the error notifier =
 /// hObjectError (+0), its first system-memory page. 615's `kchannelConstruct_IMPL` first refuses a nonzero
@@ -8296,71 +8414,18 @@ fn channel(
     let userd_raw = rd(p, l.h_userd_memory);
     let userd_h = node.classes.resolve_memory_handle(client, userd_raw);
     wr(p, l.h_userd_memory, userd_h);
-    let userd_mem_obj = node.classes.memory.find(client, userd_h);
-    let userd = userd_mem_obj.map(|m| (m.gpu, m.backing, m.size));
-    let (userd_pa, userd_vram) = match userd {
-        Some((
-            _,
-            nv_rs_core::rmapi::memory::Backing::Video {
-                offset,
-                bytes,
-                scatter_id: 0,
-                ..
-            },
-            _,
-        )) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => {
-            (offset + userd_off, true)
-        }
-        Some((mem_gpu, nv_rs_core::rmapi::memory::Backing::System { pages, .. }, mem_size))
-            if g.is_zero_fb()
-                && !node.classes.rusd.is_buffer(mem_gpu, pages)
-                && !node.classes.rusd.is_buffer(g.gpu_id, pages)
-                && userd_off
-                    .checked_add(0x200)
-                    .is_some_and(|end| end <= mem_size)
-                && ((userd_off & 0xfff) + 0x200) <= 0x1000 =>
-        {
-            let Some((index, within)) = channel_host_page(userd_off, g.host_page_size) else {
-                return Ok(ST_INVALID_STATE);
-            };
-            let mut dma_pa = 0u64;
-            if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, index, &mut dma_pa) } != 0
-            {
-                return Ok(ST_INVALID_ARGUMENT);
-            }
-            let Some(addr) = dma_pa.checked_add(within) else {
-                return Ok(ST_INVALID_ARGUMENT);
-            };
-            (addr, false)
-        }
-        other => {
-            // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
-            let (kind, bytes, scatter) = match other.map(|(_, b, _)| b) {
-                None => (0, 0, 0),
-                Some(nv_rs_core::rmapi::memory::Backing::Video {
-                    bytes, scatter_id, ..
-                }) => (1, bytes, scatter_id),
-                Some(nv_rs_core::rmapi::memory::Backing::Register { .. }) => (2, 0, 0),
-                Some(nv_rs_core::rmapi::memory::Backing::System { .. }) => (3, 0, 0),
-                Some(nv_rs_core::rmapi::memory::Backing::Virtual { .. }) => (4, 0, 0),
-                Some(_) => (5, 0, 0),
-            };
-            trace(
-                b"channel refused: USERD (hUserdMemory, resolved, kind, scatter)\0",
-                userd_raw,
-                userd_h,
-                kind,
-                scatter,
-            );
-            trace(
-                b"channel refused: USERD (bytes lo, bytes hi, offset lo, offset hi)\0",
-                bytes as u32,
-                (bytes >> 32) as u32,
-                userd_off as u32,
-                (userd_off >> 32) as u32,
-            );
-            return Ok(ST_INVALID_ARGUMENT);
-        }
+    let (userd_pa, userd_vram) = match resolve_userd_pa(
+        node,
+        g.gpu_id,
+        g.is_zero_fb(),
+        g.host_page_size,
+        client,
+        userd_raw,
+        userd_h,
+        userd_off,
+    ) {
+        Ok(resolved) => resolved,
+        Err(st) => return Ok(st),
     };
     let (
         mut err_pa,
@@ -23482,5 +23547,110 @@ mod tests {
         let mut params = 0x6000_0308u32.to_le_bytes();
         assert_eq!(run(&mut node, DEV, 0, 4, &mut params), (0, 0x56));
         assert!(take_posted_event_data().is_empty());
+    }
+
+    #[test]
+    fn userd_owned_by_gpu_and_video_userd_reject_cross_gpu_and_cross_tree_dups() {
+        use nv_rs_core::rmapi::gpu::{Entry, Kind};
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        let mut node = Node::new();
+        let client = 0xc1e0_0001u32;
+        let gpu_a = 0x1000_0001u32;
+        let gpu_b = 0x1000_0002u32;
+        let dev_a = 0x0080_0001u32;
+        let dev_b = 0x0080_0002u32;
+        let mem_b = 0x003e_0002u32;
+        let dup_under_a = 0x003e_0003u32;
+        let ro_a = 0x003e_0004u32;
+        let mem_a = 0x003e_0005u32;
+
+        let make_entry = |handle, parent, kind, gpu_id| Entry {
+            client,
+            handle,
+            parent,
+            kind,
+            gpu_id,
+            instance: 0,
+            cache_instance: None,
+            watchdog: Default::default(),
+            resource_locks: [0; 3],
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
+            is_notifier: false,
+        };
+
+        node.classes
+            .insert_entry(make_entry(dev_a, client, Kind::Device, gpu_a))
+            .unwrap();
+        node.classes
+            .insert_entry(make_entry(dev_b, client, Kind::Device, gpu_b))
+            .unwrap();
+        node.classes
+            .insert_entry(make_entry(mem_b, dev_b, Kind::Memory, gpu_b))
+            .unwrap();
+        // Simulated cross-device dup: entry carries gpu_b metadata, but parented under dev_a.
+        node.classes
+            .insert_entry(make_entry(dup_under_a, dev_a, Kind::Memory, gpu_b))
+            .unwrap();
+        node.classes
+            .insert_entry(make_entry(ro_a, dev_a, Kind::Memory, gpu_a))
+            .unwrap();
+        node.classes
+            .insert_entry(make_entry(mem_a, dev_a, Kind::Memory, gpu_a))
+            .unwrap();
+
+        assert!(userd_owned_by_gpu(&node, client, mem_b, gpu_b));
+        assert!(!userd_owned_by_gpu(&node, client, mem_b, gpu_a));
+        assert!(!userd_owned_by_gpu(&node, client, dup_under_a, gpu_b));
+
+        let make_video = |handle, gpu, device_read_only| Object {
+            client,
+            handle,
+            gpu,
+            size: 0x1000,
+            backing: Backing::Video {
+                offset: 0x20_0000,
+                bytes: 0x1000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only,
+            duped: false,
+        };
+        node.classes.memory.insert(make_video(mem_b, gpu_b, false)).unwrap();
+        node.classes
+            .memory
+            .insert(make_video(dup_under_a, gpu_a, false))
+            .unwrap();
+        node.classes.memory.insert(make_video(ro_a, gpu_a, true)).unwrap();
+        node.classes.memory.insert(make_video(mem_a, gpu_a, false)).unwrap();
+
+        // Cross-GPU Video USERD on GPU A using GPU B memory must be rejected (CWE-284).
+        assert_eq!(
+            resolve_userd_pa(&node, gpu_a, false, 0x1000, client, mem_b, mem_b, 0),
+            Err(ST_INVALID_ARGUMENT)
+        );
+        // Cross-device dup carrying gpu_a memory metadata under dev_a is rejected if tree gpu mismatches,
+        // and ro_a (device_read_only) is also rejected.
+        assert_eq!(
+            resolve_userd_pa(&node, gpu_a, false, 0x1000, client, ro_a, ro_a, 0),
+            Err(ST_INVALID_ARGUMENT)
+        );
+        // Same-GPU read-write Video USERD succeeds.
+        assert_eq!(
+            resolve_userd_pa(&node, gpu_a, false, 0x1000, client, mem_a, mem_a, 0x200),
+            Ok((0x20_0200, true))
+        );
     }
 }
