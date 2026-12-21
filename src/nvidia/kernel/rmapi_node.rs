@@ -212,9 +212,172 @@ pub(crate) unsafe fn with_live_engines_locked<T>(run: impl FnOnce(&mut LiveEngin
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
+/// VBIOS-derived board facts read from a GSP-RM GPU's PROM before the RM node lock is taken
+/// and published by [`ga10x_facts`] under the lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ga10xVbiosFacts {
+    pub(crate) bios: Option<(u32, u8)>,
+    pub(crate) clocks: Option<nv_rs_core::rmapi::nvml_ctrl::VbiosP0Clocks>,
+    pub(crate) perf_test_spec: Option<nv_rs_core::rmapi::nvml_ctrl::PerfTestSpec>,
+    pub(crate) ecc_capable: Option<bool>,
+    pub(crate) pwr_limits: Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits>,
+    pub(crate) chip_sku: [u8; 4],
+}
+
+/// Reads the VBIOS-derived facts a GSP-RM GPU publishes (`BIOSDATA` version, P0 clocks, perf
+/// test spec, ECC gate, `PWR_POLICY` power envelope and chip SKU) from the GPU PROM, with the
+/// same ACPI `_ROM` fallback as the pre-GSP activation path. Reads only; no register writes.
+///
+/// The caller invokes this outside `nv_rs_rmapi_node_lock` and passes the result to
+/// [`ga10x_facts`].
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn ga10x_read_vbios_facts(
+    pci: *mut core::ffi::c_void,
+) -> Ga10xVbiosFacts {
+    unsafe extern "C" {
+        fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+    }
+    let rd = |off: u64| -> u32 {
+        let mut v = 0u32;
+        let _ = unsafe { nv_rs_pci_read32(pci, off, &mut v) };
+        v
+    };
+    read_ga10x_vbios_facts_from(pci, rd)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn read_ga10x_vbios_facts_from(
+    pci: *mut core::ffi::c_void,
+    rd: impl Fn(u64) -> u32 + Copy,
+) -> Ga10xVbiosFacts {
+    use nv_rs_core::rmapi::nvml_ctrl as nc;
+    let mut out = Ga10xVbiosFacts::default();
+    // Keep the GSP runtime path's unconditional PERF TEST SPEC read: its BIT 'P' table does
+    // not require the `B` version token.
+    out.perf_test_spec = nc::read_prom_perf_test_spec(&rd);
+    let mut bios = nc::read_prom_bios_version(&rd);
+    let mut pwr_limits = None;
+    if bios.is_some() {
+        out.clocks = nc::read_prom_vbios_clocks(&rd);
+        out.ecc_capable = nc::read_prom_vbios_ecc_capable(&rd);
+        pwr_limits = nc::read_prom_vbios_pwr_limits(&rd);
+    } else {
+        // Fall back to ACPI `_ROM` when the BAR0 PROM has no readable BIOS version, keeping
+        // the BAR0 values for any fact the ACPI page does not provide.
+        if let Some(mut page) = crate::devinit_bringup::HeapBuf::alloc(4096) {
+            unsafe extern "C" {
+                fn nv_rs_rom_acpi_read(
+                    pci: *mut core::ffi::c_void,
+                    offset: u32,
+                    bytes: u32,
+                    destination: *mut core::ffi::c_void,
+                    status: *mut u32,
+                ) -> i32;
+            }
+            let mut acpi_cache = nc::CachedPromPage::new(page.as_mut_slice());
+            let acpi_fetch = |pg: u32, dst: &mut [u8]| {
+                let mut st = 0xffffu32;
+                let rc = unsafe {
+                    nv_rs_rom_acpi_read(pci, pg, 4096, dst.as_mut_ptr().cast(), &mut st)
+                };
+                rc == 0 && st == 0
+            };
+            let acpi_bver = nc::read_prom_bios_version(|addr| {
+                acpi_cache.read32(addr, acpi_fetch)
+            });
+            if !acpi_cache.take_read_failure()
+                && let Some(acpi) = acpi_bver
+            {
+                bios = Some(acpi);
+                let acpi_clocks = nc::read_prom_vbios_p0_clocks(|addr| {
+                    acpi_cache.read32(addr, acpi_fetch)
+                });
+                let acpi_clocks = if acpi_cache.take_read_failure() {
+                    None
+                } else {
+                    acpi_clocks
+                };
+                out.clocks = acpi_clocks.or_else(|| nc::read_prom_vbios_p0_clocks(&rd));
+                let acpi_ecc = nc::read_prom_vbios_ecc_capable(|addr| {
+                    acpi_cache.read32(addr, acpi_fetch)
+                });
+                let acpi_ecc = if acpi_cache.take_read_failure() {
+                    None
+                } else {
+                    acpi_ecc
+                };
+                out.ecc_capable = acpi_ecc.or_else(|| nc::read_prom_vbios_ecc_capable(&rd));
+                let acpi_boost = nc::read_prom_vbios_vpstate_v10_boost_khz(|addr| {
+                    acpi_cache.read32(addr, acpi_fetch)
+                });
+                let acpi_boost = if acpi_cache.take_read_failure() {
+                    None
+                } else {
+                    acpi_boost
+                };
+                let boost = acpi_boost.or_else(|| nc::read_prom_vbios_vpstate_v10_boost_khz(&rd));
+                out.clocks = nc::with_vpstate_v10_boost(out.clocks, boost);
+                let acpi_pwr = nc::read_prom_vbios_pwr_limits(|addr| {
+                    acpi_cache.read32(addr, acpi_fetch)
+                });
+                let acpi_pwr = if acpi_cache.take_read_failure() {
+                    None
+                } else {
+                    acpi_pwr
+                };
+                pwr_limits = acpi_pwr.or_else(|| nc::read_prom_vbios_pwr_limits(&rd));
+                let acpi_oc = nc::read_prom_vbios_factory_oc(|addr| {
+                    acpi_cache.read32(addr, acpi_fetch)
+                });
+                let acpi_oc = if acpi_cache.take_read_failure() {
+                    None
+                } else {
+                    acpi_oc
+                };
+                let factory_oc = acpi_oc.or_else(|| nc::read_prom_vbios_factory_oc(&rd));
+                out.clocks = nc::with_factory_oc(out.clocks, factory_oc);
+            }
+        }
+        if bios.is_none() {
+            out.clocks = nc::read_prom_vbios_clocks(&rd);
+            out.ecc_capable = nc::read_prom_vbios_ecc_capable(&rd);
+            pwr_limits = nc::read_prom_vbios_pwr_limits(&rd);
+        }
+    }
+    out.pwr_limits = pwr_limits;
+    out.chip_sku = nc::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+    out.bios = bios;
+    out
+}
+
+/// Publishes the read VBIOS facts into `facts` and the per-GPU power-limit slot. The caller
+/// holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+fn apply_ga10x_vbios_facts(facts: &mut GpuFacts, gpu_id: u32, vbios: &Ga10xVbiosFacts) {
+    if let Some((version, oem)) = vbios.bios {
+        facts.bios_version = version;
+        facts.bios_oem_version = oem;
+    }
+    facts.bios_version_read = true;
+    facts.vbios_clocks = vbios.clocks;
+    facts.perf_test_spec = vbios.perf_test_spec;
+    facts.vbios_ecc_capable = vbios.ecc_capable;
+    if let Some(limits) = vbios.pwr_limits {
+        facts.set_vbios_pwr_limits(limits);
+        set_gpu_vbios_power_limits(gpu_id, limits.min_mw, limits.default_mw, limits.max_mw);
+    } else {
+        facts.clear_vbios_pwr_limits();
+        clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
+    }
+    facts.vbios_chip_sku = vbios.chip_sku;
+}
+
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
-/// GSP-RM reports (the UVM node finds GPUs by UUID), and its GC6 / GC-OFF support for `/proc/.../power`. The caller
-/// holds the RM API node's lock.
+/// GSP-RM reports (the UVM node finds GPUs by UUID), its GC6 / GC-OFF support for `/proc/.../power`, and the
+/// VBIOS-derived board facts read before the boot. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_facts(
     gpu_id: u32,
@@ -224,6 +387,7 @@ pub(crate) unsafe fn ga10x_facts(
     mobile: bool,
     zero_fb_display: Option<bool>,
     gcx: nv_rs_core::gpu::ga10x_gsp::GcxSupport,
+    vbios: &Ga10xVbiosFacts,
 ) {
     unsafe {
         nv_rs_rmapi_set_gcx_support(gpu_id, gcx.gc6(), gcx.gcoff());
@@ -237,6 +401,7 @@ pub(crate) unsafe fn ga10x_facts(
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
             }
+            apply_ga10x_vbios_facts(facts, gpu_id, vbios);
         }
         (*node_ptr).gpus.set_mobile(gpu_id, mobile);
         (*node_ptr).gpus.set_zero_fb(gpu_id, zero_fb_display);
@@ -6838,8 +7003,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_vbios_version(
         let Some(facts) = (&*node).gpus.facts(gpu_id) else {
             return 0;
         };
-        // Before activation has tried the PROM read, the facts hold the registration seed.
-        if !facts.is_pre_gsp() || facts.is_gv11b() || !facts.bios_version_read {
+        // Before activation has tried the PROM read (and on GV11B), the facts hold the
+        // registration seed or nothing to print.
+        if facts.is_gv11b() || !facts.bios_version_read {
             return 0;
         }
         let entry = |index| {
@@ -6903,19 +7069,24 @@ fn procfs_vbios_words_come_from_native_facts_only() {
         unsafe { nv_rs_rmapi_gpu_vbios_version(raw, gm107, &mut revision, &mut oem) },
         0
     );
-    for id in [gm107, tu104] {
-        unsafe { publish_bios_version(raw, id, Some((0x8210_4000, 0x7c))) };
-    }
+    unsafe { publish_bios_version(raw, gm107, Some((0x8210_4000, 0x7c))) };
     assert_eq!(
         unsafe { nv_rs_rmapi_gpu_vbios_version(raw, gm107, &mut revision, &mut oem) },
         1
     );
     assert_eq!((revision, oem), (0x8210_4000, 0x7c));
-    // GSP-RM GPU and an unknown GPU: nothing to print.
+    // A GSP-RM GPU prints the version once activation has read the PROM; before that it
+    // prints nothing, as before.
     assert_eq!(
         unsafe { nv_rs_rmapi_gpu_vbios_version(raw, tu104, &mut revision, &mut oem) },
         0
     );
+    unsafe { publish_bios_version(raw, tu104, Some((0x8a40_0b00, 0x01))) };
+    assert_eq!(
+        unsafe { nv_rs_rmapi_gpu_vbios_version(raw, tu104, &mut revision, &mut oem) },
+        1
+    );
+    assert_eq!((revision, oem), (0x8a40_0b00, 0x01));
     assert_eq!(
         unsafe { nv_rs_rmapi_gpu_vbios_version(raw, 0x0900, &mut revision, &mut oem) },
         0
@@ -7010,6 +7181,167 @@ fn bios_version_publication_is_one_node_lock_section() {
     unsafe { publish_bios_version(raw, 0x0900, Some((1, 2))) };
     assert_eq!(test_node_locks(), locks + 1);
     assert_eq!(observe(), ready(0x8600_2300, 0x01));
+}
+
+/// A GSP-RM GPU's VBIOS facts (read from the PROM before the node lock and published through
+/// `ga10x_facts`) reach both `GpuFacts` and the per-GPU power-limit slot.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn ga10x_facts_publishes_vbios_facts_from_prom() {
+    use crate::rmapi_node::{apply_ga10x_vbios_facts, read_ga10x_vbios_facts_from};
+    use nv_rs_core::gpu::ga10x_gsp::GcxSupport;
+    use nv_rs_core::rmapi::nvml_ctrl::{
+        PerfTestSpec, PwrLimits, VbiosP0Clocks,
+    };
+
+    fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+        buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    // Write a 6-byte BIT token: id, version, u16 size, u16 data pointer.
+    let token = |buf: &mut [u8], off: usize, id: u8, version: u8, size: u16, ptr: u16| {
+        buf[off] = id;
+        buf[off + 1] = version;
+        buf[off + 2..off + 4].copy_from_slice(&size.to_le_bytes());
+        buf[off + 4..off + 6].copy_from_slice(&ptr.to_le_bytes());
+    };
+
+    // 4 KiB synthetic TU102 VBIOS image: BIT header at 0x100 with B, P and i tokens.
+    let mut prom = [0u8; 0x1000];
+    prom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    prom[0x108] = 12;
+    prom[0x109] = 6;
+    prom[0x10a] = 3;
+    token(&mut prom, 0x10c, b'B', 0, 0, 0x200);
+    token(&mut prom, 0x112, b'P', 2, 0x9c, 0x300);
+    token(&mut prom, 0x118, b'i', 2, 0x60, 0x500);
+    let mut sum = 0u8;
+    for byte in &prom[0x100..0x10b] {
+        sum = sum.wrapping_add(*byte);
+    }
+    prom[0x10b] = 0u8.wrapping_sub(sum);
+
+    // BIOSDATA: version + OEM byte.
+    put_u32(&mut prom, 0x200, 0x0102_0304);
+    prom[0x204] = 0x02;
+
+    // BIT 'P' v2 data at 0x300: dword 17 -> PERF TEST SPEC table at 0x800, slot 0x2c ->
+    // PWR_POLICY table 3.x at 0x700, and dword 0 -> P-state Table 4.0 at 0x600.
+    put_u32(&mut prom, 0x300, 0x600);
+    put_u32(&mut prom, 0x300 + 0x44, 0x800);
+    put_u32(&mut prom, 0x300 + 0x2c, 0x700);
+    // P-state Table 4.0 (Maxwell layout): P0 memory clock 900 MHz in clock domain 3.
+    prom[0x600..0x606].copy_from_slice(&[0x40, 6, 1, 4, 9, 1]);
+    prom[0x606] = 0x0f;
+    prom[0x613..0x615].copy_from_slice(&900u16.to_le_bytes());
+    // PWR_POLICY table 3.x: min/default/max 150/260/260 W.
+    prom[0x700..0x704].copy_from_slice(&[0x30, 0x0b, 14, 1]);
+    put_u32(&mut prom, 0x70b + 2, 150_000);
+    put_u32(&mut prom, 0x70b + 6, 260_000);
+    put_u32(&mut prom, 0x70b + 10, 260_000);
+    // PERF TEST SPEC long-form table.
+    prom[0x800..0x80e].copy_from_slice(&[
+        0x10, 0x0e, 0x45, 0x00, 0x00, 0x3f, 0x42, 0x0f, 0x00, 0x02, 0x82, 0x00, 0x1e, 0x47,
+    ]);
+    // BIT 'i' v2 data: chip SKU "1E3", ECC gate byte 0x43 = 1.
+    prom[0x530..0x533].copy_from_slice(b"1E3");
+    prom[0x543] = 1;
+
+    let rd = |addr: u64| -> u32 {
+        let Some(off) = addr.checked_sub(0x30_0000) else {
+            return 0;
+        };
+        let off = off as usize;
+        if off + 4 <= prom.len() {
+            u32::from_le_bytes([prom[off], prom[off + 1], prom[off + 2], prom[off + 3]])
+        } else {
+            0
+        }
+    };
+    let vbios = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
+
+    let expected_clocks = VbiosP0Clocks {
+        base_gpc_khz: 0,
+        boost_gpc_khz: 0,
+        cuda_max_gpc_khz: 0,
+        p0_gpc_max_khz: 0,
+        p0_mclk_khz: 900_000,
+    };
+    let mut expected_reply = [0u8; 20];
+    expected_reply[1] = 0x45;
+    expected_reply[8] = 0x3f;
+    expected_reply[9] = 0x42;
+    expected_reply[10] = 0x0f;
+    expected_reply[12..16].copy_from_slice(&[0x02, 0x82, 0x00, 0x1e]);
+    expected_reply[17] = 0x47;
+    let expected_limits = PwrLimits {
+        min_mw: 150_000,
+        default_mw: 260_000,
+        max_mw: 260_000,
+    };
+    assert_eq!(vbios.bios, Some((0x0102_0304, 0x02)));
+    assert_eq!(vbios.clocks, Some(expected_clocks));
+    assert_eq!(
+        vbios.perf_test_spec,
+        Some(PerfTestSpec { reply: expected_reply })
+    );
+    assert_eq!(vbios.ecc_capable, Some(true));
+    assert_eq!(vbios.pwr_limits, Some(expected_limits));
+    assert_eq!(vbios.chip_sku, *b"1E3\0");
+
+    struct SlotReset(u32);
+    impl Drop for SlotReset {
+        fn drop(&mut self) {
+            reset_gpu_power_limit_slot(self.0);
+        }
+    }
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let raw = node.node;
+    let gpu_id = add_test_gpu(raw, 0xee, 0x1e30, 0x1620_00a1);
+    let _reset = SlotReset(gpu_id);
+    unsafe {
+        crate::rmapi_node::ga10x_facts(
+            gpu_id,
+            0x1000,
+            0x2000,
+            Some([7; 16]),
+            false,
+            None,
+            GcxSupport::default(),
+            &vbios,
+        );
+    }
+    let facts = unsafe { (*raw).gpus.facts(gpu_id) }.expect("facts");
+    assert_eq!((facts.bios_version, facts.bios_oem_version), (0x0102_0304, 0x02));
+    assert!(facts.bios_version_read);
+    assert_eq!(facts.vbios_clocks, Some(expected_clocks));
+    assert_eq!(
+        facts.perf_test_spec,
+        Some(PerfTestSpec { reply: expected_reply })
+    );
+    assert_eq!(facts.vbios_ecc_capable, Some(true));
+    assert_eq!(facts.vbios_pwr_limits, Some(expected_limits));
+    assert_eq!(facts.power_limit_mw, 260_000);
+    assert_eq!(facts.vbios_chip_sku, *b"1E3\0");
+    assert_eq!(gpu_vbios_power_limits(gpu_id), Some(expected_limits));
+    // The published pair also feeds the procfs Video BIOS line and the native fallback controls.
+    let (mut revision, mut oem) = (0u32, 0u32);
+    assert_eq!(
+        unsafe { nv_rs_rmapi_gpu_vbios_version(raw, gpu_id, &mut revision, &mut oem) },
+        1
+    );
+    assert_eq!((revision, oem), (0x0102_0304, 0x02));
+
+    // The published fields are the reader's: clearing the snapshot clears the stale record.
+    let empty = crate::rmapi_node::Ga10xVbiosFacts::default();
+    let facts = unsafe { (*raw).gpus.facts_mut(gpu_id) }.expect("facts");
+    apply_ga10x_vbios_facts(facts, gpu_id, &empty);
+    assert_eq!(facts.vbios_clocks, None);
+    assert_eq!(facts.perf_test_spec, None);
+    assert_eq!(facts.vbios_ecc_capable, None);
+    assert_eq!(facts.vbios_pwr_limits, None);
+    assert_eq!(facts.vbios_chip_sku, [0; 4]);
+    assert_eq!(gpu_vbios_power_limits(gpu_id), None);
 }
 
 /// Copy the stored 16-byte GPU UUID into `out_uuid` when present and nonzero.
