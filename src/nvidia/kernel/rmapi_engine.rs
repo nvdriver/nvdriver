@@ -4846,6 +4846,13 @@ impl LiveEngine {
                 self.note(0x4d58_0095, self.rd32(0x2100));
                 self.note(0x4d58_0096, self.rd32(0x2a00));
                 self.note(0x4d58_0097, self.rd32(0x40_0100));
+                // Bring-up probe: GR FIFO access (0x400500) — the golden path sets
+                // 0x10001; without bit 0 the FE never drains a pushbuffer.
+                let fifo_ctl = self.rd32(0x40_0500);
+                self.note(0x4d58_00ad, fifo_ctl);
+                if fifo_ctl != u32::MAX && (fifo_ctl & 1) == 0 {
+                    self.wr32(0x40_0500, fifo_ctl | 0x1_0001);
+                }
                 self.note(0x4d58_0098, self.rd32(RUNLIST_SUBMIT_REG));
                 self.note(0x4d58_0099, self.rd32(RUNLIST_BASE_REG));
                 self.note(0x4d58_009a, self.rd32(0x100));
