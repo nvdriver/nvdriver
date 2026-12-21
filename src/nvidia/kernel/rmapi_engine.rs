@@ -3205,6 +3205,26 @@ impl LiveEngine {
     /// Propagates `NV_ERR_TIMEOUT` (`0x65`) when a timed-out CE scrub/copy cannot be retired so
     /// callers fail channel registration instead of binding a GR channel without its context.
     #[inline(never)]
+    /// Writes the shared patch-list header (`_nv033190rm` words + entry count at
+    /// +0x10) into a group context copy. Called at promote time and after every
+    /// golden-template copy into a slot, since a reactivating copy would
+    /// otherwise wipe the header promote wrote.
+    fn write_patch_header(&mut self, ctx: u64) {
+        if !self.uses_mmu_v1() {
+            return;
+        }
+        let (_, count) = self.legacy_patch;
+        if count == 0 {
+            return;
+        }
+        use nv_rs_core::gpu::test_channel_gm200::{header_values, HEADER_WORDS};
+        for (&off, value) in HEADER_WORDS.iter().zip(header_values(LEGACY_PATCH_VA)) {
+            self.pramin_write32(ctx + off, value);
+        }
+        self.pramin_write32(ctx + 0x10, count);
+        self.flush_bus();
+    }
+
     pub fn gr_context_buffer_for_group(
         &mut self,
         group_id: u32,
@@ -3251,6 +3271,11 @@ impl LiveEngine {
                     return Err(NvStatus(0x65));
                 }
             }
+            self.write_patch_header(vram);
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4d58_0014, (vram >> 12) as u32);
+                nv_rs_bringup_note(self.pci, 0x4d58_0015, group_id);
+            }
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
                 group_id,
@@ -3269,6 +3294,11 @@ impl LiveEngine {
                 self.flush_bus();
             }
             ScrubCeOutcome::RetirePending => return Err(NvStatus(0x65)),
+        }
+        self.write_patch_header(vram);
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x4d58_0014, (vram >> 12) as u32);
+            nv_rs_bringup_note(self.pci, 0x4d58_0015, group_id);
         }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
@@ -6349,12 +6379,7 @@ impl Engine for LiveEngine {
                 .map(|s| s.vram);
             if let (Some(ctx), (_, count)) = (ctx, self.legacy_patch) {
                 if count != 0 {
-                    use nv_rs_core::gpu::test_channel_gm200::{header_values, HEADER_WORDS};
-                    for (&off, value) in HEADER_WORDS.iter().zip(header_values(LEGACY_PATCH_VA)) {
-                        self.pramin_write32(ctx + off, value);
-                    }
-                    self.pramin_write32(ctx + 0x10, count);
-                    self.flush_bus();
+                    self.write_patch_header(ctx);
                 }
                 unsafe { nv_rs_bringup_note(self.pci, 0x4d58_0010, (ctx >> 12) as u32) };
             }
