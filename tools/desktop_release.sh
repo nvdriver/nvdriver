@@ -411,13 +411,33 @@ nv_rs_desktop_lock() {
 # manager may take along), and SIGTERM no longer stop it half way, where it has withdrawn the boot entries without
 # publishing new ones, or torn the stack down with the display manager stopped. INT, TERM and HUP are ignored by the
 # script and by the commands it starts (an ignored signal stays ignored across exec); every failure path the script
-# has restores what it changed. Its output also goes to LOG: writes to a terminal that has gone fail, and under
-# `set -e` such a failed echo would stop the script, so the script writes to tee, which keeps writing LOG (-p: a
-# terminal or pipe that went away stops neither tee nor the script). Standard error stays standard error.
+# has restores what it changed. Writes to a terminal that has gone fail, and under `set -e` such a failed echo would
+# stop the script, so its standard output and standard error go to LOG from here on: a regular file the script writes
+# itself, with no process in between that could stall it, die with the terminal, or hold the lock (fd 9) after the
+# script has ended. LOG is opened, and written once, before the script changes anything: a LOG that cannot be written
+# (a full /run) returns 1 here, and the caller stops with nothing changed. The operator can follow LOG with tail -f;
+# nv_rs_show_log, from the script's EXIT trap, shows it on the original standard error when the run ends.
 nv_rs_finish_uninterrupted() { # nv_rs_finish_uninterrupted LOG
+    local note="note: from here on this run ignores Ctrl+C and a closed terminal and finishes on its own; its output goes to $1 (follow it with: tail -f $1) and is shown here when the run ends"
+    if ! exec 3> "$1" || ! printf '%s\n' "${note}" >&3; then
+        exec 3>&-
+        echo "error: cannot write $1; stopping before any change" >&2
+        return 1
+    fi
+    (echo "${note}" >&2) || true # a subshell: a reader that has gone may end it with SIGPIPE, not the script
     trap '' INT TERM HUP
-    exec > >(tee -p -a -- "$1") 2> >(tee -p -a -- "$1" >&2)
-    echo "note: this run now ignores Ctrl+C and a closed terminal and finishes on its own; output also in $1"
+    NV_RS_FINISH_LOG="$1"
+    exec 7>&2 >&3 2>&3 3>&-
+}
+
+# The EXIT trap of a script that called nv_rs_finish_uninterrupted: releases the lock, makes the remaining process
+# interruptible again (all work is done), and copies LOG, past the note already shown, to the original standard error.
+# A terminal that has gone is ignored, and the script's exit status stays what it was. Nothing before that call.
+nv_rs_show_log() {
+    [ -n "${NV_RS_FINISH_LOG:-}" ] || return 0
+    exec 9>&-
+    trap - INT TERM HUP
+    tail -n +2 -- "${NV_RS_FINISH_LOG}" >&7 2>/dev/null || true
 }
 
 # A file that GRUB, runit or a boot runs is replaced in one step, so a crash or a concurrent grub-mkconfig never sees

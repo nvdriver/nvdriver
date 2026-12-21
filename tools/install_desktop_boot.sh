@@ -85,7 +85,7 @@ done
 # desktop lock keeps the other desktop scripts out, not a build, and a module rebuilt after this point must change
 # neither what was checked (the bridge's release) nor what is signed and installed.
 STAGE="$(mktemp -d /run/nvidia-rs-install.XXXXXX)"
-trap 'rm -rf -- "${STAGE}"' EXIT
+trap 'rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
 staged_modules=()
 for module in "${desktop_modules[@]}"; do
     if ! cp -- "$module" "${STAGE}/$(basename -- "$module")"; then
@@ -211,7 +211,7 @@ withdraw_entries() { # withdraw_entries AWK_TITLE_PATTERN
 # Nothing above changed boot state. From the withdrawal below to the published entries (step 5) the menu offers no
 # nvidia_rs entry, and an interruption there would leave it so (the stock entry 0 still boots): the install runs to its
 # end from here.
-nv_rs_finish_uninterrupted /run/nvidia-rs-install.log
+nv_rs_finish_uninterrupted /run/nvidia-rs-install.log || exit 1
 # Signing above changes no boot state, so a missing signing key stops the install before this point.
 # Entries an earlier install published keep running its boot hook until this install replaces it, and that hook
 # refuses what this install puts in place of a module it shares (it checks the bridge's release; a driver profile's
