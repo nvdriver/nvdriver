@@ -162,8 +162,9 @@ more conservative ≥ 82 °C envelope that applied before this rule was raised. 
 restore stock 580.178.04 modules. No VBIOS/sysfs reset, no raw BAR0/register writes. On the tree used for
 the probe the offsets were 0444 module parameters, so each arm was an `rmmod`/`insmod nvidia_rs` with
 `pci_target=0000:01:00.0 runtime_engines=1 uvm_sysfs_compat=1 driver_version=580.178.04` plus the arm
-parameters (current master exposes them runtime-writable at 0644, so no reload is needed); stock
-userspace/libcuda 580.178.04 stays. Per arm: verify `nvidia-smi -q` has 0
+parameters (current master exposes the two offset parameters runtime-writable at 0644, so offset-only
+changes need no reload; `disable_cuda_p2` is still a load-time 0444 parameter, so moving between the
+default baseline and arm 1 needs a module reload); stock userspace/libcuda 580.178.04 stays. Per arm: verify `nvidia-smi -q` has 0
 `Invalid Argument`, run `cudaload read/copy/fp32` (4–6 s each, fan 100 %, cap verified) and record
 P-state, memory/gfx/SM clocks, power, temperature, throttle reasons, and dmesg error scan.
 
@@ -187,6 +188,11 @@ negative experiments are needed.
 | 4 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100` | fp32 ≈0 at 220 W; probe saw `[0, 0]` GPC bounds (clamped to 0) | med; stability |
 | 5 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100 mem_clk_offset_mhz=500` | combined conservative step (clamped to 0 on this card) | med |
 | 6 | live NVML `-lgc/-lmc` on a running session (no reload) | informational: whether 580 GSP-RM Turing accepts live controls | low |
+
+When changing offsets without a reload, set both `gpc_clk_offset_mhz` and `mem_clk_offset_mhz` on every
+arm (write `0` for an offset the arm does not list) and read both back before measuring. A value left by
+an earlier arm persists: running arm 4 directly after arm 3 without resetting `mem_clk_offset_mhz` leaves
+it at `1000` and tests both offsets, not the GPC-only step listed for arm 4.
 
 The VBIOS clamp itself is exercised by offline host unit tests for `clamp_khz` and
 `patch_control_offsets`; no live negative-control arm is needed.
