@@ -5277,6 +5277,24 @@ impl LiveEngine {
                     self.note(0x4d58_0b4c, self.rd32(0x40_12085));
                     self.note(0x4d58_0b4d, self.rd32(0x40_120c4));
                     self.note(0x4d58_0b4e, self.rd32(0x40_12040));
+                    // Bring-up probe: one-shot dump of the legacy bundle CB (globals[0])
+                    // — did the golden-activation sw_bundle_init stores land?
+                    {
+                        use core::sync::atomic::AtomicBool;
+                        static DUMPED: AtomicBool = AtomicBool::new(false);
+                        if !DUMPED.swap(true, Ordering::Relaxed) {
+                            let (cb_va, cb_phys, _sz) = self.legacy_globals[0];
+                            self.note(0x4d58_0b90, (cb_va >> 12) as u32);
+                            self.note(0x4d58_0b91, (cb_phys >> 12) as u32);
+                            for i in 0..16u64 {
+                                let w = self
+                                    .pramin_read64_checked(cb_phys + 8 * i)
+                                    .unwrap_or(u64::MAX);
+                                self.note(0x4d58_0b92 + 2 * i as u32, w as u32);
+                                self.note(0x4d58_0b93 + 2 * i as u32, (w >> 32) as u32);
+                            }
+                        }
+                    }
                     // Bring-up probe: FE trap/bundle-data + GPCCS scratch1/intr + bundle CB walk.
                     self.note(0x4d58_0b40, self.rd32(0x40_4100));
                     self.note(0x4d58_0b41, self.rd32(0x40_4104));
