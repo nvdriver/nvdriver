@@ -1098,6 +1098,16 @@ impl LiveEngine {
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
+        // Bring-up probe: watchpoint on PDE slot 960 of the shared PD at 0xdc5af000
+        // (addr 0xdc5b0e00) — catches host writers zeroing the main-ctx PDE.
+        if phys == 0xdc5b_0e00 || phys == 0xdc5b_0e04 {
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static SEEN: AtomicU32 = AtomicU32::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 32 {
+                self.note(0x4d58_0035, phys as u32);
+                self.note(0x4d58_0036, val);
+            }
+        }
         let saved = self.rd32(PRAMIN_WIN_REG);
         self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
         self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
@@ -1113,6 +1123,15 @@ impl LiveEngine {
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
+        // Bring-up probe: zero-range overlapping PDE slot 960 (0xdc5b0e00..0xdc5b0e08)?
+        if phys < 0xdc5b_0e08 && phys + bytes > 0xdc5b_0e00 {
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static SEEN: AtomicU32 = AtomicU32::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                self.note(0x4d58_0038, phys as u32);
+                self.note(0x4d58_0039, bytes as u32);
+            }
+        }
         let saved = self.rd32(PRAMIN_WIN_REG);
         let mut off = 0u64;
         let mut cur_win = u32::MAX;
