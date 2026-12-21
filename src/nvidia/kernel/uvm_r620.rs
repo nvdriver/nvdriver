@@ -522,28 +522,37 @@ pub(crate) fn unlink(g: &mut Ga10xGpu) {
 
 /// UVM_REGISTER_CHANNEL of `client`'s channel `object` in the GPU VA space named `va_space`
 /// ([`rs::va_space_key`] of its page tree's root): the channel enters the GPU's instance table
-/// (`uvm_parent_gpu_add_user_channel`, uvm_user_channel.c:684), when the GPU has a registered buffer.
+/// (`uvm_parent_gpu_add_user_channel`, uvm_user_channel.c:684), when the GPU has a registered buffer. False when
+/// the table is full: the registration then fails (stock's `goto error_under_read` when the add fails,
+/// uvm_user_channel.c:684-686), so no registered channel is missing from the table, and its release always finds the
+/// entry that obliges the GR flush.
 #[inline(never)]
-pub(crate) fn channel_retained(g: &mut Ga10xGpu, client: u32, object: u32, va_space: u64) {
+#[must_use]
+pub(crate) fn channel_retained(g: &mut Ga10xGpu, client: u32, object: u32, va_space: u64) -> bool {
     let svc = g.uvm_r620.svc;
     if svc.is_null() {
-        return;
+        return true;
     }
     let Some((mut entry, gr)) = crate::ga10x_objects::uvm_instance(g, client, object) else {
-        return;
+        return true;
     };
     entry.va_space = va_space;
     let token = (u64::from(client) << 32) | u64::from(object);
-    if !unsafe { &mut (*svc).table }.insert(token, entry, gr) {
+    // SAFETY: a non-null `svc` is this GPU's live `Service`, a heap allocation of its own (not borrowed through `g`);
+    // UVM's registration runs under the RM API node lock, which the poll worker and teardown also hold, so this
+    // borrow is unique.
+    let entered = unsafe { &mut (*svc).table }.insert(token, entry, gr);
+    if !entered {
         ga10x_gsp::error(
             g.pci,
-            b"uvm r620: instance table full, channel not entered (client, channel)\0",
+            b"uvm r620: instance table full, channel registration refused (client, channel)\0",
             u64::from(client),
             u64::from(object),
             0,
             0,
         );
     }
+    entered
 }
 
 /// UVM released its registration of the channel `token` in the GPU VA space named `va_space` on the GPU `gpu_id`

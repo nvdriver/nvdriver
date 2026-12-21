@@ -561,14 +561,15 @@ pub trait Backend {
     /// channel `rm`, retained as `channel` in `gpu_va_space`, passed its checks and its buffers
     /// are mapped; the GPU's fault handler learns its instance block now, so a refused
     /// registration (a duplicate among them) never touches the entry of one already in place.
-    /// Undone by `remove_user_channel`.
+    /// A status other than OK fails the registration before the bind (`goto error_under_read`,
+    /// uvm_user_channel.c:684-686), with nothing entered. Undone by `remove_user_channel`.
     fn add_user_channel(
         &mut self,
         _gpu_va_space: u64,
         _rm: &RmUserObject,
         _channel: u64,
-    ) -> Result<(), Unavailable> {
-        Ok(())
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
     }
     /// `uvm_parent_gpu_remove_user_channel` (uvm_user_channel.c:815-819): the channel that
     /// `add_user_channel` entered in `gpu_va_space` leaves the fault handler's instance table,
@@ -2945,9 +2946,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if result == status::OK {
             // uvm_register_channel: map, then uvm_parent_gpu_add_user_channel, then bind
-            backend.add_user_channel(token, rm, info.token)?;
-            *added = true;
-            result = backend.bind_channel(info.token, &bindings[..count])?;
+            result = backend.add_user_channel(token, rm, info.token)?;
+            if result == status::OK {
+                *added = true;
+                result = backend.bind_channel(info.token, &bindings[..count])?;
+            }
         }
         Ok(result)
     }

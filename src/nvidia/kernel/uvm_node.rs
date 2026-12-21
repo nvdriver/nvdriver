@@ -4156,13 +4156,15 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         rm: &RmUserObject,
         _channel: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<NvStatus, Unavailable> {
         // the fault handler's instance table, keyed by the GPU VA space's page tree (a GA10x
-        // channel only: `channel_retained` finds no other)
-        if let Some(tree) = find_tree(gpu_va_space) {
-            r620_table::retained(rm.client, rm.object, tree.gpu_id, tree.va_space_key());
+        // channel only: `channel_retained` finds no other); a full table refuses the registration
+        if let Some(tree) = find_tree(gpu_va_space)
+            && !r620_table::retained(rm.client, rm.object, tree.gpu_id, tree.va_space_key())
+        {
+            return Ok(status::NO_MEMORY);
         }
-        Ok(())
+        Ok(status::OK)
     }
 
     fn bind_channel(
@@ -5314,10 +5316,9 @@ fn r620_poll() -> u32 {
 /// space's page tree gone. None in the EDU guest.
 #[cfg(not(nv_rs_edu_guest))]
 mod r620_table {
-    pub(super) fn retained(client: u32, object: u32, gpu_id: u32, va_space: u64) {
-        if let Some(g) = crate::ga10x::get(gpu_id) {
-            crate::uvm_r620::channel_retained(g, client, object, va_space);
-        }
+    pub(super) fn retained(client: u32, object: u32, gpu_id: u32, va_space: u64) -> bool {
+        crate::ga10x::get(gpu_id)
+            .is_none_or(|g| crate::uvm_r620::channel_retained(g, client, object, va_space))
     }
     pub(super) fn released(gpu_id: u32, va_space: u64, token: u64) {
         crate::uvm_r620::channel_released(gpu_id, va_space, token);
@@ -5329,7 +5330,9 @@ mod r620_table {
 
 #[cfg(nv_rs_edu_guest)]
 mod r620_table {
-    pub(super) fn retained(_: u32, _: u32, _: u32, _: u64) {}
+    pub(super) fn retained(_: u32, _: u32, _: u32, _: u64) -> bool {
+        true
+    }
     pub(super) fn released(_: u32, _: u64, _: u64) {}
     pub(super) fn va_space_gone(_: u32, _: u64) {}
 }

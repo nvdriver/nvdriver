@@ -484,10 +484,13 @@ impl Backend for Mock {
         gpu_va_space: u64,
         _rm: &RmUserObject,
         channel: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<NvStatus, Unavailable> {
+        if let Some(("add_user_channel", result)) = self.fail {
+            return Ok(result);
+        }
         self.instance_table.retain(|&(_, token)| token != channel);
         self.instance_table.push((gpu_va_space, channel));
-        Ok(())
+        Ok(status::OK)
     }
     fn remove_user_channel(&mut self, gpu_va_space: u64, channel: u64) -> Result<(), Unavailable> {
         self.instance_table
@@ -2205,7 +2208,8 @@ fn replacement_gpu_on_a_reused_minor_does_not_share_the_old_parent_slot() {
 
 /// uvm_register_channel: the channel enters the fault handler's instance table only once its
 /// registration is admitted (uvm_parent_gpu_add_user_channel, before the bind), and leaves it when
-/// it is detached or its own registration fails afterwards; a refused duplicate touches neither.
+/// it is detached or its own registration fails afterwards; a refused duplicate touches neither,
+/// and a failed add fails the registration.
 #[test]
 fn only_an_admitted_channel_enters_and_leaves_the_instance_table() {
     let (mut file, mut mock) = ready();
@@ -2229,6 +2233,26 @@ fn only_an_admitted_channel_enters_and_leaves_the_instance_table() {
     assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
     assert_eq!(unregister_channel(&mut file, &mut mock, 0x84), 0);
     assert!(mock.instance_table.is_empty());
+    // a full instance table refuses the registration before the bind (stock's
+    // `goto error_under_read`), so no registered channel is missing from it
+    mock.taken();
+    mock.fail = Some(("add_user_channel", status::NO_MEMORY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x86, 0, 0),
+        status::NO_MEMORY.0
+    );
+    mock.fail = None;
+    assert!(mock.instance_table.is_empty());
+    assert_eq!(
+        mock.taken(),
+        ["retain_channel 101 86", "release_channel 9086"]
+    );
+    // and the handles can register once the table has room
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x86, 0, 0),
+        0
+    );
+    assert_eq!(mock.instance_table, [(0x101, 0x9086)]);
 }
 
 /// A detach takes out only its own registration's entry: once RM freed the channel and a

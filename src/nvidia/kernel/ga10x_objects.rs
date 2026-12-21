@@ -3232,8 +3232,15 @@ pub(crate) fn uvm_instance(
     let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
     let ch = g.objs.chan[c];
     let in_subctx = gr && ch.in_subctx;
+    // the instance block's aperture as `channel_alloc` placed it (system memory on a ZERO_FB GPU): a fault packet
+    // names it with its address (`uvm_parent_gpu_fault_entry_to_va_space` matches both)
+    let aperture = if g.mem.zero_fb {
+        nv_rs_core::uvm::r620_faults::Aperture::Sys
+    } else {
+        nv_rs_core::uvm::r620_faults::Aperture::Vid
+    };
     let entry = nv_rs_core::uvm::r620_faults::InstanceEntry {
-        aperture: nv_rs_core::uvm::r620_faults::Aperture::Vid,
+        aperture,
         inst_ptr: ch.inst,
         runlist,
         tsg_id: t as u32,
