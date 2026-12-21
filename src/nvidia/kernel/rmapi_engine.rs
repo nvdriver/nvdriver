@@ -7786,6 +7786,22 @@ impl LiveEngine {
     }
 
     #[inline(never)]
+    fn has_live_join_recovery(&self, group_id: u32) -> bool {
+        self.tsg_gr_ctxs.iter().any(|s| {
+            s.active && !s.release_requested && s.join_recovery_pending && s.group_id == group_id
+        })
+    }
+
+    fn has_healthy_tsg_gr_mapping(&self, group_id: u32, pde3: u64) -> bool {
+        self.tsg_gr_mappings.iter().any(|m| {
+            m.group_id == group_id
+                && m.pde3 == pde3
+                && m.main_sz != 0
+                && !m.rollback_unmap_pending
+                && !m.live_repair_pending
+        })
+    }
+
     fn try_evict_pending_gr_instances(
         &mut self,
         group_id: u32,
@@ -7834,9 +7850,7 @@ impl LiveEngine {
                 b.wfi_cleared
             }
         };
-        let has_live_join_recovery = self.tsg_gr_ctxs.iter().any(|s| {
-            s.active && !s.release_requested && s.join_recovery_pending && s.group_id == group_id
-        });
+        let has_live_join_recovery = self.has_live_join_recovery(group_id);
         let waiting_for_mapping_recovery =
             |b: &BoundGrInstance, gpu_id: u32, mappings: &[TsgGrMapping]| -> bool {
                 has_live_join_recovery
@@ -8220,14 +8234,7 @@ impl LiveEngine {
                 {
                     continue;
                 }
-                let has_healthy = self.tsg_gr_mappings.iter().any(|m| {
-                    m.group_id == group_id
-                        && m.pde3 == b.pde3
-                        && m.main_sz != 0
-                        && !m.rollback_unmap_pending
-                        && !m.live_repair_pending
-                });
-                if has_healthy {
+                if self.has_healthy_tsg_gr_mapping(group_id, b.pde3) {
                     continue;
                 }
                 let has_any_record = self
@@ -11656,7 +11663,11 @@ impl Engine for LiveEngine {
                 && b.instance_addr == instance.address
                 && b.instance_aperture == instance.aperture
                 && b.evict_pending
-                && b.wfi_may_be_torn
+                && (b.wfi_may_be_torn
+                    || (b.wfi_cleared
+                        && !b.wfi_restored
+                        && self.has_live_join_recovery(b.group_id)
+                        && !self.has_healthy_tsg_gr_mapping(b.group_id, b.pde3)))
         }) {
             return status::STATE_IN_USE;
         }
@@ -11951,6 +11962,8 @@ impl Engine for LiveEngine {
                     && clear != 0
                 {
                     self.pending_runlist_reenable_mask |= rl_bit;
+                    #[cfg(not(nv_rs_edu_guest))]
+                    crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
                 if let Err(st) = self.flush_bus_checked() {
                     return st;
@@ -28011,6 +28024,65 @@ mod tests {
             mock.with(|m| m.vram.get(&(inst.address + 0x214)).copied().unwrap_or(0)),
             0x0000_0001
         );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn enable_refuses_cleared_wfi_sibling_while_join_mapping_repair_is_pending() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        let inst = Instance {
+            address: 0x50_0000,
+            aperture: Aperture::Video,
+        };
+        let sibling_pdb = 0x60_0000;
+        assert!(eng
+            .tsg_gr_ctxs
+            .push(TsgGrCtx {
+                active: true,
+                retire_unconfirmed: true,
+                release_requested: false,
+                join_recovery_pending: true,
+                group_id: 9,
+                vram: 0x70_0000,
+            })
+            .is_some());
+        assert!(eng
+            .bound_gr_instances
+            .push(BoundGrInstance {
+                group_id: 9,
+                channel: 4,
+                instance_addr: inst.address,
+                instance_aperture: inst.aperture,
+                pde3: sibling_pdb,
+                evict_pending: true,
+                wfi_cleared: true,
+                wfi_restored: false,
+                wfi_may_be_torn: false,
+                disable_confirmed: true,
+            })
+            .is_some());
+        // With mapping repair still pending (no healthy `TsgGrMapping` for sibling_pdb),
+        // `Engine::enable` must refuse to hardware-enable the sibling channel.
+        assert_eq!(eng.enable(0x100, 4, inst), status::STATE_IN_USE);
+        // Once the healthy mapping exists, `Engine::enable` is permitted again.
+        assert!(eng
+            .tsg_gr_mappings
+            .push(TsgGrMapping {
+                group_id: 9,
+                pde3: sibling_pdb,
+                ctx_va: 0x20_0000,
+                main_sz: 0x1000,
+                global_pending: true,
+                rollback_unmap_pending: false,
+                live_repair_pending: false,
+            })
+            .is_some());
+        assert_eq!(eng.enable(0x100, 4, inst), status::OK);
         eng.clear_and_free();
     }
 }
