@@ -5628,13 +5628,12 @@ unsafe fn rc_recover_fault_inner(
                         inst_ptr,
                     );
                 }
-                // For deferred PGRAPH faults, resolve whether the faulting channel is still
-                // live BEFORE force-clearing PGRAPH ESRs or touching runlist scheduling, so
-                // a late worker for an already-closed or retiring channel never swallows
-                // another live channel's exception or disrupts shared runlist 0.
-                let deferred_miss =
-                    deferred && !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
-                let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if deferred_miss {
+                // Resolve whether the faulting channel is still live BEFORE force-clearing
+                // PGRAPH ESRs or touching runlist scheduling, so a late recovery for an
+                // already-closed or retiring (UVM-pinned) channel never swallows another
+                // live channel's exception or disrupts shared runlist 0.
+                let channel_miss = !node.classes.channels.has_live_instance(gpu_id, inst_ptr);
+                let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if channel_miss {
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
                     if !pre_reset_in_flight && irq_quiesced {
                         eng.refresh_pgraph_irq_servicer(true, &mut follow_up_faults);
