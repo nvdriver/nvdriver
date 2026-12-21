@@ -24532,9 +24532,15 @@ mod tests {
         assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
 
         // Re-entering `rc_recover_preempt_timeout_local` while GR0 reset is ALREADY in flight
-        // must keep runlist 0 disabled throughout `reset_ce_and_clear_faults` (never briefly
-        // lifting bit 0) and keep the journal intact.
+        // must keep runlist 0 disabled throughout `reset_ce_and_clear_faults` (no intermediate
+        // `SCHED_DISABLE_REG` write may clear bit 0) and keep the journal intact.
+        let writes_before = mock.with(|m| m.reg_writes.len());
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert!(mock.with(|m| {
+            m.reg_writes[writes_before..]
+                .iter()
+                .all(|&(off, val)| off != SCHED_DISABLE_REG || (val & 1) != 0)
+        }));
         assert_eq!(mock.with(|m| m.sched_disabled & 1), 1);
         assert_eq!(eng.scrub_ce.pending_sched_restore_mask & 1, 1);
 
