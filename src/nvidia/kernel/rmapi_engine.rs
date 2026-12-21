@@ -1515,7 +1515,10 @@ impl LiveEngine {
                     dec.addr_small
                 } else {
                     // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
-                    let pt = self.alloc_vram(0x2_0000, 0x1000)?;
+                    let Some(pt) = self.alloc_vram(0x2_0000, 0x1000) else {
+                        self.note(0x4d58_001a, 1);
+                        return None;
+                    };
                     self.pramin_zero(pt, 0x2_0000);
                     let mut next = dec;
                     next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
@@ -6442,7 +6445,13 @@ impl Engine for LiveEngine {
                     let pdb_phys =
                         u64::from(w200 & 0xffff_f000) | (u64::from(w204 & 0xff) << 32);
                     if pdb_phys != 0 && size != 0 {
-                        let _ = self.uvm_map_range(pdb_phys, pdb_phys, main_va, phys, size, true);
+                        let slot60 = pdb_phys + 8 * u64::from((main_va >> 26) & 0x3fff);
+                        self.note(0x4d58_0018, self.pramin_read32(slot60));
+                        self.note(0x4d58_0019, self.pramin_read32(slot60 + 4));
+                        let res = self.uvm_map_range(pdb_phys, pdb_phys, main_va, phys, size, true);
+                        self.note(0x4d58_0017, u32::from(res.is_some()));
+                        self.note(0x4d58_001b, self.pramin_read32(slot60));
+                        self.note(0x4d58_001c, self.pramin_read32(slot60 + 4));
                     }
                     unsafe {
                         nv_rs_bringup_note(self.pci, 0x4d58_0014, (phys >> 12) as u32);
