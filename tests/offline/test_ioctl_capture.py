@@ -289,6 +289,12 @@ class IoctlCaptureTests(unittest.TestCase):
             "smi: extra in ours: control cmd=0x2080014b inforom_object=454343 status=0 size=5",
         ])
         self.assertEqual(metrics["status_matches"], 2)
+        oversized = _make_rm_control_record("/dev/nvidiactl", replay_diff.INFOROM_OBJECT_VERSION, 6, 0x57)
+        oversized["pin"] = "505752000000"
+        step = replay_diff.step_of(oversized)
+        self.assertNotIn("inforom_object", step)
+        issues, _ = replay_diff.analyze_workload("smi", [pwr], [step])
+        self.assertEqual(len(issues), 2)
         changed = dict(pwr, status=0)
         issues, _ = replay_diff.analyze_workload("smi", gold, [obd, changed])
         self.assertEqual(issues, [
