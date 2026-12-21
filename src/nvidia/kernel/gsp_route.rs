@@ -2802,8 +2802,10 @@ pub(crate) fn pre(
             wr(top, 28, 0);
             return Some(0);
         }
+        // OS_UNIX sibling `0x2080_3d08` (1 B): the ported CPU-RM handler
+        // (`ctrl_ext2::CMD_HSHUB_3D08`) is in the `status::OK` dispatch list and leaves
+        // the parameter byte unchanged (mock vector `0xaa` -> `0xaa`).
         0x2080_3d08 if !params.is_empty() => {
-            params[0] = 0;
             wr(top, 28, 0);
             return Some(0);
         }
@@ -19681,5 +19683,62 @@ mod tests {
             assert_eq!(rd(&sent, 16), size as u32);
             assert_eq!(&sent[H..], &want_params[..]);
         }
+    }
+
+    /// Host-side `NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS` sibling `0x2080_3d08`:
+    /// the ported CPU-RM handler (`ctrl_ext2::CMD_HSHUB_3D08`, `status::OK`) is OK-only and
+    /// leaves the parameter byte unchanged (mock vector `0xaa` -> `0xaa`). The GSP-RM route
+    /// answers this OS_UNIX control on the host and must leave the reply byte as sent.
+    #[test]
+    fn os_unix_3d08_keeps_caller_byte() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0013u32;
+        let owner = KERNEL_MODESET_OWNER;
+        let client = 0xc1e0_0013u32;
+        let subdev = 0x2080_0013u32;
+        let mut node = Node::new();
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, 0x2080_3d08);
+        wr(&mut top, 24, 1);
+        let mut params = [0xffu8; 1];
+        let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let r = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut params,
+                    &mut [],
+                );
+                drop_client(gpu, client);
+                r
+            })
+        });
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0);
+        assert_eq!(params, [0xff], "3d08 must not overwrite the caller's byte");
     }
 }
