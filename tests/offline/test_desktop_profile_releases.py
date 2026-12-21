@@ -107,12 +107,20 @@ class DesktopProfileReleaseTests(unittest.TestCase):
             ("line comment", plain.replace("pub mod v620_85_02;", "// pub mod v620_85_02;")),
             ("block comment", plain.replace("pub mod v620_85_02;", "/*\npub mod v620_85_02;\n*/")),
             ("cfg attribute", plain.replace("pub mod v620_85_02;", "#[cfg(any())]\npub mod v620_85_02;")),
+            ("spaced cfg attribute", plain.replace("pub mod v620_85_02;", "# [cfg(any())]\npub mod v620_85_02;")),
+            ("cfg on an element after another",
+             plain.replace("    &v615_71_09::PROFILE,\n    &v620_85_02::PROFILE,",
+                           "    &v615_71_09::PROFILE, #[cfg(any())] &v620_85_02::PROFILE,")),
             ("cfg on an array element", plain.replace("    &v621_73_03::", "    #[cfg(any())] &v621_73_03::")),
             ("element commented out", plain.replace("    &v621_73_03::PROFILE,", "    // &v621_73_03::PROFILE,")),
             ("initializer on the next line", plain.replace("; 3] = [", "; 3] =\n[")),
             ("declaration dropped", plain.replace("pub mod v620_85_02;\n", "")),
             # outside the block: an attribute before it applies to its first item, an open comment swallows it
             ("cfg attribute before the block", _registry(all_three, "pub mod gmc_keys;\n#[cfg(any())]\n")),
+            ("spaced cfg attribute before the block", _registry(all_three, "pub mod gmc_keys;\n# [cfg(any())]\n")),
+            ("cfg attribute split over lines", _registry(all_three, "pub mod gmc_keys;\n#[cfg(\n    any())]\n")),
+            ("cfg attribute, then a comment", _registry(all_three, "pub mod gmc_keys;\n#[cfg(any())]\n// note\n")),
+            ("the block inside a module's braces", _registry(all_three, "mod inner {\n")),
             ("the block inside a comment", _registry(all_three, "pub mod gmc_keys;\n/* until later\n")),
             ("the block inside a string", _registry(all_three, 'const S: &str = "\n')),
         ]
@@ -121,6 +129,8 @@ class DesktopProfileReleaseTests(unittest.TestCase):
             ("a doc attribute with a URL", _registry(all_three, '#[doc = "https://example.invalid/p"]\npub mod gmc_keys;\n')),
             ("closed comments, comment marks in a string", _registry(all_three, '/* a /* b */ */\nconst S: &str = "/*";\n')),
             ("a lifetime", _registry(all_three, "fn f<'a>(x: &'a u8) -> &'a u8 { x }\n")),
+            ("an attribute its own item consumed", _registry(all_three, "#[allow(dead_code)] pub mod gmc_keys;\n")),
+            ("brackets in literals", _registry(all_three, "const C: char = '{';\nconst S: &str = \"[(\";\n")),
             ("the generated registry", plain),
         ]
         with tempfile.TemporaryDirectory() as tmp:

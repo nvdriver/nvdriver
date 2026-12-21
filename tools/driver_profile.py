@@ -1632,10 +1632,10 @@ def render_report(version: str, base: str, items: list) -> str:
     return "\n".join(lines)
 
 
-def rust_comment_depth(text: str) -> int:
-    """How many block comments are still open at the end of `text` (Rust source); -1 inside a `//` comment or a
-    string, char or byte literal. Lifetimes and labels (`'a`) are not char literals."""
-    depth, i, n = 0, 0, len(text)
+def rust_code(text: str):
+    """The code of `text` (Rust source) with comments dropped and each string, char or byte literal emptied (`""`);
+    None when `text` ends inside a comment or a literal. Lifetimes and labels (`'a`) are not char literals."""
+    out, depth, i, n = [], 0, 0, len(text)
     while i < n:
         two = text[i:i + 2]
         if depth:
@@ -1650,44 +1650,51 @@ def rust_comment_depth(text: str) -> int:
         if two == "//":
             j = text.find("\n", i)
             if j < 0:
-                return -1
+                return None
+            out.append("\n")
             i = j + 1
         elif two == "/*":
+            out.append(" ")
             depth, i = 1, i + 2
         elif raw and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
             j = text.find('"' + raw.group(1), i + raw.end())
             if j < 0:
-                return -1
+                return None
+            out.append('""')
             i = j + 1 + len(raw.group(1))
         elif text[i] == '"':
             j = i + 1
             while j < n and text[j] != '"':
                 j += 2 if text[j] == "\\" else 1
             if j >= n:
-                return -1
+                return None
+            out.append('""')
             i = j + 1
-        elif text[i] == "'":
-            lit = re.match(r"'(\\(x..|u\{[0-9a-fA-F]+\}|.)|[^\\'])'", text[i:], re.DOTALL)
-            i += lit.end() if lit else 1
+        elif text[i] == "'" and (lit := re.match(r"'(\\(x..|u\{[0-9a-fA-F]+\}|.)|[^\\'])'", text[i:], re.DOTALL)):
+            out.append("''")
+            i += lit.end()
         else:
+            out.append(text[i])
             i += 1
-    return depth
+    return None if depth else "".join(out)
 
 
 def registered(profile_rs: Path) -> list:
     """The releases the registry compiles in, oldest first: the `pub mod` items of its generated block, which must be
-    exactly what `generate` writes for them, start a line outside any comment or literal, and follow no attribute (an
-    attribute before it would apply to the block's first item)."""
+    exactly what `generate` writes for them and start an item of their own: the code before the block ends a line,
+    outside any comment or literal, with every bracket closed and its last item finished (`;` or `}`), so no outer
+    attribute is pending over the block's first item, however it is spaced, split or followed by comments."""
     text = profile_rs.read_text()
     if text.count(BEGIN) != 1 or text.count(END) != 1:
         die(f"{profile_rs}: no generated profile block ({BEGIN!r} ... {END!r})")
     a, b = text.index(BEGIN), text.index(END) + len(END)
     block, before = text[a:b], text[:a]
-    if a > b or not (before == "" or before.endswith("\n")) or rust_comment_depth(before) != 0:
-        die(f"{profile_rs}: the generated profile block does not start a line of code")
-    lines = [line.strip() for line in before.splitlines() if line.strip()]
-    if lines and lines[-1].startswith("#["):
-        die(f"{profile_rs}: an attribute stands before the generated profile block")
+    code = rust_code(before)
+    if (a > b or not (before == "" or before.endswith("\n")) or code is None
+            or any(code.count(o) != code.count(c) for o, c in ("()", "[]", "{}"))
+            or code.rstrip()[-1:] not in ("", ";", "}")):
+        die(f"{profile_rs}: the generated profile block does not start an item (the code before it ends inside a "
+            "comment, a literal or an unfinished item, or with an attribute that would apply to the block)")
     versions = [m[1:].replace("_", ".") for m in re.findall(r"^pub mod (v\d+_\d+_\d+);$", block, re.MULTILINE)]
     if block != render_registry(versions):
         die(f"{profile_rs}: the generated profile block was edited by hand; run `python3 tools/driver_profile.py "
