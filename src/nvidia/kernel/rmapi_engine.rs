@@ -5273,6 +5273,10 @@ impl LiveEngine {
                     self.note(0x4d58_0b3a, self.rd32(0x41_8e24));
                     self.note(0x4d58_0b3b, self.rd32(0x41_8e28));
                     self.note(0x4d58_0b3c, self.rd32(0x40_0208));
+                    // Bring-up probe: PB0 method-target GR regs (0x12040/85/c4) — did FE run past method 1?
+                    self.note(0x4d58_0b4c, self.rd32(0x41_2085));
+                    self.note(0x4d58_0b4d, self.rd32(0x41_20c4));
+                    self.note(0x4d58_0b4e, self.rd32(0x41_2040));
                     // Bring-up probe: FE trap/bundle-data + GPCCS scratch1/intr + bundle CB walk.
                     self.note(0x4d58_0b40, self.rd32(0x40_4100));
                     self.note(0x4d58_0b41, self.rd32(0x40_4104));
