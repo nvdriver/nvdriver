@@ -2862,6 +2862,23 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         } else {
             None
         };
+        // Bring-up probe: REGISTER_CHANNEL (0x1b) window values — the 3rd call
+        // fails in core with INVALID_ADDRESS (range_invalid vs channel_range fit).
+        if command == 0x1b && slice.len() >= 0x30 {
+            let rd64 = |off: usize| {
+                u64::from_le_bytes(slice[off..off + 8].try_into().unwrap())
+            };
+            let rd32 = |off: usize| {
+                u32::from_le_bytes(slice[off..off + 4].try_into().unwrap())
+            };
+            let (base, length) = (rd64(0x20), rd64(0x28));
+            let object = rd32(0x18);
+            let gid = rmapi_node::channel_gpu_id(rd32(0x14), object).unwrap_or(0);
+            crate::rmapi_node::gpu_note(gid, 0x4d58_0b67, (base >> 12) as u32);
+            crate::rmapi_node::gpu_note(gid, 0x4d58_0b68, (base >> 32) as u32);
+            crate::rmapi_node::gpu_note(gid, 0x4d58_0b69, (length >> 12) as u32);
+            crate::rmapi_node::gpu_note(gid, 0x4d58_0b6a, object);
+        }
         let mut backend = KernelUvmBackend::default();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = match (&mut *file).ioctl(
