@@ -158,6 +158,46 @@ class IoctlCaptureTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
 
+    def test_capture_uvm_status_uses_selected_abi(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe = root / "probe"
+            source = root / "probe.c"
+            source.write_text("""
+#include "nv_ioctl_capture.c"
+
+ssize_t readlink(const char *path, char *buf, size_t n) {
+    (void)path;
+    return snprintf(buf, n, "/dev/nvidia-uvm");
+}
+static int reply(int fd, unsigned long req, ...) {
+    (void)fd;
+    return req == 0x25 ? -1 : 0;
+}
+int main(void) {
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = reply;
+    unsigned char block[9264] = {[8] = 3, [16] = 4, [24] = 5, [9260] = 6};
+    unsigned long requests[] = {0x17, 0x18, 0x1c, 0x22, 0x21, 0x25, 0xffff};
+    for (size_t i = 0; i < sizeof requests / sizeof *requests; i++)
+        ioctl(7, requests[i], (void *)block);
+}
+""")
+            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
+                            "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
+            for abi, expected in (
+                ("580", [(16, 3), (16, 3), (28, 5), (24, 4)]),
+                ("620", [(0, None), (0, None), (12, 3), (16, 3)]),
+                ("unknown", [(512, None)] * 4),
+            ):
+                trace = root / abi
+                env = dict(os.environ, NV_CAPTURE_UVM_ABI=abi, NV_CAPTURE_OUT=str(trace))
+                subprocess.run([str(probe)], env=env, check=True)
+                rows = [json.loads(line) for line in trace.read_text().splitlines()]
+                rest = [(512, None)] * 3 if abi == "unknown" else [(9264, 6), (40, None), (0, None)]
+                self.assertEqual([(len(r["out"]) // 2, r.get("rm_status")) for r in rows],
+                                 expected + rest)
+
     def test_cli_rates_require_comparable_steps_and_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gold, raw, report = (Path(td) / name for name in ("gold.json", "ours.jsonl", "report.json"))
