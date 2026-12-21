@@ -17607,6 +17607,10 @@ impl Engine for LiveEngine {
             }
             self.clear_pfifo_pbdma_intrs();
             let restore_res = self.restore_non_gr_sched_mask(rl_bit);
+            if restore_res.is_err() {
+                #[cfg(not(nv_rs_edu_guest))]
+                self.request_non_gr_recovery_poll_if_needed();
+            }
             if st != status::OK {
                 return st;
             }
