@@ -5368,6 +5368,30 @@ impl LiveEngine {
                     self.note(0x4d58_0b42, self.rd32(0x40_0204));
                     self.note(0x4d58_0b43, self.rd32(0x41_a044));
                     self.note(0x4d58_0b44, self.rd32(0x41_a018));
+                    // Bring-up probe (one-shot): global bundle CB content around the
+                    // graphics/compute table boundary (0xb197 / 0xb1c0) — did the
+                    // activation's sw_bundle_init populate the compute class area?
+                    static CB_DUMPED: AtomicU32 = AtomicU32::new(0);
+                    if CB_DUMPED.swap(1, Ordering::Relaxed) == 0 {
+                        let cb_phys = if self.legacy_globals[0].1 != 0 {
+                            self.legacy_globals[0].1
+                        } else {
+                            self.bundle_cb_phys
+                        };
+                        self.note(0x4d58_0bc0, (cb_phys >> 12) as u32);
+                        for (i, off) in [
+                            0xb190u64, 0xb198, 0xb1a0, 0xb1a8, 0xb1b0, 0xb1b8, 0xb1c0, 0xb1c8,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let w = self
+                                .pramin_read64_checked(cb_phys + off)
+                                .unwrap_or(u64::MAX);
+                            self.note(0x4d58_0bc1 + 2 * i as u32, w as u32);
+                            self.note(0x4d58_0bc2 + 2 * i as u32, (w >> 32) as u32);
+                        }
+                    }
                     self.note_va_walk(0x4d58_0b80, pdb_phys, 0x1_1801_0000);
                     if let Ok(w) = mmu_v1::walk_va(0x1_1801_0000, 16) {
                         let raw_pde = self.pramin_peek64(pdb_phys + 8 * u64::from(w.pde_index));
