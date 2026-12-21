@@ -102,6 +102,15 @@ fn node_for_minor(minor: u32) -> PathBuf {
     Path::new(DEV_DIR).join(format!("nvidia-rs-rmapi-gpu{minor}"))
 }
 
+/// Name filter for fallback discovery: `nvidia-rs-rmapi-gpu<minor>` with a nonempty
+/// decimal minor, so stale leftovers like `nvidia-rs-rmapi-gpu0.bak` are not selected.
+fn fallback_name_ok(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("nvidia-rs-rmapi-gpu") else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// The RMAPI GPU node to probe: `--node` if given; otherwise the node named by a GPU
 /// proc page's `Device Minor`; otherwise any `/dev/nvidia-rs-rmapi-gpu*` node.
 fn resolve_node(explicit: Option<&str>) -> Option<PathBuf> {
@@ -123,8 +132,14 @@ fn resolve_node(explicit: Option<&str>) -> Option<PathBuf> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.starts_with("nvidia-rs-rmapi-gpu") {
-                found.push(entry.path());
+            if !fallback_name_ok(name) {
+                continue;
+            }
+            // Accept only character devices; fs::metadata follows symlinks, so device
+            // aliases stay eligible while regular-file leftovers do not.
+            match fs::metadata(entry.path()) {
+                Ok(meta) if meta.file_type().is_char_device() => found.push(entry.path()),
+                _ => {}
             }
         }
     }
@@ -310,5 +325,15 @@ mod tests {
             node_for_minor(3),
             PathBuf::from("/dev/nvidia-rs-rmapi-gpu3")
         );
+    }
+
+    #[test]
+    fn fallback_name_requires_a_decimal_minor() {
+        assert!(fallback_name_ok("nvidia-rs-rmapi-gpu0"));
+        assert!(fallback_name_ok("nvidia-rs-rmapi-gpu12"));
+        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpu"));
+        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpu0.bak"));
+        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpu1~"));
+        assert!(!fallback_name_ok("nvidia-rs-rmapi-gpux"));
     }
 }

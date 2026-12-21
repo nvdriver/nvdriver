@@ -43,7 +43,7 @@ at `:3-8`; the C-only ones at `kernel-open/nvidia/rmapi_node.c:681-687`):
 
 | escape | nr | notes |
 |---|---:|---|
-| `RM_CONTROL` | 0x2a | `0x20`-byte top block on the control node (`rmapi_node.c:11059+`); 48-byte class blocks for class controls |
+| `RM_CONTROL` | 0x2a | `0x20`-byte top block on the control node (`rmapi_node.c:11071`, `escape.rs:81`); the nested parameter size is command-specific: command `0x101` takes 40 bytes, other commands their caller-supplied `ctrl_size` up to `0x40000` (`rmapi_node.c:11078-11088`) |
 | `RM_ALLOC` | 0x2b | `0x30` bytes for NVOS64-class allocs (`rmapi_node.rs:8121`); class 0x80 (`NV01_DEVICE_0`) consults `gpu_access` (`rmapi_node.c:11056-11059`) |
 | `RM_ALLOC_OBJECT` / `RM_FREE` | 0x28 / 0x29 | |
 | `RM_ALLOC_MEMORY` / `RM_MAP_MEMORY` / `RM_UNMAP_MEMORY` | 0x27 / 0x4e / 0x4f | |
@@ -59,8 +59,10 @@ at `:3-8`; the C-only ones at `kernel-open/nvidia/rmapi_node.c:681-687`):
 Legacy NVOS-numbered requests are mapped to these stock escape numbers in
 `src/nvidia/kernel/rmapi_node.rs:8120-8125` (e.g. NVOS64 `0x15` → `RM_ALLOC 0x2b`, 48 bytes;
 NVOS02 `0x02` → `RM_ALLOC_MEMORY 0x27`, 56 bytes; NVOS39 `0x27` → `RM_ALLOC_CONTEXT_DMA2
-0x54`, 56 bytes). The largest escape block is the 32-entry `NV_ESC_CARD_INFO` reply (2304
-bytes, `src/nvidia/kernel/rmapi_node.rs:33`).
+0x54`, 56 bytes). The 32-entry `NV_ESC_CARD_INFO` reply (2304 bytes) is the largest
+fixed-size *reply*; the largest block the escape table accepts is `LOCKLESS_DIAGNOSTIC` at
+`0x3c34` bytes (`escape.rs:99`), within the 16384-byte `TOP_MAX`
+(`src/nvidia/kernel/rmapi_node.rs:34`).
 
 ## First open of `/dev/nvidia-rs-rmapi-gpu<N>`
 
