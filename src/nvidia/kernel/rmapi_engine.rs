@@ -5305,6 +5305,8 @@ impl LiveEngine {
                             }
                         }
                     }
+                    // Bring-up probe: PB0 bisect patch (countdown -> sema tail), once.
+                    crate::uvm_node::debug_patch_pb0(self.gpu_id);
                     // Bring-up probe: GPFIFO entry 0 + pushbuffer words, CPU-side.
                     crate::uvm_node::debug_dump_channel(self.gpu_id, false);
                     // PFIFO scheduling surface: the runlist block mask, the three gates a

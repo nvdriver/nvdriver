@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     fn nv_rs_rmapi_debug_token_read(token: u64, page_index: u64, byte_off: u64, out: *mut u64) -> u32;
+    fn nv_rs_rmapi_debug_token_write(token: u64, page_index: u64, byte_off: u64, val: u64) -> u32;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64_for_dev(
@@ -105,12 +106,68 @@ pub(crate) fn record_site0_map(va: u64, token: u64, start_page: u64, length: u64
     SITE0_LEN[slot].store(length, Ordering::Relaxed);
 }
 
+fn debug_token_write(token: u64, page: u64, off: u64, val: u64) -> bool {
+    unsafe { nv_rs_rmapi_debug_token_write(token, page, off, val) == 0 }
+}
+
 fn debug_token_read(token: u64, page: u64, off: u64) -> u64 {
     let mut v = u64::MAX;
     if unsafe { nv_rs_rmapi_debug_token_read(token, page, off, &mut v) } == 0 {
         v
     } else {
         u64::MAX
+    }
+}
+
+/// Bring-up bisect probe: overwrite PB0's countdown block (words 8..168) with the
+/// semaphore tail, once, so FE reaches the release without executing the repeated
+/// 0x12092 method. Self-guarding on the expected header words.
+pub(crate) fn debug_patch_pb0(gpu_id: u32) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let find = |va: u64| -> Option<(u64, u64)> {
+        for slot in 0..16 {
+            let b = SITE0_VA[slot].load(Ordering::Relaxed);
+            let l = SITE0_LEN[slot].load(Ordering::Relaxed);
+            if b != 0 && va >= b && va < b.saturating_add(l) {
+                return Some((
+                    SITE0_TOK[slot].load(Ordering::Relaxed),
+                    SITE0_PAGE[slot].load(Ordering::Relaxed) + (va - b) / 0x1000,
+                ));
+            }
+        }
+        None
+    };
+    let miss = |s: &mut bool| *s = false;
+    let mut retry = false;
+    if let Some((token, page)) = find(0x2_0020_0000) {
+        let w0 = debug_token_read(token, page, 0);
+        let w8 = debug_token_read(token, page, 32);
+        unsafe {
+            crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0b71, w0 as u32);
+            crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0b72, w8 as u32);
+        }
+        if (w0 as u32) == 0x2001_2000 && (w8 as u32) == 0x2001_2092 {
+            debug_token_write(token, page, 32, 0x0000_0002_2004_26c0);
+            debug_token_write(token, page, 40, 0x0000_0001_02a0_fff0);
+            let mut off = 48u64;
+            while off < 696 {
+                debug_token_write(token, page, off, 0);
+                off += 8;
+            }
+            unsafe { crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0b70, 0xbeef) };
+        } else {
+            retry = true;
+        }
+    } else {
+        retry = true;
+    }
+    miss(&mut retry);
+    if retry {
+        DONE.store(false, Ordering::Relaxed);
     }
 }
 
