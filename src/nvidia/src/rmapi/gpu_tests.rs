@@ -7832,7 +7832,25 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
         .is_some_and(|f| f.is_gsp_rm() && !f.is_ga10x()));
     let (st, group) = alloc(&mut node, &who, device, 0xa06c, &zeros);
     assert_eq!(st, 0, "KEPLER_CHANNEL_GROUP_A on a TU116");
-    let (st, _share) = alloc(&mut node, &who, group, 0x9067, &zeros);
+    use super::channel;
+
+    // MULTIPLE_VASPACES has no implicit space. An unknown space and an
+    // impossible SPECIFIED id must report the space failure first.
+    let mut params = [0u8; channel::SHARE_PARAMS];
+    params[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    params[4..8].copy_from_slice(&channel::SHARE_SPECIFIED.to_le_bytes());
+    params[8..].copy_from_slice(&channel::MAX_SUBCONTEXTS.to_le_bytes());
+    assert_eq!(
+        alloc(&mut node, &who, group, 0x9067, &params).0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    let mut vas = [0u8; super::vaspace::PARAMS_BYTES];
+    vas[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    let (st, space) = alloc(&mut node, &who, device, super::vaspace::CLASS_VASPACE, &vas);
+    assert_eq!(st, 0);
+    params[..4].copy_from_slice(&space.to_le_bytes());
+    params[8..].copy_from_slice(&2u32.to_le_bytes());
+    let (st, _share) = alloc(&mut node, &who, group, 0x9067, &params);
     assert_eq!(st, 0, "FERMI_CONTEXT_SHARE_A");
     let (st, channel) = alloc(&mut node, &who, group, 0xc46f, &zeros);
     assert_eq!(st, 0, "TURING_CHANNEL_GPFIFO_A");
