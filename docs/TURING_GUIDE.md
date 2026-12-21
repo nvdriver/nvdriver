@@ -77,7 +77,7 @@ the **same release** that nvdriver boots:
 |---|---|---|
 | Default | `driver_version=580.178.04` | NVIDIA `580.178.04` |
 | Alternative R580 release | `driver_version=580.196.07` | NVIDIA `580.196.07` |
-| Auto | `driver_version=auto` (default) | Matches negotiated clients; pin the release on mixed hosts |
+| Auto | `driver_version=auto` (default) | Matches negotiated clients; loads `580.178.04` firmware when that image is installed, so pin the release explicitly to match `580.196.07` userspace or on mixed hosts |
 
 A release mismatch does not necessarily stop CUDA, but it can leave cross-version telemetry noise and
 rejected optional-query controls. On a TU102 VFIO guest with **620.73.04 userspace against nvdriver's
@@ -87,6 +87,11 @@ requested power limit) and the kernel logged six rejected RM controls (a mix of 
 Argument` count was 0 and persistence mode, the power limit and NVML fan control worked. Treat mismatched
 userspace as a likely or contributing cause of such telemetry errors rather than the only possible one.
 `./install.sh` warns when the installed userspace version differs from a configured `driver_version` (#1473).
+
+Do not rely on `driver_version=auto` to fix a release mismatch. With both R580 firmware images installed,
+`auto` selects `580.178.04` firmware even when the host's userspace is `580.196.07`, and client
+negotiation does not change the booted release; pin `driver_version` to the installed userspace release
+instead.
 
 On hosts with mixed userspace versions, pin `driver_version` explicitly instead of relying on `auto`; a
 620-series `nvidia-smi` opening the card can change the reported version for a later 580-series CUDA process
@@ -384,7 +389,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
 | Symptom | Likely cause and fix |
 |---|---|
 | `nvidia-smi`: `No devices found`, or first open fails with `-ENOENT` for `gsp_tu10x.bin` | The chosen release's `gsp_tu10x.bin` is missing or in the wrong version directory. Install `/lib/firmware/nvidia/<release>/gsp_tu10x.bin` (or the retained `nvdriver/<release>/` store) for the release selected by `driver_version`. Do not rename a different release's file into the directory. |
-| `nvidia-smi -q` shows `Invalid Argument` for temperature/power/fan/clocks, summary shows `ERR!` for power, and `dmesg` has lines like `rt RM_CONTROL cmd=0x2080014b status=0x57` | **Likely/contributing cause: userspace/GSP-RM release mismatch** (cross-version replies also include `NOT_SUPPORTED`/`OBJECT_NOT_FOUND`). Install NVIDIA userspace for the same release as the booted GSP-RM (`580.178.04` or `580.196.07`) and pin `driver_version`, or set `driver_version=auto` on a single-version host. |
+| `nvidia-smi -q` shows `Invalid Argument` for temperature/power/fan/clocks, summary shows `ERR!` for power, and `dmesg` has lines like `rt RM_CONTROL cmd=0x2080014b status=0x57` | **Likely/contributing cause: userspace/GSP-RM release mismatch** (cross-version replies also include `NOT_SUPPORTED`/`OBJECT_NOT_FOUND`). Install NVIDIA userspace for the same release as the booted GSP-RM (`580.178.04` or `580.196.07`) and pin `driver_version` to that release. Do not rely on `driver_version=auto` for this fix: with both R580 firmware images installed it selects `580.178.04`, and client negotiation does not change the booted release. |
 | `cuInit` returns 999 while `nvidia-smi` works, especially as root in a VFIO guest | CUDA's UVM sysfs probe could not find `/sys/module/nvidia_uvm/initstate`. Load `nvidia_rs` with `uvm_sysfs_compat=1` (when it owns major 195), or run the workload through `tools/rmapi_namespace_launcher.py` per [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | `Failed to initialize NVML: GPU access blocked by the operating system` | The NVIDIA userspace library did not see `/sys/module/nvidia/initstate == "live"`, usually because `nvidia_rs` does not own `/dev/nvidia*` or stock `nvidia` reloaded. Follow the namespace-launcher / modprobe steps in [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | Manual `insmod nvidia_rs.ko` fails with `File exists`, or your parameters were ignored | A `/dev/nvidia*` open auto-modprobed `nvidia_rs` with default options (after `install.sh` wrote the char-major alias). Stop holders, use `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF`, check `/sys/module/nvidia_rs/parameters/`, or temporarily add `install nvidia_rs /bin/false` to modprobe.d for manual loads. |
