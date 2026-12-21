@@ -4732,12 +4732,12 @@ impl LiveEngine {
     ) -> bool {
         let pci = self.pci;
         let chid = self.num_channels.saturating_sub(1).min(0xfff);
-        let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
-        self.flush_bus();
-        // Bring-up probe: same test channel binding the COMPUTE class 0xb1c0 —
-        // libcuda's cuCtxCreate channels are compute; if this stalls while the
-        // graphics run passes, compute-class handling is the blocker.
+        // Bring-up probe order (Dec 22): COMPUTE first — the second-graphics control
+        // failed with an unrelated 0x56/step-0 error, so run the compute class on the
+        // virgin FE to discriminate 'compute class fails' from 'second run fails'.
         let compute = nv_rs_core::gpu::test_channel_gm200::run_class(self, chid, golden, 0xb1c0);
+        self.flush_bus();
+        let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
         self.flush_bus();
         let compute_words = [
             compute.status.0,
@@ -4757,21 +4757,7 @@ impl LiveEngine {
         {
             unsafe { nv_rs_bringup_note(pci, NOTE_TEST_CHANNEL + 0x1000 + i as u32, w) };
         }
-        // Control: a SECOND graphics run. If this also fails at step 3, the compute
-        // failure is 'second run in a boot' (FE/ctx state not reset), not the class.
-        let second = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
-        self.flush_bus();
-        for (i, &w) in [
-            second.status.0,
-            second.step,
-            second.gr_sem,
-            second.host_sem,
-        ]
-        .iter()
-        .enumerate()
-        {
-            unsafe { nv_rs_bringup_note(pci, NOTE_TEST_CHANNEL + 0x1300 + i as u32, w) };
-        }
+
         // Bring-up probe: FECS ctxsw state right after the compute-class run —
         // the ctxsw log (0x409c18) should name the failure (graphics.md:427).
         for (i, reg) in [
