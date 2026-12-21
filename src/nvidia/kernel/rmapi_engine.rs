@@ -11247,6 +11247,11 @@ pub(crate) fn pci_write32_checked(pci: *mut c_void, offset: u64, val: u32) -> Re
 /// the register reads: the request is rejected when a completed worker update (or a new
 /// runtime session) supersedes the snapshot, so a payload cannot restore an older value
 /// for another peer's slot.
+/// `0x100ec0` bits `23:16` carry the NVLink peer mask that the parked runtime worker
+/// derives from `HSHUB_CONFIG0` and writes alongside the HSHUB/FBHUB LTCS words.
+const HSHUB_PEER_MASK_REG: u32 = 0x0010_0ec0;
+const HSHUB_PEER_MASK_BITS: u32 = 0x00ff_0000;
+
 #[derive(Clone, Copy)]
 struct HshubSnapshot {
     seq: u32,
@@ -11256,6 +11261,7 @@ struct HshubSnapshot {
     c6: u32,
     ltcs: u32,
     ltcs2: u32,
+    ec0: u32,
 }
 
 /// Checked BAR0 read that also rejects the all-ones and PRI-error sentinels a failed PCIe
@@ -11277,6 +11283,7 @@ fn read_hshub_snapshot(eng: &LiveEngine) -> Option<HshubSnapshot> {
         c6: hshub_read32_checked(eng, nvl::HSHUB_CONFIG6)?,
         ltcs: hshub_read32_checked(eng, nvl::FBHUB_NUM_ACTIVE_LTCS)?,
         ltcs2: hshub_read32_checked(eng, nvl::FBHUB_NUM_ACTIVE_LTCS2)?,
+        ec0: hshub_read32_checked(eng, HSHUB_PEER_MASK_REG)?,
     })
 }
 
@@ -11310,6 +11317,7 @@ fn hshub_route_config(
         let shift = u32::from(peer_id - 4) * 8;
         out.c2 = (out.c2 & !(0xffu32 << shift)) | (mask << shift);
     }
+    out.ec0 = (out.ec0 & !HSHUB_PEER_MASK_BITS) | ((!out.c0) & HSHUB_PEER_MASK_BITS);
     out
 }
 
@@ -11355,6 +11363,8 @@ fn hshub_route_confirmed(
 
 fn write_hshub_direct_checked(eng: &LiveEngine, target: &HshubSnapshot) -> Option<()> {
     use nv_rs_core::gpu::nvlink_gv100 as nvl;
+    eng.pci_write32_checked(u64::from(nvl::HSHUB_CONFIG6), target.c6)
+        .ok()?;
     eng.pci_write32_checked(u64::from(nvl::HSHUB_CONFIG0), target.c0)
         .ok()?;
     eng.pci_write32_checked(u64::from(nvl::HSHUB_CONFIG1), target.c1)
@@ -11367,6 +11377,12 @@ fn write_hshub_direct_checked(eng: &LiveEngine, target: &HshubSnapshot) -> Optio
         .ok()?;
     eng.pci_write32_checked(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS2), target.ltcs2)
         .ok()?;
+    let cur_ec0 = hshub_read32_checked(eng, HSHUB_PEER_MASK_REG)?;
+    eng.pci_write32_checked(
+        u64::from(HSHUB_PEER_MASK_REG),
+        (cur_ec0 & !HSHUB_PEER_MASK_BITS) | (target.ec0 & HSHUB_PEER_MASK_BITS),
+    )
+    .ok()?;
     Some(())
 }
 
@@ -11487,8 +11503,10 @@ fn program_hshub_route(
 }
 
 /// Best-effort rollback of one endpoint to its checked snapshot after a partial pair setup.
-/// Returns false when the rollback could not be confirmed and the caller must retain route
-/// cleanup state instead of racing an unfenced runtime update or overwriting a newer one.
+/// Returns true only when the restored state (including the runtime worker's `0x100ec0`
+/// peer-mask bits) reads back matching the snapshot; returns false when the rollback could
+/// not be confirmed and the caller must retain route cleanup state instead of racing an
+/// unfenced runtime update or overwriting a newer one.
 fn restore_hshub_snapshot(eng: &LiveEngine, snapshot: &HshubSnapshot) -> bool {
     let rc = runtime_request_hshub_update(
         eng.pci,
@@ -11499,12 +11517,36 @@ fn restore_hshub_snapshot(eng: &LiveEngine, snapshot: &HshubSnapshot) -> bool {
         snapshot.seq,
     );
     if rc == 0 {
-        return true;
+        return hshub_snapshot_restored(eng, snapshot);
     }
     if rc == RUNTIME_HSHUB_RC_STALE_SNAPSHOT || runtime_hshub_fence_blocks_direct(rc) {
         return false;
     }
-    write_hshub_direct_checked(eng, snapshot).is_some()
+    write_hshub_direct_checked(eng, snapshot).is_some() && hshub_snapshot_restored(eng, snapshot)
+}
+
+/// Reads back the HSHUB/FBHUB routing state and returns true only when every word matches
+/// the snapshot that was meant to be restored.
+fn hshub_snapshot_restored(eng: &LiveEngine, want: &HshubSnapshot) -> bool {
+    use nv_rs_core::gpu::nvlink_gv100 as nvl;
+    let Some(got) = read_hshub_snapshot(eng) else {
+        return false;
+    };
+    let Some(hshub_ltcs) = hshub_read32_checked(eng, nvl::HSHUB_NUM_ACTIVE_LTCS) else {
+        return false;
+    };
+    let Some(hshub_ltcs2) = hshub_read32_checked(eng, nvl::HSHUB_NUM_ACTIVE_LTCS2) else {
+        return false;
+    };
+    got.c0 == want.c0
+        && got.c1 == want.c1
+        && got.c2 == want.c2
+        && got.c6 == want.c6
+        && got.ltcs == want.ltcs
+        && got.ltcs2 == want.ltcs2
+        && hshub_ltcs == want.ltcs
+        && hshub_ltcs2 == want.ltcs2
+        && (got.ec0 & HSHUB_PEER_MASK_BITS) == (want.ec0 & HSHUB_PEER_MASK_BITS)
 }
 
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
@@ -15398,6 +15440,7 @@ mod tests {
                         | 0x001f_bc24
                         | 0x0010_0800
                         | 0x0010_0804
+                        | 0x0010_0ec0
                 )
             {
                 self.plain_regs.insert(offset, val);
@@ -27324,6 +27367,7 @@ mod tests {
                 (0x001f_bc24, 0x000f_0010),
                 (0x0010_0800, 0x000f_0010),
                 (0x0010_0804, 0x000f_0010),
+                (0x0010_0ec0, 0x000f_0000),
             ] {
                 m.plain_regs.insert(reg, val);
             }
@@ -27809,6 +27853,133 @@ mod tests {
             assert_eq!(c0 & (1 << 16), 1 << 16);
             assert_eq!(c1 & 0xff, 0);
         });
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_pcie_orphan_retirement_clears_mailbox_slot() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 121, 122);
+        // Endpoint 121 keeps a PCIe peer record whose other endpoint has no reciprocal
+        // record (it deactivated and cleared its own slots).
+        pool.engines[0].p2p_peers[5] = P2pPeerSlot {
+            remote_gpu_id: 122,
+            remote_peer_id: 5,
+            refcount: 1,
+            is_nvlink: false,
+            generation: 1,
+        };
+        mock.with(|m| m.reg_writes.clear());
+        assert_eq!(
+            pool.setup_p2p_mailbox(121, 0x1000, 0x2000, 122, 0x3000, 0x4000),
+            Some((4, 4, 1))
+        );
+        assert_eq!(pool.engines[0].p2p_peers[5].remote_gpu_id, 0);
+        mock.with(|m| {
+            let off = 5u64 * 0x40;
+            for reg in [
+                0x13_9048u64, 0x13_904c, 0x13_9050, 0x13_9054, 0x13_9058, 0x13_905c,
+                0x13_92fc, 0x13_9300,
+            ] {
+                assert!(
+                    m.reg_writes.contains(&(reg + off, 0)),
+                    "orphan PCIe slot register {:#x} must be cleared",
+                    reg + off
+                );
+            }
+            assert!(m.reg_writes.contains(&(0x13_9064 + off, 0x7_ffff)));
+        });
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_restore_hshub_snapshot_verifies_readback_and_peer_mask() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let pool = hshub_pool(&mock, 131, 132);
+        let snapshot = read_hshub_snapshot(&pool.engines[0]).unwrap();
+
+        // Simulate a runtime-worker update that changed every HSHUB word and the
+        // `0x100ec0` peer mask while keeping unrelated bits in that register.
+        mock.with(|m| {
+            m.plain_regs.insert(0x001f_bc00, 0xffe0_0000);
+            m.plain_regs.insert(0x001f_bc04, 0x2804_0210);
+            m.plain_regs.insert(0x001f_bc08, 0x0000_003f);
+            m.plain_regs.insert(0x001f_bc18, 0x1234_5678);
+            m.plain_regs.insert(0x001f_bc20, 0x001f_0010);
+            m.plain_regs.insert(0x001f_bc24, 0x001e_0020);
+            m.plain_regs.insert(0x0010_0800, 0x001f_0010);
+            m.plain_regs.insert(0x0010_0ec0, 0x1234_0000);
+        });
+        // Direct-MMIO fallback must restore every word, including the peer mask.
+        assert!(restore_hshub_snapshot(&pool.engines[0], &snapshot));
+        mock.with(|m| {
+            assert_eq!(*m.plain_regs.get(&0x001f_bc00).unwrap(), snapshot.c0);
+            assert_eq!(*m.plain_regs.get(&0x001f_bc04).unwrap(), snapshot.c1);
+            assert_eq!(*m.plain_regs.get(&0x001f_bc08).unwrap(), snapshot.c2);
+            assert_eq!(*m.plain_regs.get(&0x001f_bc18).unwrap(), snapshot.c6);
+            assert_eq!(*m.plain_regs.get(&0x001f_bc20).unwrap(), snapshot.ltcs);
+            assert_eq!(*m.plain_regs.get(&0x001f_bc24).unwrap(), snapshot.ltcs2);
+            let ec0 = *m.plain_regs.get(&0x0010_0ec0).unwrap();
+            assert_eq!(ec0 & 0xff00_ffff, 0x1200_0000, "unrelated ec0 bits preserved");
+            assert_eq!(
+                ec0 & HSHUB_PEER_MASK_BITS,
+                snapshot.ec0 & HSHUB_PEER_MASK_BITS,
+                "rollback must restore the 0x100ec0 peer mask"
+            );
+        });
+
+        // A mismatched CONFIG0 readback must report failure so cleanup debt is retained.
+        mock.with(|m| {
+            m.read_seq
+                .entry(0x001f_bc00)
+                .or_default()
+                .push_back(snapshot.c0 ^ (1 << 20));
+        });
+        assert!(!restore_hshub_snapshot(&pool.engines[0], &snapshot));
+        mock.with(|m| m.read_seq.clear());
+
+        // A mismatched `0x100ec0` peer-mask readback must also report failure. The direct
+        // write reads the register once (to preserve unrelated bits); the readback sees a
+        // different peer mask.
+        mock.with(|m| {
+            let q = m.read_seq.entry(0x0010_0ec0).or_default();
+            q.push_back(*m.plain_regs.get(&0x0010_0ec0).unwrap());
+            q.push_back(0x0000_0000);
+        });
+        assert!(!restore_hshub_snapshot(&pool.engines[0], &snapshot));
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_restore_hshub_snapshot_runtime_success_requires_readback() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(0));
+        let pool = hshub_pool(&mock, 133, 134);
+        let snapshot = read_hshub_snapshot(&pool.engines[0]).unwrap();
+
+        // RPC success with matching hardware readback reports restoration success.
+        assert!(restore_hshub_snapshot(&pool.engines[0], &snapshot));
+
+        // RPC success alone is not enough: a mismatched register readback must fail.
+        mock.with(|m| {
+            let c0 = m.plain_regs.get_mut(&0x001f_bc00).unwrap();
+            *c0 ^= 1 << 20;
+        });
+        assert!(!restore_hshub_snapshot(&pool.engines[0], &snapshot));
+
+        // Restore CONFIG0 and make only the `0x100ec0` peer mask differ.
+        mock.with(|m| {
+            let c0 = m.plain_regs.get_mut(&0x001f_bc00).unwrap();
+            *c0 ^= 1 << 20;
+            let ec0 = m.plain_regs.get_mut(&0x0010_0ec0).unwrap();
+            *ec0 ^= 1 << 16;
+        });
+        assert!(!restore_hshub_snapshot(&pool.engines[0], &snapshot));
         set_mock_runtime_hshub_update(None);
     }
 

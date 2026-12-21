@@ -1779,6 +1779,39 @@ pub(crate) unsafe fn nvlink_link_count(_gpu_a: u32, _gpu_b: u32) -> u32 {
     0
 }
 
+/// Captures the P2P capability snapshot for `gpu_a`/`gpu_b` under the RMAPI node mutex:
+/// `(min_active_nvlink_links, pcie_p2p_allowed, peer_ids)`. Caller may hold
+/// `nv_rs_rm_api_lock` (lock order is rm_api_lock -> node mutex). Blocks for the node
+/// mutex rather than returning `BUSY_RETRY`: stock UVM's `get_parent_p2p_caps()` callers
+/// (peer enable and `add_gpu` NVLink discovery) treat any non-OK status as a setup
+/// failure, not a retryable condition.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn p2p_caps_snapshot(
+    gpu_a: u32,
+    gpu_b: u32,
+) -> (u32, bool, Option<(u8, u8)>) {
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        let nvl_ab = nvlink_link_count(gpu_a, gpu_b);
+        let nvl_ba = nvlink_link_count(gpu_b, gpu_a);
+        let nvl = if nvl_ab > 0 && nvl_ba > 0 {
+            nvl_ab.min(nvl_ba)
+        } else {
+            0
+        };
+        let ok = pcie_p2p_allowed(gpu_a, gpu_b);
+        (nvl, ok, p2p_peer_ids(gpu_a, gpu_b))
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn p2p_caps_snapshot(
+    _gpu_a: u32,
+    _gpu_b: u32,
+) -> (u32, bool, Option<(u8, u8)>) {
+    (0, false, None)
+}
+
 /// Programs (or increments refcount on) the bidirectional GV100 hardware PCIe P2P Mailbox
 /// between `gpu_a` and `gpu_b`, returning `(peer_a_to_b, peer_b_to_a, generation)`.
 #[cfg(not(nv_rs_edu_guest))]
