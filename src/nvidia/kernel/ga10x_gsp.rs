@@ -763,6 +763,11 @@ pub(crate) struct RcNotify {
     /// TSG scope: the highest `alloc_seq` a member may have, the last channel allocated before the record was queued
     /// (`u64::MAX` until a channel is allocated after it).
     pub tsg_limit: u64,
+    /// TSG scope: the lowest `alloc_seq` of a member freed (or retired on the host) without notifier backing while
+    /// the record waited, one the record had not passed yet; 0 for none ([`Ga10xGsp::gate_rc_notify`]). Stock handled
+    /// the record with that member still there, and its writer stopped at it with `NV_ERR_OBJECT_NOT_FOUND`: the walk
+    /// stops there.
+    pub tsg_gate: u64,
     /// `partitionAttributionId`, the `info16` of `NV2080_NOTIFIERS_RC_ERROR`.
     pub partition: u16,
     /// The record has `rcChannelInfoType`: the release's handler is the 615.71.09 one (CPU-RM writes the PF channel's
@@ -779,10 +784,9 @@ pub(crate) struct RcNotify {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct GoneChannel {
     pub client: u32,
-    /// Its TSG handle, 0 without one: a TSG-scope record still reaches the surviving members.
+    /// Its TSG handle, 0 without one: a TSG-scope record still reaches the surviving members (where the walk stops
+    /// is [`RcNotify::tsg_gate`]).
     pub tsg: u32,
-    /// Its `alloc_seq`: its place in the TSG's member order.
-    pub seq: u64,
     /// Slot 0 of its error notifier had backing: `krcErrorSetNotifier` would have written it rather than stopping
     /// with `NV_ERR_OBJECT_NOT_FOUND`.
     pub backed: bool,
@@ -2834,6 +2838,7 @@ impl Ga10xGsp {
                     handler_615: rc.channel_info_type.is_some(),
                     tsg_done: 0,
                     tsg_limit: u64::MAX,
+                    tsg_gate: 0,
                     channel_gone: false,
                     gone: GoneChannel::default(),
                 });
@@ -3023,6 +3028,38 @@ impl Ga10xGsp {
             .as_slice()
             .get(self.rc_notify_head)
             .copied()
+    }
+
+    /// How many RCs wait, the head ([`Self::peek_rc_notify`]) first.
+    pub(crate) fn rc_notify_waiting(&self) -> usize {
+        self.rc_notify.0.len().saturating_sub(self.rc_notify_head)
+    }
+
+    /// The waiting RC `k` places after the head.
+    pub(crate) fn rc_notify_at(&self, k: usize) -> Option<RcNotify> {
+        let i = self.rc_notify_head.checked_add(k)?;
+        self.rc_notify.0.as_slice().get(i).copied()
+    }
+
+    /// A member of the TSG the waiting RC `k` places after the head reaches, with `alloc_seq` `seq` and no notifier
+    /// backing, is freed or retired on the host: where the record had not passed it yet, its walk stops there
+    /// ([`RcNotify::tsg_gate`]; the lowest such member, since the walk stops at the first).
+    pub(crate) fn gate_rc_notify(&mut self, k: usize, seq: u64) {
+        let Some(i) = self.rc_notify_head.checked_add(k) else {
+            return;
+        };
+        if let Some(rc) = self.rc_notify.0.as_mut_slice().get_mut(i)
+            && seq > rc.tsg_done
+            && seq <= rc.tsg_limit
+            && (rc.tsg_gate == 0 || seq < rc.tsg_gate)
+        {
+            rc.tsg_gate = seq;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push_rc_notify(&mut self, rc: RcNotify) {
+        self.push_rc_notify(rc);
     }
 
     /// A pass found the head of the RC queue busy at `now_ns`: whether the Xid lines still wait ([`RcXidHold::busy`]).
@@ -7121,7 +7158,7 @@ fn rc_notify_of_a_freed_channel_keeps_its_records_without_a_channel() {
     });
     // a VF's record with the same ChID is the VF's channel's
     gsp.push_rc_notify(RcNotify { gfid: 1, ..by_chid(4) });
-    let a = GoneChannel { client: 0xc1d0_0001, tsg: 0xa06c_0001, seq: 7, backed: true };
+    let a = GoneChannel { client: 0xc1d0_0001, tsg: 0xa06c_0001, backed: true };
     let b = GoneChannel { client: 0xc1d0_0002, ..GoneChannel::default() };
     gsp.release_rc_notify(4, 0x7_0000_9000, a);
     gsp.release_rc_notify(5, 0x7_0000_4000, b);

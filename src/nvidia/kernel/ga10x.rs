@@ -2142,6 +2142,35 @@ impl Ga10xGpu {
         }
     }
 
+    /// How many RCs wait (`Ga10xGsp::rc_notify_waiting`); 0 without GSP-RM state.
+    pub(crate) fn rc_notify_waiting(&self) -> usize {
+        if self.gsp.is_null() {
+            0
+        } else {
+            // SAFETY: as in `peek_rc_notify`.
+            unsafe { (*self.gsp).rc_notify_waiting() }
+        }
+    }
+
+    /// The waiting RC `k` places after the head (`Ga10xGsp::rc_notify_at`).
+    pub(crate) fn rc_notify_at(&self, k: usize) -> Option<crate::ga10x_gsp::RcNotify> {
+        if self.gsp.is_null() {
+            None
+        } else {
+            // SAFETY: as in `peek_rc_notify`.
+            unsafe { (*self.gsp).rc_notify_at(k) }
+        }
+    }
+
+    /// The walk of the waiting RC `k` places after the head stops at the TSG member with `alloc_seq` `seq`
+    /// (`Ga10xGsp::gate_rc_notify`).
+    pub(crate) fn gate_rc_notify(&mut self, k: usize, seq: u64) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).gate_rc_notify(k, seq) };
+        }
+    }
+
     /// A new channel takes `chid` and instance block `inst`: the RCs still queued for them are dropped
     /// ([`crate::ga10x_gsp::Ga10xGsp::purge_rc_notify`]).
     pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
