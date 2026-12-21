@@ -515,6 +515,23 @@ impl InstanceTable {
         Some(out)
     }
 
+    /// `uvm_parent_gpu_remove_user_channel` for one registration (uvm_gpu.c:3944-3959 removes that
+    /// `uvm_user_channel_t`): the channel `token` registered in the GPU VA space `va_space` leaves.
+    /// An entry of the same token in another GPU VA space (RM freed the channel, and a newer
+    /// registration entered the reused handles and replaced this one's entry) stays. Its entry
+    /// and whether it ran on GR, `None` when the registration has none.
+    pub fn remove_registration(
+        &mut self,
+        token: u64,
+        va_space: u64,
+    ) -> Option<(InstanceEntry, bool)> {
+        let i = (0..self.len as usize)
+            .find(|&i| self.tokens[i] == token && self.entries[i].va_space == va_space)?;
+        let out = (self.entries[i], self.gr[i]);
+        self.swap_remove(i);
+        Some(out)
+    }
+
     /// Every entry of the GPU VA space whose page tree is rooted at `pdb` leaves (a tree destroyed with channels still
     /// entered); how many, and whether one of them ran on GR.
     pub fn remove_pdb(&mut self, pdb: u64) -> (u32, bool) {

@@ -2579,6 +2579,14 @@ fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
         .find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
 }
 
+/// The live page tree named `token`, whatever its hold: also one that no longer takes new mappings.
+fn find_held_tree(token: u64) -> Option<&'static SysmemPageTree> {
+    // SAFETY: as in `find_tree`: the caller is a UVM ioctl holding `nv_rs_uvm_lock`, which every user of `PAGE_TREES`
+    // holds, and it only reads the tree it finds before any tree is changed.
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees.iter().find(|t| t.active && t.token == token)
+}
+
 fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     trees
@@ -4046,12 +4054,18 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
+        // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs), and it
+        // must run in the RM VA space the GPU VA space was registered with (nvGpuOpsVerifyChannel)
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
+        if let Some(st) = crate::gsp_route::ga10x_retain_into(
+            channel.client,
+            channel.object,
+            find_tree(gpu_va_space).map(|tree| (tree.gpu_id, tree.rm_space_id)),
+            out,
+        ) {
             // the fault handler's instance table learns it only once the registration is admitted
             // (`add_user_channel`)
-            return Ok(status::OK);
+            return Ok(NvStatus(st));
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
@@ -4200,8 +4214,12 @@ impl Backend for KernelUvmBackend {
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
     }
 
-    fn remove_user_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
-        r620_table::released(channel);
+    fn remove_user_channel(&mut self, gpu_va_space: u64, channel: u64) -> Result<(), Unavailable> {
+        // the entry `add_user_channel` made under this GPU VA space's name, also while its tree is held; a tree already
+        // gone took its entries (`va_space_gone`)
+        if let Some(tree) = find_held_tree(gpu_va_space) {
+            r620_table::released(tree.gpu_id, tree.va_space_key(), channel);
+        }
         Ok(())
     }
 
@@ -5301,8 +5319,8 @@ mod r620_table {
             crate::uvm_r620::channel_retained(g, client, object, va_space);
         }
     }
-    pub(super) fn released(token: u64) {
-        crate::uvm_r620::channel_released(token);
+    pub(super) fn released(gpu_id: u32, va_space: u64, token: u64) {
+        crate::uvm_r620::channel_released(gpu_id, va_space, token);
     }
     pub(super) fn va_space_gone(gpu_id: u32, va_space: u64) {
         crate::uvm_r620::va_space_gone(gpu_id, va_space);
@@ -5312,7 +5330,7 @@ mod r620_table {
 #[cfg(nv_rs_edu_guest)]
 mod r620_table {
     pub(super) fn retained(_: u32, _: u32, _: u32, _: u64) {}
-    pub(super) fn released(_: u64) {}
+    pub(super) fn released(_: u32, _: u64, _: u64) {}
     pub(super) fn va_space_gone(_: u32, _: u64) {}
 }
 

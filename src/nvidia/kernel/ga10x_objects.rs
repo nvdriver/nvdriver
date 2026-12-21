@@ -3205,6 +3205,12 @@ pub(crate) fn channel_info(
     Some((runlist, t as u32, k))
 }
 
+/// The VA space handle `client`'s channel `handle` is bound to (`Chan::vas`: a `FERMI_VASPACE_A`, a `Device` standing
+/// for its default VA space, or `0` for its device's default), `None` when the channel is not on `g`.
+pub(crate) fn chan_vas(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u32> {
+    g.objs.chan(client, handle).map(|c| g.objs.chan[c].vas)
+}
+
 /// UVM_REGISTER_CHANNEL: the channel as UVM's fault handler keys it (`nvGpuOpsRetainChannel` and its helpers,
 /// nv_gpu_ops.c:10179-10346 of 615.71.09): its instance block (in video memory), runlist and group, ChID. In a
 /// subcontext only a GR channel allocated with a context share of its own TSG (`nvGpuOpsGetChannelSubctxInfo`,

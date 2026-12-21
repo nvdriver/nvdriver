@@ -220,6 +220,29 @@ pub struct ChannelInfo {
     pub resource_count: usize,
 }
 
+/// `nvGpuOpsVerifyChannel` (nv_gpu_ops.c:10034-10093, the same in 580.178.04 through 621.73.03)
+/// in the retain of a channel for UVM_REGISTER_CHANNEL: the channel must run in the RM VA space
+/// its GPU VA space was registered with (`pKernelChannel->pVAS != pVAS`, :10070), since that
+/// GPU VA space's page tree is what the fault handler names for the channel.
+///
+/// `registered` is the GPU VA space's GPU and RM VA-space identity, `None` when no page tree
+/// carries its name (`vaspaceGetByHandleOrDeviceDefault` fails first, :10054-10059). `channel`
+/// is the channel's GPU and the identity of the RM VA space it runs in, `0` when it has none.
+/// A mismatch is `NV_ERR_OTHER_DEVICE_FOUND` when the two are on different GPUs (:10072-10076),
+/// else `NV_ERR_INVALID_CHANNEL` (:10078).
+pub fn verify_channel_va_space(registered: Option<(u32, u64)>, channel: (u32, u64)) -> NvStatus {
+    let Some((gpu, space)) = registered else {
+        return status::OBJECT_NOT_FOUND;
+    };
+    if space != 0 && channel.1 == space {
+        status::OK
+    } else if channel.0 != gpu {
+        status::OTHER_DEVICE_FOUND
+    } else {
+        status::INVALID_CHANNEL
+    }
+}
+
 /// GPU protection of a UVM-owned mapping (`uvm_prot_t` values the pool uses).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protection {
@@ -548,10 +571,17 @@ pub trait Backend {
         Ok(())
     }
     /// `uvm_parent_gpu_remove_user_channel` (uvm_user_channel.c:815-819): the channel that
-    /// `add_user_channel` entered leaves the fault handler's instance table, before its
-    /// `release_channel`. Only a channel this registration entered: a refused one never removes
-    /// the entry of the channel already registered under the same handles.
-    fn remove_user_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+    /// `add_user_channel` entered in `gpu_va_space` leaves the fault handler's instance table,
+    /// before its `release_channel`. Only a channel this registration entered: a refused one
+    /// never removes the entry of the channel already registered under the same handles. Stock
+    /// removes that `uvm_user_channel_t` itself (uvm_gpu.c:3944-3959), so the entry named is the
+    /// one of this registration's GPU VA space, never another registration of the same RM
+    /// handles (a handle RM freed and reused) in another GPU VA space.
+    fn remove_user_channel(
+        &mut self,
+        _gpu_va_space: u64,
+        _channel: u64,
+    ) -> Result<(), Unavailable> {
         Ok(())
     }
     /// `bind_channel_resources` (`BindChannelResources` with one (resource id, VA) pair per
@@ -2886,7 +2916,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // Error paths: the instance table entry this attempt made, the range references taken
         // above and the retained channel.
         if added {
-            backend.remove_user_channel(info.token)?;
+            backend.remove_user_channel(token, info.token)?;
         }
         self.release_channel_ranges(backend, &channel)?;
         backend.release_channel(info.token)?;
@@ -3072,7 +3102,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if keep {
             return Ok(());
         }
-        backend.remove_user_channel(token)?;
+        // a registered channel's GPU VA space outlives it (`remove_gpu_va_space` detaches with
+        // `keep`)
+        if let Some(va_token) = self.gpu_va_space(gpu) {
+            backend.remove_user_channel(va_token, token)?;
+        }
         backend.release_channel(token)
     }
 

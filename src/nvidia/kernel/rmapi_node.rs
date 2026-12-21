@@ -4664,6 +4664,15 @@ pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
     unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.space_id_of(client, handle))
 }
 
+/// The RM VA-space identity `client`'s channel `channel` runs in: that of its bound VA space handle `vas` (a
+/// `FERMI_VASPACE_A`, or a `Device` standing for its default VA space), else its device's default VA space
+/// (`kchannelConstruct` takes the device default when the channel names none); `0` when RM knows none.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_rm_channel_space_id(client: u32, vas: u32, channel: u32) -> u64 {
+    unsafe { RMAPI_NODE_PTR.as_ref() }
+        .map_or(0, |node| node.classes.resolve_space_id(client, vas, vas, channel))
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_root_in_use(space_id: u64, gpu_id: u32, root: u64, sysmem: bool) -> bool {
     unsafe { RMAPI_NODE_PTR.as_ref() }

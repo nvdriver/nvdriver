@@ -364,6 +364,25 @@ fn the_instance_table_keys_by_token_and_instance() {
     assert!(t.entries().is_empty());
 }
 
+/// A UVM detach removes its own registration's entry only: after RM freed the channel and a registration in
+/// another GPU VA space entered the reused token (replacing the old entry), the old registration's removal leaves
+/// the newer entry, and the newer registration's own removal takes it.
+#[test]
+fn a_registration_removes_only_its_own_entry() {
+    let mut t = Box::<InstanceTable>::default();
+    assert!(t.insert(1, entry(0x10_0000, 0xa000), true));
+    // the reused token registered in the GPU VA space 0xb000
+    assert!(t.insert(1, entry(0x11_0000, 0xb000), false));
+    assert_eq!(t.remove_registration(1, 0xa000), None);
+    assert_eq!(t.entries(), [entry(0x11_0000, 0xb000)]);
+    assert_eq!(t.remove_registration(2, 0xb000), None);
+    assert_eq!(
+        t.remove_registration(1, 0xb000),
+        Some((entry(0x11_0000, 0xb000), false))
+    );
+    assert!(t.entries().is_empty());
+}
+
 /// Managed S4a fix 1: the kill flag lives and dies with its entry (`kill_channel.scheduled`), `holds` is the kill
 /// work's identity check, and an RM client's free drops every channel of that client.
 #[test]

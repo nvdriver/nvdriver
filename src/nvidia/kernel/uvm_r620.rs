@@ -546,15 +546,32 @@ pub(crate) fn channel_retained(g: &mut Ga10xGpu, client: u32, object: u32, va_sp
     }
 }
 
-/// UVM released the channel `token` (`uvm_user_channel_detach` and its deferred free): out of every GPU's table.
+/// UVM released its registration of the channel `token` in the GPU VA space named `va_space` on the GPU `gpu_id`
+/// (`uvm_user_channel_detach` and its deferred free): that registration's entry leaves the GPU's table
+/// (`uvm_parent_gpu_remove_user_channel` removes that `uvm_user_channel_t`, uvm_gpu.c:3944-3959), not an entry a newer
+/// registration made for the same RM handles in another GPU VA space; for a GR channel the replayable buffer is
+/// flushed then (`uvm_gpu_replayable_buffer_flush` in `uvm_deferred_free_object_channel`, uvm_va_space.c:2056-2061).
 #[inline(never)]
-pub(crate) fn channel_released(token: u64) {
-    crate::ga10x::each_active(|g| channel_gone(g, token));
+pub(crate) fn channel_released(gpu_id: u32, va_space: u64, token: u64) {
+    let Some(g) = crate::ga10x::get(gpu_id) else {
+        return;
+    };
+    let svc = g.uvm_r620.svc;
+    if svc.is_null() {
+        return;
+    }
+    // SAFETY: a non-null `svc` is this GPU's live `Service`, a heap allocation of its own (not borrowed through `g`);
+    // UVM's detach runs under the RM API node lock, which the poll worker and teardown also hold, so this borrow is
+    // unique.
+    let removed = unsafe { &mut (*svc).table }.remove_registration(token, va_space);
+    if let Some((_, true)) = removed {
+        flush_buffer(g, svc);
+    }
 }
 
-/// The channel `token` leaves `g`'s instance table (`uvm_parent_gpu_remove_user_channel`,
-/// uvm_user_channel.c:815-821); for a GR channel the replayable buffer is flushed then
-/// (`uvm_gpu_replayable_buffer_flush` in `uvm_deferred_free_object_channel`, uvm_va_space.c:2056-2061).
+/// RM freed the channel `token`: its entry leaves `g`'s instance table before its instance block can be another
+/// channel's, whichever GPU VA space registered it; for a GR channel the replayable buffer is flushed then, as at
+/// UVM's release ([`channel_released`]).
 #[inline(never)]
 pub(crate) fn channel_gone(g: &mut Ga10xGpu, token: u64) {
     let svc = g.uvm_r620.svc;
