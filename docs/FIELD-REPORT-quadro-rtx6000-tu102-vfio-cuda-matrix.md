@@ -51,7 +51,13 @@ Stock UVM had no such per-mmap bound (`uvm_va_range_create_mmap` allocated only 
 the lazy managed mode (`uvm_managed=2` / stage S4b) was not wired in `c25c91a1`.
 `master` `2cef8910`, which this branch is rebased onto, has no `EAGER_MAX_BYTES` per-request cap;
 `eager_pages_admit` (`src/nvidia/src/uvm/va_space.rs`) admits a request when `in_use + request <= budget`.
-Re-run the 4 GiB case there before drawing conclusions about its cause or a fix.
+
+**Re-run on `master` `b2e8705d`, 2026-12-22** `[O]`: the size limit is gone, but the time to allocate grew with
+the square of the size. With a driver API test that writes the range on the CPU, sets it on the GPU and checks
+it on the CPU, 64 MiB to 1 GiB passed, 2 GiB took 11.3 s to allocate, and 4 GiB did not finish in 25 s, with or
+without 20 GiB of device memory held. Stock allocated the 4 GiB in under 1 ms and passed. The cause is the
+fixed 1,024 buckets of `UvmCpuDmaLedger`, which holds one record per 4 KiB page `[A]`. With PR #2251 every size
+passes, and 4 GiB allocates in 1.9 s, also with the 20 GiB held `[O]`.
 
 ### Finding 2: second `cuCtxCreate` in one process fails with `RM_MAP_MEMORY` status `0x1f` on a 256 MiB BAR1 `[O]` `[A]`
 
@@ -65,9 +71,13 @@ three-process test passes because each process creates one context; multiple con
 unmappable window.
 `master` `2cef8910`, which this branch is rebased onto, has a GSP-RM dynamic BAR1 path with no chip check:
 `plan_gsp_dynamic_bar1` (`src/nvidia/src/gpu/ga10x_gsp.rs`) plans it for non-MMU-v3 GPUs whose BAR1 is
-smaller than client video memory, and `src/nvidia/kernel/ga10x_mem.rs` activates the plan. That path has not
-been run on this card. Re-run `cuda-parity-suite` there before drawing conclusions about whether Turing still
-needs BAR1 work.
+smaller than client video memory, and `src/nvidia/kernel/ga10x_mem.rs` activates the plan.
+
+**Re-run on `master` `b2e8705d`, 2026-12-22** `[O]`: fixed. The kernel log shows the dynamic window active
+(`BAR1 dynamic window: active`, 256 MiB BAR1), and `cuda-parity-suite` runs to the end. All 106 result fields
+equal the stock run on the same card. Both runs used the `sm_70` cubin from
+`reports/checkpoints/native-hello-baseline-2da2fe783377` and report `passed: false`, because the cuBLAS,
+cuBLASLt, cuFFT, cuRAND, NVRTC, cuSPARSE and cuSOLVER libraries were not installed.
 
 ## Suggested support-matrix update (for the maintainers to decide)
 
@@ -83,8 +93,8 @@ A possible edit (the report does not change the matrix itself):
 - Core 50 % → 75 %: "Verified live GSP-RM 580.178.04 boot on Quadro RTX 6000 (TU102, VFIO, PR #1861 report)".
 - CUDA 25 % → 50 %: "CUDA context and kernel tests and pinned host-to-device and device-to-host copies
   matched stock 580.178.04 on Quadro RTX 6000 (TU102, VFIO, this report; `c25c91a1` plus two follow-up
-  fixes, `disable_cuda_p2=1`); `cuda-parity-suite` ran and
-  stopped at the second `cuCtxCreate` failure (see the matrix above)".
+  fixes, `disable_cuda_p2=1`); `cuda-parity-suite` results equal stock on `b2e8705d`, without the CUDA math
+  libraries (Finding 2)".
 - Graphics and Display stay as they are: this was a headless VFIO guest with no monitor on the GPU.
 
 Caveats for the maintainers: the first telemetry arm used 620.73.04 userspace against 580.178.04 GSP-RM
@@ -100,8 +110,8 @@ nvdriver open followed a stock-module unload in the same boot) or 580.196.07.
   error injection, multi-GPU, or 580.196.07.
 - The matrix found two nvdriver-vs-stock gaps on this card with the tested build: managed allocations above
   256 MiB failed (Finding 1), and a second CUDA context in one process failed with a 256 MiB-BAR1 map
-  refusal (Finding 2). The 4 GiB managed case and `cuda-parity-suite` need a rerun on the current tree
-  (`master` `2cef8910`).
+  refusal (Finding 2). On `b2e8705d` the second is fixed, and the first needs PR #2251. Only those two cases
+  were re-run there.
   Single-context CUDA, cuBLAS/cuBLASLt GEMMs (FP16/BF16/INT8), 3-process concurrency, 20 GiB allocation,
   pinned async copies, graphs/streams/events, a 31 s kernel and Xid reporting all matched stock on the tested
   build.
