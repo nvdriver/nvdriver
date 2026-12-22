@@ -1358,6 +1358,10 @@ pub struct P2pPeerSlot {
     pub remote_peer_id: u8,
     pub refcount: u32,
     pub is_nvlink: bool,
+    /// True while the PCIe mailbox slot is programmed for this peer (always true for
+    /// NVLink pairs, which do not use the mailbox). Cleared when a repair fails so
+    /// lookup and the setup fast path require reprogramming first.
+    pub mailbox_valid: bool,
     /// Ownership token for this pair instance; changes when the pair is retired and
     /// recreated so an old object cannot tear down a replacement route.
     pub generation: u64,
@@ -1370,6 +1374,7 @@ impl P2pPeerSlot {
             remote_peer_id: 0,
             refcount: 0,
             is_nvlink: false,
+            mailbox_valid: false,
             generation: 0,
         }
     }
@@ -13196,6 +13201,7 @@ impl LiveEnginePool {
             || eng.gpu_id == 0
             || slot.remote_gpu_id != remote_gpu
             || slot.refcount == 0
+            || (!slot.is_nvlink && !slot.mailbox_valid)
         {
             return false;
         }
@@ -13412,6 +13418,7 @@ impl LiveEnginePool {
         let mut eff_a = None;
         let mut base_a = None;
         let mut eff_b = None;
+        let mut base_b = None;
         // Program and confirm the route of every GV100 endpoint, including the GV100 side
         // of a mixed GV100/legacy PCIe pair. Read the snapshots before any routing update;
         // a failed/sentinel read must not overwrite other peers' masks or leave an endpoint
@@ -13473,6 +13480,7 @@ impl LiveEnginePool {
                 return None;
             };
             eff_b = Some(route_b.effective);
+            base_b = Some(route_b.baseline);
         }
 
         if use_nvlink {
@@ -13517,7 +13525,8 @@ impl LiveEnginePool {
             );
             if !mailbox_ok {
                 // Fail closed before publishing peer records: clear the mailbox slots and
-                // roll back any HSHUB route already programmed for the pair.
+                // roll back any HSHUB route already programmed for the pair, using each
+                // endpoint's completed update sequence.
                 self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
                 self.engines[idx_b].destroy_p2p_mailbox_slot(peer_b as u8);
                 let restored_a = match (eff_a, base_a) {
@@ -13527,15 +13536,24 @@ impl LiveEnginePool {
                     }
                     _ => true,
                 };
-                let restored_b = match snap_b {
-                    Some(snap) => restore_hshub_snapshot(&self.engines[idx_b], &snap),
-                    None => true,
+                let restored_b = match (eff_b, base_b) {
+                    (Some(b), Some(baseline)) => {
+                        let rollback = HshubSnapshot { seq: b.seq, ..baseline };
+                        restore_hshub_snapshot(&self.engines[idx_b], &rollback)
+                    }
+                    _ => true,
                 };
                 if !restored_a {
                     self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, true);
                 }
                 if !restored_b {
                     self.engines[idx_b].record_p2p_route_cleanup(peer_b as u8, true);
+                }
+                if !is_new {
+                    // Keep outstanding references and generation, but mark the destroyed
+                    // mailbox invalid so lookup and the setup fast path repair it first.
+                    self.engines[idx_a].p2p_peers[peer_a].mailbox_valid = false;
+                    self.engines[idx_b].p2p_peers[peer_b].mailbox_valid = false;
                 }
                 return None;
             }
@@ -13545,6 +13563,7 @@ impl LiveEnginePool {
             self.p2p_next_generation = self.p2p_next_generation.wrapping_add(1).max(1);
             let generation = self.p2p_next_generation;
             self.engines[idx_a].p2p_peers[peer_a] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: gpu_b,
                 remote_peer_id: peer_b as u8,
                 refcount: 1,
@@ -13552,6 +13571,7 @@ impl LiveEnginePool {
                 generation,
             };
             self.engines[idx_b].p2p_peers[peer_b] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: gpu_a,
                 remote_peer_id: peer_a as u8,
                 refcount: 1,
@@ -27384,6 +27404,7 @@ mod tests {
         // (a GV100 has at most four NVLink peers; slots 4..7 are PCIe).
         for peer in 0..4 {
             pool.engines[0].p2p_peers[peer] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: 100 + peer as u32,
                 remote_peer_id: peer as u8,
                 refcount: 1,
@@ -27391,6 +27412,7 @@ mod tests {
                 generation: 1,
             };
             pool.engines[1].p2p_peers[peer] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: 200 + peer as u32,
                 remote_peer_id: peer as u8,
                 refcount: 1,
@@ -27443,6 +27465,7 @@ mod tests {
         legacy_full.engines[1].arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
         for peer in 0..4 {
             legacy_full.engines[0].p2p_peers[peer] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: 100 + peer as u32,
                 remote_peer_id: peer as u8,
                 refcount: 1,
@@ -27450,6 +27473,7 @@ mod tests {
                 generation: 1,
             };
             legacy_full.engines[1].p2p_peers[peer] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: 200 + peer as u32,
                 remote_peer_id: peer as u8,
                 refcount: 1,
@@ -27510,6 +27534,7 @@ mod tests {
         });
         let mut orphan_nvlink = hshub_pool(&mock, 53, 54);
         orphan_nvlink.engines[0].p2p_peers[0] = P2pPeerSlot {
+            mailbox_valid: true,
             remote_gpu_id: 54,
             remote_peer_id: 0,
             refcount: 1,
@@ -27544,6 +27569,7 @@ mod tests {
         });
         let mut pending_pool = hshub_pool(&mock, 55, 56);
         pending_pool.engines[0].p2p_peers[0] = P2pPeerSlot {
+            mailbox_valid: true,
             remote_gpu_id: 56,
             remote_peer_id: 0,
             refcount: 1,
@@ -27618,6 +27644,7 @@ mod tests {
         set_mock_runtime_hshub_update(Some(-19));
         let mut pool = hshub_pool(&mock, 81, 82);
         pool.engines[0].p2p_peers[0] = P2pPeerSlot {
+            mailbox_valid: true,
             remote_gpu_id: 82,
             remote_peer_id: 0,
             refcount: 1,
@@ -27739,6 +27766,7 @@ mod tests {
         engine.active = true;
         engine.pci = mock.pci();
         engine.p2p_peers[0] = P2pPeerSlot {
+            mailbox_valid: true,
             remote_gpu_id: 8,
             remote_peer_id: 0,
             refcount: 1,
@@ -27833,6 +27861,7 @@ mod tests {
         // Legacy endpoint: slots 4..7 are full of PCIe peers; slots 0..3 are free.
         for peer in 0..4 {
             pool.engines[0].p2p_peers[peer] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: 300 + peer as u32,
                 remote_peer_id: peer as u8,
                 refcount: 1,
@@ -27840,6 +27869,7 @@ mod tests {
                 generation: 1,
             };
             pool.engines[1].p2p_peers[4 + peer] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: 400 + peer as u32,
                 remote_peer_id: (4 + peer) as u8,
                 refcount: 1,
@@ -27873,6 +27903,7 @@ mod tests {
         swapped.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
         for peer in 0..4 {
             swapped.engines[0].p2p_peers[4 + peer] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: 500 + peer as u32,
                 remote_peer_id: (4 + peer) as u8,
                 refcount: 1,
@@ -27880,6 +27911,7 @@ mod tests {
                 generation: 1,
             };
             swapped.engines[1].p2p_peers[peer] = P2pPeerSlot {
+                mailbox_valid: true,
                 remote_gpu_id: 600 + peer as u32,
                 remote_peer_id: peer as u8,
                 refcount: 1,
