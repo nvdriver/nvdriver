@@ -350,6 +350,13 @@ impl Chain {
             if skip_known_non_engine
                 && data::DEVICE_CLASS_MAP.get(device_type as usize) == Some(&INVALID_ENGINE_CLASS)
             {
+                // The sentinel changes only the class interpretation. It does
+                // not make a malformed PTOP chain valid.
+                if enumeration & 0x38 != 0x38
+                    || (enumeration & 4 == 0 && (enumeration >> 9) & 31 != 0)
+                {
+                    return Err(Error::MalformedChain);
+                }
                 return Ok(None);
             }
             return if topology.skip_unknown_devices() {
@@ -1128,6 +1135,22 @@ mod tests {
         ]);
         let mut io = ActivityIo {
             topology: malformed_non_engine,
+            busy_tag: None,
+            busy_status: 1 << 15,
+            gr_active: false,
+            fail: None,
+        };
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Err(Error::MalformedChain)
+        );
+
+        // A malformed enumeration on the known non-engine row must also
+        // remain malformed; only a well-formed ENG_INVALID row is skipped.
+        let mut malformed_enum = topology();
+        malformed_enum.device_words[3] = 0x9082_8c36;
+        let mut io = ActivityIo {
+            topology: malformed_enum,
             busy_tag: None,
             busy_status: 1 << 15,
             gr_active: false,
