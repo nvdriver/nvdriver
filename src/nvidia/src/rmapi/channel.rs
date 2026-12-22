@@ -3425,7 +3425,37 @@ impl<A: RmAlloc> Table<A> {
             ch.disable_rollback_pending
                 || ch.unbind_rollback_pending
                 || ch.runlist_removal_state != 0
+        }) || self.group(client, group).is_some_and(|g| {
+            self.channels.iter().flatten().any(|ch| {
+                ch.retire_pending
+                    && ch.gpu == g.gpu
+                    && ch.group_id == g.id
+                    && (ch.disable_rollback_pending || ch.unbind_rollback_pending)
+            })
         })
+    }
+
+    fn clear_group_in_use_if_cleanup_idle(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        group: u32,
+        group_id: u32,
+    ) {
+        if group != 0
+            && !self.has_retiring_group_member(gpu, group_id)
+            && self.members(client, group).all(|m| {
+                !m.bound
+                    && !m.on_runlist
+                    && !m.disable_rollback_pending
+                    && !m.unbind_rollback_pending
+                    && m.runlist_removal_state == 0
+            })
+            && let Some(g) = self.group_mut(client, group)
+        {
+            g.in_use = false;
+            g.schedule_pending = false;
+        }
     }
 
     /// Bind, enable, runlist membership and flush for one channel that joined a
@@ -3441,7 +3471,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         };
         if self.group_has_pending_cleanup(client, channel.group) {
-            self.drain_pending_rollbacks(engine, channel.gpu, Some(channel.runlist));
+            self.reap_retired_channels(engine, channel.gpu, channel.runlist);
             if self.group_has_pending_cleanup(client, channel.group) {
                 return status::INVALID_STATE;
             }
@@ -5700,6 +5730,9 @@ impl<A: RmAlloc> Table<A> {
                 {
                     engine.release_group_rm_gr_ctx(ch.gpu, gid, self);
                 }
+                if let Some(g) = live_group {
+                    self.clear_group_in_use_if_cleanup_idle(ch.gpu, g.client, g.handle, gid);
+                }
                 let any_channel_with_gid = self
                     .channels
                     .iter()
@@ -5766,19 +5799,8 @@ impl<A: RmAlloc> Table<A> {
                     slot.unbind_rollback_pending = false;
                 }
             }
-            if cleared_any
-                && ch.group != 0
-                && self.members(ch.client, ch.group).all(|m| {
-                    !m.bound
-                        && !m.on_runlist
-                        && !m.disable_rollback_pending
-                        && !m.unbind_rollback_pending
-                        && m.runlist_removal_state == 0
-                })
-                && let Some(group) = self.group_mut(ch.client, ch.group)
-            {
-                group.in_use = false;
-                group.schedule_pending = false;
+            if cleared_any {
+                self.clear_group_in_use_if_cleanup_idle(ch.gpu, ch.client, ch.group, ch.group_id);
             }
         }
     }
@@ -6834,6 +6856,7 @@ mod unit_tests {
         fail_submit: Option<NvStatus>,
         fail_enable: Option<NvStatus>,
         fail_disable: Option<NvStatus>,
+        fail_disable_channel: Option<u32>,
         fail_gr_alloc: Option<NvStatus>,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
@@ -6856,6 +6879,7 @@ mod unit_tests {
                 fail_submit,
                 fail_enable: None,
                 fail_disable: None,
+                fail_disable_channel: None,
                 fail_gr_alloc: None,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
@@ -6940,9 +6964,13 @@ mod unit_tests {
             self.enables += 1;
             self.fail_enable.unwrap_or(status::OK)
         }
-        fn disable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
             self.disables += 1;
-            self.fail_disable.unwrap_or(status::OK)
+            if self.fail_disable_channel == Some(channel) {
+                status::INVALID_STATE
+            } else {
+                self.fail_disable.unwrap_or(status::OK)
+            }
         }
         fn channel_idle(&mut self, _: u32, _: u32) {}
         fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
@@ -7059,7 +7087,7 @@ mod unit_tests {
             physical: 0,
             gpu: 0,
             group,
-            group_id: 0,
+            group_id: 1,
             share: 0,
             space: 0,
             veid: 0,
@@ -7616,6 +7644,64 @@ mod unit_tests {
         assert_eq!(eng9.gr_allocs, 2);
         assert_eq!(eng9.binds, 1);
         assert!(!t9.channel(client, ch_b).unwrap().bound);
+
+        // 10. If a client frees the last TSG member carrying a deferred RC cleanup obligation
+        // while sibling members survive off-list, `schedule` must still fail closed while the
+        // retiring member's cleanup is pending, and once retirement finishes hardware cleanup it
+        // must reset `group.in_use = false` so ordinary scheduling re-stages the survivors.
+        let mut t10 = Table::new();
+        seed_group_and_channel(&mut t10, client, group, ch_a);
+        let b10_slot = t10.channels.alloc_slot().unwrap();
+        let mut ch_b10 = t10.channel(client, ch_a).unwrap();
+        ch_b10.handle = ch_b;
+        ch_b10.id = 3;
+        ch_b10.cid = 3;
+        ch_b10.instance = Instance {
+            address: 0x5000,
+            aperture: Aperture::Video,
+        };
+        t10.channels[b10_slot] = Some(ch_b10);
+        let mut eng10 = ScheduleRetryEngine::new(None);
+        let mut os10 = NoOs;
+        assert_eq!(
+            t10.schedule(&mut eng10, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        // Only ch_b (id=3) fails disable during RC recovery; ch_a (id=2) cleans up off-list.
+        eng10.fail_disable_channel = Some(3);
+        assert!(t10
+            .rc_recover_by_instance(&mut eng10, &mut os10, 0, 0x4000, 31, 0)
+            .is_some());
+        assert!(!t10.channel(client, ch_a).unwrap().bound);
+        assert!(!t10.channel(client, ch_a).unwrap().on_runlist);
+        assert!(t10.channel(client, ch_b).unwrap().disable_rollback_pending);
+        assert!(t10.group(client, group).unwrap().in_use);
+
+        // Client frees ch_b while disable still fails -> obligation moves into `retire_pending`.
+        t10.channel_free(&mut eng10, client, ch_b);
+        assert!(t10
+            .channels
+            .iter()
+            .flatten()
+            .any(|c| c.retire_pending && c.id == 3 && c.disable_rollback_pending));
+        // While retiring ch_b's disable still fails, `schedule` refuses to return `OK`.
+        assert_eq!(
+            t10.schedule(&mut eng10, &resolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        // Once disable recovers, retirement cleans up ch_b, resets `group.in_use`, and `schedule`
+        // re-binds, re-enables, and restores surviving ch_a onto the runlist.
+        eng10.fail_disable_channel = None;
+        assert_eq!(
+            t10.schedule(&mut eng10, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert!(!t10.channels.iter().flatten().any(|c| c.id == 3));
+        assert!(t10.channel(client, ch_a).unwrap().bound);
+        assert!(t10.channel(client, ch_a).unwrap().enabled);
+        assert!(t10.channel(client, ch_a).unwrap().on_runlist);
+        assert!(t10.group(client, group).unwrap().in_use);
+        assert!(!t10.group(client, group).unwrap().schedule_pending);
     }
 
     #[test]
