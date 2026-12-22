@@ -4395,8 +4395,13 @@ struct nv_rs_kms_device {{
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask;
     u64 dsc_teardown_gen;
+    u64 detach_clear_gen;
+    int pending_free_mem_list;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 }};
+static inline bool list_empty(const int *l) {{ (void)l; return true; }}
+static inline bool kms_dev_has_pending_detach(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
+static inline void kms_retry_pending_free_mem(struct nv_rs_kms_device *d) {{ (void)d; }}
 static inline bool kms_is_evo(const struct nv_rs_kms_device *dev) {{ (void)dev; return false; }}
 static inline int nv_rs_modeset_evo_service_sv(u32 g, u32 h, u32 s, u32 d, u32 p, u32 e) {{
     (void)g; (void)h; (void)s; (void)d; (void)p; (void)e; return 0;
