@@ -423,9 +423,13 @@ pub fn build_push_words<F: FnMut(u32)>(
     put(&[method(subch, 0, 1), class]);
     if class == 0xb1c0 {
         // Bisect probe: libcuda's real PB0 method sequence after SET_OBJECT
-        // (countdown + cluster removed in bisect steps 1-2)
         // (dumped 2026-12-21, 172 words). Subchannel-1 headers verbatim; the
         // tail semaphore address is patched to the test GR semaphore page.
+        // Bisect outcome (Dec 22): countdown, cluster and setup x3 all pass in
+        // isolation; the tail semaphore blocked because the replica emitted
+        // only 3 of its 4 data words (count=4) — the FE consumed mark1's
+        // header as the 4th word and released to a wild VA. Full replica
+        // restored with the complete 4-word tail.
         for &(hdr, data) in &[
             (0x2001_2040u32, 0x0000_0000u32),
             (0x2001_2085, 0x0100_0000),
@@ -433,13 +437,29 @@ pub fn build_push_words<F: FnMut(u32)>(
         ] {
             put(&[hdr, data]);
         }
-        // Bisect step 1 (Dec 22): countdown block removed — full replica hung,
-        // minimal PB passed; isolating countdown vs cluster vs tail.
-        for k in 0..0u32 {
+        for k in 0..71u32 {
             put(&[0x2001_2092, 0x0003_403f - k]);
         }
-        // Bisect step 3: tail semaphore removed (>setup x3 only).
-        let _ = gr_sem_va;
+        for &(hdr, data) in &[
+            (0x2001_255e, 0x0000_0000),
+            (0x2001_255f, 0x000f_ffff),
+            (0x2001_2557, 0x0000_0012),
+            (0x2001_2558, 0x0200_0000),
+            (0x2001_2559, 0x0000_0000),
+            (0x2001_2982, 0x0000_0000),
+            (0x2001_2086, 0x0000_0001),
+            (0x2001_2582, 0x0000_0011),
+            (0x2001_2583, 0x0000_0000),
+        ] {
+            put(&[hdr, data]);
+        }
+        put(&[
+            0x2004_26c0,
+            2,
+            gr_sem_va as u32,
+            (gr_sem_va >> 32) as u32,
+            0,
+        ]);
     }
     put(&mark(1));
     put(&[
